@@ -956,6 +956,10 @@ default_table='
 1 canary_prompt_cache_agy_subscription_session_constant canary:8 --scenario prompt_cache --mutation agy_subscription_session_constant
 1 canary_prompt_cache_agy_tools_order_shuffled canary:8 --scenario prompt_cache --mutation agy_tools_order_shuffled
 1 canary_prompt_cache_agy_clearing_media_estimate_diverges canary:8 --scenario prompt_cache --mutation agy_clearing_media_estimate_diverges
+1 canary_prompt_cache_agy_clearing_ignores_trigger canary:8 --scenario prompt_cache --mutation agy_clearing_ignores_trigger
+1 canary_prompt_cache_agy_clearing_watermark_dropped canary:8 --scenario prompt_cache --mutation agy_clearing_watermark_dropped
+1 canary_prompt_cache_agy_clearing_compaction_double_bust canary:8 --scenario prompt_cache --mutation agy_clearing_compaction_double_bust
+1 canary_prompt_cache_agy_clearing_partial_sweep canary:8 --scenario prompt_cache --mutation agy_clearing_partial_sweep
 1 canary_prompt_cache_pi_resume_rebuilds_prefix canary:8 --scenario prompt_cache --mutation pi_resume_rebuilds_prefix
 1 canary_prompt_cache_pi_google_alias_strips_thought_signature canary:8 --scenario prompt_cache --mutation pi_google_alias_strips_thought_signature
 1 canary_prompt_cache_pi_resume_drops_one_hour_cache canary:8 --scenario prompt_cache --mutation pi_resume_drops_one_hour_cache

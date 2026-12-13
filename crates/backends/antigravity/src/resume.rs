@@ -72,6 +72,11 @@ impl Inner {
             executions: counters.executions,
             operation: None,
             progress: Progress::default(),
+            cleared_through: if crate::sim::mutated(crate::sim::Mutation::ClearingWatermarkDropped) {
+                0
+            } else {
+                resumed.cleared_through
+            },
         };
         let round = resumed.round.map(|round| {
             round

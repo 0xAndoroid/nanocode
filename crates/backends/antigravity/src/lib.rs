@@ -22,6 +22,7 @@ mod steers;
 mod tools;
 mod turn;
 
+pub use clearing::ClearingPolicy;
 pub use durability::AntigravityCheckpointFormat;
 pub use extract::AntigravityExtract;
 #[doc(hidden)]

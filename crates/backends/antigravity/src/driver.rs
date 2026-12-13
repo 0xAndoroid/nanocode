@@ -46,7 +46,7 @@ pub struct Config {
     pub facts: Option<crate::facts::AntigravityFacts>,
     pub host_reinvokes_root: bool,
     pub steer_preempts_model: bool,
-    pub tool_result_clearing: Option<(u32, u64)>,
+    pub clearing_policy: crate::clearing::ClearingPolicy,
     pub images: nanocode_tool_host::image::ImageHistory,
     pub pinned_template: crate::fold::PinnedTemplate,
     pub pending_system_notice: Option<String>,
@@ -91,6 +91,7 @@ pub struct State {
     pub(crate) operation: Option<String>,
     pub(crate) progress: Progress,
     pub(crate) transcript: Option<Vec<Content>>,
+    pub(crate) cleared_through: usize,
 }
 
 pub(crate) const OPEN: u8 = 0;
@@ -261,6 +262,7 @@ impl State {
             executions: number("executions"),
             operation: text("operation"),
             progress,
+            cleared_through: usize::try_from(number("cleared_through")).unwrap_or(0),
         })
     }
 }
@@ -323,7 +325,7 @@ impl Inner {
     }
 
     pub(crate) fn head(&self, state: &State) -> serde_json::Map<String, Value> {
-        let Value::Object(head) = json!({
+        let Value::Object(mut head) = json!({
             "format": crate::durability::FORMAT,
             "provider": crate::harness::FAMILY,
             "model": self.config.model,
@@ -342,6 +344,9 @@ impl Inner {
         }) else {
             unreachable!("a JSON object literal is an object");
         };
+        if state.cleared_through > 0 {
+            head.insert("cleared_through".to_owned(), json!(state.cleared_through));
+        }
         head
     }
 

@@ -2,10 +2,74 @@ use std::borrow::Cow;
 use std::sync::Arc;
 
 use nanocode_backend_antigravity_client::Content;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 pub(crate) const CLEARED: &str = "[Old tool result content cleared]";
+const DEFAULT_KEEP: u32 = 12;
+const MIN_AUTO_KEEP: u32 = 6;
+const DEFAULT_AT_LEAST_TOKENS: u64 = 80_000;
+const AUTO_TOKENS_PER_KEPT: u64 = 20_000;
+const AUTO_LIMIT_DIVISOR: u64 = 4;
+const AUTO_TRIGGER_NUMERATOR: u64 = 3;
+const AUTO_TRIGGER_DENOMINATOR: u64 = 4;
 const MIN_CLEARABLE_CHARS: u64 = 64;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClearingPolicy {
+    #[default]
+    Auto,
+    Always {
+        keep: u32,
+        at_least_tokens: u64,
+    },
+    Above {
+        trigger_tokens: u64,
+        keep: u32,
+        at_least_tokens: u64,
+    },
+    Disabled,
+}
+
+impl ClearingPolicy {
+    pub(crate) const fn legacy(pair: Option<(u32, u64)>) -> Self {
+        match pair {
+            Some((keep, at_least_tokens)) => Self::Always {
+                keep,
+                at_least_tokens,
+            },
+            None => Self::Auto,
+        }
+    }
+
+    pub(crate) const fn legacy_pair(self) -> Option<(u32, u64)> {
+        match self {
+            Self::Always {
+                keep,
+                at_least_tokens,
+            } => Some((keep, at_least_tokens)),
+            Self::Auto | Self::Above { .. } | Self::Disabled => None,
+        }
+    }
+
+    pub(crate) fn auto_thresholds(compaction_limit: u64) -> (u64, u32, u64) {
+        let trigger_tokens = compaction_limit
+            .saturating_mul(AUTO_TRIGGER_NUMERATOR)
+            / AUTO_TRIGGER_DENOMINATOR;
+        let keep = u32::try_from(compaction_limit / AUTO_TOKENS_PER_KEPT)
+            .unwrap_or(DEFAULT_KEEP)
+            .clamp(MIN_AUTO_KEEP, DEFAULT_KEEP);
+        let at_least_tokens = (compaction_limit / AUTO_LIMIT_DIVISOR)
+            .clamp(1, DEFAULT_AT_LEAST_TOKENS);
+        (trigger_tokens, keep, at_least_tokens)
+    }
+}
+
+pub(crate) struct ClearingAdvance {
+    pub(crate) cleared_through: usize,
+    pub(crate) freed_tokens: u64,
+}
 
 fn estimate_text_tokens(text: &str) -> u64 {
     let units = if text.is_ascii() {
@@ -184,4 +248,109 @@ pub(crate) fn clear_contents(
             || Arc::ptr_eq(&result, contents)
     );
     result
+}
+
+pub(crate) fn plan_watermark_advance(
+    contents: &[Content],
+    policy: ClearingPolicy,
+    prompt_tokens: u64,
+    compaction_limit: u64,
+    current_cleared_through: usize,
+) -> Option<ClearingAdvance> {
+    if crate::sim::mutated(crate::sim::Mutation::ClearingSkipped) {
+        return None;
+    }
+    let (trigger_tokens, keep, at_least_tokens) = match policy {
+        ClearingPolicy::Auto => ClearingPolicy::auto_thresholds(compaction_limit),
+        ClearingPolicy::Above {
+            trigger_tokens,
+            keep,
+            at_least_tokens,
+        } => (trigger_tokens, keep, at_least_tokens),
+        ClearingPolicy::Always { .. } | ClearingPolicy::Disabled => return None,
+    };
+    if at_least_tokens == 0 {
+        return None;
+    }
+    let trigger_hit = prompt_tokens >= trigger_tokens
+        || crate::sim::mutated(crate::sim::Mutation::ClearingIgnoresTrigger);
+    if !trigger_hit {
+        return None;
+    }
+    let (entries, tokens) = clearable_positions(contents);
+    let keep = usize::try_from(keep).unwrap_or(usize::MAX);
+    if entries.len() <= keep {
+        return None;
+    }
+    let limit = entries.len() - keep;
+    let watermark = current_cleared_through.min(entries.len());
+    if limit <= watermark {
+        return None;
+    }
+    let total_clearable: u64 = tokens[watermark..limit]
+        .iter()
+        .copied()
+        .fold(0_u64, u64::saturating_add);
+    if total_clearable < at_least_tokens {
+        return None;
+    }
+    if prompt_tokens >= compaction_limit
+        && prompt_tokens.saturating_sub(total_clearable) >= compaction_limit
+        && !crate::sim::mutated(crate::sim::Mutation::ClearingCompactionDoubleBust)
+    {
+        return None;
+    }
+    let target = if crate::sim::mutated(crate::sim::Mutation::ClearingPartialSweep) {
+        let mut pending = 0_u64;
+        let mut stop = watermark;
+        for (offset, &count) in tokens[watermark..limit].iter().enumerate() {
+            pending = pending.saturating_add(count);
+            if pending >= at_least_tokens {
+                stop = watermark + offset + 1;
+                break;
+            }
+        }
+        stop
+    } else {
+        limit
+    };
+    if target <= watermark {
+        return None;
+    }
+    let freed_tokens: u64 = tokens[watermark..target]
+        .iter()
+        .copied()
+        .fold(0_u64, u64::saturating_add);
+    Some(ClearingAdvance {
+        cleared_through: target,
+        freed_tokens,
+    })
+}
+
+pub(crate) fn apply_policy(
+    contents: &Arc<Vec<Content>>,
+    policy: ClearingPolicy,
+    cleared_through: usize,
+) -> Arc<Vec<Content>> {
+    if crate::sim::mutated(crate::sim::Mutation::ClearingSkipped) {
+        return Arc::clone(contents);
+    }
+    match policy {
+        ClearingPolicy::Disabled => Arc::clone(contents),
+        ClearingPolicy::Always {
+            keep,
+            at_least_tokens,
+        } => clear_contents(contents, Some((keep, at_least_tokens))),
+        ClearingPolicy::Auto | ClearingPolicy::Above { .. } => {
+            if cleared_through == 0 || contents.is_empty() {
+                return Arc::clone(contents);
+            }
+            let (entries, _) = clearable_positions(contents.as_slice());
+            let count = cleared_through.min(entries.len());
+            if count == 0 {
+                return Arc::clone(contents);
+            }
+            Arc::new(apply_clearing(contents.as_slice(), &entries[..count]))
+        }
+    }
 }

@@ -52,7 +52,7 @@ pub struct AntigravityHarness {
     direct_subagents: bool,
     host_reinvokes_root: bool,
     steer_preempts_model: bool,
-    tool_result_clearing: Option<(u32, u64)>,
+    clearing_policy: crate::clearing::ClearingPolicy,
     connection: Arc<nanocode_sync::OnceCell<Connection>>,
 }
 
@@ -154,7 +154,31 @@ impl AntigravityHarness {
 
     #[must_use]
     pub const fn tool_result_clearing(mut self, keep: u32, at_least_tokens: u64) -> Self {
-        self.tool_result_clearing = Some((keep, at_least_tokens));
+        self.clearing_policy = crate::clearing::ClearingPolicy::Always {
+            keep,
+            at_least_tokens,
+        };
+        self
+    }
+
+    #[must_use]
+    pub const fn tool_result_clearing_above(
+        mut self,
+        trigger_tokens: u64,
+        keep: u32,
+        at_least_tokens: u64,
+    ) -> Self {
+        self.clearing_policy = crate::clearing::ClearingPolicy::Above {
+            trigger_tokens,
+            keep,
+            at_least_tokens,
+        };
+        self
+    }
+
+    #[must_use]
+    pub const fn without_tool_result_clearing(mut self) -> Self {
+        self.clearing_policy = crate::clearing::ClearingPolicy::Disabled;
         self
     }
 
@@ -565,19 +589,20 @@ impl AntigravityHarness {
             .filter(|_| !crate::sim::mutated(crate::sim::Mutation::ResumeRebuildsPrefix));
         let fork_pinned = parent_template
             .filter(|_| is_fork && !crate::sim::mutated(crate::sim::Mutation::ForkPrefixDiverges));
-        let (pinned_template, tool_result_clearing, pending_system_notice) =
+        let (pinned_template, clearing_policy, pending_system_notice) =
             if let Some(pinned) = resumed_pinned.or(fork_pinned) {
                 let notice = (system != pinned.system)
                     .then(|| template_drift_notice(&pinned.system, &system));
-                let clearing = pinned.clearing;
+                let clearing = pinned.resolved_clearing();
                 (pinned, clearing, notice)
             } else {
                 let pinned = crate::fold::PinnedTemplate {
                     system,
                     declarations: nano.declarations.clone(),
-                    clearing: self.tool_result_clearing,
+                    clearing: self.clearing_policy.legacy_pair(),
+                    clearing_policy: Some(self.clearing_policy),
                 };
-                (pinned, self.tool_result_clearing, None)
+                (pinned, self.clearing_policy, None)
             };
         let prefix = Prefix::new(&pinned_template.system, &pinned_template.declarations);
         let ids = Ids {
@@ -622,7 +647,7 @@ impl AntigravityHarness {
             facts,
             host_reinvokes_root: self.host_reinvokes_root,
             steer_preempts_model: self.steer_preempts_model,
-            tool_result_clearing,
+            clearing_policy,
             images,
             pinned_template,
             pending_system_notice,

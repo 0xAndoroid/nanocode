@@ -43,6 +43,7 @@ pub(crate) fn decided_by(
         AntigravityDecision::Settings { .. }
             | AntigravityDecision::Compacting(_)
             | AntigravityDecision::Template(_)
+            | AntigravityDecision::Cleared(_)
     ) && !crate::sim::mutated(crate::sim::Mutation::FactsCompactionSpliced);
     if !only || gated {
         return Ok(Fact::Decision(Decision::Backend(decision)));
@@ -391,6 +392,24 @@ impl Inner {
             return Ok(());
         }
         self.fact_requests(turn, kept).await
+    }
+
+    pub(crate) async fn fact_cleared(&self, turn: &str, cleared_through: usize) -> Result<()> {
+        let Some(facts) = self
+            .config
+            .facts
+            .as_ref()
+            .filter(|facts| facts.keeps_only_facts())
+        else {
+            return Ok(());
+        };
+        let through = u32::try_from(cleared_through)
+            .map_err(|_| policy("antigravity cleared watermark outgrows u32"))?;
+        let decision = AntigravityDecision::Cleared(through);
+        facts
+            .commit(decided(facts, turn, decision)?)
+            .await
+            .map(drop)
     }
 
     pub(crate) async fn fact_requests(&self, turn: &str, requests: &[String]) -> Result<()> {

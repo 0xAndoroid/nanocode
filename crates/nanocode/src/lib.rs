@@ -26,7 +26,8 @@ pub use nanocode_backend_claude::ClaudeHarness;
 ))]
 pub mod antigravity {
     pub use nanocode_backend_antigravity::{
-        AntigravityHarness, Auth, AuthMethod, Client, ClientError, DEFAULT_MODEL, Endpoint, FAMILY,
+        AntigravityHarness, Auth, AuthMethod, ClearingPolicy, Client, ClientError, DEFAULT_MODEL,
+        Endpoint, FAMILY,
         Failure, GoogleAuth, GoogleConfig, HOST_TOOLS, LocalFiles, PLAN_CALLBACK_PATH,
         PLAN_CLIENT_ID_VAR, PLAN_CLIENT_SECRET_VAR, PLAN_LOGIN_COMMAND, PLAN_STATE_FILE,
         PLAN_USER_AGENT, PlanAuth, PlanClient, PlanCredentials, PlanLogin, PlanStorage, PlanStore,

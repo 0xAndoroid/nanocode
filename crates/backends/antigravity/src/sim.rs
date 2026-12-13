@@ -73,6 +73,10 @@ pub enum Mutation {
     ForkPrefixDiverges,
     ToolsOrderShuffled,
     ClearingMediaEstimateDiverges,
+    ClearingIgnoresTrigger,
+    ClearingWatermarkDropped,
+    ClearingCompactionDoubleBust,
+    ClearingPartialSweep,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);

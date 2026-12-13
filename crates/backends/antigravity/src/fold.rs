@@ -9,12 +9,25 @@ use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use std::collections::{BTreeMap, BTreeSet};
 
+const fn is_zero_u32(value: &u32) -> bool {
+    *value == 0
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub struct PinnedTemplate {
     pub system: String,
     pub declarations: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub clearing: Option<(u32, u64)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clearing_policy: Option<crate::clearing::ClearingPolicy>,
+}
+
+impl PinnedTemplate {
+    pub(crate) fn resolved_clearing(&self) -> crate::clearing::ClearingPolicy {
+        self.clearing_policy
+            .unwrap_or_else(|| crate::clearing::ClearingPolicy::legacy(self.clearing))
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -50,6 +63,7 @@ pub enum AntigravityDecision {
         after: Vec<Content>,
     },
     Template(PinnedTemplate),
+    Cleared(u32),
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -117,6 +131,8 @@ pub struct AntigravityFold {
     instruction_revision: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     template: Option<PinnedTemplate>,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    cleared_through: u32,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize)]
@@ -281,6 +297,8 @@ struct Checkpoint {
     prompt_tokens: u64,
     #[serde(default)]
     settings_sent: Option<bool>,
+    #[serde(default)]
+    cleared_through: u32,
 }
 
 pub(crate) struct OpenCall {
@@ -297,6 +315,7 @@ pub(crate) struct Resumed {
     pub(crate) requests: Vec<String>,
     pub(crate) steers: Vec<(String, String)>,
     pub(crate) instruction_revision: Option<u64>,
+    pub(crate) cleared_through: usize,
 }
 
 fn rejected(seq: u64, reason: impl Into<String>) -> FoldError {
@@ -503,6 +522,7 @@ impl AntigravityFold {
                 .chain(requested(&self.contents))
                 .collect(),
             instruction_revision: self.instruction_revision,
+            cleared_through: usize::try_from(self.cleared_through).unwrap_or(usize::MAX),
         }
     }
 
@@ -588,6 +608,7 @@ impl AntigravityFold {
         });
         self.contents = checkpoint.contents;
         self.requests = checkpoint.requests;
+        self.cleared_through = checkpoint.cleared_through;
         Ok(())
     }
 
@@ -735,6 +756,7 @@ impl AntigravityFold {
         self.contents = vec![Content::user(vec![Part::text(summary.text)])];
         self.settled.clear();
         self.raw.clear();
+        self.cleared_through = 0;
         if let Some(counters) = summary.counters {
             self.counters = Some(counters);
         }
@@ -981,6 +1003,10 @@ impl AntigravityFold {
             }
             AntigravityDecision::Template(pinned) => {
                 self.template = Some(pinned.clone());
+                Ok(())
+            }
+            AntigravityDecision::Cleared(through) => {
+                self.cleared_through = self.cleared_through.max(*through);
                 Ok(())
             }
         }

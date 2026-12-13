@@ -1125,6 +1125,449 @@ fn check_clearing_media_estimate_diverges(
     Ok(())
 }
 
+
+struct MeteredGeminiSender {
+    replies: Atom<VecDeque<(Vec<Value>, u64)>>,
+    bodies: Atom<Vec<Value>>,
+}
+
+impl MeteredGeminiSender {
+    fn new(replies: Vec<(Vec<Value>, u64)>) -> Self {
+        Self {
+            replies: Atom::new(VecDeque::from(replies)),
+            bodies: Atom::new(Vec::new()),
+        }
+    }
+
+    fn captured(&self) -> Vec<Value> {
+        (*self.bodies.get()).clone()
+    }
+}
+
+impl Sender for MeteredGeminiSender {
+    fn send(&self, request: Request) -> BoxFuture<'_, Result<Response, HttpError>> {
+        Box::pin(async move {
+            let raw = request.body.collect().await?;
+            let body: Value = serde_json::from_slice(&raw)
+                .map_err(|error| HttpError::new(format!("invalid gemini request json: {error}")))?;
+            self.bodies.update(|seen| seen.push(body.clone()));
+            let (parts, prompt_tokens) = self
+                .replies
+                .update(VecDeque::pop_front)
+                .unwrap_or_else(|| (vec![json!({"text": DONE})], 64));
+            let chunk = json!({
+                "candidates": [{"content": {"role": "model", "parts": parts}, "finishReason": "STOP"}],
+                "usageMetadata": {
+                    "promptTokenCount": prompt_tokens,
+                    "candidatesTokenCount": 8,
+                    "totalTokenCount": prompt_tokens + 8
+                },
+                "modelVersion": MODEL,
+            });
+            let streaming = request.url.contains("streamGenerateContent");
+            let (headers, payload) = if streaming {
+                (event_stream(), format!("data: {chunk}
+
+"))
+            } else {
+                (HeaderMap::new(), chunk.to_string())
+            };
+            Ok(Response::new(
+                StatusCode::OK,
+                headers,
+                Box::pin(nanocode_sync::stream::once(async move {
+                    Ok(payload.into_bytes())
+                })),
+            ))
+        })
+    }
+}
+
+struct LargeBlobHandler {
+    chars: usize,
+}
+
+impl FunctionHandler for LargeBlobHandler {
+    fn call<'a>(
+        &'a self,
+        name: &'a str,
+        input: Value,
+        _context: nanocode::tools::ToolContext<'a>,
+    ) -> nanocode::HostFuture<'a, Result<Value, String>> {
+        let idx = input.get("i").and_then(Value::as_u64).unwrap_or(0);
+        let fill = "x".repeat(self.chars);
+        let out = format!("{name}:{idx}:{fill}");
+        Box::pin(async move { Ok(Value::String(out)) })
+    }
+}
+
+fn count_cleared_placeholders(body: &Value) -> usize {
+    serde_json::to_string(&body["contents"])
+        .map(|s| s.matches("[Old tool result content cleared]").count())
+        .unwrap_or(0)
+}
+
+fn is_strict_contents_prefix(earlier: &Value, later: &Value) -> bool {
+    let (Some(a), Some(b)) = (earlier["contents"].as_array(), later["contents"].as_array()) else {
+        return false;
+    };
+    a.len() <= b.len() && a.iter().zip(b.iter()).all(|(x, y)| x == y)
+}
+
+fn big_tool_def() -> FunctionTool {
+    FunctionTool::new(
+        "read_chunk",
+        "Return a large chunk",
+        json!({
+            "type": "object",
+            "properties": { "i": { "type": "integer" } }
+        }),
+        Arc::new(LargeBlobHandler { chars: 1_600 }),
+    )
+}
+
+fn check_trigger_gated_deep_clearing(
+    seed: u64,
+    stats: &mut PromptCacheStats,
+    digest: &mut u64,
+) -> Result<(), String> {
+    let mut rng = Rng::derive(seed ^ 0xa610_0006, "agy_trigger");
+    let session_id = sim_uuid(&mut rng);
+    let clock = Clock::new();
+    host::enter(seed ^ 0xa610_0006, &clock);
+    let gates = Arc::new(MemoryGates::new());
+    let workspace = sim_workspace(seed, "trigger-clear-ws");
+
+    let call = |i: u64| vec![json!({"functionCall": {"name": "read_chunk", "args": {"i": i}}})];
+    let sender = Arc::new(MeteredGeminiSender::new(vec![
+        (call(1), 2_000),
+        (call(2), 4_000),
+        (call(3), 6_000),
+        (call(4), 11_000),
+        (call(5), 5_000),
+        (vec![json!({"text": DONE})], 5_500),
+    ]));
+
+    let bodies = run_sim(seed ^ 0xa610_0006, &clock, "agy_trigger_clear", async {
+        let harness = agy_harness(Arc::clone(&sender) as Arc<dyn Sender>, workspace.clone(), true, None)
+            .tool_result_clearing_above(10_000, 1, 500);
+        let tools = Tools::builder()
+            .without_defaults()
+            .tool(big_tool_def())
+            .build()
+            .map_err(|e| format!("trigger tools: {e}"))?;
+        let runtime = Nanocode::builder()
+            .tools(tools)
+            .runner_management(false)
+            .thinking(Thinking::Low)
+            .workspace(workspace)
+            .gates(open_gatelog(&gates))
+            .google(harness)
+            .for_backend::<Gemini>()
+            .model(MODEL)
+            .build()
+            .map_err(|e| format!("trigger runtime: {e}"))?;
+        let (agent, _events) = runtime
+            .spawn()
+            .session_id(session_id)
+            .build()
+            .await
+            .map_err(|e| format!("trigger spawn: {e}"))?;
+        agent.set_auto_compact_token_limit(Some(20_000)).await.map_err(|e| e.to_string())?;
+        let res = agent
+            .prompt(PromptRequest::new("run 5 reads").request_id("agy-trig-1"))
+            .await
+            .map_err(|e| format!("trigger prompt: {e}"))?
+            .result()
+            .await
+            .map_err(|e| format!("trigger result: {e}"))?;
+        agent.shutdown().await.map_err(|e| e.to_string())?;
+        if res.final_message != DONE {
+            return Err(format!("trigger unexpected reply: {:?}", res.final_message));
+        }
+        Ok(sender.captured())
+    })?;
+
+    if bodies.len() != 6 {
+        return Err(format!("agy_trigger_clear: expected 6 calls, got {}", bodies.len()));
+    }
+    for (idx, body) in bodies[..4].iter().enumerate() {
+        let cleared = count_cleared_placeholders(body);
+        if cleared != 0 {
+            return Err(format!(
+                "agy_clearing_ignores_trigger: call {idx} cleared {cleared} results below trigger 10000"
+            ));
+        }
+        if idx > 0 && !is_strict_contents_prefix(&bodies[idx - 1], body) {
+            return Err(format!(
+                "agy_clearing_ignores_trigger: call {idx} busted prefix cache below trigger"
+            ));
+        }
+    }
+    let call4_cleared = count_cleared_placeholders(&bodies[4]);
+    if call4_cleared != 3 {
+        return Err(format!(
+            "agy_clearing_partial_sweep: expected deep single-shot sweep of 3 results on call 4, got {call4_cleared}"
+        ));
+    }
+    let call5_cleared = count_cleared_placeholders(&bodies[5]);
+    if call5_cleared != 3 || !is_strict_contents_prefix(&bodies[4], &bodies[5]) {
+        return Err(format!(
+            "agy_trigger_clear: call 5 failed to preserve latched watermark (cleared={call5_cleared})"
+        ));
+    }
+    *digest = fnv(
+        *digest,
+        serde_json::to_string(&bodies[5]["contents"]).map_err(|e| e.to_string())?.as_bytes(),
+    );
+    stats.antigravity_checks += 1;
+    stats.cache_hits += 4;
+    Ok(())
+}
+
+fn check_clearing_watermark_survives_cold_resume(
+    seed: u64,
+    stats: &mut PromptCacheStats,
+    digest: &mut u64,
+) -> Result<(), String> {
+    let mut rng = Rng::derive(seed ^ 0xa610_0007, "agy_wm_resume");
+    let session_id = sim_uuid(&mut rng);
+    let clock = Clock::new();
+    host::enter(seed ^ 0xa610_0007, &clock);
+    let gates = Arc::new(MemoryGates::new());
+    let workspace = sim_workspace(seed, "wm-resume-ws");
+
+    let call = |i: u64| vec![json!({"functionCall": {"name": "read_chunk", "args": {"i": i}}})];
+    let sender1 = Arc::new(MeteredGeminiSender::new(vec![
+        (call(1), 2_000),
+        (call(2), 4_000),
+        (call(3), 6_000),
+        (call(4), 11_000),
+        (vec![json!({"text": DONE})], 5_000),
+    ]));
+    let turn1_bodies = run_sim(seed ^ 0xa610_0007, &clock, "agy_wm_turn1", async {
+        let harness = agy_harness(Arc::clone(&sender1) as Arc<dyn Sender>, workspace.clone(), true, None)
+            .tool_result_clearing_above(10_000, 1, 500);
+        let tools = Tools::builder()
+            .without_defaults()
+            .tool(big_tool_def())
+            .build()
+            .map_err(|e| format!("wm turn1 tools: {e}"))?;
+        let runtime = Nanocode::builder()
+            .tools(tools)
+            .runner_management(false)
+            .thinking(Thinking::Low)
+            .workspace(workspace.clone())
+            .gates(open_gatelog(&gates))
+            .google(harness)
+            .for_backend::<Gemini>()
+            .model(MODEL)
+            .build()
+            .map_err(|e| format!("wm turn1 runtime: {e}"))?;
+        let (agent, _events) = runtime
+            .spawn()
+            .session_id(session_id.clone())
+            .build()
+            .await
+            .map_err(|e| format!("wm turn1 spawn: {e}"))?;
+        agent.set_auto_compact_token_limit(Some(20_000)).await.map_err(|e| e.to_string())?;
+        let res = agent
+            .prompt(PromptRequest::new("turn 1 reads").request_id("agy-wm-1"))
+            .await
+            .map_err(|e| format!("wm turn1 prompt: {e}"))?
+            .result()
+            .await
+            .map_err(|e| format!("wm turn1 result: {e}"))?;
+        agent.shutdown().await.map_err(|e| e.to_string())?;
+        if res.final_message != DONE {
+            return Err(format!("wm turn1 unexpected reply: {:?}", res.final_message));
+        }
+        Ok(sender1.captured())
+    })?;
+
+    let sender2 = Arc::new(MeteredGeminiSender::new(vec![(
+        vec![json!({"text": DONE})],
+        5_500,
+    )]));
+    let turn2_bodies = run_sim(seed ^ 0xa610_0008, &clock, "agy_wm_turn2", async {
+        let harness = agy_harness(Arc::clone(&sender2) as Arc<dyn Sender>, workspace.clone(), true, None)
+            .tool_result_clearing_above(10_000, 1, 500);
+        let tools = Tools::builder()
+            .without_defaults()
+            .tool(big_tool_def())
+            .build()
+            .map_err(|e| format!("wm turn2 tools: {e}"))?;
+        let runtime = Nanocode::builder()
+            .tools(tools)
+            .runner_management(false)
+            .thinking(Thinking::Low)
+            .workspace(workspace)
+            .gates(open_gatelog(&gates))
+            .google(harness)
+            .for_backend::<Gemini>()
+            .model(MODEL)
+            .build()
+            .map_err(|e| format!("wm turn2 runtime: {e}"))?;
+        let (agent, _events) = runtime
+            .spawn()
+            .session_id(session_id)
+            .build()
+            .await
+            .map_err(|e| format!("wm turn2 spawn: {e}"))?;
+        agent.set_auto_compact_token_limit(Some(20_000)).await.map_err(|e| e.to_string())?;
+        let res = agent
+            .prompt(PromptRequest::new("turn 2 follow-up").request_id("agy-wm-2"))
+            .await
+            .map_err(|e| format!("wm turn2 prompt: {e}"))?
+            .result()
+            .await
+            .map_err(|e| format!("wm turn2 result: {e}"))?;
+        agent.shutdown().await.map_err(|e| e.to_string())?;
+        if res.final_message != DONE {
+            return Err(format!("wm turn2 unexpected reply: {:?}", res.final_message));
+        }
+        Ok(sender2.captured())
+    })?;
+
+    let last1 = turn1_bodies.last().ok_or("wm turn1 empty")?;
+    let first2 = turn2_bodies.first().ok_or("wm turn2 empty")?;
+    let cleared1 = count_cleared_placeholders(last1);
+    let cleared2 = count_cleared_placeholders(first2);
+    if cleared1 != 3 || cleared2 != 3 {
+        return Err(format!(
+            "agy_clearing_watermark_dropped: cleared count changed across cold resume ({cleared1} -> {cleared2})"
+        ));
+    }
+    if !is_strict_contents_prefix(last1, first2) {
+        return Err(
+            "agy_clearing_watermark_dropped: resumed contents diverged from cleared turn 1 prefix"
+                .to_owned(),
+        );
+    }
+    *digest = fnv(
+        *digest,
+        serde_json::to_string(&first2["contents"]).map_err(|e| e.to_string())?.as_bytes(),
+    );
+    stats.antigravity_checks += 1;
+    stats.cold_resumes += 1;
+    stats.cache_hits += 1;
+    Ok(())
+}
+
+fn check_clearing_compaction_rescue_and_no_double_bust(
+    seed: u64,
+    stats: &mut PromptCacheStats,
+    digest: &mut u64,
+) -> Result<(), String> {
+    let call = |i: u64| vec![json!({"functionCall": {"name": "read_chunk", "args": {"i": i}}})];
+
+    let run_case = |tag: &str, spike_tokens: u64, extra_replies: Vec<(Vec<Value>, u64)>| -> Result<Vec<Value>, String> {
+        let mut rng = Rng::derive(seed ^ 0xa610_0009, tag);
+        let session_id = sim_uuid(&mut rng);
+        let clock = Clock::new();
+        host::enter(seed ^ 0xa610_0009, &clock);
+        let gates = Arc::new(MemoryGates::new());
+        let workspace = sim_workspace(seed, tag);
+        let mut replies = vec![
+            (call(1), 2_000),
+            (call(2), 4_000),
+            (call(3), 6_000),
+            (call(4), spike_tokens),
+        ];
+        replies.extend(extra_replies);
+        let sender = Arc::new(MeteredGeminiSender::new(replies));
+        run_sim(seed ^ 0xa610_0009, &clock, tag, async {
+            let harness = agy_harness(Arc::clone(&sender) as Arc<dyn Sender>, workspace.clone(), true, None)
+                .tool_result_clearing_above(8_000, 1, 500);
+            let tools = Tools::builder()
+                .without_defaults()
+                .tool(big_tool_def())
+                .build()
+                .map_err(|e| format!("{tag} tools: {e}"))?;
+            let runtime = Nanocode::builder()
+                .tools(tools)
+                .runner_management(false)
+                .thinking(Thinking::Low)
+                .workspace(workspace)
+                .gates(open_gatelog(&gates))
+                .google(harness)
+                .for_backend::<Gemini>()
+                .model(MODEL)
+                .build()
+                .map_err(|e| format!("{tag} runtime: {e}"))?;
+            let (agent, _events) = runtime
+                .spawn()
+                .session_id(session_id)
+                .build()
+                .await
+                .map_err(|e| format!("{tag} spawn: {e}"))?;
+            agent.set_auto_compact_token_limit(Some(10_000)).await.map_err(|e| e.to_string())?;
+            let res = agent
+                .prompt(PromptRequest::new("spike test").request_id(tag))
+                .await
+                .map_err(|e| format!("{tag} prompt: {e}"))?
+                .result()
+                .await
+                .map_err(|e| format!("{tag} result: {e}"))?;
+            agent.shutdown().await.map_err(|e| e.to_string())?;
+            if res.final_message != DONE {
+                return Err(format!("{tag} unexpected reply: {:?}", res.final_message));
+            }
+            Ok(sender.captured())
+        })
+    };
+
+    // Case A: spike to 10_400 (>= 10_000 limit), clearing 3 results (~1_200 tokens) rescues below 10_000 -> 0 compactions (5 calls total).
+    let rescue_bodies = run_case(
+        "agy-rescue",
+        10_400,
+        vec![(vec![json!({"text": DONE})], 9_200)],
+    )?;
+    if rescue_bodies.len() != 5 {
+        return Err(format!(
+            "agy_clearing_rescue: expected 5 calls (rescued without compaction), got {}",
+            rescue_bodies.len()
+        ));
+    }
+    if count_cleared_placeholders(&rescue_bodies[4]) != 3 {
+        return Err(format!(
+            "agy_clearing_rescue: expected 3 cleared results on rescued call 4, got {}",
+            count_cleared_placeholders(&rescue_bodies[4])
+        ));
+    }
+
+    // Case B: spike to 15_000 (clearing ~1_200 cannot bring below 10_000) -> skip clearing, compact directly on intact cached prefix!
+    let compact_bodies = run_case(
+        "agy-no-double-bust",
+        15_000,
+        vec![
+            (vec![json!({"text": "compacted summary"})], 15_100),
+            (vec![json!({"text": DONE})], 1_000),
+        ],
+    )?;
+    if compact_bodies.len() != 6 {
+        return Err(format!(
+            "agy_clearing_compaction_double_bust: expected 6 calls (4 + compact + final), got {}",
+            compact_bodies.len()
+        ));
+    }
+    let compact_call = &compact_bodies[4];
+    let cleared_before_compact = count_cleared_placeholders(compact_call);
+    if cleared_before_compact != 0 || !is_strict_contents_prefix(&compact_bodies[3], compact_call) {
+        return Err(format!(
+            "agy_clearing_compaction_double_bust: cleared {cleared_before_compact} results right before compaction, busting compaction call cache"
+        ));
+    }
+    *digest = fnv(
+        *digest,
+        serde_json::to_string(&compact_bodies[5]["contents"]).map_err(|e| e.to_string())?.as_bytes(),
+    );
+    stats.antigravity_checks += 1;
+    stats.compactions += 1;
+    stats.cache_hits += 1;
+    Ok(())
+}
+
 pub fn run(
     seed: u64,
     _mutation: PromptCacheMutation,
@@ -1136,5 +1579,8 @@ pub fn run(
     check_subscription_session_constant(seed, stats, digest)?;
     check_tools_order_shuffled(seed, stats, digest)?;
     check_clearing_media_estimate_diverges(seed, stats, digest)?;
+    check_trigger_gated_deep_clearing(seed, stats, digest)?;
+    check_clearing_watermark_survives_cold_resume(seed, stats, digest)?;
+    check_clearing_compaction_rescue_and_no_double_bust(seed, stats, digest)?;
     Ok(())
 }

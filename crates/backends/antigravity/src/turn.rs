@@ -414,7 +414,11 @@ impl Inner {
         let config = &self.config;
         let profile = self.profile.get();
         let contents = match profile.gemini {
-            true => crate::clearing::clear_contents(&state.contents, config.tool_result_clearing),
+            true => crate::clearing::apply_policy(
+                &state.contents,
+                config.clearing_policy,
+                state.cleared_through,
+            ),
             false => Arc::clone(&state.contents),
         };
         let contents = crate::images::inline_contents(&config.images, contents).await?;
@@ -720,6 +724,7 @@ impl Inner {
         state.step += 1;
         state.prompt_tokens = 0;
         state.streak = 0;
+        state.cleared_through = 0;
         emit(events, AgentEventKind::ModelCompactionCompleted, json!({}));
         Ok(())
     }
@@ -1001,6 +1006,20 @@ impl Inner {
             let advance = !resumed;
             resumed = false;
             if !answered {
+                if self.profile.get().gemini
+                    && let Some(advance) = crate::clearing::plan_watermark_advance(
+                        &state.contents,
+                        self.config.clearing_policy,
+                        state.prompt_tokens,
+                        self.compaction_limit(),
+                        state.cleared_through,
+                    )
+                {
+                    state.cleared_through = advance.cleared_through;
+                    state.prompt_tokens = state.prompt_tokens.saturating_sub(advance.freed_tokens);
+                    self.fact_cleared(&turn.id, state.cleared_through).await?;
+                    self.save(state);
+                }
                 if state.prompt_tokens >= self.compaction_limit() {
                     self.compact(state, events).await?;
                     self.fact_compacted(&turn.id, state, true).await?;

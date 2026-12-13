@@ -54,6 +54,10 @@ pub enum PromptCacheMutation {
     AgySubscriptionSessionConstant,
     AgyToolsOrderShuffled,
     AgyClearingMediaEstimateDiverges,
+    AgyClearingIgnoresTrigger,
+    AgyClearingWatermarkDropped,
+    AgyClearingCompactionDoubleBust,
+    AgyClearingPartialSweep,
     PiResumeRebuildsPrefix,
     PiGoogleAliasStripsThoughtSignature,
     PiResumeDropsOneHourCache,
@@ -109,6 +113,10 @@ impl PromptCacheMutation {
         Self::AgySubscriptionSessionConstant,
         Self::AgyToolsOrderShuffled,
         Self::AgyClearingMediaEstimateDiverges,
+        Self::AgyClearingIgnoresTrigger,
+        Self::AgyClearingWatermarkDropped,
+        Self::AgyClearingCompactionDoubleBust,
+        Self::AgyClearingPartialSweep,
         Self::PiResumeRebuildsPrefix,
         Self::PiGoogleAliasStripsThoughtSignature,
         Self::PiResumeDropsOneHourCache,
@@ -184,6 +192,10 @@ impl PromptCacheMutation {
             Self::AgySubscriptionSessionConstant => "agy_subscription_session_constant",
             Self::AgyToolsOrderShuffled => "agy_tools_order_shuffled",
             Self::AgyClearingMediaEstimateDiverges => "agy_clearing_media_estimate_diverges",
+            Self::AgyClearingIgnoresTrigger => "agy_clearing_ignores_trigger",
+            Self::AgyClearingWatermarkDropped => "agy_clearing_watermark_dropped",
+            Self::AgyClearingCompactionDoubleBust => "agy_clearing_compaction_double_bust",
+            Self::AgyClearingPartialSweep => "agy_clearing_partial_sweep",
             Self::PiResumeRebuildsPrefix => "pi_resume_rebuilds_prefix",
             Self::PiGoogleAliasStripsThoughtSignature => "pi_google_alias_strips_thought_signature",
             Self::PiResumeDropsOneHourCache => "pi_resume_drops_one_hour_cache",
@@ -406,6 +418,26 @@ impl PromptCacheMutation {
             Self::AgyClearingMediaEstimateDiverges => {
                 nanocode_backend_antigravity::sim::mutate(
                     nanocode_backend_antigravity::sim::Mutation::ClearingMediaEstimateDiverges,
+                );
+            }
+            Self::AgyClearingIgnoresTrigger => {
+                nanocode_backend_antigravity::sim::mutate(
+                    nanocode_backend_antigravity::sim::Mutation::ClearingIgnoresTrigger,
+                );
+            }
+            Self::AgyClearingWatermarkDropped => {
+                nanocode_backend_antigravity::sim::mutate(
+                    nanocode_backend_antigravity::sim::Mutation::ClearingWatermarkDropped,
+                );
+            }
+            Self::AgyClearingCompactionDoubleBust => {
+                nanocode_backend_antigravity::sim::mutate(
+                    nanocode_backend_antigravity::sim::Mutation::ClearingCompactionDoubleBust,
+                );
+            }
+            Self::AgyClearingPartialSweep => {
+                nanocode_backend_antigravity::sim::mutate(
+                    nanocode_backend_antigravity::sim::Mutation::ClearingPartialSweep,
                 );
             }
             Self::PiResumeRebuildsPrefix => {
