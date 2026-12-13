@@ -299,6 +299,39 @@ impl ModelCheckpoint {
             context_baseline,
         })
     }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "checkpoint restoration keeps each retained boundary explicit"
+    )]
+    pub(crate) fn resume_history(
+        workspace: String,
+        provider_session_id: Arc<str>,
+        request_prefix: Arc<[ResponseItem]>,
+        prompt_cache_key: Arc<str>,
+        canonical_context: ResponseItem,
+        loaded: ResponseHistory,
+        client_authored: std::collections::BTreeSet<String>,
+        global_instructions: Option<Arc<str>>,
+        context_baseline: Option<ContextBaseline>,
+    ) -> Result<Self> {
+        let context_baseline =
+            context_baseline.unwrap_or_else(|| ContextBaseline::reconstruct_iter(&loaded));
+        let mut conversation = ConversationState::resume_history(canonical_context, loaded)?;
+        conversation
+            .managed
+            .restore_client_authored(client_authored);
+        Ok(Self {
+            workspace,
+            provider_session_id,
+            conversation,
+            request_prefix,
+            prompt_cache_key,
+            preserve_inherited_delta: false,
+            global_instructions,
+            context_baseline,
+        })
+    }
 }
 
 impl ModelRun {

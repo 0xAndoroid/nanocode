@@ -199,7 +199,7 @@ pub struct ResponseHistory {
 
 struct HistorySegment {
     previous: Option<Arc<Self>>,
-    items: Arc<Vec<ResponseItem>>,
+    items: Box<[ResponseItem]>,
     len: usize,
     totals: std::sync::OnceLock<HistoryTotals>,
 }
@@ -275,11 +275,12 @@ impl ResponseHistory {
         if items.is_empty() {
             return Self::default();
         }
+        let items = items.into_boxed_slice();
         Self {
             head: Some(Arc::new(HistorySegment {
                 previous: None,
                 len: items.len(),
-                items: Arc::new(items),
+                items,
                 totals: std::sync::OnceLock::new(),
             })),
             tail: Arc::default(),
@@ -297,14 +298,32 @@ impl ResponseHistory {
         if items.is_empty() {
             return history;
         }
+        let items = items.into_boxed_slice();
         let previous_len = history.head.as_ref().map_or(0, |segment| segment.len);
         history.head = Some(Arc::new(HistorySegment {
             previous: history.head.take(),
             len: previous_len + items.len(),
-            items: Arc::new(items),
+            items,
             totals: std::sync::OnceLock::new(),
         }));
         history
+    }
+
+    #[must_use]
+    pub fn get(&self, index: usize) -> Option<&ResponseItem> {
+        let committed_len = self.head.as_ref().map_or(0, |segment| segment.len);
+        if index >= committed_len {
+            return self.tail.get(index - committed_len);
+        }
+        let mut current = self.head.as_deref();
+        while let Some(segment) = current {
+            let previous_len = segment.previous.as_ref().map_or(0, |previous| previous.len);
+            if index >= previous_len {
+                return segment.items.get(index - previous_len);
+            }
+            current = segment.previous.as_deref();
+        }
+        None
     }
 
     #[must_use]
@@ -339,7 +358,11 @@ impl ResponseHistory {
         if self.tail.is_empty() {
             return;
         }
-        let items = std::mem::take(&mut self.tail);
+        let tail = std::mem::take(&mut self.tail);
+        let items = match Arc::try_unwrap(tail) {
+            Ok(vec) => vec.into_boxed_slice(),
+            Err(shared) => shared.as_slice().to_vec().into_boxed_slice(),
+        };
         let previous_len = self.head.as_ref().map_or(0, |segment| segment.len);
         self.head = Some(Arc::new(HistorySegment {
             previous: self.head.take(),

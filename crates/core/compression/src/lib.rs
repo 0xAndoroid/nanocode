@@ -4,6 +4,7 @@
 extern crate alloc;
 extern crate std;
 
+#[cfg(not(target_family = "wasm"))]
 pub mod brotli;
 pub mod bzip2;
 pub mod checksum;
