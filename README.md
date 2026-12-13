@@ -8,7 +8,7 @@
   <a href="https://nanocode.xyz">Site</a> · <a href="https://nanocode.xyz/docs/introduction/getting-started">Docs</a> · <a href="https://nanocode.xyz/experiments">Experiments</a> · <a href="https://nanocode.xyz/cloudflare">Cloudflare Demo</a> · <a href="https://nanocode.xyz/vercel">Vercel Demo</a> · <a href="https://github.com/nanocodexyz/nanocode-durability-bench">Benchmarks</a> · <a href="https://github.com/nanocodexyz/nanocode-eval-results">Evals</a>
 </p>
 
-Nanocode 1.0 is an open-source framework and durable harness for running frontier coding agents in the cloud and locally. Across frontier models on [Terminal Bench 4.1](https://github.com/nanocodexyz/nanocode-eval-results), Nanocode is competitive with each lab's own frontier harness while outperforming existing harnesses by orders of magnitude on durability, resource usage, and cost. It is built in Rust, compiles to [TypeScript/WASM](https://github.com/nanocodexyz/nanocode-ts), and runs in production across Pyramid (Tempo's internal agent platform) and [Centaur](https://github.com/paradigmxyz/centaur) (Paradigm's open-source agentic infrastructure).
+Nanocode 1.0 is an open-source durable agent harness for running frontier coding agents in the cloud and locally. Across frontier models on [Terminal Bench 4.1](https://github.com/nanocodexyz/nanocode-eval-results), Nanocode is competitive with each lab's own frontier harness while outperforming existing harnesses by orders of magnitude on durability, resource usage, and cost. It is built in Rust, compiles to [TypeScript/WASM](https://github.com/nanocodexyz/nanocode-ts), and runs in production across Pyramid (Tempo's internal agent platform) and [Centaur](https://github.com/paradigmxyz/centaur) (Paradigm's open-source agentic infrastructure).
 
 <p align="center">
   <img alt="nc in a terminal: a question about this workspace, one Code Mode cell that reads it, and the answer after 10.5 seconds" src="assets/nc.gif" width="100%" />
@@ -19,7 +19,7 @@ Nanocode 1.0 is an open-source framework and durable harness for running frontie
 curl -fsSL https://nanocode.xyz/install | sh
 nc
 
-# Rust SDK
+# Rust
 cargo add --git https://github.com/nanocodexyz/nanocode nanocode
 ```
 
@@ -60,10 +60,10 @@ The same design carries straight over to [Cloudflare Durable Objects](https://gi
   <img alt="Cloudflare Durable Objects comparison: Nanocode 1.0 versus Pi-Durable 1.8 across rows written per turn (1.01 vs 148), DO SQLite database size (2.6 MB vs 37.3 MB at 6,400 turns), and billable DO time per turn" src="assets/do-durability.svg" width="100%" />
 </p>
 
-The gap widens further against [other durable agent frameworks](https://github.com/nanocodexyz/nanocode-durability-bench/tree/main/results/2026-12-10-durable-frameworks-w) (log scale):
+The gap widens further against [other durable agent harnesses](https://github.com/nanocodexyz/nanocode-durability-bench/tree/main/results/2026-12-10-durable-frameworks-w) (log scale):
 
 <p align="center">
-  <img alt="Durable agent frameworks comparison (100 to 1,000 turns): Nanocode 1.0 DO versus Pi 1.8 DO, Tardigrade 0.61, and durable-fx 0.0.18 across mean turn time, on-disk state, and cold resume latency" src="assets/durable-frameworks.svg" width="100%" />
+  <img alt="Durable agent harnesses comparison (100 to 1,000 turns): Nanocode 1.0 DO versus Pi 1.8 DO, Tardigrade 0.61, and durable-fx 0.0.18 across mean turn time, on-disk state, and cold resume latency" src="assets/durable-frameworks.svg" width="100%" />
 </p>
 
 To achieve these numbers, GateLog makes two conscious tradeoffs:
@@ -136,7 +136,7 @@ NANOCODE_RUNNER_TOKEN='<printed-token>' nanocode hand '<printed-url>' --name dev
 
 Use `/hands` to check the connection, `/hands select dev` to run the session's exec cells on that hand, and `/hands select` to switch back to local execution. For a hand on another machine, use a `wss://` endpoint through a TLS proxy. To pair a browser tab, start with `nanocode --tab` and open the printed link.
 
-## The SDK and ecosystem
+## Bindings and ecosystem
 
 ```toml
 [dependencies]
@@ -145,7 +145,7 @@ nanocode = { git = "https://github.com/nanocodexyz/nanocode" }
 
 | Component | Repository |
 | --- | --- |
-| TypeScript / WebAssembly SDK | [nanocode-ts](https://github.com/nanocodexyz/nanocode-ts) |
+| TypeScript / WebAssembly | [nanocode-ts](https://github.com/nanocodexyz/nanocode-ts) |
 | Swift, for macOS and iOS | [nanocode-swift](https://github.com/nanocodexyz/nanocode-swift) |
 | C, for a game engine or any other host | [libnanocode](https://github.com/nanocodexyz/libnanocode) |
 | Cloudflare Workers + Durable Objects deployment | [durable-cloudflare](https://github.com/nanocodexyz/durable-cloudflare) |
