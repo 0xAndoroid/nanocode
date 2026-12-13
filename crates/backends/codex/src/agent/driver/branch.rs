@@ -386,6 +386,11 @@ impl BranchSpawner {
         {
             config.prompt_cache_retention = Some(retention);
         }
+        if config.prompt_cache_ttl.is_none()
+            && let Some(ttl) = opened.prompt_cache_ttl
+        {
+            config.prompt_cache_ttl = Some(ttl);
+        }
         validate_model_thinking(config.model, config.thinking)?;
         validate_model_reasoning_mode(config.model, config.reasoning_mode)?;
         self.config = Arc::new(config);

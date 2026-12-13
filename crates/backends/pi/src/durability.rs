@@ -1,4 +1,4 @@
-use crate::types::{PiContent, PiMessage};
+use crate::types::{CacheRetention, PiContent, PiMessage};
 use nanocode_agent_core::{
     HarnessFamily, ModelSelection, SessionCheckpoint, Thinking, input::PromptMessage,
 };
@@ -22,6 +22,8 @@ pub struct PiCheckpointPayload {
     pub template: Option<crate::fold::PiPinnedTemplate>,
     #[serde(default)]
     pub cache_one_hour: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_retention: Option<CacheRetention>,
     #[serde(default)]
     pub last_request_unix_ms: u64,
     #[serde(default)]
@@ -40,6 +42,7 @@ impl PiCheckpointPayload {
             messages,
             template: None,
             cache_one_hour: false,
+            cache_retention: None,
             last_request_unix_ms: 0,
             last_input_tokens: 0,
             last_est_tokens: 0,
@@ -47,6 +50,11 @@ impl PiCheckpointPayload {
     }
 
     #[must_use]
+    pub fn resolved_cache_retention(&self) -> Option<CacheRetention> {
+        self.cache_retention
+            .or_else(|| self.cache_one_hour.then_some(CacheRetention::Long))
+    }
+
     pub fn to_value(&self) -> Value {
         serde_json::to_value(self).unwrap_or_else(|_| json!({ "format": FORMAT }))
     }

@@ -31,6 +31,7 @@ struct Resumed {
     snapshot: SessionSnapshot,
     settings: Option<super::Settings>,
     prompt_cache_retention: Option<crate::client::PromptCacheRetention>,
+    prompt_cache_ttl: Option<crate::client::PromptCacheTtl>,
     open: Option<String>,
     logical_turn: (u64, Option<String>),
     round: Option<Round>,
@@ -175,6 +176,7 @@ fn resumed(fold: &CodexFold, state_id: &str) -> AgentResult<Option<Resumed>> {
             .flatten();
     let prompt_cache_retention =
         rendered.and_then(|(template, _)| template.prompt_cache_retention());
+    let prompt_cache_ttl = rendered.and_then(|(template, _)| template.prompt_cache_ttl());
     let logical_turn = fold
         .logical_turn()
         .map_or((0, None), |(turn, owner)| (turn, owner.map(str::to_owned)));
@@ -201,6 +203,7 @@ fn resumed(fold: &CodexFold, state_id: &str) -> AgentResult<Option<Resumed>> {
             .settings()
             .filter(|_| !crate::sim::mutated(crate::sim::Mutation::SettingsUnrestored)),
         prompt_cache_retention,
+        prompt_cache_ttl,
         open,
         logical_turn,
         round,
@@ -213,6 +216,7 @@ pub(crate) struct FactsOpened {
     pub(crate) snapshot: Option<SessionSnapshot>,
     pub(crate) settings: Option<super::Settings>,
     pub(crate) prompt_cache_retention: Option<crate::client::PromptCacheRetention>,
+    pub(crate) prompt_cache_ttl: Option<crate::client::PromptCacheTtl>,
 }
 
 async fn opened(
@@ -228,19 +232,28 @@ async fn opened(
             move |fold| resumed(fold, &state_id)
         })
         .await??;
-    let (snapshot, settings, prompt_cache_retention, open, logical_turn, round, steers) =
-        match resumed {
-            Some(resumed) => (
-                Some(resumed.snapshot),
-                resumed.settings,
-                resumed.prompt_cache_retention,
-                resumed.open,
-                resumed.logical_turn,
-                resumed.round,
-                resumed.steers,
-            ),
-            None => (None, None, None, None, (0, None), None, Vec::new()),
-        };
+    let (
+        snapshot,
+        settings,
+        prompt_cache_retention,
+        prompt_cache_ttl,
+        open,
+        logical_turn,
+        round,
+        steers,
+    ) = match resumed {
+        Some(resumed) => (
+            Some(resumed.snapshot),
+            resumed.settings,
+            resumed.prompt_cache_retention,
+            resumed.prompt_cache_ttl,
+            resumed.open,
+            resumed.logical_turn,
+            resumed.round,
+            resumed.steers,
+        ),
+        None => (None, None, None, None, None, (0, None), None, Vec::new()),
+    };
     let steps = round.map(|round| {
         facts.replay_model(round.model);
         round.steps
@@ -272,6 +285,7 @@ async fn opened(
         snapshot,
         settings,
         prompt_cache_retention,
+        prompt_cache_ttl,
     })
 }
 
@@ -314,6 +328,11 @@ pub(super) async fn keep_only_facts<F>(
         && let Some(retention) = opened.prompt_cache_retention
     {
         builder.config.prompt_cache_retention = Some(retention);
+    }
+    if !builder.prompt_cache_ttl_explicit
+        && let Some(ttl) = opened.prompt_cache_ttl
+    {
+        builder.config.prompt_cache_ttl = Some(ttl);
     }
     if let Some(snapshot) = opened.snapshot {
         builder = builder.resume_native_snapshot(snapshot);

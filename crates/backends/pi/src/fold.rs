@@ -1,5 +1,7 @@
 use crate::durability::{FAMILY, PiCheckpointPayload, decode_messages, parse_thinking};
-use crate::types::{PiContent, PiMessage, PiModelResponse, PiToolCall, ProviderKind};
+use crate::types::{
+    CacheRetention, PiContent, PiMessage, PiModelResponse, PiToolCall, ProviderKind,
+};
 use nanocode_agent_core::Thinking;
 use nanocode_durability::facts::{Decision, DurableFold, Fact, FoldError, Seen};
 
@@ -44,7 +46,11 @@ pub enum PiDecision {
         request_id: String,
     },
     CacheState {
+        #[serde(default)]
         cache_one_hour: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cache_retention: Option<CacheRetention>,
+        #[serde(default)]
         last_request_unix_ms: u64,
     },
     Settings {
@@ -72,6 +78,8 @@ pub struct PiFold {
     pub template: Option<PiPinnedTemplate>,
     #[serde(default)]
     pub cache_one_hour: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_retention: Option<CacheRetention>,
     #[serde(default)]
     pub last_request_unix_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -86,6 +94,12 @@ impl PiFold {
     #[must_use]
     pub const fn has_template(&self) -> bool {
         self.has_template
+    }
+
+    #[must_use]
+    pub fn resolved_cache_retention(&self) -> Option<CacheRetention> {
+        self.cache_retention
+            .or_else(|| self.cache_one_hour.then_some(CacheRetention::Long))
     }
 
     #[must_use]
@@ -169,6 +183,9 @@ impl DurableFold for PiFold {
                 if let Ok(payload) = serde_json::from_value::<PiCheckpointPayload>(value) {
                     self.template = payload.template;
                     self.cache_one_hour = payload.cache_one_hour;
+                    self.cache_retention = payload
+                        .cache_retention
+                        .or_else(|| payload.cache_one_hour.then_some(CacheRetention::Long));
                     self.last_request_unix_ms = payload.last_request_unix_ms;
                     self.thinking = parse_thinking(&payload.thinking);
                     self.last_input_tokens = payload.last_input_tokens;
@@ -223,9 +240,13 @@ impl DurableFold for PiFold {
                 }
                 PiDecision::CacheState {
                     cache_one_hour,
+                    cache_retention,
                     last_request_unix_ms,
                 } => {
-                    self.cache_one_hour = *cache_one_hour;
+                    let resolved =
+                        cache_retention.or_else(|| cache_one_hour.then_some(CacheRetention::Long));
+                    self.cache_retention = resolved;
+                    self.cache_one_hour = resolved == Some(CacheRetention::Long);
                     self.last_request_unix_ms = *last_request_unix_ms;
                 }
                 PiDecision::Settings { thinking } => {

@@ -15,6 +15,7 @@ pub struct CodexBuilder<F = StandardServiceFactory> {
     pub(super) service_tier_explicit: bool,
     pub(super) reasoning_mode_explicit: bool,
     pub(crate) prompt_cache_retention_explicit: bool,
+    pub(crate) prompt_cache_ttl_explicit: bool,
 
     pub(super) session_id_explicit: bool,
     pub(super) factory: F,
@@ -29,6 +30,7 @@ where
     fn into_builder(self) -> Self::Builder {
         let (config, factory) = into_openai_parts(self);
         let prompt_cache_retention_explicit = config.prompt_cache_retention.is_some();
+        let prompt_cache_ttl_explicit = config.prompt_cache_ttl.is_some();
         CodexBuilder {
             config,
             tools: ToolsConfiguration::Shared(Tools::default()),
@@ -41,6 +43,7 @@ where
             service_tier_explicit: false,
             reasoning_mode_explicit: false,
             prompt_cache_retention_explicit,
+            prompt_cache_ttl_explicit,
             session_id_explicit: false,
             factory,
         }
@@ -262,6 +265,16 @@ impl<F> CodexBuilder<F> {
     ) -> Self {
         self.config.prompt_cache_retention = retention.into();
         self.prompt_cache_retention_explicit = true;
+        self
+    }
+
+    #[must_use]
+    pub fn prompt_cache_ttl(
+        mut self,
+        ttl: impl Into<Option<crate::client::PromptCacheTtl>>,
+    ) -> Self {
+        self.config.prompt_cache_ttl = ttl.into();
+        self.prompt_cache_ttl_explicit = true;
         self
     }
 
