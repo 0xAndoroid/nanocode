@@ -174,19 +174,31 @@ fn model_error(error: &ClientError) -> NanocodeError {
 }
 
 pub(crate) fn normalize(parts: Vec<Part>, skip: bool) -> Vec<Part> {
+    let echo_raw_thoughts = crate::sim::mutated(crate::sim::Mutation::RawThoughtsEchoed);
+    let has_signed_non_call = parts.iter().any(|part| {
+        !part.is_thought() && part.function_call.is_none() && part.thought_signature.is_some()
+    });
     let mut carry = None;
+    let mut first_non_thought = true;
     let mut first_call = true;
     let mut out = Vec::with_capacity(parts.len());
     for mut part in parts {
         if part.is_thought() {
-            if part.thought_signature.is_some() {
+            let had_signature = part.thought_signature.is_some();
+            if had_signature {
                 carry = part.thought_signature.take();
             }
-            out.push(part);
+            if echo_raw_thoughts || had_signature || has_signed_non_call {
+                out.push(part);
+            }
             continue;
         }
-        if part.thought_signature.is_none() {
-            part.thought_signature = carry.take();
+        if first_non_thought {
+            let carried = carry.take();
+            if part.thought_signature.is_none() {
+                part.thought_signature = carried;
+            }
+            first_non_thought = false;
         }
         if part.function_call.is_some() {
             if first_call && skip && part.thought_signature.is_none() {
@@ -440,7 +452,7 @@ impl Inner {
             call,
             max_output_tokens,
             execution: state.last_execution.as_deref(),
-            labels: !config.client.endpoint().route.is_vertex(),
+            labels: crate::request::LabelsMode::for_route(&config.client.endpoint().route),
         };
         let body = request.body();
         let facts = request.facts();

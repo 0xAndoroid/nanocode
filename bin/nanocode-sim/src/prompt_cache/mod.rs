@@ -54,6 +54,10 @@ pub enum PromptCacheMutation {
     AgySubscriptionSessionConstant,
     AgyToolsOrderShuffled,
     AgyClearingMediaEstimateDiverges,
+    AgyRawThoughtsEchoed,
+    AgyGeminiApiSessionIdOmitted,
+    AgyVertexConversationLabelOmitted,
+    AgyGatewayTrajectorySourceOmitted,
     PiResumeRebuildsPrefix,
     PiGoogleAliasStripsThoughtSignature,
     PiResumeDropsOneHourCache,
@@ -63,6 +67,8 @@ pub enum PromptCacheMutation {
     PiToolOrderShuffled,
     PiResumeDropsThinking,
     PiResumeDropsDeveloperMessage,
+    PiGoogleRawThoughtsEchoed,
+    PiGoogleSessionIdOmitted,
 }
 
 impl PromptCacheMutation {
@@ -109,6 +115,10 @@ impl PromptCacheMutation {
         Self::AgySubscriptionSessionConstant,
         Self::AgyToolsOrderShuffled,
         Self::AgyClearingMediaEstimateDiverges,
+        Self::AgyRawThoughtsEchoed,
+        Self::AgyGeminiApiSessionIdOmitted,
+        Self::AgyVertexConversationLabelOmitted,
+        Self::AgyGatewayTrajectorySourceOmitted,
         Self::PiResumeRebuildsPrefix,
         Self::PiGoogleAliasStripsThoughtSignature,
         Self::PiResumeDropsOneHourCache,
@@ -118,6 +128,8 @@ impl PromptCacheMutation {
         Self::PiToolOrderShuffled,
         Self::PiResumeDropsThinking,
         Self::PiResumeDropsDeveloperMessage,
+        Self::PiGoogleRawThoughtsEchoed,
+        Self::PiGoogleSessionIdOmitted,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -184,6 +196,10 @@ impl PromptCacheMutation {
             Self::AgySubscriptionSessionConstant => "agy_subscription_session_constant",
             Self::AgyToolsOrderShuffled => "agy_tools_order_shuffled",
             Self::AgyClearingMediaEstimateDiverges => "agy_clearing_media_estimate_diverges",
+            Self::AgyRawThoughtsEchoed => "agy_raw_thoughts_echoed",
+            Self::AgyGeminiApiSessionIdOmitted => "agy_gemini_api_session_id_omitted",
+            Self::AgyVertexConversationLabelOmitted => "agy_vertex_conversation_label_omitted",
+            Self::AgyGatewayTrajectorySourceOmitted => "agy_gateway_trajectory_source_omitted",
             Self::PiResumeRebuildsPrefix => "pi_resume_rebuilds_prefix",
             Self::PiGoogleAliasStripsThoughtSignature => "pi_google_alias_strips_thought_signature",
             Self::PiResumeDropsOneHourCache => "pi_resume_drops_one_hour_cache",
@@ -193,6 +209,8 @@ impl PromptCacheMutation {
             Self::PiToolOrderShuffled => "pi_tool_order_shuffled",
             Self::PiResumeDropsThinking => "pi_resume_drops_thinking",
             Self::PiResumeDropsDeveloperMessage => "pi_resume_drops_developer_message",
+            Self::PiGoogleRawThoughtsEchoed => "pi_google_raw_thoughts_echoed",
+            Self::PiGoogleSessionIdOmitted => "pi_google_session_id_omitted",
         }
     }
 
@@ -408,6 +426,26 @@ impl PromptCacheMutation {
                     nanocode_backend_antigravity::sim::Mutation::ClearingMediaEstimateDiverges,
                 );
             }
+            Self::AgyRawThoughtsEchoed => {
+                nanocode_backend_antigravity::sim::mutate(
+                    nanocode_backend_antigravity::sim::Mutation::RawThoughtsEchoed,
+                );
+            }
+            Self::AgyGeminiApiSessionIdOmitted => {
+                nanocode_backend_antigravity_client::sim::mutate(
+                    nanocode_backend_antigravity_client::sim::Mutation::GeminiApiSessionIdOmitted,
+                );
+            }
+            Self::AgyVertexConversationLabelOmitted => {
+                nanocode_backend_antigravity::sim::mutate(
+                    nanocode_backend_antigravity::sim::Mutation::VertexConversationLabelOmitted,
+                );
+            }
+            Self::AgyGatewayTrajectorySourceOmitted => {
+                nanocode_backend_antigravity::sim::mutate(
+                    nanocode_backend_antigravity::sim::Mutation::GatewayTrajectorySourceOmitted,
+                );
+            }
             Self::PiResumeRebuildsPrefix => {
                 nanocode_backend_pi::sim::mutate(
                     nanocode_backend_pi::sim::Mutation::ResumeRebuildsPrefix,
@@ -451,6 +489,16 @@ impl PromptCacheMutation {
             Self::PiResumeDropsDeveloperMessage => {
                 nanocode_backend_pi::sim::mutate(
                     nanocode_backend_pi::sim::Mutation::ResumeDropsDeveloperMessage,
+                );
+            }
+            Self::PiGoogleRawThoughtsEchoed => {
+                nanocode_backend_pi::sim::mutate(
+                    nanocode_backend_pi::sim::Mutation::GoogleRawThoughtsEchoed,
+                );
+            }
+            Self::PiGoogleSessionIdOmitted => {
+                nanocode_backend_pi::sim::mutate(
+                    nanocode_backend_pi::sim::Mutation::GoogleSessionIdOmitted,
                 );
             }
         }

@@ -73,6 +73,9 @@ pub enum Mutation {
     ForkPrefixDiverges,
     ToolsOrderShuffled,
     ClearingMediaEstimateDiverges,
+    RawThoughtsEchoed,
+    VertexConversationLabelOmitted,
+    GatewayTrajectorySourceOmitted,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);

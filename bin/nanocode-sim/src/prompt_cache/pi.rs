@@ -1634,6 +1634,122 @@ fn check_resume_drops_developer_message(
     Ok(())
 }
 
+
+fn check_pi_google_upstream_alignment(
+    seed: u64,
+    stats: &mut PromptCacheStats,
+    digest: &mut u64,
+) -> Result<(), String> {
+    let mut rng = Rng::derive(seed ^ 0x5110_0010, "pi_google_upstream");
+    let session_id = sim_uuid(&mut rng);
+    let expected_hash = nanocode_backend_pi::google::hash_session_id(&session_id);
+
+    // 1. Raw unsigned thought on a tool-call turn must be dropped (upstream agy 1.5.30 parity),
+    // while signed thoughts remain preserved.
+    let messages = vec![
+        PiMessage::user_text("run tool"),
+        PiMessage::Assistant {
+            content: vec![
+                PiContent::Thinking {
+                    thinking: "unsigned raw thought".to_owned(),
+                    signature: None,
+                },
+                PiContent::ToolCall {
+                    id: "call_u1".to_owned(),
+                    name: "echo".to_owned(),
+                    arguments: json!({"x": 1}),
+                },
+                PiContent::GoogleThoughtSignature {
+                    signature: "QUJDRA==".to_owned(),
+                    tool_call_id: Some("call_u1".to_owned()),
+                },
+            ],
+            model: Some(GEMINI_ALIAS_MODEL.to_owned()),
+            provider: Some(ProviderKind::Google),
+        },
+        PiMessage::ToolResult {
+            tool_call_id: "call_u1".to_owned(),
+            tool_name: "echo".to_owned(),
+            content: vec![PiContent::Text {
+                text: "ok".to_owned(),
+            }],
+            is_error: false,
+        },
+    ];
+    let mut body = google::build_request_body(
+        google::GoogleRequestOptions {
+            model: GEMINI_ALIAS_MODEL,
+            thinking: Thinking::High,
+            max_output_tokens: 8192,
+        },
+        "sys",
+        &messages,
+        &[],
+    );
+    let model_parts = body
+        .pointer("/contents/1/parts")
+        .and_then(Value::as_array)
+        .ok_or("pi_google_upstream: missing model parts")?;
+    if model_parts
+        .iter()
+        .any(|p| p.get("thought").and_then(Value::as_bool) == Some(true))
+    {
+        return Err(format!(
+            "pi_google_raw_thoughts_echoed: unsigned thought echoed on tool-call turn: {model_parts:?}"
+        ));
+    }
+    if model_parts
+        .first()
+        .and_then(|p| p.get("thoughtSignature"))
+        .and_then(Value::as_str)
+        != Some("QUJDRA==")
+    {
+        return Err(format!(
+            "pi_google_upstream: functionCall lost thoughtSignature: {model_parts:?}"
+        ));
+    }
+
+    // 2. Default Google endpoint attaches FNV-1a-64 i64 sessionId; custom base URL omits it!
+    let default_ep = GoogleEndpoint {
+        base_url: nanocode_backend_pi::DEFAULT_GOOGLE_BASE_URL.to_owned(),
+        api_key: Some("sim-key".to_owned()),
+    };
+    google::attach_session_id(&mut body, &default_ep, &session_id);
+    if body.get("sessionId").and_then(Value::as_str) != Some(expected_hash.as_str()) {
+        return Err(format!(
+            "pi_google_session_id_omitted: default Google endpoint missing sessionId {expected_hash:?}, got {:?}",
+            body.get("sessionId")
+        ));
+    }
+
+    let mut custom_body = google::build_request_body(
+        google::GoogleRequestOptions {
+            model: GEMINI_ALIAS_MODEL,
+            thinking: Thinking::High,
+            max_output_tokens: 8192,
+        },
+        "sys",
+        &messages,
+        &[],
+    );
+    let custom_ep = GoogleEndpoint {
+        base_url: "https://custom-gemini.example.test/v1beta".to_owned(),
+        api_key: Some("sim-key".to_owned()),
+    };
+    google::attach_session_id(&mut custom_body, &custom_ep, &session_id);
+    if custom_body.get("sessionId").is_some() {
+        return Err(format!(
+            "pi_google_upstream: custom Google base URL must omit sessionId, got {:?}",
+            custom_body.get("sessionId")
+        ));
+    }
+
+    *digest = fnv(*digest, body.to_string().as_bytes());
+    stats.pi_checks += 1;
+    stats.cache_hits += 2;
+    Ok(())
+}
+
 pub fn run(
     seed: u64,
     _mutation: PromptCacheMutation,
@@ -1649,5 +1765,6 @@ pub fn run(
     check_tool_order_shuffled(seed, stats, digest)?;
     check_resume_drops_thinking(seed, stats, digest)?;
     check_resume_drops_developer_message(seed, stats, digest)?;
+    check_pi_google_upstream_alignment(seed, stats, digest)?;
     Ok(())
 }
