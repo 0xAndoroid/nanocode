@@ -278,6 +278,13 @@ impl GateStore for GateMeter {
         self.inner.put_cells(session, body)
     }
 
+    fn put_cells_many<'a>(
+        &'a self,
+        entries: &'a [(&'a Session, &'a [u8])],
+    ) -> StoreFuture<'a, Result<(), StoreError>> {
+        self.inner.put_cells_many(entries)
+    }
+
     fn cells<'a>(
         &'a self,
         session: &'a Session,

@@ -54,6 +54,7 @@ pub struct Cells {
     unverified: BTreeSet<(String, u32)>,
     forgotten: BTreeMap<u64, Refs>,
     split: bool,
+    fresh: bool,
 }
 
 #[cfg(not(nanocode_gates_only))]
@@ -307,6 +308,7 @@ impl Cells {
             .or_default()
             .insert(slot, digest)
             .is_none()
+            && !self.fresh
         {
             self.unverified.insert((name.to_owned(), slot));
         }
@@ -705,6 +707,7 @@ async fn read<S: GateStore + ?Sized>(
         Some(body) => Cells::decode(&body)?,
         None => Cells {
             split: true,
+            fresh: stored.is_none(),
             ..Cells::default()
         },
     };
@@ -773,26 +776,40 @@ async fn persist<S: GateStore + ?Sized>(
         cells_many(store, &checked).await?
     }
     .into_iter();
+    let mut owned: Vec<(Session, Vec<u8>)> = Vec::with_capacity(pending.len() + 2);
     for (session, body, unverified) in pending {
         if unverified && found.next().flatten().is_some_and(|stored| stored == body) {
             continue;
         }
-        store
-            .put_cells(&session, &body)
-            .await
-            .map_err(|error| error.to_string())?;
+        owned.push((session, body));
     }
     if let Some(body) = stored {
-        store
-            .put_cells(stored_id, &body)
-            .await
-            .map_err(|error| error.to_string())?;
+        owned.push((stored_id.clone(), body));
     }
+    let wrote_journals = journals.is_some();
     if let Some(body) = journals {
-        store
-            .put_cells(id, &body)
-            .await
-            .map_err(|error| error.to_string())?;
+        owned.push((id.clone(), body));
+    }
+    match owned.as_slice() {
+        [] => {}
+        [(session, body)] => {
+            store
+                .put_cells(session, body)
+                .await
+                .map_err(|error| error.to_string())?;
+        }
+        many => {
+            let batch: Vec<(&Session, &[u8])> = many
+                .iter()
+                .map(|(session, body)| (session, body.as_slice()))
+                .collect();
+            store
+                .put_cells_many(&batch)
+                .await
+                .map_err(|error| error.to_string())?;
+        }
+    }
+    if wrote_journals {
         cells.forgotten.clear();
     }
     cells.split = true;

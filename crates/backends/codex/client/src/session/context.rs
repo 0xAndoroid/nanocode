@@ -70,6 +70,33 @@ impl ContextManager {
         context
     }
 
+    pub(super) fn try_resume_history(loaded: &ResponseHistory) -> Option<Self> {
+        let token_limit = TOOL_OUTPUT_TOKEN_LIMIT;
+        let mut calls = CallIds::default();
+        for item in loaded {
+            if !is_api_item(item) || item_needs_truncation(item, token_limit) {
+                return None;
+            }
+            if let ResponseItem::CustomToolCallOutput {
+                call_id,
+                name: Some(_),
+                ..
+            } = item
+                && !calls.custom_calls.contains(call_id.as_ref())
+            {
+                return None;
+            }
+            calls.track(item);
+        }
+        Some(Self {
+            items: loaded.clone(),
+            last_token_usage: None,
+            token_usage_is_estimate: false,
+            tool_output_token_limit: token_limit,
+            calls,
+        })
+    }
+
     #[must_use]
     pub fn flattened_items(&self) -> Vec<ResponseItem> {
         self.items.iter().cloned().collect()
@@ -170,6 +197,29 @@ impl ContextManager {
     }
 
     pub(super) fn replace_invalid_tool_images(&mut self) -> usize {
+        let has_invalid = self.items.iter().any(|item| {
+            let (ResponseItem::FunctionCallOutput { output, .. }
+            | ResponseItem::CustomToolCallOutput { output, .. }) = item
+            else {
+                return false;
+            };
+            let FunctionOutputBody::Content(content) = output else {
+                return false;
+            };
+            content.iter().any(|part| match part {
+                FunctionOutputContent::InputImage { image_url, .. } => {
+                    !valid_tool_image_data_url(image_url)
+                        && !image_url.starts_with("nanocode-blob:")
+                }
+                FunctionOutputContent::InputImageFile { file_id, .. } => {
+                    !crate::client::responses::valid_image_file_id(file_id)
+                }
+                _ => false,
+            })
+        });
+        if !has_invalid {
+            return 0;
+        }
         let mut replaced = 0;
         let mut items = self.flattened_items();
         for item in &mut items {
@@ -210,6 +260,32 @@ impl ContextManager {
     }
 
     pub fn replace_rejected_images(&mut self) -> usize {
+        let has_images = self.items.iter().any(|item| match item {
+            ResponseItem::Message { content, .. } => content.iter().any(|part| {
+                matches!(
+                    part,
+                    ContentItem::InputImage { .. } | ContentItem::InputImageFile { .. }
+                )
+            }),
+            ResponseItem::FunctionCallOutput {
+                output: FunctionOutputBody::Content(content),
+                ..
+            }
+            | ResponseItem::CustomToolCallOutput {
+                output: FunctionOutputBody::Content(content),
+                ..
+            } => content.iter().any(|part| {
+                matches!(
+                    part,
+                    FunctionOutputContent::InputImage { .. }
+                        | FunctionOutputContent::InputImageFile { .. }
+                )
+            }),
+            _ => false,
+        });
+        if !has_images {
+            return 0;
+        }
         let mut replaced = 0;
         let mut items = self.flattened_items();
         for item in &mut items {
@@ -255,6 +331,12 @@ impl ContextManager {
     }
 
     pub fn remove_tool_definition(&mut self, definition: &serde_json::Value) -> usize {
+        let has_search_outputs = self.items.iter().any(|item| {
+            matches!(item, ResponseItem::ToolSearchOutput { tools, .. } if !tools.is_empty())
+        });
+        if !has_search_outputs {
+            return 0;
+        }
         let mut removed = 0;
         let mut items = self.flattened_items();
         for item in &mut items {
@@ -457,13 +539,7 @@ impl CallIds {
     }
 
     fn clear(&mut self) {
-        self.function_calls.clear();
-        self.function_outputs.clear();
-        self.custom_calls.clear();
-        self.custom_outputs.clear();
-        self.tool_search_calls.clear();
-        self.tool_search_outputs.clear();
-        self.non_server_tool_search_outputs.clear();
+        *self = Self::default();
     }
 
     fn track(&mut self, item: &ResponseItem) {
@@ -662,6 +738,12 @@ pub fn folded_item(mut item: ResponseItem, token_limit: usize, name: &str) -> Op
 
 #[must_use]
 pub fn has_well_formed_tool_calls(items: &[ResponseItem]) -> bool {
+    has_well_formed_tool_calls_iter(items.iter())
+}
+
+pub(super) fn has_well_formed_tool_calls_iter<'a>(
+    items: impl IntoIterator<Item = &'a ResponseItem>,
+) -> bool {
     let mut function_calls = HashSet::new();
     let mut function_outputs = HashSet::new();
     let mut custom_calls = HashSet::new();
@@ -849,6 +931,41 @@ const fn is_api_item(item: &ResponseItem) -> bool {
     )
 }
 
+fn item_needs_truncation(item: &ResponseItem, token_limit: usize) -> bool {
+    let (ResponseItem::FunctionCallOutput { output, .. }
+    | ResponseItem::CustomToolCallOutput { output, .. }) = item
+    else {
+        return false;
+    };
+    match output {
+        FunctionOutputBody::Text(text) => {
+            !text.is_empty() && (token_limit == 0 || text.len() > token_limit.saturating_mul(4))
+        }
+        FunctionOutputBody::Content(content) => {
+            let mut remaining = token_limit;
+            for part in content {
+                match part {
+                    FunctionOutputContent::InputText { text } => {
+                        if remaining == 0 {
+                            return true;
+                        }
+                        let tokens = text.len().div_ceil(4);
+                        if tokens > remaining {
+                            return true;
+                        }
+                        remaining -= tokens;
+                    }
+                    FunctionOutputContent::InputAudio { .. } => return true,
+                    FunctionOutputContent::InputImage { .. }
+                    | FunctionOutputContent::InputImageFile { .. }
+                    | FunctionOutputContent::EncryptedContent { .. } => {}
+                }
+            }
+            false
+        }
+    }
+}
+
 fn truncate_tool_output(item: &mut ResponseItem, token_limit: usize) -> bool {
     let (ResponseItem::FunctionCallOutput { output, .. }
     | ResponseItem::CustomToolCallOutput { output, .. }) = item
@@ -857,9 +974,14 @@ fn truncate_tool_output(item: &mut ResponseItem, token_limit: usize) -> bool {
     };
     match output {
         FunctionOutputBody::Text(text) => {
+            if text.is_empty() || (token_limit > 0 && text.len() <= token_limit.saturating_mul(4)) {
+                return false;
+            }
             let truncated = compaction::truncate_middle_with_token_budget(text, token_limit);
             let changed = *truncated != **text;
-            *text = truncated.into_boxed_str();
+            if changed {
+                *text = truncated.into_boxed_str();
+            }
             changed
         }
         FunctionOutputBody::Content(content) => truncate_output_content(content, token_limit),

@@ -1129,9 +1129,6 @@ impl CodeModeRuntime {
                 journals.register(&record);
                 record
             });
-            if let Some(record) = &record {
-                record.queue_persist();
-            }
             if !self.cells.read(|registry| registry.admits(admission_epoch)) {
                 if let Some(record) = &record {
                     record.forget();
@@ -3487,7 +3484,7 @@ impl EmbeddedHost {
                             }
                         }
                         RuntimeEvent::Waiting { .. } => {
-                            if !replaying {
+                            if !replaying && unstarted.load(Ordering::Acquire) == 0 {
                                 request_flush(record.as_ref(), &mut flushing, &mut flush_again);
                             }
                         }

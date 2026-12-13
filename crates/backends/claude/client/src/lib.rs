@@ -4919,7 +4919,11 @@ impl PreparedWire {
     fn contiguous_request_body(&self) -> transport::layer::RequestBody {
         match self.thread.as_ref().unwrap_or(&self.body) {
             WireBytes::Joined(joined) => {
-                nanocode_bytes::Bytes::from_owner(JoinedWhole(Arc::clone(joined))).into()
+                if joined.whole.get().is_some() {
+                    nanocode_bytes::Bytes::from_owner(JoinedWhole(Arc::clone(joined))).into()
+                } else {
+                    nanocode_bytes::Bytes::from(joined.concat()).into()
+                }
             }
             _ => self.request_body(),
         }
@@ -5218,7 +5222,10 @@ fn api_body<M: WireMessage>(
         cache.filter(|_| streaming && !matches!(thread, Some(ThreadParam::Continue { .. })));
     if let Some(cache) = cache.filter(|cache| cache.plans()) {
         let head = [fields, system_raw.map_or("", |_| SYSTEM)].concat();
-        let middle = ["],", &tail[..4].concat()].concat();
+        let middle_len = 2 + tail[..4].iter().map(|part| part.len()).sum::<usize>();
+        let mut middle = String::with_capacity(middle_len);
+        middle.push_str("],");
+        tail[..4].iter().for_each(|part| middle.push_str(part));
         let rest = tail[5..].concat();
         let parts = wire_plan::Parts {
             head,
@@ -5239,14 +5246,53 @@ fn api_body<M: WireMessage>(
         };
         return planned_body(parts, messages, cache, stamp, &encode);
     }
+    let tail_len = tail.iter().map(|part| part.len()).sum::<usize>() + "],".len();
+    let Some(cache) = cache else {
+        let mut whole = String::with_capacity(start + tail_len + messages.len().saturating_mul(256));
+        opening.iter().for_each(|part| whole.push_str(part));
+        whole.push_str(OPEN);
+        let mut read_hash = nanocode_digest::Blake3::new();
+        let mut sent_hash = nanocode_digest::Blake3::new();
+        for (index, message) in messages.iter().enumerate() {
+            if index > 0 {
+                whole.push(',');
+            }
+            let json = message.encoded(false, &encode)?;
+            whole.push_str(&json);
+            let digests = message.digests(&encode)?;
+            read_hash.update(digests.read.as_bytes());
+            sent_hash.update(digests.sent.as_bytes());
+        }
+        let end = whole.len();
+        whole.push_str("],");
+        let tools_at = whole.len() + tail[..4].iter().map(|part| part.len()).sum::<usize>();
+        tail.iter().for_each(|part| whole.push_str(part));
+        let system = system_raw.map(|raw| {
+            let at = fields.len() + SYSTEM.len();
+            Encoding {
+                range: at..at + raw.get().len(),
+                digest: cached_system.as_ref().map(|encoded| encoded.digest),
+            }
+        });
+        let tools = tools_raw.map(|raw| Encoding {
+            range: tools_at..tools_at + raw.get().len(),
+            digest: cached_tools.as_ref().map(|encoded| encoded.digest),
+        });
+        let body = WireBytes::Whole(Arc::new(whole));
+        assert_eq!(body.len(), end + tail_len, "a body has its parts' length");
+        return Ok(WireBody {
+            body,
+            messages: start..end,
+            system,
+            tools,
+            digests: Some((read_hash.finalize(), sent_hash.finalize())),
+        });
+    };
     let mut cached = cache
-        .and_then(|cache| {
-            cache
-                .body()
-                .or_else(|| cache.planted_body_for_seed(messages))
-        })
+        .body()
+        .or_else(|| cache.planted_body_for_seed(messages))
         .unwrap_or_default();
-    let chunk_store = cache.and_then(WireCache::chunk_store);
+    let chunk_store = cache.chunk_store();
     let body_known = cached.known_stamped(messages, stamp);
     let mut at = cached.truncate(body_known);
     while at < messages.len() {
@@ -5255,7 +5301,7 @@ fn api_body<M: WireMessage>(
             at += adopted;
             continue;
         }
-        let cold = cached.try_adopt_cold_run(messages, at, cache.and_then(WireCache::chunk_store));
+        let cold = cached.try_adopt_cold_run(messages, at, chunk_store);
         if cold > 0 {
             at += cold;
             continue;
@@ -5265,13 +5311,9 @@ fn api_body<M: WireMessage>(
         cached.append(&json, message.wire_id(), messages, chunk_store);
         at += 1;
     }
-    let previous = match cache {
-        Some(cache) => cache.seeded_hashed_with_body(messages, Some(&cached), &encode)?,
-        None => wire_cache::Hashed::default(),
-    };
+    let previous = cache.seeded_hashed_with_body(messages, Some(&cached), &encode)?;
     let hashed = resumed_hashed(previous, messages, stamp, &encode)?;
     cached.set_stamp(stamp);
-    let tail_len = tail.iter().map(|part| part.len()).sum::<usize>() + "],".len();
     let mut head = String::with_capacity(start);
     opening.iter().for_each(|part| head.push_str(part));
     head.push_str(OPEN);
@@ -5292,29 +5334,17 @@ fn api_body<M: WireMessage>(
         digest: cached_tools.as_ref().map(|encoded| encoded.digest),
     });
     let conversation = (hashed.read.finalize(), hashed.sent.finalize());
-    let body = match cache {
-        Some(cache) => {
-            let (sealed, messages_tail, messages_len) = cached.snapshot();
-            let body = WireBytes::Joined(Arc::new(Joined {
-                head,
-                sealed,
-                messages_tail,
-                messages_len,
-                tail: closing,
-                whole: std::sync::OnceLock::new(),
-            }));
-            cache.keep_hashed(hashed);
-            cache.keep_body(cached);
-            body
-        }
-        None => {
-            let mut whole = String::with_capacity(end + tail_len);
-            whole.push_str(&head);
-            cached.push_into(&mut whole);
-            whole.push_str(&closing);
-            WireBytes::Whole(Arc::new(whole))
-        }
-    };
+    let (sealed, messages_tail, messages_len) = cached.snapshot();
+    let body = WireBytes::Joined(Arc::new(Joined {
+        head,
+        sealed,
+        messages_tail,
+        messages_len,
+        tail: closing,
+        whole: std::sync::OnceLock::new(),
+    }));
+    cache.keep_hashed(hashed);
+    cache.keep_body(cached);
     assert_eq!(body.len(), end + tail_len, "a body has its parts' length");
     Ok(WireBody {
         body,
