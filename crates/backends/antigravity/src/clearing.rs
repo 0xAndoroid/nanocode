@@ -185,3 +185,176 @@ pub(crate) fn clear_contents(
     );
     result
 }
+
+pub(crate) fn clear_all_responses(contents: &Arc<Vec<Content>>) -> Option<Arc<Vec<Content>>> {
+    let (entries, _) = clearable_positions(contents.as_slice());
+    if entries.is_empty() {
+        return None;
+    }
+    let out = apply_clearing(contents.as_slice(), &entries);
+    assert!(out.len() == contents.len());
+    assert!(clearable_positions(&out).0.is_empty());
+    Some(Arc::new(out))
+}
+
+fn has_function_response(content: &Content) -> bool {
+    let found = content
+        .parts
+        .iter()
+        .any(|part| part.function_response.is_some());
+    assert!(!found || !content.parts.is_empty());
+    assert!(!content.parts.is_empty() || !found);
+    found
+}
+
+fn is_plain_user(content: &Content) -> bool {
+    let plain = content.role == "user" && !has_function_response(content);
+    assert!(!plain || content.role == "user");
+    assert!(!plain || !has_function_response(content));
+    plain
+}
+
+fn drop_oldest_half(contents: &[Content]) -> Option<Vec<Content>> {
+    let len = contents.len();
+    if len <= 1 {
+        return None;
+    }
+    let half = len / 2;
+    if let Some(cut) = (half..len)
+        .chain(1..half)
+        .find(|&index| contents.get(index).is_some_and(is_plain_user))
+        && let Some(tail) = contents.get(cut..)
+    {
+        assert!(tail.len() < len);
+        assert!(!tail.is_empty());
+        return Some(tail.to_vec());
+    }
+    if let Some(first) = contents.first()
+        && is_plain_user(first)
+        && let Some(cut) = (half.max(2)..len)
+            .chain(2..half.max(2))
+            .find(|&index| contents.get(index).is_some_and(|item| item.role == "model"))
+        && let Some(tail) = contents.get(cut..)
+    {
+        let mut out = Vec::with_capacity(tail.len() + 1);
+        out.push(first.clone());
+        out.extend_from_slice(tail);
+        assert!(out.len() < len);
+        assert!(out.len() >= 2);
+        return Some(out);
+    }
+    if len > 2
+        && contents
+            .get(2)
+            .is_some_and(|item| !has_function_response(item))
+        && let Some(tail) = contents.get(2..)
+    {
+        assert!(tail.len() < len);
+        assert!(!tail.is_empty());
+        return Some(tail.to_vec());
+    }
+    None
+}
+
+fn max_value_string_bytes(value: &Value) -> usize {
+    let mut stack = vec![value];
+    let mut longest = 0_usize;
+    while let Some(node) = stack.pop() {
+        match node {
+            Value::String(text) => longest = longest.max(text.len()),
+            Value::Array(items) => stack.extend(items.iter()),
+            Value::Object(map) => stack.extend(map.values()),
+            _ => {}
+        }
+    }
+    assert!(stack.is_empty());
+    assert!(longest == 0 || !matches!(value, Value::Null | Value::Bool(_) | Value::Number(_)));
+    longest
+}
+
+fn max_content_string_bytes(contents: &[Content]) -> usize {
+    let mut longest = 0_usize;
+    for content in contents {
+        for part in content.parts.iter() {
+            if let Some(text) = part.text.as_deref() {
+                longest = longest.max(text.len());
+            }
+            if let Some(call) = part.function_call.as_ref() {
+                longest = longest.max(max_value_string_bytes(&call.args));
+            }
+            if let Some(response) = part.function_response.as_ref() {
+                longest = longest.max(max_value_string_bytes(&response.response));
+            }
+        }
+    }
+    assert!(!contents.is_empty() || longest == 0);
+    assert!(longest == 0 || !contents.is_empty());
+    longest
+}
+
+fn truncate_string_in_half(text: &mut String, cutoff: usize) {
+    if text.len() < cutoff {
+        return;
+    }
+    let before = text.len();
+    let mut cut = before / 2;
+    while cut > 0 && !text.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    text.truncate(cut);
+    assert!(text.len() < before);
+    assert!(text.len() <= before / 2);
+}
+
+fn halve_value_strings(value: &mut Value, cutoff: usize) {
+    let mut stack = vec![value];
+    while let Some(node) = stack.pop() {
+        match node {
+            Value::String(text) => truncate_string_in_half(text, cutoff),
+            Value::Array(items) => stack.extend(items.iter_mut()),
+            Value::Object(map) => stack.extend(map.values_mut()),
+            _ => {}
+        }
+    }
+    assert!(stack.is_empty());
+    assert!(cutoff > 0);
+}
+
+fn halve_longest_strings(contents: &[Content]) -> Option<Vec<Content>> {
+    let floor = usize::try_from(MIN_CLEARABLE_CHARS).unwrap_or(64);
+    let before = max_content_string_bytes(contents);
+    if before <= floor {
+        return None;
+    }
+    let cutoff = (before / 2).max(floor);
+    let mut out = contents.to_vec();
+    for content in &mut out {
+        for part in content.parts_mut() {
+            if let Some(text) = part.text.as_mut() {
+                truncate_string_in_half(text, cutoff);
+            }
+            if let Some(call) = part.function_call.as_mut() {
+                halve_value_strings(&mut call.args, cutoff);
+            }
+            if let Some(response) = part.function_response.as_mut() {
+                halve_value_strings(&mut response.response, cutoff);
+            }
+        }
+    }
+    let after = max_content_string_bytes(&out);
+    assert!(after < before);
+    assert!(out.len() == contents.len());
+    Some(out)
+}
+
+pub(crate) fn shrink_for_compaction(contents: &Arc<Vec<Content>>) -> Option<Arc<Vec<Content>>> {
+    if let Some(shorter) = drop_oldest_half(contents.as_slice()) {
+        assert!(shorter.len() < contents.len());
+        assert!(!shorter.is_empty());
+        return Some(Arc::new(shorter));
+    }
+    let trimmed = halve_longest_strings(contents.as_slice())?;
+    assert!(trimmed.len() == contents.len());
+    assert!(!trimmed.is_empty());
+    Some(Arc::new(trimmed))
+}
