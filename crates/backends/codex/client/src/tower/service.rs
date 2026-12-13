@@ -1451,13 +1451,16 @@ impl ResponsesService {
                 let replaces_websocket = matches!(transport, ResponsesTransport::WebSocket)
                     && connection.socket.is_none()
                     && connection.generation > 0;
+                let store_false_forces_replay = !service.config.store_responses
+                    && !crate::sim::mutated(crate::sim::Mutation::StoreFalseKeepsContinuation);
                 if anthropic
-                    || matches!(
+                    || (matches!(
                         service.config.responses_history,
                         ResponsesHistory::FullReplay
-                    )
-                    || (matches!(transport, ResponsesTransport::Https)
-                        && !service.config.store_responses)
+                    ) && !crate::sim::mutated(
+                        crate::sim::Mutation::StoreFalseKeepsContinuation,
+                    ))
+                    || (matches!(transport, ResponsesTransport::Https) && store_false_forces_replay)
                     || replaces_websocket
                 {
                     request.force_full_replay();

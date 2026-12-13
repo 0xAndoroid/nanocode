@@ -15,7 +15,8 @@ use nanocode_backend_codex::{
     BuilderBackend, CodexBuilder,
     client::{
         ContentItem, FunctionOutputBody, FunctionOutputContent, MessageRole, Model, ModelConfig,
-        OpenAiAuth, PromptCacheRetention, ResponseItem, ResponsesHistory, ToolDefinition,
+        OpenAiAuth, PromptCacheRetention, PromptCacheTtl, ResponseItem, ResponsesHistory,
+        ToolDefinition,
         responses::{JsonSchema, RenderTemplate, RequestProfile},
         session::SessionId,
         transport::{
@@ -56,6 +57,7 @@ pub fn run(
     digest: &mut u64,
 ) -> Result<(), String> {
     check_prompt_cache_retention_dropped(seed, digest, stats)?;
+    check_prompt_cache_ttl_dropped(seed, digest, stats)?;
     check_unsorted_tool_schema_keys(seed, digest, stats)?;
     check_resumed_delta_cleared(seed, digest, stats)?;
     check_facts_session_id_unrestored(seed, digest, stats)?;
@@ -2276,6 +2278,125 @@ fn check_stored_ws_renewal_drops_continuation(
     *digest = fnv(*digest, b"codex:check13:ok:");
     *digest = fnv(*digest, prev_id.as_bytes());
     stats.codex_checks += 1;
+    stats.cache_hits += 1;
+    Ok(())
+}
+
+fn check_prompt_cache_ttl_dropped(
+    seed: u64,
+    digest: &mut u64,
+    stats: &mut PromptCacheStats,
+) -> Result<(), String> {
+    let mut rng = Rng::derive(seed, "codex-check-ttl");
+    let clock = Clock::new();
+    let default_id = format!("codex-ttl-default-{seed}-{:x}", rng.draw());
+    let ttl_id = format!("codex-ttl-12h-{seed}-{:x}", rng.draw());
+    let prompt_def = format!("ttl default payload {:x}", rng.draw());
+    let prompt1 = format!("ttl turn1 payload {:x}", rng.draw());
+    let prompt2 = format!("ttl turn2 payload {:x}", rng.draw());
+    let wire = SimWire::new(Arc::clone(&clock));
+    wire.push_http(HttpPlan::ResponsesText {
+        response_id: format!("resp_ttldef_{seed}"),
+        text: "ack-def".to_owned(),
+    });
+    wire.push_http(HttpPlan::ResponsesText {
+        response_id: format!("resp_ttl1_{seed}"),
+        text: "ack-ttl-1".to_owned(),
+    });
+    wire.push_http(HttpPlan::ResponsesText {
+        response_id: format!("resp_ttl2_{seed}"),
+        text: "ack-ttl-2".to_owned(),
+    });
+
+    let wire_run = Arc::clone(&wire);
+    run_to_completion(seed ^ 0x1014, &clock, async move {
+        let def_env = SimGateEnv::new(&default_id)?;
+        let openai_def = base_openai_https(&wire_run, Model::Astra62, false)?;
+        let durable_def = def_env.open_durable(&default_id).await?;
+        let (agent_def, _events_def) = openai_def
+            .into_builder()
+            .workspace(sim_workspace())
+            .tools(direct_empty_tools())
+            .durability(durable_def)
+            .await
+            .map_err(|err| format!("durability def: {err}"))?
+            .build()
+            .map_err(|err| format!("agent def build: {err}"))?;
+        let _ = run_turn(&agent_def, &prompt_def, "ttl-def").await?;
+        drop(agent_def);
+
+        let env = SimGateEnv::new(&ttl_id)?;
+        let openai1 = OpenAi::builder(OpenAiAuth::api_key("sk-sim"))
+            .api_base_url(API_BASE)
+            .transport(ResponsesTransport::Https)
+            .model(Model::Astra62)
+            .store(false)
+            .websocket_warmup(false)
+            .prompt_cache_ttl(PromptCacheTtl::TwelveHours)
+            .host_transport(ArcSimWire(Arc::clone(&wire_run)))
+            .build()
+            .map_err(|err| format!("openai ttl1 build: {err}"))?;
+        let durable1 = env.open_durable(&ttl_id).await?;
+        let (agent1, _events1) = openai1
+            .into_builder()
+            .workspace(sim_workspace())
+            .tools(direct_empty_tools())
+            .durability(durable1)
+            .await
+            .map_err(|err| format!("durability ttl1: {err}"))?
+            .build()
+            .map_err(|err| format!("agent ttl1 build: {err}"))?;
+        let _ = run_turn(&agent1, &prompt1, "ttl-t1").await?;
+        drop(agent1);
+
+        let openai2 = base_openai_https(&wire_run, Model::Astra62, false)?;
+        let durable2 = env.reopen_durable(&ttl_id).await?;
+        let (agent2, _events2) = openai2
+            .into_builder()
+            .workspace(sim_workspace())
+            .tools(direct_empty_tools())
+            .durability(durable2)
+            .await
+            .map_err(|err| format!("durability ttl2: {err}"))?
+            .build()
+            .map_err(|err| format!("agent ttl2 build: {err}"))?;
+        let _ = run_turn(&agent2, &prompt2, "ttl-t2").await?;
+        Ok(())
+    })?;
+
+    let reqs = wire.http_requests();
+    if reqs.len() != 3 {
+        return Err(format!(
+            "codex_prompt_cache_ttl_dropped: expected 3 requests, got {}",
+            reqs.len()
+        ));
+    }
+    let def_body: Value = serde_json::from_str(&reqs[0].body).map_err(|e| e.to_string())?;
+    if def_body.get("prompt_cache_options").is_some()
+        || def_body.get("prompt_cache_retention").is_some()
+    {
+        return Err(format!(
+            "codex_prompt_cache_ttl_dropped: default Codex config must omit prompt_cache_options and prompt_cache_retention: {def_body}"
+        ));
+    }
+    for (idx, req) in reqs[1..].iter().enumerate() {
+        let body: Value = serde_json::from_str(&req.body).map_err(|e| e.to_string())?;
+        if body
+            .pointer("/prompt_cache_options/ttl")
+            .and_then(Value::as_str)
+            != Some("12h")
+        {
+            return Err(format!(
+                "codex_prompt_cache_ttl_dropped: turn {} missing prompt_cache_options.ttl=12h: {:?}",
+                idx + 1,
+                body.get("prompt_cache_options")
+            ));
+        }
+    }
+
+    feed_bytes(digest, b"codex:ttl:ok:");
+    stats.codex_checks += 1;
+    stats.cold_resumes += 1;
     stats.cache_hits += 1;
     Ok(())
 }

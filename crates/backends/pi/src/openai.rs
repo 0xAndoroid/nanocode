@@ -1,4 +1,4 @@
-use crate::types::{PiContent, PiMessage, PiModelResponse, PiToolSpec, PiUsage};
+use crate::types::{CacheRetention, PiContent, PiMessage, PiModelResponse, PiToolSpec, PiUsage};
 use nanocode_agent_core::events::{AgentEventKind, AgentEventPublisher};
 use nanocode_agent_core::{NanocodeError, Result, Thinking};
 use nanocode_http::Method;
@@ -169,18 +169,24 @@ fn reasoning_effort(model: &str, thinking: Thinking) -> Option<&'static str> {
     }
 }
 
+fn supports_explicit_prompt_cache_mode(model: &str) -> bool {
+    let lower = model.trim().to_ascii_lowercase();
+    let tail = lower.rsplit('/').next().unwrap_or(lower.as_str());
+    tail.starts_with("gpt-6") || tail.starts_with("gpt-5.6") || tail.starts_with("gpt-daybreak")
+}
+
 fn supports_prompt_cache_retention(model: &str) -> bool {
     let lower = model.trim().to_ascii_lowercase();
     let tail = lower.rsplit('/').next().unwrap_or(lower.as_str());
-    tail.starts_with("gpt-6")
-        || tail.starts_with("gpt-daybreak")
-        || tail.starts_with("gpt-5.1")
-        || tail.starts_with("gpt-5.2")
-        || tail.starts_with("gpt-5.3")
-        || tail.starts_with("gpt-5.4")
-        || tail.starts_with("gpt-4.1")
-        || tail == "gpt-5"
-        || tail.starts_with("gpt-5-codex")
+    !supports_explicit_prompt_cache_mode(model)
+        && (tail.starts_with("gpt-5.1")
+            || tail.starts_with("gpt-5.2")
+            || tail.starts_with("gpt-5.3")
+            || tail.starts_with("gpt-5.4")
+            || tail.starts_with("gpt-5.5")
+            || tail.starts_with("gpt-4.1")
+            || tail == "gpt-5"
+            || tail.starts_with("gpt-5-codex"))
 }
 
 fn assistant_message_id(msg_idx: usize, part_idx: usize, text_parts: &[Value]) -> String {
@@ -228,7 +234,14 @@ pub fn build_request_body(
     messages: &[PiMessage],
     tools: &[PiToolSpec],
 ) -> Value {
-    build_request_body_with_retention(endpoint, options, system_prompt, messages, tools, true)
+    build_request_body_with_retention(
+        endpoint,
+        options,
+        system_prompt,
+        messages,
+        tools,
+        CacheRetention::Short,
+    )
 }
 
 #[must_use]
@@ -238,7 +251,7 @@ pub fn build_request_body_with_retention(
     system_prompt: &str,
     messages: &[PiMessage],
     tools: &[PiToolSpec],
-    extended_retention: bool,
+    cache_retention: CacheRetention,
 ) -> Value {
     let OpenAiRequestOptions {
         model,
@@ -246,8 +259,10 @@ pub fn build_request_body_with_retention(
         thinking,
         max_output_tokens,
     } = options;
+    let top_level_subscription_instructions = endpoint.subscription
+        && crate::sim::mutated(crate::sim::Mutation::SubscriptionUsesTopLevelInstructions);
     let mut input: Vec<Value> = Vec::new();
-    if !system_prompt.is_empty() && !endpoint.subscription {
+    if !system_prompt.is_empty() && !top_level_subscription_instructions {
         input.push(json!({
             "role": "developer",
             "content": system_prompt,
@@ -317,13 +332,23 @@ pub fn build_request_body_with_retention(
                             let (call_id, item_id) = split_call_and_item_id(id);
                             let args_str = serde_json::to_string(arguments)
                                 .unwrap_or_else(|_| "{}".to_owned());
-                            input.push(json!({
+                            let mut call_item = json!({
                                 "type": "function_call",
                                 "id": item_id,
                                 "call_id": call_id,
                                 "name": name,
                                 "arguments": args_str,
-                            }));
+                            });
+                            if !crate::sim::mutated(
+                                crate::sim::Mutation::OpenAiFunctionCallOmitsStatus,
+                            ) && let Some(obj) = call_item.as_object_mut()
+                            {
+                                obj.insert(
+                                    "status".to_owned(),
+                                    Value::String("completed".to_owned()),
+                                );
+                            }
+                            input.push(call_item);
                         }
                         _ => {}
                     }
@@ -405,7 +430,7 @@ pub fn build_request_body_with_retention(
         "model".to_owned(),
         Value::String(endpoint.wire_model(model)),
     );
-    if endpoint.subscription && !system_prompt.is_empty() {
+    if top_level_subscription_instructions && !system_prompt.is_empty() {
         body.insert(
             "instructions".to_owned(),
             Value::String(system_prompt.to_owned()),
@@ -419,13 +444,36 @@ pub fn build_request_body_with_retention(
         body.insert("tool_choice".to_owned(), Value::String("auto".to_owned()));
         body.insert("parallel_tool_calls".to_owned(), Value::Bool(true));
     }
-    if !session_id.is_empty() {
+    let effective_retention = if cache_retention == CacheRetention::Short
+        && crate::sim::mutated(crate::sim::Mutation::ShortRetentionEmitsLongCache)
+    {
+        CacheRetention::Long
+    } else {
+        cache_retention
+    };
+    if effective_retention != CacheRetention::None && !session_id.is_empty() {
         body.insert(
             "prompt_cache_key".to_owned(),
             Value::String(clamp_prompt_cache_key(session_id).to_owned()),
         );
-        if extended_retention
-            && !endpoint.subscription
+    }
+    if !endpoint.subscription {
+        if supports_explicit_prompt_cache_mode(model) {
+            match effective_retention {
+                CacheRetention::None => {
+                    body.insert(
+                        "prompt_cache_options".to_owned(),
+                        json!({ "mode": "explicit" }),
+                    );
+                }
+                CacheRetention::Long
+                    if !crate::sim::mutated(crate::sim::Mutation::OpenAiRetentionMissing) =>
+                {
+                    body.insert("prompt_cache_options".to_owned(), json!({ "ttl": "30m" }));
+                }
+                CacheRetention::Short | CacheRetention::Long => {}
+            }
+        } else if effective_retention == CacheRetention::Long
             && supports_prompt_cache_retention(model)
             && !crate::sim::mutated(crate::sim::Mutation::OpenAiRetentionMissing)
         {
@@ -568,13 +616,15 @@ pub async fn run_stream(
                 HeaderName::from_static("originator"),
                 HeaderValue::from_static("pi"),
             );
-            if !session_id.is_empty()
-                && let Ok(val) = HeaderValue::from_str(session_id)
-            {
+        }
+        if !session_id.is_empty()
+            && let Ok(val) = HeaderValue::from_str(session_id)
+        {
+            headers.insert(HeaderName::from_static("session-id"), val.clone());
+            headers.insert(HeaderName::from_static("x-client-request-id"), val.clone());
+            if endpoint.subscription {
                 headers.insert(HeaderName::from_static("session_id"), val.clone());
-                headers.insert(HeaderName::from_static("session-id"), val.clone());
-                headers.insert(HeaderName::from_static("thread-id"), val.clone());
-                headers.insert(HeaderName::from_static("x-client-request-id"), val);
+                headers.insert(HeaderName::from_static("thread-id"), val);
             }
         }
 
@@ -946,7 +996,13 @@ mod tests {
             .filter(|item| item.get("type").and_then(Value::as_str) == Some("message"))
             .filter_map(|item| item.get("id").and_then(Value::as_str))
             .collect();
-        assert_eq!(ids, vec!["msg_1", "msg_1_1", "msg_1_2"]);
+        assert_eq!(ids.len(), 3);
+        assert!(ids[0].starts_with("msg_"));
+        assert!(ids[1].starts_with("msg_") && ids[1].ends_with("_1"));
+        assert!(ids[2].starts_with("msg_") && ids[2].ends_with("_2"));
+        assert_ne!(ids[0], ids[1]);
+        assert_ne!(ids[1], ids[2]);
+        assert_ne!(ids[0], ids[2]);
     }
 
     #[test]

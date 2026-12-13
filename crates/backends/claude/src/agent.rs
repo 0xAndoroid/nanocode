@@ -8896,32 +8896,48 @@ fn upstream_tool_defaults(content: &mut [ContentBlock]) {
 #[cfg(not(target_family = "wasm"))]
 #[doc(hidden)]
 pub fn check_cache_ttl(elapsed_secs: u64) -> std::result::Result<(bool, bool), String> {
-    let client = nanocode_backend_claude_client::ClaudeClient::messages_api(
+    let api_client = nanocode_backend_claude_client::ClaudeClient::messages_api(
         "https://api.anthropic.com",
         "sk-ant-sim",
         Duration::from_secs(5),
         Duration::from_secs(5),
     )
-    .map_err(|error| error.to_string())?
-    .subscription_compatibility();
+    .map_err(|error| error.to_string())?;
+    let sub_client = api_client.clone().subscription_compatibility();
 
     let now_secs = nanocode_platform::unix_millis() / 1000;
     let recorded = now_secs.saturating_sub(elapsed_secs);
 
     let explicit_5m = assemble::build_inner(
-        ClaudeBuilder::new(Claude::new(client.clone(), "claude-sonnet-4-6")).cache_five_minutes(),
+        ClaudeBuilder::new(Claude::new(sub_client.clone(), "claude-sonnet-4-6"))
+            .cache_five_minutes(),
     )
     .map_err(|error| error.to_string())?
     .0;
     explicit_5m.requested_at.store(recorded, Ordering::SeqCst);
     let explicit_5m_outlived = explicit_5m.outlived_cache();
 
-    let auto_sub =
-        assemble::build_inner(ClaudeBuilder::new(Claude::new(client, "claude-sonnet-4-6")))
-            .map_err(|error| error.to_string())?
-            .0;
-    auto_sub.requested_at.store(recorded, Ordering::SeqCst);
-    let cold_resume_outlived = auto_sub.outlived_cache();
+    let auto_sub = assemble::build_inner(ClaudeBuilder::new(Claude::new(
+        sub_client,
+        "claude-sonnet-4-6",
+    )))
+    .map_err(|error| error.to_string())?
+    .0;
+    if !auto_sub.cache_one_hour.load(Ordering::Acquire) {
+        return Err("subscription Claude main session must default to 1h cache TTL".to_owned());
+    }
+
+    let auto_api = assemble::build_inner(ClaudeBuilder::new(Claude::new(
+        api_client,
+        "claude-sonnet-4-6",
+    )))
+    .map_err(|error| error.to_string())?
+    .0;
+    if auto_api.cache_one_hour.load(Ordering::Acquire) {
+        return Err("API-key Claude main session must default to 5m cache TTL".to_owned());
+    }
+    auto_api.requested_at.store(recorded, Ordering::SeqCst);
+    let cold_resume_outlived = auto_api.outlived_cache();
 
     Ok((explicit_5m_outlived, cold_resume_outlived))
 }

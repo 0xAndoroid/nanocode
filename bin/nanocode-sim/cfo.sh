@@ -965,6 +965,20 @@ default_table='
 1 canary_prompt_cache_pi_tool_order_shuffled canary:8 --scenario prompt_cache --mutation pi_tool_order_shuffled
 1 canary_prompt_cache_pi_resume_drops_thinking canary:8 --scenario prompt_cache --mutation pi_resume_drops_thinking
 1 canary_prompt_cache_pi_resume_drops_developer_message canary:8 --scenario prompt_cache --mutation pi_resume_drops_developer_message
+1 canary_prompt_cache_claude_subscription_drops_default_one_hour_cache canary:8 --scenario prompt_cache --mutation claude_subscription_drops_default_one_hour_cache
+1 canary_prompt_cache_codex_prompt_cache_ttl_dropped canary:8 --scenario prompt_cache --mutation codex_prompt_cache_ttl_dropped
+1 canary_prompt_cache_pi_short_retention_emits_long_cache canary:8 --scenario prompt_cache --mutation pi_short_retention_emits_long_cache
+1 canary_prompt_cache_pi_subscription_uses_top_level_instructions canary:8 --scenario prompt_cache --mutation pi_subscription_uses_top_level_instructions
+1 canary_prompt_cache_pi_openai_function_call_omits_status canary:8 --scenario prompt_cache --mutation pi_openai_function_call_omits_status
+2 cold_resume_wire pass --scenario cold_resume_wire
+1 cold_resume_wire_twice pass --scenario cold_resume_wire --twice
+1 canary_cold_resume_wire_claude_folded_cache_one_hour_dropped canary:4 --scenario cold_resume_wire --mutation claude_folded_cache_one_hour_dropped
+1 canary_cold_resume_wire_claude_folded_date_refreshed canary:4 --scenario cold_resume_wire --mutation claude_folded_date_refreshed
+1 canary_cold_resume_wire_codex_store_false_keeps_continuation canary:4 --scenario cold_resume_wire --mutation codex_store_false_keeps_continuation
+1 canary_cold_resume_wire_codex_continuation_unrestored canary:4 --scenario cold_resume_wire --mutation codex_continuation_unrestored
+1 canary_cold_resume_wire_codex_facts_cache_key_unrestored canary:4 --scenario cold_resume_wire --mutation codex_facts_cache_key_unrestored
+1 canary_cold_resume_wire_codex_checkpoint_missing_no_fallback canary:4 --scenario cold_resume_wire --mutation codex_checkpoint_missing_no_fallback
+1 canary_cold_resume_wire_pi_cache_state_unrestored canary:4 --scenario cold_resume_wire --mutation pi_cache_state_unrestored
 # catalogs_decoded_per_load: OneLog-only: log_common::shared::shared_catalog, reached from OneLog and the OneLog thread scope's ThreadJournals; GateCells keeps no shared catalog.
 # model_out_uncounted: TurnLog-only (--policy turnlog); GateLog is the only durability design.
 # journal_loads_finished: OneLog-only: the OneLog thread scope's ThreadJournals load; GateCells loads a session's cells row whole.

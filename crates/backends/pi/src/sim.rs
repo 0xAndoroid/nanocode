@@ -14,6 +14,9 @@ pub enum Mutation {
     ToolOrderShuffled,
     ResumeDropsThinking,
     ResumeDropsDeveloperMessage,
+    ShortRetentionEmitsLongCache,
+    SubscriptionUsesTopLevelInstructions,
+    OpenAiFunctionCallOmitsStatus,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);
