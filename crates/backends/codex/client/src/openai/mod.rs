@@ -17,7 +17,7 @@ pub use config::ModelConfig;
 pub use config::ModelConfig as ResponsesServiceConfig;
 #[doc(hidden)]
 pub use config::PersistentTurnBudget;
-pub use config::{CyberAccessProgram, PromptCacheRetention};
+pub use config::{CyberAccessProgram, PromptCacheRetention, PromptCacheTtl};
 
 #[derive(Clone)]
 pub struct StandardServiceFactory {

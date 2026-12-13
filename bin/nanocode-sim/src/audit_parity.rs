@@ -14,9 +14,9 @@ use nanocode::pi::{
 use nanocode_agent_core::{
     ClaudeModel, Thinking,
     events::{
-        AgentEvent, AgentEventData, AgentEventKind, AssistantDelta, AssistantEvent, AssistantMessage,
-        AssistantText, EventPayload, ModelCallCompleted, ModelCallFailed, ModelCallStarted,
-        ModelEvent, RunEvent, RunStarted, RunStatus, TransportEvent,
+        AgentEvent, AgentEventData, AgentEventKind, AssistantDelta, AssistantEvent,
+        AssistantMessage, AssistantText, EventPayload, ModelCallCompleted, ModelCallFailed,
+        ModelCallStarted, ModelEvent, RunEvent, RunStarted, RunStatus, TransportEvent,
     },
 };
 use nanocode_backend_claude_client::{
@@ -991,15 +991,17 @@ fn run_checks_inner(
 
     let mut sub_val: Value = serde_json::from_str(&raw_ant).map_err(|e| e.to_string())?;
     if mutation == AuditParityMutation::PiCacheBreakpoints
-        && let Some(arr) = sub_val.get_mut("system").and_then(Value::as_array_mut)
-        && let Some(Value::Object(first)) = arr.first_mut()
+        && let Some(arr) = sub_val.get_mut("messages").and_then(Value::as_array_mut)
+        && let Some(first_msg) = arr.first_mut()
+        && let Some(blocks) = first_msg.get_mut("content").and_then(Value::as_array_mut)
+        && let Some(Value::Object(first_block)) = blocks.first_mut()
     {
-        first.insert("cache_control".to_owned(), json!({"type": "ephemeral"}));
+        first_block.insert("cache_control".to_owned(), json!({"type": "ephemeral"}));
     }
     let bp_count = count_cache_controls(&sub_val);
-    if bp_count > 3 {
+    if bp_count > 4 {
         return Err(format!(
-            "Pi Anthropic subscription request has {bp_count} cache_control breakpoints (expected <= 3)"
+            "Pi Anthropic subscription request has {bp_count} cache_control breakpoints (expected <= 4)"
         ));
     }
     stats.cache_checks += 1;
@@ -1046,10 +1048,23 @@ fn run_checks_inner(
     if mutation == AuditParityMutation::PiSubscriptionInstructions
         && let Some(obj) = sub_oai.as_object_mut()
     {
-        obj.remove("instructions");
+        obj.insert(
+            "instructions".to_owned(),
+            Value::String("sys instructions".to_owned()),
+        );
     }
-    if sub_oai.get("instructions").and_then(Value::as_str) != Some("sys instructions") {
-        return Err("Pi OpenAI subscription request missing top-level instructions".to_owned());
+    if sub_oai.get("instructions").is_some() {
+        return Err(
+            "Pi OpenAI subscription request must keep system prompt in leading developer item, not top-level instructions"
+                .to_owned(),
+        );
+    }
+    if sub_oai.pointer("/input/0/role").and_then(Value::as_str) != Some("developer")
+        || sub_oai.pointer("/input/0/content").and_then(Value::as_str) != Some("sys instructions")
+    {
+        return Err(
+            "Pi OpenAI subscription request missing leading developer system prompt".to_owned(),
+        );
     }
     let input_items = sub_oai
         .get("input")

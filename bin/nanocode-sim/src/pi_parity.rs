@@ -561,7 +561,7 @@ fn run_checks_inner(
         true,
         nanocode_backend_pi::AnthropicRequestOptions {
             headless: true,
-            cache_one_hour: true,
+            cache_retention: nanocode_backend_pi::CacheRetention::Long,
         },
     );
     if headless_req

@@ -583,6 +583,7 @@ pub(super) fn build_inner(mut builder: ClaudeBuilder) -> Result<(Arc<State>, Age
         .as_deref()
         .and_then(crate::execution::ClaudeExecutionPolicy::memory_budget)
         .filter(nanocode_sync::Budget::is_bounded);
+    let uses_subscription = builder.claude.client.uses_subscription();
     let state = Arc::new(State {
         session_events,
         subagent_type: builder.subagent_type,
@@ -606,7 +607,14 @@ pub(super) fn build_inner(mut builder: ClaudeBuilder) -> Result<(Arc<State>, Age
         max_tokens: builder.max_tokens,
         effort: Atom::new(builder.effort),
         automatic_cache: builder.automatic_cache,
-        cache_one_hour: AtomicBool::new(builder.cache_one_hour),
+        cache_one_hour: AtomicBool::new(
+            builder.cache_one_hour
+                || (!builder.cache_one_hour_explicit
+                    && uses_subscription
+                    && !crate::sim::mutated(
+                        crate::sim::Mutation::SubscriptionDropsDefaultOneHourCache,
+                    )),
+        ),
         cache_one_hour_explicit: builder.cache_one_hour_explicit,
         requested: Atom::default(),
         requested_at: AtomicU64::new(requested_at),

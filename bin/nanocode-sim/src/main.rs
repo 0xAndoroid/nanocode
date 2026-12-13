@@ -14,6 +14,7 @@ mod capture;
 mod cellcalls;
 mod children;
 mod claudefacts;
+mod cold_resume_wire;
 mod controlplane;
 mod cost;
 mod credential_pool;
@@ -123,6 +124,7 @@ use crate::{
     board_sync::{SyncMutation as BoardSyncMutation, SyncStats as BoardSyncStats},
     cellcalls::{CellCallsMutation, CellCallsStats},
     children::ChildMutation,
+    cold_resume_wire::{ColdResumeWireMutation, ColdResumeWireStats},
     controlplane::{ControlplaneMutation, ControlplaneStats},
     cost::{CostMutation, CostStats},
     credential_pool::{CredentialPoolMutation, CredentialPoolStats},
@@ -246,6 +248,7 @@ enum Scenario {
     AuditParity,
     CrossProviderParity,
     PiParity,
+    ColdResumeWire,
     PromptCache,
     WireParity,
     HarnessBisect,
@@ -325,6 +328,7 @@ struct Args {
     audit_parity: AuditParityMutation,
     cross_provider_parity: CrossProviderParityMutation,
     pi_parity: PiParityMutation,
+    cold_resume_wire: ColdResumeWireMutation,
     prompt_cache: PromptCacheMutation,
     wire_parity: WireParityMutation,
     harness_bisect: HarnessBisectMutation,
@@ -546,6 +550,7 @@ fn parse_args(args: &[String]) -> Option<Args> {
     let mut audit_parity = AuditParityMutation::None;
     let mut cross_provider_parity = CrossProviderParityMutation::None;
     let mut pi_parity = PiParityMutation::None;
+    let mut cold_resume_wire = ColdResumeWireMutation::None;
     let mut prompt_cache = PromptCacheMutation::None;
     let mut wire_parity = WireParityMutation::None;
     let mut harness_bisect = HarnessBisectMutation::None;
@@ -687,6 +692,7 @@ fn parse_args(args: &[String]) -> Option<Args> {
                     "audit_parity" => Scenario::AuditParity,
                     "cross_provider_parity" => Scenario::CrossProviderParity,
                     "pi_parity" => Scenario::PiParity,
+                    "cold_resume_wire" => Scenario::ColdResumeWire,
                     "prompt_cache" => Scenario::PromptCache,
                     "wire_parity" => Scenario::WireParity,
                     "harness_bisect" => Scenario::HarnessBisect,
@@ -792,6 +798,9 @@ fn parse_args(args: &[String]) -> Option<Args> {
             cross_provider_parity = CrossProviderParityMutation::parse(name)?;
         }
         (Scenario::PiParity, Some(name)) => pi_parity = PiParityMutation::parse(name)?,
+        (Scenario::ColdResumeWire, Some(name)) => {
+            cold_resume_wire = ColdResumeWireMutation::parse(name)?;
+        }
         (Scenario::PromptCache, Some(name)) => prompt_cache = PromptCacheMutation::parse(name)?,
         (Scenario::WireParity, Some(name)) => wire_parity = WireParityMutation::parse(name)?,
         (Scenario::HarnessBisect, Some(name)) => {
@@ -894,6 +903,7 @@ fn parse_args(args: &[String]) -> Option<Args> {
         audit_parity,
         cross_provider_parity,
         pi_parity,
+        cold_resume_wire,
         prompt_cache,
         wire_parity,
         harness_bisect,
@@ -1059,6 +1069,9 @@ fn scenario_replay(seed: u64, args: &Args) -> String {
     }
     if args.scenario == Scenario::PiParity {
         return pi_parity::replay(seed, args.pi_parity);
+    }
+    if args.scenario == Scenario::ColdResumeWire {
+        return cold_resume_wire::replay(seed, args.cold_resume_wire);
     }
     if args.scenario == Scenario::PromptCache {
         return prompt_cache::replay(seed, args.prompt_cache);
@@ -1549,6 +1562,7 @@ struct Totals {
     audit_parity_totals: AuditParityStats,
     cross_provider_parity_totals: CrossProviderParityStats,
     pi_parity_totals: PiParityStats,
+    cold_resume_wire_totals: ColdResumeWireStats,
     prompt_cache_totals: PromptCacheStats,
     wire_parity_totals: WireParityStats,
     harness_bisect_totals: HarnessBisectStats,
@@ -1626,6 +1640,8 @@ impl Totals {
         self.cross_provider_parity_totals
             .add(&other.cross_provider_parity_totals);
         self.pi_parity_totals.add(&other.pi_parity_totals);
+        self.cold_resume_wire_totals
+            .add(&other.cold_resume_wire_totals);
         self.prompt_cache_totals.merge(&other.prompt_cache_totals);
         self.wire_parity_totals.add(&other.wire_parity_totals);
         self.harness_bisect_totals.add(&other.harness_bisect_totals);
@@ -2012,6 +2028,13 @@ fn judge_one(seed: u64, args: &Args, totals: &mut Totals, caught: &mut Caught) -
             args.options.verbose,
             &mut totals.pi_parity_totals,
         ),
+        Scenario::ColdResumeWire => cold_resume_wire::judge(
+            seed,
+            args.cold_resume_wire,
+            args.twice,
+            args.options.verbose,
+            &mut totals.cold_resume_wire_totals,
+        ),
         Scenario::PromptCache => prompt_cache::judge(
             seed,
             args.prompt_cache,
@@ -2316,6 +2339,8 @@ fn main() -> ExitCode {
         || (args.scenario == Scenario::CrossProviderParity
             && args.cross_provider_parity != CrossProviderParityMutation::None)
         || (args.scenario == Scenario::PiParity && args.pi_parity != PiParityMutation::None)
+        || (args.scenario == Scenario::ColdResumeWire
+            && args.cold_resume_wire != ColdResumeWireMutation::None)
         || (args.scenario == Scenario::PromptCache
             && args.prompt_cache != PromptCacheMutation::None)
         || (args.scenario == Scenario::WireParity && args.wire_parity != WireParityMutation::None)
@@ -2429,6 +2454,7 @@ fn main() -> ExitCode {
         audit_parity_totals,
         cross_provider_parity_totals,
         pi_parity_totals,
+        cold_resume_wire_totals,
         prompt_cache_totals,
         wire_parity_totals,
         harness_bisect_totals,
@@ -2913,6 +2939,16 @@ fn main() -> ExitCode {
             args.twice,
             args.pi_parity,
             &pi_parity_totals,
+        );
+    }
+    if args.scenario == Scenario::ColdResumeWire {
+        return cold_resume_wire::report(
+            &args.seeds,
+            passed,
+            failed,
+            args.twice,
+            args.cold_resume_wire,
+            &cold_resume_wire_totals,
         );
     }
     if args.scenario == Scenario::PromptCache {

@@ -10,7 +10,7 @@ use crate::prompts::{
 };
 use crate::tools::tool_output_to_pi_content;
 use crate::types::{
-    PiContent, PiMessage, PiModelResponse, PiToolSpec, PiUsage, ProviderKind,
+    CacheRetention, PiContent, PiMessage, PiModelResponse, PiToolSpec, PiUsage, ProviderKind,
     default_context_window, default_max_output_tokens, estimate_messages_tokens,
     has_preservable_reasoning,
 };
@@ -52,7 +52,6 @@ const MAX_OUTPUT_CONTINUATIONS: u32 = 3;
 const MAX_OVERFLOW_COMPACTION_RECOVERIES: u32 = 2;
 const MAX_COMPACTION_TRANSCRIPT_BYTES: usize = 400_000;
 pub const COMPACTION_TOOL_RESULT_MAX_CHARS: usize = 2_000;
-const CACHE_LIFETIME_MS: u64 = 5 * 60 * 1000;
 const MAX_CONSECUTIVE_IDENTICAL_TOOL_ERRORS: usize = 8;
 
 fn is_context_window_exceeded_error(error: &NanocodeError) -> bool {
@@ -506,7 +505,7 @@ pub struct DriverConfig {
     pub initial_fold: Option<Folded<PiFold>>,
     pub initial_messages: Vec<PiMessage>,
     pub initial_template: Option<PiPinnedTemplate>,
-    pub initial_cache_one_hour: bool,
+    pub cache_retention: CacheRetention,
     pub initial_last_request_unix_ms: u64,
     pub initial_last_input_tokens: u64,
     pub initial_last_est_tokens: u64,
@@ -538,7 +537,7 @@ pub struct Inner {
     last_input_tokens: AtomicU64,
     last_est_tokens: AtomicU64,
     last_request_unix_ms: AtomicU64,
-    cache_one_hour: AtomicBool,
+    cache_retention: CacheRetention,
     pinned_template: Atom<Option<PiPinnedTemplate>>,
     last_announced_date: Atom<Option<String>>,
     template_drift_checked: AtomicBool,
@@ -567,7 +566,7 @@ impl Driver {
         let initial_input_tokens = config.initial_last_input_tokens;
         let initial_est_tokens = config.initial_last_est_tokens;
         let initial_last_request_ms = config.initial_last_request_unix_ms;
-        let initial_cache_one_hour = config.initial_cache_one_hour;
+        let cache_retention = config.cache_retention;
         let deadline = config
             .deadline
             .map(nanocode_tool_host::deadline::Reminders::new);
@@ -586,7 +585,7 @@ impl Driver {
                 last_input_tokens: AtomicU64::new(initial_input_tokens),
                 last_est_tokens: AtomicU64::new(initial_est_tokens),
                 last_request_unix_ms: AtomicU64::new(initial_last_request_ms),
-                cache_one_hour: AtomicBool::new(initial_cache_one_hour),
+                cache_retention,
                 pinned_template: Atom::new(initial_template),
                 last_announced_date: Atom::new(initial_date),
                 template_drift_checked: AtomicBool::new(drift_checked),
@@ -989,7 +988,8 @@ impl Inner {
             (*self.messages.get()).clone(),
         );
         payload.template = (*self.pinned_template.get()).clone();
-        payload.cache_one_hour = self.cache_one_hour.load(Ordering::Acquire);
+        payload.cache_one_hour = self.cache_retention == CacheRetention::Long;
+        payload.cache_retention = Some(self.cache_retention);
         payload.last_request_unix_ms = self.last_request_unix_ms.load(Ordering::Acquire);
         payload.last_input_tokens = self.last_input_tokens.load(Ordering::Acquire);
         payload.last_est_tokens = self.last_est_tokens.load(Ordering::Acquire);
@@ -1045,7 +1045,7 @@ impl Inner {
         specs: &[PiToolSpec],
         thinking: Thinking,
         session_id_override: Option<&str>,
-        cache_enabled: bool,
+        cache_retention: CacheRetention,
         events: &AgentEventPublisher,
     ) -> Result<PiModelResponse> {
         let model = self.model_name();
@@ -1070,30 +1070,12 @@ impl Inner {
                         "Pi backend requires an Anthropic endpoint for Claude models (set ANTHROPIC_API_KEY or configure providers.claude)".into(),
                     )
                 })?;
-                let allow_one_hour = self.config.lineage.depth == 0
-                    || matches!(
-                        self.config.lineage.origin,
-                        nanocode_agent_core::Origin::Fork
-                            | nanocode_agent_core::Origin::SideConversation
-                    )
-                    || crate::sim::mutated(crate::sim::Mutation::SubagentPromotesOneHourCache);
-                if cache_enabled {
-                    let now_ms = nanocode_platform::unix_millis();
-                    let prev_ms = self.last_request_unix_ms.load(Ordering::Acquire);
-                    if allow_one_hour
-                        && prev_ms > 0
-                        && now_ms.saturating_sub(prev_ms) > CACHE_LIFETIME_MS
-                    {
-                        self.cache_one_hour.store(true, Ordering::Release);
-                    }
-                }
-                let cache_one_hour = allow_one_hour && self.cache_one_hour.load(Ordering::Acquire);
                 let opts = anthropic::AnthropicRequestOptions {
                     headless: self.config.headless,
-                    cache_one_hour,
+                    cache_retention,
                 };
-                let request = if cache_enabled {
-                    anthropic::build_request_with_options(
+                let request = if cache_retention == CacheRetention::None {
+                    anthropic::build_request_uncached(
                         model,
                         system_prompt,
                         messages,
@@ -1104,7 +1086,7 @@ impl Inner {
                         opts,
                     )
                 } else {
-                    anthropic::build_request_uncached(
+                    anthropic::build_request_with_options(
                         model,
                         system_prompt,
                         messages,
@@ -1117,12 +1099,13 @@ impl Inner {
                 };
                 let res =
                     anthropic::run_stream(sender.as_ref(), endpoint, &request, specs, events).await;
-                if cache_enabled {
+                if cache_retention != CacheRetention::None {
                     let now_ms = nanocode_platform::unix_millis();
                     self.last_request_unix_ms.store(now_ms, Ordering::Release);
                     let _ = self
                         .commit_pi_fact(Fact::Decision(Decision::Backend(PiDecision::CacheState {
-                            cache_one_hour,
+                            cache_one_hour: cache_retention == CacheRetention::Long,
+                            cache_retention: Some(cache_retention),
                             last_request_unix_ms: now_ms,
                         })))
                         .await;
@@ -1140,18 +1123,11 @@ impl Inner {
                         "Pi backend requires an OpenAI endpoint for GPT models (set OPENAI_API_KEY or configure providers.codex)".into(),
                     )
                 })?;
-                let wire_session_id = if cache_enabled {
-                    session_id_override.unwrap_or(&self.config.session_id)
-                } else {
+                let wire_session_id = if cache_retention == CacheRetention::None {
                     ""
+                } else {
+                    session_id_override.unwrap_or(&self.config.session_id)
                 };
-                let extended_retention = cache_enabled
-                    && (self.config.lineage.depth == 0
-                        || matches!(
-                            self.config.lineage.origin,
-                            nanocode_agent_core::Origin::Fork
-                                | nanocode_agent_core::Origin::SideConversation
-                        ));
                 let body = openai::build_request_body_with_retention(
                     endpoint,
                     openai::OpenAiRequestOptions {
@@ -1163,9 +1139,23 @@ impl Inner {
                     system_prompt,
                     messages,
                     specs,
-                    extended_retention,
+                    cache_retention,
                 );
-                openai::run_stream(sender.as_ref(), endpoint, wire_session_id, &body, events).await
+                let res =
+                    openai::run_stream(sender.as_ref(), endpoint, wire_session_id, &body, events)
+                        .await;
+                if cache_retention != CacheRetention::None {
+                    let now_ms = nanocode_platform::unix_millis();
+                    self.last_request_unix_ms.store(now_ms, Ordering::Release);
+                    let _ = self
+                        .commit_pi_fact(Fact::Decision(Decision::Backend(PiDecision::CacheState {
+                            cache_one_hour: cache_retention == CacheRetention::Long,
+                            cache_retention: Some(cache_retention),
+                            last_request_unix_ms: now_ms,
+                        })))
+                        .await;
+                }
+                res
             }
             ProviderKind::Google => {
                 let sender = self
@@ -1235,7 +1225,7 @@ impl Inner {
                         &[],
                         Thinking::Low,
                         None,
-                        false,
+                        CacheRetention::None,
                         events,
                     )
                     .await?;
@@ -1251,7 +1241,7 @@ impl Inner {
                     &[],
                     Thinking::Low,
                     None,
-                    false,
+                    CacheRetention::None,
                     events,
                 )
                 .await?;
@@ -1268,7 +1258,7 @@ impl Inner {
                     &[],
                     Thinking::Low,
                     None,
-                    false,
+                    CacheRetention::None,
                     events,
                 )
                 .await?;
@@ -1905,7 +1895,7 @@ impl Inner {
                     &specs,
                     thinking,
                     pinned_cache_key.as_deref(),
-                    true,
+                    self.cache_retention,
                     &events,
                 );
                 let cancel_fut = cancel.wait();
@@ -2937,7 +2927,7 @@ mod tests {
             .ok()
             .expect("reconnected hand must expose tools");
         let names: Vec<&str> = specs.iter().map(|spec| spec.name.as_str()).collect();
-        assert_eq!(names, vec!["bash", "edit", "read", "write"]);
+        assert_eq!(names, vec!["read", "bash", "edit", "write"]);
         assert_eq!(routes.len(), 4);
 
         // 4. Local/unpinned session (no pinned hand) still permits empty tool specs.

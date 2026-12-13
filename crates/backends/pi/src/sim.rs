@@ -14,6 +14,9 @@ pub enum Mutation {
     ToolOrderShuffled,
     ResumeDropsThinking,
     ResumeDropsDeveloperMessage,
+    ShortRetentionEmitsLongCache,
+    SubscriptionUsesTopLevelInstructions,
+    OpenAiFunctionCallOmitsStatus,
     GoogleRawThoughtsEchoed,
     GoogleSessionIdOmitted,
 }

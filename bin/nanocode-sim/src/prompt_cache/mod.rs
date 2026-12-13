@@ -36,7 +36,9 @@ pub enum PromptCacheMutation {
     ClaudeCompactionRewritesCachedMedia,
     ClaudeToolSchemaKeysUncanonicalized,
     ClaudeBlobImageSizeUsesUrlLen,
+    ClaudeSubscriptionDropsDefaultOneHourCache,
     CodexPromptCacheRetentionDropped,
+    CodexPromptCacheTtlDropped,
     CodexUnsortedToolSchemaKeys,
     CodexResumedDeltaCleared,
     CodexFactsSessionIdUnrestored,
@@ -67,6 +69,9 @@ pub enum PromptCacheMutation {
     PiToolOrderShuffled,
     PiResumeDropsThinking,
     PiResumeDropsDeveloperMessage,
+    PiShortRetentionEmitsLongCache,
+    PiSubscriptionUsesTopLevelInstructions,
+    PiOpenAiFunctionCallOmitsStatus,
     PiGoogleRawThoughtsEchoed,
     PiGoogleSessionIdOmitted,
 }
@@ -97,7 +102,9 @@ impl PromptCacheMutation {
         Self::ClaudeCompactionRewritesCachedMedia,
         Self::ClaudeToolSchemaKeysUncanonicalized,
         Self::ClaudeBlobImageSizeUsesUrlLen,
+        Self::ClaudeSubscriptionDropsDefaultOneHourCache,
         Self::CodexPromptCacheRetentionDropped,
+        Self::CodexPromptCacheTtlDropped,
         Self::CodexUnsortedToolSchemaKeys,
         Self::CodexResumedDeltaCleared,
         Self::CodexFactsSessionIdUnrestored,
@@ -128,6 +135,9 @@ impl PromptCacheMutation {
         Self::PiToolOrderShuffled,
         Self::PiResumeDropsThinking,
         Self::PiResumeDropsDeveloperMessage,
+        Self::PiShortRetentionEmitsLongCache,
+        Self::PiSubscriptionUsesTopLevelInstructions,
+        Self::PiOpenAiFunctionCallOmitsStatus,
         Self::PiGoogleRawThoughtsEchoed,
         Self::PiGoogleSessionIdOmitted,
     ];
@@ -168,7 +178,11 @@ impl PromptCacheMutation {
             Self::ClaudeCompactionRewritesCachedMedia => "claude_compaction_rewrites_cached_media",
             Self::ClaudeToolSchemaKeysUncanonicalized => "claude_tool_schema_keys_uncanonicalized",
             Self::ClaudeBlobImageSizeUsesUrlLen => "claude_blob_image_size_uses_url_len",
+            Self::ClaudeSubscriptionDropsDefaultOneHourCache => {
+                "claude_subscription_drops_default_one_hour_cache"
+            }
             Self::CodexPromptCacheRetentionDropped => "codex_prompt_cache_retention_dropped",
+            Self::CodexPromptCacheTtlDropped => "codex_prompt_cache_ttl_dropped",
             Self::CodexUnsortedToolSchemaKeys => "codex_unsorted_tool_schema_keys",
             Self::CodexResumedDeltaCleared => "codex_resumed_delta_cleared",
             Self::CodexFactsSessionIdUnrestored => "codex_facts_session_id_unrestored",
@@ -209,6 +223,11 @@ impl PromptCacheMutation {
             Self::PiToolOrderShuffled => "pi_tool_order_shuffled",
             Self::PiResumeDropsThinking => "pi_resume_drops_thinking",
             Self::PiResumeDropsDeveloperMessage => "pi_resume_drops_developer_message",
+            Self::PiShortRetentionEmitsLongCache => "pi_short_retention_emits_long_cache",
+            Self::PiSubscriptionUsesTopLevelInstructions => {
+                "pi_subscription_uses_top_level_instructions"
+            }
+            Self::PiOpenAiFunctionCallOmitsStatus => "pi_openai_function_call_omits_status",
             Self::PiGoogleRawThoughtsEchoed => "pi_google_raw_thoughts_echoed",
             Self::PiGoogleSessionIdOmitted => "pi_google_session_id_omitted",
         }
@@ -336,9 +355,19 @@ impl PromptCacheMutation {
                     nanocode::claude::sim::Mutation::BlobImageSizeUsesUrlLen,
                 );
             }
+            Self::ClaudeSubscriptionDropsDefaultOneHourCache => {
+                nanocode::claude::sim::mutate(
+                    nanocode::claude::sim::Mutation::SubscriptionDropsDefaultOneHourCache,
+                );
+            }
             Self::CodexPromptCacheRetentionDropped => {
                 nanocode_backend_codex::client::sim::mutate(
                     nanocode_backend_codex::client::sim::Mutation::PromptCacheRetentionDropped,
+                );
+            }
+            Self::CodexPromptCacheTtlDropped => {
+                nanocode_backend_codex::client::sim::mutate(
+                    nanocode_backend_codex::client::sim::Mutation::PromptCacheTtlDropped,
                 );
             }
             Self::CodexUnsortedToolSchemaKeys => {
@@ -489,6 +518,21 @@ impl PromptCacheMutation {
             Self::PiResumeDropsDeveloperMessage => {
                 nanocode_backend_pi::sim::mutate(
                     nanocode_backend_pi::sim::Mutation::ResumeDropsDeveloperMessage,
+                );
+            }
+            Self::PiShortRetentionEmitsLongCache => {
+                nanocode_backend_pi::sim::mutate(
+                    nanocode_backend_pi::sim::Mutation::ShortRetentionEmitsLongCache,
+                );
+            }
+            Self::PiSubscriptionUsesTopLevelInstructions => {
+                nanocode_backend_pi::sim::mutate(
+                    nanocode_backend_pi::sim::Mutation::SubscriptionUsesTopLevelInstructions,
+                );
+            }
+            Self::PiOpenAiFunctionCallOmitsStatus => {
+                nanocode_backend_pi::sim::mutate(
+                    nanocode_backend_pi::sim::Mutation::OpenAiFunctionCallOmitsStatus,
                 );
             }
             Self::PiGoogleRawThoughtsEchoed => {

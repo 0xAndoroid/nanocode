@@ -55,7 +55,7 @@ pub mod antigravity {
 pub mod pi {
     pub use nanocode_backend_pi::{
         ADDITIONAL_TOOLS_NOTE, AnthropicEndpoint, AnthropicRequestOptions, BASH_DESCRIPTION,
-        ContextFile, DEFAULT_ANTHROPIC_BASE_URL, DEFAULT_ANTHROPIC_BETAS,
+        CacheRetention, ContextFile, DEFAULT_ANTHROPIC_BASE_URL, DEFAULT_ANTHROPIC_BETAS,
         DEFAULT_ANTHROPIC_VERSION, DEFAULT_CODEX_BASE_URL, DEFAULT_KEEP_RECENT_TOKENS,
         DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, DEFAULT_MODEL, DEFAULT_OPENAI_BASE_URL,
         DEFAULT_RESERVE_TOKENS, Deadline, EDIT_DESCRIPTION, EditItem, ExtraToolPrompt, FAMILY,
@@ -141,12 +141,12 @@ pub use nanocode_code_mode::remote::{
 };
 #[cfg(all(feature = "code-mode", not(nanocode_gates_only)))]
 pub use nanocode_code_mode::tool;
-#[cfg(not(nanocode_gates_only))]
-pub use nanocode_tool_runtime::{
-    Failure, FunctionHandler, FunctionTool, ToolRecovery, Tools, ToolsBuilder, TypedHandler,
-};
 #[cfg(nanocode_gates_only)]
 pub use nanocode_tool_host::{
+    Failure, FunctionHandler, FunctionTool, ToolRecovery, Tools, ToolsBuilder, TypedHandler,
+};
+#[cfg(not(nanocode_gates_only))]
+pub use nanocode_tool_runtime::{
     Failure, FunctionHandler, FunctionTool, ToolRecovery, Tools, ToolsBuilder, TypedHandler,
 };
 
@@ -375,8 +375,7 @@ mod gates_defaults {
             ))
         }
 
-        fn default_gates(
-        ) -> Option<crate::durability::Result<Arc<nanocode_gates::GateFacts>>> {
+        fn default_gates() -> Option<crate::durability::Result<Arc<nanocode_gates::GateFacts>>> {
             None
         }
 
@@ -434,8 +433,7 @@ pub use nanocode_agent_config::configuration::{RuntimeBackend, RuntimeDefaults};
 pub type ClaudeDefaults =
     nanocode_agent_host::Defaults<Absent<ClaudeHarness>, ClaudeHarness, Formats>;
 #[cfg(nanocode_gates_only)]
-pub type ClaudeDefaults =
-    gates_defaults::Defaults<Absent<ClaudeHarness>, ClaudeHarness, Formats>;
+pub type ClaudeDefaults = gates_defaults::Defaults<Absent<ClaudeHarness>, ClaudeHarness, Formats>;
 #[cfg(all(feature = "codex", not(nanocode_claude_only), not(nanocode_gates_only)))]
 pub type CodexDefaults = nanocode_agent_host::Defaults<CodexHarness, Absent<CodexHarness>, Formats>;
 
@@ -524,8 +522,6 @@ pub mod gates {
     pub use nanocode_agent::gate_children;
     #[cfg(not(target_family = "wasm"))]
     pub use nanocode_agent_host::{GateLogs, gate_sessions};
-    #[cfg(not(target_family = "wasm"))]
-    pub use nanocode_store_sqlite::home_gates;
     #[cfg(all(
         feature = "antigravity",
         not(any(nanocode_claude_only, nanocode_claude_codex_only))
@@ -541,6 +537,8 @@ pub mod gates {
     pub use nanocode_backend_pi::{PiExtract, PiFold};
     pub use nanocode_gatelog as log;
     pub use nanocode_gates::*;
+    #[cfg(not(target_family = "wasm"))]
+    pub use nanocode_store_sqlite::home_gates;
 }
 
 pub mod session_host {
@@ -652,10 +650,10 @@ pub mod prelude {
 
 #[doc(hidden)]
 pub mod __private {
-    #[cfg(not(nanocode_gates_only))]
-    pub use nanocode_tool_runtime::__private::*;
     #[cfg(nanocode_gates_only)]
     pub use nanocode_tool_host::__private::*;
+    #[cfg(not(nanocode_gates_only))]
+    pub use nanocode_tool_runtime::__private::*;
 }
 
 #[cfg(all(feature = "codex", not(nanocode_claude_only)))]
@@ -672,6 +670,7 @@ pub use nanocode_tools as tool_contract;
 
 pub mod backend {
     pub use nanocode_agent::backend::*;
+    pub use nanocode_agent::durability::{CheckpointFormat, DurableBackendRegistration};
     pub use nanocode_agent::input::{Prompt, PromptInput};
     pub use nanocode_agent::{
         Agent, AgentHandle, AgentSessionContext, AgentToolsFactory, BackendId, BackendKind,
@@ -679,6 +678,5 @@ pub mod backend {
         ModelSelection, NanocodeError, Result, RuntimeTools, SessionCheckpoint, SpawnOptions,
         Thinking, TurnResult,
     };
-    pub use nanocode_agent::durability::{CheckpointFormat, DurableBackendRegistration};
     pub use nanocode_tools::{Tool, ToolCollection, ToolContext, ToolInput};
 }

@@ -2556,5 +2556,33 @@ pub fn run(
     check_compaction_cached_media(seed, stats, digest)?;
     check_tool_schema_canonicalization(seed, stats, digest)?;
     check_blob_image_eviction(seed, stats, digest)?;
+    check_subscription_default_one_hour_cache(seed, stats, digest)?;
+    Ok(())
+}
+
+fn check_subscription_default_one_hour_cache(
+    seed: u64,
+    stats: &mut PromptCacheStats,
+    digest: &mut u64,
+) -> Result<(), String> {
+    let clock = Clock::new();
+    crate::host::enter(seed ^ 0x636c_0011, &clock);
+    let (explicit_5m_outlived, api_outlived) = nanocode::claude::check_cache_ttl(6 * 60)
+        .map_err(|e| format!("claude_subscription_drops_default_one_hour_cache: {e}"))?;
+    if explicit_5m_outlived {
+        return Err(
+            "claude_subscription_drops_default_one_hour_cache: explicit 5m override unexpectedly upgraded"
+                .to_owned(),
+        );
+    }
+    if !api_outlived {
+        return Err(
+            "claude_subscription_drops_default_one_hour_cache: API-key 5m session failed to outlive cache after 6m"
+                .to_owned(),
+        );
+    }
+    *digest = fnv(*digest, b"claude:sub_1h_default:ok");
+    stats.claude_checks += 1;
+    stats.cache_hits += 1;
     Ok(())
 }
