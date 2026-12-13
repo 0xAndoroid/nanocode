@@ -6,6 +6,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
 publish.workspace = true
 description = "Google Cloud access tokens from Application Default Credentials: user, service account, impersonated and workload identity credentials, the metadata server and the gcloud CLI"
 

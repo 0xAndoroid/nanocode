@@ -32,35 +32,9 @@ checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
 
 [[package]]
 name = "djs-base"
-version = "0.0.0"
+version = "1.0.0"
 dependencies = [
- "djs-core",
-]
-
-[[package]]
-name = "djs-core"
-version = "0.0.0"
-dependencies = [
- "djs-libm",
-]
-
-[[package]]
-name = "djs-embed"
-version = "0.1.1"
-dependencies = [
- "djs-core",
- "djs-prelude",
-]
-
-[[package]]
-name = "djs-libm"
-version = "0.0.0"
-
-[[package]]
-name = "djs-prelude"
-version = "0.0.0"
-dependencies = [
- "djs-core",
+ "nanocode-djs-core",
 ]
 
 [[package]]
@@ -211,6 +185,7 @@ dependencies = [
  "nanocode-process-contracts",
  "nanocode-psh",
  "nanocode-psh-embedded",
+ "nanocode-psh-shell",
  "nanocode-scope",
  "nanocode-store-sql",
  "nanocode-store-sqlite",
@@ -221,7 +196,6 @@ dependencies = [
  "nanocode-tool-runtime",
  "nanocode-tools",
  "nanocode-turnlog",
- "psh",
  "serde_json",
 ]
 
@@ -663,14 +637,14 @@ dependencies = [
  "nanocode-process",
  "nanocode-psh",
  "nanocode-psh-embedded",
+ "nanocode-psh-engine",
+ "nanocode-psh-shell",
  "nanocode-store-sqlite",
  "nanocode-sync",
  "nanocode-sys",
  "nanocode-tempo",
  "nanocode-trace",
  "nanocode-tui",
- "psh",
- "psh-engine",
  "serde",
  "serde_json",
 ]
@@ -700,10 +674,10 @@ dependencies = [
 name = "nanocode-code-mode-engine"
 version = "1.0.0"
 dependencies = [
- "djs-embed",
  "nanocode-cell-journal",
  "nanocode-compression",
  "nanocode-digest",
+ "nanocode-djs-embed",
  "nanocode-executor",
  "nanocode-platform",
  "nanocode-sync",
@@ -818,6 +792,32 @@ dependencies = [
 ]
 
 [[package]]
+name = "nanocode-djs-core"
+version = "1.0.0"
+dependencies = [
+ "nanocode-djs-libm",
+]
+
+[[package]]
+name = "nanocode-djs-embed"
+version = "1.0.0"
+dependencies = [
+ "nanocode-djs-core",
+ "nanocode-djs-prelude",
+]
+
+[[package]]
+name = "nanocode-djs-libm"
+version = "1.0.0"
+
+[[package]]
+name = "nanocode-djs-prelude"
+version = "1.0.0"
+dependencies = [
+ "nanocode-djs-core",
+]
+
+[[package]]
 name = "nanocode-durability"
 version = "1.0.0"
 dependencies = [
@@ -928,9 +928,9 @@ dependencies = [
  "nanocode-cost-fold",
  "nanocode-digest",
  "nanocode-platform",
+ "nanocode-psh-classify",
  "nanocode-sync",
  "nanocode-tool-contracts",
- "psh-classify",
  "serde_json",
 ]
 
@@ -1240,11 +1240,78 @@ dependencies = [
 ]
 
 [[package]]
+name = "nanocode-psh-classify"
+version = "1.0.0"
+dependencies = [
+ "nanocode-psh-syntax",
+]
+
+[[package]]
 name = "nanocode-psh-embedded"
 version = "1.0.0"
 dependencies = [
  "nanocode-process",
- "psh",
+ "nanocode-psh-shell",
+]
+
+[[package]]
+name = "nanocode-psh-engine"
+version = "1.0.0"
+dependencies = [
+ "nanocode-psh-regex",
+ "nanocode-psh-syntax",
+]
+
+[[package]]
+name = "nanocode-psh-os"
+version = "1.0.0"
+dependencies = [
+ "nanocode-psh-engine",
+ "nanocode-sys",
+ "nanocode-windows-sys",
+]
+
+[[package]]
+name = "nanocode-psh-pattern"
+version = "1.0.0"
+dependencies = [
+ "memchr",
+ "nanocode-sys",
+]
+
+[[package]]
+name = "nanocode-psh-regex"
+version = "1.0.0"
+
+[[package]]
+name = "nanocode-psh-shell"
+version = "1.0.0"
+dependencies = [
+ "nanocode-psh-classify",
+ "nanocode-psh-engine",
+ "nanocode-psh-os",
+ "nanocode-psh-syntax",
+ "nanocode-psh-utils",
+ "nanocode-sys",
+]
+
+[[package]]
+name = "nanocode-psh-syntax"
+version = "1.0.0"
+
+[[package]]
+name = "nanocode-psh-utils"
+version = "1.0.0"
+dependencies = [
+ "memchr",
+ "nanocode-compression",
+ "nanocode-digest",
+ "nanocode-djs-libm",
+ "nanocode-psh-classify",
+ "nanocode-psh-engine",
+ "nanocode-psh-pattern",
+ "nanocode-psh-regex",
+ "nanocode-sys",
 ]
 
 [[package]]
@@ -1254,11 +1321,11 @@ dependencies = [
  "nanocode-bytes",
  "nanocode-compression",
  "nanocode-platform",
+ "nanocode-psh-engine",
  "nanocode-python-capi",
  "nanocode-python-data",
  "nanocode-shell",
  "nanocode-sync",
- "psh-engine",
  "rustpython-ruff_python_ast",
  "rustpython-ruff_python_parser",
  "rustpython-stdlib",
@@ -1269,7 +1336,7 @@ dependencies = [
 name = "nanocode-python-capi"
 version = "1.0.0"
 dependencies = [
- "djs-libm",
+ "nanocode-djs-libm",
  "nanocode-numeric",
  "nanocode-platform",
  "rustpython-vm",
@@ -1378,10 +1445,10 @@ name = "nanocode-shell"
 version = "1.0.0"
 dependencies = [
  "nanocode-bytes",
- "psh-classify",
- "psh-engine",
- "psh-syntax",
- "psh-utils",
+ "nanocode-psh-classify",
+ "nanocode-psh-engine",
+ "nanocode-psh-syntax",
+ "nanocode-psh-utils",
 ]
 
 [[package]]
@@ -1527,7 +1594,7 @@ dependencies = [
 name = "nanocode-sys"
 version = "1.0.0"
 dependencies = [
- "djs-libm",
+ "nanocode-djs-libm",
 ]
 
 [[package]]
@@ -1807,77 +1874,10 @@ dependencies = [
 ]
 
 [[package]]
-name = "psh"
-version = "0.0.0"
-dependencies = [
- "nanocode-sys",
- "psh-classify",
- "psh-engine",
- "psh-os",
- "psh-syntax",
- "psh-utils",
-]
-
-[[package]]
-name = "psh-classify"
-version = "0.0.0"
-dependencies = [
- "psh-syntax",
-]
-
-[[package]]
-name = "psh-engine"
-version = "0.0.0"
-dependencies = [
- "psh-regex",
- "psh-syntax",
-]
-
-[[package]]
-name = "psh-os"
-version = "0.0.0"
-dependencies = [
- "nanocode-sys",
- "nanocode-windows-sys",
- "psh-engine",
-]
-
-[[package]]
-name = "psh-pattern"
-version = "0.0.0"
-dependencies = [
- "memchr",
- "nanocode-sys",
-]
-
-[[package]]
-name = "psh-regex"
-version = "0.0.0"
-
-[[package]]
-name = "psh-syntax"
-version = "0.0.0"
-
-[[package]]
-name = "psh-utils"
-version = "0.0.0"
-dependencies = [
- "djs-libm",
- "memchr",
- "nanocode-compression",
- "nanocode-digest",
- "nanocode-sys",
- "psh-classify",
- "psh-engine",
- "psh-pattern",
- "psh-regex",
-]
-
-[[package]]
 name = "pymath"
 version = "0.2.0"
 dependencies = [
- "djs-libm",
+ "nanocode-djs-libm",
  "nanocode-libc",
  "nanocode-numeric",
 ]

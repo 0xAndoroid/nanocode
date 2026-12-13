@@ -3,10 +3,6 @@
 version = 4
 
 [[package]]
-name = "djs-libm"
-version = "0.0.0"
-
-[[package]]
 name = "memchr"
 version = "2.8.3"
 dependencies = [
@@ -15,133 +11,137 @@ dependencies = [
 
 [[package]]
 name = "nanocode-bytes"
-version = "0.7.0"
+version = "1.0.0"
 dependencies = [
  "nanocode-sys",
 ]
 
 [[package]]
 name = "nanocode-compression"
-version = "0.7.0"
+version = "1.0.0"
 dependencies = [
  "nanocode-sys",
 ]
 
 [[package]]
 name = "nanocode-digest"
-version = "0.7.0"
+version = "1.0.0"
 dependencies = [
+ "nanocode-sys",
+]
+
+[[package]]
+name = "nanocode-djs-libm"
+version = "1.0.0"
+
+[[package]]
+name = "nanocode-psh-classify"
+version = "1.0.0"
+dependencies = [
+ "nanocode-psh-syntax",
+]
+
+[[package]]
+name = "nanocode-psh-engine"
+version = "1.0.0"
+dependencies = [
+ "nanocode-psh-regex",
+ "nanocode-psh-syntax",
+]
+
+[[package]]
+name = "nanocode-psh-os"
+version = "1.0.0"
+dependencies = [
+ "nanocode-psh-engine",
+ "nanocode-sys",
+ "nanocode-windows-sys",
+]
+
+[[package]]
+name = "nanocode-psh-pattern"
+version = "1.0.0"
+dependencies = [
+ "memchr",
+ "nanocode-sys",
+]
+
+[[package]]
+name = "nanocode-psh-regex"
+version = "1.0.0"
+
+[[package]]
+name = "nanocode-psh-shell"
+version = "1.0.0"
+dependencies = [
+ "nanocode-psh-classify",
+ "nanocode-psh-engine",
+ "nanocode-psh-os",
+ "nanocode-psh-syntax",
+ "nanocode-psh-utils",
+ "nanocode-sys",
+]
+
+[[package]]
+name = "nanocode-psh-syntax"
+version = "1.0.0"
+
+[[package]]
+name = "nanocode-psh-utils"
+version = "1.0.0"
+dependencies = [
+ "memchr",
+ "nanocode-compression",
+ "nanocode-digest",
+ "nanocode-djs-libm",
+ "nanocode-psh-classify",
+ "nanocode-psh-engine",
+ "nanocode-psh-pattern",
+ "nanocode-psh-regex",
  "nanocode-sys",
 ]
 
 [[package]]
 name = "nanocode-shell"
-version = "0.7.0"
+version = "1.0.0"
 dependencies = [
  "nanocode-bytes",
- "psh-classify",
- "psh-engine",
- "psh-syntax",
- "psh-utils",
+ "nanocode-psh-classify",
+ "nanocode-psh-engine",
+ "nanocode-psh-syntax",
+ "nanocode-psh-utils",
 ]
 
 [[package]]
 name = "nanocode-sys"
-version = "0.7.0"
+version = "1.0.0"
 dependencies = [
- "djs-libm",
+ "nanocode-djs-libm",
 ]
 
 [[package]]
 name = "nanocode-windows-sys"
-version = "0.7.0"
+version = "1.0.0"
 dependencies = [
  "nanocode-sys",
-]
-
-[[package]]
-name = "psh"
-version = "0.0.0"
-dependencies = [
- "nanocode-sys",
- "psh-classify",
- "psh-engine",
- "psh-os",
- "psh-syntax",
- "psh-utils",
-]
-
-[[package]]
-name = "psh-classify"
-version = "0.0.0"
-dependencies = [
- "psh-syntax",
-]
-
-[[package]]
-name = "psh-engine"
-version = "0.0.0"
-dependencies = [
- "psh-regex",
- "psh-syntax",
-]
-
-[[package]]
-name = "psh-os"
-version = "0.0.0"
-dependencies = [
- "nanocode-sys",
- "nanocode-windows-sys",
- "psh-engine",
-]
-
-[[package]]
-name = "psh-pattern"
-version = "0.0.0"
-dependencies = [
- "memchr",
- "nanocode-sys",
-]
-
-[[package]]
-name = "psh-regex"
-version = "0.0.0"
-
-[[package]]
-name = "psh-syntax"
-version = "0.0.0"
-
-[[package]]
-name = "psh-utils"
-version = "0.0.0"
-dependencies = [
- "djs-libm",
- "memchr",
- "nanocode-compression",
- "nanocode-digest",
- "nanocode-sys",
- "psh-classify",
- "psh-engine",
- "psh-pattern",
- "psh-regex",
 ]
 
 [[package]]
 name = "psh-wasm"
-version = "0.0.0"
+version = "1.0.0"
 dependencies = [
  "nanocode-bytes",
+ "nanocode-psh-classify",
+ "nanocode-psh-syntax",
  "nanocode-shell",
- "psh-classify",
- "psh-syntax",
 ]
 
 [[package]]
 name = "psh-wasm-core"
-version = "0.0.0"
+version = "1.0.0"
 dependencies = [
  "nanocode-bytes",
+ "nanocode-psh-classify",
+ "nanocode-psh-syntax",
  "nanocode-shell",
- "psh-classify",
- "psh-syntax",
 ]

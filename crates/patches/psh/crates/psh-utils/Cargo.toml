@@ -1,11 +1,15 @@
 [package]
-name = "psh-utils"
+name = "nanocode-psh-utils"
+repository.workspace = true
 description = "psh's in-process utilities (ARCH.md \"psh-utils\")"
 edition.workspace = true
 rust-version.workspace = true
 version.workspace = true
 license.workspace = true
 publish.workspace = true
+
+[lib]
+name = "psh_utils"
 
 [dependencies]
 # The utility API (psh_engine::util, D1081).

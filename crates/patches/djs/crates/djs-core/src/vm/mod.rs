@@ -43,11 +43,11 @@ const HOST_CALL_REPORTED: u32 = 1;
 /// the families it doesn't have (D2411), and full builds without `embed` leave out the
 /// builtins tagged `// @embed-only` (D3175).
 #[cfg(all(djs_prelude, feature = "full", feature = "embed"))]
-const PRELUDE: &str = include_str!("../../../../builtins/gen/prelude.js");
+const PRELUDE: &str = include_str!("../../builtins/gen/prelude.js");
 #[cfg(all(djs_prelude, feature = "full", not(feature = "embed")))]
-const PRELUDE: &str = include_str!("../../../../builtins/gen/prelude-noembed.js");
+const PRELUDE: &str = include_str!("../../builtins/gen/prelude-noembed.js");
 #[cfg(all(djs_prelude, not(feature = "full")))]
-const PRELUDE: &str = include_str!("../../../../builtins/gen/prelude-slim.js");
+const PRELUDE: &str = include_str!("../../builtins/gen/prelude-slim.js");
 
 // `SOURCE_HASH`: the library's non-test sources, djs-libm's and the prelude (build.rs,
 // D1330, D3174) and the enabled cargo features (`BUILD_INPUTS`, D1750).
@@ -65,7 +65,7 @@ pub const BUILD_HASH: u32 = {
             build_hash(crate::heap::cells::LAYOUT_HASH, OPS_HASH),
             INTRINSICS_HASH,
         ),
-        SOURCE_HASH,
+        build_hash(SOURCE_HASH, djs_libm::SOURCE_HASH),
     )
 };
 

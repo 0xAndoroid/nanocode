@@ -5,7 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 version.workspace = true
 license.workspace = true
-publish.workspace = true
+publish = false
 
 [lib]
 # cdylib: the .wasm module; rlib: so native builds check the exports.

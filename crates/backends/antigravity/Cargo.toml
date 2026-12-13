@@ -6,6 +6,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
 publish.workspace = true
 description = "Antigravity (agy 1.5.13) engine harness for nanocode: pinned prompts, Gemini requests, per-turn reminders and compaction"
 

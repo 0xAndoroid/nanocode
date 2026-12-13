@@ -1,17 +1,20 @@
 [package]
-name = "djs-core"
+name = "nanocode-djs-core"
+repository.workspace = true
+description = "Embedded JavaScript VM and bytecode interpreter for Nanocode Code Mode"
 edition.workspace = true
 version.workspace = true
 license.workspace = true
 publish.workspace = true
 
 [lib]
+name = "djs_core"
 # No doctests (scripts/gate.py `targets` fails if one appears): none to compile (0197).
 doctest = false
 
 [dependencies]
 # Math (D3174): libm 0.2.16's functions; its sources are hashed into BUILD_HASH (build.rs).
-djs-libm = { version = "0.0.0", path = "../djs-libm" }
+djs-libm = { package = "nanocode-djs-libm", version = "1.0.0", path = "../djs-libm" }
 
 [features]
 default = ["full", "unicode", "embed", "intl"]

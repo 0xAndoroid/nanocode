@@ -1,5 +1,6 @@
 [package]
-name = "psh-classify"
+name = "nanocode-psh-classify"
+repository.workspace = true
 description = "Understanding commands: effects and categories from the psh AST"
 edition.workspace = true
 rust-version.workspace = true
@@ -8,6 +9,9 @@ license.workspace = true
 publish.workspace = true
 
 # Only psh-syntax; no_std + alloc, builds for wasm32-unknown-unknown (gate).
+[lib]
+name = "psh_classify"
+
 [dependencies]
 psh-syntax.workspace = true
 

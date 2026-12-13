@@ -131,3 +131,5 @@ pub mod __private {
 }
 
 pub use nanocode_types::*;
+
+pub const COMPACT_PROMPT: &str = include_str!("../prompts/compact.md");

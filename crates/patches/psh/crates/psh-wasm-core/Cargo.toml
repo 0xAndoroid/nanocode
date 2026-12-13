@@ -6,7 +6,7 @@ edition.workspace = true
 rust-version.workspace = true
 version.workspace = true
 license.workspace = true
-publish.workspace = true
+publish = false
 
 [lib]
 path = "../psh-wasm/src/lib.rs"
