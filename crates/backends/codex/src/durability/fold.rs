@@ -946,10 +946,12 @@ impl CodexFold {
     }
 
     pub(crate) fn continuation(&self) -> Option<(String, usize)> {
-        let rendered = self
-            .render
-            .as_ref()
-            .filter(|rendered| rendered.template.stores())?;
+        let rendered = self.render.as_ref().filter(|rendered| {
+            rendered.template.stores()
+                || crate::client::sim::mutated(
+                    crate::client::sim::Mutation::StoreFalseKeepsContinuation,
+                )
+        })?;
         let sent = rendered.sent?.checked_sub(self.prefix.len())?;
         Some((self.previous_response_id.clone()?, sent))
     }

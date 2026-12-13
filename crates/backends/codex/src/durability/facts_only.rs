@@ -110,7 +110,9 @@ fn resumed(fold: &CodexFold, state_id: &str) -> AgentResult<Option<Resumed>> {
         .and_then(|template| template.get("prompt_cache_key"))
         .and_then(serde_json::Value::as_str)
         .unwrap_or(state_id);
-    let prompt_cache_key = rendered.map_or(templated, |(template, _)| template.prompt_cache_key());
+    let prompt_cache_key = rendered
+        .filter(|_| !crate::sim::mutated(crate::sim::Mutation::FactsCacheKeyUnrestored))
+        .map_or(templated, |(template, _)| template.prompt_cache_key());
     let logical_turn = fold
         .logical_turn()
         .map_or((0, None), |(turn, owner)| (turn, owner.map(str::to_owned)));

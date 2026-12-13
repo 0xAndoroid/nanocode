@@ -1224,7 +1224,10 @@ impl RenderTemplate {
             Cow::Borrowed(self),
             canonical,
             continuation
-                .filter(|_| self.store)
+                .filter(|_| {
+                    self.store
+                        || crate::sim::mutated(crate::sim::Mutation::StoreFalseKeepsContinuation)
+                })
                 .map(|(previous_response_id, sent)| Continuation {
                     previous_response_id,
                     sent,

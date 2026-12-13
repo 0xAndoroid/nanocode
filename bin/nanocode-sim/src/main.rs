@@ -97,6 +97,7 @@ mod turns;
 mod websocket;
 mod whole;
 mod audit_parity;
+mod cold_resume_wire;
 mod cross_provider_parity;
 mod pi_parity;
 mod wire_parity;
@@ -165,6 +166,7 @@ use crate::{
     websocket::{WebSocketMutation, WebSocketStats},
     whole::{ChildMode, JournalMutation, StoreKind, WholeOptions, WholeStats, WireKind},
     audit_parity::{AuditParityMutation, AuditParityStats},
+    cold_resume_wire::{ColdResumeWireMutation, ColdResumeWireStats},
     cross_provider_parity::{CrossProviderParityMutation, CrossProviderParityStats},
     pi_parity::{PiParityMutation, PiParityStats},
     wire_parity::{WireParityMutation, WireParityStats},
@@ -242,6 +244,7 @@ enum Scenario {
     Scope,
     PgPool,
     AuditParity,
+    ColdResumeWire,
     CrossProviderParity,
     PiParity,
     WireParity,
@@ -320,6 +323,7 @@ struct Args {
     scope: ScopeMutation,
     pg_pool: PgPoolMutation,
     audit_parity: AuditParityMutation,
+    cold_resume_wire: ColdResumeWireMutation,
     cross_provider_parity: CrossProviderParityMutation,
     pi_parity: PiParityMutation,
     wire_parity: WireParityMutation,
@@ -341,7 +345,7 @@ type Caught = BTreeMap<Invariant, (u64, u64, (u64, u64))>;
 
 fn usage() -> ExitCode {
     eprintln!(
-        "usage: nanocode-sim --tidy | --mutations | (--seed S | --seeds A..B) [--scenario agents|turns|runtime|websocket|http_server|alloc|egress|mpp|sync|streams|hands|cell_calls|long_thread|retention|request_close|host_interrupt|steer_carry|antigravity_durable|inbox_stress|capture|shell_stop|shell_memory|executor|dns|board|board_shards|controlplane|cost|plog|secrets|wakes|mcp_events|imports|facts|backend_facts|hand_router|workspace_host|board_sync|dispatcher|board_steer|board_brief|workspace_fs|repo_cache|workspace_sql|git_remote|workspace_stack|workspace_crash|live|partitions|lease|durable|scale|gc_unwind|interp_drop|credential_pool|held_await|holds|slog|append|spawn_burst|migrated|write_set|scope|thread_scope|pg_pool|flips|admission|formats|memory|audit_parity|cross_provider_parity|pi_parity|wire_parity|harness_bisect] [--ops N] [--twice] [--seed-lines] [--jobs N] [--verbose]\n       turns: [--mutation {}] [--without {}]... [--live-seqs temporary|floor|gap|reuse] [--calm] [--policy gatelog|turnlog] [--row-limit BYTES] [--reopen-row-limit BYTES] [--chain-bytes BYTES] [--long TURNS] [--snapshot-ratio K] [--snapshot-rows N] [--takeover] [--retain TURNS] [--state-bytes N] [--event-bytes N] [--owners N]\n       runtime: [--store memory|sql|log] [--deferred-start] [--calm] [--wire transport|http] [--children local|remote] [--child-cancel-unsent-once] [--mutation {}|{}]\n       agents: [--mutation {}]
+        "usage: nanocode-sim --tidy | --mutations | (--seed S | --seeds A..B) [--scenario agents|turns|runtime|websocket|http_server|alloc|egress|mpp|sync|streams|hands|cell_calls|long_thread|retention|request_close|host_interrupt|steer_carry|antigravity_durable|inbox_stress|capture|shell_stop|shell_memory|executor|dns|board|board_shards|controlplane|cost|plog|secrets|wakes|mcp_events|imports|facts|backend_facts|hand_router|workspace_host|board_sync|dispatcher|board_steer|board_brief|workspace_fs|repo_cache|workspace_sql|git_remote|workspace_stack|workspace_crash|live|partitions|lease|durable|scale|gc_unwind|interp_drop|credential_pool|held_await|holds|slog|append|spawn_burst|migrated|write_set|scope|thread_scope|pg_pool|flips|admission|formats|memory|audit_parity|cold_resume_wire|cross_provider_parity|pi_parity|wire_parity|harness_bisect] [--ops N] [--twice] [--seed-lines] [--jobs N] [--verbose]\n       turns: [--mutation {}] [--without {}]... [--live-seqs temporary|floor|gap|reuse] [--calm] [--policy gatelog|turnlog] [--row-limit BYTES] [--reopen-row-limit BYTES] [--chain-bytes BYTES] [--long TURNS] [--snapshot-ratio K] [--snapshot-rows N] [--takeover] [--retain TURNS] [--state-bytes N] [--event-bytes N] [--owners N]\n       runtime: [--store memory|sql|log] [--deferred-start] [--calm] [--wire transport|http] [--children local|remote] [--child-cancel-unsent-once] [--mutation {}|{}]\n       agents: [--mutation {}]
        websocket: [--mutation {}]
        http_server: [--mutation {}]
        alloc: [--mutation overstate_size|forget_free|scribble]
@@ -386,6 +390,7 @@ fn usage() -> ExitCode {
        write_set: [--mutation {}] [--store pg|do|do_shard] [--layout mws|current] [--subject model] [--scale TURNS]
        scope: [--mutation {}]
        pg_pool: [--mutation {}]
+       cold_resume_wire: [--mutation {}]
        wire_parity: [--mutation {}]
        harness_bisect: [--mutation {}]
        formats: [--mutation {}]
@@ -437,6 +442,7 @@ fn usage() -> ExitCode {
         WriteSetMutation::names(),
         ScopeMutation::names(),
         PgPoolMutation::names(),
+        ColdResumeWireMutation::names(),
         WireParityMutation::names(),
         HarnessBisectMutation::names(),
         FormatsMutation::names(),
@@ -540,6 +546,7 @@ fn parse_args(args: &[String]) -> Option<Args> {
     let mut scope = ScopeMutation::NONE;
     let mut pg_pool = PgPoolMutation::None;
     let mut audit_parity = AuditParityMutation::None;
+    let mut cold_resume_wire = ColdResumeWireMutation::None;
     let mut cross_provider_parity = CrossProviderParityMutation::None;
     let mut pi_parity = PiParityMutation::None;
     let mut wire_parity = WireParityMutation::None;
@@ -680,6 +687,7 @@ fn parse_args(args: &[String]) -> Option<Args> {
                     "held_await" => Scenario::HeldAwait,
                     "pg_pool" => Scenario::PgPool,
                     "audit_parity" => Scenario::AuditParity,
+                    "cold_resume_wire" => Scenario::ColdResumeWire,
                     "cross_provider_parity" => Scenario::CrossProviderParity,
                     "pi_parity" => Scenario::PiParity,
                     "wire_parity" => Scenario::WireParity,
@@ -782,6 +790,9 @@ fn parse_args(args: &[String]) -> Option<Args> {
         (Scenario::Scope, Some(name)) => scope = ScopeMutation::parse(name)?,
         (Scenario::PgPool, Some(name)) => pg_pool = PgPoolMutation::parse(name)?,
         (Scenario::AuditParity, Some(name)) => audit_parity = AuditParityMutation::parse(name)?,
+        (Scenario::ColdResumeWire, Some(name)) => {
+            cold_resume_wire = ColdResumeWireMutation::parse(name)?;
+        }
         (Scenario::CrossProviderParity, Some(name)) => {
             cross_provider_parity = CrossProviderParityMutation::parse(name)?;
         }
@@ -886,6 +897,7 @@ fn parse_args(args: &[String]) -> Option<Args> {
         pg_pool,
         audit_parity,
         cross_provider_parity,
+        cold_resume_wire,
         pi_parity,
         wire_parity,
         harness_bisect,
@@ -1051,6 +1063,9 @@ fn scenario_replay(seed: u64, args: &Args) -> String {
     }
     if args.scenario == Scenario::PiParity {
         return pi_parity::replay(seed, args.pi_parity);
+    }
+    if args.scenario == Scenario::ColdResumeWire {
+        return cold_resume_wire::replay(seed, args.cold_resume_wire);
     }
     if args.scenario == Scenario::WireParity {
         return wire_parity::replay(seed, args.wire_parity);
@@ -1437,6 +1452,7 @@ fn mutations() -> ExitCode {
     add("scope", ScopeMutation::names());
     add("pg_pool", PgPoolMutation::names());
     add("audit_parity", AuditParityMutation::names());
+    add("cold_resume_wire", ColdResumeWireMutation::names());
     add("cross_provider_parity", CrossProviderParityMutation::names());
     add("pi_parity", PiParityMutation::names());
     add("wire_parity", WireParityMutation::names());
@@ -1533,6 +1549,7 @@ struct Totals {
     scope_totals: ScopeStats,
     pg_pool_totals: PgPoolStats,
     audit_parity_totals: AuditParityStats,
+    cold_resume_wire_totals: ColdResumeWireStats,
     cross_provider_parity_totals: CrossProviderParityStats,
     pi_parity_totals: PiParityStats,
     wire_parity_totals: WireParityStats,
@@ -1610,6 +1627,8 @@ impl Totals {
         self.audit_parity_totals.add(&other.audit_parity_totals);
         self.cross_provider_parity_totals
             .add(&other.cross_provider_parity_totals);
+        self.cold_resume_wire_totals
+            .add(&other.cold_resume_wire_totals);
         self.pi_parity_totals.add(&other.pi_parity_totals);
         self.wire_parity_totals.add(&other.wire_parity_totals);
         self.harness_bisect_totals.add(&other.harness_bisect_totals);
@@ -1996,6 +2015,13 @@ fn judge_one(seed: u64, args: &Args, totals: &mut Totals, caught: &mut Caught) -
             args.options.verbose,
             &mut totals.pi_parity_totals,
         ),
+        Scenario::ColdResumeWire => cold_resume_wire::judge(
+            seed,
+            args.cold_resume_wire,
+            args.twice,
+            args.options.verbose,
+            &mut totals.cold_resume_wire_totals,
+        ),
         Scenario::WireParity => wire_parity::judge(
             seed,
             args.wire_parity,
@@ -2292,6 +2318,8 @@ fn main() -> ExitCode {
         || (args.scenario == Scenario::CrossProviderParity
             && args.cross_provider_parity != CrossProviderParityMutation::None)
         || (args.scenario == Scenario::PiParity && args.pi_parity != PiParityMutation::None)
+        || (args.scenario == Scenario::ColdResumeWire
+            && args.cold_resume_wire != ColdResumeWireMutation::None)
         || (args.scenario == Scenario::WireParity && args.wire_parity != WireParityMutation::None)
         || (args.scenario == Scenario::HarnessBisect
             && args.harness_bisect != HarnessBisectMutation::None)
@@ -2401,6 +2429,7 @@ fn main() -> ExitCode {
         scope_totals,
         pg_pool_totals,
         audit_parity_totals,
+        cold_resume_wire_totals,
         cross_provider_parity_totals,
         pi_parity_totals,
         wire_parity_totals,
@@ -2886,6 +2915,16 @@ fn main() -> ExitCode {
             args.twice,
             args.pi_parity,
             &pi_parity_totals,
+        );
+    }
+    if args.scenario == Scenario::ColdResumeWire {
+        return cold_resume_wire::report(
+            &args.seeds,
+            passed,
+            failed,
+            args.twice,
+            args.cold_resume_wire,
+            &cold_resume_wire_totals,
         );
     }
     if args.scenario == Scenario::WireParity {
