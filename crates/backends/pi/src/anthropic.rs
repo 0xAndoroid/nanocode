@@ -389,15 +389,58 @@ fn build_request_inner(
         }
     }
 
-    if cache_enabled
-        && let Some((_, blocks)) = wire_messages
-            .iter_mut()
-            .rev()
-            .find(|(role, _)| *role == "user")
-        && let Some(last_block) = blocks.last_mut()
-        && let Some(obj) = last_block.as_object_mut()
-    {
-        obj.insert("cache_control".to_owned(), cache_control);
+    if cache_enabled {
+        let mut remaining = if is_subscription { 3usize } else { 4usize };
+        if !system_blocks.is_empty() {
+            remaining = remaining.saturating_sub(1);
+        }
+        if !api_tools.is_empty() {
+            remaining = remaining.saturating_sub(1);
+        }
+        let trailing_assistant = wire_messages
+            .last()
+            .is_some_and(|(role, _)| *role == "assistant");
+        if trailing_assistant
+            && remaining > 0
+            && let Some((_, blocks)) = wire_messages.last_mut()
+            && let Some(obj) = blocks
+                .iter_mut()
+                .rev()
+                .find(|block| {
+                    !matches!(
+                        block.get("type").and_then(Value::as_str),
+                        Some("thinking" | "redacted_thinking")
+                    )
+                })
+                .and_then(Value::as_object_mut)
+        {
+            obj.insert("cache_control".to_owned(), cache_control.clone());
+            remaining = remaining.saturating_sub(1);
+        }
+        let user_indices: Vec<usize> = wire_messages
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, (role, _))| (*role == "user").then_some(idx))
+            .collect();
+        if remaining > 0
+            && let Some(&last_user) = user_indices.last()
+            && let Some(obj) = wire_messages[last_user]
+                .1
+                .last_mut()
+                .and_then(Value::as_object_mut)
+        {
+            obj.insert("cache_control".to_owned(), cache_control.clone());
+            remaining = remaining.saturating_sub(1);
+        }
+        if remaining > 0
+            && user_indices.len() >= 2
+            && let Some(obj) = wire_messages[user_indices[user_indices.len() - 2]]
+                .1
+                .last_mut()
+                .and_then(Value::as_object_mut)
+        {
+            obj.insert("cache_control".to_owned(), cache_control);
+        }
     }
 
     let rendered_messages: Vec<Value> = wire_messages
@@ -922,6 +965,7 @@ impl StreamAccumulator {
             usage: self.usage,
             stop_reason: self.stop_reason,
             reported_model: self.reported_model,
+            provider: Some(crate::types::ProviderKind::Anthropic),
         })
     }
 }

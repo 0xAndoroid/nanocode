@@ -7,6 +7,12 @@ pub enum Mutation {
     UpstreamPromptMutated,
     TurnRateLimitUnclassified,
     AnthropicFirstPartyRetarget,
+    PromptCacheRetentionDropped,
+    UnsortedToolSchemaKeys,
+    ChatCompactionRewritesSystem,
+    ChatDropsPromptCacheKey,
+    AnthropicSingleMessageBreakpoint,
+    StoredWsRenewalDropsContinuation,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);

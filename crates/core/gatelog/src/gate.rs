@@ -216,6 +216,7 @@ struct Pending {
 struct Sending {
     gate: Encoded,
     entries: Vec<Entry>,
+    restore_entries: Option<Vec<Entry>>,
     templates: Vec<Hash>,
     then: Turn,
     cost: u64,
@@ -533,9 +534,20 @@ impl Writer {
     pub fn reply(&mut self, outcome: Outcome) -> Result<&Encoded, WriterError> {
         self.idle()?;
         self.turn.state().next(TurnGate::Replied)?;
-        if self.thinking == ThinkingRetention::Turn
+        let strip_thinking = self.thinking == ThinkingRetention::Turn
             && !sim::mutated(Mutation::ClosedThinkingWritten)
-        {
+            && self.pending.entries.iter().any(|entry| {
+                matches!(
+                    entry,
+                    Entry::Output { blocks, .. }
+                        if blocks
+                            .iter()
+                            .any(|block| matches!(block, Block::Thinking { .. } | Block::Redacted(_)))
+                )
+            });
+        let restore_entries = if strip_thinking {
+            let snapshot = (!sim::mutated(Mutation::ReplyCancelLosesThinking))
+                .then(|| self.pending.entries.clone());
             for entry in &mut self.pending.entries {
                 if let Entry::Output { blocks, .. } = entry {
                     blocks.retain(|block| {
@@ -543,10 +555,13 @@ impl Writer {
                     });
                 }
             }
-        }
+            snapshot
+        } else {
+            None
+        };
         self.pending.entries.push(Entry::Close(outcome));
         let seq = self.next_seq();
-        self.send(Kind::Reply, Turn::Replied { seq })
+        self.send_inner(Kind::Reply, Turn::Replied { seq }, None, restore_entries)
     }
 
     fn carried(&self) -> impl Iterator<Item = &Entry> {
@@ -734,6 +749,16 @@ impl Writer {
         then: Turn,
         compaction_index: Option<ContentIndex>,
     ) -> Result<&Encoded, WriterError> {
+        self.send_inner(kind, then, compaction_index, None)
+    }
+
+    fn send_inner(
+        &mut self,
+        kind: Kind,
+        then: Turn,
+        compaction_index: Option<ContentIndex>,
+        restore_entries: Option<Vec<Entry>>,
+    ) -> Result<&Encoded, WriterError> {
         let head = self.live.head();
         let header = Header {
             kind,
@@ -769,6 +794,7 @@ impl Writer {
             .insert(Sending {
                 gate,
                 entries: pending.entries,
+                restore_entries,
                 templates,
                 then,
                 cost: pending.cost,
@@ -818,6 +844,7 @@ impl Writer {
         let Some(Sending {
             gate,
             entries,
+            restore_entries,
             templates,
             then,
             cost,
@@ -832,6 +859,7 @@ impl Writer {
             self.sending = Some(Sending {
                 gate,
                 entries,
+                restore_entries,
                 templates,
                 then,
                 cost,
@@ -883,6 +911,7 @@ impl Writer {
         let Some(Sending {
             gate,
             mut entries,
+            restore_entries,
             cost,
             ..
         }) = self.sending.take()
@@ -892,7 +921,10 @@ impl Writer {
         if gate.header.kind == Kind::Compaction {
             return Ok(());
         }
-        if gate.header.kind == Kind::Reply && matches!(entries.last(), Some(Entry::Close(_))) {
+        if let Some(restored) = restore_entries {
+            entries = restored;
+        } else if gate.header.kind == Kind::Reply && matches!(entries.last(), Some(Entry::Close(_)))
+        {
             entries.pop();
         }
         let rows = gate.into_plain_chunks();

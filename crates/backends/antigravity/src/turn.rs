@@ -815,7 +815,6 @@ impl Inner {
         name: &str,
         key: &'static str,
         body: String,
-        created: std::time::SystemTime,
     ) -> (&'static str, String, bool) {
         let nano = &self.config.nano;
         if nano.is_code_mode(name) || nano.is_builtin(name) {
@@ -828,9 +827,8 @@ impl Inner {
                 false,
             ),
             _ => {
-                let full = with_header(created, Self::now(), &body);
-                let truncated = full.len() > nanocode_backend_antigravity_tools::TRUNCATE_LIMIT;
-                ("output", truncate(&full, None), truncated)
+                let truncated = body.len() > nanocode_backend_antigravity_tools::TRUNCATE_LIMIT;
+                ("output", truncate(&body, None), truncated)
             }
         }
     }
@@ -929,6 +927,9 @@ impl Inner {
             settings.as_deref(),
         ))];
         parts.extend(attachments);
+        if let Some(notice) = self.pending_system_notice.update(Option::take) {
+            parts.push(Part::text(system_message(&notice)));
+        }
         state.push(Content::user(parts));
         state.progress = Progress {
             instruction_revision: prompt.instruction_revision(),
@@ -1297,7 +1298,7 @@ impl Inner {
             let mut ran = match settled {
                 Some(settled) if settled.raw && self.facts_only() => {
                     let (key, body, truncated) =
-                        self.formatted(&call.name, settled.key, settled.body, Self::now());
+                        self.formatted(&call.name, settled.key, settled.body);
                     Ran {
                         key,
                         body,

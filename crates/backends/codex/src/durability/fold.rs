@@ -1070,7 +1070,14 @@ impl CodexFold {
         self.queued.clear();
         self.compaction_pre_turn = None;
         self.history.splice(from..to, items.iter().cloned());
-        self.discontinue();
+        let touches_sent = self
+            .render
+            .as_ref()
+            .and_then(|rendered| rendered.sent)
+            .is_some_and(|sent| self.prefix.len().saturating_add(from) < sent);
+        if crate::sim::mutated(crate::sim::Mutation::TailSpliceDiscontinues) || touches_sent {
+            self.discontinue();
+        }
         Ok(())
     }
 

@@ -24,6 +24,7 @@ pub struct ResponsesRetryPolicy {
     max_attempts: NonZeroU32,
     delay: RetryDelay,
     standard_transport: Option<ResponsesTransport>,
+    store_responses: bool,
 }
 
 impl ResponsesRetryPolicy {
@@ -35,6 +36,7 @@ impl ResponsesRetryPolicy {
             max_attempts,
             delay: RetryDelay::unconfigured(),
             standard_transport: None,
+            store_responses: false,
         }
     }
 
@@ -44,6 +46,7 @@ impl ResponsesRetryPolicy {
             max_attempts,
             delay: RetryDelay::from_config(config),
             standard_transport: None,
+            store_responses: config.store_responses,
         }
     }
 
@@ -232,7 +235,16 @@ impl ResponsesRetryPolicy {
                     ),
                     server_requested_delay: server_deadline.is_some(),
                     opens_new_socket: false,
-                    replay_mode: "full_history",
+                    replay_mode: if !self.store_responses
+                        || crate::sim::mutated(
+                            crate::sim::Mutation::StoredWsRenewalDropsContinuation,
+                        )
+                        || request.previous_response_id().is_none()
+                    {
+                        "full_history"
+                    } else {
+                        "incremental"
+                    },
                     connection_generation: failure.connection_generation,
                     error: &message,
                 },
@@ -244,7 +256,7 @@ impl ResponsesRetryPolicy {
                 ));
                 return None;
             }
-            request.prepare_transport_fallback();
+            request.prepare_transport_fallback(self.store_responses);
             request
                 .observer
                 .stats

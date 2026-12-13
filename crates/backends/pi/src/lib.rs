@@ -17,7 +17,7 @@ pub use anthropic::{
 };
 pub use durability::{FAMILY, FORMAT, PiCheckpointFormat, PiCheckpointPayload};
 pub use extract::PiExtract;
-pub use fold::{PiCompacted, PiDecision, PiFold};
+pub use fold::{PiCompacted, PiDecision, PiFold, PiPinnedTemplate};
 pub use google::{DEFAULT_GOOGLE_BASE_URL, GoogleEndpoint, GoogleRequestOptions};
 pub use harness::{DEFAULT_MODEL, PiHarness, native_sender};
 pub use nanocode_backend_pi_tools::{

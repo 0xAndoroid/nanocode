@@ -169,11 +169,46 @@ fn reasoning_effort(model: &str, thinking: Thinking) -> Option<&'static str> {
     }
 }
 
-fn assistant_message_id(msg_idx: usize, part_idx: usize) -> String {
+fn supports_prompt_cache_retention(model: &str) -> bool {
+    let lower = model.trim().to_ascii_lowercase();
+    let tail = lower.rsplit('/').next().unwrap_or(lower.as_str());
+    tail.starts_with("gpt-6")
+        || tail.starts_with("gpt-daybreak")
+        || tail.starts_with("gpt-5.1")
+        || tail.starts_with("gpt-5.2")
+        || tail.starts_with("gpt-5.3")
+        || tail.starts_with("gpt-5.4")
+        || tail.starts_with("gpt-4.1")
+        || tail == "gpt-5"
+        || tail.starts_with("gpt-5-codex")
+}
+
+fn assistant_message_id(msg_idx: usize, part_idx: usize, text_parts: &[Value]) -> String {
+    if crate::sim::mutated(crate::sim::Mutation::OpenAiAssistantIdShifts) {
+        return if part_idx == 0 {
+            format!("msg_{msg_idx}")
+        } else {
+            format!("msg_{msg_idx}_{part_idx}")
+        };
+    }
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    let mut mix = |bytes: &[u8]| {
+        for &byte in bytes {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(0x0100_0000_01b3);
+        }
+    };
+    mix(&(part_idx as u64).to_le_bytes());
+    for part in text_parts {
+        if let Some(text) = part.get("text").and_then(Value::as_str) {
+            mix(&(text.len() as u64).to_le_bytes());
+            mix(text.as_bytes());
+        }
+    }
     if part_idx == 0 {
-        format!("msg_{msg_idx}")
+        format!("msg_{hash:016x}")
     } else {
-        format!("msg_{msg_idx}_{part_idx}")
+        format!("msg_{hash:016x}_{part_idx}")
     }
 }
 
@@ -192,6 +227,18 @@ pub fn build_request_body(
     system_prompt: &str,
     messages: &[PiMessage],
     tools: &[PiToolSpec],
+) -> Value {
+    build_request_body_with_retention(endpoint, options, system_prompt, messages, tools, true)
+}
+
+#[must_use]
+pub fn build_request_body_with_retention(
+    endpoint: &OpenAiEndpoint,
+    options: OpenAiRequestOptions<'_>,
+    system_prompt: &str,
+    messages: &[PiMessage],
+    tools: &[PiToolSpec],
+    extended_retention: bool,
 ) -> Value {
     let OpenAiRequestOptions {
         model,
@@ -257,12 +304,13 @@ pub fn build_request_body(
                             arguments,
                         } => {
                             if !text_parts.is_empty() {
+                                let id = assistant_message_id(msg_idx, part_idx, &text_parts);
                                 input.push(json!({
                                     "type": "message",
                                     "role": "assistant",
                                     "content": std::mem::take(&mut text_parts),
                                     "status": "completed",
-                                    "id": assistant_message_id(msg_idx, part_idx),
+                                    "id": id,
                                 }));
                                 part_idx += 1;
                             }
@@ -281,12 +329,13 @@ pub fn build_request_body(
                     }
                 }
                 if !text_parts.is_empty() {
+                    let id = assistant_message_id(msg_idx, part_idx, &text_parts);
                     input.push(json!({
                         "type": "message",
                         "role": "assistant",
                         "content": text_parts,
                         "status": "completed",
-                        "id": assistant_message_id(msg_idx, part_idx),
+                        "id": id,
                     }));
                 }
             }
@@ -375,6 +424,16 @@ pub fn build_request_body(
             "prompt_cache_key".to_owned(),
             Value::String(clamp_prompt_cache_key(session_id).to_owned()),
         );
+        if extended_retention
+            && !endpoint.subscription
+            && supports_prompt_cache_retention(model)
+            && !crate::sim::mutated(crate::sim::Mutation::OpenAiRetentionMissing)
+        {
+            body.insert(
+                "prompt_cache_retention".to_owned(),
+                Value::String("24h".to_owned()),
+            );
+        }
     }
     if let Some(effort) = reasoning_effort(model, thinking) {
         let reasoning = if effort == "none" {
@@ -813,6 +872,7 @@ impl StreamAccumulator {
             usage: self.usage,
             stop_reason: self.stop_reason,
             reported_model: self.reported_model,
+            provider: Some(crate::types::ProviderKind::OpenAi),
         })
     }
 }

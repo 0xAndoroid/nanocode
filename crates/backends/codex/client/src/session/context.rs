@@ -623,7 +623,10 @@ pub fn shared_request_prefix(
 ) -> Result<std::sync::Arc<[ResponseItem]>, serde_json::Error> {
     static LAST: nanocode_sync::SwapOption<RequestPrefix> =
         nanocode_sync::SwapOption::const_empty();
-    if let Some(last) = LAST.load().as_deref()
+    let canonicalized = crate::client::responses::tool_schemas_canonicalized();
+    let tools = crate::client::responses::canonicalize_tool_definitions(tools);
+    if canonicalized
+        && let Some(last) = LAST.load().as_deref()
         && *last.cache_lineage == *cache_lineage
         && matches!(
             last.items.get(1),
@@ -642,10 +645,12 @@ pub fn shared_request_prefix(
         tools,
         instructions,
     )?);
-    LAST.store(Some(std::sync::Arc::new(RequestPrefix {
-        cache_lineage: cache_lineage.into(),
-        items: std::sync::Arc::clone(&items),
-    })));
+    if canonicalized {
+        LAST.store(Some(std::sync::Arc::new(RequestPrefix {
+            cache_lineage: cache_lineage.into(),
+            items: std::sync::Arc::clone(&items),
+        })));
+    }
     Ok(items)
 }
 
@@ -654,6 +659,7 @@ fn build_request_prefix(
     tools: Vec<crate::client::ToolDefinition>,
     instructions: &str,
 ) -> Result<[ResponseItem; 2], serde_json::Error> {
+    let tools = crate::client::responses::canonicalize_tool_definitions(tools);
     let prefix_namespace =
         nanocode_platform::Uuid::new_v5(&REQUEST_PREFIX_ID_NAMESPACE, cache_lineage.as_bytes());
     let tools_id = crate::client::ResponseItemId::with_suffix(
@@ -1003,7 +1009,10 @@ fn omitted_before(items: &mut Vec<FunctionOutputContent>) -> usize {
 }
 
 #[must_use]
-pub fn truncated_output(output: &FunctionOutputBody, token_limit: usize) -> Option<FunctionOutputBody> {
+pub fn truncated_output(
+    output: &FunctionOutputBody,
+    token_limit: usize,
+) -> Option<FunctionOutputBody> {
     let mut item = ResponseItem::function_call_output(String::new(), output.clone());
     if !truncate_tool_output(&mut item, token_limit) {
         return None;

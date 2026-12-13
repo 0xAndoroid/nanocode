@@ -1058,22 +1058,28 @@ impl ColdBlock {
     }
 
     fn derived_from(&self, plain: &[u8]) {
-        let _ = self
-            .bash
-            .get_or_init(|| has_bash_bytes(plain));
+        let _ = self.bash.get_or_init(|| has_bash_bytes(plain));
     }
 
     pub(crate) fn may_hold_bash(self: &Arc<Self>) -> bool {
         if let Some(kept) = &self.body {
             return kept.bash;
         }
-        *self.bash.get_or_init(|| {
-            self.with_plain(has_bash_bytes)
-        })
+        *self.bash.get_or_init(|| self.with_plain(has_bash_bytes))
     }
 
-    pub(crate) fn wire_covers_range(&self, start_slot: usize, count: usize, first_msg: u32) -> bool {
-        if self.body.as_ref().and_then(|kept| kept.wire.as_ref()).is_none() {
+    pub(crate) fn wire_covers_range(
+        &self,
+        start_slot: usize,
+        count: usize,
+        first_msg: u32,
+    ) -> bool {
+        if self
+            .body
+            .as_ref()
+            .and_then(|kept| kept.wire.as_ref())
+            .is_none()
+        {
             return false;
         }
         let Some((_, names)) = &self.shared else {
@@ -2393,6 +2399,8 @@ pub struct ClaudeFold {
     rapid: u8,
     #[serde(default, skip_serializing_if = "is_zero")]
     rounds: u8,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    last_requested_at: u64,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     steers: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -2511,6 +2519,10 @@ pub(crate) struct Restored {
     pub(crate) wire_seed: Option<Arc<[u8]>>,
     pub(crate) wire_body: Option<nanocode_sync::SectionBytes>,
     pub(crate) system: Option<Arc<Value>>,
+    pub(crate) cache_one_hour: bool,
+    pub(crate) automatic_cache: bool,
+    pub(crate) requested_at: u64,
+    pub(crate) prefix: Option<Arc<crate::durability::Prefix>>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -2865,6 +2877,7 @@ impl ClaudeFold {
             answered: self.answered.clone(),
             rapid: self.rapid,
             rounds: self.rounds,
+            last_requested_at: self.last_requested_at,
             steers: self.steers.clone(),
             unplaced: self.unplaced.clone(),
             pending: self.pending.clone(),
@@ -3526,11 +3539,8 @@ impl ClaudeFold {
         let mut has_system = false;
         let mut skip = 0usize;
         if let Some(wire_body) = &self.wire_body
-            && let Some((wire_count, ps, hs)) = self.try_append_wire_body_prefix(
-                wire_body,
-                thinking_kept,
-                out,
-            )
+            && let Some((wire_count, ps, hs)) =
+                self.try_append_wire_body_prefix(wire_body, thinking_kept, out)
         {
             prev_system = ps;
             has_system = hs;
@@ -3664,8 +3674,13 @@ impl ClaudeFold {
         thinking_kept: bool,
         out: &mut Vec<u8>,
     ) -> Option<bool> {
-        let (prev_system, has_system) =
-            Self::append_wire_body_bytes_inner(section, expected_messages, true, thinking_kept, out)?;
+        let (prev_system, has_system) = Self::append_wire_body_bytes_inner(
+            section,
+            expected_messages,
+            true,
+            thinking_kept,
+            out,
+        )?;
         (!prev_system).then_some(has_system)
     }
 
@@ -3744,9 +3759,10 @@ impl ClaudeFold {
             }
             let skip_in_chunk = slice_start - first;
             let take_in_chunk = slice_end - slice_start;
-            let frame_at =
-                usize::try_from(u64::from_le_bytes(bytes[base..base + 8].try_into().unwrap()))
-                    .ok()?;
+            let frame_at = usize::try_from(u64::from_le_bytes(
+                bytes[base..base + 8].try_into().unwrap(),
+            ))
+            .ok()?;
             let frame_len =
                 u32::from_le_bytes(bytes[base + 8..base + 12].try_into().unwrap()) as usize;
             let plain_len =
@@ -3805,8 +3821,7 @@ impl ClaudeFold {
                 let mut byte_len = 0usize;
                 for msg in slice_start..slice_end {
                     let at = msg * 4;
-                    let len =
-                        u32::from_le_bytes(tbl.get(at..at + 4)?.try_into().unwrap()) as usize;
+                    let len = u32::from_le_bytes(tbl.get(at..at + 4)?.try_into().unwrap()) as usize;
                     if msg > slice_start {
                         byte_len = byte_len.checked_add(1)?;
                     }
@@ -3819,7 +3834,13 @@ impl ClaudeFold {
             if !thinking_kept && has_thinking_bytes(slice) {
                 return None;
             }
-            if *prev_system || (if partial { has_role_system_bytes(slice) } else { plain_has_system }) {
+            if *prev_system
+                || (if partial {
+                    has_role_system_bytes(slice)
+                } else {
+                    plain_has_system
+                })
+            {
                 if !check_wire_chunk_roles(
                     slice,
                     table?,
@@ -3905,9 +3926,10 @@ impl ClaudeFold {
             let messages =
                 u32::from_le_bytes(bytes[base + 20..base + 24].try_into().unwrap()) as usize;
             let take_in_chunk = messages.min(take_messages - first);
-            let frame_at =
-                usize::try_from(u64::from_le_bytes(bytes[base..base + 8].try_into().unwrap()))
-                    .ok()?;
+            let frame_at = usize::try_from(u64::from_le_bytes(
+                bytes[base..base + 8].try_into().unwrap(),
+            ))
+            .ok()?;
             let frame_len =
                 u32::from_le_bytes(bytes[base + 8..base + 12].try_into().unwrap()) as usize;
             let plain_len =
@@ -3957,7 +3979,8 @@ impl ClaudeFold {
                 let mut cut = 0usize;
                 for msg in first..first + take_in_chunk {
                     let at = msg * 4;
-                    let len = u32::from_le_bytes(table.get(at..at + 4)?.try_into().unwrap()) as usize;
+                    let len =
+                        u32::from_le_bytes(table.get(at..at + 4)?.try_into().unwrap()) as usize;
                     if msg > first {
                         cut = cut.checked_add(1)?;
                     }
@@ -3970,7 +3993,13 @@ impl ClaudeFold {
             if !thinking_kept && has_thinking_bytes(slice) {
                 return None;
             }
-            if prev_system || (if partial { has_role_system_bytes(slice) } else { plain_has_system }) {
+            if prev_system
+                || (if partial {
+                    has_role_system_bytes(slice)
+                } else {
+                    plain_has_system
+                })
+            {
                 if !check_wire_chunk_roles(
                     slice,
                     table?,
@@ -4079,6 +4108,36 @@ impl ClaudeFold {
             answer: self
                 .final_answer()
                 .filter(|_| !crate::sim::mutated(crate::sim::Mutation::FinalAnswerAsked)),
+            cache_one_hour: !crate::sim::mutated(crate::sim::Mutation::FoldedCacheTtlDropped)
+                && self.template.as_ref().is_some_and(|template| {
+                    template
+                        .request
+                        .cache_control
+                        .as_ref()
+                        .and_then(|control| control.ttl)
+                        == Some(crate::CacheTtl::OneHour)
+                }),
+            automatic_cache: self
+                .template
+                .as_ref()
+                .is_some_and(|template| template.request.cache_control.is_some()),
+            requested_at: if crate::sim::mutated(crate::sim::Mutation::FoldedRequestedAtDropped) {
+                0
+            } else {
+                self.last_requested_at
+            },
+            prefix: if crate::sim::mutated(crate::sim::Mutation::FoldedPrefixDropped)
+                || crate::sim::mutated(crate::sim::Mutation::FoldedDateRefreshed)
+            {
+                None
+            } else {
+                self.template.as_ref().map(|template| {
+                    Arc::new(crate::durability::Prefix {
+                        system: template.request.system.clone(),
+                        tools: template.request.tools.clone(),
+                    })
+                })
+            },
         }
     }
 
@@ -4860,7 +4919,11 @@ impl ClaudeFold {
 
     fn decision(&mut self, seq: u64, decision: Decision<&ClaudeDecision>) -> Result<(), FoldError> {
         match decision {
-            Decision::Time { .. } | Decision::Id { .. } | Decision::Host { .. } => Ok(()),
+            Decision::Time { unix_millis } => {
+                self.last_requested_at = unix_millis / 1000;
+                Ok(())
+            }
+            Decision::Id { .. } | Decision::Host { .. } => Ok(()),
             Decision::Route { model } => {
                 let template = self.template.as_mut().ok_or_else(|| {
                     rejected(seq, "a Claude route switch arrived before its template")

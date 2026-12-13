@@ -58,6 +58,7 @@ pub(crate) struct ResponsesHttp {
     layer: Option<std::sync::Arc<dyn layer::Layer>>,
     host: Option<std::sync::Arc<dyn HostTransport>>,
     gateway: Option<std::sync::Arc<super::ResponsesGateway>>,
+    prompt_cache_retention: Option<crate::client::PromptCacheRetention>,
 }
 
 pub(crate) enum ResponsesHttpStream {
@@ -111,6 +112,7 @@ impl ResponsesHttp {
         chat_gateway: Option<std::sync::Arc<super::chat::ChatGateway>>,
         gateway: Option<std::sync::Arc<super::ResponsesGateway>>,
         layer: Option<std::sync::Arc<dyn layer::Layer>>,
+        prompt_cache_retention: Option<crate::client::PromptCacheRetention>,
     ) -> Self {
         Self {
             client,
@@ -119,6 +121,7 @@ impl ResponsesHttp {
             layer,
             host,
             gateway,
+            prompt_cache_retention,
         }
     }
 
@@ -153,6 +156,10 @@ impl ResponsesHttp {
             };
         }
         if super::anthropic::is_anthropic_request(request) {
+            let retention =
+                (!crate::sim::mutated(crate::sim::Mutation::PromptCacheRetentionDropped))
+                    .then_some(self.prompt_cache_retention)
+                    .flatten();
             return match self.host.as_deref() {
                 Some(host) => {
                     super::anthropic::send_host(
@@ -162,6 +169,7 @@ impl ResponsesHttp {
                         session_id,
                         thread_id,
                         request,
+                        retention,
                     )
                     .await
                 }
@@ -173,6 +181,7 @@ impl ResponsesHttp {
                         auth,
                         session_id,
                         request,
+                        retention,
                     )
                     .await
                 }
@@ -641,11 +650,13 @@ impl ResponsesHttp {
         host: Option<std::sync::Arc<dyn HostTransport>>,
         chat_gateway: Option<std::sync::Arc<super::chat::ChatGateway>>,
         gateway: Option<std::sync::Arc<super::ResponsesGateway>>,
+        prompt_cache_retention: Option<crate::client::PromptCacheRetention>,
     ) -> Self {
         Self {
             chat_gateway,
             host,
             gateway,
+            prompt_cache_retention,
         }
     }
 
@@ -679,6 +690,10 @@ impl ResponsesHttp {
                 .host
                 .as_deref()
                 .ok_or(ResponsesError::HostUnavailable)?;
+            let retention =
+                (!crate::sim::mutated(crate::sim::Mutation::PromptCacheRetentionDropped))
+                    .then_some(self.prompt_cache_retention)
+                    .flatten();
             return super::anthropic::send_host(
                 host,
                 api_base_url,
@@ -686,6 +701,7 @@ impl ResponsesHttp {
                 session_id,
                 thread_id,
                 request,
+                retention,
             )
             .await;
         }

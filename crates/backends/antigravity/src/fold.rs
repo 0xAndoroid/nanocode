@@ -9,6 +9,14 @@ use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use std::collections::{BTreeMap, BTreeSet};
 
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub struct PinnedTemplate {
+    pub system: String,
+    pub declarations: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clearing: Option<(u32, u64)>,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AntigravityDecision {
@@ -41,6 +49,7 @@ pub enum AntigravityDecision {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         after: Vec<Content>,
     },
+    Template(PinnedTemplate),
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -106,6 +115,8 @@ pub struct AntigravityFold {
     compacting: Option<Compaction>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     instruction_revision: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    template: Option<PinnedTemplate>,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize)]
@@ -391,6 +402,10 @@ impl DurableFold for AntigravityFold {
 impl AntigravityFold {
     pub(crate) fn contents(&self) -> &[Content] {
         &self.contents
+    }
+
+    pub(crate) const fn template(&self) -> Option<&PinnedTemplate> {
+        self.template.as_ref()
     }
 
     pub(crate) const fn ready(&self) -> bool {
@@ -962,6 +977,10 @@ impl AntigravityFold {
                     return Err(rejected(seq, "an antigravity compaction began twice"));
                 }
                 self.compacting = Some(compaction.clone());
+                Ok(())
+            }
+            AntigravityDecision::Template(pinned) => {
+                self.template = Some(pinned.clone());
                 Ok(())
             }
         }

@@ -30,7 +30,6 @@ pub(super) fn result_tokens(block: &ContentBlock) -> Option<u64> {
 }
 
 pub(crate) fn text_result_tokens(text: &str) -> Option<u64> {
-    (text.len() >= MIN_CLEARABLE_CHARS * 4
-        || text.chars().nth(MIN_CLEARABLE_CHARS - 1).is_some())
-    .then(|| super::estimate_text_tokens(text))
+    (text.len() >= MIN_CLEARABLE_CHARS * 4 || text.chars().nth(MIN_CLEARABLE_CHARS - 1).is_some())
+        .then(|| super::estimate_text_tokens(text))
 }

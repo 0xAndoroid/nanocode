@@ -1,9 +1,9 @@
+use crate::durability_rt::EncodedPayload;
 use crate::{
     ClaudeError, ContentBlock, Encoded, Message, MessageDigests, MessageLayout, MessageView,
     OutputConfig, PlannedMessage, Role, Splice, ToolResultContent, WireMessage, WireStamp,
 };
 use memchr::memmem::Finder;
-use crate::durability_rt::EncodedPayload;
 use nanocode_sync::{SharedStr, SwapOption};
 use nanocode_sys::TipVec;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -518,14 +518,7 @@ const fn scan_hash2(a: u8, b: u8) -> usize {
 
 const fn build_scan_shift() -> [u8; 2048] {
     let prefixes: [&[u8; 5]; 8] = [
-        b"<syst",
-        b"image",
-        b"docum",
-        b"think",
-        b"compa",
-        b"tool_",
-        b"ToolS",
-        b"This ",
+        b"<syst", b"image", b"docum", b"think", b"compa", b"tool_", b"ToolS", b"This ",
     ];
     let mut table = [4_u8; 2048];
     let mut p = 0;
@@ -644,8 +637,7 @@ fn scan_check_at(
             }
         }
         (b's', b' ') => {
-            if *raw & (1 << 13) == 0
-                && bytes[at..].starts_with(super::COMPACT_CONTINUED.as_bytes())
+            if *raw & (1 << 13) == 0 && bytes[at..].starts_with(super::COMPACT_CONTINUED.as_bytes())
             {
                 *raw |= 1 << 13;
                 *escaped |= 1 << 13;
@@ -658,14 +650,7 @@ fn scan_check_at(
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 const fn teddy_luts() -> ([[u8; 16]; 3], [[u8; 16]; 3]) {
     let suffixes: [&[u8; 3]; 8] = [
-        b"yst",
-        b"age",
-        b"cum",
-        b"ink",
-        b"mpa",
-        b"ol_",
-        b"olS",
-        b"is ",
+        b"yst", b"age", b"cum", b"ink", b"mpa", b"ol_", b"olS", b"is ",
     ];
     let mut lo = [[0_u8; 16]; 3];
     let mut hi = [[0_u8; 16]; 3];
@@ -724,8 +709,12 @@ pub(crate) fn scan(json: &str) -> Scan {
         let (chunks, _) = bytes[4..].as_chunks::<16>();
         for (idx, chunk) in chunks.iter().enumerate() {
             let v2 = load_v128(chunk);
-            let v1 = i8x16_shuffle::<15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30>(prev, v2);
-            let v0 = i8x16_shuffle::<14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29>(prev, v2);
+            let v1 = i8x16_shuffle::<15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30>(
+                prev, v2,
+            );
+            let v0 = i8x16_shuffle::<14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29>(
+                prev, v2,
+            );
             prev = v2;
 
             let m2 = v128_and(
@@ -749,7 +738,13 @@ pub(crate) fn scan(json: &str) -> Scan {
                     while mask != 0 {
                         let lane = mask.trailing_zeros() as usize;
                         mask &= mask - 1;
-                        scan_check_at(bytes, base + lane, &mut raw, &mut escaped, &mut resident_doc);
+                        scan_check_at(
+                            bytes,
+                            base + lane,
+                            &mut raw,
+                            &mut escaped,
+                            &mut resident_doc,
+                        );
                     }
                 }
             }
@@ -964,8 +959,6 @@ impl ColdSlot {
         self.block.may_hold_bash()
     }
 }
-
-
 
 fn resident(json: &str) -> bool {
     scan(json).resident
@@ -3725,11 +3718,36 @@ pub(super) fn media_placeholders(messages: &mut [HistoryMessage]) {
     }
 }
 
+fn is_mid_turn_synthetic_user(message: &HistoryMessage) -> bool {
+    let view = message.view();
+    !view.content.is_empty()
+        && view.content.iter().all(|block| match block {
+            ContentBlock::Text { text, .. } => {
+                (text.starts_with(super::DEVELOPER_NOTICE_OPEN)
+                    && text.ends_with(super::DEVELOPER_NOTICE_CLOSE))
+                    || text == super::REFUSAL_CONTINUATION
+                    || text == super::OUTPUT_LIMIT_CONTINUATION
+                    || text == super::THINKING_ONLY_OUTPUT_LIMIT_CONTINUATION
+            }
+            _ => false,
+        })
+}
+
 pub(super) fn strip_closed_thinking(messages: &mut History) {
-    let Some(open) = messages.iter().rposition(|message| {
+    let old_heuristic = |message: &HistoryMessage| {
         message.role() == Role::User
             && message.any_block(|block| !matches!(block, ContentBlock::ToolResult { .. }))
-    }) else {
+    };
+    let open = if crate::sim::mutated(crate::sim::Mutation::TurnThinkingStrippedByMidTurnUser) {
+        messages.iter().rposition(old_heuristic)
+    } else {
+        messages
+            .iter()
+            .rposition(|message| message.user_turn_start() && !is_mid_turn_synthetic_user(message))
+            .or_else(|| messages.iter().rposition(HistoryMessage::user_turn_start))
+            .or_else(|| messages.iter().rposition(old_heuristic))
+    };
+    let Some(open) = open else {
         return;
     };
     strip_thinking_before(messages, open);

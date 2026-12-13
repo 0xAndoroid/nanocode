@@ -568,7 +568,16 @@ fn kept_system(lane: &Lane, resumed_from: usize) -> Result<(), String> {
             .get(at)
             .ok_or("Claude sent no request on one side of the resume")?;
         serde_json::from_str::<Value>(body)
-            .map(|body| body["system"].to_string())
+            .map(|mut body| {
+                if let Some(blocks) = body["system"].as_array_mut() {
+                    for block in blocks {
+                        if let Some(obj) = block.as_object_mut() {
+                            obj.remove("cache_control");
+                        }
+                    }
+                }
+                body["system"].to_string()
+            })
             .map_err(|error| format!("a Claude request body is not JSON: {error}"))
     };
     let before = system(

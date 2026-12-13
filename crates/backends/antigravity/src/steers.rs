@@ -110,12 +110,7 @@ pub(crate) async fn accept(
             continue;
         }
         owner
-            .accept_steer_at(
-                operation_id.to_owned(),
-                0,
-                prompt,
-                Some(message_id.clone()),
-            )
+            .accept_steer_at(operation_id.to_owned(), 0, prompt, Some(message_id.clone()))
             .await
             .map_err(agent_error)?;
     }

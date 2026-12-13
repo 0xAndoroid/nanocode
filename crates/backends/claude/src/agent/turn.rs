@@ -63,7 +63,9 @@ pub(super) fn call_tool<'a>(
         };
         let mut stopped = false;
         if recovered.is_none() {
-            state.fact_intent(cursor.operation.as_deref(), id, cell).await?;
+            state
+                .fact_intent(cursor.operation.as_deref(), id, cell)
+                .await?;
         }
         let outcome = if let Some(reply) = recovered {
             Ok(reply)
@@ -171,10 +173,11 @@ pub(super) fn call_tool<'a>(
             is_error = settled_error.unwrap_or(false);
         }
         let tool_duration_ns = u64::try_from(nanocode_platform::elapsed(began).as_nanos()).ok();
-        images::prepare_tool_images(
+        images::prepare_tool_images_tracking(
             &mut content,
             crate::prompt::ImageResolution::of(&cursor.template.model),
             &state.images,
+            Some(&state.blob_sizes),
         )
         .await?;
         let structured_result = structured_result.filter(|value| {
@@ -433,6 +436,7 @@ pub(super) fn summarize_locked<'a>(
         let retained_count = retained.len();
         let tools = cursor.template.tools.clone();
         let mut template = cursor.template.clone();
+        let mut inline_effort_low = false;
         if matches!(mode, CompactionMode::ContextRecovery) {
             template.effort_updates = false;
             match recovery_thinking(&template.model) {
@@ -459,17 +463,23 @@ pub(super) fn summarize_locked<'a>(
                 }
             }
         } else if matches!(mode, CompactionMode::Automatic) {
-            template.effort_updates = false;
-            if let Some(output_config) = &mut template.output_config {
-                output_config.effort = Some(crate::Effort::Low);
-            } else if !matches!(
-                recovery_thinking(&template.model),
-                RecoveryThinking::Disabled
-            ) {
-                template.output_config = Some(crate::OutputConfig {
-                    effort: Some(crate::Effort::Low),
-                    format: None,
-                });
+            if template.effort_updates
+                && !crate::sim::mutated(crate::sim::Mutation::CompactionDropsEffortUpdates)
+            {
+                inline_effort_low = true;
+            } else {
+                template.effort_updates = false;
+                if let Some(output_config) = &mut template.output_config {
+                    output_config.effort = Some(crate::Effort::Low);
+                } else if !matches!(
+                    recovery_thinking(&template.model),
+                    RecoveryThinking::Disabled
+                ) {
+                    template.output_config = Some(crate::OutputConfig {
+                        effort: Some(crate::Effort::Low),
+                        format: None,
+                    });
+                }
             }
         }
         let served = if matches!(mode, CompactionMode::ContextRecovery)
@@ -515,7 +525,14 @@ pub(super) fn summarize_locked<'a>(
                 (response, kept, String::new(), summary)
             }
             None => {
-                history::media_placeholders(&mut messages);
+                if matches!(mode, CompactionMode::ContextRecovery)
+                    || crate::sim::mutated(crate::sim::Mutation::CompactionRewritesCachedMedia)
+                {
+                    history::media_placeholders(&mut messages);
+                }
+                if inline_effort_low {
+                    messages.push(Message::effort(crate::Effort::Low).into());
+                }
                 messages.push(Message::text(Role::User, COMPACTION_INSTRUCTIONS).into());
                 let forced = format!("{step}-text");
                 let mut response = None;
@@ -686,8 +703,11 @@ pub(super) fn summarize_locked<'a>(
             )
             .await?;
 
-        context.active_context_tokens =
-            packed_tokens(cursor.template.system.as_ref(), &tools, &context.packed_messages());
+        context.active_context_tokens = packed_tokens(
+            cursor.template.system.as_ref(),
+            &tools,
+            &context.packed_messages(),
+        );
         context.auto_compaction_suppressed = true;
         let outcome = state
             .lifecycle(

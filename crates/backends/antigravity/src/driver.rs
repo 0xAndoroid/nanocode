@@ -48,6 +48,8 @@ pub struct Config {
     pub steer_preempts_model: bool,
     pub tool_result_clearing: Option<(u32, u64)>,
     pub images: nanocode_tool_host::image::ImageHistory,
+    pub pinned_template: crate::fold::PinnedTemplate,
+    pub pending_system_notice: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
@@ -137,6 +139,7 @@ pub(crate) struct Inner {
     pub(crate) life: AtomicU8,
     pub(crate) noticed: AtomicBool,
     pub(crate) notices: Atom<Vec<String>>,
+    pub(crate) pending_system_notice: Atom<Option<String>>,
     pub(crate) initialized: AtomicBool,
     pub(crate) pages: nanocode_sync::Slot<crate::pages::Pages>,
     pub(crate) auto_compact: Atom<Option<u64>>,
@@ -451,6 +454,7 @@ impl Driver {
         });
         let profile = config.profile.clone();
         let thinking = config.thinking;
+        let pending_system_notice = config.pending_system_notice.clone();
         let fresh = State {
             transcript: config.logs.is_some().then(Vec::new),
             ..State::default()
@@ -466,6 +470,7 @@ impl Driver {
                 jobs,
                 steer_jobs,
                 life: AtomicU8::new(OPEN),
+                pending_system_notice: Atom::new(pending_system_notice),
                 noticed: AtomicBool::new(false),
                 notices: Atom::default(),
                 initialized: AtomicBool::new(false),

@@ -125,15 +125,18 @@ struct PrefixDigest {
 
 fn prefix_digest(model: Model, tools: &[ToolDefinition], instructions: &str) -> Result<Arc<str>> {
     static LAST: SwapOption<PrefixDigest> = SwapOption::const_empty();
+    let canonicalized = crate::client::responses::tool_schemas_canonicalized();
+    let tools = crate::client::responses::canonicalize_tool_definitions(tools.to_vec());
     let instructions_digest = Sha256::digest(instructions.as_bytes());
-    if let Some(last) = LAST.load().as_deref()
+    if canonicalized
+        && let Some(last) = LAST.load().as_deref()
         && last.model == model
         && last.instructions == instructions_digest
         && last.tools == tools
     {
         return Ok(Arc::clone(&last.hex));
     }
-    let encoded = serde_json::to_vec(&(model.as_str(), tools, instructions))
+    let encoded = serde_json::to_vec(&(model.as_str(), &tools, instructions))
         .map_err(NanocodeError::SerializePromptPrefix)?;
     let digest = Sha256::digest(&encoded);
     let hex: Arc<str> = digest[..16]
@@ -141,12 +144,14 @@ fn prefix_digest(model: Model, tools: &[ToolDefinition], instructions: &str) -> 
         .map(|byte| format!("{byte:02x}"))
         .collect::<String>()
         .into();
-    LAST.store(Some(Arc::new(PrefixDigest {
-        model,
-        tools: tools.to_vec(),
-        instructions: instructions_digest,
-        hex: Arc::clone(&hex),
-    })));
+    if canonicalized {
+        LAST.store(Some(Arc::new(PrefixDigest {
+            model,
+            tools,
+            instructions: instructions_digest,
+            hex: Arc::clone(&hex),
+        })));
+    }
     Ok(hex)
 }
 

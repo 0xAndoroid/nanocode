@@ -50,11 +50,11 @@ impl ModelSessionState {
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
-pub(super) struct ContinuationPolicy {
-    pub(super) model: Model,
-    pub(super) thinking: Thinking,
-    pub(super) service_tier: ServiceTier,
-    pub(super) reasoning_effort_updates: bool,
+pub(crate) struct ContinuationPolicy {
+    pub(crate) model: Model,
+    pub(crate) thinking: Thinking,
+    pub(crate) service_tier: ServiceTier,
+    pub(crate) reasoning_effort_updates: bool,
 }
 
 #[derive(Clone)]
@@ -95,6 +95,8 @@ impl ConversationState {
         mut canonical_context: ResponseItem,
         history: Vec<ResponseItem>,
         loaded: Option<ResponseHistory>,
+        continuation: Option<(&str, usize)>,
+        continuation_policy: Option<ContinuationPolicy>,
     ) -> Result<Self> {
         if !canonical_context.is_user_message() {
             return Err(NanocodeError::InvalidCheckpoint(
@@ -102,21 +104,36 @@ impl ConversationState {
             ));
         }
         assign_missing_response_item_id(&mut canonical_context);
-        let managed = ManagedSessionState::resume_loaded(history, loaded)
-            .map_err(|error| NanocodeError::InvalidCheckpoint(error.to_string()))?;
+        let restore_after_images =
+            crate::sim::mutated(crate::sim::Mutation::ContinuationRestoredAfterImageRewrite);
+        let initial_continuation = (!restore_after_images).then_some(continuation).flatten();
+        let managed = ManagedSessionState::resume_loaded_with_continuation(
+            history,
+            loaded,
+            initial_continuation,
+        )
+        .map_err(|error| NanocodeError::InvalidCheckpoint(error.to_string()))?;
         let mut state = Self {
             canonical_context: Arc::new(canonical_context),
             managed,
-            continuation_policy: None,
+            continuation_policy,
             reasoning: Default::default(),
         };
         state.prepare_replay_images();
+        if restore_after_images && let Some((previous_response_id, delta_start)) = continuation {
+            state
+                .managed
+                .resume_continuation(previous_response_id, delta_start)
+                .map_err(|error| NanocodeError::InvalidCheckpoint(error.to_string()))?;
+        }
         Ok(state)
     }
 
     pub(super) fn resume_history(
         mut canonical_context: ResponseItem,
         loaded: ResponseHistory,
+        continuation: Option<(&str, usize)>,
+        continuation_policy: Option<ContinuationPolicy>,
     ) -> Result<Self> {
         if !canonical_context.is_user_message() {
             return Err(NanocodeError::InvalidCheckpoint(
@@ -124,15 +141,25 @@ impl ConversationState {
             ));
         }
         assign_missing_response_item_id(&mut canonical_context);
-        let managed = ManagedSessionState::resume_history(loaded)
-            .map_err(|error| NanocodeError::InvalidCheckpoint(error.to_string()))?;
+        let restore_after_images =
+            crate::sim::mutated(crate::sim::Mutation::ContinuationRestoredAfterImageRewrite);
+        let initial_continuation = (!restore_after_images).then_some(continuation).flatten();
+        let managed =
+            ManagedSessionState::resume_history_with_continuation(loaded, initial_continuation)
+                .map_err(|error| NanocodeError::InvalidCheckpoint(error.to_string()))?;
         let mut state = Self {
             canonical_context: Arc::new(canonical_context),
             managed,
-            continuation_policy: None,
+            continuation_policy,
             reasoning: Default::default(),
         };
         state.prepare_replay_images();
+        if restore_after_images && let Some((previous_response_id, delta_start)) = continuation {
+            state
+                .managed
+                .resume_continuation(previous_response_id, delta_start)
+                .map_err(|error| NanocodeError::InvalidCheckpoint(error.to_string()))?;
+        }
         Ok(state)
     }
 

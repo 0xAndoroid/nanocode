@@ -20,7 +20,8 @@ fn emit_model_call_completed(
     tool_results: &[String],
 ) {
     let Some(events) = events else { return };
-    let duration_ns = u64::try_from(nanocode_platform::elapsed(started).as_nanos()).unwrap_or(u64::MAX);
+    let duration_ns =
+        u64::try_from(nanocode_platform::elapsed(started).as_nanos()).unwrap_or(u64::MAX);
     timing.total_ns = duration_ns;
     telemetry::record_model_response(
         &nanocode_trace::Span::current(),
@@ -109,9 +110,8 @@ fn process_stream_event(
         Some(Err(error)) => return Some(Err(error)),
         None => return Some(Err(ClaudeError::IncompleteStream)),
     };
-    let elapsed_ns = || {
-        u64::try_from(nanocode_platform::elapsed(started).as_nanos()).unwrap_or(u64::MAX)
-    };
+    let elapsed_ns =
+        || u64::try_from(nanocode_platform::elapsed(started).as_nanos()).unwrap_or(u64::MAX);
     pipeline.event_count = pipeline.event_count.saturating_add(1);
     if first_event.is_none() {
         *first_event = Some(elapsed_ns());
@@ -210,9 +210,10 @@ fn process_stream_event(
         Ok(true) => {
             *response_completed_ns = Some(elapsed_ns());
             let collect_started = nanocode_platform::now();
-            let collected = accumulator
-                .take()
-                .map_or(Err(ClaudeError::IncompleteStream), MessageAccumulator::finish);
+            let collected = accumulator.take().map_or(
+                Err(ClaudeError::IncompleteStream),
+                MessageAccumulator::finish,
+            );
             pipeline.collect_ns = telemetry::elapsed_ns(collect_started);
             Some(collected)
         }
@@ -260,10 +261,18 @@ pub(super) fn request_response<'a>(
                 tool_results,
             );
         };
+        let cache_key = if crate::sim::mutated(crate::sim::Mutation::OpenAiForkChangesCacheKey)
+            || state.conversation_id.is_empty()
+        {
+            state.session_id.as_str()
+        } else {
+            state.conversation_id.as_str()
+        };
         let client = state
             .client
             .restore_wire_profile(context.wire_profile)
-            .for_session(&state.session_id);
+            .for_session(&state.session_id)
+            .with_prompt_cache_key(cache_key);
         let mut request = context
             .template
             .cloned()
@@ -294,7 +303,9 @@ pub(super) fn request_response<'a>(
                 request.cache_control.as_ref(),
             )
             .await?;
+        images::hydrate_blob_sizes(&state.images, &cleared.sent, &state.blob_sizes).await?;
         let render = state.render(
+            &request.model,
             context
                 .wire_profile
                 .map_or_else(|| client.wire_profile(), crate::FrozenWireProfile::view),
@@ -757,6 +768,7 @@ pub(super) fn request_response<'a>(
                     if let Some(reach) = keep_reach
                         && events.is_some()
                         && request.cache_control.is_some()
+                        && !crate::openai_responses::is_openai_model(&request.model)
                         && turn.is_none()
                     {
                         state.keep(keep::KeptRequest {
@@ -1038,6 +1050,7 @@ impl RenderPolicy {
             images: request_images(&self.model, self.context_window_tokens),
             cache,
             profile,
+            blob_sizes: None,
         }
     }
 }
@@ -1079,14 +1092,16 @@ pub(super) struct Render<'a> {
     images: ImageWindow,
     cache: &'a crate::WireCache,
     profile: crate::WireProfile<'a>,
+    blob_sizes: Option<&'a Atom<HashMap<String, usize>>>,
 }
 
 impl State {
-    pub(super) fn render<'a>(&'a self, profile: crate::WireProfile<'a>) -> Render<'a> {
+    pub(super) fn render<'a>(&'a self, model: &str, profile: crate::WireProfile<'a>) -> Render<'a> {
         Render {
-            images: request_images(&self.model, self.context_window_tokens),
+            images: request_images(model, self.context_window_tokens),
             cache: &self.wire_cache,
             profile,
+            blob_sizes: Some(&self.blob_sizes),
         }
     }
 }
@@ -1100,8 +1115,13 @@ impl Render<'_> {
     ) -> Result<(WireScratch, crate::PreparedWire, bool)> {
         let openai = crate::openai_responses::is_openai_model(&request.model);
         let subscription = self.profile.uses_subscription() && !openai;
-        let (sent, kept, total, evicted) =
-            images::evict_images_cached(self.images, cleared.sent, Some(self.cache));
+        let sizes = self.blob_sizes.map(|sizes| sizes.read(Clone::clone));
+        let (sent, kept, total, evicted) = images::evict_images_cached_with(
+            self.images,
+            cleared.sent,
+            Some(self.cache),
+            sizes.as_ref(),
+        );
         cleared.sent = sent;
         if evicted > 0 {
             cleared.mark_dirty();

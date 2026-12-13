@@ -5,6 +5,15 @@ use std::sync::atomic::{AtomicU8, Ordering};
 pub enum Mutation {
     None,
     CancelAdmissionCorruptsState,
+    ResumeRebuildsPrefix,
+    GoogleAliasStripsThoughtSignature,
+    ResumeDropsOneHourCache,
+    SubagentPromotesOneHourCache,
+    OpenAiRetentionMissing,
+    OpenAiAssistantIdShifts,
+    ToolOrderShuffled,
+    ResumeDropsThinking,
+    ResumeDropsDeveloperMessage,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);

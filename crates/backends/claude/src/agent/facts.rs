@@ -732,7 +732,14 @@ impl State {
                 replayed,
             }),
         };
-        facts.commit(fact).await.map(drop)
+        facts.commit(fact).await?;
+        if !replayed {
+            let time = Fact::Decision(crate::durability_rt::facts::Decision::Time {
+                unix_millis: nanocode_platform::unix_millis(),
+            });
+            facts.commit(time).await?;
+        }
+        Ok(())
     }
 
     pub(super) async fn fact_route(&self, model: &str) -> Result<()> {

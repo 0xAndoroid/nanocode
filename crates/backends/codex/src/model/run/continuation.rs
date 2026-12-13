@@ -38,6 +38,31 @@ struct CurrentExecution {
     context_window_tokens: u64,
     force_compaction: bool,
     tool_call_indices: std::collections::BTreeMap<Box<str>, u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    previous_response_id: Option<String>,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    delta_start: usize,
+}
+
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde skip_serializing_if passes field references"
+)]
+const fn is_zero(value: &usize) -> bool {
+    *value == 0
+}
+
+fn prefix_has_code_mode_tools(prefix: &[ResponseItem]) -> bool {
+    prefix.iter().any(|item| match item {
+        ResponseItem::AdditionalTools { tools, .. } => tools.iter().any(|tool| {
+            matches!(
+                tool,
+                ToolDefinition::Custom { name, .. } | ToolDefinition::Function { name, .. }
+                    if name.as_ref() == "exec"
+            )
+        }),
+        _ => false,
+    })
 }
 
 mod stored_stats {
@@ -148,35 +173,67 @@ impl ModelRun {
         saved.reasoning.validate(&history)?;
         let mut session = self.empty_session(Some(&saved.workspace))?;
         session.validate_workspace(requested_workspace)?;
+        let restored_model = saved
+            .model
+            .parse::<crate::Model>()
+            .map_err(NanocodeError::InvalidExecutionPolicy)?;
+        let mut prefix_changed = false;
+        let mut history_changed = false;
         let (history, prefix) = if session.tools.is_code_only() {
             let mut history = history;
-            clear_code_only_schemas(&mut history);
+            history_changed = clear_code_only_schemas(&mut history);
 
             let mut prefix = prefix;
-
-            let tools_at = prefix
-                .iter()
-                .position(|item| matches!(item, ResponseItem::AdditionalTools { .. }))
-                .unwrap_or(prefix.len());
-            prefix.retain(|item| !matches!(item, ResponseItem::AdditionalTools { .. }));
-            clear_code_only_schemas(&mut prefix);
-            let current_tools = session
-                .factory
-                .profile()
-                .prefix()
-                .iter()
-                .filter(|item| matches!(item, ResponseItem::AdditionalTools { .. }))
-                .cloned()
-                .collect::<Vec<_>>();
-            prefix.splice(tools_at..tools_at, current_tools);
+            let preserve_saved_tools =
+                !crate::sim::mutated(crate::sim::Mutation::LegacyRestoreSplicesLiveTools)
+                    && prefix_has_code_mode_tools(&prefix);
+            if !preserve_saved_tools {
+                let tools_at = prefix
+                    .iter()
+                    .position(|item| matches!(item, ResponseItem::AdditionalTools { .. }))
+                    .unwrap_or(prefix.len());
+                prefix.retain(|item| !matches!(item, ResponseItem::AdditionalTools { .. }));
+                clear_code_only_schemas(&mut prefix);
+                let current_tools =
+                    if crate::sim::mutated(crate::sim::Mutation::LegacyRestoreSplicesLiveTools) {
+                        session
+                            .factory
+                            .profile()
+                            .prefix()
+                            .iter()
+                            .filter(|item| matches!(item, ResponseItem::AdditionalTools { .. }))
+                            .cloned()
+                            .collect::<Vec<_>>()
+                    } else {
+                        let tool_specs = model_tools(
+                            &session.tools,
+                            &self.config,
+                            restored_model,
+                            &self.provider_session_id,
+                        );
+                        request_profile(
+                            &self.provider_session_id,
+                            &saved.prompt_cache_key,
+                            tool_specs,
+                            &self.config.base_system_prompt(),
+                            restored_model,
+                            self.config.lean_custom_tool_arguments,
+                            self.config.headless_tuning(),
+                        )?
+                        .shared_prefix()
+                        .iter()
+                        .filter(|item| matches!(item, ResponseItem::AdditionalTools { .. }))
+                        .cloned()
+                        .collect::<Vec<_>>()
+                    };
+                prefix.splice(tools_at..tools_at, current_tools);
+                prefix_changed = true;
+            }
             (history, prefix)
         } else {
             (history, prefix)
         };
-        self.model = saved
-            .model
-            .parse::<crate::Model>()
-            .map_err(NanocodeError::InvalidExecutionPolicy)?;
+        self.model = restored_model;
         self.thinking = saved.effort;
         self.service_tier = saved.service_tier;
         let config = Arc::make_mut(&mut self.config);
@@ -202,10 +259,25 @@ impl ModelRun {
                 saved.store_responses,
             )
             .for_logical_turn(logical_turn);
+        let restored_continuation =
+            (!prefix_changed && !history_changed && self.config.store_responses)
+                .then(|| {
+                    saved
+                        .previous_response_id
+                        .as_deref()
+                        .map(|id| (id, saved.delta_start))
+                })
+                .flatten();
         session.conversation = if history.is_empty() && saved.phase == ExecutionPhase::Compact {
             ConversationState::empty(saved.canonical_context)
         } else {
-            ConversationState::resume(saved.canonical_context, history, None)?
+            ConversationState::resume(
+                saved.canonical_context,
+                history,
+                None,
+                restored_continuation,
+                Some(self.continuation_policy()),
+            )?
         };
         session
             .conversation
@@ -220,8 +292,18 @@ impl ModelRun {
         session
             .conversation
             .prepare_request_policy(self.continuation_policy());
-
-        session.conversation.reset_for_full_request();
+        if restored_continuation.is_none() {
+            session.conversation.reset_for_full_request();
+        }
+        session.preserve_inherited_delta =
+            !crate::sim::mutated(crate::sim::Mutation::ResumedDeltaCleared)
+                && session
+                    .conversation
+                    .managed
+                    .previous_response_id()
+                    .is_some()
+                && session.conversation.managed.delta_start()
+                    < session.conversation.managed.history().len();
         session.context = ContextState::new(
             self.context_source
                 .project_instructions(&saved.workspace)
@@ -348,6 +430,12 @@ impl ModelRun {
             context_window_tokens: self.config.context_window_tokens,
             force_compaction: self.force_compaction,
             tool_call_indices: self.tool_call_indices.clone(),
+            previous_response_id: session
+                .conversation
+                .managed
+                .previous_response_id()
+                .map(str::to_owned),
+            delta_start: session.conversation.managed.delta_start(),
         };
         if phase == ExecutionPhase::PrepareTurn && next_step.is_none() {
             steps

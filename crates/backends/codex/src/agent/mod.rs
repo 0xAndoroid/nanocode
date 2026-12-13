@@ -176,7 +176,7 @@ pub(crate) use context_source::ContextSource;
 
 use context_source::ContextSourceConfig;
 
-use driver::{AgentDriver, AgentOrigin, BranchSpawner, DriverShutdown};
+use driver::{AgentDriver, AgentOrigin, BranchSpawner, DriverShutdown, PromptCacheKeyMode};
 
 use execution::{Execution, ExecutionConfig};
 

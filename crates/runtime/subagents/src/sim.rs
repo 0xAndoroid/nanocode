@@ -67,10 +67,11 @@ pub enum Mutation {
     WaitReadsOmittedCarrier,
     WaitDropsUnread,
     FactsCompactionReadAsModelOut,
+    SubagentIdBeforePreamble,
 }
 
 impl Mutation {
-    pub const ALL: [Self; 64] = [
+    pub const ALL: [Self; 65] = [
         Self::None,
         Self::WaitRepeatsIds,
         Self::WaitRepeatsUnread,
@@ -135,6 +136,7 @@ impl Mutation {
         Self::WaitReadsOmittedCarrier,
         Self::WaitDropsUnread,
         Self::FactsCompactionReadAsModelOut,
+        Self::SubagentIdBeforePreamble,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -203,6 +205,7 @@ impl Mutation {
             Self::WaitReadsOmittedCarrier => "subagents_wait_reads_omitted_carrier",
             Self::WaitDropsUnread => "subagents_wait_drops_unread",
             Self::FactsCompactionReadAsModelOut => "subagents_facts_compaction_read_as_model_out",
+            Self::SubagentIdBeforePreamble => "subagents_id_before_preamble",
         }
     }
 }

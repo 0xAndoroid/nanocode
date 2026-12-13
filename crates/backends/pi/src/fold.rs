@@ -1,6 +1,21 @@
-use crate::durability::{FAMILY, decode_messages};
-use crate::types::{PiContent, PiMessage, PiModelResponse, PiToolCall};
+use crate::durability::{FAMILY, PiCheckpointPayload, decode_messages, parse_thinking};
+use crate::types::{PiContent, PiMessage, PiModelResponse, PiToolCall, ProviderKind};
+use nanocode_agent_core::Thinking;
 use nanocode_durability::facts::{Decision, DurableFold, Fact, FoldError, Seen};
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PiPinnedTemplate {
+    #[serde(default)]
+    pub system_prompt: String,
+    #[serde(default)]
+    pub tools: Vec<crate::types::PiToolSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<ProviderKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_cache_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub date: Option<String>,
+}
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeSet;
@@ -8,7 +23,7 @@ use std::collections::BTreeSet;
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PiDecision {
-    Template {},
+    Template(PiPinnedTemplate),
     TurnStarted {
         request_id: String,
         prompt: Vec<PiContent>,
@@ -28,6 +43,13 @@ pub enum PiDecision {
     TurnFinished {
         request_id: String,
     },
+    CacheState {
+        cache_one_hour: bool,
+        last_request_unix_ms: u64,
+    },
+    Settings {
+        thinking: Thinking,
+    },
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -46,6 +68,18 @@ pub struct PiFold {
     has_template: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     compacting: Option<Option<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub template: Option<PiPinnedTemplate>,
+    #[serde(default)]
+    pub cache_one_hour: bool,
+    #[serde(default)]
+    pub last_request_unix_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking: Option<Thinking>,
+    #[serde(default)]
+    pub last_input_tokens: u64,
+    #[serde(default)]
+    pub last_est_tokens: u64,
 }
 
 impl PiFold {
@@ -132,10 +166,21 @@ impl DurableFold for PiFold {
                 self.messages = decode_messages(&value);
                 self.active_turn = None;
                 self.answered_calls.clear();
+                if let Ok(payload) = serde_json::from_value::<PiCheckpointPayload>(value) {
+                    self.template = payload.template;
+                    self.cache_one_hour = payload.cache_one_hour;
+                    self.last_request_unix_ms = payload.last_request_unix_ms;
+                    self.thinking = parse_thinking(&payload.thinking);
+                    self.last_input_tokens = payload.last_input_tokens;
+                    self.last_est_tokens = payload.last_est_tokens;
+                }
             }
             Fact::Decision(Decision::Backend(decision)) => match decision {
-                PiDecision::Template {} => {
+                PiDecision::Template(pinned) => {
                     self.has_template = true;
+                    if !pinned.system_prompt.is_empty() || !pinned.tools.is_empty() {
+                        self.template = Some(pinned.clone());
+                    }
                 }
                 PiDecision::TurnStarted {
                     request_id,
@@ -160,6 +205,8 @@ impl DurableFold for PiFold {
                 }
                 PiDecision::Compacted { messages } => {
                     self.messages.clone_from(messages);
+                    self.last_input_tokens = 0;
+                    self.last_est_tokens = 0;
                 }
                 PiDecision::Compacting { active_turn } => {
                     if self.compacting.is_some() {
@@ -174,17 +221,31 @@ impl DurableFold for PiFold {
                     self.active_turn = None;
                     self.answered_calls.clear();
                 }
+                PiDecision::CacheState {
+                    cache_one_hour,
+                    last_request_unix_ms,
+                } => {
+                    self.cache_one_hour = *cache_one_hour;
+                    self.last_request_unix_ms = *last_request_unix_ms;
+                }
+                PiDecision::Settings { thinking } => {
+                    self.thinking = Some(*thinking);
+                }
             },
             Fact::ModelOut(out) => {
                 if let Some(active_turn) = self.compacting.take() {
-                    let compacted: PiCompacted = serde_json::from_str(out.response.get())
-                        .map_err(|error| FoldError::Decode {
-                            seq,
-                            reason: format!("pi compacted history does not decode: {error}"),
+                    let compacted: PiCompacted =
+                        serde_json::from_str(out.response.get()).map_err(|error| {
+                            FoldError::Decode {
+                                seq,
+                                reason: format!("pi compacted history does not decode: {error}"),
+                            }
                         })?;
                     self.messages = compacted.messages;
                     self.active_turn = active_turn;
                     self.answered_calls.clear();
+                    self.last_input_tokens = 0;
+                    self.last_est_tokens = 0;
                     return Ok(());
                 }
                 let response: PiModelResponse =
@@ -195,9 +256,19 @@ impl DurableFold for PiFold {
                         }
                     })?;
                 let provider = response
-                    .reported_model
-                    .as_deref()
-                    .map(crate::types::ProviderKind::for_model);
+                    .provider
+                    .or_else(|| {
+                        self.template
+                            .as_ref()
+                            .and_then(|template| template.provider)
+                    })
+                    .or_else(|| {
+                        response
+                            .reported_model
+                            .as_deref()
+                            .map(crate::types::ProviderKind::for_model)
+                    });
+                let reported_context = response.usage.context_tokens();
                 let has_visible =
                     !response.text().trim().is_empty() || !response.tool_calls().is_empty();
                 let has_reasoning =
@@ -220,6 +291,10 @@ impl DurableFold for PiFold {
                         provider,
                     });
                     self.answered_calls.clear();
+                }
+                if reported_context > 0 {
+                    self.last_input_tokens = reported_context;
+                    self.last_est_tokens = crate::types::estimate_messages_tokens(&self.messages);
                 }
             }
             Fact::EffectResult(result) => {

@@ -18,6 +18,16 @@ pub struct PiCheckpointPayload {
     pub model: String,
     pub thinking: String,
     pub messages: Vec<PiMessage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub template: Option<crate::fold::PiPinnedTemplate>,
+    #[serde(default)]
+    pub cache_one_hour: bool,
+    #[serde(default)]
+    pub last_request_unix_ms: u64,
+    #[serde(default)]
+    pub last_input_tokens: u64,
+    #[serde(default)]
+    pub last_est_tokens: u64,
 }
 
 impl PiCheckpointPayload {
@@ -28,6 +38,11 @@ impl PiCheckpointPayload {
             model,
             thinking: thinking_str(thinking).to_owned(),
             messages,
+            template: None,
+            cache_one_hour: false,
+            last_request_unix_ms: 0,
+            last_input_tokens: 0,
+            last_est_tokens: 0,
         }
     }
 

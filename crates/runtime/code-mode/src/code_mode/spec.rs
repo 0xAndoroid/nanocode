@@ -17,7 +17,7 @@ SOURCE: /[\s\S]+/
 struct ExecSpec {
     definitions: Vec<ToolDefinition>,
     provider_summaries: Vec<(String, String)>,
-    flags: (bool, bool, bool),
+    flags: (bool, bool, bool, bool),
     layout: description::ExecLayout,
     spec: ToolDefinition,
 }
@@ -50,7 +50,12 @@ pub fn exec_spec_with(
     static LAST: std::sync::OnceLock<nanocode_sync::Atom<Option<std::sync::Arc<ExecSpec>>>> =
         std::sync::OnceLock::new();
     let last = LAST.get_or_init(nanocode_sync::Atom::default);
-    let flags = (has_deferred_tools, code_mode_only, compact);
+    let flags = (
+        has_deferred_tools,
+        code_mode_only,
+        compact,
+        description::has_node_builtins(),
+    );
     if let Some(spec) = last.read(|last| {
         last.as_ref()
             .filter(|last| {

@@ -169,6 +169,7 @@ impl CommittedSession {
             service_tier: Some(self.service_tier),
             reasoning_mode: Some(self.reasoning_mode),
             continuation: None,
+            continuation_policy: None,
         }
     }
 }
@@ -216,6 +217,9 @@ pub struct SessionSnapshot {
 
     #[serde(skip)]
     continuation: Option<(String, usize)>,
+
+    #[serde(skip)]
+    continuation_policy: Option<crate::model::run::ContinuationPolicy>,
 }
 
 #[derive(Clone, serde::Deserialize, serde::Serialize)]
@@ -397,11 +401,20 @@ impl SessionSnapshot {
             service_tier: settings.map(|settings| settings.service_tier),
             reasoning_mode: settings.map(|settings| settings.reasoning_mode),
             continuation: None,
+            continuation_policy: None,
         }
     }
 
     pub(crate) fn continuing(mut self, continuation: Option<(String, usize)>) -> Self {
         self.continuation = continuation;
+        self
+    }
+
+    pub(crate) const fn with_continuation_policy(
+        mut self,
+        continuation_policy: Option<crate::model::run::ContinuationPolicy>,
+    ) -> Self {
+        self.continuation_policy = continuation_policy;
         self
     }
 
@@ -606,13 +619,16 @@ impl SessionSnapshot {
                     self.client_authored.clone(),
                     None,
                     self.context_snapshot.clone(),
+                    self.continuation
+                        .as_ref()
+                        .map(|(previous_response_id, delta_start)| {
+                            (previous_response_id.as_str(), *delta_start)
+                        }),
+                    self.continuation_policy,
                 )?;
                 checkpoint.restore_reasoning(self.reasoning.clone());
                 if let Some(usage) = self.context_usage.as_ref() {
                     checkpoint.restore_context_usage(usage);
-                }
-                if let Some((previous_response_id, delta_start)) = &self.continuation {
-                    checkpoint.restore_continuation(previous_response_id, *delta_start)?;
                 }
                 (Some(checkpoint), Vec::new())
             }

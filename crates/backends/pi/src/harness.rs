@@ -366,55 +366,88 @@ impl RuntimeBackend for PiHarness {
                 .working_directory(&session_id)?
                 .map_or(workspace, Arc::from);
 
-            let (durable, durable_journal, durable_store, fact_log, initial_fold, stored_messages) =
-                match spec.durable_state.take() {
-                    Some(state) => {
-                        let journal = state.child_journal();
-                        let store = state.shared_store();
-                        let facts = state.facts();
-                        let initial_fold = match &facts {
-                            Some(log) => Some(
-                                fold_facts::<PiFold>(log.as_ref())
-                                    .await
-                                    .map_err(|error| agent_error(error.into()))?,
-                            ),
-                            None => None,
-                        };
-                        if state.facts_only() && facts.is_some() {
-                            let msgs = initial_fold
-                                .as_ref()
-                                .map(|folded| folded.state().messages.clone())
-                                .unwrap_or_default();
-                            (None, Some(journal), Some(store), facts, initial_fold, msgs)
-                        } else {
-                            let (owner, checkpoint) =
-                                state.acquire_agent().await.map_err(agent_error)?;
-                            let checkpoint_msgs = checkpoint
-                                .as_ref()
-                                .and_then(|encoded| encoded.decode::<serde_json::Value>().ok())
-                                .map(|val| decode_messages(&val))
-                                .unwrap_or_default();
-                            let fold_msgs = initial_fold
-                                .as_ref()
-                                .map(|folded| folded.state().messages.clone())
-                                .unwrap_or_default();
-                            let msgs = if !fold_msgs.is_empty() {
-                                fold_msgs
-                            } else {
-                                checkpoint_msgs
-                            };
-                            (
-                                Some(Arc::new(owner)),
-                                Some(journal),
-                                Some(store),
-                                facts,
-                                initial_fold,
-                                msgs,
+            let (
+                durable,
+                durable_journal,
+                durable_store,
+                fact_log,
+                initial_fold,
+                stored_messages,
+                durable_payload,
+            ) = match spec.durable_state.take() {
+                Some(state) => {
+                    let journal = state.child_journal();
+                    let store = state.shared_store();
+                    let facts = state.facts();
+                    let initial_fold = match &facts {
+                        Some(log) => Some(
+                            fold_facts::<PiFold>(log.as_ref())
+                                .await
+                                .map_err(|error| agent_error(error.into()))?,
+                        ),
+                        None => None,
+                    };
+                    if state.facts_only() && facts.is_some() {
+                        let msgs = initial_fold
+                            .as_ref()
+                            .map(|folded| folded.state().messages.clone())
+                            .unwrap_or_default();
+                        (
+                            None,
+                            Some(journal),
+                            Some(store),
+                            facts,
+                            initial_fold,
+                            msgs,
+                            None,
+                        )
+                    } else {
+                        let (owner, checkpoint) =
+                            state.acquire_agent().await.map_err(agent_error)?;
+                        let decoded_val = checkpoint
+                            .as_ref()
+                            .and_then(|encoded| encoded.decode::<serde_json::Value>().ok());
+                        let checkpoint_payload = decoded_val.as_ref().and_then(|val| {
+                            serde_json::from_value::<crate::durability::PiCheckpointPayload>(
+                                val.clone(),
                             )
-                        }
+                            .ok()
+                        });
+                        let checkpoint_msgs = decoded_val
+                            .as_ref()
+                            .map(decode_messages)
+                            .unwrap_or_default();
+                        let fold_msgs = initial_fold
+                            .as_ref()
+                            .map(|folded| folded.state().messages.clone())
+                            .unwrap_or_default();
+                        let msgs = if !fold_msgs.is_empty() {
+                            fold_msgs
+                        } else {
+                            checkpoint_msgs
+                        };
+                        (
+                            Some(Arc::new(owner)),
+                            Some(journal),
+                            Some(store),
+                            facts,
+                            initial_fold,
+                            msgs,
+                            checkpoint_payload,
+                        )
                     }
-                    None => (None, None, None, None, None, Vec::new()),
-                };
+                }
+                None => (None, None, None, None, None, Vec::new(), None),
+            };
+
+            let checkpoint_payload = durable_payload.or_else(|| {
+                spec.checkpoint.as_ref().and_then(|checkpoint| {
+                    checkpoint
+                        .payload()
+                        .decode::<crate::durability::PiCheckpointPayload>()
+                        .ok()
+                })
+            });
 
             let initial_messages = if !stored_messages.is_empty() {
                 stored_messages
@@ -496,12 +529,63 @@ impl RuntimeBackend for PiHarness {
                 .clone()
                 .or_else(|| settings.instructions.as_deref().map(str::to_owned));
 
+            let restored_thinking =
+                (!crate::sim::mutated(crate::sim::Mutation::ResumeDropsThinking))
+                    .then(|| {
+                        initial_fold
+                            .as_ref()
+                            .and_then(|folded| folded.state().thinking)
+                            .or_else(|| {
+                                checkpoint_payload.as_ref().and_then(|payload| {
+                                    crate::durability::parse_thinking(&payload.thinking)
+                                })
+                            })
+                    })
+                    .flatten();
+            let thinking = restored_thinking.unwrap_or(spec.thinking);
+            let initial_template =
+                (!crate::sim::mutated(crate::sim::Mutation::ResumeRebuildsPrefix))
+                    .then(|| {
+                        initial_fold
+                            .as_ref()
+                            .and_then(|folded| folded.state().template.clone())
+                            .or_else(|| {
+                                checkpoint_payload
+                                    .as_ref()
+                                    .and_then(|payload| payload.template.clone())
+                            })
+                    })
+                    .flatten();
+            let (initial_cache_one_hour, initial_last_request_unix_ms) =
+                if crate::sim::mutated(crate::sim::Mutation::ResumeDropsOneHourCache) {
+                    (false, 0)
+                } else if let Some(folded) = initial_fold.as_ref() {
+                    (
+                        folded.state().cache_one_hour,
+                        folded.state().last_request_unix_ms,
+                    )
+                } else if let Some(payload) = checkpoint_payload.as_ref() {
+                    (payload.cache_one_hour, payload.last_request_unix_ms)
+                } else {
+                    (false, 0)
+                };
+            let (initial_last_input_tokens, initial_last_est_tokens) =
+                if let Some(folded) = initial_fold.as_ref() {
+                    (
+                        folded.state().last_input_tokens,
+                        folded.state().last_est_tokens,
+                    )
+                } else if let Some(payload) = checkpoint_payload.as_ref() {
+                    (payload.last_input_tokens, payload.last_est_tokens)
+                } else {
+                    (0, 0)
+                };
             let driver = Driver::new(DriverConfig {
                 session_id,
                 lineage,
                 workspace: workspace.to_path_buf(),
                 model,
-                thinking: spec.thinking,
+                thinking,
                 max_output_tokens: harness.max_output_tokens,
                 context_window: harness.context_window_tokens,
                 auto_compact_window: harness.auto_compact_window_tokens,
@@ -521,6 +605,11 @@ impl RuntimeBackend for PiHarness {
                 fact_log,
                 initial_fold,
                 initial_messages,
+                initial_template,
+                initial_cache_one_hour,
+                initial_last_request_unix_ms,
+                initial_last_input_tokens,
+                initial_last_est_tokens,
             });
 
             let agent = backend_runtime.bind(driver);

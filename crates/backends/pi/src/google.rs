@@ -296,10 +296,11 @@ pub fn build_request_body(
                 model: msg_model,
                 provider: msg_provider,
             } => {
-                let same_provider_and_model = *msg_provider == Some(ProviderKind::Google)
-                    && msg_model.as_deref().is_some_and(|m| {
-                        normalize_model_id(m) == normalize_model_id(options.model)
-                    });
+                let same_provider_and_model = same_google_provider_and_model(
+                    *msg_provider,
+                    msg_model.as_deref(),
+                    options.model,
+                );
                 let mut tool_sigs: BTreeMap<String, String> = BTreeMap::new();
                 let mut trailing_text_sigs: Vec<String> = Vec::new();
                 if same_provider_and_model {
@@ -596,6 +597,30 @@ fn publish_json(events: &AgentEventPublisher, kind: AgentEventKind, payload: Val
     }
 }
 
+fn same_google_provider_and_model(
+    provider: Option<ProviderKind>,
+    recorded_model: Option<&str>,
+    requested_model: &str,
+) -> bool {
+    if !provider.is_none_or(|p| p == ProviderKind::Google) {
+        return false;
+    }
+    if crate::sim::mutated(crate::sim::Mutation::GoogleAliasStripsThoughtSignature) {
+        return provider == Some(ProviderKind::Google)
+            && recorded_model
+                .is_some_and(|m| normalize_model_id(m) == normalize_model_id(requested_model));
+    }
+    if provider == Some(ProviderKind::Google) {
+        return true;
+    }
+    let Some(recorded) = recorded_model else {
+        return true;
+    };
+    let rec = normalize_model_id(recorded);
+    let req = normalize_model_id(requested_model);
+    rec == req || rec.starts_with(&format!("{req}-")) || req.starts_with(&format!("{rec}-"))
+}
+
 #[derive(Default)]
 struct StreamAccumulator {
     content: Vec<PiContent>,
@@ -606,6 +631,7 @@ struct StreamAccumulator {
     usage: PiUsage,
     stop_reason: Option<String>,
     reported_model: Option<String>,
+    round: usize,
     tool_call_seq: u64,
 }
 
@@ -744,7 +770,9 @@ impl StreamAccumulator {
                             .and_then(Value::as_str)
                             .filter(|s| !s.is_empty())
                             .map(ToOwned::to_owned)
-                            .unwrap_or_else(|| format!("{name}_{}", self.tool_call_seq));
+                            .unwrap_or_else(|| {
+                                format!("{name}_{}_{}", self.round, self.tool_call_seq)
+                            });
                         if let Some(signature) = sig {
                             self.content.push(PiContent::GoogleThoughtSignature {
                                 signature,
@@ -786,13 +814,21 @@ impl StreamAccumulator {
             usage: self.usage,
             stop_reason: self.stop_reason,
             reported_model: self.reported_model,
+            provider: Some(ProviderKind::Google),
         }
     }
 }
 
 pub fn parse_sse_stream(sse: &str) -> Result<PiModelResponse> {
+    parse_sse_stream_with_round(sse, 0)
+}
+
+pub fn parse_sse_stream_with_round(sse: &str, round: usize) -> Result<PiModelResponse> {
     let mut decoder = SseDecoder::default();
-    let mut state = StreamAccumulator::default();
+    let mut state = StreamAccumulator {
+        round,
+        ..StreamAccumulator::default()
+    };
     for frame in decoder.push(sse.as_bytes()) {
         state.handle_chunk(&frame, None)?;
     }
@@ -818,6 +854,17 @@ pub async fn run_stream(
     endpoint: &GoogleEndpoint,
     model: &str,
     body: &Value,
+    events: &AgentEventPublisher,
+) -> Result<PiModelResponse> {
+    run_stream_round(sender, endpoint, model, body, 0, events).await
+}
+
+pub async fn run_stream_round(
+    sender: &dyn Sender,
+    endpoint: &GoogleEndpoint,
+    model: &str,
+    body: &Value,
+    round: usize,
     events: &AgentEventPublisher,
 ) -> Result<PiModelResponse> {
     let url = endpoint.stream_url(model);
@@ -893,7 +940,10 @@ pub async fn run_stream(
 
         let mut decoder = SseDecoder::default();
         let mut body_stream = response.body;
-        let mut state = StreamAccumulator::default();
+        let mut state = StreamAccumulator {
+            round,
+            ..StreamAccumulator::default()
+        };
         while let Some(chunk) = body_stream.next().await {
             let bytes = chunk.map_err(|error| {
                 NanocodeError::InvalidRequest(format!("Pi Google stream read failed: {error}"))

@@ -34,6 +34,7 @@ pub struct EmbeddedToolRuntime {
     full: Option<Arc<[String]>>,
     also_direct: Arc<[String]>,
     layout: crate::code_mode_description::ExecLayout,
+    text_pins: Option<Arc<dyn crate::TextPins>>,
     cell_yield: Option<Duration>,
     exec_yield: Option<Duration>,
     output_budget: Option<usize>,
@@ -86,6 +87,7 @@ impl EmbeddedToolRuntime {
             full: None,
             also_direct: Arc::from([]),
             layout: crate::code_mode_description::ExecLayout::default(),
+            text_pins: None,
             cell_yield: None,
             exec_yield: None,
             output_budget: None,
@@ -128,6 +130,7 @@ impl EmbeddedToolRuntime {
         self.full.clone_from(&tools.full_code_tools);
         self.also_direct = Arc::clone(&tools.direct_code_tools);
         self.layout.clone_from(&tools.code_tools_layout);
+        self.text_pins.clone_from(&tools.text_pins);
         self.cell_yield = tools.cell_yield;
         self.exec_yield = tools.exec_yield();
         self.output_budget = tools.output_budget();
@@ -240,7 +243,9 @@ impl EmbeddedToolRuntime {
         let (specs, nested) = self.assemble_model_contract(definitions);
         if mode == EmbeddedToolMode::Direct
             && specs.is_empty()
-            && self.host().is_some_and(|host| host.requires_hand(session_id))
+            && self
+                .host()
+                .is_some_and(|host| host.requires_hand(session_id))
         {
             return Err(
                 "hand selected for this session exposes no callable tools; nothing was dispatched"
@@ -279,7 +284,16 @@ impl EmbeddedToolRuntime {
                     .filter(|tool| tool.model_visible)
                     .map(|tool| tool.handler.definition()),
             );
-            crate::code_mode_order::sort_definitions(&mut definitions);
+            if !crate::sim::mutated(crate::sim::Mutation::DirectToolsUnsorted) {
+                let (mut tool_search, mut regular): (Vec<_>, Vec<_>) =
+                    definitions.into_iter().partition(|definition| {
+                        matches!(definition, ToolDefinition::ToolSearch { .. })
+                    });
+                crate::code_mode_order::sort_definitions(&mut regular);
+                crate::code_mode_order::sort_definitions(&mut tool_search);
+                regular.append(&mut tool_search);
+                definitions = regular;
+            }
             return (definitions, Vec::new());
         }
         if mode == EmbeddedToolMode::CodeOnly {
@@ -355,6 +369,15 @@ impl EmbeddedToolRuntime {
                 .filter(|tool| tool.model_visible && mode != EmbeddedToolMode::CodeOnly)
                 .map(|tool| tool.handler.definition()),
         );
+        if !crate::sim::mutated(crate::sim::Mutation::DirectToolsUnsorted) {
+            let (mut tool_search, mut regular): (Vec<_>, Vec<_>) = direct_definitions
+                .into_iter()
+                .partition(|definition| matches!(definition, ToolDefinition::ToolSearch { .. }));
+            crate::code_mode_order::sort_definitions(&mut regular);
+            crate::code_mode_order::sort_definitions(&mut tool_search);
+            regular.append(&mut tool_search);
+            direct_definitions = regular;
+        }
         let code_mode_tool_names = code_mode_definitions
             .iter()
             .map(|definition| {
@@ -441,6 +464,22 @@ impl EmbeddedToolRuntime {
                     self.output_budget,
                 ),
             ];
+            if let Some(pins) = &self.text_pins
+                && !crate::sim::mutated(crate::sim::Mutation::CodeModePinsSkipped)
+            {
+                crate::pins::pin_code_mode(
+                    pins.as_ref(),
+                    &mut model_definitions,
+                    &(
+                        &visible_definitions,
+                        &summaries,
+                        &deferred,
+                        has_deferred_tools,
+                        mode == EmbeddedToolMode::CodeOnly,
+                        self.full_exec_description,
+                    ),
+                );
+            }
             model_definitions.extend(direct_definitions);
             return (model_definitions, code_mode_tool_names);
         }
@@ -477,6 +516,19 @@ impl EmbeddedToolRuntime {
             description,
             CustomToolFormat::grammar("lark", EXEC_GRAMMAR),
         )];
+        if let Some(pins) = &self.text_pins
+            && !crate::sim::mutated(crate::sim::Mutation::CodeModePinsSkipped)
+        {
+            crate::pins::pin_code_mode(
+                pins.as_ref(),
+                &mut model_definitions,
+                &(
+                    &code_mode_tool_names,
+                    has_deferred_tools,
+                    mode == EmbeddedToolMode::CodeOnly,
+                ),
+            );
+        }
         model_definitions.extend(direct_definitions);
         (model_definitions, code_mode_tool_names)
     }

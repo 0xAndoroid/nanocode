@@ -138,8 +138,17 @@ impl ManagedSessionState {
 
     #[doc(hidden)]
     pub fn resume_loaded(
+        items: Vec<ResponseItem>,
+        loaded: Option<ResponseHistory>,
+    ) -> Result<Self, ManagedSessionStateError> {
+        Self::resume_loaded_with_continuation(items, loaded, None)
+    }
+
+    #[doc(hidden)]
+    pub fn resume_loaded_with_continuation(
         mut items: Vec<ResponseItem>,
         loaded: Option<ResponseHistory>,
+        continuation: Option<(&str, usize)>,
     ) -> Result<Self, ManagedSessionStateError> {
         if items.is_empty() {
             return Err(ManagedSessionStateError::EmptyHistory);
@@ -159,16 +168,30 @@ impl ManagedSessionState {
         if state.context.len() != history_len {
             return Err(ManagedSessionStateError::UnsupportedHistoryItem);
         }
+        state.delta_start = state.context.len();
+        if let Some((previous_response_id, delta_start)) = continuation {
+            state.resume_continuation(previous_response_id, delta_start)?;
+        }
         if state.context.replace_invalid_tool_images() > 0 {
+            if state.previous_response_id.is_some() {
+                state.reset_for_full_request();
+            }
             state.history_revision = state.history_revision.saturating_add(1);
         }
         state.context.commit_tail();
-        state.delta_start = state.context.len();
         Ok(state)
     }
 
     #[doc(hidden)]
     pub fn resume_history(loaded: ResponseHistory) -> Result<Self, ManagedSessionStateError> {
+        Self::resume_history_with_continuation(loaded, None)
+    }
+
+    #[doc(hidden)]
+    pub fn resume_history_with_continuation(
+        loaded: ResponseHistory,
+        continuation: Option<(&str, usize)>,
+    ) -> Result<Self, ManagedSessionStateError> {
         if loaded.is_empty() {
             return Err(ManagedSessionStateError::EmptyHistory);
         }
@@ -177,22 +200,28 @@ impl ManagedSessionState {
             .all(|item| item.id().is_some_and(|id| !id.is_empty()) || item.id_prefix().is_none());
         if !all_have_ids {
             let items = loaded.iter().cloned().collect();
-            return Self::resume_loaded(items, None);
+            return Self::resume_loaded_with_continuation(items, None, continuation);
         }
         if !has_well_formed_tool_calls_iter(loaded.iter()) {
             return Err(ManagedSessionStateError::MalformedToolCalls);
         }
         let Some(context) = ContextManager::try_resume_history(&loaded) else {
             let items = loaded.iter().cloned().collect();
-            return Self::resume_loaded(items, Some(loaded));
+            return Self::resume_loaded_with_continuation(items, Some(loaded), continuation);
         };
         let mut state = Self::new(Vec::new());
         state.context = context;
+        state.delta_start = state.context.len();
+        if let Some((previous_response_id, delta_start)) = continuation {
+            state.resume_continuation(previous_response_id, delta_start)?;
+        }
         if state.context.replace_invalid_tool_images() > 0 {
+            if state.previous_response_id.is_some() {
+                state.reset_for_full_request();
+            }
             state.history_revision = state.history_revision.saturating_add(1);
         }
         state.context.commit_tail();
-        state.delta_start = state.context.len();
         Ok(state)
     }
 

@@ -172,6 +172,10 @@ pub struct MessageThread {
 #[derive(Clone, Debug)]
 enum State {
     Fresh(CreateReason),
+    Restored {
+        previous_message_id: String,
+        sent_len: usize,
+    },
     Stored(Anchor),
     Unthreaded,
 }
@@ -199,6 +203,16 @@ impl MessageThread {
     }
 
     #[must_use]
+    pub const fn restored(previous_message_id: String, sent_len: usize) -> Self {
+        Self {
+            state: State::Restored {
+                previous_message_id,
+                sent_len,
+            },
+        }
+    }
+
+    #[must_use]
     pub const fn is_unthreaded(&self) -> bool {
         matches!(self.state, State::Unthreaded)
     }
@@ -222,6 +236,19 @@ impl MessageThread {
         let continued = match &self.state {
             State::Unthreaded => return Ok(turn),
             State::Fresh(reason) => Err(*reason),
+            State::Restored { sent_len, .. } if *sent_len == 0 || *sent_len >= messages.len() => {
+                Err(CreateReason::HistoryDiverged)
+            }
+            State::Restored {
+                previous_message_id,
+                sent_len,
+            } => {
+                for message in &messages[..*sent_len] {
+                    absorb(&mut turn.digest, message)?;
+                }
+                turn.held = *sent_len;
+                Ok((previous_message_id.as_str(), false))
+            }
             State::Stored(anchor) if anchor.fixed != fixed => Err(CreateReason::FieldsChanged),
             State::Stored(anchor)
                 if now.saturating_duration_since(anchor.stored_at) >= THREAD_IDLE_EXPIRY =>
@@ -237,7 +264,7 @@ impl MessageThread {
                 }
                 turn.held = anchor.messages;
                 if turn.digest.finalize() == anchor.digest {
-                    Ok(anchor)
+                    Ok((anchor.response_id.as_str(), anchor.recreated))
                 } else {
                     Err(CreateReason::HistoryDiverged)
                 }
@@ -247,12 +274,12 @@ impl MessageThread {
             absorb(&mut turn.digest, message)?;
         }
         match continued {
-            Ok(anchor) => {
+            Ok((previous_message_id, recreated)) => {
                 turn.param = Some(ThreadParam::Continue {
-                    previous_message_id: anchor.response_id.clone(),
+                    previous_message_id: previous_message_id.to_owned(),
                 });
                 turn.mode = ThreadMode::Continue;
-                turn.recreated = anchor.recreated;
+                turn.recreated = recreated;
             }
             Err(reason) => {
                 turn.param = Some(ThreadParam::Create);

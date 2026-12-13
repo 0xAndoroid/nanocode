@@ -1,11 +1,11 @@
 use super::*;
+use crate::durability_rt::EncodedPayload;
+#[cfg(not(nanocode_gates_only))]
+use crate::durability_rt::{Sequence, SequenceLog};
 use crate::{
     MessageResponse,
     execution::{BeginRequest, ClaudeContinuation, EncodedState, JournalWrite, Settlement},
 };
-use crate::durability_rt::EncodedPayload;
-#[cfg(not(nanocode_gates_only))]
-use crate::durability_rt::{Sequence, SequenceLog};
 use serde_json::value::RawValue;
 #[cfg(not(nanocode_gates_only))]
 use std::collections::BTreeSet;
@@ -45,6 +45,10 @@ impl ClaudeBuilder {
             wire_seed,
             wire_body,
             system,
+            cache_one_hour,
+            automatic_cache,
+            requested_at,
+            prefix,
             ..
         } = restored;
         let mut this = self;
@@ -52,6 +56,10 @@ impl ClaudeBuilder {
         this.folded_wire_seed = wire_seed;
         this.folded_wire_body = wire_body;
         this.folded_system = system;
+        this.automatic_cache |= automatic_cache;
+        if !this.cache_one_hour_explicit && cache_one_hour {
+            this.cache_one_hour = true;
+        }
         let restore_effort = if !this.thinking_explicit
             && this.effort.is_none()
             && !crate::sim::mutated(crate::sim::Mutation::FoldedEffortDropped)
@@ -96,7 +104,7 @@ impl ClaudeBuilder {
             Some(assistant) => Some(Box::new(MessageResponse {
                 id: previous_message_id.clone().unwrap_or_default(),
                 role: Role::Assistant,
-                model: model.unwrap_or_default(),
+                model: model.clone().unwrap_or_default(),
                 content: assistant.message().content,
                 stop_reason: Some(stop_reason),
                 stop_details,
@@ -119,7 +127,11 @@ impl ClaudeBuilder {
                     .take(1)
                     .flat_map(|assistant| assistant.message().content)
                     .filter_map(|block| match block {
-                        ContentBlock::ToolUse { id, name, .. } if super::async_tools::hosted(&name) => Some(id),
+                        ContentBlock::ToolUse { id, name, .. }
+                            if super::async_tools::hosted(&name) =>
+                        {
+                            Some(id)
+                        }
                         _ => None,
                     })
                     .collect(),
@@ -168,8 +180,42 @@ impl ClaudeBuilder {
         let history = history::History::from(messages);
         let synced_stamp =
             (summary.is_empty() && history.len() == folded).then_some(history.wire_stamp());
+        let strict_ttl_drop = crate::sim::mutated(crate::sim::Mutation::FoldedDateStrictTtlMatch)
+            && (cache_one_hour
+                || this
+                    .folded_system
+                    .as_deref()
+                    .is_some_and(super::value_has_cache_control));
+        let context = (!crate::sim::mutated(crate::sim::Mutation::FoldedDateRefreshed)
+            && !strict_ttl_drop
+            && (prefix.is_some() || requested_at > 0))
+            .then(|| {
+                let (folded_date, folded_instructions) = this
+                    .folded_system
+                    .as_deref()
+                    .map(super::extract_folded_system_context)
+                    .unwrap_or((None, None));
+                let date = folded_date
+                    .or_else(|| {
+                        this.upstream_context
+                            .then(|| super::extract_upstream_date(&history))
+                            .flatten()
+                    })
+                    .unwrap_or_else(crate::environment::current_date);
+                SystemContext {
+                    date,
+                    instructions: instructions_key(folded_instructions.as_deref()),
+                    text: folded_instructions.map(Arc::from),
+                    requested: requested_at,
+                    build: crate::environment::build(),
+                    prefix,
+                    template: None,
+                }
+            });
         let snapshot = Snapshot {
+            model,
             effort: restore_effort,
+            context,
             conversation: Conversation {
                 messages: history,
                 auto_compaction_suppressed: !summary.is_empty(),
@@ -1048,7 +1094,7 @@ impl State {
             })
             .collect();
     }
-    fn rebind_code_only_tools(&self, cursor: &mut Cursor) {
+    fn rebind_code_only_tools(&self, cursor: &mut Cursor, messages: &mut history::History) {
         if !self.code_only
             || !cursor.dynamic_tool_names.is_empty()
             || !is_code_only_catalog(&cursor.template.tools)
@@ -1056,6 +1102,10 @@ impl State {
         {
             return;
         }
+        let mutate_in_place =
+            crate::sim::mutated(crate::sim::Mutation::CodeOnlyRebindMutatesTemplate)
+                || crate::openai_responses::is_openai_model(&cursor.template.model);
+        let mut additions = Vec::new();
         for (definition, _) in self.dynamic_catalog() {
             let admitted = cursor
                 .template
@@ -1067,7 +1117,37 @@ impl State {
                 });
             if let Some(admitted) = admitted {
                 cursor.dynamic_tool_names.insert(definition.name.clone());
-                *admitted = definition;
+                if mutate_in_place {
+                    *admitted = definition;
+                } else if *admitted != definition {
+                    additions.push(definition);
+                }
+            }
+        }
+        if !additions.is_empty() {
+            let offered = super::effective_offered_tools(&cursor.template.tools, messages);
+            let mut content = Vec::new();
+            for definition in additions {
+                let value = super::offered_tool_value(&definition);
+                if offered.get(&definition.name) != Some(&value) {
+                    content.push(ContentBlock::ToolAddition {
+                        tool: json!({
+                            "type": "tool_definition",
+                            "definition": value,
+                        }),
+                        extra: std::collections::BTreeMap::new(),
+                    });
+                }
+            }
+            if !content.is_empty() {
+                messages.push(
+                    Message {
+                        role: Role::System,
+                        content,
+                        output_config: None,
+                    }
+                    .into(),
+                );
             }
         }
     }
@@ -1255,10 +1335,10 @@ impl State {
         self.restore_snapshot(&mut conversation, std::mem::take(&mut cursor.snapshot))
             .await
             .map_err(recovery_error)?;
-        *restored = Some(conversation);
         self.merge_developer_notices(policy, operation, &mut cursor.developer_notice_ids)
             .await?;
-        self.rebind_code_only_tools(&mut cursor);
+        self.rebind_code_only_tools(&mut cursor, &mut conversation.messages);
+        *restored = Some(conversation);
         Ok(cursor)
     }
 
@@ -1957,10 +2037,11 @@ impl State {
                     ));
                 }
             };
-            super::images::prepare_tool_images(
+            super::images::prepare_tool_images_tracking(
                 content,
                 crate::prompt::ImageResolution::of(&cursor.template.model),
                 &self.images,
+                Some(&self.blob_sizes),
             )
             .await?;
             self.restore_tasks(receipt.tasks).map_err(recovery_error)?;
@@ -2082,8 +2163,15 @@ impl State {
         } else if let Some(handler) = handler
             && matches!(name, "exec" | "wait")
         {
-            self.call_tool(id, name, called, handler, events, (cursor, cancel, None, cell))
-                .await?
+            self.call_tool(
+                id,
+                name,
+                called,
+                handler,
+                events,
+                (cursor, cancel, None, cell),
+            )
+            .await?
         } else if let Some(handler) = handler {
             nanocode_sync::select! {
                 result = self.call_tool(id, name, called, handler, events, (cursor, cancel, None, cell)) => result?,
@@ -2138,7 +2226,9 @@ impl State {
                 content: ToolResultContent::Text(text),
                 is_error: Some(true),
                 ..
-            } if text == HOST_CRASHED => super::async_tools::crashed(self, id, name, events, cursor),
+            } if text == HOST_CRASHED => {
+                super::async_tools::crashed(self, id, name, events, cursor)
+            }
             _ => None,
         };
         let result = match revived {
@@ -2244,1430 +2334,1450 @@ pub(super) use legacy_paging::{
 
 #[cfg(not(nanocode_gates_only))]
 mod legacy_paging {
-use super::*;
+    use super::*;
 
-pub(super) fn apply_pages(conversation: &mut Conversation, pages: ContinuationPages) -> Result<()> {
-    conversation.messages = decode_stored(pages.messages)?.into();
-    if let Some(code_calls) = pages.code_calls {
-        conversation.code_calls = decode_pages(code_calls)?;
-    }
-    if pages.code_call_pages.is_some() && !conversation.code_calls.is_empty() {
-        return Err(recovery_error(
-            "a paged Claude checkpoint holds both inline and paged code rounds",
-        ));
-    }
-    conversation.code_call_pages = pages.code_call_pages;
-    if let Some(compacted) = pages.compacted {
-        conversation.compacted = decode_pages(compacted)?;
-    }
-    if let Some(sequence) = pages.compacted_pages {
-        conversation.compacted_pages = Some(sequence);
-    }
-    Ok(())
-}
-
-pub(super) fn decode_stored(payloads: Vec<EncodedPayload>) -> Result<Vec<HistoryMessage>> {
-    let mut messages = Vec::with_capacity(payloads.len());
-    for payload in payloads {
-        messages.push(HistoryMessage::restored_stored(payload).map_err(provider_error)?);
-    }
-    Ok(messages)
-}
-
-pub(in crate::agent) fn prepend_compacted(
-    conversation: &mut Conversation,
-    persisted: Vec<EncodedPayload>,
-) -> Result<()> {
-    let mut compacted = decode_stored(persisted)?;
-    compacted.append(&mut conversation.compacted);
-    conversation.compacted = compacted;
-    conversation.compacted_pages = None;
-    Ok(())
-}
-
-#[derive(Clone)]
-pub(crate) struct CodeCallPages {
-    sequence: Sequence,
-    len: usize,
-    skip: usize,
-    bytes: Option<u64>,
-    references: Option<(usize, Arc<[EncodedPayload]>)>,
-}
-
-#[derive(Serialize)]
-struct CodeCallPagesRef<'a> {
-    sequence: &'a Sequence,
-    #[serde(skip_serializing_if = "unskipped")]
-    skip: usize,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    bytes: Option<u64>,
-}
-
-#[derive(Deserialize)]
-struct StoredCodeCallPages {
-    sequence: Sequence,
-    #[serde(default)]
-    skip: usize,
-    #[serde(default)]
-    bytes: Option<u64>,
-}
-
-impl Serialize for CodeCallPages {
-    fn serialize<S: serde::Serializer>(
-        &self,
-        serializer: S,
-    ) -> std::result::Result<S::Ok, S::Error> {
-        CodeCallPagesRef {
-            sequence: &self.sequence,
-            skip: self.skip,
-            bytes: self.bytes,
+    pub(super) fn apply_pages(
+        conversation: &mut Conversation,
+        pages: ContinuationPages,
+    ) -> Result<()> {
+        conversation.messages = decode_stored(pages.messages)?.into();
+        if let Some(code_calls) = pages.code_calls {
+            conversation.code_calls = decode_pages(code_calls)?;
         }
-        .serialize(serializer)
-    }
-}
-
-impl<'de> Deserialize<'de> for CodeCallPages {
-    fn deserialize<D: serde::Deserializer<'de>>(
-        deserializer: D,
-    ) -> std::result::Result<Self, D::Error> {
-        let stored = StoredCodeCallPages::deserialize(deserializer)?;
-        Self::new(&stored.sequence, stored.skip, stored.bytes).ok_or_else(|| {
-            serde::de::Error::custom(format!(
-                "Claude code round pages skip {} of a sequence they do not resume past",
-                stored.skip
-            ))
-        })
-    }
-}
-
-impl PartialEq for CodeCallPages {
-    fn eq(&self, other: &Self) -> bool {
-        self.sequence == other.sequence && self.skip == other.skip && self.bytes == other.bytes
-    }
-}
-
-impl CodeCallPages {
-    pub(crate) fn new(sequence: &Sequence, skip: usize, bytes: Option<u64>) -> Option<Self> {
-        let len = sequence.count()?;
-        (skip < len).then(|| Self {
-            sequence: sequence.clone(),
-            len,
-            skip,
-            bytes,
-            references: None,
-        })
-    }
-
-    pub(in crate::agent) const fn rounds(&self) -> usize {
-        self.len - self.skip
-    }
-
-    async fn references(
-        &mut self,
-        policy: &dyn ClaudeExecutionPolicy,
-    ) -> Result<(usize, Arc<[EncodedPayload]>)> {
-        if let Some((from, references)) = &self.references
-            && *from <= self.skip
-        {
-            return Ok((*from, Arc::clone(references)));
+        if pages.code_call_pages.is_some() && !conversation.code_calls.is_empty() {
+            return Err(recovery_error(
+                "a paged Claude checkpoint holds both inline and paged code rounds",
+            ));
         }
-        let references: Arc<[EncodedPayload]> = policy
-            .sequence_references(self.sequence.clone(), self.skip)
-            .await?
-            .into();
-        if references.len() != self.rounds() {
-            return Err(recovery_error(format!(
-                "Claude code rounds list {} entries after {}, not {}",
-                references.len(),
-                self.skip,
-                self.rounds()
-            )));
+        conversation.code_call_pages = pages.code_call_pages;
+        if let Some(compacted) = pages.compacted {
+            conversation.compacted = decode_pages(compacted)?;
         }
-        self.references = Some((self.skip, Arc::clone(&references)));
-        Ok((self.skip, references))
-    }
-
-    async fn loaded(
-        &mut self,
-        policy: &dyn ClaudeExecutionPolicy,
-    ) -> Result<Vec<history::CodeRound>> {
-        let (from, references) = self.references(policy).await?;
-        let wanted = references
-            .get(self.skip - from..)
-            .expect("cached code round references start at or before the window")
-            .to_vec();
-        let loaded = policy.load_records(wanted).await?;
-        if loaded.len() != self.rounds() {
-            return Err(recovery_error(format!(
-                "loading {} Claude code rounds returned {}",
-                self.rounds(),
-                loaded.len()
-            )));
+        if let Some(sequence) = pages.compacted_pages {
+            conversation.compacted_pages = Some(sequence);
         }
-        crate::sim::loaded(loaded.len() as u64, json_bytes(&loaded));
-        decode_pages(loaded)
+        Ok(())
     }
 
-    async fn drop_front(&mut self, policy: &dyn ClaudeExecutionPolicy) -> Result<u64> {
-        assert!(
-            self.skip < self.len,
-            "a deferred code round remains to drop"
-        );
-        let held = self
-            .bytes
-            .expect("deferred code rounds drop only while their bytes are known");
-        let (from, references) = self.references(policy).await?;
-        let reference = references
-            .get(self.skip - from)
-            .expect("cached code round references cover the window")
-            .clone();
-        let loaded = policy.load_records(vec![reference]).await?;
-        crate::sim::loaded(loaded.len() as u64, json_bytes(&loaded));
-        let [round] =
-            <[history::CodeRound; 1]>::try_from(decode_pages(loaded)?).map_err(|rounds| {
-                recovery_error(format!("loading a code round returned {}", rounds.len()))
-            })?;
-        let bytes = round.bytes() as u64;
-        self.bytes = Some(held.checked_sub(bytes).ok_or_else(|| {
-            recovery_error(format!(
-                "Claude code rounds record {held} bytes, fewer than their round of {bytes}"
-            ))
-        })?);
-        self.skip += 1;
-        assert!(
-            self.skip <= self.len,
-            "a dropped code round was in the window"
-        );
-        Ok(bytes)
+    pub(super) fn decode_stored(payloads: Vec<EncodedPayload>) -> Result<Vec<HistoryMessage>> {
+        let mut messages = Vec::with_capacity(payloads.len());
+        for payload in payloads {
+            messages.push(HistoryMessage::restored_stored(payload).map_err(provider_error)?);
+        }
+        Ok(messages)
     }
-}
 
-fn json_bytes(payloads: &[EncodedPayload]) -> u64 {
-    payloads
-        .iter()
-        .filter_map(|payload| payload.json().ok())
-        .map(|json| json.len() as u64)
-        .sum()
-}
-
-pub(in crate::agent) async fn materialize_code_calls(
-    policy: Option<&dyn ClaudeExecutionPolicy>,
-    conversation: &mut Conversation,
-) -> Result<()> {
-    let Some(mut pages) = conversation.code_call_pages.take() else {
-        return Ok(());
-    };
-    let policy = policy.ok_or_else(|| {
-        NanocodeError::InvalidRequest("deferred Claude code rounds need their policy".into())
-    })?;
-    let mut rounds = pages.loaded(policy).await?;
-    rounds.append(&mut conversation.code_calls);
-    conversation.code_calls = rounds;
-    assert!(
-        conversation.code_call_pages.is_none(),
-        "materialized code rounds leave no pages"
-    );
-    Ok(())
-}
-
-pub(in crate::agent) async fn retain_code_calls(
-    policy: Option<&dyn ClaudeExecutionPolicy>,
-    conversation: &mut Conversation,
-    tool_use_id: &str,
-    calls: Vec<Value>,
-) -> Result<()> {
-    conversation.push_code_round(tool_use_id, calls);
-    if conversation
-        .code_call_pages
-        .as_ref()
-        .is_some_and(|pages| pages.bytes.is_none())
-    {
-        materialize_code_calls(policy, conversation).await?;
+    pub(in crate::agent) fn prepend_compacted(
+        conversation: &mut Conversation,
+        persisted: Vec<EncodedPayload>,
+    ) -> Result<()> {
+        let mut compacted = decode_stored(persisted)?;
+        compacted.append(&mut conversation.compacted);
+        conversation.compacted = compacted;
+        conversation.compacted_pages = None;
+        Ok(())
     }
-    let held = conversation
-        .code_calls
-        .iter()
-        .map(|round| round.bytes() as u64)
-        .sum::<u64>();
-    let mut bytes = conversation
-        .code_call_pages
-        .as_ref()
-        .and_then(|pages| pages.bytes)
-        .unwrap_or(0)
-        + held;
-    while conversation.code_calls_over(bytes) {
-        let dropped = match conversation.code_call_pages.as_mut() {
-            Some(pages) => {
-                let policy = policy.ok_or_else(|| {
-                    NanocodeError::InvalidRequest(
-                        "deferred Claude code rounds need their policy".into(),
-                    )
+
+    #[derive(Clone)]
+    pub(crate) struct CodeCallPages {
+        sequence: Sequence,
+        len: usize,
+        skip: usize,
+        bytes: Option<u64>,
+        references: Option<(usize, Arc<[EncodedPayload]>)>,
+    }
+
+    #[derive(Serialize)]
+    struct CodeCallPagesRef<'a> {
+        sequence: &'a Sequence,
+        #[serde(skip_serializing_if = "unskipped")]
+        skip: usize,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        bytes: Option<u64>,
+    }
+
+    #[derive(Deserialize)]
+    struct StoredCodeCallPages {
+        sequence: Sequence,
+        #[serde(default)]
+        skip: usize,
+        #[serde(default)]
+        bytes: Option<u64>,
+    }
+
+    impl Serialize for CodeCallPages {
+        fn serialize<S: serde::Serializer>(
+            &self,
+            serializer: S,
+        ) -> std::result::Result<S::Ok, S::Error> {
+            CodeCallPagesRef {
+                sequence: &self.sequence,
+                skip: self.skip,
+                bytes: self.bytes,
+            }
+            .serialize(serializer)
+        }
+    }
+
+    impl<'de> Deserialize<'de> for CodeCallPages {
+        fn deserialize<D: serde::Deserializer<'de>>(
+            deserializer: D,
+        ) -> std::result::Result<Self, D::Error> {
+            let stored = StoredCodeCallPages::deserialize(deserializer)?;
+            Self::new(&stored.sequence, stored.skip, stored.bytes).ok_or_else(|| {
+                serde::de::Error::custom(format!(
+                    "Claude code round pages skip {} of a sequence they do not resume past",
+                    stored.skip
+                ))
+            })
+        }
+    }
+
+    impl PartialEq for CodeCallPages {
+        fn eq(&self, other: &Self) -> bool {
+            self.sequence == other.sequence && self.skip == other.skip && self.bytes == other.bytes
+        }
+    }
+
+    impl CodeCallPages {
+        pub(crate) fn new(sequence: &Sequence, skip: usize, bytes: Option<u64>) -> Option<Self> {
+            let len = sequence.count()?;
+            (skip < len).then(|| Self {
+                sequence: sequence.clone(),
+                len,
+                skip,
+                bytes,
+                references: None,
+            })
+        }
+
+        pub(in crate::agent) const fn rounds(&self) -> usize {
+            self.len - self.skip
+        }
+
+        async fn references(
+            &mut self,
+            policy: &dyn ClaudeExecutionPolicy,
+        ) -> Result<(usize, Arc<[EncodedPayload]>)> {
+            if let Some((from, references)) = &self.references
+                && *from <= self.skip
+            {
+                return Ok((*from, Arc::clone(references)));
+            }
+            let references: Arc<[EncodedPayload]> = policy
+                .sequence_references(self.sequence.clone(), self.skip)
+                .await?
+                .into();
+            if references.len() != self.rounds() {
+                return Err(recovery_error(format!(
+                    "Claude code rounds list {} entries after {}, not {}",
+                    references.len(),
+                    self.skip,
+                    self.rounds()
+                )));
+            }
+            self.references = Some((self.skip, Arc::clone(&references)));
+            Ok((self.skip, references))
+        }
+
+        async fn loaded(
+            &mut self,
+            policy: &dyn ClaudeExecutionPolicy,
+        ) -> Result<Vec<history::CodeRound>> {
+            let (from, references) = self.references(policy).await?;
+            let wanted = references
+                .get(self.skip - from..)
+                .expect("cached code round references start at or before the window")
+                .to_vec();
+            let loaded = policy.load_records(wanted).await?;
+            if loaded.len() != self.rounds() {
+                return Err(recovery_error(format!(
+                    "loading {} Claude code rounds returned {}",
+                    self.rounds(),
+                    loaded.len()
+                )));
+            }
+            crate::sim::loaded(loaded.len() as u64, json_bytes(&loaded));
+            decode_pages(loaded)
+        }
+
+        async fn drop_front(&mut self, policy: &dyn ClaudeExecutionPolicy) -> Result<u64> {
+            assert!(
+                self.skip < self.len,
+                "a deferred code round remains to drop"
+            );
+            let held = self
+                .bytes
+                .expect("deferred code rounds drop only while their bytes are known");
+            let (from, references) = self.references(policy).await?;
+            let reference = references
+                .get(self.skip - from)
+                .expect("cached code round references cover the window")
+                .clone();
+            let loaded = policy.load_records(vec![reference]).await?;
+            crate::sim::loaded(loaded.len() as u64, json_bytes(&loaded));
+            let [round] =
+                <[history::CodeRound; 1]>::try_from(decode_pages(loaded)?).map_err(|rounds| {
+                    recovery_error(format!("loading a code round returned {}", rounds.len()))
                 })?;
-                let dropped = pages.drop_front(policy).await?;
-                if pages.rounds() == 0 {
-                    conversation.code_call_pages = None;
-                }
-                dropped
-            }
-            None => conversation.code_calls.remove(0).bytes() as u64,
-        };
-        bytes = bytes
-            .checked_sub(dropped)
-            .expect("a dropped code round was counted in the window's bytes");
-        conversation.code_calls_omitted_rounds =
-            conversation.code_calls_omitted_rounds.saturating_add(1);
-    }
-    Ok(())
-}
-
-pub(in crate::agent) async fn load_paged(
-    policy: &dyn ClaudeExecutionPolicy,
-    messages: &[&HistoryMessage],
-) -> Result<Vec<HistoryMessage>> {
-    let records = messages
-        .iter()
-        .map(|message| {
-            let original = message
-                .paged_original()
-                .expect("only paged messages are loaded");
-            EncodedPayload::from_key(&original)
-        })
-        .collect::<Vec<_>>();
-    let loaded = match policy.load_records(records.clone()).await {
-        Ok(loaded) => loaded,
-        Err(error) if super::facts::missing_record(&error) => {
-            let mut kept = Vec::with_capacity(messages.len());
-            for (message, record) in messages.iter().zip(records) {
-                match policy.load_records(vec![record]).await {
-                    Ok(loaded) => {
-                        let [record] =
-                            <[EncodedPayload; 1]>::try_from(loaded).map_err(|loaded| {
-                                recovery_error(format!(
-                                    "loading a paged message returned {}",
-                                    loaded.len()
-                                ))
-                            })?;
-                        let json = record.json().map_err(provider_error)?;
-                        kept.push(HistoryMessage::loaded(json).map_err(provider_error)?);
-                    }
-                    Err(error) if super::facts::missing_record(&error) => {
-                        kept.push(message.cleared());
-                    }
-                    Err(error) => return Err(error),
-                }
-            }
-            return Ok(kept);
+            let bytes = round.bytes() as u64;
+            self.bytes = Some(held.checked_sub(bytes).ok_or_else(|| {
+                recovery_error(format!(
+                    "Claude code rounds record {held} bytes, fewer than their round of {bytes}"
+                ))
+            })?);
+            self.skip += 1;
+            assert!(
+                self.skip <= self.len,
+                "a dropped code round was in the window"
+            );
+            Ok(bytes)
         }
-        Err(error) => return Err(error),
-    };
-    if loaded.len() != messages.len() {
-        return Err(recovery_error(format!(
-            "loading {} paged messages returned {}",
-            messages.len(),
-            loaded.len()
-        )));
     }
-    loaded
-        .iter()
-        .map(|record| {
-            let json = record.json().map_err(provider_error)?;
-            HistoryMessage::loaded(json).map_err(provider_error)
-        })
-        .collect()
-}
 
-pub(in crate::agent) async fn unpage(
-    conversation: &mut Conversation,
-    policy: &dyn ClaudeExecutionPolicy,
-) -> Result<()> {
-    for messages in [conversation.messages.vec_mut(), &mut conversation.compacted] {
-        let paged = messages
+    fn json_bytes(payloads: &[EncodedPayload]) -> u64 {
+        payloads
             .iter()
-            .enumerate()
-            .filter(|(_, message)| message.paged_original().is_some())
-            .map(|(at, _)| at)
-            .collect::<Vec<_>>();
-        if paged.is_empty() {
-            continue;
-        }
-        let loaded = load_paged(
-            policy,
-            &paged.iter().map(|&at| &messages[at]).collect::<Vec<_>>(),
-        )
-        .await?;
-        for (at, message) in paged.into_iter().zip(loaded) {
-            messages[at] = message;
-        }
-    }
-    Ok(())
-}
-
-const PAGED_VERSION: u32 = 4;
-
-#[derive(Serialize)]
-struct PagedConversation {
-    messages: Sequence,
-    code_calls: Sequence,
-    #[serde(skip_serializing_if = "unskipped")]
-    code_calls_skip: usize,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    code_calls_bytes: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    compacted: Option<Sequence>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    paged: Option<Sequence>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    admitted_base: Option<EncodedPayload>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    admitted_tool_ids: Vec<Arc<str>>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    unadmitted_tool_ids: Vec<Arc<str>>,
-}
-
-#[derive(Serialize)]
-struct PagedSnapshot<'a> {
-    provider: &'a str,
-    version: u32,
-    #[serde(flatten)]
-    conversation: PagedConversation,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    instructions: Option<EncodedPayload>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    template: Option<EncodedPayload>,
-    snapshot: &'a RawValue,
-}
-
-#[derive(Serialize)]
-struct PagedCursor<'a> {
-    version: u32,
-    #[serde(flatten)]
-    conversation: PagedConversation,
-    pending: Sequence,
-    template: EncodedPayload,
-    cursor: &'a RawValue,
-}
-
-#[derive(Serialize)]
-struct AdmittedBase<'a> {
-    ids: &'a BTreeSet<&'a str>,
-}
-
-const fn unskipped(skip: &usize) -> bool {
-    *skip == 0
-}
-
-struct Detached {
-    messages: Vec<HistoryMessage>,
-    code_calls: Vec<history::CodeRound>,
-    code_calls_omitted: u64,
-    code_call_pages: Option<CodeCallPages>,
-    compacted: Vec<HistoryMessage>,
-    compacted_pages: Option<Sequence>,
-    admitted_tool_ids: history::AdmittedIds,
-}
-
-impl Detached {
-    fn take(conversation: &mut Conversation) -> Self {
-        Self {
-            messages: std::mem::take(&mut conversation.messages).into_vec(),
-            code_calls: std::mem::take(&mut conversation.code_calls),
-            code_calls_omitted: conversation.code_calls_omitted_rounds,
-            code_call_pages: conversation.code_call_pages.take(),
-            compacted: std::mem::take(&mut conversation.compacted),
-            compacted_pages: conversation.compacted_pages.take(),
-            admitted_tool_ids: std::mem::take(&mut conversation.admitted_tool_ids),
-        }
+            .filter_map(|payload| payload.json().ok())
+            .map(|json| json.len() as u64)
+            .sum()
     }
 
-    fn code_calls_bytes(&self) -> Option<u64> {
-        if !crate::formats::writes(crate::formats::CODE_CALL_PAGES)
-            || (self.code_calls.is_empty() && self.code_call_pages.is_none())
+    pub(in crate::agent) async fn materialize_code_calls(
+        policy: Option<&dyn ClaudeExecutionPolicy>,
+        conversation: &mut Conversation,
+    ) -> Result<()> {
+        let Some(mut pages) = conversation.code_call_pages.take() else {
+            return Ok(());
+        };
+        let policy = policy.ok_or_else(|| {
+            NanocodeError::InvalidRequest("deferred Claude code rounds need their policy".into())
+        })?;
+        let mut rounds = pages.loaded(policy).await?;
+        rounds.append(&mut conversation.code_calls);
+        conversation.code_calls = rounds;
+        assert!(
+            conversation.code_call_pages.is_none(),
+            "materialized code rounds leave no pages"
+        );
+        Ok(())
+    }
+
+    pub(in crate::agent) async fn retain_code_calls(
+        policy: Option<&dyn ClaudeExecutionPolicy>,
+        conversation: &mut Conversation,
+        tool_use_id: &str,
+        calls: Vec<Value>,
+    ) -> Result<()> {
+        conversation.push_code_round(tool_use_id, calls);
+        if conversation
+            .code_call_pages
+            .as_ref()
+            .is_some_and(|pages| pages.bytes.is_none())
         {
-            return None;
+            materialize_code_calls(policy, conversation).await?;
         }
-        let held = self
+        let held = conversation
             .code_calls
             .iter()
             .map(|round| round.bytes() as u64)
             .sum::<u64>();
-        match &self.code_call_pages {
-            Some(pages) => pages.bytes.map(|bytes| bytes + held),
-            None => Some(held),
+        let mut bytes = conversation
+            .code_call_pages
+            .as_ref()
+            .and_then(|pages| pages.bytes)
+            .unwrap_or(0)
+            + held;
+        while conversation.code_calls_over(bytes) {
+            let dropped = match conversation.code_call_pages.as_mut() {
+                Some(pages) => {
+                    let policy = policy.ok_or_else(|| {
+                        NanocodeError::InvalidRequest(
+                            "deferred Claude code rounds need their policy".into(),
+                        )
+                    })?;
+                    let dropped = pages.drop_front(policy).await?;
+                    if pages.rounds() == 0 {
+                        conversation.code_call_pages = None;
+                    }
+                    dropped
+                }
+                None => conversation.code_calls.remove(0).bytes() as u64,
+            };
+            bytes = bytes
+                .checked_sub(dropped)
+                .expect("a dropped code round was counted in the window's bytes");
+            conversation.code_calls_omitted_rounds =
+                conversation.code_calls_omitted_rounds.saturating_add(1);
         }
+        Ok(())
     }
 
-    fn restore(self, conversation: &mut Conversation) {
-        conversation.messages = self.messages.into();
-        conversation.code_calls = self.code_calls;
-        conversation.code_call_pages = self.code_call_pages;
-        conversation.compacted = self.compacted;
-        conversation.compacted_pages = self.compacted_pages;
-        conversation.admitted_tool_ids = self.admitted_tool_ids;
+    pub(in crate::agent) async fn load_paged(
+        policy: &dyn ClaudeExecutionPolicy,
+        messages: &[&HistoryMessage],
+    ) -> Result<Vec<HistoryMessage>> {
+        let records = messages
+            .iter()
+            .map(|message| {
+                let original = message
+                    .paged_original()
+                    .expect("only paged messages are loaded");
+                EncodedPayload::from_key(&original)
+            })
+            .collect::<Vec<_>>();
+        let loaded = match policy.load_records(records.clone()).await {
+            Ok(loaded) => loaded,
+            Err(error) if super::facts::missing_record(&error) => {
+                let mut kept = Vec::with_capacity(messages.len());
+                for (message, record) in messages.iter().zip(records) {
+                    match policy.load_records(vec![record]).await {
+                        Ok(loaded) => {
+                            let [record] =
+                                <[EncodedPayload; 1]>::try_from(loaded).map_err(|loaded| {
+                                    recovery_error(format!(
+                                        "loading a paged message returned {}",
+                                        loaded.len()
+                                    ))
+                                })?;
+                            let json = record.json().map_err(provider_error)?;
+                            kept.push(HistoryMessage::loaded(json).map_err(provider_error)?);
+                        }
+                        Err(error) if super::facts::missing_record(&error) => {
+                            kept.push(message.cleared());
+                        }
+                        Err(error) => return Err(error),
+                    }
+                }
+                return Ok(kept);
+            }
+            Err(error) => return Err(error),
+        };
+        if loaded.len() != messages.len() {
+            return Err(recovery_error(format!(
+                "loading {} paged messages returned {}",
+                messages.len(),
+                loaded.len()
+            )));
+        }
+        loaded
+            .iter()
+            .map(|record| {
+                let json = record.json().map_err(provider_error)?;
+                HistoryMessage::loaded(json).map_err(provider_error)
+            })
+            .collect()
     }
 
-    fn page(
-        &mut self,
-        records: &mut Vec<EncodedPayload>,
-        paging: &mut Paging,
-        settled: bool,
-    ) -> Result<PagedConversation> {
-        let unchanged = paging.messages.unchanged(&self.messages, 0);
-        let tools = &mut paging.tools;
-        if tools.epoch != self.admitted_tool_ids.epoch()
-            || tools.seen > self.admitted_tool_ids.len()
-        {
-            *tools = ToolIds::new(&self.admitted_tool_ids);
-            for message in &paging.messages.items[..unchanged] {
+    pub(in crate::agent) async fn unpage(
+        conversation: &mut Conversation,
+        policy: &dyn ClaudeExecutionPolicy,
+    ) -> Result<()> {
+        for messages in [conversation.messages.vec_mut(), &mut conversation.compacted] {
+            let paged = messages
+                .iter()
+                .enumerate()
+                .filter(|(_, message)| message.paged_original().is_some())
+                .map(|(at, _)| at)
+                .collect::<Vec<_>>();
+            if paged.is_empty() {
+                continue;
+            }
+            let loaded = load_paged(
+                policy,
+                &paged.iter().map(|&at| &messages[at]).collect::<Vec<_>>(),
+            )
+            .await?;
+            for (at, message) in paged.into_iter().zip(loaded) {
+                messages[at] = message;
+            }
+        }
+        Ok(())
+    }
+
+    const PAGED_VERSION: u32 = 4;
+
+    #[derive(Serialize)]
+    struct PagedConversation {
+        messages: Sequence,
+        code_calls: Sequence,
+        #[serde(skip_serializing_if = "unskipped")]
+        code_calls_skip: usize,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        code_calls_bytes: Option<u64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        compacted: Option<Sequence>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        paged: Option<Sequence>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        admitted_base: Option<EncodedPayload>,
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        admitted_tool_ids: Vec<Arc<str>>,
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        unadmitted_tool_ids: Vec<Arc<str>>,
+    }
+
+    #[derive(Serialize)]
+    struct PagedSnapshot<'a> {
+        provider: &'a str,
+        version: u32,
+        #[serde(flatten)]
+        conversation: PagedConversation,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        instructions: Option<EncodedPayload>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        template: Option<EncodedPayload>,
+        snapshot: &'a RawValue,
+    }
+
+    #[derive(Serialize)]
+    struct PagedCursor<'a> {
+        version: u32,
+        #[serde(flatten)]
+        conversation: PagedConversation,
+        pending: Sequence,
+        template: EncodedPayload,
+        cursor: &'a RawValue,
+    }
+
+    #[derive(Serialize)]
+    struct AdmittedBase<'a> {
+        ids: &'a BTreeSet<&'a str>,
+    }
+
+    const fn unskipped(skip: &usize) -> bool {
+        *skip == 0
+    }
+
+    struct Detached {
+        messages: Vec<HistoryMessage>,
+        code_calls: Vec<history::CodeRound>,
+        code_calls_omitted: u64,
+        code_call_pages: Option<CodeCallPages>,
+        compacted: Vec<HistoryMessage>,
+        compacted_pages: Option<Sequence>,
+        admitted_tool_ids: history::AdmittedIds,
+    }
+
+    impl Detached {
+        fn take(conversation: &mut Conversation) -> Self {
+            Self {
+                messages: std::mem::take(&mut conversation.messages).into_vec(),
+                code_calls: std::mem::take(&mut conversation.code_calls),
+                code_calls_omitted: conversation.code_calls_omitted_rounds,
+                code_call_pages: conversation.code_call_pages.take(),
+                compacted: std::mem::take(&mut conversation.compacted),
+                compacted_pages: conversation.compacted_pages.take(),
+                admitted_tool_ids: std::mem::take(&mut conversation.admitted_tool_ids),
+            }
+        }
+
+        fn code_calls_bytes(&self) -> Option<u64> {
+            if !crate::formats::writes(crate::formats::CODE_CALL_PAGES)
+                || (self.code_calls.is_empty() && self.code_call_pages.is_none())
+            {
+                return None;
+            }
+            let held = self
+                .code_calls
+                .iter()
+                .map(|round| round.bytes() as u64)
+                .sum::<u64>();
+            match &self.code_call_pages {
+                Some(pages) => pages.bytes.map(|bytes| bytes + held),
+                None => Some(held),
+            }
+        }
+
+        fn restore(self, conversation: &mut Conversation) {
+            conversation.messages = self.messages.into();
+            conversation.code_calls = self.code_calls;
+            conversation.code_call_pages = self.code_call_pages;
+            conversation.compacted = self.compacted;
+            conversation.compacted_pages = self.compacted_pages;
+            conversation.admitted_tool_ids = self.admitted_tool_ids;
+        }
+
+        fn page(
+            &mut self,
+            records: &mut Vec<EncodedPayload>,
+            paging: &mut Paging,
+            settled: bool,
+        ) -> Result<PagedConversation> {
+            let unchanged = paging.messages.unchanged(&self.messages, 0);
+            let tools = &mut paging.tools;
+            if tools.epoch != self.admitted_tool_ids.epoch()
+                || tools.seen > self.admitted_tool_ids.len()
+            {
+                *tools = ToolIds::new(&self.admitted_tool_ids);
+                for message in &paging.messages.items[..unchanged] {
+                    tools.list_message(message, &self.admitted_tool_ids);
+                }
+            }
+            for message in &paging.messages.items[unchanged..] {
+                tools.unlist_message(message);
+            }
+            for message in &self.messages[unchanged..] {
                 tools.list_message(message, &self.admitted_tool_ids);
             }
-        }
-        for message in &paging.messages.items[unchanged..] {
-            tools.unlist_message(message);
-        }
-        for message in &self.messages[unchanged..] {
-            tools.list_message(message, &self.admitted_tool_ids);
-        }
-        tools.drop_unlisted(&self.admitted_tool_ids);
-        tools.admit_new(&self.admitted_tool_ids);
-        if settled {
-            tools.settle(self.admitted_tool_ids.len());
-        }
-        let admitted_base = tools.base_record(&self.admitted_tool_ids)?;
-        if let Some(base) = &admitted_base {
-            records.push(base.clone());
-        }
-        let (code_calls, code_calls_skip) = paging.code_calls.page(
-            &self.code_calls,
-            self.code_calls_omitted,
-            self.code_call_pages.as_ref(),
-            records,
-            paging.stored.as_ref(),
-        )?;
-        let code_calls_bytes = self.code_calls_bytes();
-        let groups = paged_groups(&self.messages);
-        let paged = if groups.is_empty() {
-            paging.paged = Pages::default();
-            None
-        } else {
-            let unchanged = paging.paged.unchanged(&groups, 0);
-            Some(
-                paging
-                    .paged
-                    .page(&groups, 0, unchanged, records, paging.stored.as_ref())?,
-            )
-        };
-        Ok(PagedConversation {
-            messages: paging.messages.page(
-                &self.messages,
-                0,
-                unchanged,
+            tools.drop_unlisted(&self.admitted_tool_ids);
+            tools.admit_new(&self.admitted_tool_ids);
+            if settled {
+                tools.settle(self.admitted_tool_ids.len());
+            }
+            let admitted_base = tools.base_record(&self.admitted_tool_ids)?;
+            if let Some(base) = &admitted_base {
+                records.push(base.clone());
+            }
+            let (code_calls, code_calls_skip) = paging.code_calls.page(
+                &self.code_calls,
+                self.code_calls_omitted,
+                self.code_call_pages.as_ref(),
                 records,
                 paging.stored.as_ref(),
-            )?,
-            code_calls,
-            code_calls_skip,
-            code_calls_bytes,
-            compacted: paging.compacted.page(
-                &mut self.compacted,
-                &mut self.compacted_pages,
-                records,
-                paging.stored.as_ref(),
-            )?,
-            paged,
-            admitted_base: admitted_base.as_ref().map(EncodedPayload::reference),
-            admitted_tool_ids: tools.recent.iter().cloned().collect(),
-            unadmitted_tool_ids: tools.unadmitted.iter().cloned().collect(),
-        })
-    }
-}
-
-#[derive(Default)]
-enum BaseRecord {
-    #[default]
-    Stale,
-    Empty,
-    Encoded(EncodedPayload),
-}
-
-#[derive(Default)]
-struct ToolIds {
-    epoch: u64,
-    seen: usize,
-    mark: usize,
-    listed: HashMap<Arc<str>, u32>,
-    recent: BTreeSet<Arc<str>>,
-    unadmitted: BTreeSet<Arc<str>>,
-    base: BaseRecord,
-    dropped: Vec<Arc<str>>,
-}
-
-impl ToolIds {
-    fn new(admitted: &history::AdmittedIds) -> Self {
-        Self {
-            epoch: admitted.epoch(),
-            mark: admitted.len(),
-            ..Self::default()
-        }
-    }
-
-    fn unlisted(&mut self, id: &str, admitted: &history::AdmittedIds) {
-        match admitted.position(id) {
-            Some(position) if position < self.mark => {
-                self.base = BaseRecord::Stale;
-            }
-            Some(_) => {
-                self.recent.insert(id.into());
-            }
-            None => {
-                self.unadmitted.remove(id);
-            }
-        }
-    }
-
-    fn list_message(&mut self, message: &HistoryMessage, admitted: &history::AdmittedIds) {
-        for id in &history::tool_use_ids(message) {
-            let id = id.as_str();
-            if let Some(count) = self.listed.get_mut(id) {
-                *count += 1;
-                continue;
-            }
-            self.listed.insert(id.into(), 1);
-            if let Some(position) = admitted.position(id) {
-                self.recent.remove(id);
-                if position < self.mark {
-                    self.base = BaseRecord::Stale;
-                }
+            )?;
+            let code_calls_bytes = self.code_calls_bytes();
+            let groups = paged_groups(&self.messages);
+            let paged = if groups.is_empty() {
+                paging.paged = Pages::default();
+                None
             } else {
-                self.unadmitted.insert(id.into());
-            }
-        }
-    }
-
-    fn unlist_message(&mut self, message: &HistoryMessage) {
-        for id in history::tool_use_ids(message) {
-            let Some(count) = self.listed.get_mut(id.as_str()).filter(|count| **count > 0) else {
-                continue;
-            };
-            *count -= 1;
-            if *count == 0 {
-                self.dropped.push(id.into());
-            }
-        }
-    }
-
-    fn drop_unlisted(&mut self, admitted: &history::AdmittedIds) {
-        for id in std::mem::take(&mut self.dropped) {
-            if self.listed.get(&id) == Some(&0) {
-                self.listed.remove(&id);
-                self.unlisted(&id, admitted);
-            }
-        }
-        assert!(self.dropped.is_empty(), "every dropped tool id is settled");
-    }
-
-    fn admit_new(&mut self, admitted: &history::AdmittedIds) {
-        for id in admitted.since(self.seen) {
-            if self.listed.contains_key(id) {
-                self.unadmitted.remove(id);
-            } else {
-                self.unlisted(id, admitted);
-            }
-        }
-        self.seen = admitted.len();
-    }
-
-    fn settle(&mut self, mark: usize) {
-        assert!(mark >= self.mark, "a settled mark never moves back");
-        self.mark = mark;
-        if !self.recent.is_empty() {
-            self.recent.clear();
-            self.base = BaseRecord::Stale;
-        }
-        assert!(self.recent.is_empty(), "a settle leaves no recent tool ids");
-    }
-
-    fn base_record(&mut self, admitted: &history::AdmittedIds) -> Result<Option<EncodedPayload>> {
-        if matches!(self.base, BaseRecord::Stale) {
-            let ids = admitted
-                .before(self.mark)
-                .filter(|id| !self.listed.contains_key(*id))
-                .collect::<BTreeSet<_>>();
-            self.base = if ids.is_empty() {
-                BaseRecord::Empty
-            } else {
-                BaseRecord::Encoded(
-                    EncodedPayload::encode(&AdmittedBase { ids: &ids }).map_err(provider_error)?,
+                let unchanged = paging.paged.unchanged(&groups, 0);
+                Some(
+                    paging
+                        .paged
+                        .page(&groups, 0, unchanged, records, paging.stored.as_ref())?,
                 )
             };
+            Ok(PagedConversation {
+                messages: paging.messages.page(
+                    &self.messages,
+                    0,
+                    unchanged,
+                    records,
+                    paging.stored.as_ref(),
+                )?,
+                code_calls,
+                code_calls_skip,
+                code_calls_bytes,
+                compacted: paging.compacted.page(
+                    &mut self.compacted,
+                    &mut self.compacted_pages,
+                    records,
+                    paging.stored.as_ref(),
+                )?,
+                paged,
+                admitted_base: admitted_base.as_ref().map(EncodedPayload::reference),
+                admitted_tool_ids: tools.recent.iter().cloned().collect(),
+                unadmitted_tool_ids: tools.unadmitted.iter().cloned().collect(),
+            })
         }
-        Ok(match &self.base {
-            BaseRecord::Encoded(record) => Some(record.clone()),
-            BaseRecord::Stale | BaseRecord::Empty => None,
-        })
     }
-}
 
-#[derive(Serialize)]
-pub(super) struct TemplatePrompt<'a> {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) system: Option<&'a Arc<Value>>,
-    #[serde(skip_serializing_if = "<[_]>::is_empty")]
-    pub(super) tools: &'a [ClaudeToolSpec],
-}
+    #[derive(Default)]
+    enum BaseRecord {
+        #[default]
+        Stale,
+        Empty,
+        Encoded(EncodedPayload),
+    }
 
-pub(super) const BODY_READS_IN_BUDGET: u64 = 4;
-const RECORDS_KEPT_IN_BUDGET: u64 = 4;
-const RECORDS_STATE: &str = "";
-pub(super) const RESTORE_BATCH_GROWTH: usize = 2;
-pub(super) const RECORD_READ_BYTES_PER_VALUE_BYTE: u64 = 4;
-const RECORD_READ_IN_BUDGET: u64 = 2;
+    #[derive(Default)]
+    struct ToolIds {
+        epoch: u64,
+        seen: usize,
+        mark: usize,
+        listed: HashMap<Arc<str>, u32>,
+        recent: BTreeSet<Arc<str>>,
+        unadmitted: BTreeSet<Arc<str>>,
+        base: BaseRecord,
+        dropped: Vec<Arc<str>>,
+    }
 
-pub(super) fn read_cost(bytes: u64, bytes_max: u64) -> u64 {
-    let cost = bytes.saturating_mul(RECORD_READ_BYTES_PER_VALUE_BYTE);
-    let capped = cost.min(bytes_max / RECORD_READ_IN_BUDGET);
-    assert!(
-        capped <= bytes_max,
-        "a record read reserves at most the whole budget"
-    );
-    capped
-}
+    impl ToolIds {
+        fn new(admitted: &history::AdmittedIds) -> Self {
+            Self {
+                epoch: admitted.epoch(),
+                mark: admitted.len(),
+                ..Self::default()
+            }
+        }
 
-pub(in crate::agent) struct StoredRecords {
-    policy: Arc<dyn ClaudeExecutionPolicy>,
-    budget: nanocode_sync::Budget,
-    kept: crate::durability_rt::RecordCache,
-    hits: std::sync::atomic::AtomicU64,
-    spilled: std::sync::atomic::AtomicBool,
-}
+        fn unlisted(&mut self, id: &str, admitted: &history::AdmittedIds) {
+            match admitted.position(id) {
+                Some(position) if position < self.mark => {
+                    self.base = BaseRecord::Stale;
+                }
+                Some(_) => {
+                    self.recent.insert(id.into());
+                }
+                None => {
+                    self.unadmitted.remove(id);
+                }
+            }
+        }
 
-impl StoredRecords {
-    pub(in crate::agent) fn new(
+        fn list_message(&mut self, message: &HistoryMessage, admitted: &history::AdmittedIds) {
+            for id in &history::tool_use_ids(message) {
+                let id = id.as_str();
+                if let Some(count) = self.listed.get_mut(id) {
+                    *count += 1;
+                    continue;
+                }
+                self.listed.insert(id.into(), 1);
+                if let Some(position) = admitted.position(id) {
+                    self.recent.remove(id);
+                    if position < self.mark {
+                        self.base = BaseRecord::Stale;
+                    }
+                } else {
+                    self.unadmitted.insert(id.into());
+                }
+            }
+        }
+
+        fn unlist_message(&mut self, message: &HistoryMessage) {
+            for id in history::tool_use_ids(message) {
+                let Some(count) = self.listed.get_mut(id.as_str()).filter(|count| **count > 0)
+                else {
+                    continue;
+                };
+                *count -= 1;
+                if *count == 0 {
+                    self.dropped.push(id.into());
+                }
+            }
+        }
+
+        fn drop_unlisted(&mut self, admitted: &history::AdmittedIds) {
+            for id in std::mem::take(&mut self.dropped) {
+                if self.listed.get(&id) == Some(&0) {
+                    self.listed.remove(&id);
+                    self.unlisted(&id, admitted);
+                }
+            }
+            assert!(self.dropped.is_empty(), "every dropped tool id is settled");
+        }
+
+        fn admit_new(&mut self, admitted: &history::AdmittedIds) {
+            for id in admitted.since(self.seen) {
+                if self.listed.contains_key(id) {
+                    self.unadmitted.remove(id);
+                } else {
+                    self.unlisted(id, admitted);
+                }
+            }
+            self.seen = admitted.len();
+        }
+
+        fn settle(&mut self, mark: usize) {
+            assert!(mark >= self.mark, "a settled mark never moves back");
+            self.mark = mark;
+            if !self.recent.is_empty() {
+                self.recent.clear();
+                self.base = BaseRecord::Stale;
+            }
+            assert!(self.recent.is_empty(), "a settle leaves no recent tool ids");
+        }
+
+        fn base_record(
+            &mut self,
+            admitted: &history::AdmittedIds,
+        ) -> Result<Option<EncodedPayload>> {
+            if matches!(self.base, BaseRecord::Stale) {
+                let ids = admitted
+                    .before(self.mark)
+                    .filter(|id| !self.listed.contains_key(*id))
+                    .collect::<BTreeSet<_>>();
+                self.base = if ids.is_empty() {
+                    BaseRecord::Empty
+                } else {
+                    BaseRecord::Encoded(
+                        EncodedPayload::encode(&AdmittedBase { ids: &ids })
+                            .map_err(provider_error)?,
+                    )
+                };
+            }
+            Ok(match &self.base {
+                BaseRecord::Encoded(record) => Some(record.clone()),
+                BaseRecord::Stale | BaseRecord::Empty => None,
+            })
+        }
+    }
+
+    #[derive(Serialize)]
+    pub(super) struct TemplatePrompt<'a> {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub(super) system: Option<&'a Arc<Value>>,
+        #[serde(skip_serializing_if = "<[_]>::is_empty")]
+        pub(super) tools: &'a [ClaudeToolSpec],
+    }
+
+    pub(super) const BODY_READS_IN_BUDGET: u64 = 4;
+    const RECORDS_KEPT_IN_BUDGET: u64 = 4;
+    const RECORDS_STATE: &str = "";
+    pub(super) const RESTORE_BATCH_GROWTH: usize = 2;
+    pub(super) const RECORD_READ_BYTES_PER_VALUE_BYTE: u64 = 4;
+    const RECORD_READ_IN_BUDGET: u64 = 2;
+
+    pub(super) fn read_cost(bytes: u64, bytes_max: u64) -> u64 {
+        let cost = bytes.saturating_mul(RECORD_READ_BYTES_PER_VALUE_BYTE);
+        let capped = cost.min(bytes_max / RECORD_READ_IN_BUDGET);
+        assert!(
+            capped <= bytes_max,
+            "a record read reserves at most the whole budget"
+        );
+        capped
+    }
+
+    pub(in crate::agent) struct StoredRecords {
         policy: Arc<dyn ClaudeExecutionPolicy>,
         budget: nanocode_sync::Budget,
-    ) -> Self {
-        let bytes_max = budget
-            .bytes_max()
-            .expect("stored records read under a bounded budget");
-        let kept_bytes =
-            usize::try_from(bytes_max / RECORDS_KEPT_IN_BUDGET).expect("a budget share fits usize");
-        let kept = crate::durability_rt::RecordCache::new(kept_bytes)
-            .expect("a record cache needs no I/O")
-            .with_memory_budget(budget.clone());
-        Self {
-            policy,
-            budget,
-            kept,
-            hits: std::sync::atomic::AtomicU64::new(0),
-            spilled: std::sync::atomic::AtomicBool::new(false),
+        kept: crate::durability_rt::RecordCache,
+        hits: std::sync::atomic::AtomicU64,
+        spilled: std::sync::atomic::AtomicBool,
+    }
+
+    impl StoredRecords {
+        pub(in crate::agent) fn new(
+            policy: Arc<dyn ClaudeExecutionPolicy>,
+            budget: nanocode_sync::Budget,
+        ) -> Self {
+            let bytes_max = budget
+                .bytes_max()
+                .expect("stored records read under a bounded budget");
+            let kept_bytes = usize::try_from(bytes_max / RECORDS_KEPT_IN_BUDGET)
+                .expect("a budget share fits usize");
+            let kept = crate::durability_rt::RecordCache::new(kept_bytes)
+                .expect("a record cache needs no I/O")
+                .with_memory_budget(budget.clone());
+            Self {
+                policy,
+                budget,
+                kept,
+                hits: std::sync::atomic::AtomicU64::new(0),
+                spilled: std::sync::atomic::AtomicBool::new(false),
+            }
         }
-    }
 
-    fn spilled(&self) -> bool {
-        self.spilled.load(std::sync::atomic::Ordering::Acquire)
-    }
-
-    fn kept(&self, keys: &[Arc<str>]) -> Vec<Option<Arc<str>>> {
-        if self.spilled() {
-            return vec![None; keys.len()];
+        fn spilled(&self) -> bool {
+            self.spilled.load(std::sync::atomic::Ordering::Acquire)
         }
-        let keys = keys.iter().map(|key| key.to_string()).collect::<Vec<_>>();
-        let kept = self.kept.get(RECORDS_STATE, &keys);
-        assert_eq!(kept.len(), keys.len(), "a kept lookup answers every key");
-        let hits = kept.iter().flatten().count() as u64;
-        self.hits
-            .fetch_add(hits, std::sync::atomic::Ordering::AcqRel);
-        kept
-    }
 
-    async fn load(
-        &self,
-        keys: Vec<Arc<str>>,
-        bytes: u64,
-    ) -> std::result::Result<(Vec<Arc<str>>, nanocode_sync::Reservation), crate::ClaudeError> {
-        let wanted = keys.len();
-        let bytes_max = self
-            .budget
-            .bytes_max()
-            .expect("stored records read under a bounded budget");
-        let reading = self
-            .budget
-            .reserve(read_cost(bytes, bytes_max))
-            .await
-            .map_err(|error| crate::ClaudeError::Protocol(error.to_string()))?;
-        let loaded = self
-            .policy
-            .load_records(
-                keys.iter()
-                    .map(|key| EncodedPayload::from_key(key))
-                    .collect(),
-            )
-            .await
-            .map_err(|error| crate::ClaudeError::Protocol(error.to_string()))?;
-        let records = loaded
-            .iter()
-            .map(EncodedPayload::shared_json)
-            .collect::<std::result::Result<Vec<_>, _>>()
-            .map_err(|error| crate::ClaudeError::Protocol(error.to_string()))?;
-        assert_eq!(
-            records.len(),
-            wanted,
-            "a record read returns every key it was given"
-        );
-        self.keep(&keys, &records);
-        Ok((records, reading))
-    }
-
-    fn keep(&self, keys: &[Arc<str>], records: &[Arc<str>]) {
-        if self.spilled() {
-            return;
+        fn kept(&self, keys: &[Arc<str>]) -> Vec<Option<Arc<str>>> {
+            if self.spilled() {
+                return vec![None; keys.len()];
+            }
+            let keys = keys.iter().map(|key| key.to_string()).collect::<Vec<_>>();
+            let kept = self.kept.get(RECORDS_STATE, &keys);
+            assert_eq!(kept.len(), keys.len(), "a kept lookup answers every key");
+            let hits = kept.iter().flatten().count() as u64;
+            self.hits
+                .fetch_add(hits, std::sync::atomic::Ordering::AcqRel);
+            kept
         }
-        let batch = || {
-            keys.iter()
-                .zip(records)
-                .map(|(key, record)| (key.to_string(), Arc::clone(record)))
-                .collect::<Vec<_>>()
-        };
-        if self.kept.put_whole(RECORDS_STATE, batch()) {
-            return;
-        }
-        let hits = self.hits.swap(0, std::sync::atomic::Ordering::AcqRel);
-        if hits == 0 || !self.kept.put_whole(RECORDS_STATE, batch()) {
-            self.spilled
-                .store(true, std::sync::atomic::Ordering::Release);
-        }
-    }
-}
 
-impl crate::RecordSource for StoredRecords {
-    fn batch_bytes(&self) -> u64 {
-        self.budget
-            .bytes_max()
-            .expect("stored records read under a bounded budget")
-            / BODY_READS_IN_BUDGET
-            / RECORD_READ_BYTES_PER_VALUE_BYTE
-    }
-
-    fn hold(
-        &self,
-        bytes: u64,
-    ) -> crate::transport::layer::BoxFuture<'_, std::result::Result<crate::Hold, crate::ClaudeError>>
-    {
-        Box::pin(async move {
-            let held = self
+        async fn load(
+            &self,
+            keys: Vec<Arc<str>>,
+            bytes: u64,
+        ) -> std::result::Result<(Vec<Arc<str>>, nanocode_sync::Reservation), crate::ClaudeError>
+        {
+            let wanted = keys.len();
+            let bytes_max = self
                 .budget
-                .reserve(bytes)
+                .bytes_max()
+                .expect("stored records read under a bounded budget");
+            let reading = self
+                .budget
+                .reserve(read_cost(bytes, bytes_max))
                 .await
                 .map_err(|error| crate::ClaudeError::Protocol(error.to_string()))?;
-            assert_eq!(held.bytes(), bytes, "a chunk hold reserves its bytes");
-            let hold: crate::Hold = Box::new(held);
-            Ok(hold)
-        })
-    }
-
-    fn read(
-        &self,
-        keys: Vec<Arc<str>>,
-        bytes: u64,
-    ) -> crate::transport::layer::BoxFuture<
-        '_,
-        std::result::Result<crate::RecordBatch, crate::ClaudeError>,
-    > {
-        Box::pin(async move {
-            let wanted = keys.len();
-            let mut records = self.kept(&keys);
-            let missing = keys
+            let loaded = self
+                .policy
+                .load_records(
+                    keys.iter()
+                        .map(|key| EncodedPayload::from_key(key))
+                        .collect(),
+                )
+                .await
+                .map_err(|error| crate::ClaudeError::Protocol(error.to_string()))?;
+            let records = loaded
                 .iter()
-                .zip(&records)
-                .filter(|(_, kept)| kept.is_none())
-                .map(|(key, _)| Arc::clone(key))
-                .collect::<Vec<_>>();
-            if missing.is_empty() {
-                let records = records.into_iter().flatten().collect::<Vec<_>>();
-                assert_eq!(records.len(), wanted, "kept records answer every key");
-                let hold: crate::Hold = Box::new(());
-                return Ok(crate::RecordBatch { records, hold });
-            }
-            let kept_bytes = records.iter().flatten().map(|record| record.len() as u64);
-            let missing_bytes = bytes.saturating_sub(kept_bytes.sum());
-            let (loaded, mut hold) = self.load(missing, missing_bytes).await?;
-            let mut loaded = loaded.into_iter();
-            for slot in records.iter_mut().filter(|slot| slot.is_none()) {
-                *slot = loaded.next();
-            }
-            assert!(loaded.next().is_none(), "every loaded record fills a slot");
-            let records = records.into_iter().flatten().collect::<Vec<_>>();
-            assert_eq!(records.len(), wanted, "a record read returns every key");
-            hold.shrink(missing_bytes.min(hold.bytes()));
-            Ok(crate::RecordBatch {
-                records,
-                hold: Box::new(hold),
-            })
-        })
-    }
-}
-
-pub(super) trait Paged: Clone {
-    fn same(&self, other: &Self) -> bool;
-    fn record(&self) -> serde_json::Result<EncodedPayload>;
-    fn committed(&self) {}
-}
-
-impl Paged for HistoryMessage {
-    fn same(&self, other: &Self) -> bool {
-        self.ptr_eq(other)
-    }
-
-    fn record(&self) -> serde_json::Result<EncodedPayload> {
-        Self::record(self)
-    }
-
-    fn committed(&self) {
-        Self::committed(self);
-    }
-}
-
-const PAGED_GROUP_MESSAGES: usize = 16;
-
-#[derive(Clone)]
-pub(super) struct PagedGroup(Arc<PagedEntries>);
-
-struct PagedEntries {
-    entries: Vec<(usize, HistoryMessage)>,
-    record: std::sync::OnceLock<EncodedPayload>,
-}
-
-#[derive(Serialize)]
-struct PagedRecord<'a> {
-    entries: Vec<(usize, &'a [(usize, u64)], &'a RawValue)>,
-}
-
-fn paged_groups(messages: &[HistoryMessage]) -> Vec<PagedGroup> {
-    let mut groups: Vec<Vec<(usize, HistoryMessage)>> = Vec::new();
-    for (at, message) in messages.iter().enumerate() {
-        if message.paged_parts().is_none() {
-            continue;
-        }
-        match groups.last_mut() {
-            Some(group)
-                if group.first().map(|(first, _)| first / PAGED_GROUP_MESSAGES)
-                    == Some(at / PAGED_GROUP_MESSAGES) =>
-            {
-                group.push((at, message.clone()));
-            }
-            _ => groups.push(vec![(at, message.clone())]),
-        }
-    }
-    groups.pop();
-    groups
-        .into_iter()
-        .map(|entries| {
-            PagedGroup(Arc::new(PagedEntries {
-                entries,
-                record: std::sync::OnceLock::new(),
-            }))
-        })
-        .collect()
-}
-
-impl Paged for PagedGroup {
-    fn same(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.0, &other.0)
-            || (self.0.entries.len() == other.0.entries.len()
-                && self.0.entries.iter().zip(&other.0.entries).all(
-                    |((at, message), (other_at, other))| at == other_at && message.ptr_eq(other),
-                ))
-    }
-
-    fn record(&self) -> serde_json::Result<EncodedPayload> {
-        if let Some(record) = self.0.record.get() {
-            return Ok(record.clone());
-        }
-        let parts = self
-            .0
-            .entries
-            .iter()
-            .map(|(at, message)| {
-                let (results, cleared) = message
-                    .paged_parts()
-                    .expect("a paged group holds paged messages");
-                Ok((
-                    *at,
-                    results,
-                    serde_json::from_str::<&RawValue>(&cleared)?.to_owned(),
-                ))
-            })
-            .collect::<serde_json::Result<Vec<_>>>()?;
-        let json = serde_json::to_string(&PagedRecord {
-            entries: parts
-                .iter()
-                .map(|(at, results, cleared)| (*at, &**results, &**cleared))
-                .collect(),
-        })?;
-        let record = EncodedPayload::from_json(json.into());
-        Ok(self.0.record.get_or_init(|| record).clone())
-    }
-}
-
-impl Paged for history::CodeRound {
-    fn same(&self, other: &Self) -> bool {
-        self.ptr_eq(other)
-    }
-
-    fn record(&self) -> serde_json::Result<EncodedPayload> {
-        Self::record(self)
-    }
-}
-
-pub(super) struct Pages<T> {
-    items: Vec<T>,
-    log: SequenceLog,
-    released: usize,
-}
-
-impl<T> Default for Pages<T> {
-    fn default() -> Self {
-        Self {
-            items: Vec::new(),
-            log: SequenceLog::default(),
-            released: 0,
-        }
-    }
-}
-
-impl<T: Paged> Pages<T> {
-    fn unchanged(&self, items: &[T], base: usize) -> usize {
-        self.items
-            .iter()
-            .zip(items)
-            .take_while(|(cached, item)| cached.same(item))
-            .count()
-            .min(self.log.len() - base)
-    }
-
-    fn page(
-        &mut self,
-        items: &[T],
-        base: usize,
-        unchanged: usize,
-        records: &mut Vec<EncodedPayload>,
-        stored: Option<&HashSet<String>>,
-    ) -> Result<Sequence> {
-        self.log
-            .sync_known(
-                base + unchanged,
-                items[unchanged..].iter().map(|item| {
-                    let record = item
-                        .record()
-                        .map_err(crate::durability_rt::Error::InvalidPayload)?;
-                    Ok(match stored {
-                        Some(stored) if stored.contains(record.key()) => record.reference(),
-                        _ => record,
-                    })
-                }),
-                stored,
-            )
-            .map_err(provider_error)?;
-        self.items.truncate(unchanged);
-        self.released = self.released.min(unchanged);
-        self.items.extend_from_slice(&items[unchanged..]);
-        records.extend(self.log.frontier().cloned());
-        Ok(self.log.sequence())
-    }
-
-    fn committed(&mut self) -> std::ops::Range<usize> {
-        let committed = self.released..self.items.len();
-        self.items[committed.clone()].iter().for_each(T::committed);
-        self.released = self.items.len();
-        self.log.release();
-        committed
-    }
-}
-
-#[derive(Default)]
-pub(super) struct RoundPages {
-    pages: Pages<history::CodeRound>,
-    omitted: u64,
-    skip: usize,
-    deferred: usize,
-    adopted: Option<Sequence>,
-}
-
-impl RoundPages {
-    fn adopt(pages: Option<&CodeCallPages>, omitted: u64) -> Result<Self> {
-        let Some(pages) = pages else {
-            return Ok(Self {
-                omitted,
-                ..Self::default()
-            });
-        };
-        let log = SequenceLog::resume(&pages.sequence)
-            .ok_or_else(|| provider_error("Claude code round pages are not resumable"))?;
-        assert_eq!(
-            log.len(),
-            pages.len,
-            "a resumed code round log holds its entries"
-        );
-        Ok(Self {
-            pages: Pages {
-                items: Vec::new(),
-                log,
-                released: 0,
-            },
-            omitted,
-            skip: pages.skip,
-            deferred: pages.rounds(),
-            adopted: Some(pages.sequence.clone()),
-        })
-    }
-
-    fn forget(&mut self, omitted: u64) -> bool {
-        let dropped = omitted
-            .checked_sub(self.omitted)
-            .and_then(|dropped| usize::try_from(dropped).ok())
-            .filter(|dropped| *dropped <= self.deferred + self.pages.items.len());
-        let Some(dropped) = dropped else {
-            return false;
-        };
-        let deferred = dropped.min(self.deferred);
-        let held = dropped - deferred;
-        self.deferred -= deferred;
-        self.pages.items.drain(..held);
-        self.pages.released = self.pages.released.saturating_sub(held);
-        self.skip += dropped;
-        self.omitted = omitted;
-        true
-    }
-
-    fn page(
-        &mut self,
-        rounds: &[history::CodeRound],
-        omitted: u64,
-        pages: Option<&CodeCallPages>,
-        records: &mut Vec<EncodedPayload>,
-        stored: Option<&HashSet<String>>,
-    ) -> Result<(Sequence, usize)> {
-        let forgot = self.forget(omitted);
-        let adopted = pages.is_none_or(|pages| {
-            self.adopted.as_ref() == Some(&pages.sequence) && self.skip == pages.skip
-        });
-        if !forgot || !adopted || self.deferred != pages.map_or(0, CodeCallPages::rounds) {
-            *self = Self::adopt(pages, omitted)?;
-        }
-        let mut base = self.skip + self.deferred;
-        if base + self.pages.unchanged(rounds, base) < self.pages.log.floor() {
-            assert!(
-                pages.is_none(),
-                "an adopted code round log starts past its floor"
+                .map(EncodedPayload::shared_json)
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .map_err(|error| crate::ClaudeError::Protocol(error.to_string()))?;
+            assert_eq!(
+                records.len(),
+                wanted,
+                "a record read returns every key it was given"
             );
-            *self = Self::adopt(None, omitted)?;
-            base = 0;
+            self.keep(&keys, &records);
+            Ok((records, reading))
         }
-        let unchanged = self.pages.unchanged(rounds, base);
-        let sequence = self.pages.page(rounds, base, unchanged, records, stored)?;
-        assert_eq!(
-            self.pages.log.len(),
-            base + rounds.len(),
-            "a paged code round log ends with its rounds"
-        );
-        Ok((sequence, self.skip))
+
+        fn keep(&self, keys: &[Arc<str>], records: &[Arc<str>]) {
+            if self.spilled() {
+                return;
+            }
+            let batch = || {
+                keys.iter()
+                    .zip(records)
+                    .map(|(key, record)| (key.to_string(), Arc::clone(record)))
+                    .collect::<Vec<_>>()
+            };
+            if self.kept.put_whole(RECORDS_STATE, batch()) {
+                return;
+            }
+            let hits = self.hits.swap(0, std::sync::atomic::Ordering::AcqRel);
+            if hits == 0 || !self.kept.put_whole(RECORDS_STATE, batch()) {
+                self.spilled
+                    .store(true, std::sync::atomic::Ordering::Release);
+            }
+        }
     }
 
-    fn committed(&mut self) {
-        self.pages.committed();
-    }
-}
-
-#[derive(Default)]
-pub(super) struct CompactedLog {
-    pub(super) log: SequenceLog,
-}
-
-impl CompactedLog {
-    fn page(
-        &mut self,
-        tail: &mut Vec<HistoryMessage>,
-        pages: &mut Option<Sequence>,
-        records: &mut Vec<EncodedPayload>,
-        stored: Option<&HashSet<String>>,
-    ) -> Result<Option<Sequence>> {
-        if tail.is_empty() && pages.is_none() {
-            return Ok(None);
+    impl crate::RecordSource for StoredRecords {
+        fn batch_bytes(&self) -> u64 {
+            self.budget
+                .bytes_max()
+                .expect("stored records read under a bounded budget")
+                / BODY_READS_IN_BUDGET
+                / RECORD_READ_BYTES_PER_VALUE_BYTE
         }
-        let base = pages.take().unwrap_or_default();
-        if self.log.sequence() != base {
-            self.log = SequenceLog::resume(&base).ok_or_else(|| {
-                provider_error("Claude compacted history pages are not resumable")
+
+        fn hold(
+            &self,
+            bytes: u64,
+        ) -> crate::transport::layer::BoxFuture<
+            '_,
+            std::result::Result<crate::Hold, crate::ClaudeError>,
+        > {
+            Box::pin(async move {
+                let held = self
+                    .budget
+                    .reserve(bytes)
+                    .await
+                    .map_err(|error| crate::ClaudeError::Protocol(error.to_string()))?;
+                assert_eq!(held.bytes(), bytes, "a chunk hold reserves its bytes");
+                let hold: crate::Hold = Box::new(held);
+                Ok(hold)
+            })
+        }
+
+        fn read(
+            &self,
+            keys: Vec<Arc<str>>,
+            bytes: u64,
+        ) -> crate::transport::layer::BoxFuture<
+            '_,
+            std::result::Result<crate::RecordBatch, crate::ClaudeError>,
+        > {
+            Box::pin(async move {
+                let wanted = keys.len();
+                let mut records = self.kept(&keys);
+                let missing = keys
+                    .iter()
+                    .zip(&records)
+                    .filter(|(_, kept)| kept.is_none())
+                    .map(|(key, _)| Arc::clone(key))
+                    .collect::<Vec<_>>();
+                if missing.is_empty() {
+                    let records = records.into_iter().flatten().collect::<Vec<_>>();
+                    assert_eq!(records.len(), wanted, "kept records answer every key");
+                    let hold: crate::Hold = Box::new(());
+                    return Ok(crate::RecordBatch { records, hold });
+                }
+                let kept_bytes = records.iter().flatten().map(|record| record.len() as u64);
+                let missing_bytes = bytes.saturating_sub(kept_bytes.sum());
+                let (loaded, mut hold) = self.load(missing, missing_bytes).await?;
+                let mut loaded = loaded.into_iter();
+                for slot in records.iter_mut().filter(|slot| slot.is_none()) {
+                    *slot = loaded.next();
+                }
+                assert!(loaded.next().is_none(), "every loaded record fills a slot");
+                let records = records.into_iter().flatten().collect::<Vec<_>>();
+                assert_eq!(records.len(), wanted, "a record read returns every key");
+                hold.shrink(missing_bytes.min(hold.bytes()));
+                Ok(crate::RecordBatch {
+                    records,
+                    hold: Box::new(hold),
+                })
+            })
+        }
+    }
+
+    pub(super) trait Paged: Clone {
+        fn same(&self, other: &Self) -> bool;
+        fn record(&self) -> serde_json::Result<EncodedPayload>;
+        fn committed(&self) {}
+    }
+
+    impl Paged for HistoryMessage {
+        fn same(&self, other: &Self) -> bool {
+            self.ptr_eq(other)
+        }
+
+        fn record(&self) -> serde_json::Result<EncodedPayload> {
+            Self::record(self)
+        }
+
+        fn committed(&self) {
+            Self::committed(self);
+        }
+    }
+
+    const PAGED_GROUP_MESSAGES: usize = 16;
+
+    #[derive(Clone)]
+    pub(super) struct PagedGroup(Arc<PagedEntries>);
+
+    struct PagedEntries {
+        entries: Vec<(usize, HistoryMessage)>,
+        record: std::sync::OnceLock<EncodedPayload>,
+    }
+
+    #[derive(Serialize)]
+    struct PagedRecord<'a> {
+        entries: Vec<(usize, &'a [(usize, u64)], &'a RawValue)>,
+    }
+
+    fn paged_groups(messages: &[HistoryMessage]) -> Vec<PagedGroup> {
+        let mut groups: Vec<Vec<(usize, HistoryMessage)>> = Vec::new();
+        for (at, message) in messages.iter().enumerate() {
+            if message.paged_parts().is_none() {
+                continue;
+            }
+            match groups.last_mut() {
+                Some(group)
+                    if group.first().map(|(first, _)| first / PAGED_GROUP_MESSAGES)
+                        == Some(at / PAGED_GROUP_MESSAGES) =>
+                {
+                    group.push((at, message.clone()));
+                }
+                _ => groups.push(vec![(at, message.clone())]),
+            }
+        }
+        groups.pop();
+        groups
+            .into_iter()
+            .map(|entries| {
+                PagedGroup(Arc::new(PagedEntries {
+                    entries,
+                    record: std::sync::OnceLock::new(),
+                }))
+            })
+            .collect()
+    }
+
+    impl Paged for PagedGroup {
+        fn same(&self, other: &Self) -> bool {
+            Arc::ptr_eq(&self.0, &other.0)
+                || (self.0.entries.len() == other.0.entries.len()
+                    && self.0.entries.iter().zip(&other.0.entries).all(
+                        |((at, message), (other_at, other))| {
+                            at == other_at && message.ptr_eq(other)
+                        },
+                    ))
+        }
+
+        fn record(&self) -> serde_json::Result<EncodedPayload> {
+            if let Some(record) = self.0.record.get() {
+                return Ok(record.clone());
+            }
+            let parts = self
+                .0
+                .entries
+                .iter()
+                .map(|(at, message)| {
+                    let (results, cleared) = message
+                        .paged_parts()
+                        .expect("a paged group holds paged messages");
+                    Ok((
+                        *at,
+                        results,
+                        serde_json::from_str::<&RawValue>(&cleared)?.to_owned(),
+                    ))
+                })
+                .collect::<serde_json::Result<Vec<_>>>()?;
+            let json = serde_json::to_string(&PagedRecord {
+                entries: parts
+                    .iter()
+                    .map(|(at, results, cleared)| (*at, &**results, &**cleared))
+                    .collect(),
             })?;
-        }
-        let unchanged = self.log.len();
-        self.log
-            .sync_known(
-                unchanged,
-                tail.drain(..).map(|item| {
-                    let record = item
-                        .record()
-                        .map_err(crate::durability_rt::Error::InvalidPayload)?;
-                    Ok(match stored {
-                        Some(stored) if stored.contains(record.key()) => record.reference(),
-                        _ => record,
-                    })
-                }),
-                stored,
-            )
-            .map_err(provider_error)?;
-        records.extend(self.log.frontier().cloned());
-        let sequence = self.log.sequence();
-        *pages = Some(sequence.clone());
-        Ok(Some(sequence))
-    }
-
-    fn committed(&mut self) {
-        self.log.release();
-        if let Some(log) = self.log.forget_sealed() {
-            self.log = log;
-        }
-    }
-}
-
-#[derive(Default)]
-pub(in crate::agent) struct Paging {
-    paged: Pages<PagedGroup>,
-    messages: Pages<HistoryMessage>,
-    code_calls: RoundPages,
-    pub(super) compacted: CompactedLog,
-    pending: Pages<HistoryMessage>,
-    tools: ToolIds,
-    template: Option<Arc<EncodedTemplate>>,
-    pub(super) pooled: Option<String>,
-    stored: Option<HashSet<String>>,
-}
-
-impl Paging {
-    pub(super) fn stored(&mut self, policy: Option<&dyn ClaudeExecutionPolicy>) {
-        if let Some(stored) = policy.and_then(ClaudeExecutionPolicy::take_stored_records) {
-            self.stored = Some(stored);
+            let record = EncodedPayload::from_json(json.into());
+            Ok(self.0.record.get_or_init(|| record).clone())
         }
     }
 
-    pub(super) fn committed(&mut self, index_only: bool) {
-        self.stored = None;
-        let messages = self.messages.committed();
-        self.code_calls.committed();
-        self.compacted.committed();
-        let pending = self.pending.committed();
-        self.paged.committed();
-        if index_only {
-            self.messages.items[messages]
+    impl Paged for history::CodeRound {
+        fn same(&self, other: &Self) -> bool {
+            self.ptr_eq(other)
+        }
+
+        fn record(&self) -> serde_json::Result<EncodedPayload> {
+            Self::record(self)
+        }
+    }
+
+    pub(super) struct Pages<T> {
+        items: Vec<T>,
+        log: SequenceLog,
+        released: usize,
+    }
+
+    impl<T> Default for Pages<T> {
+        fn default() -> Self {
+            Self {
+                items: Vec::new(),
+                log: SequenceLog::default(),
+                released: 0,
+            }
+        }
+    }
+
+    impl<T: Paged> Pages<T> {
+        fn unchanged(&self, items: &[T], base: usize) -> usize {
+            self.items
                 .iter()
-                .chain(&self.pending.items[pending])
-                .for_each(HistoryMessage::index_only);
-            self.messages
-                .items
-                .iter()
-                .chain(&self.pending.items)
-                .for_each(|message| message.load(None));
+                .zip(items)
+                .take_while(|(cached, item)| cached.same(item))
+                .count()
+                .min(self.log.len() - base)
+        }
+
+        fn page(
+            &mut self,
+            items: &[T],
+            base: usize,
+            unchanged: usize,
+            records: &mut Vec<EncodedPayload>,
+            stored: Option<&HashSet<String>>,
+        ) -> Result<Sequence> {
+            self.log
+                .sync_known(
+                    base + unchanged,
+                    items[unchanged..].iter().map(|item| {
+                        let record = item
+                            .record()
+                            .map_err(crate::durability_rt::Error::InvalidPayload)?;
+                        Ok(match stored {
+                            Some(stored) if stored.contains(record.key()) => record.reference(),
+                            _ => record,
+                        })
+                    }),
+                    stored,
+                )
+                .map_err(provider_error)?;
+            self.items.truncate(unchanged);
+            self.released = self.released.min(unchanged);
+            self.items.extend_from_slice(&items[unchanged..]);
+            records.extend(self.log.frontier().cloned());
+            Ok(self.log.sequence())
+        }
+
+        fn committed(&mut self) -> std::ops::Range<usize> {
+            let committed = self.released..self.items.len();
+            self.items[committed.clone()].iter().for_each(T::committed);
+            self.released = self.items.len();
+            self.log.release();
+            committed
         }
     }
-}
 
-struct EncodedTemplate {
-    system: Option<Arc<Value>>,
-    tools: Vec<ClaudeToolSpec>,
-    record: EncodedPayload,
-}
-
-impl EncodedTemplate {
-    fn encodes(&self, prompt: &TemplatePrompt<'_>) -> bool {
-        let system = match (&self.system, prompt.system) {
-            (Some(kept), Some(system)) => Arc::ptr_eq(kept, system) || kept == system,
-            (kept, system) => kept.is_none() && system.is_none(),
-        };
-        system && self.tools.as_slice() == prompt.tools
+    #[derive(Default)]
+    pub(super) struct RoundPages {
+        pages: Pages<history::CodeRound>,
+        omitted: u64,
+        skip: usize,
+        deferred: usize,
+        adopted: Option<Sequence>,
     }
-}
 
-pub(super) fn template_record(prompt: &TemplatePrompt<'_>, paging: &mut Paging) -> Result<EncodedPayload> {
-    static LAST: std::sync::LazyLock<nanocode_sync::Atom<Option<Arc<EncodedTemplate>>>> =
-        std::sync::LazyLock::new(nanocode_sync::Atom::default);
-    if let Some(template) = &paging.template
-        && template.encodes(prompt)
-    {
-        return Ok(template.record.clone());
-    }
-    let template = match LAST.read(Clone::clone).filter(|last| last.encodes(prompt)) {
-        Some(last) => last,
-        None => {
-            let template = Arc::new(EncodedTemplate {
-                system: prompt.system.cloned(),
-                tools: prompt.tools.to_vec(),
-                record: EncodedPayload::encode(prompt).map_err(provider_error)?,
+    impl RoundPages {
+        fn adopt(pages: Option<&CodeCallPages>, omitted: u64) -> Result<Self> {
+            let Some(pages) = pages else {
+                return Ok(Self {
+                    omitted,
+                    ..Self::default()
+                });
+            };
+            let log = SequenceLog::resume(&pages.sequence)
+                .ok_or_else(|| provider_error("Claude code round pages are not resumable"))?;
+            assert_eq!(
+                log.len(),
+                pages.len,
+                "a resumed code round log holds its entries"
+            );
+            Ok(Self {
+                pages: Pages {
+                    items: Vec::new(),
+                    log,
+                    released: 0,
+                },
+                omitted,
+                skip: pages.skip,
+                deferred: pages.rounds(),
+                adopted: Some(pages.sequence.clone()),
+            })
+        }
+
+        fn forget(&mut self, omitted: u64) -> bool {
+            let dropped = omitted
+                .checked_sub(self.omitted)
+                .and_then(|dropped| usize::try_from(dropped).ok())
+                .filter(|dropped| *dropped <= self.deferred + self.pages.items.len());
+            let Some(dropped) = dropped else {
+                return false;
+            };
+            let deferred = dropped.min(self.deferred);
+            let held = dropped - deferred;
+            self.deferred -= deferred;
+            self.pages.items.drain(..held);
+            self.pages.released = self.pages.released.saturating_sub(held);
+            self.skip += dropped;
+            self.omitted = omitted;
+            true
+        }
+
+        fn page(
+            &mut self,
+            rounds: &[history::CodeRound],
+            omitted: u64,
+            pages: Option<&CodeCallPages>,
+            records: &mut Vec<EncodedPayload>,
+            stored: Option<&HashSet<String>>,
+        ) -> Result<(Sequence, usize)> {
+            let forgot = self.forget(omitted);
+            let adopted = pages.is_none_or(|pages| {
+                self.adopted.as_ref() == Some(&pages.sequence) && self.skip == pages.skip
             });
-            LAST.update(|last| *last = Some(Arc::clone(&template)));
-            template
+            if !forgot || !adopted || self.deferred != pages.map_or(0, CodeCallPages::rounds) {
+                *self = Self::adopt(pages, omitted)?;
+            }
+            let mut base = self.skip + self.deferred;
+            if base + self.pages.unchanged(rounds, base) < self.pages.log.floor() {
+                assert!(
+                    pages.is_none(),
+                    "an adopted code round log starts past its floor"
+                );
+                *self = Self::adopt(None, omitted)?;
+                base = 0;
+            }
+            let unchanged = self.pages.unchanged(rounds, base);
+            let sequence = self.pages.page(rounds, base, unchanged, records, stored)?;
+            assert_eq!(
+                self.pages.log.len(),
+                base + rounds.len(),
+                "a paged code round log ends with its rounds"
+            );
+            Ok((sequence, self.skip))
         }
-    };
-    let record = template.record.clone();
-    paging.template = Some(template);
-    Ok(record)
-}
 
-pub(super) fn encode_snapshot(
-    snapshot: &mut Snapshot,
-    paged: bool,
-    paging: &mut Paging,
-) -> Result<EncodedState> {
-    if !paged {
-        return serde_json::value::to_raw_value(&*snapshot)
+        fn committed(&mut self) {
+            self.pages.committed();
+        }
+    }
+
+    #[derive(Default)]
+    pub(super) struct CompactedLog {
+        pub(super) log: SequenceLog,
+    }
+
+    impl CompactedLog {
+        fn page(
+            &mut self,
+            tail: &mut Vec<HistoryMessage>,
+            pages: &mut Option<Sequence>,
+            records: &mut Vec<EncodedPayload>,
+            stored: Option<&HashSet<String>>,
+        ) -> Result<Option<Sequence>> {
+            if tail.is_empty() && pages.is_none() {
+                return Ok(None);
+            }
+            let base = pages.take().unwrap_or_default();
+            if self.log.sequence() != base {
+                self.log = SequenceLog::resume(&base).ok_or_else(|| {
+                    provider_error("Claude compacted history pages are not resumable")
+                })?;
+            }
+            let unchanged = self.log.len();
+            self.log
+                .sync_known(
+                    unchanged,
+                    tail.drain(..).map(|item| {
+                        let record = item
+                            .record()
+                            .map_err(crate::durability_rt::Error::InvalidPayload)?;
+                        Ok(match stored {
+                            Some(stored) if stored.contains(record.key()) => record.reference(),
+                            _ => record,
+                        })
+                    }),
+                    stored,
+                )
+                .map_err(provider_error)?;
+            records.extend(self.log.frontier().cloned());
+            let sequence = self.log.sequence();
+            *pages = Some(sequence.clone());
+            Ok(Some(sequence))
+        }
+
+        fn committed(&mut self) {
+            self.log.release();
+            if let Some(log) = self.log.forget_sealed() {
+                self.log = log;
+            }
+        }
+    }
+
+    #[derive(Default)]
+    pub(in crate::agent) struct Paging {
+        paged: Pages<PagedGroup>,
+        messages: Pages<HistoryMessage>,
+        code_calls: RoundPages,
+        pub(super) compacted: CompactedLog,
+        pending: Pages<HistoryMessage>,
+        tools: ToolIds,
+        template: Option<Arc<EncodedTemplate>>,
+        pub(super) pooled: Option<String>,
+        stored: Option<HashSet<String>>,
+    }
+
+    impl Paging {
+        pub(super) fn stored(&mut self, policy: Option<&dyn ClaudeExecutionPolicy>) {
+            if let Some(stored) = policy.and_then(ClaudeExecutionPolicy::take_stored_records) {
+                self.stored = Some(stored);
+            }
+        }
+
+        pub(super) fn committed(&mut self, index_only: bool) {
+            self.stored = None;
+            let messages = self.messages.committed();
+            self.code_calls.committed();
+            self.compacted.committed();
+            let pending = self.pending.committed();
+            self.paged.committed();
+            if index_only {
+                self.messages.items[messages]
+                    .iter()
+                    .chain(&self.pending.items[pending])
+                    .for_each(HistoryMessage::index_only);
+                self.messages
+                    .items
+                    .iter()
+                    .chain(&self.pending.items)
+                    .for_each(|message| message.load(None));
+            }
+        }
+    }
+
+    struct EncodedTemplate {
+        system: Option<Arc<Value>>,
+        tools: Vec<ClaudeToolSpec>,
+        record: EncodedPayload,
+    }
+
+    impl EncodedTemplate {
+        fn encodes(&self, prompt: &TemplatePrompt<'_>) -> bool {
+            let system = match (&self.system, prompt.system) {
+                (Some(kept), Some(system)) => Arc::ptr_eq(kept, system) || kept == system,
+                (kept, system) => kept.is_none() && system.is_none(),
+            };
+            system && self.tools.as_slice() == prompt.tools
+        }
+    }
+
+    pub(super) fn template_record(
+        prompt: &TemplatePrompt<'_>,
+        paging: &mut Paging,
+    ) -> Result<EncodedPayload> {
+        static LAST: std::sync::LazyLock<nanocode_sync::Atom<Option<Arc<EncodedTemplate>>>> =
+            std::sync::LazyLock::new(nanocode_sync::Atom::default);
+        if let Some(template) = &paging.template
+            && template.encodes(prompt)
+        {
+            return Ok(template.record.clone());
+        }
+        let template = match LAST.read(Clone::clone).filter(|last| last.encodes(prompt)) {
+            Some(last) => last,
+            None => {
+                let template = Arc::new(EncodedTemplate {
+                    system: prompt.system.cloned(),
+                    tools: prompt.tools.to_vec(),
+                    record: EncodedPayload::encode(prompt).map_err(provider_error)?,
+                });
+                LAST.update(|last| *last = Some(Arc::clone(&template)));
+                template
+            }
+        };
+        let record = template.record.clone();
+        paging.template = Some(template);
+        Ok(record)
+    }
+
+    pub(super) fn encode_snapshot(
+        snapshot: &mut Snapshot,
+        paged: bool,
+        paging: &mut Paging,
+    ) -> Result<EncodedState> {
+        if !paged {
+            return serde_json::value::to_raw_value(&*snapshot)
+                .map(|json| EncodedState {
+                    json,
+                    records: Vec::new(),
+                })
+                .map_err(provider_error);
+        }
+        let mut detached = Detached::take(&mut snapshot.conversation);
+        let encoded = paged_snapshot(snapshot, &mut detached, paging);
+        detached.restore(&mut snapshot.conversation);
+        encoded
+    }
+
+    fn paged_snapshot(
+        snapshot: &Snapshot,
+        detached: &mut Detached,
+        paging: &mut Paging,
+    ) -> Result<EncodedState> {
+        let mut records = Vec::new();
+        let conversation = detached.page(&mut records, paging, true)?;
+        let instructions = snapshot
+            .context
+            .as_ref()
+            .filter(|_| {
+                snapshot
+                    .lineage
+                    .as_ref()
+                    .is_none_or(|lineage| lineage.depth == 0)
+            })
+            .and_then(|context| context.text.as_deref())
+            .map(EncodedPayload::encode)
+            .transpose()
+            .map_err(provider_error)?;
+        let template = snapshot
+            .context
+            .as_ref()
+            .and_then(|context| context.prefix.as_ref())
+            .map(|prefix| {
+                let template = template_record(
+                    &TemplatePrompt {
+                        system: prefix.system.as_ref(),
+                        tools: &prefix.tools,
+                    },
+                    paging,
+                )?;
+                crate::durability::keep_prefix(template.key(), prefix);
+                Ok::<_, NanocodeError>(template)
+            })
+            .transpose()?;
+        let inner = serde_json::value::to_raw_value(snapshot).map_err(provider_error)?;
+        let json = serde_json::value::to_raw_value(&PagedSnapshot {
+            provider: &snapshot.provider,
+            version: PAGED_VERSION,
+            conversation,
+            instructions: instructions.as_ref().map(EncodedPayload::reference),
+            template: template.as_ref().map(EncodedPayload::reference),
+            snapshot: &inner,
+        })
+        .map_err(provider_error)?;
+        records.extend(instructions);
+        records
+            .extend(template.filter(|template| paging.pooled.as_deref() != Some(template.key())));
+        Ok(EncodedState { json, records })
+    }
+
+    fn paged_cursor(
+        cursor: &Cursor,
+        detached: &mut Detached,
+        pending: &[HistoryMessage],
+        prompt: &TemplatePrompt<'_>,
+        paging: &mut Paging,
+    ) -> Result<EncodedState> {
+        let mut records = Vec::new();
+        let conversation = detached.page(&mut records, paging, false)?;
+        let unchanged = paging.pending.unchanged(pending, 0);
+        let pending =
+            paging
+                .pending
+                .page(pending, 0, unchanged, &mut records, paging.stored.as_ref())?;
+        let template = template_record(prompt, paging)?;
+        let inner = serde_json::value::to_raw_value(cursor).map_err(provider_error)?;
+        let json = serde_json::value::to_raw_value(&PagedCursor {
+            version: PAGED_VERSION,
+            conversation,
+            pending,
+            template: template.reference(),
+            cursor: &inner,
+        })
+        .map_err(provider_error)?;
+        if paging.pooled.as_deref() != Some(template.key()) {
+            records.push(template);
+        }
+        Ok(EncodedState { json, records })
+    }
+
+    fn pending_shared(cursor: &Cursor) -> (Option<u32>, usize) {
+        let shared = cursor
+            .snapshot
+            .conversation
+            .messages
+            .iter()
+            .zip(&cursor.pending)
+            .take_while(|(committed, pending)| committed.ptr_eq(pending))
+            .count();
+        let base = u32::try_from(shared).ok().filter(|base| *base > 0);
+        let skipped = base.map_or(0, |_| shared);
+        assert!(
+            skipped <= cursor.pending.len(),
+            "a pending base is a prefix of the pending list"
+        );
+        assert!(
+            skipped <= cursor.snapshot.conversation.messages.len(),
+            "a pending base is a prefix of the conversation"
+        );
+        (base, skipped)
+    }
+
+    pub(super) fn encode_cursor(
+        cursor: &mut Cursor,
+        paged: bool,
+        paging: &mut Paging,
+    ) -> Result<EncodedState> {
+        let (base, skipped) = pending_shared(cursor);
+        if paged {
+            let mut detached = Detached::take(&mut cursor.snapshot.conversation);
+            let pending = std::mem::take(&mut cursor.pending);
+            let system = cursor.template.system.take();
+            let tools = std::mem::take(&mut cursor.template.tools);
+            let prompt = TemplatePrompt {
+                system: system.as_ref(),
+                tools: &tools,
+            };
+            cursor.pending_base = base;
+            let unshared = pending.get(skipped..).unwrap_or_default();
+            let encoded = paged_cursor(cursor, &mut detached, unshared, &prompt, paging);
+            cursor.pending_base = None;
+            detached.restore(&mut cursor.snapshot.conversation);
+            cursor.pending = pending;
+            cursor.template.system = system;
+            cursor.template.tools = tools;
+            return encoded;
+        }
+        let pending = std::mem::take(&mut cursor.pending);
+        cursor.pending = pending.get(skipped..).unwrap_or_default().to_vec().into();
+        cursor.pending_base = base;
+        let encoded = serde_json::value::to_raw_value(&*cursor);
+        cursor.pending = pending;
+        cursor.pending_base = None;
+        encoded
             .map(|json| EncodedState {
                 json,
                 records: Vec::new(),
             })
-            .map_err(provider_error);
+            .map_err(provider_error)
     }
-    let mut detached = Detached::take(&mut snapshot.conversation);
-    let encoded = paged_snapshot(snapshot, &mut detached, paging);
-    detached.restore(&mut snapshot.conversation);
-    encoded
-}
-
-fn paged_snapshot(
-    snapshot: &Snapshot,
-    detached: &mut Detached,
-    paging: &mut Paging,
-) -> Result<EncodedState> {
-    let mut records = Vec::new();
-    let conversation = detached.page(&mut records, paging, true)?;
-    let instructions = snapshot
-        .context
-        .as_ref()
-        .filter(|_| {
-            snapshot
-                .lineage
-                .as_ref()
-                .is_none_or(|lineage| lineage.depth == 0)
-        })
-        .and_then(|context| context.text.as_deref())
-        .map(EncodedPayload::encode)
-        .transpose()
-        .map_err(provider_error)?;
-    let template = snapshot
-        .context
-        .as_ref()
-        .and_then(|context| context.prefix.as_ref())
-        .map(|prefix| {
-            let template = template_record(
-                &TemplatePrompt {
-                    system: prefix.system.as_ref(),
-                    tools: &prefix.tools,
-                },
-                paging,
-            )?;
-            crate::durability::keep_prefix(template.key(), prefix);
-            Ok::<_, NanocodeError>(template)
-        })
-        .transpose()?;
-    let inner = serde_json::value::to_raw_value(snapshot).map_err(provider_error)?;
-    let json = serde_json::value::to_raw_value(&PagedSnapshot {
-        provider: &snapshot.provider,
-        version: PAGED_VERSION,
-        conversation,
-        instructions: instructions.as_ref().map(EncodedPayload::reference),
-        template: template.as_ref().map(EncodedPayload::reference),
-        snapshot: &inner,
-    })
-    .map_err(provider_error)?;
-    records.extend(instructions);
-    records.extend(template.filter(|template| paging.pooled.as_deref() != Some(template.key())));
-    Ok(EncodedState { json, records })
-}
-
-fn paged_cursor(
-    cursor: &Cursor,
-    detached: &mut Detached,
-    pending: &[HistoryMessage],
-    prompt: &TemplatePrompt<'_>,
-    paging: &mut Paging,
-) -> Result<EncodedState> {
-    let mut records = Vec::new();
-    let conversation = detached.page(&mut records, paging, false)?;
-    let unchanged = paging.pending.unchanged(pending, 0);
-    let pending =
-        paging
-            .pending
-            .page(pending, 0, unchanged, &mut records, paging.stored.as_ref())?;
-    let template = template_record(prompt, paging)?;
-    let inner = serde_json::value::to_raw_value(cursor).map_err(provider_error)?;
-    let json = serde_json::value::to_raw_value(&PagedCursor {
-        version: PAGED_VERSION,
-        conversation,
-        pending,
-        template: template.reference(),
-        cursor: &inner,
-    })
-    .map_err(provider_error)?;
-    if paging.pooled.as_deref() != Some(template.key()) {
-        records.push(template);
-    }
-    Ok(EncodedState { json, records })
-}
-
-fn pending_shared(cursor: &Cursor) -> (Option<u32>, usize) {
-    let shared = cursor
-        .snapshot
-        .conversation
-        .messages
-        .iter()
-        .zip(&cursor.pending)
-        .take_while(|(committed, pending)| committed.ptr_eq(pending))
-        .count();
-    let base = u32::try_from(shared).ok().filter(|base| *base > 0);
-    let skipped = base.map_or(0, |_| shared);
-    assert!(
-        skipped <= cursor.pending.len(),
-        "a pending base is a prefix of the pending list"
-    );
-    assert!(
-        skipped <= cursor.snapshot.conversation.messages.len(),
-        "a pending base is a prefix of the conversation"
-    );
-    (base, skipped)
-}
-
-pub(super) fn encode_cursor(cursor: &mut Cursor, paged: bool, paging: &mut Paging) -> Result<EncodedState> {
-    let (base, skipped) = pending_shared(cursor);
-    if paged {
-        let mut detached = Detached::take(&mut cursor.snapshot.conversation);
-        let pending = std::mem::take(&mut cursor.pending);
-        let system = cursor.template.system.take();
-        let tools = std::mem::take(&mut cursor.template.tools);
-        let prompt = TemplatePrompt {
-            system: system.as_ref(),
-            tools: &tools,
-        };
-        cursor.pending_base = base;
-        let unshared = pending.get(skipped..).unwrap_or_default();
-        let encoded = paged_cursor(cursor, &mut detached, unshared, &prompt, paging);
-        cursor.pending_base = None;
-        detached.restore(&mut cursor.snapshot.conversation);
-        cursor.pending = pending;
-        cursor.template.system = system;
-        cursor.template.tools = tools;
-        return encoded;
-    }
-    let pending = std::mem::take(&mut cursor.pending);
-    cursor.pending = pending.get(skipped..).unwrap_or_default().to_vec().into();
-    cursor.pending_base = base;
-    let encoded = serde_json::value::to_raw_value(&*cursor);
-    cursor.pending = pending;
-    cursor.pending_base = None;
-    encoded
-        .map(|json| EncodedState {
-            json,
-            records: Vec::new(),
-        })
-        .map_err(provider_error)
-}
-
 }
 
 fn settlement_of(result: &Result<TurnResult>, last: Option<&HistoryMessage>) -> Result<Settlement> {

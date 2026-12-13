@@ -137,7 +137,13 @@ impl Catalog {
         };
         let registered = first_normalized_definitions(offered());
         let mut ordered = registered.clone();
-        crate::code_mode_order::sort_definitions(&mut ordered);
+        let mut nested = first_normalized_definitions(
+            offered().filter(|definition| !host_owned_name(definition.name())),
+        );
+        if !crate::sim::mutated(crate::sim::Mutation::NestedToolsUnsorted) {
+            crate::code_mode_order::sort_definitions(&mut ordered);
+            crate::code_mode_order::sort_definitions(&mut nested);
+        }
         let catalog = Arc::new(Self {
             definitions: definitions.to_vec(),
             exposures: exposures.to_vec(),
@@ -150,9 +156,7 @@ impl Catalog {
                 .iter()
                 .map(|definition| crate::selection::normalize_public_tool_name(definition.name()))
                 .collect(),
-            nested: first_normalized_definitions(
-                offered().filter(|definition| !host_owned_name(definition.name())),
-            ),
+            nested,
             registered,
             ordered,
             metadata: Atom::new(None),
@@ -867,7 +871,7 @@ impl ToolRegistry {
     }
 
     fn code_mode_definitions_with(&self, provided: Vec<ToolDefinition>) -> Vec<ToolDefinition> {
-        first_normalized_definitions(
+        let mut definitions = first_normalized_definitions(
             self.catalog().nested.iter().cloned().chain(
                 provided
                     .into_iter()
@@ -880,7 +884,11 @@ impl ToolRegistry {
                         crate::policy::code_mode_definition(&self.policies, definition)
                     }),
             ),
-        )
+        );
+        if !crate::sim::mutated(crate::sim::Mutation::NestedToolsUnsorted) {
+            crate::code_mode_order::sort_definitions(&mut definitions);
+        }
+        definitions
     }
 }
 

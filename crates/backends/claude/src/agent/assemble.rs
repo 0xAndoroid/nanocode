@@ -424,6 +424,9 @@ pub(super) fn build_inner(mut builder: ClaudeBuilder) -> Result<(Arc<State>, Age
     } else {
         None
     };
+    for definition in &mut definitions {
+        super::canonicalize_tool_schema(definition);
+    }
     let mut names = handlers.keys().map(String::as_str).collect::<HashSet<_>>();
     for tool in &builder.server_tools {
         if tool.kind.is_empty() || tool.name.is_empty() || !names.insert(&tool.name) {
@@ -473,7 +476,10 @@ pub(super) fn build_inner(mut builder: ClaudeBuilder) -> Result<(Arc<State>, Age
     let kept_prefix = restored
         .context
         .as_ref()
-        .filter(|kept| kept.build.is_some() && kept.build == crate::environment::build())
+        .filter(|kept| {
+            !crate::sim::mutated(crate::sim::Mutation::BuildMismatchDropsPrefix)
+                || (kept.build.is_some() && kept.build == crate::environment::build())
+        })
         .filter(|_| {
             restored
                 .model
@@ -582,7 +588,20 @@ pub(super) fn build_inner(mut builder: ClaudeBuilder) -> Result<(Arc<State>, Age
         subagent_type: builder.subagent_type,
         subagent_type_resolver: builder.subagent_type_resolver,
         lifecycle_opened: Atom::default(),
-        client: builder.claude.client.bind_subscription_session(&session_id),
+        client: {
+            let cache_key = if crate::sim::mutated(crate::sim::Mutation::OpenAiForkChangesCacheKey)
+                || conversation_id.is_empty()
+            {
+                session_id.as_str()
+            } else {
+                conversation_id.as_str()
+            };
+            builder
+                .claude
+                .client
+                .bind_subscription_session(&session_id)
+                .with_prompt_cache_key(cache_key)
+        },
         model: builder.claude.model,
         max_tokens: builder.max_tokens,
         effort: Atom::new(builder.effort),
@@ -599,7 +618,28 @@ pub(super) fn build_inner(mut builder: ClaudeBuilder) -> Result<(Arc<State>, Age
         message_diagnostics: builder.message_diagnostics,
         tool_input_deltas: builder.tool_input_deltas,
         hedging: builder.hedging,
-        message_thread: builder.message_threads.then(Atom::default),
+        message_thread: builder.message_threads.then(|| {
+            if !crate::sim::mutated(crate::sim::Mutation::MessageThreadNotRestored)
+                && let Some(previous_message_id) = restored
+                    .conversation
+                    .previous_message_id
+                    .as_ref()
+                    .filter(|id| !id.is_empty())
+                && let Some(sent_len) = restored
+                    .conversation
+                    .messages
+                    .iter()
+                    .rposition(|message| message.role() == Role::Assistant)
+                    .map(|index| index + 1)
+            {
+                Atom::new(crate::MessageThread::restored(
+                    previous_message_id.clone(),
+                    sent_len,
+                ))
+            } else {
+                Atom::default()
+            }
+        }),
         omit_custom_model_thinking: builder.omit_custom_model_thinking,
         refusal_continuations: builder.refusal_continuations,
         output_continuations: builder.output_continuations,
@@ -651,6 +691,7 @@ pub(super) fn build_inner(mut builder: ClaudeBuilder) -> Result<(Arc<State>, Age
             true => builder.images.inlined(),
             false => builder.images,
         },
+        blob_sizes: Atom::default(),
         session_id,
         lineage,
         conversation_id,
