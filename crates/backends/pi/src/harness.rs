@@ -11,6 +11,7 @@ use crate::openai::DEFAULT_OPENAI_BASE_URL;
 use crate::openai::OpenAiEndpoint;
 use crate::prompts::ContextFile;
 use crate::tools::local_tools;
+use crate::types::CacheRetention;
 use nanocode_agent_config::configuration::{
     AgentResult, BuiltinFormats, RuntimeBackend, RuntimeRequest,
 };
@@ -179,6 +180,7 @@ pub struct PiHarness {
     context_window_tokens: Option<u64>,
     auto_compact_window_tokens: Option<u64>,
     headless: bool,
+    cache_retention: Option<CacheRetention>,
     deadline: Option<Deadline>,
 }
 
@@ -259,6 +261,12 @@ impl PiHarness {
     #[must_use]
     pub const fn max_output_tokens(mut self, tokens: u32) -> Self {
         self.max_output_tokens = Some(tokens);
+        self
+    }
+
+    #[must_use]
+    pub const fn cache_retention(mut self, retention: CacheRetention) -> Self {
+        self.cache_retention = Some(retention);
         self
     }
 
@@ -556,19 +564,35 @@ impl RuntimeBackend for PiHarness {
                             })
                     })
                     .flatten();
-            let (initial_cache_one_hour, initial_last_request_unix_ms) =
+            let (restored_cache_retention, initial_last_request_unix_ms) =
                 if crate::sim::mutated(crate::sim::Mutation::ResumeDropsOneHourCache) {
-                    (false, 0)
+                    (None, 0)
                 } else if let Some(folded) = initial_fold.as_ref() {
                     (
-                        folded.state().cache_one_hour,
+                        folded.state().resolved_cache_retention(),
                         folded.state().last_request_unix_ms,
                     )
                 } else if let Some(payload) = checkpoint_payload.as_ref() {
-                    (payload.cache_one_hour, payload.last_request_unix_ms)
+                    (
+                        payload.resolved_cache_retention(),
+                        payload.last_request_unix_ms,
+                    )
                 } else {
-                    (false, 0)
+                    (None, 0)
                 };
+            let is_subagent = lineage.depth > 0 && lineage.origin == Origin::Subagent;
+            let cache_retention = if is_subagent {
+                if crate::sim::mutated(crate::sim::Mutation::SubagentPromotesOneHourCache) {
+                    CacheRetention::Long
+                } else {
+                    restored_cache_retention.unwrap_or(CacheRetention::Short)
+                }
+            } else {
+                harness
+                    .cache_retention
+                    .or(restored_cache_retention)
+                    .unwrap_or(CacheRetention::Short)
+            };
             let (initial_last_input_tokens, initial_last_est_tokens) =
                 if let Some(folded) = initial_fold.as_ref() {
                     (
@@ -606,7 +630,7 @@ impl RuntimeBackend for PiHarness {
                 initial_fold,
                 initial_messages,
                 initial_template,
-                initial_cache_one_hour,
+                cache_retention,
                 initial_last_request_unix_ms,
                 initial_last_input_tokens,
                 initial_last_est_tokens,

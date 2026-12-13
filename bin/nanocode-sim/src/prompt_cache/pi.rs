@@ -3,8 +3,9 @@ use std::{collections::VecDeque, future::Future, path::PathBuf, sync::Arc, time:
 use nanocode::{
     FunctionHandler, FunctionTool, Nanocode, PromptRequest, Thinking, Tools,
     pi::{
-        AnthropicEndpoint, ContextFile, FAMILY, HAND_TOOLS, OpenAiEndpoint, Pi, PiBuilder,
-        PiCheckpointPayload, PiContent, PiExtract, PiHarness, PiMessage, ProviderKind, openai,
+        AnthropicEndpoint, CacheRetention, ContextFile, FAMILY, HAND_TOOLS, OpenAiEndpoint, Pi,
+        PiBuilder, PiCheckpointPayload, PiContent, PiExtract, PiHarness, PiMessage, ProviderKind,
+        anthropic, openai,
     },
 };
 use nanocode_agent_core::{HarnessFamily, Lineage, ModelSelection, Origin, SessionCheckpoint};
@@ -780,6 +781,7 @@ fn check_resume_drops_one_hour_cache(
             let harness = PiHarness::new()
                 .anthropic(anthropic_endpoint())
                 .anthropic_sender(Arc::clone(&sender) as Arc<dyn Sender>)
+                .cache_retention(CacheRetention::Long)
                 .workspace(workspace.clone())
                 .tools(tools);
             let facts = open_pi_gatelog(&gates);
@@ -807,7 +809,6 @@ fn check_resume_drops_one_hour_cache(
                 .await
                 .map_err(|e| e.to_string())?;
 
-            // Advance >5m so Turn 2 upgrades to ttl=1h.
             clock.skip(Duration::from_secs(6 * 60));
 
             agent
@@ -829,12 +830,9 @@ fn check_resume_drops_one_hour_cache(
         }
     })?;
 
-    if has_one_hour_ttl(&body1) {
-        return Err("pi_resume_drops_one_hour_cache: Turn 1 should start at 5m TTL".to_owned());
-    }
-    if !has_one_hour_ttl(&body2) {
+    if !has_one_hour_ttl(&body1) || !has_one_hour_ttl(&body2) {
         return Err(
-            "pi_resume_drops_one_hour_cache: Turn 2 failed to upgrade to 1h TTL after >5m"
+            "pi_resume_drops_one_hour_cache: CacheRetention::Long must emit ttl=1h on Turns 1 and 2"
                 .to_owned(),
         );
     }
@@ -1033,66 +1031,143 @@ fn check_openai_retention_missing(
     host::enter(seed ^ 0x7069_0005, &clock);
     let workspace = PathBuf::from(format!("/workspace/pi-oai-ret-{seed}"));
 
-    let body = run_sim(seed, &clock, "pi_openai_retention", {
+    let (short_body, long_body) = run_sim(seed, &clock, "pi_openai_retention", {
         let session_id = session_id.clone();
         let clock_inner = Arc::clone(&clock);
+        let workspace = workspace.clone();
         async move {
-            let sender = Arc::new(ScriptedSseSender::new(vec![openai_sse(model, "ok")]));
-            let tools = Tools::builder()
+            let sender_short = Arc::new(ScriptedSseSender::new(vec![openai_sse(model, "ok")]));
+            let tools_short = Tools::builder()
                 .without_defaults()
                 .build()
                 .map_err(|e| e.to_string())?;
-            let harness = PiHarness::new()
+            let harness_short = PiHarness::new()
                 .openai(openai_endpoint())
-                .sender(Arc::clone(&sender) as Arc<dyn Sender>)
+                .sender(Arc::clone(&sender_short) as Arc<dyn Sender>)
                 .workspace(workspace.clone())
-                .tools(tools);
-            let kv = SimSql::open(seed, &clock_inner);
-            let store = nanocode::session_store(kv.store()).map_err(|e| e.to_string())?;
-            let runtime = Nanocode::builder()
+                .tools(tools_short);
+            let kv_short = SimSql::open(seed, &clock_inner);
+            let store_short =
+                nanocode::session_store(kv_short.store()).map_err(|e| e.to_string())?;
+            let runtime_short = Nanocode::builder()
                 .runner_management(false)
                 .thinking(Thinking::Low)
-                .workspace(workspace)
-                .durability(store)
-                .pi(harness)
+                .workspace(workspace.clone())
+                .durability(store_short)
+                .pi(harness_short)
                 .for_backend::<Pi>()
                 .model(model.to_owned())
                 .build()
-                .map_err(|e| format!("pi oai retention runtime: {e}"))?;
-            let (agent, _events) = runtime
+                .map_err(|e| format!("pi oai short runtime: {e}"))?;
+            let (agent_short, _events) = runtime_short
                 .spawn()
-                .session_id(session_id)
+                .session_id(session_id.clone())
                 .build()
                 .await
-                .map_err(|e| format!("pi oai retention spawn: {e}"))?;
-            agent
-                .prompt(PromptRequest::new(prompt).request_id("pi-oai-ret"))
+                .map_err(|e| format!("pi oai short spawn: {e}"))?;
+            agent_short
+                .prompt(PromptRequest::new(prompt.clone()).request_id("pi-oai-short"))
                 .await
                 .map_err(|e| e.to_string())?
                 .result()
                 .await
                 .map_err(|e| e.to_string())?;
-            agent.shutdown().await.map_err(|e| e.to_string())?;
-            sender
+            agent_short.shutdown().await.map_err(|e| e.to_string())?;
+            let short_req = sender_short
                 .captured()
                 .into_iter()
                 .next()
-                .ok_or_else(|| "pi oai retention captured no request".to_owned())
+                .ok_or_else(|| "pi oai short captured no request".to_owned())?;
+
+            let sender_long = Arc::new(ScriptedSseSender::new(vec![openai_sse(model, "ok")]));
+            let tools_long = Tools::builder()
+                .without_defaults()
+                .build()
+                .map_err(|e| e.to_string())?;
+            let harness_long = PiHarness::new()
+                .openai(openai_endpoint())
+                .sender(Arc::clone(&sender_long) as Arc<dyn Sender>)
+                .cache_retention(CacheRetention::Long)
+                .workspace(workspace.clone())
+                .tools(tools_long);
+            let kv_long = SimSql::open(seed ^ 1, &clock_inner);
+            let store_long = nanocode::session_store(kv_long.store()).map_err(|e| e.to_string())?;
+            let runtime_long = Nanocode::builder()
+                .runner_management(false)
+                .thinking(Thinking::Low)
+                .workspace(workspace)
+                .durability(store_long)
+                .pi(harness_long)
+                .for_backend::<Pi>()
+                .model(model.to_owned())
+                .build()
+                .map_err(|e| format!("pi oai long runtime: {e}"))?;
+            let (agent_long, _events) = runtime_long
+                .spawn()
+                .session_id(session_id)
+                .build()
+                .await
+                .map_err(|e| format!("pi oai long spawn: {e}"))?;
+            agent_long
+                .prompt(PromptRequest::new(prompt).request_id("pi-oai-long"))
+                .await
+                .map_err(|e| e.to_string())?
+                .result()
+                .await
+                .map_err(|e| e.to_string())?;
+            agent_long.shutdown().await.map_err(|e| e.to_string())?;
+            let long_req = sender_long
+                .captured()
+                .into_iter()
+                .next()
+                .ok_or_else(|| "pi oai long captured no request".to_owned())?;
+            Ok((short_req, long_req))
         }
     })?;
 
-    if body.get("prompt_cache_retention").and_then(Value::as_str) != Some("24h") {
+    if short_body.get("prompt_cache_retention").is_some()
+        || short_body.get("prompt_cache_options").is_some()
+    {
         return Err(format!(
-            "pi_openai_retention_missing: expected prompt_cache_retention=24h for {model}, got {:?}",
-            body.get("prompt_cache_retention")
+            "pi_short_retention_emits_long_cache: default Short retention for {model} must omit prompt_cache_retention and prompt_cache_options, got retention={:?} options={:?}",
+            short_body.get("prompt_cache_retention"),
+            short_body.get("prompt_cache_options")
         ));
     }
-    if body.get("prompt_cache_key").and_then(Value::as_str) != Some(session_id.as_str()) {
+    if short_body.get("prompt_cache_key").and_then(Value::as_str) != Some(session_id.as_str()) {
         return Err(format!(
-            "pi_openai_retention_missing: prompt_cache_key mismatch: {:?}",
-            body.get("prompt_cache_key")
+            "pi_openai_retention_missing: short prompt_cache_key mismatch: {:?}",
+            short_body.get("prompt_cache_key")
         ));
     }
+    if model.starts_with("gpt-6") {
+        if long_body
+            .pointer("/prompt_cache_options/ttl")
+            .and_then(Value::as_str)
+            != Some("30m")
+        {
+            return Err(format!(
+                "pi_openai_retention_missing: expected prompt_cache_options.ttl=30m for {model} with CacheRetention::Long, got {:?}",
+                long_body.get("prompt_cache_options")
+            ));
+        }
+    } else if long_body
+        .get("prompt_cache_retention")
+        .and_then(Value::as_str)
+        != Some("24h")
+    {
+        return Err(format!(
+            "pi_openai_retention_missing: expected prompt_cache_retention=24h for {model} with CacheRetention::Long, got {:?}",
+            long_body.get("prompt_cache_retention")
+        ));
+    }
+    if long_body.get("prompt_cache_key").and_then(Value::as_str) != Some(session_id.as_str()) {
+        return Err(format!(
+            "pi_openai_retention_missing: long prompt_cache_key mismatch: {:?}",
+            long_body.get("prompt_cache_key")
+        ));
+    }
+    let body = long_body;
 
     *digest = fnv(*digest, body.to_string().as_bytes());
     stats.pi_checks += 1;
@@ -1634,6 +1709,267 @@ fn check_resume_drops_developer_message(
     Ok(())
 }
 
+fn check_upstream_pi_defaults_and_wire(
+    seed: u64,
+    stats: &mut PromptCacheStats,
+    digest: &mut u64,
+) -> Result<(), String> {
+    let mut rng = Rng::derive(seed ^ 0x7069_000a, "pi");
+    let session_id = sim_uuid(&mut rng);
+    let sys = format!("upstream-pi-sys-{:016x}", rng.draw());
+
+    let anth_msgs = vec![
+        PiMessage::user_text("u1"),
+        PiMessage::Assistant {
+            content: vec![PiContent::Text {
+                text: "a1".to_owned(),
+            }],
+            model: Some(CLAUDE_MODEL.to_owned()),
+            provider: Some(ProviderKind::Anthropic),
+        },
+        PiMessage::user_text("u2"),
+    ];
+    let anth_short = anthropic::build_request(
+        CLAUDE_MODEL,
+        &sys,
+        &anth_msgs,
+        &[],
+        Thinking::Low,
+        4096,
+        false,
+    );
+    if has_one_hour_ttl(&anth_short) {
+        return Err(
+            "pi_short_retention_emits_long_cache: Pi Anthropic default Short emitted ttl=1h"
+                .to_owned(),
+        );
+    }
+    if anth_short
+        .pointer("/messages/0/content/0/cache_control")
+        .is_some()
+        || anth_short
+            .pointer("/messages/2/content/0/cache_control/type")
+            .and_then(Value::as_str)
+            != Some("ephemeral")
+    {
+        return Err(format!(
+            "pi_short_retention_emits_long_cache: Pi Anthropic breakpoints must tag only last user message: {anth_short}"
+        ));
+    }
+
+    let sub_ep = OpenAiEndpoint {
+        base_url: "https://chatgpt.com/backend-api/codex".to_owned(),
+        api_key: Some("tok".to_owned()),
+        subscription: true,
+        model_prefix: None,
+    };
+    let tool_msgs = vec![
+        PiMessage::user_text("run tool"),
+        PiMessage::Assistant {
+            content: vec![PiContent::ToolCall {
+                id: "call_1|fc_1".to_owned(),
+                name: "read".to_owned(),
+                arguments: json!({"path": "a.rs"}),
+            }],
+            model: Some("gpt-6.2-astra".to_owned()),
+            provider: Some(ProviderKind::OpenAi),
+        },
+        PiMessage::ToolResult {
+            tool_call_id: "call_1|fc_1".to_owned(),
+            tool_name: "read".to_owned(),
+            content: vec![PiContent::Text {
+                text: "ok".to_owned(),
+            }],
+            is_error: false,
+        },
+    ];
+    let sub_body = openai::build_request_body(
+        &sub_ep,
+        openai::OpenAiRequestOptions {
+            model: "gpt-6.2-astra",
+            session_id: &session_id,
+            thinking: Thinking::High,
+            max_output_tokens: Some(4096),
+        },
+        &sys,
+        &tool_msgs,
+        &[],
+    );
+    if sub_body.get("instructions").is_some() {
+        return Err(
+            "pi_subscription_uses_top_level_instructions: Pi OpenAI subscription emitted top-level instructions instead of leading developer item"
+                .to_owned(),
+        );
+    }
+    if sub_body.pointer("/input/0/role").and_then(Value::as_str) != Some("developer")
+        || sub_body.pointer("/input/0/content").and_then(Value::as_str) != Some(sys.as_str())
+    {
+        return Err(
+            "pi_subscription_uses_top_level_instructions: Pi OpenAI subscription missing leading developer item"
+                .to_owned(),
+        );
+    }
+    let fn_call_status = sub_body
+        .get("input")
+        .and_then(Value::as_array)
+        .and_then(|arr| {
+            arr.iter()
+                .find(|item| item.get("type").and_then(Value::as_str) == Some("function_call"))
+        })
+        .and_then(|item| item.get("status").and_then(Value::as_str));
+    if fn_call_status != Some("completed") {
+        return Err(format!(
+            "pi_openai_function_call_omits_status: replayed function_call missing status=completed, got {fn_call_status:?}"
+        ));
+    }
+
+    let none_body = openai::build_request_body_with_retention(
+        &openai_endpoint(),
+        openai::OpenAiRequestOptions {
+            model: "gpt-6.2-astra",
+            session_id: &session_id,
+            thinking: Thinking::Low,
+            max_output_tokens: Some(4096),
+        },
+        &sys,
+        &tool_msgs,
+        &[],
+        CacheRetention::None,
+    );
+    if none_body.get("prompt_cache_key").is_some()
+        || none_body
+            .pointer("/prompt_cache_options/mode")
+            .and_then(Value::as_str)
+            != Some("explicit")
+    {
+        return Err(format!(
+            "pi CacheRetention::None on gpt-6.2 must omit prompt_cache_key and emit prompt_cache_options.mode=explicit: {none_body}"
+        ));
+    }
+
+    *digest = fnv(*digest, anth_short.to_string().as_bytes());
+    *digest = fnv(*digest, sub_body.to_string().as_bytes());
+    *digest = fnv(*digest, none_body.to_string().as_bytes());
+    stats.pi_checks += 1;
+    stats.cache_hits += 1;
+    Ok(())
+}
+
+fn check_pi_google_upstream_alignment(
+    seed: u64,
+    stats: &mut PromptCacheStats,
+    digest: &mut u64,
+) -> Result<(), String> {
+    let mut rng = Rng::derive(seed ^ 0x5110_0010, "pi_google_upstream");
+    let session_id = sim_uuid(&mut rng);
+    let expected_hash = nanocode_backend_pi::google::hash_session_id(&session_id);
+
+    // 1. Raw unsigned thought on a tool-call turn must be dropped (upstream agy 1.5.30 parity),
+    // while signed thoughts remain preserved.
+    let messages = vec![
+        PiMessage::user_text("run tool"),
+        PiMessage::Assistant {
+            content: vec![
+                PiContent::Thinking {
+                    thinking: "unsigned raw thought".to_owned(),
+                    signature: None,
+                },
+                PiContent::ToolCall {
+                    id: "call_u1".to_owned(),
+                    name: "echo".to_owned(),
+                    arguments: json!({"x": 1}),
+                },
+                PiContent::GoogleThoughtSignature {
+                    signature: "QUJDRA==".to_owned(),
+                    tool_call_id: Some("call_u1".to_owned()),
+                },
+            ],
+            model: Some(GEMINI_ALIAS_MODEL.to_owned()),
+            provider: Some(ProviderKind::Google),
+        },
+        PiMessage::ToolResult {
+            tool_call_id: "call_u1".to_owned(),
+            tool_name: "echo".to_owned(),
+            content: vec![PiContent::Text {
+                text: "ok".to_owned(),
+            }],
+            is_error: false,
+        },
+    ];
+    let mut body = google::build_request_body(
+        google::GoogleRequestOptions {
+            model: GEMINI_ALIAS_MODEL,
+            thinking: Thinking::High,
+            max_output_tokens: 8192,
+        },
+        "sys",
+        &messages,
+        &[],
+    );
+    let model_parts = body
+        .pointer("/contents/1/parts")
+        .and_then(Value::as_array)
+        .ok_or("pi_google_upstream: missing model parts")?;
+    if model_parts
+        .iter()
+        .any(|p| p.get("thought").and_then(Value::as_bool) == Some(true))
+    {
+        return Err(format!(
+            "pi_google_raw_thoughts_echoed: unsigned thought echoed on tool-call turn: {model_parts:?}"
+        ));
+    }
+    if model_parts
+        .first()
+        .and_then(|p| p.get("thoughtSignature"))
+        .and_then(Value::as_str)
+        != Some("QUJDRA==")
+    {
+        return Err(format!(
+            "pi_google_upstream: functionCall lost thoughtSignature: {model_parts:?}"
+        ));
+    }
+
+    // 2. Default Google endpoint attaches FNV-1a-64 i64 sessionId; custom base URL omits it!
+    let default_ep = GoogleEndpoint {
+        base_url: nanocode_backend_pi::DEFAULT_GOOGLE_BASE_URL.to_owned(),
+        api_key: Some("sim-key".to_owned()),
+    };
+    google::attach_session_id(&mut body, &default_ep, &session_id);
+    if body.get("sessionId").and_then(Value::as_str) != Some(expected_hash.as_str()) {
+        return Err(format!(
+            "pi_google_session_id_omitted: default Google endpoint missing sessionId {expected_hash:?}, got {:?}",
+            body.get("sessionId")
+        ));
+    }
+
+    let mut custom_body = google::build_request_body(
+        google::GoogleRequestOptions {
+            model: GEMINI_ALIAS_MODEL,
+            thinking: Thinking::High,
+            max_output_tokens: 8192,
+        },
+        "sys",
+        &messages,
+        &[],
+    );
+    let custom_ep = GoogleEndpoint {
+        base_url: "https://custom-gemini.example.test/v1beta".to_owned(),
+        api_key: Some("sim-key".to_owned()),
+    };
+    google::attach_session_id(&mut custom_body, &custom_ep, &session_id);
+    if custom_body.get("sessionId").is_some() {
+        return Err(format!(
+            "pi_google_upstream: custom Google base URL must omit sessionId, got {:?}",
+            custom_body.get("sessionId")
+        ));
+    }
+
+    *digest = fnv(*digest, body.to_string().as_bytes());
+    stats.pi_checks += 1;
+    stats.cache_hits += 2;
+    Ok(())
+}
+
 pub fn run(
     seed: u64,
     _mutation: PromptCacheMutation,
@@ -1649,5 +1985,7 @@ pub fn run(
     check_tool_order_shuffled(seed, stats, digest)?;
     check_resume_drops_thinking(seed, stats, digest)?;
     check_resume_drops_developer_message(seed, stats, digest)?;
+    check_upstream_pi_defaults_and_wire(seed, stats, digest)?;
+    check_pi_google_upstream_alignment(seed, stats, digest)?;
     Ok(())
 }

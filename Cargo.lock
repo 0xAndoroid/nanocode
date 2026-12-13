@@ -350,6 +350,7 @@ dependencies = [
  "nanocode-tool-contracts",
  "nanocode-tool-host",
  "nanocode-tools",
+ "nanocode-trace",
  "nanocode-types",
  "serde",
  "serde_json",

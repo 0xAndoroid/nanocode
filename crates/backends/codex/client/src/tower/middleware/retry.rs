@@ -161,8 +161,9 @@ impl ResponsesRetryPolicy {
     ) -> Option<RetryFuture> {
         request.limit_attempts(self.max_attempts);
         let failure = result.as_ref().err()?;
-        let checkpoint_missing =
-            failure.is_checkpoint_missing() && request.previous_response_id().is_some();
+        let checkpoint_missing = failure.is_checkpoint_missing()
+            && request.previous_response_id().is_some()
+            && !crate::sim::mutated(crate::sim::Mutation::CheckpointMissingNoFallback);
         let advice = failure.retry_advice;
         if failure.responses_error().is_some_and(|error| {
             error.is_terminal_provider_error()

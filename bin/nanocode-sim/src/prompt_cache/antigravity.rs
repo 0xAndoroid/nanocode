@@ -177,7 +177,23 @@ impl Sender for ScriptedGeminiSender {
                 .replies
                 .update(VecDeque::pop_front)
                 .unwrap_or_else(|| vec![json!({"text": DONE})]);
-            Ok(gemini_sse_response(parts))
+            if request.url.contains("streamGenerateContent") {
+                Ok(gemini_sse_response(parts))
+            } else {
+                let chunk = json!({
+                    "candidates": [{"content": {"role": "model", "parts": parts}, "finishReason": "STOP"}],
+                    "usageMetadata": {"promptTokenCount": 16, "candidatesTokenCount": 8, "totalTokenCount": 24},
+                    "modelVersion": MODEL,
+                })
+                .to_string();
+                Ok(Response::new(
+                    StatusCode::OK,
+                    nanocode_http::header::HeaderMap::new(),
+                    Box::pin(nanocode_sync::stream::once(async move {
+                        Ok(chunk.into_bytes())
+                    })),
+                ))
+            }
         })
     }
 }
@@ -1125,6 +1141,520 @@ fn check_clearing_media_estimate_diverges(
     Ok(())
 }
 
+
+fn expected_agy_session_hash(id: &str) -> String {
+    let hash = id.bytes().fold(0xcbf29ce484222325_u64, |hash, byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3)
+    });
+    (hash as i64).to_string()
+}
+
+fn agy_harness_with_endpoint(
+    endpoint: Endpoint,
+    sender: Arc<dyn Sender>,
+    app_data: PathBuf,
+    direct: bool,
+) -> AntigravityHarness {
+    AntigravityHarness::new()
+        .direct_tools_for(move |_| direct)
+        .endpoint(endpoint)
+        .sender(sender)
+        .app_data(app_data)
+}
+
+struct FuzzEchoHandler {
+    chars: usize,
+}
+
+impl FunctionHandler for FuzzEchoHandler {
+    fn call<'a>(
+        &'a self,
+        name: &'a str,
+        input: Value,
+        _context: nanocode::tools::ToolContext<'a>,
+    ) -> nanocode::HostFuture<'a, Result<Value, String>> {
+        let idx = input.get("i").and_then(Value::as_u64).unwrap_or(0);
+        let payload = format!("{name}:{idx}:{}", "a".repeat(self.chars));
+        Box::pin(async move { Ok(Value::String(payload)) })
+    }
+}
+
+fn check_upstream_thought_fuzz_and_append_only(
+    seed: u64,
+    stats: &mut PromptCacheStats,
+    digest: &mut u64,
+) -> Result<(), String> {
+    let mut rng = Rng::derive(seed ^ 0xa610_0006, "agy_thought_fuzz");
+    let session_id = sim_uuid(&mut rng);
+    let clock = Clock::new();
+    host::enter(seed ^ 0xa610_0006, &clock);
+    let gates = Arc::new(MemoryGates::new());
+    let workspace = sim_workspace(seed, "agy-fuzz-thoughts");
+
+    let mut replies: Vec<Vec<Value>> = Vec::new();
+    let mut expect_thought_kept: Vec<bool> = Vec::new();
+    let mut step_shapes: Vec<u64> = Vec::new();
+    let steps = 8usize;
+    for i in 0..steps {
+        let shape = if i < 6 {
+            i as u64
+        } else {
+            rng.draw() % 6
+        };
+        step_shapes.push(shape);
+        let parts = match shape {
+            0 => {
+                // C1: unsigned thought + signed functionCall -> drop thought
+                expect_thought_kept.push(false);
+                vec![
+                    json!({"thought": true, "text": format!("C1_raw_{i}")}),
+                    json!({"functionCall": {"name": "probe", "args": {"i": i}}, "thoughtSignature": "c2lnMQ=="}),
+                ]
+            }
+            1 => {
+                // C2: unsigned thought + unsigned text + signed functionCall -> drop thought
+                expect_thought_kept.push(false);
+                vec![
+                    json!({"thought": true, "text": format!("C2_raw_{i}")}),
+                    json!({"text": format!("C2_vis_{i}")}),
+                    json!({"functionCall": {"name": "probe", "args": {"i": i}}, "thoughtSignature": "c2lnMg=="}),
+                ]
+            }
+            2 => {
+                // C3: signed thought + unsigned functionCall -> keep thought, move sig to fnCall
+                expect_thought_kept.push(true);
+                vec![
+                    json!({"thought": true, "text": format!("C3_sig_{i}"), "thoughtSignature": "c2lnMw=="}),
+                    json!({"functionCall": {"name": "probe", "args": {"i": i}}}),
+                ]
+            }
+            3 => {
+                // C4: unsigned thought + unsigned functionCall -> drop thought
+                expect_thought_kept.push(false);
+                vec![
+                    json!({"thought": true, "text": format!("C4_raw_{i}")}),
+                    json!({"functionCall": {"name": "probe", "args": {"i": i}}}),
+                ]
+            }
+            4 => {
+                // C6: signed thought + signed fn1 + unsigned fn2 -> keep thought, fn1 keeps own sig, fn2 stays unsigned!
+                expect_thought_kept.push(true);
+                vec![
+                    json!({"thought": true, "text": format!("C6_sig_{i}"), "thoughtSignature": "c2lnNmE="}),
+                    json!({"functionCall": {"name": "probe", "args": {"i": i}}, "thoughtSignature": "c2lnNmI="}),
+                    json!({"functionCall": {"name": "probe", "args": {"i": i + 100}}}),
+                ]
+            }
+            _ => {
+                // E1: unsigned thought + signed text + signed fnCall -> keep thought (signed non-call text present)
+                expect_thought_kept.push(true);
+                vec![
+                    json!({"thought": true, "text": format!("E1_kept_{i}")}),
+                    json!({"text": format!("E1_vis_{i}"), "thoughtSignature": "c2lnMWE="}),
+                    json!({"functionCall": {"name": "probe", "args": {"i": i}}, "thoughtSignature": "c2lnMWI="}),
+                ]
+            }
+        };
+        replies.push(parts);
+    }
+    replies.push(vec![
+        json!({"thought": true, "text": "C7_final_raw"}),
+        json!({"text": DONE}),
+    ]);
+
+    let sender1 = Arc::new(ScriptedGeminiSender::new(replies));
+    let turn1_bodies = run_sim(seed ^ 0xa610_0006, &clock, "agy_fuzz_t1", async {
+        let harness = agy_harness(Arc::clone(&sender1) as Arc<dyn Sender>, workspace.clone(), true, None);
+        let tools = Tools::builder()
+            .without_defaults()
+            .tool(FunctionTool::new(
+                "probe",
+                "Return large deterministic text",
+                json!({"type": "object", "properties": {"i": {"type": "integer"}}}),
+                Arc::new(FuzzEchoHandler { chars: 1_200 }),
+            ))
+            .build()
+            .map_err(|e| e.to_string())?;
+        let runtime = Nanocode::builder()
+            .tools(tools)
+            .runner_management(false)
+            .thinking(Thinking::Low)
+            .workspace(workspace.clone())
+            .gates(open_gatelog(&gates))
+            .google(harness)
+            .for_backend::<Gemini>()
+            .model(MODEL)
+            .build()
+            .map_err(|e| format!("agy fuzz runtime1: {e}"))?;
+        let (agent, _events) = runtime
+            .spawn()
+            .session_id(session_id.clone())
+            .build()
+            .await
+            .map_err(|e| format!("agy fuzz spawn1: {e}"))?;
+        let res = agent
+            .prompt(PromptRequest::new("fuzz upstream thoughts").request_id("agy-fuzz-1"))
+            .await
+            .map_err(|e| e.to_string())?
+            .result()
+            .await
+            .map_err(|e| e.to_string())?;
+        agent.shutdown().await.map_err(|e| e.to_string())?;
+        if res.final_message != DONE {
+            return Err(format!("agy fuzz t1 unexpected reply: {:?}", res.final_message));
+        }
+        Ok(sender1.captured())
+    })?;
+
+    // Cold GateLog resume -> Turn 2!
+    let sender2 = Arc::new(ScriptedGeminiSender::new(vec![vec![json!({"text": DONE})]]));
+    let turn2_bodies = run_sim(seed ^ 0xa610_0007, &clock, "agy_fuzz_t2", async {
+        let harness = agy_harness(Arc::clone(&sender2) as Arc<dyn Sender>, workspace.clone(), true, None);
+        let tools = Tools::builder()
+            .without_defaults()
+            .tool(FunctionTool::new(
+                "probe",
+                "Return large deterministic text",
+                json!({"type": "object", "properties": {"i": {"type": "integer"}}}),
+                Arc::new(FuzzEchoHandler { chars: 1_200 }),
+            ))
+            .build()
+            .map_err(|e| e.to_string())?;
+        let runtime = Nanocode::builder()
+            .tools(tools)
+            .runner_management(false)
+            .thinking(Thinking::Low)
+            .workspace(workspace)
+            .gates(open_gatelog(&gates))
+            .google(harness)
+            .for_backend::<Gemini>()
+            .model(MODEL)
+            .build()
+            .map_err(|e| format!("agy fuzz runtime2: {e}"))?;
+        let (agent, _events) = runtime
+            .spawn()
+            .session_id(session_id)
+            .build()
+            .await
+            .map_err(|e| format!("agy fuzz spawn2: {e}"))?;
+        let res = agent
+            .prompt(PromptRequest::new("follow-up after cold resume").request_id("agy-fuzz-2"))
+            .await
+            .map_err(|e| e.to_string())?
+            .result()
+            .await
+            .map_err(|e| e.to_string())?;
+        agent.shutdown().await.map_err(|e| e.to_string())?;
+        if res.final_message != DONE {
+            return Err(format!("agy fuzz t2 unexpected reply: {:?}", res.final_message));
+        }
+        Ok(sender2.captured())
+    })?;
+
+    if turn1_bodies.len() != steps + 1 || turn2_bodies.len() != 1 {
+        return Err(format!(
+            "agy_fuzz: unexpected call counts t1={} t2={}",
+            turn1_bodies.len(),
+            turn2_bodies.len()
+        ));
+    }
+    // 1. Assert strict append-only prefix across EVERY step in Turn 1 AND into Turn 2 cold resume (and zero premature clearing)!
+    let mut all_bodies = turn1_bodies;
+    all_bodies.extend(turn2_bodies);
+    for w in all_bodies.windows(2) {
+        let prev = w[0]["contents"].as_array().ok_or("prev contents")?;
+        let cur = w[1]["contents"].as_array().ok_or("cur contents")?;
+        if cur.len() < prev.len() || prev.iter().zip(cur.iter()).any(|(a, b)| a != b) {
+            return Err("agy_fuzz: contents prefix was not strictly append-only".to_owned());
+        }
+        if serde_json::to_string(cur)
+            .unwrap_or_default()
+            .contains("[Old tool result content cleared]")
+        {
+            return Err("agy_fuzz: default harness cleared tool results instead of matching upstream append-only".to_owned());
+        }
+    }
+    // 2. Verify EVERY model message in Turn 2 matches exact upstream agy 1.5.30 thought/signature rules!
+    let final_contents = all_bodies.last().ok_or("empty")?["contents"]
+        .as_array()
+        .ok_or("final contents")?;
+    let model_msgs: Vec<&Value> = final_contents
+        .iter()
+        .filter(|c| c.get("role").and_then(Value::as_str) == Some("model"))
+        .collect();
+    if model_msgs.len() != steps + 1 {
+        return Err(format!(
+            "agy_fuzz: expected {} model messages, got {}",
+            steps + 1,
+            model_msgs.len()
+        ));
+    }
+    for (i, msg) in model_msgs.iter().take(steps).enumerate() {
+        let parts = msg["parts"].as_array().ok_or("model parts")?;
+        let has_thought = parts
+            .iter()
+            .any(|p| p.get("thought").and_then(Value::as_bool) == Some(true));
+        if has_thought != expect_thought_kept[i] {
+            return Err(format!(
+                "agy_raw_thoughts_echoed: step {i} (shape {}) has_thought={has_thought}, expected {}",
+                step_shapes[i], expect_thought_kept[i]
+            ));
+        }
+        if step_shapes[i] == 4 {
+            // C6: fn2 (parts[2]) must NOT receive leaked carry signature!
+            if parts.len() != 3 || parts[2].get("thoughtSignature").is_some() {
+                return Err(format!(
+                    "agy_fuzz C6: carried thoughtSignature leaked onto second functionCall: {:?}",
+                    parts
+                ));
+            }
+        }
+    }
+    // C7 final turn: unsigned thought dropped!
+    let c7_parts = model_msgs[steps]["parts"].as_array().ok_or("c7 parts")?;
+    if c7_parts
+        .iter()
+        .any(|p| p.get("thought").and_then(Value::as_bool) == Some(true))
+    {
+        return Err(format!(
+            "agy_raw_thoughts_echoed: C7 unsigned thought echoed on final text turn: {c7_parts:?}"
+        ));
+    }
+
+    *digest = fnv(
+        *digest,
+        serde_json::to_string(final_contents).map_err(|e| e.to_string())?.as_bytes(),
+    );
+    stats.antigravity_checks += 1;
+    stats.cold_resumes += 1;
+    stats.cache_hits += steps as u64 + 1;
+    Ok(())
+}
+
+fn check_all_routes_upstream_session_and_labels(
+    seed: u64,
+    stats: &mut PromptCacheStats,
+    digest: &mut u64,
+) -> Result<(), String> {
+    let mut rng = Rng::derive(seed ^ 0xa610_0008, "agy_all_routes");
+    let raw_session = format!("Sess_{}", sim_uuid(&mut rng).to_uppercase());
+    let expected_hash = expected_agy_session_hash(&raw_session);
+    let expected_vertex_label: String = raw_session
+        .chars()
+        .map(|c| {
+            let l = c.to_ascii_lowercase();
+            if l.is_ascii_lowercase() || l.is_ascii_digit() || l == '-' || l == '_' {
+                l
+            } else {
+                '-'
+            }
+        })
+        .take(63)
+        .collect();
+
+    let routes: Vec<(&str, Endpoint)> = vec![
+        (
+            "gemini_api_default",
+            Endpoint {
+                route: Route::GeminiApi,
+                base_url: "https://generativelanguage.googleapis.com".to_owned(),
+                auth: Auth::ApiKey("sim-key".to_owned()),
+                user_agent: "sim".to_owned(),
+                notice: None,
+            },
+        ),
+        (
+            "gemini_api_custom",
+            Endpoint {
+                route: Route::GeminiApi,
+                base_url: "https://custom-proxy.example.test".to_owned(),
+                auth: Auth::ApiKey("sim-key".to_owned()),
+                user_agent: "sim".to_owned(),
+                notice: None,
+            },
+        ),
+        (
+            "vertex",
+            Endpoint {
+                route: Route::Vertex {
+                    project: "sim-proj".to_owned(),
+                    location: "global".to_owned(),
+                },
+                base_url: "https://aiplatform.googleapis.com".to_owned(),
+                auth: Auth::Bearer("sim-token".to_owned()),
+                user_agent: "sim".to_owned(),
+                notice: None,
+            },
+        ),
+        (
+            "vertex_express",
+            Endpoint {
+                route: Route::VertexExpress,
+                base_url: "https://aiplatform.googleapis.com".to_owned(),
+                auth: Auth::ApiKey("sim-express-key".to_owned()),
+                user_agent: "sim".to_owned(),
+                notice: None,
+            },
+        ),
+        (
+            "gateway",
+            Endpoint {
+                route: Route::Gateway,
+                base_url: "https://gateway.example.test".to_owned(),
+                auth: Auth::ApiKey("sim-gw-key".to_owned()),
+                user_agent: "sim".to_owned(),
+                notice: None,
+            },
+        ),
+    ];
+
+    for (label, endpoint) in routes {
+        let clock = Clock::new();
+        host::enter(seed ^ 0xa610_0008, &clock);
+        let gates = Arc::new(MemoryGates::new());
+        let workspace = sim_workspace(seed, label);
+        let sender = Arc::new(ScriptedGeminiSender::new(vec![vec![json!({"text": DONE})]]));
+        let captured = run_sim(seed ^ 0xa610_0008, &clock, label, async {
+            let harness = agy_harness_with_endpoint(
+                endpoint,
+                Arc::clone(&sender) as Arc<dyn Sender>,
+                workspace.clone(),
+                true,
+            );
+            let tools = Tools::builder()
+                .without_defaults()
+                .build()
+                .map_err(|e| e.to_string())?;
+            let runtime = Nanocode::builder()
+                .tools(tools)
+                .runner_management(false)
+                .thinking(Thinking::Low)
+                .workspace(workspace)
+                .gates(open_gatelog(&gates))
+                .google(harness)
+                .for_backend::<Gemini>()
+                .model(MODEL)
+                .build()
+                .map_err(|e| format!("{label} runtime: {e}"))?;
+            let (agent, _events) = runtime
+                .spawn()
+                .session_id(raw_session.clone())
+                .build()
+                .await
+                .map_err(|e| format!("{label} spawn: {e}"))?;
+            let _ = agent
+                .prompt(PromptRequest::new("route parity check").request_id(label))
+                .await
+                .map_err(|e| e.to_string())?
+                .result()
+                .await
+                .map_err(|e| e.to_string())?;
+            agent.shutdown().await.map_err(|e| e.to_string())?;
+            Ok(sender.captured())
+        })?;
+        let body = captured.first().ok_or_else(|| format!("{label}: no request"))?;
+        match label {
+            "gemini_api_default" => {
+                if body.get("sessionId").and_then(Value::as_str) != Some(expected_hash.as_str()) {
+                    return Err(format!(
+                        "agy_gemini_api_session_id_omitted: default GeminiApi missing expected sessionId {expected_hash:?}, got {:?}",
+                        body.get("sessionId")
+                    ));
+                }
+            }
+            "gemini_api_custom" => {
+                if body.get("sessionId").is_some() {
+                    return Err(format!(
+                        "agy_all_routes: custom GEMINI_BASE_URL must omit sessionId, got {:?}",
+                        body.get("sessionId")
+                    ));
+                }
+            }
+            "vertex" => {
+                if body.get("sessionId").is_some() {
+                    return Err(format!(
+                        "agy_all_routes: Vertex must omit top-level sessionId, got {:?}",
+                        body.get("sessionId")
+                    ));
+                }
+                let conv = body.pointer("/labels/conversation_id").and_then(Value::as_str);
+                if conv != Some(expected_vertex_label.as_str()) {
+                    return Err(format!(
+                        "agy_vertex_conversation_label_omitted: Vertex expected labels.conversation_id={expected_vertex_label:?}, got {:?}",
+                        body.get("labels")
+                    ));
+                }
+                if body.pointer("/labels/model_enum").is_some() {
+                    return Err(format!(
+                        "agy_all_routes: Vertex emitted invalid gateway labels: {:?}",
+                        body.get("labels")
+                    ));
+                }
+            }
+            "vertex_express" => {
+                if body.get("sessionId").is_some() || body.get("labels").is_some() {
+                    return Err(format!(
+                        "agy_all_routes: VertexExpress must omit sessionId and labels: {body}"
+                    ));
+                }
+            }
+            "gateway" => {
+                if body.pointer("/labels/trajectory_source").and_then(Value::as_str)
+                    != Some("CORTEX_TRAJECTORY_SOURCE_CLI")
+                {
+                    return Err(format!(
+                        "agy_gateway_trajectory_source_omitted: Gateway missing trajectory_source label: {:?}",
+                        body.get("labels")
+                    ));
+                }
+            }
+            _ => {}
+        }
+        *digest = fnv(*digest, body.to_string().as_bytes());
+    }
+
+    // Also verify Antigravity Client::generate on default GeminiApi injects the exact same sessionId!
+    let gen_sender = Arc::new(ScriptedGeminiSender::new(vec![vec![json!({"text": "ok"})]]));
+    let clock = Clock::new();
+    host::enter(seed ^ 0xa610_0009, &clock);
+    let gen_captured = run_sim(seed ^ 0xa610_0009, &clock, "gemini_api_generate_sid", async {
+        let client = Client::new(
+            Endpoint {
+                route: Route::GeminiApi,
+                base_url: "https://generativelanguage.googleapis.com".to_owned(),
+                auth: Auth::ApiKey("sim-key".to_owned()),
+                user_agent: "sim".to_owned(),
+                notice: None,
+            },
+            Arc::clone(&gen_sender) as Arc<dyn Sender>,
+        );
+        let req = json!({
+            "contents": [{"role": "user", "parts": [{"text": "hi"}]}],
+            "labels": {"cascade_id": raw_session}
+        })
+        .to_string();
+        let _ = client
+            .generate(MODEL, &req)
+            .await
+            .map_err(|e| format!("generate failed: {e}"))?;
+        Ok(gen_sender.captured())
+    })?;
+    if gen_captured
+        .first()
+        .and_then(|body| body.get("sessionId"))
+        .and_then(Value::as_str)
+        != Some(expected_hash.as_str())
+    {
+        return Err(format!(
+            "agy_gemini_api_session_id_omitted: Client::generate on default GeminiApi missing sessionId {expected_hash:?}"
+        ));
+    }
+
+    stats.antigravity_checks += 1;
+    stats.cache_hits += 5;
+    Ok(())
+}
+
 pub fn run(
     seed: u64,
     _mutation: PromptCacheMutation,
@@ -1136,5 +1666,7 @@ pub fn run(
     check_subscription_session_constant(seed, stats, digest)?;
     check_tools_order_shuffled(seed, stats, digest)?;
     check_clearing_media_estimate_diverges(seed, stats, digest)?;
+    check_upstream_thought_fuzz_and_append_only(seed, stats, digest)?;
+    check_all_routes_upstream_session_and_labels(seed, stats, digest)?;
     Ok(())
 }

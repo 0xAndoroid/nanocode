@@ -1,4 +1,4 @@
-use crate::types::{PiContent, PiMessage, PiModelResponse, PiToolSpec, PiUsage};
+use crate::types::{CacheRetention, PiContent, PiMessage, PiModelResponse, PiToolSpec, PiUsage};
 use nanocode_agent_core::events::{AgentEventKind, AgentEventPublisher};
 use nanocode_agent_core::{NanocodeError, Result, Thinking};
 use nanocode_http::Method;
@@ -21,14 +21,20 @@ const CLAUDE_CLI_USER_AGENT: &str = "claude-cli/2.1.341 (external, cli)";
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct AnthropicRequestOptions {
     pub headless: bool,
-    pub cache_one_hour: bool,
+    pub cache_retention: CacheRetention,
 }
 
-fn cache_control_value(one_hour: bool) -> Value {
-    if one_hour {
-        json!({ "type": "ephemeral", "ttl": "1h" })
-    } else {
-        json!({ "type": "ephemeral" })
+fn cache_control_value(retention: CacheRetention) -> Option<Value> {
+    match retention {
+        CacheRetention::None => None,
+        CacheRetention::Short => {
+            if crate::sim::mutated(crate::sim::Mutation::ShortRetentionEmitsLongCache) {
+                Some(json!({ "type": "ephemeral", "ttl": "1h" }))
+            } else {
+                Some(json!({ "type": "ephemeral" }))
+            }
+        }
+        CacheRetention::Long => Some(json!({ "type": "ephemeral", "ttl": "1h" })),
     }
 }
 const MAX_RETRIES: u32 = 6;
@@ -283,22 +289,35 @@ fn build_request_inner(
     options: AnthropicRequestOptions,
     cache_enabled: bool,
 ) -> Value {
-    let cache_control = cache_control_value(options.cache_one_hour);
+    let cache_control = if cache_enabled {
+        cache_control_value(options.cache_retention)
+    } else {
+        None
+    };
     let mut system_blocks: Vec<Value> = Vec::new();
     if is_subscription {
-        system_blocks.push(json!({
+        let mut block = json!({
             "type": "text",
             "text": CLAUDE_CODE_IDENTITY,
-        }));
+        });
+        if let Some(control) = cache_control.as_ref()
+            && let Some(obj) = block.as_object_mut()
+        {
+            obj.insert("cache_control".to_owned(), control.clone());
+        }
+        system_blocks.push(block);
     }
     if !system_prompt.is_empty() {
-        system_blocks.push(json!({
+        let mut block = json!({
             "type": "text",
             "text": system_prompt,
-        }));
-    }
-    if cache_enabled && let Some(Value::Object(last)) = system_blocks.last_mut() {
-        last.insert("cache_control".to_owned(), cache_control.clone());
+        });
+        if let Some(control) = cache_control.as_ref()
+            && let Some(obj) = block.as_object_mut()
+        {
+            obj.insert("cache_control".to_owned(), control.clone());
+        }
+        system_blocks.push(block);
     }
 
     let mut api_tools: Vec<Value> = Vec::with_capacity(tools.len());
@@ -320,8 +339,10 @@ fn build_request_inner(
             Value::String(tool.description.clone()),
         );
         entry.insert("input_schema".to_owned(), input_schema);
-        if cache_enabled && index + 1 == tools.len() {
-            entry.insert("cache_control".to_owned(), cache_control.clone());
+        if index + 1 == tools.len()
+            && let Some(control) = cache_control.as_ref()
+        {
+            entry.insert("cache_control".to_owned(), control.clone());
         }
         api_tools.push(Value::Object(entry));
     }
@@ -389,58 +410,21 @@ fn build_request_inner(
         }
     }
 
-    if cache_enabled {
-        let mut remaining = if is_subscription { 3usize } else { 4usize };
-        if !system_blocks.is_empty() {
-            remaining = remaining.saturating_sub(1);
-        }
-        if !api_tools.is_empty() {
-            remaining = remaining.saturating_sub(1);
-        }
-        let trailing_assistant = wire_messages
-            .last()
-            .is_some_and(|(role, _)| *role == "assistant");
-        if trailing_assistant
-            && remaining > 0
-            && let Some((_, blocks)) = wire_messages.last_mut()
-            && let Some(obj) = blocks
-                .iter_mut()
-                .rev()
-                .find(|block| {
-                    !matches!(
-                        block.get("type").and_then(Value::as_str),
-                        Some("thinking" | "redacted_thinking")
-                    )
-                })
-                .and_then(Value::as_object_mut)
-        {
-            obj.insert("cache_control".to_owned(), cache_control.clone());
-            remaining = remaining.saturating_sub(1);
-        }
-        let user_indices: Vec<usize> = wire_messages
-            .iter()
-            .enumerate()
-            .filter_map(|(idx, (role, _))| (*role == "user").then_some(idx))
-            .collect();
-        if remaining > 0
-            && let Some(&last_user) = user_indices.last()
-            && let Some(obj) = wire_messages[last_user]
-                .1
-                .last_mut()
-                .and_then(Value::as_object_mut)
-        {
-            obj.insert("cache_control".to_owned(), cache_control.clone());
-            remaining = remaining.saturating_sub(1);
-        }
-        if remaining > 0
-            && user_indices.len() >= 2
-            && let Some(obj) = wire_messages[user_indices[user_indices.len() - 2]]
-                .1
-                .last_mut()
-                .and_then(Value::as_object_mut)
-        {
-            obj.insert("cache_control".to_owned(), cache_control);
-        }
+    if let Some(control) = cache_control
+        && let Some((role, blocks)) = wire_messages.last_mut()
+        && *role == "user"
+        && let Some(obj) = blocks
+            .iter_mut()
+            .rev()
+            .find(|block| {
+                !matches!(
+                    block.get("type").and_then(Value::as_str),
+                    Some("thinking" | "redacted_thinking")
+                )
+            })
+            .and_then(Value::as_object_mut)
+    {
+        obj.insert("cache_control".to_owned(), control);
     }
 
     let rendered_messages: Vec<Value> = wire_messages
@@ -1145,7 +1129,7 @@ mod tests {
                         is_subscription,
                         AnthropicRequestOptions {
                             headless: true,
-                            cache_one_hour: false,
+                            cache_retention: CacheRetention::Short,
                         },
                     );
                     assert_eq!(body["model"], model);

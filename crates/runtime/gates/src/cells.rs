@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 #[cfg(not(nanocode_gates_only))]
-use nanocode_gatelog::formats::{CELLS_INLINE_VERSION, CELLS_VERSION};
+use nanocode_gatelog::formats::{CELLS_INLINE_VERSION, CELLS_SLOT_VERSION, CELLS_VERSION};
 #[cfg(not(nanocode_gates_only))]
 use nanocode_gatelog::{GateStore, Hash, Session};
 #[cfg(not(nanocode_gates_only))]
@@ -18,21 +18,15 @@ use nanocode_tool_host::embedded::HostFuture;
 #[cfg(not(nanocode_gates_only))]
 use serde::{Deserialize, Serialize};
 
+#[cfg(not(nanocode_gates_only))]
+mod pages;
+
 pub const CELL_TOOLS: [&str; 2] = ["exec", "wait"];
 
 #[must_use]
 pub fn replayed(tool: &str) -> bool {
     CELL_TOOLS.contains(&tool) && !crate::sim::mutated(crate::sim::Mutation::CellsRedispatched)
 }
-/// A session's Code Mode cell journals and stored values.
-///
-/// Format 1 kept the stored values inline in the journals row, so every
-/// journal save rewrote them. Format 2 keeps each stored value in a slot row
-/// of its own, written only when no slot of its name holds that value yet: the
-/// journals row and the stored row name slots instead of copying values. A
-/// slot is taken for another value only once no written row names it, so a
-/// cell that started before a value changed still replays with the value it
-/// started with.
 #[cfg(not(nanocode_gates_only))]
 #[derive(Default)]
 pub struct Cells {
@@ -55,6 +49,7 @@ pub struct Cells {
     forgotten: BTreeMap<u64, Refs>,
     split: bool,
     fresh: bool,
+    pages: pages::Pages,
 }
 
 #[cfg(not(nanocode_gates_only))]
@@ -103,25 +98,11 @@ enum Placed {
 
 #[cfg(not(nanocode_gates_only))]
 #[derive(Deserialize)]
-struct Inline {
+struct Imported {
     cells: BTreeMap<u64, Vec<CellJournalUpdate>>,
     stored: Option<String>,
-}
-
-#[cfg(not(nanocode_gates_only))]
-#[derive(Deserialize)]
-struct Journals {
-    cells: BTreeMap<u64, Vec<CellJournalUpdate>>,
     #[serde(default)]
     slots: BTreeMap<u64, Refs>,
-}
-
-#[cfg(not(nanocode_gates_only))]
-#[derive(Serialize)]
-struct JournalsRef<'a> {
-    cells: &'a BTreeMap<u64, Vec<CellJournalUpdate>>,
-    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
-    slots: &'a BTreeMap<u64, Refs>,
 }
 
 /// The session whose cells row holds another session's stored Code Mode
@@ -150,7 +131,7 @@ fn slot_session(session_id: &str, name: &str, slot: u32) -> Session {
 #[cfg(not(nanocode_gates_only))]
 fn versioned(json: &[u8]) -> Vec<u8> {
     let mut body = Vec::with_capacity(1 + json.len());
-    body.push(CELLS_VERSION);
+    body.push(CELLS_SLOT_VERSION);
     body.extend_from_slice(json);
     body
 }
@@ -158,8 +139,10 @@ fn versioned(json: &[u8]) -> Vec<u8> {
 #[cfg(not(nanocode_gates_only))]
 fn unversioned(body: &[u8], what: &str) -> Result<Vec<u8>, String> {
     match body.split_first() {
-        Some((&CELLS_VERSION, rest)) => Ok(rest.to_vec()),
-        Some((version, _)) => Err(format!("{what} is version {version}, not {CELLS_VERSION}")),
+        Some((&CELLS_SLOT_VERSION, rest)) => Ok(rest.to_vec()),
+        Some((version, _)) => Err(format!(
+            "{what} is version {version}, not {CELLS_SLOT_VERSION}"
+        )),
         None => Err(format!("{what} is empty")),
     }
 }
@@ -179,13 +162,18 @@ fn header_mut(
 impl Cells {
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.cells.is_empty() && self.stored.is_none()
+        self.cells.is_empty() && self.refs.is_empty() && self.stored.is_none()
     }
 
-    /// The journals row of format 2: each cell header names the slots of its
-    /// stored values instead of copying them. Values no slot holds yet are
-    /// queued for slots of their own.
     pub fn encode(&mut self) -> Result<Vec<u8>, String> {
+        self.pages.encode(&self.refs, &self.cells)
+    }
+
+    fn stage(
+        &mut self,
+        session: &Session,
+        writes: &mut Vec<(Session, Vec<u8>)>,
+    ) -> Result<Vec<u8>, String> {
         let unplaced: Vec<u64> = self
             .cells
             .iter()
@@ -235,10 +223,10 @@ impl Cells {
                 ));
             }
         }
-        let json = serde_json::to_vec(&JournalsRef {
-            cells: &self.cells,
-            slots: &self.refs,
-        });
+        let encoded = self
+            .pages
+            .stage(session, &self.cells, writes)
+            .and_then(|()| self.encode());
         for (id, stored, script, tools) in taken {
             if let Some(header) = header_mut(&mut self.cells, id) {
                 header.stored = stored;
@@ -246,7 +234,7 @@ impl Cells {
                 header.tools = tools;
             }
         }
-        Ok(versioned(&json.map_err(|error| error.to_string())?))
+        encoded
     }
 
     /// The stored row of format 2, placing the current values in slots, or
@@ -332,31 +320,24 @@ impl Cells {
         self.held = held;
     }
 
-    /// Decodes a journals row. A format 2 row names stored values it does not
-    /// hold, so its headers stay empty until `fill` reads them.
     pub fn decode(body: &[u8]) -> Result<Self, String> {
         match body.split_first() {
-            Some((&CELLS_INLINE_VERSION, json)) => {
-                let inline: Inline =
+            Some((&CELLS_VERSION, json)) => pages::decode(json),
+            Some((&version, json))
+                if matches!(version, CELLS_INLINE_VERSION | CELLS_SLOT_VERSION) =>
+            {
+                let import: Imported =
                     serde_json::from_slice(json).map_err(|error| error.to_string())?;
                 Ok(Self {
-                    cells: inline.cells,
-                    stored: inline.stored,
-                    ..Self::default()
-                })
-            }
-            Some((&CELLS_VERSION, json)) => {
-                let journals: Journals =
-                    serde_json::from_slice(json).map_err(|error| error.to_string())?;
-                Ok(Self {
-                    cells: journals.cells,
-                    refs: journals.slots,
-                    split: true,
+                    cells: import.cells,
+                    stored: import.stored,
+                    refs: import.slots,
+                    split: version == CELLS_SLOT_VERSION,
                     ..Self::default()
                 })
             }
             Some((version, _)) => Err(format!(
-                "Code Mode cell journals are version {version}, not {CELLS_INLINE_VERSION} or {CELLS_VERSION}"
+                "Code Mode cell journals are version {version}, expected {CELLS_VERSION}"
             )),
             None => Err("a Code Mode cell journal body is empty".to_owned()),
         }
@@ -389,7 +370,10 @@ impl Cells {
             .iter()
             .map(|(name, slot)| slot_session(session_id, name, *slot))
             .collect();
-        let bodies = cells_many(store, &sessions).await?;
+        let bodies = self
+            .pages
+            .load(store, session_id, sessions, &mut self.cells)
+            .await?;
         for ((name, slot), body) in named.into_iter().zip(bodies) {
             let Some(body) = body else {
                 return Err(format!(
@@ -477,6 +461,9 @@ impl Cells {
     }
 
     pub(crate) fn calls(&self) -> HashSet<String> {
+        if self.cells.is_empty() {
+            return self.pages.calls();
+        }
         self.journals()
             .into_iter()
             .flat_map(|journal| {
@@ -495,6 +482,7 @@ impl Cells {
     fn save(&mut self, update: CellJournalUpdate) -> Result<(), String> {
         if update.header.is_some() {
             let id = update.cell_id;
+            self.pages.retire(id);
             self.cells.insert(id, vec![update]);
             self.refs.remove(&id);
             return Ok(());
@@ -510,6 +498,7 @@ impl Cells {
     }
 
     fn forget(&mut self, cell_id: u64) -> Write {
+        self.pages.retire(cell_id);
         let refs = self.refs.remove(&cell_id);
         let Some(updates) = self.cells.remove(&cell_id) else {
             return Write::None;
@@ -562,23 +551,22 @@ impl GateCells {
     /// Create a GateCells that processes jobs on a tokio Actor task.
     #[must_use]
     pub fn new(store: Gates) -> Arc<Self> {
-        Arc::new(Self {
-            store,
-            async_sessions: Arc::default(),
-            sync_sessions: Arc::default(),
-            mode: Mode::Async,
-        })
+        Self::create(store, Mode::Async)
     }
 
     /// Create a GateCells that processes jobs synchronously in the calling
     /// future, for sim executors whose drive() cannot pump Actor tasks.
     #[must_use]
     pub fn new_sync(store: Gates) -> Arc<Self> {
+        Self::create(store, Mode::Sync)
+    }
+
+    fn create(store: Gates, mode: Mode) -> Arc<Self> {
         Arc::new(Self {
             store,
             async_sessions: Arc::default(),
             sync_sessions: Arc::default(),
-            mode: Mode::Sync,
+            mode,
         })
     }
 
@@ -735,9 +723,6 @@ async fn cells_many<S: GateStore + ?Sized>(
         .map_err(|error| error.to_string())
 }
 
-/// Writes what `write` changed. Format 2 writes the queued slots, then the
-/// stored row, then the journals row; a session read in format 1 writes all
-/// three, the stored row before the journals row that makes it read.
 #[cfg(not(nanocode_gates_only))]
 async fn persist<S: GateStore + ?Sized>(
     store: &S,
@@ -746,14 +731,15 @@ async fn persist<S: GateStore + ?Sized>(
     cells: &mut Cells,
     write: Write,
 ) -> Result<(), String> {
-    let journals = matches!(write, Write::Journals) || !cells.split;
-    let stored = matches!(write, Write::Stored) || !cells.split;
-    if !journals && !stored {
+    if matches!(write, Write::None) {
         return Ok(());
     }
+    let journals = matches!(write, Write::Journals) || !cells.split;
+    let stored = matches!(write, Write::Stored) || !cells.split;
     let stored = if stored { cells.encode_stored()? } else { None };
+    let mut pages = Vec::new();
     let journals = if journals {
-        Some(cells.encode()?)
+        Some(cells.stage(id, &mut pages)?)
     } else {
         None
     };
@@ -786,6 +772,7 @@ async fn persist<S: GateStore + ?Sized>(
     if let Some(body) = stored {
         owned.push((stored_id.clone(), body));
     }
+    owned.extend(pages);
     let wrote_journals = journals.is_some();
     if let Some(body) = journals {
         owned.push((id.clone(), body));

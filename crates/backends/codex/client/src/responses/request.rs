@@ -1184,6 +1184,8 @@ pub struct RenderTemplate {
     prompt_cache_key: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     prompt_cache_retention: Option<crate::client::PromptCacheRetention>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    prompt_cache_ttl: Option<crate::client::PromptCacheTtl>,
     verbosity: Option<String>,
     format: Option<Box<RawValue>>,
     service_tier: Option<String>,
@@ -1207,6 +1209,11 @@ impl RenderTemplate {
     #[must_use]
     pub const fn prompt_cache_retention(&self) -> Option<crate::client::PromptCacheRetention> {
         self.prompt_cache_retention
+    }
+
+    #[must_use]
+    pub const fn prompt_cache_ttl(&self) -> Option<crate::client::PromptCacheTtl> {
+        self.prompt_cache_ttl
     }
 
     #[must_use]
@@ -1279,6 +1286,9 @@ impl RenderTemplate {
             (!crate::sim::mutated(crate::sim::Mutation::PromptCacheRetentionDropped))
                 .then(|| config.effective_prompt_cache_retention(policy.model, &model))
                 .flatten();
+        let prompt_cache_ttl = (!crate::sim::mutated(crate::sim::Mutation::PromptCacheTtlDropped))
+            .then(|| config.effective_prompt_cache_ttl(policy.model, &model))
+            .flatten();
         Ok(Self {
             websocket: matches!(
                 policy.transport,
@@ -1305,6 +1315,7 @@ impl RenderTemplate {
             max_output_tokens: config.max_output_tokens,
             prompt_cache_key: profile.prompt_cache_key().to_owned(),
             prompt_cache_retention,
+            prompt_cache_ttl,
             verbosity: policy.model.supports_verbosity().then(|| "low".to_owned()),
             format: config
                 .strict_json_schema
@@ -1395,6 +1406,11 @@ pub(crate) struct ResponseCreate<'a> {
 }
 
 #[derive(Serialize)]
+struct PromptCacheOptionsWire {
+    ttl: crate::client::PromptCacheTtl,
+}
+
+#[derive(Serialize)]
 struct WireCreate<'a> {
     #[serde(rename = "type", skip_serializing_if = "Option::is_none")]
     kind: Option<&'static str>,
@@ -1415,6 +1431,8 @@ struct WireCreate<'a> {
     prompt_cache_key: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
     prompt_cache_retention: Option<crate::client::PromptCacheRetention>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    prompt_cache_options: Option<PromptCacheOptionsWire>,
     #[serde(skip_serializing_if = "Option::is_none")]
     text: Option<TextControls<'a>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1456,6 +1474,9 @@ impl Serialize for ResponseCreate<'_> {
             max_output_tokens: template.max_output_tokens,
             prompt_cache_key: &template.prompt_cache_key,
             prompt_cache_retention: template.prompt_cache_retention,
+            prompt_cache_options: template
+                .prompt_cache_ttl
+                .map(|ttl| PromptCacheOptionsWire { ttl }),
             text: TextControls {
                 verbosity: template.verbosity.as_deref(),
                 format: template.format.as_deref(),

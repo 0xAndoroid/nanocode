@@ -30,6 +30,8 @@ use crate::{
     rng::{FNV_OFFSET, Rng, fnv},
 };
 
+mod io;
+
 const WRITERS_MIN: u64 = 2;
 const WRITERS_MAX: u64 = 5;
 const STEPS: Range<u64> = 200..1_200;
@@ -62,10 +64,13 @@ pub enum SlogMutation {
     HeldAfterJob,
     HeldUnwritten,
     StartWriterKeepsStopped,
+    RewritesPrompt,
+    RewritesJournal,
+    RewritesSqlRow,
 }
 
 impl SlogMutation {
-    const ALL: [Self; 7] = [
+    const ALL: [Self; 10] = [
         Self::None,
         Self::AppendSkipsEpoch,
         Self::WriterNeverRespawned,
@@ -73,6 +78,9 @@ impl SlogMutation {
         Self::HeldAfterJob,
         Self::HeldUnwritten,
         Self::StartWriterKeepsStopped,
+        Self::RewritesPrompt,
+        Self::RewritesJournal,
+        Self::RewritesSqlRow,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -90,12 +98,18 @@ impl SlogMutation {
             Self::HeldAfterJob => "held_after_job",
             Self::HeldUnwritten => "held_unwritten",
             Self::StartWriterKeepsStopped => "start_writer_keeps_stopped",
+            Self::RewritesPrompt => "rewrites_prompt",
+            Self::RewritesJournal => "rewrites_journal",
+            Self::RewritesSqlRow => "rewrites_sql_row",
         }
     }
 
     const fn session_log(self) -> session_log_sim::Mutation {
         match self {
-            Self::None | Self::AppendSkipsEpoch => session_log_sim::Mutation::None,
+            Self::None | Self::AppendSkipsEpoch | Self::RewritesJournal | Self::RewritesSqlRow => {
+                session_log_sim::Mutation::None
+            }
+            Self::RewritesPrompt => session_log_sim::Mutation::RewritesPrompt,
             Self::WriterNeverRespawned => session_log_sim::Mutation::WriterNeverRespawned,
             Self::StagedDropped => session_log_sim::Mutation::StagedDropped,
             Self::HeldAfterJob => session_log_sim::Mutation::HeldAfterJob,
@@ -652,6 +666,9 @@ fn stop_writers(rng: &mut Rng, stats: &mut SlogStats) -> Result<u64, String> {
 fn writer_stops(seed: u64, mutation: SlogMutation, stats: &mut SlogStats) -> Result<u64, String> {
     session_log_sim::mutate(mutation.session_log());
     let outcome = crate::host::entered(seed, &Clock::new(), || {
+        let mut tasks = Vec::new();
+        drive(&mut tasks, io::check(seed, mutation))?;
+        drop(tasks);
         stop_writers(&mut Rng::derive(seed, "slog_writers"), stats)
     });
     session_log_sim::mutate(session_log_sim::Mutation::None);
