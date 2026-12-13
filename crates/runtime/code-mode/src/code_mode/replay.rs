@@ -442,9 +442,6 @@ fn start_saving() -> std::io::Result<SavingJobs> {
             let work = async move {
                 match job {
                     SavingJob::Persist { record, started } => {
-                        if started.is_empty() && matches!(saving, Saving::Unsaved) {
-                            yield_once().await;
-                        }
                         record.save(saving, &started).await
                     }
                     SavingJob::Finish(record) => {
@@ -464,19 +461,6 @@ fn start_saving() -> std::io::Result<SavingJobs> {
         }
     })?;
     Ok(jobs)
-}
-
-async fn yield_once() {
-    let mut yielded = false;
-    std::future::poll_fn(|context| {
-        if yielded {
-            return std::task::Poll::Ready(());
-        }
-        yielded = true;
-        context.waker().wake_by_ref();
-        std::task::Poll::Pending
-    })
-    .await;
 }
 
 fn start_saving_stored() -> std::io::Result<StoredJobs> {
@@ -1344,6 +1328,9 @@ impl CellRecord {
         let Some(persistence) = &self.persistence else {
             return Ok(());
         };
+        if self.ungated() {
+            return Ok(());
+        }
         let started = calls
             .iter()
             .map(|call| (call.id, call_mark(&call.state)))

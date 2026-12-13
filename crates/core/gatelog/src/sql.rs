@@ -680,6 +680,27 @@ impl<H: Sql + ?Sized> GateStore for SqlGates<H> {
         })
     }
 
+    fn put_cells_many<'a>(
+        &'a self,
+        entries: &'a [(&'a Session, &'a [u8])],
+    ) -> StoreFuture<'a, Result<(), StoreError>> {
+        Box::pin(async move {
+            match self.layout {
+                Layout::Sole(_) => {
+                    let keyed: Vec<(Vec<u8>, &[u8])> = entries
+                        .iter()
+                        .map(|(session, body)| (cells_key(session), *body))
+                        .collect();
+                    self.put_keyed_many_sqlite(&keyed, "mws_put_cells_many")
+                        .await
+                }
+                _ => Err(invalid(
+                    "Code Mode cell journals live only in the sole writer's gate layout",
+                )),
+            }
+        })
+    }
+
     fn cells<'a>(
         &'a self,
         session: &'a Session,
