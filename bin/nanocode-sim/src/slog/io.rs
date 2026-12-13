@@ -178,16 +178,24 @@ pub(super) async fn check(seed: u64, mutation: SlogMutation) -> Result<(), Strin
     }
     execute(&sql, "DROP TRIGGER keep_journal").await?;
     execute(&sql, "DELETE FROM mws_template").await?;
-    let mut old = vec![2];
-    serde_json::to_writer(
-        &mut old,
-        &serde_json::json!({"cells": { (seed.to_string()): [update(0)] }}),
-    )
-    .map_err(|error| error.to_string())?;
-    gates
-        .put_cells(&Session::new(SCOPE), &old)
-        .await
-        .map_err(failed)?;
+    for version in [1, 2] {
+        let mut old = vec![version];
+        serde_json::to_writer(
+            &mut old,
+            &serde_json::json!({"cells": { (seed.to_string()): [update(0)] }}),
+        )
+        .map_err(|error| error.to_string())?;
+        let session = Session::new(SCOPE);
+        gates.put_cells(&session, &old).await.map_err(failed)?;
+        if open().load(SCOPE).await.is_ok()
+            || open().save(update(0)).await.is_ok()
+            || gates.cells(&session).await.map_err(failed)?.as_ref() != Some(&old)
+        {
+            return Err(format!("accepted or overwrote a version {version} journal"));
+        }
+    }
+    execute(&sql, "DELETE FROM mws_template").await?;
+    open().save(update(0)).await?;
     open().save(update(1)).await?;
     verify(&open(), 2, &prefix).await?;
     execute(&sql, "UPDATE mws_template SET body = replace(CAST(body AS TEXT), 'xxxxxxxxxxxxxxxx', 'yyyyyyyyyyyyyyyy') WHERE instr(body, CAST('xxxxxxxxxxxxxxxx' AS BLOB)) > 0").await?;

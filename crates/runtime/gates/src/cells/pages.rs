@@ -172,7 +172,6 @@ pub(super) fn decode(json: &[u8]) -> Result<Cells, String> {
             heads,
             ..Pages::default()
         },
-        split: true,
         ..Cells::default()
     })
 }

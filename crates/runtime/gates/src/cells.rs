@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 #[cfg(not(nanocode_gates_only))]
-use nanocode_gatelog::formats::{CELLS_INLINE_VERSION, CELLS_SLOT_VERSION, CELLS_VERSION};
+use nanocode_gatelog::formats::{CELLS_SLOT_VERSION, CELLS_VERSION};
 #[cfg(not(nanocode_gates_only))]
 use nanocode_gatelog::{GateStore, Hash, Session};
 #[cfg(not(nanocode_gates_only))]
@@ -47,7 +47,6 @@ pub struct Cells {
     /// may already hold the value when a reopened session places it again.
     unverified: BTreeSet<(String, u32)>,
     forgotten: BTreeMap<u64, Refs>,
-    split: bool,
     fresh: bool,
     pages: pages::Pages,
 }
@@ -94,15 +93,6 @@ impl Refs {
 enum Placed {
     Slots(Slots),
     Text(String),
-}
-
-#[cfg(not(nanocode_gates_only))]
-#[derive(Deserialize)]
-struct Imported {
-    cells: BTreeMap<u64, Vec<CellJournalUpdate>>,
-    stored: Option<String>,
-    #[serde(default)]
-    slots: BTreeMap<u64, Refs>,
 }
 
 /// The session whose cells row holds another session's stored Code Mode
@@ -323,19 +313,6 @@ impl Cells {
     pub fn decode(body: &[u8]) -> Result<Self, String> {
         match body.split_first() {
             Some((&CELLS_VERSION, json)) => pages::decode(json),
-            Some((&version, json))
-                if matches!(version, CELLS_INLINE_VERSION | CELLS_SLOT_VERSION) =>
-            {
-                let import: Imported =
-                    serde_json::from_slice(json).map_err(|error| error.to_string())?;
-                Ok(Self {
-                    cells: import.cells,
-                    stored: import.stored,
-                    refs: import.slots,
-                    split: version == CELLS_SLOT_VERSION,
-                    ..Self::default()
-                })
-            }
             Some((version, _)) => Err(format!(
                 "Code Mode cell journals are version {version}, expected {CELLS_VERSION}"
             )),
@@ -449,27 +426,18 @@ impl Cells {
         store: &S,
         session: &Session,
     ) -> Result<(), String> {
-        self.split = false;
         persist(
             store,
             session,
             &stored_session(session.id()),
             self,
-            Write::Journals,
+            Write::Both,
         )
         .await
     }
 
     pub(crate) fn calls(&self) -> HashSet<String> {
-        if self.cells.is_empty() {
-            return self.pages.calls();
-        }
-        self.journals()
-            .into_iter()
-            .flat_map(|journal| {
-                std::iter::once(journal.origin_call_id).chain(journal.observer_call_id)
-            })
-            .collect()
+        self.pages.calls()
     }
 
     fn journals(&self) -> Vec<CellJournal> {
@@ -517,6 +485,7 @@ enum Write {
     None,
     Journals,
     Stored,
+    Both,
 }
 
 #[cfg(not(nanocode_gates_only))]
@@ -694,14 +663,11 @@ async fn read<S: GateStore + ?Sized>(
     let mut cells = match read {
         Some(body) => Cells::decode(&body)?,
         None => Cells {
-            split: true,
             fresh: stored.is_none(),
             ..Cells::default()
         },
     };
-    if cells.split {
-        cells.fill(store, id.id(), stored).await?;
-    }
+    cells.fill(store, id.id(), stored).await?;
     Ok(cells)
 }
 
@@ -734,8 +700,8 @@ async fn persist<S: GateStore + ?Sized>(
     if matches!(write, Write::None) {
         return Ok(());
     }
-    let journals = matches!(write, Write::Journals) || !cells.split;
-    let stored = matches!(write, Write::Stored) || !cells.split;
+    let journals = matches!(write, Write::Journals | Write::Both);
+    let stored = matches!(write, Write::Stored | Write::Both);
     let stored = if stored { cells.encode_stored()? } else { None };
     let mut pages = Vec::new();
     let journals = if journals {
@@ -799,7 +765,6 @@ async fn persist<S: GateStore + ?Sized>(
     if wrote_journals {
         cells.forgotten.clear();
     }
-    cells.split = true;
     cells.hold();
     Ok(())
 }
