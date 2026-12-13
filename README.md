@@ -1,14 +1,14 @@
 <h1 align="center">nanocode</h1>
 
 <p align="center">
-  <strong>Frontier durable agents at scale.</strong>
+  <strong>Frontier harness for durable agents.</strong>
 </p>
 
 <p align="center">
   <a href="https://nanocode.xyz">Site</a> · <a href="https://nanocode.xyz/docs/introduction/getting-started">Docs</a> · <a href="https://nanocode.xyz/experiments">Experiments</a> · <a href="https://nanocode.xyz/cloudflare">Cloudflare Demo</a> · <a href="https://nanocode.xyz/vercel">Vercel Demo</a> · <a href="https://github.com/nanocodexyz/nanocode-durability-bench">Benchmarks</a> · <a href="https://github.com/nanocodexyz/nanocode-eval-results">Evals</a>
 </p>
 
-Nanocode 1.0 is an open-source durable agent harness for running frontier coding agents in the cloud and locally. Across frontier models on [Terminal Bench 4.1](https://github.com/nanocodexyz/nanocode-eval-results), Nanocode is competitive with each lab's own frontier harness while outperforming existing harnesses by orders of magnitude on durability, resource usage, and cost. It is built in Rust, compiles to [TypeScript/WASM](https://github.com/nanocodexyz/nanocode-ts), and runs in production across Pyramid (Tempo's internal agent platform) and [Centaur](https://github.com/paradigmxyz/centaur) (Paradigm's open-source agentic infrastructure).
+Nanocode 1.0 is an open-source durable agent harness you can run directly as a single binary (`nc`, no Rust required) or embed in the cloud. Sign in with your existing ChatGPT, Claude, or Google subscriptions (or API keys and Tempo Machine Payments) to orchestrate Codex, Claude, Antigravity, and Pi in one place, switch harnesses mid-thread, spawn cross-model subagents, and pair your browser tab (`nanocode --tab`) or remote devices (`nanocode hand`). Across frontier models on [Terminal Bench 4.1](https://github.com/nanocodexyz/nanocode-eval-results), Nanocode is competitive with each lab's own frontier harness while outperforming existing harnesses by orders of magnitude on durability, resource usage, and cost. It is built in Rust, compiles to [TypeScript/WASM](https://github.com/nanocodexyz/nanocode-ts), and runs in production across Pyramid (Tempo's internal agent platform) and [Centaur](https://github.com/paradigmxyz/centaur) (Paradigm's open-source agentic infrastructure).
 
 <p align="center">
   <img alt="nc in a terminal: a question about this workspace, one Code Mode cell that reads it, and the answer after 10.5 seconds" src="assets/nc.gif" width="100%" />
