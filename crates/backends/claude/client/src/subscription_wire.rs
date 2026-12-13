@@ -351,7 +351,7 @@ fn sorted_maps() -> bool {
     })
 }
 
-struct RawEntries<'a>(Vec<(String, &'a serde_json::value::RawValue)>);
+struct RawEntries<'a>(Vec<(std::borrow::Cow<'a, str>, &'a serde_json::value::RawValue)>);
 
 impl<'de: 'a, 'a> serde::Deserialize<'de> for RawEntries<'a> {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
@@ -368,9 +368,10 @@ impl<'de: 'a, 'a> serde::Deserialize<'de> for RawEntries<'a> {
                 self,
                 mut map: M,
             ) -> Result<Self::Value, M::Error> {
-                let mut entries: Vec<(String, &'a serde_json::value::RawValue)> = Vec::new();
+                let mut entries: Vec<(std::borrow::Cow<'a, str>, &'a serde_json::value::RawValue)> =
+                    Vec::new();
                 while let Some((key, value)) =
-                    map.next_entry::<String, &'de serde_json::value::RawValue>()?
+                    map.next_entry::<std::borrow::Cow<'de, str>, &'de serde_json::value::RawValue>()?
                 {
                     match entries.iter_mut().find(|(seen, _)| *seen == key) {
                         Some(entry) => entry.1 = value,
@@ -382,6 +383,14 @@ impl<'de: 'a, 'a> serde::Deserialize<'de> for RawEntries<'a> {
         }
 
         deserializer.deserialize_map(Entries(std::marker::PhantomData))
+    }
+}
+
+fn entry_rank(key: &str) -> u8 {
+    match key {
+        "type" => 0,
+        "text" => 1,
+        _ => 2,
     }
 }
 
@@ -400,30 +409,23 @@ fn restringify(raw: &str, out: &mut Vec<u8>) -> Result<(), ClaudeError> {
         }
         Some(b'{') => {
             let RawEntries(mut entries) = serde_json::from_str(raw)?;
-            if sorted_maps() {
-                nanocode_sync::sort::sort_by(&mut entries, |left, right| left.0.cmp(&right.0));
-            }
+            let sorted = sorted_maps();
+            nanocode_sync::sort::sort_by(&mut entries, |left, right| {
+                let order = entry_rank(&left.0).cmp(&entry_rank(&right.0));
+                if order == std::cmp::Ordering::Equal && sorted {
+                    left.0.cmp(&right.0)
+                } else {
+                    order
+                }
+            });
             out.push(b'{');
-            let mut first = true;
-            for key in ["type", "text"]
-                .into_iter()
-                .filter(|key| entries.iter().any(|(seen, _)| seen == key))
-                .chain(
-                    entries
-                        .iter()
-                        .map(|(key, _)| key.as_str())
-                        .filter(|key| !matches!(*key, "type" | "text")),
-                )
-            {
-                if !first {
+            for (index, (key, value)) in entries.iter().enumerate() {
+                if index > 0 {
                     out.push(b',');
                 }
-                first = false;
-                serde_json::to_writer(&mut *out, key)?;
+                serde_json::to_writer(&mut *out, key.as_ref())?;
                 out.push(b':');
-                if let Some((_, value)) = entries.iter().find(|(seen, _)| seen == key) {
-                    restringify(value.get(), out)?;
-                }
+                restringify(value.get(), out)?;
             }
             out.push(b'}');
         }
@@ -441,8 +443,9 @@ pub fn encode_record(record: &str) -> Result<String, ClaudeError> {
 }
 
 pub(crate) fn encode_message(message: &Message) -> Result<String, ClaudeError> {
-    let mut bytes = Vec::new();
-    stringify(&serde_json::to_value(message)?, &mut bytes)?;
+    let raw = serde_json::to_string(message)?;
+    let mut bytes = Vec::with_capacity(raw.len());
+    restringify(&raw, &mut bytes)?;
     String::from_utf8(bytes)
         .map_err(|_| ClaudeError::Protocol("invalid subscription wire bytes".into()))
 }
@@ -521,7 +524,7 @@ pub(crate) fn wire<M: WireMessage>(
             "subscription wire request is not an object".into(),
         ));
     };
-    let mut head = Vec::new();
+    let mut head = Vec::with_capacity(4096);
     let mut at = None;
     stringify_object(map, &mut head, |key, value, out| {
         if key == "messages" {
@@ -531,6 +534,7 @@ pub(crate) fn wire<M: WireMessage>(
             stringify(value, out)
         }
     })?;
+    drop(value);
     let at = at
         .ok_or_else(|| ClaudeError::Protocol("subscription wire request has no messages".into()))?;
     let mut bytes = Vec::with_capacity(

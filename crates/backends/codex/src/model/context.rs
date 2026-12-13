@@ -27,7 +27,13 @@ pub(super) fn permissions_instructions() -> String {
 
 impl ContextBaseline {
     pub(crate) fn reconstruct(history: &[ResponseItem]) -> Self {
-        let reconstructed = ContextSnapshot::reconstruct(history);
+        Self::reconstruct_iter(history.iter())
+    }
+
+    pub(crate) fn reconstruct_iter<'a>(
+        history: impl IntoIterator<Item = &'a ResponseItem>,
+    ) -> Self {
+        let reconstructed = ContextSnapshot::reconstruct_iter(history);
         if reconstructed.is_empty() {
             Self::Missing
         } else {
@@ -244,10 +250,12 @@ impl ContextSnapshot {
         }
     }
 
-    pub(crate) fn reconstruct(history: &[ResponseItem]) -> Self {
+    pub(crate) fn reconstruct_iter<'a>(
+        history: impl IntoIterator<Item = &'a ResponseItem>,
+    ) -> Self {
         let mut agents_md = None;
         let mut environment = None;
-        for text in contextual_text(history) {
+        for text in contextual_text_iter(history) {
             if text.starts_with("# AGENTS.md instructions") {
                 agents_md = parse_agents_md(text);
             }
@@ -314,8 +322,10 @@ impl ContextSnapshot {
     }
 }
 
-fn contextual_text(history: &[ResponseItem]) -> impl Iterator<Item = &str> {
-    history.iter().flat_map(|item| match item {
+fn contextual_text_iter<'a>(
+    history: impl IntoIterator<Item = &'a ResponseItem>,
+) -> impl Iterator<Item = &'a str> {
+    history.into_iter().flat_map(|item| match item {
         ResponseItem::Message {
             role: MessageRole::User,
             content,

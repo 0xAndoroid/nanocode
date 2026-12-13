@@ -58,6 +58,38 @@ impl ReasoningState {
         Ok(())
     }
 
+    pub(crate) fn validate_history(
+        &self,
+        history: &crate::client::responses::ResponseHistory,
+    ) -> crate::Result<()> {
+        use crate::client::{Model, responses::ResponseItem};
+        let invalid = |detail: &str| crate::NanocodeError::InvalidCheckpoint(detail.to_owned());
+        let ReasoningPin::Active { model, effort } = &self.pin else {
+            return if self.latest_override.is_none() {
+                Ok(())
+            } else {
+                Err(invalid("reasoning override has no active baseline"))
+            };
+        };
+        let model = model
+            .parse::<Model>()
+            .map_err(|_| invalid("reasoning baseline model is unsupported"))?;
+        if !model.supports_reasoning_effort_updates() || !model.supports_thinking(*effort) {
+            return Err(invalid("reasoning baseline effort is unsupported"));
+        }
+        if let Some(authored) = &self.latest_override
+            && (!model.supports_thinking(authored.effort)
+                || !matches!(history.get(authored.history_index),
+                    Some(ResponseItem::ConfigurationUpdate { reasoning })
+                        if reasoning.effort == model.wire_thinking(authored.effort)))
+        {
+            return Err(invalid(
+                "authored reasoning override does not match retained history",
+            ));
+        }
+        Ok(())
+    }
+
     pub(crate) fn reconcile_history_repair<'a, 'b>(
         &mut self,
         before: impl Iterator<Item = &'a crate::client::responses::ResponseItem>,

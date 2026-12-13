@@ -96,24 +96,34 @@ pub fn build_request_body(
     streaming: bool,
 ) -> Result<Vec<u8>, ClaudeError> {
     let value: Value = serde_json::from_slice(messages_json)?;
-    let Value::Object(req) = value else {
+    let Value::Object(mut req) = value else {
         return Err(ClaudeError::Protocol(
             "OpenAI Responses request source must be a JSON object".into(),
         ));
     };
     let model = req
-        .get("model")
-        .and_then(Value::as_str)
-        .filter(|model| !model.trim().is_empty())
+        .remove("model")
+        .and_then(|value| match value {
+            Value::String(model) if !model.trim().is_empty() => Some(model),
+            _ => None,
+        })
         .ok_or_else(|| ClaudeError::Protocol("OpenAI Responses request missing model".into()))?;
-    let instructions = extract_instructions(req.get("system"));
-    let messages = req
-        .get("messages")
+    let system = req.remove("system");
+    let instructions = extract_instructions(system.as_ref());
+    drop(system);
+    let raw_messages = req.remove("messages");
+    let messages = raw_messages
+        .as_ref()
         .and_then(Value::as_array)
         .map_or(&[][..], Vec::as_slice);
-    let input = translate_messages(messages, model)?;
-    let tools = translate_tools(req.get("tools"));
-    let tool_choice = translate_tool_choice(req.get("tool_choice"));
+    let input = translate_messages(messages, &model)?;
+    drop(raw_messages);
+    let raw_tools = req.remove("tools");
+    let tools = translate_tools(raw_tools.as_ref());
+    drop(raw_tools);
+    let raw_tool_choice = req.remove("tool_choice");
+    let tool_choice = translate_tool_choice(raw_tool_choice.as_ref());
+    drop(raw_tool_choice);
     let thinking_disabled = req
         .get("thinking")
         .and_then(|thinking| thinking.get("type"))
@@ -121,7 +131,18 @@ pub fn build_request_body(
         == Some("disabled");
 
     let mut body = Map::new();
-    body.insert("model".to_owned(), Value::String(model.to_owned()));
+    let supports_verb = supports_verbosity(&model);
+    apply_reasoning_fields(&mut body, &req, &model, thinking_disabled);
+    if let Some(max_tokens) = req.get("max_tokens").and_then(Value::as_u64)
+        && max_tokens > 0
+    {
+        body.insert(
+            "max_output_tokens".to_owned(),
+            Value::Number(max_tokens.into()),
+        );
+    }
+    drop(req);
+    body.insert("model".to_owned(), Value::String(model));
     if !instructions.is_empty() {
         body.insert("instructions".to_owned(), Value::String(instructions));
     }
@@ -145,19 +166,12 @@ pub fn build_request_body(
             Value::String(clamp_prompt_cache_key(session_id).to_owned()),
         );
     }
-    apply_reasoning_fields(&mut body, &req, model, thinking_disabled);
-    if supports_verbosity(model) {
+    if supports_verb {
         body.insert("text".to_owned(), json!({ "verbosity": "low" }));
     }
-    if let Some(max_tokens) = req.get("max_tokens").and_then(Value::as_u64)
-        && max_tokens > 0
-    {
-        body.insert(
-            "max_output_tokens".to_owned(),
-            Value::Number(max_tokens.into()),
-        );
-    }
-    serde_json::to_vec(&Value::Object(body)).map_err(ClaudeError::from)
+    let mut out = Vec::with_capacity(messages_json.len());
+    serde_json::to_writer(&mut out, &Value::Object(body))?;
+    Ok(out)
 }
 
 pub fn wire_headers(mut headers: HeaderMap, hedge: bool) -> Result<HeaderMap, ClaudeError> {

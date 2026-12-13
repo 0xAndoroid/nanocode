@@ -6,7 +6,10 @@ use crate::client::{ResponseItem, ResponsesError, Usage, responses::ResponseHist
 
 use super::{
     compaction,
-    context::{ContextManager, assign_missing_response_item_ids, has_well_formed_tool_calls},
+    context::{
+        ContextManager, assign_missing_response_item_ids, has_well_formed_tool_calls,
+        has_well_formed_tool_calls_iter,
+    },
 };
 
 #[derive(Clone, Copy, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
@@ -156,6 +159,35 @@ impl ManagedSessionState {
         if state.context.len() != history_len {
             return Err(ManagedSessionStateError::UnsupportedHistoryItem);
         }
+        if state.context.replace_invalid_tool_images() > 0 {
+            state.history_revision = state.history_revision.saturating_add(1);
+        }
+        state.context.commit_tail();
+        state.delta_start = state.context.len();
+        Ok(state)
+    }
+
+    #[doc(hidden)]
+    pub fn resume_history(loaded: ResponseHistory) -> Result<Self, ManagedSessionStateError> {
+        if loaded.is_empty() {
+            return Err(ManagedSessionStateError::EmptyHistory);
+        }
+        let all_have_ids = loaded
+            .iter()
+            .all(|item| item.id().is_some_and(|id| !id.is_empty()) || item.id_prefix().is_none());
+        if !all_have_ids {
+            let items = loaded.iter().cloned().collect();
+            return Self::resume_loaded(items, None);
+        }
+        if !has_well_formed_tool_calls_iter(loaded.iter()) {
+            return Err(ManagedSessionStateError::MalformedToolCalls);
+        }
+        let Some(context) = ContextManager::try_resume_history(&loaded) else {
+            let items = loaded.iter().cloned().collect();
+            return Self::resume_loaded(items, Some(loaded));
+        };
+        let mut state = Self::new(Vec::new());
+        state.context = context;
         if state.context.replace_invalid_tool_images() > 0 {
             state.history_revision = state.history_revision.saturating_add(1);
         }

@@ -591,23 +591,18 @@ impl SessionSnapshot {
                 "request prefix does not match the supported model contract".to_owned(),
             ));
         }
-        let mut history = self.history.iter().cloned().collect::<Vec<_>>();
-        self.reasoning.validate(&history)?;
+        self.reasoning.validate_history(&self.history)?;
         let lineage_id = Arc::<str>::from(self.lineage_id);
         let prompt_cache_key = Arc::<str>::from(self.prompt_cache_key);
-        let checkpoint = self
-            .request_prefix
-            .map(|request_prefix| {
-                let mut checkpoint = ModelCheckpoint::resume(
+        let (checkpoint, history) = match self.request_prefix {
+            Some(request_prefix) => {
+                let mut checkpoint = ModelCheckpoint::resume_history(
                     self.workspace.clone(),
                     Arc::clone(&lineage_id),
                     request_prefix,
                     Arc::clone(&prompt_cache_key),
                     self.canonical_context.clone(),
-                    // The exact checkpoint owns the history; the history-only
-                    // resume below reads it only when there is no checkpoint.
-                    std::mem::take(&mut history),
-                    Some(self.history.clone()),
+                    self.history,
                     self.client_authored.clone(),
                     None,
                     self.context_snapshot.clone(),
@@ -619,9 +614,10 @@ impl SessionSnapshot {
                 if let Some((previous_response_id, delta_start)) = &self.continuation {
                     checkpoint.restore_continuation(previous_response_id, *delta_start)?;
                 }
-                Ok::<_, NanocodeError>(checkpoint)
-            })
-            .transpose()?;
+                (Some(checkpoint), Vec::new())
+            }
+            None => (None, self.history.iter().cloned().collect::<Vec<_>>()),
+        };
         Ok(SessionResume {
             model,
             lineage_id,
