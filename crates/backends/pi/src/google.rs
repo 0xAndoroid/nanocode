@@ -319,6 +319,9 @@ pub fn build_request_body(
                         }
                     }
                 }
+                let has_signed_text = !trailing_text_sigs.is_empty();
+                let echo_raw_thoughts =
+                    crate::sim::mutated(crate::sim::Mutation::GoogleRawThoughtsEchoed);
                 let mut parts: Vec<Value> = Vec::new();
                 let mut text_sig_iter = trailing_text_sigs.into_iter();
                 for block in content {
@@ -331,6 +334,9 @@ pub fn build_request_body(
                                 let valid_sig = signature
                                     .as_deref()
                                     .filter(|s| is_valid_thought_signature(s));
+                                if !echo_raw_thoughts && valid_sig.is_none() && !has_signed_text {
+                                    continue;
+                                }
                                 if thinking.trim().is_empty() && valid_sig.is_none() {
                                     continue;
                                 }
@@ -539,6 +545,26 @@ pub fn build_request_body(
     }
 
     Value::Object(body)
+}
+
+pub fn hash_session_id(identity: &str) -> String {
+    let hash = identity.bytes().fold(0xcbf29ce484222325_u64, |hash, byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3)
+    });
+    (hash as i64).to_string()
+}
+
+pub fn attach_session_id(body: &mut Value, endpoint: &GoogleEndpoint, session_id: &str) {
+    if session_id.is_empty()
+        || crate::sim::mutated(crate::sim::Mutation::GoogleSessionIdOmitted)
+        || endpoint.base_url.trim_end_matches('/') != DEFAULT_GOOGLE_BASE_URL
+    {
+        return;
+    }
+    if let Some(obj) = body.as_object_mut() {
+        obj.entry("sessionId".to_owned())
+            .or_insert_with(|| Value::String(hash_session_id(session_id)));
+    }
 }
 
 #[derive(Default)]

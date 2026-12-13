@@ -15,11 +15,11 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-pub const USER_AGENT_GATEWAY: &str = "antigravity/cli/1.5.13 (aidev_client; os_type=linux; arch=amd64; cl=1025641825; auth_method=gateway)";
-pub const USER_AGENT_API_KEY: &str = "antigravity/cli/1.5.13 (aidev_client; os_type=linux; arch=amd64; cl=1025641825; auth_method=api_key)";
+pub const USER_AGENT_GATEWAY: &str = "antigravity/cli/1.5.30 (aidev_client; os_type=linux; arch=amd64; cl=1042669935; auth_method=gateway)";
+pub const USER_AGENT_API_KEY: &str = "antigravity/cli/1.5.30 (aidev_client; os_type=linux; arch=amd64; cl=1042669935; auth_method=api_key)";
 pub const GATEWAY_TIER: &str = "CiphbnRpZ3Jhdml0eS5jbGlfZ2F0ZXdheS5lbnZfcHJvZC50aWVyX3BhaWQ=";
-pub const USER_AGENT_VERTEX: &str = "antigravity/cli/1.5.13 (aidev_client; os_type=linux; arch=amd64; cl=1025641825; auth_method=vertex_ai)";
-pub const USER_AGENT_VERTEX_EXPRESS: &str = "antigravity/cli/1.5.13 (aidev_client; os_type=linux; arch=amd64; cl=1025641825; auth_method=vertex_express)";
+pub const USER_AGENT_VERTEX: &str = "antigravity/cli/1.5.30 (aidev_client; os_type=linux; arch=amd64; cl=1042669935; auth_method=vertex_ai)";
+pub const USER_AGENT_VERTEX_EXPRESS: &str = "antigravity/cli/1.5.30 (aidev_client; os_type=linux; arch=amd64; cl=1042669935; auth_method=vertex_express)";
 pub const DEFAULT_BASE_URL: &str = "https://generativelanguage.googleapis.com";
 pub const VERTEX_GLOBAL_BASE_URL: &str = "https://aiplatform.googleapis.com";
 pub const VERTEX_GLOBAL_LOCATION: &str = "global";
@@ -33,7 +33,7 @@ pub const SERVICE_DISABLED_BACKOFF: [Duration; 2] =
     [Duration::from_secs(5), Duration::from_secs(15)];
 pub const SUBSCRIPTION_LOGIN_COMMAND: &str = "nanocode login google";
 pub const SUBSCRIPTION_BASE_URL: &str = "https://daily-cloudcode-pa.googleapis.com";
-pub const USER_AGENT_SUBSCRIPTION: &str = "antigravity/cli/1.5.13 (aidev_client; os_type=linux; arch=amd64; cl=1025641825; auth_method=consumer)";
+pub const USER_AGENT_SUBSCRIPTION: &str = "antigravity/cli/1.5.30 (aidev_client; os_type=linux; arch=amd64; cl=1042669935; auth_method=consumer)";
 pub const PLAN_USER_AGENT: &str = concat!("nanocode/", env!("CARGO_PKG_VERSION"));
 const LISTED_FAILURES: usize = 6;
 
@@ -1081,11 +1081,37 @@ impl Client {
         serde_json::from_slice(&bytes).map_err(|error| ClientError::Decode(error.to_string()))
     }
 
+    fn is_default_gemini_api(&self) -> bool {
+        self.endpoint.route == Route::GeminiApi
+            && self.endpoint.base_url.trim_end_matches('/') == DEFAULT_BASE_URL
+    }
+
     fn request_body<'a>(&self, model: &str, body: &'a str) -> Result<Cow<'a, str>, ClientError> {
         let project = match &self.endpoint.route {
             Route::Antigravity { project } => project,
             Route::GoogleAiPlan => return plan::request(model, body).map(Cow::Owned),
-            Route::GeminiApi | Route::Gateway | Route::Vertex { .. } | Route::VertexExpress => {
+            Route::GeminiApi => {
+                if self.is_default_gemini_api()
+                    && !crate::sim::mutated(crate::sim::Mutation::GeminiApiSessionIdOmitted)
+                    && let Ok(mut request) =
+                        serde_json::from_str::<serde_json::Map<String, Value>>(body)
+                    && !request.contains_key("sessionId")
+                    && let Some(cascade) = request
+                        .get("labels")
+                        .and_then(|labels| labels.get("cascade_id"))
+                        .and_then(Value::as_str)
+                        .filter(|id| !id.is_empty())
+                        .map(str::to_owned)
+                {
+                    request.insert(
+                        "sessionId".to_owned(),
+                        Value::String(session_identity(&cascade)),
+                    );
+                    return Ok(Cow::Owned(Value::Object(request).to_string()));
+                }
+                return Ok(Cow::Borrowed(body));
+            }
+            Route::Gateway | Route::Vertex { .. } | Route::VertexExpress => {
                 return Ok(Cow::Borrowed(body));
             }
         };
@@ -1250,7 +1276,27 @@ impl Client {
                 let text = body.encode().map_err(encode)?;
                 return plan::request(model, &text).map(RequestBody::from);
             }
-            Route::GeminiApi | Route::Gateway | Route::Vertex { .. } | Route::VertexExpress => {
+            Route::GeminiApi => {
+                if self.is_default_gemini_api()
+                    && !crate::sim::mutated(crate::sim::Mutation::GeminiApiSessionIdOmitted)
+                    && let Some(cascade) = facts
+                        .trajectory
+                        .as_ref()
+                        .map(|trajectory| trajectory.cascade.as_str())
+                        .filter(|id| !id.is_empty())
+                {
+                    let field = format!(
+                        ", \"sessionId\":{}",
+                        Value::String(session_identity(cascade))
+                    );
+                    return body
+                        .wrapped("", &field, "")
+                        .into_request_body(stream)
+                        .map_err(encode);
+                }
+                return body.into_request_body(stream).map_err(encode);
+            }
+            Route::Gateway | Route::Vertex { .. } | Route::VertexExpress => {
                 return body.into_request_body(stream).map_err(encode);
             }
         };

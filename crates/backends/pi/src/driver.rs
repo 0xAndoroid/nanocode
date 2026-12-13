@@ -1173,7 +1173,7 @@ impl Inner {
                         "Pi backend requires a Google endpoint for Gemini models (set GEMINI_API_KEY or configure google)".into(),
                     )
                 })?;
-                let body = google::build_request_body(
+                let mut body = google::build_request_body(
                     google::GoogleRequestOptions {
                         model,
                         thinking,
@@ -1183,6 +1183,7 @@ impl Inner {
                     messages,
                     specs,
                 );
+                google::attach_session_id(&mut body, endpoint, &self.config.session_id);
                 let round = usize::try_from(self.google_round_seq.fetch_add(1, Ordering::AcqRel))
                     .unwrap_or(0)
                     .max(messages.len())

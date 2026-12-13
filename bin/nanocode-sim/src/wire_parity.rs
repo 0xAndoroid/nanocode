@@ -1745,7 +1745,7 @@ fn check_codex_harness_parity(
     }
     if !nanocode::antigravity::Route::GeminiApi
         .user_agent()
-        .starts_with("antigravity/cli/1.5.13")
+        .starts_with("antigravity/cli/1.5.30")
         || nanocode::antigravity::Profile::for_model("gemini-4-neon").context_window != 1_048_576
     {
         return Err("antigravity route UA or profile context_window drifted".to_owned());
