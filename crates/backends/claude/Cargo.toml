@@ -30,7 +30,7 @@ nanocode-tools.workspace = true
 nanocode-image.workspace = true
 nanocode-home = { workspace = true  }
 nanocode-url.workspace = true
-nanocode-code-mode = { path = "../../runtime/code-mode", version = "0.7.0"   }
+nanocode-code-mode = { path = "../../runtime/code-mode", version = "1.0.0"   }
 memchr.workspace = true
 serde.workspace = true
 serde_json.workspace = true

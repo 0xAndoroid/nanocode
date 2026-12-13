@@ -47,7 +47,7 @@ program = work / 'nanocode'
 program.write_bytes(gzip.decompress(archive.read_bytes()))
 program.chmod(0o755)
 result = subprocess.run([str(program), '--version'], capture_output=True, text=True, check=True, timeout=15)
-if result.stdout != 'nanocode 0.7.0\n' or result.stderr:
+if result.stdout != 'nanocode 1.0.0\n' or result.stderr:
     raise SystemExit('unexpected CLI version output')
 report.update({'core': reference['core'], 'network': 'Linux isolated user+network namespace', 'linux_amd64_version': result.stdout.strip(), 'runtime_scope': 'Linux x86_64 --version only; other five platforms headers/hashes only', 'build_scope': 'prebuilt reference materialization; no Rust compiler executed', 'python_toolchain': sys.version.split()[0]})
 (work / 'receipt.json').write_text(json.dumps(report, indent=2) + '\n')

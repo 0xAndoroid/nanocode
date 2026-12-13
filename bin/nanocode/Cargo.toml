@@ -33,22 +33,22 @@ bench = false
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
 nanocode-io.workspace = true
 nanocode-sys.workspace = true
-nanocode = { path = "../../crates/nanocode", version = "0.7.0", default-features = false, features = ["antigravity", "codex", "local-cells", "pi", "subagents"] }
-nanocode-agent-host = { path = "../../crates/integrations/agent-host", version = "0.7.0", features = ["cua"] }
+nanocode = { path = "../../crates/nanocode", version = "1.0.0", default-features = false, features = ["antigravity", "codex", "local-cells", "pi", "subagents"] }
+nanocode-agent-host = { path = "../../crates/integrations/agent-host", version = "1.0.0", features = ["cua"] }
 nanocode-store-sqlite.workspace = true
 nanocode-arguments.workspace = true
 nanocode-process.workspace = true
 nanocode-psh.workspace = true
 psh.workspace = true
 psh-engine.workspace = true
-nanocode-computer-repl = { path = "../../crates/integrations/computer-repl", version = "0.7.0" }
-nanocode-home = { path = "../../crates/core/home", version = "0.7.0" }
+nanocode-computer-repl = { path = "../../crates/integrations/computer-repl", version = "1.0.0" }
+nanocode-home = { path = "../../crates/core/home", version = "1.0.0" }
 nanocode-mpp.workspace = true
-nanocode-observability = { path = "../../crates/integrations/observability", version = "0.7.0" }
+nanocode-observability = { path = "../../crates/integrations/observability", version = "1.0.0" }
 nanocode-sync.workspace = true
 nanocode-http.workspace = true
 nanocode-tempo.workspace = true
-nanocode-tui = { path = "../../crates/tui", version = "0.7.0" }
+nanocode-tui = { path = "../../crates/tui", version = "1.0.0" }
 serde_json = { workspace = true, features = ["preserve_order"] }
 nanocode-platform.workspace = true
 serde.workspace = true
