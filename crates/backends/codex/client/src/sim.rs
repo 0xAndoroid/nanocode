@@ -7,6 +7,8 @@ pub enum Mutation {
     UpstreamPromptMutated,
     TurnRateLimitUnclassified,
     AnthropicFirstPartyRetarget,
+    CheckpointMissingNoFallback,
+    StoreFalseKeepsContinuation,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);

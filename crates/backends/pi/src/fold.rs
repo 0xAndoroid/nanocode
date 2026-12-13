@@ -27,7 +27,15 @@ pub enum PiDecision {
     },
     TurnFinished {
         request_id: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        cache_one_hour: bool,
+        #[serde(default, skip_serializing_if = "is_zero")]
+        last_request_unix_ms: u64,
     },
+}
+
+const fn is_zero(n: &u64) -> bool {
+    *n == 0
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -46,6 +54,10 @@ pub struct PiFold {
     has_template: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     compacting: Option<Option<String>>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cache_one_hour: bool,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub last_request_unix_ms: u64,
 }
 
 impl PiFold {
@@ -170,17 +182,29 @@ impl DurableFold for PiFold {
                     }
                     self.compacting = Some(active_turn.clone());
                 }
-                PiDecision::TurnFinished { .. } => {
+                PiDecision::TurnFinished {
+                    cache_one_hour,
+                    last_request_unix_ms,
+                    ..
+                } => {
                     self.active_turn = None;
                     self.answered_calls.clear();
+                    if *cache_one_hour {
+                        self.cache_one_hour = true;
+                    }
+                    if *last_request_unix_ms > 0 {
+                        self.last_request_unix_ms = *last_request_unix_ms;
+                    }
                 }
             },
             Fact::ModelOut(out) => {
                 if let Some(active_turn) = self.compacting.take() {
-                    let compacted: PiCompacted = serde_json::from_str(out.response.get())
-                        .map_err(|error| FoldError::Decode {
-                            seq,
-                            reason: format!("pi compacted history does not decode: {error}"),
+                    let compacted: PiCompacted =
+                        serde_json::from_str(out.response.get()).map_err(|error| {
+                            FoldError::Decode {
+                                seq,
+                                reason: format!("pi compacted history does not decode: {error}"),
+                            }
                         })?;
                     self.messages = compacted.messages;
                     self.active_turn = active_turn;

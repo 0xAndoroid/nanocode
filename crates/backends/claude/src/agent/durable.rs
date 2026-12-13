@@ -45,6 +45,7 @@ impl ClaudeBuilder {
             wire_seed,
             wire_body,
             system,
+            cache_one_hour,
             ..
         } = restored;
         let mut this = self;
@@ -52,6 +53,12 @@ impl ClaudeBuilder {
         this.folded_wire_seed = wire_seed;
         this.folded_wire_body = wire_body;
         this.folded_system = system;
+        if cache_one_hour
+            && !this.cache_one_hour_explicit
+            && !crate::sim::mutated(crate::sim::Mutation::FoldedCacheOneHourDropped)
+        {
+            this.cache_one_hour = true;
+        }
         let restore_effort = if !this.thinking_explicit
             && this.effort.is_none()
             && !crate::sim::mutated(crate::sim::Mutation::FoldedEffortDropped)

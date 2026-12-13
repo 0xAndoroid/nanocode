@@ -912,6 +912,15 @@ default_table='
 1 canary_audit_parity_run_notice_as_error canary:8 --scenario audit_parity --mutation run_notice_as_error
 1 canary_audit_parity_assistant_text_keeps_stale canary:8 --scenario audit_parity --mutation assistant_text_keeps_stale
 1 canary_audit_parity_assistant_text_ignores_run_start canary:8 --scenario audit_parity --mutation assistant_text_ignores_run_start
+4 cold_resume_wire pass --scenario cold_resume_wire
+1 cold_resume_wire_twice pass --scenario cold_resume_wire --twice
+1 canary_cold_resume_wire_claude_folded_cache_one_hour_dropped canary:8 --scenario cold_resume_wire --mutation claude_folded_cache_one_hour_dropped
+1 canary_cold_resume_wire_claude_folded_date_refreshed canary:8 --scenario cold_resume_wire --mutation claude_folded_date_refreshed
+1 canary_cold_resume_wire_codex_store_false_keeps_continuation canary:8 --scenario cold_resume_wire --mutation codex_store_false_keeps_continuation
+1 canary_cold_resume_wire_codex_continuation_unrestored canary:8 --scenario cold_resume_wire --mutation codex_continuation_unrestored
+1 canary_cold_resume_wire_codex_facts_cache_key_unrestored canary:8 --scenario cold_resume_wire --mutation codex_facts_cache_key_unrestored
+1 canary_cold_resume_wire_codex_checkpoint_missing_no_fallback canary:8 --scenario cold_resume_wire --mutation codex_checkpoint_missing_no_fallback
+1 canary_cold_resume_wire_pi_cache_state_unrestored canary:8 --scenario cold_resume_wire --mutation pi_cache_state_unrestored
 # catalogs_decoded_per_load: OneLog-only: log_common::shared::shared_catalog, reached from OneLog and the OneLog thread scope's ThreadJournals; GateCells keeps no shared catalog.
 # model_out_uncounted: TurnLog-only (--policy turnlog); GateLog is the only durability design.
 # journal_loads_finished: OneLog-only: the OneLog thread scope's ThreadJournals load; GateCells loads a session's cells row whole.

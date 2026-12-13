@@ -2511,6 +2511,7 @@ pub(crate) struct Restored {
     pub(crate) wire_seed: Option<Arc<[u8]>>,
     pub(crate) wire_body: Option<nanocode_sync::SectionBytes>,
     pub(crate) system: Option<Arc<Value>>,
+    pub(crate) cache_one_hour: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -4019,6 +4020,13 @@ impl ClaudeFold {
                 .template
                 .as_ref()
                 .and_then(|template| template.request.system.clone()),
+            cache_one_hour: self.template.as_ref().is_some_and(|template| {
+                template
+                    .request
+                    .cache_control
+                    .as_ref()
+                    .is_some_and(|control| control.ttl == Some(crate::CacheTtl::OneHour))
+            }),
             wire_seed: self.wire_seed.clone(),
             wire_body: self.wire_body.clone(),
             messages,

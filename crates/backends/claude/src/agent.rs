@@ -8976,6 +8976,7 @@ pub fn check_claude_parity(timeout_float: f64) -> std::result::Result<ClaudePari
         wire_seed: None,
         wire_body: None,
         system: None,
+        cache_one_hour: false,
     };
     let (restored_builder, _, _) =
         ClaudeBuilder::new(Claude::new(client.clone(), "claude-opus-5-5"))

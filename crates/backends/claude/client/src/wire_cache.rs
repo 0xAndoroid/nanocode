@@ -2027,26 +2027,6 @@ impl CachedBody {
             .clone();
         (sealed, Arc::clone(&self.tail), self.len())
     }
-
-    pub(crate) fn push_into(&self, out: &mut String) {
-        for (index, chunk) in self.sealed.iter().enumerate() {
-            if index > 0 {
-                out.push(',');
-            }
-            match chunk {
-                SealedChunk::Plain(_, text) => out.push_str(text),
-                SealedChunk::External(ext) => {
-                    out.push_str(&ext.read().expect("an external wire chunk is readable"));
-                }
-            }
-        }
-        if !self.tail.is_empty() {
-            if !self.sealed.is_empty() {
-                out.push(',');
-            }
-            out.push_str(&self.tail);
-        }
-    }
 }
 
 #[derive(Default)]

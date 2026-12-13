@@ -549,6 +549,15 @@ impl Driver {
         let auto_compact = config.auto_compact_window;
         let messages = config.initial_messages.clone();
         let folded = config.initial_fold.take();
+        let (last_request_unix_ms, cache_one_hour) =
+            if crate::sim::mutated(crate::sim::Mutation::CacheStateUnrestored) {
+                (0, false)
+            } else {
+                folded
+                    .as_ref()
+                    .map(|f| (f.state().last_request_unix_ms, f.state().cache_one_hour))
+                    .unwrap_or((0, false))
+            };
         let deadline = config
             .deadline
             .map(nanocode_tool_host::deadline::Reminders::new);
@@ -566,8 +575,8 @@ impl Driver {
                 turn_counter: AtomicU64::new(0),
                 last_input_tokens: AtomicU64::new(0),
                 last_est_tokens: AtomicU64::new(0),
-                last_request_unix_ms: AtomicU64::new(0),
-                cache_one_hour: AtomicBool::new(false),
+                last_request_unix_ms: AtomicU64::new(last_request_unix_ms),
+                cache_one_hour: AtomicBool::new(cache_one_hour),
                 deadline,
             }),
         }
@@ -1383,6 +1392,8 @@ impl Inner {
                     .commit_pi_fact(Fact::Decision(Decision::Backend(
                         PiDecision::TurnFinished {
                             request_id: request_id_str,
+                            cache_one_hour: self.cache_one_hour.load(Ordering::Acquire),
+                            last_request_unix_ms: self.last_request_unix_ms.load(Ordering::Acquire),
                         },
                     )))
                     .await;
@@ -1479,6 +1490,8 @@ impl Inner {
                 .commit_pi_fact(Fact::Decision(Decision::Backend(
                     PiDecision::TurnFinished {
                         request_id: request_id_str.clone(),
+                        cache_one_hour: self.cache_one_hour.load(Ordering::Acquire),
+                        last_request_unix_ms: self.last_request_unix_ms.load(Ordering::Acquire),
                     },
                 )))
                 .await;
@@ -2105,6 +2118,8 @@ impl Inner {
                 .commit_pi_fact(Fact::Decision(Decision::Backend(
                     PiDecision::TurnFinished {
                         request_id: request_id_str.clone(),
+                        cache_one_hour: self.cache_one_hour.load(Ordering::Acquire),
+                        last_request_unix_ms: self.last_request_unix_ms.load(Ordering::Acquire),
                     },
                 )))
                 .await;

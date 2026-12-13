@@ -1441,13 +1441,15 @@ impl ResponsesService {
                 let replaces_websocket = matches!(transport, ResponsesTransport::WebSocket)
                     && connection.socket.is_none()
                     && connection.generation > 0;
+                let leak_store_false = !service.config.store_responses
+                    && crate::sim::mutated(crate::sim::Mutation::StoreFalseKeepsContinuation);
                 if anthropic
-                    || matches!(
-                        service.config.responses_history,
-                        ResponsesHistory::FullReplay
-                    )
-                    || (matches!(transport, ResponsesTransport::Https)
-                        && !service.config.store_responses)
+                    || (!leak_store_false
+                        && (matches!(
+                            service.config.responses_history,
+                            ResponsesHistory::FullReplay
+                        ) || (matches!(transport, ResponsesTransport::Https)
+                            && !service.config.store_responses)))
                     || replaces_websocket
                 {
                     request.force_full_replay();
