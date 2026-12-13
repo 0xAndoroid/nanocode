@@ -218,11 +218,154 @@ fn search(
 /// threads, which print into a buffer of their own; the buffers are written to
 /// stdout in walk order, at most `4 * threads` haystacks ahead (stdin is searched
 /// here, in its turn). Requesting a sorted output (`--sort`) uses one thread.
+#[cfg(not(target_family = "wasm"))]
+fn search_native_parallel(
+    ctx: &mut SyncCtx,
+    args: &HiArgs,
+    mode: SearchMode,
+) -> anyhow::Result<Option<bool>> {
+    if args.sorts_after_walk() || args.paths().iter().any(|p| p == b"-") {
+        return Ok(None);
+    }
+    let host: &SyncCtx = ctx;
+    let walker = Walker::new(host, args.walk_options().clone())?;
+    let threads = args.threads();
+    let started_at = Started::now();
+    let worker = args.search_worker(
+        args.matcher()?,
+        args.searcher()?,
+        args.printer(mode, args.buffer()),
+    )?;
+    let haystack_builder = args.haystack_builder();
+    let quit_after_match = args.quit_after_match();
+    let want_stats = args.stats().is_some();
+
+    struct LocalState {
+        searcher: crate::rg::search::SearchWorker<crate::ansi::Buffer>,
+        searched: bool,
+        matched: bool,
+        stats: Option<crate::printer::Stats>,
+        outputs: Vec<(usize, Vec<u8>, Vec<u8>)>,
+        errors: Vec<(usize, Vec<u8>, String)>,
+    }
+
+    let paths = args.paths();
+    let Some(states) = walker.run_native_parallel(&paths, threads, || {
+        let state = LocalState {
+            searcher: worker.clone(),
+            searched: false,
+            matched: false,
+            stats: if want_stats { args.stats() } else { None },
+            outputs: Vec::new(),
+            errors: Vec::new(),
+        };
+        let hb = haystack_builder.clone();
+        let cb: Box<
+            dyn FnMut(
+                    &mut LocalState,
+                    usize,
+                    Result<
+                        crate::search::walk::Entry,
+                        crate::search::ignore::Error,
+                    >,
+                ) -> WalkState
+                + Send,
+        > = Box::new(move |st, root_idx, result| {
+            let Some(haystack) = hb.build_from_native_result(result) else {
+                return WalkState::Continue;
+            };
+            st.searched = true;
+            st.searcher.printer().get_mut().clear();
+            let key =
+                haystack.entry().map_or_else(Vec::new, |e| e.path.clone());
+            match st.searcher.search(&haystack, HaystackIo::None) {
+                Ok(res) => {
+                    if res.has_match() {
+                        st.matched = true;
+                    }
+                    if let Some(ref mut stats) = st.stats {
+                        *stats += res.stats().unwrap();
+                    }
+                    let slice = st.searcher.printer().get_mut().as_slice();
+                    if !slice.is_empty() {
+                        st.outputs.push((root_idx, key, slice.to_vec()));
+                    }
+                    if st.matched && quit_after_match {
+                        return WalkState::Quit;
+                    }
+                }
+                Err(err) => {
+                    st.errors.push((
+                        root_idx,
+                        key,
+                        format!("{}: {}", haystack.path().display(), err),
+                    ));
+                }
+            }
+            WalkState::Continue
+        });
+        (state, cb)
+    }) else {
+        return Ok(None);
+    };
+
+    let mut searched = false;
+    let mut matched = false;
+    let mut stats = args.stats();
+    let mut outputs = Vec::new();
+    let mut errors = Vec::new();
+    for st in states {
+        searched |= st.searched;
+        matched |= st.matched;
+        if let (Some(total), Some(part)) = (stats.as_mut(), st.stats) {
+            *total += &part;
+        }
+        outputs.extend(st.outputs);
+        errors.extend(st.errors);
+    }
+    outputs.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    errors.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    for (_, _, msg) in errors {
+        err_message!("{msg}");
+    }
+    let mut out = args.stdout(ctx.writer(1));
+    let mut merge = Merge {
+        separator: args.file_separator().map(<[u8]>::to_vec),
+        printed: false,
+        next: 0,
+        assigned: 0,
+        pending: BTreeMap::new(),
+        quit: false,
+        given: 0,
+        held: 0,
+    };
+    for (_, _, buf) in outputs {
+        if let Err(err) = merge.print(&mut out, &buf) {
+            if err.kind() == std::io::ErrorKind::BrokenPipe {
+                break;
+            }
+            err_message!("{err}");
+        }
+    }
+    if args.has_implicit_path() && !searched {
+        eprint_nothing_searched();
+    }
+    if let Some(ref stats) = stats {
+        let _ = print_stats(mode, stats, started_at, &mut out);
+    }
+    let _ = out.flush();
+    Ok(Some(matched))
+}
+
 fn search_parallel(
     ctx: &mut SyncCtx,
     args: &HiArgs,
     mode: SearchMode,
 ) -> anyhow::Result<bool> {
+    #[cfg(not(target_family = "wasm"))]
+    if let Some(matched) = search_native_parallel(ctx, args, mode)? {
+        return Ok(matched);
+    }
     use std::sync::{Arc, Mutex};
 
     let started_at = Started::now();

@@ -126,11 +126,6 @@ class Responses(http.server.BaseHTTPRequestHandler):
         self.wfile.flush()
 
 
-def flavor(binary):
-    version = subprocess.run([binary, "--version"], capture_output=True, text=True, check=True).stdout
-    return "lite" if version.startswith("nc-lite") else "nanocode"
-
-
 def interactive(command, env, cwd, prompt, keys, leave):
     pid, fd = pty.fork()
     if pid == 0:
@@ -231,14 +226,9 @@ def main():
         main_rs.write('fn main() {\n    println!("hello");\n}\n')
     env = {key: value for key, value in os.environ.items() if key in ("PATH", "LANG", "LLVM_PROFILE_FILE")}
     env.update({"HOME": scratch, "TERM": "xterm-256color", "AI_GATEWAY_API_KEY": "training", "NANOCODE_TELEMETRY": "off"})
-    if flavor(binary) == "lite":
-        home = os.path.join(scratch, ".nc-lite")
-        session = ["--home", home, "--base-url", base, "-m", "luna"]
-        leave = [b"\x04"]
-    else:
-        home = os.path.join(scratch, ".nanocode")
-        session = ["--home", home, "--gateway", "vercel", "--gateway-base-url", base, "-m", "luna"]
-        leave = [b"\x03", b"\x03"]
+    home = os.path.join(scratch, ".nanocode")
+    session = ["--home", home, "--gateway", "vercel", "--gateway-base-url", base, "-m", "luna"]
+    leave = [b"\x03", b"\x03"]
     if sys.argv[2:] == ["startup"]:
         interactive([binary, *session], env, work, None, [], leave)
         interactive([binary, *session, "--ephemeral"], env, work, None, [], leave)
@@ -254,8 +244,8 @@ def main():
         return
     if sys.argv[2:] in (["tools"], ["codemode"]):
         # The bench's ten steps, three times: whether the store groups a step's writes depends on timing. codemode runs
-        # them as Code Mode cells (exec), the opt-in orchestration, which the bench's nc tool lane still sends; nc-lite has none.
-        orchestration = ["--codex-orchestration", "code-mode"] if sys.argv[2] == "codemode" and flavor(binary) != "lite" else []
+        # them as Code Mode cells (exec), the opt-in orchestration, which the bench's nc tool lane still sends.
+        orchestration = ["--codex-orchestration", "code-mode"] if sys.argv[2] == "codemode" else []
         for _ in range(3):
             subprocess.run([binary, "exec", *session, *orchestration, "--ephemeral", "List the files steps=10"], env=env, cwd=work, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, check=True)
         server.shutdown()

@@ -166,7 +166,7 @@ pub fn replay(transcript: &mut Transcript, history: Vec<TranscriptItem>) {
             } => mapper.replay_tool_result(
                 transcript,
                 &call_id,
-                &output,
+                output,
                 matches!(outcome, nanocode::agent::session::ToolOutcome::Failed),
             ),
         }

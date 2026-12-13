@@ -207,7 +207,7 @@ async fn sdk(args: &[String]) -> support::Result<()> {
 
 #[cfg(not(target_family = "wasm"))]
 fn main() {
-    // Commands run through psh, as in the CLI and nc-lite: this process serves psh when spawned as it.
+    // Commands run through psh, as in the CLI: this process serves psh when spawned as it.
     #[cfg(unix)]
     {
         if let Some(code) =

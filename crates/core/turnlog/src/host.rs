@@ -229,15 +229,9 @@ const ARCHIVE: Dialects = [
     "UPDATE nanocode_log SET body = $3::text, data = NULL WHERE scope = $1::text AND seq = CAST($2::text AS BIGINT)",
 ];
 const ARCHIVE_DATA: &str = "UPDATE nanocode_log SET body = $3::text, data = decode($4::text, 'base64') WHERE scope = $1::text AND seq = CAST($2::text AS BIGINT)";
-const EXTEND: Dialects = [
-    "UPDATE nanocode_log SET seq = CAST(?3 AS INTEGER), body = substr(CAST(body AS BLOB), 1, length(CAST(body AS BLOB)) - CAST(?4 AS INTEGER)) || ?5 WHERE scope = ?1 AND seq = CAST(?2 AS INTEGER) AND (SELECT max(seq) FROM nanocode_log WHERE scope = ?1) <= CAST(?2 AS INTEGER) RETURNING CAST(seq AS TEXT)",
-    "UPDATE nanocode_log SET seq = CAST($3::text AS BIGINT), body = CASE WHEN data IS NULL THEN substr(body, 1, length(body) - CAST($4::text AS INTEGER)) || $5::text ELSE body END, data = CASE WHEN data IS NULL THEN NULL ELSE substr(data, 1, length(data) - CAST($6::text AS INTEGER)) || decode($7::text, 'base64') END WHERE scope = $1::text AND seq = CAST($2::text AS BIGINT) AND CAST($3::text AS BIGINT) = CAST($2::text AS BIGINT) + 1 AND (SELECT max(seq) FROM nanocode_log WHERE scope = $1::text) <= CAST($2::text AS BIGINT) RETURNING CAST(seq AS TEXT)",
-];
+const EXTEND: &str = "UPDATE nanocode_log SET seq = CAST($3::text AS BIGINT), body = CASE WHEN data IS NULL THEN substr(body, 1, length(body) - CAST($4::text AS INTEGER)) || $5::text ELSE body END, data = CASE WHEN data IS NULL THEN NULL ELSE substr(data, 1, length(data) - CAST($6::text AS INTEGER)) || decode($7::text, 'base64') END WHERE scope = $1::text AND seq = CAST($2::text AS BIGINT) AND CAST($3::text AS BIGINT) = CAST($2::text AS BIGINT) + 1 AND (SELECT max(seq) FROM nanocode_log WHERE scope = $1::text) <= CAST($2::text AS BIGINT) RETURNING CAST(seq AS TEXT)";
 const EXTEND_PAST_NEXT: &str = "UPDATE nanocode_log SET seq = CAST($3::text AS BIGINT), body = CASE WHEN data IS NULL THEN substr(body, 1, length(body) - CAST($4::text AS INTEGER)) || $5::text ELSE body END, data = CASE WHEN data IS NULL THEN NULL ELSE substr(data, 1, length(data) - CAST($6::text AS INTEGER)) || decode($7::text, 'base64') END WHERE scope = $1::text AND seq = CAST($2::text AS BIGINT) AND (SELECT max(seq) FROM nanocode_log WHERE scope = $1::text) <= CAST($2::text AS BIGINT) RETURNING CAST(seq AS TEXT)";
-const EXTEND_HOLES: Dialects = [
-    "UPDATE nanocode_log SET seq = CAST(?3 AS INTEGER), body = substr(CAST(body AS BLOB), 1, length(CAST(body AS BLOB)) - CAST(?4 AS INTEGER)) || ?5 WHERE scope = ?1 AND seq = CAST(?2 AS INTEGER) RETURNING CAST(seq AS TEXT)",
-    "UPDATE nanocode_log SET seq = CAST($3::text AS BIGINT), body = CASE WHEN data IS NULL THEN substr(body, 1, length(body) - CAST($4::text AS INTEGER)) || $5::text ELSE body END, data = CASE WHEN data IS NULL THEN NULL ELSE substr(data, 1, length(data) - CAST($6::text AS INTEGER)) || decode($7::text, 'base64') END WHERE scope = $1::text AND seq = CAST($2::text AS BIGINT) RETURNING CAST(seq AS TEXT)",
-];
+const EXTEND_HOLES: &str = "UPDATE nanocode_log SET seq = CAST($3::text AS BIGINT), body = CASE WHEN data IS NULL THEN substr(body, 1, length(body) - CAST($4::text AS INTEGER)) || $5::text ELSE body END, data = CASE WHEN data IS NULL THEN NULL ELSE substr(data, 1, length(data) - CAST($6::text AS INTEGER)) || decode($7::text, 'base64') END WHERE scope = $1::text AND seq = CAST($2::text AS BIGINT) RETURNING CAST(seq AS TEXT)";
 pub(crate) const CHECKPOINT_CREATE: Dialects = [
     "CREATE TABLE IF NOT EXISTS nanocode_checkpoint (scope TEXT NOT NULL, part INTEGER NOT NULL, parts INTEGER NOT NULL, seq INTEGER NOT NULL, version TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY (scope, part)) WITHOUT ROWID",
     "CREATE TABLE IF NOT EXISTS nanocode_checkpoint (scope TEXT NOT NULL, part INTEGER NOT NULL, parts INTEGER NOT NULL, seq BIGINT NOT NULL, version TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY (scope, part))",
@@ -420,15 +414,14 @@ impl<H: Sql + ?Sized> SqlLog<H> {
             numbers.cut.as_str(),
             extension.tail,
         ];
-        if let Some((cut, tail)) = &numbers.binary {
-            params.extend([cut.as_str(), tail.as_str()]);
-        }
+        let (cut, tail) = &numbers.binary;
+        params.extend([cut.as_str(), tail.as_str()]);
         let sql = if crate::sim::mutated(crate::sim::Mutation::AppendsIntoHoles) {
-            self.pick(&EXTEND_HOLES)
-        } else if self.binary() && crate::sim::mutated(crate::sim::Mutation::ExtendsPastNext) {
+            EXTEND_HOLES
+        } else if crate::sim::mutated(crate::sim::Mutation::ExtendsPastNext) {
             EXTEND_PAST_NEXT
         } else {
-            self.pick(&EXTEND)
+            EXTEND
         };
         SqlStatement { sql, params }
     }
@@ -538,11 +531,9 @@ impl<H: Sql + ?Sized> SqlLog<H> {
     }
 
     fn numbers(&self, extension: &Extension<'_>) -> Extending {
-        let binary = self.binary().then(|| {
-            let tail = crate::codec::tail(extension.tail)
-                .expect("an extension's tail is one whole row's encoding");
-            (crate::codec::decoded_bytes(extension.cut).to_string(), tail)
-        });
+        let tail = crate::codec::tail(extension.tail)
+            .expect("an extension's tail is one whole row's encoding");
+        let binary = (crate::codec::decoded_bytes(extension.cut).to_string(), tail);
         Extending {
             row: extension.row.to_string(),
             seq: extension.seq.to_string(),
@@ -564,7 +555,7 @@ struct Extending {
     row: String,
     seq: String,
     cut: String,
-    binary: Option<(String, String)>,
+    binary: (String, String),
 }
 
 pub fn host_id<H: ?Sized>(host: &Arc<H>) -> usize {
@@ -756,6 +747,9 @@ impl<H: Sql + Send + Sync + ?Sized> LogHost for SqlLog<H> {
         scope: &'a str,
         extension: Extension<'a>,
     ) -> Option<StoreFuture<'a, Result<(), StoreError>>> {
+        if !self.binary() {
+            return None;
+        }
         Some(Box::pin(async move {
             self.prepare().await?;
             let numbers = self.numbers(&extension);
@@ -777,7 +771,9 @@ impl<H: Sql + Send + Sync + ?Sized> LogHost for SqlLog<H> {
         write: Write<'a>,
         rider: Rider<'a>,
     ) -> Option<StoreFuture<'a, Result<(), StoreError>>> {
-        if rider.host != host_id(&self.host) {
+        if rider.host != host_id(&self.host)
+            || (!self.binary() && matches!(write, Write::Extend(_)))
+        {
             return None;
         }
         Some(Box::pin(async move {

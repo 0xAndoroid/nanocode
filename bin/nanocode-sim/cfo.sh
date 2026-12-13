@@ -414,6 +414,7 @@ default_table='
 1 canary_antigravity_run_steered_missing canary:8 --scenario antigravity_durable --mutation antigravity_run_steered_missing
 1 canary_antigravity_environment_dropped canary:8 --scenario antigravity_durable --mutation antigravity_environment_dropped
 1 canary_antigravity_cost_dropped canary:8 --scenario antigravity_durable --mutation antigravity_cost_dropped
+1 canary_antigravity_transcript_rewritten canary:8 --scenario antigravity_durable --mutation antigravity_transcript_rewritten
 1 canary_antigravity_tool_steer_waits canary:8 --scenario antigravity_durable --mutation antigravity_tool_steer_waits
 1 canary_antigravity_model_steer_waits canary:8 --scenario antigravity_durable --mutation antigravity_model_steer_waits
 1 canary_antigravity_steer_boundary_races canary:8 --scenario antigravity_durable --mutation antigravity_steer_boundary_races
@@ -599,6 +600,9 @@ default_table='
 1 canary_slog_held_after_job canary:8 --scenario slog --mutation held_after_job
 1 canary_slog_held_unwritten canary:8 --scenario slog --mutation held_unwritten
 1 canary_slog_start_writer_keeps_stopped canary:8 --scenario slog --mutation start_writer_keeps_stopped
+1 canary_slog_rewrites_prompt canary:8 --scenario slog --mutation rewrites_prompt
+1 canary_slog_rewrites_journal canary:8 --scenario slog --mutation rewrites_journal
+1 canary_slog_rewrites_sql_row canary:8 --scenario slog --mutation rewrites_sql_row
 4 formats pass:8:1 --scenario formats
 1 formats_twice pass:8:1 --scenario formats --twice
 1 canary_formats_state_format_forgotten canary:8 --scenario formats --mutation state_format_forgotten

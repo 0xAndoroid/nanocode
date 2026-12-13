@@ -594,6 +594,34 @@ mod store {
         }
     }
 
+    fn checkpoint_service_tier(
+        formats: &Formats,
+        record: &SessionRecord,
+        checkpoint: Option<&crate::Checkpoint>,
+    ) -> Result<Option<nanocode_agent_core::ServiceTier>> {
+        let Some(checkpoint) = checkpoint else {
+            return Ok(None);
+        };
+        match checkpoint {
+            crate::Checkpoint::Value(value) if is_portable(value) => {
+                match value.get("service_tier") {
+                    None | Some(Value::Null) => Ok(None),
+                    Some(tier) => serde_json::from_value(tier.clone())
+                        .map(Some)
+                        .map_err(Error::InvalidPayload),
+                }
+            }
+            crate::Checkpoint::Value(value) => formats.family(record.family())?.service_tier(value),
+            crate::Checkpoint::Typed { head, hydrated } => {
+                let format = formats.family(record.family())?;
+                match format.service_tier_typed(head, hydrated) {
+                    Some(tier) => tier,
+                    None => format.service_tier(&*checkpoint.value()?),
+                }
+            }
+        }
+    }
+
     impl StoredSession {
         /// The session's transcript, read from its checkpoint when it was
         /// not read at load.
@@ -608,6 +636,15 @@ mod store {
 
         pub fn clear_transcript(&mut self) {
             self.transcript = Transcript::Read(Vec::new());
+        }
+
+        pub fn take_transcript(&mut self) -> Result<Vec<TranscriptItem>> {
+            match std::mem::replace(&mut self.transcript, Transcript::Read(Vec::new())) {
+                Transcript::Read(items) => Ok(items),
+                Transcript::Checkpoint { family, steers } => {
+                    self.checkpoint_transcript(&family, &steers)
+                }
+            }
         }
 
         pub fn into_transcript(self) -> Result<Vec<TranscriptItem>> {
@@ -642,6 +679,14 @@ mod store {
 
         pub fn checkpoint_thinking(&self) -> Result<Option<nanocode_agent_core::Thinking>> {
             checkpoint_thinking(
+                &self.formats,
+                &self.summary.record,
+                self.checkpoint.as_ref(),
+            )
+        }
+
+        pub fn checkpoint_service_tier(&self) -> Result<Option<nanocode_agent_core::ServiceTier>> {
+            checkpoint_service_tier(
                 &self.formats,
                 &self.summary.record,
                 self.checkpoint.as_ref(),

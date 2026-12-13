@@ -1,4 +1,4 @@
-//! Lays out the functions nanocode's own sessions run first in .text, in dist and lite builds on x86_64 Linux.
+//! Lays out the functions nanocode's own sessions run first in .text, in dist builds on x86_64 Linux.
 //!
 //! text.order (written by scripts/text-order, which says how and why) names them with their per-build hashes as
 //! '*', hottest first. This turns it into a linker script that collects their sections into .text.hot ahead of
@@ -13,7 +13,7 @@
 use std::{env, fmt::Write as _, fs, path::Path};
 
 const SCRIPT: &str = "nanocode-text.ld";
-const PROFILES: [&str; 2] = ["dist", "lite"];
+const PROFILES: [&str; 1] = ["dist"];
 
 fn main() {
     println!("cargo:rerun-if-changed=text.order");

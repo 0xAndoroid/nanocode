@@ -20,7 +20,6 @@ impl Blob {
     }
 
     /// A blob whose digest the caller already computed over `bytes`.
-    #[cfg(not(target_family = "wasm"))]
     pub(crate) const fn hashed(digest: Digest, bytes: Bytes) -> Self {
         Self { digest, bytes }
     }

@@ -22,6 +22,50 @@ use serde_json::{Value, json};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
+pub(crate) fn transcript_prefix(
+    mut old: impl std::io::BufRead,
+    body: &[u8],
+) -> std::io::Result<usize> {
+    if crate::sim::mutated(crate::sim::Mutation::TranscriptRewritten) {
+        return Ok(0);
+    }
+    let mut matched = 0;
+    while matched < body.len() {
+        let block = old.fill_buf()?;
+        let same = block
+            .iter()
+            .zip(&body[matched..])
+            .take_while(|(a, b)| a == b)
+            .count();
+        matched += same;
+        if same < block.len() || same == 0 {
+            break;
+        }
+        old.consume(same);
+    }
+    Ok(matched)
+}
+
+fn sync_transcript(path: &std::path::Path, body: &[u8]) -> std::io::Result<()> {
+    use std::io::{BufReader, Seek as _, SeekFrom, Write as _};
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(path)?;
+    let previous = file.metadata()?.len();
+    let offset = transcript_prefix(BufReader::new(&mut file), body)?;
+    if offset < body.len() {
+        file.seek(SeekFrom::Start(offset as u64))?;
+        file.write_all(&body[offset..])?;
+    }
+    if previous > body.len() as u64 {
+        file.set_len(body.len() as u64)?;
+    }
+    Ok(())
+}
+
 const MODEL_STEP: &str = "model_call";
 pub(crate) const MOVED: &str = "The session moved to another server while this call ran, so its outcome is unknown. Check what it changed before you run it again.";
 const RUNNING: &str =
@@ -603,11 +647,11 @@ impl Inner {
         }
     }
 
-    fn write_transcript(&self, state: &State) {
+    async fn write_transcript(&self, state: &State) {
         let Some(logs) = &self.config.logs else {
             return;
         };
-        let _ = std::fs::create_dir_all(logs);
+        let logs = logs.clone();
         let mut full = String::new();
         let mut compact = String::new();
         for (index, content) in state.transcript.iter().flatten().enumerate() {
@@ -655,8 +699,22 @@ impl Inner {
             compact.push_str(&value.to_string());
             compact.push('\n');
         }
-        let _ = std::fs::write(logs.join("transcript_full.jsonl"), full);
-        let _ = std::fs::write(logs.join("transcript.jsonl"), compact);
+        let save = move || {
+            std::fs::create_dir_all(&logs)?;
+            let first = sync_transcript(&logs.join("transcript_full.jsonl"), full.as_bytes());
+            let second = sync_transcript(&logs.join("transcript.jsonl"), compact.as_bytes());
+            first.and(second)
+        };
+        #[cfg(not(target_family = "wasm"))]
+        let result = nanocode_platform::spawn_blocking(save)
+            .await
+            .map_err(std::io::Error::other)
+            .and_then(|r| r);
+        #[cfg(target_family = "wasm")]
+        let result = save();
+        if let Err(error) = result {
+            nanocode_trace::warn!(%error, "could not save the transcript");
+        }
     }
 
     pub(crate) async fn compact(
@@ -665,7 +723,7 @@ impl Inner {
         events: &AgentEventPublisher,
     ) -> Result<()> {
         emit(events, AgentEventKind::ModelCompactionStarted, json!({}));
-        self.write_transcript(state);
+        self.write_transcript(state).await;
         let extra = Content::user(vec![Part::text(prompts::COMPACTION)]);
         let output_tokens = self.profile.get().compaction_output_tokens;
         let output = match crate::sim::mutated(crate::sim::Mutation::CompactionStreamed) {
@@ -983,7 +1041,7 @@ impl Inner {
         }
         self.finish_execution(&mut state);
         self.save(&state);
-        self.write_transcript(&state);
+        self.write_transcript(&state).await;
         let model = self.profile.get().model.clone();
         Ok(TurnResult {
             request_id: Some(id.to_owned()),

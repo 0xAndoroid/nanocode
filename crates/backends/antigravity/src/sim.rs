@@ -28,6 +28,7 @@ pub enum Mutation {
     SteerBoundaryPerProcess,
     RunSteeredMissing,
     CostDropped,
+    TranscriptRewritten,
     FactsResumeExecutes,
     FactsTurnUnseeded,
     FactsRedispatches,
@@ -86,6 +87,10 @@ pub fn mutate(mutation: Mutation) {
 
 pub fn mutated(mutation: Mutation) -> bool {
     MUTATION.load(Ordering::Relaxed) == mutation as u8
+}
+
+pub fn transcript_prefix(old: &[u8], body: &[u8]) -> std::io::Result<usize> {
+    crate::turn::transcript_prefix(std::io::BufReader::new(old), body)
 }
 
 #[doc(hidden)]

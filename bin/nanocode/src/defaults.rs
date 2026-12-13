@@ -92,6 +92,16 @@ fn write(home: &Path, defaults: &Defaults) -> Result<()> {
     written.map_err(|error| format!("{}: {error}", path.display()).into())
 }
 
+pub fn show_local(home: &Path, clients: &ModelClients) -> Result<Option<String>> {
+    let current = read(&path(home))?;
+    if effective_model(&current, clients).is_err() {
+        return Ok(None);
+    }
+    let mut report = String::new();
+    show(&current, clients, home, &mut report)?;
+    Ok(Some(report))
+}
+
 pub async fn command(words: Vec<String>, clients: ModelClients, home: PathBuf) -> Result<()> {
     let report = run(&words, &clients, &home).await?;
     print!("{report}");

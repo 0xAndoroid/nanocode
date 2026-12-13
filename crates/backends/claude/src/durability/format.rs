@@ -1164,6 +1164,10 @@ impl CheckpointFormat for ClaudeCheckpointFormat {
             .map_err(|error| Error::InvalidState(error.to_string()))
     }
 
+    fn service_tier(&self, checkpoint: &Value) -> Result<Option<nanocode_agent_core::ServiceTier>> {
+        claude_service_tier(checkpoint)
+    }
+
     fn transcript(&self, _checkpoint: &Value, _turns: &[AdmittedTurn<'_>]) -> Vec<TranscriptItem> {
         Vec::new()
     }
@@ -1349,6 +1353,10 @@ impl CheckpointFormat for ClaudeCheckpointFormat {
             .map_err(|error| Error::InvalidState(error.to_string()))
     }
 
+    fn service_tier(&self, checkpoint: &Value) -> Result<Option<nanocode_agent_core::ServiceTier>> {
+        claude_service_tier(checkpoint)
+    }
+
     fn transcript(&self, checkpoint: &Value, turns: &[AdmittedTurn<'_>]) -> Vec<TranscriptItem> {
         claude_transcript(checkpoint, &admitted_prompts(turns))
     }
@@ -1421,6 +1429,14 @@ impl CheckpointFormat for ClaudeCheckpointFormat {
         Some(self.thinking(record, head))
     }
 
+    fn service_tier_typed(
+        &self,
+        head: &Value,
+        _hydrated: &Hydrated,
+    ) -> Option<Result<Option<nanocode_agent_core::ServiceTier>>> {
+        Some(self.service_tier(head))
+    }
+
     fn transcript_typed(
         &self,
         hydrated: &Hydrated,
@@ -1429,6 +1445,18 @@ impl CheckpointFormat for ClaudeCheckpointFormat {
         let checkpoint = hydrated.get::<TypedSnapshot>()?.render().ok()?;
         Some(claude_transcript(&checkpoint, &admitted_prompts(turns)))
     }
+}
+
+fn claude_service_tier(checkpoint: &Value) -> Result<Option<nanocode_agent_core::ServiceTier>> {
+    let fast_mode = match checkpoint.get("fast_mode") {
+        None | Some(Value::Null) => false,
+        Some(fast_mode) => {
+            serde_json::from_value(fast_mode.clone()).map_err(Error::InvalidPayload)?
+        }
+    };
+    Ok(Some(nanocode_agent_core::ServiceTier::from_fast_mode(
+        fast_mode,
+    )))
 }
 
 #[derive(Debug, PartialEq, Eq)]

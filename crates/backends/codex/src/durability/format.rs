@@ -1,7 +1,7 @@
-use std::collections::HashSet;
+use std::{borrow::Cow, collections::HashSet};
 
 use nanocode_agent_core::{
-    HarnessFamily, SessionCheckpoint, Thinking,
+    HarnessFamily, ServiceTier, SessionCheckpoint, Thinking,
     session::{ToolOutcome, TranscriptItem},
 };
 use nanocode_durability::facts::DurableFold as _;
@@ -13,7 +13,14 @@ use nanocode_durability::{
 use serde::Deserialize as _;
 use serde_json::Value;
 
-use crate::{CodexCheckpointExt as _, durability::context, session::SessionSnapshot};
+use crate::{
+    CodexCheckpointExt as _,
+    client::{
+        ContentItem, FunctionOutputBody, MessageRole, ResponseItem, responses::ReasoningSummary,
+    },
+    durability::context,
+    session::SessionSnapshot,
+};
 
 pub struct CodexCheckpointFormat;
 
@@ -121,6 +128,18 @@ impl CheckpointFormat for CodexCheckpointFormat {
         }
     }
 
+    fn service_tier(&self, checkpoint: &Value) -> Result<Option<ServiceTier>> {
+        match checkpoint
+            .get("service_tier")
+            .filter(|tier| !tier.is_null())
+        {
+            Some(tier) => ServiceTier::deserialize(tier)
+                .map(Some)
+                .map_err(Error::InvalidPayload),
+            None => Ok(Some(ServiceTier::Standard)),
+        }
+    }
+
     fn seed_facts(
         &self,
         turn: &str,
@@ -207,17 +226,102 @@ impl CheckpointFormat for CodexCheckpointFormat {
         Some(self.thinking(record, head))
     }
 
+    fn service_tier_typed(
+        &self,
+        head: &Value,
+        _hydrated: &Hydrated,
+    ) -> Option<Result<Option<ServiceTier>>> {
+        Some(self.service_tier(head))
+    }
+
     fn transcript_typed(
         &self,
         hydrated: &Hydrated,
         _turns: &[AdmittedTurn<'_>],
     ) -> Option<Vec<TranscriptItem>> {
         let hydrated = hydrated.get::<context::HydratedSnapshot>()?;
-        let mut items = Vec::new();
-        for item in hydrated.snapshot.history_from(0) {
-            transcript_item(&serde_json::to_value(item).ok()?, &mut items);
+        let history = hydrated.snapshot.history_from(0);
+        let mut items = Vec::with_capacity(history.size_hint().0);
+        for item in history {
+            transcript_response_item(item, &mut items);
         }
         Some(items)
+    }
+}
+
+fn transcript_response_item(item: &ResponseItem, items: &mut Vec<TranscriptItem>) {
+    match item {
+        ResponseItem::Message { role, content, .. } => {
+            for part in content {
+                match (role, part) {
+                    (MessageRole::User, ContentItem::InputText { text })
+                        if !text.is_empty() && !is_injected_context(text) =>
+                    {
+                        items.push(TranscriptItem::User(text.as_ref().into()));
+                    }
+                    (
+                        MessageRole::Assistant,
+                        ContentItem::OutputText { text, .. } | ContentItem::InputText { text },
+                    ) if !text.is_empty() => {
+                        items.push(TranscriptItem::Assistant(text.as_ref().into()));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        ResponseItem::Reasoning { summary, .. } => {
+            for ReasoningSummary::SummaryText { text } in summary {
+                if !text.is_empty() {
+                    items.push(TranscriptItem::Reasoning(text.as_ref().into()));
+                }
+            }
+        }
+        ResponseItem::FunctionCall {
+            call_id,
+            name,
+            arguments,
+            ..
+        } => items.push(TranscriptItem::Tool {
+            call_id: call_id.as_ref().into(),
+            name: name.as_ref().into(),
+            arguments: arguments.as_ref().into(),
+            parent_call_id: None,
+        }),
+        ResponseItem::CustomToolCall {
+            call_id,
+            name,
+            input,
+            ..
+        } => items.push(TranscriptItem::Tool {
+            call_id: call_id.as_ref().into(),
+            name: name.as_ref().into(),
+            arguments: input.as_ref().into(),
+            parent_call_id: None,
+        }),
+        ResponseItem::FunctionCallOutput {
+            call_id, output, ..
+        }
+        | ResponseItem::CustomToolCallOutput {
+            call_id, output, ..
+        } => {
+            let output_text = match output {
+                FunctionOutputBody::Text(text) => Cow::Borrowed(text.as_ref()),
+                FunctionOutputBody::Content(parts) => {
+                    Cow::Owned(serde_json::to_string(parts).unwrap_or_default())
+                }
+            };
+            let outcome = if output_text.contains("outcome unknown") {
+                ToolOutcome::Unknown
+            } else {
+                ToolOutcome::Completed
+            };
+            items.push(TranscriptItem::tool_result(
+                call_id.as_ref(),
+                &output_text,
+                outcome,
+            ));
+        }
+        _ => {}
     }
 }
 

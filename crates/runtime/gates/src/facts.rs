@@ -51,7 +51,7 @@ pub struct GateConfig {
     pub workspace: Option<Arc<dyn Workspace>>,
 }
 
-const DIGEST_PAGE: usize = 512;
+pub(crate) const DIGEST_PAGE: usize = 512;
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct DigestLog {

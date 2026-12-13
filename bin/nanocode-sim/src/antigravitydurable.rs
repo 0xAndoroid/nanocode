@@ -104,6 +104,7 @@ pub enum AntigravityMutation {
     RunSteeredMissing,
     EnvironmentDropped,
     CostDropped,
+    TranscriptRewritten,
     ToolSteerWaits,
     ModelSteerWaits,
     SteerBoundaryRaces,
@@ -127,7 +128,7 @@ pub enum AntigravityMutation {
 }
 
 impl AntigravityMutation {
-    const ALL: [Self; 56] = [
+    const ALL: [Self; 57] = [
         Self::None,
         Self::MovedForgetsResults,
         Self::ReplayReruns,
@@ -164,6 +165,7 @@ impl AntigravityMutation {
         Self::RunSteeredMissing,
         Self::EnvironmentDropped,
         Self::CostDropped,
+        Self::TranscriptRewritten,
         Self::ToolSteerWaits,
         Self::ModelSteerWaits,
         Self::SteerBoundaryRaces,
@@ -230,6 +232,7 @@ impl AntigravityMutation {
             Self::RunSteeredMissing => "antigravity_run_steered_missing",
             Self::EnvironmentDropped => "antigravity_environment_dropped",
             Self::CostDropped => "antigravity_cost_dropped",
+            Self::TranscriptRewritten => "antigravity_transcript_rewritten",
             Self::ToolSteerWaits => "antigravity_tool_steer_waits",
             Self::ModelSteerWaits => "antigravity_model_steer_waits",
             Self::SteerBoundaryRaces => "antigravity_steer_boundary_races",
@@ -279,6 +282,7 @@ impl AntigravityMutation {
             Self::SteerBoundaryPerProcess => Production::SteerBoundaryPerProcess,
             Self::RunSteeredMissing => Production::RunSteeredMissing,
             Self::CostDropped => Production::CostDropped,
+            Self::TranscriptRewritten => Production::TranscriptRewritten,
             Self::ToolSteerWaits => Production::ToolSteerWaits,
             Self::ModelSteerWaits => Production::ModelSteerWaits,
             Self::SteerBoundaryRaces => Production::SteerBoundaryRaces,
@@ -381,6 +385,7 @@ impl AntigravityMutation {
             | Self::RunSteeredMissing
             | Self::EnvironmentDropped
             | Self::CostDropped
+            | Self::TranscriptRewritten
             | Self::ToolSteerWaits
             | Self::ModelSteerWaits
             | Self::SteerBoundaryRaces
@@ -1404,6 +1409,25 @@ fn simulate(seed: u64, mutation: AntigravityMutation) -> Outcome {
     };
     let mut digest = FNV_OFFSET;
     let mut wrong = Vec::new();
+    let mut transcript = Rng::derive(seed, "transcript");
+    let prefix = "x".repeat(transcript.range(1, 204_801) as usize);
+    for (old, new) in [
+        ("", "more"),
+        ("", ""),
+        ("partial", "recovered"),
+        ("extra", ""),
+    ] {
+        let old = format!("{prefix}{old}");
+        let new = format!("{prefix}{new}");
+        let offset =
+            nanocode_backend_antigravity::sim::transcript_prefix(old.as_bytes(), new.as_bytes());
+        if !matches!(offset, Ok(n) if n == prefix.len()) {
+            wrong.push(format!(
+                "transcript prefix was {offset:?}, expected {}",
+                prefix.len()
+            ));
+        }
+    }
     let stores = vec![Store::Kv, Store::GateLog];
     for store in stores {
         for crash in [false, true] {

@@ -103,6 +103,40 @@ impl HaystackBuilder {
     }
 
     /// The haystack for stdin.
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) fn build_from_native_result(
+        &self,
+        result: Result<Entry, crate::search::ignore::Error>,
+    ) -> Option<Haystack> {
+        let dent = match result {
+            Ok(dent) => dent,
+            Err(err) => {
+                err_message!("{err}");
+                return None;
+            }
+        };
+        let display = to_path(&dent.path);
+        let is_dir = dent.is_dir()
+            || (dent.path_is_symlink
+                && dent
+                    .native
+                    .as_deref()
+                    .and_then(|p| std::fs::metadata(p).ok())
+                    .is_some_and(|m| m.is_dir()));
+        let hay = Haystack {
+            display: Self::strip(self.strip_dot_prefix, display),
+            dent: Some(dent),
+            is_dir,
+        };
+        if let Some(err) = hay.dent.as_ref().and_then(|d| d.err.as_ref()) {
+            ignore_message!("{err}");
+        }
+        if hay.is_explicit() || hay.is_file() {
+            return Some(hay);
+        }
+        None
+    }
+
     pub(crate) fn stdin(&self) -> Haystack {
         Haystack {
             display: PathBuf::from("<stdin>"),

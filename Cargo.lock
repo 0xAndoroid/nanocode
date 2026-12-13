@@ -350,6 +350,7 @@ dependencies = [
  "nanocode-tool-contracts",
  "nanocode-tool-host",
  "nanocode-tools",
+ "nanocode-trace",
  "nanocode-types",
  "serde",
  "serde_json",
@@ -1787,36 +1788,6 @@ name = "nc-build"
 version = "0.7.0"
 dependencies = [
  "nanocode-build-opt",
- "serde_json",
-]
-
-[[package]]
-name = "nc-lite"
-version = "0.7.0"
-dependencies = [
- "nanocode-agent",
- "nanocode-agent-host",
- "nanocode-backend-codex",
- "nanocode-bytes",
- "nanocode-durability",
- "nanocode-durability-core",
- "nanocode-executor",
- "nanocode-gates",
- "nanocode-home",
- "nanocode-http",
- "nanocode-platform",
- "nanocode-psh",
- "nanocode-psh-embedded",
- "nanocode-python",
- "nanocode-shell",
- "nanocode-store-sqlite",
- "nanocode-sync",
- "nanocode-tool-runtime",
- "nanocode-tui",
- "nanocode-workspace",
- "nanocode-workspace-fs",
- "psh",
- "serde",
  "serde_json",
 ]
 

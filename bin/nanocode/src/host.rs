@@ -1178,11 +1178,11 @@ impl Host {
     pub async fn open(
         &self,
         store: &SessionStore,
-        stored: &nanocode::durability::StoredSession,
+        stored: nanocode::durability::StoredSession,
     ) -> Result<(Agent, AgentEvents)> {
         self.window_listed(&stored.summary.record.model).await?;
         self.replacement_hand().await;
-        Ok(self.runtime.open_loaded(store, stored).await?)
+        Ok(self.runtime.open_loaded_owned(store, stored).await?)
     }
 
     async fn window_listed(&self, model: &ModelSelection) -> Result<()> {
