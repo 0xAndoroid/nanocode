@@ -12,8 +12,8 @@ autobenches = false
 build = "build.rs"
 
 [dependencies]
-djs-libm = { version = "0.0.0", path = "../../patches/djs/crates/djs-libm" }
-nanocode-numeric = { path = "../numeric" }
+djs-libm = { package = "nanocode-djs-libm", version = "1.0.0",  path = "../../patches/djs/crates/djs-libm" }
+nanocode-numeric = { version = "1.0.0", path = "../numeric" }
 nanocode-platform.workspace = true
 rustpython-vm.workspace = true
 

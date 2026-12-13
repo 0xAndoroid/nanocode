@@ -4,9 +4,10 @@ members = ["crates/*"]
 
 [workspace.package]
 edition = "2024"
-version = "0.0.0"
+version = "1.0.0"
+repository = "https://github.com/nanocodexyz/nanocode"
 license = "MIT OR Apache-2.0"
-publish = false
+publish = true
 
 [profile.release]
 opt-level = 3
@@ -27,11 +28,11 @@ strip = true
 # The engine is exercised heavily in debug test runs (e2e suspension mode reloads and
 # verifies the heap image at every stop; gc-stress copies all live cells per safepoint).
 # opt-level 1 keeps debug assertions and overflow checks but makes those runs ~14x faster.
-[profile.dev.package.djs-core]
+[profile.dev.package.nanocode-djs-core]
 opt-level = 1
 
 # djs-libm (D3174), which djs-core calls for Math, like the dependencies below (D1785).
-[profile.dev.package.djs-libm]
+[profile.dev.package.nanocode-djs-libm]
 opt-level = 1
 
 # Dependencies at opt-level 1 too: at opt-level 0/1 rustc shares generic

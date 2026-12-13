@@ -6,6 +6,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
 publish.workspace = true
 description = "Pi 1.8.0 coding tools: read, bash, edit, and write with exact Pi schemas, truncation, and error formatting"
 

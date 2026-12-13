@@ -100,11 +100,9 @@ fn main() {
     let root = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap());
     let mut files = Vec::new();
     collect(&root.join("src"), &mut files);
-    // djs-libm's tests are in its tests/, which is not hashed.
-    collect(&root.join("../djs-libm/src"), &mut files);
-    files.push(root.join("../../builtins/gen/prelude.js"));
-    files.push(root.join("../../builtins/gen/prelude-slim.js"));
-    files.push(root.join("../../builtins/gen/prelude-noembed.js"));
+    files.push(root.join("builtins/gen/prelude.js"));
+    files.push(root.join("builtins/gen/prelude-slim.js"));
+    files.push(root.join("builtins/gen/prelude-noembed.js"));
     let mut h: u32 = 0x811c_9dc5;
     for f in &files {
         // Every hashed file reruns the script. A new source file needs a `mod` line in an

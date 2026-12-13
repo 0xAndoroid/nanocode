@@ -3,7 +3,7 @@ name = "djs-base"
 edition.workspace = true
 version.workspace = true
 license.workspace = true
-publish.workspace = true
+publish = false
 description = "Makes djs-prelude's base snapshot (djs-prelude/base/) and checks that it is current."
 
 [lib]
@@ -19,4 +19,4 @@ path = "src/main.rs"
 # The features of the djs-core whose base djs-prelude embeds: djs-embed's (D2411, D3175).
 # BUILD_HASH covers them, so djs-prelude refuses a base made with others.
 [dependencies]
-djs-core = { path = "../djs-core", default-features = false, features = ["full", "embed", "unicode"] }
+djs-core = { package = "nanocode-djs-core", version = "1.0.0", path = "../djs-core", default-features = false, features = ["full", "embed", "unicode"] }

@@ -6,6 +6,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
 publish.workspace = true
 description = "Antigravity engine tools: read_file, write_file, edit_file, run_command, manage_task, schedule and ask_question with agy's schemas and output formats"
 

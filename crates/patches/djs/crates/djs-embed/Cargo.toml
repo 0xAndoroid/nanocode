@@ -1,13 +1,15 @@
 [package]
-name = "djs-embed"
+name = "nanocode-djs-embed"
+repository.workspace = true
 # Its own version (D3170): 0.x semver, a minor bump may break the API, a patch may not.
-version = "0.1.1"
+version.workspace = true
 edition.workspace = true
 license.workspace = true
-publish = false
+publish.workspace = true
 description = "Embed djs in a Rust host: compiled snapshots, typed host functions, async calls, budgets."
 
 [lib]
+name = "djs_embed"
 # No doctests (scripts/gate.py `targets` fails if one appears): the examples in the docs
 # are `ignore` blocks, and tests/it/example.rs runs the same code.
 doctest = false
@@ -21,11 +23,11 @@ raw-base = ["djs-prelude/raw"]
 
 [dependencies]
 # `full`: every builtin; `embed`: the additions for Rust hosts (D3180).
-djs-core = { path = "../djs-core", default-features = false, features = ["full", "embed"] }
-djs-prelude = { path = "../djs-prelude", default-features = false, features = ["full", "embed"] }
+djs-core = { package = "nanocode-djs-core", version = "1.0.0", path = "../djs-core", default-features = false, features = ["full", "embed"] }
+djs-prelude = { package = "nanocode-djs-prelude", version = "1.0.0", path = "../djs-prelude", default-features = false, features = ["full", "embed"] }
 
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
-djs-core = { path = "../djs-core", default-features = false, features = ["full", "embed", "intl"] }
+djs-core = { package = "nanocode-djs-core", version = "1.0.0", path = "../djs-core", default-features = false, features = ["full", "embed", "intl"] }
 
 [target.'cfg(target_family = "wasm")'.dependencies]
-djs-core = { path = "../djs-core", default-features = false, features = ["full", "embed", "unsafe-heap"] }
+djs-core = { package = "nanocode-djs-core", version = "1.0.0", path = "../djs-core", default-features = false, features = ["full", "embed", "unsafe-heap"] }

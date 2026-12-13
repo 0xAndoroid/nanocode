@@ -216,7 +216,7 @@ impl<F> CodexBuilder<F> {
 
     #[must_use]
     pub fn compact_instructions(self) -> Self {
-        self.instructions(include_str!("../../client/prompts/compact.md"))
+        self.instructions(nanocode_backend_codex_client::COMPACT_PROMPT)
     }
 
     #[must_use]

@@ -36,3 +36,5 @@
 mod math;
 
 pub use self::math::*;
+
+include!(concat!(env!("OUT_DIR"), "/source_hash.rs"));

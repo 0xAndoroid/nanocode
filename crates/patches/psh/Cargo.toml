@@ -6,22 +6,23 @@ members = ["crates/*"]
 edition = "2024"
 # MSRV: pi-env's pinned toolchain. Develop on current stable, use nothing newer.
 rust-version = "1.96"
-version = "0.0.0"
+version = "1.0.0"
+repository = "https://github.com/nanocodexyz/nanocode"
 license = "MIT OR Apache-2.0"
-publish = false
+publish = true
 
 [workspace.dependencies]
-psh-syntax = { path = "crates/psh-syntax" }
-psh-engine = { path = "crates/psh-engine" }
-psh-classify = { path = "crates/psh-classify" }
-psh-os = { path = "crates/psh-os" }
-psh-utils = { path = "crates/psh-utils" }
-psh-regex = { path = "crates/psh-regex" }
-psh-pattern = { path = "crates/psh-pattern" }
-nanocode-sys = { path = "../../core/sys" }
-nanocode-compression = { path = "../../core/compression" }
-nanocode-digest = { path = "../../core/digest" }
-djs-libm = { version = "0.0.0", path = "../djs/crates/djs-libm" }
+psh-syntax = { package = "nanocode-psh-syntax", version = "1.0.0", path = "crates/psh-syntax" }
+psh-engine = { package = "nanocode-psh-engine", version = "1.0.0", path = "crates/psh-engine" }
+psh-classify = { package = "nanocode-psh-classify", version = "1.0.0", path = "crates/psh-classify" }
+psh-os = { package = "nanocode-psh-os", version = "1.0.0", path = "crates/psh-os" }
+psh-utils = { package = "nanocode-psh-utils", version = "1.0.0", path = "crates/psh-utils" }
+psh-regex = { package = "nanocode-psh-regex", version = "1.0.0", path = "crates/psh-regex" }
+psh-pattern = { package = "nanocode-psh-pattern", version = "1.0.0", path = "crates/psh-pattern" }
+nanocode-sys = { version = "1.0.0", path = "../../core/sys" }
+nanocode-compression = { version = "1.0.0", path = "../../core/compression" }
+nanocode-digest = { version = "1.0.0", path = "../../core/digest" }
+djs-libm = { package = "nanocode-djs-libm", version = "1.0.0", path = "../djs/crates/djs-libm" }
 
 # Every crate opts in with `[lints] workspace = true`. `unsafe` is forbidden outside the
 # OS host crates (AGENTS.md); psh-os declares its own lint table when it lands.

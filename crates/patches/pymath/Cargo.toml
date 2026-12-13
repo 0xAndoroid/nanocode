@@ -48,5 +48,6 @@ path = "../../core/numeric"
 optional = true
 
 [target.'cfg(not(any(unix, windows)))'.dependencies.djs-libm]
-version = "0.0.0"
+package = "nanocode-djs-libm"
+version = "1.0.0"
 path = "../djs/crates/djs-libm"

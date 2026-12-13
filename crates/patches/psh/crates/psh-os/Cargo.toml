@@ -1,5 +1,6 @@
 [package]
-name = "psh-os"
+name = "nanocode-psh-os"
+repository.workspace = true
 description = "The psh OS hosts: processes, pipes and files of the real system (ARCH.md \"psh-os\")"
 edition.workspace = true
 rust-version.workspace = true
@@ -9,6 +10,9 @@ publish.workspace = true
 
 # psh-engine for the Host trait; nanocode-sys's C library declarations on Unix and
 # its Win32 declarations on Windows (D024).
+[lib]
+name = "psh_os"
+
 [dependencies]
 psh-engine.workspace = true
 
@@ -17,6 +21,7 @@ nanocode-sys.workspace = true
 
 [target.'cfg(windows)'.dependencies.windows-sys]
 package = "nanocode-windows-sys"
+version = "1.0.0"
 path = "../../../../core/windows-sys"
 
 # The one crate allowed `unsafe` (AGENTS.md): every block says why it is sound.
