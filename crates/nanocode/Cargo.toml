@@ -27,7 +27,7 @@ nanocode-gatelog.workspace = true
 nanocode-gates.workspace = true
 nanocode-agent-config.workspace = true
 nanocode-agent-core.workspace = true
-nanocode-code-mode = { path = "../runtime/code-mode", version = "0.7.0", optional = true }
+nanocode-code-mode = { path = "../runtime/code-mode", version = "1.0.0", optional = true }
 
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
 nanocode-process.workspace = true
