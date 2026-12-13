@@ -479,24 +479,38 @@ impl EventMapper {
         &mut self,
         transcript: &mut Transcript,
         call_id: &str,
-        output: &str,
+        output: String,
         failed: bool,
     ) {
         let Some(name) = self.names.get(call_id).cloned() else {
             return;
         };
-        self.tool_result(
-            transcript,
-            &serde_json::json!({
-                "call_id": call_id,
-                "tool": name,
-                "status": if failed { "failed" } else { "completed" },
-                "result": match serde_json::from_str::<Value>(output) {
-                    Ok(content @ Value::Array(_)) => content,
-                    _ => serde_json::json!({ "text": output }),
-                },
-            }),
-        );
+        let status_str = if failed { "failed" } else { "completed" };
+        if output.trim_start().starts_with('[')
+            && let Ok(content @ Value::Array(_)) = serde_json::from_str::<Value>(&output)
+        {
+            self.tool_result(
+                transcript,
+                &serde_json::json!({
+                    "call_id": call_id,
+                    "tool": name,
+                    "status": status_str,
+                    "result": content,
+                }),
+            );
+            return;
+        }
+        self.active_tools.retain(|(id, _)| id != call_id);
+        let Some(index) = self.index(transcript, call_id) else {
+            return;
+        };
+        let outcome = outcome_from_raw(&name, output, &Value::Null);
+        let status = outcome.status.unwrap_or(if failed {
+            ToolStatus::Failed
+        } else {
+            ToolStatus::Completed
+        });
+        self.apply_outcome(transcript, index, call_id, &name, outcome, status, None);
     }
 
     pub const fn retry(&self) -> Option<&Retry> {
@@ -1034,11 +1048,35 @@ impl EventMapper {
             }
             return;
         };
-        let mut outcome = outcome(&name, payload);
+        let outcome = outcome(&name, payload);
         self.learn_agents(&name, payload);
         let duration = payload["duration_ns"].as_u64().map(Duration::from_nanos);
-        let yielded = matches!(name.as_str(), "exec" | "code_mode" | "js")
-            .then(|| yielded_cell(&outcome.raw))
+        let status = outcome.status.unwrap_or(match payload["status"].as_str() {
+            Some("completed") => ToolStatus::Completed,
+            Some("cancelled") => ToolStatus::Cancelled,
+            _ => ToolStatus::Failed,
+        });
+        self.apply_outcome(transcript, index, call_id, &name, outcome, status, duration);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_outcome(
+        &mut self,
+        transcript: &mut Transcript,
+        index: usize,
+        call_id: &str,
+        name: &str,
+        mut outcome: Outcome,
+        mut status: ToolStatus,
+        duration: Option<Duration>,
+    ) {
+        let raw_ref = if outcome.raw.is_empty() {
+            outcome.text.as_str()
+        } else {
+            outcome.raw.as_str()
+        };
+        let yielded = matches!(name, "exec" | "code_mode" | "js")
+            .then(|| yielded_cell(raw_ref))
             .flatten();
         if let Some(cell_id) = &yielded {
             self.links.insert(
@@ -1049,12 +1087,8 @@ impl EventMapper {
                 },
             );
             outcome.status = Some(ToolStatus::Yielded);
+            status = ToolStatus::Yielded;
         }
-        let status = outcome.status.unwrap_or(match payload["status"].as_str() {
-            Some("completed") => ToolStatus::Completed,
-            Some("cancelled") => ToolStatus::Cancelled,
-            _ => ToolStatus::Failed,
-        });
         let flagged = self.background.remove(call_id);
         let background = (outcome.background || flagged)
             && name != "write_stdin"
@@ -1088,6 +1122,11 @@ impl EventMapper {
                 }
             });
         }
+        let raw_output = if outcome.raw == outcome.text {
+            String::new()
+        } else {
+            outcome.raw
+        };
         transcript.update(index, |cell| {
             if let CellKind::Tool(top) = cell
                 && let Some(tool) = top.find_mut(call_id)
@@ -1105,8 +1144,11 @@ impl EventMapper {
                 }
                 tool.exit_code = outcome.exit_code;
                 tool.details.extend(outcome.details);
+                if outcome.text.capacity() > outcome.text.len() + 1024 {
+                    outcome.text.shrink_to_fit();
+                }
                 tool.output = outcome.text;
-                tool.raw_output = outcome.raw;
+                tool.raw_output = raw_output;
             }
         });
         if status != ToolStatus::Yielded
@@ -1196,10 +1238,13 @@ fn outcome(name: &str, payload: &Value) -> Outcome {
     let mut texts = Vec::new();
     collect_text(&payload["result"], &mut texts);
     let raw = texts.concat();
-    let structured = &payload["structured_result"];
+    outcome_from_raw(name, raw, &payload["structured_result"])
+}
+
+fn outcome_from_raw(name: &str, raw: String, structured: &Value) -> Outcome {
     let mut outcome = Outcome {
         text: String::new(),
-        raw: raw.clone(),
+        raw: String::new(),
         exit_code: None,
         details: Vec::new(),
         status: None,
@@ -1209,33 +1254,51 @@ fn outcome(name: &str, payload: &Value) -> Outcome {
     let body = raw.as_str();
     match name {
         "exec_command" | "write_stdin" => {
-            let shell = if structured.get("output").is_some() {
-                structured.clone()
+            if let Some(output) = structured.get("output").and_then(Value::as_str) {
+                outcome.text = output.to_owned();
+                outcome.exit_code = structured["exit_code"].as_i64();
+                if let Some(session) = structured["session_id"].as_i64() {
+                    outcome.details.push(format!("session {session}"));
+                    outcome.session = Some(session);
+                    outcome.background = true;
+                }
             } else {
-                shell_text(body)
-            };
-            outcome.text = shell["output"].as_str().unwrap_or(body).to_owned();
-            outcome.exit_code = shell["exit_code"].as_i64();
-            if let Some(session) = shell["session_id"].as_i64() {
-                outcome.details.push(format!("session {session}"));
-                outcome.session = Some(session);
-                outcome.background = true;
+                let (output, exit_code, session) = parse_shell_text(body);
+                outcome.exit_code = exit_code;
+                if let Some(session) = session {
+                    outcome.details.push(format!("session {session}"));
+                    outcome.session = Some(session);
+                    outcome.background = true;
+                }
+                if output.len() == body.len() {
+                    outcome.text = raw;
+                } else {
+                    outcome.text = output.to_owned();
+                }
             }
             return outcome;
         }
         "exec" | "code_mode" | "js" | "wait" => {
             outcome.status = code_status(body);
-            outcome.text = humanize(strip_code_header(body));
+            let stripped = strip_code_header(body);
+            if stripped.len() == body.len() && !stripped.trim_start().starts_with('{') {
+                outcome.text = raw;
+            } else {
+                outcome.text = humanize(stripped);
+                outcome.raw = raw;
+            }
             return outcome;
         }
         _ => {}
     }
     if let Some(output) = structured.get("output").and_then(Value::as_str) {
         outcome.text = output.to_owned();
+        outcome.raw = raw;
         return outcome;
     }
-    let parsed = serde_json::from_str::<Value>(body.trim()).ok();
-    if let Some(Value::Object(map)) = &parsed
+    let trimmed = body.trim();
+    if trimmed.starts_with('{')
+        && let Ok(Value::Object(map)) = serde_json::from_str::<Value>(trimmed)
         && (map.contains_key("stdout")
             || map.contains_key("stderr")
             || map.contains_key("background"))
@@ -1262,9 +1325,16 @@ fn outcome(name: &str, payload: &Value) -> Outcome {
         if map.get("truncated").and_then(Value::as_bool) == Some(true) {
             outcome.details.push("output truncated".to_owned());
         }
+        outcome.raw = raw;
         return outcome;
     }
-    outcome.text = humanize(strip_code_header(body));
+    let stripped = strip_code_header(body);
+    if stripped.len() == body.len() && !trimmed.starts_with('{') {
+        outcome.text = raw;
+    } else {
+        outcome.text = humanize(stripped);
+        outcome.raw = raw;
+    }
     outcome
 }
 
@@ -1277,24 +1347,25 @@ fn arguments(payload: &Value) -> Value {
     }
 }
 
-fn shell_text(text: &str) -> Value {
+fn parse_shell_text(text: &str) -> (&str, Option<i64>, Option<i64>) {
     let (header, output) = text.split_once("Output:\n").unwrap_or(("", text));
-    let mut shell = serde_json::json!({ "output": output });
+    let mut exit_code = None;
+    let mut session = None;
     for line in header.lines() {
         if let Some(code) = line
             .strip_prefix("Process exited with code ")
             .and_then(|code| code.trim().parse::<i64>().ok())
         {
-            shell["exit_code"] = code.into();
+            exit_code = Some(code);
         }
-        if let Some(session) = line
+        if let Some(id) = line
             .strip_prefix("Process running with session ID ")
-            .and_then(|session| session.trim().parse::<i64>().ok())
+            .and_then(|id| id.trim().parse::<i64>().ok())
         {
-            shell["session_id"] = session.into();
+            session = Some(id);
         }
     }
-    shell
+    (output, exit_code, session)
 }
 
 fn code_status(text: &str) -> Option<ToolStatus> {
@@ -1736,7 +1807,11 @@ fn collect_text(value: &Value, texts: &mut Vec<String>) {
 }
 
 pub fn humanize(text: &str) -> String {
-    let Ok(value) = serde_json::from_str::<Value>(text.trim()) else {
+    let trimmed = text.trim();
+    if !trimmed.starts_with('{') {
+        return text.to_owned();
+    }
+    let Ok(value) = serde_json::from_str::<Value>(trimmed) else {
         return text.to_owned();
     };
     match &value {

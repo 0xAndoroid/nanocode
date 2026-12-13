@@ -39,7 +39,7 @@ stateDiagram-v2
 
 `Op::TextLimit { chars }` sets the most chars a post, reply, edit, task spec or steer may hold, and `None` clears it. It needs `Can::Manage` on `*`. It holds for every event after it in the log, so every reader folds the same verdicts. `Fold::text_limit` reads it, and a text past it gets `Text { chars, max }`. A board starts with no limit of its own.
 
-The host bounds one row. `LogHost::row_bytes_max` reports the most bytes of scope and body a row may hold, and `SqlLog` and the partitioned log forward `Sql::row_bytes_max`. `Board::submit` and `Board::submit_group` answer `BoardError::Row { bytes, max }` before appending a row past it. Postgres reports its text limit (a 30-bit varlena length less its 4-byte header). nc-lite reads SQLite's `SQLITE_LIMIT_LENGTH`.
+The host bounds one row. `LogHost::row_bytes_max` reports the most bytes of scope and body a row may hold, and `SqlLog` and the partitioned log forward `Sql::row_bytes_max`. `Board::submit` and `Board::submit_group` answer `BoardError::Row { bytes, max }` before appending a row past it. Postgres reports its text limit (a 30-bit varlena length less its 4-byte header).
 
 ## Slack mirror
 

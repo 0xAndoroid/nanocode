@@ -402,6 +402,311 @@ impl<'h> Walker<'h> {
         }
         WalkState::Continue
     }
+
+    #[cfg(not(target_family = "wasm"))]
+    pub fn run_native_parallel<W, F>(
+        &self,
+        roots: &[Vec<u8>],
+        threads: usize,
+        mut make_worker: F,
+    ) -> Option<Vec<W>>
+    where
+        W: Send,
+        F: FnMut() -> (
+            W,
+            Box<dyn FnMut(&mut W, usize, Result<Entry, Error>) -> WalkState + Send>,
+        ),
+    {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let o = &self.opts;
+        if threads <= 1
+            || !self.is_native()
+            || o.follow_links
+            || o.min_depth.is_some()
+            || (!o.parents && (o.git_ignore || o.ignore || !o.custom_ignore_filenames.is_empty()))
+        {
+            return None;
+        }
+        let host = self.host;
+        let native = |p: &[u8]| -> io::Result<PathBuf> {
+            host.native_path(&host.abs(p))
+                .unwrap_or_else(|| Err(io::ErrorKind::Unsupported.into()))
+                .map(|p| normalize_native(&p))
+        };
+        let Ok(cwd) = native(b".") else {
+            return None;
+        };
+        let mut mapped = Vec::with_capacity(roots.len());
+        let mut direct_items: Vec<(usize, Result<Entry, Error>)> = Vec::new();
+        for (root_idx, r) in roots.iter().enumerate() {
+            match native(r) {
+                Ok(n) => mapped.push((root_idx, n, r.clone(), host.abs(r))),
+                Err(e) => {
+                    let err = Error::WithPath {
+                        path: to_path(r),
+                        err: Box::new(Error::WithDepth {
+                            depth: 0,
+                            err: Box::new(Error::Io(e)),
+                        }),
+                    };
+                    direct_items.push((root_idx, Err(err)));
+                }
+            }
+        }
+        if mapped.is_empty() {
+            let (mut w, mut f) = make_worker();
+            for (root_idx, item) in direct_items {
+                if f(&mut w, root_idx, item) == WalkState::Quit {
+                    break;
+                }
+            }
+            return Some(vec![w]);
+        }
+
+        let glob_root = match &o.glob_root {
+            Some(r) => native(r).unwrap_or_else(|_| cwd.clone()),
+            None => cwd.clone(),
+        };
+        let overrides = build_overrides(&glob_root, &o.globs).ok();
+
+        let configure = |root_path: &Path, max_depth: Option<usize>| -> WalkBuilder {
+            let mut b = WalkBuilder::new(cwd.clone());
+            b.add(root_path);
+            b.hidden(o.hidden)
+                .ignore(o.ignore)
+                .git_ignore(o.git_ignore)
+                .git_exclude(o.git_exclude)
+                .git_global(o.git_global)
+                .parents(o.parents)
+                .require_git(o.require_git)
+                .ignore_case_insensitive(o.ignore_case_insensitive)
+                .max_depth(max_depth)
+                .follow_links(o.follow_links)
+                .same_file_system(o.same_file_system)
+                .max_filesize(o.max_filesize);
+            for name in &o.custom_ignore_filenames {
+                b.add_custom_ignore_filename(name);
+            }
+            if let Some(ov) = &overrides {
+                b.overrides(ov.clone());
+            }
+            if let Some(t) = &o.types {
+                b.types(t.clone());
+            }
+            b
+        };
+
+        let map_for = |root_idx: usize, p: &Path| -> Option<(Vec<u8>, Vec<u8>)> {
+            let (_, n, spelling, abs) = mapped.iter().find(|m| m.0 == root_idx)?;
+            let rel = p.strip_prefix(n).ok()?;
+            let rel = path_bytes(rel);
+            if rel.is_empty() {
+                Some((spelling.clone(), abs.clone()))
+            } else {
+                Some((join(spelling, &rel), join(abs, &rel)))
+            }
+        };
+
+        // Expand breadth-first up to depth 2 (until enough subtrees for workers).
+        let target_subtrees = threads.saturating_mul(4);
+        let mut subtrees: Vec<(usize, PathBuf, usize)> = mapped
+            .iter()
+            .map(|(root_idx, n, _, _)| (*root_idx, n.clone(), 0))
+            .collect();
+
+        for _level in 0..2 {
+            if subtrees.len() >= target_subtrees || host.cancelled() {
+                break;
+            }
+            let current = std::mem::take(&mut subtrees);
+            let mut next_subtrees = Vec::new();
+            for (root_idx, dir_path, base_depth) in current {
+                if o.max_depth.is_some_and(|m| base_depth >= m) {
+                    subtrees.push((root_idx, dir_path, base_depth));
+                    continue;
+                }
+                let mut walk = configure(&dir_path, Some(1)).build();
+                while let Some(r) = walk.next() {
+                    if host.cancelled() {
+                        break;
+                    }
+                    match r {
+                        Err(e) => {
+                            let err = map_error(e, o.parallel_errors, &|p| {
+                                map_for(root_idx, p).map(|(d, _)| to_path(&d))
+                            });
+                            direct_items.push((root_idx, Err(err)));
+                        }
+                        Ok(dent) => {
+                            let abs_depth = base_depth + dent.depth();
+                            if dent.depth() == 0 && base_depth > 0 {
+                                continue;
+                            }
+                            let kind = file_kind(dent.file_type());
+                            if dent.depth() == 1 && kind == FileKind::Dir {
+                                next_subtrees.push((
+                                    root_idx,
+                                    dent.path().to_path_buf(),
+                                    abs_depth,
+                                ));
+                                continue;
+                            }
+                            let Some((path, abs)) = map_for(root_idx, dent.path()) else {
+                                continue;
+                            };
+                            let err = dent.error().map(|e| {
+                                map_error(e.clone(), o.parallel_errors, &|p| {
+                                    map_for(root_idx, p).map(|(d, _)| to_path(&d))
+                                })
+                            });
+                            direct_items.push((
+                                root_idx,
+                                Ok(Entry {
+                                    path,
+                                    abs,
+                                    native: Some(dent.path().to_path_buf()),
+                                    depth: abs_depth,
+                                    kind,
+                                    path_is_symlink: dent.path_is_symlink(),
+                                    err,
+                                }),
+                            ));
+                        }
+                    }
+                }
+            }
+            subtrees.extend(next_subtrees);
+            if subtrees.is_empty() {
+                break;
+            }
+        }
+
+        let quit = AtomicBool::new(false);
+        let next_subtree = AtomicUsize::new(0);
+        let subtrees_ref = &subtrees;
+        let mapped_ref = &mapped;
+        let overrides_ref = &overrides;
+        let cwd_ref = &cwd;
+
+        let map_entry = |root_idx: usize, p: &Path| -> Option<(Vec<u8>, Vec<u8>)> {
+            let (_, n, spelling, abs) = mapped_ref.iter().find(|m| m.0 == root_idx)?;
+            let rel = p.strip_prefix(n).ok()?;
+            let rel = path_bytes(rel);
+            if rel.is_empty() {
+                Some((spelling.clone(), abs.clone()))
+            } else {
+                Some((join(spelling, &rel), join(abs, &rel)))
+            }
+        };
+
+        let mut results: Vec<W> = Vec::with_capacity(threads);
+        let worker_count = threads.min(subtrees.len().max(1));
+
+        let mut workers = Vec::with_capacity(worker_count);
+        for _ in 0..worker_count {
+            workers.push(make_worker());
+        }
+        std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(worker_count);
+            for (wid, (mut state, mut visit)) in workers.into_iter().enumerate() {
+                let quit = &quit;
+                let next_subtree = &next_subtree;
+                let direct_for_zero = if wid == 0 {
+                    std::mem::take(&mut direct_items)
+                } else {
+                    Vec::new()
+                };
+                handles.push(scope.spawn(move || {
+                    for (root_idx, item) in direct_for_zero {
+                        if quit.load(Ordering::Relaxed) {
+                            return state;
+                        }
+                        if visit(&mut state, root_idx, item) == WalkState::Quit {
+                            quit.store(true, Ordering::Relaxed);
+                            return state;
+                        }
+                    }
+                    loop {
+                        if quit.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        let idx = next_subtree.fetch_add(1, Ordering::Relaxed);
+                        let Some((root_idx, dir_path, base_depth)) = subtrees_ref.get(idx) else {
+                            break;
+                        };
+                        let rem_depth = o.max_depth.map(|m| m.saturating_sub(*base_depth));
+                        let mut b = WalkBuilder::new(cwd_ref.clone());
+                        b.add(dir_path);
+                        b.hidden(o.hidden)
+                            .ignore(o.ignore)
+                            .git_ignore(o.git_ignore)
+                            .git_exclude(o.git_exclude)
+                            .git_global(o.git_global)
+                            .parents(o.parents)
+                            .require_git(o.require_git)
+                            .ignore_case_insensitive(o.ignore_case_insensitive)
+                            .max_depth(rem_depth)
+                            .follow_links(o.follow_links)
+                            .same_file_system(o.same_file_system)
+                            .max_filesize(o.max_filesize);
+                        for name in &o.custom_ignore_filenames {
+                            b.add_custom_ignore_filename(name);
+                        }
+                        if let Some(ov) = overrides_ref {
+                            b.overrides(ov.clone());
+                        }
+                        if let Some(t) = &o.types {
+                            b.types(t.clone());
+                        }
+                        let mut walk = b.build();
+                        while let Some(r) = walk.next() {
+                            if quit.load(Ordering::Relaxed) {
+                                break;
+                            }
+                            let item = match r {
+                                Err(e) => Err(map_error(e, o.parallel_errors, &|p| {
+                                    map_entry(*root_idx, p).map(|(d, _)| to_path(&d))
+                                })),
+                                Ok(dent) => {
+                                    let Some((path, abs)) = map_entry(*root_idx, dent.path())
+                                    else {
+                                        continue;
+                                    };
+                                    let kind = file_kind(dent.file_type());
+                                    let err = dent.error().map(|e| {
+                                        map_error(e.clone(), o.parallel_errors, &|p| {
+                                            map_entry(*root_idx, p).map(|(d, _)| to_path(&d))
+                                        })
+                                    });
+                                    Ok(Entry {
+                                        path,
+                                        abs,
+                                        native: Some(dent.path().to_path_buf()),
+                                        depth: base_depth + dent.depth(),
+                                        kind,
+                                        path_is_symlink: dent.path_is_symlink(),
+                                        err,
+                                    })
+                                }
+                            };
+                            if visit(&mut state, *root_idx, item) == WalkState::Quit {
+                                quit.store(true, Ordering::Relaxed);
+                                break;
+                            }
+                        }
+                    }
+                    state
+                }));
+            }
+            for h in handles {
+                if let Ok(state) = h.join() {
+                    results.push(state);
+                }
+            }
+        });
+        Some(results)
+    }
 }
 
 /// Whether the process environment names the same global gitignore as the shell's

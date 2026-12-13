@@ -125,6 +125,11 @@ pub struct CodexFold {
     steers: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     unplaced: BTreeMap<String, Unplaced>,
+    #[serde(skip)]
+    predecoded_results:
+        std::collections::HashMap<u64, (crate::client::responses::FunctionOutputBody, bool)>,
+    #[serde(skip)]
+    predecoded_responses: std::collections::HashMap<u64, Response>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -225,7 +230,7 @@ struct Replaced {
     output: Vec<ResponseItem>,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 struct Response {
     id: String,
     output: Vec<ResponseItem>,
@@ -291,6 +296,112 @@ impl DurableFold for CodexFold {
             serde_json::to_value(input).map_err(|error| FoldError::Encode(error.to_string()))?;
         request.insert("input".into(), input);
         serde_json::to_vec(&request).map_err(|error| FoldError::Encode(error.to_string()))
+    }
+
+    fn prepare_replay(&mut self, facts: &[(u64, nanocode_durability::facts::StoredFact)]) {
+        #[cfg(not(target_family = "wasm"))]
+        {
+            enum Work<'a> {
+                Result(u64, &'a str),
+                Response(u64, &'a str),
+            }
+            enum Decoded {
+                Result(u64, crate::client::responses::FunctionOutputBody, bool),
+                Response(u64, Response),
+            }
+            let mut work: Vec<Work<'_>> = Vec::new();
+            for (seq, fact) in facts {
+                match fact {
+                    Fact::EffectResult(result) => {
+                        if let nanocode_durability::facts::Value::Inline(raw) = &result.output {
+                            work.push(Work::Result(*seq, raw.get()));
+                        }
+                    }
+                    Fact::ModelOut(out) => {
+                        if let nanocode_durability::facts::Value::Inline(raw) = &out.response {
+                            work.push(Work::Response(*seq, raw.get()));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if work.len() < 16 {
+                return;
+            }
+            let workers = std::thread::available_parallelism()
+                .map(std::num::NonZeroUsize::get)
+                .unwrap_or(1)
+                .min(8)
+                .min(work.len());
+            if workers <= 1 {
+                return;
+            }
+            let mut buckets: Vec<Vec<Work<'_>>> = (0..workers)
+                .map(|_| Vec::with_capacity(work.len().div_ceil(workers)))
+                .collect();
+            for (index, item) in work.into_iter().enumerate() {
+                buckets[index % workers].push(item);
+            }
+            let mut decoded: Vec<Vec<Decoded>> = Vec::with_capacity(workers);
+            std::thread::scope(|scope| {
+                let mut handles = Vec::with_capacity(workers);
+                for bucket in buckets {
+                    if bucket.is_empty() {
+                        continue;
+                    }
+                    handles.push(scope.spawn(move || {
+                        let mut local = Vec::with_capacity(bucket.len());
+                        for item in bucket {
+                            match item {
+                                Work::Result(seq, raw) => {
+                                    if let Ok(wire) = serde_json::from_str::<ToolOutputWire>(raw)
+                                        && let Ok(output) = ToolOutput::from_wire(wire)
+                                    {
+                                        local.push(Decoded::Result(
+                                            seq,
+                                            crate::model::function_output(output.output),
+                                            output.success,
+                                        ));
+                                    }
+                                }
+                                Work::Response(seq, raw) => {
+                                    if let Ok(response) = serde_json::from_str::<Response>(raw) {
+                                        local.push(Decoded::Response(seq, response));
+                                    }
+                                }
+                            }
+                        }
+                        local
+                    }));
+                }
+                for handle in handles {
+                    decoded.push(handle.join().expect("codex fold decoder worker panicked"));
+                }
+            });
+            let mut results = std::collections::HashMap::new();
+            let mut responses = std::collections::HashMap::new();
+            for part in decoded {
+                for item in part {
+                    match item {
+                        Decoded::Result(seq, body, success) => {
+                            results.insert(seq, (body, success));
+                        }
+                        Decoded::Response(seq, response) => {
+                            responses.insert(seq, response);
+                        }
+                    }
+                }
+            }
+            self.predecoded_results = results;
+            self.predecoded_responses = responses;
+        }
+        #[cfg(target_family = "wasm")]
+        let _ = facts;
+    }
+
+    fn finish_replay(&mut self) {
+        self.predecoded_results = std::collections::HashMap::new();
+        self.predecoded_responses = std::collections::HashMap::new();
     }
 }
 
@@ -676,7 +787,10 @@ impl CodexFold {
                 "a Codex response arrived before its round settled",
             ));
         }
-        let response: Response = decode(seq, "response", out.response)?;
+        let response: Response = match self.predecoded_responses.remove(&seq) {
+            Some(response) => response,
+            None => decode(seq, "response", out.response)?,
+        };
         if !self.prompted {
             self.open = Some(out.turn.clone());
         }
@@ -764,9 +878,15 @@ impl CodexFold {
         if self.nested.remove(&result.call_id) || self.abandoned.remove(&result.call_id) {
             return Ok(());
         }
-        let wire: ToolOutputWire = decode(seq, "tool output", result.output)?;
-        let output =
-            ToolOutput::from_wire(wire).map_err(|error| rejected(seq, error.to_string()))?;
+        let (output_body, output_success) = match self.predecoded_results.remove(&seq) {
+            Some(decoded) => decoded,
+            None => {
+                let wire: ToolOutputWire = decode(seq, "tool output", result.output)?;
+                let output = ToolOutput::from_wire(wire)
+                    .map_err(|error| rejected(seq, error.to_string()))?;
+                (crate::model::function_output(output.output), output.success)
+            }
+        };
         let renders = self.renders();
         let (_, call) = self.call(seq, &result.call_id)?;
         if !call.intended && !renders {
@@ -776,15 +896,16 @@ impl CodexFold {
             return Err(rejected(seq, "a Codex tool result arrived twice"));
         }
         call.output = true;
-        call.success = output.success;
+        call.success = output_success;
         call.items = match call.kind {
-            Kind::Function => Some(vec![crate::model::function_tool_output(
+            Kind::Function => Some(vec![ResponseItem::function_call_output(
                 call.id.clone(),
-                output.output,
+                output_body,
             )]),
-            Kind::Custom => Some(vec![crate::model::custom_tool_output(
+            Kind::Custom => Some(vec![ResponseItem::custom_tool_output(
                 call.id.clone(),
-                output.output,
+                None,
+                output_body,
             )]),
             Kind::Rendered => None,
         };

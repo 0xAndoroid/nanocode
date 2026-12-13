@@ -10,6 +10,19 @@ static ARGUMENTS: AtomicPtr<*const libc::c_char> = AtomicPtr::new(std::ptr::null
 
 pub const VERSION_ARGUMENTS: &[&CStr] = &[c"--version", c"-V"];
 
+pub const SHORT_LIVED_ARGUMENTS: &[&CStr] = &[
+    c"--version",
+    c"-V",
+    c"--help",
+    c"-h",
+    c"help",
+    c"sessions",
+    c"default",
+    c"defaults",
+    c"models",
+    c"log",
+];
+
 pub fn only_argument_in(candidates: &[&CStr]) -> bool {
     let arguments = ARGUMENTS.load(Ordering::Acquire);
     COUNT.load(Ordering::Acquire) == 2
@@ -55,13 +68,26 @@ pub fn first_argument_is(candidate: &CStr) -> bool {
     COUNT.load(Ordering::Acquire) >= 2 && unsafe { CStr::from_ptr(*arguments.add(1)) } == candidate
 }
 
+pub fn first_argument_in(candidates: &[&CStr]) -> bool {
+    let arguments = ARGUMENTS.load(Ordering::Acquire);
+    COUNT.load(Ordering::Acquire) >= 2
+        && candidates.contains(&unsafe { CStr::from_ptr(*arguments.add(1)) })
+}
+
 pub fn split_read_only_segments() {
-    if !only_argument_in(VERSION_ARGUMENTS) {
-        unsafe { libc::dl_iterate_phdr(Some(split_object), std::ptr::null_mut()) };
+    if only_argument_in(VERSION_ARGUMENTS) || first_argument_in(SHORT_LIVED_ARGUMENTS) {
+        return;
     }
+    unsafe {
+        libc::dl_iterate_phdr(Some(split_object), std::ptr::null_mut());
+    }
+    release_file_pages();
 }
 
 pub fn split_read_only_segments_in_background() {
+    if only_argument_in(VERSION_ARGUMENTS) || first_argument_in(SHORT_LIVED_ARGUMENTS) {
+        return;
+    }
     if std::thread::Builder::new()
         .name("nanocode-split".to_owned())
         .spawn(split_read_only_segments)
@@ -97,16 +123,6 @@ pub fn split_cold_segments() {
 }
 
 #[cfg(nanocode_text_order)]
-#[used]
-#[unsafe(link_section = ".init_array")]
-static SPLIT_COLD_SEGMENTS: extern "C" fn() = {
-    extern "C" fn split() {
-        split_cold_segments();
-    }
-    split
-};
-
-#[cfg(nanocode_text_order)]
 unsafe extern "C" fn split_cold_object(
     info: *mut libc::dl_phdr_info,
     _: libc::size_t,
@@ -116,11 +132,6 @@ unsafe extern "C" fn split_cold_object(
     let unwind = unsafe { unwind_tables(&*info) };
     unsafe {
         each_read_only_range(info, |first, last, page| {
-            libc::madvise(
-                first as *mut libc::c_void,
-                last - first,
-                libc::MADV_DONTNEED,
-            );
             let mut skips = [
                 (start / page * page, end.next_multiple_of(page)),
                 (unwind.0 / page * page, unwind.1.next_multiple_of(page)),
@@ -138,6 +149,11 @@ unsafe extern "C" fn split_cold_object(
                 }
                 from = resume.clamp(from, last);
             }
+            libc::madvise(
+                first as *mut libc::c_void,
+                last - first,
+                libc::MADV_DONTNEED,
+            );
         });
     }
     0

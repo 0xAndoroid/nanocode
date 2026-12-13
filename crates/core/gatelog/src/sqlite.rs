@@ -135,6 +135,7 @@ pub(crate) struct Statements {
     head: &'static str,
     live: &'static str,
     live_if_no_snap: &'static str,
+    live_if_no_snap_chunks: &'static str,
     live_after: &'static str,
     live_range: &'static str,
     live_tip: &'static str,
@@ -149,6 +150,7 @@ pub(crate) struct Statements {
     sole_spill: &'static str,
     spill: &'static str,
     spilled: &'static str,
+    spilled_live: &'static str,
     pub(crate) template: &'static str,
     per_byte: u64,
 }
@@ -160,6 +162,7 @@ pub(crate) const HEX: Statements = Statements {
     head: "SELECT CAST(coalesce(g.root, m.root) AS TEXT), CAST(coalesce(g.id - m.slot * CAST(?2 AS INTEGER), 0) AS TEXT), hex(substr(g.body, CAST(?3 AS INTEGER))), m.id, CAST(m.slot AS TEXT) FROM mws_root m LEFT JOIN mws_gate g ON g.id = (SELECT g2.id FROM mws_gate g2 WHERE g2.id >= m.slot * CAST(?2 AS INTEGER) AND g2.id < (m.slot + 1) * CAST(?2 AS INTEGER) ORDER BY g2.id DESC LIMIT 1) WHERE m.session = CAST(?1 AS INTEGER)",
     live: concat!("SELECT CAST(g.id - m.slot * CAST(?2 AS INTEGER) AS TEXT), hex(g.body) FROM mws_root m CROSS JOIN mws_gate g WHERE m.session = CAST(?1 AS INTEGER) AND g.id >= m.slot * CAST(?2 AS INTEGER) + max(", carried_root!(), ", 1) AND g.id < (m.slot + 1) * CAST(?2 AS INTEGER) ORDER BY g.id"),
     live_if_no_snap: concat!("SELECT CAST(g.id - m.slot * CAST(?2 AS INTEGER) AS TEXT), hex(g.body) FROM mws_root m CROSS JOIN mws_gate g WHERE m.session = CAST(?1 AS INTEGER) AND NOT EXISTS (SELECT 1 FROM mws_template WHERE digest = unhex(?3)) AND g.id >= m.slot * CAST(?2 AS INTEGER) + max(", carried_root!(), ", 1) AND g.id < (m.slot + 1) * CAST(?2 AS INTEGER) ORDER BY g.id"),
+    live_if_no_snap_chunks: concat!("SELECT CAST(g.id - m.slot * CAST(?2 AS INTEGER) AS TEXT), hex(g.body), hex(g.chunks) FROM mws_root m CROSS JOIN mws_gate g WHERE m.session = CAST(?1 AS INTEGER) AND NOT EXISTS (SELECT 1 FROM mws_template WHERE digest = unhex(?3)) AND g.id >= m.slot * CAST(?2 AS INTEGER) + max(", carried_root!(), ", 1) AND g.id < (m.slot + 1) * CAST(?2 AS INTEGER) ORDER BY g.id"),
     live_after: concat!("SELECT CAST(g.id - m.slot * CAST(?2 AS INTEGER) AS TEXT), hex(g.body) FROM mws_root m CROSS JOIN mws_gate g WHERE m.session = CAST(?1 AS INTEGER) AND g.id >= m.slot * CAST(?2 AS INTEGER) + max(", carried_root!(), ", CAST(?3 AS INTEGER) + 1) AND g.id < (m.slot + 1) * CAST(?2 AS INTEGER) ORDER BY g.id"),
     live_range: concat!("SELECT CAST(g.id - m.slot * CAST(?2 AS INTEGER) AS TEXT), hex(g.body) FROM mws_root m CROSS JOIN mws_gate g WHERE m.session = CAST(?1 AS INTEGER) AND g.id >= m.slot * CAST(?2 AS INTEGER) + max(", carried_root!(), ", CAST(?3 AS INTEGER) + 1) AND g.id <= m.slot * CAST(?2 AS INTEGER) + CAST(?4 AS INTEGER) ORDER BY g.id"),
     live_tip: concat!("SELECT CAST(g.id - m.slot * CAST(?2 AS INTEGER) AS TEXT), hex(g.body) FROM mws_root m CROSS JOIN mws_gate g WHERE m.session = CAST(?1 AS INTEGER) AND g.id >= m.slot * CAST(?2 AS INTEGER) + max(", carried_root!(), ", 1) AND g.id < (m.slot + 1) * CAST(?2 AS INTEGER) ORDER BY g.id DESC LIMIT 1"),
@@ -174,6 +177,7 @@ pub(crate) const HEX: Statements = Statements {
     sole_spill: "INSERT INTO mws_spill (gate, piece, body) VALUES (CAST(?1 AS INTEGER), CAST(?2 AS INTEGER), unhex(?3))",
     spill: "INSERT INTO mws_spill (gate, piece, body) SELECT m.slot * CAST(?2 AS INTEGER) + CAST(?3 AS INTEGER), CAST(?4 AS INTEGER), unhex(?5) FROM mws_root m WHERE m.session = CAST(?1 AS INTEGER) AND coalesce((SELECT g.id FROM mws_gate g WHERE g.id >= m.slot * CAST(?2 AS INTEGER) AND g.id < (m.slot + 1) * CAST(?2 AS INTEGER) ORDER BY g.id DESC LIMIT 1), m.slot * CAST(?2 AS INTEGER)) = m.slot * CAST(?2 AS INTEGER) + CAST(?3 AS INTEGER) - 1",
     spilled: "SELECT CAST(s.gate - m.slot * CAST(?2 AS INTEGER) AS TEXT), hex(s.body) FROM mws_root m CROSS JOIN json_each(?3) j CROSS JOIN mws_spill s WHERE m.session = CAST(?1 AS INTEGER) AND s.gate = m.slot * CAST(?2 AS INTEGER) + j.value ORDER BY s.gate, s.piece",
+    spilled_live: concat!("SELECT CAST(s.gate - m.slot * CAST(?2 AS INTEGER) AS TEXT), hex(s.body) FROM mws_root m CROSS JOIN mws_spill s WHERE m.session = CAST(?1 AS INTEGER) AND NOT EXISTS (SELECT 1 FROM mws_template WHERE digest = unhex(?3)) AND s.gate >= m.slot * CAST(?2 AS INTEGER) + max(", carried_root!(), ", 1) AND s.gate < (m.slot + 1) * CAST(?2 AS INTEGER) ORDER BY s.gate, s.piece"),
     template: "SELECT hex(body) FROM mws_template WHERE digest = unhex(?1)",
     per_byte: HEX_DIGITS,
 };
@@ -185,6 +189,7 @@ pub(crate) const RAW: Statements = Statements {
     head: "SELECT CAST(coalesce(g.root, m.root) AS TEXT), CAST(coalesce(g.id - m.slot * CAST(?2 AS INTEGER), 0) AS TEXT), substr(g.body, CAST(?3 AS INTEGER)), m.id, CAST(m.slot AS TEXT) FROM mws_root m LEFT JOIN mws_gate g ON g.id = (SELECT g2.id FROM mws_gate g2 WHERE g2.id >= m.slot * CAST(?2 AS INTEGER) AND g2.id < (m.slot + 1) * CAST(?2 AS INTEGER) ORDER BY g2.id DESC LIMIT 1) WHERE m.session = CAST(?1 AS INTEGER)",
     live: concat!("SELECT CAST(g.id - m.slot * CAST(?2 AS INTEGER) AS TEXT), g.body FROM mws_root m CROSS JOIN mws_gate g WHERE m.session = CAST(?1 AS INTEGER) AND g.id >= m.slot * CAST(?2 AS INTEGER) + max(", carried_root!(), ", 1) AND g.id < (m.slot + 1) * CAST(?2 AS INTEGER) ORDER BY g.id"),
     live_if_no_snap: concat!("SELECT CAST(g.id - m.slot * CAST(?2 AS INTEGER) AS TEXT), g.body FROM mws_root m CROSS JOIN mws_gate g WHERE m.session = CAST(?1 AS INTEGER) AND NOT EXISTS (SELECT 1 FROM mws_template WHERE digest = ?3) AND g.id >= m.slot * CAST(?2 AS INTEGER) + max(", carried_root!(), ", 1) AND g.id < (m.slot + 1) * CAST(?2 AS INTEGER) ORDER BY g.id"),
+    live_if_no_snap_chunks: concat!("SELECT CAST(g.id - m.slot * CAST(?2 AS INTEGER) AS TEXT), g.body, g.chunks FROM mws_root m CROSS JOIN mws_gate g WHERE m.session = CAST(?1 AS INTEGER) AND NOT EXISTS (SELECT 1 FROM mws_template WHERE digest = ?3) AND g.id >= m.slot * CAST(?2 AS INTEGER) + max(", carried_root!(), ", 1) AND g.id < (m.slot + 1) * CAST(?2 AS INTEGER) ORDER BY g.id"),
     live_after: concat!("SELECT CAST(g.id - m.slot * CAST(?2 AS INTEGER) AS TEXT), g.body FROM mws_root m CROSS JOIN mws_gate g WHERE m.session = CAST(?1 AS INTEGER) AND g.id >= m.slot * CAST(?2 AS INTEGER) + max(", carried_root!(), ", CAST(?3 AS INTEGER) + 1) AND g.id < (m.slot + 1) * CAST(?2 AS INTEGER) ORDER BY g.id"),
     live_range: concat!("SELECT CAST(g.id - m.slot * CAST(?2 AS INTEGER) AS TEXT), g.body FROM mws_root m CROSS JOIN mws_gate g WHERE m.session = CAST(?1 AS INTEGER) AND g.id >= m.slot * CAST(?2 AS INTEGER) + max(", carried_root!(), ", CAST(?3 AS INTEGER) + 1) AND g.id <= m.slot * CAST(?2 AS INTEGER) + CAST(?4 AS INTEGER) ORDER BY g.id"),
     live_tip: concat!("SELECT CAST(g.id - m.slot * CAST(?2 AS INTEGER) AS TEXT), g.body FROM mws_root m CROSS JOIN mws_gate g WHERE m.session = CAST(?1 AS INTEGER) AND g.id >= m.slot * CAST(?2 AS INTEGER) + max(", carried_root!(), ", 1) AND g.id < (m.slot + 1) * CAST(?2 AS INTEGER) ORDER BY g.id DESC LIMIT 1"),
@@ -199,6 +204,7 @@ pub(crate) const RAW: Statements = Statements {
     sole_spill: "INSERT INTO mws_spill (gate, piece, body) VALUES (CAST(?1 AS INTEGER), CAST(?2 AS INTEGER), ?3)",
     spill: "INSERT INTO mws_spill (gate, piece, body) SELECT m.slot * CAST(?2 AS INTEGER) + CAST(?3 AS INTEGER), CAST(?4 AS INTEGER), ?5 FROM mws_root m WHERE m.session = CAST(?1 AS INTEGER) AND coalesce((SELECT g.id FROM mws_gate g WHERE g.id >= m.slot * CAST(?2 AS INTEGER) AND g.id < (m.slot + 1) * CAST(?2 AS INTEGER) ORDER BY g.id DESC LIMIT 1), m.slot * CAST(?2 AS INTEGER)) = m.slot * CAST(?2 AS INTEGER) + CAST(?3 AS INTEGER) - 1",
     spilled: "SELECT CAST(s.gate - m.slot * CAST(?2 AS INTEGER) AS TEXT), s.body FROM mws_root m CROSS JOIN json_each(?3) j CROSS JOIN mws_spill s WHERE m.session = CAST(?1 AS INTEGER) AND s.gate = m.slot * CAST(?2 AS INTEGER) + j.value ORDER BY s.gate, s.piece",
+    spilled_live: concat!("SELECT CAST(s.gate - m.slot * CAST(?2 AS INTEGER) AS TEXT), s.body FROM mws_root m CROSS JOIN mws_spill s WHERE m.session = CAST(?1 AS INTEGER) AND NOT EXISTS (SELECT 1 FROM mws_template WHERE digest = ?3) AND s.gate >= m.slot * CAST(?2 AS INTEGER) + max(", carried_root!(), ", 1) AND s.gate < (m.slot + 1) * CAST(?2 AS INTEGER) ORDER BY s.gate, s.piece"),
     template: "SELECT body FROM mws_template WHERE digest = ?1",
     per_byte: 1,
 };
@@ -249,6 +255,70 @@ fn parse_i64(bytes: &[u8]) -> Option<i64> {
         }
     }
     Some(value)
+}
+
+fn decode_packed_chunks(
+    packed: BTreeMap<u64, Vec<u8>>,
+    tolerant: bool,
+) -> Result<BTreeMap<u64, Vec<(Hash, Vec<u8>)>>, StoreError> {
+    #[cfg(not(target_family = "wasm"))]
+    if packed.len() >= 16 {
+        let workers = std::thread::available_parallelism()
+            .map(std::num::NonZeroUsize::get)
+            .unwrap_or(1)
+            .min(8)
+            .min(packed.len());
+        if workers > 1 {
+            let mut buckets: Vec<Vec<(u64, Vec<u8>)>> = (0..workers)
+                .map(|_| Vec::with_capacity(packed.len().div_ceil(workers)))
+                .collect();
+            for (index, item) in packed.into_iter().enumerate() {
+                buckets[index % workers].push(item);
+            }
+            let mut parts: Vec<Result<Vec<(u64, Vec<(Hash, Vec<u8>)>)>, StoreError>> =
+                Vec::with_capacity(workers);
+            std::thread::scope(|scope| {
+                let mut handles = Vec::with_capacity(workers);
+                for bucket in buckets {
+                    if bucket.is_empty() {
+                        continue;
+                    }
+                    handles.push(scope.spawn(move || {
+                        let mut local = Vec::with_capacity(bucket.len());
+                        for (seq, bytes) in bucket {
+                            match unpack_chunks(&bytes).and_then(GateChunks::open) {
+                                Ok(opened) => local.push((seq, opened.into_owned_chunks())),
+                                Err(_) if tolerant => {}
+                                Err(error) => return Err(invalid(error.to_string())),
+                            }
+                        }
+                        Ok(local)
+                    }));
+                }
+                for handle in handles {
+                    parts.push(handle.join().expect("sqlite chunk unpack worker panicked"));
+                }
+            });
+            let mut gates = BTreeMap::new();
+            for part in parts {
+                for (seq, chunks) in part? {
+                    gates.insert(seq, chunks);
+                }
+            }
+            return Ok(gates);
+        }
+    }
+    let mut gates = BTreeMap::new();
+    for (seq, bytes) in packed {
+        match unpack_chunks(&bytes).and_then(GateChunks::open) {
+            Ok(opened) => {
+                gates.insert(seq, opened.into_owned_chunks());
+            }
+            Err(_) if tolerant => {}
+            Err(error) => return Err(invalid(error.to_string())),
+        }
+    }
+    Ok(gates)
 }
 
 pub(crate) fn int(columns: &[Option<&[u8]>], at: usize) -> Result<i64, StoreError> {
@@ -1004,6 +1074,12 @@ impl<H: Sql + ?Sized> SqlGates<H> {
         if let Some(ref source) = source {
             snapshot.rows(source, &start);
         }
+        let wants_chunks = live_sink.wants_chunks();
+        let known_spill = wants_chunks
+            && (self.spill.load(std::sync::atomic::Ordering::Acquire)
+                || crate::sim::mutated(crate::sim::Mutation::SpillUnprobed));
+        let mut spill_present = known_spill;
+        let mut packed: BTreeMap<u64, Vec<u8>> = BTreeMap::new();
         let mut found_snap = false;
         let mut head_row: Option<Row> = None;
         let mut expected_seq = 0_u64;
@@ -1012,14 +1088,18 @@ impl<H: Sql + ?Sized> SqlGates<H> {
         let mut gate_error: Option<StoreError> = None;
         let mut orphaned = false;
         {
-            let queries = [
+            let mut queries = vec![
                 SqlQuery {
                     sql: sql.template,
                     params: vec![SqlParam::Bytes(&start)],
                 },
                 self.head_query(session),
                 SqlQuery {
-                    sql: sql.live_if_no_snap,
+                    sql: if wants_chunks {
+                        sql.live_if_no_snap_chunks
+                    } else {
+                        sql.live_if_no_snap
+                    },
                     params: vec![
                         SqlParam::Int(key),
                         SqlParam::Int(SPAN),
@@ -1027,6 +1107,23 @@ impl<H: Sql + ?Sized> SqlGates<H> {
                     ],
                 },
             ];
+            if wants_chunks {
+                if known_spill {
+                    queries.push(SqlQuery {
+                        sql: sql.spilled_live,
+                        params: vec![
+                            SqlParam::Int(key),
+                            SqlParam::Int(SPAN),
+                            SqlParam::Bytes(&start),
+                        ],
+                    });
+                } else {
+                    queries.push(SqlQuery {
+                        sql: SPILL_PRESENT,
+                        params: Vec::new(),
+                    });
+                }
+            }
             let mut each = |statement: usize, columns: &[Option<&[u8]>]| match statement {
                 0 => {
                     found_snap = true;
@@ -1085,8 +1182,32 @@ impl<H: Sql + ?Sized> SqlGates<H> {
                             return Err(error);
                         }
                     }
+                    if wants_chunks && columns.get(2).and_then(|c| *c).is_some() {
+                        let chunk_raw = blob(rows, columns, 2)?;
+                        if !chunk_raw.is_empty() {
+                            packed
+                                .entry(seq)
+                                .or_default()
+                                .extend_from_slice(&chunk_raw);
+                        }
+                    }
                     expected_seq = seq.saturating_add(1);
                     saw_gates = true;
+                    Ok(())
+                }
+                3 if wants_chunks => {
+                    if !known_spill {
+                        spill_present = int(columns, 0)? > 0;
+                        return Ok(());
+                    }
+                    if found_snap || gate_error.is_some() || orphaned {
+                        return Ok(());
+                    }
+                    let seq = unsigned(int(columns, 0)?);
+                    packed
+                        .entry(seq)
+                        .or_default()
+                        .extend_from_slice(&blob(rows, columns, 1)?);
                     Ok(())
                 }
                 _ => Ok(()),
@@ -1171,6 +1292,44 @@ impl<H: Sql + ?Sized> SqlGates<H> {
                 expected_seq.saturating_sub(1),
                 head.last
             )));
+        }
+        if wants_chunks {
+            if spill_present && !known_spill {
+                self.spill.store(true, std::sync::atomic::Ordering::Release);
+                let spilled = SqlQuery {
+                    sql: sql.spilled_live,
+                    params: vec![
+                        SqlParam::Int(key),
+                        SqlParam::Int(SPAN),
+                        SqlParam::Bytes(&start),
+                    ],
+                };
+                let mut spilled_rows = |_: usize, columns: &[Option<&[u8]>]| {
+                    let seq = unsigned(int(columns, 0)?);
+                    packed
+                        .entry(seq)
+                        .or_default()
+                        .extend_from_slice(&blob(rows, columns, 1)?);
+                    Ok(())
+                };
+                self.batch(
+                    SqlAccess::Read,
+                    "mws_open_live_spill",
+                    std::slice::from_ref(&spilled),
+                    &mut spilled_rows,
+                )
+                .await?;
+            }
+            if !packed.is_empty() {
+                for (seq, chunks) in decode_packed_chunks(packed, true)? {
+                    for (ord, (hash, body)) in chunks.into_iter().enumerate() {
+                        let Ok(ord) = u32::try_from(ord) else {
+                            break;
+                        };
+                        live_sink.chunk_owned(ChunkKey { seq, ord, hash }, body)?;
+                    }
+                }
+            }
         }
         Ok(OpenedLive::Live(head, tip.check))
     }
@@ -1647,24 +1806,30 @@ impl<H: Sql + ?Sized> SqlGates<H> {
             )
             .await?;
         }
-        let mut gates: BTreeMap<u64, GateChunks<'_>> = BTreeMap::new();
-        for (seq, bytes) in &packed {
-            gates.insert(
-                *seq,
-                unpack_chunks(bytes)
-                    .and_then(GateChunks::open)
-                    .map_err(|error| invalid(error.to_string()))?,
-            );
+        let mut gates = decode_packed_chunks(packed, false)?;
+        let mut counts: std::collections::HashMap<(u64, u32), usize> =
+            std::collections::HashMap::with_capacity(keys.len());
+        for chunk in keys {
+            *counts.entry((chunk.seq, chunk.ord)).or_default() += 1;
         }
         for chunk in keys {
             let (hash, body) = gates
-                .get(&chunk.seq)
-                .and_then(|gate| gate.get(usize::try_from(chunk.ord).ok()?))
+                .get_mut(&chunk.seq)
+                .and_then(|gate| gate.get_mut(usize::try_from(chunk.ord).ok()?))
                 .ok_or_else(|| StoreError::NotCommitted("a chunk row is missing".to_owned()))?;
-            if hash != chunk.hash {
+            if *hash != chunk.hash {
                 return Err(invalid("a chunk row holds another hash"));
             }
-            sink.chunk(*chunk, body)?;
+            let remaining = counts
+                .get_mut(&(chunk.seq, chunk.ord))
+                .expect("chunk key counted");
+            if *remaining == 1 {
+                *remaining = 0;
+                sink.chunk_owned(*chunk, std::mem::take(body))?;
+            } else {
+                *remaining -= 1;
+                sink.chunk(*chunk, body)?;
+            }
         }
         Ok(())
     }

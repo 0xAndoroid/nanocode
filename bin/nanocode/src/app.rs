@@ -8,8 +8,7 @@ use std::{
 use nanocode::{
     AgentStatus, ExecutionPolicyDisposition, ExecutorSelection, ModelSelection, PromptRequest,
     PromptRoute, Runner, RunnerEvent, RunnerInfo, RunnerProtocol, RunnerServer, RunnerServerConfig,
-    RunnerStatus, ScopedAgentUpdate, ServiceTier, SessionCheckpoint, Thinking, TurnControl,
-    TurnResult,
+    RunnerStatus, ScopedAgentUpdate, ServiceTier, Thinking, TurnControl, TurnResult,
     agent::{
         Agent, AgentEvents,
         events::{AgentEvent, AgentEventKind, SharedTextDelta, TextDeltaRef, TimedAgentEvent},

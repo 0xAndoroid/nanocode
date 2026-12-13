@@ -21,7 +21,7 @@ the gate log as its turn intake), created and reopened twice on both stores, and
 nanocode_sys::alloc::Heap as nanocode's binaries do.
 Each run executes under valgrind's callgrind; every function that executed is kept, hottest first. Names are stored
 with their per-build hashes (v0 crate disambiguators and back-references, legacy hash suffixes, .llvm.N suffixes)
-replaced by '*', so the same order matches the functions in any binary built from this source: the CLI, nc-lite, or
+replaced by '*', so the same order matches the functions in any binary built from this source: the CLI or
 an outside driver built with the same profile.
 """
 import collections
@@ -245,7 +245,7 @@ def canonical(name):
         try:
             walk.path()
             if walk.i < len(base):
-                # The instantiating crate: a generic instantiated in another crate (the CLI, nc-lite, an outside
+                # The instantiating crate: a generic instantiated in another crate (the CLI, an outside
                 # driver) is the same function, so it matches whichever crate instantiated it.
                 kept = len(walk.out)
                 walk.path()

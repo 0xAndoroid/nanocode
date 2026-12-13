@@ -41,7 +41,9 @@ pub fn moved_after(metadata: &RawValue) -> Option<u64> {
         moved: bool,
     }
     let moved = serde_json::from_str::<Moved>(metadata.get()).ok()?;
-    moved.moved.then_some(moved.accepted_after_model_call_index?)
+    moved
+        .moved
+        .then_some(moved.accepted_after_model_call_index?)
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -528,6 +530,10 @@ pub trait DurableFold: Default + Serialize + DeserializeOwned {
         let bytes = packed.read_vec(packed.remaining())?;
         Self::unpack(seq, &bytes)
     }
+
+    fn prepare_replay(&mut self, _facts: &[(u64, StoredFact)]) {}
+
+    fn finish_replay(&mut self) {}
 }
 
 pub trait FactSink {
@@ -1141,16 +1147,31 @@ impl<F: DurableFold> Folded<F> {
         blob: impl Fn(&Digest) -> Result<&'b RawValue, FoldError>,
     ) -> Result<(Self, Start), FoldError> {
         let (mut folded, mut start) = Self::start(snapshot)?;
-        for (seq, fact) in facts {
-            if seq <= folded.seq && matches!(start, Start::Snapshot { .. }) {
-                continue;
+        let facts: Vec<(u64, StoredFact)> = facts.into_iter().collect();
+        folded.state.prepare_replay(&facts);
+        let outcome = (|| {
+            for (seq, fact) in &facts {
+                if *seq <= folded.seq && matches!(start, Start::Snapshot { .. }) {
+                    continue;
+                }
+                folded.replay(*seq, fact, &blob)?;
+                if start == Start::Empty {
+                    start = Start::Replayed { stale: None };
+                }
             }
-            folded.replay(seq, &fact, &blob)?;
-            if start == Start::Empty {
-                start = Start::Replayed { stale: None };
-            }
-        }
+            Ok(())
+        })();
+        folded.state.finish_replay();
+        outcome?;
         Ok((folded, start))
+    }
+
+    pub(crate) fn prepare_replay(&mut self, facts: &[(u64, StoredFact)]) {
+        self.state.prepare_replay(facts);
+    }
+
+    pub(crate) fn finish_replay(&mut self) {
+        self.state.finish_replay();
     }
 
     fn start(snapshot: Option<Snapshot>) -> Result<(Self, Start), FoldError> {

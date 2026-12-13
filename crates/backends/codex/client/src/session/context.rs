@@ -980,7 +980,7 @@ fn truncate_tool_output(item: &mut ResponseItem, token_limit: usize) -> bool {
             let truncated = compaction::truncate_middle_with_token_budget(text, token_limit);
             let changed = *truncated != **text;
             if changed {
-                *text = truncated.into_boxed_str();
+                *text = std::sync::Arc::from(truncated);
             }
             changed
         }

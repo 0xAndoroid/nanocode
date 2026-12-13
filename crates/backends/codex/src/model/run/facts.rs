@@ -430,7 +430,7 @@ pub(super) async fn fact_result(
             )
             .and_then(|truncated| match truncated {
                 crate::client::FunctionOutputBody::Text(text) => Some(
-                    nanocode_code_mode::contract::ToolOutputBody::Text(text.into()),
+                    nanocode_code_mode::contract::ToolOutputBody::Text(text.as_ref().into()),
                 ),
                 crate::client::FunctionOutputBody::Content(_) => None,
             })

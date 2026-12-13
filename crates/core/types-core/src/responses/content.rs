@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::{collections::HashMap, sync::Arc};
 
 use serde::{Deserialize, Serialize};
 
@@ -259,7 +259,7 @@ pub enum ReasoningContent {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(untagged)]
 pub enum FunctionOutputBody {
-    Text(Box<str>),
+    Text(Arc<str>),
 
     Content(Vec<FunctionOutputContent>),
 }

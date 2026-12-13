@@ -2,7 +2,9 @@ use std::{any::Any, collections::HashSet, fmt, future::Future, pin::Pin, sync::A
 
 use nanocode_sync::Swap;
 
-use nanocode_agent_core::{HarnessFamily, SessionCheckpoint, Thinking, session::TranscriptItem};
+use nanocode_agent_core::{
+    HarnessFamily, ServiceTier, SessionCheckpoint, Thinking, session::TranscriptItem,
+};
 use serde_json::Value;
 
 use crate::{EncodedPayload, Error, PayloadReader, Result, SessionRecord};
@@ -326,6 +328,10 @@ pub trait CheckpointFormat: Send + Sync {
             .thinking())
     }
 
+    fn service_tier(&self, _checkpoint: &Value) -> Result<Option<ServiceTier>> {
+        Ok(None)
+    }
+
     fn transcript(&self, checkpoint: &Value, turns: &[AdmittedTurn<'_>]) -> Vec<TranscriptItem>;
 
     fn seed_facts(
@@ -354,6 +360,14 @@ pub trait CheckpointFormat: Send + Sync {
         _head: &Value,
         _hydrated: &Hydrated,
     ) -> Option<Result<Thinking>> {
+        None
+    }
+
+    fn service_tier_typed(
+        &self,
+        _head: &Value,
+        _hydrated: &Hydrated,
+    ) -> Option<Result<Option<ServiceTier>>> {
         None
     }
 

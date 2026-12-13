@@ -113,7 +113,6 @@ members = [
     "crates/tui",
     "bin/nanocode",
     "bin/cua-driver",
-    "bin/nc-lite",
     "bin/nc-board",
     "bin/nc-build",
     "crates/runtime/build-opt",
@@ -781,10 +780,6 @@ opt-level = 3
 
 [profile.dist.package.serde_core]
 opt-level = 3
-
-[profile.lite]
-inherits = "dist"
-opt-level = "z"
 
 [profile.profiling]
 inherits = "release"

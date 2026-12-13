@@ -397,7 +397,7 @@ pub(in crate::model) fn custom_tool_notification(call_id: String, text: String) 
     ResponseItem::custom_tool_output(
         call_id,
         Some("exec".to_owned()),
-        FunctionOutputBody::Text(text.into_boxed_str()),
+        FunctionOutputBody::Text(std::sync::Arc::from(text)),
     )
 }
 
@@ -416,9 +416,9 @@ pub(crate) fn tool_search_output(call_id: String, tools: Vec<Value>) -> Response
     }
 }
 
-fn function_output(output: ToolOutputBody) -> FunctionOutputBody {
+pub(crate) fn function_output(output: ToolOutputBody) -> FunctionOutputBody {
     match output {
-        ToolOutputBody::Text(text) => FunctionOutputBody::Text(text.into_boxed_str()),
+        ToolOutputBody::Text(text) => FunctionOutputBody::Text(std::sync::Arc::from(text)),
         ToolOutputBody::Content(content) => FunctionOutputBody::Content(
             content
                 .into_iter()

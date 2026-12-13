@@ -13,7 +13,7 @@ pub(super) fn open_session<'a>(
             .store
             .as_ref()
             .ok_or("resume requires durability; remove --ephemeral")?;
-        let stored = nanocode_trace::Instrument::instrument(
+        let mut stored = nanocode_trace::Instrument::instrument(
             store.load(session_id),
             nanocode_trace::info_span!(target: "nanocode", "nc.session.load", session.id = session_id),
         )
@@ -27,18 +27,14 @@ pub(super) fn open_session<'a>(
             )
             .into());
         }
-        let checkpoint = stored.session_checkpoint()?;
-        let checkpoint_thinking = checkpoint.as_ref().map(SessionCheckpoint::thinking);
-        let recorded_tier = checkpoint
-            .as_ref()
-            .and_then(SessionCheckpoint::service_tier)
-            .or_else(|| {
-                stored
-                    .summary
-                    .record
-                    .initial
-                    .map(|initial| initial.service_tier)
-            });
+        let checkpoint_thinking = stored.checkpoint_thinking()?;
+        let recorded_tier = stored.checkpoint_service_tier()?.or_else(|| {
+            stored
+                .summary
+                .record
+                .initial
+                .map(|initial| initial.service_tier)
+        });
         let opened_thinking = checkpoint_thinking.unwrap_or_else(|| model.default_thinking());
         let thinking = thinking_override
             .or(checkpoint_thinking)
@@ -60,8 +56,9 @@ pub(super) fn open_session<'a>(
             .filter(|turn| turn.status != nanocode::durability::TurnStatus::Pending)
             .filter_map(|turn| turn.preview.clone())
             .collect();
+        let history = stored.take_transcript()?;
         let (agent, events) = nanocode_trace::Instrument::instrument(
-            host.open(store, &stored),
+            host.open(store, stored),
             nanocode_trace::info_span!(target: "nanocode", "nc.session.restore", session.id = session_id),
         )
         .await?;
@@ -89,7 +86,7 @@ pub(super) fn open_session<'a>(
             route,
             thinking,
             tier,
-            history: Some(stored.into_transcript()?),
+            history: Some(history),
             reset_transcript: true,
             pending,
             prompts,
