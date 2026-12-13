@@ -154,10 +154,7 @@ const PRUNE: Dialects = [
     "DELETE FROM nanocode_plog WHERE part = CAST(?1 AS INTEGER) AND scope = ?2 AND seq < MIN(CAST(?3 AS INTEGER), COALESCE((SELECT MAX(seq) FROM nanocode_plog WHERE part = CAST(?1 AS INTEGER) AND scope = ?2 AND snap), 0)) AND pos <= COALESCE((SELECT MIN(pos) FROM nanocode_log_cursor WHERE part = CAST(?1 AS INTEGER)), 9223372036854775807) AND EXISTS (SELECT 1 FROM nanocode_log_fence f WHERE f.part = CAST(?1 AS INTEGER) AND (CAST(?4 AS INTEGER) < 0 OR (f.holder IS NOT NULL AND f.epoch = CAST(?4 AS INTEGER)))) RETURNING 1",
     "DELETE FROM nanocode_plog WHERE part = CAST($1::text AS INTEGER) AND scope = $2::text AND seq < LEAST(CAST($3::text AS BIGINT), COALESCE((SELECT max(seq) FROM nanocode_plog WHERE part = CAST($1::text AS INTEGER) AND scope = $2::text AND snap), 0)) AND pos <= COALESCE((SELECT min(pos) FROM nanocode_log_cursor WHERE part = CAST($1::text AS INTEGER)), 9223372036854775807) AND EXISTS (SELECT 1 FROM nanocode_log_fence f WHERE f.part = CAST($1::text AS INTEGER) AND (CAST($4::text AS BIGINT) < 0 OR (f.holder IS NOT NULL AND f.epoch = CAST($4::text AS BIGINT)))) RETURNING 1",
 ];
-const EXTEND: Dialects = [
-    "UPDATE nanocode_plog SET seq = CAST(?4 AS INTEGER), pos = (SELECT COALESCE(MAX(pos), 0) + 1 FROM nanocode_plog WHERE part = CAST(?1 AS INTEGER)), body = substr(CAST(body AS BLOB), 1, length(CAST(body AS BLOB)) - CAST(?5 AS INTEGER)) || ?6 WHERE part = CAST(?1 AS INTEGER) AND scope = ?2 AND seq = CAST(?3 AS INTEGER) AND (SELECT MAX(q.seq) FROM nanocode_plog q WHERE q.part = CAST(?1 AS INTEGER) AND q.scope = ?2) <= CAST(?3 AS INTEGER) AND EXISTS (SELECT 1 FROM nanocode_log_fence f WHERE f.part = CAST(?1 AS INTEGER) AND (CAST(?7 AS INTEGER) < 0 OR (f.holder IS NOT NULL AND f.epoch = CAST(?7 AS INTEGER)))) RETURNING CAST(seq AS TEXT)",
-    "UPDATE nanocode_plog SET seq = CAST($4::text AS BIGINT), pos = nextval('nanocode_log_pos'), body = CASE WHEN data IS NULL THEN substr(body, 1, length(body) - CAST($5::text AS INTEGER)) || $6::text ELSE body END, data = CASE WHEN data IS NULL THEN NULL ELSE substr(data, 1, length(data) - CAST($8::text AS INTEGER)) || decode($9::text, 'base64') END WHERE part = CAST($1::text AS INTEGER) AND scope = $2::text AND seq = CAST($3::text AS BIGINT) AND (SELECT max(q.seq) FROM nanocode_plog q WHERE q.part = CAST($1::text AS INTEGER) AND q.scope = $2::text) <= CAST($3::text AS BIGINT) AND EXISTS (SELECT 1 FROM nanocode_log_fence f WHERE f.part = CAST($1::text AS INTEGER) AND (CAST($7::text AS BIGINT) < 0 OR (f.holder IS NOT NULL AND f.epoch = CAST($7::text AS BIGINT)))) RETURNING CAST(seq AS TEXT)",
-];
+const EXTEND: &str = "UPDATE nanocode_plog SET seq = CAST($4::text AS BIGINT), pos = nextval('nanocode_log_pos'), body = CASE WHEN data IS NULL THEN substr(body, 1, length(body) - CAST($5::text AS INTEGER)) || $6::text ELSE body END, data = CASE WHEN data IS NULL THEN NULL ELSE substr(data, 1, length(data) - CAST($8::text AS INTEGER)) || decode($9::text, 'base64') END WHERE part = CAST($1::text AS INTEGER) AND scope = $2::text AND seq = CAST($3::text AS BIGINT) AND (SELECT max(q.seq) FROM nanocode_plog q WHERE q.part = CAST($1::text AS INTEGER) AND q.scope = $2::text) <= CAST($3::text AS BIGINT) AND EXISTS (SELECT 1 FROM nanocode_log_fence f WHERE f.part = CAST($1::text AS INTEGER) AND (CAST($7::text AS BIGINT) < 0 OR (f.holder IS NOT NULL AND f.epoch = CAST($7::text AS BIGINT)))) RETURNING CAST(seq AS TEXT)";
 const FOLLOW: Dialects = [
     "SELECT CAST(pos AS TEXT), scope, CAST(seq AS TEXT), body FROM nanocode_plog WHERE part = CAST(?1 AS INTEGER) AND pos > CAST(?2 AS INTEGER) ORDER BY pos LIMIT CAST(?3 AS INTEGER)",
     "SELECT CAST(pos AS TEXT), scope, CAST(seq AS TEXT), CASE WHEN data IS NULL THEN body ELSE body || rtrim(translate(encode(data, 'base64'), chr(10), ''), '=') END FROM nanocode_plog WHERE part = CAST($1::text AS INTEGER) AND pos > CAST($2::text AS BIGINT) ORDER BY nanocode_plog.pos LIMIT CAST($3::text AS BIGINT)",
@@ -685,6 +682,10 @@ impl<H: Sql + Send + Sync + ?Sized> PartStore for SqlParts<H> {
         self.host.row_bytes_max()
     }
 
+    fn supports_extend(&self) -> bool {
+        self.postgres()
+    }
+
     fn migrate(&self, count: NonZeroU32) -> StoreFuture<'_, Result<(), StoreError>> {
         Box::pin(async move {
             let count = count.get().to_string();
@@ -882,17 +883,25 @@ impl<H: Sql + Send + Sync + ?Sized> PartStore for SqlParts<H> {
                 extension.seq.to_string(),
                 extension.cut.to_string(),
             );
-            let binary = self.postgres().then(|| {
-                let tail = crate::codec::tail(extension.tail)
-                    .expect("an extension's tail is one whole row's encoding");
-                (crate::codec::decoded_bytes(extension.cut).to_string(), tail)
-            });
-            let mut params = vec![&*part, scope, &row, &seq, &cut, extension.tail, &epoch_text];
-            if let Some((cut, tail)) = &binary {
-                params.extend([cut.as_str(), tail.as_str()]);
+            if !self.supports_extend() {
+                return Err(invalid("SQLite turn rows are append-only"));
             }
+            let tail = crate::codec::tail(extension.tail)
+                .expect("an extension's tail is one whole row's encoding");
+            let decoded = crate::codec::decoded_bytes(extension.cut).to_string();
+            let params = vec![
+                &*part,
+                scope,
+                &row,
+                &seq,
+                &cut,
+                extension.tail,
+                &epoch_text,
+                &decoded,
+                &tail,
+            ];
             let statements = vec![SqlStatement {
-                sql: self.pick(&EXTEND),
+                sql: EXTEND,
                 params,
             }];
             let answer = self.fenced("plog_extend", &part, epoch, statements).await?;

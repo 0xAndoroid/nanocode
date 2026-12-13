@@ -72,6 +72,10 @@ pub trait PartStore: Send + Sync {
         None
     }
 
+    fn supports_extend(&self) -> bool {
+        true
+    }
+
     /// Checks that migrate ran for count partitions at this release's format, without DDL.
     fn prepare(&self, count: NonZeroU32) -> StoreFuture<'_, Result<(), StoreError>>;
 
@@ -1072,6 +1076,9 @@ impl<S: PartStore + ?Sized> LogHost for PartedLog<S> {
         scope: &'a str,
         extension: Extension<'a>,
     ) -> Option<StoreFuture<'a, Result<(), StoreError>>> {
+        if !self.store.supports_extend() {
+            return None;
+        }
         Some(Box::pin(async move {
             let part = self.partition(scope);
             let epoch = self.epoch(part)?;

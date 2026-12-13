@@ -105,11 +105,14 @@ pub const CELLS_FAMILY: &str = "gatelog_cells";
 pub const CELLS_INLINE_VERSION: u8 = 1;
 
 /// Format 2 keeps them in a row of their own, written only when they change.
-pub const CELLS_VERSION: u8 = 2;
+pub const CELLS_SLOT_VERSION: u8 = 2;
 
-const CELLS_RELEASES: [(u8, Option<&str>); 2] = [
+pub const CELLS_VERSION: u8 = 3;
+
+const CELLS_RELEASES: [(u8, Option<&str>); 3] = [
     (CELLS_INLINE_VERSION, Some("build-5716e5d")),
-    (CELLS_VERSION, Some("build-37c503f")),
+    (CELLS_SLOT_VERSION, Some("build-37c503f")),
+    (CELLS_VERSION, None),
 ];
 
 const LOG_RELEASES: [(u8, Option<&str>); 1] = [(LOG_VERSION, Some("build-8afb98b"))];
