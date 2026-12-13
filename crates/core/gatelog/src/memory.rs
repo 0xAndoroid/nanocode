@@ -514,6 +514,24 @@ impl GateStore for MemoryGates {
         })
     }
 
+    fn put_cells_many<'a>(
+        &'a self,
+        entries: &'a [(&'a Session, &'a [u8])],
+    ) -> StoreFuture<'a, Result<(), StoreError>> {
+        Box::pin(async move {
+            if !entries.is_empty() {
+                self.memory.update(|memory| {
+                    for (session, body) in entries {
+                        memory
+                            .cells
+                            .insert(session.id().to_owned(), Arc::from(*body));
+                    }
+                });
+            }
+            Ok(())
+        })
+    }
+
     fn cells<'a>(
         &'a self,
         session: &'a Session,
