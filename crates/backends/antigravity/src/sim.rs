@@ -68,6 +68,8 @@ pub enum Mutation {
     SessionPathsBeforeInstructions,
     ClearingSkipped,
     CompactionAdvancesOnResume,
+    OverflowCompactionSkipped,
+    CompactionOverflowNotRecovered,
     CodeModeReminded,
     CancelAdmissionSkipsAttempt,
     ResumeRebuildsPrefix,

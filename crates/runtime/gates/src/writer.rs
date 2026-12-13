@@ -114,7 +114,8 @@ pub struct GateSession {
     viewed: Option<Viewed>,
     uploads: Vec<(Hash, Vec<u8>)>,
     prefetched: Vec<(Hash, Vec<u8>)>,
-    prefetched_chunks: Vec<(ChunkKey, Vec<u8>)>,
+    pub(crate) prefetched_chunks: Vec<(ChunkKey, Vec<u8>)>,
+    pub(crate) decoded_chunks: std::collections::HashMap<Hash, Vec<u8>>,
     pub(crate) held: Option<crate::kept::Kept>,
     pub(crate) held_verified: bool,
     pub(crate) held_entries: (usize, usize),
@@ -162,7 +163,7 @@ impl GateSession {
         session: Session,
         policy: Policy,
     ) -> Result<Self, GatesError> {
-        Ok(Self::open_inner(store, session, policy, false)
+        Ok(Self::open_inner(store, session, policy, false, false)
             .await?
             .expect("open_inner with absent_none=false always returns Some"))
     }
@@ -172,7 +173,7 @@ impl GateSession {
         session: Session,
         policy: Policy,
     ) -> Result<Option<Self>, GatesError> {
-        Self::open_inner(store, session, policy, true).await
+        Self::open_inner(store, session, policy, true, true).await
     }
 
     pub(crate) fn fresh(store: Arc<dyn GateStore>, session: Session, policy: Policy) -> Self {
@@ -187,8 +188,13 @@ impl GateSession {
         session: Session,
         policy: Policy,
         absent_none: bool,
+        prefetch_chunks: bool,
     ) -> Result<Option<Self>, GatesError> {
-        let mut resume = Resume::new(session.key());
+        let mut resume = if prefetch_chunks {
+            Resume::with_chunks(session.key())
+        } else {
+            Resume::new(session.key())
+        };
         let opened = if store.reads_snapshots() {
             match crate::kept::open_snapshot_or_live(&*store, &session, &mut resume).await {
                 Ok(opened) => Some(opened),
@@ -218,7 +224,10 @@ impl GateSession {
                 }
             }
         } else {
-            match store.open_live(&session, &mut NoopSnapshotSink, &mut resume).await {
+            match store
+                .open_live(&session, &mut NoopSnapshotSink, &mut resume)
+                .await
+            {
                 Ok(nanocode_gatelog::OpenedLive::Absent) => {
                     Some(crate::kept::OpenedSnapshotOrLive::Absent)
                 }
@@ -431,6 +440,7 @@ impl GateSession {
             uploads: Vec::new(),
             prefetched,
             prefetched_chunks,
+            decoded_chunks: std::collections::HashMap::new(),
             held: None,
             held_verified: false,
             held_entries: (0, 0),
@@ -521,14 +531,7 @@ impl GateSession {
             stored.last,
             "a partially replayed live context ends at the tip"
         );
-        Some((
-            kept,
-            covers,
-            tail.live,
-            tail.templates,
-            tail.chunks,
-            chunks,
-        ))
+        Some((kept, covers, tail.live, tail.templates, tail.chunks, chunks))
     }
 
     #[must_use]
@@ -1032,9 +1035,33 @@ impl GateSession {
             .map(|(_, body)| body.as_slice())
     }
 
+    pub(crate) fn into_preloaded(self) -> Option<crate::open::Preloaded> {
+        let live = match self.lane {
+            Lane::Reading(writer) => writer.into_parts().1,
+            _ => return None,
+        };
+        Some(crate::open::Preloaded {
+            resumable: Resumable {
+                live,
+                templates: self.prefetched,
+                chunks: self.prefetched_chunks,
+                held: self.held,
+                held_verified: self.held_verified,
+                held_entries: self.held_entries,
+                turns: self.turns,
+                snapshot_chunks: self.chunks,
+                checkpoint_seq: self.checkpoint_seq,
+                snapshot_absent_at: self.snapshot_absent_at,
+                last_check: self.last_check,
+            },
+            decoded_chunks: self.decoded_chunks,
+        })
+    }
+
     pub(crate) fn prefetched_done(&mut self) {
         self.prefetched = Vec::new();
         self.prefetched_chunks = Vec::new();
+        self.decoded_chunks = std::collections::HashMap::new();
     }
 
     pub fn value(&mut self, what: ValueKind, bytes: Vec<u8>) -> Result<(), GatesError> {
@@ -1468,6 +1495,11 @@ struct Prefetching(Vec<(ChunkKey, Vec<u8>)>);
 impl ChunkSink for Prefetching {
     fn chunk(&mut self, key: ChunkKey, body: &[u8]) -> Result<(), StoreError> {
         self.0.push((key, body.to_vec()));
+        Ok(())
+    }
+
+    fn chunk_owned(&mut self, key: ChunkKey, body: Vec<u8>) -> Result<(), StoreError> {
+        self.0.push((key, body));
         Ok(())
     }
 }

@@ -25,6 +25,53 @@ pub enum Opening {
     },
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FactToolOutcome {
+    Completed,
+    Failed,
+    Unknown,
+}
+
+#[derive(Clone, Debug)]
+pub enum FactTranscriptItem {
+    User(String),
+    Reasoning(String),
+    Assistant(String),
+    Tool {
+        call_id: String,
+        name: String,
+        arguments: String,
+        parent_call_id: Option<String>,
+    },
+    ToolResult {
+        call_id: String,
+        output: String,
+        outcome: FactToolOutcome,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FactTurnStatus {
+    Completed,
+    Failed,
+    Cancelled,
+    Pending,
+}
+
+#[derive(Clone, Debug)]
+pub struct FactTurn {
+    pub id: String,
+    pub preview: Option<String>,
+    pub status: FactTurnStatus,
+    pub input: serde_json::Value,
+}
+
+#[derive(Clone, Debug)]
+pub struct FactHistory {
+    pub transcript: Vec<FactTranscriptItem>,
+    pub turns: Vec<FactTurn>,
+}
+
 pub type Append = Box<dyn FnOnce(Replay, &mut dyn FactSink) -> Result<u64, FoldError> + Send>;
 
 pub trait FactLogs: Send + Sync {
@@ -42,6 +89,13 @@ pub trait FactLogs: Send + Sync {
         &self,
         _state: String,
     ) -> StoreFuture<'_, Result<Option<serde_json::Value>, StoreError>> {
+        Box::pin(async { Ok(None) })
+    }
+
+    fn typed_history(
+        &self,
+        _state: String,
+    ) -> StoreFuture<'_, Result<Option<FactHistory>, StoreError>> {
         Box::pin(async { Ok(None) })
     }
 
@@ -249,9 +303,15 @@ fn caught_up<F: DurableFold>(
             .map(|json| &**json)
             .ok_or(FoldError::MissingBlob { digest: *digest })
     };
-    for (seq, fact) in &facts {
-        folded.replay(*seq, fact, &blob)?;
-    }
+    folded.prepare_replay(&facts);
+    let outcome = (|| {
+        for (seq, fact) in &facts {
+            folded.replay(*seq, fact, &blob)?;
+        }
+        Ok(())
+    })();
+    folded.finish_replay();
+    outcome?;
     Ok(folded)
 }
 

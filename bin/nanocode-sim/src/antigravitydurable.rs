@@ -1,6 +1,7 @@
 mod cancel;
 mod clearing;
 mod close;
+mod compact_overflow;
 mod compact_resume;
 mod defaults;
 mod delegation;
@@ -120,6 +121,8 @@ pub enum AntigravityMutation {
     SessionPathsBeforeInstructions,
     ClearingSkipped,
     CompactionAdvancesOnResume,
+    OverflowCompactionSkipped,
+    CompactionOverflowNotRecovered,
     CodeModeReminded,
     CancelAdmissionSkipsAttempt,
     RetryHintKept,
@@ -128,7 +131,7 @@ pub enum AntigravityMutation {
 }
 
 impl AntigravityMutation {
-    const ALL: [Self; 57] = [
+    const ALL: [Self; 59] = [
         Self::None,
         Self::MovedForgetsResults,
         Self::ReplayReruns,
@@ -181,6 +184,8 @@ impl AntigravityMutation {
         Self::SessionPathsBeforeInstructions,
         Self::ClearingSkipped,
         Self::CompactionAdvancesOnResume,
+        Self::OverflowCompactionSkipped,
+        Self::CompactionOverflowNotRecovered,
         Self::CodeModeReminded,
         Self::CancelAdmissionSkipsAttempt,
         Self::RetryHintKept,
@@ -248,6 +253,8 @@ impl AntigravityMutation {
             Self::SessionPathsBeforeInstructions => "antigravity_session_paths_before_instructions",
             Self::ClearingSkipped => "antigravity_clearing_skipped",
             Self::CompactionAdvancesOnResume => "antigravity_compaction_advances_on_resume",
+            Self::OverflowCompactionSkipped => "antigravity_overflow_compaction_skipped",
+            Self::CompactionOverflowNotRecovered => "antigravity_compaction_overflow_not_recovered",
             Self::CodeModeReminded => "antigravity_code_mode_reminded",
             Self::CancelAdmissionSkipsAttempt => "antigravity_cancel_admission_skips_attempt",
             Self::RetryHintKept => "antigravity_retry_hint_kept",
@@ -296,6 +303,8 @@ impl AntigravityMutation {
             Self::SessionPathsBeforeInstructions => Production::SessionPathsBeforeInstructions,
             Self::ClearingSkipped => Production::ClearingSkipped,
             Self::CompactionAdvancesOnResume => Production::CompactionAdvancesOnResume,
+            Self::OverflowCompactionSkipped => Production::OverflowCompactionSkipped,
+            Self::CompactionOverflowNotRecovered => Production::CompactionOverflowNotRecovered,
             Self::CodeModeReminded => Production::CodeModeReminded,
             Self::CancelAdmissionSkipsAttempt => Production::CancelAdmissionSkipsAttempt,
             Self::NeonAliasUnresolved
@@ -401,6 +410,8 @@ impl AntigravityMutation {
             | Self::SessionPathsBeforeInstructions
             | Self::ClearingSkipped
             | Self::CompactionAdvancesOnResume
+            | Self::OverflowCompactionSkipped
+            | Self::CompactionOverflowNotRecovered
             | Self::CodeModeReminded
             | Self::CancelAdmissionSkipsAttempt
             | Self::RetryHintKept
@@ -1525,6 +1536,12 @@ fn simulate(seed: u64, mutation: AntigravityMutation) -> Outcome {
     let (calls, errors) = compact_resume::simulate(seed);
     stats.cases += 1;
     stats.epochs += 2;
+    stats.model_calls += calls;
+    digest = fnv(digest, &calls.to_le_bytes());
+    wrong.extend(errors);
+    let (calls, errors) = compact_overflow::simulate(seed);
+    stats.cases += 3;
+    stats.epochs += 3;
     stats.model_calls += calls;
     digest = fnv(digest, &calls.to_le_bytes());
     wrong.extend(errors);

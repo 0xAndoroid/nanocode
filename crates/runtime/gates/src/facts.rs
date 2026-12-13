@@ -1591,7 +1591,7 @@ impl GateSession {
         );
         let mut made = Vec::new();
         for index in start..released.entries {
-            self.walked(&mut walk, index, false, extract, tools, &mut made)
+            self.walked(&mut walk, index, false, extract, tools, None, &mut made)
                 .await?;
             if drained(&mut made, &walk, visit).is_break() {
                 return Ok(ControlFlow::Break(()));
@@ -1867,6 +1867,7 @@ pub struct GateFactLog {
     pins: bool,
     acked: Atom<HashSet<String>>,
     running: Atom<HashSet<String>>,
+    preloaded: nanocode_sync::Slot<crate::open::Preloaded>,
 }
 
 impl GateFactLog {
@@ -1912,6 +1913,7 @@ impl GateFactLog {
             pins: false,
             acked: Atom::new(HashSet::new()),
             running: Atom::new(HashSet::new()),
+            preloaded: nanocode_sync::Slot::new(None),
         }
     }
 
@@ -1978,13 +1980,16 @@ impl GateFactLog {
         self.absent_at_replay.store(false, Ordering::Release);
         self.task
             .get_or_try_init(|| async {
-                let task = GateTask::open(
+                let mut opened = GateSession::open(
                     Arc::clone(&self.config.store) as Arc<dyn GateStore>,
                     self.session.clone(),
                     self.config.policy,
-                    self.config.workspace.clone(),
                 )
                 .await?;
+                if let Some(pre) = self.preloaded.take() {
+                    opened.decoded_chunks = pre.decoded_chunks;
+                }
+                let task = GateTask::from_session(opened, self.config.workspace.clone())?;
                 task.tool_uses(self.extract()).await?;
                 Ok(task)
             })
@@ -2115,44 +2120,85 @@ impl GateFactLog {
         reader: &Frontier,
         wanted: Option<(&str, u32)>,
     ) -> Result<(Replay, u64), StoreError> {
+        let preloaded = self.preloaded.take();
         let task = if self.task.get().is_none()
             && !crate::sim::mutated(crate::sim::Mutation::ReplayedUntipped)
         {
-            match crate::writer::GateSession::open_if_present(
-                self.config.store.clone(),
-                self.session.clone(),
-                self.config.policy,
-            )
-            .await
-            .map_err(stored)?
-            {
-                None if self.task.get().is_none() => {
-                    self.absent_at_replay.store(true, Ordering::Release);
-                    reader.store(0, Ordering::Release);
-                    self.last.store(0, Ordering::Release);
-                    return Ok((
-                        Replay {
-                            snapshot: None,
-                            facts: Vec::new(),
-                            blobs: BTreeMap::new(),
-                        },
-                        0,
-                    ));
+            let mut reusable_preloaded = None;
+            let mut reusable_decoded = None;
+            if let Some(pre) = preloaded {
+                let expected = pre.resumable.live.head();
+                if !crate::sim::mutated(crate::sim::Mutation::ResumableReread)
+                    && self
+                        .config
+                        .store
+                        .tip(&self.session)
+                        .await?
+                        .is_some_and(|tip| tip.head == expected)
+                {
+                    reusable_preloaded = Some(pre);
+                } else {
+                    reusable_decoded = Some(pre.decoded_chunks);
                 }
-                Some(opened) => {
-                    let workspace = self.config.workspace.clone();
-                    let mut slot = Some(opened);
-                    self.task
-                        .get_or_try_init(|| async {
-                            let session = slot.take().expect("open_if_present session once");
-                            let task = GateTask::from_session(session, workspace)?;
-                            task.tool_uses(self.extract()).await?;
-                            Ok(task)
-                        })
-                        .await
-                        .map_err(stored)?
+            }
+            if let Some(pre) = reusable_preloaded {
+                let workspace = self.config.workspace.clone();
+                let mut slot = Some(pre);
+                self.task
+                    .get_or_try_init(|| async {
+                        let pre = slot.take().expect("preloaded session once");
+                        let mut session = GateSession::open_resumable(
+                            Arc::clone(&self.config.store) as Arc<dyn GateStore>,
+                            self.session.clone(),
+                            self.config.policy,
+                            pre.resumable,
+                        )
+                        .await?;
+                        session.decoded_chunks = pre.decoded_chunks;
+                        GateTask::from_session(session, workspace)
+                    })
+                    .await
+                    .map_err(stored)?
+            } else {
+                match crate::writer::GateSession::open_if_present(
+                    self.config.store.clone(),
+                    self.session.clone(),
+                    self.config.policy,
+                )
+                .await
+                .map_err(stored)?
+                {
+                    None if self.task.get().is_none() => {
+                        self.absent_at_replay.store(true, Ordering::Release);
+                        reader.store(0, Ordering::Release);
+                        self.last.store(0, Ordering::Release);
+                        return Ok((
+                            Replay {
+                                snapshot: None,
+                                facts: Vec::new(),
+                                blobs: BTreeMap::new(),
+                            },
+                            0,
+                        ));
+                    }
+                    Some(mut opened) => {
+                        if let Some(decoded) = reusable_decoded {
+                            opened.decoded_chunks = decoded;
+                        }
+                        let workspace = self.config.workspace.clone();
+                        let mut slot = Some(opened);
+                        self.task
+                            .get_or_try_init(|| async {
+                                let session = slot.take().expect("open_if_present session once");
+                                let task = GateTask::from_session(session, workspace)?;
+                                task.tool_uses(self.extract()).await?;
+                                Ok(task)
+                            })
+                            .await
+                            .map_err(stored)?
+                    }
+                    None => self.task().await.map_err(stored)?,
                 }
-                None => self.task().await.map_err(stored)?,
             }
         } else {
             self.task().await.map_err(stored)?
@@ -2597,6 +2643,26 @@ impl FactLogs for GateFacts {
             )
             .await
             .map_err(stored)
+        })
+    }
+
+    fn typed_history(
+        &self,
+        state: String,
+    ) -> StoreFuture<'_, Result<Option<nanocode_durability_core::FactHistory>, StoreError>> {
+        Box::pin(async move {
+            let (history, opened) = crate::open::history_typed(
+                Arc::clone(&self.config.store) as Arc<dyn GateStore>,
+                &Session::new(state.clone()),
+                self.config.policy,
+                &*self.config.extract,
+            )
+            .await
+            .map_err(stored)?;
+            if let Some(opened) = opened {
+                drop(self.log(&state).preloaded.put(opened));
+            }
+            Ok(history)
         })
     }
 

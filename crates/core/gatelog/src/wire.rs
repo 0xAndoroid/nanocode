@@ -1699,11 +1699,44 @@ impl<'a> GateChunks<'a> {
                 .map(|(hash, start, end)| (*hash, &plain[*start..*end])),
         }
     }
+
+    #[must_use]
+    pub fn into_owned_chunks(self) -> Vec<(Hash, Vec<u8>)> {
+        match self {
+            Self::Rows(rows) => rows
+                .into_iter()
+                .map(|(hash, body)| (hash, body.to_vec()))
+                .collect(),
+            Self::Framed { plain, chunks } => {
+                if chunks.len() == 1 && chunks[0].1 == 0 && chunks[0].2 == plain.len() {
+                    return vec![(chunks[0].0, plain)];
+                }
+                chunks
+                    .into_iter()
+                    .map(|(hash, start, end)| (hash, plain[start..end].to_vec()))
+                    .collect()
+            }
+        }
+    }
 }
 
 pub fn chunk_body(row: &ChunkRow, compressed: Option<u64>) -> Result<Vec<u8>, WireError> {
     let body = match compressed {
         None => row.body.clone(),
+        Some(id) => {
+            let dictionary = dictionary::shipped(id).ok_or(WireError::Dictionary(id))?;
+            dictionary::decompress(&row.body, dictionary, None)?
+        }
+    };
+    if *blake3(&body).as_bytes() != row.hash {
+        return Err(WireError::ChunkHash);
+    }
+    Ok(body)
+}
+
+pub fn into_chunk_body(row: ChunkRow, compressed: Option<u64>) -> Result<Vec<u8>, WireError> {
+    let body = match compressed {
+        None => row.body,
         Some(id) => {
             let dictionary = dictionary::shipped(id).ok_or(WireError::Dictionary(id))?;
             dictionary::decompress(&row.body, dictionary, None)?

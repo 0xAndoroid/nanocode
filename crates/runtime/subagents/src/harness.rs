@@ -1094,7 +1094,9 @@ impl Harness {
         )
         .await;
         if let (Some(active), Ok(Ok(finished))) = (active, &result)
-            && self.remind(active, finished.usage.clone()).await
+            && self
+                .remind(active, finished.usage.clone(), &finished.final_message)
+                .await
         {
             return;
         }
@@ -1103,12 +1105,17 @@ impl Harness {
         self.start_pending(None).await;
     }
 
-    async fn remind(&mut self, active: ActiveTurn, usage: Option<TurnUsage>) -> bool {
+    async fn remind(
+        &mut self,
+        active: ActiveTurn,
+        usage: Option<TurnUsage>,
+        final_message: &str,
+    ) -> bool {
         let (Some(registry), Some(agent)) = (self.registry.upgrade(), self.agent.as_ref()) else {
             return false;
         };
         let Some(revision) = registry
-            .remind_resumed_turn(&self.root_session_id, self.id, usage)
+            .remind_resumed_turn(&self.root_session_id, self.id, usage, final_message)
             .await
         else {
             return false;

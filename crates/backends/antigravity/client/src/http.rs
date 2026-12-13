@@ -341,6 +341,25 @@ impl ClientError {
         }
     }
 
+    pub fn is_context_overflow(&self) -> bool {
+        let Self::Status {
+            status: 400, body, ..
+        } = self
+        else {
+            return false;
+        };
+        let lower = body.to_ascii_lowercase();
+        assert!(body.is_empty() == lower.is_empty());
+        assert!(!lower.is_empty() || body.is_empty());
+        lower.contains("exceeds the maximum number of tokens")
+            || (lower.contains("input token count") && lower.contains("exceed"))
+            || lower.contains("prompt is too long")
+            || lower.contains("context_length_exceeded")
+            || lower.contains("maximum context length")
+            || lower.contains("exceeds the context window")
+            || lower.contains("exceed context limit")
+    }
+
     pub fn failure(&self) -> Failure {
         match self {
             Self::Status { status, body, .. } => classify(*status, body),

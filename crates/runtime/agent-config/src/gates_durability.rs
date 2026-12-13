@@ -436,6 +436,28 @@ impl SessionStore {
         let Some(facts) = self.slot.facts.as_ref() else {
             return Ok(None);
         };
+        if let Some(history) = facts.typed_history(id.to_owned()).await? {
+            let turns = history
+                .turns
+                .into_iter()
+                .map(|turn| StoredTurn {
+                    id: turn.id,
+                    preview: turn.preview,
+                    status: match turn.status {
+                        nanocode_durability_core::FactTurnStatus::Completed => {
+                            TurnStatus::Completed
+                        }
+                        nanocode_durability_core::FactTurnStatus::Failed => TurnStatus::Failed,
+                        nanocode_durability_core::FactTurnStatus::Cancelled => {
+                            TurnStatus::Cancelled
+                        }
+                        nanocode_durability_core::FactTurnStatus::Pending => TurnStatus::Pending,
+                    },
+                    input: turn.input,
+                })
+                .collect();
+            return Ok(Some(turns));
+        }
         let Some(mut history) = facts.history(id.to_owned()).await? else {
             return Ok(None);
         };

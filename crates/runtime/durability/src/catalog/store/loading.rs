@@ -12,7 +12,9 @@ pub(super) async fn facts_answers_after(
     let Some(facts) = this.store.facts() else {
         return Ok(None);
     };
-    Ok(facts.answers_after(id.to_owned(), request_id.to_owned()).await?)
+    Ok(facts
+        .answers_after(id.to_owned(), request_id.to_owned())
+        .await?)
 }
 
 async fn facts_history(
@@ -25,6 +27,69 @@ async fn facts_history(
     let Some(facts) = this.store.facts() else {
         return Ok(None);
     };
+    if let Some(history) = facts.typed_history(id.to_owned()).await? {
+        let items = history
+            .transcript
+            .into_iter()
+            .map(|item| match item {
+                nanocode_durability_core::FactTranscriptItem::User(text) => {
+                    TranscriptItem::User(text)
+                }
+                nanocode_durability_core::FactTranscriptItem::Reasoning(text) => {
+                    TranscriptItem::Reasoning(text)
+                }
+                nanocode_durability_core::FactTranscriptItem::Assistant(text) => {
+                    TranscriptItem::Assistant(text)
+                }
+                nanocode_durability_core::FactTranscriptItem::Tool {
+                    call_id,
+                    name,
+                    arguments,
+                    parent_call_id,
+                } => TranscriptItem::Tool {
+                    call_id,
+                    name,
+                    arguments,
+                    parent_call_id,
+                },
+                nanocode_durability_core::FactTranscriptItem::ToolResult {
+                    call_id,
+                    output,
+                    outcome,
+                } => TranscriptItem::ToolResult {
+                    call_id,
+                    output,
+                    outcome: match outcome {
+                        nanocode_durability_core::FactToolOutcome::Completed => {
+                            nanocode_agent_core::session::ToolOutcome::Completed
+                        }
+                        nanocode_durability_core::FactToolOutcome::Failed => {
+                            nanocode_agent_core::session::ToolOutcome::Failed
+                        }
+                        nanocode_durability_core::FactToolOutcome::Unknown => {
+                            nanocode_agent_core::session::ToolOutcome::Unknown
+                        }
+                    },
+                },
+            })
+            .collect();
+        let turns = history
+            .turns
+            .into_iter()
+            .map(|turn| StoredTurn {
+                id: turn.id,
+                preview: turn.preview,
+                status: match turn.status {
+                    nanocode_durability_core::FactTurnStatus::Completed => TurnStatus::Completed,
+                    nanocode_durability_core::FactTurnStatus::Failed => TurnStatus::Failed,
+                    nanocode_durability_core::FactTurnStatus::Cancelled => TurnStatus::Cancelled,
+                    nanocode_durability_core::FactTurnStatus::Pending => TurnStatus::Pending,
+                },
+                input: turn.input,
+            })
+            .collect();
+        return Ok(Some((items, turns)));
+    }
     let Some(mut history) = facts.history(id.to_owned()).await? else {
         return Ok(None);
     };

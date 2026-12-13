@@ -432,6 +432,8 @@ default_table='
 1 canary_antigravity_session_paths_before_instructions canary:8 --scenario antigravity_durable --mutation antigravity_session_paths_before_instructions
 1 canary_antigravity_clearing_skipped canary:8 --scenario antigravity_durable --mutation antigravity_clearing_skipped
 1 canary_antigravity_compaction_advances_on_resume canary:8 --scenario antigravity_durable --mutation antigravity_compaction_advances_on_resume
+1 canary_antigravity_overflow_compaction_skipped canary:8 --scenario antigravity_durable --mutation antigravity_overflow_compaction_skipped
+1 canary_antigravity_compaction_overflow_not_recovered canary:8 --scenario antigravity_durable --mutation antigravity_compaction_overflow_not_recovered
 1 canary_antigravity_code_mode_reminded canary:8 --scenario antigravity_durable --mutation antigravity_code_mode_reminded
 1 canary_antigravity_cancel_admission_skips_attempt canary:8 --scenario antigravity_durable --mutation antigravity_cancel_admission_skips_attempt
 1 canary_antigravity_retry_hint_kept canary:8 --scenario antigravity_durable --mutation antigravity_retry_hint_kept
@@ -519,6 +521,7 @@ default_table='
 1 canary_agents_wait_parks_any_cancel canary:40 --scenario agents --mutation wait_parks_any_cancel
 1 canary_agents_wait_reads_omitted_carrier canary:40 --scenario agents --mutation wait_reads_omitted_carrier
 1 canary_agents_wait_drops_unread canary:40 --scenario agents --mutation wait_drops_unread
+1 canary_agents_plain_final_message_rejected canary:8 --scenario agents --mutation plain_final_message_rejected
 1 canary_agents_code_mode_binds_post_cell canary:40 --scenario agents --mutation code_mode_binds_post_cell
 1 canary_agents_board_pool_forgets_intent canary:40 --scenario agents --subagents-board --mutation pool_forgets_intent
 4 agents_subagents_board_delayed pass --scenario agents --subagents-board-delayed

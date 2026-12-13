@@ -21,7 +21,8 @@ pub use fact::{
     Values, moved_after, pending_after, referenced,
 };
 pub use fact_log::{
-    Append, FactLog, FactLogs, Opening, Replay, commit_fact, commit_fact_with, fold_facts,
+    Append, FactHistory, FactLog, FactLogs, FactToolOutcome, FactTranscriptItem, FactTurn,
+    FactTurnStatus, Opening, Replay, commit_fact, commit_fact_with, fold_facts,
 };
 pub use migrated::Migrated;
 pub use payload::EncodedPayload;

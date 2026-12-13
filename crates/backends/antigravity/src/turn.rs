@@ -187,6 +187,7 @@ impl ModelStream<'_> {
 pub(crate) struct ModelFailure {
     message: String,
     retryable: bool,
+    overflow: bool,
 }
 
 impl std::fmt::Display for ModelFailure {
@@ -211,10 +212,29 @@ fn model_error(error: &ClientError) -> NanocodeError {
     if matches!(error, ClientError::Interrupted(_)) {
         return NanocodeError::TurnStopped;
     }
+    let overflow = error.is_context_overflow();
+    let retryable = error.retryable();
+    assert!(!(overflow && retryable));
+    assert!(!matches!(error, ClientError::Interrupted(_)));
     NanocodeError::Response(BackendError(Box::new(ModelFailure {
         message: error.to_string(),
-        retryable: error.retryable(),
+        retryable,
+        overflow,
     })))
+}
+
+fn is_context_overflow(error: &NanocodeError) -> bool {
+    let NanocodeError::Response(backend) = error else {
+        return false;
+    };
+    let overflow = backend
+        .0
+        .as_any()
+        .downcast_ref::<ModelFailure>()
+        .is_some_and(|failure| failure.overflow);
+    assert!(!overflow || !backend.0.retryable());
+    assert!(matches!(error, NanocodeError::Response(_)));
+    overflow
 }
 
 pub(crate) fn normalize(parts: Vec<Part>, skip: bool) -> Vec<Part> {
@@ -457,6 +477,19 @@ impl Inner {
         self.origin(context)
     }
 
+    fn rendered_contents(&self, state: &State) -> Arc<Vec<Content>> {
+        let profile = self.profile.get();
+        let contents = match profile.gemini {
+            true => {
+                crate::clearing::clear_contents(&state.contents, self.config.tool_result_clearing)
+            }
+            false => Arc::clone(&state.contents),
+        };
+        assert!(contents.len() == state.contents.len());
+        assert!(profile.gemini || Arc::ptr_eq(&contents, &state.contents));
+        contents
+    }
+
     pub(crate) async fn request(
         &self,
         state: &State,
@@ -467,12 +500,37 @@ impl Inner {
         events: &AgentEventPublisher,
         preempt: Option<&mut nanocode_sync::watch::Receiver<u64>>,
     ) -> Result<RequestOutcome> {
+        let contents = self.rendered_contents(state);
+        self.request_contents(
+            contents,
+            state,
+            kind,
+            max_output_tokens,
+            call,
+            output,
+            events,
+            preempt,
+        )
+        .await
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "shared wire call helper for reply, side question, and compaction retries"
+    )]
+    async fn request_contents(
+        &self,
+        contents: Arc<Vec<Content>>,
+        state: &State,
+        kind: RequestKind<'_>,
+        max_output_tokens: u32,
+        call: u64,
+        output: Output,
+        events: &AgentEventPublisher,
+        preempt: Option<&mut nanocode_sync::watch::Receiver<u64>>,
+    ) -> Result<RequestOutcome> {
         let config = &self.config;
         let profile = self.profile.get();
-        let contents = match profile.gemini {
-            true => crate::clearing::clear_contents(&state.contents, config.tool_result_clearing),
-            false => Arc::clone(&state.contents),
-        };
         let contents = crate::images::inline_contents(&config.images, contents).await?;
         let extra = match kind {
             RequestKind::Reply { .. } => None,
@@ -717,6 +775,66 @@ impl Inner {
         }
     }
 
+    async fn compact_reply(
+        &self,
+        state: &State,
+        extra: &Content,
+        events: &AgentEventPublisher,
+    ) -> Result<(Reply, u64)> {
+        let output_tokens = self.profile.get().compaction_output_tokens;
+        let output = match crate::sim::mutated(crate::sim::Mutation::CompactionStreamed) {
+            true => Output::Published,
+            false => Output::Withheld,
+        };
+        let mut contents = self.rendered_contents(state);
+        let mut call = state.calls;
+        let mut cleared_all = false;
+        loop {
+            let reply = self
+                .request_contents(
+                    Arc::clone(&contents),
+                    state,
+                    RequestKind::Extra(extra),
+                    output_tokens,
+                    call,
+                    output,
+                    events,
+                    None,
+                )
+                .await;
+            match reply {
+                Ok(RequestOutcome::Reply(reply, _timing)) => {
+                    assert!(call >= state.calls);
+                    assert!(call < u64::MAX || state.calls == u64::MAX);
+                    return Ok((reply, call.saturating_add(1)));
+                }
+                Ok(RequestOutcome::Preempted) => return Err(NanocodeError::TurnCancelled),
+                Err(error)
+                    if is_context_overflow(&error)
+                        && !crate::sim::mutated(
+                            crate::sim::Mutation::CompactionOverflowNotRecovered,
+                        ) =>
+                {
+                    if !cleared_all {
+                        cleared_all = true;
+                        if let Some(cleared) = crate::clearing::clear_all_responses(&contents) {
+                            contents = cleared;
+                            call = call.saturating_add(1);
+                            continue;
+                        }
+                    }
+                    if let Some(shorter) = crate::clearing::shrink_for_compaction(&contents) {
+                        contents = shorter;
+                        call = call.saturating_add(1);
+                        continue;
+                    }
+                    return Err(error);
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
     pub(crate) async fn compact(
         &self,
         state: &mut State,
@@ -725,25 +843,9 @@ impl Inner {
         emit(events, AgentEventKind::ModelCompactionStarted, json!({}));
         self.write_transcript(state).await;
         let extra = Content::user(vec![Part::text(prompts::COMPACTION)]);
-        let output_tokens = self.profile.get().compaction_output_tokens;
-        let output = match crate::sim::mutated(crate::sim::Mutation::CompactionStreamed) {
-            true => Output::Published,
-            false => Output::Withheld,
-        };
-        let reply = self
-            .request(
-                state,
-                RequestKind::Extra(&extra),
-                output_tokens,
-                state.calls,
-                output,
-                events,
-                None,
-            )
-            .await;
-        let reply = match reply {
-            Ok(RequestOutcome::Reply(reply, _timing)) => reply,
-            Ok(RequestOutcome::Preempted) => return Err(NanocodeError::TurnCancelled),
+        let (reply, next_calls) = match self.compact_reply(state, &extra, events).await {
+            Ok(outcome) => outcome,
+            Err(NanocodeError::TurnCancelled) => return Err(NanocodeError::TurnCancelled),
             Err(error) => {
                 emit(
                     events,
@@ -761,7 +863,7 @@ impl Inner {
             );
             return Err(error);
         }
-        state.calls = state.calls.saturating_add(1);
+        state.calls = next_calls;
         let has_tool_call = reply.parts.iter().any(|part| part.function_call.is_some());
         let summary = visible(&reply.parts);
         if has_tool_call || summary.trim().is_empty() {
@@ -1052,8 +1154,20 @@ impl Inner {
         })
     }
 
+    async fn run_compaction(&self, state: &mut State, turn: &Turn, advance: bool) -> Result<()> {
+        self.compact(state, &turn.events).await?;
+        self.fact_compacted(&turn.id, state, true).await?;
+        assert!(state.prompt_tokens == 0);
+        assert!(state.contents.len() == 1);
+        if advance || crate::sim::mutated(crate::sim::Mutation::CompactionAdvancesOnResume) {
+            self.persist(state).await?;
+        } else {
+            self.save(state);
+        }
+        Ok(())
+    }
+
     async fn rounds(&self, state: &mut State, turn: &Turn, mut recovering: bool) -> Result<()> {
-        let events = &turn.events;
         let mut resumed = recovering;
         let subagent = self.config.lineage.origin == nanocode_agent_core::Origin::Subagent;
         let releases = self.config.host_reinvokes_root && !subagent;
@@ -1072,17 +1186,22 @@ impl Inner {
             resumed = false;
             if !answered {
                 if state.prompt_tokens >= self.compaction_limit() {
-                    self.compact(state, events).await?;
-                    self.fact_compacted(&turn.id, state, true).await?;
-                    if advance
-                        || crate::sim::mutated(crate::sim::Mutation::CompactionAdvancesOnResume)
-                    {
-                        self.persist(state).await?;
-                    } else {
-                        self.save(state);
-                    }
+                    self.run_compaction(state, turn, advance).await?;
                 }
-                let outcome = self.reply(state, turn, advance).await?;
+                let outcome = match self.reply(state, turn, advance).await {
+                    Ok(outcome) => outcome,
+                    Err(error)
+                        if is_context_overflow(&error)
+                            && !state.contents.is_empty()
+                            && !crate::sim::mutated(
+                                crate::sim::Mutation::OverflowCompactionSkipped,
+                            ) =>
+                    {
+                        self.run_compaction(state, turn, false).await?;
+                        self.reply(state, turn, false).await?
+                    }
+                    Err(error) => return Err(error),
+                };
                 if crate::sim::mutated(crate::sim::Mutation::SteerBoundaryPerProcess) {
                     turn.calls.store(state.progress.calls, Ordering::SeqCst);
                 }

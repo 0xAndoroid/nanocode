@@ -416,6 +416,9 @@ impl Transcript {
             return;
         };
         for index in from.cell..self.cells.len().min(to.cell + 1) {
+            if self.joined(index) || self.hidden(index) {
+                continue;
+            }
             let rows = self.layout(index, self.last_width, &theme);
             let start = if index == from.cell { from.row } else { 0 };
             let end = if index == to.cell { to.row } else { rows.len() };
@@ -851,6 +854,9 @@ impl Transcript {
     }
 
     fn rows(&mut self, index: usize, width: u16, theme: &Theme) -> usize {
+        if self.joined(index) || self.hidden(index) {
+            return 0;
+        }
         match &self.cache[index] {
             Some(layout) if layout.key == self.key(index, width) => layout.rows,
             _ => self.layout(index, width, theme).len(),
@@ -1092,7 +1098,7 @@ impl Transcript {
         let mut visible = Vec::new();
         for (index, &lines) in (first..count).zip(layouts.iter().rev()) {
             let next = offset + lines;
-            if next > start && offset < end {
+            if lines > 0 && next > start && offset < end {
                 visible.push((index, offset));
             }
             offset = next;

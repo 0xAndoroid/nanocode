@@ -276,7 +276,7 @@ fn set_output(item: &mut ResponseItem, text: String) {
     if let ResponseItem::FunctionCallOutput { output, .. }
     | ResponseItem::CustomToolCallOutput { output, .. } = item
     {
-        *output = FunctionOutputBody::Text(text.into_boxed_str());
+        *output = FunctionOutputBody::Text(std::sync::Arc::from(text));
     }
 }
 

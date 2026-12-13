@@ -355,6 +355,7 @@ pub(super) struct ActiveTurn {
     pub(super) stage: TurnStage,
     pub(super) interrupted: bool,
     pub(super) resumed: bool,
+    pub(super) reminded: bool,
 }
 
 pub(super) enum TurnStage {
@@ -7067,6 +7068,7 @@ impl Registry {
                         stage: TurnStage::Working,
                         interrupted: false,
                         resumed: session.resume_attempts > 0,
+                        reminded: false,
                     });
                     session.last_used = last_used;
                     session.status = AgentStatus::Running;
@@ -7159,8 +7161,10 @@ impl Registry {
         root_session_id: &str,
         id: AgentId,
         usage: Option<TurnUsage>,
+        final_message: &str,
     ) -> Option<u64> {
         let root = root_session_id.to_owned();
+        let final_message = final_message.to_owned();
         self.state
             .call(move |state| {
                 let session = state.scopes.get_mut(&root)?.sessions.get_mut(&id)?;
@@ -7169,11 +7173,20 @@ impl Registry {
                 {
                     return None;
                 }
-                let turn = session
-                    .turn
-                    .as_mut()
-                    .filter(|turn| turn.resumed && matches!(turn.stage, TurnStage::Working))?;
+                if accept_final_message(
+                    &session.output_validator,
+                    &session.output_schema,
+                    &final_message,
+                )
+                .is_some()
+                {
+                    return None;
+                }
+                let turn = session.turn.as_mut().filter(|turn| {
+                    matches!(turn.stage, TurnStage::Working) && (turn.resumed || !turn.reminded)
+                })?;
                 turn.resumed = false;
+                turn.reminded = true;
                 let revision = turn.revision;
                 if let Some(usage) = &usage {
                     session.usage.record(usage);
@@ -9594,6 +9607,70 @@ impl Registry {
             *revision = revision.wrapping_add(1);
         });
     }
+}
+
+pub(super) fn accept_final_message(
+    validator: &Validator,
+    schema: &Value,
+    final_message: &str,
+) -> Option<Value> {
+    if crate::sim::mutated(crate::sim::Mutation::PlainFinalMessageRejected) {
+        return None;
+    }
+    let trimmed = final_message.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok((output, _)) =
+        validate_submitted_output(validator, schema, Value::String(final_message.to_owned()))
+    {
+        return Some(output);
+    }
+    if trimmed != final_message
+        && let Ok((output, _)) =
+            validate_submitted_output(validator, schema, Value::String(trimmed.to_owned()))
+    {
+        return Some(output);
+    }
+    if let Some(block) = extract_json_block(trimmed)
+        && let Ok((output, _)) =
+            validate_submitted_output(validator, schema, Value::String(block.to_owned()))
+    {
+        return Some(output);
+    }
+    extract_embedded_json(trimmed, validator)
+}
+
+fn extract_json_block(text: &str) -> Option<&str> {
+    let mut rest = text;
+    while let Some(open) = rest.find("```") {
+        let after = &rest[open + 3..];
+        let body_start = after.find('\n')? + 1;
+        let body = &after[body_start..];
+        let close = body.find("```")?;
+        let candidate = body[..close].trim();
+        if candidate.starts_with('{') || candidate.starts_with('[') {
+            return Some(candidate);
+        }
+        rest = &body[close + 3..];
+    }
+    None
+}
+
+fn extract_embedded_json(text: &str, validator: &Validator) -> Option<Value> {
+    for (idx, ch) in text.char_indices() {
+        if ch != '{' && ch != '[' {
+            continue;
+        }
+        let mut stream = serde_json::Deserializer::from_str(&text[idx..]).into_iter::<Value>();
+        if let Some(Ok(value)) = stream.next()
+            && matches!(value, Value::Object(_) | Value::Array(_))
+            && validator.is_valid(&value)
+        {
+            return Some(value);
+        }
+    }
+    None
 }
 
 fn complete_session(session: &mut ChildSession, output: Option<Value>) -> AgentStatus {

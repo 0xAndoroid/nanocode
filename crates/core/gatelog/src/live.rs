@@ -2289,6 +2289,7 @@ pub struct Resume {
     read: u64,
     templates: Vec<(Hash, Vec<u8>)>,
     chunks: Vec<(ChunkKey, Vec<u8>)>,
+    prefetch_chunks: bool,
 }
 
 impl Resume {
@@ -2301,6 +2302,20 @@ impl Resume {
             read: 0,
             templates: Vec::new(),
             chunks: Vec::new(),
+            prefetch_chunks: false,
+        }
+    }
+
+    #[must_use]
+    pub const fn with_chunks(session_key: u64) -> Self {
+        Self {
+            session_key,
+            live: None,
+            failed: None,
+            read: 0,
+            templates: Vec::new(),
+            chunks: Vec::new(),
+            prefetch_chunks: true,
         }
     }
 
@@ -2379,8 +2394,17 @@ impl LiveSink for Resume {
         Ok(())
     }
 
+    fn wants_chunks(&self) -> bool {
+        self.prefetch_chunks
+    }
+
     fn chunk(&mut self, key: ChunkKey, body: &[u8]) -> Result<(), StoreError> {
         self.chunks.push((key, body.to_vec()));
+        Ok(())
+    }
+
+    fn chunk_owned(&mut self, key: ChunkKey, body: Vec<u8>) -> Result<(), StoreError> {
+        self.chunks.push((key, body));
         Ok(())
     }
 }

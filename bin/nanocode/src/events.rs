@@ -1144,6 +1144,9 @@ impl EventMapper {
                 }
                 tool.exit_code = outcome.exit_code;
                 tool.details.extend(outcome.details);
+                if outcome.text.capacity() > outcome.text.len() + 1024 {
+                    outcome.text.shrink_to_fit();
+                }
                 tool.output = outcome.text;
                 tool.raw_output = raw_output;
             }
@@ -1251,19 +1254,28 @@ fn outcome_from_raw(name: &str, raw: String, structured: &Value) -> Outcome {
     let body = raw.as_str();
     match name {
         "exec_command" | "write_stdin" => {
-            let shell = if structured.get("output").is_some() {
-                structured.clone()
+            if let Some(output) = structured.get("output").and_then(Value::as_str) {
+                outcome.text = output.to_owned();
+                outcome.exit_code = structured["exit_code"].as_i64();
+                if let Some(session) = structured["session_id"].as_i64() {
+                    outcome.details.push(format!("session {session}"));
+                    outcome.session = Some(session);
+                    outcome.background = true;
+                }
             } else {
-                shell_text(body)
-            };
-            outcome.text = shell["output"].as_str().unwrap_or(body).to_owned();
-            outcome.exit_code = shell["exit_code"].as_i64();
-            if let Some(session) = shell["session_id"].as_i64() {
-                outcome.details.push(format!("session {session}"));
-                outcome.session = Some(session);
-                outcome.background = true;
+                let (output, exit_code, session) = parse_shell_text(body);
+                outcome.exit_code = exit_code;
+                if let Some(session) = session {
+                    outcome.details.push(format!("session {session}"));
+                    outcome.session = Some(session);
+                    outcome.background = true;
+                }
+                if output.len() == body.len() {
+                    outcome.text = raw;
+                } else {
+                    outcome.text = output.to_owned();
+                }
             }
-            outcome.raw = raw;
             return outcome;
         }
         "exec" | "code_mode" | "js" | "wait" => {
@@ -1335,24 +1347,25 @@ fn arguments(payload: &Value) -> Value {
     }
 }
 
-fn shell_text(text: &str) -> Value {
+fn parse_shell_text(text: &str) -> (&str, Option<i64>, Option<i64>) {
     let (header, output) = text.split_once("Output:\n").unwrap_or(("", text));
-    let mut shell = serde_json::json!({ "output": output });
+    let mut exit_code = None;
+    let mut session = None;
     for line in header.lines() {
         if let Some(code) = line
             .strip_prefix("Process exited with code ")
             .and_then(|code| code.trim().parse::<i64>().ok())
         {
-            shell["exit_code"] = code.into();
+            exit_code = Some(code);
         }
-        if let Some(session) = line
+        if let Some(id) = line
             .strip_prefix("Process running with session ID ")
-            .and_then(|session| session.trim().parse::<i64>().ok())
+            .and_then(|id| id.trim().parse::<i64>().ok())
         {
-            shell["session_id"] = session.into();
+            session = Some(id);
         }
     }
-    shell
+    (output, exit_code, session)
 }
 
 fn code_status(text: &str) -> Option<ToolStatus> {
