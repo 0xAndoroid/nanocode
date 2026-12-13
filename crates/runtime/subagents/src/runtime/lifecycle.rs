@@ -167,7 +167,16 @@ pub(super) fn harness_turn_finished<'a>(
                     session.status.clone()
                 } else {
                     match result {
-                        Ok(_) => complete_session(session, submitted_output.or(follow_up_output)),
+                        Ok(turn_result) => {
+                            let output = submitted_output.or(follow_up_output).or_else(|| {
+                                super::accept_final_message(
+                                    &session.output_validator,
+                                    &session.output_schema,
+                                    &turn_result.final_message,
+                                )
+                            });
+                            complete_session(session, output)
+                        }
                         Err(NanocodeError::TurnCancelled | NanocodeError::TurnStopped)
                             if submitted_output.is_none() =>
                         {

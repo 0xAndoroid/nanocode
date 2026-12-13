@@ -97,10 +97,11 @@ pub enum AgentsMutation {
     WaitReadsOmittedCarrier,
     WaitDropsUnread,
     CodeModeBindsPostCell,
+    PlainFinalMessageRejected,
 }
 
 impl AgentsMutation {
-    const ALL: [Self; 35] = [
+    const ALL: [Self; 36] = [
         Self::None,
         Self::CancelIgnored,
         Self::ShutdownHangs,
@@ -136,6 +137,7 @@ impl AgentsMutation {
         Self::WaitReadsOmittedCarrier,
         Self::WaitDropsUnread,
         Self::CodeModeBindsPostCell,
+        Self::PlainFinalMessageRejected,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -181,6 +183,7 @@ impl AgentsMutation {
             Self::WaitReadsOmittedCarrier => "wait_reads_omitted_carrier",
             Self::WaitDropsUnread => "wait_drops_unread",
             Self::CodeModeBindsPostCell => "code_mode_binds_post_cell",
+            Self::PlainFinalMessageRejected => "plain_final_message_rejected",
         }
     }
 
@@ -2006,6 +2009,88 @@ async fn kept_once(shape: &Shape, ledger: &Arc<Ledger>) -> Result<(), String> {
     Ok(())
 }
 
+const PLAIN_FINAL_SESSION: &str = "plain-final";
+
+async fn plain_final_message_accepted(
+    shape: &Shape,
+    ledger: &Arc<Ledger>,
+) -> Result<(), String> {
+    let poll = Duration::from_millis(shape.script.step_latency_ms_min);
+    let cases = [
+        (
+            "plain-final-string",
+            serde_json::json!({ "type": "string" }),
+            "plain answer",
+            serde_json::json!("plain answer"),
+        ),
+        (
+            "plain-final-object",
+            serde_json::json!({
+                "type": "object",
+                "required": ["answer"],
+                "properties": { "answer": { "type": "string" } }
+            }),
+            "Summary:\n{\"answer\": \"structured\"}",
+            serde_json::json!({ "answer": "structured" }),
+        ),
+    ];
+    for (session_id, output_schema, final_message, expected) in cases {
+        let (registry, control, updates) = nanocode_subagents::channel(DEFAULT_MAX_SUBAGENTS);
+        let root = AgentHandle::new(
+            session_id,
+            simulated_model(),
+            Arc::new(ScriptedFactory::with_final_message(
+                Arc::clone(ledger),
+                final_message,
+            )),
+        );
+        let [id] = nanocode_subagents::start_agents(
+            &root,
+            &registry,
+            session_id,
+            vec![AgentTask {
+                role: "worker".to_owned(),
+                task: format!("{PLAIN_FINAL_SESSION} {session_id}"),
+                output_schema,
+            }],
+        )
+        .await
+        .map_err(|error| format!("start_agents for {session_id} failed: {error}"))?
+        .into_iter()
+        .map(|report| report.agent_id)
+        .collect::<Vec<_>>()[..]
+        else {
+            return Err(format!("start_agents for {session_id} returned unexpected count"));
+        };
+        let status = loop {
+            let listed = registry
+                .directory(session_id, true, false)
+                .await
+                .map_err(shown)?;
+            if let Some(entry) = listed.iter().find(|entry| entry.agent_id == id)
+                && !entry.status.is_active()
+            {
+                break entry.status.clone();
+            }
+            nanocode_platform::sleep(poll).await;
+        };
+        match status {
+            AgentStatus::Completed { output } if output == expected => {}
+            other => {
+                return Err(format!(
+                    "{session_id} agent {id} settled {other:?} instead of Completed({expected:?})"
+                ));
+            }
+        }
+        control
+            .close_all(session_id)
+            .await
+            .map_err(|error| format!("close_all for {session_id} failed: {error}"))?;
+        drop((registry, updates, root));
+    }
+    Ok(())
+}
+
 const DIRECTORY_SESSION: &str = "directory";
 const DIRECTORY_CHILDREN: u64 = 3;
 
@@ -2742,6 +2827,8 @@ async fn drive(shape: &Shape, ledger: &Arc<Ledger>, clock: &Arc<Clock>) -> Resul
     ledger.trace("routed once");
     kept_once(shape, ledger).await?;
     ledger.trace("kept once");
+    plain_final_message_accepted(shape, ledger).await?;
+    ledger.trace("plain final accepted");
     list_selection(shape, ledger).await?;
     scoped_in_order(ledger).await?;
     ledger.trace("scoped in order");
@@ -2852,6 +2939,11 @@ pub fn simulate(seed: u64, mutation: AgentsMutation) -> AgentOutcome {
     }
     if mutation == AgentsMutation::CodeModeBindsPostCell {
         nanocode_code_mode::sim::mutate(nanocode_code_mode::sim::Mutation::BindsPostCell);
+    }
+    if mutation == AgentsMutation::PlainFinalMessageRejected {
+        nanocode_subagents::sim::mutate(
+            nanocode_subagents::sim::Mutation::PlainFinalMessageRejected,
+        );
     }
     let shape = Shape::of(seed, mutation);
     let clock = Clock::new();

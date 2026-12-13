@@ -206,10 +206,30 @@ impl Ledger {
         (agent, events)
     }
 
+    pub fn agent_with_final_message(
+        self: &Arc<Self>,
+        session_id: &str,
+        model: ModelSelection,
+        final_message: Option<Arc<str>>,
+    ) -> (Agent, AgentEvents) {
+        let (agent, events, _) =
+            self.agent_with_publisher_and_message(session_id, model, final_message);
+        (agent, events)
+    }
+
     pub fn agent_with_publisher(
         self: &Arc<Self>,
         session_id: &str,
         model: ModelSelection,
+    ) -> (Agent, AgentEvents, AgentEventPublisher) {
+        self.agent_with_publisher_and_message(session_id, model, None)
+    }
+
+    fn agent_with_publisher_and_message(
+        self: &Arc<Self>,
+        session_id: &str,
+        model: ModelSelection,
+        final_message: Option<Arc<str>>,
     ) -> (Agent, AgentEvents, AgentEventPublisher) {
         let (runtime, events) = BackendRuntime::new(session_id.to_owned());
         let publisher = runtime.events();
@@ -218,6 +238,7 @@ impl Ledger {
                 session_id: Arc::from(session_id),
                 ledger: Arc::clone(self),
                 model,
+                final_message,
                 parking: AtomicBool::new(false),
                 phase: AtomicU8::new(RUNNING),
                 entries: AtomicU64::new(0),
@@ -284,6 +305,7 @@ struct Inner {
     session_id: Arc<str>,
     ledger: Arc<Ledger>,
     model: ModelSelection,
+    final_message: Option<Arc<str>>,
     parking: AtomicBool,
     phase: AtomicU8,
     entries: AtomicU64,
@@ -372,7 +394,7 @@ impl Inner {
         Ok(TurnResult {
             request_id: Some(request_id),
             turn_id: None,
-            final_message: String::new(),
+            final_message: self.final_message.as_deref().unwrap_or_default().to_owned(),
             usage: None,
             boundary: None,
         })
@@ -605,11 +627,22 @@ impl LifecycleBackend for ScriptedBackend {
 
 pub struct ScriptedFactory {
     ledger: Arc<Ledger>,
+    final_message: Option<Arc<str>>,
 }
 
 impl ScriptedFactory {
     pub const fn new(ledger: Arc<Ledger>) -> Self {
-        Self { ledger }
+        Self {
+            ledger,
+            final_message: None,
+        }
+    }
+
+    pub fn with_final_message(ledger: Arc<Ledger>, final_message: impl Into<Arc<str>>) -> Self {
+        Self {
+            ledger,
+            final_message: Some(final_message.into()),
+        }
     }
 }
 
@@ -621,10 +654,15 @@ impl AgentFactory for ScriptedFactory {
         _host_context: Option<Arc<str>>,
     ) -> BackendFuture<Result<(Agent, AgentEvents)>> {
         let ledger = Arc::clone(&self.ledger);
+        let final_message = self.final_message.clone();
         Box::pin(async move {
             let number = ledger.next_session.fetch_add(1, Ordering::SeqCst);
             ledger.count(|counts| counts.spawned += 1);
-            Ok(ledger.agent(&format!("child-{number}"), parent.harness_model()))
+            Ok(ledger.agent_with_final_message(
+                &format!("child-{number}"),
+                parent.harness_model(),
+                final_message,
+            ))
         })
     }
 
@@ -635,12 +673,17 @@ impl AgentFactory for ScriptedFactory {
         _host_context: Option<Arc<str>>,
     ) -> BackendFuture<Result<(Agent, AgentEvents)>> {
         let ledger = Arc::clone(&self.ledger);
+        let final_message = self.final_message.clone();
         let latency = Duration::from_millis(ledger.range(0, ledger.script.restore_latency_ms_max));
         ledger.trace(&format!("restoring {}", checkpoint.session_id()));
         Box::pin(async move {
             nanocode_platform::sleep(latency).await;
             ledger.count(|counts| counts.restored += 1);
-            Ok(ledger.agent(checkpoint.session_id(), checkpoint.model()))
+            Ok(ledger.agent_with_final_message(
+                checkpoint.session_id(),
+                checkpoint.model(),
+                final_message,
+            ))
         })
     }
 }
