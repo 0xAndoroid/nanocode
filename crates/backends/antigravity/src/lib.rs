@@ -27,7 +27,7 @@ pub use extract::AntigravityExtract;
 #[doc(hidden)]
 pub use facts::AntigravityFacts;
 #[doc(hidden)]
-pub use fold::{AntigravityDecision, AntigravityFold};
+pub use fold::{AntigravityDecision, AntigravityFold, PinnedTemplate};
 pub use harness::{AntigravityHarness, DEFAULT_MODEL, FAMILY};
 pub use nanocode_backend_antigravity_client::{
     Auth, AuthMethod, Client, ClientError, Discovery, Endpoint, Failure, GoogleAuth, GoogleConfig,

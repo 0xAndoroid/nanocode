@@ -14,6 +14,18 @@ const BILLING_HEADER_PREFIX: &str = "x-anthropic-billing-header:";
 const REASONING_SIGNATURE_PREFIX: &str = "nc_openai_reasoning:";
 const OPENAI_PROMPT_CACHE_KEY_MAX_LENGTH: usize = 64;
 
+fn supports_extended_cache_retention(model: &str) -> bool {
+    let lower = model.trim().to_ascii_lowercase();
+    let tail = lower.rsplit('/').next().unwrap_or(lower.as_str());
+    tail.starts_with("gpt-4.1")
+        || tail.starts_with("gpt-5.1")
+        || tail.starts_with("gpt-5.2")
+        || tail.starts_with("gpt-5.3")
+        || tail.starts_with("gpt-5.4")
+        || tail.starts_with("gpt-6")
+        || tail.starts_with("gpt-daybreak")
+}
+
 fn clamp_prompt_cache_key(session_id: &str) -> &str {
     if session_id.len() <= OPENAI_PROMPT_CACHE_KEY_MAX_LENGTH {
         return session_id;
@@ -143,6 +155,17 @@ pub fn build_request_body(
         body.insert(
             "prompt_cache_key".to_owned(),
             Value::String(clamp_prompt_cache_key(session_id).to_owned()),
+        );
+    }
+    let one_hour = req
+        .get("cache_control")
+        .and_then(|control| control.get("ttl"))
+        .and_then(Value::as_str)
+        == Some("1h");
+    if one_hour && supports_extended_cache_retention(model) {
+        body.insert(
+            "prompt_cache_retention".to_owned(),
+            Value::String("24h".to_owned()),
         );
     }
     apply_reasoning_fields(&mut body, &req, model, thinking_disabled);
@@ -541,11 +564,18 @@ fn push_assistant_block(
 }
 
 fn assistant_text_item(msg_idx: usize, block_idx: usize, text: &str) -> Value {
+    let id = if sim::mutated(sim::Mutation::OpenAiIndexShiftedMessageId) {
+        format!("msg_{msg_idx}_{block_idx}")
+    } else {
+        let digest = nanocode_digest::blake3(text.as_bytes()).to_hex();
+        let prefix = digest.as_str().get(..32).unwrap_or(digest.as_str());
+        format!("msg_{prefix}")
+    };
     json!({
         "type": "message",
         "role": "assistant",
         "status": "completed",
-        "id": format!("msg_{msg_idx}_{block_idx}"),
+        "id": id,
         "content": [{
             "type": "output_text",
             "text": text,

@@ -37,12 +37,14 @@ pub(crate) fn pin_tool(pins: &dyn TextPins, tool: Arc<dyn Tool>) -> Arc<dyn Tool
     }
 }
 
-#[cfg(not(target_family = "wasm"))]
 pub(crate) fn pin_code_mode(
     pins: &dyn TextPins,
     specs: &mut [ToolDefinition],
     inputs: &impl Serialize,
 ) {
+    if crate::sim::mutated(crate::sim::Mutation::CodeModePinsSkipped) {
+        return;
+    }
     for spec in specs {
         let contract = match spec.name() {
             "exec" => digest(&(contract(spec), inputs)),

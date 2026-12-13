@@ -714,7 +714,16 @@ impl GateSession {
             }
             None => (false, &writer.pending()[index - held]),
         };
+        let keep_context_notice =
+            matches!(
+                entry,
+                Entry::Value {
+                    what: ValueKind::ContextNotice,
+                    ..
+                }
+            ) && !crate::sim::mutated(crate::sim::Mutation::CompactionContextNoticeDropped);
         if walk.summarized.is_some()
+            && !keep_context_notice
             && !matches!(
                 entry,
                 Entry::Seen(_)

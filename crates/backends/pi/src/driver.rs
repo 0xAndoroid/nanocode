@@ -1,6 +1,6 @@
 use crate::anthropic::{self, AnthropicEndpoint};
 use crate::durability::{FAMILY, PiCheckpointPayload, decode_messages, prompt_messages};
-use crate::fold::{PiCompacted, PiDecision, PiFold};
+use crate::fold::{PiCompacted, PiDecision, PiFold, PiPinnedTemplate};
 use crate::google::{self, GoogleEndpoint};
 use crate::openai::{self, OpenAiEndpoint};
 use crate::prompts::{
@@ -505,6 +505,11 @@ pub struct DriverConfig {
     pub fact_log: Option<Arc<dyn FactLog>>,
     pub initial_fold: Option<Folded<PiFold>>,
     pub initial_messages: Vec<PiMessage>,
+    pub initial_template: Option<PiPinnedTemplate>,
+    pub initial_cache_one_hour: bool,
+    pub initial_last_request_unix_ms: u64,
+    pub initial_last_input_tokens: u64,
+    pub initial_last_est_tokens: u64,
 }
 
 #[derive(Clone)]
@@ -534,6 +539,10 @@ pub struct Inner {
     last_est_tokens: AtomicU64,
     last_request_unix_ms: AtomicU64,
     cache_one_hour: AtomicBool,
+    pinned_template: Atom<Option<PiPinnedTemplate>>,
+    last_announced_date: Atom<Option<String>>,
+    template_drift_checked: AtomicBool,
+    google_round_seq: AtomicU64,
     deadline: Option<nanocode_tool_host::deadline::Reminders>,
 }
 
@@ -548,7 +557,17 @@ impl Driver {
         let thinking = config.thinking;
         let auto_compact = config.auto_compact_window;
         let messages = config.initial_messages.clone();
+        let initial_round = u64::try_from(messages.len()).unwrap_or(0);
         let folded = config.initial_fold.take();
+        let initial_template = config.initial_template.take();
+        let initial_date = initial_template
+            .as_ref()
+            .and_then(|template| template.date.clone());
+        let drift_checked = initial_template.is_none();
+        let initial_input_tokens = config.initial_last_input_tokens;
+        let initial_est_tokens = config.initial_last_est_tokens;
+        let initial_last_request_ms = config.initial_last_request_unix_ms;
+        let initial_cache_one_hour = config.initial_cache_one_hour;
         let deadline = config
             .deadline
             .map(nanocode_tool_host::deadline::Reminders::new);
@@ -564,10 +583,14 @@ impl Driver {
                 active: Atom::new(None),
                 steers: Atom::new(Vec::new()),
                 turn_counter: AtomicU64::new(0),
-                last_input_tokens: AtomicU64::new(0),
-                last_est_tokens: AtomicU64::new(0),
-                last_request_unix_ms: AtomicU64::new(0),
-                cache_one_hour: AtomicBool::new(false),
+                last_input_tokens: AtomicU64::new(initial_input_tokens),
+                last_est_tokens: AtomicU64::new(initial_est_tokens),
+                last_request_unix_ms: AtomicU64::new(initial_last_request_ms),
+                cache_one_hour: AtomicBool::new(initial_cache_one_hour),
+                pinned_template: Atom::new(initial_template),
+                last_announced_date: Atom::new(initial_date),
+                template_drift_checked: AtomicBool::new(drift_checked),
+                google_round_seq: AtomicU64::new(initial_round),
                 deadline,
             }),
         }
@@ -762,12 +785,32 @@ fn collect_tool_specs(
         }
     }
 
+    let mut native_hand_specs: Vec<PiToolSpec> = Vec::new();
+    let mut extra_specs: Vec<PiToolSpec> = Vec::new();
+    let shuffled = crate::sim::mutated(crate::sim::Mutation::ToolOrderShuffled);
     for spec in raw {
         if hidden_aliases.contains(spec.name.as_str()) || routes.contains_key(&spec.name) {
             continue;
         }
         routes.insert(spec.name.clone(), ToolRoute::Direct);
-        specs.push(spec);
+        if shuffled {
+            specs.push(spec);
+        } else if has_native_pi && crate::tools::HAND_TOOLS.contains(&spec.name.as_str()) {
+            native_hand_specs.push(spec);
+        } else {
+            extra_specs.push(spec);
+        }
+    }
+    if !shuffled {
+        native_hand_specs.sort_by_key(|spec| {
+            crate::tools::HAND_TOOLS
+                .iter()
+                .position(|name| *name == spec.name)
+                .unwrap_or(usize::MAX)
+        });
+        extra_specs.sort_by(|left, right| left.name.cmp(&right.name));
+        specs.extend(native_hand_specs);
+        specs.extend(extra_specs);
     }
 
     Ok((specs, routes))
@@ -939,12 +982,22 @@ impl Inner {
         *self.thinking.get()
     }
 
-    fn checkpoint(&self) -> SessionCheckpoint {
-        let payload = PiCheckpointPayload::new(
+    fn build_checkpoint_payload(&self) -> PiCheckpointPayload {
+        let mut payload = PiCheckpointPayload::new(
             self.model_name().to_owned(),
             self.thinking(),
             (*self.messages.get()).clone(),
         );
+        payload.template = (*self.pinned_template.get()).clone();
+        payload.cache_one_hour = self.cache_one_hour.load(Ordering::Acquire);
+        payload.last_request_unix_ms = self.last_request_unix_ms.load(Ordering::Acquire);
+        payload.last_input_tokens = self.last_input_tokens.load(Ordering::Acquire);
+        payload.last_est_tokens = self.last_est_tokens.load(Ordering::Acquire);
+        payload
+    }
+
+    fn checkpoint(&self) -> SessionCheckpoint {
+        let payload = self.build_checkpoint_payload();
         SessionCheckpoint::native(
             self.config.session_id.clone(),
             self.config.model.clone(),
@@ -1017,16 +1070,27 @@ impl Inner {
                         "Pi backend requires an Anthropic endpoint for Claude models (set ANTHROPIC_API_KEY or configure providers.claude)".into(),
                     )
                 })?;
+                let allow_one_hour = self.config.lineage.depth == 0
+                    || matches!(
+                        self.config.lineage.origin,
+                        nanocode_agent_core::Origin::Fork
+                            | nanocode_agent_core::Origin::SideConversation
+                    )
+                    || crate::sim::mutated(crate::sim::Mutation::SubagentPromotesOneHourCache);
                 if cache_enabled {
                     let now_ms = nanocode_platform::unix_millis();
                     let prev_ms = self.last_request_unix_ms.load(Ordering::Acquire);
-                    if prev_ms > 0 && now_ms.saturating_sub(prev_ms) > CACHE_LIFETIME_MS {
+                    if allow_one_hour
+                        && prev_ms > 0
+                        && now_ms.saturating_sub(prev_ms) > CACHE_LIFETIME_MS
+                    {
                         self.cache_one_hour.store(true, Ordering::Release);
                     }
                 }
+                let cache_one_hour = allow_one_hour && self.cache_one_hour.load(Ordering::Acquire);
                 let opts = anthropic::AnthropicRequestOptions {
                     headless: self.config.headless,
-                    cache_one_hour: self.cache_one_hour.load(Ordering::Acquire),
+                    cache_one_hour,
                 };
                 let request = if cache_enabled {
                     anthropic::build_request_with_options(
@@ -1054,8 +1118,14 @@ impl Inner {
                 let res =
                     anthropic::run_stream(sender.as_ref(), endpoint, &request, specs, events).await;
                 if cache_enabled {
-                    self.last_request_unix_ms
-                        .store(nanocode_platform::unix_millis(), Ordering::Release);
+                    let now_ms = nanocode_platform::unix_millis();
+                    self.last_request_unix_ms.store(now_ms, Ordering::Release);
+                    let _ = self
+                        .commit_pi_fact(Fact::Decision(Decision::Backend(PiDecision::CacheState {
+                            cache_one_hour,
+                            last_request_unix_ms: now_ms,
+                        })))
+                        .await;
                 }
                 res
             }
@@ -1075,7 +1145,14 @@ impl Inner {
                 } else {
                     ""
                 };
-                let body = openai::build_request_body(
+                let extended_retention = cache_enabled
+                    && (self.config.lineage.depth == 0
+                        || matches!(
+                            self.config.lineage.origin,
+                            nanocode_agent_core::Origin::Fork
+                                | nanocode_agent_core::Origin::SideConversation
+                        ));
+                let body = openai::build_request_body_with_retention(
                     endpoint,
                     openai::OpenAiRequestOptions {
                         model,
@@ -1086,6 +1163,7 @@ impl Inner {
                     system_prompt,
                     messages,
                     specs,
+                    extended_retention,
                 );
                 openai::run_stream(sender.as_ref(), endpoint, wire_session_id, &body, events).await
             }
@@ -1115,7 +1193,12 @@ impl Inner {
                     messages,
                     specs,
                 );
-                google::run_stream(sender.as_ref(), endpoint, model, &body, events).await
+                let round = usize::try_from(self.google_round_seq.fetch_add(1, Ordering::AcqRel))
+                    .unwrap_or(0)
+                    .max(messages.len())
+                    + 1;
+                google::run_stream_round(sender.as_ref(), endpoint, model, &body, round, events)
+                    .await
             }
         }
     }
@@ -1210,11 +1293,7 @@ impl Inner {
         let Some(durable) = &self.config.durable else {
             return Ok(());
         };
-        let payload = PiCheckpointPayload::new(
-            self.model_name().to_owned(),
-            self.thinking(),
-            (*self.messages.get()).clone(),
-        );
+        let payload = self.build_checkpoint_payload();
         let encoded = EncodedPayload::encode(&payload.to_value()).map_err(agent_error)?;
         durable
             .commit_checkpoint(encoded)
@@ -1244,6 +1323,54 @@ impl Inner {
         }
     }
 
+    async fn commit_standalone_pi_decision(&self, decision: PiDecision) {
+        if self.busy.load(Ordering::Acquire) {
+            let _ = self
+                .commit_pi_fact(Fact::Decision(Decision::Backend(decision)))
+                .await;
+            return;
+        }
+        let Ok(null_input) = serde_json::value::RawValue::from_string("null".to_owned()) else {
+            return;
+        };
+        let Ok(null_meta) = serde_json::value::RawValue::from_string("null".to_owned()) else {
+            return;
+        };
+        let Ok(null_result) = serde_json::value::RawValue::from_string("null".to_owned()) else {
+            return;
+        };
+        let turn = format!("idle-{}", nanocode_platform::uuid_v7());
+        let _ = self
+            .commit_pi_fact(Fact::Input(nanocode_durability::facts::Input {
+                turn: turn.clone(),
+                kind: nanocode_durability::facts::InputKind::Harness,
+                value: null_input,
+                metadata: null_meta,
+                hand: None,
+                first: None,
+                session_id: None,
+                item_id: None,
+            }))
+            .await;
+        let Some(seq) = self
+            .commit_pi_fact(Fact::Decision(Decision::Backend(decision)))
+            .await
+        else {
+            return;
+        };
+        let _ = self
+            .commit_pi_fact(Fact::Marker(nanocode_durability::facts::Marker::Status {
+                turn,
+                status: nanocode_durability::facts::TurnStatus::Finished {
+                    last: seq,
+                    outcome: nanocode_durability::facts::Outcome::Completed,
+                    result: null_result,
+                    cost_usd: None,
+                },
+            }))
+            .await;
+    }
+
     async fn commit_compaction(
         &self,
         turn: &str,
@@ -1258,8 +1385,11 @@ impl Inner {
             .read(|opt| opt.as_ref().map(|folded| folded.state().has_template()))
             .unwrap_or(false);
         if !has_template {
+            let pinned = (*self.pinned_template.get()).clone().unwrap_or_default();
             let _ = self
-                .commit_pi_fact(Fact::Decision(Decision::Backend(PiDecision::Template {})))
+                .commit_pi_fact(Fact::Decision(Decision::Backend(PiDecision::Template(
+                    pinned,
+                ))))
                 .await;
         }
         let Ok(raw) = serde_json::value::to_raw_value(&PiCompacted {
@@ -1626,7 +1756,7 @@ impl Inner {
                 outcome = Err(NanocodeError::TurnCancelled);
                 break;
             }
-            let (specs, round_routes) = match preflight_error.take().map_or_else(
+            let (live_specs, round_routes) = match preflight_error.take().map_or_else(
                 || collect_tool_specs(&self.config.runtime, &self.config.session_id),
                 Err,
             ) {
@@ -1637,7 +1767,73 @@ impl Inner {
                 }
             };
             tool_routes = round_routes;
-            let system_prompt = self.system_prompt(&specs);
+            let today = utc_date_ymd(nanocode_platform::unix_millis());
+            let (system_prompt, specs, pinned_cache_key) = if crate::sim::mutated(
+                crate::sim::Mutation::ResumeRebuildsPrefix,
+            ) {
+                (self.system_prompt(&live_specs), live_specs, None)
+            } else if let Some(pinned) = (*self.pinned_template.get()).clone() {
+                if !self.template_drift_checked.swap(true, Ordering::AcqRel) {
+                    let live_prompt = self.system_prompt(&live_specs);
+                    if live_prompt != pinned.system_prompt {
+                        let notice = format!(
+                            "<system-reminder>\n{}\n</system-reminder>",
+                            template_drift_notice(&pinned.system_prompt, &live_prompt)
+                        );
+                        let content = vec![PiContent::Text { text: notice }];
+                        messages.push(PiMessage::User {
+                            content: content.clone(),
+                        });
+                        self.messages.set(messages.clone());
+                        let _ = self
+                            .commit_pi_fact(Fact::Decision(Decision::Backend(
+                                PiDecision::UserMessage { content },
+                            )))
+                            .await;
+                    }
+                }
+                let prev_date = (*self.last_announced_date.get()).clone();
+                let date_ref = prev_date.as_deref().or(pinned.date.as_deref());
+                if date_ref.is_some_and(|date| date != today) {
+                    self.last_announced_date.set(Some(today.clone()));
+                    let notice = format!(
+                        "<system-reminder>\nCurrent UTC date is now {today}.\n</system-reminder>"
+                    );
+                    let content = vec![PiContent::Text { text: notice }];
+                    messages.push(PiMessage::User {
+                        content: content.clone(),
+                    });
+                    self.messages.set(messages.clone());
+                    let _ = self
+                        .commit_pi_fact(Fact::Decision(Decision::Backend(
+                            PiDecision::UserMessage { content },
+                        )))
+                        .await;
+                }
+                (pinned.system_prompt, pinned.tools, pinned.prompt_cache_key)
+            } else {
+                let live_prompt = self.system_prompt(&live_specs);
+                let pinned = PiPinnedTemplate {
+                    system_prompt: live_prompt.clone(),
+                    tools: live_specs.clone(),
+                    provider: Some(provider),
+                    prompt_cache_key: Some(self.config.session_id.clone()),
+                    date: Some(today.clone()),
+                };
+                self.pinned_template.set(Some(pinned.clone()));
+                self.last_announced_date.set(Some(today));
+                self.template_drift_checked.store(true, Ordering::Release);
+                let _ = self
+                    .commit_pi_fact(Fact::Decision(Decision::Backend(PiDecision::Template(
+                        pinned,
+                    ))))
+                    .await;
+                (
+                    live_prompt,
+                    live_specs,
+                    Some(self.config.session_id.clone()),
+                )
+            };
 
             let pending_steers = (*self.steers.set(Vec::new())).clone();
             for steer in pending_steers {
@@ -1707,7 +1903,7 @@ impl Inner {
                     &messages,
                     &specs,
                     thinking,
-                    None,
+                    pinned_cache_key.as_deref(),
                     true,
                     &events,
                 );
@@ -1751,6 +1947,9 @@ impl Inner {
                     .unwrap_or(u64::MAX);
             if response.reported_model.is_none() {
                 response.reported_model = Some(self.model_name().to_owned());
+            }
+            if response.provider.is_none() {
+                response.provider = Some(provider);
             }
 
             total_usage.accumulate(&response.usage);
@@ -1989,12 +2188,32 @@ impl Inner {
                     let Some((result_content, is_error, tool_duration_ns)) = result else {
                         batch_cancelled = true;
                         outcome = Err(NanocodeError::TurnCancelled);
+                        let cancelled_content = vec![PiContent::Text {
+                            text: "Tool call cancelled before completion.".to_owned(),
+                        }];
+                        if self.life() == OPEN
+                            && let Ok(output_raw) = serde_json::value::to_raw_value(&json!({
+                                "tool_name": call.name,
+                                "content": cancelled_content,
+                                "is_error": true,
+                                "success": false,
+                            }))
+                        {
+                            let _ = self
+                                .commit_pi_fact(Fact::EffectResult(EffectResult {
+                                    call_id: call.id.clone(),
+                                    output: output_raw,
+                                    duration_ns: Some(0),
+                                    status: Some("failed".to_owned()),
+                                    tool: Some(call.name.clone()),
+                                    structured_result: None,
+                                }))
+                                .await;
+                        }
                         messages.push(PiMessage::ToolResult {
                             tool_call_id: call.id.clone(),
                             tool_name: call.name.clone(),
-                            content: vec![PiContent::Text {
-                                text: "Tool call cancelled before completion.".to_owned(),
-                            }],
+                            content: cancelled_content,
                             is_error: true,
                         });
                         continue;
@@ -2372,6 +2591,10 @@ impl LifecycleBackend for Driver {
         let inner = Arc::clone(&self.inner);
         Box::pin(async move {
             inner.thinking.set(thinking);
+            inner
+                .commit_standalone_pi_decision(PiDecision::Settings { thinking })
+                .await;
+            let _ = inner.persist_checkpoint().await;
             Ok(())
         })
     }
@@ -2418,9 +2641,17 @@ impl LifecycleBackend for Driver {
     fn append_developer_message(&self, text: String) -> BackendFuture<Result<AgentSessionContext>> {
         let inner = Arc::clone(&self.inner);
         Box::pin(async move {
+            let content = vec![PiContent::Text { text }];
             let mut msgs = (*inner.messages.get()).clone();
-            msgs.push(PiMessage::user_text(text));
+            msgs.push(PiMessage::User {
+                content: content.clone(),
+            });
             inner.messages.set(msgs);
+            if !crate::sim::mutated(crate::sim::Mutation::ResumeDropsDeveloperMessage) {
+                inner
+                    .commit_standalone_pi_decision(PiDecision::UserMessage { content })
+                    .await;
+            }
             inner.persist_checkpoint().await?;
             Ok(AgentSessionContext::from_backend(
                 inner.config.workspace.to_string_lossy().into_owned(),
@@ -2480,6 +2711,38 @@ pub fn decode_checkpoint_messages(checkpoint: &SessionCheckpoint) -> Vec<PiMessa
         .ok()
         .map(|val| decode_messages(&val))
         .unwrap_or_default()
+}
+
+fn utc_date_ymd(unix_ms: u64) -> String {
+    let days = (unix_ms / 86_400_000) as i64;
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + i64::from(m <= 2);
+    format!("{year:04}-{m:02}-{d:02}")
+}
+
+fn template_drift_notice(pinned: &str, live: &str) -> String {
+    let pinned_lines: Vec<&str> = pinned.lines().collect();
+    let live_lines: Vec<&str> = live.lines().collect();
+    let common = pinned_lines
+        .iter()
+        .zip(live_lines.iter())
+        .take_while(|(left, right)| left == right)
+        .count();
+    let delta = live_lines[common..].join("\n");
+    let trimmed = delta.trim();
+    if trimmed.is_empty() {
+        "Session context updated; preserving original cached system prefix.".to_owned()
+    } else {
+        format!("Updated session context (preserving cached system prefix):\n{trimmed}")
+    }
 }
 
 #[cfg(test)]

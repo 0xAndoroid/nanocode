@@ -345,14 +345,18 @@ fn translate_request_internal(
     }
     let local_compact = !compact && is_local_compaction_item(input_items.last());
     let summarizing = compact || local_compact;
-    let cache_control = cache_control_value(cache_one_hour);
+    let extended_retention =
+        !crate::sim::mutated(crate::sim::Mutation::PromptCacheRetentionDropped)
+            && body.get("prompt_cache_retention").and_then(Value::as_str)
+                == Some(crate::client::PromptCacheRetention::Extended24h.as_str());
+    let cache_control = cache_control_value(cache_one_hour || extended_retention);
 
     let mut system_blocks = Vec::new();
     if subscription {
         system_blocks.push(json!({
             "type": "text",
             "text": CLAUDE_CODE_SYSTEM_PREAMBLE,
-            "cache_control": cache_control.clone(),
+            "cache_control": cache_control,
         }));
     }
     if let Some(instructions) = body.get("instructions").and_then(Value::as_str)
@@ -542,7 +546,7 @@ fn translate_request_internal(
     if let Some(last_tool) = tools.last_mut().and_then(Value::as_object_mut) {
         last_tool.insert("cache_control".to_owned(), cache_control.clone());
     }
-    apply_last_message_cache_control(&mut messages, &cache_control);
+    apply_message_cache_control(&mut messages, subscription, &cache_control);
 
     let max_tokens = body
         .get("max_output_tokens")
@@ -683,17 +687,41 @@ fn apply_system_cache_control(
     }
 }
 
-fn apply_last_message_cache_control(messages: &mut [AnthropicMessage], cache_control: &Value) {
-    for message in messages.iter_mut().rev() {
-        for block in message.content.iter_mut().rev() {
-            if is_cache_eligible_block(block)
-                && let Some(object) = block.as_object_mut()
-            {
-                object.insert("cache_control".to_owned(), cache_control.clone());
-                return;
-            }
+fn apply_message_cache_control(
+    messages: &mut [AnthropicMessage],
+    subscription: bool,
+    cache_control: &Value,
+) {
+    let mut last_marked = None;
+    for (index, message) in messages.iter_mut().enumerate().rev() {
+        if mark_last_eligible_block(&mut message.content, cache_control) {
+            last_marked = Some(index);
+            break;
         }
     }
+    if subscription || crate::sim::mutated(crate::sim::Mutation::AnthropicSingleMessageBreakpoint) {
+        return;
+    }
+    let Some(last_index) = last_marked else {
+        return;
+    };
+    for message in messages[..last_index].iter_mut().rev() {
+        if mark_last_eligible_block(&mut message.content, cache_control) {
+            return;
+        }
+    }
+}
+
+fn mark_last_eligible_block(content: &mut [Value], cache_control: &Value) -> bool {
+    for block in content.iter_mut().rev() {
+        if is_cache_eligible_block(block)
+            && let Some(object) = block.as_object_mut()
+        {
+            object.insert("cache_control".to_owned(), cache_control.clone());
+            return true;
+        }
+    }
+    false
 }
 
 fn is_cache_eligible_block(block: &Value) -> bool {
@@ -799,7 +827,9 @@ fn convert_custom_tool(tool: &Value) -> Option<(String, Value)> {
 
 fn normalize_input_schema(parameters: Option<&Value>) -> Value {
     let Some(Value::Object(mut schema)) = parameters.cloned() else {
-        return json!({ "type": "object", "properties": {} });
+        return crate::client::responses::canonicalize_json_value(
+            json!({ "type": "object", "properties": {} }),
+        );
     };
     if schema.get("type").and_then(Value::as_str) != Some("object") {
         schema.insert("type".to_owned(), json!("object"));
@@ -807,7 +837,7 @@ fn normalize_input_schema(parameters: Option<&Value>) -> Value {
     schema
         .entry("properties".to_owned())
         .or_insert_with(|| json!({}));
-    Value::Object(schema)
+    crate::client::responses::canonicalize_json_value(Value::Object(schema))
 }
 
 fn translate_tool_choice(choice: &Value, thinking_enabled: bool) -> Option<Value> {
@@ -1169,9 +1199,11 @@ pub(crate) async fn send(
     auth: &OpenAiAuthSnapshot,
     session_id: &str,
     request: &OutgoingRequest,
+    prompt_cache_retention: Option<crate::client::PromptCacheRetention>,
 ) -> Result<(ResponsesHttpStream, HttpMetadata), ResponsesError> {
     let raw_request = request.text()?;
-    let cache_one_hour = session_cache_ttl_state(session_id, nanocode_platform::unix_millis());
+    let cache_one_hour = session_cache_ttl_state(session_id, nanocode_platform::unix_millis())
+        || prompt_cache_retention == Some(crate::client::PromptCacheRetention::Extended24h);
     let translated = translate_request_internal(&raw_request, false, cache_one_hour)?;
     refuse_cross_vendor(api_base_url, auth, &translated.model)?;
     let endpoint = endpoint_url(api_base_url, false);
@@ -1259,9 +1291,11 @@ pub(crate) async fn send_host(
     session_id: &str,
     thread_id: &str,
     request: &OutgoingRequest,
+    prompt_cache_retention: Option<crate::client::PromptCacheRetention>,
 ) -> Result<(ResponsesHttpStream, HttpMetadata), ResponsesError> {
     let raw_request = request.text()?;
-    let cache_one_hour = session_cache_ttl_state(session_id, nanocode_platform::unix_millis());
+    let cache_one_hour = session_cache_ttl_state(session_id, nanocode_platform::unix_millis())
+        || prompt_cache_retention == Some(crate::client::PromptCacheRetention::Extended24h);
     let translated = translate_request_internal(&raw_request, false, cache_one_hour)?;
     refuse_cross_vendor(api_base_url, auth, &translated.model)?;
     let endpoint = endpoint_url(api_base_url, false);

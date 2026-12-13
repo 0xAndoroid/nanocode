@@ -1948,9 +1948,18 @@ impl MessagesRequest {
         &mut self,
         messages: &[M],
     ) -> Result<(), ClaudeError> {
+        self.cache_system_prefix_for(messages, false)
+    }
+
+    #[doc(hidden)]
+    pub fn cache_system_prefix_for<M: WireMessage>(
+        &mut self,
+        messages: &[M],
+        subscription: bool,
+    ) -> Result<(), ClaudeError> {
         let layout = MessageLayout::of(messages);
-        self.cache_system_tail_with(layout, false)?;
-        self.cache_tools_tail_with(layout, false, CACHE_BREAKPOINTS - 1)
+        self.cache_system_tail_with(layout, subscription)?;
+        self.cache_tools_tail_with(layout, subscription, CACHE_BREAKPOINTS - 1)
     }
 
     #[doc(hidden)]
@@ -2910,6 +2919,7 @@ pub struct ClaudeClient {
     subscription_compatibility: bool,
     subscription_identity: Arc<SubscriptionIdentity>,
     subscription_session: Arc<str>,
+    prompt_cache_key: Option<Arc<str>>,
 
     subscription_cache_tail: bool,
     gzip_rejected: Arc<std::sync::atomic::AtomicBool>,
@@ -2967,6 +2977,7 @@ impl ClaudeClient {
             subscription_compatibility: false,
             subscription_identity: Arc::default(),
             subscription_session: Arc::from(nanocode_platform::uuid_v4().to_string()),
+            prompt_cache_key: None,
             subscription_cache_tail: true,
             gzip_rejected: Arc::default(),
             http_layer: None,
@@ -3021,6 +3032,7 @@ impl ClaudeClient {
             subscription_compatibility: false,
             subscription_identity: Arc::default(),
             subscription_session: Arc::from(nanocode_platform::uuid_v4().to_string()),
+            prompt_cache_key: None,
             subscription_cache_tail: true,
             gzip_rejected: Arc::default(),
             http_layer: None,
@@ -3041,6 +3053,7 @@ impl ClaudeClient {
             subscription_compatibility: false,
             subscription_identity: Arc::default(),
             subscription_session: Arc::from(nanocode_platform::uuid_v4().to_string()),
+            prompt_cache_key: None,
             subscription_cache_tail: true,
             gzip_rejected: Arc::default(),
             http_layer: None,
@@ -3051,6 +3064,13 @@ impl ClaudeClient {
     #[must_use]
     pub fn with_transport(mut self, transport: impl transport::HttpTransport) -> Self {
         self.http = HttpConnection::Transport(Arc::new(transport));
+        self
+    }
+
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_prompt_cache_key(mut self, key: &str) -> Self {
+        self.prompt_cache_key = (!key.trim().is_empty()).then(|| Arc::from(key));
         self
     }
 
@@ -3482,9 +3502,13 @@ impl ClaudeClient {
                 None
             };
             let active = resolved.as_ref().unwrap_or(wire);
+            let cache_key = self
+                .prompt_cache_key
+                .as_deref()
+                .unwrap_or(&self.subscription_session);
             Some(openai_responses::build_request_body(
                 active.sent_body().as_bytes(),
-                &self.subscription_session,
+                cache_key,
                 true,
             )?)
         } else {

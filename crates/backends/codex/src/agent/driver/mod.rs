@@ -8,7 +8,7 @@ use super::execution::{
 };
 use super::spawn::{validate_model_reasoning_mode, validate_model_thinking};
 use super::*;
-pub(super) use branch::{AgentOrigin, BranchSpawner};
+pub(super) use branch::{AgentOrigin, BranchSpawner, PromptCacheKeyMode};
 pub(super) use control::DriverShutdown;
 use control::{
     TurnDefaults, begin_shutdown, cancel_queued_turn, handle_idle_command, model_change_locked,

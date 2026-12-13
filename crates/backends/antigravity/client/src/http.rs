@@ -1104,16 +1104,20 @@ impl Client {
         if request.contains_key("cachedContent") {
             return Err(subscription_cached_content());
         }
-        let cascade = request
-            .get("labels")
-            .and_then(|labels| labels.get("cascade_id"))
-            .and_then(Value::as_str)
-            .filter(|id| !id.is_empty())
-            .map(session_identity);
+        let cascade = (!crate::sim::mutated(crate::sim::Mutation::SubscriptionSessionConstant))
+            .then(|| {
+                request
+                    .get("labels")
+                    .and_then(|labels| labels.get("cascade_id"))
+                    .and_then(Value::as_str)
+                    .filter(|id| !id.is_empty())
+                    .map(session_identity)
+            })
+            .flatten();
         let session = cascade
             .as_deref()
             .or(self.subscription_session.as_deref())
-            .expect("subscription session")
+            .ok_or_else(|| ClientError::InvalidRequest("missing subscription session".into()))?
             .to_owned();
         request
             .entry("sessionId")
@@ -1274,10 +1278,20 @@ impl Client {
         if model.starts_with("gemini-2") && facts.thinking_level {
             return Err(gemini_2_thinking_level());
         }
-        let session = self
-            .subscription_session
-            .as_ref()
-            .expect("subscription session");
+        let cascade = (!crate::sim::mutated(crate::sim::Mutation::SubscriptionSessionConstant))
+            .then(|| {
+                facts
+                    .trajectory
+                    .as_ref()
+                    .map(|trajectory| trajectory.cascade.as_str())
+                    .filter(|id| !id.is_empty())
+                    .map(session_identity)
+            })
+            .flatten();
+        let session = cascade
+            .as_deref()
+            .or(self.subscription_session.as_deref())
+            .ok_or_else(|| ClientError::InvalidRequest("missing subscription session".into()))?;
         let text = |value: &str| Value::String(value.to_owned()).to_string();
         let request_id = match facts
             .trajectory

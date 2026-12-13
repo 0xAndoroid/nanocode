@@ -1566,8 +1566,9 @@ impl CachedBody {
             let chunk_id = chunk.id();
             let chunk_len = chunk.len();
             while end < chunk_len {
-                let Some((next_chunk, next_range)) =
-                    messages.get(at + count).and_then(WireMessage::external_wire)
+                let Some((next_chunk, next_range)) = messages
+                    .get(at + count)
+                    .and_then(WireMessage::external_wire)
                 else {
                     return 0;
                 };
@@ -1932,8 +1933,7 @@ impl CachedBody {
                             .ok()?
                             .into();
                     let len = frame.len();
-                    if let Some(blob) = nanocode_sync::external_put_uncompressed_raw(&frame)
-                    {
+                    if let Some(blob) = nanocode_sync::external_put_uncompressed_raw(&frame) {
                         (len, WireBodyFrame::External(Arc::new(blob)))
                     } else {
                         (len, WireBodyFrame::Inline(frame))
@@ -1991,8 +1991,8 @@ impl CachedBody {
         if self.checks.len() < first as usize && self.fill_checks().is_none() {
             self.checks.clear();
         }
-        let checks = (self.checks.len() == first as usize)
-            .then(|| std::mem::take(&mut self.checks).into());
+        let checks =
+            (self.checks.len() == first as usize).then(|| std::mem::take(&mut self.checks).into());
         let mut head = [0_u8; WIRE_BODY_HEAD];
         head[0] = WIRE_BODY_VERSION;
         head[4..8].copy_from_slice(&u32::try_from(chunk_count).ok()?.to_le_bytes());

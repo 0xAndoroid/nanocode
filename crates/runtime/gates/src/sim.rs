@@ -60,10 +60,11 @@ pub enum Mutation {
     HarnessDeduplicated,
     CellSlotsReadEach,
     ReplyWhenOpen,
+    CompactionContextNoticeDropped,
 }
 
 impl Mutation {
-    pub const ALL: [Self; 53] = [
+    pub const ALL: [Self; 54] = [
         Self::None,
         Self::ReplyBeforeGate,
         Self::RedispatchOnResume,
@@ -117,6 +118,7 @@ impl Mutation {
         Self::HarnessDeduplicated,
         Self::CellSlotsReadEach,
         Self::ReplyWhenOpen,
+        Self::CompactionContextNoticeDropped,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -174,6 +176,7 @@ impl Mutation {
             Self::HarnessDeduplicated => "gates_harness_deduplicated",
             Self::CellSlotsReadEach => "gates_cell_slots_read_each",
             Self::ReplyWhenOpen => "gates_reply_when_open",
+            Self::CompactionContextNoticeDropped => "gates_compaction_context_notice_dropped",
         }
     }
 }

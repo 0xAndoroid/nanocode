@@ -144,6 +144,13 @@ pub(super) fn fork(
         recipe.effort = state.effort();
         recipe.thinking_mode = state.thinking_mode.get();
         recipe.fast_mode = state.fast_mode.load(Ordering::SeqCst);
+        if crate::sim::mutated(crate::sim::Mutation::ForkDropsOneHourCache) {
+            recipe.cache_one_hour = false;
+            recipe.cache_one_hour_explicit = true;
+        } else {
+            recipe.cache_one_hour = state.cache_one_hour.load(Ordering::SeqCst);
+            recipe.cache_one_hour_explicit = state.cache_one_hour_explicit;
+        }
         let child_id = requested.unwrap_or_else(|| nanocode_platform::uuid_v7().to_string());
         let lineage = Lineage::child_of(&state.lineage, state.session_id.as_str(), origin);
         snapshot.lineage = Some(lineage.clone());

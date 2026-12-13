@@ -30,6 +30,7 @@ use super::{
 struct Resumed {
     snapshot: SessionSnapshot,
     settings: Option<super::Settings>,
+    prompt_cache_retention: Option<crate::client::PromptCacheRetention>,
     open: Option<String>,
     logical_turn: (u64, Option<String>),
     round: Option<Round>,
@@ -92,12 +93,21 @@ fn resumed(fold: &CodexFold, state_id: &str) -> AgentResult<Option<Resumed>> {
         .and_then(|template| template.get("model"))
         .and_then(serde_json::Value::as_str)
         .ok_or_else(|| invalid("holds history without its request template"))?;
-    let restored =
-        template.filter(|_| !crate::sim::mutated(crate::sim::Mutation::FactsCacheKeyUnrestored));
-    let lineage_id = restored
-        .and_then(|template| template.get("client_metadata"))
-        .and_then(|metadata| metadata.get("session_id"))
-        .and_then(serde_json::Value::as_str)
+    let rendered = fold.rendered_template();
+    let lineage_id = (!crate::sim::mutated(crate::sim::Mutation::FactsSessionIdUnrestored))
+        .then(|| {
+            rendered
+                .map(|(template, _)| template.session_id())
+                .filter(|value| !value.is_empty())
+                .or_else(|| {
+                    template
+                        .and_then(|template| template.get("client_metadata"))
+                        .and_then(|metadata| metadata.get("session_id"))
+                        .and_then(serde_json::Value::as_str)
+                        .filter(|value| !value.is_empty())
+                })
+        })
+        .flatten()
         .unwrap_or(state_id);
     let Some((workspace, context)) = fold.context() else {
         if fold.open_round().is_none() && fold.continuation().is_none() {
@@ -105,12 +115,66 @@ fn resumed(fold: &CodexFold, state_id: &str) -> AgentResult<Option<Resumed>> {
         }
         return Err(invalid("holds history without its canonical context"));
     };
-    let rendered = fold.rendered_template();
-    let templated = restored
-        .and_then(|template| template.get("prompt_cache_key"))
-        .and_then(serde_json::Value::as_str)
+    let prompt_cache_key = (!crate::sim::mutated(crate::sim::Mutation::FactsCacheKeyUnrestored))
+        .then(|| {
+            rendered
+                .map(|(template, _)| template.prompt_cache_key())
+                .filter(|value| !value.is_empty())
+                .or_else(|| {
+                    template
+                        .and_then(|template| template.get("prompt_cache_key"))
+                        .and_then(serde_json::Value::as_str)
+                        .filter(|value| !value.is_empty())
+                })
+        })
+        .flatten()
         .unwrap_or(state_id);
-    let prompt_cache_key = rendered.map_or(templated, |(template, _)| template.prompt_cache_key());
+    let continuation_policy =
+        (!crate::sim::mutated(crate::sim::Mutation::ResumedContinuationPolicyUnseeded))
+            .then(|| {
+                rendered.and_then(|(template, _)| {
+                    let raw_model = template.model();
+                    let parsed_model = crate::client::Model::known(raw_model)
+                        .or_else(|| {
+                            raw_model
+                                .rsplit_once('/')
+                                .and_then(|(_, suffix)| crate::client::Model::known(suffix))
+                        })
+                        .or_else(|| raw_model.parse::<crate::client::Model>().ok())?;
+                    let thinking = template
+                        .reasoning_effort()
+                        .parse::<crate::client::Thinking>()
+                        .ok()?;
+                    let service_tier = match template.service_tier() {
+                        None => crate::client::pricing::ServiceTier::Standard,
+                        Some("priority") => {
+                            if let Some(settings) = fold.settings()
+                                && matches!(
+                                    settings.service_tier,
+                                    crate::client::pricing::ServiceTier::Fast
+                                        | crate::client::pricing::ServiceTier::Priority
+                                )
+                            {
+                                settings.service_tier
+                            } else {
+                                crate::client::pricing::ServiceTier::Priority
+                            }
+                        }
+                        Some("ultrafast") => crate::client::pricing::ServiceTier::Ultrafast,
+                        Some("fast") => crate::client::pricing::ServiceTier::Fast,
+                        _ => crate::client::pricing::ServiceTier::Standard,
+                    };
+                    Some(crate::model::run::ContinuationPolicy {
+                        model: parsed_model,
+                        thinking,
+                        service_tier,
+                        reasoning_effort_updates: template.reasoning_effort_updates(),
+                    })
+                })
+            })
+            .flatten();
+    let prompt_cache_retention =
+        rendered.and_then(|(template, _)| template.prompt_cache_retention());
     let logical_turn = fold
         .logical_turn()
         .map_or((0, None), |(turn, owner)| (turn, owner.map(str::to_owned)));
@@ -131,10 +195,12 @@ fn resumed(fold: &CodexFold, state_id: &str) -> AgentResult<Option<Resumed>> {
         .continuing(
             continuation
                 .filter(|_| !crate::sim::mutated(crate::sim::Mutation::ContinuationUnrestored)),
-        ),
+        )
+        .with_continuation_policy(continuation_policy),
         settings: fold
             .settings()
             .filter(|_| !crate::sim::mutated(crate::sim::Mutation::SettingsUnrestored)),
+        prompt_cache_retention,
         open,
         logical_turn,
         round,
@@ -146,9 +212,14 @@ pub(crate) struct FactsOpened {
     pub(crate) policy: Arc<dyn ExecutionPolicy>,
     pub(crate) snapshot: Option<SessionSnapshot>,
     pub(crate) settings: Option<super::Settings>,
+    pub(crate) prompt_cache_retention: Option<crate::client::PromptCacheRetention>,
 }
 
-async fn opened(state: &DurableSession, log: Arc<dyn FactLog>) -> AgentResult<FactsOpened> {
+async fn opened(
+    state: &DurableSession,
+    log: Arc<dyn FactLog>,
+    explicit_prompt_cache_key: Option<String>,
+) -> AgentResult<FactsOpened> {
     let state_id = state.state_id().to_owned();
     let facts = CodexFacts::open(log)?.keeping_only_facts(true);
     let resumed = facts
@@ -157,17 +228,19 @@ async fn opened(state: &DurableSession, log: Arc<dyn FactLog>) -> AgentResult<Fa
             move |fold| resumed(fold, &state_id)
         })
         .await??;
-    let (snapshot, settings, open, logical_turn, round, steers) = match resumed {
-        Some(resumed) => (
-            Some(resumed.snapshot),
-            resumed.settings,
-            resumed.open,
-            resumed.logical_turn,
-            resumed.round,
-            resumed.steers,
-        ),
-        None => (None, None, None, (0, None), None, Vec::new()),
-    };
+    let (snapshot, settings, prompt_cache_retention, open, logical_turn, round, steers) =
+        match resumed {
+            Some(resumed) => (
+                Some(resumed.snapshot),
+                resumed.settings,
+                resumed.prompt_cache_retention,
+                resumed.open,
+                resumed.logical_turn,
+                resumed.round,
+                resumed.steers,
+            ),
+            None => (None, None, None, None, (0, None), None, Vec::new()),
+        };
     let steps = round.map(|round| {
         facts.replay_model(round.model);
         round.steps
@@ -189,6 +262,7 @@ async fn opened(state: &DurableSession, log: Arc<dyn FactLog>) -> AgentResult<Fa
         logical_turn,
         round: SwapOption::from_pointee(steps),
         pending: nanocode_sync::Slot::new(Some(steers)),
+        explicit_prompt_cache_key,
     };
     if let Some(open) = open {
         policy.open.store(Some(Arc::new(open)));
@@ -197,6 +271,7 @@ async fn opened(state: &DurableSession, log: Arc<dyn FactLog>) -> AgentResult<Fa
         policy: Arc::new(policy),
         snapshot,
         settings,
+        prompt_cache_retention,
     })
 }
 
@@ -204,6 +279,7 @@ pub(crate) async fn open_child(
     store: SharedStore,
     child: String,
     record: Option<nanocode_durability::SessionRecord>,
+    explicit_prompt_cache_key: Option<String>,
 ) -> AgentResult<(FactsOpened, ChildJournal)> {
     let state = DurableSession::open_shared_described(store, child, None, record)
         .await
@@ -211,7 +287,10 @@ pub(crate) async fn open_child(
     let log = state
         .facts()
         .ok_or_else(|| invalid("spawned a child on a store that keeps no facts"))?;
-    Ok((opened(&state, log).await?, state.child_journal()))
+    Ok((
+        opened(&state, log, explicit_prompt_cache_key).await?,
+        state.child_journal(),
+    ))
 }
 
 pub(super) async fn keep_only_facts<F>(
@@ -220,6 +299,7 @@ pub(super) async fn keep_only_facts<F>(
     log: Arc<dyn FactLog>,
 ) -> AgentResult<CodexBuilder<F>> {
     let state_id = state.state_id().to_owned();
+    let explicit_prompt_cache_key = builder.explicit_prompt_cache_key().map(str::to_owned);
     builder = builder
         .child_journal(state.child_journal())
         .inlined_images();
@@ -229,7 +309,12 @@ pub(super) async fn keep_only_facts<F>(
         builder = builder.session_id(session_id);
     }
     builder = builder.default_prompt_cache_key(state_id);
-    let opened = opened(state, log).await?;
+    let opened = opened(state, log, explicit_prompt_cache_key).await?;
+    if !builder.prompt_cache_retention_explicit
+        && let Some(retention) = opened.prompt_cache_retention
+    {
+        builder.config.prompt_cache_retention = Some(retention);
+    }
     if let Some(snapshot) = opened.snapshot {
         builder = builder.resume_native_snapshot(snapshot);
         if let Some(settings) = opened.settings {
@@ -248,6 +333,7 @@ struct FactsExecution {
     round: SwapOption<BTreeMap<String, RoundStep>>,
     journal: DurableExecution,
     pending: nanocode_sync::Slot<Vec<(String, String, u32)>>,
+    explicit_prompt_cache_key: Option<String>,
 }
 
 impl FactsExecution {
@@ -382,6 +468,9 @@ impl ExecutionPolicy for FactsExecution {
                 "service_tier".into(),
                 Value::from(settings.service_tier.as_str()),
             );
+            if let Some(prompt_cache_key) = self.explicit_prompt_cache_key.as_deref() {
+                template.insert("prompt_cache_key".into(), Value::from(prompt_cache_key));
+            }
             let decision = super::CodexDecision::Template {
                 request: serde_json::value::to_raw_value(&template).map_err(|error| {
                     invalid(&format!(

@@ -69,6 +69,10 @@ pub enum Mutation {
     CompactionAdvancesOnResume,
     CodeModeReminded,
     CancelAdmissionSkipsAttempt,
+    ResumeRebuildsPrefix,
+    ForkPrefixDiverges,
+    ToolsOrderShuffled,
+    ClearingMediaEstimateDiverges,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);

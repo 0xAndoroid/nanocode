@@ -232,8 +232,16 @@ impl State {
         if let (Some(control), Some((message, block))) =
             (template.cache_control.clone(), breakpoint)
         {
+            let subscription = wire_profile
+                .as_ref()
+                .map_or_else(
+                    || self.client.wire_profile(),
+                    crate::FrozenWireProfile::view,
+                )
+                .uses_subscription()
+                && !crate::openai_responses::is_openai_model(&template.model);
             template
-                .cache_system_prefix_with(&messages)
+                .cache_system_prefix_for(&messages, subscription)
                 .map_err(provider_error)?;
             template.cache_control = None;
             messages[message].make_mut().content[block]

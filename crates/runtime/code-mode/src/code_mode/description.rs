@@ -156,6 +156,10 @@ pub struct ExecLayout {
     pub omit_copy: bool,
 }
 
+pub(crate) fn has_node_builtins() -> bool {
+    !crate::sim::mutated(crate::sim::Mutation::ExecDescPlatformDrift)
+}
+
 pub fn exec_description(
     definitions: &[ToolDefinition],
     provider_summaries: &[(String, String)],
@@ -218,10 +222,7 @@ pub fn exec_description_with(
     if !layout.headless {
         description.push_str("\n- Nanocode extension: a call to a name missing from `ALL_TOOLS` is still a nested call the host answers: it runs that hand's tool of that name when its input names a `hand` (such as one only a phone offers) or a tool the host found since the cell started, and otherwise rejects with `TOOL_NOT_AVAILABLE`. An unfinished nested call may have executed even when its cell ends; an `outcome: unknown` receipt is not permission to retry it.");
     }
-    let has_node_builtins = cfg!(any(
-        not(target_family = "wasm"),
-        feature = "local-cells-builtins"
-    ));
+    let has_node_builtins = has_node_builtins();
     if !compact && has_node_builtins {
         description.push_str("\n- Nanocode extension: despite \"no Node, no file system\" above, cells have a subset of Node's built-in modules and no npm: `require` and `import()` load `node:path`, `node:crypto`, `node:zlib`, `node:util`, `node:url`, `node:events` and `node:os`, among others, and any module they do not have throws. `child_process` cannot start processes, and `node:fs` is an in-memory tree that ends with the cell unless the host connects its workspace.");
     }

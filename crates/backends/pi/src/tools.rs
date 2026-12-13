@@ -1,11 +1,13 @@
 use crate::types::{PiContent, PiToolSpec};
-use nanocode_backend_pi_tools::{Engine, LocalFiles, NAMES, ToolRunOutput, description, parameters};
+use nanocode_backend_pi_tools::{
+    Engine, LocalFiles, NAMES, ToolRunOutput, description, parameters,
+};
 use nanocode_process_contracts::{FileHost, SessionEnvironment, ShellExecutor};
 use nanocode_tool_contracts::{
     Tool, ToolContext, ToolDefinition, ToolInput, ToolOutput, ToolResult,
 };
-use nanocode_tool_host::{Tools, ToolsBuildError};
 use nanocode_tool_contracts::{ToolOutputBody, ToolOutputContent};
+use nanocode_tool_host::{Tools, ToolsBuildError};
 use nanocode_types::ImageDetail;
 use serde_json::Value;
 use std::future::Future;

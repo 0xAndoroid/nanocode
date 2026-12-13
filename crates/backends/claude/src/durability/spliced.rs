@@ -13,6 +13,12 @@ use crate::{
 
 const SHAPE: &str = "the spliced renderer does not render this session";
 const EPHEMERAL: &[u8] = br#"{"type":"ephemeral"}"#;
+const EPHEMERAL_FIVE_MINUTES: &[u8] = br#"{"type":"ephemeral","ttl":"5m"}"#;
+const EPHEMERAL_ONE_HOUR: &[u8] = br#"{"type":"ephemeral","ttl":"1h"}"#;
+
+fn valid_cache_control(bytes: &[u8]) -> bool {
+    bytes == EPHEMERAL || bytes == EPHEMERAL_FIVE_MINUTES || bytes == EPHEMERAL_ONE_HOUR
+}
 const REQUEST_FIELDS: [&str; 11] = [
     "model",
     "max_tokens",
@@ -200,7 +206,7 @@ fn template(body: &[u8]) -> Option<Template<'_>> {
     let automatic = field(&request, "cache_control")
         .map(|control| &body[control])
         .filter(|control| *control != b"null");
-    if automatic.is_some_and(|control| control != EPHEMERAL) {
+    if automatic.is_some_and(|control| !valid_cache_control(control)) {
         return None;
     }
     let after = if field(&request, "system").is_some() {
@@ -220,7 +226,7 @@ fn template(body: &[u8]) -> Option<Template<'_>> {
         for block in blocks {
             let block = fields(system, block)?;
             if let Some(control) = field(&block, "cache_control") {
-                if &system[control] != EPHEMERAL {
+                if !valid_cache_control(&system[control]) {
                     return None;
                 }
                 markers += 1;

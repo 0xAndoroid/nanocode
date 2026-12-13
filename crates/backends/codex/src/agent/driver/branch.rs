@@ -1,5 +1,12 @@
 use super::*;
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(in crate::agent) enum PromptCacheKeyMode {
+    Prefix,
+    PerSession,
+    Explicit,
+}
+
 pub(in crate::agent) struct BranchSpawner {
     pub(in crate::agent) instant_tool_steering: bool,
     pub(in crate::agent) config: Arc<ModelConfig>,
@@ -9,6 +16,7 @@ pub(in crate::agent) struct BranchSpawner {
     pub(in crate::agent) lineage_id: Arc<str>,
     pub(in crate::agent) provider_session_id: Arc<str>,
     pub(in crate::agent) prompt_cache_key: Option<Arc<str>>,
+    pub(in crate::agent) prompt_cache_key_mode: PromptCacheKeyMode,
     pub(in crate::agent) shared_prompt_cache: Option<SharedPromptCache>,
     pub(in crate::agent) before_compaction: Option<Arc<dyn execution::BeforeCompaction>>,
     pub(in crate::agent) before_tool_call: Option<Arc<dyn execution::BeforeToolCall>>,
@@ -76,6 +84,7 @@ impl BranchSpawner {
             lineage_id: Arc::clone(&self.lineage_id),
             provider_session_id: Arc::clone(&self.provider_session_id),
             prompt_cache_key: self.prompt_cache_key.as_ref().map(Arc::clone),
+            prompt_cache_key_mode: self.prompt_cache_key_mode,
             shared_prompt_cache: self.shared_prompt_cache.clone(),
 
             before_compaction: None,
@@ -189,8 +198,18 @@ impl BranchSpawner {
     ) -> Result<(Agent, AgentEvents)> {
         if !crate::sim::mutated(crate::sim::Mutation::FactsForkInMemory) {
             let record = self.facts_record(&session_id, Some(&workspace));
-            let (opened, journal) =
-                crate::durability::open_child(store, session_id.to_string(), record).await?;
+            let explicit_prompt_cache_key = (self.prompt_cache_key_mode
+                == PromptCacheKeyMode::Explicit)
+                .then_some(self.prompt_cache_key.as_deref())
+                .flatten()
+                .map(str::to_owned);
+            let (opened, journal) = crate::durability::open_child(
+                store,
+                session_id.to_string(),
+                record,
+                explicit_prompt_cache_key,
+            )
+            .await?;
             if opened.snapshot.is_some()
                 && !crate::sim::mutated(crate::sim::Mutation::FactsForkOverHistory)
             {
@@ -310,8 +329,18 @@ impl BranchSpawner {
         workspace: Option<Arc<str>>,
     ) -> Result<(Agent, AgentEvents)> {
         let record = self.facts_record(&session_id, workspace.as_deref());
-        let (opened, journal) =
-            crate::durability::open_child(store, session_id.to_string(), record).await?;
+        let explicit_prompt_cache_key = (self.prompt_cache_key_mode
+            == PromptCacheKeyMode::Explicit)
+            .then_some(self.prompt_cache_key.as_deref())
+            .flatten()
+            .map(str::to_owned);
+        let (opened, journal) = crate::durability::open_child(
+            store,
+            session_id.to_string(),
+            record,
+            explicit_prompt_cache_key,
+        )
+        .await?;
         self.child_journal = Some(journal);
         self.execution.set_policy(opened.policy);
         let Some(snapshot) = opened.snapshot else {
@@ -351,6 +380,11 @@ impl BranchSpawner {
             config.thinking = settings.thinking;
             config.service_tier = settings.service_tier;
             config.reasoning_mode = settings.reasoning_mode;
+        }
+        if config.prompt_cache_retention.is_none()
+            && let Some(retention) = opened.prompt_cache_retention
+        {
+            config.prompt_cache_retention = Some(retention);
         }
         validate_model_thinking(config.model, config.thinking)?;
         validate_model_reasoning_mode(config.model, config.reasoning_mode)?;
@@ -426,11 +460,19 @@ impl BranchSpawner {
             config.store_responses = false;
             config.websocket_warmup = false;
         }
-        let prompt_cache_key = self
-            .prompt_cache_key
-            .as_ref()
-            .filter(|key| !crate::prompt_cache::is_prefix_key(key))
-            .map(Arc::clone);
+        let prompt_cache_key =
+            if crate::sim::mutated(crate::sim::Mutation::ChildInheritsParentSessionCacheKey) {
+                self.prompt_cache_key
+                    .as_ref()
+                    .filter(|key| !crate::prompt_cache::is_prefix_key(key))
+                    .map(Arc::clone)
+            } else {
+                match self.prompt_cache_key_mode {
+                    PromptCacheKeyMode::Explicit => self.prompt_cache_key.as_ref().map(Arc::clone),
+                    PromptCacheKeyMode::PerSession => Some(Arc::from(session_id_text.as_str())),
+                    PromptCacheKeyMode::Prefix => None,
+                }
+            };
         let spawner = Self {
             config: Arc::new(config),
             instant_tool_steering: self.instant_tool_steering,
@@ -441,6 +483,7 @@ impl BranchSpawner {
             lineage_id: Arc::from(session_id_text.as_str()),
             provider_session_id: Arc::clone(&self.provider_session_id),
             prompt_cache_key,
+            prompt_cache_key_mode: self.prompt_cache_key_mode,
             shared_prompt_cache: self.shared_prompt_cache.clone(),
 
             before_compaction: None,

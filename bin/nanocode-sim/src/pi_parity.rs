@@ -786,6 +786,7 @@ fn run_checks_inner(
         },
         stop_reason: Some("tool_use".to_owned()),
         reported_model: Some("gpt-6.2-astra".to_owned()),
+        provider: None,
     };
     let raw_resp =
         RawValue::from_string(serde_json::to_string(&model_resp).map_err(|e| e.to_string())?)
@@ -926,6 +927,7 @@ fn run_checks_inner(
             },
             stop_reason: Some("tool_use".to_owned()),
             reported_model: Some("gpt-6.2-sol".to_owned()),
+            provider: None,
         };
         let raw = serde_json::value::to_raw_value(&reply)
             .map_err(|e| format!("pi extract raw encode failed: {e}"))?;
@@ -1444,6 +1446,7 @@ src/a.rs",
             usage: PiUsage::default(),
             stop_reason: Some("max_tokens".to_owned()),
             reported_model: None,
+            provider: None,
         };
         if validate_compaction_response(&length_resp, "Summarization").is_ok() {
             return Err("compaction must reject max_tokens truncated summary".to_owned());
@@ -1495,6 +1498,7 @@ src/a.rs",
             usage: PiUsage::default(),
             stop_reason: Some("max_tokens".to_owned()),
             reported_model: Some("claude-opus-5-5".to_owned()),
+            provider: None,
         };
         let raw = serde_json::value::to_raw_value(&reasoning_only).map_err(|e| e.to_string())?;
         let mut fold = PiFold::default();
@@ -1723,6 +1727,7 @@ fn check_pi_cancel_on_admission(
                 usage: PiUsage::default(),
                 stop_reason: Some("tool_use".to_owned()),
                 reported_model: Some("gpt-6.2-astra".to_owned()),
+                provider: None,
             };
             let raw_pending =
                 serde_json::value::to_raw_value(&pending_reply).map_err(|e| e.to_string())?;

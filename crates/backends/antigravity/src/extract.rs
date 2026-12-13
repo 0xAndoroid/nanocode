@@ -236,6 +236,7 @@ impl Extract for AntigravityExtract {
     fn decided(&self, decision: &RawValue) -> Decided {
         match serde_json::from_str::<AntigravityDecision>(decision.get()) {
             Ok(AntigravityDecision::Compacting(_)) => Decided::Compaction,
+            Ok(AntigravityDecision::Template(_)) => Decided::Template,
             _ => Decided::Template,
         }
     }

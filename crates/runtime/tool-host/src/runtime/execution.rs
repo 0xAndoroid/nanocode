@@ -970,7 +970,9 @@ impl NativeToolRuntime {
                 self.output_budget,
             ),
         ];
-        if let Some(pins) = &self.text_pins {
+        if let Some(pins) = &self.text_pins
+            && !crate::sim::mutated(crate::sim::Mutation::CodeModePinsSkipped)
+        {
             crate::pins::pin_code_mode(
                 pins.as_ref(),
                 &mut native,
@@ -985,12 +987,17 @@ impl NativeToolRuntime {
         if self.is_code_only() && self.registry.direct_definitions().next().is_none() {
             return native;
         }
+        let mut direct_definitions: Vec<ToolDefinition> = self
+            .registry
+            .direct_definitions()
+            .filter(|definition| !matches!(definition, ToolDefinition::ToolSearch { .. }))
+            .cloned()
+            .collect();
+        if !crate::sim::mutated(crate::sim::Mutation::DirectToolsUnsorted) {
+            crate::code_mode_order::sort_definitions(&mut direct_definitions);
+        }
         let mut direct = group_direct_code_mode_definitions(
-            self.registry
-                .direct_definitions()
-                .filter(|definition| !matches!(definition, ToolDefinition::ToolSearch { .. }))
-                .cloned()
-                .collect(),
+            direct_definitions,
             &catalog.names,
             &self.registry.policies,
         );

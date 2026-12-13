@@ -24,6 +24,7 @@ impl ServicePlatform {
                 config.chat_gateway.clone(),
                 config.responses_gateway.clone(),
                 config.http_layer.clone(),
+                config.prompt_cache_retention,
             ),
         }
     }

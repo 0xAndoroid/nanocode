@@ -584,13 +584,22 @@ mod tests {
         assert_eq!(sanitized[0]["encoded_bytes"], 200_000);
         assert_eq!(sanitized[0]["detail"], "auto");
 
-        assert_eq!(sanitized[1]["image_url"], "data:image/png;base64,iVBORw0KGgo=");
+        assert_eq!(
+            sanitized[1]["image_url"],
+            "data:image/png;base64,iVBORw0KGgo="
+        );
         assert!(sanitized[1].get("encoded_bytes").is_none());
 
-        assert_eq!(sanitized[2]["image_url"], "https://example.com/screenshot.png");
+        assert_eq!(
+            sanitized[2]["image_url"],
+            "https://example.com/screenshot.png"
+        );
         assert!(sanitized[2].get("encoded_bytes").is_none());
 
-        assert_eq!(sanitized[3]["image_url"], "nanocode-blob://image/png;abc123");
+        assert_eq!(
+            sanitized[3]["image_url"],
+            "nanocode-blob://image/png;abc123"
+        );
         assert!(sanitized[3].get("encoded_bytes").is_none());
 
         assert_eq!(

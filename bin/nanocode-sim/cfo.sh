@@ -912,6 +912,59 @@ default_table='
 1 canary_audit_parity_run_notice_as_error canary:8 --scenario audit_parity --mutation run_notice_as_error
 1 canary_audit_parity_assistant_text_keeps_stale canary:8 --scenario audit_parity --mutation assistant_text_keeps_stale
 1 canary_audit_parity_assistant_text_ignores_run_start canary:8 --scenario audit_parity --mutation assistant_text_ignores_run_start
+4 prompt_cache pass --scenario prompt_cache
+1 prompt_cache_twice pass --scenario prompt_cache --twice
+1 canary_prompt_cache_gates_compaction_context_notice_dropped canary:8 --scenario prompt_cache --mutation gates_compaction_context_notice_dropped
+1 canary_prompt_cache_gatelog_reply_cancel_loses_thinking canary:8 --scenario prompt_cache --mutation gatelog_reply_cancel_loses_thinking
+1 canary_prompt_cache_tool_host_nested_tools_unsorted canary:8 --scenario prompt_cache --mutation tool_host_nested_tools_unsorted
+1 canary_prompt_cache_tool_host_direct_tools_unsorted canary:8 --scenario prompt_cache --mutation tool_host_direct_tools_unsorted
+1 canary_prompt_cache_tool_host_code_mode_pins_skipped canary:8 --scenario prompt_cache --mutation tool_host_code_mode_pins_skipped
+1 canary_prompt_cache_code_mode_exec_desc_platform_drift canary:8 --scenario prompt_cache --mutation code_mode_exec_desc_platform_drift
+1 canary_prompt_cache_code_mode_replay_wall_time_resets canary:8 --scenario prompt_cache --mutation code_mode_replay_wall_time_resets
+1 canary_prompt_cache_subagents_id_before_preamble canary:8 --scenario prompt_cache --mutation subagents_id_before_preamble
+1 canary_prompt_cache_claude_folded_cache_ttl_dropped canary:8 --scenario prompt_cache --mutation claude_folded_cache_ttl_dropped
+1 canary_prompt_cache_claude_folded_requested_at_dropped canary:8 --scenario prompt_cache --mutation claude_folded_requested_at_dropped
+1 canary_prompt_cache_claude_folded_prefix_dropped canary:8 --scenario prompt_cache --mutation claude_folded_prefix_dropped
+1 canary_prompt_cache_claude_folded_date_strict_ttl_match canary:8 --scenario prompt_cache --mutation claude_folded_date_strict_ttl_match
+1 canary_prompt_cache_claude_build_mismatch_drops_prefix canary:8 --scenario prompt_cache --mutation claude_build_mismatch_drops_prefix
+1 canary_prompt_cache_claude_dynamic_tools_mutate_template canary:8 --scenario prompt_cache --mutation claude_dynamic_tools_mutate_template
+1 canary_prompt_cache_claude_code_only_rebind_mutates_template canary:8 --scenario prompt_cache --mutation claude_code_only_rebind_mutates_template
+1 canary_prompt_cache_claude_fork_drops_one_hour_cache canary:8 --scenario prompt_cache --mutation claude_fork_drops_one_hour_cache
+1 canary_prompt_cache_claude_message_thread_not_restored canary:8 --scenario prompt_cache --mutation claude_message_thread_not_restored
+1 canary_prompt_cache_claude_turn_thinking_stripped_by_mid_turn_user canary:8 --scenario prompt_cache --mutation claude_turn_thinking_stripped_by_mid_turn_user
+1 canary_prompt_cache_claude_openai_index_shifted_message_id canary:8 --scenario prompt_cache --mutation claude_openai_index_shifted_message_id
+1 canary_prompt_cache_claude_openai_fork_changes_cache_key canary:8 --scenario prompt_cache --mutation claude_openai_fork_changes_cache_key
+1 canary_prompt_cache_claude_compaction_drops_effort_updates canary:8 --scenario prompt_cache --mutation claude_compaction_drops_effort_updates
+1 canary_prompt_cache_claude_compaction_rewrites_cached_media canary:8 --scenario prompt_cache --mutation claude_compaction_rewrites_cached_media
+1 canary_prompt_cache_claude_tool_schema_keys_uncanonicalized canary:8 --scenario prompt_cache --mutation claude_tool_schema_keys_uncanonicalized
+1 canary_prompt_cache_claude_blob_image_size_uses_url_len canary:8 --scenario prompt_cache --mutation claude_blob_image_size_uses_url_len
+1 canary_prompt_cache_codex_prompt_cache_retention_dropped canary:8 --scenario prompt_cache --mutation codex_prompt_cache_retention_dropped
+1 canary_prompt_cache_codex_unsorted_tool_schema_keys canary:8 --scenario prompt_cache --mutation codex_unsorted_tool_schema_keys
+1 canary_prompt_cache_codex_resumed_delta_cleared canary:8 --scenario prompt_cache --mutation codex_resumed_delta_cleared
+1 canary_prompt_cache_codex_facts_session_id_unrestored canary:8 --scenario prompt_cache --mutation codex_facts_session_id_unrestored
+1 canary_prompt_cache_codex_resumed_continuation_policy_unseeded canary:8 --scenario prompt_cache --mutation codex_resumed_continuation_policy_unseeded
+1 canary_prompt_cache_codex_continuation_restored_after_image_rewrite canary:8 --scenario prompt_cache --mutation codex_continuation_restored_after_image_rewrite
+1 canary_prompt_cache_codex_tail_splice_discontinues canary:8 --scenario prompt_cache --mutation codex_tail_splice_discontinues
+1 canary_prompt_cache_codex_legacy_restore_splices_live_tools canary:8 --scenario prompt_cache --mutation codex_legacy_restore_splices_live_tools
+1 canary_prompt_cache_codex_chat_compaction_rewrites_system canary:8 --scenario prompt_cache --mutation codex_chat_compaction_rewrites_system
+1 canary_prompt_cache_codex_chat_drops_prompt_cache_key canary:8 --scenario prompt_cache --mutation codex_chat_drops_prompt_cache_key
+1 canary_prompt_cache_codex_anthropic_single_message_breakpoint canary:8 --scenario prompt_cache --mutation codex_anthropic_single_message_breakpoint
+1 canary_prompt_cache_codex_child_inherits_parent_session_cache_key canary:8 --scenario prompt_cache --mutation codex_child_inherits_parent_session_cache_key
+1 canary_prompt_cache_codex_stored_ws_renewal_drops_continuation canary:8 --scenario prompt_cache --mutation codex_stored_ws_renewal_drops_continuation
+1 canary_prompt_cache_agy_resume_rebuilds_prefix canary:8 --scenario prompt_cache --mutation agy_resume_rebuilds_prefix
+1 canary_prompt_cache_agy_fork_prefix_diverges canary:8 --scenario prompt_cache --mutation agy_fork_prefix_diverges
+1 canary_prompt_cache_agy_subscription_session_constant canary:8 --scenario prompt_cache --mutation agy_subscription_session_constant
+1 canary_prompt_cache_agy_tools_order_shuffled canary:8 --scenario prompt_cache --mutation agy_tools_order_shuffled
+1 canary_prompt_cache_agy_clearing_media_estimate_diverges canary:8 --scenario prompt_cache --mutation agy_clearing_media_estimate_diverges
+1 canary_prompt_cache_pi_resume_rebuilds_prefix canary:8 --scenario prompt_cache --mutation pi_resume_rebuilds_prefix
+1 canary_prompt_cache_pi_google_alias_strips_thought_signature canary:8 --scenario prompt_cache --mutation pi_google_alias_strips_thought_signature
+1 canary_prompt_cache_pi_resume_drops_one_hour_cache canary:8 --scenario prompt_cache --mutation pi_resume_drops_one_hour_cache
+1 canary_prompt_cache_pi_subagent_promotes_one_hour_cache canary:8 --scenario prompt_cache --mutation pi_subagent_promotes_one_hour_cache
+1 canary_prompt_cache_pi_openai_retention_missing canary:8 --scenario prompt_cache --mutation pi_openai_retention_missing
+1 canary_prompt_cache_pi_openai_assistant_id_shifts canary:8 --scenario prompt_cache --mutation pi_openai_assistant_id_shifts
+1 canary_prompt_cache_pi_tool_order_shuffled canary:8 --scenario prompt_cache --mutation pi_tool_order_shuffled
+1 canary_prompt_cache_pi_resume_drops_thinking canary:8 --scenario prompt_cache --mutation pi_resume_drops_thinking
+1 canary_prompt_cache_pi_resume_drops_developer_message canary:8 --scenario prompt_cache --mutation pi_resume_drops_developer_message
 # catalogs_decoded_per_load: OneLog-only: log_common::shared::shared_catalog, reached from OneLog and the OneLog thread scope's ThreadJournals; GateCells keeps no shared catalog.
 # model_out_uncounted: TurnLog-only (--policy turnlog); GateLog is the only durability design.
 # journal_loads_finished: OneLog-only: the OneLog thread scope's ThreadJournals load; GateCells loads a session's cells row whole.

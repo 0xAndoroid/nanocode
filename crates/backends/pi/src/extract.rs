@@ -30,13 +30,15 @@ impl PiExtract {
 impl Extract for PiExtract {
     fn decided(&self, decision: &RawValue) -> Decided {
         match serde_json::from_str::<PiDecision>(decision.get()) {
-            Ok(PiDecision::Template {}) => Decided::Template,
+            Ok(PiDecision::Template(_)) => Decided::Template,
             Ok(PiDecision::Compacting { .. }) => Decided::Compaction,
             Ok(
                 PiDecision::TurnStarted { .. }
                 | PiDecision::UserMessage { .. }
                 | PiDecision::Compacted { .. }
-                | PiDecision::TurnFinished { .. },
+                | PiDecision::TurnFinished { .. }
+                | PiDecision::CacheState { .. }
+                | PiDecision::Settings { .. },
             ) => Decided::Turn,
             Err(_) => Decided::Template,
         }

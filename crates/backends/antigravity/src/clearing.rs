@@ -99,6 +99,7 @@ fn response_media_tokens(parts: &[nanocode_backend_antigravity_client::Part]) ->
         .map(|blob| {
             if blob.mime_type.starts_with("image/")
                 || nanocode_durability::BlobUrl::is_blob_url(&blob.data)
+                || !crate::sim::mutated(crate::sim::Mutation::ClearingMediaEstimateDiverges)
             {
                 1024
             } else {

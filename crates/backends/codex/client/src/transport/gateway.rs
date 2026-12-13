@@ -335,6 +335,13 @@ impl ResponsesGateway {
         matches!(self.provider, Provider::Vercel)
     }
 
+    pub(crate) const fn supports_prompt_cache_retention(&self) -> bool {
+        matches!(
+            self.provider,
+            Provider::OpenRouter | Provider::CloudflareGateway
+        )
+    }
+
     #[must_use]
     pub const fn supports_stored_responses(&self) -> bool {
         self.stored_responses_rejection().is_none()

@@ -40,7 +40,9 @@ pub(crate) fn decided_by(
 ) -> Result<OwnedFact<AntigravityDecision>> {
     let gated = matches!(
         decision,
-        AntigravityDecision::Settings { .. } | AntigravityDecision::Compacting(_)
+        AntigravityDecision::Settings { .. }
+            | AntigravityDecision::Compacting(_)
+            | AntigravityDecision::Template(_)
     ) && !crate::sim::mutated(crate::sim::Mutation::FactsCompactionSpliced);
     if !only || gated {
         return Ok(Fact::Decision(Decision::Backend(decision)));
@@ -267,6 +269,7 @@ impl Inner {
         if crate::sim::mutated(crate::sim::Mutation::FactSyncSkipped) {
             return Ok(());
         }
+        self.sync_template(facts, turn).await?;
         if facts.keeps_only_facts() {
             self.sync_settings(facts, turn).await?;
         }
@@ -303,6 +306,7 @@ impl Inner {
         let Some(facts) = &self.config.facts else {
             return Ok(());
         };
+        self.sync_template(facts, turn).await?;
         self.sync_settings(facts, turn).await?;
         let open = turn.to_owned();
         let (call, placed_steers) = facts
@@ -337,6 +341,18 @@ impl Inner {
             replayed: false,
         });
         facts.commit(fact).await.map(drop)
+    }
+
+    async fn sync_template(&self, facts: &AntigravityFacts, turn: &str) -> Result<()> {
+        let pinned = facts.read(|fold| fold.template().is_some()).await?;
+        if pinned {
+            return Ok(());
+        }
+        let decision = AntigravityDecision::Template(self.config.pinned_template.clone());
+        facts
+            .commit(decided(facts, turn, decision)?)
+            .await
+            .map(drop)
     }
 
     async fn sync_settings(&self, facts: &AntigravityFacts, turn: &str) -> Result<()> {

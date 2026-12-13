@@ -238,13 +238,14 @@ impl RuntimeBackend for AntigravityHarness {
 
 impl AntigravityHarness {
     async fn assemble(&self, request: RuntimeRequest) -> AgentResult {
-        self.assemble_child(request, None).await
+        self.assemble_child(request, None, None).await
     }
 
     pub(crate) async fn assemble_child(
         &self,
         request: RuntimeRequest,
         explicit: Option<Lineage>,
+        parent_template: Option<crate::fold::PinnedTemplate>,
     ) -> AgentResult {
         use crate::driver::{Config, Driver};
         use crate::nanotools::NanoTools;
@@ -381,6 +382,11 @@ impl AntigravityHarness {
         let folded = match facts.as_ref().filter(|_| only) {
             Some(facts) => Some(facts.read(Folded::of).await?),
             None => None,
+        };
+        let folded_template = match (&folded, &facts) {
+            (Some(folded), _) => folded.template.clone(),
+            (None, Some(facts)) => facts.read(|fold| fold.template().cloned()).await?,
+            (None, None) => None,
         };
         let child = explicit.is_some()
             && !crate::sim::mutated(crate::sim::Mutation::FactsChildModelUnrestored);
@@ -551,7 +557,29 @@ impl AntigravityHarness {
             system.push('\n');
             system.push_str(&crate::prompts::session_information(&app_data, &session));
         }
-        let prefix = Prefix::new(&system, &nano.declarations);
+        let is_fork = matches!(
+            lineage.origin,
+            nanocode_agent_core::Origin::Fork | nanocode_agent_core::Origin::SideConversation
+        );
+        let resumed_pinned = folded_template
+            .filter(|_| !crate::sim::mutated(crate::sim::Mutation::ResumeRebuildsPrefix));
+        let fork_pinned = parent_template
+            .filter(|_| is_fork && !crate::sim::mutated(crate::sim::Mutation::ForkPrefixDiverges));
+        let (pinned_template, tool_result_clearing, pending_system_notice) =
+            if let Some(pinned) = resumed_pinned.or(fork_pinned) {
+                let notice = (system != pinned.system)
+                    .then(|| template_drift_notice(&pinned.system, &system));
+                let clearing = pinned.clearing;
+                (pinned, clearing, notice)
+            } else {
+                let pinned = crate::fold::PinnedTemplate {
+                    system,
+                    declarations: nano.declarations.clone(),
+                    clearing: self.tool_result_clearing,
+                };
+                (pinned, self.tool_result_clearing, None)
+            };
+        let prefix = Prefix::new(&pinned_template.system, &pinned_template.declarations);
         let ids = Ids {
             cascade: session.clone(),
             trajectory: new_id(&format!("trajectory{session}")),
@@ -594,8 +622,10 @@ impl AntigravityHarness {
             facts,
             host_reinvokes_root: self.host_reinvokes_root,
             steer_preempts_model: self.steer_preempts_model,
-            tool_result_clearing: self.tool_result_clearing,
+            tool_result_clearing,
             images,
+            pinned_template,
+            pending_system_notice,
         });
         factory.bind(&driver.inner);
         let driver = match folded {
@@ -658,6 +688,7 @@ struct Folded {
     model: Option<ModelSelection>,
     thinking: Option<Thinking>,
     resumed: crate::fold::Resumed,
+    template: Option<crate::fold::PinnedTemplate>,
 }
 
 impl Folded {
@@ -667,7 +698,25 @@ impl Folded {
             model: settings.as_ref().map(|(model, _)| model.clone()),
             thinking: settings.map(|(_, thinking)| thinking),
             resumed: fold.resumed(),
+            template: fold.template().cloned(),
         }
+    }
+}
+
+fn template_drift_notice(pinned: &str, live: &str) -> String {
+    let pinned_lines: Vec<&str> = pinned.lines().collect();
+    let live_lines: Vec<&str> = live.lines().collect();
+    let common = pinned_lines
+        .iter()
+        .zip(live_lines.iter())
+        .take_while(|(left, right)| left == right)
+        .count();
+    let delta = live_lines[common..].join("\n");
+    let trimmed = delta.trim();
+    if trimmed.is_empty() {
+        "Session context updated; preserving original cached system prefix.".to_owned()
+    } else {
+        format!("Updated session context (preserving cached system prefix):\n{trimmed}")
     }
 }
 

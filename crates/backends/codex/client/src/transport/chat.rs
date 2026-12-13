@@ -418,9 +418,16 @@ impl ChatGateway {
         Ok((ResponsesHttpStream::chat(stream), chat_metadata()))
     }
 
+    pub(crate) const fn supports_prompt_cache_retention(&self) -> bool {
+        matches!(self.provider, Provider::OpenRouter)
+    }
+
     fn apply_provider_fields(&self, chat: &mut Map<String, Value>, model: Model) {
         match self.provider {
-            Provider::WorkersAi | Provider::OpenCodeGo => {}
+            Provider::WorkersAi | Provider::OpenCodeGo => {
+                chat.remove("prompt_cache_key");
+                chat.remove("prompt_cache_retention");
+            }
             Provider::OpenRouter => {
                 if matches!(model, Model::Kimi | Model::Mimo)
                     && let Some(tokens) = chat.remove("max_completion_tokens")
@@ -469,18 +476,40 @@ struct Prepared {
 }
 
 fn prepare_compaction(chat: &mut Map<String, Value>) {
+    if crate::sim::mutated(crate::sim::Mutation::ChatCompactionRewritesSystem) {
+        if let Some(Value::Array(messages)) = chat.get_mut("messages") {
+            messages.insert(
+                0,
+                json!({ "role": "system", "content": SUMMARY_INSTRUCTIONS }),
+            );
+            messages.push(
+                json!({ "role": "user", "content": "Produce the continuation summary now." }),
+            );
+        }
+        chat.insert("stream".to_owned(), Value::Bool(false));
+        chat.insert("max_completion_tokens".to_owned(), json!(16_384));
+        for field in ["tools", "tool_choice", "parallel_tool_calls"] {
+            chat.remove(field);
+        }
+        return;
+    }
     if let Some(Value::Array(messages)) = chat.get_mut("messages") {
-        messages.insert(
-            0,
-            json!({ "role": "system", "content": SUMMARY_INSTRUCTIONS }),
-        );
-        messages
-            .push(json!({ "role": "user", "content": "Produce the continuation summary now." }));
+        messages.push(json!({
+            "role": "user",
+            "content": format!("{SUMMARY_INSTRUCTIONS}
+
+Produce the continuation summary now."),
+        }));
     }
     chat.insert("stream".to_owned(), Value::Bool(false));
     chat.insert("max_completion_tokens".to_owned(), json!(16_384));
-    for field in ["tools", "tool_choice", "parallel_tool_calls"] {
-        chat.remove(field);
+    chat.remove("response_format");
+    if chat
+        .get("tools")
+        .and_then(Value::as_array)
+        .is_some_and(|tools| !tools.is_empty())
+    {
+        chat.insert("tool_choice".to_owned(), json!("none"));
     }
 }
 
@@ -713,7 +742,10 @@ impl Registry {
         if kind == ToolKind::Function && tool.get("strict") == Some(&Value::Bool(true)) {
             function.insert("strict".to_owned(), Value::Bool(true));
         }
-        function.insert("parameters".to_owned(), parameters);
+        function.insert(
+            "parameters".to_owned(),
+            crate::client::responses::canonicalize_json_value(parameters),
+        );
         let definition = json!({ "type": "function", "function": function });
         let entry = &mut self.entries[index];
         if entry.declared {
@@ -1252,6 +1284,25 @@ fn translate(body: &Value, model: Model) -> Result<Translation, ResponsesError> 
     if let Some(effort) = reasoning_effort {
         chat.insert("reasoning_effort".to_owned(), Value::String(effort));
     }
+    if !crate::sim::mutated(crate::sim::Mutation::ChatDropsPromptCacheKey) {
+        if let Some(key) = body
+            .get("prompt_cache_key")
+            .and_then(Value::as_str)
+            .filter(|key| !key.is_empty())
+        {
+            chat.insert("prompt_cache_key".to_owned(), Value::String(key.to_owned()));
+        }
+        if let Some(retention) = body
+            .get("prompt_cache_retention")
+            .and_then(Value::as_str)
+            .filter(|retention| !retention.is_empty())
+        {
+            chat.insert(
+                "prompt_cache_retention".to_owned(),
+                Value::String(retention.to_owned()),
+            );
+        }
+    }
     if let Some(format) = body.get("text").and_then(|text| text.get("format"))
         && !format.is_null()
     {
@@ -1260,6 +1311,9 @@ fn translate(body: &Value, model: Model) -> Result<Translation, ResponsesError> 
             Some("json_schema") => {
                 let mut schema = format.as_object().cloned().unwrap_or_default();
                 schema.remove("type");
+                if let Some(inner) = schema.get_mut("schema") {
+                    *inner = crate::client::responses::canonicalize_json_value(inner.take());
+                }
                 chat.insert(
                     "response_format".to_owned(),
                     json!({ "type": "json_schema", "json_schema": schema }),

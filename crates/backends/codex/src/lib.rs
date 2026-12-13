@@ -40,7 +40,9 @@ pub mod backend {
     pub use crate::session::TurnBoundary;
 }
 
-pub use crate::client::{Model, ReasoningMode, Thinking, events::AgentEvents};
+pub use crate::client::{
+    Model, PromptCacheRetention, ReasoningMode, Thinking, events::AgentEvents,
+};
 
 pub use crate::client::transport::anthropic::is_anthropic_model;
 pub use crate::client::{OpenAi, ResponseError, ResponseErrorKind};

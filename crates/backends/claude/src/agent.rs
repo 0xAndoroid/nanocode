@@ -4276,6 +4276,7 @@ struct State {
     auto_compact_window_tokens: Option<u64>,
     auto_compact_token_limit: Atom<Option<u64>>,
     images: ImageHistory,
+    blob_sizes: Atom<HashMap<String, usize>>,
     workspace: String,
     workspace_resolver: Option<WorkspaceResolver>,
     hand_environment: Option<HandEnvironmentResolver>,
@@ -5511,6 +5512,158 @@ fn offered_tools(tools: &[ClaudeToolSpec]) -> std::collections::BTreeMap<String,
         .collect()
 }
 
+pub(super) fn canonicalize_tool_schema(definition: &mut ToolDefinition) {
+    if crate::sim::mutated(crate::sim::Mutation::ToolSchemaKeysUncanonicalized) {
+        return;
+    }
+    let mut sorted = definition.input_schema.as_value().clone();
+    sorted.sort_all_objects();
+    definition.input_schema = sorted.into();
+}
+
+fn offered_tool_value(definition: &ToolDefinition) -> Value {
+    let mut value =
+        serde_json::to_value(ClaudeToolSpec::Client(definition.clone())).unwrap_or(Value::Null);
+    if let Some(fields) = value.as_object_mut() {
+        fields.remove("cache_control");
+    }
+    value
+}
+
+fn effective_offered_tools(
+    template_tools: &[ClaudeToolSpec],
+    messages: &[HistoryMessage],
+) -> std::collections::BTreeMap<String, Value> {
+    let mut offered = offered_tools(template_tools);
+    for message in messages {
+        if message.role() != Role::System {
+            continue;
+        }
+        for block in &message.view().content {
+            match block {
+                ContentBlock::ToolAddition { tool, .. } => {
+                    if let Some(definition) = tool.get("definition")
+                        && let Some(name) = definition.get("name").and_then(Value::as_str)
+                    {
+                        offered.insert(name.to_owned(), definition.clone());
+                    }
+                }
+                ContentBlock::ToolRemoval { tool, .. } => {
+                    if let Some(name) = tool.get("name").and_then(Value::as_str) {
+                        offered.remove(name);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    offered
+}
+
+fn is_iso_date(date: &str) -> bool {
+    date.len() == 10
+        && date.as_bytes()[4] == b'-'
+        && date.as_bytes()[7] == b'-'
+        && date
+            .bytes()
+            .enumerate()
+            .all(|(i, byte)| i == 4 || i == 7 || byte.is_ascii_digit())
+}
+
+fn strip_cache_control(value: &Value) -> Value {
+    match value {
+        Value::Array(items) => Value::Array(items.iter().map(strip_cache_control).collect()),
+        Value::Object(map) => {
+            let mut out = serde_json::Map::with_capacity(map.len());
+            for (key, val) in map {
+                if key != "cache_control" {
+                    out.insert(key.clone(), strip_cache_control(val));
+                }
+            }
+            Value::Object(out)
+        }
+        other => other.clone(),
+    }
+}
+
+fn value_has_cache_control(value: &Value) -> bool {
+    match value {
+        Value::Array(items) => items.iter().any(value_has_cache_control),
+        Value::Object(map) => {
+            map.contains_key("cache_control") || map.values().any(value_has_cache_control)
+        }
+        _ => false,
+    }
+}
+
+fn extract_folded_system_context(system: &Value) -> (Option<String>, Option<String>) {
+    match system {
+        Value::String(text) => {
+            let Some(tail) = text.split(crate::environment::DATE).nth(1) else {
+                return (None, None);
+            };
+            let date = tail
+                .lines()
+                .next()
+                .filter(|date| is_iso_date(date))
+                .map(str::to_owned);
+            let instructions = tail
+                .split_once(
+                    "
+
+",
+                )
+                .map(|(_, rest)| rest.trim())
+                .filter(|rest| !rest.is_empty())
+                .map(str::to_owned);
+            (date, instructions)
+        }
+        Value::Array(blocks) => {
+            let mut date = None;
+            let mut env_index = None;
+            for (index, block) in blocks.iter().enumerate() {
+                if let Some(text) = block.get("text").and_then(Value::as_str)
+                    && let Some(tail) = text.split(crate::environment::DATE).nth(1)
+                {
+                    let candidate = tail.lines().next().filter(|d| is_iso_date(d));
+                    if let Some(found) = candidate {
+                        date = Some(found.to_owned());
+                        env_index = Some(index);
+                        break;
+                    }
+                }
+            }
+            let instructions = env_index.and_then(|index| {
+                blocks
+                    .get(index + 1)
+                    .and_then(|block| block.get("text"))
+                    .and_then(Value::as_str)
+                    .filter(|text| !text.trim().is_empty())
+                    .map(str::to_owned)
+            });
+            (date, instructions)
+        }
+        _ => (None, None),
+    }
+}
+
+fn extract_upstream_date(messages: &[HistoryMessage]) -> Option<String> {
+    const MARKER: &str = "Today's date is ";
+    messages.iter().find_map(|message| {
+        if !message.mentions(MARKER) {
+            return None;
+        }
+        message.view().content.iter().find_map(|block| match block {
+            ContentBlock::Text { text, .. } => {
+                let tail = text.split(MARKER).nth(1)?;
+                let date = tail.get(..10)?;
+                is_iso_date(date).then(|| date.to_owned())
+            }
+            _ => None,
+        })
+    })
+}
+
 fn refused_tool_changes(error: &NanocodeError) -> bool {
     let text = error.to_string();
     refused_summary(error)
@@ -5825,7 +5978,13 @@ impl State {
             .find(|date| {
                 let environment = crate::environment::dated(&current.environment, date);
                 self.build_system_from(&environment, current.instructions.as_deref())
-                    .is_some_and(|system| system == *sent)
+                    .is_some_and(|system| {
+                        if crate::sim::mutated(crate::sim::Mutation::FoldedDateStrictTtlMatch) {
+                            system == *sent
+                        } else {
+                            strip_cache_control(&system) == strip_cache_control(sent)
+                        }
+                    })
             });
         let Some(date) = kept.map(str::to_owned) else {
             return current;
@@ -5845,7 +6004,11 @@ impl State {
                 .flatten()
         };
         let mut notices = Vec::new();
-        let shown = context.date.as_str();
+        let upstream_date = self
+            .upstream_context
+            .then(|| extract_upstream_date(&conversation.messages))
+            .flatten();
+        let shown = upstream_date.as_deref().unwrap_or(context.date.as_str());
         if !self.fixed_date && !shown.is_empty() {
             let today = crate::environment::current_date();
             let sent = delivered(DATE_CHANGED);
@@ -5918,7 +6081,7 @@ impl State {
             requested,
             build: crate::environment::build(),
             template: None,
-            prefix: crate::environment::build().map(|_| self.sent_prefix()),
+            prefix: Some(self.sent_prefix()),
         })
     }
     fn sent_prefix(&self) -> Arc<crate::durability::Prefix> {
@@ -6820,7 +6983,9 @@ impl State {
             max_tokens: self.max_tokens.unwrap_or_else(|| {
                 model_max_tokens(&self.model()).expect("model validated by builder")
             }),
-            cache_control: (!openai && self.automatic_cache).then(|| crate::CacheControl {
+            cache_control: (self.automatic_cache
+                && (!openai || self.cache_ttl() == Some(crate::CacheTtl::OneHour)))
+            .then(|| crate::CacheControl {
                 kind: crate::CacheType::Ephemeral,
                 ttl: self.cache_ttl(),
             }),
@@ -7234,35 +7399,91 @@ impl State {
             )
             .collect()
     }
-    fn refresh_dynamic_tools(&self, cursor: &mut Cursor) {
-        cursor.template.tools.retain(|tool| match tool {
-            ClaudeToolSpec::Client(tool) => !cursor.dynamic_tool_names.contains(&tool.name),
-            ClaudeToolSpec::Server(_) => true,
-        });
-        let mut names = cursor
-            .template
+    fn refresh_dynamic_tools(&self, cursor: &mut Cursor, pending: &mut history::History) -> bool {
+        let mutate_in_place = crate::sim::mutated(crate::sim::Mutation::DynamicToolsMutateTemplate)
+            || crate::openai_responses::is_openai_model(&cursor.template.model);
+        if mutate_in_place {
+            cursor.template.tools.retain(|tool| match tool {
+                ClaudeToolSpec::Client(tool) => !cursor.dynamic_tool_names.contains(&tool.name),
+                ClaudeToolSpec::Server(_) => true,
+            });
+            let mut names = cursor
+                .template
+                .tools
+                .iter()
+                .map(|tool| match tool {
+                    ClaudeToolSpec::Client(tool) => tool.name.clone(),
+                    ClaudeToolSpec::Server(tool) => tool.name.clone(),
+                })
+                .collect::<HashSet<_>>();
+            cursor.dynamic_tool_names.clear();
+            let mut dynamic = Vec::new();
+            for (definition, _) in self.dynamic_catalog() {
+                if names.insert(definition.name.clone()) {
+                    cursor.dynamic_tool_names.insert(definition.name.clone());
+                    dynamic.push(ClaudeToolSpec::Client(definition));
+                }
+            }
+            let at = cursor
+                .template
+                .tools
+                .iter()
+                .position(|tool| matches!(tool, ClaudeToolSpec::Server(_)))
+                .unwrap_or(cursor.template.tools.len());
+            cursor.template.tools.splice(at..at, dynamic);
+            return false;
+        }
+        let prev_dynamic = std::mem::take(&mut cursor.dynamic_tool_names);
+        let static_names = self
             .tools
             .iter()
-            .map(|tool| match tool {
-                ClaudeToolSpec::Client(tool) => tool.name.clone(),
-                ClaudeToolSpec::Server(tool) => tool.name.clone(),
-            })
+            .map(|tool| tool.name.as_str())
+            .chain(self.server_tools.iter().map(|tool| tool.name.as_str()))
             .collect::<HashSet<_>>();
-        cursor.dynamic_tool_names.clear();
-        let mut dynamic = Vec::new();
+        let mut current = std::collections::BTreeMap::new();
         for (definition, _) in self.dynamic_catalog() {
-            if names.insert(definition.name.clone()) {
-                cursor.dynamic_tool_names.insert(definition.name.clone());
-                dynamic.push(ClaudeToolSpec::Client(definition));
+            if static_names.contains(definition.name.as_str()) {
+                continue;
+            }
+            cursor.dynamic_tool_names.insert(definition.name.clone());
+            current.insert(definition.name.clone(), offered_tool_value(&definition));
+        }
+        let offered = effective_offered_tools(&cursor.template.tools, pending);
+        let mut content = Vec::new();
+        for (name, value) in &current {
+            if offered.get(name) != Some(value) {
+                content.push(ContentBlock::ToolAddition {
+                    tool: json!({
+                        "type": "tool_definition",
+                        "definition": value,
+                    }),
+                    extra: std::collections::BTreeMap::new(),
+                });
             }
         }
-        let at = cursor
-            .template
-            .tools
-            .iter()
-            .position(|tool| matches!(tool, ClaudeToolSpec::Server(_)))
-            .unwrap_or(cursor.template.tools.len());
-        cursor.template.tools.splice(at..at, dynamic);
+        let mut removed = prev_dynamic
+            .into_iter()
+            .filter(|name| !current.contains_key(name) && offered.contains_key(name))
+            .collect::<Vec<_>>();
+        removed.sort();
+        for name in removed {
+            content.push(ContentBlock::ToolRemoval {
+                tool: json!({ "name": name }),
+                extra: std::collections::BTreeMap::new(),
+            });
+        }
+        if content.is_empty() {
+            return false;
+        }
+        pending.push(
+            Message {
+                role: Role::System,
+                content,
+                output_config: None,
+            }
+            .into(),
+        );
+        true
     }
     fn dynamic_catalog(&self) -> Vec<(ToolDefinition, Handler)> {
         self.dynamic_cells().0
@@ -7288,6 +7509,8 @@ impl State {
                 if catalog.cells.contains(&definition.name) {
                     cells.insert(definition.name.clone());
                 }
+                let mut definition = definition;
+                canonicalize_tool_schema(&mut definition);
                 let mut handler = handler;
                 for hooks in self.tool_hooks.iter().rev() {
                     handler = hooked_handler(definition.name.clone(), handler, hooks.clone());
@@ -8976,6 +9199,10 @@ pub fn check_claude_parity(timeout_float: f64) -> std::result::Result<ClaudePari
         wire_seed: None,
         wire_body: None,
         system: None,
+        cache_one_hour: false,
+        automatic_cache: false,
+        requested_at: 0,
+        prefix: None,
     };
     let (restored_builder, _, _) =
         ClaudeBuilder::new(Claude::new(client.clone(), "claude-opus-5-5"))

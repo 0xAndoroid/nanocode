@@ -512,9 +512,13 @@ impl ResponsesAttempt {
         self.replay = Replay::Full;
     }
 
-    pub(crate) fn prepare_transport_fallback(&mut self) {
+    pub(crate) fn prepare_transport_fallback(&mut self, store_responses: bool) {
         self.attempt = 1;
-        self.replay = Replay::Full;
+        if !store_responses
+            || crate::sim::mutated(crate::sim::Mutation::StoredWsRenewalDropsContinuation)
+        {
+            self.force_full_replay();
+        }
     }
 
     pub(crate) fn effective_transport(&self, preferred: ResponsesTransport) -> ResponsesTransport {
@@ -531,6 +535,11 @@ impl ResponsesAttempt {
 
     pub(crate) fn force_full_replay(&mut self) {
         self.replay = Replay::Full;
+    }
+
+    pub fn prepare_transport_fallback_for_sim(&mut self, store_responses: bool) -> bool {
+        self.prepare_transport_fallback(store_responses);
+        self.is_full_replay()
     }
 }
 

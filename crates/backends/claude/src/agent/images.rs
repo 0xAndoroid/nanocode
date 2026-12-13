@@ -1,11 +1,12 @@
 use std::collections::HashMap;
 
+use crate::durability_rt::{BlobUrl, agent_store_error, base64_data_url};
 use crate::{
     ContentBlock, ToolResultContent, WireMessage,
     prompt::{IMAGE_UNPROCESSABLE, IMAGE_URL_UNSUPPORTED, ImageResolution, prepare_base64},
 };
 use nanocode_agent_core::NanocodeError;
-use crate::durability_rt::{BlobUrl, agent_store_error, base64_data_url};
+use nanocode_sync::Atom;
 use nanocode_tool_host::image::{ImageHistory, ImageWindow};
 use serde_json::{Value, json};
 
@@ -15,6 +16,15 @@ pub(super) async fn prepare_tool_images(
     content: &mut ToolResultContent,
     resolution: ImageResolution,
     images: &ImageHistory,
+) -> Result<(), NanocodeError> {
+    prepare_tool_images_tracking(content, resolution, images, None).await
+}
+
+pub(super) async fn prepare_tool_images_tracking(
+    content: &mut ToolResultContent,
+    resolution: ImageResolution,
+    images: &ImageHistory,
+    blob_sizes: Option<&Atom<HashMap<String, usize>>>,
 ) -> Result<(), NanocodeError> {
     let ToolResultContent::Blocks(blocks) = content else {
         return Ok(());
@@ -57,7 +67,14 @@ pub(super) async fn prepare_tool_images(
                             .await
                             .map_err(agent_store_error)?
                         {
-                            Some(blob) => json!({"type": "url", "url": blob}),
+                            Some(blob) => {
+                                if let Some(sizes) = blob_sizes {
+                                    sizes.update(|map| {
+                                        map.insert(blob.clone(), data.len());
+                                    });
+                                }
+                                json!({"type": "url", "url": blob})
+                            }
                             None => {
                                 json!({"type": "base64", "media_type": media_type, "data": data})
                             }
@@ -96,18 +113,79 @@ fn image_total(message: &HistoryMessage) -> usize {
     image_sources(&message.view()).count()
 }
 
-fn image_source_bytes(source: &Value) -> usize {
+fn image_source_bytes(source: &Value, blob_sizes: Option<&HashMap<String, usize>>) -> usize {
     match source["type"].as_str() {
         Some("base64") => source["data"].as_str().map_or(0, str::len),
-        Some("url") => source["url"].as_str().map_or(0, str::len),
+        Some("url") => {
+            let url = source["url"].as_str().unwrap_or_default();
+            if !crate::sim::mutated(crate::sim::Mutation::BlobImageSizeUsesUrlLen)
+                && BlobUrl::is_blob_url(url)
+                && let Some(size) = blob_sizes.and_then(|sizes| sizes.get(url)).copied()
+            {
+                return size;
+            }
+            url.len()
+        }
         _ => 0,
     }
 }
 
-fn message_image_sizes(message: &HistoryMessage) -> Vec<usize> {
+fn message_image_sizes(
+    message: &HistoryMessage,
+    blob_sizes: Option<&HashMap<String, usize>>,
+) -> Vec<usize> {
     image_sources(&message.view())
-        .map(image_source_bytes)
+        .map(|source| image_source_bytes(source, blob_sizes))
         .collect()
+}
+
+pub(super) async fn hydrate_blob_sizes(
+    images: &ImageHistory,
+    messages: &[HistoryMessage],
+    blob_sizes: &Atom<HashMap<String, usize>>,
+) -> Result<(), NanocodeError> {
+    if crate::sim::mutated(crate::sim::Mutation::BlobImageSizeUsesUrlLen) {
+        return Ok(());
+    }
+    let missing = {
+        let views = messages
+            .iter()
+            .filter(|message| message.image_count(image_total) > 0)
+            .map(HistoryMessage::view)
+            .collect::<Vec<_>>();
+        blob_sizes.read(|known| {
+            let mut missing = Vec::new();
+            for view in &views {
+                for source in image_sources(view) {
+                    if let Some(url) = source["url"].as_str().filter(|_| is_blob(source))
+                        && !known.contains_key(url)
+                        && !missing.iter().any(|existing| existing == url)
+                    {
+                        missing.push(url.to_owned());
+                    }
+                }
+            }
+            missing
+        })
+    };
+    if missing.is_empty() {
+        return Ok(());
+    }
+    let mut resolved = Vec::with_capacity(missing.len());
+    for url in missing {
+        let inlined = images.inline(&url).await.map_err(agent_store_error)?;
+        if let Some((_, data)) = inlined.as_deref().and_then(base64_data_url) {
+            resolved.push((url, data.len()));
+        }
+    }
+    if !resolved.is_empty() {
+        blob_sizes.update(|known| {
+            for (url, size) in &resolved {
+                known.insert(url.clone(), *size);
+            }
+        });
+    }
+    Ok(())
 }
 
 fn image_sources(message: &crate::Message) -> impl Iterator<Item = &Value> {
@@ -255,8 +333,17 @@ pub fn evict_images_counts_for_sim(
 
 pub(super) fn evict_images_cached(
     window: ImageWindow,
+    messages: History,
+    cache: Option<&crate::WireCache>,
+) -> (History, [Option<usize>; 2], usize, usize) {
+    evict_images_cached_with(window, messages, cache, None)
+}
+
+pub(super) fn evict_images_cached_with(
+    window: ImageWindow,
     mut messages: History,
     cache: Option<&crate::WireCache>,
+    blob_sizes: Option<&HashMap<String, usize>>,
 ) -> (History, [Option<usize>; 2], usize, usize) {
     let mut counted = cache
         .and_then(crate::WireCache::images_cache)
@@ -267,7 +354,7 @@ pub(super) fn evict_images_cached(
         if message.image_count(image_total) == 0 {
             counted.push_sizes(message.wire_id(), &[]);
         } else {
-            let sizes = message_image_sizes(message);
+            let sizes = message_image_sizes(message, blob_sizes);
             counted.push_sizes(message.wire_id(), &sizes);
         }
     }
@@ -525,7 +612,10 @@ mod tests {
         assert_eq!(evicted_20, 0);
         assert_eq!(kept_20, [None, None]);
 
-        history.push(HistoryMessage::from(Message::text(Role::Assistant, "step 20")));
+        history.push(HistoryMessage::from(Message::text(
+            Role::Assistant,
+            "step 20",
+        )));
         history.push(base64_image_message("img_20", one_mib));
         let (sent_21, kept_21, total_21, evicted_21) =
             evict_images_cached(ImageWindow::CLAUDE, history.clone(), Some(&cache));
@@ -535,7 +625,10 @@ mod tests {
 
         for i in 0..11 {
             let encoded = serde_json::to_string(&sent_21[i * 2 + 1]).unwrap();
-            assert!(encoded.contains("image omitted from this request"), "{encoded}");
+            assert!(
+                encoded.contains("image omitted from this request"),
+                "{encoded}"
+            );
         }
         for i in 11..21 {
             let encoded = serde_json::to_string(&sent_21[i * 2 + 1]).unwrap();
@@ -548,7 +641,10 @@ mod tests {
         assert_eq!(cached.holder(11), Some(23));
         cache.keep_images(cached);
 
-        history.push(HistoryMessage::from(Message::text(Role::Assistant, "step 21")));
+        history.push(HistoryMessage::from(Message::text(
+            Role::Assistant,
+            "step 21",
+        )));
         history.push(base64_image_message("img_21", one_mib));
         let (_, kept_22, total_22, evicted_22) =
             evict_images_cached(ImageWindow::CLAUDE, history, Some(&cache));

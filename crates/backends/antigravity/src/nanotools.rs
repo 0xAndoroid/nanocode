@@ -173,12 +173,21 @@ impl NanoTools {
     pub fn new(runtime: ToolRuntime, tools: &Tools, session: &str, claude_read_file: bool) -> Self {
         let mut routes = BTreeMap::new();
         let mut builtins = BTreeSet::new();
-        let mut declarations = Vec::new();
-        let mut add = |name: String, declared: String, route: Route| {
+        let mut builtin_declarations = Vec::new();
+        let mut extra_declarations = Vec::new();
+        let mut raw_declarations = Vec::new();
+        let shuffled = crate::sim::mutated(crate::sim::Mutation::ToolsOrderShuffled);
+        let mut add = |name: String, declared: String, route: Route, is_builtin: bool| {
             if routes.contains_key(&name) {
                 return;
             }
-            declarations.push(declared);
+            if shuffled {
+                raw_declarations.push(declared);
+            } else if is_builtin {
+                builtin_declarations.push(declared);
+            } else {
+                extra_declarations.push((name.clone(), declared));
+            }
             routes.insert(name, route);
         };
         for definition in flatten(runtime.model_specs(session)) {
@@ -192,7 +201,8 @@ impl NanoTools {
                     let schema =
                         serde_json::to_value(&parameters).unwrap_or(json!({"type": "object"}));
                     let found = builtin(&name, &description, &schema, claude_read_file);
-                    if found.is_some() {
+                    let is_builtin = found.is_some();
+                    if is_builtin {
                         builtins.insert(name.to_string());
                     }
                     let declared = match found {
@@ -203,14 +213,14 @@ impl NanoTools {
                         "wait" => Route::Wait,
                         _ => Route::Function(name.to_string()),
                     };
-                    add(name.to_string(), declared, route);
+                    add(name.to_string(), declared, route, is_builtin);
                 }
                 ToolDefinition::Custom {
                     name, description, ..
                 } => {
                     if &*name == "exec" {
                         let declared = declaration(&name, &description, exec_schema());
-                        add(name.to_string(), declared, Route::Exec);
+                        add(name.to_string(), declared, Route::Exec, false);
                     } else {
                         let declared = declaration(
                             &name,
@@ -230,12 +240,21 @@ impl NanoTools {
                             name.to_string(),
                             declared,
                             Route::Freeform(name.to_string()),
+                            false,
                         );
                     }
                 }
                 _ => {}
             }
         }
+        let declarations = if shuffled {
+            raw_declarations
+        } else {
+            extra_declarations.sort_by(|left, right| left.0.cmp(&right.0));
+            builtin_declarations
+                .extend(extra_declarations.into_iter().map(|(_, declared)| declared));
+            builtin_declarations
+        };
         Self {
             runtime,
             session: session.to_owned(),

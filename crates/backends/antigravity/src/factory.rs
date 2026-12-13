@@ -40,6 +40,7 @@ struct Child {
     checkpoint: Option<SessionCheckpoint>,
     host_context: Option<Arc<str>>,
     minted: bool,
+    parent_template: Option<crate::fold::PinnedTemplate>,
 }
 
 impl AntigravityFactory {
@@ -139,7 +140,7 @@ impl AntigravityFactory {
         };
         recipe
             .harness
-            .assemble_child(request, Some(child.lineage))
+            .assemble_child(request, Some(child.lineage), child.parent_template)
             .await
     }
 
@@ -229,6 +230,7 @@ impl AgentFactory for AntigravityFactory {
                 checkpoint: None,
                 host_context,
                 minted,
+                parent_template: None,
             };
             this.build(parent, child).await
         })
@@ -274,6 +276,8 @@ impl AgentFactory for AntigravityFactory {
                 true,
                 payload,
             );
+            let parent_template = (!crate::sim::mutated(crate::sim::Mutation::ForkPrefixDiverges))
+                .then(|| inner.config.pinned_template.clone());
             let child = Child {
                 model: inner.config.model.clone(),
                 thinking,
@@ -282,6 +286,7 @@ impl AgentFactory for AntigravityFactory {
                 checkpoint: Some(checkpoint),
                 host_context: None,
                 minted: true,
+                parent_template,
             };
             this.build(parent, child).await
         })
@@ -310,6 +315,7 @@ impl AgentFactory for AntigravityFactory {
                 checkpoint: Some(checkpoint),
                 host_context,
                 minted: false,
+                parent_template: None,
             };
             this.build(parent, child).await
         })

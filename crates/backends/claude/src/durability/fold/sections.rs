@@ -500,7 +500,9 @@ pub(super) fn render_spliced_direct(
             || block_reserved != 0
             || slots == 0
             || frame_at != next
-            || frame_at.checked_add(frame_len).is_none_or(|end| end > frames_len)
+            || frame_at
+                .checked_add(frame_len)
+                .is_none_or(|end| end > frames_len)
         {
             return None;
         }

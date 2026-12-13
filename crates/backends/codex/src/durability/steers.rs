@@ -47,7 +47,9 @@ async fn held(facts: &CodexFacts, message_id: &str) -> AgentResult<Option<Held>>
 }
 
 async fn bound(facts: &CodexFacts, message_id: &str) -> AgentResult<bool> {
-    if !facts.reconciles() || message_id.starts_with(nanocode_durability::facts::COMPLETION_REQUEST_PREFIX) {
+    if !facts.reconciles()
+        || message_id.starts_with(nanocode_durability::facts::COMPLETION_REQUEST_PREFIX)
+    {
         return Ok(held(facts, message_id).await?.is_some());
     }
     facts
@@ -119,10 +121,7 @@ pub(super) async fn carry(
         let input = raw(input_json)?;
         if !unheld(journal) {
             let mut known = owner
-                .carry_steers(
-                    operation_id.clone(),
-                    &[(message_id, input.clone(), input)],
-                )
+                .carry_steers(operation_id.clone(), &[(message_id, input.clone(), input)])
                 .await
                 .map_err(agent_error)?;
             carried.push(known.pop().flatten());

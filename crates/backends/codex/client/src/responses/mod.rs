@@ -8,5 +8,6 @@ pub(crate) use request::{CreatePolicy, PlanSource, RequestPlan, ResponseCreate};
 
 pub use request::{
     DEFAULT_FUNCTION_NAMESPACE, RenderTemplate, RequestProfile, ResponseHistory, ResponsesInput,
-    shared_prefix_records,
+    canonicalize_json_value, canonicalize_tool_definition, canonicalize_tool_definitions,
+    shared_prefix_records, tool_schemas_canonicalized,
 };

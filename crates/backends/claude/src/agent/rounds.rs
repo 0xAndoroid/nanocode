@@ -568,13 +568,11 @@ pub(super) fn run_rounds<'a>(
                     .as_ref()
                     .is_some_and(|profile| profile.enabled),
             );
+            let admitted_tools = effective_admitted_tools(&cursor.template.tools, &pending);
             let (dynamic_catalog, dynamic_cells) = state.dynamic_cells();
             let dynamic_handlers = dynamic_catalog.into_iter()
                 .map(|(definition, handler)| {
-                    let admitted = cursor.template.tools.iter().find_map(|tool| match tool {
-                        ClaudeToolSpec::Client(tool) if tool.name == definition.name => Some(tool),
-                        _ => None,
-                    });
+                    let admitted = admitted_tools.get(&definition.name);
 
                     let handler = if !cursor.dynamic_tool_names.contains(&definition.name) || admitted != Some(&definition) {
                         let name = definition.name.clone();
@@ -635,23 +633,13 @@ pub(super) fn run_rounds<'a>(
                                 ));
                             }
 
-                            let definition = cursor
-                                .template
-                                .tools
-                                .iter()
-                                .find_map(|tool| match tool {
-                                    ClaudeToolSpec::Client(tool) if tool.name == *name => {
-                                        Some(tool)
-                                    }
-                                    _ => None,
-                                })
-                                .or_else(|| {
-                                    state
-                                        .kept_prefix
-                                        .read(Option::is_some)
-                                        .then(|| state.tools.iter().find(|tool| tool.name == *name))
-                                        .flatten()
-                                });
+                            let definition = admitted_tools.get(name).or_else(|| {
+                                state
+                                    .kept_prefix
+                                    .read(Option::is_some)
+                                    .then(|| state.tools.iter().find(|tool| tool.name == *name))
+                                    .flatten()
+                            });
                             if definition.is_some_and(|tool| tool.defer_loading)
                                 && !discovered.contains(name)
                                 && !server_discovered.contains(name.as_str())
@@ -1033,11 +1021,12 @@ pub(super) fn run_rounds<'a>(
                 if interrupted {
                     return Err(NanocodeError::TurnCancelled);
                 }
+                if state.refresh_dynamic_tools(&mut cursor, &mut pending) {
+                    conversation.messages.clone_from(&pending);
+                }
                 cursor.index = index + 1;
                 state.retain_pending(&mut cursor, &pending);
                 cursor.usage = usage.clone();
-
-                state.refresh_dynamic_tools(&mut cursor);
                 if matches!(
                     response.stop_reason,
                     Some(StopReason::ToolUse | StopReason::MaxTokens)
@@ -1134,7 +1123,6 @@ pub(super) fn run_rounds<'a>(
     })
 }
 
-
 enum NonToolStop {
     Continue,
     EndTurn,
@@ -1159,238 +1147,234 @@ fn prepare_turn_prompt<'a>(
     usage: &'a mut Usage,
 ) -> AgentFuture<'a, Result<()>> {
     Box::pin(async move {
-            cursor.instruction_revision = request.prompt.instruction_revision();
-            let submitted = prompt
-                .iter()
-                .flat_map(|m| m.content.iter())
-                .filter_map(|b| match b {
-                    ContentBlock::Text { text, .. } => Some(text.as_str()),
-                    _ => None,
-                })
-                .collect::<Vec<_>>()
-                .join("\n");
-            if state.lifecycle_opened.read(Option::is_none) {
-                let event = match state
-                    .subagent_type_resolver
-                    .as_ref()
-                    .and_then(|resolve| resolve(&state.session_id))
-                    .or_else(|| state.subagent_type.clone())
-                {
-                    Some(agent_type) => crate::ClaudeLifecycleEvent::SubagentStart {
-                        agent_id: state.session_id.clone(),
-                        agent_type,
-                    },
-                    None => crate::ClaudeLifecycleEvent::SessionStart {
-                        source: if !conversation.lifecycle_started
-                            && conversation.messages.is_empty()
-                            && conversation.summary.is_empty()
-                        {
-                            "startup"
-                        } else {
-                            "resume"
-                        }
-                        .into(),
-                    },
-                };
-                state
-                    .flush_for_lifecycle(&event, cursor, conversation, journal)
-                    .await?;
-                let outcome = state
-                    .lifecycle(cursor, cancel, "session-start", event)
-                    .await?;
-                State::hook_context(conversation, &outcome);
-                for context in outcome.additional_context {
-                    prompt.insert(0, Message::text(Role::User, context));
-                }
-                conversation.lifecycle_started = true;
-                state.lifecycle_opened.set(Some(
-                    cursor
-                        .operation
-                        .clone()
-                        .unwrap_or_else(|| cursor.lifecycle_turn_id.clone()),
-                ));
-            }
-            let event = crate::ClaudeLifecycleEvent::UserPromptSubmit { prompt: submitted };
+        cursor.instruction_revision = request.prompt.instruction_revision();
+        let submitted = prompt
+            .iter()
+            .flat_map(|m| m.content.iter())
+            .filter_map(|b| match b {
+                ContentBlock::Text { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        if state.lifecycle_opened.read(Option::is_none) {
+            let event = match state
+                .subagent_type_resolver
+                .as_ref()
+                .and_then(|resolve| resolve(&state.session_id))
+                .or_else(|| state.subagent_type.clone())
+            {
+                Some(agent_type) => crate::ClaudeLifecycleEvent::SubagentStart {
+                    agent_id: state.session_id.clone(),
+                    agent_type,
+                },
+                None => crate::ClaudeLifecycleEvent::SessionStart {
+                    source: if !conversation.lifecycle_started
+                        && conversation.messages.is_empty()
+                        && conversation.summary.is_empty()
+                    {
+                        "startup"
+                    } else {
+                        "resume"
+                    }
+                    .into(),
+                },
+            };
             state
                 .flush_for_lifecycle(&event, cursor, conversation, journal)
                 .await?;
             let outcome = state
-                .lifecycle(cursor, cancel, "user-prompt-submit", event)
+                .lifecycle(cursor, cancel, "session-start", event)
                 .await?;
             State::hook_context(conversation, &outcome);
-            match outcome.decision {
-                crate::ClaudeLifecycleDecision::Block(reason)
-                | crate::ClaudeLifecycleDecision::Stop(reason) => {
-                    return Err(unsupported(&format!(
-                        "UserPromptSubmit hook blocked prompt: {reason}"
-                    )));
-                }
-                crate::ClaudeLifecycleDecision::Continue => {}
-            }
             for context in outcome.additional_context {
-                prompt.push(Message::text(Role::User, context));
+                prompt.insert(0, Message::text(Role::User, context));
             }
-
-            state.finalize_server_turn(conversation).await;
-
-            let incoming_tokens = prompt
-                .iter()
-                .flat_map(|message| message.content.iter())
-                .filter_map(|block| match block {
-                    ContentBlock::Text { text, .. } => Some(estimate_text_tokens(text)),
-                    _ => None,
-                })
-                .fold(0u64, u64::saturating_add);
-            if conversation.allows_auto_compaction()
-                && (!conversation.messages.is_empty() || !conversation.summary.is_empty())
-                && conversation
-                    .active_context_tokens
-                    .saturating_add(incoming_tokens)
-                    >= cursor.threshold
-            {
-                state
-                    .stage_cursor(cursor, conversation, journal)
-                    .await?;
-                state.flush_journal(journal).await?;
-                add_usage(
-                    usage,
-                    &state
-                        .compact_in_turn(
-                            &request.events,
-                            0,
-                            (conversation, cancel, CompactionMode::Automatic),
-                            cursor,
-                            "prepare-compact",
-                        )
-                        .await?,
-                );
+            conversation.lifecycle_started = true;
+            state.lifecycle_opened.set(Some(
+                cursor
+                    .operation
+                    .clone()
+                    .unwrap_or_else(|| cursor.lifecycle_turn_id.clone()),
+            ));
+        }
+        let event = crate::ClaudeLifecycleEvent::UserPromptSubmit { prompt: submitted };
+        state
+            .flush_for_lifecycle(&event, cursor, conversation, journal)
+            .await?;
+        let outcome = state
+            .lifecycle(cursor, cancel, "user-prompt-submit", event)
+            .await?;
+        State::hook_context(conversation, &outcome);
+        match outcome.decision {
+            crate::ClaudeLifecycleDecision::Block(reason)
+            | crate::ClaudeLifecycleDecision::Stop(reason) => {
+                return Err(unsupported(&format!(
+                    "UserPromptSubmit hook blocked prompt: {reason}"
+                )));
             }
-            let mut notices = state.context_notices(conversation);
-            notices.extend(state.developer_notices.update(|queued| {
-                let mut notices = Vec::new();
-                queued.retain(|(id, text)| {
-                    if cursor.developer_notice_ids.contains(id) {
-                        notices.push(text.clone());
-                        false
-                    } else {
-                        true
-                    }
-                });
-                notices
-            }));
-            prompt.splice(
-                0..0,
-                notices.into_iter().map(|text| {
-                    Message::text(
-                        Role::User,
-                        format!("{DEVELOPER_NOTICE_OPEN}{text}{DEVELOPER_NOTICE_CLOSE}"),
+            crate::ClaudeLifecycleDecision::Continue => {}
+        }
+        for context in outcome.additional_context {
+            prompt.push(Message::text(Role::User, context));
+        }
+
+        state.finalize_server_turn(conversation).await;
+
+        let incoming_tokens = prompt
+            .iter()
+            .flat_map(|message| message.content.iter())
+            .filter_map(|block| match block {
+                ContentBlock::Text { text, .. } => Some(estimate_text_tokens(text)),
+                _ => None,
+            })
+            .fold(0u64, u64::saturating_add);
+        if conversation.allows_auto_compaction()
+            && (!conversation.messages.is_empty() || !conversation.summary.is_empty())
+            && conversation
+                .active_context_tokens
+                .saturating_add(incoming_tokens)
+                >= cursor.threshold
+        {
+            state.stage_cursor(cursor, conversation, journal).await?;
+            state.flush_journal(journal).await?;
+            add_usage(
+                usage,
+                &state
+                    .compact_in_turn(
+                        &request.events,
+                        0,
+                        (conversation, cancel, CompactionMode::Automatic),
+                        cursor,
+                        "prepare-compact",
                     )
-                }),
+                    .await?,
             );
-            if !conversation.summary.is_empty() {
-                state.load_all(&[&conversation.messages]).await?;
-            }
-            *pending = conversation.packed_into(state.round_lists.take().unwrap_or_default());
-            if cursor.template.effort_updates {
-                let pinned = match conversation.effort_pin {
-                    EffortPin::Pinned(pinned) => pinned,
-                    EffortPin::Unpinned => cursor
-                        .template
-                        .output_config
-                        .as_ref()
-                        .and_then(|config| config.effort),
-                };
-                conversation.effort_pin = EffortPin::Pinned(pinned);
-                let in_effect = state
-                    .output_config_in_effect_history(pending)
-                    .and_then(|config| config.effort)
-                    .or(pinned);
-                if let Some(effort) = state.effort()
-                    && in_effect != Some(effort)
-                {
-                    pending.push(Message::effort(effort).into());
+        }
+        let mut notices = state.context_notices(conversation);
+        notices.extend(state.developer_notices.update(|queued| {
+            let mut notices = Vec::new();
+            queued.retain(|(id, text)| {
+                if cursor.developer_notice_ids.contains(id) {
+                    notices.push(text.clone());
+                    false
+                } else {
+                    true
                 }
+            });
+            notices
+        }));
+        prompt.splice(
+            0..0,
+            notices.into_iter().map(|text| {
+                Message::text(
+                    Role::User,
+                    format!("{DEVELOPER_NOTICE_OPEN}{text}{DEVELOPER_NOTICE_CLOSE}"),
+                )
+            }),
+        );
+        if !conversation.summary.is_empty() {
+            state.load_all(&[&conversation.messages]).await?;
+        }
+        *pending = conversation.packed_into(state.round_lists.take().unwrap_or_default());
+        if cursor.template.effort_updates {
+            let pinned = match conversation.effort_pin {
+                EffortPin::Pinned(pinned) => pinned,
+                EffortPin::Unpinned => cursor
+                    .template
+                    .output_config
+                    .as_ref()
+                    .and_then(|config| config.effort),
+            };
+            conversation.effort_pin = EffortPin::Pinned(pinned);
+            let in_effect = state
+                .output_config_in_effect_history(pending)
+                .and_then(|config| config.effort)
+                .or(pinned);
+            if let Some(effort) = state.effort()
+                && in_effect != Some(effort)
+            {
+                pending.push(Message::effort(effort).into());
             }
-            let is_first_user = !pending.iter().any(|message| message.role() == Role::User);
-            let first = state.upstream_context && is_first_user;
-            if is_first_user && let Some(message) = prompt.last_mut() {
-                if first {
-                    if let Some(status) = state.git_status().await {
-                        message.content.insert(0, ContentBlock::text(status));
-                    }
-                } else if let Some(status) = state.explicit_git_status() {
+        }
+        let is_first_user = !pending.iter().any(|message| message.role() == Role::User);
+        let first = state.upstream_context && is_first_user;
+        if is_first_user && let Some(message) = prompt.last_mut() {
+            if first {
+                if let Some(status) = state.git_status().await {
                     message.content.insert(0, ContentBlock::text(status));
                 }
+            } else if let Some(status) = state.explicit_git_status() {
+                message.content.insert(0, ContentBlock::text(status));
             }
-            if state.fold_finish
-                && state.headless
-                && state.lineage.root_session_id == state.session_id
-                && let Some(message) = prompt.last_mut()
-            {
-                message.content.push(ContentBlock::text(
-                    nanocode_tool_host::deadline::folded_finish_notice_with(state.finish_checks()),
-                ));
-            }
-            if state.brief_final
-                && state.headless
-                && state.lineage.root_session_id == state.session_id
-                && let Some(message) = prompt.last_mut()
-            {
-                message.content.push(ContentBlock::text(
-                    nanocode_tool_host::deadline::BRIEF_FINAL,
-                ));
-            }
-            if state.stop_at_target
-                && state.headless
-                && state.lineage.root_session_id == state.session_id
-                && let Some(message) = prompt.last_mut()
-            {
-                message.content.push(ContentBlock::text(
-                    nanocode_tool_host::deadline::STOP_AT_TARGET,
-                ));
-            }
-            if state.lean_cells
-                && state.headless
-                && state.lineage.root_session_id == state.session_id
-                && let Some(message) = prompt.last_mut()
-            {
-                message
-                    .content
-                    .push(ContentBlock::text(nanocode_tool_host::deadline::LEAN_CELLS));
-            }
-            pending.extend(prompt.into_iter().map(HistoryMessage::from));
-            if first {
-                pending.push(
-                    Message::text(
-                        Role::System,
-                        crate::environment::upstream_environment(
-                            &state.workspace(),
-                            &state.model(),
-                            state.codesign,
-                            state.hand(),
-                        ),
-                    )
-                    .into(),
-                );
-            } else if state.upstream_context
-                && crate::environment::total_tokens_reminder(&state.model(), state.codesign)
-            {
-                conversation.tokens_anchor = conversation.active_context_tokens;
-                pending.push(
-                    Message::text(
-                        Role::System,
-                        format!("<total_tokens>{TOKEN_BUDGET} tokens left</total_tokens>"),
-                    )
-                    .into(),
-                );
-            }
-            pending.extend(state.tool_changes(pending));
-            cursor.prepared = true;
-            state.retain_pending(cursor, pending);
-            cursor.usage = usage.clone();
-            state
-                .defer_cursor(cursor, conversation, journal)
-                .await?;
+        }
+        if state.fold_finish
+            && state.headless
+            && state.lineage.root_session_id == state.session_id
+            && let Some(message) = prompt.last_mut()
+        {
+            message.content.push(ContentBlock::text(
+                nanocode_tool_host::deadline::folded_finish_notice_with(state.finish_checks()),
+            ));
+        }
+        if state.brief_final
+            && state.headless
+            && state.lineage.root_session_id == state.session_id
+            && let Some(message) = prompt.last_mut()
+        {
+            message.content.push(ContentBlock::text(
+                nanocode_tool_host::deadline::BRIEF_FINAL,
+            ));
+        }
+        if state.stop_at_target
+            && state.headless
+            && state.lineage.root_session_id == state.session_id
+            && let Some(message) = prompt.last_mut()
+        {
+            message.content.push(ContentBlock::text(
+                nanocode_tool_host::deadline::STOP_AT_TARGET,
+            ));
+        }
+        if state.lean_cells
+            && state.headless
+            && state.lineage.root_session_id == state.session_id
+            && let Some(message) = prompt.last_mut()
+        {
+            message
+                .content
+                .push(ContentBlock::text(nanocode_tool_host::deadline::LEAN_CELLS));
+        }
+        pending.extend(prompt.into_iter().map(HistoryMessage::from));
+        if first {
+            pending.push(
+                Message::text(
+                    Role::System,
+                    crate::environment::upstream_environment(
+                        &state.workspace(),
+                        &state.model(),
+                        state.codesign,
+                        state.hand(),
+                    ),
+                )
+                .into(),
+            );
+        } else if state.upstream_context
+            && crate::environment::total_tokens_reminder(&state.model(), state.codesign)
+        {
+            conversation.tokens_anchor = conversation.active_context_tokens;
+            pending.push(
+                Message::text(
+                    Role::System,
+                    format!("<total_tokens>{TOKEN_BUDGET} tokens left</total_tokens>"),
+                )
+                .into(),
+            );
+        }
+        pending.extend(state.tool_changes(pending));
+        cursor.prepared = true;
+        state.retain_pending(cursor, pending);
+        cursor.usage = usage.clone();
+        state.defer_cursor(cursor, conversation, journal).await?;
 
         Ok(())
     })
@@ -1416,161 +1400,154 @@ fn handle_non_tool_stop<'a>(
     usage: &'a mut Usage,
 ) -> AgentFuture<'a, Result<NonToolStop>> {
     Box::pin(async move {
-            let exhausted = response.stop_reason == Some(StopReason::ModelContextWindowExceeded);
-            let output_exhausted = response.stop_reason == Some(StopReason::MaxTokens);
-            let thinking_only_cut = output_exhausted
-                && !assistant_view.content.is_empty()
-                && assistant_view.content.iter().all(is_thinking);
-            if output_exhausted
-                && !crate::openai_responses::is_openai_model(&cursor.template.model)
-                && !crate::sim::mutated(crate::sim::Mutation::MaxTokensKeepsThinking)
-                && let Some(cut) = pending.last_mut()
-                && cut.role() == Role::Assistant
-                && (cut.view().content.is_empty() || cut.view().content.iter().any(is_thinking))
+        let exhausted = response.stop_reason == Some(StopReason::ModelContextWindowExceeded);
+        let output_exhausted = response.stop_reason == Some(StopReason::MaxTokens);
+        let thinking_only_cut = output_exhausted
+            && !assistant_view.content.is_empty()
+            && assistant_view.content.iter().all(is_thinking);
+        if output_exhausted
+            && !crate::openai_responses::is_openai_model(&cursor.template.model)
+            && !crate::sim::mutated(crate::sim::Mutation::MaxTokensKeepsThinking)
+            && let Some(cut) = pending.last_mut()
+            && cut.role() == Role::Assistant
+            && (cut.view().content.is_empty() || cut.view().content.iter().any(is_thinking))
+        {
+            cut.make_mut().content.retain(|block| !is_thinking(block));
+            if cut.view().content.is_empty() {
+                pending.pop();
+                *previous_message_id = prior_message_id;
+            }
+        }
+        if has_server_effects || exhausted || output_exhausted {
+            conversation.messages.clone_from(pending);
+            conversation.previous_message_id = previous_message_id.clone();
+            conversation.summary.clear();
+            conversation.pending_continuation = true;
+            conversation.advance_boundary();
+            conversation.active_context_tokens = response
+                .usage
+                .input_tokens
+                .saturating_add(response.usage.cache_read_input_tokens)
+                .saturating_add(response.usage.cache_creation_input_tokens)
+                .saturating_add(response.usage.output_tokens);
+        }
+        if state.server_turn_start(pending).is_some() {
+            conversation.messages = std::mem::take(pending);
+            conversation.summary.clear();
+            return Err(provider_error(
+                "server turn ended without a complete server-tool result; outcome unknown",
+            ));
+        }
+        if output_exhausted {
+            if cancel.is_cancelled() {
+                return Err(NanocodeError::TurnCancelled);
+            }
+
+            let continuation = if thinking_only_cut {
+                THINKING_ONLY_OUTPUT_LIMIT_CONTINUATION
+            } else {
+                OUTPUT_LIMIT_CONTINUATION
+            };
+            let empty_cut = response.usage.output_tokens <= 1;
+            if empty_cut
+                && state.omit_media_on_empty_cut
+                && (images::omit_images(pending) | images::omit_documents(pending))
             {
-                cut.make_mut().content.retain(|block| !is_thinking(block));
-                if cut.view().content.is_empty() {
-                    pending.pop();
-                    *previous_message_id = prior_message_id;
-                }
-            }
-            if has_server_effects || exhausted || output_exhausted {
-                conversation.messages.clone_from(pending);
-                conversation.previous_message_id = previous_message_id.clone();
-                conversation.summary.clear();
-                conversation.pending_continuation = true;
-                conversation.advance_boundary();
-                conversation.active_context_tokens = response
-                    .usage
-                    .input_tokens
-                    .saturating_add(response.usage.cache_read_input_tokens)
-                    .saturating_add(response.usage.cache_creation_input_tokens)
-                    .saturating_add(response.usage.output_tokens);
-            }
-            if state.server_turn_start(pending).is_some() {
-                conversation.messages = std::mem::take(pending);
-                conversation.summary.clear();
-                return Err(provider_error(
-                    "server turn ended without a complete server-tool result; outcome unknown",
-                ));
-            }
-            if output_exhausted {
-                if cancel.is_cancelled() {
-                    return Err(NanocodeError::TurnCancelled);
-                }
-
-                let continuation = if thinking_only_cut {
-                    THINKING_ONLY_OUTPUT_LIMIT_CONTINUATION
-                } else {
-                    OUTPUT_LIMIT_CONTINUATION
-                };
-                let empty_cut = response.usage.output_tokens <= 1;
-                if empty_cut
-                    && state.omit_media_on_empty_cut
-                    && (images::omit_images(pending) | images::omit_documents(pending))
-                {
-                    push_user_continuation(pending, continuation);
-                    conversation.messages.clone_from(pending);
-                    cursor.index = index + 1;
-                    state.retain_pending(cursor, pending);
-                    cursor.usage = usage.clone();
-                    state.refresh_dynamic_tools(cursor);
-                    state
-                        .defer_cursor(cursor, conversation, journal)
-                        .await?;
-                    return Ok(NonToolStop::Continue);
-                }
-                if cursor.output_continuations >= state.output_continuations {
-                    return Err(provider_error(format!(
-                        "Claude output token limit exhausted after {} continuations; partial output and completed tool results retained",
-                        state.output_continuations
-                    )));
-                }
-                cursor.output_continuations += 1;
-                if empty_cut {
-                    images::omit_images(pending);
-                }
                 push_user_continuation(pending, continuation);
-
+                state.refresh_dynamic_tools(cursor, pending);
                 conversation.messages.clone_from(pending);
                 cursor.index = index + 1;
                 state.retain_pending(cursor, pending);
                 cursor.usage = usage.clone();
-                state.refresh_dynamic_tools(cursor);
-                state
-                    .defer_cursor(cursor, conversation, journal)
-                    .await?;
+                state.defer_cursor(cursor, conversation, journal).await?;
                 return Ok(NonToolStop::Continue);
             }
-            if exhausted {
-                if cancel.is_cancelled() {
-                    return Err(NanocodeError::TurnCancelled);
-                }
-                if cursor.context_recovery_attempted {
-                    return Err(provider_error("context window exhausted after recovery"));
-                }
-                cursor.context_recovery_attempted = true;
-                state.flush_journal(journal).await?;
-                add_usage(
-                    usage,
-                    &state
-                        .compact_in_turn(
-                            &request.events,
-                            index,
-                            (conversation, cancel, CompactionMode::ContextRecovery),
-                            cursor,
-                            &format!("context-recovery-{index}"),
-                        )
-                        .await?,
-                );
+            if cursor.output_continuations >= state.output_continuations {
+                return Err(provider_error(format!(
+                    "Claude output token limit exhausted after {} continuations; partial output and completed tool results retained",
+                    state.output_continuations
+                )));
+            }
+            cursor.output_continuations += 1;
+            if empty_cut {
+                images::omit_images(pending);
+            }
+            push_user_continuation(pending, continuation);
+            state.refresh_dynamic_tools(cursor, pending);
 
-                conversation.messages.push(
+            conversation.messages.clone_from(pending);
+            cursor.index = index + 1;
+            state.retain_pending(cursor, pending);
+            cursor.usage = usage.clone();
+            state.defer_cursor(cursor, conversation, journal).await?;
+            return Ok(NonToolStop::Continue);
+        }
+        if exhausted {
+            if cancel.is_cancelled() {
+                return Err(NanocodeError::TurnCancelled);
+            }
+            if cursor.context_recovery_attempted {
+                return Err(provider_error("context window exhausted after recovery"));
+            }
+            cursor.context_recovery_attempted = true;
+            state.flush_journal(journal).await?;
+            add_usage(
+                usage,
+                &state
+                    .compact_in_turn(
+                        &request.events,
+                        index,
+                        (conversation, cancel, CompactionMode::ContextRecovery),
+                        cursor,
+                        &format!("context-recovery-{index}"),
+                    )
+                    .await?,
+            );
+
+            conversation.messages.push(
                     Message::text(
                         Role::User,
                         "Continue the current task from the interrupted response. The context window was exhausted. Do not repeat completed tool actions.",
                     )
                     .into(),
                 );
-                *pending = conversation.packed_messages();
-                *previous_message_id = conversation.previous_message_id.clone();
-                cursor.index = index + 1;
-                state.retain_pending(cursor, pending);
-                cursor.usage = usage.clone();
-                state
-                    .defer_cursor(cursor, conversation, journal)
-                    .await?;
-                return Ok(NonToolStop::Continue);
+            *pending = conversation.packed_messages();
+            *previous_message_id = conversation.previous_message_id.clone();
+            cursor.index = index + 1;
+            state.retain_pending(cursor, pending);
+            cursor.usage = usage.clone();
+            state.defer_cursor(cursor, conversation, journal).await?;
+            return Ok(NonToolStop::Continue);
+        }
+        if response.stop_reason == Some(StopReason::EndTurn)
+            && !has_tool_calls
+            && !has_server_effects
+            && !cursor.thinking_only_nudged
+            && !assistant_view.content.iter().any(
+                |block| matches!(block, ContentBlock::Text { text, .. } if !text.trim().is_empty()),
+            )
+        {
+            if cancel.is_cancelled() {
+                return Err(NanocodeError::TurnCancelled);
             }
-            if response.stop_reason == Some(StopReason::EndTurn)
-                && !has_tool_calls
-                && !has_server_effects
-                && !cursor.thinking_only_nudged
-                && !assistant_view.content.iter().any(|block| {
-                    matches!(block, ContentBlock::Text { text, .. } if !text.trim().is_empty())
-                })
-            {
-                if cancel.is_cancelled() {
-                    return Err(NanocodeError::TurnCancelled);
-                }
-                cursor.thinking_only_nudged = true;
-                if assistant_view.content.is_empty() {
-                    pending.pop();
-                }
-                pending.push(Message::text(Role::User, NO_VISIBLE_OUTPUT).into());
-                conversation.messages.clone_from(pending);
-                cursor.index = index + 1;
-                state.retain_pending(cursor, pending);
-                cursor.usage = usage.clone();
-                state.defer_cursor(cursor, conversation, journal)
-                    .await?;
-                return Ok(NonToolStop::Continue);
+            cursor.thinking_only_nudged = true;
+            if assistant_view.content.is_empty() {
+                pending.pop();
             }
-            if has_tool_calls || response.stop_reason != Some(StopReason::EndTurn) {
-                return Err(provider_error(format!(
-                    "unsupported Claude stop reason: {:?}",
-                    response.stop_reason
-                )));
-            }
+            pending.push(Message::text(Role::User, NO_VISIBLE_OUTPUT).into());
+            conversation.messages.clone_from(pending);
+            cursor.index = index + 1;
+            state.retain_pending(cursor, pending);
+            cursor.usage = usage.clone();
+            state.defer_cursor(cursor, conversation, journal).await?;
+            return Ok(NonToolStop::Continue);
+        }
+        if has_tool_calls || response.stop_reason != Some(StopReason::EndTurn) {
+            return Err(provider_error(format!(
+                "unsupported Claude stop reason: {:?}",
+                response.stop_reason
+            )));
+        }
 
         Ok(NonToolStop::EndTurn)
     })
@@ -1594,311 +1571,144 @@ fn finish_turn_round<'a>(
     usage: &'a mut Usage,
 ) -> AgentFuture<'a, Result<TurnEnd>> {
     Box::pin(async move {
+        if cancel.is_cancelled() {
+            return Err(NanocodeError::TurnCancelled);
+        }
+        let mut resumed = false;
+        while let Some(held) =
+            super::async_tools::hold(state, cursor, &request.events, cancel).await
+        {
             if cancel.is_cancelled() {
                 return Err(NanocodeError::TurnCancelled);
             }
-            let mut resumed = false;
-            while let Some(held) =
-                super::async_tools::hold(state, cursor, &request.events, cancel).await
-            {
-                if cancel.is_cancelled() {
-                    return Err(NanocodeError::TurnCancelled);
-                }
-                if let super::async_tools::Held::Late(late) = held {
-                    pending.push(Message::tool_results(vec![late]).into());
-                    resumed = true;
-                }
-                let mut steered = Vec::new();
-                state
-                    .steers_between(
-                        request,
-                        index
-                            .saturating_add(1)
-                            .saturating_add(cursor.model_step_offset),
-                        &mut steered,
-                    )
-                    .await?;
-                for steer in steered {
-                    State::read_steers(cursor, pending, steer);
-                    resumed = true;
-                }
-                if resumed {
-                    break;
-                }
+            if let super::async_tools::Held::Late(late) = held {
+                pending.push(Message::tool_results(vec![late]).into());
+                resumed = true;
             }
-            if resumed {
-                conversation.messages.clone_from(pending);
-                conversation.summary.clear();
-                conversation.advance_boundary();
-                cursor.index = index + 1;
-                state.retain_pending(cursor, pending);
-                cursor.usage = usage.clone();
-                state
-                    .defer_cursor(cursor, conversation, journal)
-                    .await?;
-                return Ok(TurnEnd::Continue);
-            }
-            let fresh_attempt_left = state
-                .finish_retries
-                .is_some_and(|retries| cursor.fresh_attempts < retries.get());
-            if state.headless
-                && cursor.finish_checked
-                && fresh_attempt_left
-                && state.lineage.root_session_id == state.session_id
-                && let Some(report) = text
-                    .trim_start()
-                    .strip_prefix(nanocode_tool_host::deadline::FRESH_ATTEMPT_MARK)
-            {
-                let notice = nanocode_tool_host::deadline::fresh_attempt_brief(report.trim());
-                state.emit(
-                    &request.events,
-                    AgentEventKind::ContextNotice,
-                    json!({
-                        "after_model_call_index": index.saturating_add(1),
-                        "role": Role::User,
-                        "text": &notice,
-                    }),
-                );
-                let mut brief = prompt_messages(&request.prompt)?;
-                if let Some(message) = brief.last_mut() {
-                    if let Some(status) = state.git_status().await {
-                        message.content.insert(0, ContentBlock::text(status));
-                    }
-                    message.content.push(ContentBlock::text(notice));
-                }
-                let superseded = std::mem::take(pending);
-                if state.archives_compacted() {
-                    conversation.compacted.extend(
-                        superseded
-                            .into_iter()
-                            .filter(|message| !summary_message(message)),
-                    );
-                }
-                pending.extend(brief.into_iter().map(HistoryMessage::from));
-                pending.extend(state.tool_changes(pending));
-                if cursor.tool_search {
-                    let references = state.discovered_tools(pending);
-                    state.discovered.update(|discovered| {
-                        discovered.retain(|name| references.contains(name.as_str()));
-                    });
-                }
-                state.load_all(&[pending]).await?;
-                conversation.messages.clone_from(pending);
-                if !state.archives_compacted() {
-                    conversation.admitted_tool_ids = conversation
-                        .admitted_tool_ids
-                        .listed(&conversation.messages);
-                }
-                conversation.summary.clear();
-                conversation.previous_message_id = None;
-                *previous_message_id = None;
-                conversation.active_context_tokens = super::turn::packed_tokens(
-                    cursor.template.system.as_ref(),
-                    &state.available_tools(),
-                    pending,
-                );
-                cursor.fresh_attempts = cursor.fresh_attempts.saturating_add(1);
-                cursor.finish_checked = false;
-                cursor.output_continuations = 0;
-                cursor.index = index + 1;
-                state.retain_pending(cursor, pending);
-                cursor.usage = usage.clone();
-                state
-                    .defer_cursor(cursor, conversation, journal)
-                    .await?;
-                return Ok(TurnEnd::Continue);
-            }
-            if state.headless
-                && !cursor.finish_checked
-                && state.lineage.root_session_id == state.session_id
-                && ((!state
-                    .deadline
-                    .as_ref()
-                    .is_some_and(crate::deadline::Reminders::last_passed)
-                    && (!state.fold_finish
-                        || state
-                            .deadline
-                            .as_ref()
-                            .is_some_and(|deadline| !deadline.first_passed())))
-                    || state.late_finish_check.is_some_and(|min_left| {
-                        state
-                            .deadline
-                            .as_ref()
-                            .is_some_and(|deadline| deadline.left() >= min_left)
-                    }))
-            {
-                let held_steered = state.hold_turn(&request.key, cancel).await?;
-                if state.outlived_cache()
-                    && let Some(control) = &mut cursor.template.cache_control
-                {
-                    control.ttl = state.cache_ttl();
-                    cursor.template.apply_cache_ttl();
-                }
-                if held_steered {
-                    cursor.index = index + 1;
-                    cursor.output_continuations = 0;
-                    state
-                        .consume_steering(request, cursor, pending, false)
-                        .await?;
-                    conversation.messages.clone_from(pending);
-                    conversation.previous_message_id = previous_message_id.clone();
-                    conversation.summary.clear();
-                    conversation.advance_boundary();
-                    cursor.index = index + 1;
-                    state.retain_pending(cursor, pending);
-                    cursor.usage = usage.clone();
-                    state
-                        .defer_cursor(cursor, conversation, journal)
-                        .await?;
-                    return Ok(TurnEnd::Continue);
-                }
-                if state.finish_check
-                    && state
-                        .finish_check_min_requests
-                        .is_none_or(|min| index.saturating_add(1) >= min.get())
-                {
-                    cursor.finish_checked = true;
-                    let notice = if fresh_attempt_left {
-                        nanocode_tool_host::deadline::fresh_finish_notice_with(
-                            state.deadline.as_ref(),
-                            state.brief_finish,
-                            state.finish_checks(),
-                        )
-                    } else {
-                        nanocode_tool_host::deadline::finish_notice_with(
-                            state.deadline.as_ref(),
-                            state.brief_finish,
-                            state.finish_checks(),
-                        )
-                    };
-                    state.emit(
-                        &request.events,
-                        AgentEventKind::ContextNotice,
-                        json!({
-                            "after_model_call_index": index.saturating_add(1),
-                            "role": Role::User,
-                            "text": &notice,
-                        }),
-                    );
-                    pending.push(Message::text(Role::User, notice).into());
-                    conversation.messages.clone_from(pending);
-                    cursor.output_continuations = 0;
-                    cursor.index = index + 1;
-                    state.retain_pending(cursor, pending);
-                    cursor.usage = usage.clone();
-                    state
-                        .defer_cursor(cursor, conversation, journal)
-                        .await?;
-                    return Ok(TurnEnd::Continue);
-                }
-            }
-            if state.persistence_nudge
-                && state.headless
-                && !cursor.persistence_nudged
-                && state.lineage.root_session_id == state.session_id
-                && nanocode_tool_host::deadline::admits_incomplete(&text)
-            {
-                cursor.persistence_nudged = true;
-                let notice = nanocode_tool_host::deadline::PERSISTENCE_NUDGE;
-                state.emit(
-                    &request.events,
-                    AgentEventKind::ContextNotice,
-                    json!({
-                        "after_model_call_index": index.saturating_add(1),
-                        "role": Role::User,
-                        "text": notice,
-                    }),
-                );
-                pending.push(Message::text(Role::User, notice).into());
-                conversation.messages.clone_from(pending);
-                cursor.output_continuations = 0;
-                cursor.index = index + 1;
-                state.retain_pending(cursor, pending);
-                cursor.usage = usage.clone();
-                state
-                    .defer_cursor(cursor, conversation, journal)
-                    .await?;
-                return Ok(TurnEnd::Continue);
-            }
-
-            conversation.messages.clone_from(pending);
-            conversation.previous_message_id = previous_message_id.clone();
-            conversation.summary.clear();
-            conversation.pending_continuation = false;
-            let outcome = state
-                .lifecycle(
-                    cursor,
-                    cancel,
-                    &format!("stop-{index}"),
-                    match state
-                        .subagent_type_resolver
-                        .as_ref()
-                        .and_then(|resolve| resolve(&state.session_id))
-                        .or_else(|| state.subagent_type.clone())
-                    {
-                        Some(agent_type) => crate::ClaudeLifecycleEvent::SubagentStop {
-                            agent_id: state.session_id.clone(),
-                            agent_type,
-                            stop_hook_active: cursor.stop_hook_active,
-                            last_assistant_message: text.clone(),
-                        },
-                        None => crate::ClaudeLifecycleEvent::Stop {
-                            stop_hook_active: cursor.stop_hook_active,
-                            last_assistant_message: text.clone(),
-                        },
-                    },
+            let mut steered = Vec::new();
+            state
+                .steers_between(
+                    request,
+                    index
+                        .saturating_add(1)
+                        .saturating_add(cursor.model_step_offset),
+                    &mut steered,
                 )
                 .await?;
-            State::hook_context(conversation, &outcome);
-            if let crate::ClaudeLifecycleDecision::Block(reason) = outcome.decision {
-                if cursor.stop_hook_active {
-                    return Err(unsupported(&format!(
-                        "Stop hook blocked again after one continuation: {reason}; completed assistant content retained"
-                    )));
-                }
-                pending.push(
-                    Message::text(
-                        Role::User,
-                        format!("Host Stop hook requests continuation: {reason}"),
-                    )
-                    .into(),
-                );
-                cursor.stop_hook_active = true;
-
-                cursor.output_continuations = 0;
-                cursor.index = index + 1;
-                state.retain_pending(cursor, pending);
-                cursor.usage = usage.clone();
-                state
-                    .defer_cursor(cursor, conversation, journal)
-                    .await?;
-                return Ok(TurnEnd::Continue);
+            for steer in steered {
+                State::read_steers(cursor, pending, steer);
+                resumed = true;
             }
-
-            state.hold_turn(&request.key, cancel).await?;
+            if resumed {
+                break;
+            }
+        }
+        if resumed {
+            conversation.messages.clone_from(pending);
+            conversation.summary.clear();
+            conversation.advance_boundary();
+            cursor.index = index + 1;
+            state.retain_pending(cursor, pending);
+            cursor.usage = usage.clone();
+            state.defer_cursor(cursor, conversation, journal).await?;
+            return Ok(TurnEnd::Continue);
+        }
+        let fresh_attempt_left = state
+            .finish_retries
+            .is_some_and(|retries| cursor.fresh_attempts < retries.get());
+        if state.headless
+            && cursor.finish_checked
+            && fresh_attempt_left
+            && state.lineage.root_session_id == state.session_id
+            && let Some(report) = text
+                .trim_start()
+                .strip_prefix(nanocode_tool_host::deadline::FRESH_ATTEMPT_MARK)
+        {
+            let notice = nanocode_tool_host::deadline::fresh_attempt_brief(report.trim());
+            state.emit(
+                &request.events,
+                AgentEventKind::ContextNotice,
+                json!({
+                    "after_model_call_index": index.saturating_add(1),
+                    "role": Role::User,
+                    "text": &notice,
+                }),
+            );
+            let mut brief = prompt_messages(&request.prompt)?;
+            if let Some(message) = brief.last_mut() {
+                if let Some(status) = state.git_status().await {
+                    message.content.insert(0, ContentBlock::text(status));
+                }
+                message.content.push(ContentBlock::text(notice));
+            }
+            let superseded = std::mem::take(pending);
+            if state.archives_compacted() {
+                conversation.compacted.extend(
+                    superseded
+                        .into_iter()
+                        .filter(|message| !summary_message(message)),
+                );
+            }
+            pending.extend(brief.into_iter().map(HistoryMessage::from));
+            pending.extend(state.tool_changes(pending));
+            if cursor.tool_search {
+                let references = state.discovered_tools(pending);
+                state.discovered.update(|discovered| {
+                    discovered.retain(|name| references.contains(name.as_str()));
+                });
+            }
+            state.load_all(&[pending]).await?;
+            conversation.messages.clone_from(pending);
+            if !state.archives_compacted() {
+                conversation.admitted_tool_ids = conversation
+                    .admitted_tool_ids
+                    .listed(&conversation.messages);
+            }
+            conversation.summary.clear();
+            conversation.previous_message_id = None;
+            *previous_message_id = None;
+            conversation.active_context_tokens = super::turn::packed_tokens(
+                cursor.template.system.as_ref(),
+                &state.available_tools(),
+                pending,
+            );
+            cursor.fresh_attempts = cursor.fresh_attempts.saturating_add(1);
+            cursor.finish_checked = false;
+            cursor.output_continuations = 0;
+            cursor.index = index + 1;
+            state.retain_pending(cursor, pending);
+            cursor.usage = usage.clone();
+            state.defer_cursor(cursor, conversation, journal).await?;
+            return Ok(TurnEnd::Continue);
+        }
+        if state.headless
+            && !cursor.finish_checked
+            && state.lineage.root_session_id == state.session_id
+            && ((!state
+                .deadline
+                .as_ref()
+                .is_some_and(crate::deadline::Reminders::last_passed)
+                && (!state.fold_finish
+                    || state
+                        .deadline
+                        .as_ref()
+                        .is_some_and(|deadline| !deadline.first_passed())))
+                || state.late_finish_check.is_some_and(|min_left| {
+                    state
+                        .deadline
+                        .as_ref()
+                        .is_some_and(|deadline| deadline.left() >= min_left)
+                }))
+        {
+            let held_steered = state.hold_turn(&request.key, cancel).await?;
             if state.outlived_cache()
                 && let Some(control) = &mut cursor.template.cache_control
             {
                 control.ttl = state.cache_ttl();
                 cursor.template.apply_cache_ttl();
             }
-            let key = request.key.clone();
-            let more_instructions = state
-                .steering()
-                .call(move |turns| {
-                    turns.get_mut(&key).is_some_and(|turn| {
-                        if turn.pending.is_empty() {
-                            turn.accepting = false;
-                            false
-                        } else {
-                            true
-                        }
-                    })
-                })
-                .await?;
-            if more_instructions {
+            if held_steered {
                 cursor.index = index + 1;
-
                 cursor.output_continuations = 0;
                 state
                     .consume_steering(request, cursor, pending, false)
@@ -1910,37 +1720,189 @@ fn finish_turn_round<'a>(
                 cursor.index = index + 1;
                 state.retain_pending(cursor, pending);
                 cursor.usage = usage.clone();
-                state
-                    .defer_cursor(cursor, conversation, journal)
-                    .await?;
+                state.defer_cursor(cursor, conversation, journal).await?;
                 return Ok(TurnEnd::Continue);
             }
-            conversation.messages.refill(pending);
-            state.round_lists.put(std::mem::take(pending));
-            let mut cp = std::mem::take(&mut cursor.pending);
-            if cp.len() > 1024 {
-                cp = Default::default();
+            if state.finish_check
+                && state
+                    .finish_check_min_requests
+                    .is_none_or(|min| index.saturating_add(1) >= min.get())
+            {
+                cursor.finish_checked = true;
+                let notice = if fresh_attempt_left {
+                    nanocode_tool_host::deadline::fresh_finish_notice_with(
+                        state.deadline.as_ref(),
+                        state.brief_finish,
+                        state.finish_checks(),
+                    )
+                } else {
+                    nanocode_tool_host::deadline::finish_notice_with(
+                        state.deadline.as_ref(),
+                        state.brief_finish,
+                        state.finish_checks(),
+                    )
+                };
+                state.emit(
+                    &request.events,
+                    AgentEventKind::ContextNotice,
+                    json!({
+                        "after_model_call_index": index.saturating_add(1),
+                        "role": Role::User,
+                        "text": &notice,
+                    }),
+                );
+                pending.push(Message::text(Role::User, notice).into());
+                conversation.messages.clone_from(pending);
+                cursor.output_continuations = 0;
+                cursor.index = index + 1;
+                state.retain_pending(cursor, pending);
+                cursor.usage = usage.clone();
+                state.defer_cursor(cursor, conversation, journal).await?;
+                return Ok(TurnEnd::Continue);
             }
-            state.cursor_lists.put(cp);
-            conversation.previous_message_id = previous_message_id.take();
-            conversation.summary.clear();
-            conversation.pending_continuation = false;
-            if !has_server_effects {
-                conversation.advance_boundary();
-            }
-            conversation.active_context_tokens = response
-                .usage
-                .input_tokens
-                .saturating_add(response.usage.cache_read_input_tokens)
-                .saturating_add(response.usage.cache_creation_input_tokens)
-                .saturating_add(response.usage.output_tokens);
-            return Ok(TurnEnd::Done(TurnResult::from_backend(
-                request.request_id.clone(),
-                text,
-                Some(turn_usage(usage)),
-                None,
-            )));
+        }
+        if state.persistence_nudge
+            && state.headless
+            && !cursor.persistence_nudged
+            && state.lineage.root_session_id == state.session_id
+            && nanocode_tool_host::deadline::admits_incomplete(&text)
+        {
+            cursor.persistence_nudged = true;
+            let notice = nanocode_tool_host::deadline::PERSISTENCE_NUDGE;
+            state.emit(
+                &request.events,
+                AgentEventKind::ContextNotice,
+                json!({
+                    "after_model_call_index": index.saturating_add(1),
+                    "role": Role::User,
+                    "text": notice,
+                }),
+            );
+            pending.push(Message::text(Role::User, notice).into());
+            conversation.messages.clone_from(pending);
+            cursor.output_continuations = 0;
+            cursor.index = index + 1;
+            state.retain_pending(cursor, pending);
+            cursor.usage = usage.clone();
+            state.defer_cursor(cursor, conversation, journal).await?;
+            return Ok(TurnEnd::Continue);
+        }
 
+        conversation.messages.clone_from(pending);
+        conversation.previous_message_id = previous_message_id.clone();
+        conversation.summary.clear();
+        conversation.pending_continuation = false;
+        let outcome = state
+            .lifecycle(
+                cursor,
+                cancel,
+                &format!("stop-{index}"),
+                match state
+                    .subagent_type_resolver
+                    .as_ref()
+                    .and_then(|resolve| resolve(&state.session_id))
+                    .or_else(|| state.subagent_type.clone())
+                {
+                    Some(agent_type) => crate::ClaudeLifecycleEvent::SubagentStop {
+                        agent_id: state.session_id.clone(),
+                        agent_type,
+                        stop_hook_active: cursor.stop_hook_active,
+                        last_assistant_message: text.clone(),
+                    },
+                    None => crate::ClaudeLifecycleEvent::Stop {
+                        stop_hook_active: cursor.stop_hook_active,
+                        last_assistant_message: text.clone(),
+                    },
+                },
+            )
+            .await?;
+        State::hook_context(conversation, &outcome);
+        if let crate::ClaudeLifecycleDecision::Block(reason) = outcome.decision {
+            if cursor.stop_hook_active {
+                return Err(unsupported(&format!(
+                    "Stop hook blocked again after one continuation: {reason}; completed assistant content retained"
+                )));
+            }
+            pending.push(
+                Message::text(
+                    Role::User,
+                    format!("Host Stop hook requests continuation: {reason}"),
+                )
+                .into(),
+            );
+            cursor.stop_hook_active = true;
+
+            cursor.output_continuations = 0;
+            cursor.index = index + 1;
+            state.retain_pending(cursor, pending);
+            cursor.usage = usage.clone();
+            state.defer_cursor(cursor, conversation, journal).await?;
+            return Ok(TurnEnd::Continue);
+        }
+
+        state.hold_turn(&request.key, cancel).await?;
+        if state.outlived_cache()
+            && let Some(control) = &mut cursor.template.cache_control
+        {
+            control.ttl = state.cache_ttl();
+            cursor.template.apply_cache_ttl();
+        }
+        let key = request.key.clone();
+        let more_instructions = state
+            .steering()
+            .call(move |turns| {
+                turns.get_mut(&key).is_some_and(|turn| {
+                    if turn.pending.is_empty() {
+                        turn.accepting = false;
+                        false
+                    } else {
+                        true
+                    }
+                })
+            })
+            .await?;
+        if more_instructions {
+            cursor.index = index + 1;
+
+            cursor.output_continuations = 0;
+            state
+                .consume_steering(request, cursor, pending, false)
+                .await?;
+            conversation.messages.clone_from(pending);
+            conversation.previous_message_id = previous_message_id.clone();
+            conversation.summary.clear();
+            conversation.advance_boundary();
+            cursor.index = index + 1;
+            state.retain_pending(cursor, pending);
+            cursor.usage = usage.clone();
+            state.defer_cursor(cursor, conversation, journal).await?;
+            return Ok(TurnEnd::Continue);
+        }
+        conversation.messages.refill(pending);
+        state.round_lists.put(std::mem::take(pending));
+        let mut cp = std::mem::take(&mut cursor.pending);
+        if cp.len() > 1024 {
+            cp = Default::default();
+        }
+        state.cursor_lists.put(cp);
+        conversation.previous_message_id = previous_message_id.take();
+        conversation.summary.clear();
+        conversation.pending_continuation = false;
+        if !has_server_effects {
+            conversation.advance_boundary();
+        }
+        conversation.active_context_tokens = response
+            .usage
+            .input_tokens
+            .saturating_add(response.usage.cache_read_input_tokens)
+            .saturating_add(response.usage.cache_creation_input_tokens)
+            .saturating_add(response.usage.output_tokens);
+        return Ok(TurnEnd::Done(TurnResult::from_backend(
+            request.request_id.clone(),
+            text,
+            Some(turn_usage(usage)),
+            None,
+        )));
     })
 }
 
@@ -2337,6 +2299,45 @@ fn replayed(
         message.usage.estimated_cost = estimate(&message.usage);
     }
     message
+}
+
+fn effective_admitted_tools(
+    template_tools: &[ClaudeToolSpec],
+    pending: &[HistoryMessage],
+) -> HashMap<String, ToolDefinition> {
+    let mut admitted = HashMap::new();
+    for tool in template_tools {
+        if let ClaudeToolSpec::Client(definition) = tool {
+            let mut normalized = definition.clone();
+            normalized.cache_control = None;
+            admitted.insert(normalized.name.clone(), normalized);
+        }
+    }
+    for message in pending {
+        if message.role() != Role::System {
+            continue;
+        }
+        for block in &message.view().content {
+            match block {
+                ContentBlock::ToolAddition { tool, .. } => {
+                    if let Some(definition) = tool.get("definition").and_then(|value| {
+                        serde_json::from_value::<ToolDefinition>(value.clone()).ok()
+                    }) {
+                        let mut normalized = definition;
+                        normalized.cache_control = None;
+                        admitted.insert(normalized.name.clone(), normalized);
+                    }
+                }
+                ContentBlock::ToolRemoval { tool, .. } => {
+                    if let Some(name) = tool.get("name").and_then(Value::as_str) {
+                        admitted.remove(name);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    admitted
 }
 
 #[cfg(test)]

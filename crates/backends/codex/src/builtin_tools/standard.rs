@@ -43,7 +43,10 @@ impl StandardTool {
             .clone()
     }
 
-    pub(crate) fn code_mode_definition(self, definition: &ToolDefinition) -> Option<ToolDefinition> {
+    pub(crate) fn code_mode_definition(
+        self,
+        definition: &ToolDefinition,
+    ) -> Option<ToolDefinition> {
         if !matches!(self, Self::ExecCommand | Self::WriteStdin) || definition.name() != self.name()
         {
             return None;
