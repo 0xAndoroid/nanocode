@@ -441,8 +441,8 @@ pub fn output_from_wire(mut value: Value) -> Result<ToolOutput, CodeModeHostErro
             other => serde_json::from_value(other).map_err(error)?,
         };
         let raw = match structured_val {
+            Some(Value::Null) | None => None,
             Some(val) => Some(serde_json::value::to_raw_value(&val).map_err(error)?),
-            None => None,
         };
         (body, raw)
     } else if let Some(head) = fields.remove("output_prefix") {
