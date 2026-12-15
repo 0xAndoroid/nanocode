@@ -177,37 +177,3 @@ pub mod mac {
         }
     }
 }
-
-#[cfg(target_os = "linux")]
-pub mod x11 {
-    use super::Key;
-
-    pub fn keysym(key: Key) -> u32 {
-        match key {
-            Key::Char(c) => match c as u32 {
-                code @ 0x20..=0x7e | code @ 0xa0..=0xff => code,
-                code => 0x0100_0000 | code,
-            },
-            Key::Return => 0xff0d,
-            Key::Tab => 0xff09,
-            Key::Space => 0x20,
-            Key::Backspace => 0xff08,
-            Key::Escape => 0xff1b,
-            Key::ForwardDelete => 0xffff,
-            Key::Home => 0xff50,
-            Key::End => 0xff57,
-            Key::PageUp => 0xff55,
-            Key::PageDown => 0xff56,
-            Key::Left => 0xff51,
-            Key::Right => 0xff53,
-            Key::Down => 0xff54,
-            Key::Up => 0xff52,
-            Key::F(number) => 0xffbd + u32::from(number),
-        }
-    }
-
-    pub const SHIFT_L: u32 = 0xffe1;
-    pub const CONTROL_L: u32 = 0xffe3;
-    pub const ALT_L: u32 = 0xffe9;
-    pub const SUPER_L: u32 = 0xffeb;
-}

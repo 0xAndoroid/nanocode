@@ -54,9 +54,6 @@ async fn selected(_: &Cua) -> Result<Shared, &'static str> {
 async fn selected(cua: &Cua) -> Result<Shared, nanocode_tool_contracts::ToolError> {
     use nanocode_trace::Instrument as _;
 
-    if std::env::var("NANOCODE_CUA").as_deref() == Ok("mcp") {
-        return mcp();
-    }
     let config = crate::ComputerConfig::detect()?;
     if let Some(missing) = config.unavailable() {
         let _ = cua.unavailable.set(missing);
@@ -65,25 +62,6 @@ async fn selected(cua: &Cua) -> Result<Shared, nanocode_tool_contracts::ToolErro
         .instrument(nanocode_trace::info_span!("agent.host.computer.connect"))
         .await?;
     Ok(shared(&computer))
-}
-
-#[cfg(all(not(target_family = "wasm"), feature = "cua"))]
-fn mcp() -> Result<Shared, nanocode_tool_contracts::ToolError> {
-    let line = std::env::var("NANOCODE_CUA_MCP").map_err(|_| {
-        "NANOCODE_CUA=mcp needs NANOCODE_CUA_MCP: the command and arguments that start the MCP server"
-    })?;
-    let mut words = line.split_whitespace().map(str::to_owned);
-    let program = words
-        .next()
-        .ok_or("NANOCODE_CUA_MCP is empty: set it to the command that starts the MCP server")?;
-    let arguments: Vec<String> = words.collect();
-    let provider = nanocode_computer::Mcp::new(move || {
-        let mut command = nanocode_executor::process::Command::new(&program);
-        command.args(&arguments);
-        command
-    });
-    let computer = nanocode_computer::Computer::new(nanocode_computer::Provider::mcp(provider));
-    Ok(vec![Arc::new(computer)])
 }
 
 #[cfg(not(target_family = "wasm"))]

@@ -1,46 +1,22 @@
 #![allow(unsafe_code, non_upper_case_globals)]
 
-use crate::{Button, state::shown_units};
-use nanocode_sys::base64::STANDARD;
-use nanocode_sys::core_foundation::{Object, Reference, RunLoop, RunOutcome, TypeId};
+use crate::Button;
+use nanocode_sys::core_foundation::{Object, Reference, TypeId};
 use nanocode_sys::libc;
 use std::{
     ffi::c_void,
-    hash::{Hash, Hasher},
     ptr,
-    sync::atomic::{AtomicI64, AtomicUsize, Ordering},
+    sync::atomic::{AtomicI64, Ordering},
     thread,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 pub type AXError = i32;
 pub const AX_SUCCESS: AXError = 0;
-pub const AX_INVALID: AXError = -25202;
-pub const AX_CANNOT_COMPLETE: AXError = -25204;
-pub const AX_ATTRIBUTE_UNSUPPORTED: AXError = -25205;
-pub const AX_ACTION_UNSUPPORTED: AXError = -25206;
-pub const AX_NOT_IMPLEMENTED: AXError = -25208;
-pub const AX_API_DISABLED: AXError = -25211;
 pub const AX_NO_VALUE: AXError = -25212;
 const AX_POINT: u32 = 1;
 const AX_SIZE: u32 = 2;
-const AX_RANGE: u32 = 4;
-const AX_ERROR_VALUE: u32 = 5;
 const MESSAGING_TIMEOUT: f32 = 1.0;
-const ACTION_TIMEOUT: f32 = 10.0;
-const SETTLING: &str = "nanocode.computer.settle";
-const CHANGES: [&str; 10] = [
-    "AXValueChanged",
-    "AXUIElementDestroyed",
-    "AXCreated",
-    "AXFocusedUIElementChanged",
-    "AXFocusedWindowChanged",
-    "AXWindowCreated",
-    "AXTitleChanged",
-    "AXSelectedChildrenChanged",
-    "AXSelectedRowsChanged",
-    "AXRowCountChanged",
-];
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -54,12 +30,6 @@ struct CGPoint {
 struct CGSize {
     width: f64,
     height: f64,
-}
-
-#[repr(C)]
-struct CFRange {
-    location: isize,
-    length: isize,
 }
 
 #[repr(C)]
@@ -84,36 +54,8 @@ unsafe extern "C" {
         attribute: Reference,
         value: *mut Reference,
     ) -> AXError;
-    fn AXUIElementSetAttributeValue(
-        element: Reference,
-        attribute: Reference,
-        value: Reference,
-    ) -> AXError;
-    fn AXUIElementCopyMultipleAttributeValues(
-        element: Reference,
-        attributes: Reference,
-        options: u32,
-        values: *mut Reference,
-    ) -> AXError;
     fn AXValueGetTypeID() -> TypeId;
-    fn AXValueGetType(value: Reference) -> u32;
-    fn AXUIElementCopyActionNames(element: Reference, names: *mut Reference) -> AXError;
-    fn AXUIElementPerformAction(element: Reference, action: Reference) -> AXError;
     fn AXUIElementSetMessagingTimeout(element: Reference, seconds: f32) -> AXError;
-    fn AXValueCreate(kind: u32, value: *const c_void) -> Reference;
-    fn AXObserverCreate(
-        application: i32,
-        callback: unsafe extern "C" fn(Reference, Reference, Reference, *mut c_void),
-        observer: *mut Reference,
-    ) -> AXError;
-    fn AXObserverAddNotification(
-        observer: Reference,
-        element: Reference,
-        notification: Reference,
-        refcon: *mut c_void,
-    ) -> AXError;
-    fn AXObserverGetRunLoopSource(observer: Reference) -> Reference;
-    fn _AXUIElementGetWindow(element: Reference, window: *mut u32) -> AXError;
 }
 
 #[link(name = "CoreGraphics", kind = "framework")]
@@ -142,6 +84,7 @@ unsafe extern "C" {
     ) -> Reference;
     fn CGEventSetLocation(event: Reference, at: CGPoint);
     fn CGEventSourceCreate(state: i32) -> Reference;
+    fn CGEventSourceKeyState(state_id: i32, key: u16) -> bool;
     fn CGEventSetIntegerValueField(event: Reference, field: u32, value: i64);
     fn CGSessionCopyCurrentDictionary() -> Reference;
 }
@@ -157,6 +100,26 @@ unsafe extern "C" {
     ) -> Reference;
     fn CGImageDestinationAddImage(destination: Reference, image: Reference, properties: Reference);
     fn CGImageDestinationFinalize(destination: Reference) -> bool;
+    fn CGColorSpaceCreateDeviceRGB() -> Reference;
+    fn CGDataProviderCreateWithData(
+        info: *mut c_void,
+        data: *const c_void,
+        size: usize,
+        release_data: Option<unsafe extern "C" fn(*mut c_void, *const c_void, usize)>,
+    ) -> Reference;
+    fn CGImageCreate(
+        width: usize,
+        height: usize,
+        bits_per_component: usize,
+        bits_per_pixel: usize,
+        bytes_per_row: usize,
+        space: Reference,
+        bitmap_info: u32,
+        provider: Reference,
+        decode: *const f64,
+        should_interpolate: bool,
+        intent: u32,
+    ) -> Reference;
 }
 
 #[link(name = "CoreFoundation", kind = "framework")]
@@ -185,6 +148,10 @@ pub fn request_trust() -> bool {
 
 pub fn screen_recording() -> bool {
     unsafe { CGPreflightScreenCaptureAccess() }
+}
+
+pub(crate) fn escape_pressed() -> bool {
+    unsafe { CGEventSourceKeyState(1, 53) }
 }
 
 pub fn request_screen_recording() -> bool {
@@ -228,316 +195,48 @@ impl Element {
         unsafe { Object::from_create_rule(value) }.ok_or(AX_NO_VALUE)
     }
 
-    pub fn many<const N: usize>(&self, attributes: &[&str; N]) -> [Option<Object>; N] {
-        let names: Vec<Object> = attributes.iter().map(|name| Object::string(name)).collect();
-        let names = Object::array(&names.iter().collect::<Vec<_>>());
-        let mut values: Reference = ptr::null();
-        let error = unsafe {
-            AXUIElementCopyMultipleAttributeValues(self.0.as_ptr(), names.as_ptr(), 0, &mut values)
-        };
-        let values = (error == AX_SUCCESS)
-            .then(|| unsafe { Object::from_create_rule(values) })
-            .flatten();
-        let Some(values) = values else {
-            return std::array::from_fn(|_| None);
-        };
-        let mut items = values.array_values(N).into_iter();
-        std::array::from_fn(|_| {
-            let item = items.next()?;
-            let failed = item.is_null()
-                || item.type_id() == ax_value_type()
-                    && unsafe { AXValueGetType(item.as_ptr()) } == AX_ERROR_VALUE;
-            (!failed).then_some(item)
-        })
-    }
-
     pub fn text(&self, attribute: &str) -> Option<String> {
-        text_of(&self.copy(attribute).ok()?)
-    }
-
-    pub fn numeric(&self, attribute: &str) -> bool {
-        self.copy(attribute).is_ok_and(|value| value.is_number())
-    }
-
-    pub fn flag(&self, attribute: &str) -> Option<bool> {
-        flag_of(&self.copy(attribute).ok()?)
-    }
-
-    pub fn status(&self, attribute: &str) -> AXError {
-        self.copy(attribute)
-            .map_or_else(|error| error, |_| AX_SUCCESS)
+        let value = self.copy(attribute).ok()?;
+        value.text()
     }
 
     pub fn element(&self, attribute: &str) -> Option<Self> {
         let value = self.copy(attribute).ok()?;
-        (value.type_id() == element_type()).then(|| Self::bounded(value))
+        let kind = unsafe { AXUIElementGetTypeID() };
+        (value.type_id() == kind).then(|| Self::bounded(value))
     }
 
-    pub fn elements(&self, attribute: &str, limit: usize) -> Vec<Self> {
-        self.copy(attribute)
-            .map(|value| elements_of(&value, limit))
-            .unwrap_or_default()
-    }
-}
-
-fn element_type() -> TypeId {
-    unsafe { AXUIElementGetTypeID() }
-}
-
-fn ax_value_type() -> TypeId {
-    unsafe { AXValueGetTypeID() }
-}
-
-fn string_of(text: &Object) -> String {
-    text.text().expect("a CFString reads as text")
-}
-
-pub fn text_of(value: &Object) -> Option<String> {
-    read(value, string_of)
-}
-
-pub fn label_of(value: &Object) -> Option<String> {
-    read(value, shown)
-}
-
-fn shown(text: &Object) -> String {
-    let len = text.utf16_length();
-    let end = shown_units(len, |index| text.utf16_unit(index));
-    if end == len {
-        return string_of(text);
-    }
-    match text.utf16_prefix(end) {
-        Some(prefix) => string_of(&prefix),
-        None => String::new(),
-    }
-}
-
-fn read(value: &Object, string: impl Fn(&Object) -> String) -> Option<String> {
-    let text = if value.is_string() {
-        string(value)
-    } else if value.is_number() {
-        let number = value.float()?;
-        if number.fract() == 0.0 {
-            format!("{number:.0}")
-        } else {
-            number.to_string()
-        }
-    } else if value.boolean()? {
-        "1".into()
-    } else {
-        "0".into()
-    };
-    (!text.is_empty()).then_some(text)
-}
-
-pub fn flag_of(value: &Object) -> Option<bool> {
-    value.boolean().or_else(|| value.integer().map(|n| n != 0))
-}
-
-pub fn elements_of(value: &Object, limit: usize) -> Vec<Element> {
-    value
-        .array_values(limit)
-        .into_iter()
-        .filter(|item| item.type_id() == element_type())
-        .map(Element::bounded)
-        .collect()
-}
-
-impl Element {
-    pub fn actions(&self) -> Vec<String> {
-        let mut names: Reference = ptr::null();
-        if unsafe { AXUIElementCopyActionNames(self.0.as_ptr(), &mut names) } != AX_SUCCESS {
-            return Vec::new();
-        }
-        let Some(names) = (unsafe { Object::from_create_rule(names) }) else {
+    pub fn elements(&self, attribute: &str, max: usize) -> Vec<Self> {
+        let Ok(value) = self.copy(attribute) else {
             return Vec::new();
         };
-        names
-            .array_values(64)
-            .iter()
-            .map(|item| {
-                item.text()
-                    .expect("AXUIElementCopyActionNames returns CFStrings")
-            })
+        let kind = unsafe { AXUIElementGetTypeID() };
+        value
+            .array_values(max)
+            .into_iter()
+            .filter(|item| item.type_id() == kind)
+            .map(Self::bounded)
             .collect()
-    }
-
-    pub fn perform(&self, action: &str) -> AXError {
-        let name = Object::string(action);
-        unsafe {
-            AXUIElementSetMessagingTimeout(self.0.as_ptr(), ACTION_TIMEOUT);
-            let error = AXUIElementPerformAction(self.0.as_ptr(), name.as_ptr());
-            AXUIElementSetMessagingTimeout(self.0.as_ptr(), MESSAGING_TIMEOUT);
-            error
-        }
-    }
-
-    fn set(&self, attribute: &str, value: &Object) -> AXError {
-        let name = Object::string(attribute);
-        unsafe {
-            AXUIElementSetMessagingTimeout(self.0.as_ptr(), ACTION_TIMEOUT);
-            let error =
-                AXUIElementSetAttributeValue(self.0.as_ptr(), name.as_ptr(), value.as_ptr());
-            AXUIElementSetMessagingTimeout(self.0.as_ptr(), MESSAGING_TIMEOUT);
-            error
-        }
-    }
-
-    pub fn set_true(&self, attribute: &str) -> AXError {
-        self.set(attribute, &Object::true_value())
-    }
-
-    pub fn set_number(&self, attribute: &str, number: f64) -> AXError {
-        self.set(attribute, &Object::number(number))
-    }
-
-    pub fn set_text(&self, attribute: &str, text: &str) -> AXError {
-        self.set(attribute, &Object::string(text))
-    }
-
-    pub fn set_range(&self, attribute: &str, location: usize, length: usize) -> AXError {
-        let range = CFRange {
-            location: location as isize,
-            length: length as isize,
-        };
-        let value =
-            unsafe { Object::from_create_rule(AXValueCreate(AX_RANGE, (&raw const range).cast())) }
-                .expect("AXValueCreate makes a range value");
-        self.set(attribute, &value)
     }
 
     pub fn is_window(&self) -> bool {
         self.text("AXRole").as_deref() == Some("AXWindow")
     }
 
-    pub fn alive(&self) -> bool {
-        !matches!(self.copy("AXRole"), Err(AX_INVALID))
-    }
-
     pub fn frame(&self) -> Option<(f64, f64, f64, f64)> {
-        let [position, size] = self.many(&["AXPosition", "AXSize"]);
-        let position: CGPoint = geometry(&position?, AX_POINT)?;
-        let size: CGSize = geometry(&size?, AX_SIZE)?;
-        Some((position.x, position.y, size.width, size.height))
-    }
-
-    pub fn window_id(&self) -> Option<u32> {
-        let mut id = 0u32;
-        (unsafe { _AXUIElementGetWindow(self.0.as_ptr(), &mut id) } == AX_SUCCESS && id != 0)
-            .then_some(id)
-    }
-}
-
-fn geometry<T: Default>(value: &Object, kind: u32) -> Option<T> {
-    let mut out = T::default();
-    let read = value.type_id() == ax_value_type()
-        && unsafe { AXValueGetValue(value.as_ptr(), kind, (&raw mut out).cast()) };
-    read.then_some(out)
-}
-
-impl Clone for Element {
-    fn clone(&self) -> Self {
-        Self::bounded(self.0.clone())
-    }
-}
-
-impl PartialEq for Element {
-    fn eq(&self, other: &Self) -> bool {
-        self.0 == other.0
-    }
-}
-
-impl Eq for Element {}
-
-impl Hash for Element {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        self.0.hash(state);
-    }
-}
-
-pub struct Observer {
-    observer: Object,
-    run_loop: RunLoop,
-    seen: Box<AtomicUsize>,
-    handled: usize,
-}
-
-unsafe impl Send for Observer {}
-
-unsafe extern "C" fn noticed(_: Reference, _: Reference, _: Reference, seen: *mut c_void) {
-    unsafe { &*seen.cast::<AtomicUsize>() }.fetch_add(1, Ordering::Relaxed);
-}
-
-impl Observer {
-    pub fn new(pid: i32) -> Option<Self> {
-        let mut observer: Reference = ptr::null();
-        if unsafe { AXObserverCreate(pid, noticed, &mut observer) } != AX_SUCCESS {
+        let position = self.copy("AXPosition").ok()?;
+        let size = self.copy("AXSize").ok()?;
+        let kind = unsafe { AXValueGetTypeID() };
+        if position.type_id() != kind || size.type_id() != kind {
             return None;
         }
-        let observer = unsafe { Object::from_create_rule(observer) }?;
-        let seen = Box::new(AtomicUsize::new(0));
-        let app = Element::application(pid);
-        let added = app.as_ref().is_some_and(|app| {
-            CHANGES.iter().fold(false, |added, change| {
-                let name = Object::string(change);
-                let error = unsafe {
-                    AXObserverAddNotification(
-                        observer.as_ptr(),
-                        app.0.as_ptr(),
-                        name.as_ptr(),
-                        (&raw const *seen).cast_mut().cast(),
-                    )
-                };
-                added | (error == AX_SUCCESS)
-            })
-        });
-        if !added {
-            return None;
-        }
-        let run_loop = RunLoop::current();
-        let mode = Object::static_string(SETTLING);
-        run_loop.add_source(&run_loop_source(&observer), &mode);
-        Some(Self {
-            observer,
-            run_loop,
-            seen,
-            handled: 0,
-        })
-    }
-
-    pub fn settle(&mut self, first: Duration, quiet: Duration) -> bool {
-        let mode = Object::static_string(SETTLING);
-        let start = Instant::now();
-        let cap = start + first + quiet;
-        let mut until = start + first;
-        let mut changed = false;
-        loop {
-            let wait = until.saturating_duration_since(Instant::now());
-            if RunLoop::run_in_mode(&mode, wait.as_secs_f64()) == RunOutcome::Finished {
-                return changed;
-            }
-            let seen = self.seen.load(Ordering::Relaxed);
-            if seen > self.handled {
-                self.handled = seen;
-                changed = true;
-                until = (Instant::now() + quiet).min(cap);
-            } else if Instant::now() >= until {
-                return changed;
-            }
-        }
-    }
-}
-
-fn run_loop_source(observer: &Object) -> Object {
-    unsafe { Object::from_get_rule(AXObserverGetRunLoopSource(observer.as_ptr())) }
-        .expect("an AXObserver has a run loop source")
-}
-
-impl Drop for Observer {
-    fn drop(&mut self) {
-        let mode = Object::static_string(SETTLING);
-        self.run_loop
-            .remove_source(&run_loop_source(&self.observer), &mode);
+        let mut at = CGPoint::default();
+        let mut dim = CGSize::default();
+        let ok = unsafe {
+            AXValueGetValue(position.as_ptr(), AX_POINT, (&raw mut at).cast())
+                && AXValueGetValue(size.as_ptr(), AX_SIZE, (&raw mut dim).cast())
+        };
+        ok.then_some((at.x, at.y, dim.width, dim.height))
     }
 }
 
@@ -579,8 +278,8 @@ const FIELD_WINDOW_THAT_CAN_HANDLE: u32 = 92;
 const SUBTYPE_TOUCH: i64 = 3;
 const SCROLL_PIXELS: u32 = 0;
 const SCROLL_AXES: u32 = 2;
-const PRIMER_SETTLE: Duration = Duration::from_millis(12);
-const PRESS_HOLD: Duration = Duration::from_millis(28);
+const PRIMER_SETTLE: Duration = Duration::from_millis(4);
+const PRESS_HOLD: Duration = Duration::from_millis(8);
 const CLICK_GAP: Duration = Duration::from_millis(80);
 
 static GESTURES: AtomicI64 = AtomicI64::new(0);
@@ -636,7 +335,7 @@ impl Gesture {
         unsafe { CGEventPostToPid(self.pid, event.as_ptr()) };
     }
 
-    fn mouse(&self, kind: u32, at: (f64, f64), button: u32, clicks: u32) {
+    fn mouse(&self, kind: u32, at: (f64, f64), button: u32, clicks: u32, flags: u64) {
         let source = unsafe { Object::from_create_rule(CGEventSourceCreate(HID_SYSTEM_STATE)) };
         let source_pointer = source.as_ref().map_or(ptr::null(), Object::as_ptr);
         let event = unsafe {
@@ -650,6 +349,9 @@ impl Gesture {
         drop(source);
         if let Some(event) = &event {
             unsafe {
+                if flags != 0 {
+                    CGEventSetFlags(event.as_ptr(), flags);
+                }
                 CGEventSetIntegerValueField(event.as_ptr(), FIELD_CLICK_STATE, clicks.into());
                 CGEventSetIntegerValueField(event.as_ptr(), FIELD_BUTTON_NUMBER, button.into());
                 CGEventSetIntegerValueField(event.as_ptr(), FIELD_SUBTYPE, SUBTYPE_TOUCH);
@@ -659,32 +361,51 @@ impl Gesture {
     }
 
     fn prime(&self, at: (f64, f64), button: u32) {
-        self.mouse(MOUSE_MOVED, at, button, 0);
+        self.mouse(MOUSE_MOVED, at, button, 0, 0);
         thread::sleep(PRIMER_SETTLE);
     }
 }
 
-pub fn click(pid: i32, window: Option<u32>, at: (f64, f64), button: Button, count: u32) {
+pub fn click_with(
+    pid: i32,
+    window: Option<u32>,
+    at: (f64, f64),
+    button: Button,
+    count: u32,
+    flags: u64,
+    duration: Option<Duration>,
+) {
     let (down, up, number) = mouse_kinds(button);
+    let hold = duration.unwrap_or(PRESS_HOLD);
     let gesture = Gesture::new(pid, window);
     gesture.prime(at, number);
-    for clicks in 1..=count {
-        gesture.mouse(down, at, number, clicks);
-        thread::sleep(PRESS_HOLD);
-        gesture.mouse(up, at, number, clicks);
-        thread::sleep(CLICK_GAP);
+    for clicks in 1..=count.max(1) {
+        gesture.mouse(down, at, number, clicks, flags);
+        thread::sleep(hold);
+        gesture.mouse(up, at, number, clicks, flags);
+        if clicks < count {
+            thread::sleep(CLICK_GAP);
+        }
     }
+}
+
+pub fn press_key_for(pid: i32, code: u16, flags: u64, duration: Duration) {
+    post_key(pid, code, flags, true, None);
+    if !duration.is_zero() {
+        thread::sleep(duration);
+    }
+    post_key(pid, code, flags, false, None);
 }
 
 pub fn drag(pid: i32, window: Option<u32>, from: (f64, f64), to: (f64, f64)) {
     let (down, up, number) = mouse_kinds(Button::Left);
     let gesture = Gesture::new(pid, window);
     gesture.prime(from, number);
-    gesture.mouse(down, from, number, 1);
+    gesture.mouse(down, from, number, 1, 0);
     thread::sleep(PRESS_HOLD);
-    gesture.mouse(LEFT_MOUSE_DRAGGED, to, number, 1);
+    gesture.mouse(LEFT_MOUSE_DRAGGED, to, number, 1, 0);
     thread::sleep(PRESS_HOLD);
-    gesture.mouse(up, to, number, 1);
+    gesture.mouse(up, to, number, 1, 0);
 }
 
 pub fn scroll(pid: i32, window: Option<u32>, at: (f64, f64), horizontal: i32, vertical: i32) {
@@ -708,7 +429,7 @@ pub fn scroll(pid: i32, window: Option<u32>, at: (f64, f64), horizontal: i32, ve
     gesture.post(event);
 }
 
-pub fn screenshot(window: &Element, max: usize) -> Result<Option<String>, String> {
+pub fn screenshot_window_id(id: u32, max_b64: usize) -> Result<Option<Vec<u8>>, String> {
     const INCLUDING_WINDOW: u32 = 1 << 3;
     const BOUNDS_IGNORE_FRAMING: u32 = 1 << 0;
     const NOMINAL_RESOLUTION: u32 = 1 << 4;
@@ -718,9 +439,6 @@ pub fn screenshot(window: &Element, max: usize) -> Result<Option<String>, String
                 .into(),
         );
     }
-    let id = window
-        .window_id()
-        .ok_or("the window could not be found on screen")?;
     let null = CGRect {
         x: f64::INFINITY,
         y: f64::INFINITY,
@@ -736,11 +454,51 @@ pub fn screenshot(window: &Element, max: usize) -> Result<Option<String>, String
         ))
     };
     let image = image.ok_or("the window could not be captured")?;
+    let max_raw = (max_b64 / 4) * 3;
     Ok([0.8, 0.5, 0.3]
         .into_iter()
         .filter_map(|quality| jpeg(&image, quality))
-        .map(|jpeg| STANDARD.encode(jpeg))
-        .find(|data| data.len() <= max))
+        .find(|bytes| bytes.len() <= max_raw))
+}
+
+pub fn encode_bgra_jpeg(
+    bgra: &[u8],
+    width: usize,
+    height: usize,
+    bytes_per_row: usize,
+    qualities: &[f64],
+    max_b64: usize,
+) -> Option<Vec<u8>> {
+    const BITMAP_INFO_BGRA: u32 = (2 << 12) | 2;
+    let space = unsafe { Object::from_create_rule(CGColorSpaceCreateDeviceRGB()) }?;
+    let provider = unsafe {
+        Object::from_create_rule(CGDataProviderCreateWithData(
+            ptr::null_mut(),
+            bgra.as_ptr().cast(),
+            bgra.len(),
+            None,
+        ))
+    }?;
+    let image = unsafe {
+        Object::from_create_rule(CGImageCreate(
+            width,
+            height,
+            8,
+            32,
+            bytes_per_row,
+            space.as_ptr(),
+            BITMAP_INFO_BGRA,
+            provider.as_ptr(),
+            ptr::null(),
+            false,
+            0,
+        ))
+    }?;
+    let max_raw = (max_b64 / 4) * 3;
+    qualities
+        .iter()
+        .filter_map(|&quality| jpeg(&image, quality))
+        .find(|bytes| bytes.len() <= max_raw)
 }
 
 fn jpeg(image: &Object, quality: f64) -> Option<Vec<u8>> {
@@ -843,16 +601,198 @@ pub fn on_screen() -> Vec<i32> {
     let Some(windows) = windows else {
         return Vec::new();
     };
-    let number = |window: &Object, key: &str| {
-        let key = Object::string(key);
-        window
-            .dictionary_value(&key)
-            .and_then(|value| value.integer())
-    };
+    let k_layer = Object::static_string("kCGWindowLayer");
+    let k_pid = Object::static_string("kCGWindowOwnerPID");
     windows
         .array_values(4096)
         .into_iter()
-        .filter(|window| number(window, "kCGWindowLayer") == Some(0))
-        .filter_map(|window| number(&window, "kCGWindowOwnerPID").map(|pid| pid as i32))
+        .filter(|window| window.dictionary_value(&k_layer).and_then(|v| v.integer()) == Some(0))
+        .filter_map(|window| {
+            window
+                .dictionary_value(&k_pid)
+                .and_then(|v| v.integer())
+                .map(|pid| pid as i32)
+        })
         .collect()
+}
+
+pub fn pid_alive(pid: i64) -> bool {
+    if pid <= 0 {
+        return false;
+    }
+    let alive = unsafe { libc::kill(pid as i32, 0) == 0 };
+    if !alive {
+        return false;
+    }
+    let mut buffer = [0u8; 4096];
+    unsafe { libc::proc_pidpath(pid as i32, buffer.as_mut_ptr().cast(), buffer.len() as u32) > 0 }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct WindowSnapshot {
+    pub frontmost: Option<(i64, u32)>,
+    pub target: Option<(u32, (f64, f64, f64, f64))>,
+}
+
+pub fn window_snapshot(target_pid: i64) -> WindowSnapshot {
+    const ON_SCREEN_ONLY: u32 = 1 << 0;
+    const EXCLUDE_DESKTOP: u32 = 1 << 4;
+    let windows = unsafe {
+        Object::from_create_rule(CGWindowListCopyWindowInfo(
+            ON_SCREEN_ONLY | EXCLUDE_DESKTOP,
+            0,
+        ))
+    };
+    let Some(windows) = windows else {
+        return WindowSnapshot::default();
+    };
+    let k_layer = Object::static_string("kCGWindowLayer");
+    let k_pid = Object::static_string("kCGWindowOwnerPID");
+    let k_num = Object::static_string("kCGWindowNumber");
+    let k_bounds = Object::static_string("kCGWindowBounds");
+    let k_x = Object::static_string("X");
+    let k_y = Object::static_string("Y");
+    let k_w = Object::static_string("Width");
+    let k_h = Object::static_string("Height");
+    let mut frontmost = None;
+    let mut fallback_frontmost = None;
+    let mut target = None;
+    let mut fallback_target = None;
+    for entry in windows.array_values(512) {
+        if entry.dictionary_value(&k_layer).and_then(|v| v.integer()) != Some(0) {
+            continue;
+        }
+        let Some(owner_pid) = entry.dictionary_value(&k_pid).and_then(|v| v.integer()) else {
+            continue;
+        };
+        let Some(win_num) = entry
+            .dictionary_value(&k_num)
+            .and_then(|v| v.integer())
+            .and_then(|n| u32::try_from(n).ok())
+            .filter(|&n| n != 0)
+        else {
+            continue;
+        };
+        let Some(bounds) = entry.dictionary_value(&k_bounds) else {
+            continue;
+        };
+        let (Some(x), Some(y), Some(w), Some(h)) = (
+            bounds.dictionary_value(&k_x).and_then(|v| v.float()),
+            bounds.dictionary_value(&k_y).and_then(|v| v.float()),
+            bounds.dictionary_value(&k_w).and_then(|v| v.float()),
+            bounds.dictionary_value(&k_h).and_then(|v| v.float()),
+        ) else {
+            continue;
+        };
+        if w < 1.0 || h < 1.0 {
+            continue;
+        }
+        if w <= 160.0 && h <= 36.0 {
+            if fallback_frontmost.is_none() {
+                fallback_frontmost = Some((owner_pid, win_num));
+            }
+            if fallback_target.is_none() && owner_pid == target_pid {
+                fallback_target = Some((win_num, (x, y, w, h)));
+            }
+            continue;
+        }
+        if frontmost.is_none() {
+            frontmost = Some((owner_pid, win_num));
+        }
+        if target.is_none() && owner_pid == target_pid {
+            target = Some((win_num, (x, y, w, h)));
+        }
+        if frontmost.is_some() && target.is_some() {
+            break;
+        }
+    }
+    WindowSnapshot {
+        frontmost: frontmost.or(fallback_frontmost),
+        target: target.or(fallback_target),
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct WindowInfo {
+    pub window_id: u32,
+    pub pid: i64,
+    pub owner_name: String,
+    pub title: String,
+    pub frame: (f64, f64, f64, f64),
+}
+
+pub fn list_windows_cg(wanted_pid: Option<i64>) -> Vec<WindowInfo> {
+    const ON_SCREEN_ONLY: u32 = 1 << 0;
+    const EXCLUDE_DESKTOP: u32 = 1 << 4;
+    let windows = unsafe {
+        Object::from_create_rule(CGWindowListCopyWindowInfo(
+            ON_SCREEN_ONLY | EXCLUDE_DESKTOP,
+            0,
+        ))
+    };
+    let Some(windows) = windows else {
+        return Vec::new();
+    };
+    let k_layer = Object::static_string("kCGWindowLayer");
+    let k_pid = Object::static_string("kCGWindowOwnerPID");
+    let k_num = Object::static_string("kCGWindowNumber");
+    let k_owner = Object::static_string("kCGWindowOwnerName");
+    let k_name = Object::static_string("kCGWindowName");
+    let k_bounds = Object::static_string("kCGWindowBounds");
+    let k_x = Object::static_string("X");
+    let k_y = Object::static_string("Y");
+    let k_w = Object::static_string("Width");
+    let k_h = Object::static_string("Height");
+    let mut out = Vec::new();
+    for entry in windows.array_values(512) {
+        if entry.dictionary_value(&k_layer).and_then(|v| v.integer()) != Some(0) {
+            continue;
+        }
+        let Some(pid) = entry.dictionary_value(&k_pid).and_then(|v| v.integer()) else {
+            continue;
+        };
+        if let Some(wanted) = wanted_pid
+            && pid != wanted
+        {
+            continue;
+        }
+        let Some(window_id) = entry
+            .dictionary_value(&k_num)
+            .and_then(|v| v.integer())
+            .and_then(|n| u32::try_from(n).ok())
+            .filter(|&n| n != 0)
+        else {
+            continue;
+        };
+        let Some(bounds) = entry.dictionary_value(&k_bounds) else {
+            continue;
+        };
+        let (Some(x), Some(y), Some(w), Some(h)) = (
+            bounds.dictionary_value(&k_x).and_then(|v| v.float()),
+            bounds.dictionary_value(&k_y).and_then(|v| v.float()),
+            bounds.dictionary_value(&k_w).and_then(|v| v.float()),
+            bounds.dictionary_value(&k_h).and_then(|v| v.float()),
+        ) else {
+            continue;
+        };
+        if w < 1.0 || h < 1.0 || (w <= 160.0 && h <= 36.0) {
+            continue;
+        }
+        let owner_name = entry
+            .dictionary_value(&k_owner)
+            .and_then(|v| v.text())
+            .unwrap_or_default();
+        let title = entry
+            .dictionary_value(&k_name)
+            .and_then(|v| v.text())
+            .unwrap_or_default();
+        out.push(WindowInfo {
+            window_id,
+            pid,
+            owner_name,
+            title,
+            frame: (x, y, w, h),
+        });
+    }
+    out
 }

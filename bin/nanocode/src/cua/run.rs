@@ -1,0 +1,1218 @@
+use std::{path::PathBuf, sync::Arc, time::Instant};
+
+use nanocode_computer::{
+    session::{
+        AdmitOutcome, AstraProfile, HandoffAdmission, HandoffChannel, HudEvent, ImageDetailMode,
+        LiveSnapshot, SidebandCommand, TURBO_WAIT_BUDGET_MS, sideband_context_events,
+    },
+    stream::{
+        AudioWireOutcome, CaptureSource, ControlGate, Frame, FrameFlow, InterruptReason,
+        SteerEvent, SteerQueue, hash_bytes, summarize_latencies,
+    },
+    voice::{PersistentWsPool, TransportMode, VoiceAction, VoiceConfig, VoicePipe},
+};
+use nanocode_executor::process::{Child, ChildStdin, ChildStdout, Command};
+use nanocode_io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use nanocode_sync::{SinkExt, StreamExt};
+use nanocode_websocket::{Connector, Message, WebSocketStream, connect_async_tls_with_config};
+use serde_json::{Value, json};
+use std::process::Stdio;
+
+use crate::{cli::CuaRunArgs, host::Result};
+
+enum Driver {
+    #[cfg(target_os = "macos")]
+    InProcess(nanocode_computer::embedded::Server),
+    Subprocess {
+        _child: Child,
+        stdin: ChildStdin,
+        lines: nanocode_io::Lines<BufReader<ChildStdout>>,
+        next_id: u64,
+    },
+}
+
+impl Driver {
+    async fn connect() -> Result<Self> {
+        if let Some(explicit) = std::env::var_os("CUA_DRIVER_PATH")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+        {
+            return Self::spawn_stdio(explicit).await;
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let server = nanocode_computer::embedded::Server::start("cua-run")
+                .await
+                .map_err(|e| format!("failed to start in-process desktop session: {e}"))?;
+            Ok(Self::InProcess(server))
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            Err("Direct TURBO desktop control requires macOS, or set CUA_DRIVER_PATH".into())
+        }
+    }
+
+    async fn spawn_stdio(path: PathBuf) -> Result<Self> {
+        let mut child = Command::new(&path)
+            .arg("mcp")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()?;
+        let stdin = child.stdin.take().ok_or("driver stdin unavailable")?;
+        let stdout = child.stdout.take().ok_or("driver stdout unavailable")?;
+        let mut driver = Self::Subprocess {
+            _child: child,
+            stdin,
+            lines: BufReader::new(stdout).lines(),
+            next_id: 1,
+        };
+        let _ = driver
+            .rpc(
+                "initialize",
+                json!({
+                    "protocolVersion": "2025-06-18",
+                    "capabilities": {},
+                    "clientInfo": {"name": "nanocode-cua-run", "version": env!("CARGO_PKG_VERSION")},
+                }),
+            )
+            .await?;
+        Ok(driver)
+    }
+
+    async fn rpc(&mut self, method: &str, params: Value) -> Result<Value> {
+        match self {
+            #[cfg(target_os = "macos")]
+            Self::InProcess(_) => unreachable!(),
+            Self::Subprocess {
+                stdin,
+                lines,
+                next_id,
+                ..
+            } => {
+                let id = *next_id;
+                *next_id += 1;
+                let mut msg = serde_json::to_string(&json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "method": method,
+                    "params": params,
+                }))?;
+                msg.push('\n');
+                stdin.write_all(msg.as_bytes()).await?;
+                stdin.flush().await?;
+                let line = lines
+                    .next_line()
+                    .await?
+                    .ok_or("driver closed stdout unexpectedly")?;
+                let parsed: Value = serde_json::from_str(&line)?;
+                if let Some(err) = parsed.get("error") {
+                    return Err(format!("driver RPC error: {err}").into());
+                }
+                Ok(parsed["result"].clone())
+            }
+        }
+    }
+
+    async fn call_tool(&mut self, name: &str, arguments: Value) -> Result<Value> {
+        match self {
+            #[cfg(target_os = "macos")]
+            Self::InProcess(server) => server
+                .call_tool(name, arguments)
+                .await
+                .map_err(|e| e.message.into()),
+            Self::Subprocess { .. } => {
+                self.rpc("tools/call", json!({"name": name, "arguments": arguments}))
+                    .await
+            }
+        }
+    }
+
+    fn live_snapshot(&self) -> Option<LiveSnapshot> {
+        match self {
+            #[cfg(target_os = "macos")]
+            Self::InProcess(server) => Some(server.live_snapshot()),
+            Self::Subprocess { .. } => None,
+        }
+    }
+
+    fn interrupt_now(&self, reason: InterruptReason) {
+        #[cfg(target_os = "macos")]
+        if let Self::InProcess(server) = self {
+            server.interrupt_now(reason);
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = reason;
+    }
+}
+
+type WsConn = WebSocketStream<nanocode_websocket::MaybeTlsStream<nanocode_executor::TcpStream>>;
+
+enum ModelLink {
+    Http {
+        client: nanocode_http::Client,
+        endpoint: String,
+        api_key: Option<String>,
+    },
+    WebSocket {
+        socket: WsConn,
+        pool: PersistentWsPool,
+    },
+}
+
+impl ModelLink {
+    async fn connect(
+        api_base: &str,
+        transport: TransportMode,
+        api_key: Option<String>,
+    ) -> Result<Self> {
+        let wants_ws = api_base.starts_with("ws://")
+            || api_base.starts_with("wss://")
+            || transport == TransportMode::PersistentWebSocket;
+        if wants_ws && (api_base.starts_with("ws://") || api_base.starts_with("wss://")) {
+            let url = api_base.to_owned();
+            let connector = if url.starts_with("wss://") {
+                Connector::Rustls(nanocode_tls::native_client_config().await?)
+            } else {
+                Connector::Plain
+            };
+            let (socket, _) = connect_async_tls_with_config(url, None, true, connector)
+                .await
+                .map_err(|error| format!("persistent websocket connect failed: {error}"))?;
+            let pool = PersistentWsPool::new();
+            pool.prewarm();
+            return Ok(Self::WebSocket { socket, pool });
+        }
+        let endpoint = format!("{}/responses", api_base.trim_end_matches('/'));
+        Ok(Self::Http {
+            client: nanocode_http::Client::new(),
+            endpoint,
+            api_key,
+        })
+    }
+
+    async fn send_turn(&mut self, body: &Value, has_frame: bool) -> std::result::Result<(u16, Value), String> {
+        match self {
+            Self::Http {
+                client,
+                endpoint,
+                api_key,
+            } => post_response(client, endpoint, api_key.as_deref(), body).await,
+            Self::WebSocket { socket, pool } => {
+                pool.dispatch_turn(has_frame);
+                let payload = json!({
+                    "type": "response.create",
+                    "response": body,
+                });
+                socket
+                    .send(Message::Text(payload.to_string().into()))
+                    .await
+                    .map_err(|error| format!("ws send failed: {error}"))?;
+                while let Some(frame) = socket.next().await {
+                    let msg = frame.map_err(|error| format!("ws recv failed: {error}"))?;
+                    match msg {
+                        Message::Text(text) => {
+                            let parsed: Value = serde_json::from_str(&text)
+                                .map_err(|error| format!("ws invalid json: {error}"))?;
+                            if parsed["type"] == "response.completed" {
+                                return Ok((200, parsed["response"].clone()));
+                            }
+                            if parsed["type"] == "error" {
+                                return Ok((400, parsed));
+                            }
+                            if parsed.get("output").is_some() || parsed.get("id").is_some() {
+                                return Ok((200, parsed));
+                            }
+                        }
+                        Message::Ping(bytes) => {
+                            let _ = socket.send(Message::Pong(bytes)).await;
+                        }
+                        Message::Close(_) => {
+                            return Err("persistent websocket closed by peer".into());
+                        }
+                        _ => {}
+                    }
+                }
+                Err("persistent websocket ended before response".into())
+            }
+        }
+    }
+
+    fn ws_connections(&self) -> u64 {
+        match self {
+            Self::WebSocket { pool, .. } => pool.stats().connections_opened,
+            Self::Http { .. } => 0,
+        }
+    }
+}
+
+fn emit_hud_socket(
+    path: Option<&std::path::Path>,
+    snap: Option<&LiveSnapshot>,
+    mode: &str,
+    ws_connections: u64,
+    voice_enabled: bool,
+    step_ms: u64,
+) {
+    let Some(path) = path else {
+        return;
+    };
+    let Some(snap) = snap else {
+        return;
+    };
+    if let Ok(mut stream) = std::os::unix::net::UnixStream::connect(path) {
+        let mut msg = snap.meta_json();
+        msg["skydive_mode"] = mode.into();
+        msg["ws_connections"] = ws_connections.into();
+        msg["voice_enabled"] = voice_enabled.into();
+        msg["last_driver_ms"] = step_ms.into();
+        if let Some(jpeg) = &snap.frame_jpeg {
+            msg["frame_jpeg_b64"] = nanocode_sys::base64::STANDARD.encode(jpeg).into();
+        }
+        if let Ok(mut line) = serde_json::to_string(&msg) {
+            line.push('\n');
+            let _ = std::io::Write::write_all(&mut stream, line.as_bytes());
+        }
+    }
+}
+
+fn text_of(result: &Value) -> String {
+    result["content"]
+        .as_array()
+        .map(|items| {
+            items
+                .iter()
+                .filter(|item| item["type"] == "text")
+                .filter_map(|item| item["text"].as_str())
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+        .unwrap_or_default()
+}
+
+fn emit_hud(event: &HudEvent, as_json: bool, sideband: bool, handoff_id: &str) {
+    if sideband {
+        println!(
+            "{}",
+            json!({"type": "hud", "handoff_id": handoff_id, "payload": event.to_json()})
+        );
+        match event {
+            HudEvent::ActionDispatched {
+                step,
+                tool,
+                elapsed_ms,
+                ..
+            } => {
+                for ev in sideband_context_events(
+                    handoff_id,
+                    HandoffChannel::Commentary,
+                    &format!("[COMMENTARY] step {step}: {tool} ({elapsed_ms}ms)"),
+                ) {
+                    println!("{ev}");
+                }
+            }
+            HudEvent::Completed { steps, summary, .. } => {
+                for ev in sideband_context_events(
+                    handoff_id,
+                    HandoffChannel::Speakable,
+                    &format!("[FINAL] completed in {steps} steps: {summary}"),
+                ) {
+                    println!("{ev}");
+                }
+            }
+            _ => {}
+        }
+    } else if as_json {
+        println!("{}", event.to_json());
+    } else {
+        println!("{}", event.format_line());
+    }
+}
+
+fn driver_tools_schema() -> Value {
+    json!([
+        {
+            "type": "function",
+            "name": "click",
+            "description": "Click window screenshot coordinates with fused fresh frame capture.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "x": {"type": "number"},
+                    "y": {"type": "number"},
+                    "button": {"type": "string", "enum": ["left", "right", "middle"]},
+                    "count": {"type": "integer"},
+                    "modifiers": {"type": "array", "items": {"type": "string", "enum": ["cmd", "ctrl", "alt", "shift"]}},
+                    "duration_ms": {"type": "number"}
+                },
+                "required": ["x", "y"]
+            }
+        },
+        {
+            "type": "function",
+            "name": "press_key",
+            "description": "Press a key chord with optional hold duration and fused fresh frame capture.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "key": {"type": "string"},
+                    "modifiers": {"type": "array", "items": {"type": "string", "enum": ["cmd", "ctrl", "alt", "shift"]}},
+                    "duration_ms": {"type": "number"}
+                },
+                "required": ["key"]
+            }
+        },
+        {
+            "type": "function",
+            "name": "type_text",
+            "description": "Type text into the focused element with fused fresh frame capture.",
+            "parameters": {
+                "type": "object",
+                "properties": {"text": {"type": "string"}},
+                "required": ["text"]
+            }
+        },
+        {
+            "type": "function",
+            "name": "paste",
+            "description": "Paste text via clipboard with fused fresh frame capture.",
+            "parameters": {
+                "type": "object",
+                "properties": {"text": {"type": "string"}},
+                "required": ["text"]
+            }
+        },
+        {
+            "type": "function",
+            "name": "run_steps",
+            "description": "Execute a bounded local batch of steps with per-step interrupt checks and no replay.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "steps": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "tool": {"type": "string"},
+                                "args": {"type": "object"}
+                            },
+                            "required": ["tool"]
+                        }
+                    }
+                },
+                "required": ["steps"]
+            }
+        },
+        {
+            "type": "function",
+            "name": "done",
+            "description": "Finish the computer-use task and report the verified outcome.",
+            "parameters": {
+                "type": "object",
+                "properties": {"summary": {"type": "string"}},
+                "required": ["summary"]
+            }
+        }
+    ])
+}
+
+fn image_from_result(result: &Value) -> Option<String> {
+    result["content"]
+        .as_array()?
+        .iter()
+        .find(|item| item["type"] == "image")
+        .and_then(|item| item["data"].as_str())
+        .map(str::to_owned)
+}
+
+fn source_from_result(result: &Value) -> CaptureSource {
+    match result["structuredContent"]["capture_source"].as_str() {
+        Some("screencapturekit") => CaptureSource::ScreenCaptureKit,
+        Some("window_image") => CaptureSource::WindowImage,
+        _ => CaptureSource::Simulated,
+    }
+}
+
+fn push_frame_from_result(
+    flow: &FrameFlow,
+    window_id: u32,
+    result: &Value,
+    seq_fallback: &mut u64,
+) -> Option<(String, bool, u64, CaptureSource)> {
+    let b64 = image_from_result(result)?;
+    let sc = &result["structuredContent"];
+    *seq_fallback += 1;
+    let seq = sc["frame_seq"].as_u64().unwrap_or(*seq_fallback);
+    let changed = sc["frame_changed"].as_bool().unwrap_or(true);
+    let lat = sc["action_to_frame_ms"].as_u64().unwrap_or(0);
+    let source = source_from_result(result);
+    let bytes = b64.as_bytes();
+    flow.offer(Frame {
+        seq,
+        window_id,
+        captured_at_ms: sc["frame_at_ms"].as_u64().unwrap_or(0),
+        content_hash: hash_bytes(bytes),
+        width: 0,
+        height: 0,
+        jpeg: Arc::from(bytes),
+        source,
+    });
+    Some((b64, changed, lat, source))
+}
+
+fn spawn_stdin_steer(
+    gate: Arc<ControlGate>,
+    steers: Arc<SteerQueue>,
+    admission: Arc<HandoffAdmission>,
+    sideband: bool,
+) {
+    let _ = std::thread::Builder::new()
+        .name("nanocode-cua-steer".into())
+        .spawn(move || {
+            for line in std::io::stdin().lines().map_while(std::io::Result::ok) {
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                if sideband && trimmed.starts_with('{') {
+                    match SidebandCommand::parse_json_line(trimmed) {
+                        Ok(SidebandCommand::Handoff { handoff_id, prompt }) => {
+                            match admission.admit(&handoff_id, &gate) {
+                                AdmitOutcome::Accepted {
+                                    handoff_id,
+                                    mode,
+                                    seq,
+                                } => {
+                                    println!(
+                                        "{}",
+                                        json!({"type": "handoff.accepted", "handoff_id": handoff_id, "mode": mode.as_str(), "seq": seq})
+                                    );
+                                    steers.push(SteerEvent::Text(prompt), &gate);
+                                }
+                                AdmitOutcome::DuplicateIgnored(id) => {
+                                    println!(
+                                        "{}",
+                                        json!({"type": "handoff.duplicate_ignored", "handoff_id": id})
+                                    );
+                                }
+                                AdmitOutcome::Retired(reason) => {
+                                    println!(
+                                        "{}",
+                                        json!({"type": "handoff.retired", "reason": reason})
+                                    );
+                                }
+                                AdmitOutcome::Interrupted(reason) => {
+                                    println!(
+                                        "{}",
+                                        json!({"type": "handoff.interrupted", "reason": reason.name()})
+                                    );
+                                }
+                            }
+                        }
+                        Ok(SidebandCommand::SteerAudio {
+                            wav_base64,
+                            transcript_fallback,
+                            consented,
+                        }) => {
+                            if let Ok(bytes) =
+                                nanocode_sys::base64::STANDARD.decode(wav_base64.as_bytes())
+                            {
+                                steers.push(
+                                    SteerEvent::AudioWav {
+                                        wav_bytes: bytes,
+                                        transcript_fallback,
+                                        consented,
+                                    },
+                                    &gate,
+                                );
+                            }
+                        }
+                        Ok(SidebandCommand::Interrupt { reason }) => {
+                            steers.push(SteerEvent::Takeover(reason), &gate);
+                            break;
+                        }
+                        Ok(SidebandCommand::Resume) => {
+                            gate.clear_interrupt();
+                        }
+                        Ok(SidebandCommand::Detach) => {
+                            steers.push(
+                                SteerEvent::Takeover(InterruptReason::CallerCancelled),
+                                &gate,
+                            );
+                            break;
+                        }
+                        Err(message) => {
+                            println!("{}", json!({"type": "sideband.error", "message": message}));
+                        }
+                    }
+                    continue;
+                }
+                if matches!(
+                    trimmed.to_ascii_lowercase().as_str(),
+                    "q" | "quit" | "stop" | "esc" | "takeover"
+                ) {
+                    steers.push(SteerEvent::Takeover(InterruptReason::UserEscape), &gate);
+                    break;
+                }
+                steers.push(SteerEvent::Text(trimmed.to_owned()), &gate);
+            }
+        });
+}
+
+async fn resolve_target(driver: &mut Driver, args: &CuaRunArgs) -> Result<(i64, u32)> {
+    let pid = if let Some(pid) = args.pid {
+        pid
+    } else if let Some(wanted) = &args.app {
+        let listed = driver
+            .call_tool("list_apps", json!({"best_effort": true}))
+            .await?;
+        let needle = wanted.trim().to_ascii_lowercase();
+        let found = listed["structuredContent"]["apps"]
+            .as_array()
+            .and_then(|apps| {
+                apps.iter().find(|app| {
+                    app["running"] == true
+                        && (app["name"]
+                            .as_str()
+                            .is_some_and(|n| n.to_ascii_lowercase().contains(&needle))
+                            || app["bundle_id"]
+                                .as_str()
+                                .is_some_and(|b| b.to_ascii_lowercase() == needle))
+                })
+            })
+            .ok_or_else(|| format!("No running app matches {wanted:?}"))?;
+        found["pid"]
+            .as_i64()
+            .ok_or_else(|| format!("Matched app {wanted:?} has no running pid"))?
+    } else {
+        return Err("nanocode cua run requires --pid PID or --app NAME".into());
+    };
+    let wins = driver.call_tool("list_windows", json!({"pid": pid})).await?;
+    let window_id = wins["structuredContent"]["windows"]
+        .as_array()
+        .and_then(|items| items.first())
+        .and_then(|win| win["window_id"].as_u64())
+        .and_then(|id| u32::try_from(id).ok())
+        .ok_or_else(|| format!("No visible window found for pid {pid}"))?;
+    Ok((pid, window_id))
+}
+
+async fn post_response(
+    http: &nanocode_http::Client,
+    endpoint: &str,
+    api_key: Option<&str>,
+    body: &Value,
+) -> std::result::Result<(u16, Value), String> {
+    let mut req = http
+        .post(endpoint)
+        .header("content-type", "application/json");
+    if let Some(key) = api_key
+        && !key.is_empty()
+    {
+        req = req.header("authorization", format!("Bearer {key}"));
+    }
+    let resp = req
+        .json(body)
+        .send()
+        .await
+        .map_err(|error| format!("model request failed: {error}"))?;
+    let status = resp.status().as_u16();
+    let text = resp
+        .text()
+        .await
+        .map_err(|error| format!("model response read failed: {error}"))?;
+    let parsed: Value =
+        serde_json::from_str(&text).unwrap_or_else(|_| json!({"error": {"message": text}}));
+    Ok((status, parsed))
+}
+
+pub(super) async fn execute(args: CuaRunArgs) -> Result<()> {
+    let mut profile = AstraProfile::turbo();
+    if let Some(model) = &args.model {
+        profile.model.clone_from(model);
+    }
+    if let Some(thinking) = &args.thinking {
+        profile.thinking.clone_from(thinking);
+    }
+    if let Some(detail) = &args.detail
+        && let Some(parsed) = ImageDetailMode::parse(detail)
+    {
+        profile.default_image_detail = parsed;
+    }
+
+    let api_base = args
+        .api_base
+        .clone()
+        .or_else(|| std::env::var("OPENAI_BASE_URL").ok())
+        .unwrap_or_else(|| "https://api.openai.com/v1".into());
+    let transport = args
+        .transport
+        .as_deref()
+        .and_then(TransportMode::parse)
+        .unwrap_or_else(|| {
+            if api_base.starts_with("ws://") || api_base.starts_with("wss://") {
+                TransportMode::PersistentWebSocket
+            } else {
+                TransportMode::HttpResponses
+            }
+        });
+    profile.transport = transport.as_str().to_owned();
+    let voice_pipe = Arc::new(if args.voice {
+        VoicePipe::new(VoiceConfig::realtime(args.consent_audio))
+    } else {
+        VoicePipe::headless()
+    });
+    let skydive_mode = if voice_pipe.enabled() {
+        "voice_skydive"
+    } else {
+        "headless_skydive"
+    };
+    let api_key = std::env::var("OPENAI_API_KEY").ok();
+    let local_endpoint = api_base.starts_with("http://127.0.0.1")
+        || api_base.starts_with("http://localhost")
+        || api_base.starts_with("ws://127.0.0.1")
+        || api_base.starts_with("ws://localhost");
+    if api_key.as_deref().unwrap_or("").is_empty() && !local_endpoint {
+        return Err(
+            "OPENAI_API_KEY is not set (or pass --api-base ws://127.0.0.1:... for local testing)"
+                .into(),
+        );
+    }
+
+    let mut driver = Driver::connect().await?;
+    let (pid, window_id) = resolve_target(&mut driver, &args).await?;
+    let gate = Arc::new(ControlGate::new());
+    if args.consent_audio {
+        gate.set_audio_consent(true);
+    }
+    let steers = Arc::new(SteerQueue::new());
+    let admission = Arc::new(HandoffAdmission::new());
+    let initial_handoff_id = "cua-main".to_owned();
+    let _ = admission.admit(&initial_handoff_id, &gate);
+    let flow = FrameFlow::new();
+
+    if let Some(wav_path) = &args.audio_wav {
+        let wav_bytes = std::fs::read(wav_path)?;
+        steers.push(
+            SteerEvent::AudioWav {
+                wav_bytes,
+                transcript_fallback: args.audio_transcript.clone(),
+                consented: args.consent_audio,
+            },
+            &gate,
+        );
+    }
+
+    if !args.no_stdin_steer {
+        spawn_stdin_steer(
+            Arc::clone(&gate),
+            Arc::clone(&steers),
+            Arc::clone(&admission),
+            args.sideband,
+        );
+    }
+
+    emit_hud(
+        &HudEvent::SessionStarted {
+            model: profile.model.clone(),
+            transport: profile.transport.clone(),
+            pid,
+            window_id,
+        },
+        args.json,
+        args.sideband,
+        &initial_handoff_id,
+    );
+
+    let mut seq_fallback = 0u64;
+    let init_t0 = Instant::now();
+    let initial = driver
+        .call_tool("observe", json!({"pid": pid, "include_screenshot": true}))
+        .await?;
+    let init_ms = init_t0.elapsed().as_millis() as u64;
+    let Some((_, _, _, init_src)) =
+        push_frame_from_result(&flow, window_id, &initial, &mut seq_fallback)
+    else {
+        return Err("initial screenshot unavailable".into());
+    };
+    emit_hud(
+        &HudEvent::FrameCaptured {
+            seq: initial["structuredContent"]["frame_seq"].as_u64().unwrap_or(1),
+            source: init_src,
+            changed: true,
+            latency_ms: init_ms,
+            dropped_superseded: flow.stats().dropped_superseded,
+        },
+        args.json,
+        args.sideband,
+        &initial_handoff_id,
+    );
+
+    let mut model_link = ModelLink::connect(&api_base, transport, api_key.clone()).await?;
+    let mut voice_ws: Option<WsConn> = if let Some(voice_url) = args.voice_url.as_deref() {
+        if voice_pipe.enabled() {
+            let connector = if voice_url.starts_with("wss://") {
+                Connector::Rustls(nanocode_tls::native_client_config().await?)
+            } else {
+                Connector::Plain
+            };
+            let (mut sock, _) = connect_async_tls_with_config(voice_url, None, true, connector)
+                .await
+                .map_err(|error| format!("voice websocket connect failed: {error}"))?;
+            if let Some(update) = voice_pipe.session_update() {
+                let _ = sock.send(Message::Text(update.to_string().into())).await;
+            }
+            Some(sock)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    emit_hud_socket(
+        args.hud_socket.as_deref(),
+        driver.live_snapshot().as_ref(),
+        skydive_mode,
+        model_link.ws_connections(),
+        voice_pipe.enabled(),
+        init_ms,
+    );
+    let tools_schema = driver_tools_schema();
+    let max_steps = args.max_steps.unwrap_or(24).clamp(1, 200);
+    let mut previous_response_id: Option<String> = None;
+    let mut pending_outputs: Vec<Value> = Vec::new();
+    let mut consecutive_unchanged = 0u32;
+    let mut driver_latencies = Vec::new();
+    let mut model_latencies = Vec::new();
+    let mut steps_done = 0u64;
+    let mut endpoint_supports_audio = profile.supports_native_audio_input;
+
+    for turn in 1..=max_steps {
+        if let Some(reason) = gate.interrupted() {
+            let _ = driver
+                .call_tool("interrupt", json!({"reason": reason.name()}))
+                .await;
+            emit_hud(
+                &HudEvent::Interrupted { reason },
+                args.json,
+                args.sideband,
+                &initial_handoff_id,
+            );
+            return Ok(());
+        }
+
+        let detail = profile.detail_for_step(false, consecutive_unchanged);
+        let effort = profile.thinking_for_step(consecutive_unchanged);
+        let mut input_items = std::mem::take(&mut pending_outputs);
+        let mut user_content = Vec::new();
+        if turn == 1 {
+            user_content.push(json!({
+                "type": "input_text",
+                "text": format!("Task: {}\nTarget pid={pid} window_id={window_id}. Use click/press_key/type_text/paste/run_steps and call done when verified.", args.task)
+            }));
+        }
+
+        for steer in steers.drain() {
+            match steer {
+                SteerEvent::Takeover(reason) => {
+                    let _ = driver
+                        .call_tool("interrupt", json!({"reason": reason.name()}))
+                        .await;
+                    emit_hud(
+                        &HudEvent::Interrupted { reason },
+                        args.json,
+                        args.sideband,
+                        &initial_handoff_id,
+                    );
+                    return Ok(());
+                }
+                SteerEvent::Text(text) => {
+                    emit_hud(
+                        &HudEvent::SteerApplied {
+                            kind: "text".into(),
+                            summary: text.clone(),
+                        },
+                        args.json,
+                        args.sideband,
+                        &initial_handoff_id,
+                    );
+                    user_content.push(json!({
+                        "type": "input_text",
+                        "text": format!("Live user steering: {text}")
+                    }));
+                }
+                SteerEvent::AudioWav {
+                    wav_bytes,
+                    transcript_fallback,
+                    consented,
+                } => match SteerQueue::resolve_audio(
+                    &wav_bytes,
+                    transcript_fallback.as_deref(),
+                    consented,
+                    endpoint_supports_audio,
+                    &gate,
+                ) {
+                    AudioWireOutcome::NativeInputAudio(url) => {
+                        emit_hud(
+                            &HudEvent::SteerApplied {
+                                kind: "input_audio".into(),
+                                summary: format!("wav {} bytes", wav_bytes.len()),
+                            },
+                            args.json,
+                            args.sideband,
+                            &initial_handoff_id,
+                        );
+                        user_content.push(json!({"type": "input_audio", "audio_url": url}));
+                    }
+                    AudioWireOutcome::TranscriptFallback { text, reason } => {
+                        emit_hud(
+                            &HudEvent::AudioFallback {
+                                reason,
+                                transcript: text.clone(),
+                            },
+                            args.json,
+                            args.sideband,
+                            &initial_handoff_id,
+                        );
+                        user_content.push(json!({
+                            "type": "input_text",
+                            "text": format!("Live user voice steering (fallback transcript): {text}")
+                        }));
+                    }
+                    AudioWireOutcome::Refused(message) => {
+                        emit_hud(
+                            &HudEvent::Error { message },
+                            args.json,
+                            args.sideband,
+                            &initial_handoff_id,
+                        );
+                    }
+                },
+            }
+        }
+
+        if let Some(latest) = flow.take_latest() {
+            let b64 = String::from_utf8_lossy(&latest.jpeg);
+            user_content.push(json!({
+                "type": "input_image",
+                "image_url": format!("data:image/jpeg;base64,{b64}"),
+                "detail": detail.as_str()
+            }));
+        }
+
+        if !user_content.is_empty() {
+            input_items.push(json!({"role": "user", "content": user_content}));
+        }
+
+        let mut body = json!({
+            "model": profile.model,
+            "input": input_items,
+            "tools": tools_schema,
+            "reasoning": {"effort": effort},
+            "service_tier": profile.service_tier,
+            "prompt_cache_retention": "in-memory"
+        });
+        if let Some(prev) = &previous_response_id {
+            body["previous_response_id"] = prev.clone().into();
+        }
+
+        if let Some(sock) = &mut voice_ws {
+            while let Ok(Some(Ok(Message::Text(raw)))) = nanocode_platform::timeout(
+                std::time::Duration::from_millis(2),
+                sock.next(),
+            )
+            .await
+            {
+                if let Ok(ev) = serde_json::from_str::<Value>(&raw) {
+                    match voice_pipe.on_server_event(&ev, &gate, &steers, &admission) {
+                        VoiceAction::BargeInInterrupt {
+                            reason,
+                            cancel_response,
+                        } => {
+                            driver.interrupt_now(reason);
+                            let _ = sock
+                                .send(Message::Text(cancel_response.to_string().into()))
+                                .await;
+                            emit_hud_socket(
+                                args.hud_socket.as_deref(),
+                                driver.live_snapshot().as_ref(),
+                                skydive_mode,
+                                model_link.ws_connections(),
+                                voice_pipe.enabled(),
+                                0,
+                            );
+                            emit_hud(
+                                &HudEvent::Interrupted { reason },
+                                args.json,
+                                args.sideband,
+                                &initial_handoff_id,
+                            );
+                            return Ok(());
+                        }
+                        VoiceAction::Delegate { prompt, .. } => {
+                            if let Some(arr) = body["input"].as_array_mut() {
+                                arr.push(json!({
+                                    "role": "user",
+                                    "content": [{
+                                        "type": "input_text",
+                                        "text": format!("Live voice delegation: {prompt}"),
+                                    }],
+                                }));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        let has_frame = body.to_string().contains("\"input_image\"");
+        let model_t0 = Instant::now();
+        let (mut status, mut resp) = model_link.send_turn(&body, has_frame).await?;
+        if status >= 400
+            && endpoint_supports_audio
+            && body.to_string().contains("\"input_audio\"")
+            && let Some(transcript) = args.audio_transcript.as_deref()
+        {
+            endpoint_supports_audio = false;
+            emit_hud(
+                &HudEvent::AudioFallback {
+                    reason: format!("http_{status}_rejected_input_audio"),
+                    transcript: transcript.to_owned(),
+                },
+                args.json,
+                args.sideband,
+                &initial_handoff_id,
+            );
+            if let Some(arr) = body["input"].as_array_mut() {
+                for item in arr.iter_mut() {
+                    if let Some(parts) = item["content"].as_array_mut() {
+                        for part in parts.iter_mut() {
+                            if part["type"] == "input_audio" {
+                                *part = json!({
+                                    "type": "input_text",
+                                    "text": format!("Live user voice steering (fallback transcript): {transcript}")
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+            (status, resp) = model_link.send_turn(&body, has_frame).await?;
+        }
+        let model_ms = model_t0.elapsed().as_millis() as u64;
+        if status >= 400 {
+            let message = format!("model HTTP {status}: {resp}");
+            emit_hud(
+                &HudEvent::Error {
+                    message: message.clone(),
+                },
+                args.json,
+                args.sideband,
+                &initial_handoff_id,
+            );
+            return Err(message.into());
+        }
+        model_latencies.push(model_ms);
+
+        let resp_id = resp["id"].as_str().unwrap_or("resp").to_owned();
+        let incremental = previous_response_id.is_some();
+        previous_response_id = Some(resp_id.clone());
+        emit_hud(
+            &HudEvent::ModelTurn {
+                turn,
+                response_id: resp_id,
+                incremental,
+                detail,
+                latency_ms: model_ms,
+            },
+            args.json,
+            args.sideband,
+            &initial_handoff_id,
+        );
+
+        let output_items = resp["output"].as_array().cloned().unwrap_or_default();
+        let mut saw_call = false;
+        for item in output_items {
+            if item["type"] != "function_call" {
+                continue;
+            }
+            saw_call = true;
+            if let Some(reason) = gate.interrupted() {
+                let _ = driver
+                    .call_tool("interrupt", json!({"reason": reason.name()}))
+                    .await;
+                emit_hud(
+                    &HudEvent::Interrupted { reason },
+                    args.json,
+                    args.sideband,
+                    &initial_handoff_id,
+                );
+                return Ok(());
+            }
+            let call_id = item["call_id"].as_str().unwrap_or("call").to_owned();
+            let tool = item["name"].as_str().unwrap_or_default();
+            let raw_args = item["arguments"].as_str().unwrap_or("{}");
+            let mut call_args: Value = serde_json::from_str(raw_args).unwrap_or_else(|_| json!({}));
+
+            if tool == "done" {
+                let summary = call_args["summary"]
+                    .as_str()
+                    .unwrap_or("completed")
+                    .to_owned();
+                emit_hud(
+                    &HudEvent::Completed {
+                        steps: steps_done,
+                        driver_latency: summarize_latencies(&driver_latencies),
+                        model_latency: summarize_latencies(&model_latencies),
+                        summary,
+                    },
+                    args.json,
+                    args.sideband,
+                    &initial_handoff_id,
+                );
+                return Ok(());
+            }
+
+            if let Some(map) = call_args.as_object_mut() {
+                map.entry("pid".to_owned()).or_insert_with(|| pid.into());
+                if tool != "run_steps" {
+                    map.entry("include_screenshot".to_owned())
+                        .or_insert_with(|| true.into());
+                    map.entry("wait_for_change_ms".to_owned())
+                        .or_insert_with(|| TURBO_WAIT_BUDGET_MS.into());
+                }
+            }
+
+            let act_t0 = Instant::now();
+            let call_result = driver.call_tool(tool, call_args).await;
+            let act_ms = act_t0.elapsed().as_millis() as u64;
+            steps_done += 1;
+            match call_result {
+                Ok(res) if res["isError"] == true => {
+                    let msg = text_of(&res);
+                    if msg.contains("Focus belongs to") {
+                        emit_hud(
+                            &HudEvent::FocusLost {
+                                expected_pid: pid,
+                                actual_pid: None,
+                            },
+                            args.json,
+                            args.sideband,
+                            &initial_handoff_id,
+                        );
+                    }
+                    pending_outputs.push(json!({
+                        "type": "function_call_output",
+                        "call_id": call_id,
+                        "output": msg
+                    }));
+                }
+                Ok(res) => {
+                    driver_latencies.push(act_ms);
+                    emit_hud_socket(
+                        args.hud_socket.as_deref(),
+                        driver.live_snapshot().as_ref(),
+                        skydive_mode,
+                        model_link.ws_connections(),
+                        voice_pipe.enabled(),
+                        act_ms,
+                    );
+                    if let Some(sock) = &mut voice_ws {
+                        for ev in voice_pipe.backpipe_events(
+                            &initial_handoff_id,
+                            HandoffChannel::Commentary,
+                            &format!("step {steps_done}: {tool} ({act_ms}ms)"),
+                        ) {
+                            let _ = sock.send(Message::Text(ev.to_string().into())).await;
+                        }
+                    }
+                    emit_hud(
+                        &HudEvent::ActionDispatched {
+                            step: steps_done,
+                            tool: tool.to_owned(),
+                            fused_observe: image_from_result(&res).is_some(),
+                            elapsed_ms: act_ms,
+                        },
+                        args.json,
+                        args.sideband,
+                        &initial_handoff_id,
+                    );
+                    if let Some((_, changed, lat, src)) =
+                        push_frame_from_result(&flow, window_id, &res, &mut seq_fallback)
+                    {
+                        if changed {
+                            consecutive_unchanged = 0;
+                        } else {
+                            consecutive_unchanged += 1;
+                        }
+                        emit_hud(
+                            &HudEvent::FrameCaptured {
+                                seq: res["structuredContent"]["frame_seq"].as_u64().unwrap_or(0),
+                                source: src,
+                                changed,
+                                latency_ms: lat,
+                                dropped_superseded: flow.stats().dropped_superseded,
+                            },
+                            args.json,
+                            args.sideband,
+                            &initial_handoff_id,
+                        );
+                    }
+                    pending_outputs.push(json!({
+                        "type": "function_call_output",
+                        "call_id": call_id,
+                        "output": text_of(&res)
+                    }));
+                }
+                Err(error) => {
+                    admission.retire("uncertain_driver_transport");
+                    let message = format!(
+                        "Driver transport failed during {tool} ({error}); outcome is uncertain, stopping without replay."
+                    );
+                    emit_hud(
+                        &HudEvent::Error {
+                            message: message.clone(),
+                        },
+                        args.json,
+                        args.sideband,
+                        &initial_handoff_id,
+                    );
+                    return Err(message.into());
+                }
+            }
+        }
+
+        if !saw_call {
+            let text = resp["output_text"]
+                .as_str()
+                .unwrap_or("model finished without tool calls")
+                .to_owned();
+            emit_hud(
+                &HudEvent::Completed {
+                    steps: steps_done,
+                    driver_latency: summarize_latencies(&driver_latencies),
+                    model_latency: summarize_latencies(&model_latencies),
+                    summary: text,
+                },
+                args.json,
+                args.sideband,
+                &initial_handoff_id,
+            );
+            return Ok(());
+        }
+    }
+
+    emit_hud(
+        &HudEvent::Completed {
+            steps: steps_done,
+            driver_latency: summarize_latencies(&driver_latencies),
+            model_latency: summarize_latencies(&model_latencies),
+            summary: format!("reached max_steps={max_steps}"),
+        },
+        args.json,
+        args.sideband,
+        &initial_handoff_id,
+    );
+    Ok(())
+}

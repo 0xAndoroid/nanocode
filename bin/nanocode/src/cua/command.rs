@@ -15,24 +15,13 @@ pub(super) fn cua(args: CuaArgs) -> nanocode_sync::future::LocalBoxFuture<'stati
                     {
                         let driver = embedded_driver()?;
                         run(Command::new(&driver).arg("install-app").arg(&driver))?;
-                        println!(
-                            "macOS grants Accessibility (System & App Protection Override on macOS 27 and later) and Screen & System Audio Recording to this app, not to the app that runs nanocode"
-                        );
                         run(Command::new(driver).arg("request-permissions"))?;
                     }
                 } else if !skip_driver {
-                    match driver() {
-                        Some(path) => println!("cua-driver: {}", path.display()),
-                        None => {
-                            println!("Installing cua-driver from {CUA_DRIVER_INSTALLER}");
-                            run(Command::new("/bin/bash").arg("-c").arg(format!(
-                                "set -o pipefail; curl -fsSL '{CUA_DRIVER_INSTALLER}' | bash"
-                            )))?;
-                        }
-                    }
-                    driver().ok_or(
-                        "cua-driver is still missing (or Node.js 22+ is not installed); set CUA_DRIVER_PATH and CUA_REPL_NODE",
-                    )?;
+                    return Err(
+                        "Native TURBO desktop control currently requires macOS ScreenCaptureKit."
+                            .into(),
+                    );
                 }
                 let browsers = selected(&home, &names)?;
                 if browsers.is_empty() {
@@ -61,7 +50,10 @@ pub(super) fn cua(args: CuaArgs) -> nanocode_sync::future::LocalBoxFuture<'stati
                 }
                 if browsers.iter().any(|browser| !browser.extension_loaded()) {
                     println!(
-                        "\nLoad the nanocode extension once in each browser: open chrome://extensions, turn on Developer mode, choose Load unpacked and pick\n  {}\nIts ID is {}.",
+                        "
+Load the nanocode extension once in each browser: open chrome://extensions, turn on Developer mode, choose Load unpacked and pick
+  {}
+Its ID is {}.",
                         extension.display(),
                         browser::EXTENSION_ID
                     );
@@ -80,16 +72,14 @@ pub(super) fn cua(args: CuaArgs) -> nanocode_sync::future::LocalBoxFuture<'stati
                 );
             }
             CuaCommand::Status => {
-                match ComputerConfig::cua_driver() {
-                    Ok(config) => println!(
-                        "node: {}\ncua-driver: {}",
-                        config.executable.display(),
-                        driver().map_or_else(String::new, |path| path.display().to_string())
-                    ),
-                    Err(error) => println!("cua-driver backend unavailable: {error}"),
+                match nanocode_computer_repl::embedded_driver() {
+                    Some(path) => println!("cua-driver: {}", path.display()),
+                    None => println!("cua-driver: in-process macOS ScreenCaptureKit"),
                 }
                 #[cfg(target_os = "macos")]
-                run(Command::new(embedded_driver()?).arg("permissions"))?;
+                if let Ok(driver) = embedded_driver() {
+                    let _ = run(Command::new(driver).arg("permissions"));
+                }
                 for browser in browser::browsers(&home) {
                     println!(
                         "{}: native host {}, extension {}",
@@ -108,8 +98,11 @@ pub(super) fn cua(args: CuaArgs) -> nanocode_sync::future::LocalBoxFuture<'stati
                 }
                 println!("browser socket: {}", browser_socket(&home).display());
             }
+            CuaCommand::Run(run_args) => super::run::execute(run_args).await?,
             #[cfg(target_os = "macos")]
-            CuaCommand::DriverMcp => run(Command::new(embedded_driver()?).arg("mcp"))?,
+            CuaCommand::DriverMcp => nanocode_computer::embedded::serve_stdio()
+                .await
+                ?,
             CuaCommand::BrowserHost { .. } => {
                 let socket = browser_socket(&home);
                 nanocode_platform::spawn_blocking(move || browser::serve_host(&socket)).await??;

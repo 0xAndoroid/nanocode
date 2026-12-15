@@ -1,9 +1,8 @@
-use std::{
-    path::{Path, PathBuf},
-    process::Command,
-};
+#[cfg(target_os = "macos")]
+use std::process::Command;
+use std::path::{Path, PathBuf};
 
-use nanocode_computer_repl::{ComputerConfig, browser, browser_socket};
+use nanocode_computer_repl::{browser, browser_socket};
 
 use crate::{
     cli::{CuaArgs, CuaCommand},
@@ -11,9 +10,7 @@ use crate::{
 };
 
 mod command;
-
-const CUA_DRIVER_INSTALLER: &str =
-    "https://github.com/trycua/cua/releases/download/cua-driver-rs-v0.38.0/install.sh";
+mod run;
 
 fn home() -> Result<PathBuf> {
     Ok(std::env::var_os("HOME")
@@ -35,15 +32,6 @@ fn selected(home: &Path, names: &[String]) -> Result<Vec<browser::Browser>> {
         .collect::<std::io::Result<_>>()?)
 }
 
-fn driver() -> Option<PathBuf> {
-    ComputerConfig::cua_driver().ok().and_then(|config| {
-        config
-            .environment
-            .get(std::ffi::OsStr::new("CUA_DRIVER_PATH"))
-            .map(PathBuf::from)
-    })
-}
-
 #[cfg(target_os = "macos")]
 fn embedded_driver() -> Result<PathBuf> {
     Ok(nanocode_computer_repl::embedded_driver().ok_or_else(|| {
@@ -56,6 +44,7 @@ fn embedded_driver() -> Result<PathBuf> {
     })?)
 }
 
+#[cfg(target_os = "macos")]
 fn run(command: &mut Command) -> Result<()> {
     let status = command.status()?;
     if !status.success() {
