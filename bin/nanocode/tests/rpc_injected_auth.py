@@ -8,10 +8,11 @@ from pathlib import Path
 import select
 import ssl
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
-from urllib.parse import parse_qs
+from urllib.parse import parse_qs, urlsplit
 
 from rpc_sessions import BINARY, MODELS, RpcCase, message, responses, sse
 
@@ -23,6 +24,7 @@ HOSTS = ("platform.claude.com", "api.anthropic.com", "auth.openai.com", "chatgpt
 TOKEN_ENDPOINT = dict(claude=("platform.claude.com", "/v1/oauth/token"),
                       codex=("auth.openai.com", "/oauth/token"),
                       antigravity=("oauth2.googleapis.com", "/token"))
+ANTIGRAVITY_STREAM = ("daily-cloudcode-pa.googleapis.com", "/v1internal:streamGenerateContent?alt=sse")
 METADATA = dict(claude={}, codex=dict(account_id="account-one"),
                 antigravity=dict(project_id="project-one"))
 MODELS["antigravity"] = "gemini-3-pro-high"
@@ -106,7 +108,8 @@ class PlanCase(RpcCase):
                 line = reader.readline()
                 if not line:
                     continue
-                self.assertEqual(line.decode().split()[1], path)
+                self.method, target, _ = line.decode().split()
+                self.assertEqual(target, path)
                 self.headers = http.client.parse_headers(reader)
                 self.assertEqual(self.headers["Host"].split(":")[0], host)
                 data = reader.read(int(self.headers.get("Content-Length", 0)))
@@ -145,8 +148,19 @@ class PlanTokens(PlanCase):
         self.assertNotIn(data["access_token"].encode(), stderr)
         return data
 
-    def refresh(self, provider, error=None):
-        conn = self.https(*TOKEN_ENDPOINT[provider])
+    def cached_result(self, proc):
+        ready, _, _ = select.select([proc.stdout, self.listener], [], [], 10)
+        if self.listener in ready:
+            conn, _ = self.listener.accept()
+            conn.close()
+            self.fail("unexpected refresh request")
+        self.assertIn(proc.stdout, ready)
+        return self.result(proc)
+
+    def refresh(self, provider, error=None, *, conn=None, lifetime=3600):
+        if conn is None:
+            conn = self.https(*TOKEN_ENDPOINT[provider])
+        self.assertEqual(self.method, "POST")
         if provider == "antigravity":
             self.assertEqual(parse_qs(self.data.decode())["refresh_token"], ["fixture-refresh"])
         else:
@@ -154,8 +168,8 @@ class PlanTokens(PlanCase):
         if error:
             self.reply(conn, json.dumps(dict(error=error, error_description="private-body")), 400)
             return
-        access = jwt(int(time.time()) + 3600) if provider == "codex" else "fixture-fresh"
-        self.reply(conn, json.dumps(dict(access_token=access, expires_in=3600,
+        access = jwt(int(time.time()) + lifetime) if provider == "codex" else "fixture-fresh"
+        self.reply(conn, json.dumps(dict(access_token=access, expires_in=lifetime,
                    scope="user:profile user:inference", refresh_token="fixture-rotated")))
         if provider == "claude":
             conn = self.https("api.anthropic.com", "/api/oauth/profile")
@@ -206,6 +220,30 @@ class PlanTokens(PlanCase):
         with self.token("codex") as proc:
             self.assertEqual(self.result(proc), result)
 
+    def test_opaque_codex_expiry_on_login(self):
+        args = [BINARY, "login", "codex", "--no-browser", "--home", self.home, "--account", "work"]
+        with subprocess.Popen(args, env=self.env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE, text=True) as proc:
+            try:
+                self.assertTrue(select.select([proc.stdout], [], [], 10)[0])
+                query = parse_qs(urlsplit(proc.stdout.readline()).query)
+                proc.stdin.write(f"{query['redirect_uri'][0]}?code=fixture&state={query['state'][0]}\n")
+                proc.stdin.flush()
+                conn = self.https(*TOKEN_ENDPOINT["codex"])
+                claims = {"https://api.openai.com/auth": {"chatgpt_account_id": "account-one"}}
+                start = int(time.time())
+                self.reply(conn, json.dumps(dict(id_token="e30." + encode(json.dumps(claims).encode()) + ".fixture",
+                           access_token="fixture-opaque", refresh_token="fixture-refresh", expires_in=3600)))
+                self.assertEqual(proc.wait(timeout=10), 0)
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+        with self.token("codex") as proc:
+            result = self.cached_result(proc)
+        self.assertEqual(result["access_token"], "fixture-opaque")
+        self.assertLessEqual(start + 3600, result["expires_at"])
+        self.assertLessEqual(result["expires_at"], int(time.time()) + 3600)
+
     def test_missing_and_revoked(self):
         for provider in PROVIDERS:
             with self.subTest(provider=provider), self.token(provider) as proc:
@@ -215,16 +253,68 @@ class PlanTokens(PlanCase):
                 self.refresh(provider, "refresh_token_reused" if provider == "codex" else "invalid_grant")
                 self.result(proc, False)
 
-    def test_simultaneous_exports_share_one_refresh(self):
+    def test_exact_threshold_reuses_cache(self):
+        now = int(time.time()) - 1
+        clock = self.home / "clock.so"
+        subprocess.run(["cc", "-shared", "-fPIC", "-x", "c", "-", "-o", clock, "-ldl"],
+                       input=f"""
+#include <dlfcn.h>
+#include <time.h>
+int clock_gettime(clockid_t id, struct timespec *ts) {{
+    if (id == CLOCK_REALTIME) {{
+        *ts = (struct timespec){{.tv_sec = {now}}};
+        return 0;
+    }}
+    int (*next)(clockid_t, struct timespec *) = dlsym(RTLD_NEXT, "clock_gettime");
+    return next(id, ts);
+}}
+""", text=True, check=True)
+        if sys.platform == "darwin":
+            self.env.update(DYLD_INSERT_LIBRARIES=str(clock), DYLD_FORCE_FLAT_NAMESPACE="1")
+        else:
+            self.env["LD_PRELOAD"] = str(clock)
         for provider in PROVIDERS:
-            login(self.home, provider, int(time.time()) + 900, "work")
-            with self.subTest(provider=provider), self.token(provider, ttl=1200) as first, \
-                    self.token(provider, ttl=1200) as second:
+            cached = login(self.home, provider, now + 600, "work")
+            with self.subTest(provider=provider), self.token(provider) as proc:
+                self.assertEqual(self.cached_result(proc)["access_token"], cached)
+
+    def test_zero_threshold_refreshes_expired_tokens(self):
+        for provider in PROVIDERS:
+            login(self.home, provider, int(time.time()) - 1, "work")
+            with self.subTest(provider=provider), self.token(provider, ttl=0) as proc:
                 access = self.refresh(provider)
-                result = self.result(first)
-                self.assertEqual(result["access_token"], access)
-                self.assertEqual(self.result(second), result)
-                self.assertFalse(select.select([self.listener], [], [], 0)[0])
+                self.assertEqual(self.result(proc)["access_token"], access)
+
+    def wait_for_refresh_lock(self, first, second):
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            self.assertIsNone(second.poll(), "second exporter exited during refresh")
+            if sys.platform == "linux":
+                locks = [line.split() for line in Path("/proc/locks").read_text().splitlines()]
+                held = {row[0] for row in locks if row[1:5] == ["FLOCK", "ADVISORY", "WRITE", str(first.pid)]}
+                if any(row[0] in held and row[1:6] == ["->", "FLOCK", "ADVISORY", "WRITE", str(second.pid)]
+                       for row in locks):
+                    return
+            else:
+                opened = subprocess.check_output(["lsof", "-nP", "-p", f"{first.pid},{second.pid}",
+                                                  "-Fn"], text=True)
+                locks = [line for line in opened.splitlines() if line.endswith(".refresh.lock")]
+                if len(locks) == 2 and locks[0] == locks[1]:
+                    return
+        self.fail("second exporter did not enter the account lock")
+
+    def test_simultaneous_exports_share_one_refresh(self):
+        for provider, seed, ttl in (("claude", 480, None), ("codex", 900, 1200), ("antigravity", 900, 1200)):
+            login(self.home, provider, int(time.time()) + seed, "work")
+            with self.subTest(provider=provider), self.token(provider, ttl=ttl) as first:
+                conn = self.https(*TOKEN_ENDPOINT[provider])
+                with self.token(provider) as second:
+                    self.wait_for_refresh_lock(first, second)
+                    access = self.refresh(provider, conn=conn, lifetime=599)
+                    result = self.result(first)
+                    self.assertEqual(result["access_token"], access)
+                    self.assertEqual(self.cached_result(second), result)
+                    self.assertFalse(select.select([self.listener], [], [], 0)[0])
 
 
 def injected(index, **metadata):
@@ -268,6 +358,7 @@ class Injected(PlanCase):
 
     def check_private(self):
         for token in ("fixture-bearer-1", "fixture-bearer-2"):
+            self.assertNotIn(token.encode(), self.stderr)
             self.assertNotIn(token, json.dumps(self.events))
             for path in self.home.rglob("*"):
                 if path.is_file():
@@ -299,6 +390,7 @@ class Injected(PlanCase):
         with self.rpc("--auth-mode", "api-key", ANTHROPIC_API_KEY="fixture"):
             self.call("session.open", False, harness="claude", model=MODELS["claude"],
                       cwd=str(self.home), injected_auth=injected(1), auth_mode="plan")
+        self.check_private()
 
     def claude(self, index):
         conn = self.https("api.anthropic.com", "/v1/messages?beta=true")
@@ -313,8 +405,9 @@ for i in (1, 2):
     secret = 'fixture-' + 'bearer-' + str(i)
     assert not any(secret in v for v in os.environ.values())
     print('python-output:', secret)
-print(tools.Bash(command="printf 'shell-output: fixture-%s-%s' bearer 2"))"""
-        with self.rpc("--auth-mode", "plan", ANTHROPIC_API_KEY="unused"):
+print(tools.Bash(command="env > shell.env; printf 'shell-output: fixture-%s-%s' bearer 2"))"""
+        with self.rpc("--auth-mode", "plan", "--pre-tool-hook", 'cat >/dev/null; env > "$HOME/hook.env"',
+                      ANTHROPIC_API_KEY="unused"):
             self.open("claude", injected_auth=injected(1), account="work")
             self.start()
             conn = self.claude(1)
@@ -328,6 +421,10 @@ print(tools.Bash(command="printf 'shell-output: fixture-%s-%s' bearer 2"))"""
             self.reply(conn, message("done"))
             self.terminal()
             self.call("session.close", retire_pyrepl=True)
+        for name in ("shell.env", "hook.env"):
+            env = (self.home / name).read_bytes()
+            self.assertIn(b"PATH=", env)
+            self.assertNotIn(b"fixture-bearer-", env)
         self.check_private()
 
     def test_claude_unauthorized(self):
@@ -344,18 +441,17 @@ print(tools.Bash(command="printf 'shell-output: fixture-%s-%s' bearer 2"))"""
         self.check_private()
 
     def test_antigravity_tool_turn(self):
-        endpoint = ("daily-cloudcode-pa.googleapis.com", "/v1internal:streamGenerateContent?alt=sse")
         with self.rpc():
             self.open("antigravity", auth_mode="plan", injected_auth=injected(1, project_id="project-one"))
             self.start()
-            conn = self.https(*endpoint)
+            conn = self.https(*ANTIGRAVITY_STREAM)
             self.assertEqual(self.headers["Authorization"], "Bearer fixture-bearer-1")
             self.assertEqual(json.loads(self.data)["project"], "project-one")
             self.update(project_id="project-two")
             self.reply(conn, 'data: {"response":{"candidates":[{"content":{"role":"model","parts":'
                        '[{"functionCall":{"name":"python","args":{"code":"print(152*2)"}}}]},'
                        '"finishReason":"STOP"}]}}\n\n')
-            conn = self.https(*endpoint)
+            conn = self.https(*ANTIGRAVITY_STREAM)
             self.assertEqual(self.headers["Authorization"], "Bearer fixture-bearer-2")
             body = json.loads(self.data)
             self.assertEqual(body["project"], "project-two")
@@ -364,6 +460,23 @@ print(tools.Bash(command="printf 'shell-output: fixture-%s-%s' bearer 2"))"""
                        '"parts":[{"text":"done"}]},"finishReason":"STOP"}]}}\n\n')
             self.terminal()
             self.call("session.close", retire_pyrepl=True)
+        self.check_private()
+
+    def test_antigravity_retry_rotates_auth_without_changing_the_request(self):
+        with self.rpc():
+            self.open("antigravity", auth_mode="plan", injected_auth=injected(1, project_id="project-one"))
+            self.start()
+            conn = self.https(*ANTIGRAVITY_STREAM)
+            before = json.loads(self.data)
+            self.assertEqual(before.pop("project"), "project-one")
+            self.update()
+            self.reply(conn, "{}", 503)
+            conn = self.https(*ANTIGRAVITY_STREAM)
+            self.assertEqual(self.headers["Authorization"], "Bearer fixture-bearer-2")
+            self.assertEqual(json.loads(self.data), before)
+            self.reply(conn, 'data: {"response":{"candidates":[{"content":{"role":"model",'
+                       '"parts":[{"text":"done"}]},"finishReason":"STOP"}]}}\n\n')
+            self.terminal()
         self.check_private()
 
     def handshake(self, i):

@@ -223,7 +223,7 @@ impl SubscriptionStore {
         min_ttl_secs: u64,
     ) -> Result<SubscriptionToken, String> {
         let auth = self.load_auth(sender).await?;
-        let (access_token, expires_at) = auth.resolve(min_ttl_secs).await?;
+        let (access_token, expires_at) = auth.resolve(Some(min_ttl_secs)).await?;
         Ok(SubscriptionToken {
             access_token,
             expires_at,

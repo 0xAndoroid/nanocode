@@ -853,7 +853,7 @@ impl ClaudeSubscription {
             .resolving
             .run(|| async move {
                 let margin = subscription.inner.config.refresh_margin_millis;
-                let (access, _) = subscription.resolve_token(margin).await?;
+                let (access, _) = subscription.resolve_token(margin, None).await?;
                 token_headers(&access)
             })
             .await
@@ -867,12 +867,23 @@ impl ClaudeSubscription {
         }
     }
 
-    pub(crate) async fn resolve_token(&self, mut margin_ms: u64) -> Result<(String, u64)> {
+    pub(crate) async fn resolve_token(
+        &self,
+        mut margin_ms: u64,
+        export_revision: Option<u64>,
+    ) -> Result<(String, u64)> {
         for _ in 0..RETRIES {
             let (revision, state) = self.load().await?;
             match state {
                 State::Ready { token, identity } => {
-                    if token.expires_at.saturating_sub(now()) > margin_ms {
+                    let remaining = token.expires_at.saturating_sub(now());
+                    let fresh = match export_revision {
+                        Some(observed) => {
+                            remaining > 0 && (revision != observed || remaining >= margin_ms)
+                        }
+                        None => remaining > margin_ms,
+                    };
+                    if fresh {
                         return Ok((token.access, token.expires_at));
                     }
                     match self.refresh_token(revision, token, Some(identity)).await {
