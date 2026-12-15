@@ -231,7 +231,7 @@ fn resolve_auth(api_base_arg: Option<String>, transport_arg: Option<&str>) -> Re
     }
     let home = std::env::var_os("HOME").map(PathBuf::from);
     if let Some(home) = &home {
-        for rel in [".nanocode/auth.json", ".codex/auth.json"] {
+        for rel in [".codex/auth.json", ".nanocode/auth.json"] {
             if let Some((bearer, account_id, is_chatgpt)) = load_auth_file(&home.join(rel)) {
                 let endpoint = explicit_base.unwrap_or_else(|| {
                     if is_chatgpt {
@@ -1253,6 +1253,8 @@ pub(super) async fn execute(args: CuaRunArgs) -> Result<()> {
 
             if let Some(map) = call_args.as_object_mut() {
                 map.entry("pid".to_owned()).or_insert_with(|| pid.into());
+                map.entry("auto_focus".to_owned())
+                    .or_insert_with(|| true.into());
                 if tool != "run_steps" {
                     map.entry("include_screenshot".to_owned())
                         .or_insert_with(|| true.into());

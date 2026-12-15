@@ -56,6 +56,16 @@ unsafe extern "C" {
     ) -> AXError;
     fn AXValueGetTypeID() -> TypeId;
     fn AXUIElementSetMessagingTimeout(element: Reference, seconds: f32) -> AXError;
+    fn AXUIElementSetAttributeValue(
+        element: Reference,
+        attribute: Reference,
+        value: Reference,
+    ) -> AXError;
+}
+
+#[link(name = "CoreFoundation", kind = "framework")]
+unsafe extern "C" {
+    static kCFBooleanTrue: Reference;
 }
 
 #[link(name = "CoreGraphics", kind = "framework")]
@@ -632,6 +642,16 @@ pub fn pid_alive(pid: i64) -> bool {
 pub struct WindowSnapshot {
     pub frontmost: Option<(i64, u32)>,
     pub target: Option<(u32, (f64, f64, f64, f64))>,
+}
+
+pub fn focus_app(pid: i64) {
+    let Some(app) = Element::application(pid as i32) else {
+        return;
+    };
+    let attr = Object::static_string("AXFrontmost");
+    unsafe {
+        let _ = AXUIElementSetAttributeValue(app.0.as_ptr(), attr.as_ptr(), kCFBooleanTrue);
+    }
 }
 
 pub fn window_snapshot(target_pid: i64) -> WindowSnapshot {

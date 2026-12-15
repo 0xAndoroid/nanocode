@@ -22,7 +22,7 @@ const MAX_AX_SUMMARY_NODES: usize = 128;
 const LOCKED: &str = "The screen is locked, and macOS hides every app's windows until it is unlocked, so nothing ran.";
 
 pub(crate) use ax::{
-    WindowInfo, escape_pressed, pid_alive, request_screen_recording, request_trust,
+    WindowInfo, escape_pressed, focus_app, pid_alive, request_screen_recording, request_trust,
     screen_recording, trusted, window_snapshot,
 };
 

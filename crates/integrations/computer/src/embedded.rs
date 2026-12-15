@@ -277,7 +277,15 @@ impl DesktopSession {
     ) -> Result<Option<CachedWindow>, String> {
         self.check_not_interrupted()?;
         self.check_app_access(app, args)?;
-        let snapshot = macos::window_snapshot(app.pid);
+        let mut snapshot = macos::window_snapshot(app.pid);
+        if require_focus
+            && args["auto_focus"] == true
+            && snapshot.frontmost.is_none_or(|(pid, _)| pid != app.pid)
+        {
+            macos::focus_app(app.pid);
+            std::thread::sleep(Duration::from_millis(12));
+            snapshot = macos::window_snapshot(app.pid);
+        }
         let focus_epoch = self.gate.set_focus(
             snapshot
                 .frontmost
@@ -714,6 +722,9 @@ impl DesktopSession {
                 && !step_args.contains_key("turn_id")
             {
                 step_args.insert("turn_id".into(), tid.clone().into());
+            }
+            if args["auto_focus"] == true && !step_args.contains_key("auto_focus") {
+                step_args.insert("auto_focus".into(), true.into());
             }
             let is_last = index + 1 == total;
             step_args
