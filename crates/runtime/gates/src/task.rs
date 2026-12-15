@@ -167,7 +167,7 @@ impl GateTask {
                 if !session.facts.turn.is_empty() {
                     rejected.set(Some(session.facts.turn.clone()));
                 }
-                session.rollback_input(&*extract, &*tools, &keys).await?;
+                session.rollback(&*extract, &*tools, &keys).await?;
             }
             result
         })

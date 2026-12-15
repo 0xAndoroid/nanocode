@@ -321,7 +321,16 @@ impl Writer {
         self
     }
 
-    pub fn into_parts(self) -> (Session, LiveContext) {
+    pub fn into_parts(mut self) -> (Session, LiveContext) {
+        if !self.pending.entries.is_empty() || self.sending.is_some() {
+            let mut index = ContentIndex::default();
+            for live in self.live.iter() {
+                if let Some(content) = live.entry.content() {
+                    index.record(content, live.at);
+                }
+            }
+            self.live.set_index(index);
+        }
         (self.session, self.live)
     }
 
