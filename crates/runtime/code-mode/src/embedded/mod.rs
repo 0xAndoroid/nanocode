@@ -147,7 +147,7 @@ pub fn declares_hand(definition: &ToolDefinition) -> bool {
 
 #[must_use]
 pub fn host_owned_name(name: &str) -> bool {
-    matches!(name, "exec" | "wait")
+    matches!(name, "python" | "exec" | "wait")
 }
 
 #[must_use]

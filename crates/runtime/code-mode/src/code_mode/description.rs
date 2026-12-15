@@ -412,6 +412,167 @@ pub fn image_reader(name: &str) -> Option<&'static str> {
     }
 }
 
+const PYTHON_DESCRIPTION: &str = r#"Run Python 3.13 in a persistent, unsandboxed interpreter session backed by `pyrepl`.
+- Live state (variables, imports, functions, DataFrames, SQLite connections, open handles) persists across calls in this session and survives compactions/restarts when leased.
+- Runs real CPython 3.13 directly on the host with full packages and network access. Pre-imported modules: `collections`, `csv`, `datetime`, `hashlib`, `json`, `math`, `os`, `pathlib`, `re`, `sqlite3`, `statistics`, `subprocess`, `sys`. Pre-installed: `numpy`, `pillow`, `shape(value)`, and lazy `pika` bindings when `pika-cli` is available.
+- The value of a final expression is printed automatically, along with stdout, stderr, and tracebacks.
+- Use `timeout` (seconds) to interrupt long-running code via SIGINT without losing session variables. Use `restart: true` to start a fresh interpreter.
+- All harness and MCP tools are exposed synchronously on the `tools` namespace:
+  - `tools.<name>(**kwargs)` (or `tools.<name>({...})`) calls a tool and returns its structured dict/value (when structured) or text string; failed tool calls raise `ToolCallError`.
+  - `tools.call(name, **kwargs)` calls any tool by exact or normalized name (e.g. `tools.call("read", path="...")` or `tools.mcp_<server>_<tool>(...)`).
+  - `tools.list()` returns the live list of callable tools with their names, descriptions, and parameter schemas."#;
+
+#[must_use]
+pub fn normalize_python_identifier(name: &str) -> String {
+    let mut out = String::with_capacity(name.len() + 1);
+    for (index, character) in name.chars().enumerate() {
+        if index == 0 && character.is_ascii_digit() {
+            out.push('_');
+        }
+        let valid = character == '_'
+            || if index == 0 {
+                character.is_ascii_alphabetic()
+            } else {
+                character.is_ascii_alphanumeric()
+            };
+        out.push(if valid { character } else { '_' });
+    }
+    if out.is_empty() {
+        "_tool".to_owned()
+    } else {
+        out
+    }
+}
+
+#[must_use]
+pub fn python_tool_alias(name: &str) -> Option<String> {
+    if !name.contains("__") {
+        return None;
+    }
+    let collapsed = name.replace("__", "_");
+    let normalized = normalize_python_identifier(&collapsed);
+    (normalized != normalize_python_identifier(name)).then_some(normalized)
+}
+
+fn python_param_signature(spec: &ToolDefinition) -> String {
+    match spec {
+        ToolDefinition::Function { parameters, .. } => {
+            let Some(properties) = parameters
+                .as_value()
+                .get("properties")
+                .and_then(Value::as_object)
+            else {
+                return String::new();
+            };
+            let required: BTreeSet<&str> = parameters
+                .as_value()
+                .get("required")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .collect();
+            let mut required_names = Vec::new();
+            let mut optional_names = Vec::new();
+            for key in properties.keys() {
+                if required.contains(key.as_str()) {
+                    required_names.push(key.as_str());
+                } else {
+                    optional_names.push(key.as_str());
+                }
+            }
+            required_names.sort_unstable();
+            optional_names.sort_unstable();
+            let mut parts = Vec::with_capacity(required_names.len() + optional_names.len());
+            for name in required_names {
+                parts.push(name.to_owned());
+            }
+            for name in optional_names {
+                parts.push(format!("{name}=..."));
+            }
+            parts.join(", ")
+        }
+        ToolDefinition::Custom { .. } => "input".to_owned(),
+        ToolDefinition::Namespace { .. }
+        | ToolDefinition::ToolSearch { .. }
+        | ToolDefinition::WebSearch { .. } => String::new(),
+    }
+}
+
+#[must_use]
+pub fn python_description_with(
+    definitions: &[ToolDefinition],
+    provider_summaries: &[(String, String)],
+    has_deferred_tools: bool,
+    code_mode_only: bool,
+) -> String {
+    let mut description = PYTHON_DESCRIPTION.to_owned();
+    if code_mode_only {
+        description.push_str(
+            "\n- `python` is the primary top-level tool. Invoke all workspace, harness, and MCP tools through `tools.<name>(...)` inside `python`.",
+        );
+    }
+    if !definitions.is_empty() {
+        description.push_str("\n\nAvailable `tools` functions:");
+        for spec in definitions {
+            if matches!(
+                spec,
+                ToolDefinition::Namespace { .. } | ToolDefinition::WebSearch { .. }
+            ) {
+                continue;
+            }
+            let py_name = normalize_python_identifier(spec.name());
+            let sig = python_param_signature(spec);
+            let alias_note = python_tool_alias(spec.name())
+                .map(|alias| format!(" (or `tools.{alias}`)"))
+                .unwrap_or_default();
+            let summary = spec
+                .description()
+                .lines()
+                .find(|line| !line.trim().is_empty())
+                .map(str::trim)
+                .unwrap_or("");
+            let summary = if summary.len() > 140 {
+                let mut end = 140;
+                while !summary.is_char_boundary(end) {
+                    end -= 1;
+                }
+                format!("{}...", &summary[..end])
+            } else {
+                summary.to_owned()
+            };
+            if summary.is_empty() {
+                let _ = write!(description, "\n- `tools.{py_name}({sig})`{alias_note}");
+            } else {
+                let _ = write!(
+                    description,
+                    "\n- `tools.{py_name}({sig})`{alias_note}: {summary}"
+                );
+            }
+        }
+    }
+    if !provider_summaries.is_empty() {
+        description.push_str("\n\nAdditional MCP / runtime tools (callable via `tools.<name>(...)` or `tools.call(...)`):");
+        for (name, summary) in provider_summaries {
+            let py_name = normalize_python_identifier(name);
+            let alias_note = python_tool_alias(name)
+                .map(|alias| format!(" / `tools.{alias}`"))
+                .unwrap_or_default();
+            let _ = write!(
+                description,
+                "\n- `tools.{py_name}`{alias_note}: {}",
+                summary.trim()
+            );
+        }
+    }
+    if has_deferred_tools {
+        description.push_str(
+            "\n\nAdditional deferred tools may be discovered dynamically via `tools.list()` or `tool_search`.",
+        );
+    }
+    description
+}
+
 pub fn normalize_identifier(name: &str) -> String {
     name.chars()
         .enumerate()

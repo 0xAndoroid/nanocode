@@ -785,184 +785,189 @@ impl ModelRun {
         let execution_steps = self.execution_steps.clone();
         let images = self.images.clone();
         let timing = nanocode_durability::ResultTiming::of_batch(prepared.len());
-        let mut executions = prepared
-            .into_iter()
-            .map(|(call, active)| {
-                let history = history.clone();
-                let events = events.clone();
-                let tool_call_indices = tool_call_indices.clone();
-                let session_id = session_id.clone();
-                let turn_id = turn_id.clone();
-                let host_context = host_context.clone();
-                let before_tool_call = before_tool_call.clone();
-                let execution_steps = execution_steps.clone();
-                let images = images.clone();
-                async move {
-                    let started_at = active.started_at;
-                    let step_id = format!("tool-{call_index}-{}", call.call_id);
-                    let step = match &execution_steps {
-                        Some(steps) => match steps
-                            .begin::<_, CompletedToolCall>(&step_id, "tool_call", &call)
-                            .await?
+        let sequential = prepared
+            .iter()
+            .any(|(call, _)| !tools.supports_parallel_tool_calls(&qualified_tool_name(call)));
+        let execution_iter = prepared.into_iter().map(|(call, active)| {
+            let history = history.clone();
+            let events = events.clone();
+            let tool_call_indices = tool_call_indices.clone();
+            let session_id = session_id.clone();
+            let turn_id = turn_id.clone();
+            let host_context = host_context.clone();
+            let before_tool_call = before_tool_call.clone();
+            let execution_steps = execution_steps.clone();
+            let images = images.clone();
+            async move {
+                let started_at = active.started_at;
+                let step_id = format!("tool-{call_index}-{}", call.call_id);
+                let step = match &execution_steps {
+                    Some(steps) => match steps
+                        .begin::<_, CompletedToolCall>(&step_id, "tool_call", &call)
+                        .await?
+                    {
+                        crate::agent::ExecutionStep::Execute => ToolStep::Run { recover: false },
+                        crate::agent::ExecutionStep::Interrupted
+                            if !matches!(call.kind, CodeCallKind::ToolSearch) =>
                         {
-                            crate::agent::ExecutionStep::Execute => {
-                                ToolStep::Run { recover: false }
-                            }
-                            crate::agent::ExecutionStep::Interrupted
-                                if !matches!(call.kind, CodeCallKind::ToolSearch) =>
-                            {
-                                ToolStep::Run { recover: true }
-                            }
-                            crate::agent::ExecutionStep::Interrupted => ToolStep::Recorded {
-                                output: Self::interrupted_tool_call(
-                                    active.kind,
-                                    &active.call_id,
-                                    &active.name,
-                                ),
-                                persist: true,
-                            },
-                            crate::agent::ExecutionStep::Replay(output) => ToolStep::Recorded {
-                                output,
-                                persist: false,
-                            },
+                            ToolStep::Run { recover: true }
+                        }
+                        crate::agent::ExecutionStep::Interrupted => ToolStep::Recorded {
+                            output: Self::interrupted_tool_call(
+                                active.kind,
+                                &active.call_id,
+                                &active.name,
+                            ),
+                            persist: true,
                         },
-                        None => ToolStep::Run { recover: false },
-                    };
-                    let (result, persist_result) = match step {
-                        ToolStep::Recorded {
-                            output: mut completed,
-                            persist,
-                        } => {
-                            prepare_output_images(&mut completed.output).await;
-                            nanocode_code_mode::image::prepare_history_images(
-                                &mut completed.response_items,
-                            );
-                            (Ok(completed), persist)
-                        }
-                        ToolStep::Run { recover } => {
-                            let mut call = call;
-                            let cap = match deadline {
-                                Some(deadline) if !recover => deadline_cap(deadline, &call),
-                                _ => Cap::Unchanged,
-                            };
-                            let notice = match cap {
-                                Cap::Capped { input, notice } => {
-                                    call.input = input;
-                                    Ok(Some(notice))
-                                }
-                                Cap::Expired(text) => Err(text),
-                                Cap::Unchanged => Ok(None),
-                            };
-                            let settled = match &execution_steps {
-                                Some(steps) if recover => {
-                                    super::facts::settled_output(steps, &call.call_id).await?
-                                }
-                                _ => None,
-                            };
-                            let result = match (settled, notice) {
-                                (Some(item), _) => Ok(Self::settled_tool_call(&active, item)),
-                                (None, Err(text)) => Ok(Self::expired_tool_call(&active, text)),
-                                (None, Ok(notice)) => {
-                                    if !recover && let Some(steps) = &execution_steps {
-                                        super::facts::fact_intent(
-                                            steps,
-                                            &call.call_id,
-                                            &qualified_tool_name(&call),
-                                            code_cell(&call),
-                                        )
-                                        .await?;
-                                    }
-                                    let dispatch = async {
-                                        active
-                                            .execution_started_at
-                                            .store(Some(Arc::new(Instant::now())));
-                                        Self::execute_model_tool_call(
-                                            tools,
-                                            &images,
-                                            &events,
-                                            &tool_call_indices,
-                                            call_index,
-                                            call,
-                                            history,
-                                            &session_id,
-                                            &turn_id,
-                                            model,
-                                            host_context.as_deref(),
-                                            before_tool_call.as_deref(),
-                                            instruction_revision,
-                                            started_at,
-                                            &active.progress,
-                                            &active.span,
-                                            recover,
-                                            output_tokens,
-                                        )
-                                        .await
-                                    };
-                                    let result =
-                                        match AssertUnwindSafe(dispatch).catch_unwind().await {
-                                            Ok(result) => result,
-                                            Err(payload) => {
-                                                Ok(Self::panicked_tool_call(&active, payload))
-                                            }
-                                        };
-                                    match notice {
-                                        Some(notice) => result.map(|completed| {
-                                            with_notice(completed, active.kind, &notice)
-                                        }),
-                                        None => result,
-                                    }
-                                }
-                            };
-                            (result, true)
-                        }
-                    };
-                    match result {
-                        Ok(mut completed) => {
-                            if persist_result && let Some(steps) = &execution_steps {
-                                super::facts::fact_result(steps, &completed).await?;
-                                if matches!(active.kind, CodeCallKind::ToolSearch)
-                                    || completed.response_items.len() > 1
-                                {
-                                    super::facts::fact_rendered(
+                        crate::agent::ExecutionStep::Replay(output) => ToolStep::Recorded {
+                            output,
+                            persist: false,
+                        },
+                    },
+                    None => ToolStep::Run { recover: false },
+                };
+                let (result, persist_result) = match step {
+                    ToolStep::Recorded {
+                        output: mut completed,
+                        persist,
+                    } => {
+                        prepare_output_images(&mut completed.output).await;
+                        nanocode_code_mode::image::prepare_history_images(
+                            &mut completed.response_items,
+                        );
+                        (Ok(completed), persist)
+                    }
+                    ToolStep::Run { recover } => {
+                        let mut call = call;
+                        let cap = match deadline {
+                            Some(deadline) if !recover => deadline_cap(deadline, &call),
+                            _ => Cap::Unchanged,
+                        };
+                        let notice = match cap {
+                            Cap::Capped { input, notice } => {
+                                call.input = input;
+                                Ok(Some(notice))
+                            }
+                            Cap::Expired(text) => Err(text),
+                            Cap::Unchanged => Ok(None),
+                        };
+                        let settled = match &execution_steps {
+                            Some(steps) if recover => {
+                                super::facts::settled_output(steps, &call.call_id).await?
+                            }
+                            _ => None,
+                        };
+                        let result = match (settled, notice) {
+                            (Some(item), _) => Ok(Self::settled_tool_call(&active, item)),
+                            (None, Err(text)) => Ok(Self::expired_tool_call(&active, text)),
+                            (None, Ok(notice)) => {
+                                if !recover && let Some(steps) = &execution_steps {
+                                    super::facts::fact_intent(
                                         steps,
-                                        &completed.call_id,
-                                        &completed.response_items,
+                                        &call.call_id,
+                                        &qualified_tool_name(&call),
+                                        code_cell(&call),
                                     )
                                     .await?;
                                 }
-                            }
-                            if persist_result {
-                                completed.work_duration_ns =
-                                    Self::completed_tool_work_duration(&active);
-                                match (&execution_steps, timing) {
-                                    (
-                                        Some(steps),
-                                        nanocode_durability::ResultTiming::NextCommit,
-                                    ) => {
-                                        steps.complete_deferred(&step_id, &completed).await?;
-                                    }
-                                    (Some(steps), nanocode_durability::ResultTiming::Now) => {
-                                        steps.complete(&step_id, &completed).await?;
-                                    }
-                                    (None, _) => {}
+                                let dispatch = async {
+                                    active
+                                        .execution_started_at
+                                        .store(Some(Arc::new(Instant::now())));
+                                    Self::execute_model_tool_call(
+                                        tools,
+                                        &images,
+                                        &events,
+                                        &tool_call_indices,
+                                        call_index,
+                                        call,
+                                        history,
+                                        &session_id,
+                                        &turn_id,
+                                        model,
+                                        host_context.as_deref(),
+                                        before_tool_call.as_deref(),
+                                        instruction_revision,
+                                        started_at,
+                                        &active.progress,
+                                        &active.span,
+                                        recover,
+                                        output_tokens,
+                                    )
+                                    .await
+                                };
+                                let result = match AssertUnwindSafe(dispatch).catch_unwind().await {
+                                    Ok(result) => result,
+                                    Err(payload) => Ok(Self::panicked_tool_call(&active, payload)),
+                                };
+                                match notice {
+                                    Some(notice) => result.map(|completed| {
+                                        with_notice(completed, active.kind, &notice)
+                                    }),
+                                    None => result,
                                 }
                             }
-                            Self::emit_completed_tool_result(
-                                &events,
-                                &completed,
-                                model,
-                                output_tokens,
-                            )?;
-                            drop(active.completion.put(completed));
-                            Ok(active)
-                        }
-                        Err(error) => Err(error),
+                        };
+                        (result, true)
                     }
+                };
+                match result {
+                    Ok(mut completed) => {
+                        if persist_result && let Some(steps) = &execution_steps {
+                            super::facts::fact_result(steps, &completed).await?;
+                            if matches!(active.kind, CodeCallKind::ToolSearch)
+                                || completed.response_items.len() > 1
+                            {
+                                super::facts::fact_rendered(
+                                    steps,
+                                    &completed.call_id,
+                                    &completed.response_items,
+                                )
+                                .await?;
+                            }
+                        }
+                        if persist_result {
+                            completed.work_duration_ns =
+                                Self::completed_tool_work_duration(&active);
+                            match (&execution_steps, timing) {
+                                (Some(steps), nanocode_durability::ResultTiming::NextCommit) => {
+                                    steps.complete_deferred(&step_id, &completed).await?;
+                                }
+                                (Some(steps), nanocode_durability::ResultTiming::Now) => {
+                                    steps.complete(&step_id, &completed).await?;
+                                }
+                                (None, _) => {}
+                            }
+                        }
+                        Self::emit_completed_tool_result(
+                            &events,
+                            &completed,
+                            model,
+                            output_tokens,
+                        )?;
+                        drop(active.completion.put(completed));
+                        Ok(active)
+                    }
+                    Err(error) => Err(error),
                 }
-            })
-            .collect::<FuturesOrdered<_>>();
-        while let Some(active) = executions.next().await {
-            let active = active?;
+            }
+        });
+        let completed_actives: Vec<ActiveToolCall> = if sequential {
+            let mut results = Vec::new();
+            for fut in execution_iter {
+                results.push(fut.await?);
+            }
+            results
+        } else {
+            let mut ordered = execution_iter.collect::<FuturesOrdered<_>>();
+            let mut results = Vec::new();
+            while let Some(active) = ordered.next().await {
+                results.push(active?);
+            }
+            results
+        };
+        for active in completed_actives {
             let Some(completed) = active.completion.take() else {
                 return Err(NanocodeError::InvalidAttemptState {
                     detail: "completed tool call did not retain its output",
@@ -1310,8 +1315,7 @@ impl ModelRun {
                 truncated: false,
             });
         }
-        let code_mode_entrypoint =
-            code_cell(&call) || (call.namespace.is_none() && call.name == "wait");
+        let code_mode_entrypoint = code_cell(&call);
         if !code_mode_entrypoint
             && matches!(call.kind, CodeCallKind::Function | CodeCallKind::Custom)
         {
@@ -1336,7 +1340,7 @@ impl ModelRun {
                 recovered
             } else if tools.is_code_only() {
                 ToolOutput::error(
-                    "This tool requires Code Mode; no direct handler was invoked. Reconcile any prior recovered effect before calling it through tools inside exec.",
+                    "This tool requires Code Mode; no direct handler was invoked. Call it through `tools` inside `python`.",
                 )
             } else {
                 match call.kind {
@@ -1418,7 +1422,7 @@ impl ModelRun {
                 .with_turn_id(Some(turn_id));
             let execution = if tools.is_code_only() {
                 ToolOutput::error(
-                    "Tool discovery requires Code Mode; call tools.tool_search inside exec. No direct discovery was executed.",
+                    "Tool discovery requires Code Mode; call `tools.tool_search` inside `python`. No direct discovery was executed.",
                 )
             } else {
                 match RawValue::from_string(call.input.clone()) {
@@ -1615,5 +1619,5 @@ impl ModelRun {
 }
 
 fn code_cell(call: &CodeCall) -> bool {
-    call.namespace.is_none() && call.name == "exec"
+    call.namespace.is_none() && call.name == nanocode_tool_host::code_mode::PYTHON_TOOL_NAME
 }

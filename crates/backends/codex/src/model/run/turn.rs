@@ -1346,7 +1346,7 @@ impl ModelRun {
             )));
             let history = code_calls
                 .iter()
-                .any(|call| call.name == "exec")
+                .any(|call| call.name == nanocode_tool_host::code_mode::PYTHON_TOOL_NAME)
                 .then(|| session.exec_history());
             {
                 let tool_control = session.tools.control();

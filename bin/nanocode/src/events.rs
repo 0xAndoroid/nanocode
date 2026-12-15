@@ -86,7 +86,7 @@ impl Work {
                 }
             }
             "exec_command" | "Bash" | "shell" | "run_command" => self.commands += 1,
-            "exec" | "code_mode" | "js" => self.code += 1,
+            "python" | "exec" | "code_mode" | "js" => self.code += 1,
             "spawn_agent" => self.subagents += 1,
             "WebSearch" | "web_search" => self.web_searches += 1,
             "WebFetch" => self.pages += 1,
@@ -1278,6 +1278,10 @@ fn outcome_from_raw(name: &str, raw: String, structured: &Value) -> Outcome {
             }
             return outcome;
         }
+        "python" => {
+            outcome.text = raw;
+            return outcome;
+        }
         "exec" | "code_mode" | "js" | "wait" => {
             outcome.status = code_status(body);
             let stripped = strip_code_header(body);
@@ -1490,6 +1494,19 @@ pub fn describe_tool(cell: &mut ToolCell, name: &str, arguments: &Value) {
     };
     let workdir = field("workdir");
     match name {
+        "python" => {
+            cell.name = "python".into();
+            if let Some(desc) = field("description") {
+                cell.title = desc;
+            }
+            cell.input = match arguments {
+                Value::String(code) => code.clone(),
+                Value::Null => String::new(),
+                other => field("code").unwrap_or_else(|| other.to_string()),
+            };
+            cell.input_body = ToolBody::Code;
+            cell.language = "python".into();
+        }
         "exec" | "code_mode" | "js" => {
             cell.name = "code".into();
             cell.input = match arguments {

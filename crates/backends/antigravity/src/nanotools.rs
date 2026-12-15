@@ -47,8 +47,7 @@ impl ToolCallOutput {
 #[derive(Clone)]
 enum Route {
     Function(String),
-    Exec,
-    Wait,
+    Python,
     Freeform(String),
 }
 
@@ -157,18 +156,6 @@ fn declaration(name: &str, description: &str, schema: Value) -> String {
     .encode()
 }
 
-fn exec_schema() -> Value {
-    json!({
-        "type": "object",
-        "properties": {
-            "code": {"type": "string", "description": "JavaScript source to evaluate."},
-            "yield_time_ms": {"type": "number", "description": "How long to wait before a script that is still running yields."},
-            "max_output_tokens": {"type": "number", "description": "Token budget for this call's direct results."}
-        },
-        "required": ["code"]
-    })
-}
-
 impl NanoTools {
     pub fn new(runtime: ToolRuntime, tools: &Tools, session: &str, claude_read_file: bool) -> Self {
         let mut routes = BTreeMap::new();
@@ -209,40 +196,36 @@ impl NanoTools {
                         Some(Builtin::Pinned(pinned)) => pinned.to_owned(),
                         Some(Builtin::Wrapped) | None => declaration(&name, &description, schema),
                     };
-                    let route = match &*name {
-                        "wait" => Route::Wait,
-                        _ => Route::Function(name.to_string()),
+                    let route = if &*name == nanocode_tool_host::code_mode::PYTHON_TOOL_NAME {
+                        Route::Python
+                    } else {
+                        Route::Function(name.to_string())
                     };
                     add(name.to_string(), declared, route, is_builtin);
                 }
                 ToolDefinition::Custom {
                     name, description, ..
                 } => {
-                    if &*name == "exec" {
-                        let declared = declaration(&name, &description, exec_schema());
-                        add(name.to_string(), declared, Route::Exec, false);
-                    } else {
-                        let declared = declaration(
-                            &name,
-                            &description,
-                            json!({
-                                "type": "OBJECT",
-                                "properties": {
-                                    "input": {
-                                        "type": "STRING",
-                                        "description": "Raw freeform input for the tool."
-                                    }
-                                },
-                                "required": ["input"]
-                            }),
-                        );
-                        add(
-                            name.to_string(),
-                            declared,
-                            Route::Freeform(name.to_string()),
-                            false,
-                        );
-                    }
+                    let declared = declaration(
+                        &name,
+                        &description,
+                        json!({
+                            "type": "OBJECT",
+                            "properties": {
+                                "input": {
+                                    "type": "STRING",
+                                    "description": "Raw freeform input for the tool."
+                                }
+                            },
+                            "required": ["input"]
+                        }),
+                    );
+                    add(
+                        name.to_string(),
+                        declared,
+                        Route::Freeform(name.to_string()),
+                        false,
+                    );
                 }
                 _ => {}
             }
@@ -274,16 +257,20 @@ impl NanoTools {
     }
 
     pub(crate) fn is_cell(&self, name: &str) -> bool {
-        matches!(self.routes.get(name), Some(Route::Exec))
+        matches!(self.routes.get(name), Some(Route::Python))
     }
 
     pub fn is_code_mode(&self, name: &str) -> bool {
-        matches!(self.routes.get(name), Some(Route::Exec | Route::Wait))
+        matches!(self.routes.get(name), Some(Route::Python))
     }
 
     pub(crate) fn has_code_mode(&self) -> bool {
         !crate::sim::mutated(crate::sim::Mutation::CodeModeReminded)
-            && matches!(self.routes.get("exec"), Some(Route::Exec))
+            && matches!(
+                self.routes
+                    .get(nanocode_tool_host::code_mode::PYTHON_TOOL_NAME),
+                Some(Route::Python)
+            )
     }
 
     pub async fn call(
@@ -305,22 +292,11 @@ impl NanoTools {
             model_call_index,
         };
         match route {
-            Route::Exec => {
-                let Some(source) = args.get("code").and_then(Value::as_str) else {
-                    return Err(ToolCallOutput::error(
-                        "exec requires a string 'code' argument".to_owned(),
-                    ));
-                };
-                let code = nanocode_tool_host::code_mode::source_with_options(
-                    source,
-                    args.get("yield_time_ms"),
-                    args.get("max_output_tokens"),
-                )
-                .map_err(ToolCallOutput::error)?;
+            Route::Python => {
                 let execution = self
                     .runtime
                     .execute_code_owned_with_updates(
-                        &code,
+                        &args.to_string(),
                         OwnedToolContext::from_context(context),
                         &mut observer,
                     )
@@ -349,14 +325,6 @@ impl NanoTools {
                     true => Ok(result),
                     false => Err(result),
                 }
-            }
-            Route::Wait => {
-                let execution = self
-                    .runtime
-                    .wait_for_code_with_updates(&args.to_string(), context, &mut observer)
-                    .await
-                    .map_err(|error| ToolCallOutput::error(error.to_string()))?;
-                rendered(execution)
             }
             Route::Function(target) => {
                 let raw = serde_json::value::to_raw_value(args)
@@ -473,7 +441,7 @@ impl NanoTools {
         context: ToolContext<'_>,
     ) -> Option<std::result::Result<ToolCallOutput, ToolCallOutput>> {
         match self.routes.get(name)? {
-            Route::Exec | Route::Wait => {
+            Route::Python => {
                 let execution = self.runtime.recover_code(context).await.ok()??;
                 Some(rendered(execution))
             }
@@ -592,5 +560,56 @@ pub(crate) fn body_parts(body: &ToolOutputBody) -> (String, Vec<Part>) {
             }
             (texts.join("\n"), parts)
         }
+    }
+}
+
+#[cfg(test)]
+mod python_tool_tests {
+    use super::*;
+
+    struct OkHandler;
+    impl nanocode_tool_host::FunctionHandler for OkHandler {
+        fn call<'a>(
+            &'a self,
+            _name: &'a str,
+            _input: serde_json::Value,
+            _context: nanocode_tool_host::ToolContext<'a>,
+        ) -> nanocode_tool_host::embedded::HostFuture<'a, Result<serde_json::Value, String>>
+        {
+            Box::pin(async { Ok(serde_json::Value::String("ok".to_owned())) })
+        }
+    }
+
+    #[test]
+    fn antigravity_advertises_native_python_tool_with_no_js_exec() {
+        let dir =
+            std::env::temp_dir().join(format!("nanocode-ag-py-{}", nanocode_platform::uuid_v4()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let echo = nanocode_tool_host::FunctionTool::new(
+            "read_file",
+            "Read a file",
+            json!({"type": "object", "properties": {"path": {"type": "string"}}}),
+            std::sync::Arc::new(OkHandler),
+        );
+        let tools = Tools::builder()
+            .without_defaults()
+            .tool(echo)
+            .build()
+            .expect("tools");
+        let runtime = ToolRuntime::new_with_tools(&dir, Vec::new(), &tools);
+        let nano = NanoTools::new(runtime, &tools, "ag-py-test", false);
+        assert!(nano.handles("python"));
+        assert!(nano.is_code_mode("python"));
+        assert!(nano.has_code_mode());
+        assert!(!nano.handles("exec"));
+        assert!(!nano.handles("wait"));
+        let py_decl = nano
+            .declarations
+            .iter()
+            .find(|d| d.contains("\"name\":\"python\""))
+            .expect("python declaration present");
+        assert!(py_decl.contains("tools.read_file"));
+        assert!(!py_decl.contains("exclusiveMinimum"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
