@@ -28,6 +28,7 @@ mod federation;
 mod home;
 pub mod openai_responses;
 mod pool;
+pub mod rate_limit;
 mod root_region;
 pub mod sim;
 mod subscription_identity;
@@ -46,9 +47,10 @@ pub use auth::{
 #[cfg(not(target_family = "wasm"))]
 pub use federation::{ClaudeIdentityTokenSource, ClaudeTokenCache, ClaudeWorkloadIdentity};
 #[cfg(not(target_family = "wasm"))]
-pub use home::{ClaudeHomeLogin, claude_home_accounts};
+pub use home::{ClaudeHomeLogin, claude_home_access_token_at, claude_home_accounts};
 pub use openai_responses::is_openai_model;
 pub use pool::ClaudeAuthPool;
+pub use rate_limit::{parse_unified_rate_limit, unified_reset_unix_secs};
 pub use root_region::{RegionError, RootRegion, checksum as root_region_checksum};
 pub use thread::{
     CreateReason, MESSAGE_THREADS_BETA, MessageThread, THREAD_IDLE_EXPIRY, ThreadErrorCode,
@@ -2945,6 +2947,11 @@ pub struct ClaudeClient {
     gzip_rejected: Arc<std::sync::atomic::AtomicBool>,
     http_layer: Option<Arc<dyn transport::Layer>>,
     root: Option<Arc<Root>>,
+    account: Option<Arc<str>>,
+    rate_limit:
+        Arc<nanocode_sync::Atom<Option<(u64, nanocode_types_core::events::RateLimitObserved)>>>,
+    rate_limit_seq: Arc<std::sync::atomic::AtomicU64>,
+    last_reset_at: Arc<std::sync::atomic::AtomicU64>,
 }
 
 struct Root {
@@ -3003,6 +3010,10 @@ impl ClaudeClient {
             gzip_rejected: Arc::default(),
             http_layer: None,
             root: None,
+            account: None,
+            rate_limit: Arc::default(),
+            rate_limit_seq: Arc::default(),
+            last_reset_at: Arc::default(),
         }
     }
 
@@ -3061,6 +3072,10 @@ impl ClaudeClient {
             gzip_rejected: Arc::default(),
             http_layer: None,
             root: None,
+            account: None,
+            rate_limit: Arc::default(),
+            rate_limit_seq: Arc::default(),
+            last_reset_at: Arc::default(),
         }
     }
 
@@ -3083,6 +3098,10 @@ impl ClaudeClient {
             gzip_rejected: Arc::default(),
             http_layer: None,
             root: None,
+            account: None,
+            rate_limit: Arc::default(),
+            rate_limit_seq: Arc::default(),
+            last_reset_at: Arc::default(),
         }
     }
 
@@ -3266,7 +3285,67 @@ impl ClaudeClient {
     #[doc(hidden)]
     pub fn bind_subscription_session(mut self, session: &str) -> Self {
         self.subscription_session = Arc::from(session);
+        self.rate_limit = Arc::default();
+        self.rate_limit_seq = Arc::default();
+        self.last_reset_at = Arc::default();
         self
+    }
+
+    #[must_use]
+    pub fn with_account(mut self, account: impl Into<String>) -> Self {
+        let name = account.into();
+        self.account = (!name.trim().is_empty()).then(|| Arc::from(name));
+        self
+    }
+
+    #[must_use]
+    pub fn rate_limit_seq(&self) -> u64 {
+        self.rate_limit_seq
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    #[must_use]
+    pub fn rate_limit_since(
+        &self,
+        since_seq: u64,
+    ) -> Option<nanocode_types_core::events::RateLimitObserved> {
+        self.rate_limit.read(|slot| {
+            slot.as_ref()
+                .filter(|(seq, _)| *seq > since_seq)
+                .map(|(_, observed)| observed.clone())
+        })
+    }
+
+    #[must_use]
+    pub fn last_reset_at(&self) -> Option<u64> {
+        let reset = self
+            .last_reset_at
+            .load(std::sync::atomic::Ordering::Acquire);
+        (reset > 0).then_some(reset)
+    }
+
+    fn record_response_headers(
+        &self,
+        headers: &nanocode_http::types::header::HeaderMap,
+        is_429: bool,
+    ) {
+        if let Some(observed) =
+            rate_limit::parse_unified_rate_limit(headers, self.account.as_deref())
+        {
+            if let Some(reset) = observed.reset_at() {
+                self.last_reset_at
+                    .store(reset, std::sync::atomic::Ordering::Release);
+            }
+            let seq = self
+                .rate_limit_seq
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+                .saturating_add(1);
+            self.rate_limit.set(Some((seq, observed)));
+        }
+        if is_429 && let Some(reset) = rate_limit::unified_reset_unix_secs(headers) {
+            self.last_reset_at
+                .store(reset, std::sync::atomic::Ordering::Release);
+        }
     }
 
     #[doc(hidden)]
@@ -3656,6 +3735,11 @@ impl ClaudeClient {
                     }
                 },
             };
+
+            self.record_response_headers(
+                response.headers(),
+                response.status() == nanocode_http::types::StatusCode::TOO_MANY_REQUESTS,
+            );
 
             if response.status() == nanocode_http::types::StatusCode::UNAUTHORIZED
                 && !retried

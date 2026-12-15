@@ -583,7 +583,11 @@ impl crate::ClaudeClient {
     pub fn home_subscription_only(account: Option<&str>) -> Result<Self, ClaudeSubscriptionError> {
         let http = Self::http_client();
         let login = Arc::new(HomeOnly::new(account)?);
-        Ok(Self::subscription(http, login))
+        let client = Self::subscription(http, login);
+        Ok(match account {
+            Some(name) => client.with_account(name),
+            None => client,
+        })
     }
 
     pub fn home_subscription_only_at(
@@ -592,8 +596,38 @@ impl crate::ClaudeClient {
     ) -> Result<Self, ClaudeSubscriptionError> {
         let http = Self::http_client();
         let login = Arc::new(HomeOnly::at(home, account)?);
-        Ok(Self::subscription(http, login))
+        let client = Self::subscription(http, login);
+        Ok(match account {
+            Some(name) => client.with_account(name),
+            None => client,
+        })
     }
+}
+
+pub async fn claude_home_access_token_at(
+    home: &Path,
+    account: Option<&str>,
+) -> Result<String, ClaudeAuthUnavailable> {
+    let login = HomeOnly::at(home, account)
+        .map_err(|error| ClaudeAuthUnavailable::new(error.to_string()))?;
+    let headers = login.headers().await?;
+    let value = headers
+        .get(nanocode_http::header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .ok_or_else(|| {
+            ClaudeAuthUnavailable::new("Claude home login produced no authorization header")
+        })?;
+    let token = value
+        .strip_prefix("Bearer ")
+        .or_else(|| value.strip_prefix("bearer "))
+        .unwrap_or(value)
+        .trim();
+    if token.is_empty() {
+        return Err(ClaudeAuthUnavailable::new(
+            "Claude home login produced an empty bearer token",
+        ));
+    }
+    Ok(token.to_owned())
 }
 
 impl ClaudeAuthProvider for HomeFirst {

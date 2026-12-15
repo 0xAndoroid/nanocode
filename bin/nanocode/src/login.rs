@@ -678,12 +678,7 @@ pub struct LoginStatusReport {
 pub async fn collect_status(home: &std::path::Path) -> crate::host::Result<LoginStatusReport> {
     let claude_accounts = nanocode::claude::claude_home_accounts(home)?;
     let codex_accounts = nanocode::codex::auth::chatgpt_signed_in_accounts(home)?;
-    let agy_path = home.join(nanocode::antigravity::SUBSCRIPTION_STATE_FILE);
-    let agy_signed_in = agy_path.is_file()
-        && nanocode::antigravity::SubscriptionStore::new(agy_path)
-            .load()
-            .await
-            .is_ok();
+    let agy_accounts = nanocode::antigravity::antigravity_signed_in_accounts(home)?;
     let plan_path = home.join(nanocode::antigravity::PLAN_STATE_FILE);
     let plan_signed_in = plan_path.is_file()
         && nanocode::antigravity::PlanStore::new(plan_path)
@@ -702,12 +697,8 @@ pub async fn collect_status(home: &std::path::Path) -> crate::host::Result<Login
                 accounts: codex_accounts,
             },
             antigravity: ProviderLoginStatus {
-                signed_in: agy_signed_in,
-                accounts: if agy_signed_in {
-                    vec!["default".to_owned()]
-                } else {
-                    Vec::new()
-                },
+                signed_in: !agy_accounts.is_empty(),
+                accounts: agy_accounts,
             },
             google_ai_plan: ProviderLoginStatus {
                 signed_in: plan_signed_in,

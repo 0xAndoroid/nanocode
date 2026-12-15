@@ -15,6 +15,7 @@ pub(crate) struct ConnectionMetadata {
     pub server_model: Option<String>,
     pub reasoning_included: bool,
     pub turn_state: Option<String>,
+    pub rate_limit: Option<nanocode_types::events::RateLimitObserved>,
 }
 
 pub(crate) struct ResponsesSocket {
@@ -82,6 +83,7 @@ impl ResponsesSocket {
             server_model: metadata.server_model,
             reasoning_included: metadata.reasoning_included,
             turn_state: metadata.turn_state,
+            rate_limit: None,
         };
         Ok((
             Self {

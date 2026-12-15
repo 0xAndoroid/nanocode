@@ -497,6 +497,7 @@ pub struct DriverConfig {
     pub openai: Option<OpenAiEndpoint>,
     pub google: Option<GoogleEndpoint>,
     pub google_sender: Option<Arc<dyn Sender>>,
+    pub provider_override: Option<ProviderKind>,
     pub sender: Option<Arc<dyn Sender>>,
     pub runtime: ToolRuntime,
     pub handle: AgentHandle,
@@ -976,7 +977,9 @@ impl Inner {
     }
 
     fn provider_kind(&self) -> ProviderKind {
-        ProviderKind::for_model(self.model_name())
+        self.config
+            .provider_override
+            .unwrap_or_else(|| ProviderKind::for_model(self.model_name()))
     }
 
     fn steer_accepted(

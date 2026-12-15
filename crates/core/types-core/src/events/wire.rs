@@ -109,6 +109,9 @@ pub enum AgentEventKind {
 
     #[serde(rename = "model.connection.failed")]
     ModelConnectionFailed,
+
+    #[serde(rename = "rate_limit.observed")]
+    RateLimitObserved,
 }
 
 impl AgentEventKind {
@@ -231,6 +234,7 @@ impl AgentEvent {
             | AgentEventKind::ModelConnectionFailed => {
                 AgentEventData::Transport(TransportEvent::new(self.kind, self.payload.clone()))
             }
+            AgentEventKind::RateLimitObserved => AgentEventData::RateLimit(self.decode_payload()?),
         })
     }
 

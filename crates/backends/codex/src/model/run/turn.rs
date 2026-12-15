@@ -197,6 +197,8 @@ impl ModelRun {
                 self.thinking,
                 &self.stats,
                 &usage,
+                None,
+                None,
             ),
         )?;
         Ok(())
@@ -438,12 +440,30 @@ impl ModelRun {
     }
 
     pub(crate) fn emit_terminal(&self, status: &'static str) -> Result<()> {
+        self.emit_terminal_with_error(status, None)
+    }
+
+    pub(crate) fn emit_terminal_with_error(
+        &self,
+        status: &'static str,
+        error: Option<&NanocodeError>,
+    ) -> Result<()> {
         let usage = self.stats.turn_usage();
         let kind = if status == "completed" {
             AgentEventKind::RunCompleted
         } else {
             AgentEventKind::RunFailed
         };
+        let (rate_limited, reset_at) = error
+            .and_then(|error| match error {
+                NanocodeError::Response(backend) => std::error::Error::source(backend)
+                    .and_then(|source| source.downcast_ref::<crate::client::ResponsesError>()),
+                _ => None,
+            })
+            .filter(|error| error.is_rate_limited())
+            .map_or((None, None), |error| {
+                (Some(true), error.rate_limit_reset_unix_secs())
+            });
         self.events.emit(
             kind,
             terminal_payload(
@@ -455,6 +475,8 @@ impl ModelRun {
                 self.thinking,
                 &self.stats,
                 &usage,
+                rate_limited,
+                reset_at,
             ),
         )?;
         Ok(())
