@@ -20,6 +20,7 @@ pub mod sim {
     pub enum Mutation {
         None,
         CrossFamilyStaysNative,
+        RoutedSessionIdDropped,
     }
 
     static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);

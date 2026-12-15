@@ -751,7 +751,8 @@ fn sessioned(options: SpawnOptions, sessions: &[Option<String>], index: usize) -
 fn opened_as(child: &nanocode_agent_core::Agent, session: Option<&String>) -> AgentToolResult<()> {
     match session {
         Some(session) if child.session_id() != session => Err(format!(
-            "a facts-only child asked to open session {session} opened {}",
+            "internal error, not retryable: the child opened session {} instead of {session}; \
+             spawning again fails the same way",
             child.session_id()
         )
         .into()),

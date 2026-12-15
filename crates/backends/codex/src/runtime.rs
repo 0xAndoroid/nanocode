@@ -334,6 +334,13 @@ impl RuntimeBackend for CodexHarness {
                     nanocode_trace::info_span!("codex.session.durability"),
                 )
                 .await?;
+            } else if let Some(requested) = spec.options.session_id.as_deref() {
+                let session_id = requested.parse().map_err(|error| {
+                    NanocodeError::InvalidRequest(format!(
+                        "invalid Codex session identity: {error}"
+                    ))
+                })?;
+                builder = builder.session_id(session_id);
             }
             nanocode_trace::info_span!("codex.session.build").in_scope(|| builder.build())
         })

@@ -381,6 +381,8 @@ impl RuntimeBackend for ClaudeHarness {
                     nanocode_trace::info_span!(target: "nanocode", "claude.open.durability"),
                 )
                 .await?;
+            } else if let Some(session_id) = spec.options.session_id.clone() {
+                builder = builder.session_id(session_id);
             }
             if spec.parent.is_some() {
                 builder = builder.subagent_defaults();

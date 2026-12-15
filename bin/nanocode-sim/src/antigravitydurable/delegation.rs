@@ -4,6 +4,10 @@ use nanocode_agent_core::events::AgentEventKind;
 const CHILD: &str = "GEMINI_CHILD_TASK";
 const OUTPUT: &str = "result from the Gemini child";
 const SIDE: &str = "GEMINI_SIDE_QUESTION";
+const CODEX_CHILD: &str = "CODEX_CHILD_TASK";
+const CODEX_OUTPUT: &str = "result from the Codex child";
+const FACTS_PARENT_SESSION: &str = "0190f5a2-7c1e-7000-8000-0000000a6d20";
+const FACTS_TURN: &str = "antigravity-facts-cross-family-turn";
 
 #[derive(Default)]
 struct DelegationWire {
@@ -276,6 +280,192 @@ async fn run(wire: Arc<DelegationWire>, media: &Media) -> Result<(), String> {
     Ok(())
 }
 
+#[derive(Default)]
+struct CrossFamilyWire {
+    calls: AtomicU64,
+    codex_calls: AtomicU64,
+}
+
+struct CrossFamilyParent(Arc<CrossFamilyWire>);
+
+impl nanocode_http::layer::Sender for CrossFamilyParent {
+    fn send(
+        &self,
+        request: nanocode_http::layer::Request,
+    ) -> nanocode_http::layer::BoxFuture<
+        '_,
+        Result<nanocode_http::layer::Response, nanocode_http::layer::Error>,
+    > {
+        Box::pin(async move {
+            self.0.calls.fetch_add(1, Ordering::AcqRel);
+            let body: Value = serde_json::from_slice(
+                request
+                    .body
+                    .as_bytes()
+                    .ok_or_else(|| nanocode_http::layer::Error::new("a streamed request body"))?,
+            )
+            .map_err(|error| nanocode_http::layer::Error::new(error.to_string()))?;
+            let contents = body["contents"]
+                .as_array()
+                .ok_or_else(|| nanocode_http::layer::Error::new("request lacked contents"))?;
+            let last = contents
+                .last()
+                .ok_or_else(|| nanocode_http::layer::Error::new("request had no contents"))?
+                .to_string();
+            let parts = if contents.len() == 1 {
+                vec![call(
+                    "exec",
+                    json!({"code": format!(
+                        "const child = await tools.spawn_agent({{role: 'worker', task: {CODEX_CHILD:?}, harness: 'codex', model: 'gpt-6-luna', thinking: null, reasoning_mode: null, output_contract: {{kind: 'string'}}}}); const waited = await tools.wait_agent({{agent_ids: [child.agent_id], timeout_ms: {}}}); text(JSON.stringify(waited.agents[0].status));",
+                        crate::server::WAIT_AGENT_TIMEOUT_MS,
+                    )}),
+                )]
+            } else if let Some(cell) = running_cell(&last) {
+                vec![call("wait", json!({"cell_id": cell}))]
+            } else if last.contains(CODEX_OUTPUT) {
+                vec![json!({"text": CODEX_OUTPUT})]
+            } else {
+                vec![json!({"text": format!("facts-only cross-family spawn failed: {last}")})]
+            };
+            Ok(model_response(parts, true))
+        })
+    }
+}
+
+struct CodexChildModel(Arc<CrossFamilyWire>);
+
+impl nanocode::http::Layer for CodexChildModel {
+    fn send<'a>(
+        &'a self,
+        request: nanocode::http::Request,
+        _next: nanocode::http::Next<'a>,
+    ) -> nanocode::http::BoxFuture<'a, Result<nanocode::http::Response, nanocode::http::Error>>
+    {
+        Box::pin(async move {
+            let call = self.0.codex_calls.fetch_add(1, Ordering::AcqRel);
+            let body: Value = serde_json::from_slice(&request.body.collect().await?)
+                .map_err(|error| nanocode::http::Error::new(error.to_string()))?;
+            let encoded = body["input"].to_string();
+            let item = if encoded.contains("function_call_output") {
+                json!({
+                    "type": "message",
+                    "id": format!("msg_cross_{call}"),
+                    "role": "assistant",
+                    "content": [{"type": "output_text", "text": "Codex child finished"}]
+                })
+            } else {
+                json!({
+                    "type": "function_call",
+                    "id": format!("fc_cross_{call}"),
+                    "call_id": format!("call_cross_{call}"),
+                    "name": "submit_result",
+                    "arguments": json!({"output": CODEX_OUTPUT}).to_string()
+                })
+            };
+            let events = [
+                json!({"type": "response.created", "response": {"id": format!("resp_cross_{call}")}}),
+                json!({"type": "response.output_item.done", "output_index": 0, "item": item}),
+                json!({
+                    "type": "response.completed",
+                    "response": {
+                        "id": format!("resp_cross_{call}"),
+                        "status": "completed",
+                        "output": [],
+                        "usage": {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2}
+                    }
+                }),
+            ];
+            let sse = events
+                .iter()
+                .map(|event| {
+                    format!(
+                        "event: {}
+data: {event}
+
+",
+                        event["type"].as_str().unwrap_or_default()
+                    )
+                })
+                .collect::<String>();
+            Ok(nanocode::http::Response::new(
+                nanocode_http::types::StatusCode::OK,
+                event_stream(),
+                Box::pin(nanocode_sync::stream::once(
+                    async move { Ok(sse.into_bytes()) },
+                )),
+            ))
+        })
+    }
+}
+
+async fn run_facts_only_cross_family(
+    wire: Arc<CrossFamilyWire>,
+    media: &Media,
+) -> Result<(), String> {
+    let (_store, facts) = media.open(Store::GateLog).await?;
+    let facts = facts.ok_or("gatelog store returned no facts")?;
+    let codex = nanocode::OpenAi::builder(nanocode::codex::OpenAiAuth::api_key("sk-sim"))
+        .api_base_url("http://model.sim")
+        .transport(nanocode::codex::transport::ResponsesTransport::Https)
+        .http_layer(CodexChildModel(Arc::clone(&wire)))
+        .build()
+        .map_err(|error| error.to_string())?;
+    let tools = Tools::builder()
+        .without_defaults()
+        .build()
+        .map_err(|error| error.to_string())?;
+    let runtime = Nanocode::builder()
+        .tools(tools)
+        .runner_management(false)
+        .thinking(Thinking::Low)
+        .workspace(std::env::temp_dir())
+        .gates(Arc::clone(&facts))
+        .openai(
+            nanocode::CodexHarness::new(codex)
+                .headless(true)
+                .direct_tools_for(|_| true),
+        )
+        .google(harness(
+            Arc::new(CrossFamilyParent(Arc::clone(&wire))),
+            false,
+        ))
+        .for_backend::<Gemini>()
+        .model(MODEL)
+        .build()
+        .map_err(|error| format!("facts-only cross-family runtime: {error}"))?;
+    runtime
+        .subagents()
+        .ok_or("facts-only cross-family runtime lacked subagents")?
+        .keep_facts(
+            FACTS_PARENT_SESSION,
+            nanocode_subagents::facts::Host {
+                logs: Arc::clone(&facts) as Arc<dyn nanocode_durability_core::FactLogs>,
+                calls: nanocode::gates::gate_children(&facts).calls,
+                probe: None,
+            },
+        );
+    let (parent, _events) = runtime
+        .spawn()
+        .session_id(FACTS_PARENT_SESSION)
+        .build()
+        .await
+        .map_err(|error| format!("facts-only cross-family parent: {error}"))?;
+    let result = parent
+        .prompt(PromptRequest::new("Delegate to a Codex child").request_id(FACTS_TURN))
+        .await
+        .map_err(|error| format!("facts-only cross-family admit: {error}"))?
+        .result()
+        .await
+        .map_err(|error| format!("facts-only cross-family turn: {error}"))?;
+    if result.final_message != CODEX_OUTPUT {
+        return Err(result.final_message);
+    }
+    if wire.codex_calls.load(Ordering::Acquire) == 0 {
+        return Err("the routed Codex child did not complete its turn".to_owned());
+    }
+    Ok(())
+}
+
 pub(super) fn simulate(seed: u64) -> (u64, Vec<String>) {
     let clock = Clock::new();
     crate::host::enter(seed, &clock);
@@ -296,5 +486,22 @@ pub(super) fn simulate(seed: u64) -> (u64, Vec<String>) {
         (Ended::Finished, Some(Err(error))) => wrong.push(error),
         (ended, _) => wrong.push(format!("delegation ended {ended:?} without a result")),
     }
-    (wire.calls.load(Ordering::Acquire), wrong)
+    let cross = Arc::new(CrossFamilyWire::default());
+    let (ended, result) = epoch(
+        seed,
+        &clock,
+        "antigravity facts-only cross-family delegation",
+        run_facts_only_cross_family(Arc::clone(&cross), &media),
+    );
+    match (ended, result) {
+        (Ended::Finished, Some(Ok(()))) => {}
+        (Ended::Finished, Some(Err(error))) => wrong.push(error),
+        (ended, _) => wrong.push(format!(
+            "facts-only cross-family delegation ended {ended:?} without a result"
+        )),
+    }
+    let calls = wire.calls.load(Ordering::Acquire)
+        + cross.calls.load(Ordering::Acquire)
+        + cross.codex_calls.load(Ordering::Acquire);
+    (calls, wrong)
 }

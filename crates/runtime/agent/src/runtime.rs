@@ -2155,7 +2155,14 @@ struct AgentSpec {
 }
 
 impl AgentSpec {
-    fn routed(request: HarnessRequest) -> Self {
+    fn routed(mut request: HarnessRequest) -> Self {
+        let session_id =
+            if crate::router::sim::mutated(crate::router::sim::Mutation::RoutedSessionIdDropped) {
+                request.options.session_id = None;
+                None
+            } else {
+                request.options.session_id.clone()
+            };
         Self {
             model: request.model,
             thinking: request.thinking,
@@ -2168,7 +2175,7 @@ impl AgentSpec {
             checkpoint: request.checkpoint,
 
             durable_state: request.durable_state,
-            session_id: None,
+            session_id,
         }
     }
 }

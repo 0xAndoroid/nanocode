@@ -128,10 +128,11 @@ pub enum AntigravityMutation {
     RetryHintKept,
     ModelRetriesKeepsStale,
     NeonAliasUnresolved,
+    RoutedSessionIdDropped,
 }
 
 impl AntigravityMutation {
-    const ALL: [Self; 59] = [
+    const ALL: [Self; 60] = [
         Self::None,
         Self::MovedForgetsResults,
         Self::ReplayReruns,
@@ -191,6 +192,7 @@ impl AntigravityMutation {
         Self::RetryHintKept,
         Self::ModelRetriesKeepsStale,
         Self::NeonAliasUnresolved,
+        Self::RoutedSessionIdDropped,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -260,6 +262,7 @@ impl AntigravityMutation {
             Self::RetryHintKept => "antigravity_retry_hint_kept",
             Self::ModelRetriesKeepsStale => "antigravity_model_retries_keeps_stale",
             Self::NeonAliasUnresolved => "antigravity_neon_alias_unresolved",
+            Self::RoutedSessionIdDropped => "antigravity_routed_session_id_dropped",
         }
     }
 
@@ -307,7 +310,8 @@ impl AntigravityMutation {
             Self::CompactionOverflowNotRecovered => Production::CompactionOverflowNotRecovered,
             Self::CodeModeReminded => Production::CodeModeReminded,
             Self::CancelAdmissionSkipsAttempt => Production::CancelAdmissionSkipsAttempt,
-            Self::NeonAliasUnresolved
+            Self::RoutedSessionIdDropped
+            | Self::NeonAliasUnresolved
             | Self::RetryHintKept
             | Self::ModelRetriesKeepsStale
             | Self::Gemini4OffersNone
@@ -324,6 +328,13 @@ impl AntigravityMutation {
             | Self::EnvironmentDropped
             | Self::RedispatchOnResume
             | Self::RecoverSkipped => Production::None,
+        }
+    }
+
+    const fn router(self) -> nanocode::router_sim::Mutation {
+        match self {
+            Self::RoutedSessionIdDropped => nanocode::router_sim::Mutation::RoutedSessionIdDropped,
+            _ => nanocode::router_sim::Mutation::None,
         }
     }
 
@@ -416,7 +427,8 @@ impl AntigravityMutation {
             | Self::CancelAdmissionSkipsAttempt
             | Self::RetryHintKept
             | Self::ModelRetriesKeepsStale
-            | Self::NeonAliasUnresolved => Types::None,
+            | Self::NeonAliasUnresolved
+            | Self::RoutedSessionIdDropped => Types::None,
         }
     }
 
@@ -1413,6 +1425,7 @@ fn simulate(seed: u64, mutation: AntigravityMutation) -> Outcome {
     nanocode_types_core::sim::mutate(mutation.types_core());
     nanocode_backend_antigravity_tools::sim::mutate(mutation.tools());
     nanocode_gates::sim::mutate(mutation.gates());
+    nanocode::router_sim::mutate(mutation.router());
     let mut rng = Rng::derive(seed, "antigravity_durable cases");
     let mut stats = AntigravityStats {
         seeds: 1,
@@ -1465,8 +1478,8 @@ fn simulate(seed: u64, mutation: AntigravityMutation) -> Outcome {
         }
     }
     let (calls, errors) = delegation::simulate(seed);
-    stats.cases += 1;
-    stats.epochs += 1;
+    stats.cases += 2;
+    stats.epochs += 2;
     stats.model_calls += calls;
     digest = fnv(digest, &calls.to_le_bytes());
     wrong.extend(errors);
@@ -1477,8 +1490,8 @@ fn simulate(seed: u64, mutation: AntigravityMutation) -> Outcome {
     digest = fnv(digest, &calls.to_le_bytes());
     wrong.extend(errors);
     let (calls, errors) = workspace::simulate(seed);
-    stats.cases += 1;
-    stats.epochs += 1;
+    stats.cases += 3;
+    stats.epochs += 3;
     stats.model_calls += calls;
     digest = fnv(digest, &calls.to_le_bytes());
     wrong.extend(errors);
