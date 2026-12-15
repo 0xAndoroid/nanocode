@@ -14,6 +14,7 @@ use super::{
 };
 use nanocode_digest::Sha256;
 use nanocode_executor::TcpListener;
+use nanocode_home::claim::RefreshLock;
 use nanocode_io::{AsyncReadExt, AsyncWriteExt};
 use nanocode_platform::{Duration, timeout};
 use nanocode_sync::{SingleFlight, Swap};
@@ -797,14 +798,42 @@ impl ManagedAuthInner {
         rejected_revision: u64,
         min_ttl_secs: Option<u64>,
     ) -> Result<(), OpenAiAuthError> {
+        let storage_error = |source| {
+            auth_store_error(&ChatGptAuthError::Storage {
+                path: self.auth_file.clone(),
+                source,
+            })
+        };
+        if let Some(minimum) = min_ttl_secs {
+            let lock = RefreshLock::acquire(self.auth_file.clone())
+                .await
+                .map_err(storage_error)?;
+            self.reload_if_changed(self.read_stored().await?)?;
+            let attempted = self.state();
+            let now = unix_now();
+            if lock.shared()
+                || attempted
+                    .credentials
+                    .expires_at
+                    .is_some_and(|expiry| expiry > now && expiry.abs_diff(now) >= minimum)
+            {
+                return Ok(());
+            }
+            let result = self.refresh(&attempted).await.and_then(|committed| {
+                if committed {
+                    Ok(())
+                } else {
+                    Err(OpenAiAuthError::Refresh(
+                        "login changed during refresh".into(),
+                    ))
+                }
+            });
+            lock.finish(result.is_ok()).await.map_err(storage_error)?;
+            return result;
+        }
         let _lock = nanocode_home::claim::refresh_lock(self.auth_file.clone())
             .await
-            .map_err(|source| {
-                auth_store_error(&ChatGptAuthError::Storage {
-                    path: self.auth_file.clone(),
-                    source,
-                })
-            })?;
+            .map_err(storage_error)?;
         if self.state().snapshot.revision() != rejected_revision
             || self.reload_if_changed(self.read_stored().await?)?
         {
@@ -812,18 +841,10 @@ impl ManagedAuthInner {
         }
         let attempted = self.state();
         attempted.checked_snapshot()?;
-        if let Some(min_ttl_secs) = min_ttl_secs
-            && let Some(expiry) = attempted.credentials.expires_at
-        {
-            let now = unix_now();
-            if expiry > now && expiry.abs_diff(now) >= min_ttl_secs {
-                return Ok(());
-            }
-        }
-        self.refresh(&attempted).await
+        self.refresh(&attempted).await.map(drop)
     }
 
-    async fn refresh(&self, attempted: &ManagedState) -> Result<(), OpenAiAuthError> {
+    async fn refresh(&self, attempted: &ManagedState) -> Result<bool, OpenAiAuthError> {
         let refresh_token = attempted.credentials.refresh_token.clone();
         let response = self
             .client
@@ -857,19 +878,19 @@ impl ManagedAuthInner {
                 Arc::from(code.unwrap_or_else(|| format!("token endpoint returned HTTP {status}")));
             if permanent {
                 if self.reload_if_changed(self.read_stored().await?)? {
-                    return Ok(());
+                    return Ok(false);
                 }
                 if self.record_permanent_failure_if_unchanged(attempted, Arc::clone(&detail))? {
                     return Err(OpenAiAuthError::LoginRequired(detail));
                 }
-                return Ok(());
+                return Ok(false);
             }
             return Err(OpenAiAuthError::Refresh(detail));
         }
         let refreshed: RefreshResponse = serde_json::from_slice(&body)
             .map_err(|error| OpenAiAuthError::Refresh(Arc::from(error.to_string())))?;
         if self.reload_if_changed(self.read_stored().await?)? {
-            return Ok(());
+            return Ok(false);
         }
         let current = self.state();
         let next = refreshed_credentials(&current.credentials, refreshed)?;
@@ -880,7 +901,7 @@ impl ManagedAuthInner {
         &self,
         current: &ManagedState,
         next: StoredCredentials,
-    ) -> Result<(), OpenAiAuthError> {
+    ) -> Result<bool, OpenAiAuthError> {
         let (saved, expected) = (next.clone(), current.auth_record.clone());
         let committed = run_blocking(self.auth_file.clone(), move |path| {
             let _lock = lock_auth_file(path)?;
@@ -893,10 +914,10 @@ impl ManagedAuthInner {
         .await
         .map_err(|error| auth_store_error(&error))?;
         match committed {
-            Commit::Changed(stored) => self.reload_if_changed(stored).map(drop),
+            Commit::Changed(stored) => self.reload_if_changed(stored).map(|_| false),
             Commit::Written(auth_record) => {
                 self.replace_state(current.next(next, auth_record));
-                Ok(())
+                Ok(true)
             }
         }
     }

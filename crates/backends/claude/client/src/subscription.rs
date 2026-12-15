@@ -237,6 +237,13 @@ struct Inner {
 }
 redacted_debug!(ClaudeSubscription);
 
+pub(crate) enum TokenResolution {
+    Client,
+    #[cfg(not(target_family = "wasm"))]
+    Export(u64),
+    Refresh,
+}
+
 #[derive(Serialize, Deserialize)]
 struct Envelope {
     version: u8,
@@ -452,7 +459,8 @@ impl ClaudeSubscription {
         let (revision, state) = self.load().await?;
         match state {
             State::Validating { token, prior } => {
-                self.resume_validation(revision, token, prior).await?;
+                self.resume_validation(revision, token, prior, &mut TokenResolution::Client)
+                    .await?;
             }
             State::Pending {
                 verifier,
@@ -803,8 +811,10 @@ impl ClaudeSubscription {
         revision: u64,
         token: Token,
         prior: Option<Identity>,
+        resolution: &mut TokenResolution,
     ) -> Result<()> {
         if token.expires_at.saturating_sub(now()) <= self.inner.config.refresh_margin_millis {
+            *resolution = TokenResolution::Refresh;
             self.refresh_token(revision, token, prior).await
         } else {
             self.validate_profile(revision, token, prior).await
@@ -852,8 +862,9 @@ impl ClaudeSubscription {
         self.inner
             .resolving
             .run(|| async move {
-                let margin = subscription.inner.config.refresh_margin_millis;
-                let (access, _) = subscription.resolve_token(margin, None).await?;
+                let (access, _) = subscription
+                    .resolve_token(&mut TokenResolution::Client)
+                    .await?;
                 token_headers(&access)
             })
             .await
@@ -869,31 +880,35 @@ impl ClaudeSubscription {
 
     pub(crate) async fn resolve_token(
         &self,
-        mut margin_ms: u64,
-        export_revision: Option<u64>,
+        resolution: &mut TokenResolution,
     ) -> Result<(String, u64)> {
         for _ in 0..RETRIES {
             let (revision, state) = self.load().await?;
             match state {
                 State::Ready { token, identity } => {
                     let remaining = token.expires_at.saturating_sub(now());
-                    let fresh = match export_revision {
-                        Some(observed) => {
-                            remaining > 0 && (revision != observed || remaining >= margin_ms)
+                    let fresh = match *resolution {
+                        TokenResolution::Client => {
+                            remaining > self.inner.config.refresh_margin_millis
                         }
-                        None => remaining > margin_ms,
+                        #[cfg(not(target_family = "wasm"))]
+                        TokenResolution::Export(minimum) => remaining >= minimum,
+                        TokenResolution::Refresh => true,
                     };
-                    if fresh {
+                    if remaining > 0 && fresh {
                         return Ok((token.access, token.expires_at));
                     }
                     match self.refresh_token(revision, token, Some(identity)).await {
                         Err(ClaudeSubscriptionError::Conflict) => continue,
-                        result => result?,
+                        result => {
+                            *resolution = TokenResolution::Refresh;
+                            result?;
+                        }
                     }
-                    margin_ms = 0;
                 }
                 State::Validating { token, prior } => {
-                    self.resume_validation(revision, token, prior).await?;
+                    self.resume_validation(revision, token, prior, resolution)
+                        .await?;
                 }
                 State::Exchanging => return Err(ClaudeSubscriptionError::ExchangeUncertain),
                 State::AccountOnHold => return Err(ClaudeSubscriptionError::AccountOnHold),

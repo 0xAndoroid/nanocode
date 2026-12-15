@@ -322,7 +322,7 @@ impl SubscriptionAuth {
         if let TokenState::Injected(snapshot) = &*self.inner.state.get() {
             return snapshot();
         }
-        let (token, _) = self.inner.flight.run(|| self.resolve(None)).await?;
+        let (token, _) = self.inner.flight.run(|| self.resolve()).await?;
         Ok((token, self.project().to_owned()))
     }
 
@@ -330,12 +330,12 @@ impl SubscriptionAuth {
         self.snapshot().await.map(|(token, _)| token)
     }
 
-    async fn resolve(&self, export_min_ttl: Option<u64>) -> Result<(String, u64), String> {
+    async fn resolve(&self) -> Result<(String, u64), String> {
         let credentials = match self.inner.state.read(Clone::clone) {
             TokenState::Injected(_) => return Err("cannot refresh an injected token".into()),
             TokenState::Ready(credentials) => {
                 credentials.validate()?;
-                if export_min_ttl.is_none() && credentials.remaining() > REFRESH_MARGIN_SECONDS {
+                if credentials.remaining() > REFRESH_MARGIN_SECONDS {
                     return Ok((credentials.access_token, credentials.expires_at));
                 }
                 credentials
@@ -362,12 +362,6 @@ impl SubscriptionAuth {
         } else {
             None
         };
-        if let Some(min_ttl_secs) = export_min_ttl {
-            let remaining = credentials.remaining();
-            if remaining > 0 && remaining >= min_ttl_secs {
-                return Ok((credentials.access_token, credentials.expires_at));
-            }
-        }
         self.refresh(credentials).await
     }
 
