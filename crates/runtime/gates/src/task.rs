@@ -150,6 +150,29 @@ impl GateTask {
         owned!(self, |session| session.ack().await)
     }
 
+    pub(crate) async fn ack_input(
+        &self,
+        extract: Arc<dyn Extract>,
+        tools: Arc<dyn Tools>,
+        keys: Arc<AtomMap<String, Key>>,
+        rejected: Arc<nanocode_sync::Atom<Option<String>>>,
+    ) -> Result<(), GatesError> {
+        owned!(self, |session| {
+            let result = async {
+                session.drain(&*extract, &*tools, &keys).await?;
+                session.ack().await.map(drop)
+            }
+            .await;
+            if result.is_err() {
+                if !session.facts.turn.is_empty() {
+                    rejected.set(Some(session.facts.turn.clone()));
+                }
+                session.rollback_input(&*extract, &*tools, &keys).await?;
+            }
+            result
+        })
+    }
+
     pub async fn claim(&self) -> Result<(), GatesError> {
         owned!(self, |session| session.claim().await)
     }

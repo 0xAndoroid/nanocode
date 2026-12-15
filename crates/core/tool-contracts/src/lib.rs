@@ -90,23 +90,40 @@ pub struct ToolContext<'a> {
     cell_gate: Option<&'a Arc<dyn CellGate>>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct CellGuard {
+    pub calls_per_tool: u64,
+    pub refused_before_stop: usize,
+    pub failing_streak: usize,
+    pub failing_stall: Duration,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ToolSettings {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub lenient_patches: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min_wait_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nested_call_limit: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cell_guard: Option<CellGuard>,
 }
 
 impl ToolSettings {
     pub const DEFAULT: Self = Self {
         lenient_patches: false,
         min_wait_ms: None,
+        nested_call_limit: None,
+        cell_guard: None,
     };
 
     #[must_use]
     pub const fn is_default(&self) -> bool {
-        !self.lenient_patches && self.min_wait_ms.is_none()
+        !self.lenient_patches
+            && self.min_wait_ms.is_none()
+            && self.nested_call_limit.is_none()
+            && self.cell_guard.is_none()
     }
 }
 

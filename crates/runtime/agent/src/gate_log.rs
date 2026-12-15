@@ -2,14 +2,15 @@ use std::collections::HashMap;
 use std::ops::ControlFlow;
 use std::sync::Arc;
 
+use crate::durability::facts::{
+    Decision, EffectResult as FactEffectResult, Fact, FactLog, Input, InputKind,
+    Intent as FactIntent, IntentTarget, Marker, ModelOut, Outcome as FactOutcome, StoredFact,
+    TurnStatus, Value,
+};
+use nanocode_agent_core::backend::{BackendFuture, DurableTurns, TurnAdmission, TurnEnding};
 use nanocode_agent_core::{
     ClaudeModel, ClaudeTokens, EstimatedUsdCost, GeminiTokens, Model, NanocodeError, ReportedCost,
     ServiceTier, UsdAmount, estimate_gemini_cost, estimate_tokens,
-};
-use nanocode_agent_core::backend::{BackendFuture, DurableTurns, TurnAdmission, TurnEnding};
-use crate::durability::facts::{
-    Decision, EffectResult as FactEffectResult, Fact, FactLog, Input, InputKind, Intent as FactIntent,
-    IntentTarget, Marker, ModelOut, Outcome as FactOutcome, StoredFact, TurnStatus, Value,
 };
 use nanocode_gatelog::Block;
 #[cfg(not(nanocode_gates_only))]
@@ -34,8 +35,6 @@ use crate::{
     },
     turn_log::{EventLog, Guarded, Logged, Recording, TurnLog},
 };
-
-
 
 use nanocode_sync::Slot;
 
@@ -63,7 +62,13 @@ impl TurnFacts for GateFactBridge {
 
     fn seen(&self, id: [u8; 16]) -> HostFuture<'_, Result<bool, StoreError>> {
         Box::pin(async move {
-            self.0.task().await.map_err(refused)?.seen(id).await.map_err(|e| StoreError::NotCommitted(e.to_string()))
+            self.0
+                .task()
+                .await
+                .map_err(refused)?
+                .seen(id)
+                .await
+                .map_err(|e| StoreError::NotCommitted(e.to_string()))
         })
     }
 
@@ -105,7 +110,9 @@ impl SyncTurnFacts {
 impl TurnFacts for SyncTurnFacts {
     fn put<'a>(&'a self, fact: StoredFact) -> HostFuture<'a, Result<u64, StoreError>> {
         let seq = self.seq.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        let mut held = self.facts.read(Clone::clone); held.push(fact); self.facts.set(held);
+        let mut held = self.facts.read(Clone::clone);
+        held.push(fact);
+        self.facts.set(held);
         Box::pin(async move { Ok(seq) })
     }
 
@@ -308,8 +315,6 @@ fn close(record: &mut TurnRecord, state: TurnState, body: Box<RawValue>, seq: u6
     logged(seq, Some(&record.request_id), now(), body)
 }
 
-
-
 fn retire<T>(turns: &mut Vec<T>, window: Option<u64>, terminal: impl Fn(&T) -> bool) {
     let Some(window) = window else {
         return;
@@ -325,19 +330,17 @@ fn retire<T>(turns: &mut Vec<T>, window: Option<u64>, terminal: impl Fn(&T) -> b
 
 fn rebuilt(index: TurnIndex) -> Result<(Vec<TurnRecord>, u64), StoreError> {
     let TurnIndex { turns, seq, steers } = index;
-    let steered = steers
-        .into_iter()
-        .map(|steer| {
-            let prompt: Prompt = serde_json::from_str(steer.prompt.get())
-                .map_err(|error| invalid("decode a steered turn's prompt", &error))?;
-            queued(
-                steer.request_id,
-                prompt,
-                None,
-                raw(&Map::new())?,
-                steer.first_seq,
-            )
-        });
+    let steered = steers.into_iter().map(|steer| {
+        let prompt: Prompt = serde_json::from_str(steer.prompt.get())
+            .map_err(|error| invalid("decode a steered turn's prompt", &error))?;
+        queued(
+            steer.request_id,
+            prompt,
+            None,
+            raw(&Map::new())?,
+            steer.first_seq,
+        )
+    });
     let turns = turns
         .into_iter()
         .map(|held| {
@@ -647,6 +650,24 @@ impl State {
 }
 
 impl GateLog {
+    pub(crate) async fn settle_rejected_input(
+        &self,
+        retry: Option<&str>,
+    ) -> nanocode_agent_core::Result<()> {
+        if let Some(previous) = self.facts.rejected_input()
+            && Some(previous.as_str()) != retry
+        {
+            let fields = Map::from_iter([(
+                "error".to_owned(),
+                Json::String("input was not committed".into()),
+            )]);
+            TurnLog::finish(self, &previous, TurnState::Failed, &fields)
+                .await
+                .map_err(turn_error)?;
+        }
+        Ok(())
+    }
+
     pub async fn open(facts: Arc<GateFactLog>, session_id: &str) -> Result<Self, StoreError> {
         Ok(Self {
             mode: LogMode::Async,
@@ -710,11 +731,13 @@ impl GateLog {
         }
     }
 
-
     /// Create a durable sync GateLog that writes through to the GateFactLog
     /// and rebuilds its turn state from the store on open, so a reopen on
     /// the same store recovers every committed turn.
-    pub async fn new_sync_durable(facts: Arc<GateFactLog>, session_id: &str) -> Result<Self, StoreError> {
+    pub async fn new_sync_durable(
+        facts: Arc<GateFactLog>,
+        session_id: &str,
+    ) -> Result<Self, StoreError> {
         let (turns, seq) = rebuilt(facts.turn_index().await?)?;
         let store: Arc<dyn TurnFacts> = Arc::new(GateFactBridge(Arc::clone(&facts)));
         for turn in turns.iter().filter(|turn| turn.state == TurnState::Running) {
@@ -757,8 +780,7 @@ impl GateLog {
                     seq,
                     edits: HashMap::new(),
                 };
-                Actor::spawn(state)
-                    .map_err(|error| StoreError::NotCommitted(error.to_string()))
+                Actor::spawn(state).map_err(|error| StoreError::NotCommitted(error.to_string()))
             })
             .await
     }
@@ -824,7 +846,9 @@ impl GateLog {
     #[cfg(not(nanocode_gates_only))]
     #[must_use]
     pub fn sink(&self) -> Option<Arc<dyn CellJournalSink>> {
-        self.cells.as_ref().map(|cells| Arc::clone(cells) as Arc<dyn CellJournalSink>)
+        self.cells
+            .as_ref()
+            .map(|cells| Arc::clone(cells) as Arc<dyn CellJournalSink>)
     }
 
     /// CellJournals backed by the gate store, when the session keeps cells.
@@ -834,9 +858,11 @@ impl GateLog {
         self.sink().map(CellJournals::with_sink)
     }
 
-
     async fn with_sync<R>(&self, op: impl FnOnce(&mut State) -> R) -> R {
-        let slot = self.sync_state.as_ref().expect("sync mode has a sync_state");
+        let slot = self
+            .sync_state
+            .as_ref()
+            .expect("sync mode has a sync_state");
         let mut state = slot.take().expect("the sync state is available");
         let result = op(&mut state);
         slot.put(state);
@@ -846,7 +872,10 @@ impl GateLog {
     async fn started_unacked(&self, request_id: &str) -> Result<Option<Started>, StoreError> {
         let id = request_id.to_owned();
         if self.mode == LogMode::Sync {
-            let slot = self.sync_state.as_ref().expect("sync mode has a sync_state");
+            let slot = self
+                .sync_state
+                .as_ref()
+                .expect("sync mode has a sync_state");
             let mut sh = slot.take().expect("the sync state is available");
             let result = sh.started(&id).await;
             slot.put(sh);
@@ -861,7 +890,10 @@ impl GateLog {
 
     pub async fn submit(&self, submission: &Submission) -> Result<Submitted, StoreError> {
         if self.mode == LogMode::Sync {
-            let slot = self.sync_state.as_ref().expect("sync mode has a sync_state");
+            let slot = self
+                .sync_state
+                .as_ref()
+                .expect("sync mode has a sync_state");
             let mut state = slot.take().expect("the sync state is available");
             let submission = submission.clone();
             let result = state.submitted(&submission).await;
@@ -869,7 +901,8 @@ impl GateLog {
             return result;
         }
         let submission = submission.clone();
-        self.state().await?
+        self.state()
+            .await?
             .run(move |state| Box::pin(async move { state.submitted(&submission).await }))
             .await
             .map_err(stopped)?
@@ -877,7 +910,10 @@ impl GateLog {
 
     pub async fn interrupted(&self, request_id: &str, note: &str) -> Result<(), StoreError> {
         if self.mode == LogMode::Sync {
-            let slot = self.sync_state.as_ref().expect("sync mode has a sync_state");
+            let slot = self
+                .sync_state
+                .as_ref()
+                .expect("sync mode has a sync_state");
             let mut state = slot.take().expect("the sync state is available");
             let id = request_id.to_owned();
             let note = note.to_owned();
@@ -887,7 +923,8 @@ impl GateLog {
         }
         let id = request_id.to_owned();
         let note = note.to_owned();
-        self.state().await?
+        self.state()
+            .await?
             .run(move |state| Box::pin(async move { state.interrupted(&id, &note).await }))
             .await
             .map_err(stopped)?
@@ -973,7 +1010,6 @@ impl EventLog for GateLog {
         Box::pin(async { Ok(()) })
     }
 }
-
 
 // ----- Event page derivation from gate entries -----
 // Produces the Stored<SessionEvent> wire shape:
@@ -1380,7 +1416,10 @@ fn estimate_model_out_cost(response: &RawValue, fallback_model: Option<&str>) ->
 
         let model_str = model_str?;
         if let Ok(claude_model) = model_str.parse::<ClaudeModel>() {
-            let input_tokens = usage.get("input_tokens").and_then(Json::as_u64).unwrap_or(0);
+            let input_tokens = usage
+                .get("input_tokens")
+                .and_then(Json::as_u64)
+                .unwrap_or(0);
             let cache_read_input_tokens = usage
                 .get("cache_read_input_tokens")
                 .or_else(|| usage.get("cached_input_tokens"))
@@ -1431,7 +1470,10 @@ fn estimate_model_out_cost(response: &RawValue, fallback_model: Option<&str>) ->
             if matches!(codex_model, Model::Custom(_) | Model::DaybreakBlue) {
                 return None;
             }
-            let raw_input = usage.get("input_tokens").and_then(Json::as_u64).unwrap_or(0);
+            let raw_input = usage
+                .get("input_tokens")
+                .and_then(Json::as_u64)
+                .unwrap_or(0);
             let output_tokens = usage
                 .get("output_tokens")
                 .and_then(Json::as_u64)
@@ -1480,7 +1522,10 @@ fn estimate_model_out_cost(response: &RawValue, fallback_model: Option<&str>) ->
             model_str,
             GeminiTokens {
                 input_tokens: {
-                    let raw_input = usage.get("input_tokens").and_then(Json::as_u64).unwrap_or(0);
+                    let raw_input = usage
+                        .get("input_tokens")
+                        .and_then(Json::as_u64)
+                        .unwrap_or(0);
                     let cached = usage
                         .get("cached_input_tokens")
                         .and_then(Json::as_u64)
@@ -1647,11 +1692,13 @@ fn derive_events(
     let at = now();
     let base = seq.saturating_mul(SUB);
     match fact {
-        Fact::Input(input @ Input {
-            turn,
-            kind: InputKind::Prompt,
-            ..
-        }) => {
+        Fact::Input(
+            input @ Input {
+                turn,
+                kind: InputKind::Prompt,
+                ..
+            },
+        ) => {
             let cursor0 = seq.saturating_mul(SUB);
             let cursor1 = cursor0.saturating_add(1);
             let mut events = Vec::with_capacity(2);
@@ -1705,9 +1752,7 @@ fn derive_events(
             );
             vec![body.map(|body| logged(base, Some(turn), at, body))]
         }
-        Fact::ModelOut(model_out @ ModelOut {
-            turn, response, ..
-        }) => {
+        Fact::ModelOut(model_out @ ModelOut { turn, response, .. }) => {
             let response_json = match response {
                 Value::Inline(v) => v,
                 _ => return Vec::new(),
@@ -1780,7 +1825,12 @@ fn derive_events(
             vec![body.map(|body| logged(base, turn.as_deref(), at, body))]
         }
         Fact::EffectResult(FactEffectResult {
-            call_id, output, duration_ns, status, tool, structured_result,
+            call_id,
+            output,
+            duration_ns,
+            status,
+            tool,
+            structured_result,
         }) => {
             let output_value = match output {
                 Value::Inline(v) => v,
@@ -1811,8 +1861,7 @@ fn derive_events(
                         },
                     );
                     events.push(
-                        call_body
-                            .map(|body| logged(base.saturating_add(offset), turn, at, body)),
+                        call_body.map(|body| logged(base.saturating_add(offset), turn, at, body)),
                     );
                     let result_body = raw(&TextResult {
                         text: nested.output.as_deref(),
@@ -1859,14 +1908,18 @@ fn derive_events(
                     parent_call_id: None,
                 },
             );
-            events.push(
-                body.map(|body| logged(base.saturating_add(offset), turn, at, body)),
-            );
+            events.push(body.map(|body| logged(base.saturating_add(offset), turn, at, body)));
             events
         }
         Fact::Marker(Marker::Status {
             turn,
-            status: TurnStatus::Finished { last, outcome, result, cost_usd },
+            status:
+                TurnStatus::Finished {
+                    last,
+                    outcome,
+                    result,
+                    cost_usd,
+                },
         }) => {
             let status_str = match outcome {
                 FactOutcome::Completed => "completed",
@@ -1890,7 +1943,10 @@ fn derive_events(
             vec![body.map(|body| logged(event_cursor, Some(turn), at, body))]
         }
         Fact::Marker(Marker::ContextNotice {
-            turn, role, text, after_model_call_index,
+            turn,
+            role,
+            text,
+            after_model_call_index,
         }) => {
             let mapped_after = after_model_call_index.map(|index| {
                 if paging.answering.as_deref() == Some(turn.as_str()) {
@@ -1906,14 +1962,20 @@ fn derive_events(
             let body = event_body(
                 "context.notice",
                 &ContextNoticePayload {
-                    role, text,
+                    role,
+                    text,
                     after_model_call_index: mapped_after,
                 },
             );
             vec![body.map(|body| logged(base, Some(turn), at, body))]
         }
         Fact::Marker(Marker::RunConfig {
-            turn, model, orchestration, transport, effort, websocket_url,
+            turn,
+            model,
+            orchestration,
+            transport,
+            effort,
+            websocket_url,
         }) => {
             let body = event_body(
                 "run.started",
@@ -1991,11 +2053,18 @@ impl GateLog {
         let wanted = request_id.to_owned();
         let found = self
             .facts
-            .visit_from(0, Some(request_id), Archived::default(), move |held, _, fact| {
-                held.visited(&wanted, fact)
-            })
+            .visit_from(
+                0,
+                Some(request_id),
+                Archived::default(),
+                move |held, _, fact| held.visited(&wanted, fact),
+            )
             .await?;
-        if found.prompt.as_ref().is_some_and(|prompt| prompt.first.is_none()) {
+        if found
+            .prompt
+            .as_ref()
+            .is_some_and(|prompt| prompt.first.is_none())
+        {
             let wanted = request_id.to_owned();
             let index = self
                 .facts
@@ -2079,7 +2148,12 @@ impl Archived {
                 if turn == wanted && self.prompt.is_some() =>
             {
                 match status {
-                    TurnStatus::Finished { outcome, last, result, .. } => {
+                    TurnStatus::Finished {
+                        outcome,
+                        last,
+                        result,
+                        ..
+                    } => {
                         self.state = Some(state_of(outcome));
                         self.note = None;
                         self.last = Some(*last);
@@ -2290,8 +2364,7 @@ impl Paging {
 
     fn estimated_cost(&self, turn: &str) -> Option<f64> {
         let cost = self.costs.get(turn)?;
-        (cost.calls > 0 && !cost.unpriced)
-            .then(|| UsdAmount::from_nano_usd(cost.nano_usd).as_f64())
+        (cost.calls > 0 && !cost.unpriced).then(|| UsdAmount::from_nano_usd(cost.nano_usd).as_f64())
     }
 
     fn settle(&mut self, fact: &StoredFact) {
@@ -2347,9 +2420,11 @@ impl TurnLog for GateLog {
         let id = request_id.to_owned();
         Box::pin(async move {
             if self.mode == LogMode::Sync {
-                return self.with_sync(|state| {
-                    Ok(state.position(&id).map(|index| state.turns[index].clone()))
-                }).await;
+                return self
+                    .with_sync(|state| {
+                        Ok(state.position(&id).map(|index| state.turns[index].clone()))
+                    })
+                    .await;
             }
             let held = self
                 .state()
@@ -2375,11 +2450,19 @@ impl TurnLog for GateLog {
     fn pending(&self) -> Logged<'_, Vec<TurnRecord>> {
         Box::pin(async move {
             if self.mode == LogMode::Sync {
-                return self.with_sync(|state| {
-                    Ok(state.turns.iter().filter(|r| !r.state.is_terminal()).cloned().collect())
-                }).await;
+                return self
+                    .with_sync(|state| {
+                        Ok(state
+                            .turns
+                            .iter()
+                            .filter(|r| !r.state.is_terminal())
+                            .cloned()
+                            .collect())
+                    })
+                    .await;
             }
-            self.state().await?
+            self.state()
+                .await?
                 .run(|state| {
                     Box::pin(async move {
                         state
@@ -2430,13 +2513,17 @@ impl TurnLog for GateLog {
         let fields = fields.clone();
         Box::pin(async move {
             if self.mode == LogMode::Sync {
-                let slot = self.sync_state.as_ref().expect("sync mode has a sync_state");
+                let slot = self
+                    .sync_state
+                    .as_ref()
+                    .expect("sync mode has a sync_state");
                 let mut sh = slot.take().expect("the sync state is available");
                 let result = sh.finished(&id, state, &fields).await;
                 slot.put(sh);
                 return result;
             }
-            self.state().await?
+            self.state()
+                .await?
                 .run(move |held| Box::pin(async move { held.finished(&id, state, &fields).await }))
                 .await
                 .map_err(stopped)?
@@ -2452,13 +2539,17 @@ impl TurnLog for GateLog {
         let fields = fields.clone();
         Box::pin(async move {
             if self.mode == LogMode::Sync {
-                let slot = self.sync_state.as_ref().expect("sync mode has a sync_state");
+                let slot = self
+                    .sync_state
+                    .as_ref()
+                    .expect("sync mode has a sync_state");
                 let mut sh = slot.take().expect("the sync state is available");
                 let result = sh.cancelled(&id, &fields).await;
                 slot.put(sh);
                 return result;
             }
-            self.state().await?
+            self.state()
+                .await?
                 .run(move |state| Box::pin(async move { state.cancelled(&id, &fields).await }))
                 .await
                 .map_err(stopped)?
@@ -2498,13 +2589,17 @@ impl TurnLog for GateLog {
         let digest = digest.to_owned();
         Box::pin(async move {
             if self.mode == LogMode::Sync {
-                let slot = self.sync_state.as_ref().expect("sync mode has a sync_state");
+                let slot = self
+                    .sync_state
+                    .as_ref()
+                    .expect("sync mode has a sync_state");
                 let mut sh = slot.take().expect("the sync state is available");
                 let result = sh.withdrawn(&id, &digest).await;
                 slot.put(sh);
                 return result;
             }
-            self.state().await?
+            self.state()
+                .await?
                 .run(move |state| Box::pin(async move { state.withdrawn(&id, &digest).await }))
                 .await
                 .map_err(stopped)?
@@ -2583,6 +2678,7 @@ async fn admitted(
     prompt: Prompt,
     start: bool,
 ) -> nanocode_agent_core::Result<TurnAdmission> {
+    log.settle_rejected_input(Some(&request_id)).await?;
     let submission = Submission {
         request_id,
         prompt,
@@ -2665,7 +2761,10 @@ impl DurableTurns for GateTurns {
         let log = Arc::clone(&self.log);
         Box::pin(async move {
             let (state, fields) = match ending {
-                TurnEnding::Completed { final_message, usage } => {
+                TurnEnding::Completed {
+                    final_message,
+                    usage,
+                } => {
                     let mut fields = Map::new();
                     fields.insert("final_message".to_owned(), Json::String(final_message));
                     if let Some(usage) = usage {
@@ -2703,8 +2802,6 @@ impl DurableTurns for GateTurns {
     }
 }
 
-
-
 fn finished_error(result: &RawValue) -> Option<String> {
     #[derive(Deserialize)]
     struct ErrorField {
@@ -2717,17 +2814,14 @@ fn finished_error(result: &RawValue) -> Option<String> {
 }
 
 fn finished_cost_usd(fields: &Map<String, Json>) -> Option<f64> {
-    fields
-        .get("cost_usd")
-        .and_then(Json::as_f64)
-        .or_else(|| {
-            fields
-                .get("ok")
-                .and_then(|ok| ok.get("usage"))
-                .and_then(|usage| usage.get("estimated_cost"))
-                .and_then(|cost| cost.get("usd"))
-                .and_then(|usd| usd.as_f64().or_else(|| usd.as_str()?.parse::<f64>().ok()))
-        })
+    fields.get("cost_usd").and_then(Json::as_f64).or_else(|| {
+        fields
+            .get("ok")
+            .and_then(|ok| ok.get("usage"))
+            .and_then(|usage| usage.get("estimated_cost"))
+            .and_then(|cost| cost.get("usd"))
+            .and_then(|usd| usd.as_f64().or_else(|| usd.as_str()?.parse::<f64>().ok()))
+    })
 }
 
 #[cfg(test)]

@@ -3,7 +3,9 @@ use crate::types::{
     CacheRetention, PiContent, PiMessage, PiModelResponse, PiToolCall, ProviderKind,
 };
 use nanocode_agent_core::Thinking;
-use nanocode_durability::facts::{Decision, DurableFold, Fact, FoldError, Seen};
+use nanocode_durability::facts::{
+    Decision, DurableFold, Fact, FoldError, Marker, Outcome, Seen, TurnStatus,
+};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PiPinnedTemplate {
@@ -58,16 +60,38 @@ pub enum PiDecision {
     },
 }
 
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ForkBoundary {
+    Prefix(usize),
+    BeforeCompaction(Vec<PiMessage>),
+}
+
+impl ForkBoundary {
+    pub(crate) fn history<'a>(&'a self, messages: &'a [PiMessage]) -> Option<&'a [PiMessage]> {
+        match self {
+            Self::Prefix(len) => messages.get(..*len),
+            Self::BeforeCompaction(history) => Some(history),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct PiCompacted {
     pub messages: Vec<PiMessage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) completed: Option<ForkBoundary>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct PiFold {
     pub messages: Vec<PiMessage>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) completed: Option<ForkBoundary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_turn: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    awaiting_outcome: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub answered_calls: BTreeSet<String>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
@@ -184,6 +208,7 @@ impl DurableFold for PiFold {
                 self.answered_calls.clear();
                 self.intended_calls.clear();
                 if let Ok(payload) = serde_json::from_value::<PiCheckpointPayload>(value) {
+                    self.completed = payload.completed;
                     self.template = payload.template;
                     self.cache_one_hour = payload.cache_one_hour;
                     self.cache_retention = payload
@@ -226,6 +251,7 @@ impl DurableFold for PiFold {
                 }
                 PiDecision::Compacted { messages } => {
                     self.messages.clone_from(messages);
+                    self.completed = Some(ForkBoundary::Prefix(messages.len()));
                     self.last_input_tokens = 0;
                     self.last_est_tokens = 0;
                 }
@@ -238,7 +264,8 @@ impl DurableFold for PiFold {
                     }
                     self.compacting = Some(active_turn.clone());
                 }
-                PiDecision::TurnFinished { .. } => {
+                PiDecision::TurnFinished { request_id } => {
+                    self.awaiting_outcome = Some(request_id.clone());
                     self.active_turn = None;
                     self.answered_calls.clear();
                     self.intended_calls.clear();
@@ -268,6 +295,7 @@ impl DurableFold for PiFold {
                             }
                         })?;
                     self.messages = compacted.messages;
+                    self.completed = compacted.completed;
                     self.active_turn = active_turn;
                     self.answered_calls.clear();
                     self.intended_calls.clear();
@@ -357,6 +385,20 @@ impl DurableFold for PiFold {
                         content,
                         is_error,
                     });
+                }
+            }
+            Fact::Marker(Marker::Status {
+                turn,
+                status: TurnStatus::Finished { outcome, .. },
+            }) => {
+                if self.awaiting_outcome.as_ref() == Some(&turn) {
+                    self.awaiting_outcome = None;
+                    if outcome == Outcome::Completed {
+                        self.completed = Some(ForkBoundary::Prefix(self.messages.len()));
+                    }
+                }
+                if self.active_turn.as_ref() == Some(&turn) {
+                    self.active_turn = None;
                 }
             }
             Fact::Input(_) | Fact::Decision(_) | Fact::Marker(_) => {}

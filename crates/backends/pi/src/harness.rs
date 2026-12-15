@@ -691,7 +691,16 @@ impl RuntimeBackend for PiHarness {
                 } else {
                     (0, 0)
                 };
+            let initial_completed = initial_fold
+                .as_ref()
+                .and_then(|fold| fold.state().completed.clone())
+                .or_else(|| {
+                    checkpoint_payload
+                        .as_ref()
+                        .and_then(|payload| payload.completed.clone())
+                });
             let driver = Driver::new(DriverConfig {
+                initial_completed,
                 session_id,
                 lineage,
                 workspace: workspace.to_path_buf(),

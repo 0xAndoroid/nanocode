@@ -21,6 +21,7 @@ fn rpc_rejects_non_native_auth_idle_controls_and_fork_before_first_turn() {
     let rpc_args = RpcArgs {
         home: Some(home.clone()),
         no_tempo_tools: true,
+        no_subagents: false,
         auth_mode: None,
         account: None,
         pre_tool_hook: None,
@@ -199,6 +200,7 @@ fn build_session_args_wires_claude_1h_default_and_codex_daybreak_and_pi_endpoint
     let rpc_args = RpcArgs {
         home: Some(PathBuf::from("/tmp/h")),
         no_tempo_tools: true,
+        no_subagents: false,
         auth_mode: None,
         account: None,
         pre_tool_hook: Some("/hook.py".to_owned()),
@@ -375,6 +377,7 @@ fn rpc_streams_events_rate_limits_steer_unconsumed_and_cancel() {
     let rpc_args = RpcArgs {
         home: Some(home.clone()),
         no_tempo_tools: true,
+        no_subagents: false,
         auth_mode: None,
         account: None,
         pre_tool_hook: None,
