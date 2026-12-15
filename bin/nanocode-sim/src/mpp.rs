@@ -34,6 +34,8 @@ use crate::{
     rng::{FNV_OFFSET, Rng, fnv},
 };
 
+mod identity;
+
 const RETRIES_MAX: u64 = 4;
 const CHALLENGES_MAX: u64 = 3;
 const AMOUNT_MAX: u64 = 1000;
@@ -87,10 +89,12 @@ pub enum MppMutation {
     SpendBooksQuoted,
     RefreshPicksFirstOffer,
     InvalidReceiptCommits,
+    IdentityNeedsHeader,
+    IdentityTrustsListedOnly,
 }
 
 impl MppMutation {
-    const ALL: [Self; 18] = [
+    const ALL: [Self; 20] = [
         Self::None,
         Self::DropAbandon,
         Self::ReceiptOnRefusal,
@@ -109,6 +113,8 @@ impl MppMutation {
         Self::SpendBooksQuoted,
         Self::RefreshPicksFirstOffer,
         Self::InvalidReceiptCommits,
+        Self::IdentityNeedsHeader,
+        Self::IdentityTrustsListedOnly,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -137,6 +143,8 @@ impl MppMutation {
             Self::SpendBooksQuoted => "spend_books_quoted",
             Self::RefreshPicksFirstOffer => "refresh_picks_first_offer",
             Self::InvalidReceiptCommits => "invalid_receipt_commits",
+            Self::IdentityNeedsHeader => "identity_needs_header",
+            Self::IdentityTrustsListedOnly => "identity_trusts_listed_only",
         }
     }
 
@@ -1394,6 +1402,8 @@ fn simulate(seed: u64, mutation: MppMutation) -> MppOutcome {
         MppMutation::SpendBooksQuoted => StoreMutation::SpendBooksQuoted,
         MppMutation::RefreshPicksFirstOffer => StoreMutation::RefreshPicksFirstOffer,
         MppMutation::InvalidReceiptCommits => StoreMutation::InvalidReceiptCommits,
+        MppMutation::IdentityNeedsHeader => StoreMutation::IdentityNeedsHeader,
+        MppMutation::IdentityTrustsListedOnly => StoreMutation::IdentityTrustsListedOnly,
         _ => StoreMutation::None,
     });
     let script = Script::of(seed);
@@ -1482,6 +1492,7 @@ fn simulate(seed: u64, mutation: MppMutation) -> MppOutcome {
         .and_then(|()| reservations(seed, &clock))
         .and_then(|()| offer_fallback(seed, &clock))
         .and_then(|()| invalid_receipt_on_error(seed, &clock))
+        .and_then(|()| identity::gates(seed, &clock))
         .and_then(|()| deposit_caps(seed))
         .and_then(|()| currency_and_refresh(seed))
         .and_then(|()| spend_ledger_accuracy(seed))

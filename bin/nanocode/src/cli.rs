@@ -617,7 +617,7 @@ const GATEWAY: Group = Group::named(
             .long("identity-issuer")
             .env("NANOCODE_IDENTITY_ISSUER")
             .help(
-                "Identity issuer an MPP service may name when it asks for an email pass, repeatable or comma-separated: the address and code go only to these; https://identity.mpp.tempo.xyz unless set",
+                "Identity issuer an MPP service may name when it asks for an email pass, repeatable or comma-separated: the address and code go only to these and to an issuer on the service's own origin; https://identity.mpp.tempo.xyz unless set",
             ),
         Argument::value("identity_email", "ADDRESS", Parser::Text)
             .long("identity-email")

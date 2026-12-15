@@ -23,6 +23,7 @@ pub(crate) const DEFAULT_ISSUER: &str = "https://identity.mpp.tempo.xyz";
 const EMAIL: &str = "email";
 const OTP_PATH: &str = "/email/otp";
 const VERIFY_PATH: &str = "/email/verify";
+const VERIFICATION_REQUIRED: &str = "email_verification_required";
 const CODE_ATTEMPTS: u32 = 3;
 const CLOCK_TOLERANCE: i64 = 60;
 const REFRESH_MARGIN: i64 = 300;
@@ -266,17 +267,35 @@ impl Identity {
         }
     }
 
-    pub(crate) fn rejected(&self, response: &Response, sent: &Request) -> Option<Rejected> {
+    pub(crate) async fn rejected(
+        &self,
+        response: Response,
+        sent: &Request,
+    ) -> (Response, Option<Rejected>) {
         if response.status() != StatusCode::UNAUTHORIZED
             && response.status() != StatusCode::FORBIDDEN
         {
-            return None;
+            return (response, None);
         }
         if response.url().origin() != sent.url().origin() || !secure(sent.url()) {
-            return None;
+            return (response, None);
         }
-        let groups = requirements(response.headers().get(REQUIRED_HEADER)?.to_str().ok()?);
-        Some(Rejected {
+        let required = response
+            .headers()
+            .get(REQUIRED_HEADER)
+            .map(|value| value.to_str().map(requirements));
+        let (response, groups) = match required {
+            Some(Ok(groups)) => (response, groups),
+            Some(Err(_)) => return (response, None),
+            None if super::sim::mutated(super::sim::Mutation::IdentityNeedsHeader) => {
+                return (response, None);
+            }
+            None => refusal(response).await,
+        };
+        if groups.is_empty() {
+            return (response, None);
+        }
+        let rejected = Rejected {
             audience: sent.url().origin().ascii_serialization(),
             groups,
             sent: sent
@@ -285,7 +304,8 @@ impl Identity {
                 .and_then(|value| value.to_str().ok())
                 .map(tokens)
                 .unwrap_or_default(),
-        })
+        };
+        (response, Some(rejected))
     }
 
     pub(crate) async fn retry(&self, rejected: Rejected) -> Option<HeaderValue> {
@@ -299,7 +319,7 @@ impl Identity {
                 continue;
             };
             let issuer = issuer.trim_end_matches('/');
-            if requirement.kind != EMAIL || !self.issuers.iter().any(|known| known == issuer) {
+            if requirement.kind != EMAIL || !trusts(&self.issuers, issuer, audience) {
                 continue;
             }
             let key = key(audience, issuer, &requirement.kind);
@@ -382,9 +402,16 @@ pub(crate) fn pass_path(directory: &Path, key: &str) -> PathBuf {
     directory.join(format!("{name}.{PASS_EXTENSION}"))
 }
 
+fn trusts(issuers: &[String], issuer: &str, audience: &str) -> bool {
+    issuers.iter().any(|known| known == issuer)
+        || (!super::sim::mutated(super::sim::Mutation::IdentityTrustsListedOnly)
+            && Url::parse(issuer)
+                .is_ok_and(|url| secure(&url) && url.origin().ascii_serialization() == audience))
+}
+
 fn admitted(entry: &Held, owner: &str, issuers: &[String], email: Option<&str>) -> bool {
     entry.claims.kind == EMAIL
-        && issuers.contains(&entry.claims.issuer)
+        && trusts(issuers, &entry.claims.issuer, &entry.claims.audience)
         && email.is_none_or(|email| email == owner)
 }
 
@@ -538,7 +565,8 @@ impl<X: Exchange> Exchange for Proved<'_, X> {
         if paid && response.headers().contains_key(PAYMENT_RECEIPT_HEADER) {
             return Ok(response);
         }
-        let Some(rejected) = identity.rejected(&response, &resend) else {
+        let (response, rejected) = identity.rejected(response, &resend).await;
+        let Some(rejected) = rejected else {
             return Ok(response);
         };
         match identity.retry(rejected).await {
@@ -620,6 +648,49 @@ pub(crate) fn claims(token: &str) -> Option<Claims> {
         issued: payload["iat"].as_i64()?,
         expires: payload["exp"].as_i64()?,
     })
+}
+
+async fn refusal(response: Response) -> (Response, Vec<Vec<Requirement>>) {
+    let (status, headers, url) = (
+        response.status(),
+        response.headers().clone(),
+        response.url().clone(),
+    );
+    let body = response.bytes().await;
+    let groups = body.as_deref().map(named).unwrap_or_default();
+    let response = Response::from_stream(status, headers, url, nanocode_sync::stream::iter([body]));
+    (response, groups)
+}
+
+fn named(body: &[u8]) -> Vec<Vec<Requirement>> {
+    let Ok(body) = serde_json::from_slice::<Value>(body) else {
+        return Vec::new();
+    };
+    if body["error"]["code"].as_str() != Some(VERIFICATION_REQUIRED) {
+        return Vec::new();
+    }
+    let mut group: Vec<Requirement> = Vec::new();
+    for word in body["error"]["message"]
+        .as_str()
+        .unwrap_or_default()
+        .split(|c: char| c.is_whitespace() || "(),".contains(c))
+        .map(|word| word.trim_end_matches(['.', ';', ':']))
+        .filter(|word| secure_text(word))
+    {
+        if !group
+            .iter()
+            .any(|known| known.issuer.as_deref() == Some(word))
+        {
+            group.push(Requirement {
+                kind: EMAIL.to_owned(),
+                issuer: Some(word.to_owned()),
+            });
+        }
+    }
+    match group.is_empty() {
+        true => Vec::new(),
+        false => vec![group],
+    }
 }
 
 pub(crate) fn requirements(value: &str) -> Vec<Vec<Requirement>> {

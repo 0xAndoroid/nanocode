@@ -23,6 +23,8 @@ pub enum Mutation {
     SpendBooksQuoted,
     RefreshPicksFirstOffer,
     InvalidReceiptCommits,
+    IdentityNeedsHeader,
+    IdentityTrustsListedOnly,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);

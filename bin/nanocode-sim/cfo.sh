@@ -131,6 +131,8 @@ default_table='
 1 canary_mpp_spend_books_quoted canary --scenario mpp --mutation spend_books_quoted
 1 canary_mpp_refresh_picks_first_offer canary --scenario mpp --mutation refresh_picks_first_offer
 1 canary_mpp_invalid_receipt_commits canary --scenario mpp --mutation invalid_receipt_commits
+1 canary_mpp_identity_needs_header canary --scenario mpp --mutation identity_needs_header
+1 canary_mpp_identity_trusts_listed_only canary --scenario mpp --mutation identity_trusts_listed_only
 1 canary_sync_skip_notify canary --scenario sync --mutation skip_notify
 1 canary_sync_leak_permit canary --scenario sync --mutation leak_permit
 1 canary_sync_reverse_queue canary --scenario sync --mutation reverse_queue

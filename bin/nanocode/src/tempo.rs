@@ -239,13 +239,28 @@ impl Exchange for NextExchange<'_> {
                 .and_then(nanocode_http::Body::request_body)
                 .unwrap_or_default(),
         };
-        let (status, headers, body, _) = self.next.send(sent).await?.into_parts();
-        self.body = Some(body);
+        let (status, headers, mut body, _) = self.next.send(sent).await?.into_parts();
+        if status != nanocode_http::StatusCode::UNAUTHORIZED
+            && status != nanocode_http::StatusCode::FORBIDDEN
+        {
+            self.body = Some(body);
+            return Ok(nanocode_http::Response::from_stream(
+                status,
+                headers,
+                request.url().clone(),
+                nanocode_sync::stream::empty(),
+            ));
+        }
+        let mut refusal = Vec::new();
+        while let Some(chunk) = nanocode_sync::StreamExt::next(&mut body).await {
+            refusal.extend_from_slice(&chunk?);
+        }
+        self.body = Some(Box::pin(nanocode_sync::stream::iter([Ok(refusal.clone())])));
         Ok(nanocode_http::Response::from_stream(
             status,
             headers,
             request.url().clone(),
-            nanocode_sync::stream::empty(),
+            nanocode_sync::stream::iter([Ok(refusal.into())]),
         ))
     }
 }

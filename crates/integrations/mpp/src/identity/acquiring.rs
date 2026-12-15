@@ -126,8 +126,18 @@ pub(super) fn retry<'a>(owner: &'a Identity, rejected: Rejected) -> Boxed<'a, Op
         } = rejected;
         let mut obtained: Vec<(String, String)> = Vec::new();
         let mut failure = None;
+        let mut untrusted: Vec<String> = Vec::new();
         for group in groups {
             let alternatives = owner.trusted(&group, &audience);
+            if alternatives.is_empty() {
+                untrusted.extend(
+                    group
+                        .into_iter()
+                        .filter(|requirement| requirement.kind == EMAIL)
+                        .filter_map(|requirement| requirement.issuer),
+                );
+                continue;
+            }
             if alternatives
                 .iter()
                 .any(|(key, _)| obtained.iter().any(|(got, _)| got == key))
@@ -161,8 +171,13 @@ pub(super) fn retry<'a>(owner: &'a Identity, rejected: Rejected) -> Boxed<'a, Op
             }
         }
         if obtained.is_empty() {
-            if let Some(error) = failure {
-                owner.notice(format!("email pass for {audience}: {error}"));
+            match (failure, untrusted.first()) {
+                (Some(error), _) => owner.notice(format!("email pass for {audience}: {error}")),
+                (None, Some(issuer)) => owner.notice(format!(
+                    "{audience} asks for an email pass from {}: nanocode sends your address only to an issuer on {audience} or one given with --identity-issuer, so run it with --identity-issuer {issuer} to get one there",
+                    untrusted.join(" or ")
+                )),
+                (None, None) => {}
             }
             return None;
         }
