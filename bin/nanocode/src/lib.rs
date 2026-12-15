@@ -5,6 +5,7 @@ mod app;
 #[cfg(target_os = "linux")]
 mod arguments;
 mod attempts;
+mod auth_mode;
 mod cells;
 mod cli;
 mod commands;
@@ -57,8 +58,8 @@ use nanocode_sync::{FutureExt, StreamExt};
 
 use crate::{
     cli::{
-        Cli, Command, GatewayArgs, HandArgs, HarnessArg, LogArgs, LogCommand, SessionArgs,
-        SessionsArgs,
+        AuthModeArg, Cli, Command, GatewayArgs, HandArgs, HarnessArg, LogArgs, LogCommand,
+        LoginCommand, SessionArgs, SessionsArgs,
     },
     host::{Host, HostConfig, Result},
 };
@@ -95,17 +96,36 @@ fn session_gateway(cli: &Cli) -> Option<GatewayArgs> {
     }
 }
 
-fn cli_home(cli: &Cli) -> Result<PathBuf> {
-    let explicit_home = match &cli.command {
+fn session_auth_mode(cli: &Cli) -> AuthModeArg {
+    match &cli.command {
+        Some(Command::Exec(args)) => args.auth_mode.or(cli.session.auth_mode).unwrap_or_default(),
+        _ => cli.session.auth_mode.unwrap_or_default(),
+    }
+}
+
+fn wants_tempo_model(cli: &Cli) -> bool {
+    let model = match &cli.command {
+        Some(Command::Exec(args)) => args.model.as_deref().or(cli.session.model.as_deref()),
+        _ => cli.session.model.as_deref(),
+    };
+    model.is_some_and(|name| name.trim().starts_with(tempo::Tempo::PREFIX))
+}
+
+fn explicit_home(cli: &Cli) -> Option<&Path> {
+    match &cli.command {
         Some(Command::Exec(args)) => args.home.as_deref(),
         Some(Command::Sessions(args)) => args.home.as_deref(),
         Some(Command::Log(LogArgs {
             command: LogCommand::Dump(args),
         })) => args.home.as_deref(),
+        Some(Command::Login(args)) => args.home.as_deref(),
         _ => None,
     }
-    .or(cli.session.home.as_deref());
-    host::home_dir(explicit_home)
+    .or(cli.session.home.as_deref())
+}
+
+fn cli_home(cli: &Cli) -> Result<PathBuf> {
+    host::home_dir(explicit_home(cli))
 }
 
 fn install_telemetry(
@@ -141,6 +161,7 @@ fn telemetry(
                 | Command::Log(_)
                 | Command::Models
                 | Command::Default { .. }
+                | Command::Login(_)
         )
     ) && !is_cua(cli);
     let output = match (args.log_filter().is_some(), interactive, local_files) {
@@ -157,7 +178,7 @@ fn telemetry(
             output,
             if matches!(
                 cli.command,
-                Some(Command::Hand(_) | Command::Sessions(_) | Command::Log(_))
+                Some(Command::Hand(_) | Command::Sessions(_) | Command::Log(_) | Command::Login(_))
             ) {
                 nanocode_observability::Telemetry::Off
             } else {
@@ -294,6 +315,9 @@ fn start<const EXEC: bool>(clients: ModelClients) -> ExitCode {
     }
     let entered = std::time::Instant::now();
     let cli = Cli::parse();
+    if let Some(home) = explicit_home(&cli) {
+        nanocode_home::set_nanocode_home_override(Some(home.to_path_buf()));
+    }
     if let Some(code) = fast_command(&cli, &clients) {
         return code;
     }
@@ -316,18 +340,26 @@ fn start<const EXEC: bool>(clients: ModelClients) -> ExitCode {
         return ExitCode::FAILURE;
     }
     let gateway = session_gateway(&cli);
+    let auth_mode = session_auth_mode(&cli);
     let requested = gateway.as_ref().is_some_and(|args| args.gateway.is_some());
-    let clients = match custom_endpoint::apply(clients, requested).and_then(opencode_go::apply) {
-        Ok(clients) => clients,
-        Err(error) => {
-            eprintln!("nanocode: {error}");
-            return ExitCode::FAILURE;
+    let clients = if auth_mode == AuthModeArg::Auto {
+        match custom_endpoint::apply(clients, requested).and_then(opencode_go::apply) {
+            Ok(clients) => clients,
+            Err(error) => {
+                eprintln!("nanocode: {error}");
+                return ExitCode::FAILURE;
+            }
         }
+    } else {
+        clients
     };
-    let (clients, mut closing) = match gateway {
-        Some(gateway) => match tempo::apply(
+    let tempo_disabled = gateway
+        .as_ref()
+        .is_some_and(|args| args.no_tempo_tools && !wants_tempo_model(&cli));
+    let (clients, mut closing) = match (&gateway, auth_mode, tempo_disabled) {
+        (Some(gateway), AuthModeArg::Auto, false) => match tempo::apply(
             clients,
-            &gateway,
+            gateway,
             matches!(cli.command, Some(Command::Exec(_))),
         ) {
             Ok(applied) => applied,
@@ -336,7 +368,7 @@ fn start<const EXEC: bool>(clients: ModelClients) -> ExitCode {
                 return ExitCode::FAILURE;
             }
         },
-        None => (clients, None),
+        _ => (clients, None),
     };
     let home = match cli_home(&cli) {
         Ok(home) => home,
@@ -444,11 +476,21 @@ fn start<const EXEC: bool>(clients: ModelClients) -> ExitCode {
             #[cfg(unix)]
             Some(Command::Cua(args)) => cua::cua(args).await,
             Some(Command::Setup(args)) => setup::setup(args).await,
-            Some(Command::Login(args)) if args.opencode => opencode_login().await,
-            Some(Command::Login(mut args)) => {
-                args.google = args.google.or(cli.session.google);
-                setup::login(args).await
-            }
+            Some(Command::Login(args)) => match args.command {
+                LoginCommand::Claude {
+                    account,
+                    no_browser,
+                } => login::cli_claude(account, no_browser).await,
+                LoginCommand::Codex {
+                    account,
+                    no_browser,
+                } => login::cli_codex(account, no_browser).await,
+                LoginCommand::Status { json } => login::cli_status(&home, json).await,
+                LoginCommand::OpenCode => opencode_login().await,
+                LoginCommand::Google { google, no_browser } => {
+                    setup::login(google.or(cli.session.google), no_browser).await
+                }
+            },
             Some(Command::Sessions(mut args)) => {
                 args.home = args.home.or(cli.session.home);
                 on_worker(list_sessions(args)).await
@@ -1069,4 +1111,234 @@ pub(crate) fn leave_commands() -> std::io::Result<bool> {
 #[cfg(not(unix))]
 pub(crate) const fn leave_commands() -> std::io::Result<bool> {
     Ok(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(args: &[&str]) -> Cli {
+        let matches = cli::COMMAND
+            .parse_from(args.iter().copied())
+            .expect("cli should parse");
+        Cli::from_matches(&matches)
+    }
+
+    #[test]
+    fn cli_parses_pika_exec_flags_login_commands_and_tempo_disable() {
+        let cli = parse(&[
+            "nc",
+            "exec",
+            "--home",
+            "/tmp/pika-home",
+            "--system-prompt-file",
+            "/tmp/sys.md",
+            "--pass-env",
+            "PIKA_CLI_TOKEN",
+            "--pass-env",
+            "CUSTOM_SECRET",
+            "--pre-tool-hook",
+            "/path/to/deny-pretool.py",
+            "--auth-mode",
+            "api-key",
+            "--account",
+            "work",
+            "--no-tempo-tools",
+            "--json",
+            "-m",
+            "claude-sonnet-4-6",
+            "hello",
+        ]);
+        assert_eq!(explicit_home(&cli), Some(Path::new("/tmp/pika-home")));
+        assert_eq!(session_auth_mode(&cli), AuthModeArg::ApiKey);
+        assert!(!wants_tempo_model(&cli));
+        let Some(Command::Exec(args)) = &cli.command else {
+            panic!("expected exec subcommand");
+        };
+        assert_eq!(
+            args.system_prompt_file.as_deref(),
+            Some(Path::new("/tmp/sys.md"))
+        );
+        assert_eq!(args.pass_env, vec!["PIKA_CLI_TOKEN", "CUSTOM_SECRET"]);
+        assert_eq!(
+            args.pre_tool_hook.as_deref(),
+            Some("/path/to/deny-pretool.py")
+        );
+        assert_eq!(args.auth_mode, Some(AuthModeArg::ApiKey));
+        assert_eq!(args.account.as_deref(), Some("work"));
+        assert!(args.gateway.no_tempo_tools);
+        assert!(args.json);
+
+        let login_claude = parse(&[
+            "nc",
+            "login",
+            "claude",
+            "--account",
+            "work",
+            "--no-browser",
+            "--home",
+            "/tmp/h",
+        ]);
+        assert_eq!(explicit_home(&login_claude), Some(Path::new("/tmp/h")));
+        assert!(matches!(
+            login_claude.command,
+            Some(Command::Login(cli::LoginArgs {
+                command: LoginCommand::Claude {
+                    account: Some(ref name),
+                    no_browser: true,
+                },
+                ..
+            })) if name == "work"
+        ));
+
+        let login_codex = parse(&["nc", "login", "codex", "--account", "team", "--no-browser"]);
+        assert!(matches!(
+            login_codex.command,
+            Some(Command::Login(cli::LoginArgs {
+                command: LoginCommand::Codex {
+                    account: Some(ref name),
+                    no_browser: true,
+                },
+                ..
+            })) if name == "team"
+        ));
+
+        let login_status = parse(&["nc", "login", "status", "--json", "--home", "/tmp/h2"]);
+        assert_eq!(explicit_home(&login_status), Some(Path::new("/tmp/h2")));
+        assert!(matches!(
+            login_status.command,
+            Some(Command::Login(cli::LoginArgs {
+                command: LoginCommand::Status { json: true },
+                ..
+            }))
+        ));
+    }
+
+    #[test]
+    fn session_started_jsonl_matches_wire_contract() {
+        let mut out = Vec::new();
+        stream::write_session_started(&mut out, "sess_abc123").expect("write session.started");
+        let line = String::from_utf8(out).expect("utf8");
+        assert!(line.ends_with('\n'));
+        let parsed: serde_json::Value = serde_json::from_str(line.trim()).expect("valid json");
+        assert_eq!(parsed["protocol_version"], 1);
+        assert_eq!(parsed["request_id"], "");
+        assert_eq!(parsed["seq"], 0);
+        assert_eq!(parsed["type"], "session.started");
+        assert_eq!(parsed["payload"]["session_id"], "sess_abc123");
+    }
+
+    #[test]
+    fn login_status_reports_accounts_without_leaking_secrets() {
+        let dir = std::env::temp_dir().join(format!(
+            "nanocode-login-status-{}",
+            nanocode_platform::uuid_v4()
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let secret = "SUPER_SECRET_OAUTH_TOKEN_NEVER_PRINT";
+        let payload = serde_json::json!({
+            "version": 1,
+            "binding": "test",
+            "state": {
+                "kind": "Ready",
+                "token": {
+                    "access": secret,
+                    "refresh": format!("refresh-{secret}"),
+                    "expires_at": 9_999_999_999_000u64,
+                    "scopes": ["user:inference"]
+                },
+                "identity": {
+                    "account": "acct-1",
+                    "organization": "org-1"
+                }
+            }
+        })
+        .to_string();
+        let entries = serde_json::json!({
+            "claude": {"revision": 1, "payload": payload},
+            "claude/work": {"revision": 1, "payload": payload}
+        });
+        std::fs::write(
+            dir.join("claude.json"),
+            serde_json::to_vec(&entries).expect("encode"),
+        )
+        .expect("write claude.json");
+
+        let runtime = nanocode_executor::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let report = runtime
+            .block_on(login::collect_status(&dir))
+            .expect("collect status");
+        assert!(report.providers.claude.signed_in);
+        assert_eq!(report.providers.claude.accounts, vec!["default", "work"]);
+        assert!(!report.providers.codex.signed_in);
+        assert!(!report.providers.antigravity.signed_in);
+        assert!(!report.providers.google_ai_plan.signed_in);
+
+        let encoded = serde_json::to_string(&report).expect("json");
+        assert!(!encoded.contains(secret));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn system_prompt_file_reads_over_32kib_without_truncation() {
+        let dir = std::env::temp_dir().join(format!(
+            "nanocode-sysprompt-{}",
+            nanocode_platform::uuid_v4()
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let file = dir.join("prompt.md");
+        let large = "A".repeat(48 * 1024);
+        std::fs::write(&file, &large).expect("write prompt");
+
+        let runtime = nanocode_executor::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let cli = parse(&[
+            "nc",
+            "exec",
+            "--ephemeral",
+            "--home",
+            dir.to_str().expect("utf8 path"),
+            "--system-prompt-file",
+            file.to_str().expect("utf8 path"),
+            "-m",
+            "claude-sonnet-4-6",
+            "hi",
+        ]);
+        let Some(Command::Exec(args)) = cli.command else {
+            panic!("expected exec");
+        };
+        let prepared = runtime
+            .block_on(prepare(
+                &args,
+                ModelClients::default(),
+                &mut |_| Ok(()),
+                true,
+            ))
+            .expect("prepare should succeed");
+        assert_eq!(
+            prepared.host.config.system_prompt.as_deref().map(str::len),
+            Some(48 * 1024)
+        );
+
+        let missing = dir.join("does-not-exist.md");
+        let mut missing_args = args;
+        missing_args.system_prompt_file = Some(missing);
+        let err = runtime
+            .block_on(prepare(
+                &missing_args,
+                ModelClients::default(),
+                &mut |_| Ok(()),
+                true,
+            ))
+            .err()
+            .expect("missing file should fail");
+        assert!(err.to_string().contains("--system-prompt-file"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

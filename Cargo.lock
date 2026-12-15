@@ -717,6 +717,7 @@ name = "nanocode-computer-repl"
 version = "1.0.0"
 dependencies = [
  "nanocode-executor",
+ "nanocode-home",
  "nanocode-io",
  "nanocode-platform",
  "nanocode-sync",
@@ -1157,6 +1158,7 @@ dependencies = [
  "graviola",
  "nanocode-bytes",
  "nanocode-executor",
+ "nanocode-home",
  "nanocode-http",
  "nanocode-io",
  "nanocode-platform",

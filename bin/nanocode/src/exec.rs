@@ -125,6 +125,9 @@ fn run(
                 (agent, events, Vec::new())
             }
         };
+        if args.json {
+            stream::write_session_started(std::io::stdout().lock(), agent.session_id())?;
+        }
         if let Some(reason) = host.runtime.computer_use_unavailable() {
             eprintln!("nanocode: computer use unavailable, continuing without it: {reason}");
         }

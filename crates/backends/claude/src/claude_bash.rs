@@ -845,20 +845,23 @@ async fn run(
     executor: &dyn ForegroundExecutor,
     workspace: &Path,
     request: &BashRequest,
+    hook_command: Option<&str>,
     duration: Duration,
     output: Option<&dyn OutputSink>,
 ) -> Outcome {
-    let output = executor
-        .execute(nanocode_process_contracts::ForegroundCommand {
-            workspace,
-            command: &request.command,
-            timeout: duration,
-            max_stdout: request.max_stdout_bytes,
-            max_stderr: request.max_stderr_bytes,
-            session: request.session.as_ref(),
-            output,
-        })
-        .await?;
+    let command = nanocode_process_contracts::ForegroundCommand {
+        workspace,
+        command: &request.command,
+        timeout: duration,
+        max_stdout: request.max_stdout_bytes,
+        max_stderr: request.max_stderr_bytes,
+        session: request.session.as_ref(),
+        output,
+    };
+    let output = match hook_command {
+        Some(raw) => executor.execute_hooked(command, raw).await?,
+        None => executor.execute(command).await?,
+    };
     Ok(BashResult {
         stdout: output.stdout,
         stderr: output.stderr,
@@ -879,6 +882,7 @@ impl BashExecutor for LocalBash {
             self.executor.as_ref(),
             &self.workspace,
             &request,
+            None,
             timeout,
             None,
         )
@@ -924,6 +928,7 @@ impl BashExecutor for LocalBash {
                 .and_then(|first| first.split_whitespace().next())
                 == Some("sleep");
         let mut request = request;
+        let original_command = request.command.clone();
         let given = request.directory.take();
         let tracked = direct && given.is_none();
         let directory = if let Some(given) = given {
@@ -995,6 +1000,7 @@ impl BashExecutor for LocalBash {
                         executor.as_ref(),
                         &workspace,
                         &request,
+                        Some(&original_command),
                         Duration::MAX,
                         Some(&sink as &dyn OutputSink),
                     ) => result,

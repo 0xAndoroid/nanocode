@@ -26,8 +26,8 @@ pub use plan::{
 pub use project::{Discovery, Probe, Project, Projects, STATE_FILE, Saved, Store, VERTEX_SERVICE};
 pub use sse::SseDecoder;
 pub use subscription::{
-    SUBSCRIPTION_REDIRECT_URI, SubscriptionAuth, SubscriptionCredentials, SubscriptionLogin,
-    SubscriptionStorage, SubscriptionStore,
+    SUBSCRIPTION_REDIRECT_URI, SUBSCRIPTION_STATE_FILE, SubscriptionAuth, SubscriptionCredentials,
+    SubscriptionLogin, SubscriptionStorage, SubscriptionStore,
 };
 pub use wire::{
     Content, FunctionCall, FunctionResponse, GenerateResponse, InlineData, Part, Reply, Usage,

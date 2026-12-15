@@ -337,8 +337,8 @@ impl ComputerConfig {
 }
 
 fn nanocode_home(home: &std::path::Path) -> PathBuf {
-    std::env::var_os("NANOCODE_HOME")
-        .map(PathBuf::from)
+    nanocode_home::nanocode_home_override()
+        .or_else(|| std::env::var_os("NANOCODE_HOME").map(PathBuf::from))
         .unwrap_or_else(|| home.join(".nanocode"))
 }
 

@@ -520,9 +520,9 @@ fn spawn_pty(
     let reader = std::fs::File::from(controller.try_clone()?);
     let child = ProcessChild::new(
         move || {
-            child.try_wait().map(|status| {
-                status.map(|status| Completion::native(status, exit_code(status)))
-            })
+            child
+                .try_wait()
+                .map(|status| status.map(|status| Completion::native(status, exit_code(status))))
         },
         pid,
         false,
@@ -729,6 +729,11 @@ pub(super) fn sanitized_environment(
         if is_sensitive_name(name)
             && let Some(value) = value.to_str().filter(|value| value.len() >= 8)
         {
+            redactor.add(value, REDACTED);
+        }
+    }
+    for (_, value) in crate::redacted_environment().iter() {
+        if let Some(value) = value.to_str().filter(|value| value.len() >= 8) {
             redactor.add(value, REDACTED);
         }
     }

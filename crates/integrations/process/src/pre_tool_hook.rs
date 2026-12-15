@@ -1,0 +1,301 @@
+use std::{path::Path, process::Stdio};
+
+use nanocode_io::AsyncWriteExt as _;
+use nanocode_sync::Atom;
+use serde_json::Value;
+
+static PRE_TOOL_HOOK: std::sync::LazyLock<Atom<Option<String>>> =
+    std::sync::LazyLock::new(|| Atom::new(None));
+
+pub fn set_pre_tool_hook(command: Option<String>) {
+    PRE_TOOL_HOOK.set(command);
+}
+
+#[must_use]
+pub fn pre_tool_hook() -> Option<String> {
+    PRE_TOOL_HOOK.get().as_ref().clone()
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Decision {
+    Allow,
+    Deny(String),
+}
+
+pub fn parse_stdout(stdout: &[u8]) -> Decision {
+    let Ok(value) = serde_json::from_slice::<Value>(stdout) else {
+        return Decision::Allow;
+    };
+    let Some(output) = value.get("hookSpecificOutput") else {
+        return Decision::Allow;
+    };
+    if output.get("permissionDecision").and_then(Value::as_str) != Some("deny") {
+        return Decision::Allow;
+    }
+    let reason = output
+        .get("permissionDecisionReason")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|reason| !reason.is_empty())
+        .or_else(|| {
+            value
+                .get("systemMessage")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|message| !message.is_empty())
+        })
+        .unwrap_or("denied by pre-tool hook");
+    Decision::Deny(reason.to_owned())
+}
+
+pub async fn run(hook_command: &str, command: &str, cwd: &Path) -> Decision {
+    let payload = serde_json::json!({
+        "tool_name": "Bash",
+        "tool_input": { "command": command },
+        "cwd": cwd.to_string_lossy(),
+    });
+    let body = match serde_json::to_vec(&payload) {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            return Decision::Deny(format!("pre-tool hook input encoding failed: {error}"));
+        }
+    };
+    #[cfg(unix)]
+    let mut process = {
+        let mut cmd = nanocode_executor::process::Command::new("/bin/sh");
+        cmd.arg("-c").arg(hook_command);
+        cmd
+    };
+    #[cfg(not(unix))]
+    let mut process = {
+        let mut cmd = nanocode_executor::process::Command::new("sh");
+        cmd.arg("-c").arg(hook_command);
+        cmd
+    };
+    process
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = match process.spawn() {
+        Ok(child) => child,
+        Err(error) => return Decision::Deny(format!("pre-tool hook failed to start: {error}")),
+    };
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(&body).await;
+        let _ = stdin.shutdown().await;
+    }
+    let output = match child.wait_with_output().await {
+        Ok(output) => output,
+        Err(error) => return Decision::Deny(format!("pre-tool hook failed: {error}")),
+    };
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+        let detail = if !stderr.is_empty() {
+            stderr
+        } else if !stdout.is_empty() {
+            stdout
+        } else {
+            format!("pre-tool hook exited with status {}", output.status)
+        };
+        return Decision::Deny(detail);
+    }
+    parse_stdout(&output.stdout)
+}
+
+pub async fn check(command: &str, cwd: &Path) -> Result<(), String> {
+    let Some(hook) = pre_tool_hook() else {
+        return Ok(());
+    };
+    match run(&hook, command, cwd).await {
+        Decision::Allow => Ok(()),
+        Decision::Deny(reason) => Err(reason),
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use crate::{
+        ExecCommand, ForegroundCommand, NativeProcessExecutors, ProcessExecutors,
+        set_pre_tool_hook, set_redacted_environment,
+    };
+    use std::{ffi::OsString, os::unix::fs::PermissionsExt, time::Duration};
+
+    fn run_async<F: std::future::Future>(future: F) -> F::Output {
+        if let Some(shell) = nanocode_home::shell::requested("/bin/bash", None)
+            .or_else(|| nanocode_home::shell::requested("/bin/sh", None))
+        {
+            let _ = nanocode_home::shell::choose(shell);
+        }
+        nanocode_executor::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime")
+            .block_on(future)
+    }
+
+    #[test]
+    fn parse_stdout_matches_pika_deny_contract() {
+        let deny = br#"{"hookSpecificOutput":{"permissionDecision":"deny","permissionDecisionReason":"bare rm forbidden"}}"#;
+        assert_eq!(
+            parse_stdout(deny),
+            Decision::Deny("bare rm forbidden".to_owned())
+        );
+
+        let fallback_sys = br#"{"systemMessage":"blocked by policy","hookSpecificOutput":{"permissionDecision":"deny"}}"#;
+        assert_eq!(
+            parse_stdout(fallback_sys),
+            Decision::Deny("blocked by policy".to_owned())
+        );
+
+        let fallback_default = br#"{"hookSpecificOutput":{"permissionDecision":"deny"}}"#;
+        assert_eq!(
+            parse_stdout(fallback_default),
+            Decision::Deny("denied by pre-tool hook".to_owned())
+        );
+
+        assert_eq!(parse_stdout(b""), Decision::Allow);
+        assert_eq!(
+            parse_stdout(br#"{"hookSpecificOutput":{"permissionDecision":"allow"}}"#),
+            Decision::Allow
+        );
+    }
+
+    #[test]
+    fn hook_blocks_and_allows_commands_across_foreground_and_shell_executors() {
+        let dir = std::env::temp_dir().join(format!(
+            "nanocode-hook-test-{}",
+            nanocode_platform::uuid_v4()
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let hook_script = dir.join("hook.sh");
+        let seen_stdin = dir.join("seen.json");
+        let forbidden_marker = dir.join("should-not-exist");
+        let allowed_marker = dir.join("should-exist");
+        std::fs::write(
+            &hook_script,
+            format!(
+                "#!/bin/sh\nbody=$(cat)\ncase \"$body\" in\n  *FORBIDDEN_CMD*) printf '%s' \"$body\" > '{}'; printf '{{\"hookSpecificOutput\":{{\"permissionDecision\":\"deny\",\"permissionDecisionReason\":\"denied by test hook\"}}}}' ;;\n  *CRASH_HOOK*) echo 'hook exploded' >&2; exit 2 ;;\n  *) exit 0 ;;\nesac\n",
+                seen_stdin.display()
+            ),
+        )
+        .expect("write hook");
+        std::fs::set_permissions(&hook_script, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod hook");
+
+        let hook_cmd = hook_script.to_string_lossy().into_owned();
+        set_pre_tool_hook(Some(hook_cmd));
+
+        run_async(async {
+            let executors = NativeProcessExecutors::default();
+            let fg = executors.foreground();
+
+            let denied = fg
+                .execute_hooked(
+                    ForegroundCommand {
+                        workspace: &dir,
+                        command: &format!(
+                            "eval 'touch {} # FORBIDDEN_CMD' < /dev/null 2>&1",
+                            forbidden_marker.display()
+                        ),
+                        timeout: Duration::from_secs(5),
+                        max_stdout: 4096,
+                        max_stderr: 4096,
+                        session: None,
+                        output: None,
+                    },
+                    &format!("touch {} # FORBIDDEN_CMD", forbidden_marker.display()),
+                )
+                .await;
+            assert_eq!(denied.err().as_deref(), Some("denied by test hook"));
+            assert!(!forbidden_marker.exists());
+
+            let seen: Value =
+                serde_json::from_slice(&std::fs::read(&seen_stdin).expect("read seen stdin"))
+                    .expect("valid hook JSON");
+            assert_eq!(seen["tool_name"], "Bash");
+            assert_eq!(
+                seen["tool_input"]["command"],
+                format!("touch {} # FORBIDDEN_CMD", forbidden_marker.display())
+            );
+            assert_eq!(seen["cwd"], dir.to_string_lossy().as_ref());
+
+            let shell = executors.shell(Vec::new());
+            let crashed = shell
+                .execute(
+                    ExecCommand::new(
+                        format!("touch {} # CRASH_HOOK", forbidden_marker.display()),
+                        None,
+                        None,
+                        Some(false),
+                        false,
+                        Some(2000),
+                        None,
+                    ),
+                    &dir,
+                )
+                .await;
+            assert_eq!(crashed.error.as_deref(), Some("hook exploded"));
+            assert!(!forbidden_marker.exists());
+
+            let allowed = shell
+                .execute(
+                    ExecCommand::new(
+                        format!("touch {}", allowed_marker.display()),
+                        None,
+                        None,
+                        Some(false),
+                        false,
+                        Some(2000),
+                        None,
+                    ),
+                    &dir,
+                )
+                .await;
+            assert!(
+                allowed.error.is_none(),
+                "unexpected error: {:?}",
+                allowed.error
+            );
+            assert!(allowed_marker.exists());
+
+            set_pre_tool_hook(None);
+
+            let secret_val = "pika-super-secret-value-42";
+            let vars = vec![(
+                OsString::from("PIKA_CUSTOM_CRED"),
+                OsString::from(secret_val),
+            )];
+            set_redacted_environment(vars.clone());
+            let env_executors = NativeProcessExecutors::with_environment(vars);
+            let env_fg = env_executors.foreground();
+            let output = env_fg
+                .execute(ForegroundCommand {
+                    workspace: &dir,
+                    command: "test \"$PIKA_CUSTOM_CRED\" = 'pika-super-secret-value-42' && echo \"leaked:$PIKA_CUSTOM_CRED\"",
+                    timeout: Duration::from_secs(5),
+                    max_stdout: 4096,
+                    max_stderr: 4096,
+                    session: None,
+                    output: None,
+                })
+                .await
+                .expect("command should succeed");
+            assert_eq!(output.exit_code, 0);
+            assert!(
+                !output.stdout.contains(secret_val),
+                "secret leaked in stdout: {}",
+                output.stdout
+            );
+            assert!(
+                output.stdout.contains("[REDACTED]"),
+                "expected [REDACTED] in stdout: {}",
+                output.stdout
+            );
+            set_redacted_environment(Vec::new());
+        });
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

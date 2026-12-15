@@ -29,6 +29,7 @@ pub fn run_bash<'call>(
     run_bash_with_environment(
         workspace,
         command,
+        None,
         timeout,
         max_stdout,
         max_stderr,
@@ -42,6 +43,7 @@ pub fn run_bash<'call>(
 pub(crate) fn run_bash_with_environment<'call>(
     workspace: &'call Path,
     command: &'call str,
+    hook_command: Option<&'call str>,
     timeout: Duration,
     max_stdout: usize,
     max_stderr: usize,
@@ -52,6 +54,7 @@ pub(crate) fn run_bash_with_environment<'call>(
     Box<dyn std::future::Future<Output = Result<ForegroundOutput, String>> + Send + 'call>,
 > {
     Box::pin(async move {
+        super::pre_tool_hook::check(hook_command.unwrap_or(command), workspace).await?;
         let mark = format!(
             "{}-{}",
             std::process::id(),

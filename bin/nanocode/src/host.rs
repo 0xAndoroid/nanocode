@@ -551,6 +551,9 @@ pub struct HostConfig {
     pub runner_servers: Vec<RunnerServerConfig>,
     pub gateway: Option<Gateway>,
     pub google: crate::cli::GoogleArgs,
+    pub google_override: Option<nanocode::antigravity::GoogleConfig>,
+    pub auth_mode: crate::cli::AuthModeArg,
+    pub system_prompt: Option<String>,
     pub clients: ModelClients,
     pub headless: bool,
     pub cyber_access_program: Option<nanocode::codex::CyberAccessProgram>,
@@ -931,31 +934,39 @@ impl Host {
         let lean_tool_arguments = config.lean_tool_arguments;
         let go_windows = config.clients.opencode_go.clone();
         let claude_go_windows = config.clients.opencode_go.clone();
-        let codex_anthropic = CrossProvider::anthropic()
-            .map(|credential| {
-                OpenAi::builder(match credential {
-                    CrossProvider::ApiKey(key) => nanocode::codex::OpenAiAuth::api_key(key),
-                    CrossProvider::Endpoint => nanocode::codex::OpenAiAuth::gateway_managed(),
+        let codex_anthropic = if config.auth_mode == crate::cli::AuthModeArg::Auto {
+            CrossProvider::anthropic()
+                .map(|credential| {
+                    OpenAi::builder(match credential {
+                        CrossProvider::ApiKey(key) => nanocode::codex::OpenAiAuth::api_key(key),
+                        CrossProvider::Endpoint => nanocode::codex::OpenAiAuth::gateway_managed(),
+                    })
+                    .api_base_url(native_anthropic_base_url())
+                    .transport(nanocode::codex::transport::ResponsesTransport::Https)
+                    .history(nanocode::codex::transport::ResponsesHistory::FullReplay)
+                    .store(false)
+                    .raw_api_events(false)
+                    .hedging(std::sync::Arc::clone(&hedging))
+                    .build()
                 })
-                .api_base_url(native_anthropic_base_url())
-                .transport(nanocode::codex::transport::ResponsesTransport::Https)
-                .history(nanocode::codex::transport::ResponsesHistory::FullReplay)
-                .store(false)
-                .raw_api_events(false)
-                .hedging(std::sync::Arc::clone(&hedging))
-                .build()
+                .transpose()?
+        } else {
+            None
+        };
+        let claude_openai = if config.auth_mode == crate::cli::AuthModeArg::Auto {
+            CrossProvider::openai().map(|credential| match credential {
+                CrossProvider::ApiKey(key) => {
+                    ClaudeClient::with_api_key(native_openai_responses_endpoint(), key)
+                }
+                CrossProvider::Endpoint => ClaudeClient::with_auth_headers(
+                    ClaudeClient::http_client(),
+                    native_openai_responses_endpoint(),
+                    Default::default(),
+                ),
             })
-            .transpose()?;
-        let claude_openai = CrossProvider::openai().map(|credential| match credential {
-            CrossProvider::ApiKey(key) => {
-                ClaudeClient::with_api_key(native_openai_responses_endpoint(), key)
-            }
-            CrossProvider::Endpoint => ClaudeClient::with_auth_headers(
-                ClaudeClient::http_client(),
-                native_openai_responses_endpoint(),
-                Default::default(),
-            ),
-        });
+        } else {
+            None
+        };
         let codex = CodexHarness::new(openai)
             .client_for(move |request| match route(request) {
                 Some(Route::Tempo) => tempo_openai.clone(),
@@ -1067,10 +1078,15 @@ impl Host {
             pi = pi.context_window_tokens(tokens);
         }
         let google_args = config.google.clone();
+        let google_override = config.google_override.clone();
         let google = AntigravityHarness::new()
             .resolve_google(move || {
                 let args = google_args.clone();
+                let pinned = google_override.clone();
                 Box::pin(async move {
+                    if let Some(config) = pinned {
+                        return Ok(config);
+                    }
                     args.resolved_config()
                         .await
                         .map_err(nanocode::NanocodeError::InvalidRequest)
@@ -1085,6 +1101,9 @@ impl Host {
             .workspace(config.workspace.clone())
             .tool_environment(config.clients.tool_environment.clone())
             .direct_code_tools(config.direct_tools.clone());
+        if let Some(instructions) = &config.system_prompt {
+            builder = builder.instructions(instructions.as_str());
+        }
         if !config.clients.mcp_servers.is_empty() {
             let mcp = config
                 .clients

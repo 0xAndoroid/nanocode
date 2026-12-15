@@ -14,6 +14,40 @@ pub(super) fn prepare<'a>(
             None => std::env::current_dir()?,
         };
         let home = host::home_dir(args.home.as_deref())?;
+        let auth_mode = args.auth_mode.unwrap_or_default();
+        let system_prompt = match (&args.system_prompt, &args.system_prompt_file) {
+            (Some(text), _) => Some(text.clone()),
+            (None, Some(path)) => Some(
+                std::fs::read_to_string(path)
+                    .map_err(|error| format!("--system-prompt-file {}: {error}", path.display()))?,
+            ),
+            (None, None) => None,
+        };
+        let mut passed_env = Vec::new();
+        for name in &args.pass_env {
+            if let Ok(value) = std::env::var(name) {
+                passed_env.push((name.clone(), value));
+            }
+        }
+        let clients = if passed_env.is_empty() {
+            clients
+        } else {
+            nanocode_process::set_redacted_environment(
+                passed_env
+                    .iter()
+                    .map(|(name, value)| {
+                        (
+                            std::ffi::OsString::from(name),
+                            std::ffi::OsString::from(value),
+                        )
+                    })
+                    .collect(),
+            );
+            clients.tool_environment(passed_env)
+        };
+        if let Some(hook) = &args.pre_tool_hook {
+            nanocode_process::set_pre_tool_hook(Some(hook.clone()));
+        }
         let gateway = host::gateway(&args.gateway)?;
         if args.cyber_access_program.is_some() && gateway.is_some() {
             return Err(
@@ -120,6 +154,18 @@ pub(super) fn prepare<'a>(
         {
             gateway.check(&model)?;
         }
+        let process_env: Vec<(String, String)> = std::env::vars().collect();
+        let resolved_auth = auth_mode::validate_and_resolve(
+            auth_mode,
+            &model,
+            route,
+            gateway.is_some(),
+            args.account.as_deref(),
+            &args.google,
+            &home,
+            &process_env,
+        )?;
+        let (clients, google_override) = auth_mode::apply(resolved_auth, &home, clients)?;
         let defaulted = requested_model.is_none()
             && requested_harness.is_none()
             && clients.codex_models().is_none();
@@ -179,6 +225,9 @@ pub(super) fn prepare<'a>(
             runner_servers: runner_configs.servers,
             gateway,
             google: args.google.clone(),
+            google_override,
+            auth_mode,
+            system_prompt,
             clients,
             headless,
             cyber_access_program: args.cyber_access_program.map(Into::into),
