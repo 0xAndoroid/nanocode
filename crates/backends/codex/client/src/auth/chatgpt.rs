@@ -14,7 +14,6 @@ use super::{
 };
 use nanocode_digest::Sha256;
 use nanocode_executor::TcpListener;
-use nanocode_home::claim::Claimed;
 use nanocode_io::{AsyncReadExt, AsyncWriteExt};
 use nanocode_platform::{Duration, timeout};
 use nanocode_sync::{SingleFlight, Swap};
@@ -41,8 +40,6 @@ const LOGIN_TIMEOUT: Duration = Duration::from_mins(5);
 const AUTH_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const COMMIT_LOCK_TIMEOUT: Duration = Duration::from_secs(5);
 const COMMIT_LOCK_RETRY: Duration = Duration::from_millis(10);
-const REFRESH_CLAIM_LIFETIME: Duration = AUTH_REQUEST_TIMEOUT.saturating_add(COMMIT_LOCK_TIMEOUT);
-const REFRESH_CLAIM_POLL: Duration = Duration::from_millis(100);
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ChatGptAuthStatus {
@@ -308,13 +305,11 @@ pub async fn chatgpt_home_token_at(
         .map_err(|error| auth_store_error(&error))?;
     let login =
         managed_login(path, credentials, document).map_err(|error| auth_store_error(&error))?;
-    let mut state = login.inner.state();
-    if state.credentials.expires_at.is_none_or(|expiry| {
-        u64::try_from(expiry.saturating_sub(unix_now())).unwrap_or_default() <= min_ttl_secs
-    }) {
-        login.refresh_if_current(state.snapshot.revision()).await?;
-        state = login.inner.state();
-    }
+    let revision = login.inner.state().snapshot.revision();
+    login
+        .refresh_if_current(revision, Some(min_ttl_secs))
+        .await?;
+    let state = login.inner.state();
     let expiry = state
         .credentials
         .expires_at
@@ -405,7 +400,7 @@ impl StoredCredentials {
         })?;
         Ok(Self {
             id_token: tokens.id,
-            expires_at: jwt_expiration(&tokens.access),
+            expires_at: access_expiry(&tokens.access, tokens.expires_in),
             access_token: tokens.access,
             refresh_token: tokens.refresh,
             account_id,
@@ -749,7 +744,11 @@ fn auth_api_base_url() -> String {
 }
 
 impl ManagedChatGptAuth {
-    async fn refresh_if_current(&self, rejected_revision: u64) -> Result<(), OpenAiAuthError> {
+    async fn refresh_if_current(
+        &self,
+        rejected_revision: u64,
+        min_ttl_secs: Option<u64>,
+    ) -> Result<(), OpenAiAuthError> {
         if self.inner.state().snapshot.revision() != rejected_revision {
             return Ok(());
         }
@@ -759,7 +758,7 @@ impl ManagedChatGptAuth {
             .run(|| async move {
                 nanocode_platform::spawn_task(
                     inner
-                        .refresh_if_current(rejected_revision)
+                        .refresh_if_current(rejected_revision, min_ttl_secs)
                         .in_current_span(),
                 )
                 .await
@@ -787,64 +786,44 @@ impl ManagedAuthInner {
         self.state.store(Arc::new(next));
     }
 
-    async fn refresh_if_current(
-        self: Arc<Self>,
-        rejected_revision: u64,
-    ) -> Result<(), OpenAiAuthError> {
-        if self.state().snapshot.revision() != rejected_revision {
-            return Ok(());
-        }
-        let claim = nanocode_home::claim::Claim::new(
-            refresh_claim_path(&self.auth_file),
-            REFRESH_CLAIM_LIFETIME,
-        );
-        let started = nanocode_platform::now();
-        loop {
-            let taken = claim.take().await.map_err(|source| {
-                auth_store_error(&ChatGptAuthError::Storage {
-                    path: refresh_claim_path(&self.auth_file),
-                    source,
-                })
-            })?;
-            match taken {
-                Claimed::Won(revision) => {
-                    let refreshed = self.refresh_claimed().await;
-                    if let Err(error) = claim.release(revision).await {
-                        nanocode_trace::warn!(
-                            target: "nanocode_codex",
-                            %error,
-                            "ChatGPT refresh claim release failed; it lapses at its expiry"
-                        );
-                    }
-                    return refreshed;
-                }
-                Claimed::Busy => {
-                    if self.reload_if_changed(self.read_stored().await?)? {
-                        return Ok(());
-                    }
-                    if nanocode_platform::elapsed(started) >= REFRESH_CLAIM_LIFETIME {
-                        return Err(OpenAiAuthError::Refresh(Arc::from(
-                            "another process held the ChatGPT refresh claim past its lifetime",
-                        )));
-                    }
-                    nanocode_platform::sleep(REFRESH_CLAIM_POLL).await;
-                }
-            }
-        }
-    }
-
     async fn read_stored(&self) -> Result<(StoredCredentials, CodexAuthDocument), OpenAiAuthError> {
         run_blocking(self.auth_file.clone(), read_stored_auth)
             .await
             .map_err(|error| auth_store_error(&error))
     }
 
-    async fn refresh_claimed(&self) -> Result<(), OpenAiAuthError> {
-        if self.reload_if_changed(self.read_stored().await?)? {
+    async fn refresh_if_current(
+        self: Arc<Self>,
+        rejected_revision: u64,
+        min_ttl_secs: Option<u64>,
+    ) -> Result<(), OpenAiAuthError> {
+        let _lock = nanocode_home::claim::refresh_lock(self.auth_file.clone())
+            .await
+            .map_err(|source| {
+                auth_store_error(&ChatGptAuthError::Storage {
+                    path: self.auth_file.clone(),
+                    source,
+                })
+            })?;
+        if self.state().snapshot.revision() != rejected_revision
+            || self.reload_if_changed(self.read_stored().await?)?
+        {
             return Ok(());
         }
         let attempted = self.state();
         attempted.checked_snapshot()?;
+        if let Some(min_ttl_secs) = min_ttl_secs
+            && let Some(expiry) = attempted.credentials.expires_at
+        {
+            let now = unix_now();
+            if expiry > now && expiry.abs_diff(now) >= min_ttl_secs {
+                return Ok(());
+            }
+        }
+        self.refresh(&attempted).await
+    }
+
+    async fn refresh(&self, attempted: &ManagedState) -> Result<(), OpenAiAuthError> {
         let refresh_token = attempted.credentials.refresh_token.clone();
         let response = self
             .client
@@ -880,7 +859,7 @@ impl ManagedAuthInner {
                 if self.reload_if_changed(self.read_stored().await?)? {
                     return Ok(());
                 }
-                if self.record_permanent_failure_if_unchanged(&attempted, Arc::clone(&detail))? {
+                if self.record_permanent_failure_if_unchanged(attempted, Arc::clone(&detail))? {
                     return Err(OpenAiAuthError::LoginRequired(detail));
                 }
                 return Ok(());
@@ -959,8 +938,7 @@ fn refreshed_credentials(
 ) -> Result<StoredCredentials, OpenAiAuthError> {
     let mut next = current.clone();
     if let Some(access_token) = refreshed.access {
-        next.expires_at =
-            jwt_expiration(&access_token).or_else(|| unix_now().checked_add(refreshed.expires_in?));
+        next.expires_at = access_expiry(&access_token, refreshed.expires_in);
         next.access_token = access_token;
     }
     if let Some(refresh_token) = refreshed.refresh {
@@ -996,7 +974,7 @@ impl OpenAiAuthSource for ManagedChatGptAuth {
                 CurrentSnapshot::Fresh(snapshot) => return Ok(snapshot),
                 CurrentSnapshot::Stale(revision) => revision,
             };
-            if let Err(error) = self.refresh_if_current(revision).await {
+            if let Err(error) = self.refresh_if_current(revision, None).await {
                 nanocode_trace::warn!(error = %error, "proactive ChatGPT token refresh failed");
             }
             self.inner.state().checked_snapshot()
@@ -1015,7 +993,7 @@ impl OpenAiAuthSource for ManagedChatGptAuth {
                     "authorization mode changed",
                 )));
             }
-            self.refresh_if_current(revision).await
+            self.refresh_if_current(revision, None).await
         })
     }
 }
@@ -1054,6 +1032,7 @@ struct ExpClaims {
 
 #[derive(Deserialize)]
 struct TokenResponse {
+    expires_in: Option<i64>,
     #[serde(rename = "id_token")]
     id: String,
     #[serde(rename = "access_token")]
@@ -1091,6 +1070,10 @@ fn decode_jwt<T: DeserializeOwned>(jwt: &str) -> Result<T, ChatGptAuthError> {
         .map_err(|error| ChatGptAuthError::InvalidToken(error.to_string()))?;
     serde_json::from_slice(&decoded)
         .map_err(|error| ChatGptAuthError::InvalidToken(error.to_string()))
+}
+
+fn access_expiry(access: &str, expires_in: Option<i64>) -> Option<i64> {
+    jwt_expiration(access).or_else(|| unix_now().checked_add(expires_in?))
 }
 
 fn jwt_expiration(jwt: &str) -> Option<i64> {
@@ -1176,12 +1159,6 @@ async fn run_blocking<T: Send + 'static>(
 enum Commit {
     Changed((StoredCredentials, CodexAuthDocument)),
     Written(CodexAuthDocument),
-}
-
-fn refresh_claim_path(path: &Path) -> PathBuf {
-    let mut claim = path.as_os_str().to_os_string();
-    claim.push(".nanocode-refresh");
-    PathBuf::from(claim)
 }
 
 fn lock_auth_file(path: &Path) -> Result<File, ChatGptAuthError> {
