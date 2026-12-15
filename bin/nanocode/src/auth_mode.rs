@@ -12,7 +12,7 @@ use nanocode::{
 
 use crate::{
     cli::{AuthModeArg, GoogleArgs, GoogleAuthArg},
-    host::{ModelClients, Result, Route},
+    host::{ModelClients, Result},
 };
 
 pub const OPENAI_FIRST_PARTY_BASE_URL: &str = "https://api.openai.com/v1";
@@ -66,8 +66,7 @@ fn non_empty<'a>(env: &'a [(String, String)], name: &str) -> Option<&'a str> {
 pub fn validate_and_resolve(
     mode: AuthModeArg,
     model: &ModelSelection,
-    route: Route,
-    gateway_requested: bool,
+    direct_native: bool,
     account: Option<&str>,
     google: &GoogleArgs,
     home: &Path,
@@ -118,7 +117,7 @@ pub fn validate_and_resolve(
             Ok(ResolvedAuth::Auto)
         }
         AuthModeArg::ApiKey => {
-            if gateway_requested || route != Route::Native {
+            if !direct_native {
                 return Err(
                     "--auth-mode api-key forbids gateways and non-native routes; use first-party endpoints only"
                         .into(),
@@ -195,7 +194,7 @@ pub fn validate_and_resolve(
             .into())
         }
         AuthModeArg::Plan => {
-            if gateway_requested || route != Route::Native {
+            if !direct_native {
                 return Err(
                     "--auth-mode plan forbids gateways and non-native routes; use $NANOCODE_HOME subscription credentials only"
                         .into(),
@@ -455,8 +454,7 @@ mod tests {
             validate_and_resolve(
                 AuthModeArg::ApiKey,
                 &agy,
-                Route::Native,
-                false,
+                true,
                 None,
                 &google,
                 &home,
@@ -469,8 +467,7 @@ mod tests {
             validate_and_resolve(
                 AuthModeArg::ApiKey,
                 &pi,
-                Route::Native,
-                false,
+                true,
                 None,
                 &google,
                 &home,
@@ -483,8 +480,7 @@ mod tests {
             validate_and_resolve(
                 AuthModeArg::ApiKey,
                 &claude,
-                Route::Native,
-                false,
+                true,
                 None,
                 &google,
                 &home,
@@ -503,8 +499,7 @@ mod tests {
             let res = validate_and_resolve(
                 AuthModeArg::ApiKey,
                 &claude,
-                Route::Native,
-                false,
+                true,
                 None,
                 &google,
                 &home,
@@ -516,8 +511,7 @@ mod tests {
         let resolved_claude = validate_and_resolve(
             AuthModeArg::ApiKey,
             &claude,
-            Route::Native,
-            false,
+            true,
             None,
             &google,
             &home,
@@ -540,8 +534,7 @@ mod tests {
             let res = validate_and_resolve(
                 AuthModeArg::ApiKey,
                 &codex,
-                Route::Native,
-                false,
+                true,
                 None,
                 &google,
                 &home,
@@ -553,8 +546,7 @@ mod tests {
         let resolved_codex = validate_and_resolve(
             AuthModeArg::ApiKey,
             &codex,
-            Route::Native,
-            false,
+            true,
             None,
             &google,
             &home,
@@ -591,8 +583,7 @@ mod tests {
             validate_and_resolve(
                 AuthModeArg::Plan,
                 &claude,
-                Route::Native,
-                false,
+                true,
                 None,
                 &google,
                 &home,
@@ -605,8 +596,7 @@ mod tests {
             validate_and_resolve(
                 AuthModeArg::Plan,
                 &codex,
-                Route::Native,
-                false,
+                true,
                 None,
                 &google,
                 &home,
@@ -619,8 +609,7 @@ mod tests {
             validate_and_resolve(
                 AuthModeArg::Plan,
                 &agy,
-                Route::Native,
-                false,
+                true,
                 None,
                 &google,
                 &home,
@@ -633,8 +622,7 @@ mod tests {
             validate_and_resolve(
                 AuthModeArg::Plan,
                 &pi,
-                Route::Native,
-                false,
+                true,
                 None,
                 &google,
                 &home,
@@ -648,8 +636,7 @@ mod tests {
             validate_and_resolve(
                 AuthModeArg::Plan,
                 &claude,
-                Route::Native,
-                false,
+                true,
                 Some("work"),
                 &google,
                 &home,
@@ -664,8 +651,7 @@ mod tests {
             validate_and_resolve(
                 AuthModeArg::Plan,
                 &claude,
-                Route::Native,
-                false,
+                true,
                 Some("missing"),
                 &google,
                 &home,
@@ -678,8 +664,7 @@ mod tests {
         let resolved_agy = validate_and_resolve(
             AuthModeArg::Plan,
             &agy,
-            Route::Native,
-            false,
+            true,
             None,
             &google,
             &home,
@@ -702,8 +687,7 @@ mod tests {
             validate_and_resolve(
                 AuthModeArg::Plan,
                 &agy,
-                Route::Native,
-                false,
+                true,
                 None,
                 &api_key_google,
                 &home,
@@ -740,8 +724,7 @@ mod tests {
         let resolved_plan = validate_and_resolve(
             AuthModeArg::Plan,
             &agy,
-            Route::Native,
-            false,
+            true,
             Some("gemini2"),
             &google,
             &home,
@@ -759,8 +742,7 @@ mod tests {
         let resolved_auto = validate_and_resolve(
             AuthModeArg::Auto,
             &agy,
-            Route::Native,
-            false,
+            true,
             Some("gemini0"),
             &google,
             &home,
@@ -779,8 +761,7 @@ mod tests {
             validate_and_resolve(
                 AuthModeArg::Plan,
                 &agy,
-                Route::Native,
-                false,
+                true,
                 Some("gemini9"),
                 &google,
                 &home,
@@ -793,8 +774,7 @@ mod tests {
             validate_and_resolve(
                 AuthModeArg::ApiKey,
                 &agy,
-                Route::Native,
-                false,
+                true,
                 Some("gemini0"),
                 &google,
                 &home,

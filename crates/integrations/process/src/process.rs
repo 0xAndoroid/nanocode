@@ -762,7 +762,7 @@ pub fn ambient_sensitive_environment() -> Vec<(OsString, OsString)> {
         .collect()
 }
 
-fn is_sensitive_name(name: &OsStr) -> bool {
+pub(super) fn is_sensitive_name(name: &OsStr) -> bool {
     name.as_encoded_bytes()
         .split(|byte| *byte == b'_')
         .any(|part| {

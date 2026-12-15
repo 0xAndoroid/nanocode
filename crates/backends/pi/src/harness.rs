@@ -24,9 +24,9 @@ use nanocode_agent_core::{
 use nanocode_durability::{CheckpointFormat, agent_error, facts::fold_facts};
 use nanocode_http::layer::Sender;
 use nanocode_process_contracts::ShellExecutor;
+use nanocode_tool_host::Tools;
 use nanocode_tool_host::deadline::Deadline;
 use nanocode_tool_host::runtime::ToolRuntime;
-use nanocode_tool_host::{ToolExposure, Tools};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -516,10 +516,6 @@ impl RuntimeBackend for PiHarness {
                 .map_err(|error| NanocodeError::InvalidRequest(error.to_string()))?;
 
             let selected_tools = selected_tools
-                .into_builder()
-                .exposure(ToolExposure::DirectOnly)
-                .build()
-                .map_err(|error| NanocodeError::InvalidRequest(error.to_string()))?
                 .for_session(&handle.session_environment())
                 .for_backend(handle.session_id(), FAMILY);
 

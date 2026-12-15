@@ -791,19 +791,17 @@ impl CodeOnlyUpgrade {
     }
 }
 pub(super) fn is_code_only_catalog(tools: &[ClaudeToolSpec]) -> bool {
-    tools.len() == 2
+    tools.len() == 1
         && tools.iter().all(is_code_tool)
-        && ["exec", "wait"].iter().all(|name| {
-            tools.iter().any(|tool| match tool {
-                ClaudeToolSpec::Client(tool) => tool.name == *name,
-                ClaudeToolSpec::Server(tool) => tool.name == *name,
-            })
+        && tools.iter().any(|tool| match tool {
+            ClaudeToolSpec::Client(tool) => tool.name == "python",
+            ClaudeToolSpec::Server(tool) => tool.name == "python",
         })
 }
 
 fn is_code_tool(tool: &ClaudeToolSpec) -> bool {
     match tool {
-        ClaudeToolSpec::Client(tool) => tool.name == "exec" || tool.name == "wait",
+        ClaudeToolSpec::Client(tool) => tool.name == "python",
         ClaudeToolSpec::Server(tool) => {
             tool.kind == nanocode_backend_claude_client::ASYNC_WAIT_TOOL_TYPE
         }
@@ -2155,13 +2153,13 @@ impl State {
         } else if !undispatched
             && self.code_only
             && cursor.recovered_code_index == Some(index)
-            && name == "exec"
+            && name == "python"
         {
             ContentBlock::tool_result_content(id, ToolResultContent::Text(
-                "Code Mode admission was lost during recovery; prior effects may have outcome unknown. No code was executed in this attempt. Reconcile those effects before using a fresh cell from a new model request.".into()
+                "Code Mode admission was lost during recovery; prior effects may have outcome unknown. No code was executed in this attempt. Reconcile those effects before using a fresh python call from a new model request.".into()
             ), true)
         } else if let Some(handler) = handler
-            && matches!(name, "exec" | "wait")
+            && matches!(name, "python" | "exec" | "wait")
         {
             self.call_tool(
                 id,
@@ -2181,8 +2179,7 @@ impl State {
                 },
             }
         } else if self.code_only
-            && name != "exec"
-            && name != "wait"
+            && name != "python"
             && cursor
                 .template
                 .tools
@@ -2192,7 +2189,7 @@ impl State {
             ContentBlock::tool_result_content(
                 id,
                 ToolResultContent::Text(format!(
-                    "Direct tool {name} was retired during Code Mode recovery. Its prior outcome is unknown; no handler was invoked in this attempt. Reconcile effects before repeating through exec."
+                    "Direct tool {name} was retired during Code Mode recovery. Its prior outcome is unknown; no handler was invoked in this attempt. Reconcile effects before repeating through python."
                 )),
                 true,
             )

@@ -5178,7 +5178,7 @@ fn rendered(
     }
     let content = match name {
         "Read" => reply.content,
-        "exec" | "wait" => crate::agent::bound_tool_result(reply.content, tokens).0,
+        "python" | "exec" | "wait" => crate::agent::bound_tool_result(reply.content, tokens).0,
         _ => {
             crate::agent::bound_tool_result(
                 reply.content,

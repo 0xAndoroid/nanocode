@@ -125,7 +125,7 @@ pub mod __private {
 
     fn sort_definitions(definitions: &mut [nanocode_tools::ToolDefinition]) {
         definitions.sort_by_key(|definition| match definition.name() {
-            "exec" | "wait" => 0,
+            "python" | "exec" | "wait" => 0,
             "exec_command" => 1,
             "write_stdin" => 2,
             "update_plan" => 3,

@@ -187,24 +187,62 @@ pub fn check_full_exec_description_for_sim(headless: bool) -> Result<(), String>
         &nanocode_tool_host::Tools::default(),
     );
     let (specs, _) = crate::__private::try_model_contract(&runtime, "sim")?;
-    let exec_desc = specs.iter().find_map(|spec| match spec {
-        crate::client::ToolDefinition::Custom {
+    let python_desc = specs.iter().find_map(|spec| match spec {
+        crate::client::ToolDefinition::Function {
             name, description, ..
-        } if name.as_ref() == "exec" => Some(description.as_ref()),
+        } if name.as_ref() == nanocode_tool_host::code_mode::PYTHON_TOOL_NAME => {
+            Some(description.as_ref())
+        }
         _ => None,
     });
-    match exec_desc {
-        Some(desc)
-            if desc.contains(
-                "Runs raw JavaScript -- no Node, no file system, no network access, no console.",
-            ) =>
-        {
-            Ok(())
-        }
+    match python_desc {
+        Some(desc) if desc.contains("pyrepl") && desc.contains("tools.") => Ok(()),
         Some(desc) => Err(format!(
-            "exec description was mutated away from full upstream wording (len={})",
+            "python description missing pyrepl/tools guidance (len={})",
             desc.len()
         )),
-        None => Err("missing exec tool in default Code Mode runtime".to_owned()),
+        None => Err("missing python tool in default Code Mode runtime".to_owned()),
+    }
+}
+
+#[cfg(test)]
+mod python_tool_tests {
+    use super::*;
+
+    #[test]
+    fn codex_advertises_native_python_tool_with_no_js_exec() {
+        let config = crate::client::ModelConfig::for_sim(crate::client::Model::Sol62);
+        let runtime = tool_runtime(
+            std::path::Path::new("."),
+            &config,
+            &nanocode_tool_host::Tools::default(),
+        );
+        let (specs, _) = crate::__private::try_model_contract(&runtime, "codex-py-test")
+            .expect("codex model contract");
+        let names: Vec<&str> = specs.iter().map(|spec| spec.name()).collect();
+        assert!(names.contains(&"python"), "missing python tool: {names:?}");
+        assert!(
+            !names.contains(&"exec"),
+            "unexpected JS exec tool: {names:?}"
+        );
+        assert!(
+            !names.contains(&"wait"),
+            "unexpected JS wait tool: {names:?}"
+        );
+        let py_spec = specs
+            .iter()
+            .find(|spec| spec.name() == "python")
+            .expect("python spec");
+        assert!(py_spec.description().contains("tools."));
+        assert!(py_spec.description().contains("pyrepl"));
+        assert!(
+            !py_spec
+                .parameters()
+                .expect("python schema")
+                .as_value()
+                .to_string()
+                .contains("exclusiveMinimum")
+        );
+        assert!(!runtime.supports_parallel_tool_calls("python"));
     }
 }

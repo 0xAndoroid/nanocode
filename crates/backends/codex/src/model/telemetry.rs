@@ -429,7 +429,6 @@ impl RunStats {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn terminal_payload<'a>(
     terminal_status: &'static str,
     elapsed: Duration,
@@ -438,8 +437,6 @@ pub(super) fn terminal_payload<'a>(
     thinking: Thinking,
     stats: &'a RunStats,
     usage: &'a TurnUsage,
-    rate_limited: Option<bool>,
-    reset_at: Option<u64>,
 ) -> TerminalPayload<'a> {
     TerminalPayload {
         status: terminal_status,
@@ -454,8 +451,8 @@ pub(super) fn terminal_payload<'a>(
         estimated_cost: usage.estimated_cost(),
         cost_usd: usage.estimated_cost().map(|cost| cost.amount().as_f64()),
         cost_status: usage.cost_status(),
-        rate_limited,
-        reset_at,
+        rate_limited: None,
+        reset_at: None,
     }
 }
 
@@ -502,9 +499,9 @@ pub(super) struct TerminalPayload<'a> {
     cost_usd: Option<f64>,
     cost_status: crate::client::pricing::CostStatus,
     #[serde(skip_serializing_if = "Option::is_none")]
-    rate_limited: Option<bool>,
+    pub(super) rate_limited: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    reset_at: Option<u64>,
+    pub(super) reset_at: Option<u64>,
 }
 
 fn duration_ms(duration: Duration) -> u64 {
