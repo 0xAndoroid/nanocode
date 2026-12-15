@@ -3,7 +3,9 @@ use std::{collections::BTreeMap, sync::Arc};
 use nanocode_agent_core::backend::ChildJournal;
 use nanocode_agent_core::{NanocodeError, Result as AgentResult, SteerReceiptStatus};
 use nanocode_durability::{
-    DurableSession, EncodedPayload, SharedStore, StepRecovery, agent_error, facts::FactLog,
+    DurableSession, EncodedPayload, SharedStore, StateStore, StepRecovery, agent_error,
+    agent_store_error,
+    facts::{FactLog, Folded},
 };
 use nanocode_sync::SwapOption;
 use serde_json::Value;
@@ -209,6 +211,27 @@ fn resumed(fold: &CodexFold, state_id: &str) -> AgentResult<Option<Resumed>> {
         round,
         steers: fold.pending_steers(),
     }))
+}
+
+impl SessionSnapshot {
+    pub(crate) async fn fork_boundary(
+        store: &SharedStore,
+        parent: &str,
+    ) -> AgentResult<Option<Self>> {
+        let logs = store
+            .facts()
+            .ok_or_else(|| invalid("has no parent fact log"))?;
+        let log = logs.scoped(parent, true);
+        let Some(folded) = Folded::<CodexFold>::before_incomplete_turn(&*log)
+            .await
+            .map_err(agent_store_error)?
+        else {
+            return Ok(None);
+        };
+        let committed =
+            resumed(folded.state(), parent)?.ok_or(NanocodeError::ForkBeforeCompletedTurn)?;
+        Ok(Some(committed.snapshot))
+    }
 }
 
 pub(crate) struct FactsOpened {
@@ -474,12 +497,15 @@ impl ExecutionPolicy for FactsExecution {
 
     fn commit_initial_checkpoint<'a>(
         &'a self,
-        _snapshot: Option<SessionSnapshot>,
+        snapshot: Option<SessionSnapshot>,
         settings: crate::execution::InitialSettings,
     ) -> ExecutionFuture<'a, AgentResult<()>> {
         Box::pin(async move {
             if self.facts.read(|fold| fold.template().is_some()).await? {
                 return Ok(());
+            }
+            if let Some(snapshot) = snapshot {
+                return self.facts.seed(snapshot).await;
             }
             let mut template = serde_json::Map::new();
             template.insert("model".into(), Value::from(settings.model.as_str()));

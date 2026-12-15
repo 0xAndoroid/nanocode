@@ -193,10 +193,16 @@ impl BranchSpawner {
         store: nanocode_durability::SharedStore,
         session_id: SessionId,
         workspace: Arc<str>,
-        initial: InitialResume,
-        origin: crate::Origin,
+        mut initial: InitialResume,
+        latest_from: Option<String>,
     ) -> Result<(Agent, AgentEvents)> {
         if !crate::sim::mutated(crate::sim::Mutation::FactsForkInMemory) {
+            if let Some(parent) = latest_from
+                && let Some(snapshot) = SessionSnapshot::fork_boundary(&store, &parent).await?
+            {
+                self.restored_snapshot = Some(snapshot.clone());
+                initial = InitialResume::from_resume(snapshot.into_resume()?);
+            }
             let record = self.facts_record(&session_id, Some(&workspace));
             let explicit_prompt_cache_key = (self.prompt_cache_key_mode
                 == PromptCacheKeyMode::Explicit)
@@ -220,6 +226,7 @@ impl BranchSpawner {
             self.child_journal = Some(journal);
             self.execution.set_policy(opened.policy);
         }
+        let origin = self.lineage.origin;
         let service = (self.service_factory)(Arc::clone(&self.config));
         spawn_agent_driver(
             self,
