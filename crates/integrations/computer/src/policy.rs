@@ -147,11 +147,13 @@ pub fn sensitive(id: &str) -> bool {
     SENSITIVE.iter().any(|known| known.eq_ignore_ascii_case(id))
 }
 
+#[derive(Clone)]
 pub struct Leases {
     idle: Duration,
     held: HashMap<String, Lease>,
 }
 
+#[derive(Clone)]
 struct Lease {
     session: String,
     turn: String,
@@ -171,10 +173,11 @@ impl Leases {
         self.held
             .retain(|_, lease| now.duration_since(lease.used) < idle);
         let key = app_key(app);
-        if self
-            .held
-            .get(&key)
-            .is_some_and(|lease| lease.session != session)
+        if !crate::stream::sim::mutated(crate::stream::sim::Mutation::IgnoreAppLease)
+            && self
+                .held
+                .get(&key)
+                .is_some_and(|lease| lease.session != session)
         {
             return false;
         }
@@ -192,6 +195,11 @@ impl Leases {
     pub fn end(&mut self, session: &str, turn: &str) {
         self.held
             .retain(|_, lease| lease.session != session || lease.turn != turn);
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.held.is_empty()
     }
 }
 

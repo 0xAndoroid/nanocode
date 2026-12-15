@@ -204,11 +204,13 @@ pub(super) fn hand(args: HandArgs) -> nanocode_sync::future::BoxFuture<'static, 
         };
         let mut tools = nanocode::hand::tools(directory.clone())?.into_builder();
         if args.cua {
-            let computer = nanocode_computer_repl::ComputerTools::connect(
-                nanocode_computer_repl::ComputerConfig::detect()?,
+            let computer = nanocode_computer::ComputerTools::connect(
+                nanocode_computer::ComputerConfig::detect()?,
             )
             .await?;
-            tools = tools.tool(computer.js()).tool(computer.reset());
+            for tool in computer.tools() {
+                tools = tools.tool(tool);
+            }
         }
         if let Some(after) = args.cell_yield_ms {
             tools = tools.cell_yield(std::time::Duration::from_millis(after));

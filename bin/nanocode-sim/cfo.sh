@@ -1109,6 +1109,22 @@ default_table='
 1 canary_mcp_events_skip_webhook_sig_check canary:16 --scenario mcp_events --mutation skip_webhook_sig_check
 1 canary_mcp_events_skip_task_input_dedupe canary:16 --scenario mcp_events --mutation skip_task_input_dedupe
 1 canary_mcp_events_terminal_task_overwritten canary:16 --scenario mcp_events --mutation terminal_task_overwritten
+4 computer_fast pass --scenario computer_fast
+1 computer_fast_twice pass --scenario computer_fast --twice
+1 canary_computer_fast_accept_stale_frame canary:16 --scenario computer_fast --mutation accept_stale_frame
+1 canary_computer_fast_accept_reordered_frame canary:16 --scenario computer_fast --mutation accept_reordered_frame
+1 canary_computer_fast_skip_focus_check canary:16 --scenario computer_fast --mutation skip_focus_check
+1 canary_computer_fast_replay_uncertain canary:16 --scenario computer_fast --mutation replay_uncertain
+1 canary_computer_fast_ignore_interrupt canary:16 --scenario computer_fast --mutation ignore_interrupt
+1 canary_computer_fast_allow_sensitive_app canary:16 --scenario computer_fast --mutation allow_sensitive_app
+1 canary_computer_fast_skip_confirmation canary:16 --scenario computer_fast --mutation skip_confirmation
+1 canary_computer_fast_blind_sleep_only canary:16 --scenario computer_fast --mutation blind_sleep_only
+1 canary_computer_fast_stale_process_cache canary:16 --scenario computer_fast --mutation stale_process_cache
+1 canary_computer_fast_stale_window_resize canary:16 --scenario computer_fast --mutation stale_window_resize
+1 canary_computer_fast_unbounded_frame_queue canary:16 --scenario computer_fast --mutation unbounded_frame_queue
+1 canary_computer_fast_drop_steer_event canary:16 --scenario computer_fast --mutation drop_steer_event
+1 canary_computer_fast_replay_duplicate_handoff canary:16 --scenario computer_fast --mutation replay_duplicate_handoff
+1 canary_computer_fast_admit_after_retire canary:16 --scenario computer_fast --mutation admit_after_retire
 '
 default_known='
 '

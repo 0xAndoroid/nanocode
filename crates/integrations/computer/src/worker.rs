@@ -1,6 +1,7 @@
-use crate::tool::STOPPED;
-use nanocode_sync::{Actor, FutureExt, OnceCell, Slot, mpsc, oneshot};
-use std::{any::Any, future::Future, panic::AssertUnwindSafe, pin::Pin, sync::Arc, time::Duration};
+use nanocode_sync::{mpsc, oneshot};
+use std::{any::Any, panic::AssertUnwindSafe, sync::Arc, time::Duration};
+
+pub(crate) const STOPPED: &str = "Computer use stopped; whether the action took effect is unknown.";
 
 type Job<S> = Box<dyn FnOnce(&mut S) + Send>;
 
@@ -59,49 +60,6 @@ impl<S: Send + 'static> Worker<S> {
                     Err(_) => Err(Refused::Busy),
                 }
             }
-        }
-    }
-}
-
-type Work<'a, R> = Pin<Box<dyn Future<Output = R> + Send + 'a>>;
-
-pub struct Owner<S> {
-    parked: Slot<S>,
-    actor: OnceCell<Actor<S>>,
-}
-
-impl<S: Send + 'static> Owner<S> {
-    pub(crate) fn new(state: S) -> Self {
-        Self {
-            parked: Slot::new(Some(state)),
-            actor: OnceCell::new(),
-        }
-    }
-
-    pub(crate) async fn run<R, F>(&self, job: F) -> Result<R, String>
-    where
-        R: Send + 'static,
-        F: for<'a> FnOnce(&'a mut S) -> Work<'a, R> + Send + 'static,
-    {
-        let actor = self
-            .actor
-            .get_or_try_init(|| async {
-                let state = self.parked.take().ok_or_else(|| STOPPED.to_owned())?;
-                Actor::spawn(state).map_err(|error| {
-                    format!("Computer use could not start ({error}), so nothing ran.")
-                })
-            })
-            .await?;
-        let ran = actor
-            .run(move |state| {
-                Box::pin(AssertUnwindSafe(job(state)).catch_unwind())
-                    as Work<'_, Result<R, Box<dyn Any + Send>>>
-            })
-            .await
-            .map_err(|_| STOPPED.to_owned())?;
-        match ran {
-            Ok(output) => Ok(output),
-            Err(panic) => std::panic::resume_unwind(panic),
         }
     }
 }

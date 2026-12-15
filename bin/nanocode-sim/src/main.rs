@@ -15,6 +15,7 @@ mod cellcalls;
 mod children;
 mod claudefacts;
 mod cold_resume_wire;
+mod computer_fast;
 mod controlplane;
 mod cost;
 mod credential_pool;
@@ -125,6 +126,7 @@ use crate::{
     cellcalls::{CellCallsMutation, CellCallsStats},
     children::ChildMutation,
     cold_resume_wire::{ColdResumeWireMutation, ColdResumeWireStats},
+    computer_fast::{ComputerFastMutation, ComputerFastStats},
     controlplane::{ControlplaneMutation, ControlplaneStats},
     cost::{CostMutation, CostStats},
     credential_pool::{CredentialPoolMutation, CredentialPoolStats},
@@ -218,6 +220,7 @@ enum Scenario {
     Cost,
     Plog,
     Secrets,
+    ComputerFast,
     BoardShards,
     HandRouter,
     WorkspaceHost,
@@ -294,6 +297,7 @@ struct Args {
     cost: CostMutation,
     plog: PlogMutation,
     secrets: SecretsMutation,
+    computer_fast: ComputerFastMutation,
     mcp_events: McpEventsSimMutation,
     board_shards: ShardsMutation,
     hand_router: HandRouterMutation,
@@ -349,7 +353,7 @@ type Caught = BTreeMap<Invariant, (u64, u64, (u64, u64))>;
 
 fn usage() -> ExitCode {
     eprintln!(
-        "usage: nanocode-sim --tidy | --mutations | (--seed S | --seeds A..B) [--scenario agents|turns|runtime|websocket|http_server|alloc|egress|mpp|sync|streams|hands|cell_calls|long_thread|retention|request_close|host_interrupt|steer_carry|antigravity_durable|inbox_stress|capture|shell_stop|shell_memory|executor|dns|board|board_shards|controlplane|cost|plog|secrets|wakes|mcp_events|imports|facts|backend_facts|hand_router|workspace_host|board_sync|dispatcher|board_steer|board_brief|workspace_fs|repo_cache|workspace_sql|git_remote|workspace_stack|workspace_crash|live|partitions|lease|durable|scale|gc_unwind|interp_drop|credential_pool|held_await|holds|slog|append|spawn_burst|migrated|write_set|scope|thread_scope|pg_pool|flips|admission|formats|memory|audit_parity|cross_provider_parity|pi_parity|wire_parity|harness_bisect] [--ops N] [--twice] [--seed-lines] [--jobs N] [--verbose]\n       turns: [--mutation {}] [--without {}]... [--live-seqs temporary|floor|gap|reuse] [--calm] [--policy gatelog|turnlog] [--row-limit BYTES] [--reopen-row-limit BYTES] [--chain-bytes BYTES] [--long TURNS] [--snapshot-ratio K] [--snapshot-rows N] [--takeover] [--retain TURNS] [--state-bytes N] [--event-bytes N] [--owners N]\n       runtime: [--store memory|sql|log] [--deferred-start] [--calm] [--wire transport|http] [--children local|remote] [--child-cancel-unsent-once] [--mutation {}|{}]\n       agents: [--mutation {}]
+        "usage: nanocode-sim --tidy | --mutations | (--seed S | --seeds A..B) [--scenario agents|turns|runtime|websocket|http_server|alloc|egress|mpp|sync|streams|hands|cell_calls|long_thread|retention|request_close|host_interrupt|steer_carry|antigravity_durable|inbox_stress|capture|shell_stop|shell_memory|executor|dns|board|board_shards|controlplane|cost|plog|secrets|computer_fast|wakes|mcp_events|imports|facts|backend_facts|hand_router|workspace_host|board_sync|dispatcher|board_steer|board_brief|workspace_fs|repo_cache|workspace_sql|git_remote|workspace_stack|workspace_crash|live|partitions|lease|durable|scale|gc_unwind|interp_drop|credential_pool|held_await|holds|slog|append|spawn_burst|migrated|write_set|scope|thread_scope|pg_pool|flips|admission|formats|memory|audit_parity|cross_provider_parity|pi_parity|wire_parity|harness_bisect] [--ops N] [--twice] [--seed-lines] [--jobs N] [--verbose]\n       turns: [--mutation {}] [--without {}]... [--live-seqs temporary|floor|gap|reuse] [--calm] [--policy gatelog|turnlog] [--row-limit BYTES] [--reopen-row-limit BYTES] [--chain-bytes BYTES] [--long TURNS] [--snapshot-ratio K] [--snapshot-rows N] [--takeover] [--retain TURNS] [--state-bytes N] [--event-bytes N] [--owners N]\n       runtime: [--store memory|sql|log] [--deferred-start] [--calm] [--wire transport|http] [--children local|remote] [--child-cancel-unsent-once] [--mutation {}|{}]\n       agents: [--mutation {}]
        websocket: [--mutation {}]
        http_server: [--mutation {}]
        alloc: [--mutation overstate_size|forget_free|scribble]
@@ -369,6 +373,7 @@ fn usage() -> ExitCode {
        cost: [--mutation {}]
        plog: [--mutation {}]
        secrets: [--mutation {}]
+       computer_fast: [--mutation {}]
        mcp_events: [--mutation {}]
        board_shards: [--mutation {}] | --board-shards-bench [RTT_US [ROW_US [BATCH [PARTITIONS [WRITERS]]]]]
        hand_router: [--mutation {}]
@@ -420,6 +425,7 @@ fn usage() -> ExitCode {
         CostMutation::names(),
         plog::names(),
         secrets::names(),
+        computer_fast::names(),
         mcp_events::names(),
         ShardsMutation::names(),
         HandRouterMutation::names(),
@@ -516,6 +522,7 @@ fn parse_args(args: &[String]) -> Option<Args> {
     let mut cost = CostMutation::None;
     let mut plog = PlogMutation::None;
     let mut secrets = SecretsMutation::None;
+    let mut computer_fast = ComputerFastMutation::None;
     let mut mcp_events = McpEventsSimMutation::None;
     let mut board_shards = ShardsMutation::None;
     let mut hand_router = HandRouterMutation::None;
@@ -664,6 +671,7 @@ fn parse_args(args: &[String]) -> Option<Args> {
                     "cost" => Scenario::Cost,
                     "plog" => Scenario::Plog,
                     "secrets" => Scenario::Secrets,
+                    "computer_fast" => Scenario::ComputerFast,
                     "mcp_events" => Scenario::McpEvents,
                     "board_shards" => Scenario::BoardShards,
                     "hand_router" => Scenario::HandRouter,
@@ -758,6 +766,7 @@ fn parse_args(args: &[String]) -> Option<Args> {
         (Scenario::LogQuery, Some(name)) => log_query = LogQueryMutation::parse(name)?,
         (Scenario::Plog, Some(name)) => plog = PlogMutation::parse(name)?,
         (Scenario::Secrets, Some(name)) => secrets = SecretsMutation::parse(name)?,
+        (Scenario::ComputerFast, Some(name)) => computer_fast = ComputerFastMutation::parse(name)?,
         (Scenario::McpEvents, Some(name)) => mcp_events = McpEventsSimMutation::parse(name)?,
         (Scenario::BoardShards, Some(name)) => board_shards = ShardsMutation::parse(name)?,
         (Scenario::HandRouter, Some(name)) => hand_router = HandRouterMutation::parse(name)?,
@@ -869,6 +878,7 @@ fn parse_args(args: &[String]) -> Option<Args> {
         cost,
         plog,
         secrets,
+        computer_fast,
         mcp_events,
         board_shards,
         hand_router,
@@ -1003,6 +1013,9 @@ fn scenario_replay(seed: u64, args: &Args) -> String {
     }
     if args.scenario == Scenario::Secrets {
         return secrets::replay(seed, args.secrets);
+    }
+    if args.scenario == Scenario::ComputerFast {
+        return computer_fast::replay(seed, args.computer_fast);
     }
     if args.scenario == Scenario::McpEvents {
         return mcp_events::replay(seed, args.mcp_events);
@@ -1429,6 +1442,7 @@ fn mutations() -> ExitCode {
     add("log_query", log_query::names());
     add("plog", plog::names());
     add("secrets", secrets::names());
+    add("computer_fast", computer_fast::names());
     add("mcp_events", mcp_events::names());
     add("board_shards", ShardsMutation::names());
     add("hand_router", HandRouterMutation::names());
@@ -1531,6 +1545,7 @@ struct Totals {
     log_query_totals: LogQueryStats,
     plog_totals: PlogStats,
     secrets_totals: SecretsStats,
+    computer_fast_totals: ComputerFastStats,
     mcp_events_totals: McpEventsStats,
     shards_totals: ShardsStats,
     hand_router_totals: HandRouterStats,
@@ -1605,6 +1620,7 @@ impl Totals {
         self.log_query_totals.add(&other.log_query_totals);
         self.plog_totals.add(&other.plog_totals);
         self.secrets_totals.add(&other.secrets_totals);
+        self.computer_fast_totals.add(&other.computer_fast_totals);
         self.mcp_events_totals.add(&other.mcp_events_totals);
         self.shards_totals.add(&other.shards_totals);
         self.hand_router_totals.add(&other.hand_router_totals);
@@ -1817,6 +1833,13 @@ fn judge_one(seed: u64, args: &Args, totals: &mut Totals, caught: &mut Caught) -
             args.twice,
             args.options.verbose,
             &mut totals.secrets_totals,
+        ),
+        Scenario::ComputerFast => computer_fast::judge(
+            seed,
+            args.computer_fast,
+            args.twice,
+            args.options.verbose,
+            &mut totals.computer_fast_totals,
         ),
         Scenario::McpEvents => mcp_events::judge(
             seed,
@@ -2296,6 +2319,8 @@ fn main() -> ExitCode {
         || (args.scenario == Scenario::LogQuery && args.log_query != LogQueryMutation::None)
         || (args.scenario == Scenario::Plog && args.plog != PlogMutation::None)
         || (args.scenario == Scenario::Secrets && args.secrets != SecretsMutation::None)
+        || (args.scenario == Scenario::ComputerFast
+            && args.computer_fast != ComputerFastMutation::None)
         || (args.scenario == Scenario::McpEvents && args.mcp_events != McpEventsSimMutation::None)
         || (args.scenario == Scenario::BoardShards && args.board_shards != ShardsMutation::None)
         || (args.scenario == Scenario::HandRouter && args.hand_router != HandRouterMutation::None)
@@ -2423,6 +2448,7 @@ fn main() -> ExitCode {
         log_query_totals,
         plog_totals,
         secrets_totals,
+        computer_fast_totals,
         mcp_events_totals,
         shards_totals,
         hand_router_totals,
@@ -2599,6 +2625,16 @@ fn main() -> ExitCode {
             args.twice,
             args.secrets,
             &secrets_totals,
+        );
+    }
+    if args.scenario == Scenario::ComputerFast {
+        return computer_fast::report(
+            &args.seeds,
+            passed,
+            failed,
+            args.twice,
+            args.computer_fast,
+            &computer_fast_totals,
         );
     }
     if args.scenario == Scenario::McpEvents {

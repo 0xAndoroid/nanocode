@@ -32,6 +32,7 @@ nanocode-backend-pi-tools.workspace = true
 nanocode-backend-codex.workspace = true
 nanocode-code-mode.workspace = true
 nanocode-code-mode-engine.workspace = true
+nanocode-computer.workspace = true
 nanocode-compression.workspace = true
 nanocode-digest.workspace = true
 nanocode-durability-core.workspace = true

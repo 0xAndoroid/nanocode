@@ -14,8 +14,6 @@ include = ["src/**", "Cargo.toml"]
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
 nanocode-io.workspace = true
 nanocode-computer-repl.workspace = true
-nanocode-mcp.workspace = true
-nanocode-mcp-tools.workspace = true
 nanocode-platform.workspace = true
 nanocode-sync.workspace = true
 nanocode-sys.workspace = true
@@ -24,11 +22,9 @@ serde_json.workspace = true
 nanocode-executor.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
+nanocode-mcp.workspace = true
 nanocode-sys.workspace = true
-
-[target.'cfg(target_os = "linux")'.dependencies]
-nanocode-jpeg.workspace = true
-nanocode-sys.workspace = true
+nanocode-types.workspace = true
 
 [lints.rust]
 unsafe_code = "deny"

@@ -626,6 +626,7 @@ dependencies = [
  "nanocode-agent-host",
  "nanocode-arguments",
  "nanocode-compression",
+ "nanocode-computer",
  "nanocode-computer-repl",
  "nanocode-executor",
  "nanocode-home",
@@ -643,8 +644,10 @@ dependencies = [
  "nanocode-sync",
  "nanocode-sys",
  "nanocode-tempo",
+ "nanocode-tls",
  "nanocode-trace",
  "nanocode-tui",
+ "nanocode-websocket",
  "serde",
  "serde_json",
 ]
@@ -702,13 +705,12 @@ dependencies = [
  "nanocode-computer-repl",
  "nanocode-executor",
  "nanocode-io",
- "nanocode-jpeg",
  "nanocode-mcp",
- "nanocode-mcp-tools",
  "nanocode-platform",
  "nanocode-sync",
  "nanocode-sys",
  "nanocode-tool-contracts",
+ "nanocode-types",
  "serde_json",
 ]
 
@@ -716,14 +718,7 @@ dependencies = [
 name = "nanocode-computer-repl"
 version = "1.0.0"
 dependencies = [
- "nanocode-executor",
- "nanocode-io",
- "nanocode-platform",
  "nanocode-sync",
- "nanocode-sys",
- "nanocode-tool-contracts",
- "nanocode-types",
- "serde",
  "serde_json",
 ]
 
@@ -1475,6 +1470,7 @@ dependencies = [
  "nanocode-code-mode",
  "nanocode-code-mode-engine",
  "nanocode-compression",
+ "nanocode-computer",
  "nanocode-cost-fold",
  "nanocode-credential-pool",
  "nanocode-digest",
