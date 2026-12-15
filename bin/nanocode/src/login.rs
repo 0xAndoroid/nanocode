@@ -515,3 +515,234 @@ pub(crate) fn browser_notice(page: &str, url: &str, opened: bool) -> String {
         format!("Visit this URL for {page}\n{url}")
     }
 }
+
+fn spawn_stdin_line_reader() -> nanocode_sync::mpsc::Receiver<String> {
+    let (tx, rx) = channel(1);
+    std::thread::Builder::new()
+        .name("nanocode-login-stdin".to_owned())
+        .spawn(move || {
+            let stdin = std::io::stdin();
+            let mut line = String::new();
+            loop {
+                line.clear();
+                match stdin.read_line(&mut line) {
+                    Ok(0) => return,
+                    Ok(_) => {
+                        let trimmed = line.trim();
+                        if !trimmed.is_empty() {
+                            let _ = tx.blocking_send(trimmed.to_owned());
+                            return;
+                        }
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => return,
+                }
+            }
+        })
+        .ok();
+    rx
+}
+
+pub(crate) async fn cli_claude(
+    account: Option<String>,
+    no_browser: bool,
+) -> crate::host::Result<()> {
+    let login = match &account {
+        Some(name) => ClaudeHomeLogin::start_account_with_paste_fallback(name).await?,
+        None => ClaudeHomeLogin::start_with_paste_fallback().await?,
+    };
+    let url = login.authorization_url().to_owned();
+    let opened = opens_browser(no_browser) && crate::extras::open_url(&url);
+    println!("{url}");
+    let _ = std::io::Write::flush(&mut std::io::stdout());
+    if login.requires_paste() {
+        eprintln!(
+            "{}\nLocal callback server is unavailable. Paste the callback URL or code#state on stdin and press Enter:",
+            browser_notice("Claude sign-in", &url, opened)
+        );
+    } else {
+        eprintln!(
+            "{}\nWaiting for localhost callback, or paste the callback URL or code#state on stdin and press Enter:",
+            browser_notice("Claude sign-in", &url, opened)
+        );
+    }
+    let mut pasted = spawn_stdin_line_reader();
+    let requires_paste = login.requires_paste();
+    let status = if requires_paste {
+        let Some(callback) = pasted.recv().await else {
+            return Err(
+                "login claude cancelled: stdin closed before a callback URL or code was pasted"
+                    .into(),
+            );
+        };
+        login
+            .complete_with_paste(async move { Some(callback) })
+            .await?
+    } else {
+        login
+            .complete_with_paste(async move {
+                match pasted.recv().await {
+                    Some(callback) => Some(callback),
+                    None => std::future::pending().await,
+                }
+            })
+            .await?
+    };
+    match status {
+        ClaudeSubscriptionStatus::Authenticated { .. } => {
+            match &account {
+                Some(name) => eprintln!("Signed in to Claude (account: {name})."),
+                None => eprintln!("Signed in to Claude."),
+            }
+            Ok(())
+        }
+        other => Err(format!("login claude ended as {other:?}").into()),
+    }
+}
+
+pub(crate) async fn cli_codex(
+    account: Option<String>,
+    no_browser: bool,
+) -> crate::host::Result<()> {
+    let path = match &account {
+        Some(name) => chatgpt_account_file(name)?,
+        None => chatgpt_auth_file()?,
+    };
+    let login = ChatGptLogin::start_with_paste_fallback(path).await?;
+    let url = login.authorization_url().to_owned();
+    let opened = opens_browser(no_browser) && crate::extras::open_url(&url);
+    println!("{url}");
+    let _ = std::io::Write::flush(&mut std::io::stdout());
+    if login.requires_paste() {
+        eprintln!(
+            "{}\nLocal callback ports (1455/1457) are unavailable. Paste the localhost callback URL on stdin and press Enter:",
+            browser_notice("ChatGPT sign-in", &url, opened)
+        );
+    } else {
+        eprintln!(
+            "{}\nWaiting for localhost callback, or paste the callback URL on stdin and press Enter:",
+            browser_notice("ChatGPT sign-in", &url, opened)
+        );
+    }
+    let mut pasted = spawn_stdin_line_reader();
+    let requires_paste = login.requires_paste();
+    let status = if requires_paste {
+        let Some(callback) = pasted.recv().await else {
+            return Err(
+                "login codex cancelled: stdin closed before a callback URL was pasted".into(),
+            );
+        };
+        login
+            .complete_with_paste(async move { Some(callback) })
+            .await?
+    } else {
+        login
+            .complete_with_paste(async move {
+                match pasted.recv().await {
+                    Some(callback) => Some(callback),
+                    None => std::future::pending().await,
+                }
+            })
+            .await?
+    };
+    match &account {
+        Some(name) => eprintln!(
+            "Signed in to ChatGPT (account: {name}, id: {}).",
+            status.account_id
+        ),
+        None => eprintln!("Signed in to ChatGPT (id: {}).", status.account_id),
+    }
+    Ok(())
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize)]
+pub struct ProviderLoginStatus {
+    pub signed_in: bool,
+    pub accounts: Vec<String>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize)]
+pub struct ProvidersLoginStatus {
+    pub claude: ProviderLoginStatus,
+    pub codex: ProviderLoginStatus,
+    pub antigravity: ProviderLoginStatus,
+    pub google_ai_plan: ProviderLoginStatus,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize)]
+pub struct LoginStatusReport {
+    pub home: String,
+    pub providers: ProvidersLoginStatus,
+}
+
+pub async fn collect_status(home: &std::path::Path) -> crate::host::Result<LoginStatusReport> {
+    let claude_accounts = nanocode::claude::claude_home_accounts(home)?;
+    let codex_accounts = nanocode::codex::auth::chatgpt_signed_in_accounts(home)?;
+    let agy_path = home.join(nanocode::antigravity::SUBSCRIPTION_STATE_FILE);
+    let agy_signed_in = agy_path.is_file()
+        && nanocode::antigravity::SubscriptionStore::new(agy_path)
+            .load()
+            .await
+            .is_ok();
+    let plan_path = home.join(nanocode::antigravity::PLAN_STATE_FILE);
+    let plan_signed_in = plan_path.is_file()
+        && nanocode::antigravity::PlanStore::new(plan_path)
+            .load()
+            .await
+            .is_ok();
+    Ok(LoginStatusReport {
+        home: home.display().to_string(),
+        providers: ProvidersLoginStatus {
+            claude: ProviderLoginStatus {
+                signed_in: !claude_accounts.is_empty(),
+                accounts: claude_accounts,
+            },
+            codex: ProviderLoginStatus {
+                signed_in: !codex_accounts.is_empty(),
+                accounts: codex_accounts,
+            },
+            antigravity: ProviderLoginStatus {
+                signed_in: agy_signed_in,
+                accounts: if agy_signed_in {
+                    vec!["default".to_owned()]
+                } else {
+                    Vec::new()
+                },
+            },
+            google_ai_plan: ProviderLoginStatus {
+                signed_in: plan_signed_in,
+                accounts: if plan_signed_in {
+                    vec!["default".to_owned()]
+                } else {
+                    Vec::new()
+                },
+            },
+        },
+    })
+}
+
+pub(crate) async fn cli_status(home: &std::path::Path, json: bool) -> crate::host::Result<()> {
+    let report = collect_status(home).await?;
+    let mut out = std::io::stdout().lock();
+    if json {
+        serde_json::to_writer(&mut out, &report)?;
+        std::io::Write::write_all(&mut out, b"\n")?;
+    } else {
+        use std::io::Write as _;
+        writeln!(out, "home: {}", report.home)?;
+        for (label, status) in [
+            ("claude", &report.providers.claude),
+            ("codex", &report.providers.codex),
+            ("antigravity", &report.providers.antigravity),
+            ("google-ai-plan", &report.providers.google_ai_plan),
+        ] {
+            if status.signed_in {
+                writeln!(out, "{label}: signed in ({})", status.accounts.join(", "))?;
+            } else {
+                writeln!(out, "{label}: not signed in")?;
+            }
+        }
+    }
+    std::io::Write::flush(&mut out)?;
+    Ok(())
+}

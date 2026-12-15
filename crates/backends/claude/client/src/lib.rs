@@ -46,7 +46,7 @@ pub use auth::{
 #[cfg(not(target_family = "wasm"))]
 pub use federation::{ClaudeIdentityTokenSource, ClaudeTokenCache, ClaudeWorkloadIdentity};
 #[cfg(not(target_family = "wasm"))]
-pub use home::ClaudeHomeLogin;
+pub use home::{ClaudeHomeLogin, claude_home_accounts};
 pub use openai_responses::is_openai_model;
 pub use pool::ClaudeAuthPool;
 pub use root_region::{RegionError, RootRegion, checksum as root_region_checksum};
@@ -5280,7 +5280,8 @@ fn api_body<M: WireMessage>(
     }
     let tail_len = tail.iter().map(|part| part.len()).sum::<usize>() + "],".len();
     let Some(cache) = cache else {
-        let mut whole = String::with_capacity(start + tail_len + messages.len().saturating_mul(256));
+        let mut whole =
+            String::with_capacity(start + tail_len + messages.len().saturating_mul(256));
         opening.iter().for_each(|part| whole.push_str(part));
         whole.push_str(OPEN);
         let mut read_hash = nanocode_digest::Blake3::new();

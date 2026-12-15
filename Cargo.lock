@@ -719,6 +719,7 @@ dependencies = [
 name = "nanocode-computer-repl"
 version = "1.0.0"
 dependencies = [
+ "nanocode-home",
  "nanocode-sync",
  "serde_json",
 ]
@@ -1153,6 +1154,7 @@ dependencies = [
  "graviola",
  "nanocode-bytes",
  "nanocode-executor",
+ "nanocode-home",
  "nanocode-http",
  "nanocode-io",
  "nanocode-platform",

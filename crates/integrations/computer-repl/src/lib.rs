@@ -12,7 +12,11 @@ pub fn browser_socket(home: &Path) -> PathBuf {
     let dir = std::env::var_os("XDG_RUNTIME_DIR")
         .filter(|path| !path.is_empty())
         .map(PathBuf::from)
-        .unwrap_or_else(|| home.join(".nanocode"));
+        .unwrap_or_else(|| {
+            nanocode_home::nanocode_home_override()
+                .or_else(|| std::env::var_os("NANOCODE_HOME").map(PathBuf::from))
+                .unwrap_or_else(|| home.join(".nanocode"))
+        });
     dir.join("browser.sock")
 }
 

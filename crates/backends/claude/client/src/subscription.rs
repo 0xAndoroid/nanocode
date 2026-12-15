@@ -243,6 +243,14 @@ struct Envelope {
     binding: String,
     state: State,
 }
+
+pub(crate) fn is_authenticated_payload(payload: &str) -> bool {
+    serde_json::from_str::<Envelope>(payload)
+        .ok()
+        .is_some_and(|envelope| {
+            envelope.version == 1 && matches!(envelope.state, State::Ready { .. })
+        })
+}
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "kind")]
 enum State {

@@ -38,27 +38,64 @@ pub enum Command {
 
 #[derive(Clone, Debug)]
 pub struct LoginArgs {
-    pub google: GoogleArgs,
-    pub no_browser: bool,
-    pub opencode: bool,
+    pub home: Option<PathBuf>,
+    pub command: LoginCommand,
+}
+
+#[derive(Clone, Debug)]
+pub enum LoginCommand {
+    Claude {
+        account: Option<String>,
+        no_browser: bool,
+    },
+    Codex {
+        account: Option<String>,
+        no_browser: bool,
+    },
+    Status {
+        json: bool,
+    },
+    Google {
+        google: GoogleArgs,
+        no_browser: bool,
+    },
+    OpenCode,
 }
 
 impl LoginArgs {
     fn from_matches(matches: &Matches) -> Self {
         let (name, matches) = matches.subcommand().expect("login requires a subcommand");
-        let mut google = GoogleArgs::from_matches(matches);
-        match name {
-            "google" | "opencode" => {}
-            "antigravity" => google.auth = Some(GoogleAuthArg::Antigravity),
-            "google-ai-plan" => google.auth = Some(GoogleAuthArg::GoogleAiPlan),
-            "vertex" => google.auth = Some(GoogleAuthArg::Vertex),
+        let home = matches.path("home");
+        let command = match name {
+            "claude" => LoginCommand::Claude {
+                account: matches.text("account"),
+                no_browser: matches.flag("no_browser"),
+            },
+            "codex" => LoginCommand::Codex {
+                account: matches.text("account"),
+                no_browser: matches.flag("no_browser"),
+            },
+            "status" => LoginCommand::Status {
+                json: matches.flag("json"),
+            },
+            "opencode" => LoginCommand::OpenCode,
+            "google" | "antigravity" | "google-ai-plan" | "vertex" => {
+                let mut google = GoogleArgs::from_matches(matches);
+                match name {
+                    "google" => {}
+                    "antigravity" => google.auth = Some(GoogleAuthArg::Antigravity),
+                    "google-ai-plan" => google.auth = Some(GoogleAuthArg::GoogleAiPlan),
+                    "vertex" => google.auth = Some(GoogleAuthArg::Vertex),
+                    _ => unreachable!(),
+                }
+                LoginCommand::Google {
+                    google,
+                    no_browser: matches.flag("no_browser"),
+                }
+            }
             other => unreachable!("{other} is not a login subcommand"),
-        }
-        Self {
-            google,
-            no_browser: name != "opencode" && matches.flag("no_browser"),
-            opencode: name == "opencode",
-        }
+        };
+        Self { home, command }
     }
 }
 
@@ -311,6 +348,23 @@ impl GoogleAuthArg {
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum AuthModeArg {
+    #[default]
+    Auto,
+    Plan,
+    ApiKey,
+}
+
+impl AuthModeArg {
+    const ALL: [Self; 3] = [Self::Auto, Self::Plan, Self::ApiKey];
+    const CHOICES: [Choice; 3] = [
+        Choice::new("auto").help("Default upstream credential resolution"),
+        Choice::new("plan").help("Strict subscription-only mode: use $NANOCODE_HOME subscription logins only; never fall back to API keys, ~/.claude, or Keychain"),
+        Choice::new("api-key").help("Strict fail-closed ZDR API-key mode: Claude or Codex only, first-party endpoints only, refuses base URL/token/cloud env vars and saved subscription credentials"),
+    ];
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum RunnerModeArg {
     #[default]
     Alongside,
@@ -480,6 +534,27 @@ const SESSION: Group = Group::new(&[
         .long("time-limit")
         .env("NANOCODE_TIME_LIMIT")
         .help("Codex harness: exec_command, write_stdin and job results report the seconds left of this wall-clock limit, counted from the start of the run; Codex CLI reports none (off by default)"),
+    Argument::value("system_prompt", "TEXT", Parser::Text)
+        .long("system-prompt")
+        .conflicts(&["system_prompt_file"])
+        .help("Explicit system/developer instructions passed directly to the runtime (without truncation)"),
+    Argument::value("system_prompt_file", "PATH", Parser::Path)
+        .long("system-prompt-file")
+        .conflicts(&["system_prompt"])
+        .help("Read explicit system/developer instructions from PATH and pass directly to the runtime (without truncation)"),
+    Argument::repeated("pass_env", "NAME", Parser::NonEmptyText)
+        .long("pass-env")
+        .help("Forward the named environment variable from nc's environment to tool subprocesses while keeping its value redacted from tool output (repeatable)"),
+    Argument::value("pre_tool_hook", "COMMAND", Parser::NonEmptyText)
+        .long("pre-tool-hook")
+        .help("Run COMMAND before executing any shell tool command; receives {\"tool_name\":\"Bash\",\"tool_input\":{\"command\":...},\"cwd\":...} on stdin and fails closed on non-zero exit or permissionDecision=deny"),
+    Argument::value("auth_mode", "MODE", Parser::Choice(&AuthModeArg::CHOICES))
+        .long("auth-mode")
+        .env("NANOCODE_AUTH_MODE")
+        .help("Credential selection mode: auto (default), plan (strict $NANOCODE_HOME subscription only), or api-key (strict first-party Claude/Codex API key only)"),
+    Argument::value("account", "NAME", Parser::NonEmptyText)
+        .long("account")
+        .help("Pin a specific named subscription pool account in $NANOCODE_HOME (e.g. default or account name)"),
 ]);
 
 const ATTEMPTS: Group = Group::named(
@@ -809,6 +884,33 @@ const CUA: arguments::Command = arguments::Command::new("cua")
             .groups(&[Group::named("BrowserHost", &[Argument::trailing("args", "ARGS")])]),
     ]);
 
+const LOGIN_HOME: Group = Group::named(
+    "LoginHome",
+    &[Argument::value("home", "HOME", Parser::Path)
+        .long("home")
+        .env("NANOCODE_HOME")
+        .help("Directory for saved credentials (defaults to ~/.nanocode)")],
+);
+
+const LOGIN_ACCOUNT: Group = Group::named(
+    "LoginAccount",
+    &[
+        Argument::value("account", "NAME", Parser::NonEmptyText)
+            .long("account")
+            .help("Named pool account to sign in (omitting signs in the default account)"),
+        Argument::flag("no_browser")
+            .long("no-browser")
+            .help("Print the OAuth authorization URL without opening a browser; still listens on localhost and accepts a pasted callback URL or code on stdin"),
+    ],
+);
+
+const LOGIN_STATUS: Group = Group::named(
+    "LoginStatus",
+    &[Argument::flag("json")
+        .long("json")
+        .help("Print signed-in providers and account names as JSON")],
+);
+
 const LOGIN_GOOGLE: Group = Group::named(
     "LoginGoogle",
     &[Argument::flag("no_browser")
@@ -820,22 +922,34 @@ const LOGIN: arguments::Command = arguments::Command::new("login")
     .about("Sign in to a model provider")
     .subcommand_required()
     .subcommands(&[
+        arguments::Command::new("claude")
+            .aliases(&[Alias::visible("anthropic")])
+            .about("Sign in to a Claude subscription in $NANOCODE_HOME via OAuth (browser callback or pasted code/URL)")
+            .groups(&[LOGIN_ACCOUNT, LOGIN_HOME]),
+        arguments::Command::new("codex")
+            .aliases(&[Alias::visible("chatgpt"), Alias::visible("openai")])
+            .about("Sign in to a ChatGPT/Codex subscription in $NANOCODE_HOME via OAuth (browser callback or pasted URL)")
+            .groups(&[LOGIN_ACCOUNT, LOGIN_HOME]),
+        arguments::Command::new("status")
+            .about("Show which providers and account names are signed in under $NANOCODE_HOME (never prints secrets)")
+            .groups(&[LOGIN_STATUS, LOGIN_HOME]),
         arguments::Command::new("google")
             .aliases(&[Alias::visible("gemini")])
             .about("Sign in to your Antigravity subscription with Google's built-in OAuth client; explicit Google API key, gateway or Vertex configuration is preserved")
-            .groups(&[GOOGLE, LOGIN_GOOGLE]),
+            .groups(&[GOOGLE, LOGIN_GOOGLE, LOGIN_HOME]),
         arguments::Command::new("antigravity")
             .about("Sign in to your Antigravity subscription without a client key or billing project; third-party use can restrict account access")
-            .groups(&[LOGIN_GOOGLE]),
+            .groups(&[LOGIN_GOOGLE, LOGIN_HOME]),
         arguments::Command::new("google-ai-plan")
             .about("Sign in to your Google AI plan with a Google-approved OAuth client from NANOCODE_GOOGLE_AI_PLAN_CLIENT_ID and NANOCODE_GOOGLE_AI_PLAN_CLIENT_SECRET; Gemini then runs on the plan's quota")
-            .groups(&[LOGIN_GOOGLE]),
+            .groups(&[LOGIN_GOOGLE, LOGIN_HOME]),
         arguments::Command::new("vertex")
             .about("Set up Google Cloud Application Default Credentials and a Vertex AI project")
-            .groups(&[GOOGLE]),
+            .groups(&[GOOGLE, LOGIN_HOME]),
         arguments::Command::new("opencode")
             .aliases(&[Alias::visible("opencode-go")])
-            .about("Sign in to OpenCode in the browser; opencode-go/<model> then runs on your OpenCode Go subscription"),
+            .about("Sign in to OpenCode in the browser; opencode-go/<model> then runs on your OpenCode Go subscription")
+            .groups(&[LOGIN_HOME]),
     ]);
 
 const SETUP: arguments::Command = arguments::Command::new("setup")
@@ -1038,6 +1152,12 @@ pub struct SessionArgs {
     pub lenient_patches: bool,
     pub min_wait_ms: Option<u64>,
     pub time_limit: Option<u64>,
+    pub system_prompt: Option<String>,
+    pub system_prompt_file: Option<PathBuf>,
+    pub pass_env: Vec<String>,
+    pub pre_tool_hook: Option<String>,
+    pub auth_mode: Option<AuthModeArg>,
+    pub account: Option<String>,
     pub gateway: GatewayArgs,
     pub google: GoogleArgs,
     pub remote: RemoteArgs,
@@ -1215,6 +1335,14 @@ impl SessionArgs {
             lenient_patches: matches.flag("lenient_patches"),
             min_wait_ms: matches.u64("min_wait_ms"),
             time_limit: matches.u64("time_limit"),
+            system_prompt: matches.text("system_prompt"),
+            system_prompt_file: matches.path("system_prompt_file"),
+            pass_env: matches.texts("pass_env"),
+            pre_tool_hook: matches.text("pre_tool_hook"),
+            auth_mode: matches
+                .choice("auth_mode")
+                .map(|index| AuthModeArg::ALL[index]),
+            account: matches.text("account"),
             gateway: GatewayArgs::from_matches(matches),
             google: GoogleArgs::from_matches(matches),
             remote: RemoteArgs::from_matches(matches),
@@ -1267,6 +1395,18 @@ impl SessionArgs {
             lenient_patches: self.lenient_patches || root.lenient_patches,
             min_wait_ms: self.min_wait_ms.or(root.min_wait_ms),
             time_limit: self.time_limit.or(root.time_limit),
+            system_prompt: self.system_prompt.or(root.system_prompt),
+            system_prompt_file: self.system_prompt_file.or(root.system_prompt_file),
+            pass_env: if self.pass_env.is_empty() {
+                root.pass_env
+            } else {
+                let mut combined = root.pass_env;
+                combined.extend(self.pass_env);
+                combined
+            },
+            pre_tool_hook: self.pre_tool_hook.or(root.pre_tool_hook),
+            auth_mode: self.auth_mode.or(root.auth_mode),
+            account: self.account.or(root.account),
             gateway: GatewayArgs {
                 gateway: self.gateway.gateway.or(root.gateway.gateway),
                 cloudflare_account: self

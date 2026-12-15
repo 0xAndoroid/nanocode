@@ -14,7 +14,7 @@ description = "Interactive terminal coding agent built on the Nanocode Rust crat
 [lib]
 name = "nanocode_cli"
 path = "src/lib.rs"
-test = false
+test = true
 bench = false
 doctest = false
 

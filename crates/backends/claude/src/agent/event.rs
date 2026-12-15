@@ -1,6 +1,8 @@
 use super::telemetry::CallTiming;
 use crate::{CacheTtl, StopReason, ToolResultContent};
-use nanocode_agent_core::{CostStatus, EstimatedUsdCost, hedge::HedgeOutcome, input::PromptInput};
+use nanocode_agent_core::{
+    CostStatus, EstimatedUsdCost, TurnUsage, hedge::HedgeOutcome, input::PromptInput,
+};
 use nanocode_types::preview;
 use serde::{Serialize, Serializer, ser::SerializeMap as _};
 use serde_json::Value;
@@ -36,6 +38,32 @@ pub(super) struct RunStarted<'a> {
     pub(super) instruction_bytes: usize,
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize)]
+pub(super) struct RunUsage {
+    pub(super) input_tokens: u64,
+    pub(super) cached_input_tokens: u64,
+    pub(super) cache_write_input_tokens: u64,
+    pub(super) output_tokens: u64,
+    pub(super) reasoning_output_tokens: u64,
+    pub(super) total_tokens: u64,
+}
+
+impl From<Option<&TurnUsage>> for RunUsage {
+    fn from(usage: Option<&TurnUsage>) -> Self {
+        match usage {
+            Some(usage) => Self {
+                input_tokens: usage.input_tokens(),
+                cached_input_tokens: usage.cached_input_tokens(),
+                cache_write_input_tokens: usage.cache_write_input_tokens(),
+                output_tokens: usage.output_tokens(),
+                reasoning_output_tokens: usage.reasoning_output_tokens(),
+                total_tokens: usage.total_tokens(),
+            },
+            None => Self::default(),
+        }
+    }
+}
+
 #[derive(Serialize)]
 pub(super) struct RunFinished<'a> {
     pub(super) status: &'static str,
@@ -46,6 +74,7 @@ pub(super) struct RunFinished<'a> {
     pub(super) orchestration: &'static str,
     pub(super) duration_ms: u64,
     pub(super) duration_ns: u64,
+    pub(super) usage: RunUsage,
     pub(super) estimated_cost: Option<&'a EstimatedUsdCost>,
     pub(super) cost_usd: Option<f64>,
     pub(super) cost_status: CostStatus,
@@ -701,5 +730,62 @@ mod tests {
         };
         assert_eq!(orig_blocks[0]["image_url"], data_url);
         assert_eq!(nested_call["output"][0]["image_url"], data_url);
+    }
+
+    #[test]
+    fn run_finished_populates_usage_and_cost_matching_run_terminal() {
+        use nanocode_agent_core::{ReportedTurnUsage, ServiceTier, UsdAmount};
+        let cost = EstimatedUsdCost::new(
+            UsdAmount::from_nano_usd(5_000_000),
+            UsdAmount::from_nano_usd(1_000_000),
+            UsdAmount::from_nano_usd(2_340_000),
+            UsdAmount::from_nano_usd(4_000_000),
+            ServiceTier::Standard,
+        );
+        let usage = TurnUsage::from_reported(ReportedTurnUsage {
+            input_tokens: 1200,
+            cached_input_tokens: 300,
+            cache_write_input_tokens: 400,
+            output_tokens: 250,
+            reasoning_output_tokens: 50,
+            total_tokens: 2150,
+            estimated_cost: Some(cost),
+            cost_status: CostStatus::EstimatedFromUsage,
+        });
+        let finished = RunFinished {
+            status: "completed",
+            model: "claude-opus-4-6",
+            reasoning_mode: "adaptive",
+            effort: "high",
+            transport: "messages_sse",
+            orchestration: "claude",
+            duration_ms: 42,
+            duration_ns: 42_000_000,
+            usage: RunUsage::from(Some(&usage)),
+            estimated_cost: usage.estimated_cost(),
+            cost_usd: usage.estimated_cost().map(|cost| cost.amount().as_f64()),
+            cost_status: usage.cost_status(),
+        };
+        let encoded = serde_json::to_value(&finished).expect("serialize RunFinished");
+        assert_eq!(encoded["usage"]["input_tokens"], 1200);
+        assert_eq!(encoded["usage"]["cached_input_tokens"], 300);
+        assert_eq!(encoded["usage"]["cache_write_input_tokens"], 400);
+        assert_eq!(encoded["usage"]["output_tokens"], 250);
+        assert_eq!(encoded["usage"]["reasoning_output_tokens"], 50);
+        assert_eq!(encoded["usage"]["total_tokens"], 2150);
+        assert_eq!(encoded["cost_usd"], 0.01234);
+        assert!(encoded["estimated_cost"].is_object());
+
+        let json_str = serde_json::to_string(&finished).expect("serialize RunFinished to string");
+        let decoded: nanocode_types::events::RunTerminal =
+            serde_json::from_str(&json_str).expect("decode as RunTerminal");
+        assert_eq!(
+            decoded.metrics.usage.input_tokens, 1200,
+            "json={json_str} decoded={decoded:?}"
+        );
+        assert_eq!(decoded.metrics.usage.cache_write_input_tokens, 400);
+        assert_eq!(decoded.metrics.usage.output_tokens, 250);
+        assert_eq!(decoded.metrics.usage.total_tokens, 2150);
+        assert_eq!(decoded.cost_usd, Some(0.01234));
     }
 }

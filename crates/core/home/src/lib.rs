@@ -44,6 +44,30 @@ pub const NANOCODE_HOME_ENV: &str = "NANOCODE_HOME";
 
 pub const CLAUDE_CONFIG_DIR_ENV: &str = "CLAUDE_CONFIG_DIR";
 
+#[cfg(not(target_family = "wasm"))]
+static NANOCODE_HOME_OVERRIDE: std::sync::LazyLock<nanocode_sync::Atom<Option<PathBuf>>> =
+    std::sync::LazyLock::new(|| nanocode_sync::Atom::new(None));
+
+#[cfg(not(target_family = "wasm"))]
+pub fn set_nanocode_home_override(path: Option<PathBuf>) {
+    NANOCODE_HOME_OVERRIDE.set(path);
+}
+
+#[cfg(target_family = "wasm")]
+pub fn set_nanocode_home_override(_path: Option<PathBuf>) {}
+
+#[cfg(not(target_family = "wasm"))]
+#[must_use]
+pub fn nanocode_home_override() -> Option<PathBuf> {
+    NANOCODE_HOME_OVERRIDE.get().as_ref().clone()
+}
+
+#[cfg(target_family = "wasm")]
+#[must_use]
+pub const fn nanocode_home_override() -> Option<PathBuf> {
+    None
+}
+
 #[derive(Debug)]
 pub enum HomeError {
     Unavailable(&'static str),
@@ -135,7 +159,15 @@ impl AgentHome {
     }
 
     pub fn from_env() -> Result<Self, HomeError> {
-        Self::from_vars(|name| std::env::var_os(name))
+        let override_home = nanocode_home_override();
+        Self::from_vars(|name| {
+            if name == NANOCODE_HOME_ENV
+                && let Some(path) = &override_home
+            {
+                return Some(path.as_os_str().to_owned());
+            }
+            std::env::var_os(name)
+        })
     }
 
     pub fn from_vars(var: impl Fn(&str) -> Option<OsString>) -> Result<Self, HomeError> {
@@ -180,5 +212,19 @@ impl AgentHome {
 
     pub fn project(&self, workspace: impl AsRef<Path>) -> ProjectHome {
         ProjectHome::discover(workspace)
+    }
+}
+
+#[cfg(all(test, not(target_family = "wasm")))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nanocode_home_override_wins_in_from_env() {
+        let custom = PathBuf::from("/tmp/nanocode-custom-home-test");
+        set_nanocode_home_override(Some(custom.clone()));
+        let resolved = AgentHome::from_env().expect("AgentHome::from_env should succeed");
+        set_nanocode_home_override(None);
+        assert_eq!(resolved.nanocode_home(), custom.as_path());
     }
 }

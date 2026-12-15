@@ -16,7 +16,7 @@ use nanocode_tui::transcript::NoticeLevel;
 
 use crate::{
     app::AppEvent,
-    cli::{LoginArgs, SetupArgs, SetupCommand},
+    cli::{GoogleArgs, SetupArgs, SetupCommand},
     host::Result,
 };
 
@@ -96,12 +96,12 @@ pub(crate) fn login_config(mut config: GoogleConfig) -> GoogleConfig {
     config
 }
 
-pub(crate) async fn login(args: LoginArgs) -> Result<()> {
-    let config = login_config(args.google.config());
+pub(crate) async fn login(google_args: GoogleArgs, no_browser: bool) -> Result<()> {
+    let config = login_config(google_args.config());
     if config.method == Some(AuthMethod::GoogleAiPlan) {
         plan::login(
             &mut Report::Terminal,
-            crate::login::opens_browser(args.no_browser),
+            crate::login::opens_browser(no_browser),
         )
         .await?;
         eprintln!(
@@ -109,7 +109,7 @@ pub(crate) async fn login(args: LoginArgs) -> Result<()> {
         );
         return Ok(());
     }
-    if args.no_browser && config.method != Some(AuthMethod::Antigravity) {
+    if no_browser && config.method != Some(AuthMethod::Antigravity) {
         return Err(
             "--no-browser requires subscription login; use nanocode login antigravity --no-browser"
                 .into(),
@@ -118,7 +118,7 @@ pub(crate) async fn login(args: LoginArgs) -> Result<()> {
     if config.method == Some(AuthMethod::Antigravity) {
         subscription::login(
             &mut Report::Terminal,
-            crate::login::opens_browser(args.no_browser),
+            crate::login::opens_browser(no_browser),
         )
         .await?;
         eprintln!(
