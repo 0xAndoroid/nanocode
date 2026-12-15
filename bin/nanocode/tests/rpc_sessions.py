@@ -60,9 +60,9 @@ class RpcCase(unittest.TestCase):
 
     @contextlib.contextmanager
     def rpc(self, *args, **env):
-        with subprocess.Popen([BINARY, *args, "rpc", "--home", self.home],
-                              env=self.env | env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                              bufsize=0) as rpc:
+        with tempfile.TemporaryFile() as stderr, subprocess.Popen(
+                [BINARY, *args, "rpc", "--home", self.home], env=self.env | env,
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=stderr, bufsize=0) as rpc:
             self.proc = rpc
             self.expected_exits = [0]
             self.events = []
@@ -75,6 +75,8 @@ class RpcCase(unittest.TestCase):
                 if rpc.poll() is None:
                     rpc.kill()
                     rpc.wait(timeout=10)
+                stderr.seek(0)
+                self.stderr = stderr.read()
 
     def read_until(self, predicate):
         while True:

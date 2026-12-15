@@ -1,4 +1,4 @@
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
 
 use nanocode::{
     OpenAi,
@@ -12,11 +12,12 @@ use nanocode::{
     },
 };
 use nanocode_http::header::{HeaderMap, HeaderValue};
+use nanocode_sync::Atom;
 use serde::Deserialize;
 
 use crate::{cli::HarnessArg, host::ModelClients};
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct InjectedAuthState {
     access_token: String,
@@ -30,7 +31,7 @@ pub(crate) struct InjectedAuthState {
 #[derive(Clone)]
 pub(crate) struct InjectedAuth {
     harness: HarnessArg,
-    state: Arc<RwLock<InjectedAuthState>>,
+    state: Arc<Atom<InjectedAuthState>>,
 }
 
 impl InjectedAuthState {
@@ -78,24 +79,24 @@ impl InjectedAuth {
         nanocode_process::register_output_secret(&state.access_token);
         Ok(Self {
             harness,
-            state: Arc::new(RwLock::new(state)),
+            state: Arc::new(Atom::new(state)),
         })
     }
 
-    pub(crate) fn update(&self, mut state: InjectedAuthState) -> Result<(), &'static str> {
+    pub(crate) fn update(&self, state: InjectedAuthState) -> Result<(), &'static str> {
         state.validate(self.harness)?;
         nanocode_process::register_output_secret(&state.access_token);
-        let mut current = self
-            .state
-            .write()
-            .map_err(|_| "injected auth unavailable")?;
-        state.revision = current.revision.wrapping_add(1);
-        *current = state;
+        self.state.update(|current| {
+            *current = InjectedAuthState {
+                revision: current.revision.wrapping_add(1),
+                ..state.clone()
+            };
+        });
         Ok(())
     }
 
     fn read<T>(&self, f: impl FnOnce(&InjectedAuthState) -> T) -> Result<T, &'static str> {
-        let state = self.state.read().map_err(|_| "injected auth unavailable")?;
+        let state = self.state.get();
         state.check_expiry()?;
         Ok(f(&state))
     }
@@ -118,8 +119,7 @@ impl InjectedAuth {
             }
             HarnessArg::Antigravity => {
                 let sender = Client::native_sender()?;
-                let project = self.read(|state| state.project_id.clone().unwrap_or_default())?;
-                let auth = SubscriptionAuth::injected(project, Arc::clone(&sender), move || {
+                let auth = SubscriptionAuth::injected(Arc::clone(&sender), move || {
                     self.read(|state| {
                         (
                             state.access_token.clone(),

@@ -223,14 +223,21 @@ impl ClaudeSubscription {
         account: &str,
         min_ttl_secs: u64,
     ) -> Result<(String, u64), ClaudeSubscriptionError> {
-        let subscription = HomeHost::at(home).subscription(account_key(account)?)?;
+        let host = HomeHost::at(home);
+        let key = account_key(account)?;
         let margin = min_ttl_secs
             .checked_mul(1000)
             .ok_or(ClaudeSubscriptionError::Invalid)?;
+        let observed = host
+            .load(&key)
+            .await
+            .map_err(|_| ClaudeSubscriptionError::Host)?
+            .revision;
+        let subscription = host.subscription(key)?;
         let _lock = nanocode_home::claim::refresh_lock(home.join(format!("claude-{account}")))
             .await
             .map_err(|_| ClaudeSubscriptionError::Host)?;
-        let (access, expiry_ms) = subscription.resolve_token(margin).await?;
+        let (access, expiry_ms) = subscription.resolve_token(margin, Some(observed)).await?;
         Ok((access, expiry_ms / 1000))
     }
 }
