@@ -15,10 +15,11 @@ use crate::{
     app,
     cli::{AuthModeArg, CacheTtlArg, CyberAccessProgramArg, HarnessArg, RpcArgs, SessionArgs},
     host::{Host, ModelClients, Result, Route},
+    injected_auth::{InjectedAuth, InjectedAuthState},
     prepare,
 };
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 pub struct RpcRequest {
     pub id: String,
     pub method: String,
@@ -106,6 +107,7 @@ struct ActiveTurn {
 }
 
 struct OpenSession {
+    injected_auth: Option<InjectedAuth>,
     host: Host,
     agent: Agent,
     model: nanocode::ModelSelection,
@@ -366,6 +368,22 @@ async fn run_loop(
                     }
                 }
             }
+            "session.update_auth_token" => {
+                let Some(auth) = session
+                    .as_ref()
+                    .and_then(|open| open.injected_auth.as_ref())
+                else {
+                    outbound.err(&request.id, "session was not opened with injected_auth");
+                    continue;
+                };
+                let update = serde_json::from_value(request.params)
+                    .map_err(|_| "invalid session.update_auth_token params")
+                    .and_then(|state| auth.update(state));
+                match update {
+                    Ok(()) => outbound.ok(&request.id, json!({ "updated": true })),
+                    Err(error) => outbound.err(&request.id, error),
+                }
+            }
             "turn.start" => {
                 let Some(open) = session.as_mut() else {
                     outbound.err(&request.id, "no session is open; call session.open first");
@@ -589,7 +607,17 @@ async fn handle_session_open(
 ) -> Result<OpenSession> {
     crate::register_pass_env(rpc_args.pass_env.iter().chain(&params.pass_env));
     let (session_args, auth_mode) = build_session_args(rpc_args, &params)?;
+    let injected_auth = params
+        .injected_auth
+        .map(|state| {
+            let harness = session_args
+                .harness
+                .ok_or("missing injected_auth harness")?;
+            InjectedAuth::new(harness, state)
+        })
+        .transpose()?;
     let clients = if auth_mode == AuthModeArg::Auto
+        && injected_auth.is_none()
         && session_args.account.is_none()
         && session_args.harness != Some(HarnessArg::Pi)
     {
@@ -599,9 +627,15 @@ async fn handle_session_open(
         base_clients.clone()
     };
 
-    let prepared = prepare(&session_args, clients, &mut |_| Ok(()), true)
-        .boxed()
-        .await?;
+    let prepared = prepare::prepare(
+        &session_args,
+        clients,
+        &mut |_| Ok(()),
+        true,
+        injected_auth.clone(),
+    )
+    .boxed()
+    .await?;
 
     let mut runner_events = prepared.runner_events;
     nanocode_platform::spawn_task(async move { while runner_events.recv().await.is_some() {} });
@@ -634,6 +668,7 @@ async fn handle_session_open(
     };
     drop(events);
     Ok(OpenSession {
+        injected_auth,
         host,
         agent,
         model: prepared.model,

@@ -69,6 +69,23 @@ pub fn set_redacted_environment(environment: Vec<(OsString, OsString)>) {
     REDACTED_ENVIRONMENT.set(environment);
 }
 
+static OUTPUT_SECRETS: std::sync::LazyLock<Atom<Vec<Arc<str>>>> =
+    std::sync::LazyLock::new(Atom::default);
+
+pub fn register_output_secret(value: &str) {
+    OUTPUT_SECRETS.update(|secrets| {
+        if !value.is_empty() && !secrets.iter().any(|known| known.as_ref() == value) {
+            secrets.push(value.into());
+        }
+    });
+}
+
+fn redact_output_secrets(redactor: &mut nanocode_process_contracts::Redactor) {
+    for value in OUTPUT_SECRETS.get().iter() {
+        redactor.add_explicit(value, nanocode_process_contracts::REDACTED);
+    }
+}
+
 pub(crate) fn redacted_environment() -> Arc<Vec<(OsString, OsString)>> {
     REDACTED_ENVIRONMENT.get()
 }
@@ -95,6 +112,7 @@ pub fn output_redactor(extra: &[(OsString, OsString)]) -> nanocode_process_contr
 }
 
 fn redact_pass_env(redactor: &mut nanocode_process_contracts::Redactor) {
+    redact_output_secrets(redactor);
     for (_, value) in redacted_environment().iter() {
         redactor.add_explicit(
             &value.to_string_lossy(),
@@ -1108,6 +1126,7 @@ impl SessionState {
         let mut captured = self.output.take().await?;
         let limit = output::effective_token_limit(max_output_tokens).min(self.output_bound);
         let original_token_count = captured.total_bytes.saturating_add(3) / 4;
+        redact_output_secrets(&mut self.secrets);
         let output = captured.limit(&self.secrets, limit, output_unit, original_token_count);
         Ok((output, Some(original_token_count)))
     }

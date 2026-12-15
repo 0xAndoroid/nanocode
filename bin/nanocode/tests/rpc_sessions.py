@@ -42,7 +42,7 @@ def message(text):
         dict(type="message_stop"))
 
 
-class Session(unittest.TestCase):
+class RpcCase(unittest.TestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
@@ -137,6 +137,8 @@ class Session(unittest.TestCase):
             conn.sendall((f"HTTP/1.1 {status} Response\r\nContent-Type: {mime}\r\n"
                           f"{headers}Connection: close\r\nContent-Length: {len(body)}\r\n\r\n").encode() + body)
 
+
+class Session(RpcCase):
     def test_root_auth(self):
         for mode in ["api-key", "plan"]:
             for args, env in [(("--auth-mode", mode), {}), ((), {"NANOCODE_AUTH_MODE": mode})]:

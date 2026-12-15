@@ -10,7 +10,8 @@ const CLAUDE_USAGE_URL: &str = "https://api.anthropic.com/api/oauth/usage";
 const CODEX_USAGE_URL: &str = "https://chatgpt.com/backend-api/wham/usage";
 const QUOTA_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
 pub enum QuotaHarness {
     Antigravity,
     Claude,
@@ -71,15 +72,19 @@ pub async fn run(
     Ok(())
 }
 
+pub(crate) fn account_label(account: Option<&str>) -> &str {
+    account
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or("default")
+}
+
 pub async fn fetch(
     harness: QuotaHarness,
     account: Option<&str>,
     home: &Path,
 ) -> Result<QuotaReport> {
-    let account_label = account
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .unwrap_or("default");
+    let account_label = account_label(account);
     let account = Some(account_label);
     match harness {
         QuotaHarness::Antigravity => {

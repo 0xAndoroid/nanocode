@@ -39,6 +39,7 @@ enum Served {
 
 #[derive(Clone, Default)]
 pub struct ModelClients {
+    pub(crate) antigravity: Option<AntigravityHarness>,
     openai: Option<std::sync::Arc<dyn Fn() -> nanocode::codex::OpenAiBuilder + Send + Sync>>,
     claude: Option<std::sync::Arc<dyn Fn() -> ClaudeClient + Send + Sync>>,
     warm_up: Option<std::sync::Arc<dyn Fn() -> WarmUp + Send + Sync>>,
@@ -1352,7 +1353,11 @@ impl Host {
         if !strict || family.as_str() == FAMILY {
             let google_args = config.google.clone();
             let google_override = config.google_override.clone();
-            let google = AntigravityHarness::new()
+            let google = config
+                .clients
+                .antigravity
+                .clone()
+                .unwrap_or_default()
                 .resolve_google(move || {
                     let args = google_args.clone();
                     let pinned = google_override.clone();

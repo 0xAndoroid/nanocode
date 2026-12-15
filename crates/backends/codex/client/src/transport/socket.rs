@@ -111,12 +111,11 @@ impl ResponsesSocket {
                 .map_err(|error| ResponsesError::InvalidUrl {
                     detail: error.to_string(),
                 })?;
-        let authorization =
-            HeaderValue::from_str(&format!("Bearer {}", auth.bearer())).map_err(|error| {
-                ResponsesError::InvalidAuthorization {
-                    detail: error.to_string(),
-                }
+        let mut authorization = HeaderValue::from_str(&format!("Bearer {}", auth.bearer()))
+            .map_err(|error| ResponsesError::InvalidAuthorization {
+                detail: error.to_string(),
             })?;
+        authorization.set_sensitive(true);
         request
             .headers_mut()
             .insert(header::AUTHORIZATION, authorization);

@@ -272,6 +272,18 @@ pub fn load_chatgpt_auth(auth_file: impl Into<PathBuf>) -> Result<OpenAiAuth, Ch
         return chatgpt_access_token(access_token);
     }
     let credentials = StoredCredentials::from_document(&document, &auth_file)?;
+    Ok(OpenAiAuth::managed_chatgpt(Arc::new(managed_login(
+        auth_file,
+        credentials,
+        document,
+    )?)))
+}
+
+fn managed_login(
+    auth_file: PathBuf,
+    credentials: StoredCredentials,
+    document: CodexAuthDocument,
+) -> Result<ManagedChatGptAuth, ChatGptAuthError> {
     let manager = ManagedAuthInner {
         auth_file,
         issuer: Arc::from(AUTH_ISSUER),
@@ -279,9 +291,37 @@ pub fn load_chatgpt_auth(auth_file: impl Into<PathBuf>) -> Result<OpenAiAuth, Ch
         state: Swap::from_pointee(ManagedState::new(credentials, document, 0)),
         refreshing: SingleFlight::default(),
     };
-    Ok(OpenAiAuth::managed_chatgpt(Arc::new(ManagedChatGptAuth {
+    Ok(ManagedChatGptAuth {
         inner: Arc::new(manager),
-    })))
+    })
+}
+
+pub async fn chatgpt_home_token_at(
+    home: &Path,
+    account: &str,
+    min_ttl_secs: u64,
+) -> Result<(OpenAiAuthSnapshot, u64), OpenAiAuthError> {
+    let path = super::chatgpt_account_path(home, account)
+        .map_err(|error| OpenAiAuthError::Unavailable(error.to_string().into()))?;
+    let (credentials, document) = run_blocking(path.clone(), read_stored_auth)
+        .await
+        .map_err(|error| auth_store_error(&error))?;
+    let login =
+        managed_login(path, credentials, document).map_err(|error| auth_store_error(&error))?;
+    let mut state = login.inner.state();
+    if state.credentials.expires_at.is_none_or(|expiry| {
+        u64::try_from(expiry.saturating_sub(unix_now())).unwrap_or_default() <= min_ttl_secs
+    }) {
+        login.refresh_if_current(state.snapshot.revision()).await?;
+        state = login.inner.state();
+    }
+    let expiry = state
+        .credentials
+        .expires_at
+        .filter(|expiry| *expiry > unix_now())
+        .and_then(|expiry| u64::try_from(expiry).ok())
+        .ok_or_else(|| OpenAiAuthError::Refresh("no valid access token expiry".into()))?;
+    Ok((state.checked_snapshot()?, expiry))
 }
 
 pub fn chatgpt_access_token(
@@ -348,6 +388,7 @@ pub fn logout_chatgpt(auth_file: impl AsRef<Path>) -> Result<bool, ChatGptAuthEr
 struct StoredCredentials {
     id_token: String,
     access_token: String,
+    expires_at: Option<i64>,
     refresh_token: String,
     account_id: String,
     email: Option<String>,
@@ -364,6 +405,7 @@ impl StoredCredentials {
         })?;
         Ok(Self {
             id_token: tokens.id,
+            expires_at: jwt_expiration(&tokens.access),
             access_token: tokens.access,
             refresh_token: tokens.refresh,
             account_id,
@@ -405,6 +447,8 @@ impl StoredCredentials {
             })?;
         let credentials = Self {
             id_token: tokens.id_token.clone(),
+            expires_at: jwt_expiration(&tokens.access_token)
+                .or_else(|| tokens.extra.get("expires_at")?.as_i64()),
             access_token: tokens.access_token.clone(),
             refresh_token: tokens.refresh_token.clone(),
             account_id,
@@ -490,7 +534,6 @@ struct ManagedState {
     credentials: StoredCredentials,
     auth_record: CodexAuthDocument,
     snapshot: OpenAiAuthSnapshot,
-    expires_at: Option<i64>,
     permanent_failure: Option<Arc<str>>,
 }
 
@@ -504,7 +547,6 @@ impl ManagedState {
             revision,
         );
         Self {
-            expires_at: jwt_expiration(&credentials.access_token),
             credentials,
             auth_record,
             snapshot,
@@ -523,6 +565,7 @@ impl ManagedState {
     fn needs_refresh(&self) -> bool {
         self.permanent_failure.is_some()
             || self
+                .credentials
                 .expires_at
                 .is_some_and(|expiry| expiry <= unix_now() + REFRESH_EARLY_SECONDS)
     }
@@ -916,6 +959,8 @@ fn refreshed_credentials(
 ) -> Result<StoredCredentials, OpenAiAuthError> {
     let mut next = current.clone();
     if let Some(access_token) = refreshed.access {
+        next.expires_at =
+            jwt_expiration(&access_token).or_else(|| unix_now().checked_add(refreshed.expires_in?));
         next.access_token = access_token;
     }
     if let Some(refresh_token) = refreshed.refresh {
@@ -1019,6 +1064,7 @@ struct TokenResponse {
 
 #[derive(Deserialize)]
 struct RefreshResponse {
+    expires_in: Option<i64>,
     #[serde(rename = "id_token")]
     id: Option<String>,
     #[serde(rename = "access_token")]
@@ -1215,10 +1261,16 @@ fn write_store(
         }
         Err(error) => return Err(error),
     };
-    let token_extra = document
+    let mut token_extra = document
         .tokens
         .take()
         .map_or_else(BTreeMap::new, |tokens| tokens.extra);
+    token_extra.remove("expires_at");
+    if let Some(expiry) = credentials.expires_at
+        && jwt_expiration(&credentials.access_token).is_none()
+    {
+        token_extra.insert("expires_at".into(), expiry.into());
+    }
     document.auth_mode = Some("chatgpt".into());
     document.tokens = Some(CodexTokenData {
         id_token: credentials.id_token.clone(),
