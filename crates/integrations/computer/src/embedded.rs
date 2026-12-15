@@ -702,7 +702,7 @@ impl DesktopSession {
             .and_then(Direction::parse)
             .ok_or("scroll needs direction up|down|left|right, so nothing ran.")?;
         let cached = self
-            .resolve_live_window(&app, self.mode == DesktopMode::Interactive, args)?
+            .resolve_live_window(&app, self.mode.read(|m| *m) == DesktopMode::Interactive, args)?
             .ok_or("window has no place on screen, so nothing ran.")?;
         let x = args["x"].as_f64().unwrap_or(cached.frame.2 / 2.0);
         let y = args["y"].as_f64().unwrap_or(cached.frame.3 / 2.0);
