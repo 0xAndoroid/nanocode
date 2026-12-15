@@ -226,11 +226,7 @@ pub struct Tools {
     #[cfg(not(target_family = "wasm"))]
     pub(crate) cell_journals: Option<CellJournalMode>,
     #[cfg(not(target_family = "wasm"))]
-    pub(crate) nested_call_limit: Option<usize>,
-    #[cfg(not(target_family = "wasm"))]
     pub(crate) without_escalation: bool,
-    #[cfg(not(target_family = "wasm"))]
-    pub(crate) cell_guard: Option<nanocode_code_mode::code_mode::CellGuard>,
     pub(crate) cell_yield: Option<std::time::Duration>,
     pub(crate) exec_yield: Option<std::time::Duration>,
     pub(crate) output_budget: Option<usize>,
@@ -310,11 +306,7 @@ impl Default for Tools {
             #[cfg(not(target_family = "wasm"))]
             cell_journals: None,
             #[cfg(not(target_family = "wasm"))]
-            nested_call_limit: None,
-            #[cfg(not(target_family = "wasm"))]
             without_escalation: false,
-            #[cfg(not(target_family = "wasm"))]
-            cell_guard: None,
             cell_yield: None,
             exec_yield: None,
             output_budget: None,
@@ -674,6 +666,17 @@ impl Tools {
 
     pub(crate) fn holds(&self) -> Option<crate::hold::Holds> {
         self.holds.clone()
+    }
+
+    pub(crate) const fn python_policy(&self) -> Result<(), &'static str> {
+        if self.exec_yield().is_some() {
+            return Err("Python does not support JavaScript cell yields");
+        }
+        #[cfg(not(target_family = "wasm"))]
+        if matches!(self.cell_journals, Some(CellJournalMode::Recording(_))) {
+            return Err("Python does not support JavaScript cell journals");
+        }
+        Ok(())
     }
 
     pub(crate) const fn tool_settings(&self) -> nanocode_tool_contracts::ToolSettings {
@@ -1053,7 +1056,7 @@ impl ToolsBuilder {
     #[cfg(not(target_family = "wasm"))]
     #[must_use]
     pub const fn nested_call_limit(mut self, limit: usize) -> Self {
-        self.tools.nested_call_limit = Some(limit);
+        self.tools.tool_settings.nested_call_limit = Some(limit);
         self
     }
 
@@ -1066,7 +1069,7 @@ impl ToolsBuilder {
     #[cfg(not(target_family = "wasm"))]
     #[must_use]
     pub const fn cell_guard(mut self, guard: nanocode_code_mode::code_mode::CellGuard) -> Self {
-        self.tools.cell_guard = Some(guard);
+        self.tools.tool_settings.cell_guard = Some(guard);
         self
     }
 

@@ -349,7 +349,11 @@ mod native {
 
             let started_at = nanocode_platform::now();
             let context = Arc::new(context);
-            let mut policy = Policy::new(*self.nested_limit.get(), *self.guard.get());
+            let settings = context.tool_settings;
+            let mut policy = Policy::new(
+                settings.nested_call_limit.or(*self.nested_limit.get()),
+                settings.cell_guard.or(*self.guard.get()),
+            );
             let mut completed_calls: Vec<NestedToolCall> = Vec::new();
             let mut collected_images: Vec<ToolOutputContent> = Vec::new();
             let mut in_flight: FuturesUnordered<
@@ -851,11 +855,31 @@ mod native {
             use std::os::unix::fs::PermissionsExt as _;
             let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
         }
-        let escaped = trimmed.replace('\'', "'\\''");
-        let script = format!("#!/bin/sh\nexec /bin/sh -c '{escaped}' 2>/dev/null\n");
+        let command = serde_json::to_string(trimmed).map_err(|error| error.to_string())?;
+        let script = format!(
+            r#"#!/usr/bin/env python3
+import json, subprocess, sys
+hook = subprocess.run(["/bin/sh", "-c", {command}], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+if hook.returncode:
+    sys.exit(1)
+if not hook.stdout.strip():
+    sys.exit(0)
+try:
+    decision = json.loads(hook.stdout)["hookSpecificOutput"]
+    if decision["permissionDecision"] == "allow":
+        sys.exit(0)
+    reason = decision["permissionDecisionReason"]
+    if decision["permissionDecision"] != "deny" or not isinstance(reason, str):
+        raise ValueError
+except (ValueError, KeyError, TypeError):
+    print("invalid pre-tool hook response", file=sys.stderr)
+    sys.exit(2)
+print(json.dumps({{"hookSpecificOutput": {{"permissionDecision":"deny", "permissionDecisionReason":reason}}}}))
+"#
+        );
         let digest = nanocode_digest::Sha256::digest(script.as_bytes());
         let hex: String = digest.iter().take(8).map(|b| format!("{b:02x}")).collect();
-        let wrapper = dir.join(format!("hook-{hex}.sh"));
+        let wrapper = dir.join(format!("hook-{hex}.py"));
         if !wrapper.is_file() {
             let tmp = dir.join(format!(".hook-{hex}.{}.tmp", std::process::id()));
             fs::write(&tmp, script).map_err(|error| {

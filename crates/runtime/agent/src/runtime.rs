@@ -132,6 +132,14 @@ struct Gated {
 }
 
 impl Gated {
+    async fn settle_rejected_inputs(&self) -> Result<()> {
+        let turns: Vec<_> = self.turns.update(|map| map.values().cloned().collect());
+        for session in turns {
+            session.log().settle_rejected_input(None).await?;
+        }
+        Ok(())
+    }
+
     fn bind(&self, session_id: &str, family: &HarnessFamily) -> Result<()> {
         if crate::gate_log::sim::mutated(crate::gate_log::sim::Mutation::ExtractUnbound) {
             return Ok(());
@@ -1959,12 +1967,17 @@ impl AgentRuntime {
         self.inner.services.close();
         let host_result = self.inner.services.shutdown().await;
         let ownership_result = self.inner.ownership.shutdown().await;
+        let settled = match &self.inner.gated {
+            Some(gated) => gated.settle_rejected_inputs().await,
+            None => Ok(()),
+        };
         let store_result = match &self.inner.durability {
             Some(store) => store.flush().await.map_err(catalog_error),
             None => Ok(()),
         };
         host_result?;
         ownership_result?;
+        settled?;
         store_result
     }
 

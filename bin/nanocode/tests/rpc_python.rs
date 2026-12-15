@@ -165,10 +165,8 @@ esac
 
 #[test]
 fn rpc_advertises_native_python_and_runs_stateful_calls_with_nested_tools() {
-    let home = Path::new("/tmp").join(format!(
-        "rpc-{}",
-        nanocode_platform::uuid_v4().as_u64_pair().0
-    ));
+    let home = std::env::temp_dir().join(format!("rp-{}", std::process::id()));
+    fs::create_dir(&home).unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
     let server = std::thread::spawn(move || serve_claude(listener));

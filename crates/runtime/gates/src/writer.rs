@@ -1083,6 +1083,26 @@ impl GateSession {
         self.flush().await.map(Some)
     }
 
+    pub(crate) fn discard_uncommitted(&mut self) -> Result<(), GatesError> {
+        let head = self.live()?.head();
+        let lane = std::mem::replace(&mut self.lane, Lane::Fenced(head));
+        let reading = matches!(lane, Lane::Reading(_));
+        let (session, live) = match lane {
+            Lane::Reading(writer) | Lane::Writing(writer) => writer.into_parts(),
+            Lane::Fenced(head) => return Err(GatesError::Fenced(head)),
+        };
+        let mut writer = Writer::new(session, live, self.policy.codec, self.policy.at_risk)
+            .with_thinking(self.policy.thinking);
+        self.lane = if reading {
+            writer.predict_epoch(self.store.next_epoch(head.epoch));
+            Lane::Reading(writer)
+        } else {
+            Lane::Writing(writer)
+        };
+        self.uploads.clear();
+        Ok(())
+    }
+
     pub async fn ack(&mut self) -> Result<Option<Committed>, GatesError> {
         let writer = self.writing()?;
         if writer.pending().is_empty() || crate::sim::mutated(crate::sim::Mutation::AckSkipped) {
