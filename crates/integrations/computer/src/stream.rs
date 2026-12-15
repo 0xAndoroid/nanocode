@@ -1225,6 +1225,7 @@ impl DesktopMode {
                         | "observe"
                         | "scroll"
                         | "stream_status"
+                        | "screen_annotate"
                         | "interrupt"
                         | "resume"
                         | "turn_ended"
@@ -1285,6 +1286,7 @@ pub fn step_line(action: &str, app_name: &str, args: &serde_json::Value) -> Stri
         }
         "scroll" => format!("Scrolled {target}"),
         "run_steps" => format!("Ran step batch in {target}"),
+        "screen_annotate" => "Updated on-screen overlay".into(),
         "interrupt" => "Interrupted desktop control".into(),
         "resume" => "Resumed desktop control".into(),
         "turn_ended" => "Released desktop lease".into(),

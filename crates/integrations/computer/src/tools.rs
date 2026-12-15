@@ -223,7 +223,7 @@ impl Tool for DesktopTool {
                     "properties": {
                         "action": {
                             "type": "string",
-                            "enum": ["list_apps", "launch_app", "list_windows", "observe", "click", "drag", "press_key", "type_text", "paste", "scroll", "run_steps", "interrupt", "resume", "turn_ended", "stream_status", "clipboard_read", "clipboard_write"]
+                            "enum": ["list_apps", "launch_app", "list_windows", "observe", "click", "drag", "press_key", "type_text", "paste", "scroll", "run_steps", "screen_annotate", "interrupt", "resume", "turn_ended", "stream_status", "clipboard_read", "clipboard_write"]
                         },
                         "args": {"type": "object"},
                         "detail": {"type": "string", "enum": ["low", "original", "auto"]}

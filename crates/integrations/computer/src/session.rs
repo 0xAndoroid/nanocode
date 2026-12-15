@@ -607,6 +607,49 @@ pub fn sideband_context_events(
         .collect()
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ChecklistItem {
+    pub text: String,
+    pub done: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ScreenAnnotation {
+    pub id: String,
+    pub kind: String,
+    pub x: f64,
+    pub y: f64,
+    pub width: Option<f64>,
+    pub height: Option<f64>,
+    pub text: Option<String>,
+    pub items: Vec<ChecklistItem>,
+    pub tone: Option<String>,
+    pub size: Option<String>,
+}
+
+impl ScreenAnnotation {
+    #[must_use]
+    pub fn to_json(&self) -> Value {
+        let items: Vec<Value> = self
+            .items
+            .iter()
+            .map(|item| json!({"text": item.text, "done": item.done}))
+            .collect();
+        json!({
+            "id": self.id,
+            "kind": self.kind,
+            "x": self.x,
+            "y": self.y,
+            "width": self.width,
+            "height": self.height,
+            "text": self.text,
+            "items": items,
+            "tone": self.tone,
+            "size": self.size,
+        })
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct LiveSnapshot {
     pub active: bool,
@@ -615,6 +658,7 @@ pub struct LiveSnapshot {
     pub window_id: Option<u32>,
     pub app_name: String,
     pub bundle_id: String,
+    pub pill_label: String,
     pub step_summary: String,
     pub cursor_x: Option<f64>,
     pub cursor_y: Option<f64>,
@@ -622,6 +666,7 @@ pub struct LiveSnapshot {
     pub frame_width: u32,
     pub frame_height: u32,
     pub frame_jpeg: Option<std::sync::Arc<[u8]>>,
+    pub annotations: Vec<ScreenAnnotation>,
     pub interrupted: Option<InterruptReason>,
     pub updated_ms: u64,
 }
@@ -629,20 +674,33 @@ pub struct LiveSnapshot {
 impl LiveSnapshot {
     #[must_use]
     pub fn meta_json(&self) -> Value {
+        let annotations: Vec<Value> = self.annotations.iter().map(ScreenAnnotation::to_json).collect();
+        let pill = if self.pill_label.is_empty() {
+            &self.step_summary
+        } else {
+            &self.pill_label
+        };
         json!({
             "active": self.active,
             "session_id": self.session_id,
             "pid": self.pid,
             "window_id": self.window_id,
+            "app": self.app_name,
             "app_name": self.app_name,
             "bundle_id": self.bundle_id,
+            "pill_label": pill,
+            "step_line": self.step_summary,
             "step_summary": self.step_summary,
             "cursor": self.cursor_x.zip(self.cursor_y).map(|(x, y)| json!({"x": x, "y": y})),
+            "cursor_x": self.cursor_x,
+            "cursor_y": self.cursor_y,
             "frame_seq": self.frame_seq,
             "frame_width": self.frame_width,
             "frame_height": self.frame_height,
             "frame_bytes": self.frame_jpeg.as_ref().map_or(0, |bytes| bytes.len()),
+            "annotations": annotations,
             "interrupted": self.interrupted.map(InterruptReason::name),
+            "interrupted_reason": self.interrupted.map(InterruptReason::name),
             "updated_ms": self.updated_ms,
         })
     }
@@ -727,6 +785,44 @@ impl LiveHud {
         });
     }
 
+    pub fn set_pill_label(&self, label: &str, updated_ms: u64) {
+        self.state.update(|snap| {
+            snap.active = true;
+            snap.pill_label.clear();
+            snap.pill_label.push_str(label.trim());
+            snap.updated_ms = updated_ms;
+        });
+    }
+
+    pub fn upsert_annotation(&self, annotation: ScreenAnnotation, updated_ms: u64) {
+        self.state.update(|snap| {
+            snap.active = true;
+            if let Some(existing) = snap.annotations.iter_mut().find(|a| a.id == annotation.id) {
+                *existing = annotation.clone();
+            } else {
+                if snap.annotations.len() >= 16 {
+                    snap.annotations.remove(0);
+                }
+                snap.annotations.push(annotation.clone());
+            }
+            snap.updated_ms = updated_ms;
+        });
+    }
+
+    pub fn remove_annotation(&self, id: &str, updated_ms: u64) {
+        self.state.update(|snap| {
+            snap.annotations.retain(|a| a.id != id);
+            snap.updated_ms = updated_ms;
+        });
+    }
+
+    pub fn clear_annotations(&self, updated_ms: u64) {
+        self.state.update(|snap| {
+            snap.annotations.clear();
+            snap.updated_ms = updated_ms;
+        });
+    }
+
     pub fn end_turn(&self, session_id: &str, updated_ms: u64) {
         self.state.update(|snap| {
             if session_id.is_empty() || snap.session_id == session_id {
@@ -734,6 +830,8 @@ impl LiveHud {
                 snap.cursor_x = None;
                 snap.cursor_y = None;
                 snap.step_summary = "Idle".into();
+                snap.pill_label.clear();
+                snap.annotations.clear();
                 snap.updated_ms = updated_ms;
             }
         });

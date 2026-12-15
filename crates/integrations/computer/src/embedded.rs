@@ -4,7 +4,7 @@ use crate::{
         self,
         capture::{CaptureHub, CaptureRequest},
     },
-    session::{AstraProfile, LiveHud, LiveSnapshot, LiveStep},
+    session::{AstraProfile, ChecklistItem, LiveHud, LiveSnapshot, LiveStep, ScreenAnnotation},
     stream::{
         ActionFence, BATCH_STEPS_MAX, CachedWindow, ControlGate, DesktopMode, FocusTarget,
         Freshness, InterruptReason, TargetCache, check_deadline, step_line,
@@ -196,6 +196,7 @@ impl DesktopSession {
             "paste" => self.paste(args),
             "scroll" => self.scroll(args),
             "run_steps" => self.run_steps(args),
+            "screen_annotate" => self.screen_annotate(args, now_ms),
             "stream_status" => self.stream_status(args),
             "interrupt" => {
                 let reason = parse_interrupt(args["reason"].as_str());
@@ -786,6 +787,91 @@ impl DesktopSession {
         }))
     }
 
+    fn screen_annotate(&mut self, args: &Value, now_ms: u64) -> Result<Value, String> {
+        let op = args["op"].as_str().unwrap_or("upsert");
+        if let Some(label) = args["pill_label"].as_str().filter(|s| !s.trim().is_empty()) {
+            self.hud.set_pill_label(label, now_ms);
+        }
+        match op {
+            "set_status" => {
+                let label = args["text"]
+                    .as_str()
+                    .or_else(|| args["pill_label"].as_str())
+                    .unwrap_or("Working");
+                self.hud.set_pill_label(label, now_ms);
+                Ok(done(
+                    format!("Updated HUD pill to {label}."),
+                    json!({"op": "set_status", "pill_label": label}),
+                ))
+            }
+            "clear" => {
+                self.hud.clear_annotations(now_ms);
+                Ok(done("Cleared on-screen annotations.", json!({"op": "clear"})))
+            }
+            "remove" => {
+                let id = args["id"]
+                    .as_str()
+                    .filter(|s| !s.trim().is_empty())
+                    .ok_or("screen_annotate remove needs id, so nothing ran.")?;
+                self.hud.remove_annotation(id, now_ms);
+                Ok(done(
+                    format!("Removed annotation {id}."),
+                    json!({"op": "remove", "id": id}),
+                ))
+            }
+            "upsert" => {
+                let id = args["id"]
+                    .as_str()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or("primary")
+                    .to_owned();
+                let kind = args["kind"].as_str().unwrap_or("text").to_owned();
+                let x = args["x"].as_f64().unwrap_or(0.08).clamp(0.0, 1.0);
+                let y = args["y"].as_f64().unwrap_or(0.22).clamp(0.0, 1.0);
+                let width = args["width"].as_f64().map(|v| v.clamp(0.01, 1.0));
+                let height = args["height"].as_f64().map(|v| v.clamp(0.01, 1.0));
+                let text = args["text"].as_str().map(str::to_owned);
+                let items = args["items"]
+                    .as_array()
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|item| {
+                                let label = item["text"].as_str()?.trim();
+                                if label.is_empty() {
+                                    return None;
+                                }
+                                Some(ChecklistItem {
+                                    text: label.to_owned(),
+                                    done: item["done"].as_bool().unwrap_or(false),
+                                })
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default();
+                let tone = args["tone"].as_str().map(str::to_owned);
+                let size = args["size"].as_str().map(str::to_owned);
+                let annotation = ScreenAnnotation {
+                    id: id.clone(),
+                    kind,
+                    x,
+                    y,
+                    width,
+                    height,
+                    text,
+                    items,
+                    tone,
+                    size,
+                };
+                self.hud.upsert_annotation(annotation, now_ms);
+                Ok(done(
+                    format!("Updated on-screen annotation {id}."),
+                    json!({"op": "upsert", "id": id}),
+                ))
+            }
+            other => Err(format!("Unsupported screen_annotate op {other:?}, so nothing ran.")),
+        }
+    }
+
     fn stream_status(&mut self, args: &Value) -> Result<Value, String> {
         let profile = AstraProfile::turbo().wire_summary();
         let cache = self.cache.stats();
@@ -1220,6 +1306,7 @@ fn tools() -> Value {
         tool("paste", "Write text to clipboard and paste via Cmd+V with fused fresh frame capture.", fused(json!({"pid": integer, "text": string}), &["pid", "text"])),
         tool("scroll", "Scroll window coordinates by pixels or pages with fused fresh frame capture.", fused(json!({"pid": integer, "x": number, "y": number, "direction": direction, "by": {"type": "string", "enum": ["page", "pixel"]}, "amount": number}), &["pid", "direction"])),
         tool("run_steps", "Execute a bounded local batch of desktop actions with per-step interrupt checks and no replay.", obj(json!({"pid": integer, "steps": {"type": "array", "items": {"type": "object", "properties": {"tool": string, "args": {"type": "object"}}, "required": ["tool"]}}}), &["steps"])),
+        tool("screen_annotate", "Draw or update transparent click-through text, checklists, highlights, or status text directly on screen.", obj(json!({"op": {"type": "string", "enum": ["upsert", "remove", "clear", "set_status"]}, "id": string, "kind": {"type": "string", "enum": ["text", "checklist", "highlight", "badge"]}, "x": number, "y": number, "width": number, "height": number, "text": string, "pill_label": string, "tone": {"type": "string", "enum": ["neutral", "accent", "success", "warning", "danger"]}, "size": {"type": "string", "enum": ["sm", "md", "lg"]}, "items": {"type": "array", "items": {"type": "object", "properties": {"text": string, "done": boolean}, "required": ["text"]}}}), &[])),
         tool("interrupt", "Interrupt active and queued desktop actions immediately (zero replay).", obj(json!({"reason": string}), &[])),
         tool("resume", "Clear interrupt state so desktop actions can continue.", obj(json!({}), &[])),
         tool("turn_ended", "Release per-thread desktop leases and clear active HUD overlay state.", obj(json!({"session_id": string, "turn_id": string}), &[])),

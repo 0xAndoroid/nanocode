@@ -152,7 +152,7 @@ type WsConn = WebSocketStream<nanocode_websocket::MaybeTlsStream<nanocode_execut
 
 const CODEX_RESPONSES_WS: &str = "wss://chatgpt.com/backend-api/codex/responses";
 const RESPONSES_WS_BETA: &str = "responses_websockets=2026-02-06";
-const SKYDIVE_INSTRUCTIONS: &str = "You are a high-speed macOS computer-use agent driving the target window over 60fps ScreenCaptureKit. All (x, y) coordinates are in the screenshot's exact pixel dimensions (width x height reported in the prompt). Act decisively and fast: click exact centers of buttons and fields, batch sequential click/type_text/press_key/paste operations in run_steps whenever targets are visible, and call done as soon as the requested task is visibly verified.";
+const SKYDIVE_INSTRUCTIONS: &str = "You are a high-speed macOS computer-use agent driving the target window over 60fps ScreenCaptureKit with a tiny top-center Pyramid COS pill and a transparent on-screen annotation canvas. All click (x, y) coordinates are in the screenshot's exact pixel dimensions (width x height reported in the prompt). Use screen_annotate with normalized screen coordinates (x, y in 0..1) whenever helpful or requested to write live checklists, scores, labels, or highlights directly on screen and update the compact pill label via pill_label/set_status. Act decisively and fast: click exact centers of buttons and fields, batch sequential click/type_text/press_key/paste operations in run_steps whenever targets are visible, and call done as soon as the requested task is visibly verified.";
 
 struct ResolvedAuth {
     bearer: Option<String>,
@@ -433,6 +433,7 @@ fn emit_hud_socket(
     ws_connections: u64,
     voice_enabled: bool,
     step_ms: u64,
+    finished: bool,
 ) {
     let Some(path) = path else {
         return;
@@ -443,9 +444,12 @@ fn emit_hud_socket(
     if let Ok(mut stream) = std::os::unix::net::UnixStream::connect(path) {
         let mut msg = snap.meta_json();
         msg["skydive_mode"] = mode.into();
+        msg["mode"] = if voice_enabled { "voice" } else { "interactive" }.into();
         msg["ws_connections"] = ws_connections.into();
         msg["voice_enabled"] = voice_enabled.into();
+        msg["driver_ms"] = step_ms.into();
         msg["last_driver_ms"] = step_ms.into();
+        msg["done"] = finished.into();
         if let Some(jpeg) = &snap.frame_jpeg {
             msg["frame_jpeg_b64"] = nanocode_sys::base64::STANDARD.encode(jpeg).into();
         }
@@ -582,6 +586,38 @@ fn driver_tools_schema() -> Value {
                     }
                 },
                 "required": ["steps"]
+            }
+        },
+        {
+            "type": "function",
+            "name": "screen_annotate",
+            "description": "Write or update floating click-through text, live checklists (with done checkmarks), highlights, or the top-center pill label directly on the user's screen using normalized 0..1 screen coordinates.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "op": {"type": "string", "enum": ["upsert", "remove", "clear", "set_status"]},
+                    "id": {"type": "string"},
+                    "kind": {"type": "string", "enum": ["text", "checklist", "highlight", "badge"]},
+                    "x": {"type": "number"},
+                    "y": {"type": "number"},
+                    "width": {"type": "number"},
+                    "height": {"type": "number"},
+                    "text": {"type": "string"},
+                    "pill_label": {"type": "string"},
+                    "tone": {"type": "string", "enum": ["neutral", "accent", "success", "warning", "danger"]},
+                    "size": {"type": "string", "enum": ["sm", "md", "lg"]},
+                    "items": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "text": {"type": "string"},
+                                "done": {"type": "boolean"}
+                            },
+                            "required": ["text"]
+                        }
+                    }
+                }
             }
         },
         {
@@ -940,6 +976,7 @@ pub(super) async fn execute(args: CuaRunArgs) -> Result<()> {
         model_link.ws_connections(),
         voice_pipe.enabled(),
         init_ms,
+        false,
     );
     let tools_schema = driver_tools_schema();
     let max_steps = args.max_steps.unwrap_or(24).clamp(1, 200);
@@ -1118,6 +1155,7 @@ pub(super) async fn execute(args: CuaRunArgs) -> Result<()> {
                                 model_link.ws_connections(),
                                 voice_pipe.enabled(),
                                 0,
+                                false,
                             );
                             emit_hud(
                                 &HudEvent::Interrupted { reason },
@@ -1237,6 +1275,15 @@ pub(super) async fn execute(args: CuaRunArgs) -> Result<()> {
                     .as_str()
                     .unwrap_or("completed")
                     .to_owned();
+                emit_hud_socket(
+                    args.hud_socket.as_deref(),
+                    driver.live_snapshot().as_ref(),
+                    skydive_mode,
+                    model_link.ws_connections(),
+                    voice_pipe.enabled(),
+                    0,
+                    true,
+                );
                 emit_hud(
                     &HudEvent::Completed {
                         steps: steps_done,
@@ -1255,7 +1302,7 @@ pub(super) async fn execute(args: CuaRunArgs) -> Result<()> {
                 map.entry("pid".to_owned()).or_insert_with(|| pid.into());
                 map.entry("auto_focus".to_owned())
                     .or_insert_with(|| true.into());
-                if tool != "run_steps" {
+                if tool != "run_steps" && tool != "screen_annotate" {
                     map.entry("include_screenshot".to_owned())
                         .or_insert_with(|| true.into());
                     map.entry("wait_for_change_ms".to_owned())
@@ -1296,6 +1343,7 @@ pub(super) async fn execute(args: CuaRunArgs) -> Result<()> {
                         model_link.ws_connections(),
                         voice_pipe.enabled(),
                         act_ms,
+                        false,
                     );
                     if let Some(sock) = &mut voice_ws {
                         for ev in voice_pipe.backpipe_events(
