@@ -13,6 +13,7 @@ use nanocode_sys::base64::URL_SAFE_NO_PAD;
 use nanocode_url::Url;
 use serde::{Deserialize, Serialize};
 use std::fmt;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -271,10 +272,11 @@ impl SubscriptionAuth {
     }
 
     pub async fn discover(
+        configured: Option<PathBuf>,
         lookup: &(dyn Fn(&str) -> Option<String> + Sync),
         sender: Arc<dyn Sender>,
     ) -> Result<Self, String> {
-        SubscriptionStore::locate(None, lookup)?
+        SubscriptionStore::locate(configured, lookup)?
             .load_auth(sender)
             .await
     }

@@ -396,12 +396,17 @@ pub fn parse_codex_usage_quota(payload: &Value, account: &str, now_secs: u64) ->
     let mut buckets = Vec::new();
     if let Some(rate_limit) = payload.get("rate_limit").and_then(Value::as_object) {
         let rejected = rate_limit.get("limit_reached").and_then(Value::as_bool) == Some(true);
-        for (field, bucket_id) in [
+        for (field, default_bucket) in [
             ("primary_window", "codex-5h"),
             ("secondary_window", "codex-weekly"),
         ] {
             let Some(window) = rate_limit.get(field).and_then(Value::as_object) else {
                 continue;
+            };
+            let bucket_id = match window.get("limit_window_seconds").and_then(Value::as_u64) {
+                Some(seconds) if seconds >= 7 * 24 * 3600 - 3600 => "codex-weekly",
+                Some(seconds) if (4 * 3600..=6 * 3600).contains(&seconds) => "codex-5h",
+                _ => default_bucket,
             };
             let used = window
                 .get("used_percent")
@@ -502,6 +507,20 @@ mod tests {
         assert_eq!(report.buckets[1].resets_at, Some(1_797_368_400));
         assert_eq!(report.buckets[1].status.as_deref(), Some("allowed"));
         assert_eq!(report.buckets[1].model_group.as_deref(), Some("gemini-pro"));
+    }
+
+    #[test]
+    fn codex_weekly_primary_window_is_not_a_five_hour_bucket() {
+        let report = parse_codex_usage_quota(
+            &json!({"rate_limit": {"primary_window": {
+                "limit_window_seconds": 604800,
+                "used_percent": 25.0
+            }}}),
+            "codex0",
+            0,
+        );
+        assert_eq!(report.buckets.len(), 1);
+        assert_eq!(report.buckets[0].bucket_id, "codex-weekly");
     }
 
     #[test]

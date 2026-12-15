@@ -160,7 +160,7 @@ pub struct Outbound {
 }
 
 impl Outbound {
-    pub fn new(tx: mpsc::UnboundedSender<String>) -> Self {
+    pub const fn new(tx: mpsc::UnboundedSender<String>) -> Self {
         Self { tx }
     }
 
@@ -822,20 +822,19 @@ async fn handle_turn_start(
                     .get("message_id")
                     .and_then(Value::as_str)
                     .filter(|value| !value.is_empty())
+                && consumed_steers.insert(steer_id.to_owned())
             {
-                if consumed_steers.insert(steer_id.to_owned()) {
-                    pending_steers.retain(|existing| existing != steer_id);
-                    seq = seq.saturating_add(1);
-                    outbound.event(
-                        &req_id,
-                        seq,
-                        "steer.consumed",
-                        json!({
-                            "steer_id": steer_id,
-                            "recorded": true,
-                        }),
-                    );
-                }
+                pending_steers.retain(|existing| existing != steer_id);
+                seq = seq.saturating_add(1);
+                outbound.event(
+                    &req_id,
+                    seq,
+                    "steer.consumed",
+                    json!({
+                        "steer_id": steer_id,
+                        "recorded": true,
+                    }),
+                );
             }
         }
 

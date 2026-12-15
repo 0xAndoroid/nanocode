@@ -343,6 +343,43 @@ mod tests {
     }
 
     #[test]
+    fn endpoint_discovers_named_subscription_instead_of_default() {
+        use crate::{AuthMethod, Client, Endpoint, GoogleConfig, Route};
+
+        let home = std::env::temp_dir().join(nanocode_platform::uuid_v4().to_string());
+        let named = home.join("antigravity-accounts/gemini1.json");
+        let config = GoogleConfig {
+            method: Some(AuthMethod::Antigravity),
+            state: Some(named.clone()),
+            ..GoogleConfig::default()
+        };
+        let endpoint = nanocode_platform::block_on(async {
+            SubscriptionStore::new(home.join(SUBSCRIPTION_STATE_FILE))
+                .save(&sample_creds("default"))
+                .await
+                .unwrap();
+            SubscriptionStore::new(named)
+                .save(&sample_creds("gemini1"))
+                .await
+                .unwrap();
+            Endpoint::discover(
+                &config,
+                &|key| matches!(key, "HOME" | "NANOCODE_HOME").then(|| home.display().to_string()),
+                Client::native_sender().unwrap(),
+                "gemini-3-pro-high",
+            )
+            .await
+        });
+        std::fs::remove_dir_all(home).unwrap();
+        assert_eq!(
+            endpoint.unwrap().route,
+            Route::Antigravity {
+                project: "gemini1".into()
+            }
+        );
+    }
+
+    #[test]
     fn multi_account_paths_and_listing_support_default_and_named_accounts() {
         let dir = std::env::temp_dir().join(format!(
             "nanocode-agy-accounts-{}",

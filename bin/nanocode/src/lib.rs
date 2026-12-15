@@ -500,6 +500,7 @@ fn start<const EXEC: bool>(clients: ModelClients) -> ExitCode {
             Some(Command::Update) => update::update().await,
             Some(Command::Setup(args)) => setup::setup(args).await,
             Some(Command::Rpc(args)) => {
+                nanocode_home::set_nanocode_home_override(Some(home));
                 return on_worker(rpc::rpc(args, clients)).await;
             }
             Some(Command::Quota(args)) => {
@@ -1107,16 +1108,6 @@ fn reader() -> std::io::Result<std::process::Command> {
     let mut command = std::process::Command::new(program);
     command.args(arguments);
     Ok(command)
-}
-
-#[cfg(unix)]
-fn hand_over() -> std::io::Result<()> {
-    std::process::exit(nanocode_process::hand_over(reader()?)?.into())
-}
-
-#[cfg(not(unix))]
-const fn hand_over() -> std::io::Result<()> {
-    Ok(())
 }
 
 #[cfg(unix)]
