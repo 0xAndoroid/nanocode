@@ -23,10 +23,10 @@ def sse(*events):
     return "".join(f"event: {event['type']}\ndata: {json.dumps(event)}\n\n" for event in events)
 
 
-def responses(code=None):
+def responses(code=None, *, text="done"):
     item = (dict(type="function_call", name="python", call_id="py1",
                  arguments=json.dumps({"code": code})) if code else
-            dict(type="message", role="assistant", content=[dict(type="output_text", text="done")]))
+            dict(type="message", role="assistant", content=[dict(type="output_text", text=text)]))
     return sse(dict(type="response.output_item.done", item=item),
                dict(type="response.completed", response=dict(id="r", status="completed", output=[item])))
 
@@ -119,7 +119,10 @@ class Session(unittest.TestCase):
         self.addCleanup(conn.close)
         conn.settimeout(10)
         with conn.makefile("rb") as reader:
-            self.path = reader.readline().decode().split()[1]
+            request_line = reader.readline()
+            if not request_line:
+                return self.request()
+            self.path = request_line.decode().split()[1]
             self.headers = http.client.parse_headers(reader)
             if self.path.endswith("/models"):
                 self.reply(conn, '{"data":[]}')
@@ -314,6 +317,120 @@ class Session(unittest.TestCase):
             ("claude", dict(NANOCODE_ANTHROPIC_BASE_URL=self.url, NANOCODE_ANTHROPIC_API_KEY="fixture")),
             ("codex", dict(NANOCODE_OPENAI_BASE_URL=self.url, NANOCODE_OPENAI_API_KEY="fixture")),
         ]
+
+    def gate_rows(self):
+        with contextlib.closing(sqlite3.connect(self.home / "gates.sqlite")) as db:
+            return db.execute("SELECT * FROM mws_gate ORDER BY id").fetchall()
+
+    def pi_compaction_request(self, first, second):
+        session = self.open()
+        for prompt in [first, second]:
+            self.start(prompt)
+            self.reply(self.request(), responses())
+            self.terminal()
+        self.send("session.compact")
+        held = self.request()
+        self.assertIn(first, str(self.body["input"]))
+        return session, held
+
+    def test_pi_live_fold_after_compaction(self):
+        for action in ["fork", "compact"]:
+            with self.subTest(action=action):
+                with self.rpc(OPENAI_API_KEY="fixture"):
+                    session, held = self.pi_compaction_request("user 1", "user 2")
+                    self.reply(held, responses(text="summary-101"))
+                    result = self.read_until(lambda e: e.get("id") == self.request_id)
+                    self.assertTrue(result["result"]["compacted"], result)
+                    if action == "compact":
+                        self.send("session.compact")
+                        if self.listener in select.select([self.listener, self.proc.stdout], [], [], 10)[0]:
+                            self.reply(self.request(), responses(text="summary-103"))
+                            self.assertIn("summary-101", str(self.body["input"]))
+                        result = self.read_until(lambda e: e.get("id") == self.request_id)
+                        self.assertTrue(result["ok"], result)
+                        self.assertTrue(result["result"]["compacted"], result)
+                        continue
+                    child = self.call("session.fork")["session_id"]
+                    self.assertNotEqual(child, session)
+                with self.rpc(OPENAI_API_KEY="fixture"):
+                    self.open(resume_session_id=child)
+                    self.start("fork check")
+                    self.reply(self.request(), responses())
+                    history = self.pi_history()
+                    self.assertIn("summary-101", history[0][1])
+                    self.assertNotIn("user 1", str(history))
+                    self.assertEqual(history[-1], ("user", "fork check"))
+                    self.terminal()
+
+    def test_pi_failed_compaction(self):
+        with self.rpc(OPENAI_API_KEY="fixture"):
+            parent, held = self.pi_compaction_request("kept-0", "kept-1")
+            before = self.gate_rows()
+            self.assertEqual(len(before), 4)
+            with self.fail_writes():
+                self.reply(held, responses(text="summary-102"))
+                result = self.read_until(lambda e: e.get("id") == self.request_id)
+                self.assertEqual(self.gate_rows(), before)
+                with self.subTest(check="rpc"):
+                    self.assertFalse(result["ok"], result)
+                    self.assertIn("commit", result["error"])
+            live = self.call("session.fork")["session_id"]
+            self.call("session.close")
+        with self.rpc(OPENAI_API_KEY="fixture"):
+            self.open(resume_session_id=parent)
+            reopened = self.call("session.fork")["session_id"]
+        for source, session in [("live fork", live), ("reopened fork", reopened), ("parent", parent)]:
+            with self.subTest(source=source), self.rpc(OPENAI_API_KEY="fixture"):
+                self.open(resume_session_id=session)
+                self.start("check history")
+                self.reply(self.request(), responses())
+                self.assertEqual(self.pi_history(), [
+                    ("user", "kept-0"), ("assistant", "done"), ("user", "kept-1"),
+                    ("assistant", "done"), ("user", "check history")])
+                self.terminal()
+
+    def test_durable_backend_fork(self):
+        for harness, env in self.providers():
+            if harness == "pi":
+                continue
+            answer = message if harness == "claude" else responses
+            for case in ["clean", "rejected turn", "rejected fork"]:
+                with self.subTest(harness=harness, case=case):
+                    with self.rpc(**env):
+                        parent = self.open(harness)
+                        self.start("keep-1097")
+                        self.reply(self.request(), answer(text="persist-9664"))
+                        self.terminal()
+                        if case == "rejected turn":
+                            self.start("discard-214")
+                            held = self.request()
+                            with self.fail_writes():
+                                self.reply(held, answer(text="rejected-219"))
+                                self.terminal("run.failed")
+                        before = self.gate_rows()
+                        if case == "rejected fork":
+                            with self.fail_writes():
+                                self.assertIn("commit", self.call("session.fork", False))
+                            self.assertEqual(self.gate_rows(), before)
+                            continue
+                        child = self.call("session.fork")["session_id"]
+                        self.assertNotEqual(child, parent)
+                        with self.subTest(check="gate rows"):
+                            self.assertGreater(len(self.gate_rows()), len(before))
+                        self.call("session.close")
+                    with self.rpc(**env):
+                        self.open(harness, resume_session_id=child)
+                        for prompt in ["check-902", "check-340"]:
+                            self.start(prompt)
+                            self.reply(self.request(), answer(text="done"))
+                            self.terminal()
+                            history = self.body["messages" if harness == "claude" else "input"]
+                            with self.subTest(prompt=prompt):
+                                self.assertIn(prompt, str(history[-1]["content"]))
+                                markers = ["keep-1097", "persist-9664", "discard-214", "rejected-219"]
+                                seen = [(item.get("role"), marker) for item in history
+                                        for marker in markers if marker in str(item.get("content"))]
+                                self.assertEqual(seen, [("user", "keep-1097"), ("assistant", "persist-9664")])
 
     def test_failed_final_write(self):
         for harness, env in self.providers():

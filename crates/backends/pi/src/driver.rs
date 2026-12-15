@@ -1618,7 +1618,7 @@ impl Inner {
         turn: &str,
         active_turn: Option<String>,
         messages: &[PiMessage],
-    ) {
+    ) -> Result<()> {
         let previous = self.messages.get();
         let before = |boundary: &Option<ForkBoundary>| match boundary {
             Some(ForkBoundary::Prefix(len)) if *len == previous.len() && active_turn.is_none() => {
@@ -1629,49 +1629,47 @@ impl Inner {
                 .map(|history| ForkBoundary::BeforeCompaction(history.to_vec())),
             None => None,
         };
-        self.messages.set(messages.to_vec());
-        if self.config.fact_log.is_none() {
-            self.local_completed.set(self.local_completed.read(before));
-            return;
-        }
-        let (completed, has_template) = self.folded.read(|held| {
-            let state = held.as_ref().map(Folded::state);
-            (
-                state.and_then(|s| before(&s.completed)),
-                state.is_some_and(PiFold::has_template),
-            )
-        });
-        if !has_template {
-            let pinned = (*self.pinned_template.get()).clone().unwrap_or_default();
-            let _ = self
-                .commit_pi_fact(Fact::Decision(Decision::Backend(PiDecision::Template(
+        if let Some(log) = &self.config.fact_log {
+            let current = self.folded.update(Option::take).ok_or_else(|| {
+                NanocodeError::InvalidCheckpoint("Pi compaction needs a current fold".into())
+            })?;
+            let response = serde_json::value::to_raw_value(&PiCompacted {
+                completed: before(&current.state().completed),
+                messages: messages.to_vec(),
+            })
+            .map_err(|error| NanocodeError::InvalidRequest(error.to_string()))?;
+            let mut facts = Vec::new();
+            if !current.state().has_template() {
+                let pinned = (*self.pinned_template.get()).clone().unwrap_or_default();
+                facts.push(Fact::Decision(Decision::Backend(PiDecision::Template(
                     pinned,
-                ))))
-                .await;
-        }
-        let Ok(raw) = serde_json::value::to_raw_value(&PiCompacted {
-            completed,
-            messages: messages.to_vec(),
-        }) else {
-            return;
-        };
-        let _ = self
-            .commit_pi_fact(Fact::Decision(Decision::Backend(PiDecision::Compacting {
+                ))));
+            }
+            facts.push(Fact::Decision(Decision::Backend(PiDecision::Compacting {
                 active_turn,
-            })))
-            .await;
-        let _ = self
-            .commit_pi_fact(Fact::ModelOut(ModelOut {
+            })));
+            facts.push(Fact::ModelOut(ModelOut {
                 turn: turn.to_owned(),
-                response: raw,
+                response,
                 content: None,
                 duration_ns: None,
                 attempt: None,
                 time_to_first_event_ns: None,
                 time_to_first_output_ns: None,
                 replayed: false,
-            }))
-            .await;
+            }));
+            let updated = current
+                .commit_batch(log.as_ref(), facts, None)
+                .await
+                .map_err(|error| agent_error(error.into()))?;
+            self.folded.set(Some(updated));
+        } else {
+            self.local_completed.set(self.local_completed.read(before));
+        }
+        self.messages.set(messages.to_vec());
+        self.last_input_tokens.store(0, Ordering::Release);
+        self.last_est_tokens.store(0, Ordering::Release);
+        Ok(())
     }
 
     async fn refresh_history(&self) -> Result<()> {
@@ -2040,14 +2038,12 @@ impl Inner {
                     est_now = after_est;
                     last_input_tokens = 0;
                     last_est_tokens = 0;
-                    self.last_input_tokens.store(0, Ordering::Release);
-                    self.last_est_tokens.store(0, Ordering::Release);
                     self.commit_compaction(
                         &request_id_str,
                         Some(request_id_str.clone()),
                         &messages,
                     )
-                    .await;
+                    .await?;
                 }
             }
 
@@ -2082,14 +2078,12 @@ impl Inner {
                         {
                             last_input_tokens = 0;
                             last_est_tokens = 0;
-                            self.last_input_tokens.store(0, Ordering::Release);
-                            self.last_est_tokens.store(0, Ordering::Release);
                             self.commit_compaction(
                                 &request_id_str,
                                 Some(request_id_str.clone()),
                                 &messages,
                             )
-                            .await;
+                            .await?;
                             continue;
                         }
                     }
@@ -2795,9 +2789,7 @@ impl LifecycleBackend for Driver {
             let (events, _) = AgentEventPublisher::channel(inner.config.session_id.clone());
             let mut msgs = (*inner.messages.get()).clone();
             inner.compact_messages(&mut msgs, &events).await?;
-            inner.last_input_tokens.store(0, Ordering::Release);
-            inner.last_est_tokens.store(0, Ordering::Release);
-            inner.commit_compaction("", None, &msgs).await;
+            inner.commit_compaction("", None, &msgs).await?;
             inner.persist_checkpoint().await
         })
     }

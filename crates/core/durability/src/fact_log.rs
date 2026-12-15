@@ -3,8 +3,8 @@ use std::collections::BTreeMap;
 use serde_json::value::RawValue;
 
 use crate::{
-    Digest, DurableFold, FactSink, FoldError, Folded, InputKind, OwnedFact, Snapshot, StoreError,
-    StoreFuture, StoredFact, Values,
+    Digest, DurableFold, Fact, FactSink, FoldError, Folded, InputKind, Marker, Outcome, OwnedFact,
+    Snapshot, StoreError, StoreFuture, StoredFact, TurnStatus, Values,
 };
 
 pub struct Replay {
@@ -380,6 +380,82 @@ where
     D: FnOnce(&F) -> Result<Option<P>, FoldError> + Send + 'static,
     P: std::borrow::Borrow<OwnedFact<F::Decision>>,
 {
+    append(log, folded, move |folded, sink| {
+        let Some(fact) = decide(folded.state())? else {
+            return Ok((folded, None));
+        };
+        let (folded, seq) = folded.commit(sink, fact.borrow())?;
+        Ok((folded, Some(seq)))
+    })
+    .await
+}
+
+impl<F: DurableFold + Send + 'static> Folded<F>
+where
+    F::Decision: Send + 'static,
+{
+    pub async fn before_incomplete_turn(log: &dyn FactLog) -> Result<Option<Self>, StoreError> {
+        let mut replay = log.replay().await?;
+        let mut pending = None;
+        for (index, (_, fact)) in replay.facts.iter().enumerate() {
+            match fact {
+                Fact::Input(input) if input.kind == InputKind::Prompt => {
+                    pending.get_or_insert(index);
+                }
+                Fact::Marker(Marker::Status {
+                    status:
+                        TurnStatus::Finished {
+                            outcome: Outcome::Completed,
+                            ..
+                        },
+                    ..
+                }) => pending = None,
+                _ => {}
+            }
+        }
+        let Some(index) = pending else {
+            return Ok(None);
+        };
+        replay.facts.truncate(index);
+        Ok(Some(folded(replay)?))
+    }
+
+    pub async fn commit_batch(
+        self,
+        log: &dyn FactLog,
+        facts: Vec<OwnedFact<F::Decision>>,
+        finish: Option<String>,
+    ) -> Result<Self, StoreError> {
+        let (folded, _) = append(log, self, move |mut folded, sink| {
+            for fact in facts {
+                folded = folded.commit(sink, &fact)?.0;
+            }
+            if let Some(turn) = finish {
+                let status = TurnStatus::Finished {
+                    last: folded.seq(),
+                    outcome: Outcome::Completed,
+                    result: RawValue::NULL.to_owned(),
+                    cost_usd: None,
+                };
+                folded = folded
+                    .commit(sink, &Fact::Marker(Marker::Status { turn, status }))?
+                    .0;
+            }
+            let seq = folded.seq();
+            Ok((folded, Some(seq)))
+        })
+        .await?;
+        Ok(folded)
+    }
+}
+
+async fn append<F: DurableFold + Send + 'static>(
+    log: &dyn FactLog,
+    folded: Folded<F>,
+    write: impl FnOnce(Folded<F>, &mut Forward<'_>) -> Result<(Folded<F>, Option<u64>), FoldError>
+    + Send
+    + 'static,
+) -> Result<(Folded<F>, Option<u64>), StoreError> {
     let (slot, mut committed) = nanocode_sync::oneshot::channel();
     let after = folded.seq();
     log.append(
@@ -389,17 +465,13 @@ where
             if let Some(values) = sink.values() {
                 folded = folded.indexed_through(sink.next() - 1, values)?;
             }
-            let Some(fact) = decide(folded.state())? else {
-                let seq = folded.seq();
-                drop(slot.send((folded, None)));
-                return Ok(seq);
-            };
             let mut forward = Forward(sink);
-            let (mut folded, seq) = folded.commit(&mut forward, fact.borrow())?;
-            if forward.cache_due() {
+            let (mut folded, written) = write(folded, &mut forward)?;
+            let seq = folded.seq();
+            if written.is_some() && forward.cache_due() {
                 folded = folded.cache(&mut forward)?;
             }
-            drop(slot.send((folded, Some(seq))));
+            drop(slot.send((folded, written)));
             Ok(seq)
         }),
     )

@@ -109,7 +109,18 @@ pub(super) fn fork(
                 "a fork must be a fork or a side conversation".into(),
             ));
         }
-        let mut snapshot = state.fork_point(point).await?;
+        let mut snapshot = if matches!(point, ForkPoint::Latest)
+            && let Some(facts) = state.policy.as_ref().and_then(|policy| policy.facts())
+            && facts.facts_only()
+            && let Some(restored) = facts.fork_boundary().await?
+        {
+            let (committed, _, _) = recipe.clone().apply_folded_restored(restored)?;
+            *committed
+                .restored
+                .ok_or(NanocodeError::ForkBeforeCompletedTurn)?
+        } else {
+            state.fork_point(point).await?
+        };
         if !snapshot.has_conversation() {
             return Err(NanocodeError::ForkBeforeCompletedTurn);
         }
