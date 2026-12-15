@@ -751,7 +751,7 @@ impl ClaudeSubscription {
         mut token: Token,
         prior: Option<Identity>,
     ) -> Result<()> {
-        let mut headers = token_headers(&token)?;
+        let mut headers = token_headers(&token.access)?;
         headers.remove("anthropic-beta");
         headers.insert("content-type", HeaderValue::from_static("application/json"));
         headers.insert("cache-control", HeaderValue::from_static("no-cache"));
@@ -851,7 +851,11 @@ impl ClaudeSubscription {
         let subscription = self.clone();
         self.inner
             .resolving
-            .run(|| async move { subscription.resolve_loaded(None).await })
+            .run(|| async move {
+                let margin = subscription.inner.config.refresh_margin_millis;
+                let (access, _) = subscription.resolve_token(margin).await?;
+                token_headers(&access)
+            })
             .await
     }
 
@@ -863,23 +867,19 @@ impl ClaudeSubscription {
         }
     }
 
-    async fn resolve_loaded(&self, mut loaded: Option<(u64, State)>) -> Result<HeaderMap> {
+    pub(crate) async fn resolve_token(&self, mut margin_ms: u64) -> Result<(String, u64)> {
         for _ in 0..RETRIES {
-            let (revision, state) = match loaded.take() {
-                Some(loaded) => loaded,
-                None => self.load().await?,
-            };
+            let (revision, state) = self.load().await?;
             match state {
                 State::Ready { token, identity } => {
-                    if token.expires_at.saturating_sub(now())
-                        > self.inner.config.refresh_margin_millis
-                    {
-                        return token_headers(&token);
+                    if token.expires_at.saturating_sub(now()) > margin_ms {
+                        return Ok((token.access, token.expires_at));
                     }
                     match self.refresh_token(revision, token, Some(identity)).await {
                         Err(ClaudeSubscriptionError::Conflict) => continue,
                         result => result?,
                     }
+                    margin_ms = 0;
                 }
                 State::Validating { token, prior } => {
                     self.resume_validation(revision, token, prior).await?;
@@ -1036,9 +1036,9 @@ fn bearer(value: &str) -> Result<HeaderValue> {
     header.set_sensitive(true);
     Ok(header)
 }
-fn token_headers(token: &Token) -> Result<HeaderMap> {
+pub fn token_headers(access: &str) -> Result<HeaderMap> {
     let mut headers = HeaderMap::new();
-    headers.insert(AUTHORIZATION, bearer(&token.access)?);
+    headers.insert(AUTHORIZATION, bearer(access)?);
     headers.insert(
         "anthropic-beta",
         HeaderValue::from_static(CLAUDE_OAUTH_BETA),

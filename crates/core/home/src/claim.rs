@@ -1,4 +1,5 @@
 use std::{
+    fs::File,
     io,
     path::{Path, PathBuf},
     time::Duration,
@@ -33,6 +34,27 @@ impl Claim {
         let path = self.path.clone();
         blocking(move || release(&path, revision)).await
     }
+}
+
+pub fn lock_file(path: &Path, suffix: &str) -> io::Result<File> {
+    let mut lock_path = path.as_os_str().to_os_string();
+    lock_path.push(suffix);
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options
+            .mode(0o600)
+            .custom_flags(nanocode_sys::libc::O_NOFOLLOW);
+    }
+    let lock = options.open(lock_path)?;
+    lock.lock()?;
+    Ok(lock)
+}
+
+pub async fn refresh_lock(path: PathBuf) -> io::Result<File> {
+    blocking(move || lock_file(&path, ".refresh.lock")).await
 }
 
 async fn blocking<T: Send + 'static>(
