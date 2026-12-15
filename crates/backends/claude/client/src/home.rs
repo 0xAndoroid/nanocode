@@ -9,6 +9,7 @@ use std::{
 
 use nanocode_credential_pool::{UNHINTED_COOLDOWN, is_account_name};
 use nanocode_executor::{TcpListener, TcpStream};
+use nanocode_home::claim::RefreshLock;
 use nanocode_http::types::header::HeaderMap;
 use nanocode_io::{AsyncReadExt as _, AsyncWriteExt as _};
 use nanocode_platform::Revisioned;
@@ -21,7 +22,7 @@ use crate::{
         ClaudeLoginMode, ClaudeSubscription, ClaudeSubscriptionCommit, ClaudeSubscriptionConfig,
         ClaudeSubscriptionError, ClaudeSubscriptionHost, ClaudeSubscriptionHostError,
         ClaudeSubscriptionHttpRequest, ClaudeSubscriptionHttpResponse, ClaudeSubscriptionStatus,
-        ClaudeSubscriptionStoreValue, now,
+        ClaudeSubscriptionStoreValue, TokenResolution, now,
     },
 };
 
@@ -228,16 +229,18 @@ impl ClaudeSubscription {
         let margin = min_ttl_secs
             .checked_mul(1000)
             .ok_or(ClaudeSubscriptionError::Invalid)?;
-        let observed = host
-            .load(&key)
-            .await
-            .map_err(|_| ClaudeSubscriptionError::Host)?
-            .revision;
         let subscription = host.subscription(key)?;
-        let _lock = nanocode_home::claim::refresh_lock(home.join(format!("claude-{account}")))
+        let lock = RefreshLock::acquire(home.join(format!("claude-{account}")))
             .await
             .map_err(|_| ClaudeSubscriptionError::Host)?;
-        let (access, expiry_ms) = subscription.resolve_token(margin, Some(observed)).await?;
+        let mut resolution = TokenResolution::Export(if lock.shared() { 0 } else { margin });
+        let result = subscription.resolve_token(&mut resolution).await;
+        if matches!(resolution, TokenResolution::Refresh) {
+            lock.finish(result.is_ok())
+                .await
+                .map_err(|_| ClaudeSubscriptionError::Host)?;
+        }
+        let (access, expiry_ms) = result?;
         Ok((access, expiry_ms / 1000))
     }
 }

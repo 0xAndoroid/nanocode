@@ -157,14 +157,14 @@ class PlanTokens(PlanCase):
         self.assertIn(proc.stdout, ready)
         return self.result(proc)
 
-    def refresh(self, provider, error=None, *, conn=None, lifetime=3600):
+    def refresh(self, provider, error=None, *, conn=None, lifetime=3600, expected="fixture-refresh"):
         if conn is None:
             conn = self.https(*TOKEN_ENDPOINT[provider])
         self.assertEqual(self.method, "POST")
         if provider == "antigravity":
-            self.assertEqual(parse_qs(self.data.decode())["refresh_token"], ["fixture-refresh"])
+            self.assertEqual(parse_qs(self.data.decode())["refresh_token"], [expected])
         else:
-            self.assertEqual(json.loads(self.data)["refresh_token"], "fixture-refresh")
+            self.assertEqual(json.loads(self.data)["refresh_token"], expected)
         if error:
             self.reply(conn, json.dumps(dict(error=error, error_description="private-body")), 400)
             return
@@ -172,10 +172,14 @@ class PlanTokens(PlanCase):
         self.reply(conn, json.dumps(dict(access_token=access, expires_in=lifetime,
                    scope="user:profile user:inference", refresh_token="fixture-rotated")))
         if provider == "claude":
-            conn = self.https("api.anthropic.com", "/api/oauth/profile")
-            self.assertEqual(self.headers["Authorization"], "Bearer " + access)
-            self.reply(conn, '{"account":{"uuid":"acct"},"organization":{"uuid":"org"}}')
+            self.profile(access)
         return access
+
+    def profile(self, access, status=200):
+        conn = self.https("api.anthropic.com", "/api/oauth/profile")
+        self.assertEqual(self.headers["Authorization"], "Bearer " + access)
+        body = '{"account":{"uuid":"acct"},"organization":{"uuid":"org"}}' if status == 200 else '{}'
+        self.reply(conn, body, status)
 
     def test_default_account(self):
         expiry = int(time.time()) + 3600
@@ -315,6 +319,41 @@ int clock_gettime(clockid_t id, struct timespec *ts) {{
                     self.assertEqual(result["access_token"], access)
                     self.assertEqual(self.cached_result(second), result)
                     self.assertFalse(select.select([self.listener], [], [], 0)[0])
+
+    def test_simultaneous_exports_share_failure_then_retry(self):
+        for provider in PROVIDERS:
+            with self.subTest(provider=provider):
+                login(self.home, provider, int(time.time()) + 480, "work")
+                with self.token(provider) as first:
+                    conn = self.https(*TOKEN_ENDPOINT[provider])
+                    self.assertEqual(self.method, "POST")
+                    with self.token(provider) as second:
+                        self.wait_for_refresh_lock(first, second)
+                        failure = '{"error":"temporarily_unavailable","error_description":"private-body"}'
+                        self.reply(conn, failure, 503)
+                        self.result(first, False)
+                        repeated = self.listener in select.select([self.listener, second.stdout], [], [], 10)[0]
+                        if repeated:
+                            self.reply(self.https(*TOKEN_ENDPOINT[provider]), failure, 503)
+                        self.result(second, False)
+                        self.assertFalse(repeated, "waiter repeated the failed refresh")
+                with self.token(provider) as retry:
+                    access = self.refresh(provider)
+                    self.assertEqual(self.result(retry)["access_token"], access)
+
+    def test_claude_rechecks_ttl_after_profile_recovery(self):
+        login(self.home, "claude", int(time.time()) + 480, "work")
+        with self.token("claude") as first:
+            conn = self.https(*TOKEN_ENDPOINT["claude"])
+            self.reply(conn, '{"access_token":"fixture-short","expires_in":480,'
+                       '"scope":"user:profile user:inference","refresh_token":"fixture-rotated"}')
+            self.profile("fixture-short", 503)
+            self.result(first, False)
+        with self.token("claude") as retry:
+            self.profile("fixture-short")
+            self.assertIn(self.listener, select.select([self.listener, retry.stdout], [], [], 10)[0])
+            access = self.refresh("claude", expected="fixture-rotated")
+            self.assertEqual(self.result(retry)["access_token"], access)
 
 
 def injected(index, **metadata):
