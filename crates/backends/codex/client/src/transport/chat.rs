@@ -559,6 +559,7 @@ fn provider_rejected(
         )
     };
     ResponsesError::HttpRejected {
+        reset_at: None,
         status,
         body: json!({
             "error": { "type": "provider_error", "code": code, "message": message }
@@ -583,6 +584,7 @@ fn stalled(timeout: Duration) -> ResponsesError {
 
 fn reject(code: &'static str, message: impl Into<String>) -> ResponsesError {
     ResponsesError::HttpRejected {
+        reset_at: None,
         status: 400,
         body: json!({
             "error": {

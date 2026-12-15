@@ -1350,7 +1350,7 @@ fn anthropic_http_rejected(
     if status == 400 && is_context_window_error_body(&body) {
         return ResponsesError::ContextWindowExceeded { event: body };
     }
-    ResponsesError::http_rejected(status, body, retry_after, should_retry)
+    ResponsesError::http_rejected(status, body, retry_after, should_retry, None)
 }
 
 fn anthropic_host_error(error: HostError) -> ResponsesError {
@@ -1367,6 +1367,7 @@ fn anthropic_host_error(error: HostError) -> ResponsesError {
 
 fn invalid_request(message: &str) -> ResponsesError {
     ResponsesError::HttpRejected {
+        reset_at: None,
         status: 400,
         body: json!({
             "error": {

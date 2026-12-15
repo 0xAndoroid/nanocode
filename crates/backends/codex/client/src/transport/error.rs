@@ -118,6 +118,7 @@ pub enum ResponsesError {
     },
 
     HttpRejected {
+        reset_at: Option<u64>,
         status: u16,
 
         body: String,
@@ -334,6 +335,7 @@ impl ResponsesError {
                 body,
                 retry_after,
                 should_retry,
+                ..
             } if should_retry.unwrap_or_else(|| {
                 retry::retryable_status_with_body(*status, body) && !api_error_is_terminal(body)
             }) =>
@@ -515,6 +517,10 @@ impl ResponsesError {
     pub fn rate_limit_reset_unix_secs(&self) -> Option<u64> {
         match self {
             Self::HttpRejected {
+                reset_at: Some(reset),
+                ..
+            } => Some(*reset),
+            Self::HttpRejected {
                 retry_after: Some(retry_after),
                 ..
             }
@@ -639,6 +645,7 @@ impl ResponsesError {
         body: String,
         retry_after: Option<RetryAfter>,
         should_retry: Option<bool>,
+        reset_at: Option<u64>,
     ) -> Self {
         if status == 400 {
             let classified = Self::api_event(body.clone());
@@ -650,6 +657,7 @@ impl ResponsesError {
             }
         }
         Self::HttpRejected {
+            reset_at,
             status,
             body,
             retry_after,

@@ -70,6 +70,8 @@ pub struct PiFold {
     pub active_turn: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub answered_calls: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub(crate) intended_calls: BTreeSet<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     has_template: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -180,6 +182,7 @@ impl DurableFold for PiFold {
                 self.messages = decode_messages(&value);
                 self.active_turn = None;
                 self.answered_calls.clear();
+                self.intended_calls.clear();
                 if let Ok(payload) = serde_json::from_value::<PiCheckpointPayload>(value) {
                     self.template = payload.template;
                     self.cache_one_hour = payload.cache_one_hour;
@@ -206,6 +209,7 @@ impl DurableFold for PiFold {
                 } => {
                     self.active_turn = Some(request_id.clone());
                     self.answered_calls.clear();
+                    self.intended_calls.clear();
                     self.messages.push(PiMessage::User {
                         content: prompt.clone(),
                     });
@@ -237,6 +241,7 @@ impl DurableFold for PiFold {
                 PiDecision::TurnFinished { .. } => {
                     self.active_turn = None;
                     self.answered_calls.clear();
+                    self.intended_calls.clear();
                 }
                 PiDecision::CacheState {
                     cache_one_hour,
@@ -265,6 +270,7 @@ impl DurableFold for PiFold {
                     self.messages = compacted.messages;
                     self.active_turn = active_turn;
                     self.answered_calls.clear();
+                    self.intended_calls.clear();
                     self.last_input_tokens = 0;
                     self.last_est_tokens = 0;
                     return Ok(());
@@ -312,13 +318,18 @@ impl DurableFold for PiFold {
                         provider,
                     });
                     self.answered_calls.clear();
+                    self.intended_calls.clear();
                 }
                 if reported_context > 0 {
                     self.last_input_tokens = reported_context;
                     self.last_est_tokens = crate::types::estimate_messages_tokens(&self.messages);
                 }
             }
+            Fact::Intent(intent) => {
+                self.intended_calls.insert(intent.call_id);
+            }
             Fact::EffectResult(result) => {
+                self.intended_calls.remove(&result.call_id);
                 let value: Value = serde_json::from_str(result.output.get())
                     .unwrap_or_else(|_| Value::String(result.output.get().to_owned()));
                 let tool_name = value
@@ -348,7 +359,7 @@ impl DurableFold for PiFold {
                     });
                 }
             }
-            Fact::Input(_) | Fact::Intent(_) | Fact::Decision(_) | Fact::Marker(_) => {}
+            Fact::Input(_) | Fact::Decision(_) | Fact::Marker(_) => {}
         }
         Ok(())
     }

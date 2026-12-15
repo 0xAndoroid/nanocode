@@ -103,6 +103,7 @@ pub enum ClaudeError {
         body: String,
 
         retry_after: Option<Duration>,
+        reset_at: Option<u64>,
 
         should_retry: Option<bool>,
     },
@@ -2931,7 +2932,6 @@ pub struct ClaudeClient {
     rate_limit:
         Arc<nanocode_sync::Atom<Option<(u64, nanocode_types_core::events::RateLimitObserved)>>>,
     rate_limit_seq: Arc<std::sync::atomic::AtomicU64>,
-    last_reset_at: Arc<std::sync::atomic::AtomicU64>,
 }
 
 struct Root {
@@ -2992,7 +2992,6 @@ impl ClaudeClient {
             account: None,
             rate_limit: Arc::default(),
             rate_limit_seq: Arc::default(),
-            last_reset_at: Arc::default(),
         }
     }
 
@@ -3051,7 +3050,6 @@ impl ClaudeClient {
             account: None,
             rate_limit: Arc::default(),
             rate_limit_seq: Arc::default(),
-            last_reset_at: Arc::default(),
         }
     }
 
@@ -3076,7 +3074,6 @@ impl ClaudeClient {
             account: None,
             rate_limit: Arc::default(),
             rate_limit_seq: Arc::default(),
-            last_reset_at: Arc::default(),
         }
     }
 
@@ -3256,7 +3253,6 @@ impl ClaudeClient {
         self.subscription_session = Arc::from(session);
         self.rate_limit = Arc::default();
         self.rate_limit_seq = Arc::default();
-        self.last_reset_at = Arc::default();
         self
     }
 
@@ -3285,35 +3281,15 @@ impl ClaudeClient {
         })
     }
 
-    #[must_use]
-    pub fn last_reset_at(&self) -> Option<u64> {
-        let reset = self
-            .last_reset_at
-            .load(std::sync::atomic::Ordering::Acquire);
-        (reset > 0).then_some(reset)
-    }
-
-    fn record_response_headers(
-        &self,
-        headers: &nanocode_http::types::header::HeaderMap,
-        is_429: bool,
-    ) {
+    fn record_response_headers(&self, headers: &nanocode_http::types::header::HeaderMap) {
         if let Some(observed) =
             rate_limit::parse_unified_rate_limit(headers, self.account.as_deref())
         {
-            if let Some(reset) = observed.reset_at() {
-                self.last_reset_at
-                    .store(reset, std::sync::atomic::Ordering::Release);
-            }
             let seq = self
                 .rate_limit_seq
                 .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
                 .saturating_add(1);
             self.rate_limit.set(Some((seq, observed)));
-        }
-        if is_429 && let Some(reset) = rate_limit::unified_reset_unix_secs(headers) {
-            self.last_reset_at
-                .store(reset, std::sync::atomic::Ordering::Release);
         }
     }
 
@@ -3705,10 +3681,7 @@ impl ClaudeClient {
                 },
             };
 
-            self.record_response_headers(
-                response.headers(),
-                response.status() == nanocode_http::types::StatusCode::TOO_MANY_REQUESTS,
-            );
+            self.record_response_headers(response.headers());
 
             if response.status() == nanocode_http::types::StatusCode::UNAUTHORIZED
                 && !retried
@@ -3735,6 +3708,9 @@ impl ClaudeClient {
             if !response.status().is_success() {
                 let status = response.status().as_u16();
                 let retry_after = retry_after(response.headers());
+                let reset_at = (status == 429)
+                    .then(|| rate_limit::unified_reset_unix_secs(response.headers()))
+                    .flatten();
                 let should_retry = retry::should_retry(response.headers());
                 let from_anthropic = response
                     .headers()
@@ -3759,6 +3735,7 @@ impl ClaudeClient {
                     body = body.replace(credential, "[redacted]");
                 }
                 return Err(ClaudeError::Http {
+                    reset_at,
                     status,
                     body,
                     retry_after,
@@ -6564,6 +6541,7 @@ mod transient_auth_tests {
             status,
             body: body.to_owned(),
             retry_after: None,
+            reset_at: None,
             should_retry: None,
         }
     }

@@ -140,10 +140,10 @@ fn install_telemetry(
         Err(nanocode_observability::ObservabilityError::LocalFile(path, error))
             if path.starts_with(home) =>
         {
-            eprintln!(
-                "nanocode: running without local logs and telemetry: cannot write {}: {error}; set --home or NANOCODE_HOME to a writable directory to keep them",
+            report_error(format_args!(
+                "running without local logs and telemetry: cannot write {}: {error}; set --home or NANOCODE_HOME to a writable directory to keep them",
                 path.display()
-            );
+            ));
             Ok(Some(telemetry(cli, home, false).install()?))
         }
         installed => Ok(Some(installed?)),
@@ -270,7 +270,9 @@ fn fast_command(cli: &Cli, clients: &ModelClients) -> Option<ExitCode> {
             let home = match host::home_dir(cli.session.home.as_deref()) {
                 Ok(home) => home,
                 Err(error) => {
-                    eprintln!("nanocode: failed to resolve the home directory: {error}");
+                    report_error(format_args!(
+                        "failed to resolve the home directory: {error}"
+                    ));
                     return Some(ExitCode::FAILURE);
                 }
             };
@@ -281,7 +283,7 @@ fn fast_command(cli: &Cli, clients: &ModelClients) -> Option<ExitCode> {
                 }
                 Ok(None) => None,
                 Err(error) => {
-                    eprintln!("nanocode: {error}");
+                    report_error(error);
                     Some(ExitCode::FAILURE)
                 }
             }
@@ -295,20 +297,35 @@ fn fast_command(cli: &Cli, clients: &ModelClients) -> Option<ExitCode> {
             {
                 Ok(runtime) => runtime,
                 Err(error) => {
-                    eprintln!("nanocode: failed to start runtime: {error}");
+                    report_error(format_args!("failed to start runtime: {error}"));
                     return Some(ExitCode::FAILURE);
                 }
             };
             Some(match runtime.block_on(interactive::list_sessions(args)) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(error) => {
-                    eprintln!("nanocode: {error}");
+                    report_error(error);
                     ExitCode::FAILURE
                 }
             })
         }
         _ => None,
     }
+}
+
+fn report_error(error: impl std::fmt::Display) {
+    eprintln!(
+        "nanocode: {}",
+        nanocode_process::redact_output(error.to_string())
+    );
+}
+
+fn register_pass_env<'a>(names: impl Iterator<Item = &'a String>) {
+    nanocode_process::set_redacted_environment(
+        names
+            .filter_map(|name| std::env::var_os(name).map(|value| (name.into(), value)))
+            .collect(),
+    );
 }
 
 fn start<const EXEC: bool>(clients: ModelClients) -> ExitCode {
@@ -327,6 +344,12 @@ fn start<const EXEC: bool>(clients: ModelClients) -> ExitCode {
     }
     let entered = std::time::Instant::now();
     let cli = Cli::parse();
+    let extra = match &cli.command {
+        Some(Command::Rpc(args)) => args.pass_env.as_slice(),
+        Some(Command::Exec(args)) => args.pass_env.as_slice(),
+        _ => &[],
+    };
+    register_pass_env(cli.session.pass_env.iter().chain(extra));
     if let Some(home) = explicit_home(&cli) {
         nanocode_home::set_nanocode_home_override(Some(home.to_path_buf()));
     }
@@ -339,16 +362,18 @@ fn start<const EXEC: bool>(clients: ModelClients) -> ExitCode {
         || matches!(&cli.command, Some(cli::Command::Exec(args)) if args.prompt.is_some()))
         && let Err(error) = arguments::hide()
     {
-        eprintln!("nanocode: the prompt stays visible in this process's arguments: {error}");
+        report_error(format_args!(
+            "the prompt stays visible in this process's arguments: {error}"
+        ));
     }
     let parsed = entered.elapsed();
     let chosen = shell.map(nanocode_home::shell::choose);
     if !matches!(chosen, Ok(Ok(()))) || !embedded(&cli) {
-        eprintln!("nanocode: failed to make psh the shell: {chosen:?}");
+        report_error(format_args!("failed to make psh the shell: {chosen:?}"));
         return ExitCode::FAILURE;
     }
     if let Err(error) = cells::apply() {
-        eprintln!("nanocode: {error}");
+        report_error(error);
         return ExitCode::FAILURE;
     }
     let gateway = session_gateway(&cli);
@@ -360,7 +385,7 @@ fn start<const EXEC: bool>(clients: ModelClients) -> ExitCode {
         match custom_endpoint::apply(clients, requested).and_then(opencode_go::apply) {
             Ok(clients) => clients,
             Err(error) => {
-                eprintln!("nanocode: {error}");
+                report_error(error);
                 return ExitCode::FAILURE;
             }
         }
@@ -378,7 +403,7 @@ fn start<const EXEC: bool>(clients: ModelClients) -> ExitCode {
         ) {
             Ok(applied) => applied,
             Err(error) => {
-                eprintln!("nanocode: {error}");
+                report_error(error);
                 return ExitCode::FAILURE;
             }
         },
@@ -387,14 +412,16 @@ fn start<const EXEC: bool>(clients: ModelClients) -> ExitCode {
     let home = match cli_home(&cli) {
         Ok(home) => home,
         Err(error) => {
-            eprintln!("nanocode: failed to resolve the home directory: {error}");
+            report_error(format_args!(
+                "failed to resolve the home directory: {error}"
+            ));
             return ExitCode::FAILURE;
         }
     };
     let clients = match mcp_config::apply(clients, &home) {
         Ok(clients) => clients,
         Err(error) => {
-            eprintln!("nanocode: {error}");
+            report_error(error);
             return ExitCode::FAILURE;
         }
     };
@@ -402,7 +429,7 @@ fn start<const EXEC: bool>(clients: ModelClients) -> ExitCode {
     let telemetry = match install_telemetry(&cli, &home) {
         Ok(telemetry) => telemetry,
         Err(error) => {
-            eprintln!("nanocode: failed to start telemetry: {error}");
+            report_error(format_args!("failed to start telemetry: {error}"));
             return ExitCode::FAILURE;
         }
     };
@@ -431,7 +458,7 @@ fn start<const EXEC: bool>(clients: ModelClients) -> ExitCode {
     }) {
         Ok(runtime) => runtime,
         Err(error) => {
-            eprintln!("nanocode: failed to start the async runtime: {error}");
+            report_error(format_args!("failed to start the async runtime: {error}"));
             return ExitCode::FAILURE;
         }
     };
@@ -492,10 +519,17 @@ fn start<const EXEC: bool>(clients: ModelClients) -> ExitCode {
             Some(Command::Setup(args)) => setup::setup(args).await,
             Some(Command::Rpc(args)) => {
                 nanocode_home::set_nanocode_home_override(Some(home));
+                let args = rpc::inherit_root(args, cli.session)?;
                 return on_worker(rpc::rpc(args, clients)).await;
             }
             Some(Command::Quota(args)) => {
-                quota::run(args.harness, args.account.as_deref(), &home, args.json).await
+                quota::run(
+                    args.harness,
+                    args.account.as_deref().or(cli.session.account.as_deref()),
+                    &home,
+                    args.json,
+                )
+                .await
             }
             Some(Command::Login(args)) => match args.command {
                 LoginCommand::Claude {
@@ -545,7 +579,7 @@ fn start<const EXEC: bool>(clients: ModelClients) -> ExitCode {
     match outcome {
         Ok(status) => status,
         Err(error) => {
-            eprintln!("nanocode: {error}");
+            report_error(error);
             ExitCode::FAILURE
         }
     }
@@ -1483,48 +1517,7 @@ mod tests {
     }
 
     #[test]
-    fn configure_pi_harness_supports_openrouter_sparks_google_and_requires_custom_base_url() {
-        let env = vec![
-            ("OPENROUTER_API_KEY".to_owned(), "sk-or-test".to_owned()),
-            ("GEMINI_API_KEY".to_owned(), "AIza-test".to_owned()),
-        ];
-
-        assert!(
-            host::configure_pi_harness(
-                nanocode::pi::PiHarness::new(),
-                Some(&host::PiEndpointConfig {
-                    provider: Some("openrouter".to_owned()),
-                    base_url: None,
-                }),
-                &env,
-            )
-            .is_ok()
-        );
-
-        assert!(
-            host::configure_pi_harness(
-                nanocode::pi::PiHarness::new(),
-                Some(&host::PiEndpointConfig {
-                    provider: Some("sparks".to_owned()),
-                    base_url: Some("http://127.0.0.1:8000/v1".to_owned()),
-                }),
-                &env,
-            )
-            .is_ok()
-        );
-
-        assert!(
-            host::configure_pi_harness(
-                nanocode::pi::PiHarness::new(),
-                Some(&host::PiEndpointConfig {
-                    provider: Some("google".to_owned()),
-                    base_url: None,
-                }),
-                &env,
-            )
-            .is_ok()
-        );
-
+    fn pi_custom_provider_requires_a_destination() {
         assert!(
             host::configure_pi_harness(
                 nanocode::pi::PiHarness::new(),

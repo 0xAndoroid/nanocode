@@ -21,8 +21,8 @@ fn header_u64(headers: &HeaderMap, name: &str) -> Option<u64> {
     header_str(headers, name)?.parse::<u64>().ok()
 }
 
-fn status_for_used_percent(used_percent: f64, rejected: bool) -> String {
-    if rejected || used_percent >= 100.0 {
+fn status_for_used_percent(used_percent: f64) -> String {
+    if used_percent >= 100.0 {
         "rejected".to_owned()
     } else if used_percent >= 80.0 {
         "allowed_warning".to_owned()
@@ -47,7 +47,6 @@ fn parse_header_window(
     headers: &HeaderMap,
     prefix: &str,
     now_secs: u64,
-    rejected: bool,
 ) -> Option<RateLimitBucket> {
     let used = header_f64(headers, &format!("x-codex-{prefix}-used-percent"));
     let window_minutes = header_u64(headers, &format!("x-codex-{prefix}-window-minutes"));
@@ -61,9 +60,7 @@ fn parse_header_window(
     }
 
     let remaining_fraction = used.map(|percent| (1.0 - percent / 100.0).clamp(0.0, 1.0));
-    let status = used
-        .map(|percent| status_for_used_percent(percent, rejected))
-        .or_else(|| rejected.then(|| "rejected".to_owned()));
+    let status = used.map(status_for_used_percent);
 
     Some(RateLimitBucket {
         bucket_id: bucket_id_for_window(prefix, window_minutes),
@@ -88,10 +85,10 @@ pub fn parse_codex_rate_limit_headers_at(
     rejected: bool,
 ) -> Option<RateLimitObserved> {
     let mut buckets = Vec::new();
-    if let Some(bucket) = parse_header_window(headers, "primary", now_secs, rejected) {
+    if let Some(bucket) = parse_header_window(headers, "primary", now_secs) {
         buckets.push(bucket);
     }
-    if let Some(bucket) = parse_header_window(headers, "secondary", now_secs, rejected) {
+    if let Some(bucket) = parse_header_window(headers, "secondary", now_secs) {
         buckets.push(bucket);
     }
     if buckets.is_empty() {
@@ -153,7 +150,7 @@ fn parse_json_window(window: &Value, prefix: &str, now_secs: u64) -> Option<Rate
     }
 
     let remaining_fraction = used.map(|percent| (1.0 - percent / 100.0).clamp(0.0, 1.0));
-    let status = used.map(|percent| status_for_used_percent(percent, false));
+    let status = used.map(status_for_used_percent);
 
     Some(RateLimitBucket {
         bucket_id: bucket_id_for_window(prefix, window_minutes),

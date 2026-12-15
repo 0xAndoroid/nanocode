@@ -1330,7 +1330,10 @@ fn check_extended_parity(
         ));
     }
     if !probe.bash_first_covers_models {
-        return Err("prompts/bash-first.json must steer exactly claude-fable-5-1 and claude-opus-5-5".to_owned());
+        return Err(
+            "prompts/bash-first.json must steer exactly claude-fable-5-1 and claude-opus-5-5"
+                .to_owned(),
+        );
     }
     if !probe.image_block_wire_forwarded {
         return Err(
@@ -1660,12 +1663,14 @@ fn check_extended_parity(
     }
 
     let cf_403 = nanocode_backend_claude_client::ClaudeError::Http {
+        reset_at: None,
         status: 403,
         body: "<!DOCTYPE html><html><head><title>Just a moment...</title></head><body>cf-ray</body></html>".to_owned(),
         retry_after: None,
         should_retry: None,
     };
     let auth_403 = nanocode_backend_claude_client::ClaudeError::Http {
+        reset_at: None,
         status: 403,
         body: r#"{"type":"error","error":{"type":"permission_error","message":"Forbidden"}}"#
             .to_owned(),

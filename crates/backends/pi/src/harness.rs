@@ -1,7 +1,7 @@
 use crate::anthropic::AnthropicEndpoint;
 #[cfg(not(target_family = "wasm"))]
 use crate::anthropic::DEFAULT_ANTHROPIC_BASE_URL;
-use crate::driver::{Driver, DriverConfig, decode_checkpoint_messages};
+use crate::driver::{Driver, DriverConfig, Inner, decode_checkpoint_messages};
 use crate::durability::{FAMILY, PiCheckpointFormat, decode_messages};
 use crate::extract::PiExtract;
 use crate::fold::PiFold;
@@ -13,15 +13,17 @@ use crate::prompts::ContextFile;
 use crate::tools::local_tools;
 use crate::types::CacheRetention;
 use nanocode_agent_config::configuration::{
-    AgentResult, BuiltinFormats, RuntimeBackend, RuntimeRequest,
+    AgentResult, BuiltinFormats, HostServices, RuntimeBackend, RuntimeRequest, Settings,
 };
 use nanocode_agent_core::{
-    Agent, AgentHandle, BackendId, ForkRequest, HarnessFamily, Lineage, ModelSelection,
+    Agent, AgentHandle, BackendId, ForkPoint, ForkRequest, HarnessFamily, Lineage, ModelSelection,
     NanocodeError, Origin, Result, SpawnOptions, Thinking,
     backend::{AgentFactory, BackendFuture, BackendRuntime},
     events::AgentEvents,
 };
-use nanocode_durability::{CheckpointFormat, agent_error, facts::fold_facts};
+use nanocode_durability::{
+    CheckpointFormat, DurableSession, SessionRecord, SharedStore, agent_error, facts::fold_facts,
+};
 use nanocode_http::layer::Sender;
 use nanocode_process_contracts::ShellExecutor;
 use nanocode_tool_host::Tools;
@@ -32,9 +34,17 @@ use std::sync::Arc;
 
 pub const DEFAULT_MODEL: &str = "claude-opus-5-5";
 
-struct UnsupportedFactory;
+struct PiFactory {
+    owner: std::sync::OnceLock<std::sync::Weak<Inner>>,
+    harness: PiHarness,
+    settings: Settings,
+    services: Arc<dyn HostServices>,
+    workspace: Arc<std::path::Path>,
+    store: Option<SharedStore>,
+    router: Arc<dyn AgentFactory>,
+}
 
-impl AgentFactory for UnsupportedFactory {
+impl AgentFactory for PiFactory {
     fn spawn(
         &self,
         _parent: AgentHandle,
@@ -48,12 +58,71 @@ impl AgentFactory for UnsupportedFactory {
         })
     }
 
-    fn fork(
-        &self,
-        _parent: AgentHandle,
-        _request: ForkRequest,
-    ) -> BackendFuture<Result<(Agent, AgentEvents)>> {
-        Box::pin(async { Err(NanocodeError::UnsupportedCapability { capability: "fork" }) })
+    fn fork(&self, parent: AgentHandle, request: ForkRequest) -> BackendFuture<AgentResult> {
+        let snapshot = self
+            .owner
+            .get()
+            .and_then(std::sync::Weak::upgrade)
+            .ok_or(NanocodeError::AgentStopped)
+            .and_then(|inner| inner.fork_point());
+        let harness = self.harness.clone();
+        let settings = self.settings.clone();
+        let services = Arc::clone(&self.services);
+        let workspace = Arc::clone(&self.workspace);
+        let store = self.store.clone();
+        let spawn_factory = Arc::clone(&self.router);
+        Box::pin(async move {
+            if !matches!(request.point(), ForkPoint::Latest) || request.origin() != Origin::Fork {
+                return Err(NanocodeError::UnsupportedCapability {
+                    capability: "fork_at",
+                });
+            }
+            let snapshot = snapshot?;
+            let session_id = request.requested_session_id().map_or_else(
+                || format!("pi-{}", nanocode_platform::uuid_v7()),
+                str::to_owned,
+            );
+            let lineage = Lineage::child_of(snapshot.lineage(), parent.session_id(), Origin::Fork);
+            let checkpoint = snapshot.with_identity(session_id.clone(), lineage.clone());
+            checkpoint.validate()?;
+            let model = checkpoint.model();
+            let durable_state = if let Some(store) = store {
+                let record =
+                    SessionRecord::root(&session_id, model.clone(), Some(workspace.to_path_buf()))
+                        .with_lineage(lineage);
+                Some(
+                    DurableSession::open_shared_described(
+                        store,
+                        session_id.clone(),
+                        None,
+                        Some(record),
+                    )
+                    .await
+                    .map_err(agent_error)?,
+                )
+            } else {
+                None
+            };
+            harness
+                .build(RuntimeRequest {
+                    request: nanocode_agent_config::HarnessRequest {
+                        model,
+                        thinking: checkpoint.thinking(),
+                        options: SpawnOptions::new().session_id(session_id),
+                        parent: Some(parent),
+                        host_context: None,
+                        checkpoint: Some(checkpoint),
+                        durable_state,
+                        spawn_factory,
+                    },
+                    workspace,
+                    settings,
+                    services,
+                    defaults: Settings::default(),
+                    subagents: None,
+                })
+                .await
+        })
     }
 }
 
@@ -455,6 +524,7 @@ impl RuntimeBackend for PiHarness {
                 None => (None, None, None, None, None, Vec::new(), None),
             };
 
+            let has_stored_checkpoint = durable_payload.is_some();
             let checkpoint_payload = durable_payload.or_else(|| {
                 spec.checkpoint.as_ref().and_then(|checkpoint| {
                     checkpoint
@@ -488,16 +558,30 @@ impl RuntimeBackend for PiHarness {
                 })
                 .unwrap_or_else(|| Lineage::root(session_id.clone()));
 
+            let forking = spec.parent.is_some() && lineage.origin == Origin::Fork;
+            if forking
+                && (has_stored_checkpoint
+                    || initial_fold.as_ref().is_some_and(|fold| fold.seq() != 0))
+            {
+                return Err(NanocodeError::InvalidCheckpoint(
+                    "Pi fork destination already holds history".into(),
+                ));
+            }
+            let factory = Arc::new(PiFactory {
+                owner: std::sync::OnceLock::new(),
+                harness: harness.clone(),
+                settings: settings.clone(),
+                services: Arc::clone(&services),
+                workspace: Arc::clone(&workspace),
+                store: durable_store.clone(),
+                router: Arc::clone(&spec.spawn_factory),
+            });
             let (backend_runtime, events) = BackendRuntime::new(session_id.clone());
-            let handle = AgentHandle::new(
-                session_id.clone(),
-                model.clone(),
-                Arc::new(UnsupportedFactory),
-            )
-            .with_root_session_id(lineage.root_session_id.clone())
-            .with_origin(lineage.origin)
-            .with_spawn_factory(spec.spawn_factory.clone())
-            .with_child_journal(durable_journal);
+            let handle = AgentHandle::new(session_id.clone(), model.clone(), factory.clone())
+                .with_root_session_id(lineage.root_session_id.clone())
+                .with_origin(lineage.origin)
+                .with_spawn_factory(spec.spawn_factory.clone())
+                .with_child_journal(durable_journal);
 
             let selected_tools = if let Some(tools) = harness.tools.clone() {
                 tools
@@ -640,6 +724,13 @@ impl RuntimeBackend for PiHarness {
                 initial_last_est_tokens,
             });
 
+            factory
+                .owner
+                .set(Arc::downgrade(&driver.inner))
+                .map_err(|_| NanocodeError::AgentStopped)?;
+            if forking {
+                driver.inner.seed_fork().await?;
+            }
             let agent = backend_runtime.bind(driver);
             Ok((agent, events))
         })

@@ -1,5 +1,11 @@
 #[cfg(not(target_family = "wasm"))]
+mod bridge;
+#[cfg(not(target_family = "wasm"))]
 mod native {
+    use super::bridge::{
+        BOOTSTRAP_PY, BridgeCatalog, InFlightOutcome, Policy, handle_bridge_connection,
+    };
+    use crate::code_mode::CellGuard;
     use std::{
         collections::HashMap,
         ffi::OsString,
@@ -15,99 +21,19 @@ mod native {
     };
 
     use nanocode_executor::{
-        UnixListener, UnixStream,
+        UnixListener,
         process::{Child, Command},
     };
-    use nanocode_io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
+    use nanocode_io::{AsyncReadExt as _, AsyncWriteExt as _};
     use nanocode_sync::{Atom, StreamExt as _, stream::FuturesUnordered, watch};
-    use serde_json::{Value, json};
 
     use crate::{
-        CodeModeToolset, ToolContext, ToolOutputBody, ToolOutputContent,
-        code_mode_description::{normalize_python_identifier, python_tool_alias},
+        CodeModeToolset, ToolOutputBody, ToolOutputContent,
         code_mode_spec::PythonInput,
         embedded::{
             CodeModeExecution, CodeModeObserver, CodeModeUpdate, NestedToolCall, OwnedToolContext,
         },
     };
-
-    const BOOTSTRAP_PY: &str = r#"
-class ToolCallError(RuntimeError):
-    def __init__(self, tool, message, output=None, structured_result=None):
-        super().__init__(message)
-        self.tool = tool
-        self.output = output
-        self.structured_result = structured_result
-
-class _NanocodeTools:
-    def _rpc(self, payload):
-        import json as _json, os as _os, socket as _socket
-        sock_path = _os.environ.get("NANOCODE_TOOL_BRIDGE_SOCK")
-        if not sock_path:
-            raise RuntimeError("nanocode tool bridge is unavailable outside a python tool call")
-        data = (_json.dumps(payload, separators=(",", ":")) + "\n").encode("utf-8")
-        with _socket.socket(_socket.AF_UNIX, _socket.SOCK_STREAM) as conn:
-            conn.connect(sock_path)
-            conn.sendall(data)
-            conn.shutdown(_socket.SHUT_WR)
-            chunks = []
-            while True:
-                chunk = conn.recv(65536)
-                if not chunk:
-                    break
-                chunks.append(chunk)
-        if not chunks:
-            raise RuntimeError("nanocode tool bridge closed without a response")
-        reply = _json.loads(b"".join(chunks).decode("utf-8"))
-        if not reply.get("ok"):
-            raise ToolCallError(payload.get("tool", ""), reply.get("error", "tool bridge error"))
-        return reply
-
-    def list(self):
-        return self._rpc({"op": "list"}).get("tools", [])
-
-    def call(self, name, *args, **kwargs):
-        if args:
-            if len(args) == 1 and isinstance(args[0], (dict, str)) and not kwargs:
-                arguments = args[0]
-            else:
-                raise TypeError(f"tools.{name}() expects keyword arguments or a single dict/str argument")
-        else:
-            arguments = kwargs
-        reply = self._rpc({"op": "call", "tool": name, "arguments": arguments})
-        if not reply.get("success", False):
-            msg = reply.get("error") or reply.get("output") or f"tool {name} failed"
-            raise ToolCallError(name, msg, reply.get("output"), reply.get("structured_result"))
-        structured = reply.get("structured_result")
-        if structured is not None:
-            return structured
-        return reply.get("output", "")
-
-    def __getattr__(self, name):
-        if name.startswith("_"):
-            raise AttributeError(name)
-        def _invoke(*args, **kwargs):
-            return self.call(name, *args, **kwargs)
-        _invoke.__name__ = name
-        return _invoke
-
-    def __dir__(self):
-        base = ["call", "list"]
-        try:
-            names = [entry.get("python_name") or entry.get("name") for entry in self.list()]
-            return sorted({*base, *(n for n in names if n)})
-        except Exception:
-            return base
-
-    def __repr__(self):
-        try:
-            names = [entry.get("python_name") or entry.get("name") for entry in self.list()]
-            return f"<NanocodeTools [{', '.join(n for n in names if n)}]>"
-        except Exception:
-            return "<NanocodeTools>"
-
-tools = _NanocodeTools()
-"#;
 
     static SOCKET_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -118,6 +44,8 @@ tools = _NanocodeTools()
         active_leases: Atom<Vec<(u64, PathBuf)>>,
         cancel: watch::Sender<u64>,
         active_count: AtomicU64,
+        nested_limit: Atom<Option<usize>>,
+        guard: Atom<Option<CellGuard>>,
     }
 
     impl Default for PyReplEngine {
@@ -137,7 +65,16 @@ tools = _NanocodeTools()
                 active_leases: Atom::new(Vec::new()),
                 cancel,
                 active_count: AtomicU64::new(0),
+                nested_limit: Atom::default(),
+                guard: Atom::default(),
             }
+        }
+
+        pub fn set_nested_call_limit(&self, limit: usize) {
+            self.nested_limit.set(Some(limit));
+        }
+        pub fn set_cell_guard(&self, guard: CellGuard) {
+            self.guard.set(Some(guard));
         }
 
         pub fn set_working_directory(&self, directory: PathBuf) {
@@ -173,8 +110,11 @@ tools = _NanocodeTools()
             context: OwnedToolContext,
             observer: &mut dyn CodeModeObserver,
         ) -> CodeModeExecution {
-            let input = match PythonInput::parse_str(raw_input) {
-                Ok(input) => input,
+            let (input, outer_timeout) = match PythonInput::parse_str(raw_input).and_then(|input| {
+                let timeout = input.watchdog()?;
+                Ok((input, timeout))
+            }) {
+                Ok(pair) => pair,
                 Err(error) => {
                     return CodeModeExecution {
                         cell: None,
@@ -409,17 +349,12 @@ tools = _NanocodeTools()
 
             let started_at = nanocode_platform::now();
             let context = Arc::new(context);
-            let mut nested_seq: u64 = 0;
+            let mut policy = Policy::new(*self.nested_limit.get(), *self.guard.get());
             let mut completed_calls: Vec<NestedToolCall> = Vec::new();
             let mut collected_images: Vec<ToolOutputContent> = Vec::new();
             let mut in_flight: FuturesUnordered<
                 nanocode_sync::future::BoxFuture<'static, InFlightOutcome>,
             > = FuturesUnordered::new();
-
-            let outer_timeout = input
-                .timeout
-                .filter(|t| *t > 0.0)
-                .map(|t| Duration::from_secs_f64(t) + Duration::from_secs(15));
 
             let mut child_wait = Box::pin(async {
                 match outer_timeout {
@@ -436,11 +371,27 @@ tools = _NanocodeTools()
             });
 
             let exit_status = loop {
+                let remaining = policy.remaining();
+                if remaining == Some(Duration::ZERO) {
+                    policy.stopped = Some("nested calls kept failing without progress");
+                }
+                if policy.stopped.is_some() {
+                    interrupt_child_and_session(child_pid, &pyrepl_bin, &lease_path);
+                    break child_wait.await;
+                }
+                let ready = policy
+                    .concurrent
+                    .is_none_or(|max| max == 0 || in_flight.len() < max);
                 nanocode_sync::select! {
+                    _ = async {
+                        if let Some(delay) = remaining {
+                            nanocode_platform::sleep(delay).await;
+                        }
+                    }, if remaining.is_some() => {},
                     status = &mut child_wait => {
                         break status;
                     }
-                    accepted = listener.accept() => {
+                    accepted = listener.accept(), if ready => {
                         if let Ok((stream, _)) = accepted
                             && let Some(call) = handle_bridge_connection(
                                 stream,
@@ -448,7 +399,7 @@ tools = _NanocodeTools()
                                 Arc::clone(&tools),
                                 Arc::clone(&context),
                                 started_at,
-                                &mut nested_seq,
+                                &mut policy,
                                 observer,
                             ).await
                         {
@@ -457,6 +408,7 @@ tools = _NanocodeTools()
                     }
                     Some(outcome) = in_flight.next(), if !in_flight.is_empty() => {
                         observer.update(CodeModeUpdate::NestedCallCompleted(&outcome.call));
+                        policy.completed(&outcome.call);
                         completed_calls.push(outcome.call);
                         collected_images.extend(outcome.images);
                         let mut stream = outcome.stream;
@@ -497,7 +449,11 @@ tools = _NanocodeTools()
             };
 
             let mut text = format_output(&stdout_bytes, &stderr_bytes, &redactor);
-            let success = exit_code == 0;
+            let success = exit_code == 0 && policy.stopped.is_none();
+            if let Some(error) = policy.stopped {
+                text.push('\n');
+                text.push_str(error);
+            }
             if text.is_empty() {
                 if success {
                     text = if input.restart {
@@ -737,226 +693,6 @@ tools = _NanocodeTools()
         }
     }
 
-    struct BridgeCatalog {
-        entries: Vec<Value>,
-        lookup: HashMap<String, String>,
-    }
-
-    impl BridgeCatalog {
-        fn from_toolset(toolset: &dyn CodeModeToolset) -> Self {
-            let mut entries = Vec::new();
-            let mut lookup = HashMap::new();
-            for meta in toolset.nested_tool_metadata() {
-                let Some(canonical) = meta
-                    .get("tool_name")
-                    .or_else(|| meta.get("name"))
-                    .and_then(Value::as_str)
-                else {
-                    continue;
-                };
-                if crate::embedded::host_owned_name(canonical) {
-                    continue;
-                }
-                let py_name = normalize_python_identifier(canonical);
-                let alias = python_tool_alias(canonical);
-                lookup.insert(canonical.to_owned(), canonical.to_owned());
-                lookup
-                    .entry(py_name.clone())
-                    .or_insert_with(|| canonical.to_owned());
-                if let Some(alias_name) = &alias {
-                    lookup
-                        .entry(alias_name.clone())
-                        .or_insert_with(|| canonical.to_owned());
-                }
-                let mut entry = json!({
-                    "name": canonical,
-                    "python_name": py_name,
-                    "description": meta.get("description").and_then(Value::as_str).unwrap_or(""),
-                    "parameters": meta.get("input_schema").cloned().unwrap_or(Value::Null),
-                });
-                if let Some(alias_name) = alias {
-                    entry["alias"] = Value::String(alias_name);
-                }
-                entries.push(entry);
-            }
-            Self { entries, lookup }
-        }
-
-        fn resolve(&self, requested: &str) -> String {
-            if let Some(canonical) = self.lookup.get(requested) {
-                return canonical.clone();
-            }
-            let normalized = normalize_python_identifier(requested);
-            if let Some(canonical) = self.lookup.get(&normalized) {
-                return canonical.clone();
-            }
-            requested.to_owned()
-        }
-    }
-
-    struct InFlightOutcome {
-        stream: UnixStream,
-        response_line: Vec<u8>,
-        call: NestedToolCall,
-        images: Vec<ToolOutputContent>,
-    }
-
-    async fn handle_bridge_connection(
-        stream: UnixStream,
-        catalog: &BridgeCatalog,
-        tools: Arc<dyn CodeModeToolset>,
-        context: Arc<OwnedToolContext>,
-        parent_started: nanocode_platform::Instant,
-        nested_seq: &mut u64,
-        observer: &mut dyn CodeModeObserver,
-    ) -> Option<nanocode_sync::future::BoxFuture<'static, InFlightOutcome>> {
-        let mut reader = BufReader::new(stream);
-        let mut line = String::new();
-        match reader.read_line(&mut line).await {
-            Ok(0) | Err(_) => return None,
-            Ok(_) => {}
-        }
-        let mut stream = reader.into_inner();
-        let request: Value = match serde_json::from_str(&line) {
-            Ok(value) => value,
-            Err(error) => {
-                let reply = json!({"ok": false, "error": format!("invalid bridge JSON: {error}")});
-                let _ = stream.write_all(format!("{reply}\n").as_bytes()).await;
-                let _ = stream.shutdown().await;
-                return None;
-            }
-        };
-
-        let op = request.get("op").and_then(Value::as_str).unwrap_or("call");
-
-        if op == "list" {
-            let reply = json!({
-                "ok": true,
-                "tools": catalog.entries,
-            });
-            let _ = stream.write_all(format!("{reply}\n").as_bytes()).await;
-            let _ = stream.shutdown().await;
-            return None;
-        }
-
-        if op != "call" {
-            let reply = json!({"ok": false, "error": format!("unsupported bridge op: {op}")});
-            let _ = stream.write_all(format!("{reply}\n").as_bytes()).await;
-            let _ = stream.shutdown().await;
-            return None;
-        }
-
-        let Some(requested_name) = request.get("tool").and_then(Value::as_str) else {
-            let reply = json!({"ok": false, "error": "bridge request missing string `tool`"});
-            let _ = stream.write_all(format!("{reply}\n").as_bytes()).await;
-            let _ = stream.shutdown().await;
-            return None;
-        };
-
-        let canonical_name = catalog.resolve(requested_name);
-        let arguments = request
-            .get("arguments")
-            .cloned()
-            .unwrap_or_else(|| json!({}));
-
-        *nested_seq += 1;
-        let call_id = format!("{}/code-{}", context.call_id, *nested_seq);
-        let started_after_ns = u64::try_from(nanocode_platform::elapsed(parent_started).as_nanos())
-            .unwrap_or(u64::MAX);
-
-        observer.update(CodeModeUpdate::NestedCallStarted {
-            call_id: &call_id,
-            name: &canonical_name,
-            input: &arguments,
-        });
-
-        let fut = async move {
-            let call_started = nanocode_platform::now();
-            let nested_ctx = ToolContext::new(
-                context.model.as_str(),
-                context.session_id.as_str(),
-                &call_id,
-                &[],
-                context.output_token_budget,
-            )
-            .with_shared_history(&context.history)
-            .with_root_session_id(context.root_session_id.as_deref())
-            .with_instruction_revision(context.instruction_revision)
-            .with_host_context(context.host_context.as_deref())
-            .with_turn_id(context.turn_id.as_deref())
-            .with_tool_settings(context.tool_settings)
-            .with_cell_gate(context.cell_gate.as_ref());
-
-            let output = tools
-                .execute_nested(&canonical_name, arguments.clone(), nested_ctx)
-                .await;
-            let duration_ns = u64::try_from(nanocode_platform::elapsed(call_started).as_nanos())
-                .unwrap_or(u64::MAX);
-
-            let structured = output.structured_result();
-            let (text_output, images) = extract_body_text_and_images(&output.output);
-            let reply = if output.success {
-                json!({
-                    "ok": true,
-                    "success": true,
-                    "output": text_output,
-                    "structured_result": structured,
-                })
-            } else {
-                json!({
-                    "ok": true,
-                    "success": false,
-                    "error": text_output,
-                    "output": text_output,
-                    "structured_result": structured,
-                })
-            };
-
-            let nested_call = NestedToolCall {
-                call_id,
-                name: canonical_name,
-                input: arguments,
-                output: output.output,
-                structured_result: structured,
-                metadata: output.metadata,
-                success: output.success,
-                started_after_ns,
-                duration_ns,
-                settled_after_script: false,
-            };
-
-            InFlightOutcome {
-                stream,
-                response_line: format!("{reply}\n").into_bytes(),
-                call: nested_call,
-                images,
-            }
-        };
-
-        Some(Box::pin(fut))
-    }
-
-    fn extract_body_text_and_images(body: &ToolOutputBody) -> (String, Vec<ToolOutputContent>) {
-        match body {
-            ToolOutputBody::Text(text) => (text.clone(), Vec::new()),
-            ToolOutputBody::Content(items) => {
-                let mut texts = Vec::new();
-                let mut images = Vec::new();
-                for item in items {
-                    match item {
-                        ToolOutputContent::InputText { text } => texts.push(text.as_str()),
-                        ToolOutputContent::InputImage { .. }
-                        | ToolOutputContent::InputImageFile { .. } => images.push(item.clone()),
-                        ToolOutputContent::InputAudio { .. }
-                        | ToolOutputContent::InputFile { .. }
-                        | ToolOutputContent::EncryptedContent { .. } => {}
-                    }
-                }
-                (texts.join("\n"), images)
-            }
-        }
-    }
-
     pub fn resolve_pyrepl_bin() -> Result<PathBuf, String> {
         if let Ok(explicit) = std::env::var("NANOCODE_PYREPL_BIN") {
             let trimmed = explicit.trim();
@@ -1007,6 +743,24 @@ tools = _NanocodeTools()
                 return Ok(path);
             }
         }
+        let path = session_lease(session_id)?;
+        ensure_lease_file(&path)?;
+        Ok(path)
+    }
+
+    pub fn retire_lease(session_id: &str) -> Result<(), String> {
+        let path = session_lease(session_id)?;
+        match fs::remove_file(&path) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(format!(
+                "failed to retire Python lease {}: {error}",
+                path.display()
+            )),
+        }
+    }
+
+    fn session_lease(session_id: &str) -> Result<PathBuf, String> {
         let home = nanocode_home::AgentHome::from_env().map_err(|error| {
             format!("failed to resolve nanocode home for pyrepl lease: {error}")
         })?;
@@ -1038,9 +792,7 @@ tools = _NanocodeTools()
         } else {
             &safe_id
         };
-        let path = abs_dir.join(format!("{name}.lease"));
-        ensure_lease_file(&path)?;
-        Ok(path)
+        Ok(abs_dir.join(format!("{name}.lease")))
     }
 
     fn ensure_lease_file(path: &Path) -> Result<(), String> {
@@ -1084,33 +836,6 @@ tools = _NanocodeTools()
         if trimmed.is_empty() {
             return Ok(None);
         }
-        let simple_path = !trimmed.chars().any(|c| {
-            c.is_whitespace()
-                || matches!(
-                    c,
-                    '|' | '&'
-                        | ';'
-                        | '<'
-                        | '>'
-                        | '('
-                        | ')'
-                        | '$'
-                        | '`'
-                        | '\''
-                        | '"'
-                        | '\\'
-                        | '*'
-                        | '?'
-                        | '['
-                        | ']'
-                )
-        });
-        if simple_path {
-            let candidate = PathBuf::from(trimmed);
-            if candidate.is_file() {
-                return Ok(Some(fs::canonicalize(&candidate).unwrap_or(candidate)));
-            }
-        }
         let home = nanocode_home::AgentHome::from_env().map_err(|error| {
             format!("failed to resolve nanocode home for pyrepl exec hook: {error}")
         })?;
@@ -1126,12 +851,12 @@ tools = _NanocodeTools()
             use std::os::unix::fs::PermissionsExt as _;
             let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
         }
-        let digest = nanocode_digest::Sha256::digest(trimmed.as_bytes());
+        let escaped = trimmed.replace('\'', "'\\''");
+        let script = format!("#!/bin/sh\nexec /bin/sh -c '{escaped}' 2>/dev/null\n");
+        let digest = nanocode_digest::Sha256::digest(script.as_bytes());
         let hex: String = digest.iter().take(8).map(|b| format!("{b:02x}")).collect();
         let wrapper = dir.join(format!("hook-{hex}.sh"));
         if !wrapper.is_file() {
-            let escaped = trimmed.replace('\'', "'\\''");
-            let script = format!("#!/bin/sh\nexec /bin/sh -c '{escaped}'\n");
             let tmp = dir.join(format!(".hook-{hex}.{}.tmp", std::process::id()));
             fs::write(&tmp, script).map_err(|error| {
                 format!(
@@ -1239,6 +964,6 @@ mod wasm {
 }
 
 #[cfg(not(target_family = "wasm"))]
-pub use native::{PyReplEngine, resolve_lease_path, resolve_pyrepl_bin};
+pub use native::{PyReplEngine, resolve_lease_path, resolve_pyrepl_bin, retire_lease};
 #[cfg(target_family = "wasm")]
 pub use wasm::PyReplEngine;

@@ -462,9 +462,7 @@ impl ModelRun {
             &self.stats,
             &usage,
         );
-        if let Some(NanocodeError::Response(backend)) = error
-            && let Some(error) = std::error::Error::source(backend)
-                .and_then(|source| source.downcast_ref::<crate::client::ResponsesError>())
+        if let Some(error) = error.and_then(crate::error::ErrorExt::responses_error)
             && error.is_rate_limited()
         {
             payload.rate_limited = Some(true);

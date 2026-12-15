@@ -5,7 +5,7 @@ pub use nanocode_backend_codex::tools::*;
     not(nanocode_gates_only),
     any(not(target_family = "wasm"), feature = "local-cells")
 ))]
-pub use nanocode_code_mode::code_mode::{cell_memory, set_cell_memory, set_interrupt_checks};
+pub use nanocode_code_mode::code_mode::pyrepl;
 
 #[cfg(all(target_family = "wasm", not(nanocode_gates_only)))]
 pub use nanocode_tool_runtime::mcp;

@@ -715,7 +715,7 @@ pub(super) fn sanitized_environment(
             continue;
         }
         if is_sensitive_name(&name) {
-            if let Some(value) = value.to_str().filter(|value| value.len() >= 8) {
+            if let Some(value) = value.to_str() {
                 redactor.add(value, REDACTED);
             }
         } else {
@@ -727,16 +727,12 @@ pub(super) fn sanitized_environment(
         environment.retain(|(candidate, _)| candidate != name);
         environment.push((name.clone(), value.clone()));
         if is_sensitive_name(name)
-            && let Some(value) = value.to_str().filter(|value| value.len() >= 8)
+            && let Some(value) = value.to_str()
         {
             redactor.add(value, REDACTED);
         }
     }
-    for (_, value) in crate::redacted_environment().iter() {
-        if let Some(value) = value.to_str().filter(|value| value.len() >= 8) {
-            redactor.add(value, REDACTED);
-        }
-    }
+    crate::redact_pass_env(&mut redactor);
     for (name, value) in secret_overrides {
         environment.retain(|(candidate, _)| candidate != name);
         environment.push((name.clone(), value.clone()));

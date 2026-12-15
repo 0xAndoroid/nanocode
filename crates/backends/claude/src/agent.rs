@@ -6588,22 +6588,13 @@ impl State {
                 match claude_error {
                     Some(ClaudeError::Http {
                         status: 429,
-                        retry_after,
+                        reset_at,
                         ..
-                    }) => {
-                        let reset = self.client.last_reset_at().or_else(|| {
-                            retry_after.map(|delay| {
-                                nanocode_platform::unix_millis()
-                                    .saturating_div(1000)
-                                    .saturating_add(delay.as_secs())
-                            })
-                        });
-                        (Some(true), reset)
-                    }
+                    }) => (Some(true), *reset_at),
                     Some(ClaudeError::StreamError { kind, .. })
                         if kind.eq_ignore_ascii_case("rate_limit_error") =>
                     {
-                        (Some(true), self.client.last_reset_at())
+                        (Some(true), None)
                     }
                     _ => (None, None),
                 }
