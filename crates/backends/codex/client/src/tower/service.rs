@@ -1084,6 +1084,11 @@ impl ResponsesService {
                 ));
             }
         };
+        if let Some(observed) = metadata.rate_limit.as_ref() {
+            let _ = request
+                .observer
+                .emit(AgentEventKind::RateLimitObserved, observed);
+        }
         Ok(EstablishedConnection {
             socket,
             metadata,

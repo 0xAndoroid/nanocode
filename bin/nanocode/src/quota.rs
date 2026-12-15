@@ -1,0 +1,546 @@
+use std::path::Path;
+
+use nanocode::antigravity::{Client, SubscriptionStore, antigravity_account_file_in};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::host::Result;
+
+const CLAUDE_USAGE_URL: &str = "https://api.anthropic.com/api/oauth/usage";
+const CODEX_USAGE_URL: &str = "https://chatgpt.com/backend-api/wham/usage";
+const QUOTA_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum QuotaHarness {
+    Antigravity,
+    Claude,
+    Codex,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct QuotaBucket {
+    pub bucket_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub remaining_fraction: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resets_at: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model_group: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct QuotaReport {
+    pub provider: String,
+    pub account: String,
+    pub buckets: Vec<QuotaBucket>,
+}
+
+pub async fn run(
+    harness: QuotaHarness,
+    account: Option<&str>,
+    home: &Path,
+    json: bool,
+) -> Result<()> {
+    let report = fetch(harness, account, home).await?;
+    let mut out = std::io::stdout().lock();
+    if json {
+        serde_json::to_writer(&mut out, &report)?;
+        std::io::Write::write_all(&mut out, b"\n")?;
+    } else {
+        use std::io::Write as _;
+        writeln!(out, "provider: {}", report.provider)?;
+        writeln!(out, "account: {}", report.account)?;
+        for bucket in &report.buckets {
+            let pct = bucket
+                .remaining_fraction
+                .map_or_else(|| "n/a".to_owned(), |f| format!("{:.1}%", f * 100.0));
+            let status = bucket.status.as_deref().unwrap_or("unknown");
+            let reset = bucket
+                .resets_at
+                .map_or_else(|| "n/a".to_owned(), |ts| ts.to_string());
+            writeln!(
+                out,
+                "  {}: remaining={pct} status={status} resets_at={reset}",
+                bucket.bucket_id
+            )?;
+        }
+    }
+    std::io::Write::flush(&mut out)?;
+    Ok(())
+}
+
+pub async fn fetch(
+    harness: QuotaHarness,
+    account: Option<&str>,
+    home: &Path,
+) -> Result<QuotaReport> {
+    let account_label = account
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or("default")
+        .to_owned();
+    match harness {
+        QuotaHarness::Antigravity => {
+            let path = antigravity_account_file_in(home, account)?;
+            if !path.is_file() {
+                return Err(format!(
+                    "Antigravity account {account_label:?} is not signed in at {}; run `nc login antigravity{}`",
+                    path.display(),
+                    if account_label == "default" {
+                        String::new()
+                    } else {
+                        format!(" --account {account_label}")
+                    }
+                )
+                .into());
+            }
+            let sender = Client::native_sender()?;
+            let auth = SubscriptionStore::new(path).load_auth(sender).await?;
+            let payload = auth.available_models().await?;
+            Ok(parse_antigravity_quota(&payload, &account_label))
+        }
+        QuotaHarness::Claude => {
+            let token = nanocode::claude::claude_home_access_token_at(home, account)
+                .await
+                .map_err(|error| format!("Claude quota auth failed: {error}"))?;
+            nanocode::codex::transport::install_default_rustls_crypto_provider();
+            let response = nanocode_http::client()
+                .get(CLAUDE_USAGE_URL)
+                .timeout(QUOTA_TIMEOUT)
+                .bearer_auth(token)
+                .header("anthropic-beta", "oauth-2025-04-20")
+                .header(
+                    nanocode_http::header::USER_AGENT,
+                    concat!("nanocode/", env!("CARGO_PKG_VERSION")),
+                )
+                .send()
+                .await
+                .map(nanocode_http::decode_flate_response)
+                .map_err(|error| format!("Claude quota request failed: {error}"))?;
+            let status = response.status();
+            let body = response
+                .text()
+                .await
+                .map_err(|error| format!("Claude quota response read failed: {error}"))?;
+            if !status.is_success() {
+                return Err(format!("Claude quota endpoint returned HTTP {status}: {body}").into());
+            }
+            let payload: Value = serde_json::from_str(&body)
+                .map_err(|error| format!("Claude quota JSON decode failed: {error}"))?;
+            Ok(parse_claude_usage_quota(&payload, &account_label))
+        }
+        QuotaHarness::Codex => {
+            let auth = nanocode::codex::auth::load_chatgpt_home_account_from(home, account)?;
+            let snapshot = auth
+                .snapshot()
+                .await
+                .map_err(|error| format!("Codex quota auth failed: {error}"))?;
+            nanocode::codex::transport::install_default_rustls_crypto_provider();
+            let mut request = nanocode_http::client()
+                .get(CODEX_USAGE_URL)
+                .timeout(QUOTA_TIMEOUT)
+                .bearer_auth(snapshot.bearer())
+                .header(
+                    nanocode_http::header::USER_AGENT,
+                    concat!("nanocode/", env!("CARGO_PKG_VERSION")),
+                );
+            if let Some(account_id) = snapshot.account_id() {
+                request = request.header("ChatGPT-Account-ID", account_id);
+            }
+            let response = request
+                .send()
+                .await
+                .map(nanocode_http::decode_flate_response)
+                .map_err(|error| format!("Codex quota request failed: {error}"))?;
+            let status = response.status();
+            let body = response
+                .text()
+                .await
+                .map_err(|error| format!("Codex quota response read failed: {error}"))?;
+            if !status.is_success() {
+                return Err(format!("Codex quota endpoint returned HTTP {status}: {body}").into());
+            }
+            let payload: Value = serde_json::from_str(&body)
+                .map_err(|error| format!("Codex quota JSON decode failed: {error}"))?;
+            let now_secs = nanocode_platform::unix_millis() / 1000;
+            Ok(parse_codex_usage_quota(&payload, &account_label, now_secs))
+        }
+    }
+}
+
+fn status_from_remaining(remaining: Option<f64>) -> Option<String> {
+    let remaining = remaining?;
+    if remaining <= 0.0 {
+        Some("rejected".to_owned())
+    } else if remaining < 0.2 {
+        Some("allowed_warning".to_owned())
+    } else {
+        Some("allowed".to_owned())
+    }
+}
+
+fn infer_antigravity_model_group(model_id: &str, entry: &Value) -> Option<String> {
+    for key in ["quotaGroup", "modelGroup", "quota_group", "model_group"] {
+        if let Some(group) = entry
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            return Some(group.to_owned());
+        }
+    }
+    let lower = model_id.to_ascii_lowercase();
+    if lower.contains("claude") {
+        Some("claude".to_owned())
+    } else if lower.contains("flash") {
+        Some("gemini-flash".to_owned())
+    } else if lower.contains("gemini") {
+        Some("gemini-pro".to_owned())
+    } else if lower.contains("gpt") || lower.contains("o3") || lower.contains("o4") {
+        Some("openai".to_owned())
+    } else {
+        None
+    }
+}
+
+fn parse_timestamp(value: &Value) -> Option<u64> {
+    if let Some(secs) = value.as_u64() {
+        return Some(secs);
+    }
+    if let Some(text) = value.as_str() {
+        if let Ok(secs) = text.trim().parse::<u64>() {
+            return Some(secs);
+        }
+        return parse_rfc3339_unix_secs(text.trim());
+    }
+    None
+}
+
+pub fn parse_rfc3339_unix_secs(input: &str) -> Option<u64> {
+    let bytes = input.as_bytes();
+    if bytes.len() < 20 {
+        return None;
+    }
+    if bytes[4] != b'-' || bytes[7] != b'-' || !matches!(bytes[10], b'T' | b't' | b' ') {
+        return None;
+    }
+    if bytes[13] != b':' || bytes[16] != b':' {
+        return None;
+    }
+    let year: i64 = input.get(0..4)?.parse().ok()?;
+    let month: u32 = input.get(5..7)?.parse().ok()?;
+    let day: u32 = input.get(8..10)?.parse().ok()?;
+    let hour: u32 = input.get(11..13)?.parse().ok()?;
+    let minute: u32 = input.get(14..16)?.parse().ok()?;
+    let second: u32 = input.get(17..19)?.parse().ok()?;
+    if !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+        || hour > 23
+        || minute > 59
+        || second > 60
+    {
+        return None;
+    }
+    let mut rest = input.get(19..)?;
+    if let Some(after_dot) = rest.strip_prefix('.') {
+        let frac_len = after_dot.bytes().take_while(u8::is_ascii_digit).count();
+        rest = after_dot.get(frac_len..)?;
+    }
+    let offset_secs: i64 = if rest.eq_ignore_ascii_case("Z") {
+        0
+    } else if rest.len() == 6
+        && matches!(rest.as_bytes()[0], b'+' | b'-')
+        && rest.as_bytes()[3] == b':'
+    {
+        let sign: i64 = if rest.as_bytes()[0] == b'+' { 1 } else { -1 };
+        let off_h: i64 = rest.get(1..3)?.parse().ok()?;
+        let off_m: i64 = rest.get(4..6)?.parse().ok()?;
+        if off_h > 23 || off_m > 59 {
+            return None;
+        }
+        sign * (off_h * 3600 + off_m * 60)
+    } else {
+        return None;
+    };
+
+    let y = year - i64::from(month <= 2);
+    let era = y.div_euclid(400);
+    let yoe = y.rem_euclid(400);
+    let m = i64::from(month);
+    let d = i64::from(day);
+    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days_since_epoch = era * 146_097 + doe - 719_468;
+
+    let secs = days_since_epoch * 86_400
+        + i64::from(hour) * 3600
+        + i64::from(minute) * 60
+        + i64::from(second)
+        - offset_secs;
+    u64::try_from(secs).ok()
+}
+
+pub fn parse_antigravity_quota(payload: &Value, account: &str) -> QuotaReport {
+    let mut buckets = Vec::new();
+
+    let mut parse_entry = |model_id: &str, entry: &Value| {
+        let Some(quota) = entry.get("quotaInfo").or_else(|| entry.get("quota_info")) else {
+            return;
+        };
+        let remaining_fraction = quota
+            .get("remainingFraction")
+            .or_else(|| quota.get("remaining_fraction"))
+            .and_then(Value::as_f64)
+            .filter(|value| value.is_finite())
+            .map(|value| value.clamp(0.0, 1.0));
+        let resets_at = quota
+            .get("resetTime")
+            .or_else(|| quota.get("reset_time"))
+            .and_then(parse_timestamp);
+        if remaining_fraction.is_none() && resets_at.is_none() {
+            return;
+        }
+        let bucket_id = entry
+            .get("quotaBucket")
+            .or_else(|| entry.get("bucketId"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .unwrap_or(model_id)
+            .to_owned();
+        let status = quota
+            .get("status")
+            .and_then(Value::as_str)
+            .map(str::to_ascii_lowercase)
+            .or_else(|| status_from_remaining(remaining_fraction));
+        let model_group = infer_antigravity_model_group(model_id, entry);
+        buckets.push(QuotaBucket {
+            bucket_id,
+            remaining_fraction,
+            resets_at,
+            status,
+            model_group,
+        });
+    };
+
+    if let Some(models) = payload.get("models") {
+        if let Some(map) = models.as_object() {
+            for (model_id, entry) in map {
+                parse_entry(model_id, entry);
+            }
+        } else if let Some(list) = models.as_array() {
+            for entry in list {
+                let model_id = entry
+                    .get("model")
+                    .or_else(|| entry.get("id"))
+                    .or_else(|| entry.get("name"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown");
+                parse_entry(model_id, entry);
+            }
+        }
+    }
+
+    buckets.sort_by(|a, b| a.bucket_id.cmp(&b.bucket_id));
+    QuotaReport {
+        provider: "antigravity".to_owned(),
+        account: account.to_owned(),
+        buckets,
+    }
+}
+
+pub fn parse_claude_usage_quota(payload: &Value, account: &str) -> QuotaReport {
+    let mut buckets = Vec::new();
+    let windows = [
+        ("five_hour", "five_hour", None),
+        ("seven_day", "seven_day", None),
+        ("seven_day_sonnet", "seven_day_sonnet", Some("sonnet")),
+        ("seven_day_opus", "seven_day_opus", Some("opus")),
+        ("extra_usage", "seven_day_overage_included", None),
+    ];
+    for (field, bucket_id, model_group) in windows {
+        let Some(window) = payload.get(field).and_then(Value::as_object) else {
+            continue;
+        };
+        let utilization = window
+            .get("utilization")
+            .and_then(Value::as_f64)
+            .filter(|value| value.is_finite());
+        let resets_at = window.get("resets_at").and_then(parse_timestamp);
+        if utilization.is_none() && resets_at.is_none() {
+            continue;
+        }
+        let remaining_fraction = utilization.map(|used| {
+            let normalized = if used > 1.0 { used / 100.0 } else { used };
+            (1.0 - normalized).clamp(0.0, 1.0)
+        });
+        buckets.push(QuotaBucket {
+            bucket_id: bucket_id.to_owned(),
+            remaining_fraction,
+            resets_at,
+            status: status_from_remaining(remaining_fraction),
+            model_group: model_group.map(str::to_owned),
+        });
+    }
+    QuotaReport {
+        provider: "claude".to_owned(),
+        account: account.to_owned(),
+        buckets,
+    }
+}
+
+pub fn parse_codex_usage_quota(payload: &Value, account: &str, now_secs: u64) -> QuotaReport {
+    let mut buckets = Vec::new();
+    if let Some(rate_limit) = payload.get("rate_limit").and_then(Value::as_object) {
+        let rejected = rate_limit.get("limit_reached").and_then(Value::as_bool) == Some(true);
+        for (field, bucket_id) in [
+            ("primary_window", "codex-5h"),
+            ("secondary_window", "codex-weekly"),
+        ] {
+            let Some(window) = rate_limit.get(field).and_then(Value::as_object) else {
+                continue;
+            };
+            let used = window
+                .get("used_percent")
+                .and_then(Value::as_f64)
+                .filter(|value| value.is_finite());
+            let resets_at = window
+                .get("reset_at")
+                .and_then(parse_timestamp)
+                .or_else(|| {
+                    window
+                        .get("reset_after_seconds")
+                        .and_then(Value::as_u64)
+                        .map(|after| now_secs.saturating_add(after))
+                });
+            if used.is_none() && resets_at.is_none() {
+                continue;
+            }
+            let remaining_fraction = used.map(|percent| (1.0 - percent / 100.0).clamp(0.0, 1.0));
+            let status = if rejected {
+                Some("rejected".to_owned())
+            } else {
+                status_from_remaining(remaining_fraction)
+            };
+            buckets.push(QuotaBucket {
+                bucket_id: bucket_id.to_owned(),
+                remaining_fraction,
+                resets_at,
+                status,
+                model_group: None,
+            });
+        }
+    }
+    QuotaReport {
+        provider: "codex".to_owned(),
+        account: account.to_owned(),
+        buckets,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn rfc3339_timestamp_parses_utc_and_offsets() {
+        assert_eq!(parse_rfc3339_unix_secs("1970-01-01T00:00:00Z"), Some(0));
+        assert_eq!(
+            parse_rfc3339_unix_secs("2026-12-15T21:00:00Z"),
+            Some(1_797_368_400)
+        );
+        assert_eq!(
+            parse_rfc3339_unix_secs("2026-12-15T16:00:00.500-05:00"),
+            Some(1_797_368_400)
+        );
+        assert_eq!(parse_rfc3339_unix_secs("not-a-timestamp"), None);
+    }
+
+    #[test]
+    fn parses_antigravity_available_models_quota_response() {
+        let payload = json!({
+            "models": {
+                "gemini-3-pro-high": {
+                    "displayName": "Gemini 3 Pro (High)",
+                    "quotaInfo": {
+                        "remainingFraction": 0.8,
+                        "resetTime": "2026-12-15T21:00:00Z"
+                    }
+                },
+                "gemini-3-flash": {
+                    "displayName": "Gemini 3 Flash",
+                    "quotaInfo": {
+                        "remainingFraction": 0.0,
+                        "resetTime": "2026-12-15T21:00:00Z"
+                    }
+                },
+                "model-without-quota": {
+                    "displayName": "Internal"
+                }
+            }
+        });
+        let report = parse_antigravity_quota(&payload, "gemini0");
+        assert_eq!(report.provider, "antigravity");
+        assert_eq!(report.account, "gemini0");
+        assert_eq!(report.buckets.len(), 2);
+
+        assert_eq!(report.buckets[0].bucket_id, "gemini-3-flash");
+        assert_eq!(report.buckets[0].remaining_fraction, Some(0.0));
+        assert_eq!(report.buckets[0].resets_at, Some(1_797_368_400));
+        assert_eq!(report.buckets[0].status.as_deref(), Some("rejected"));
+        assert_eq!(
+            report.buckets[0].model_group.as_deref(),
+            Some("gemini-flash")
+        );
+
+        assert_eq!(report.buckets[1].bucket_id, "gemini-3-pro-high");
+        assert_eq!(report.buckets[1].remaining_fraction, Some(0.8));
+        assert_eq!(report.buckets[1].resets_at, Some(1_797_368_400));
+        assert_eq!(report.buckets[1].status.as_deref(), Some("allowed"));
+        assert_eq!(report.buckets[1].model_group.as_deref(), Some("gemini-pro"));
+    }
+
+    #[test]
+    fn parses_claude_and_codex_usage_quota_responses() {
+        let claude = parse_claude_usage_quota(
+            &json!({
+                "five_hour": { "utilization": 42.0, "resets_at": "2026-12-15T21:00:00Z" },
+                "seven_day": { "utilization": 85.0, "resets_at": "2026-12-20T00:00:00Z" }
+            }),
+            "work",
+        );
+        assert_eq!(claude.provider, "claude");
+        assert_eq!(claude.account, "work");
+        assert_eq!(claude.buckets.len(), 2);
+        assert_eq!(claude.buckets[0].bucket_id, "five_hour");
+        assert!((claude.buckets[0].remaining_fraction.unwrap() - 0.58).abs() < 1e-9);
+        assert_eq!(claude.buckets[0].status.as_deref(), Some("allowed"));
+        assert_eq!(claude.buckets[1].bucket_id, "seven_day");
+        assert!((claude.buckets[1].remaining_fraction.unwrap() - 0.15).abs() < 1e-9);
+        assert_eq!(claude.buckets[1].status.as_deref(), Some("allowed_warning"));
+
+        let codex = parse_codex_usage_quota(
+            &json!({
+                "rate_limit": {
+                    "limit_reached": false,
+                    "primary_window": { "used_percent": 25.0, "reset_after_seconds": 600 },
+                    "secondary_window": { "used_percent": 100.0, "reset_at": 1797400000 }
+                }
+            }),
+            "default",
+            1_797_368_400,
+        );
+        assert_eq!(codex.provider, "codex");
+        assert_eq!(codex.buckets.len(), 2);
+        assert_eq!(codex.buckets[0].bucket_id, "codex-5h");
+        assert!((codex.buckets[0].remaining_fraction.unwrap() - 0.75).abs() < 1e-9);
+        assert_eq!(codex.buckets[0].resets_at, Some(1_797_369_000));
+        assert_eq!(codex.buckets[1].bucket_id, "codex-weekly");
+        assert_eq!(codex.buckets[1].remaining_fraction, Some(0.0));
+        assert_eq!(codex.buckets[1].status.as_deref(), Some("rejected"));
+    }
+}

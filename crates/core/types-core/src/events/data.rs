@@ -30,6 +30,8 @@ pub enum AgentEventData {
     Context(ContextEvent),
 
     Transport(TransportEvent),
+
+    RateLimit(RateLimitObserved),
 }
 
 #[derive(Clone, Debug, Deserialize, serde::Serialize)]
@@ -318,6 +320,10 @@ struct RawRunTerminal {
     cost_usd: Option<f64>,
     #[serde(default)]
     cost_status: CostStatus,
+    #[serde(default)]
+    rate_limited: Option<bool>,
+    #[serde(default)]
+    reset_at: Option<u64>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -346,6 +352,10 @@ pub struct RunTerminal {
     pub cost_usd: Option<f64>,
 
     pub cost_status: CostStatus,
+
+    pub rate_limited: Option<bool>,
+
+    pub reset_at: Option<u64>,
 }
 
 impl From<RawRunTerminal> for RunTerminal {
@@ -368,6 +378,8 @@ impl From<RawRunTerminal> for RunTerminal {
             estimated_cost: raw.estimated_cost,
             cost_usd: raw.cost_usd,
             cost_status: raw.cost_status,
+            rate_limited: raw.rate_limited,
+            reset_at: raw.reset_at,
         }
     }
 }
@@ -696,5 +708,58 @@ impl TransportEvent {
 
     pub fn decode_payload<T: serde::de::DeserializeOwned>(&self) -> Result<T, serde_json::Error> {
         serde_json::from_str(self.payload.get())
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+pub struct RateLimitBucket {
+    pub bucket_id: String,
+
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remaining_fraction: Option<f64>,
+
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resets_at: Option<u64>,
+
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_group: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+pub struct RateLimitObserved {
+    pub provider: String,
+
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
+
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub representative_claim: Option<String>,
+
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback: Option<String>,
+
+    pub buckets: Vec<RateLimitBucket>,
+}
+
+impl RateLimitObserved {
+    #[must_use]
+    pub fn reset_at(&self) -> Option<u64> {
+        self.buckets
+            .iter()
+            .filter(|bucket| bucket.status.as_deref() == Some("rejected"))
+            .filter_map(|bucket| bucket.resets_at)
+            .max()
+            .or_else(|| {
+                self.buckets
+                    .iter()
+                    .filter_map(|bucket| bucket.resets_at)
+                    .max()
+            })
     }
 }

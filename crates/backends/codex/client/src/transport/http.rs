@@ -92,6 +92,7 @@ struct Hook {
 pub(crate) struct HttpMetadata {
     pub(crate) reasoning_included: bool,
     pub(crate) turn_state: Option<String>,
+    pub(crate) rate_limit: Option<nanocode_types::events::RateLimitObserved>,
 }
 
 #[cfg(not(target_family = "wasm"))]
@@ -133,6 +134,7 @@ impl ResponsesHttp {
         thread_id: &str,
         turn_state: Option<&str>,
         request: &OutgoingRequest,
+        observer: &crate::client::attempt::ResponsesObserver,
     ) -> Result<(ResponsesHttpStream, HttpMetadata), ResponsesError> {
         if let Some((gateway, client)) = &self.chat_gateway {
             return match self.host.as_deref() {
@@ -269,7 +271,7 @@ impl ResponsesHttp {
         }
         let request = builder.build().map_err(map_http_error)?;
         if let Some(layer) = &self.layer {
-            return self.send_layered(layer.as_ref(), request).await;
+            return self.send_layered(layer.as_ref(), request, observer).await;
         }
         let response = self
             .client
@@ -279,6 +281,12 @@ impl ResponsesHttp {
             .map_err(map_http_error)?;
         let status = response.status();
         if !status.is_success() {
+            if let Some(observed) = super::rate_limit::parse_codex_rate_limit_headers(
+                response.headers(),
+                status.as_u16() == 429,
+            ) {
+                let _ = observer.emit(crate::client::AgentEventKind::RateLimitObserved, observed);
+            }
             let retry_after = RetryAfter::from_headers(response.headers());
             let should_retry = retry::should_retry(response.headers());
 
@@ -303,6 +311,10 @@ impl ResponsesHttp {
                 .get(TURN_STATE_HEADER)
                 .and_then(|value| value.to_str().ok())
                 .map(str::to_owned),
+            rate_limit: super::rate_limit::parse_codex_rate_limit_headers(
+                response.headers(),
+                false,
+            ),
         };
         Ok((
             ResponsesHttpStream::Sse(SseStream::new(SseBody::Reqwest(response))),
@@ -314,6 +326,7 @@ impl ResponsesHttp {
         &self,
         layer: &dyn layer::Layer,
         request: nanocode_http::Request,
+        observer: &crate::client::attempt::ResponsesObserver,
     ) -> Result<(ResponsesHttpStream, HttpMetadata), ResponsesError> {
         let request = layer::Request {
             method: request.method().clone(),
@@ -331,6 +344,11 @@ impl ResponsesHttp {
             .map_err(map_layer_error)?;
         let (status, headers, body, events) = response.into_parts();
         if !status.is_success() {
+            if let Some(observed) =
+                super::rate_limit::parse_codex_rate_limit_headers(&headers, status.as_u16() == 429)
+            {
+                let _ = observer.emit(crate::client::AgentEventKind::RateLimitObserved, observed);
+            }
             let body = collect_layered(body).await.unwrap_or_default();
             return Err(ResponsesError::http_rejected(
                 status.as_u16(),
@@ -345,6 +363,7 @@ impl ResponsesHttp {
                 .get(TURN_STATE_HEADER)
                 .and_then(|value| value.to_str().ok())
                 .map(str::to_owned),
+            rate_limit: super::rate_limit::parse_codex_rate_limit_headers(&headers, false),
         };
         let decoder = if events.is_some() {
             SseDecoder::tracking_events()
@@ -668,6 +687,7 @@ impl ResponsesHttp {
         thread_id: &str,
         turn_state: Option<&str>,
         request: &OutgoingRequest,
+        _observer: &crate::client::attempt::ResponsesObserver,
     ) -> Result<(ResponsesHttpStream, HttpMetadata), ResponsesError> {
         if let Some(gateway) = &self.chat_gateway {
             let host = self
@@ -762,6 +782,7 @@ impl ResponsesHttp {
         let metadata = HttpMetadata {
             reasoning_included: response.metadata.reasoning_included(),
             turn_state: response.metadata.turn_state().map(str::to_owned),
+            rate_limit: None,
         };
         Ok((ResponsesHttpStream::host(response.body), metadata))
     }

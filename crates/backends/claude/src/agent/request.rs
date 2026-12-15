@@ -606,6 +606,7 @@ pub(super) fn request_response<'a>(
                     })
                 });
             let hedging = state.hedging.as_deref().filter(|_| turn.is_none());
+            let before_rate_limit = client.rate_limit_seq();
             let opening = async {
                 match (&parked, hedging) {
                     (Some((call, _)), _) => (
@@ -642,6 +643,11 @@ pub(super) fn request_response<'a>(
                 result = opening.instrument(attempt_span.clone()) => result,
             };
             telemetry::record_hedge(&attempt_span, hedge);
+            if let Some(observed) = client.rate_limit_since(before_rate_limit)
+                && let Some(events) = events
+            {
+                state.emit(events, AgentEventKind::RateLimitObserved, observed);
+            }
             let mut keep_reach = None;
             if opened.is_ok() {
                 response_headers_ns = Some(elapsed_ns());

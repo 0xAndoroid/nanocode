@@ -2117,7 +2117,7 @@ impl AgentDriver {
                 Err(NanocodeError::TurnCancelled | NanocodeError::TurnStopped) => "cancelled",
                 Err(_) => "failed",
             };
-            let emitted = model.emit_terminal(terminal);
+            let emitted = model.emit_terminal_with_error(terminal, outcome.as_ref().err());
             let outcome = match outcome {
                 Err(error)
                     if matches!(

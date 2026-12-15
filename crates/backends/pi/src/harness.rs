@@ -171,6 +171,7 @@ pub struct PiHarness {
     openai: Option<OpenAiEndpoint>,
     google: Option<GoogleEndpoint>,
     google_sender: Option<Arc<dyn Sender>>,
+    provider_override: Option<crate::types::ProviderKind>,
     sender: Option<Arc<dyn Sender>>,
     workspace: Option<Arc<std::path::Path>>,
     tools: Option<Tools>,
@@ -222,6 +223,12 @@ impl PiHarness {
     #[must_use]
     pub fn google_sender(mut self, sender: Arc<dyn Sender>) -> Self {
         self.google_sender = Some(sender);
+        self
+    }
+
+    #[must_use]
+    pub const fn provider_kind(mut self, provider: crate::types::ProviderKind) -> Self {
+        self.provider_override = Some(provider);
         self
     }
 
@@ -622,6 +629,7 @@ impl RuntimeBackend for PiHarness {
                 openai,
                 google,
                 google_sender,
+                provider_override: harness.provider_override,
                 sender,
                 runtime: tool_runtime,
                 handle,

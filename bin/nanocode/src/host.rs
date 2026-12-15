@@ -603,6 +603,147 @@ pub enum Subagents {
     AllModels,
 }
 
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct PiEndpointConfig {
+    pub provider: Option<String>,
+    pub base_url: Option<String>,
+}
+
+pub fn configure_pi_harness(
+    mut pi: nanocode::pi::PiHarness,
+    endpoint: Option<&PiEndpointConfig>,
+    env: &[(String, String)],
+) -> Result<nanocode::pi::PiHarness> {
+    let lookup = |name: &str| -> Option<String> {
+        env.iter()
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| value.trim().to_owned())
+            .filter(|value| !value.is_empty())
+    };
+    let Some(cfg) = endpoint else {
+        return Ok(pi);
+    };
+    let provider = cfg
+        .provider
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_ascii_lowercase);
+    let base_url = cfg
+        .base_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned);
+
+    if provider.is_none() && base_url.is_none() {
+        return Ok(pi);
+    }
+
+    match provider.as_deref() {
+        Some("anthropic" | "claude") => {
+            let url = base_url
+                .or_else(|| lookup("ANTHROPIC_BASE_URL"))
+                .unwrap_or_else(|| nanocode::pi::DEFAULT_ANTHROPIC_BASE_URL.to_owned());
+            let api_key = lookup("ANTHROPIC_API_KEY");
+            pi = pi
+                .provider_kind(nanocode::pi::ProviderKind::Anthropic)
+                .anthropic(nanocode::pi::AnthropicEndpoint {
+                    base_url: url,
+                    api_key,
+                    subscription: false,
+                });
+        }
+        Some("google" | "gemini") => {
+            let url = base_url
+                .or_else(|| lookup("GEMINI_BASE_URL"))
+                .unwrap_or_else(|| nanocode::pi::DEFAULT_GOOGLE_BASE_URL.to_owned());
+            let api_key = lookup("GEMINI_API_KEY").or_else(|| lookup("GOOGLE_API_KEY"));
+            pi = pi.provider_kind(nanocode::pi::ProviderKind::Google).google(
+                nanocode::pi::GoogleEndpoint {
+                    base_url: url,
+                    api_key,
+                },
+            );
+        }
+        Some("openrouter") => {
+            let url = base_url
+                .or_else(|| lookup("OPENROUTER_BASE_URL"))
+                .unwrap_or_else(|| "https://openrouter.ai/api/v1".to_owned());
+            let api_key = lookup("OPENROUTER_API_KEY").or_else(|| lookup("OPENAI_API_KEY"));
+            pi = pi.provider_kind(nanocode::pi::ProviderKind::OpenAi).openai(
+                nanocode::pi::OpenAiEndpoint {
+                    base_url: url,
+                    api_key,
+                    subscription: false,
+                    model_prefix: None,
+                },
+            );
+        }
+        Some("openai") => {
+            let url = base_url
+                .or_else(|| lookup("OPENAI_BASE_URL"))
+                .unwrap_or_else(|| nanocode::pi::DEFAULT_OPENAI_BASE_URL.to_owned());
+            let api_key = lookup("OPENAI_API_KEY");
+            pi = pi.provider_kind(nanocode::pi::ProviderKind::OpenAi).openai(
+                nanocode::pi::OpenAiEndpoint {
+                    base_url: url,
+                    api_key,
+                    subscription: false,
+                    model_prefix: None,
+                },
+            );
+        }
+        Some(custom) => {
+            let env_prefix = custom
+                .chars()
+                .map(|ch| {
+                    if ch.is_ascii_alphanumeric() {
+                        ch.to_ascii_uppercase()
+                    } else {
+                        '_'
+                    }
+                })
+                .collect::<String>();
+            let url = base_url
+                .or_else(|| lookup(&format!("{env_prefix}_BASE_URL")))
+                .or_else(|| lookup("OPENAI_BASE_URL"))
+                .ok_or_else(|| {
+                    format!(
+                        "Pi custom provider {custom:?} requires base_url (or {env_prefix}_BASE_URL)"
+                    )
+                })?;
+            let api_key = lookup(&format!("{env_prefix}_API_KEY"))
+                .or_else(|| lookup("OPENROUTER_API_KEY").filter(|_| url.contains("openrouter.ai")))
+                .or_else(|| lookup("OPENAI_API_KEY"));
+            pi = pi.provider_kind(nanocode::pi::ProviderKind::OpenAi).openai(
+                nanocode::pi::OpenAiEndpoint {
+                    base_url: url,
+                    api_key,
+                    subscription: false,
+                    model_prefix: None,
+                },
+            );
+        }
+        None => {
+            if let Some(url) = base_url {
+                let api_key = lookup("OPENROUTER_API_KEY")
+                    .filter(|_| url.contains("openrouter.ai"))
+                    .or_else(|| lookup("OPENAI_API_KEY"));
+                pi = pi.provider_kind(nanocode::pi::ProviderKind::OpenAi).openai(
+                    nanocode::pi::OpenAiEndpoint {
+                        base_url: url,
+                        api_key,
+                        subscription: false,
+                        model_prefix: None,
+                    },
+                );
+            }
+        }
+    }
+    Ok(pi)
+}
+
 #[derive(Clone)]
 pub struct HostConfig {
     pub workspace: PathBuf,
@@ -619,12 +760,15 @@ pub struct HostConfig {
     pub clients: ModelClients,
     pub headless: bool,
     pub cyber_access_program: Option<nanocode::codex::CyberAccessProgram>,
+    pub cache_ttl: Option<nanocode::claude::CacheTtl>,
+    pub pi_endpoint: Option<PiEndpointConfig>,
     pub context_window: Option<u64>,
     pub max_output_tokens: Option<u32>,
     pub compact_instructions: bool,
     pub codex_direct: bool,
     pub direct_tools: Vec<String>,
     pub codesign: bool,
+    pub skip_finish_check: bool,
     pub no_reasoning_replay: bool,
     pub tool_output_token_limit: Option<usize>,
     pub lean_tool_arguments: bool,
@@ -1004,6 +1148,7 @@ impl Host {
         let hand = std::sync::Arc::new(nanocode_sync::Atom::new(None::<nanocode::HandDescription>));
         let described = std::sync::Arc::clone(&hand);
         let codex_direct = config.codex_direct;
+        let skip_finish_check = config.skip_finish_check;
         let no_reasoning_replay = config.no_reasoning_replay;
         let tool_output_token_limit = config.tool_output_token_limit;
         let lean_tool_arguments = config.lean_tool_arguments;
@@ -1105,6 +1250,11 @@ impl Host {
                     Some(tokens) => builder.custom_tool_output_tokens(tokens),
                     None => builder,
                 };
+                let builder = if skip_finish_check {
+                    builder.finish_check(false)
+                } else {
+                    builder
+                };
                 Ok(match &*described.get() {
                     Some(hand) => builder.execution_environment(codex_environment(hand)),
                     None => builder,
@@ -1112,6 +1262,7 @@ impl Host {
             });
         let described = std::sync::Arc::clone(&hand);
         let listed = config.clients.listing_windows();
+        let claude_cache_ttl = config.cache_ttl;
         let claude = ClaudeHarness::new(identified(
             config
                 .clients
@@ -1133,6 +1284,16 @@ impl Host {
             let builder = builder
                 .hedging(std::sync::Arc::clone(&hedging))
                 .omit_custom_model_thinking(no_reasoning_replay);
+            let builder = match claude_cache_ttl {
+                Some(nanocode::claude::CacheTtl::OneHour) => builder.cache_one_hour(),
+                Some(nanocode::claude::CacheTtl::FiveMinutes) => builder.cache_five_minutes(),
+                None => builder,
+            };
+            let builder = if skip_finish_check {
+                builder.skip_finish_check(true).finish_check(false)
+            } else {
+                builder
+            };
             let builder = match max_output {
                 Some(tokens) => builder.max_tokens(tokens),
                 None if builder.knows_max_tokens() => builder,
@@ -1166,6 +1327,8 @@ impl Host {
         if let Some(tokens) = config.context_window {
             pi = pi.context_window_tokens(tokens);
         }
+        let process_env: Vec<(String, String)> = std::env::vars().collect();
+        pi = configure_pi_harness(pi, config.pi_endpoint.as_ref(), &process_env)?;
         let google_args = config.google.clone();
         let google_override = config.google_override.clone();
         let google = AntigravityHarness::new()
@@ -1466,6 +1629,9 @@ fn family_extract(
         )),
         family if family.as_str() == FAMILY => Some(std::sync::Arc::new(
             nanocode::gates::AntigravityExtract::new(Vec::new()),
+        )),
+        family if family.as_str() == nanocode::pi::FAMILY => Some(std::sync::Arc::new(
+            nanocode::pi::PiExtract::new(Vec::new()),
         )),
         _ => None,
     }

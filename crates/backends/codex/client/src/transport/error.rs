@@ -498,6 +498,40 @@ impl ResponsesError {
     }
 
     #[must_use]
+    pub fn is_rate_limited(&self) -> bool {
+        match self {
+            Self::HttpRejected { status: 429, .. }
+            | Self::HandshakeRejected { status: 429, .. } => true,
+            Self::Api { event, .. } | Self::HttpRejected { body: event, .. } => {
+                api_error_throttle(event).is_some()
+                    || retryable_api_error(event)
+                        .is_some_and(|(class, _)| class == "api_rate_limit")
+            }
+            _ => false,
+        }
+    }
+
+    #[must_use]
+    pub fn rate_limit_reset_unix_secs(&self) -> Option<u64> {
+        match self {
+            Self::HttpRejected {
+                retry_after: Some(retry_after),
+                ..
+            }
+            | Self::HandshakeRejected {
+                retry_after: Some(retry_after),
+                ..
+            } => Some(retry_after.deadline_unix_ms() / 1000),
+            Self::Api { event, .. } | Self::HttpRejected { body: event, .. } => {
+                api_error_throttle(event).flatten().map(|delay| {
+                    (nanocode_platform::unix_millis() / 1000).saturating_add(delay.as_secs())
+                })
+            }
+            _ => None,
+        }
+    }
+
+    #[must_use]
     pub fn is_checkpoint_missing(&self) -> bool {
         match self {
             Self::Api { event, .. } => api_error_is_checkpoint_missing(event),

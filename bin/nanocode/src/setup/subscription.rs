@@ -11,8 +11,16 @@ use crate::host::Result;
 const LOGIN_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 const WARNING: &str = "Warning: Google consumer subscription access through third-party clients is unsupported and can restrict Antigravity or Gemini CLI access for your account. Continue only if you accept that risk. This is not Vertex AI billing setup.";
 
-pub(super) async fn login(report: &mut Report, open_browser: bool) -> Result<String> {
+pub(super) async fn login(
+    report: &mut Report,
+    open_browser: bool,
+    account: Option<&str>,
+) -> Result<String> {
     report.say(WARNING);
+    let target_path = match account {
+        Some(name) => Some(nanocode::antigravity::antigravity_account_file(Some(name))?),
+        None => None,
+    };
     let login = SubscriptionLogin::new(SUBSCRIPTION_REDIRECT_URI.to_owned())?;
     let url = login.authorization_url()?;
     report.say(crate::login::browse_if(
@@ -26,9 +34,17 @@ pub(super) async fn login(report: &mut Report, open_browser: bool) -> Result<Str
     let sender = Client::native_sender()?;
     let credentials = login.exchange(&callback, Arc::clone(&sender)).await?;
     let project = credentials.project.clone();
-    let store = SubscriptionStore::locate(None, &lookup)?;
+    let store = SubscriptionStore::locate(target_path, &lookup)?;
     store.save(&credentials).await?;
-    report.say("Saved Antigravity subscription credentials separately from Google Cloud Application Default Credentials.");
+    match account {
+        Some(name) => report.say(format!(
+            "Saved Antigravity subscription credentials for account {name:?} at {}.",
+            store.path().display()
+        )),
+        None => report.say(
+            "Saved Antigravity subscription credentials separately from Google Cloud Application Default Credentials.",
+        ),
+    }
     Ok(project)
 }
 

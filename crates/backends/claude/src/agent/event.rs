@@ -78,6 +78,10 @@ pub(super) struct RunFinished<'a> {
     pub(super) estimated_cost: Option<&'a EstimatedUsdCost>,
     pub(super) cost_usd: Option<f64>,
     pub(super) cost_status: CostStatus,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) rate_limited: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) reset_at: Option<u64>,
 }
 
 #[derive(Serialize)]
@@ -765,6 +769,8 @@ mod tests {
             estimated_cost: usage.estimated_cost(),
             cost_usd: usage.estimated_cost().map(|cost| cost.amount().as_f64()),
             cost_status: usage.cost_status(),
+            rate_limited: None,
+            reset_at: None,
         };
         let encoded = serde_json::to_value(&finished).expect("serialize RunFinished");
         assert_eq!(encoded["usage"]["input_tokens"], 1200);
