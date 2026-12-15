@@ -679,6 +679,8 @@ impl DesktopSession {
         let mut completed = 0usize;
         let mut interrupted = None;
         let mut results = Vec::with_capacity(steps.len());
+        let mut last_result: Option<Value> = None;
+        let total = steps.len();
         for (index, step) in steps.iter().enumerate() {
             if macos::escape_pressed() {
                 self.gate.interrupt(InterruptReason::UserEscape);
@@ -713,10 +715,15 @@ impl DesktopSession {
             {
                 step_args.insert("turn_id".into(), tid.clone().into());
             }
+            let is_last = index + 1 == total;
+            step_args
+                .entry("include_screenshot".to_owned())
+                .or_insert_with(|| (is_last && args["include_screenshot"] != false).into());
             match self.call(tool, &Value::Object(step_args)) {
-                Ok(_) => {
+                Ok(res) => {
                     completed += 1;
                     results.push(json!({"index": index, "tool": tool, "status": "ok"}));
+                    last_result = Some(res);
                 }
                 Err(error) => {
                     return Err(format!(
@@ -725,11 +732,47 @@ impl DesktopSession {
                 }
             }
         }
-        let skipped = steps.len().saturating_sub(completed);
-        Ok(done(
-            format!("Completed {completed} of {} steps.", steps.len()),
-            json!({"completed": completed, "skipped": skipped, "interrupted": interrupted, "results": results}),
-        ))
+        let skipped = total.saturating_sub(completed);
+        let mut structured = Map::new();
+        structured.insert("completed".into(), completed.into());
+        structured.insert("skipped".into(), skipped.into());
+        structured.insert("interrupted".into(), json!(interrupted));
+        structured.insert("results".into(), Value::Array(results));
+        let mut content = vec![json!({
+            "type": "text",
+            "text": format!("Completed {completed} of {total} steps.")
+        })];
+        if let Some(last) = last_result {
+            if let Some(sc) = last["structuredContent"].as_object() {
+                for key in [
+                    "capture_source",
+                    "frame_seq",
+                    "frame_at_ms",
+                    "frame_hash",
+                    "frame_fresh",
+                    "frame_changed",
+                    "action_to_frame_ms",
+                    "width",
+                    "height",
+                ] {
+                    if let Some(val) = sc.get(key) {
+                        structured.insert(key.into(), val.clone());
+                    }
+                }
+            }
+            if let Some(parts) = last["content"].as_array() {
+                for part in parts {
+                    if part["type"] == "image" {
+                        content.push(part.clone());
+                    }
+                }
+            }
+        }
+        Ok(json!({
+            "content": content,
+            "structuredContent": Value::Object(structured),
+            "isError": false,
+        }))
     }
 
     fn stream_status(&mut self, args: &Value) -> Result<Value, String> {

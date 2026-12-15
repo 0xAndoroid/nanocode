@@ -14,7 +14,9 @@ use nanocode_computer::{
 use nanocode_executor::process::{Child, ChildStdin, ChildStdout, Command};
 use nanocode_io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use nanocode_sync::{SinkExt, StreamExt};
-use nanocode_websocket::{Connector, Message, WebSocketStream, connect_async_tls_with_config};
+use nanocode_websocket::{
+    Connector, IntoClientRequest, Message, WebSocketStream, connect_async_tls_with_config,
+};
 use serde_json::{Value, json};
 use std::process::Stdio;
 
@@ -148,6 +150,147 @@ impl Driver {
 
 type WsConn = WebSocketStream<nanocode_websocket::MaybeTlsStream<nanocode_executor::TcpStream>>;
 
+const CODEX_RESPONSES_WS: &str = "wss://chatgpt.com/backend-api/codex/responses";
+const RESPONSES_WS_BETA: &str = "responses_websockets=2026-02-06";
+const SKYDIVE_INSTRUCTIONS: &str = "You are a high-speed macOS computer-use agent driving the target window over 60fps ScreenCaptureKit. All (x, y) coordinates are in the screenshot's exact pixel dimensions (width x height reported in the prompt). Act decisively and fast: click exact centers of buttons and fields, batch sequential click/type_text/press_key/paste operations in run_steps whenever targets are visible, and call done as soon as the requested task is visibly verified.";
+
+struct ResolvedAuth {
+    bearer: Option<String>,
+    account_id: Option<String>,
+    codex_chatgpt: bool,
+    endpoint: String,
+    transport: TransportMode,
+}
+
+fn load_auth_file(path: &std::path::Path) -> Option<(String, Option<String>, bool)> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    let parsed: Value = serde_json::from_str(&raw).ok()?;
+    if let Some(access) = parsed["tokens"]["access_token"]
+        .as_str()
+        .filter(|s| !s.trim().is_empty())
+    {
+        let account_id = parsed["tokens"]["account_id"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_owned);
+        return Some((access.to_owned(), account_id, true));
+    }
+    if let Some(key) = parsed["OPENAI_API_KEY"]
+        .as_str()
+        .filter(|s| !s.trim().is_empty())
+    {
+        return Some((key.to_owned(), None, false));
+    }
+    None
+}
+
+fn resolve_auth(api_base_arg: Option<String>, transport_arg: Option<&str>) -> Result<ResolvedAuth> {
+    let explicit_base = api_base_arg.or_else(|| std::env::var("OPENAI_BASE_URL").ok());
+    let is_local = explicit_base.as_deref().is_some_and(|b| {
+        b.starts_with("http://127.0.0.1")
+            || b.starts_with("http://localhost")
+            || b.starts_with("ws://127.0.0.1")
+            || b.starts_with("ws://localhost")
+    });
+    let explicit_transport = transport_arg.and_then(TransportMode::parse);
+    if is_local {
+        let base = explicit_base.unwrap_or_default();
+        let transport = explicit_transport.unwrap_or_else(|| {
+            if base.starts_with("ws://") || base.starts_with("wss://") {
+                TransportMode::PersistentWebSocket
+            } else {
+                TransportMode::HttpResponses
+            }
+        });
+        return Ok(ResolvedAuth {
+            bearer: std::env::var("OPENAI_API_KEY").ok(),
+            account_id: None,
+            codex_chatgpt: false,
+            endpoint: base,
+            transport,
+        });
+    }
+    if let Ok(key) = std::env::var("OPENAI_API_KEY")
+        && !key.trim().is_empty()
+    {
+        let base = explicit_base.unwrap_or_else(|| "https://api.openai.com/v1".into());
+        let transport = explicit_transport.unwrap_or_else(|| {
+            if base.starts_with("ws://") || base.starts_with("wss://") {
+                TransportMode::PersistentWebSocket
+            } else {
+                TransportMode::HttpResponses
+            }
+        });
+        return Ok(ResolvedAuth {
+            bearer: Some(key),
+            account_id: None,
+            codex_chatgpt: base.contains("chatgpt.com/backend-api/codex"),
+            endpoint: base,
+            transport,
+        });
+    }
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    if let Some(home) = &home {
+        for rel in [".nanocode/auth.json", ".codex/auth.json"] {
+            if let Some((bearer, account_id, is_chatgpt)) = load_auth_file(&home.join(rel)) {
+                let endpoint = explicit_base.unwrap_or_else(|| {
+                    if is_chatgpt {
+                        CODEX_RESPONSES_WS.to_owned()
+                    } else {
+                        "https://api.openai.com/v1".to_owned()
+                    }
+                });
+                let codex_chatgpt = is_chatgpt || endpoint.contains("chatgpt.com/backend-api/codex");
+                let transport = explicit_transport.unwrap_or_else(|| {
+                    if codex_chatgpt || endpoint.starts_with("ws://") || endpoint.starts_with("wss://") {
+                        TransportMode::PersistentWebSocket
+                    } else {
+                        TransportMode::HttpResponses
+                    }
+                });
+                return Ok(ResolvedAuth {
+                    bearer: Some(bearer),
+                    account_id,
+                    codex_chatgpt,
+                    endpoint,
+                    transport,
+                });
+            }
+        }
+        if let Ok(raw) = std::fs::read_to_string(home.join(".nanocode/openai-api-key")) {
+            let key = raw.trim().to_owned();
+            if !key.is_empty() {
+                let base = explicit_base.unwrap_or_else(|| "https://api.openai.com/v1".into());
+                let transport = explicit_transport.unwrap_or(TransportMode::HttpResponses);
+                return Ok(ResolvedAuth {
+                    bearer: Some(key),
+                    account_id: None,
+                    codex_chatgpt: false,
+                    endpoint: base,
+                    transport,
+                });
+            }
+        }
+    }
+    Err("No auth found: set OPENAI_API_KEY or sign in via ~/.nanocode/auth.json or ~/.codex/auth.json (or pass --api-base ws://127.0.0.1:... for local testing)".into())
+}
+
+fn ws_endpoint_url(base: &str) -> String {
+    let converted = if let Some(rest) = base.strip_prefix("https://") {
+        format!("wss://{rest}")
+    } else if let Some(rest) = base.strip_prefix("http://") {
+        format!("ws://{rest}")
+    } else {
+        base.to_owned()
+    };
+    let trimmed = converted.trim_end_matches('/');
+    if trimmed.ends_with("/responses") {
+        trimmed.to_owned()
+    } else {
+        format!("{trimmed}/responses")
+    }
+}
+
 enum ModelLink {
     Http {
         client: nanocode_http::Client,
@@ -161,33 +304,69 @@ enum ModelLink {
 }
 
 impl ModelLink {
-    async fn connect(
-        api_base: &str,
-        transport: TransportMode,
-        api_key: Option<String>,
-    ) -> Result<Self> {
-        let wants_ws = api_base.starts_with("ws://")
-            || api_base.starts_with("wss://")
-            || transport == TransportMode::PersistentWebSocket;
-        if wants_ws && (api_base.starts_with("ws://") || api_base.starts_with("wss://")) {
-            let url = api_base.to_owned();
+    async fn connect(auth: &ResolvedAuth, session_id: &str) -> Result<Self> {
+        let wants_ws = auth.endpoint.starts_with("ws://")
+            || auth.endpoint.starts_with("wss://")
+            || auth.transport == TransportMode::PersistentWebSocket;
+        if wants_ws {
+            let url = ws_endpoint_url(&auth.endpoint);
             let connector = if url.starts_with("wss://") {
                 Connector::Rustls(nanocode_tls::native_client_config().await?)
             } else {
                 Connector::Plain
             };
-            let (socket, _) = connect_async_tls_with_config(url, None, true, connector)
+            let mut request = url
+                .as_str()
+                .into_client_request()
+                .map_err(|error| format!("invalid websocket url {url}: {error}"))?;
+            let headers = request.headers_mut();
+            if let Some(bearer) = &auth.bearer
+                && let Ok(val) = nanocode_http::types::HeaderValue::from_str(&format!("Bearer {bearer}"))
+            {
+                headers.insert(nanocode_http::types::header::AUTHORIZATION, val);
+            }
+            if let Some(account_id) = &auth.account_id
+                && let Ok(val) = nanocode_http::types::HeaderValue::from_str(account_id)
+            {
+                headers.insert("ChatGPT-Account-ID", val);
+            }
+            headers.insert(
+                "OpenAI-Beta",
+                nanocode_http::types::HeaderValue::from_static(RESPONSES_WS_BETA),
+            );
+            headers.insert(
+                "originator",
+                nanocode_http::types::HeaderValue::from_static("nanocode"),
+            );
+            if let Ok(val) = nanocode_http::types::HeaderValue::from_str(session_id) {
+                headers.insert("session-id", val.clone());
+                headers.insert("thread-id", val.clone());
+                headers.insert("x-client-request-id", val);
+            }
+            headers.insert(
+                nanocode_http::types::header::USER_AGENT,
+                nanocode_http::types::HeaderValue::from_static(concat!(
+                    "nanocode/",
+                    env!("CARGO_PKG_VERSION")
+                )),
+            );
+            let (socket, _) = connect_async_tls_with_config(request, None, true, connector)
                 .await
-                .map_err(|error| format!("persistent websocket connect failed: {error}"))?;
+                .map_err(|error| format!("persistent websocket connect to {url} failed: {error}"))?;
             let pool = PersistentWsPool::new();
             pool.prewarm();
             return Ok(Self::WebSocket { socket, pool });
         }
-        let endpoint = format!("{}/responses", api_base.trim_end_matches('/'));
+        let trimmed = auth.endpoint.trim_end_matches('/');
+        let endpoint = if trimmed.ends_with("/responses") {
+            trimmed.to_owned()
+        } else {
+            format!("{trimmed}/responses")
+        };
         Ok(Self::Http {
             client: nanocode_http::Client::new(),
             endpoint,
-            api_key,
+            api_key: auth.bearer.clone(),
         })
     }
 
@@ -200,10 +379,9 @@ impl ModelLink {
             } => post_response(client, endpoint, api_key.as_deref(), body).await,
             Self::WebSocket { socket, pool } => {
                 pool.dispatch_turn(has_frame);
-                let payload = json!({
-                    "type": "response.create",
-                    "response": body,
-                });
+                let mut obj = body.as_object().cloned().unwrap_or_default();
+                obj.insert("type".into(), "response.create".into());
+                let payload = Value::Object(obj);
                 socket
                     .send(Message::Text(payload.to_string().into()))
                     .await
@@ -217,10 +395,12 @@ impl ModelLink {
                             if parsed["type"] == "response.completed" {
                                 return Ok((200, parsed["response"].clone()));
                             }
-                            if parsed["type"] == "error" {
+                            if parsed["type"] == "response.failed" || parsed["type"] == "error" {
                                 return Ok((400, parsed));
                             }
-                            if parsed.get("output").is_some() || parsed.get("id").is_some() {
+                            if parsed.get("output").is_some()
+                                && parsed.get("type").is_none()
+                            {
                                 return Ok((200, parsed));
                             }
                         }
@@ -641,23 +821,8 @@ pub(super) async fn execute(args: CuaRunArgs) -> Result<()> {
         profile.default_image_detail = parsed;
     }
 
-    let api_base = args
-        .api_base
-        .clone()
-        .or_else(|| std::env::var("OPENAI_BASE_URL").ok())
-        .unwrap_or_else(|| "https://api.openai.com/v1".into());
-    let transport = args
-        .transport
-        .as_deref()
-        .and_then(TransportMode::parse)
-        .unwrap_or_else(|| {
-            if api_base.starts_with("ws://") || api_base.starts_with("wss://") {
-                TransportMode::PersistentWebSocket
-            } else {
-                TransportMode::HttpResponses
-            }
-        });
-    profile.transport = transport.as_str().to_owned();
+    let auth = resolve_auth(args.api_base.clone(), args.transport.as_deref())?;
+    profile.transport = auth.transport.as_str().to_owned();
     let voice_pipe = Arc::new(if args.voice {
         VoicePipe::new(VoiceConfig::realtime(args.consent_audio))
     } else {
@@ -668,17 +833,6 @@ pub(super) async fn execute(args: CuaRunArgs) -> Result<()> {
     } else {
         "headless_skydive"
     };
-    let api_key = std::env::var("OPENAI_API_KEY").ok();
-    let local_endpoint = api_base.starts_with("http://127.0.0.1")
-        || api_base.starts_with("http://localhost")
-        || api_base.starts_with("ws://127.0.0.1")
-        || api_base.starts_with("ws://localhost");
-    if api_key.as_deref().unwrap_or("").is_empty() && !local_endpoint {
-        return Err(
-            "OPENAI_API_KEY is not set (or pass --api-base ws://127.0.0.1:... for local testing)"
-                .into(),
-        );
-    }
 
     let mut driver = Driver::connect().await?;
     let (pid, window_id) = resolve_target(&mut driver, &args).await?;
@@ -749,7 +903,16 @@ pub(super) async fn execute(args: CuaRunArgs) -> Result<()> {
         &initial_handoff_id,
     );
 
-    let mut model_link = ModelLink::connect(&api_base, transport, api_key.clone()).await?;
+    let session_id = format!(
+        "cua-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis())
+    );
+    let init_w = initial["structuredContent"]["width"].as_u64().unwrap_or(0);
+    let init_h = initial["structuredContent"]["height"].as_u64().unwrap_or(0);
+    let mut model_link = ModelLink::connect(&auth, &session_id).await?;
     let mut voice_ws: Option<WsConn> = if let Some(voice_url) = args.voice_url.as_deref() {
         if voice_pipe.enabled() {
             let connector = if voice_url.starts_with("wss://") {
@@ -809,7 +972,7 @@ pub(super) async fn execute(args: CuaRunArgs) -> Result<()> {
         if turn == 1 {
             user_content.push(json!({
                 "type": "input_text",
-                "text": format!("Task: {}\nTarget pid={pid} window_id={window_id}. Use click/press_key/type_text/paste/run_steps and call done when verified.", args.task)
+                "text": format!("Task: {}\nTarget pid={pid} window_id={window_id} screenshot={init_w}x{init_h}. Click coordinates (x, y) are in screenshot coordinates (0..{init_w}, 0..{init_h}). Use click/press_key/type_text/paste/run_steps and call done when verified.", args.task)
             }));
         }
 
@@ -905,14 +1068,28 @@ pub(super) async fn execute(args: CuaRunArgs) -> Result<()> {
             input_items.push(json!({"role": "user", "content": user_content}));
         }
 
-        let mut body = json!({
-            "model": profile.model,
-            "input": input_items,
-            "tools": tools_schema,
-            "reasoning": {"effort": effort},
-            "service_tier": profile.service_tier,
-            "prompt_cache_retention": "in-memory"
-        });
+        let mut body = if auth.codex_chatgpt {
+            json!({
+                "model": profile.model,
+                "instructions": SKYDIVE_INSTRUCTIONS,
+                "input": input_items,
+                "tools": tools_schema,
+                "tool_choice": "auto",
+                "parallel_tool_calls": false,
+                "reasoning": {"effort": effort},
+                "store": false
+            })
+        } else {
+            json!({
+                "model": profile.model,
+                "instructions": SKYDIVE_INSTRUCTIONS,
+                "input": input_items,
+                "tools": tools_schema,
+                "reasoning": {"effort": effort},
+                "service_tier": profile.service_tier,
+                "prompt_cache_retention": "in-memory"
+            })
+        };
         if let Some(prev) = &previous_response_id {
             body["previous_response_id"] = prev.clone().into();
         }
