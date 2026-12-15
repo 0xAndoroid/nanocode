@@ -61,6 +61,8 @@ unsafe extern "C" {
         attribute: Reference,
         value: Reference,
     ) -> AXError;
+    fn AXUIElementCopyActionNames(element: Reference, names: *mut Reference) -> AXError;
+    fn AXUIElementPerformAction(element: Reference, action: Reference) -> AXError;
 }
 
 #[link(name = "CoreFoundation", kind = "framework")]
@@ -231,6 +233,35 @@ impl Element {
 
     pub fn is_window(&self) -> bool {
         self.text("AXRole").as_deref() == Some("AXWindow")
+    }
+
+    pub fn set_string_attribute(&self, attribute: &str, value: &str) -> Result<(), AXError> {
+        let attr = Object::string(attribute);
+        let val = Object::string(value);
+        let err = unsafe { AXUIElementSetAttributeValue(self.0.as_ptr(), attr.as_ptr(), val.as_ptr()) };
+        if err == AX_SUCCESS { Ok(()) } else { Err(err) }
+    }
+
+    pub fn actions(&self) -> Vec<String> {
+        let mut names: Reference = ptr::null();
+        let err = unsafe { AXUIElementCopyActionNames(self.0.as_ptr(), &mut names) };
+        if err != AX_SUCCESS {
+            return Vec::new();
+        }
+        let Some(array) = (unsafe { Object::from_create_rule(names) }) else {
+            return Vec::new();
+        };
+        array
+            .array_values(32)
+            .into_iter()
+            .filter_map(|item| item.text())
+            .collect()
+    }
+
+    pub fn perform_action(&self, action: &str) -> Result<(), AXError> {
+        let name = Object::string(action);
+        let err = unsafe { AXUIElementPerformAction(self.0.as_ptr(), name.as_ptr()) };
+        if err == AX_SUCCESS { Ok(()) } else { Err(err) }
     }
 
     pub fn frame(&self) -> Option<(f64, f64, f64, f64)> {

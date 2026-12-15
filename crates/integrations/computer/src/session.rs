@@ -7,6 +7,8 @@ pub const ASTRA_MODEL: &str = "gpt-6.3-astra";
 pub const ASTRA_TRANSPORT: &str = "responses_websocket_v2";
 pub const TURBO_CAPTURE_FPS: u32 = 60;
 pub const TURBO_WAIT_BUDGET_MS: u64 = 550;
+pub const TURBO_KEY_WAIT_MS: u64 = 90;
+pub const TURBO_POINTER_WAIT_MS: u64 = 220;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ImageDetailMode {

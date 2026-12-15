@@ -26,7 +26,8 @@ const METHOD_NOT_FOUND: i64 = -32601;
 const INTERNAL_ERROR: i64 = -32603;
 const SHIM_THREAD: &str = "nanocode-cua-driver";
 const MAX_SCREENSHOT_B64: usize = 2_000_000;
-const DEFAULT_WAIT_MS: u64 = 550;
+const DEFAULT_POINTER_WAIT_MS: u64 = 220;
+const DEFAULT_KEY_WAIT_MS: u64 = 90;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Permissions {
@@ -129,6 +130,7 @@ pub struct DesktopSession {
     mode: DesktopMode,
     policy: Option<Policy>,
     cache: TargetCache,
+    ax_diff: crate::ax_diff::AxDiffEngine,
     fences: HashMap<i64, ActionFence>,
     next_fence: u64,
 }
@@ -159,6 +161,7 @@ impl DesktopSession {
             mode: config.mode,
             policy: config.policy,
             cache: TargetCache::new(),
+            ax_diff: crate::ax_diff::AxDiffEngine::new(),
             fences: HashMap::new(),
             next_fence: 0,
         }
@@ -175,7 +178,16 @@ impl DesktopSession {
         check_deadline(now_ms, args["deadline_ms"].as_u64())?;
         if matches!(
             name,
-            "click" | "drag" | "press_key" | "type_text" | "paste" | "scroll" | "run_steps"
+            "click"
+                | "drag"
+                | "press_key"
+                | "type_text"
+                | "paste"
+                | "scroll"
+                | "set_value"
+                | "select_text"
+                | "perform_secondary_action"
+                | "run_steps"
         ) && macos::escape_pressed()
         {
             self.gate.interrupt(InterruptReason::UserEscape);
@@ -195,6 +207,9 @@ impl DesktopSession {
             "type_text" => self.type_text(args),
             "paste" => self.paste(args),
             "scroll" => self.scroll(args),
+            "set_value" => self.set_value(args),
+            "select_text" => self.select_text(args),
+            "perform_secondary_action" => self.perform_secondary_action(args),
             "run_steps" => self.run_steps(args),
             "screen_annotate" => self.screen_annotate(args, now_ms),
             "stream_status" => self.stream_status(args),
@@ -359,9 +374,13 @@ impl DesktopSession {
         if args["include_screenshot"] != true {
             return Ok(done(message, json!({})));
         }
+        let default_wait = match action {
+            "press_key" | "type_text" | "paste" | "set_value" | "select_text" => DEFAULT_KEY_WAIT_MS,
+            _ => DEFAULT_POINTER_WAIT_MS,
+        };
         let wait_ms = match args["wait_for_change_ms"].as_u64() {
             Some(ms) => validate_wait_budget_ms(ms)?,
-            None => DEFAULT_WAIT_MS,
+            None => default_wait,
         };
         let fence = self.fences.remove(&app.pid);
         let mut structured = Map::new();
@@ -534,11 +553,18 @@ impl DesktopSession {
                 Err(why) => text.push(format!("(no screenshot: {why})")),
             }
         }
-        if args["include_ax"] == true
-            && let Some(ax_summary) = macos::on_demand_ax_summary(app.pid)
-        {
-            structured.insert("ax_summary".into(), ax_summary.clone().into());
-            text.push(ax_summary);
+        if args["include_ax"] == true || args["include_accessibility_tree"] == true {
+            let disable_diff = args["disable_diff"] == true || args["disableDiff"] == true;
+            let nodes: Vec<crate::ax_diff::AxNode> = macos::capture_ax_nodes(app.pid)
+                .into_iter()
+                .map(|(node, _)| node)
+                .collect();
+            let diff = self.ax_diff.update(app.pid, nodes, disable_diff);
+            structured.insert("ax_summary".into(), diff.text.clone().into());
+            structured.insert("ax_is_diff".into(), diff.is_diff.into());
+            structured.insert("ax_changed".into(), diff.changed.into());
+            structured.insert("ax_node_count".into(), diff.node_count.into());
+            text.push(diff.text);
         }
         content.insert(0, json!({"type": "text", "text": text.join("\n")}));
         Ok(json!({"content": content, "structuredContent": Value::Object(structured)}))
@@ -547,9 +573,6 @@ impl DesktopSession {
     fn click(&mut self, args: &Value) -> Result<Value, String> {
         macos::ready()?;
         let app = self.app(args)?;
-        let (Some(x), Some(y)) = (args["x"].as_f64(), args["y"].as_f64()) else {
-            return Err("click needs x and y coordinates, so nothing ran.".into());
-        };
         let button = match args["button"].as_str().unwrap_or("left") {
             "right" => Button::Right,
             "middle" => Button::Middle,
@@ -562,9 +585,73 @@ impl DesktopSession {
         let cached = self
             .resolve_live_window(&app, true, args)?
             .ok_or("window has no place on screen, so nothing ran.")?;
+        if let Some(idx) = args["element_index"].as_u64().and_then(|v| usize::try_from(v).ok()) {
+            self.record_fence(app.pid, cached);
+            let (msg, cursor) =
+                macos::click_ax_element(app.pid, &cached, idx, button, count, modifiers, duration)?;
+            return self.finish_action("click", msg, &app, cached, cursor, args);
+        }
+        let (Some(x), Some(y)) = (args["x"].as_f64(), args["y"].as_f64()) else {
+            return Err("click needs element_index or x and y coordinates, so nothing ran.".into());
+        };
         self.record_fence(app.pid, cached);
         let msg = macos::click_at_frame(app.pid, &cached, (x, y), button, count, modifiers, duration);
         self.finish_action("click", msg, &app, cached, Some((x, y)), args)
+    }
+
+    fn set_value(&mut self, args: &Value) -> Result<Value, String> {
+        macos::ready()?;
+        let app = self.app(args)?;
+        let index = args["element_index"]
+            .as_u64()
+            .and_then(|v| usize::try_from(v).ok())
+            .ok_or("set_value needs element_index, so nothing ran.")?;
+        let value = args["value"]
+            .as_str()
+            .ok_or("set_value needs value, so nothing ran.")?;
+        let cached = self
+            .resolve_live_window(&app, true, args)?
+            .ok_or("window has no place on screen, so nothing ran.")?;
+        self.record_fence(app.pid, cached);
+        let msg = macos::set_value_by_index(app.pid, index, value)?;
+        self.finish_action("set_value", msg, &app, cached, None, args)
+    }
+
+    fn select_text(&mut self, args: &Value) -> Result<Value, String> {
+        macos::ready()?;
+        let app = self.app(args)?;
+        let index = args["element_index"]
+            .as_u64()
+            .and_then(|v| usize::try_from(v).ok())
+            .ok_or("select_text needs element_index, so nothing ran.")?;
+        let text = args["text"]
+            .as_str()
+            .ok_or("select_text needs text, so nothing ran.")?;
+        let cached = self
+            .resolve_live_window(&app, true, args)?
+            .ok_or("window has no place on screen, so nothing ran.")?;
+        self.record_fence(app.pid, cached);
+        let msg = macos::select_text_by_index(app.pid, index, text)?;
+        self.finish_action("select_text", msg, &app, cached, None, args)
+    }
+
+    fn perform_secondary_action(&mut self, args: &Value) -> Result<Value, String> {
+        macos::ready()?;
+        let app = self.app(args)?;
+        let index = args["element_index"]
+            .as_u64()
+            .and_then(|v| usize::try_from(v).ok())
+            .ok_or("perform_secondary_action needs element_index, so nothing ran.")?;
+        let action = args["action"]
+            .as_str()
+            .filter(|a| !a.trim().is_empty())
+            .ok_or("perform_secondary_action needs action, so nothing ran.")?;
+        let cached = self
+            .resolve_live_window(&app, true, args)?
+            .ok_or("window has no place on screen, so nothing ran.")?;
+        self.record_fence(app.pid, cached);
+        let msg = macos::perform_secondary_action_by_index(app.pid, index, action)?;
+        self.finish_action("perform_secondary_action", msg, &app, cached, None, args)
     }
 
     fn drag(&mut self, args: &Value) -> Result<Value, String> {
@@ -1298,8 +1385,11 @@ fn tools() -> Value {
         tool("list_apps", "List running apps with windows on screen (or installed catalog with best_effort).", obj(json!({"best_effort": boolean}), &[])),
         tool("launch_app", "Launch an app by bundle_id, launch_path, or name.", obj(json!({"bundle_id": string, "launch_path": string, "name": string}), &[])),
         tool("list_windows", "List visible on-screen windows via CoreGraphics.", obj(json!({"pid": integer}), &[])),
-        tool("observe", "Capture a fresh 60fps ScreenCaptureKit JPEG frame and optional on-demand AX summary.", obj(json!({"pid": integer, "include_screenshot": boolean, "include_ax": boolean, "wait_for_change_ms": integer, "after_frame_seq": integer, "after_frame_hash": string}), &["pid"])),
-        tool("click", "Click screenshot coordinates with optional modifiers, hold duration, and fused fresh frame capture.", fused(json!({"pid": integer, "x": number, "y": number, "button": {"type": "string", "enum": ["left", "right", "middle"]}, "count": integer, "modifiers": modifiers, "duration_ms": number}), &["pid", "x", "y"])),
+        tool("observe", "Capture a fresh 60fps ScreenCaptureKit JPEG frame and optional stateful AX diff.", obj(json!({"pid": integer, "include_screenshot": boolean, "include_ax": boolean, "disable_diff": boolean, "wait_for_change_ms": integer, "after_frame_seq": integer, "after_frame_hash": string}), &["pid"])),
+        tool("click", "Click an AX element_index or screenshot coordinates with optional modifiers, hold duration, and fused fresh frame capture.", fused(json!({"pid": integer, "element_index": integer, "x": number, "y": number, "button": {"type": "string", "enum": ["left", "right", "middle"]}, "count": integer, "modifiers": modifiers, "duration_ms": number}), &["pid"])),
+        tool("set_value", "Replace the value of an indexed editable AX element directly.", fused(json!({"pid": integer, "element_index": integer, "value": string}), &["pid", "element_index", "value"])),
+        tool("select_text", "Select text within an indexed AX element.", fused(json!({"pid": integer, "element_index": integer, "text": string}), &["pid", "element_index", "text"])),
+        tool("perform_secondary_action", "Invoke a named accessibility action on an indexed AX element.", fused(json!({"pid": integer, "element_index": integer, "action": string}), &["pid", "element_index", "action"])),
         tool("drag", "Drag between two screenshot coordinates with fused fresh frame capture.", fused(json!({"pid": integer, "from_x": number, "from_y": number, "to_x": number, "to_y": number}), &["pid", "from_x", "from_y", "to_x", "to_y"])),
         tool("press_key", "Press a key chord with optional hold duration and fused fresh frame capture.", fused(json!({"pid": integer, "key": string, "modifiers": modifiers, "duration_ms": number}), &["pid", "key"])),
         tool("type_text", "Type text into the focused window with fused fresh frame capture.", fused(json!({"pid": integer, "text": string}), &["pid", "text"])),

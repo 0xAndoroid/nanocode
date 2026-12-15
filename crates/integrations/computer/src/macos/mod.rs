@@ -273,21 +273,32 @@ pub(crate) fn clipboard_write_text(text: &str) -> Result<(), String> {
 }
 
 pub(crate) fn paste(pid: i64, text: &str) -> Result<String, String> {
+    let saved = clipboard_read().ok();
     clipboard_write_text(text)?;
     let chord = Chord::parse("cmd+v")?;
-    press_key(pid, &chord, None)?;
+    let pressed = press_key(pid, &chord, None);
+    if let Some(previous) = saved {
+        thread::sleep(Duration::from_millis(35));
+        let _ = clipboard_write_text(&previous);
+    }
+    pressed?;
     Ok("Pasted text.".into())
 }
 
-pub(crate) fn on_demand_ax_summary(pid: i64) -> Option<String> {
-    let app = Element::application(pid as i32)?;
-    let win = ["AXFocusedWindow", "AXMainWindow"]
+pub(crate) fn capture_ax_nodes(pid: i64) -> Vec<(crate::ax_diff::AxNode, Element)> {
+    let Some(app) = Element::application(pid as i32) else {
+        return Vec::new();
+    };
+    let Some(win) = ["AXFocusedWindow", "AXMainWindow"]
         .into_iter()
-        .find_map(|attr| app.element(attr).filter(Element::is_window))?;
-    let mut lines = Vec::new();
+        .find_map(|attr| app.element(attr).filter(Element::is_window))
+    else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
     let mut stack = vec![(win, 0usize)];
     while let Some((el, depth)) = stack.pop() {
-        if lines.len() >= MAX_AX_SUMMARY_NODES {
+        if out.len() >= MAX_AX_SUMMARY_NODES {
             break;
         }
         let role = el.text("AXRole").unwrap_or_default();
@@ -296,23 +307,118 @@ pub(crate) fn on_demand_ax_summary(pid: i64) -> Option<String> {
             .or_else(|| el.text("AXDescription"))
             .unwrap_or_default();
         let value = el.text("AXValue").unwrap_or_default();
-        if !title.is_empty() || !value.is_empty() {
-            let indent = "  ".repeat(depth.min(6));
-            let short_role = role.strip_prefix("AX").unwrap_or(&role);
-            let frame_s = el
-                .frame()
-                .map(|(x, y, w, h)| format!(" @({:.0},{:.0} {:.0}x{:.0})", x, y, w, h))
-                .unwrap_or_default();
-            lines.push(format!("{indent}[{short_role}] {title} {value}{frame_s}").trim_end().to_owned());
-        }
+        let actions = el.actions();
+        let frame = el.frame();
         if depth < 6 {
             let children = el.elements("AXChildren", 64);
             for child in children.into_iter().rev() {
                 stack.push((child, depth + 1));
             }
         }
+        if !title.is_empty() || !value.is_empty() || !actions.is_empty() {
+            let index = out.len();
+            out.push((
+                crate::ax_diff::AxNode {
+                    index,
+                    role,
+                    title,
+                    value,
+                    actions,
+                    frame,
+                },
+                el,
+            ));
+        }
     }
-    (!lines.is_empty()).then(|| lines.join("\n"))
+    out
+}
+
+pub(crate) fn set_value_by_index(pid: i64, index: usize, value: &str) -> Result<String, String> {
+    let nodes = capture_ax_nodes(pid);
+    let (_, el) = nodes
+        .into_iter()
+        .nth(index)
+        .ok_or_else(|| format!("AX element_index {index} out of range, so nothing ran."))?;
+    el.set_string_attribute("AXValue", value)
+        .map_err(|err| format!("AX set_value failed (AXError {err})"))?;
+    Ok(format!("Set value on element {index}."))
+}
+
+pub(crate) fn select_text_by_index(pid: i64, index: usize, text: &str) -> Result<String, String> {
+    let nodes = capture_ax_nodes(pid);
+    let (_, el) = nodes
+        .into_iter()
+        .nth(index)
+        .ok_or_else(|| format!("AX element_index {index} out of range, so nothing ran."))?;
+    el.set_string_attribute("AXSelectedText", text)
+        .map_err(|err| format!("AX select_text failed (AXError {err})"))?;
+    Ok(format!("Selected text on element {index}."))
+}
+
+pub(crate) fn perform_secondary_action_by_index(
+    pid: i64,
+    index: usize,
+    action: &str,
+) -> Result<String, String> {
+    let nodes = capture_ax_nodes(pid);
+    let (node, el) = nodes
+        .into_iter()
+        .nth(index)
+        .ok_or_else(|| format!("AX element_index {index} out of range, so nothing ran."))?;
+    let wanted = action.trim();
+    let resolved = node
+        .actions
+        .iter()
+        .find(|candidate| {
+            candidate.eq_ignore_ascii_case(wanted)
+                || candidate
+                    .strip_prefix("AX")
+                    .is_some_and(|short| short.eq_ignore_ascii_case(wanted))
+        })
+        .map(String::as_str)
+        .unwrap_or(wanted);
+    el.perform_action(resolved)
+        .map_err(|err| format!("AX perform_action({resolved}) failed (AXError {err})"))?;
+    Ok(format!("Performed {resolved} on element {index}."))
+}
+
+pub(crate) fn click_ax_element(
+    pid: i64,
+    cached: &CachedWindow,
+    index: usize,
+    button: Button,
+    count: u32,
+    modifiers: Modifiers,
+    duration: Option<Duration>,
+) -> Result<(String, Option<(f64, f64)>), String> {
+    let nodes = capture_ax_nodes(pid);
+    let (node, el) = nodes
+        .into_iter()
+        .nth(index)
+        .ok_or_else(|| format!("AX element_index {index} out of range, so nothing ran."))?;
+    let center = node.frame.map(|(x, y, w, h)| {
+        (
+            (x - cached.frame.0 + w / 2.0).max(0.0),
+            (y - cached.frame.1 + h / 2.0).max(0.0),
+        )
+    });
+    if button == Button::Left
+        && count == 1
+        && !modifiers.command
+        && !modifiers.control
+        && !modifiers.alt
+        && !modifiers.shift
+        && duration.is_none()
+        && node.actions.iter().any(|a| a == "AXPress")
+        && el.perform_action("AXPress").is_ok()
+    {
+        return Ok((format!("Pressed element {index}."), center));
+    }
+    let at = center.ok_or_else(|| {
+        format!("AX element_index {index} has no frame on screen, so nothing ran.")
+    })?;
+    let msg = click_at_frame(pid, cached, at, button, count, modifiers, duration);
+    Ok((msg, Some(at)))
 }
 
 fn app_bundle(path: &str) -> Option<&str> {

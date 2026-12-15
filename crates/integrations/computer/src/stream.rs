@@ -1285,6 +1285,9 @@ pub fn step_line(action: &str, app_name: &str, args: &serde_json::Value) -> Stri
             }
         }
         "scroll" => format!("Scrolled {target}"),
+        "set_value" => format!("Updated field value in {target}"),
+        "select_text" => format!("Selected text in {target}"),
+        "perform_secondary_action" => format!("Performed secondary action in {target}"),
         "run_steps" => format!("Ran step batch in {target}"),
         "screen_annotate" => "Updated on-screen overlay".into(),
         "interrupt" => "Interrupted desktop control".into(),

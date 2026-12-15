@@ -1,7 +1,7 @@
 use crate::{
     session::{
-        AdmitOutcome, HandoffAdmission, HandoffChannel, HandoffMode, ImageDetailMode,
-        sideband_context_events,
+        AdmitOutcome, CONTEXT_APPEND_MAX_BYTES, HandoffAdmission, HandoffChannel, HandoffMode,
+        ImageDetailMode, sideband_context_events,
     },
     stream::{ControlGate, InterruptReason, SteerEvent, SteerQueue, sim},
 };
@@ -39,6 +39,151 @@ impl TransportMode {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RealtimeProtocolMode {
+    #[default]
+    FramelessBidi,
+    RealtimeV2,
+}
+
+impl RealtimeProtocolMode {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::FramelessBidi => "frameless_bidi",
+            Self::RealtimeV2 => "realtime_v2",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BemPhase {
+    Analysis,
+    Commentary,
+    Final,
+}
+
+impl BemPhase {
+    #[must_use]
+    pub const fn channel(self) -> Option<HandoffChannel> {
+        match self {
+            Self::Analysis => None,
+            Self::Commentary => Some(HandoffChannel::Commentary),
+            Self::Final => Some(HandoffChannel::Speakable),
+        }
+    }
+}
+
+const BEM_TAGS: [(&str, BemPhase); 3] = [
+    ("[ANALYSIS]", BemPhase::Analysis),
+    ("[COMMENTARY]", BemPhase::Commentary),
+    ("[FINAL]", BemPhase::Final),
+];
+
+#[derive(Clone, Debug, Default)]
+pub struct BemChannelParser {
+    phase: Option<BemPhase>,
+    pending: String,
+}
+
+impl BemChannelParser {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    #[must_use]
+    pub const fn current_phase(&self) -> Option<BemPhase> {
+        self.phase
+    }
+
+    pub fn push_delta(&mut self, delta: &str) -> Vec<(BemPhase, String)> {
+        self.pending.push_str(delta);
+        self.drain_ready(false)
+    }
+
+    pub fn finish(&mut self) -> Vec<(BemPhase, String)> {
+        self.drain_ready(true)
+    }
+
+    fn drain_ready(&mut self, flush: bool) -> Vec<(BemPhase, String)> {
+        let mut out = Vec::new();
+        loop {
+            if self.pending.is_empty() {
+                break;
+            }
+            if let Some(bracket_pos) = self.pending.find('[') {
+                if bracket_pos > 0 {
+                    let prefix = self.pending[..bracket_pos].to_owned();
+                    self.pending.drain(..bracket_pos);
+                    let phase = self.phase.unwrap_or(BemPhase::Commentary);
+                    if !prefix.is_empty() {
+                        out.push((phase, prefix));
+                    }
+                    continue;
+                }
+                let mut matched = None;
+                let mut partial = false;
+                for (tag, phase) in BEM_TAGS {
+                    if self.pending.starts_with(tag) {
+                        matched = Some((tag.len(), phase));
+                        break;
+                    }
+                    if tag.starts_with(self.pending.as_str()) {
+                        partial = true;
+                    }
+                }
+                if let Some((tag_len, next_phase)) = matched {
+                    self.pending.drain(..tag_len);
+                    let trimmed = self.pending.trim_start_matches([' ', '\t']).len();
+                    let ws = self.pending.len() - trimmed;
+                    if ws > 0 {
+                        self.pending.drain(..ws);
+                    }
+                    self.phase = Some(next_phase);
+                    continue;
+                }
+                if partial && !flush {
+                    break;
+                }
+                let ch_len = self.pending.chars().next().map_or(1, char::len_utf8);
+                let head = self.pending[..ch_len].to_owned();
+                self.pending.drain(..ch_len);
+                let phase = self.phase.unwrap_or(BemPhase::Commentary);
+                out.push((phase, head));
+                continue;
+            }
+            let text = std::mem::take(&mut self.pending);
+            let phase = self.phase.unwrap_or(BemPhase::Commentary);
+            if !text.is_empty() {
+                out.push((phase, text));
+            }
+            break;
+        }
+        out
+    }
+}
+
+fn chunk_utf8_bytes(text: &str, max_bytes: usize) -> Vec<String> {
+    if text.is_empty() {
+        return Vec::new();
+    }
+    let limit = max_bytes.max(16);
+    let mut chunks = Vec::new();
+    let mut current = String::new();
+    for ch in text.chars() {
+        let len = ch.len_utf8();
+        if !current.is_empty() && current.len() + len > limit {
+            chunks.push(std::mem::take(&mut current));
+        }
+        current.push(ch);
+    }
+    if !current.is_empty() {
+        chunks.push(current);
+    }
+    chunks
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VoiceConfig {
     pub enabled: bool,
@@ -47,6 +192,8 @@ pub struct VoiceConfig {
     pub sample_rate_hz: u32,
     pub barge_in_interrupt: bool,
     pub audio_consent: bool,
+    pub protocol: RealtimeProtocolMode,
+    pub ack_filler: bool,
 }
 
 impl Default for VoiceConfig {
@@ -65,6 +212,8 @@ impl VoiceConfig {
             sample_rate_hz: REALTIME_SAMPLE_RATE_HZ,
             barge_in_interrupt: true,
             audio_consent: false,
+            protocol: RealtimeProtocolMode::RealtimeV2,
+            ack_filler: true,
         }
     }
 
@@ -73,6 +222,17 @@ impl VoiceConfig {
         Self {
             enabled: true,
             audio_consent,
+            ..Self::headless()
+        }
+    }
+
+    #[must_use]
+    pub fn frameless_bidi(audio_consent: bool) -> Self {
+        Self {
+            enabled: true,
+            audio_consent,
+            protocol: RealtimeProtocolMode::FramelessBidi,
+            ack_filler: true,
             ..Self::headless()
         }
     }
@@ -206,6 +366,83 @@ impl VoicePipe {
         }))
     }
 
+    #[must_use]
+    pub fn session_update_frameless(&self, initial_items: &[Value]) -> Option<Value> {
+        let cfg = self.state.read(|state| state.config.clone());
+        if !cfg.enabled && !sim::mutated(sim::Mutation::CoupleVoiceToHeadless) {
+            return None;
+        }
+        Some(json!({
+            "type": "session.update",
+            "session": {
+                "type": "realtime",
+                "protocol": RealtimeProtocolMode::FramelessBidi.as_str(),
+                "model": cfg.realtime_model,
+                "voice": cfg.voice,
+                "input_audio_format": "pcm16",
+                "output_audio_format": "pcm16",
+                "turn_detection": {
+                    "type": "semantic_vad",
+                    "eagerness": "high",
+                    "interrupt_response": cfg.barge_in_interrupt,
+                },
+                "delegation": {
+                    "type": "client",
+                    "ack_filler": cfg.ack_filler,
+                },
+                "initial_items": initial_items,
+            },
+        }))
+    }
+
+    #[must_use]
+    pub fn delegation_context_append_events(
+        &self,
+        delegation_id: &str,
+        channel: HandoffChannel,
+        text: &str,
+    ) -> Vec<Value> {
+        let chunks = chunk_utf8_bytes(text, CONTEXT_APPEND_MAX_BYTES);
+        let events: Vec<Value> = chunks
+            .into_iter()
+            .map(|chunk| {
+                json!({
+                    "type": "delegation.context.append",
+                    "delegation_id": delegation_id,
+                    "channel": channel.as_str(),
+                    "text": chunk,
+                })
+            })
+            .collect();
+        let count = events.len() as u64;
+        self.state
+            .update(|state| state.stats.backpipe_messages += count);
+        events
+    }
+
+    #[must_use]
+    pub fn session_context_append_events(
+        &self,
+        channel: HandoffChannel,
+        text: &str,
+    ) -> Vec<Value> {
+        let chunks = chunk_utf8_bytes(text, CONTEXT_APPEND_MAX_BYTES);
+        let events: Vec<Value> = chunks
+            .into_iter()
+            .map(|chunk| {
+                json!({
+                    "type": "session.context.append",
+                    "channel": channel.as_str(),
+                    "text": chunk,
+                })
+            })
+            .collect();
+        let count = events.len() as u64;
+        self.state
+            .update(|state| state.stats.backpipe_messages += count);
+        events
+    }
+
     pub fn encode_audio_append(&self, pcm16: &[u8]) -> Result<Option<Value>, String> {
         let cfg = self.state.read(|state| state.config.clone());
         if !cfg.enabled {
@@ -254,21 +491,35 @@ impl VoicePipe {
         text: &str,
     ) -> Vec<Value> {
         let mut events = sideband_context_events(handoff_id, channel, text);
-        let enabled = self.enabled();
-        if enabled {
-            events.push(json!({
-                "type": "conversation.item.create",
-                "item": {
-                    "type": "message",
-                    "role": "user",
-                    "content": [{
-                        "type": "input_text",
-                        "text": format!("[{}] {}", channel.as_str(), text),
-                    }],
-                },
-            }));
-            if channel == HandoffChannel::Speakable {
-                events.push(json!({"type": "response.create"}));
+        let cfg = self.state.read(|state| state.config.clone());
+        if cfg.enabled {
+            match cfg.protocol {
+                RealtimeProtocolMode::FramelessBidi => {
+                    for chunk in chunk_utf8_bytes(text, CONTEXT_APPEND_MAX_BYTES) {
+                        events.push(json!({
+                            "type": "delegation.context.append",
+                            "delegation_id": handoff_id,
+                            "channel": channel.as_str(),
+                            "text": chunk,
+                        }));
+                    }
+                }
+                RealtimeProtocolMode::RealtimeV2 => {
+                    events.push(json!({
+                        "type": "conversation.item.create",
+                        "item": {
+                            "type": "message",
+                            "role": "user",
+                            "content": [{
+                                "type": "input_text",
+                                "text": format!("[{}] {}", channel.as_str(), text),
+                            }],
+                        },
+                    }));
+                    if channel == HandoffChannel::Speakable {
+                        events.push(json!({"type": "response.create"}));
+                    }
+                }
             }
         }
         let count = events.len() as u64;
@@ -295,6 +546,42 @@ impl VoicePipe {
                     return VoiceAction::BargeInInterrupt {
                         reason: InterruptReason::UserVoiceBargeIn,
                         cancel_response: json!({"type": "response.cancel"}),
+                    };
+                }
+                VoiceAction::Ignored
+            }
+            "delegation.created" => {
+                let prompt = event["prompt"]
+                    .as_str()
+                    .or_else(|| event["text"].as_str())
+                    .or_else(|| event["delegation"]["prompt"].as_str())
+                    .unwrap_or_default()
+                    .trim();
+                if prompt.is_empty() {
+                    return VoiceAction::Ignored;
+                }
+                let seq = self.state.update(|state| {
+                    state.next_delegation_seq += 1;
+                    state.next_delegation_seq
+                });
+                let handoff_id = event["delegation_id"]
+                    .as_str()
+                    .or_else(|| event["id"].as_str())
+                    .or_else(|| event["handoff_id"].as_str())
+                    .or_else(|| event["delegation"]["id"].as_str())
+                    .filter(|id| !id.trim().is_empty())
+                    .map_or_else(|| format!("voice-delegation-{seq}"), str::to_owned);
+                if let AdmitOutcome::Accepted {
+                    handoff_id, mode, ..
+                } = admission.admit(&handoff_id, gate)
+                {
+                    steers.push(SteerEvent::Text(prompt.to_owned()), gate);
+                    self.state
+                        .update(|state| state.stats.delegations_admitted += 1);
+                    return VoiceAction::Delegate {
+                        handoff_id,
+                        mode,
+                        prompt: prompt.to_owned(),
                     };
                 }
                 VoiceAction::Ignored
@@ -353,12 +640,23 @@ impl VoicePipe {
                 role: "assistant".into(),
                 delta: event["delta"].as_str().unwrap_or_default().to_owned(),
             },
-            "response.audio_transcript.done" => VoiceAction::TranscriptDone {
-                role: "assistant".into(),
-                text: event["transcript"].as_str().unwrap_or_default().to_owned(),
-            },
-            "conversation.item.input_audio_transcription.completed" => {
-                let text = event["transcript"].as_str().unwrap_or_default().to_owned();
+            "response.audio_transcript.done" | "output_transcript.added" => {
+                let text = event["transcript"]
+                    .as_str()
+                    .or_else(|| event["text"].as_str())
+                    .unwrap_or_default()
+                    .to_owned();
+                VoiceAction::TranscriptDone {
+                    role: "assistant".into(),
+                    text,
+                }
+            }
+            "conversation.item.input_audio_transcription.completed" | "input_transcript.added" => {
+                let text = event["transcript"]
+                    .as_str()
+                    .or_else(|| event["text"].as_str())
+                    .unwrap_or_default()
+                    .to_owned();
                 if let Some(prompt) = parse_realtime_delegation(&text) {
                     let seq = self.state.update(|state| {
                         state.next_delegation_seq += 1;
@@ -384,8 +682,12 @@ impl VoicePipe {
                     text,
                 }
             }
-            "response.audio.delta" => VoiceAction::AudioDelta {
-                base64_pcm: event["delta"].as_str().unwrap_or_default().to_owned(),
+            "response.audio.delta" | "output_audio.delta" => VoiceAction::AudioDelta {
+                base64_pcm: event["delta"]
+                    .as_str()
+                    .or_else(|| event["audio"].as_str())
+                    .unwrap_or_default()
+                    .to_owned(),
                 sample_rate_hz: self.state.read(|state| state.config.sample_rate_hz),
                 num_channels: 1,
             },
@@ -456,5 +758,63 @@ impl PersistentWsPool {
     #[must_use]
     pub fn stats(&self) -> WsPoolStats {
         self.state.read(|state| *state)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bem_channel_parser_handles_split_prefix_chunks() {
+        let mut parser = BemChannelParser::new();
+        assert!(parser.push_delta("[COM").is_empty());
+        let first = parser.push_delta("MENTARY] clicking submit [FI");
+        assert_eq!(
+            first,
+            vec![(BemPhase::Commentary, "clicking submit ".to_owned())]
+        );
+        let second = parser.push_delta("NAL] Done shipping!");
+        assert_eq!(second, vec![(BemPhase::Final, "Done shipping!".to_owned())]);
+        assert!(parser.finish().is_empty());
+        assert_eq!(parser.current_phase(), Some(BemPhase::Final));
+    }
+
+    #[test]
+    fn frameless_bidi_session_update_and_delegation_work() {
+        let headless = VoicePipe::headless();
+        assert!(headless.session_update_frameless(&[]).is_none());
+
+        let voice = VoicePipe::new(VoiceConfig::realtime(true));
+        let update = voice
+            .session_update_frameless(&[json!({"role": "system", "text": "brief"})])
+            .expect("realtime update");
+        assert_eq!(update["session"]["delegation"]["type"], "client");
+        assert_eq!(update["session"]["delegation"]["ack_filler"], true);
+
+        let gate = ControlGate::new();
+        let steers = SteerQueue::new();
+        let admission = HandoffAdmission::new();
+        let action = voice.on_server_event(
+            &json!({"type": "delegation.created", "id": "del-42", "prompt": "click ship"}),
+            &gate,
+            &steers,
+            &admission,
+        );
+        assert_eq!(
+            action,
+            VoiceAction::Delegate {
+                handoff_id: "del-42".to_owned(),
+                mode: HandoffMode::Start,
+                prompt: "click ship".to_owned(),
+            }
+        );
+
+        let big = "a".repeat(1200);
+        let events = voice.delegation_context_append_events("del-42", HandoffChannel::Commentary, &big);
+        assert_eq!(events.len(), 3);
+        assert_eq!(events[0]["type"], "delegation.context.append");
+        assert_eq!(events[0]["delegation_id"], "del-42");
+        assert_eq!(events[0]["channel"], "commentary");
     }
 }

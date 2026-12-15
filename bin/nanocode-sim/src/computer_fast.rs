@@ -15,7 +15,8 @@ use nanocode_computer::{
         evaluate_freshness, hash_bytes, run_batch, sim as stream_sim, step_line,
         validate_hold_duration_ms, validate_wait_budget_ms,
     },
-    voice::{PersistentWsPool, VoiceAction, VoiceConfig, VoicePipe},
+    ax_diff::{AxDiffEngine, AxNode},
+    voice::{BemChannelParser, BemPhase, PersistentWsPool, VoiceAction, VoiceConfig, VoicePipe},
 };
 
 use crate::rng::{FNV_OFFSET, Rng, fnv};
@@ -967,7 +968,69 @@ fn run_voice_and_ws_phase(rng: &mut Rng, digest: &mut u64) -> Result<(), String>
     if backpipe.len() < 3 {
         return Err("voice speakable backpipe did not emit delegation + conversation + response.create".into());
     }
+    let frameless = VoicePipe::new(VoiceConfig::frameless_bidi(true));
+    let Some(fu) = frameless.session_update_frameless(&[]) else {
+        return Err("frameless_bidi session_update_frameless returned None".into());
+    };
+    if fu["session"]["delegation"]["type"] != "client" {
+        return Err("frameless_bidi session update missing client delegation".into());
+    }
+    let gate2 = ControlGate::new();
+    let steers2 = SteerQueue::new();
+    let admission2 = HandoffAdmission::new();
+    let del_ev = serde_json::json!({"type": "delegation.created", "id": "fd-1", "prompt": "ship it"});
+    match frameless.on_server_event(&del_ev, &gate2, &steers2, &admission2) {
+        VoiceAction::Delegate { handoff_id, .. } if handoff_id == "fd-1" => {}
+        other => return Err(format!("frameless delegation.created failed: {other:?}")),
+    }
+    let chunks = frameless.delegation_context_append_events("fd-1", HandoffChannel::Commentary, &"x".repeat(1100));
+    if chunks.len() != 3 || chunks[0]["type"] != "delegation.context.append" {
+        return Err("frameless delegation_context_append_events did not chunk at 500 bytes".into());
+    }
+    let mut bem = BemChannelParser::new();
+    if !bem.push_delta("[COM").is_empty() {
+        return Err("BEM parser flushed partial prefix early".into());
+    }
+    let c1 = bem.push_delta("MENTARY] working [FI");
+    let c2 = bem.push_delta("NAL] shipped");
+    if c1 != vec![(BemPhase::Commentary, "working ".to_owned())]
+        || c2 != vec![(BemPhase::Final, "shipped".to_owned())]
+    {
+        return Err(format!("BEM parser produced wrong phases: {c1:?} {c2:?}"));
+    }
+    let mut ax = AxDiffEngine::new();
+    let n0 = AxNode {
+        index: 0,
+        role: "AXButton".into(),
+        title: "Ship".into(),
+        value: String::new(),
+        actions: vec!["AXPress".into()],
+        frame: Some((10.0, 20.0, 80.0, 30.0)),
+    };
+    let n1 = AxNode {
+        index: 1,
+        role: "AXTextField".into(),
+        title: "Title".into(),
+        value: "Draft".into(),
+        actions: vec![],
+        frame: Some((10.0, 60.0, 200.0, 24.0)),
+    };
+    let first = ax.update(99, vec![n0.clone(), n1.clone()], false);
+    let same = ax.update(99, vec![n0.clone(), n1], false);
+    let n1_mod = AxNode {
+        index: 1,
+        role: "AXTextField".into(),
+        title: "Title".into(),
+        value: "Live".into(),
+        actions: vec![],
+        frame: Some((10.0, 60.0, 200.0, 24.0)),
+    };
+    let diff = ax.update(99, vec![n0, n1_mod], false);
+    if first.is_diff || !same.is_diff || same.changed || !diff.is_diff || diff.modified != 1 {
+        return Err(format!("AXDiffEngine invariant failed: {first:?} {same:?} {diff:?}"));
+    }
     *digest = fnv(*digest, &ws_stats.turns_reused.to_le_bytes());
     *digest = fnv(*digest, &voice.stats().barge_ins.to_le_bytes());
+    *digest = fnv(*digest, &(diff.modified as u64).to_le_bytes());
     Ok(())
 }

@@ -10,6 +10,7 @@ use crate::{
 };
 
 mod command;
+mod repl;
 mod run;
 
 fn home() -> Result<PathBuf> {

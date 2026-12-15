@@ -1,5 +1,6 @@
 #![cfg(not(target_family = "wasm"))]
 
+pub mod ax_diff;
 mod backend;
 #[cfg(target_os = "macos")]
 pub mod bundle;
