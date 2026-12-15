@@ -785,7 +785,7 @@ impl CodeOnlyUpgrade {
             notice: if tools_disabled {
                 "Harness recovery notice: the interrupted summary request was reissued with the current tool catalog. Produce the requested text-only summary."
             } else {
-                "Harness recovery notice: this operation was upgraded to Code Mode. The preceding direct-tool model request was retired with outcome unknown; provider-side effects may already have occurred. Do not automatically repeat them. Reconcile effects before continuing through exec and wait."
+                "Harness recovery notice: this operation was upgraded to Code Mode. The preceding direct-tool model request was retired with outcome unknown; provider-side effects may already have occurred. Do not automatically repeat them. Reconcile effects before continuing through python."
             }.into(),
         }
     }
@@ -2199,15 +2199,10 @@ impl State {
                 .as_ref()
                 .is_some_and(|nested| nested(name))
         {
-            let call = if name.contains('-') || name.starts_with(|c: char| c.is_ascii_digit()) {
-                format!("use the `tools` entry listed as {name} in `ALL_TOOLS`")
-            } else {
-                format!("`await tools.{name}(...)`")
-            };
             ContentBlock::tool_result_content(
                 id,
                 ToolResultContent::Text(format!(
-                    "{name} is not a top-level tool; no handler was invoked. Only exec and wait are top-level. Call {name} from JavaScript inside exec through the global tools object: {call}."
+                    "{name} is not a top-level tool; no handler was invoked. Use the `python` tool. Inspect `tools.list()` and call `tools.call({name:?}, ...)` from Python."
                 )),
                 true,
             )

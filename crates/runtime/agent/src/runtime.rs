@@ -97,6 +97,7 @@ pub struct RuntimeBuilder<B, D> {
 
 #[derive(Clone, Default)]
 struct Assembly {
+    explicit_backends: bool,
     backends: Vec<Arc<dyn RuntimeBackend>>,
     #[cfg(feature = "full")]
     child_host: Option<Arc<dyn crate::ChildHost>>,
@@ -150,14 +151,14 @@ impl Gated {
         if crate::gate_log::sim::mutated(crate::gate_log::sim::Mutation::FencedLogReused) {
             return Ok(());
         }
-        let reopened = self
-            .facts
-            .reopen(session_id)
-            .await
-            .map_err(|error| NanocodeError::Backend {
-                backend: "gate log",
-                source: Arc::new(error),
-            })?;
+        let reopened =
+            self.facts
+                .reopen(session_id)
+                .await
+                .map_err(|error| NanocodeError::Backend {
+                    backend: "gate log",
+                    source: Arc::new(error),
+                })?;
         if reopened {
             self.turns.remove_if(session_id, |_| true);
         }
@@ -368,6 +369,12 @@ impl<B, D: RuntimeDefaults> RuntimeBuilder<B, D> {
         self
     }
 
+    #[must_use]
+    pub const fn without_default_backends(mut self) -> Self {
+        self.data.explicit_backends = true;
+        self
+    }
+
     pub fn build(mut self) -> Result<Runtime<D>> {
         let harnesses = self
             .data
@@ -385,7 +392,9 @@ impl<B, D: RuntimeDefaults> RuntimeBuilder<B, D> {
             .iter()
             .map(|backend| backend.id())
             .collect::<Vec<_>>();
-        self.data.backends.extend(D::default_backends(&existing));
+        if !self.data.explicit_backends {
+            self.data.backends.extend(D::default_backends(&existing));
+        }
         if self.data.durability.is_none() {
             match D::default_gates() {
                 Some(Ok(facts)) => self = self.gates(facts),
@@ -944,12 +953,10 @@ impl nanocode_agent_core::backend::SessionDurability for Durability {
             match durable.record().await {
                 Ok(record) => Ok(record.and_then(|r| r.title)),
                 Err(crate::durability::Error::DriverStopped) => {
-                    let summary = crate::durability::StateStore::read_summary(
-                        &mut store,
-                        &state_id,
-                    )
-                    .await
-                    .map_err(crate::durability::agent_store_error)?;
+                    let summary =
+                        crate::durability::StateStore::read_summary(&mut store, &state_id)
+                            .await
+                            .map_err(crate::durability::agent_store_error)?;
                     Ok(summary.and_then(|s| s.title))
                 }
                 Err(error) => Err(crate::durability::agent_error(error)),
@@ -989,12 +996,10 @@ impl nanocode_agent_core::backend::SessionDurability for Durability {
             {
                 Ok(receipt) => Ok(receipt.record.and_then(|record| record.title)),
                 Err(crate::durability::Error::DriverStopped) => {
-                    let Some(mut summary) = crate::durability::StateStore::read_summary(
-                        &mut store,
-                        &state_id,
-                    )
-                    .await
-                    .map_err(crate::durability::agent_store_error)?
+                    let Some(mut summary) =
+                        crate::durability::StateStore::read_summary(&mut store, &state_id)
+                            .await
+                            .map_err(crate::durability::agent_store_error)?
                     else {
                         return Err(crate::durability::agent_error(
                             crate::durability::Error::InvalidState(format!(
@@ -1014,7 +1019,9 @@ impl nanocode_agent_core::backend::SessionDurability for Durability {
                             })?;
                         let now = nanocode_platform::unix_millis().max(summary.updated_at_ms);
                         if let Some(record) = value.as_object_mut().filter(|_| {
-                            !crate::gate_log::sim::mutated(crate::gate_log::sim::Mutation::TitleValueStale)
+                            !crate::gate_log::sim::mutated(
+                                crate::gate_log::sim::Mutation::TitleValueStale,
+                            )
                         }) {
                             record.insert("title".to_owned(), text.clone().into());
                             record.insert("updated_at_ms".to_owned(), now.into());
@@ -1097,8 +1104,8 @@ impl nanocode_agent_core::backend::SessionDurability for Durability {
             if generated && summary.title.is_some() {
                 return Ok(summary.title);
             }
-            let mut value: serde_json::Value = serde_json::from_str(&summary.value)
-                .map_err(|error| {
+            let mut value: serde_json::Value =
+                serde_json::from_str(&summary.value).map_err(|error| {
                     crate::durability::agent_error(crate::durability::Error::InvalidState(
                         error.to_string(),
                     ))
@@ -1289,10 +1296,7 @@ fn persistent_recipe(
                 spec.durable_state =
                     Some(store.prepare_session(record).await.map_err(catalog_error)?);
             }
-            let durable = spec
-                .durable_state
-                .as_ref()
-                .map(Durability::new);
+            let durable = spec.durable_state.as_ref().map(Durability::new);
             if let (Some(gated), Some(state)) = (&gated, &spec.durable_state) {
                 gated.bind(state.state_id(), &spec.model.family())?;
             }
@@ -1438,8 +1442,7 @@ impl AgentRuntime {
     pub async fn resume(&self, checkpoint: SessionCheckpoint) -> AgentResult {
         checkpoint.validate()?;
         let _opening = match &self.inner.durability {
-            Some(_) => match self.claim_session(checkpoint.session_id()).await?
-            {
+            Some(_) => match self.claim_session(checkpoint.session_id()).await? {
                 Opened::Live(agent) => return Ok(attached(agent)),
                 Opened::Vacant(opening) => Some(opening),
             },
@@ -1632,8 +1635,7 @@ impl AgentRuntime {
         resumable: crate::durability::ResumableSession,
     ) -> AgentResult {
         let configured = self.configured_store(store)?;
-        let opening = match self.claim_session(&resumable.record.session_id).await?
-        {
+        let opening = match self.claim_session(&resumable.record.session_id).await? {
             Opened::Live(agent) => return Ok(attached(agent)),
             Opened::Vacant(opening) => opening,
         };
@@ -1686,7 +1688,9 @@ impl AgentRuntime {
         mut stored: crate::durability::StoredSession,
     ) -> AgentResult {
         let configured = self.configured_store(store)?;
-        let opening = match self.claim_session(&stored.summary.record.session_id).await?
+        let opening = match self
+            .claim_session(&stored.summary.record.session_id)
+            .await?
         {
             Opened::Live(agent) => return Ok(attached(agent)),
             Opened::Vacant(opening) => opening,
@@ -2600,7 +2604,7 @@ impl HostServices for GatedServices {
         #[cfg(not(target_family = "wasm"))]
         let tools = match self.gated.facts.cell_journals() {
             Some(cells) if tools.cell_journals().is_none() && !tools.has_code_mode_host() => tools
-                .with_cell_journals(nanocode_tool_host::code_mode::CellJournals::with_sink(
+                .with_legacy_cell_recovery(nanocode_tool_host::code_mode::CellJournals::with_sink(
                     cells,
                 )),
             _ => tools,

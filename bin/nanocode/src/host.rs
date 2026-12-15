@@ -1052,18 +1052,9 @@ impl Host {
         thinking: Thinking,
     ) -> Result<Self> {
         let hedging = std::sync::Arc::new(nanocode::hedge::Hedging::new(config.hedge));
-        let openai = match (&config.clients.openai, &config.gateway) {
-            (Some(openai), _) => openai(),
-            (None, Some(gateway)) => {
-                gateway.check(model)?;
-                OpenAi::builder(gateway.auth.clone()).responses_gateway(gateway.route.clone())
-            }
-            (None, None) => OpenAi::builder(nanocode::codex::OpenAiAuth::chatgpt()),
-        }
-        .raw_api_events(false)
-        .cyber_access_program(config.cyber_access_program)
-        .hedging(std::sync::Arc::clone(&hedging))
-        .build()?;
+        let strict = config.auth_mode != crate::cli::AuthModeArg::Auto;
+        let family = model.family();
+        let mut builder = Nanocode::builder().without_default_backends();
         let install = install_id(!config.headless);
         let identified = |client: ClaudeClient| {
             if client.uses_subscription() {
@@ -1072,57 +1063,60 @@ impl Host {
                 client.with_install_id(install.clone())
             }
         };
-        let (tempo_openai, tempo_claude, boundless) = match &config.clients.tempo {
-            Some(tempo) => (
-                Some(
-                    tempo
-                        .openai()
-                        .raw_api_events(false)
-                        .hedging(std::sync::Arc::clone(&hedging))
-                        .build()?,
+        let (tempo_openai, tempo_claude, boundless) =
+            match config.clients.tempo.as_ref().filter(|_| !strict) {
+                Some(tempo) => (
+                    Some(
+                        tempo
+                            .openai()
+                            .raw_api_events(false)
+                            .hedging(std::sync::Arc::clone(&hedging))
+                            .build()?,
+                    ),
+                    Some(identified(tempo.claude())),
+                    Some(
+                        tempo
+                            .boundless()
+                            .raw_api_events(false)
+                            .hedging(std::sync::Arc::clone(&hedging))
+                            .build()?,
+                    ),
                 ),
-                Some(identified(tempo.claude())),
-                Some(
-                    tempo
-                        .boundless()
-                        .raw_api_events(false)
-                        .hedging(std::sync::Arc::clone(&hedging))
-                        .build()?,
+                None => (None, None, None),
+            };
+        let (go_chat, go_responses, go_claude) =
+            match config.clients.opencode_go.as_ref().filter(|_| !strict) {
+                Some(go) => (
+                    Some(
+                        go.chat()
+                            .raw_api_events(false)
+                            .hedging(std::sync::Arc::clone(&hedging))
+                            .build()?,
+                    ),
+                    Some(
+                        go.responses()
+                            .raw_api_events(false)
+                            .hedging(std::sync::Arc::clone(&hedging))
+                            .build()?,
+                    ),
+                    Some(identified(go.claude()?)),
                 ),
-            ),
-            None => (None, None, None),
-        };
-        let (go_chat, go_responses, go_claude) = match &config.clients.opencode_go {
-            Some(go) => (
-                Some(
-                    go.chat()
-                        .raw_api_events(false)
-                        .hedging(std::sync::Arc::clone(&hedging))
-                        .build()?,
+                None => (None, None, None),
+            };
+        let (openrouter_responses, openrouter_claude) =
+            match config.clients.openrouter.as_ref().filter(|_| !strict) {
+                Some(openrouter) => (
+                    Some(
+                        openrouter
+                            .responses()
+                            .raw_api_events(false)
+                            .hedging(std::sync::Arc::clone(&hedging))
+                            .build()?,
+                    ),
+                    Some(identified(openrouter.claude()?)),
                 ),
-                Some(
-                    go.responses()
-                        .raw_api_events(false)
-                        .hedging(std::sync::Arc::clone(&hedging))
-                        .build()?,
-                ),
-                Some(identified(go.claude()?)),
-            ),
-            None => (None, None, None),
-        };
-        let (openrouter_responses, openrouter_claude) = match &config.clients.openrouter {
-            Some(openrouter) => (
-                Some(
-                    openrouter
-                        .responses()
-                        .raw_api_events(false)
-                        .hedging(std::sync::Arc::clone(&hedging))
-                        .build()?,
-                ),
-                Some(identified(openrouter.claude()?)),
-            ),
-            None => (None, None),
-        };
+                None => (None, None),
+            };
         let go_api = config.clients.opencode_go.clone();
         let route = |request: &nanocode::HarnessRequest| {
             Route::of(request.options.selected_provider()).ok()
@@ -1156,7 +1150,7 @@ impl Host {
         let claude_go_windows = config.clients.opencode_go.clone();
         let openrouter_windows = config.clients.openrouter.clone();
         let claude_openrouter_windows = config.clients.openrouter.clone();
-        let codex_anthropic = if config.auth_mode == crate::cli::AuthModeArg::Auto {
+        let codex_anthropic = if !strict {
             CrossProvider::anthropic()
                 .map(|credential| {
                     OpenAi::builder(match credential {
@@ -1175,7 +1169,7 @@ impl Host {
         } else {
             None
         };
-        let claude_openai = if config.auth_mode == crate::cli::AuthModeArg::Auto {
+        let claude_openai = if !strict {
             CrossProvider::openai().map(|credential| match credential {
                 CrossProvider::ApiKey(key) => {
                     ClaudeClient::with_api_key(native_openai_responses_endpoint(), key)
@@ -1189,167 +1183,192 @@ impl Host {
         } else {
             None
         };
-        let codex = CodexHarness::new(openai)
-            .client_for(move |request| match route(request) {
-                Some(Route::Tempo) => tempo_openai.clone(),
-                Some(Route::Boundless) => boundless.clone(),
-                Some(Route::OpenCodeGo) => match go_api
+        if !strict || family == nanocode::HarnessFamily::Codex {
+            let openai = match (&config.clients.openai, &config.gateway) {
+                (Some(openai), _) => openai(),
+                (None, Some(gateway)) => {
+                    gateway.check(model)?;
+                    OpenAi::builder(gateway.auth.clone()).responses_gateway(gateway.route.clone())
+                }
+                (None, None) => OpenAi::builder(nanocode::codex::OpenAiAuth::chatgpt()),
+            }
+            .raw_api_events(false)
+            .cyber_access_program(config.cyber_access_program)
+            .hedging(std::sync::Arc::clone(&hedging))
+            .build()?;
+            let codex = CodexHarness::new(openai)
+                .client_for(move |request| match route(request) {
+                    Some(Route::Tempo) => tempo_openai.clone(),
+                    Some(Route::Boundless) => boundless.clone(),
+                    Some(Route::OpenCodeGo) => match go_api
+                        .as_ref()
+                        .and_then(|go| go.api(request.model.as_str()))
+                    {
+                        Some(Api::Responses) => go_responses.clone(),
+                        _ => go_chat.clone(),
+                    },
+                    Some(Route::OpenRouter) => openrouter_responses.clone(),
+                    Some(Route::Native) | None if request.model.is_anthropic_model() => {
+                        codex_anthropic.clone()
+                    }
+                    _ => None,
+                })
+                .direct_tools_for(move |_| codex_direct)
+                .direct_subagents(config.subagents == Subagents::AllModels)
+                .headless(config.headless)
+                .codesign(config.codesign)
+                .configure(move |builder| {
+                    let window = context_window
+                        .or_else(|| {
+                            listed_window(listed.as_ref(), builder.selected_model().as_str())
+                        })
+                        .or_else(|| {
+                            go_windows
+                                .as_ref()
+                                .and_then(|go| go.window(builder.selected_model().as_str()))
+                        })
+                        .or_else(|| {
+                            openrouter_windows.as_ref().and_then(|openrouter| {
+                                openrouter.window(builder.selected_model().as_str())
+                            })
+                        });
+                    let builder = match window {
+                        Some(tokens) => builder.context_window_tokens(tokens),
+                        None => builder,
+                    };
+                    let builder = match max_output {
+                        Some(tokens) if !Model::ALL.contains(&builder.selected_model()) => {
+                            builder.max_output_tokens(u64::from(tokens))
+                        }
+                        _ => builder,
+                    };
+                    let builder = if compact_instructions
+                        && !Model::ALL.contains(&builder.selected_model())
+                    {
+                        builder.compact_instructions()
+                    } else {
+                        builder
+                    };
+                    let builder = match working_state {
+                        Some(policy) => builder.working_state(policy),
+                        None => builder,
+                    };
+                    let builder = builder
+                        .omit_custom_model_reasoning(no_reasoning_replay)
+                        .lean_custom_tool_arguments(lean_tool_arguments);
+                    let builder = match tool_output_token_limit {
+                        Some(tokens) => builder.custom_tool_output_tokens(tokens),
+                        None => builder,
+                    };
+                    let builder = if skip_finish_check {
+                        builder.finish_check(false)
+                    } else {
+                        builder
+                    };
+                    Ok(match &*described.get() {
+                        Some(hand) => builder.execution_environment(codex_environment(hand)),
+                        None => builder,
+                    })
+                });
+            builder = builder.openai(codex);
+        }
+        if !strict || family == nanocode::HarnessFamily::Claude {
+            let described = std::sync::Arc::clone(&hand);
+            let listed = config.clients.listing_windows();
+            let claude_cache_ttl = config.cache_ttl;
+            let claude = ClaudeHarness::new(identified(
+                config
+                    .clients
+                    .claude
                     .as_ref()
-                    .and_then(|go| go.api(request.model.as_str()))
-                {
-                    Some(Api::Responses) => go_responses.clone(),
-                    _ => go_chat.clone(),
-                },
-                Some(Route::OpenRouter) => openrouter_responses.clone(),
-                Some(Route::Native) | None if request.model.is_anthropic_model() => {
-                    codex_anthropic.clone()
+                    .map_or_else(ClaudeClient::default, |claude| claude()),
+            ))
+            .client_for(move |request| match route(request) {
+                Some(Route::Tempo) => tempo_claude.clone(),
+                Some(Route::OpenCodeGo) => go_claude.clone(),
+                Some(Route::OpenRouter) => openrouter_claude.clone(),
+                Some(Route::Native) | None if request.model.is_openai_model() => {
+                    claude_openai.clone()
                 }
                 _ => None,
             })
-            .direct_tools_for(move |_| codex_direct)
             .direct_subagents(config.subagents == Subagents::AllModels)
             .headless(config.headless)
             .codesign(config.codesign)
             .configure(move |builder| {
+                let builder = builder
+                    .hedging(std::sync::Arc::clone(&hedging))
+                    .omit_custom_model_thinking(no_reasoning_replay);
+                let builder = match claude_cache_ttl {
+                    Some(nanocode::claude::CacheTtl::OneHour) => builder.cache_one_hour(),
+                    Some(nanocode::claude::CacheTtl::FiveMinutes) => builder.cache_five_minutes(),
+                    None => builder,
+                };
+                let builder = if skip_finish_check {
+                    builder.skip_finish_check(true).finish_check(false)
+                } else {
+                    builder
+                };
+                let builder = match max_output {
+                    Some(tokens) => builder.max_tokens(tokens),
+                    None if builder.knows_max_tokens() => builder,
+                    None => builder.max_tokens(Tempo::OUTPUT_TOKENS),
+                };
                 let window = context_window
-                    .or_else(|| listed_window(listed.as_ref(), builder.selected_model().as_str()))
+                    .or_else(|| listed_window(listed.as_ref(), builder.selected_model()))
                     .or_else(|| {
-                        go_windows
+                        claude_go_windows
                             .as_ref()
-                            .and_then(|go| go.window(builder.selected_model().as_str()))
+                            .and_then(|go| go.window(builder.selected_model()))
                     })
                     .or_else(|| {
-                        openrouter_windows.as_ref().and_then(|openrouter| {
-                            openrouter.window(builder.selected_model().as_str())
-                        })
+                        claude_openrouter_windows
+                            .as_ref()
+                            .and_then(|openrouter| openrouter.window(builder.selected_model()))
                     });
                 let builder = match window {
                     Some(tokens) => builder.context_window_tokens(tokens),
                     None => builder,
                 };
-                let builder = match max_output {
-                    Some(tokens) if !Model::ALL.contains(&builder.selected_model()) => {
-                        builder.max_output_tokens(u64::from(tokens))
-                    }
-                    _ => builder,
-                };
-                let builder =
-                    if compact_instructions && !Model::ALL.contains(&builder.selected_model()) {
-                        builder.compact_instructions()
-                    } else {
-                        builder
-                    };
-                let builder = match working_state {
-                    Some(policy) => builder.working_state(policy),
-                    None => builder,
-                };
-                let builder = builder
-                    .omit_custom_model_reasoning(no_reasoning_replay)
-                    .lean_custom_tool_arguments(lean_tool_arguments);
-                let builder = match tool_output_token_limit {
-                    Some(tokens) => builder.custom_tool_output_tokens(tokens),
-                    None => builder,
-                };
-                let builder = if skip_finish_check {
-                    builder.finish_check(false)
-                } else {
-                    builder
-                };
                 Ok(match &*described.get() {
-                    Some(hand) => builder.execution_environment(codex_environment(hand)),
+                    Some(hand) => builder.environment(claude_environment(hand)),
                     None => builder,
                 })
             });
-        let described = std::sync::Arc::clone(&hand);
-        let listed = config.clients.listing_windows();
-        let claude_cache_ttl = config.cache_ttl;
-        let claude = ClaudeHarness::new(identified(
-            config
-                .clients
-                .claude
-                .as_ref()
-                .map_or_else(ClaudeClient::default, |claude| claude()),
-        ))
-        .client_for(move |request| match route(request) {
-            Some(Route::Tempo) => tempo_claude.clone(),
-            Some(Route::OpenCodeGo) => go_claude.clone(),
-            Some(Route::OpenRouter) => openrouter_claude.clone(),
-            Some(Route::Native) | None if request.model.is_openai_model() => claude_openai.clone(),
-            _ => None,
-        })
-        .direct_subagents(config.subagents == Subagents::AllModels)
-        .headless(config.headless)
-        .codesign(config.codesign)
-        .configure(move |builder| {
-            let builder = builder
-                .hedging(std::sync::Arc::clone(&hedging))
-                .omit_custom_model_thinking(no_reasoning_replay);
-            let builder = match claude_cache_ttl {
-                Some(nanocode::claude::CacheTtl::OneHour) => builder.cache_one_hour(),
-                Some(nanocode::claude::CacheTtl::FiveMinutes) => builder.cache_five_minutes(),
-                None => builder,
-            };
-            let builder = if skip_finish_check {
-                builder.skip_finish_check(true).finish_check(false)
-            } else {
-                builder
-            };
-            let builder = match max_output {
-                Some(tokens) => builder.max_tokens(tokens),
-                None if builder.knows_max_tokens() => builder,
-                None => builder.max_tokens(Tempo::OUTPUT_TOKENS),
-            };
-            let window = context_window
-                .or_else(|| listed_window(listed.as_ref(), builder.selected_model()))
-                .or_else(|| {
-                    claude_go_windows
-                        .as_ref()
-                        .and_then(|go| go.window(builder.selected_model()))
-                })
-                .or_else(|| {
-                    claude_openrouter_windows
-                        .as_ref()
-                        .and_then(|openrouter| openrouter.window(builder.selected_model()))
-                });
-            let builder = match window {
-                Some(tokens) => builder.context_window_tokens(tokens),
-                None => builder,
-            };
-            Ok(match &*described.get() {
-                Some(hand) => builder.environment(claude_environment(hand)),
-                None => builder,
-            })
-        });
-        let mut pi = nanocode::pi::PiHarness::new().headless(config.headless);
-        if let Some(tokens) = config.max_output_tokens {
-            pi = pi.max_output_tokens(tokens);
+            builder = builder.claude(claude);
         }
-        if let Some(tokens) = config.context_window {
-            pi = pi.context_window_tokens(tokens);
+        if !strict {
+            let mut pi = nanocode::pi::PiHarness::new().headless(config.headless);
+            if let Some(tokens) = config.max_output_tokens {
+                pi = pi.max_output_tokens(tokens);
+            }
+            if let Some(tokens) = config.context_window {
+                pi = pi.context_window_tokens(tokens);
+            }
+            let process_env: Vec<(String, String)> = std::env::vars().collect();
+            pi = configure_pi_harness(pi, config.pi_endpoint.as_ref(), &process_env)?;
+            builder = builder.pi(pi);
         }
-        let process_env: Vec<(String, String)> = std::env::vars().collect();
-        pi = configure_pi_harness(pi, config.pi_endpoint.as_ref(), &process_env)?;
-        let google_args = config.google.clone();
-        let google_override = config.google_override.clone();
-        let google = AntigravityHarness::new()
-            .resolve_google(move || {
-                let args = google_args.clone();
-                let pinned = google_override.clone();
-                Box::pin(async move {
-                    if let Some(config) = pinned {
-                        return Ok(config);
-                    }
-                    args.resolved_config()
-                        .await
-                        .map_err(nanocode::NanocodeError::InvalidRequest)
+        if !strict || family.as_str() == FAMILY {
+            let google_args = config.google.clone();
+            let google_override = config.google_override.clone();
+            let google = AntigravityHarness::new()
+                .resolve_google(move || {
+                    let args = google_args.clone();
+                    let pinned = google_override.clone();
+                    Box::pin(async move {
+                        if let Some(config) = pinned {
+                            return Ok(config);
+                        }
+                        args.resolved_config()
+                            .await
+                            .map_err(nanocode::NanocodeError::InvalidRequest)
+                    })
                 })
-            })
-            .direct_subagents(config.subagents == Subagents::AllModels);
-        let mut builder = Nanocode::builder()
-            .openai(codex)
-            .claude(claude)
-            .google(google)
-            .pi(pi)
+                .direct_subagents(config.subagents == Subagents::AllModels);
+            builder = builder.google(google);
+        }
+        builder = builder
             .workspace(config.workspace.clone())
             .tool_environment(config.clients.tool_environment.clone())
             .direct_code_tools(config.direct_tools.clone());
@@ -1389,8 +1408,15 @@ impl Host {
         }
         let builder = builder.harness_model(model.clone()).thinking(thinking);
         let runtime = builder.build()?;
-        if let (Some(subagents), Some(tempo)) = (runtime.subagents(), &config.clients.tempo) {
-            tempo.offer(subagents, !config.headless);
+        if let Some(subagents) = runtime.subagents() {
+            if strict {
+                subagents.update_spawn_policy(|policy| {
+                    policy.models = Some(vec![model.clone()]);
+                    policy.default_model = Some(model.clone());
+                });
+            } else if let Some(tempo) = &config.clients.tempo {
+                tempo.offer(subagents, !config.headless);
+            }
         }
         Ok(Self {
             config,
@@ -1630,9 +1656,12 @@ fn family_extract(
         family if family.as_str() == FAMILY => Some(std::sync::Arc::new(
             nanocode::gates::AntigravityExtract::new(Vec::new()),
         )),
-        family if family.as_str() == nanocode::pi::FAMILY => Some(std::sync::Arc::new(
-            nanocode::pi::PiExtract::new(Vec::new()),
-        )),
+        family if family.as_str() == nanocode::pi::FAMILY => {
+            Some(std::sync::Arc::new(nanocode::pi::PiExtract::new(vec![
+                "exec".into(),
+                "wait".into(),
+            ])))
+        }
         _ => None,
     }
 }

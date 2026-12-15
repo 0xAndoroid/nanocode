@@ -345,21 +345,22 @@ pub fn chatgpt_auth_file() -> Result<std::path::PathBuf, nanocode_home::HomeErro
 
 #[cfg(not(target_family = "wasm"))]
 pub fn chatgpt_account_file(name: &str) -> std::io::Result<std::path::PathBuf> {
+    let home = nanocode_home::AgentHome::from_env().map_err(std::io::Error::other)?;
+    chatgpt_account_path(home.nanocode_home(), name)
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn chatgpt_account_path(home: &std::path::Path, name: &str) -> std::io::Result<std::path::PathBuf> {
+    if name == "default" {
+        return Ok(home.join("auth.json"));
+    }
     if !nanocode_credential_pool::is_account_name(name) {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             "a ChatGPT account name uses only letters, digits, '-' and '_'",
         ));
     }
-    Ok(chatgpt_accounts_dir()?.join(format!("{name}.json")))
-}
-
-#[cfg(not(target_family = "wasm"))]
-fn chatgpt_accounts_dir() -> std::io::Result<std::path::PathBuf> {
-    Ok(nanocode_home::AgentHome::from_env()
-        .map_err(std::io::Error::other)?
-        .nanocode_home()
-        .join("chatgpt-accounts"))
+    Ok(home.join("chatgpt-accounts").join(format!("{name}.json")))
 }
 
 #[cfg(not(target_family = "wasm"))]
@@ -408,16 +409,8 @@ pub fn load_chatgpt_home_account_from(
     let Some(name) = account else {
         return load_chatgpt_home_from(home);
     };
-    let path = if name == "default" {
-        home.join("auth.json")
-    } else {
-        if !nanocode_credential_pool::is_account_name(name) {
-            return Err(OpenAiAuthError::Unavailable(Arc::from(
-                "a ChatGPT account name uses only letters, digits, '-' and '_'",
-            )));
-        }
-        home.join("chatgpt-accounts").join(format!("{name}.json"))
-    };
+    let path = chatgpt_account_path(home, name)
+        .map_err(|error| OpenAiAuthError::Unavailable(Arc::from(error.to_string())))?;
     load_chatgpt_auth(&path).map_err(|error| {
         OpenAiAuthError::LoginRequired(Arc::from(format!(
             "ChatGPT account '{name}' is not signed in ({error}); run `nc login codex --account {name}`"
@@ -614,4 +607,20 @@ impl OpenAiAuthSource for ApiKeyAuth {
             "the API key was rejected",
         )))))
     }
+}
+
+#[cfg(all(test, not(target_family = "wasm")))]
+#[test]
+fn explicit_default_login_uses_the_primary_auth_file() {
+    let home = std::env::temp_dir().join(format!("default-{}", nanocode_platform::uuid_v4()));
+    nanocode_home::set_nanocode_home_override(Some(home.clone()));
+    assert_eq!(
+        chatgpt_account_file("default").unwrap(),
+        chatgpt_auth_file().unwrap()
+    );
+    assert_eq!(
+        chatgpt_account_file("work").unwrap(),
+        home.join("chatgpt-accounts/work.json")
+    );
+    nanocode_home::set_nanocode_home_override(None);
 }

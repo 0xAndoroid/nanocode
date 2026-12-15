@@ -572,7 +572,14 @@ impl Redactor {
     }
 
     pub fn add(&mut self, value: &str, placeholder: &str) -> bool {
-        if value.is_empty() || value.len() < self.min_bytes {
+        if value.len() < self.min_bytes {
+            return false;
+        }
+        self.add_explicit(value, placeholder)
+    }
+
+    pub fn add_explicit(&mut self, value: &str, placeholder: &str) -> bool {
+        if value.is_empty() {
             return false;
         }
         let escaped = (!self.raw).then(|| json_escape(value));

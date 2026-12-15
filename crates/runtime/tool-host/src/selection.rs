@@ -1,3 +1,5 @@
+#[cfg(not(target_family = "wasm"))]
+use nanocode_code_mode::code_mode::CellJournalMode;
 use std::{
     collections::{HashMap, HashSet},
     fmt,
@@ -222,7 +224,7 @@ pub struct Tools {
     #[cfg(not(target_family = "wasm"))]
     pub(crate) hand_authorizer: Option<Arc<dyn nanocode_code_mode::remote::HandAuthorizer>>,
     #[cfg(not(target_family = "wasm"))]
-    pub(crate) cell_journals: Option<nanocode_code_mode::code_mode::CellJournals>,
+    pub(crate) cell_journals: Option<CellJournalMode>,
     #[cfg(not(target_family = "wasm"))]
     pub(crate) nested_call_limit: Option<usize>,
     #[cfg(not(target_family = "wasm"))]
@@ -577,18 +579,31 @@ impl Tools {
 
     #[cfg(not(target_family = "wasm"))]
     #[must_use]
+    pub fn with_legacy_cell_recovery(
+        mut self,
+        journals: nanocode_code_mode::code_mode::CellJournals,
+    ) -> Self {
+        self.cell_journals = Some(CellJournalMode::Recovery(journals));
+        self
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[must_use]
     pub fn with_cell_journals(
         mut self,
         journals: nanocode_code_mode::code_mode::CellJournals,
     ) -> Self {
-        self.cell_journals = Some(journals);
+        self.cell_journals = Some(CellJournalMode::Recording(journals));
         self
     }
 
     #[cfg(not(target_family = "wasm"))]
     #[must_use]
     pub const fn cell_journals(&self) -> Option<&nanocode_code_mode::code_mode::CellJournals> {
-        self.cell_journals.as_ref()
+        match &self.cell_journals {
+            Some(mode) => Some(mode.journals()),
+            None => None,
+        }
     }
 
     #[cfg(not(target_family = "wasm"))]
@@ -1024,7 +1039,7 @@ impl ToolsBuilder {
     #[cfg(not(target_family = "wasm"))]
     #[must_use]
     pub fn cell_journals(mut self, journals: nanocode_code_mode::code_mode::CellJournals) -> Self {
-        self.tools.cell_journals = Some(journals);
+        self.tools = self.tools.with_cell_journals(journals);
         self
     }
 

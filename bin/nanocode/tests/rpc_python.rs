@@ -108,23 +108,40 @@ esac
     fs::set_permissions(&hook, fs::Permissions::from_mode(0o700)).unwrap();
 
     let mut child = Command::new(env!("CARGO_BIN_EXE_nanocode"))
-        .args(["rpc", "--no-tempo-tools", "--home"])
+        .arg("--pre-tool-hook")
+        .arg(&hook)
+        .args([
+            "--pass-env",
+            "RPC_SAMPLE",
+            "rpc",
+            "--no-tempo-tools",
+            "--home",
+        ])
         .arg(home)
         .env_clear()
         .env("PATH", std::env::var_os("PATH").unwrap())
-        .env("HOME", std::env::var_os("HOME").unwrap())
+        .env("HOME", home)
+        .env("PIKA_SESSION", "1")
+        .env("UV_OFFLINE", "1")
+        .env(
+            "UV_CACHE_DIR",
+            Path::new(&std::env::var_os("HOME").unwrap()).join(".cache/uv"),
+        )
+        .env(
+            "UV_PYTHON_INSTALL_DIR",
+            Path::new(&std::env::var_os("HOME").unwrap()).join(".local/share/uv/python"),
+        )
         .env("PIKA_PYREPL_LEASE", home.join("parent.lease"))
         .env("NANOCODE_ANTHROPIC_BASE_URL", endpoint)
         .env("NANOCODE_ANTHROPIC_API_KEY", "local-fixture")
-        .env("RPC_SAMPLE", "rpc-sample-value")
+        .env("RPC_SAMPLE", "abcde")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
         .unwrap();
     let stdin = child.stdin.as_mut().unwrap();
     let open = json!({"id":"open","method":"session.open","params":{
-        "cwd":cwd,"harness":"claude","model":"claude-sonnet-4-6","no_subagents":true,
-        "pre_tool_hook":hook,"pass_env":["RPC_SAMPLE"]
+        "cwd":cwd,"harness":"claude","model":"claude-sonnet-4-6","no_subagents":true
     }});
     let turn = json!({"id":"turn","method":"turn.start","params":{"prompt":"Run Python"}});
     writeln!(stdin, "{open}\n{turn}").unwrap();
@@ -132,7 +149,7 @@ esac
     let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
     loop {
         let line = lines.next().expect("run.completed").unwrap();
-        assert!(!line.contains("rpc-sample-value"));
+        assert!(!line.contains("abcde"));
         let event: Value = serde_json::from_str(&line).unwrap();
         assert_ne!(event["ok"], false, "{event}");
         assert_ne!(event["type"], "run.failed", "{event}");
@@ -148,7 +165,10 @@ esac
 
 #[test]
 fn rpc_advertises_native_python_and_runs_stateful_calls_with_nested_tools() {
-    let home = std::env::temp_dir().join(format!("rpc-{}", nanocode_platform::uuid_v4()));
+    let home = Path::new("/tmp").join(format!(
+        "rpc-{}",
+        nanocode_platform::uuid_v4().as_u64_pair().0
+    ));
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
     let server = std::thread::spawn(move || serve_claude(listener));

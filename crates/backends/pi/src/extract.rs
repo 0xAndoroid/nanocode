@@ -16,6 +16,10 @@ impl PiExtract {
                 tools.push((*name).to_owned());
             }
         }
+        let python = nanocode_tool_host::code_mode::PYTHON_TOOL_NAME;
+        if !tools.iter().any(|name| name == python) {
+            tools.push(python.to_owned());
+        }
         Self { tools }
     }
 

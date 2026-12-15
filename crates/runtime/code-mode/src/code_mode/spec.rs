@@ -61,14 +61,24 @@ impl PythonInput {
     }
 
     pub fn validate(&self) -> Result<(), String> {
-        if let Some(timeout) = self.timeout
-            && (!timeout.is_finite() || timeout < 0.0)
-        {
-            return Err(
-                "python `timeout` must be a non-negative finite number of seconds".to_owned(),
-            );
+        self.watchdog().map(drop)
+    }
+
+    pub(crate) fn watchdog(&self) -> Result<Option<std::time::Duration>, String> {
+        use std::time::Duration;
+        let Some(seconds) = self.timeout.filter(|seconds| *seconds != 0.0) else {
+            return Ok(None);
+        };
+        let duration = Duration::try_from_secs_f64(seconds)
+            .map_err(|error| format!("invalid python `timeout`: {error}"))?;
+        let limit = duration
+            .checked_add(Duration::from_secs(15))
+            .ok_or("python timeout exceeds watchdog range")?;
+        #[cfg(not(target_family = "wasm"))]
+        if std::time::Instant::now().checked_add(limit).is_none() {
+            return Err("python timeout exceeds watchdog deadline".into());
         }
-        Ok(())
+        Ok(Some(limit))
     }
 }
 
@@ -553,4 +563,14 @@ pub fn json_wrapper_key(source: &str) -> Option<&'static str> {
             .and_then(|rest| rest.strip_prefix('"'))
             .is_some_and(|rest| rest.trim_start().starts_with(':'))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn python_timeout_must_fit_the_watchdog() {
+        assert!(PythonInput::parse_str(r#"{"code":"pass","timeout":1e100}"#).is_err());
+        assert!(PythonInput::parse_value(&json!({"code":"pass","timeout":1e100})).is_err());
+    }
 }

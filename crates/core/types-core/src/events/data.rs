@@ -749,6 +749,21 @@ pub struct RateLimitObserved {
 
 impl RateLimitObserved {
     #[must_use]
+    pub fn rejected_reset(&self) -> Option<u64> {
+        let exhausted = self.buckets.iter().filter(|bucket| {
+            bucket.status.as_deref() == Some("rejected") || bucket.remaining_fraction == Some(0.0)
+        });
+        if exhausted.clone().next().is_some() {
+            return exhausted.filter_map(|bucket| bucket.resets_at).max();
+        }
+        self.buckets
+            .iter()
+            .filter(|bucket| bucket.remaining_fraction.is_none() && bucket.status.is_none())
+            .filter_map(|bucket| bucket.resets_at)
+            .max()
+    }
+
+    #[must_use]
     pub fn reset_at(&self) -> Option<u64> {
         self.buckets
             .iter()

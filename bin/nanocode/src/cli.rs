@@ -40,6 +40,8 @@ pub enum Command {
 
 #[derive(Clone, Debug, Default)]
 pub struct RpcArgs {
+    pub auth_mode: Option<AuthModeArg>,
+    pub account: Option<String>,
     pub home: Option<PathBuf>,
     pub no_tempo_tools: bool,
     pub pre_tool_hook: Option<String>,
@@ -49,6 +51,8 @@ pub struct RpcArgs {
 impl RpcArgs {
     fn from_matches(matches: &Matches) -> Self {
         Self {
+            auth_mode: None,
+            account: None,
             home: matches.path("home"),
             no_tempo_tools: matches.flag("no_tempo_tools"),
             pre_tool_hook: matches.text("pre_tool_hook"),
@@ -324,8 +328,7 @@ pub enum CodexOrchestrationArg {
 impl CodexOrchestrationArg {
     const ALL: [Self; 2] = [Self::CodeMode, Self::Direct];
     const CHOICES: [Choice; 2] = [
-        Choice::new("code-mode")
-            .help("Codex models call their tools from JavaScript cells (exec and wait)"),
+        Choice::new("code-mode").help("Codex models call their tools from stateful Python"),
         Choice::new("direct")
             .help("Codex models call their tools directly, as Codex CLI does (the default)"),
     ];
