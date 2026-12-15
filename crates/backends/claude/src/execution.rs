@@ -447,6 +447,9 @@ pub trait ClaudeExecutionPolicy: Send + Sync {
         state: Box<RawValue>,
         model: nanocode_agent_core::ModelSelection,
     ) -> PolicyFuture<'_, ()> {
+        if let Some(facts) = self.facts().filter(|facts| facts.facts_only()) {
+            return Box::pin(facts.seed(state));
+        }
         match serde_json::from_str(state.get()) {
             Ok(state) => self.initial_checkpoint(state, model),
             Err(error) => Box::pin(async move {

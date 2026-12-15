@@ -3417,7 +3417,6 @@ impl ClaudeFold {
         Ok(fold.messages.iter().filter_map(|k| k.owned()).collect())
     }
 
-    #[cfg(not(nanocode_gates_only))]
     pub(crate) fn seeded(checkpoint: &RawValue) -> Result<Vec<ClaudeDecision>, FoldError> {
         let mut fold = Self::default();
         fold.base(

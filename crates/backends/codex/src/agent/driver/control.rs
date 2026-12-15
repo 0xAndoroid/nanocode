@@ -341,13 +341,13 @@ fn spawn_facts_fork(
     session_id: SessionId,
     workspace: Arc<str>,
     initial: InitialResume,
-    origin: crate::Origin,
+    latest_from: Option<String>,
     result: oneshot::Sender<Result<(Agent, AgentEvents)>>,
 ) {
     let task = async move {
         drop(
             result.send(
-                fork.spawn_facts_fork(store, session_id, workspace, initial, origin)
+                fork.spawn_facts_fork(store, session_id, workspace, initial, latest_from)
                     .await,
             ),
         );
@@ -484,6 +484,7 @@ pub(super) fn handle_idle_command(
             result,
         } => {
             if let Some(store) = execution.facts_store().filter(|_| policy.is_none()) {
+                let latest_from = matches!(point, ForkFrom::Latest).then(|| session_id.to_owned());
                 match spawner.facts_fork(
                     point,
                     latest,
@@ -500,7 +501,7 @@ pub(super) fn handle_idle_command(
                         child_session_id,
                         workspace,
                         initial,
-                        origin,
+                        latest_from,
                         result,
                     ),
                     Err(error) => drop(result.send(Err(error))),

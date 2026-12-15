@@ -279,6 +279,7 @@ impl FactSeq {
         self.floor = through;
         self.retained = Retained::Compacted;
         self.released = None;
+        self.kept = None;
         self.waypoints = Waypoints::default();
     }
 
@@ -1687,9 +1688,11 @@ impl GateSession {
                 })
             )
         });
+        let standalone =
+            facts.iter().any(|fact| self.compaction(fact, extract)) && self.between(&facts);
         let gate = (closes && !crate::sim::mutated(crate::sim::Mutation::ReplyBeforeGate))
             || facts.iter().any(|fact| gates(fact, at_risk, tools))
-            || (facts.iter().any(|fact| self.compaction(fact, extract)) && self.between(&facts));
+            || standalone;
         let opens = facts
             .iter()
             .any(|fact| matches!(fact, Fact::Intent(intent) if intent.cell));
@@ -1701,10 +1704,14 @@ impl GateSession {
         if (gate || opens)
             && let Err(error) = self.drain(extract, tools, keys).await
         {
-            if closes {
+            if closes || standalone {
                 self.rollback(extract, tools, keys).await?;
             }
             return Err(error);
+        }
+        if standalone && let Some(through) = self.facts.compacted.take() {
+            self.log.compacted(through);
+            self.turns = None;
         }
         if opens {
             self.ack().await?;
