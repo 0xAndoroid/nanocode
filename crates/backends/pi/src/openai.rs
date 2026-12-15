@@ -586,6 +586,17 @@ pub async fn run_stream(
     body: &Value,
     events: &AgentEventPublisher,
 ) -> Result<PiModelResponse> {
+    run_stream_call(sender, endpoint, session_id, body, 0, events).await
+}
+
+pub async fn run_stream_call(
+    sender: &dyn Sender,
+    endpoint: &OpenAiEndpoint,
+    session_id: &str,
+    body: &Value,
+    model_call_index: u32,
+    events: &AgentEventPublisher,
+) -> Result<PiModelResponse> {
     let url = endpoint.responses_url();
     let payload = serde_json::to_vec(body).map_err(|error| {
         NanocodeError::InvalidRequest(format!("serialize OpenAI body: {error}"))
@@ -679,7 +690,10 @@ pub async fn run_stream(
 
         let mut decoder = SseDecoder::default();
         let mut body_stream = response.body;
-        let mut state = StreamAccumulator::default();
+        let mut state = StreamAccumulator {
+            model_call_index,
+            ..StreamAccumulator::default()
+        };
         let mut stream_err: Option<NanocodeError> = None;
 
         while let Some(chunk) = body_stream.next().await {
@@ -723,6 +737,7 @@ pub async fn run_stream(
 
 #[derive(Default)]
 struct StreamAccumulator {
+    model_call_index: u32,
     content: Vec<PiContent>,
     streamed_text: String,
     usage: PiUsage,
@@ -734,6 +749,7 @@ struct StreamAccumulator {
 
 impl StreamAccumulator {
     fn handle_sse(&mut self, data: &str, events: &AgentEventPublisher) -> Result<()> {
+        let model_call_index = self.model_call_index;
         let trimmed = data.trim();
         if trimmed.is_empty() || trimmed == "[DONE]" {
             return Ok(());
@@ -751,7 +767,9 @@ impl StreamAccumulator {
                     && !delta.is_empty()
                 {
                     self.streamed_text.push_str(delta);
-                    if let Ok(encoded) = EventPayload::encode(&json!({ "delta": delta })) {
+                    if let Ok(encoded) =
+                        EventPayload::encode(&crate::types::delta_payload(model_call_index, &delta))
+                    {
                         let _ = events.publish_next(AgentEventKind::AssistantDelta, encoded);
                     }
                 }
@@ -759,7 +777,8 @@ impl StreamAccumulator {
             "response.reasoning_summary_text.delta" => {
                 if let Some(delta) = value.get("delta").and_then(Value::as_str)
                     && !delta.is_empty()
-                    && let Ok(encoded) = EventPayload::encode(&json!({ "delta": delta }))
+                    && let Ok(encoded) =
+                        EventPayload::encode(&crate::types::delta_payload(model_call_index, &delta))
                 {
                     let _ = events.publish_next(AgentEventKind::ReasoningSummaryDelta, encoded);
                 }

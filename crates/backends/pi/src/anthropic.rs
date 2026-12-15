@@ -674,6 +674,7 @@ enum InFlightBlock {
 
 #[derive(Default)]
 struct StreamAccumulator {
+    model_call_index: u32,
     blocks: BTreeMap<usize, InFlightBlock>,
     usage: PiUsage,
     stop_reason: Option<String>,
@@ -688,6 +689,7 @@ impl StreamAccumulator {
         is_subscription: bool,
         events: &AgentEventPublisher,
     ) -> Result<()> {
+        let model_call_index = self.model_call_index;
         let trimmed = data.trim();
         if trimmed.is_empty() || trimmed == "[DONE]" {
             return Ok(());
@@ -744,7 +746,7 @@ impl StreamAccumulator {
                             publish_json(
                                 events,
                                 AgentEventKind::AssistantDelta,
-                                json!({ "delta": text }),
+                                crate::types::delta_payload(model_call_index, &text),
                             );
                         }
                         InFlightBlock::Text(text)
@@ -764,7 +766,7 @@ impl StreamAccumulator {
                             publish_json(
                                 events,
                                 AgentEventKind::ReasoningSummaryDelta,
-                                json!({ "delta": thinking }),
+                                crate::types::delta_payload(model_call_index, &thinking),
                             );
                         }
                         InFlightBlock::Thinking {
@@ -822,7 +824,7 @@ impl StreamAccumulator {
                                     publish_json(
                                         events,
                                         AgentEventKind::AssistantDelta,
-                                        json!({ "delta": text }),
+                                        crate::types::delta_payload(model_call_index, &text),
                                     );
                                 }
                                 buf.push_str(text);
@@ -834,7 +836,7 @@ impl StreamAccumulator {
                                     publish_json(
                                         events,
                                         AgentEventKind::ReasoningSummaryDelta,
-                                        json!({ "delta": chunk }),
+                                        crate::types::delta_payload(model_call_index, &chunk),
                                     );
                                 }
                                 text.push_str(chunk);
@@ -978,6 +980,17 @@ pub async fn run_stream(
     tools: &[PiToolSpec],
     events: &AgentEventPublisher,
 ) -> Result<PiModelResponse> {
+    run_stream_call(sender, endpoint, body, tools, 0, events).await
+}
+
+pub async fn run_stream_call(
+    sender: &dyn Sender,
+    endpoint: &AnthropicEndpoint,
+    body: &Value,
+    tools: &[PiToolSpec],
+    model_call_index: u32,
+    events: &AgentEventPublisher,
+) -> Result<PiModelResponse> {
     let url = endpoint.messages_url();
     let payload = serde_json::to_vec(body).map_err(|error| {
         NanocodeError::InvalidRequest(format!("serialize Anthropic body: {error}"))
@@ -1081,7 +1094,10 @@ pub async fn run_stream(
 
         let mut decoder = SseDecoder::default();
         let mut body_stream = response.body;
-        let mut state = StreamAccumulator::default();
+        let mut state = StreamAccumulator {
+            model_call_index,
+            ..StreamAccumulator::default()
+        };
 
         while let Some(chunk) = body_stream.next().await {
             let bytes = chunk.map_err(|error| {

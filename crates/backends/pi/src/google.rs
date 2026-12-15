@@ -659,6 +659,7 @@ struct StreamAccumulator {
     reported_model: Option<String>,
     round: usize,
     tool_call_seq: u64,
+    model_call_index: u32,
 }
 
 impl StreamAccumulator {
@@ -690,6 +691,7 @@ impl StreamAccumulator {
     }
 
     fn handle_chunk(&mut self, data: &str, events: Option<&AgentEventPublisher>) -> Result<()> {
+        let model_call_index = self.model_call_index;
         let trimmed = data.trim();
         if trimmed.is_empty() || trimmed == "[DONE]" {
             return Ok(());
@@ -762,7 +764,7 @@ impl StreamAccumulator {
                                 publish_json(
                                     pub_events,
                                     AgentEventKind::ReasoningSummaryDelta,
-                                    json!({ "delta": text }),
+                                    crate::types::delta_payload(model_call_index, &text),
                                 );
                             }
                         } else {
@@ -777,7 +779,7 @@ impl StreamAccumulator {
                                 publish_json(
                                     pub_events,
                                     AgentEventKind::AssistantDelta,
-                                    json!({ "delta": text }),
+                                    crate::types::delta_payload(model_call_index, &text),
                                 );
                             }
                         }
@@ -893,6 +895,18 @@ pub async fn run_stream_round(
     round: usize,
     events: &AgentEventPublisher,
 ) -> Result<PiModelResponse> {
+    run_stream_round_call(sender, endpoint, model, body, round, 0, events).await
+}
+
+pub async fn run_stream_round_call(
+    sender: &dyn Sender,
+    endpoint: &GoogleEndpoint,
+    model: &str,
+    body: &Value,
+    round: usize,
+    model_call_index: u32,
+    events: &AgentEventPublisher,
+) -> Result<PiModelResponse> {
     let url = endpoint.stream_url(model);
     let payload = serde_json::to_vec(body).map_err(|error| {
         NanocodeError::InvalidRequest(format!("serialize Google body: {error}"))
@@ -968,6 +982,7 @@ pub async fn run_stream_round(
         let mut body_stream = response.body;
         let mut state = StreamAccumulator {
             round,
+            model_call_index,
             ..StreamAccumulator::default()
         };
         while let Some(chunk) = body_stream.next().await {

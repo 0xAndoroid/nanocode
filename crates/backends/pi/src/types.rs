@@ -424,3 +424,7 @@ fn estimate_block_chars(block: &PiContent) -> usize {
         PiContent::GoogleThoughtSignature { .. } => 0,
     }
 }
+
+pub(crate) fn delta_payload(model_call_index: u32, text: &str) -> Value {
+    serde_json::json!({ "model_call_index": model_call_index, "text": text, "delta": text })
+}

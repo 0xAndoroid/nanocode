@@ -41,7 +41,7 @@ use nanocode_types::events::EventPayload;
 use serde_json::{Value, json};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 
 const OPEN: u8 = 0;
 const CLOSING: u8 = 1;
@@ -534,6 +534,7 @@ pub struct Inner {
     active: Atom<Option<ActiveTurn>>,
     steers: Atom<Vec<PendingSteer>>,
     turn_counter: AtomicU64,
+    model_calls: AtomicU32,
     last_input_tokens: AtomicU64,
     last_est_tokens: AtomicU64,
     last_request_unix_ms: AtomicU64,
@@ -582,6 +583,7 @@ impl Driver {
                 active: Atom::new(None),
                 steers: Atom::new(Vec::new()),
                 turn_counter: AtomicU64::new(0),
+                model_calls: AtomicU32::new(0),
                 last_input_tokens: AtomicU64::new(initial_input_tokens),
                 last_est_tokens: AtomicU64::new(initial_est_tokens),
                 last_request_unix_ms: AtomicU64::new(initial_last_request_ms),
@@ -977,6 +979,34 @@ impl Inner {
         ProviderKind::for_model(self.model_name())
     }
 
+    fn steer_accepted(
+        &self,
+        events: &AgentEventPublisher,
+        turn_id: &str,
+        steer_index: u64,
+        id: Option<&str>,
+        steer: &Prompt,
+    ) {
+        let item = id.map_or_else(|| steer_index.to_string(), str::to_owned);
+        emit_event(
+            events,
+            AgentEventKind::InputAccepted,
+            json!({
+                "session_id": self.config.session_id,
+                "turn_id": turn_id,
+                "item_id": format!("{turn_id}:steer:{item}"),
+                "kind": "steer",
+                "request_id": id,
+                "input": steer.instruction,
+            }),
+        );
+        emit_event(
+            events,
+            AgentEventKind::RunSteered,
+            json!({ "steer_index": steer_index, "message_id": id }),
+        );
+    }
+
     fn thinking(&self) -> Thinking {
         *self.thinking.get()
     }
@@ -1048,6 +1078,7 @@ impl Inner {
         cache_retention: CacheRetention,
         events: &AgentEventPublisher,
     ) -> Result<PiModelResponse> {
+        let model_call_index = self.model_calls.fetch_add(1, Ordering::AcqRel);
         let model = self.model_name();
         let max_tokens = self
             .config
@@ -1097,8 +1128,15 @@ impl Inner {
                         opts,
                     )
                 };
-                let res =
-                    anthropic::run_stream(sender.as_ref(), endpoint, &request, specs, events).await;
+                let res = anthropic::run_stream_call(
+                    sender.as_ref(),
+                    endpoint,
+                    &request,
+                    specs,
+                    model_call_index,
+                    events,
+                )
+                .await;
                 if cache_retention != CacheRetention::None {
                     let now_ms = nanocode_platform::unix_millis();
                     self.last_request_unix_ms.store(now_ms, Ordering::Release);
@@ -1141,9 +1179,15 @@ impl Inner {
                     specs,
                     cache_retention,
                 );
-                let res =
-                    openai::run_stream(sender.as_ref(), endpoint, wire_session_id, &body, events)
-                        .await;
+                let res = openai::run_stream_call(
+                    sender.as_ref(),
+                    endpoint,
+                    wire_session_id,
+                    &body,
+                    model_call_index,
+                    events,
+                )
+                .await;
                 if cache_retention != CacheRetention::None {
                     let now_ms = nanocode_platform::unix_millis();
                     self.last_request_unix_ms.store(now_ms, Ordering::Release);
@@ -1188,8 +1232,16 @@ impl Inner {
                     .unwrap_or(0)
                     .max(messages.len())
                     + 1;
-                google::run_stream_round(sender.as_ref(), endpoint, model, &body, round, events)
-                    .await
+                google::run_stream_round_call(
+                    sender.as_ref(),
+                    endpoint,
+                    model,
+                    &body,
+                    round,
+                    model_call_index,
+                    events,
+                )
+                .await
             }
         }
     }
@@ -1485,6 +1537,7 @@ impl Inner {
     ) -> Result<TurnResult> {
         let turn_num = self.turn_counter.fetch_add(1, Ordering::Relaxed) + 1;
         let turn_id = format!("pi-turn-{turn_num}");
+        self.model_calls.store(0, Ordering::Release);
         let started = nanocode_platform::now();
         let events = prompt.events.clone();
         let provider = self.provider_kind();
@@ -1533,6 +1586,26 @@ impl Inner {
             return Err(NanocodeError::TurnCancelled);
         }
 
+        let accepted_turn_id = events.turn_id().unwrap_or(events.request_id()).to_owned();
+        let mut steer_index: u64 = 0;
+        if !resuming_turn {
+            emit_event(
+                &events,
+                AgentEventKind::InputAccepted,
+                json!({
+                    "session_id": self.config.session_id,
+                    "turn_id": accepted_turn_id,
+                    "item_id": format!("{accepted_turn_id}:prompt"),
+                    "kind": "prompt",
+                    "request_id": prompt.request_id,
+                    "input": prompt.prompt.instruction,
+                }),
+            );
+            for (id, steer) in &prompt.carried_steers {
+                self.steer_accepted(&events, &accepted_turn_id, steer_index, Some(id), steer);
+                steer_index += 1;
+            }
+        }
         emit_event(
             &events,
             AgentEventKind::RunStarted,
@@ -1828,6 +1901,14 @@ impl Inner {
 
             let pending_steers = (*self.steers.set(Vec::new())).clone();
             for steer in pending_steers {
+                self.steer_accepted(
+                    &events,
+                    &accepted_turn_id,
+                    steer_index,
+                    steer.id.as_deref(),
+                    &steer.prompt,
+                );
+                steer_index += 1;
                 let content = prompt_to_contents(&steer.prompt);
                 messages.push(PiMessage::User {
                     content: content.clone(),
@@ -2031,6 +2112,9 @@ impl Inner {
                         response.stop_reason.as_deref().unwrap_or("unknown")
                     )));
                     break;
+                }
+                if !self.steers.get().is_empty() {
+                    continue;
                 }
                 if let Some(recovery_prompt) =
                     turn_recovery_prompt(&text, &mut empty_recovered, &mut incomplete_nudged)
@@ -2432,6 +2516,18 @@ impl Inner {
     }
 }
 
+fn spawned(turn: BackendTurn) -> BackendTurn {
+    let BackendTurn { request_id, result } = turn;
+    let (finished, outcome) = nanocode_sync::oneshot::channel();
+    nanocode_platform::spawn(async move {
+        let _ = finished.send(result.await);
+    });
+    BackendTurn {
+        request_id,
+        result: Box::pin(async move { outcome.await.unwrap_or(Err(NanocodeError::AgentStopped)) }),
+    }
+}
+
 impl LifecycleBackend for Driver {
     fn harness_family(&self) -> HarnessFamily {
         HarnessFamily::new(FAMILY)
@@ -2459,7 +2555,7 @@ impl LifecycleBackend for Driver {
 
     fn submit(&self, prompt: BackendPrompt) -> BackendFuture<Result<BackendTurn>> {
         let inner = Arc::clone(&self.inner);
-        Box::pin(async move { inner.start_turn(prompt) })
+        Box::pin(async move { inner.start_turn(prompt).map(spawned) })
     }
 
     fn route(&self, prompt: BackendPrompt) -> BackendFuture<Result<BackendPromptRoute>> {
@@ -2486,7 +2582,7 @@ impl LifecycleBackend for Driver {
             if let Some(begun) = begun {
                 begun().await?;
             }
-            Ok(BackendPromptRoute::Started(turn))
+            Ok(BackendPromptRoute::Started(spawned(turn)))
         })
     }
 
