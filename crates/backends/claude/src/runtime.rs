@@ -270,6 +270,12 @@ impl RuntimeBackend for ClaudeHarness {
                         .unwrap_or_else(|| fallback.clone())
                 });
             }
+            let code_only_selected = match &settings.tools {
+                Some(nanocode_agent_config::configuration::AgentTools::Shared(tools)) => {
+                    tools.exposure() == nanocode_tool_host::ToolExposure::CodeModeOnly
+                }
+                _ => false,
+            };
             let tools = settings.tools;
             #[cfg(not(target_family = "wasm"))]
             let providers = settings.providers;
@@ -337,8 +343,12 @@ impl RuntimeBackend for ClaudeHarness {
                     )
                 }
             });
-            builder = builder
-                .code_only(!direct && !mixed && (cfg!(not(target_family = "wasm")) || remote));
+            builder = builder.code_only(
+                !direct
+                    && !mixed
+                    && code_only_selected
+                    && (cfg!(not(target_family = "wasm")) || remote),
+            );
             if let Some(checkpoint) = spec.checkpoint {
                 builder = builder.resume(checkpoint)?;
             }

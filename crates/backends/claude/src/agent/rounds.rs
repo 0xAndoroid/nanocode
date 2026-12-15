@@ -650,7 +650,7 @@ pub(super) fn run_rounds<'a>(
                             }
                             let handler = if (definition.is_none()
                                 && !super::async_tools::is_wait(state, name))
-                                || (state.code_only && name != "exec" && name != "wait")
+                                || (state.code_only && name != "python")
                             {
                                 None
                             } else if cursor.dynamic_tool_names.contains(name) {
@@ -2221,7 +2221,7 @@ fn code_call(tool_use_id: &str, before: &[HistoryMessage]) -> bool {
             matches!(
                 block,
                 ContentBlock::ToolUse { id, name, .. }
-                    if id == tool_use_id && matches!(name.as_str(), "exec" | "wait")
+                    if id == tool_use_id && matches!(name.as_str(), "python" | "exec" | "wait")
             )
         })
     })

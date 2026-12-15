@@ -69,7 +69,7 @@ pub(super) fn call_tool<'a>(
         }
         let outcome = if let Some(reply) = recovered {
             Ok(reply)
-        } else if matches!(name, "exec" | "wait") {
+        } else if matches!(name, "python" | "exec" | "wait") {
             let (sender, mut updates) = nanocode_sync::mpsc::unbounded_channel();
             let stopper = sender.clone();
             let mut invocation = invocation;
@@ -198,7 +198,7 @@ pub(super) fn call_tool<'a>(
         started.open = false;
         let is_error = is_error || stopped;
 
-        if matches!(name, "exec" | "wait")
+        if matches!(name, "python" | "exec" | "wait")
             && let Some(code) = metadata
                 .as_ref()
                 .and_then(|value| value.get("_nanocode_code"))
@@ -225,7 +225,7 @@ pub(super) fn call_tool<'a>(
             live.release_running();
         }
         live.settle_unknown();
-        if matches!(name, "exec" | "wait") {
+        if matches!(name, "python" | "exec" | "wait") {
             let mut calls = metadata
                 .as_ref()
                 .and_then(|value| value.get("_nanocode_code"))
@@ -247,7 +247,7 @@ pub(super) fn call_tool<'a>(
         }
         let (content, original_bytes) = match name {
             "Read" => (content, None),
-            "exec" | "wait" => bound_tool_result(
+            "python" | "exec" | "wait" => bound_tool_result(
                 content,
                 state
                     .tool_result_tokens

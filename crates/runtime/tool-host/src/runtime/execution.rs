@@ -686,6 +686,9 @@ impl NativeToolRuntime {
         let current_turn = Arc::new(AtomicU64::new(0));
         let default_shell_name = Arc::from(nanocode_home::shell::default_shell_name());
         let working_directory = Arc::from(workspace.to_string_lossy().into_owned());
+        let code_mode = code_mode::CodeModeRuntime::new_with_turn(Arc::clone(&current_turn));
+        #[cfg(not(target_family = "wasm"))]
+        code_mode.set_working_directory(workspace);
         let mut handlers = executor
             .as_ref()
             .map_or_else(Vec::new, |workspace| workspace.tools());
@@ -694,7 +697,7 @@ impl NativeToolRuntime {
             registry: Arc::new(ToolRegistry::from_ordered(handlers)),
             exposure: None,
             deferred_tools_guidance_enabled: false,
-            code_mode: code_mode::CodeModeRuntime::new_with_turn(Arc::clone(&current_turn)),
+            code_mode,
             workspace: executor,
             current_turn,
             default_shell_name,
@@ -757,7 +760,13 @@ impl NativeToolRuntime {
         }
         if let Some(working_directory) = &tools.working_directory {
             self.working_directory = Arc::clone(working_directory);
+            #[cfg(not(target_family = "wasm"))]
+            self.code_mode
+                .set_working_directory(PathBuf::from(working_directory.as_ref()));
         }
+        #[cfg(not(target_family = "wasm"))]
+        self.code_mode
+            .set_process_environment(tools.process_environment());
         if let Some(default_shell) = &tools.default_shell {
             self.default_shell_name = Arc::clone(default_shell);
         }
@@ -860,24 +869,13 @@ impl NativeToolRuntime {
         context: OwnedToolContext,
         observer: Option<&mut dyn CodeModeObserver>,
     ) -> Result<CodeModeExecution, CodeModeHostError> {
-        let source = self
-            .output_budget
-            .map_or(std::borrow::Cow::Borrowed(source), |tokens| {
-                code_mode::source_budgeted(source, tokens)
-            });
-        let source = source.as_ref();
         if let (Some(executors), Placement::Hand(hand)) = (
             &self.executors,
             self.ready_placement(&context.session_id).await,
         ) {
             let tools = self.callbacks(hand.host.as_ref(), &context.session_id);
-            let source = self
-                .exec_yield
-                .map_or(std::borrow::Cow::Borrowed(source), |after| {
-                    code_mode::source_yielding(source, after)
-                });
             return Ok(executors
-                .execute_on(hand, tools, &source, context.as_context(), observer)
+                .execute_on(hand, tools, source, context.as_context(), observer)
                 .await);
         }
         let session_id = self.executors.is_some().then(|| context.session_id.clone());
@@ -945,32 +943,19 @@ impl NativeToolRuntime {
         let catalog = self.registry.catalog();
         let nested = &catalog.ordered;
         let provider_summaries = self.registry.code_mode_tool_summaries();
-        let exec = code_mode::exec_spec_with(
-            nested,
-            &provider_summaries,
-            self.deferred_tools_guidance_enabled,
-            self.exposure.unwrap_or_default() == ToolExposure::CodeModeOnly,
-            false,
-            &self.layout,
-        );
-        let mut native = vec![
-            {
-                let exec = match self.exec_yield {
-                    Some(after) => code_mode::exec_spec_yielding(exec, after),
-                    None => exec,
-                };
-                match self.output_budget {
-                    Some(tokens) => code_mode::exec_spec_budgeted(exec, tokens),
-                    None => exec,
-                }
-            },
-            code_mode::wait_spec_with(
-                self.cell_yield
-                    .unwrap_or(crate::code_mode_spec::DEFAULT_YIELD),
-                self.output_budget,
-            ),
-        ];
-        if let Some(pins) = &self.text_pins
+        let exposure = self.exposure.unwrap_or_default();
+        let mut native = if exposure.is_available_in_code_mode() {
+            vec![code_mode::python_spec_with(
+                nested,
+                &provider_summaries,
+                self.deferred_tools_guidance_enabled,
+                exposure == ToolExposure::CodeModeOnly,
+            )]
+        } else {
+            Vec::new()
+        };
+        if !native.is_empty()
+            && let Some(pins) = &self.text_pins
             && !crate::sim::mutated(crate::sim::Mutation::CodeModePinsSkipped)
         {
             crate::pins::pin_code_mode(
@@ -980,7 +965,7 @@ impl NativeToolRuntime {
                     nested,
                     &provider_summaries,
                     self.deferred_tools_guidance_enabled,
-                    self.exposure.unwrap_or_default() == ToolExposure::CodeModeOnly,
+                    exposure == ToolExposure::CodeModeOnly,
                 ),
             );
         }
@@ -1001,9 +986,6 @@ impl NativeToolRuntime {
             &catalog.names,
             &self.registry.policies,
         );
-        if self.exposure.unwrap_or_default() == ToolExposure::DirectOnly {
-            native.clear();
-        }
         native.append(&mut direct);
         if !self.is_code_only() {
             native.extend(
@@ -1029,6 +1011,9 @@ impl NativeToolRuntime {
 
     #[must_use]
     pub fn supports_parallel_tool_calls(&self, name: &str) -> bool {
+        if name == code_mode::PYTHON_TOOL_NAME {
+            return false;
+        }
         self.registry.supports_parallel_tool_calls(name)
     }
 
@@ -1605,5 +1590,427 @@ pub(super) fn finish_tool_execution_span(
         if let Some(original_token_count) = process.original_token_count {
             span.record("tool.output.original_tokens", original_token_count);
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod pyrepl_tests {
+    use super::*;
+    use crate::embedded::{CodeModeObserver, CodeModeUpdate, HostFuture, OwnedToolContext};
+    use crate::{FunctionHandler, FunctionTool, Tools};
+    use nanocode_tool_contracts::ToolOutputBody;
+    use serde_json::{Value, json};
+    use std::{ffi::OsString, os::unix::fs::PermissionsExt as _, path::PathBuf};
+
+    fn run_async<F: std::future::Future>(future: F) -> F::Output {
+        nanocode_executor::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("executor runtime")
+            .block_on(future)
+    }
+
+    struct RecordingObserver {
+        started: Vec<(String, String, Value)>,
+        completed: Vec<(String, String, bool)>,
+    }
+
+    impl RecordingObserver {
+        fn new() -> Self {
+            Self {
+                started: Vec::new(),
+                completed: Vec::new(),
+            }
+        }
+    }
+
+    impl CodeModeObserver for RecordingObserver {
+        fn update(&mut self, update: CodeModeUpdate<'_>) {
+            match update {
+                CodeModeUpdate::NestedCallStarted {
+                    call_id,
+                    name,
+                    input,
+                } => {
+                    self.started
+                        .push((call_id.to_owned(), name.to_owned(), input.clone()));
+                }
+                CodeModeUpdate::NestedCallCompleted(call) => {
+                    self.completed
+                        .push((call.call_id.clone(), call.name.clone(), call.success));
+                }
+                CodeModeUpdate::Notification(_) => {}
+            }
+        }
+    }
+
+    fn text_of(body: &ToolOutputBody) -> String {
+        match body {
+            ToolOutputBody::Text(text) => text.clone(),
+            ToolOutputBody::Content(items) => items
+                .iter()
+                .filter_map(|item| match item {
+                    nanocode_tool_contracts::ToolOutputContent::InputText { text } => {
+                        Some(text.as_str())
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join("\n"),
+        }
+    }
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "nanocode-pyrepl-{tag}-{}",
+            nanocode_platform::uuid_v4()
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        dir
+    }
+
+    #[test]
+    fn native_pyrepl_persists_state_across_calls_restarts_and_timeout() {
+        let home = temp_dir("state");
+        nanocode_home::set_nanocode_home_override(Some(home.clone()));
+        let session_id = format!("pyrepl-state-{}", nanocode_platform::uuid_v4());
+
+        run_async(async {
+            let tools = Tools::builder().without_defaults().build().expect("tools");
+            let runtime = ToolRuntime::new_with_tools(&home, Vec::new(), &tools);
+
+            assert!(!runtime.supports_parallel_tool_calls("python"));
+            let specs = runtime.model_specs(&session_id);
+            let py_spec = specs
+                .iter()
+                .find(|d| d.name() == "python")
+                .expect("python spec advertised");
+            assert!(!specs.iter().any(|d| matches!(d.name(), "exec" | "wait")));
+            let schema = py_spec.parameters().expect("python schema").as_value();
+            assert!(!schema.to_string().contains("exclusiveMinimum"));
+
+            let mut obs = RecordingObserver::new();
+            let call1 = runtime
+                .execute_code_owned_with_updates(
+                    &json!({"code": "x = 41"}).to_string(),
+                    OwnedToolContext::new(
+                        "test-model",
+                        &session_id,
+                        "call-1",
+                        Arc::default(),
+                        4096,
+                    ),
+                    &mut obs,
+                )
+                .await
+                .expect("call 1");
+            assert!(call1.success, "call 1 failed: {}", text_of(&call1.output));
+
+            let call2 = runtime
+                .execute_code_owned_with_updates(
+                    &json!({"code": "print(x + 1)"}).to_string(),
+                    OwnedToolContext::new(
+                        "test-model",
+                        &session_id,
+                        "call-2",
+                        Arc::default(),
+                        4096,
+                    ),
+                    &mut obs,
+                )
+                .await
+                .expect("call 2");
+            assert!(call2.success, "call 2 failed: {}", text_of(&call2.output));
+            assert_eq!(text_of(&call2.output).trim(), "42");
+
+            // Fresh ToolRuntime sharing the same session_id keeps live Python state via lease file.
+            let runtime2 = ToolRuntime::new_with_tools(&home, Vec::new(), &tools);
+            let call3 = runtime2
+                .execute_code_owned_with_updates(
+                    &json!({"code": "x * 2"}).to_string(),
+                    OwnedToolContext::new(
+                        "test-model",
+                        &session_id,
+                        "call-3",
+                        Arc::default(),
+                        4096,
+                    ),
+                    &mut obs,
+                )
+                .await
+                .expect("call 3");
+            assert!(call3.success, "call 3 failed: {}", text_of(&call3.output));
+            assert_eq!(text_of(&call3.output).trim(), "82");
+
+            // Timeout interrupts via SIGINT and preserves live variables.
+            let timed_out = runtime2
+                .execute_code_owned_with_updates(
+                    &json!({"code": "import time; time.sleep(10)", "timeout": 0.4}).to_string(),
+                    OwnedToolContext::new(
+                        "test-model",
+                        &session_id,
+                        "call-4",
+                        Arc::default(),
+                        4096,
+                    ),
+                    &mut obs,
+                )
+                .await
+                .expect("call 4");
+            assert!(!timed_out.success);
+            let after_timeout = runtime2
+                .execute_code_owned_with_updates(
+                    &json!({"code": "x + 10"}).to_string(),
+                    OwnedToolContext::new(
+                        "test-model",
+                        &session_id,
+                        "call-5",
+                        Arc::default(),
+                        4096,
+                    ),
+                    &mut obs,
+                )
+                .await
+                .expect("call 5");
+            assert!(
+                after_timeout.success,
+                "after timeout failed: {}",
+                text_of(&after_timeout.output)
+            );
+            assert_eq!(text_of(&after_timeout.output).trim(), "51");
+
+            // Explicit restart resets the interpreter namespace.
+            let restarted = runtime2
+                .execute_code_owned_with_updates(
+                    &json!({"code": "'x' in globals()", "restart": true}).to_string(),
+                    OwnedToolContext::new(
+                        "test-model",
+                        &session_id,
+                        "call-6",
+                        Arc::default(),
+                        4096,
+                    ),
+                    &mut obs,
+                )
+                .await
+                .expect("call 6");
+            assert!(
+                restarted.success,
+                "restart failed: {}",
+                text_of(&restarted.output)
+            );
+            assert!(text_of(&restarted.output).contains("False"));
+        });
+
+        let _ = std::fs::remove_dir_all(&home);
+        nanocode_home::set_nanocode_home_override(None);
+    }
+
+    #[test]
+    fn native_pyrepl_tool_bridge_calls_harness_and_mcp_tools_and_emits_nested_events() {
+        let home = temp_dir("bridge");
+        nanocode_home::set_nanocode_home_override(Some(home.clone()));
+        let session_id = format!("pyrepl-bridge-{}", nanocode_platform::uuid_v4());
+
+        struct EchoHandler;
+        impl FunctionHandler for EchoHandler {
+            fn call<'a>(
+                &'a self,
+                _name: &'a str,
+                input: Value,
+                _context: ToolContext<'a>,
+            ) -> HostFuture<'a, Result<Value, String>> {
+                Box::pin(async move {
+                    let msg = input["msg"].as_str().unwrap_or("");
+                    Ok(Value::String(format!("echo:{msg}")))
+                })
+            }
+        }
+
+        struct McpAddHandler;
+        impl FunctionHandler for McpAddHandler {
+            fn call<'a>(
+                &'a self,
+                _name: &'a str,
+                input: Value,
+                _context: ToolContext<'a>,
+            ) -> HostFuture<'a, Result<Value, String>> {
+                Box::pin(async move {
+                    let sum = input["a"].as_i64().unwrap_or(0) + input["b"].as_i64().unwrap_or(0);
+                    Ok(json!({"sum": sum}))
+                })
+            }
+        }
+
+        run_async(async {
+            let echo_tool = FunctionTool::new(
+                "echo_text",
+                "Echo a message",
+                json!({
+                    "type": "object",
+                    "properties": { "msg": { "type": "string" } },
+                    "required": ["msg"]
+                }),
+                Arc::new(EchoHandler),
+            );
+            let mcp_add = FunctionTool::new(
+                "mcp__demo__add",
+                "Add two numbers via MCP",
+                json!({
+                    "type": "object",
+                    "properties": { "a": { "type": "integer" }, "b": { "type": "integer" } },
+                    "required": ["a", "b"]
+                }),
+                Arc::new(McpAddHandler),
+            );
+            let tools = Tools::builder()
+                .without_defaults()
+                .tool(echo_tool)
+                .tool(mcp_add)
+                .build()
+                .expect("tools");
+            let runtime = ToolRuntime::new_with_tools(&home, Vec::new(), &tools);
+
+            let mut obs = RecordingObserver::new();
+            let code = r#"
+a = tools.echo_text(msg="hello")
+b = tools.call("echo_text", msg="world")
+c = tools.mcp_demo_add(a=19, b=23)
+names = sorted(t["name"] for t in tools.list())
+print(json.dumps({"a": a, "b": b, "c": c, "names": names}))
+"#;
+            let exec = runtime
+                .execute_code_owned_with_updates(
+                    &json!({"code": code}).to_string(),
+                    OwnedToolContext::new(
+                        "test-model",
+                        &session_id,
+                        "parent-call-77",
+                        Arc::default(),
+                        4096,
+                    ),
+                    &mut obs,
+                )
+                .await
+                .expect("bridge call");
+            assert!(exec.success, "bridge failed: {}", text_of(&exec.output));
+            let parsed: Value =
+                serde_json::from_str(text_of(&exec.output).trim()).expect("valid JSON output");
+            assert_eq!(parsed["a"], "echo:hello");
+            assert_eq!(parsed["b"], "echo:world");
+            assert_eq!(parsed["c"]["sum"], 42);
+            assert_eq!(parsed["names"], json!(["echo_text", "mcp__demo__add"]));
+
+            assert_eq!(obs.started.len(), 3);
+            assert_eq!(obs.completed.len(), 3);
+            for (call_id, _, _) in &obs.started {
+                assert!(
+                    call_id.starts_with("parent-call-77/code-"),
+                    "unexpected nested call_id: {call_id}"
+                );
+            }
+            assert_eq!(obs.completed[0].1, "echo_text");
+            assert_eq!(obs.completed[1].1, "echo_text");
+            assert_eq!(obs.completed[2].1, "mcp__demo__add");
+            assert!(obs.completed.iter().all(|(_, _, ok)| *ok));
+        });
+
+        let _ = std::fs::remove_dir_all(&home);
+        nanocode_home::set_nanocode_home_override(None);
+    }
+
+    #[test]
+    fn native_pyrepl_enforces_pre_tool_hook_and_preserves_and_redacts_secrets() {
+        let home = temp_dir("hook");
+        nanocode_home::set_nanocode_home_override(Some(home.clone()));
+        let session_id = format!("pyrepl-hook-{}", nanocode_platform::uuid_v4());
+
+        let hook_script = home.join("deny-pretool.sh");
+        std::fs::write(
+            &hook_script,
+            "#!/bin/sh\nbody=$(cat)\ncase \"$body\" in\n  *FORBIDDEN_PY_CMD*) printf '{\"hookSpecificOutput\":{\"permissionDecision\":\"deny\",\"permissionDecisionReason\":\"blocked by deny-pretool\"}}' ;;\n  *) exit 0 ;;\nesac\n",
+        )
+        .expect("write hook");
+        std::fs::set_permissions(&hook_script, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod hook");
+
+        let secret_val = "pika-super-secret-token-987654";
+        nanocode_process::set_pre_tool_hook(Some(hook_script.to_string_lossy().into_owned()));
+        nanocode_process::set_redacted_environment(vec![(
+            OsString::from("PIKA_TEST_TOKEN"),
+            OsString::from(secret_val),
+        )]);
+
+        run_async(async {
+            let tools = Tools::builder()
+                .without_defaults()
+                .process_environment(vec![(
+                    OsString::from("PIKA_TEST_TOKEN"),
+                    OsString::from(secret_val),
+                )])
+                .build()
+                .expect("tools");
+            let runtime = ToolRuntime::new_with_tools(&home, Vec::new(), &tools);
+            let mut obs = RecordingObserver::new();
+
+            // Blocked subprocess command is refused by pre-tool hook.
+            let denied = runtime
+                .execute_code_owned_with_updates(
+                    &json!({"code": "subprocess.run(['echo', 'FORBIDDEN_PY_CMD'], check=True)"})
+                        .to_string(),
+                    OwnedToolContext::new(
+                        "test-model",
+                        &session_id,
+                        "hook-1",
+                        Arc::default(),
+                        4096,
+                    ),
+                    &mut obs,
+                )
+                .await
+                .expect("denied call");
+            assert!(!denied.success, "expected blocked command to fail");
+            let denied_text = text_of(&denied.output);
+            assert!(
+                denied_text.contains("blocked by deny-pretool"),
+                "expected hook reason, got: {denied_text}"
+            );
+
+            // Allowed subprocess command succeeds, and secret env var is preserved in Python
+            // while redacted from stdout.
+            let allowed = runtime
+                .execute_code_owned_with_updates(
+                    &json!({"code": "out = subprocess.check_output(['echo', 'ALLOWED_PY_CMD'], text=True).strip()\ntok = os.environ.get('PIKA_TEST_TOKEN', '')\nprint(out, len(tok), tok)"})
+                        .to_string(),
+                    OwnedToolContext::new("test-model", &session_id, "hook-2", Arc::default(), 4096),
+                    &mut obs,
+                )
+                .await
+                .expect("allowed call");
+            assert!(
+                allowed.success,
+                "allowed call failed: {}",
+                text_of(&allowed.output)
+            );
+            let allowed_text = text_of(&allowed.output);
+            assert!(allowed_text.contains("ALLOWED_PY_CMD"), "{allowed_text}");
+            assert!(
+                allowed_text.contains(&secret_val.len().to_string()),
+                "secret env var was not preserved in Python: {allowed_text}"
+            );
+            assert!(
+                !allowed_text.contains(secret_val),
+                "secret leaked in output: {allowed_text}"
+            );
+            assert!(
+                allowed_text.contains("[REDACTED]"),
+                "expected [REDACTED] in output: {allowed_text}"
+            );
+        });
+
+        nanocode_process::set_pre_tool_hook(None);
+        nanocode_process::set_redacted_environment(Vec::new());
+        let _ = std::fs::remove_dir_all(&home);
+        nanocode_home::set_nanocode_home_override(None);
     }
 }

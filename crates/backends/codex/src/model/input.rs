@@ -68,8 +68,8 @@ pub(in crate::model) const fn empty_response(tools: &Tools) -> &'static str {
     if tools.exposure().is_available_in_code_mode() {
         concat!(
             "<empty_response>\n",
-            "Your last response had no message and no exec call, so nothing happened. ",
-            "Continue the task: call exec, or reply with your final message.\n",
+            "Your last response had no message and no tool call, so nothing happened. ",
+            "Continue the task: call `python` or another tool, or reply with your final message.\n",
             "</empty_response>"
         )
     } else {
