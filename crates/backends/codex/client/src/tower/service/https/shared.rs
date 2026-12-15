@@ -291,17 +291,10 @@ async fn open(
     turn_state: Option<&str>,
     primed: bool,
 ) -> Result<Opened, ResponsesServiceError> {
-    let (mut response, metadata, auth) = send_with_auth_recovery(
-        service,
-        request.profile.session_id(),
-        request.profile.thread_id(),
-        encoded,
-        credentials,
-        turn_state,
-        &request.observer,
-    )
-    .await
-    .map_err(|error| ResponsesServiceError::responses(error, FailurePhase::Send, 0))?;
+    let (mut response, metadata, auth) =
+        send_with_auth_recovery(service, request, encoded, credentials, turn_state)
+            .await
+            .map_err(|error| ResponsesServiceError::responses(error, FailurePhase::Send, 0))?;
     let response_headers_ns = request.model_call_started_at.map(elapsed_ns);
     let buffered = if primed {
         stream::first_output(&mut response)
@@ -321,12 +314,10 @@ async fn open(
 
 async fn send_with_auth_recovery(
     service: &ResponsesService,
-    session_id: &str,
-    thread_id: &str,
+    attempt: &ResponsesAttempt,
     request: &OutgoingRequest,
     credentials: &mut Credentials,
     turn_state: Option<&str>,
-    observer: &crate::client::attempt::ResponsesObserver,
 ) -> Result<(ResponsesHttpStream, HttpMetadata, OpenAiAuthSnapshot), ResponsesError> {
     let (auth, result) = service
         .send_rotating(credentials, |auth, rotated| async move {
@@ -336,11 +327,10 @@ async fn send_with_auth_recovery(
                 .send(
                     &service.config.api_base_url,
                     &auth,
-                    session_id,
-                    thread_id,
+                    &attempt.profile,
                     if rotated { None } else { turn_state },
                     request,
-                    observer,
+                    &attempt.observer,
                 )
                 .await
         })

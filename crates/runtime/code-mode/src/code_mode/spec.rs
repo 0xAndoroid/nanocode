@@ -22,6 +22,107 @@ struct ExecSpec {
     spec: ToolDefinition,
 }
 
+pub const PYTHON_TOOL_NAME: &str = "python";
+
+#[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
+pub struct PythonInput {
+    pub code: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout: Option<f64>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub restart: bool,
+}
+
+impl PythonInput {
+    pub fn parse_str(input: &str) -> Result<Self, String> {
+        let trimmed = input.trim();
+        if trimmed.starts_with('{') {
+            let parsed: Self = serde_json::from_str(trimmed)
+                .map_err(|error| format!("invalid python tool arguments: {error}"))?;
+            parsed.validate()?;
+            Ok(parsed)
+        } else {
+            Ok(Self {
+                code: input.to_owned(),
+                description: None,
+                timeout: None,
+                restart: false,
+            })
+        }
+    }
+
+    pub fn parse_value(value: &Value) -> Result<Self, String> {
+        let parsed: Self = serde_json::from_value(value.clone())
+            .map_err(|error| format!("invalid python tool arguments: {error}"))?;
+        parsed.validate()?;
+        Ok(parsed)
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        if let Some(timeout) = self.timeout
+            && (!timeout.is_finite() || timeout < 0.0)
+        {
+            return Err(
+                "python `timeout` must be a non-negative finite number of seconds".to_owned(),
+            );
+        }
+        Ok(())
+    }
+}
+
+#[must_use]
+pub fn python_parameters() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "code": {
+                "type": "string",
+                "description": "Python 3.13 code to execute in the persistent session. The value of a final expression is printed automatically."
+            },
+            "description": {
+                "type": "string",
+                "description": "Optional short description of what this Python call does."
+            },
+            "timeout": {
+                "type": "number",
+                "description": "Optional timeout in seconds before interrupting execution via SIGINT (preserves live session variables)."
+            },
+            "restart": {
+                "type": "boolean",
+                "description": "If true, terminate the current Python interpreter and start a fresh session before executing code."
+            }
+        },
+        "required": ["code"],
+        "additionalProperties": false
+    })
+}
+
+#[must_use]
+pub fn python_spec_with(
+    definitions: &[ToolDefinition],
+    provider_summaries: &[(String, String)],
+    has_deferred_tools: bool,
+    code_mode_only: bool,
+) -> ToolDefinition {
+    ToolDefinition::function(
+        PYTHON_TOOL_NAME,
+        description::python_description_with(
+            definitions,
+            provider_summaries,
+            has_deferred_tools,
+            code_mode_only,
+        ),
+        python_parameters(),
+    )
+}
+
+#[must_use]
+pub fn python_spec(definitions: &[ToolDefinition]) -> ToolDefinition {
+    python_spec_with(definitions, &[], false, false)
+}
+
 pub fn exec_spec(
     definitions: &[ToolDefinition],
     provider_summaries: &[(String, String)],
@@ -262,22 +363,19 @@ pub(crate) fn integer_value(value: &Value) -> Result<u64, String> {
 }
 
 #[derive(serde::Deserialize)]
-#[cfg_attr(
-    all(target_family = "wasm", not(feature = "local-cells")),
-    expect(
-        dead_code,
-        reason = "only local cells read the wait options; a hand without them validates them"
-    )
-)]
 pub(crate) struct WaitArguments {
     #[serde(deserialize_with = "cell_id")]
     pub(crate) cell_id: String,
-    #[serde(default, deserialize_with = "requested_yield")]
-    pub(crate) yield_time_ms: Option<u64>,
-    #[serde(default, deserialize_with = "optional_integer")]
-    pub(crate) max_tokens: Option<usize>,
-    #[serde(default, deserialize_with = "optional_bool")]
-    pub(crate) terminate: bool,
+    #[serde(
+        default,
+        rename = "yield_time_ms",
+        deserialize_with = "requested_yield"
+    )]
+    _yield_time_ms: Option<u64>,
+    #[serde(default, rename = "max_tokens", deserialize_with = "optional_integer")]
+    _max_tokens: Option<usize>,
+    #[serde(default, rename = "terminate", deserialize_with = "optional_bool")]
+    _terminate: bool,
 }
 
 pub(crate) fn wait_arguments(input: &str) -> Result<(WaitArguments, u64), String> {

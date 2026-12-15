@@ -2,6 +2,7 @@
 use crate::client::OpenAiAuthMode;
 use crate::client::{
     OpenAiAuthSnapshot, monotonic_now_ns,
+    responses::RequestProfile,
     transport::host::{HostConnectRequest, HostError, HostHttpBody, HostTransport},
 };
 #[cfg(not(target_family = "wasm"))]
@@ -130,12 +131,13 @@ impl ResponsesHttp {
         &self,
         api_base_url: &str,
         auth: &OpenAiAuthSnapshot,
-        session_id: &str,
-        thread_id: &str,
+        profile: &RequestProfile,
         turn_state: Option<&str>,
         request: &OutgoingRequest,
         observer: &crate::client::attempt::ResponsesObserver,
     ) -> Result<(ResponsesHttpStream, HttpMetadata), ResponsesError> {
+        let session_id = profile.session_id();
+        let thread_id = profile.thread_id();
         if let Some((gateway, client)) = &self.chat_gateway {
             return match self.host.as_deref() {
                 Some(host) => {
@@ -683,12 +685,13 @@ impl ResponsesHttp {
         &self,
         api_base_url: &str,
         auth: &OpenAiAuthSnapshot,
-        session_id: &str,
-        thread_id: &str,
+        profile: &RequestProfile,
         turn_state: Option<&str>,
         request: &OutgoingRequest,
         _observer: &crate::client::attempt::ResponsesObserver,
     ) -> Result<(ResponsesHttpStream, HttpMetadata), ResponsesError> {
+        let session_id = profile.session_id();
+        let thread_id = profile.thread_id();
         if let Some(gateway) = &self.chat_gateway {
             let host = self
                 .host

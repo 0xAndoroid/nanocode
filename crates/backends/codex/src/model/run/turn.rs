@@ -197,8 +197,6 @@ impl ModelRun {
                 self.thinking,
                 &self.stats,
                 &usage,
-                None,
-                None,
             ),
         )?;
         Ok(())
@@ -454,31 +452,25 @@ impl ModelRun {
         } else {
             AgentEventKind::RunFailed
         };
-        let (rate_limited, reset_at) = error
-            .and_then(|error| match error {
-                NanocodeError::Response(backend) => std::error::Error::source(backend)
-                    .and_then(|source| source.downcast_ref::<crate::client::ResponsesError>()),
-                _ => None,
-            })
-            .filter(|error| error.is_rate_limited())
-            .map_or((None, None), |error| {
-                (Some(true), error.rate_limit_reset_unix_secs())
-            });
-        self.events.emit(
-            kind,
-            terminal_payload(
-                status,
-                self.elapsed_before_attempt
-                    .saturating_add(self.started_at.elapsed()),
-                &self.config,
-                self.model,
-                self.thinking,
-                &self.stats,
-                &usage,
-                rate_limited,
-                reset_at,
-            ),
-        )?;
+        let mut payload = terminal_payload(
+            status,
+            self.elapsed_before_attempt
+                .saturating_add(self.started_at.elapsed()),
+            &self.config,
+            self.model,
+            self.thinking,
+            &self.stats,
+            &usage,
+        );
+        if let Some(NanocodeError::Response(backend)) = error
+            && let Some(error) = std::error::Error::source(backend)
+                .and_then(|source| source.downcast_ref::<crate::client::ResponsesError>())
+            && error.is_rate_limited()
+        {
+            payload.rate_limited = Some(true);
+            payload.reset_at = error.rate_limit_reset_unix_secs();
+        }
+        self.events.emit(kind, payload)?;
         Ok(())
     }
 
@@ -1368,7 +1360,7 @@ impl ModelRun {
             )));
             let history = code_calls
                 .iter()
-                .any(|call| call.name == "exec")
+                .any(|call| call.name == nanocode_tool_host::code_mode::PYTHON_TOOL_NAME)
                 .then(|| session.exec_history());
             {
                 let tool_control = session.tools.control();

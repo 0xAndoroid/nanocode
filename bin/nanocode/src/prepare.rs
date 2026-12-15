@@ -29,25 +29,14 @@ pub(super) fn prepare<'a>(
                 passed_env.push((name.clone(), value));
             }
         }
-        let clients = if passed_env.is_empty() {
-            clients
-        } else {
-            nanocode_process::set_redacted_environment(
-                passed_env
-                    .iter()
-                    .map(|(name, value)| {
-                        (
-                            std::ffi::OsString::from(name),
-                            std::ffi::OsString::from(value),
-                        )
-                    })
-                    .collect(),
-            );
-            clients.tool_environment(passed_env)
-        };
-        if let Some(hook) = &args.pre_tool_hook {
-            nanocode_process::set_pre_tool_hook(Some(hook.clone()));
-        }
+        nanocode_process::set_redacted_environment(
+            passed_env
+                .iter()
+                .map(|(name, value)| (name.into(), value.into()))
+                .collect(),
+        );
+        let clients = clients.tool_environment(passed_env);
+        nanocode_process::set_pre_tool_hook(args.pre_tool_hook.clone());
         let gateway = host::gateway(&args.gateway)?;
         if args.cyber_access_program.is_some() && gateway.is_some() {
             return Err(
@@ -165,8 +154,7 @@ pub(super) fn prepare<'a>(
         let resolved_auth = auth_mode::validate_and_resolve(
             auth_mode,
             &model,
-            route,
-            gateway.is_some(),
+            route == host::Route::Native && gateway.is_none(),
             args.account.as_deref(),
             &args.google,
             &home,

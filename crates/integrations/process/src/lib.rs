@@ -73,6 +73,36 @@ pub(crate) fn redacted_environment() -> Arc<Vec<(OsString, OsString)>> {
     REDACTED_ENVIRONMENT.get()
 }
 
+#[must_use]
+pub fn output_redactor(extra: &[(OsString, OsString)]) -> nanocode_process_contracts::Redactor {
+    let mut redactor = nanocode_process_contracts::Redactor::raw(
+        nanocode_process_contracts::MIN_REDACTED_SECRET_BYTES,
+    );
+    for (_, value) in ambient_sensitive_environment() {
+        if let Some(value) = value.to_str().filter(|value| value.len() >= 8) {
+            redactor.add(value, nanocode_process_contracts::REDACTED);
+        }
+    }
+    for (name, value) in command_environment().iter().chain(extra) {
+        if process::is_sensitive_name(name)
+            && let Some(value) = value.to_str().filter(|value| value.len() >= 8)
+        {
+            redactor.add(value, nanocode_process_contracts::REDACTED);
+        }
+    }
+    for (_, value) in redacted_environment().iter() {
+        if let Some(value) = value.to_str().filter(|value| value.len() >= 8) {
+            redactor.add(value, nanocode_process_contracts::REDACTED);
+        }
+    }
+    redactor
+}
+
+#[must_use]
+pub fn redact_bytes(bytes: &[u8], redactor: &nanocode_process_contracts::Redactor) -> Vec<u8> {
+    redact(bytes, redactor)
+}
+
 const UNSET_MIN_WAIT_MS: u64 = u64::MAX;
 const DEFAULT_NON_TTY_EXEC_MIN_WAIT_MS: u64 = 4_000;
 

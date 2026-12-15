@@ -641,6 +641,7 @@ fn prompt_to_contents(prompt: &Prompt) -> Vec<PiContent> {
 #[derive(Clone, Copy)]
 enum ToolRoute {
     Direct,
+    Python,
     ClaudeBash,
     ClaudeRead,
     ClaudeWrite,
@@ -663,7 +664,8 @@ fn tool_supports_parallel(
     match route {
         ToolRoute::ClaudeRead => runtime.supports_parallel_tool_calls("Read"),
         ToolRoute::Direct => runtime.supports_parallel_tool_calls(&call.name),
-        ToolRoute::ClaudeBash
+        ToolRoute::Python
+        | ToolRoute::ClaudeBash
         | ToolRoute::ClaudeWrite
         | ToolRoute::ClaudeEdit
         | ToolRoute::CodexExecCommand => false,
@@ -712,6 +714,28 @@ fn pi_spec(name: &str) -> Option<PiToolSpec> {
     })
 }
 
+fn flatten_pi_defs(definitions: Vec<ToolDefinition>) -> Vec<ToolDefinition> {
+    let mut flat = Vec::new();
+    for definition in definitions {
+        match definition {
+            ToolDefinition::Namespace {
+                name: namespace,
+                tools,
+                ..
+            } => {
+                for mut tool in tools {
+                    if let ToolDefinition::Function { name, .. } = &mut tool {
+                        *name = format!("{namespace}__{name}").into();
+                        flat.push(tool);
+                    }
+                }
+            }
+            definition => flat.push(definition),
+        }
+    }
+    flat
+}
+
 fn collect_tool_specs(
     runtime: &ToolRuntime,
     session_id: &str,
@@ -721,9 +745,11 @@ fn collect_tool_specs(
 )> {
     let mut raw = Vec::new();
     let mut names = std::collections::HashSet::new();
-    let defs = runtime
-        .try_model_specs(session_id)
-        .map_err(NanocodeError::InvalidRequest)?;
+    let defs = flatten_pi_defs(
+        runtime
+            .try_model_specs(session_id)
+            .map_err(NanocodeError::InvalidRequest)?,
+    );
     for def in defs {
         if let ToolDefinition::Function {
             name,
@@ -794,7 +820,12 @@ fn collect_tool_specs(
         if hidden_aliases.contains(spec.name.as_str()) || routes.contains_key(&spec.name) {
             continue;
         }
-        routes.insert(spec.name.clone(), ToolRoute::Direct);
+        let route = if spec.name == nanocode_tool_host::code_mode::PYTHON_TOOL_NAME {
+            ToolRoute::Python
+        } else {
+            ToolRoute::Direct
+        };
+        routes.insert(spec.name.clone(), route);
         if shuffled {
             specs.push(spec);
         } else if has_native_pi && crate::tools::HAND_TOOLS.contains(&spec.name.as_str()) {
@@ -841,15 +872,107 @@ async fn run_one_tool(
     }
 }
 
+struct PiCodeModeObserver<'a> {
+    events: &'a AgentEventPublisher,
+    parent_call_id: &'a str,
+    model_call_index: u64,
+}
+
+impl nanocode_tool_host::embedded::CodeModeObserver for PiCodeModeObserver<'_> {
+    fn update(&mut self, update: nanocode_tool_host::embedded::CodeModeUpdate<'_>) {
+        match update {
+            nanocode_tool_host::embedded::CodeModeUpdate::NestedCallStarted {
+                call_id,
+                name,
+                input,
+            } => {
+                let parent = call_id
+                    .rsplit_once("/code-")
+                    .map_or(self.parent_call_id, |(parent, _)| parent);
+                emit_event(
+                    self.events,
+                    AgentEventKind::ToolCall,
+                    json!({
+                        "call_id": call_id,
+                        "parent_call_id": parent,
+                        "tool": name,
+                        "arguments": input,
+                        "model_call_index": self.model_call_index,
+                    }),
+                );
+            }
+            nanocode_tool_host::embedded::CodeModeUpdate::NestedCallCompleted(call) => {
+                let parent = call
+                    .call_id
+                    .rsplit_once("/code-")
+                    .map_or(self.parent_call_id, |(parent, _)| parent);
+                let mut payload = json!({
+                    "call_id": call.call_id,
+                    "parent_call_id": parent,
+                    "tool": call.name,
+                    "status": if call.success { "completed" } else { "failed" },
+                    "duration_ns": call.duration_ns,
+                    "started_after_ns": call.started_after_ns,
+                    "result": call.output,
+                });
+                if !call.structured_result.is_null() {
+                    payload["structured_result"] = call.structured_result.clone();
+                }
+                emit_event(self.events, AgentEventKind::ToolResult, payload);
+            }
+            nanocode_tool_host::embedded::CodeModeUpdate::Notification(notification) => {
+                emit_event(
+                    self.events,
+                    AgentEventKind::ToolNotification,
+                    json!({
+                        "call_id": notification.call_id,
+                        "text": notification.text,
+                    }),
+                );
+            }
+        }
+    }
+}
+
 async fn execute_routed_tool(
     runtime: &ToolRuntime,
     route: ToolRoute,
     name: &str,
     arguments: &Value,
     ctx: ToolContext<'_>,
+    events: &AgentEventPublisher,
+    model_call_index: u64,
 ) -> std::result::Result<(Vec<PiContent>, bool), String> {
     match route {
         ToolRoute::Direct => run_one_tool(runtime, name, arguments, ctx).await,
+        ToolRoute::Python => {
+            let mut observer = PiCodeModeObserver {
+                events,
+                parent_call_id: ctx.call_id(),
+                model_call_index,
+            };
+            match runtime
+                .execute_code_owned_with_updates(
+                    &arguments.to_string(),
+                    nanocode_tool_host::embedded::OwnedToolContext::from_context(ctx),
+                    &mut observer,
+                )
+                .await
+            {
+                Ok(execution) => {
+                    let mut output = nanocode_tool_contracts::ToolOutput::text("");
+                    output.output = execution.output;
+                    output.success = execution.success;
+                    Ok(tool_output_to_pi_content(&output))
+                }
+                Err(error) => Ok((
+                    vec![PiContent::Text {
+                        text: error.to_string(),
+                    }],
+                    true,
+                )),
+            }
+        }
         ToolRoute::ClaudeBash => {
             let mut mapped = serde_json::Map::new();
             if let Some(cmd) = arguments.get("command").and_then(Value::as_str) {
@@ -1057,7 +1180,13 @@ impl Inner {
                     .unwrap_or_default()
                     .trim()
                     .to_owned(),
-                guidelines: Vec::new(),
+                guidelines: if spec.name == nanocode_tool_host::code_mode::PYTHON_TOOL_NAME {
+                    vec![
+                        "Use `python` for stateful computation, data analysis, and multi-step orchestration via `tools.<name>(...)`, `tools.call(...)`, and `tools.list()`".to_owned(),
+                    ]
+                } else {
+                    Vec::new()
+                },
             })
             .collect();
         build_system_prompt(&SystemPromptOptions {
@@ -1750,6 +1879,8 @@ impl Inner {
                             &call.name,
                             &call.arguments,
                             ctx,
+                            &events,
+                            u64::from(self.model_calls.load(Ordering::Acquire)),
                         );
                         let cancel_tool = cancel.wait();
                         match select(Box::pin(tool_fut), Box::pin(cancel_tool)).await {
@@ -2205,6 +2336,8 @@ impl Inner {
                 let session_id = &self.config.session_id;
                 let root_session_id = &self.config.lineage.root_session_id;
                 let runtime = &self.config.runtime;
+                let model_call_index = u64::from(self.model_calls.load(Ordering::Acquire));
+                let batch_events = &events;
                 let batch_results = join_in_order(batch.clone().map(|idx| {
                     let call = &tool_calls[idx];
                     let route = tool_routes
@@ -2242,6 +2375,8 @@ impl Inner {
                                 &call.name,
                                 &call.arguments,
                                 ctx,
+                                batch_events,
+                                model_call_index,
                             );
                             let cancel_tool = cancel.wait();
                             match select(Box::pin(tool_fut), Box::pin(cancel_tool)).await {
@@ -3141,6 +3276,113 @@ mod tests {
                 assert_eq!(payload["transport"], provider.transport_label());
                 assert_eq!(payload["orchestration"], FAMILY);
             }
+        }
+    }
+
+    #[test]
+    fn pi_advertises_native_python_tool_with_no_js_exec() {
+        let dir =
+            std::env::temp_dir().join(format!("nanocode-pi-py-{}", nanocode_platform::uuid_v4()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let tools = crate::tools::host_tools(
+            dir.clone(),
+            Arc::new(crate::LocalFiles),
+            Arc::new(NoopShell),
+        )
+        .expect("pi host tools");
+        let runtime = ToolRuntime::new_with_tools(dir.clone(), Vec::new(), &tools);
+        let (specs, routes) = collect_tool_specs(&runtime, "pi-py-test").expect("pi specs");
+        let names: Vec<&str> = specs.iter().map(|spec| spec.name.as_str()).collect();
+        assert!(names.contains(&"python"), "missing python tool: {names:?}");
+        assert!(
+            names.contains(&"read"),
+            "missing direct read tool: {names:?}"
+        );
+        assert!(
+            names.contains(&"bash"),
+            "missing direct bash tool: {names:?}"
+        );
+        assert!(
+            !names.contains(&"exec"),
+            "unexpected JS exec tool: {names:?}"
+        );
+        assert!(
+            !names.contains(&"wait"),
+            "unexpected JS wait tool: {names:?}"
+        );
+        let py_spec = specs
+            .iter()
+            .find(|spec| spec.name == "python")
+            .expect("python spec");
+        assert!(py_spec.description.contains("tools.read"));
+        assert!(py_spec.description.contains("tools.bash"));
+        assert!(!py_spec.parameters.to_string().contains("exclusiveMinimum"));
+        let py_route = *routes.get("python").expect("python route");
+        assert!(matches!(py_route, ToolRoute::Python));
+        assert!(!tool_supports_parallel(
+            &runtime,
+            py_route,
+            &crate::types::PiToolCall {
+                id: "call_1".to_owned(),
+                name: "python".to_owned(),
+                arguments: json!({"code": "1 + 1"}),
+            }
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    struct NoopShell;
+
+    impl nanocode_process_contracts::ShellExecutor for NoopShell {
+        fn execute<'a>(
+            &'a self,
+            _command: nanocode_process_contracts::ExecCommand,
+            _workspace: &'a std::path::Path,
+        ) -> nanocode_process_contracts::ProcessFuture<
+            'a,
+            nanocode_process_contracts::ExecCommandResult,
+        > {
+            Box::pin(async {
+                nanocode_process_contracts::ExecCommandResult {
+                    output: String::new(),
+                    exit_code: Some(0),
+                    session_id: None,
+                    chunk_id: None,
+                    wall_time_seconds: 0.0,
+                    time_left_seconds: None,
+                    original_token_count: None,
+                    error: None,
+                }
+            })
+        }
+
+        fn write_stdin<'a>(
+            &'a self,
+            _request: nanocode_process_contracts::WriteStdin,
+        ) -> nanocode_process_contracts::ProcessFuture<
+            'a,
+            nanocode_process_contracts::ExecCommandResult,
+        > {
+            Box::pin(async {
+                nanocode_process_contracts::ExecCommandResult {
+                    output: String::new(),
+                    exit_code: Some(0),
+                    session_id: None,
+                    chunk_id: None,
+                    wall_time_seconds: 0.0,
+                    time_left_seconds: None,
+                    original_token_count: None,
+                    error: None,
+                }
+            })
+        }
+
+        fn running(&self) -> Vec<nanocode_process_contracts::RunningProcess> {
+            Vec::new()
+        }
+
+        fn terminate_all(&self) -> nanocode_process_contracts::ProcessFuture<'_, ()> {
+            Box::pin(async {})
         }
     }
 }

@@ -3,23 +3,12 @@ use std::{borrow::Cow, collections::HashSet, path::PathBuf, sync::Arc, time::Dur
 use nanocode_sync::Swap;
 
 use nanocode_tools::{Tool, ToolContext, ToolDefinition, ToolInput, ToolOutput};
-use nanocode_types::responses::CustomToolFormat;
 
 use super::{
     CodeModeExecution, CodeModeHost, CodeModeHostError, CodeModeObserver, EmbeddedToolMode,
     OwnedToolContext,
 };
 use crate::{ToolExposure, Tools};
-
-const EXEC_GRAMMAR: &str = r"start: /[\s\S]+/";
-const EXEC_DESCRIPTION: &str = r"Run JavaScript in the embedded host.
-- `tools` contains the application-defined async tools listed below.
-- `ALL_TOOLS` lists the callable nested tools for this execution. Separately exposed host tools may require direct invocation; do not assume they have a `tools` binding.
-- `text(value)` and `image(value)` append output for the model.
-- `generatedImage(result)` appends an image-generation result for the model.
-- `store(key, value)` and `load(key)` retain serializable values across calls.
-- JavaScript runs inside the Node or browser host supplied by the embedding application.";
-const DEFERRED_TOOLS_DESCRIPTION: &str = r"Some deferred nested tools are omitted from this description. They remain available on the global `tools` object and are listed in `ALL_TOOLS`. Use `tool_search` to discover remote tools before calling them.";
 
 pub struct EmbeddedToolRuntime {
     working_directory: Arc<str>,
@@ -160,7 +149,7 @@ impl EmbeddedToolRuntime {
 
     #[must_use]
     pub const fn default_shell_name(&self) -> &'static str {
-        "javascript"
+        "python"
     }
 
     #[must_use]
@@ -414,56 +403,13 @@ impl EmbeddedToolRuntime {
                     None => self.brief.iter().any(|name| name == definition.name()),
                 });
             let summaries = brief.iter().map(summary).collect::<Vec<_>>();
-            let mut exec = crate::code_mode_spec::exec_spec_with(
+            let python = crate::code_mode_spec::python_spec_with(
                 &visible_definitions,
                 &summaries,
                 has_deferred_tools || !deferred.is_empty(),
-                true,
-                !self.full_exec_description,
-                &self.layout,
+                mode == EmbeddedToolMode::CodeOnly,
             );
-            if let ToolDefinition::Custom { description, .. } = &mut exec {
-                if !deferred.is_empty() {
-                    let names = deferred
-                        .iter()
-                        .map(|definition| {
-                            let name = crate::code_mode_description::normalize_identifier(
-                                definition.name(),
-                            );
-                            match arguments(definition) {
-                                arguments if arguments.is_empty() => format!("{name}()"),
-                                arguments => format!("{name}({{ {arguments} }})"),
-                            }
-                        })
-                        .collect::<Vec<_>>()
-                        .join(", ");
-                    *description = format!("{description}\nDeferred nested tools, with their argument names (`toolSchema(name)` returns a tool's input schema): {names}.").into();
-                }
-                if mode == EmbeddedToolMode::CodeOnly {
-                    *description = description
-                        .replace("Use `tool_search`", "Use `tools.tool_search`")
-                        .into();
-                }
-                if !self.full_exec_description {
-                    *description = description
-                        .replace("Runs raw JavaScript -- no Node, no file system, no network access, no console.", "Runs JavaScript inside the evaluator supplied by the embedding application.").into();
-                }
-            }
-            let exec = match self.exec_yield {
-                Some(after) => crate::code_mode_spec::exec_spec_yielding(exec, after),
-                None => exec,
-            };
-            let mut model_definitions = vec![
-                match self.output_budget {
-                    Some(tokens) => crate::code_mode_spec::exec_spec_budgeted(exec, tokens),
-                    None => exec,
-                },
-                crate::code_mode_spec::wait_spec_with(
-                    self.cell_yield
-                        .unwrap_or(crate::code_mode_spec::DEFAULT_YIELD),
-                    self.output_budget,
-                ),
-            ];
+            let mut model_definitions = vec![python];
             if let Some(pins) = &self.text_pins
                 && !crate::sim::mutated(crate::sim::Mutation::CodeModePinsSkipped)
             {
@@ -483,38 +429,26 @@ impl EmbeddedToolRuntime {
             model_definitions.extend(direct_definitions);
             return (model_definitions, code_mode_tool_names);
         }
-        let mut description = EXEC_DESCRIPTION.to_owned();
-        for definition in code_mode_definitions {
-            if matches!(
-                definition,
-                ToolDefinition::Function {
-                    defer_loading: Some(true),
-                    ..
-                } | ToolDefinition::Custom {
-                    defer_loading: Some(true),
-                    ..
-                }
-            ) {
-                continue;
-            }
-            let definition =
-                crate::code_mode_description::augment_definition_for_code_mode(definition);
-            description.push_str("\n\n- `tools.");
-            description.push_str(definition.name());
-            description.push_str("`: ");
-            description.push_str(definition.description().trim());
-        }
-        if has_deferred_tools {
-            description.push_str("\n\n");
-            description.push_str(DEFERRED_TOOLS_DESCRIPTION);
-        }
-        if mode == EmbeddedToolMode::CodeOnly {
-            description = description.replace("Use `tool_search`", "Use `tools.tool_search`");
-        }
-        let mut model_definitions = vec![ToolDefinition::custom(
-            "exec",
-            description,
-            CustomToolFormat::grammar("lark", EXEC_GRAMMAR),
+        let visible_definitions: Vec<_> = code_mode_definitions
+            .into_iter()
+            .filter(|definition| {
+                !matches!(
+                    definition,
+                    ToolDefinition::Function {
+                        defer_loading: Some(true),
+                        ..
+                    } | ToolDefinition::Custom {
+                        defer_loading: Some(true),
+                        ..
+                    }
+                )
+            })
+            .collect();
+        let mut model_definitions = vec![crate::code_mode_spec::python_spec_with(
+            &visible_definitions,
+            &[],
+            has_deferred_tools,
+            mode == EmbeddedToolMode::CodeOnly,
         )];
         if let Some(pins) = &self.text_pins
             && !crate::sim::mutated(crate::sim::Mutation::CodeModePinsSkipped)
@@ -544,6 +478,9 @@ impl EmbeddedToolRuntime {
 
     #[must_use]
     pub fn supports_parallel_tool_calls(&self, name: &str) -> bool {
+        if name == crate::code_mode::PYTHON_TOOL_NAME {
+            return false;
+        }
         self.local
             .iter()
             .find(|tool| &*tool.name == name)

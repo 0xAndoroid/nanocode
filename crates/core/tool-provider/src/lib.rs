@@ -10,9 +10,9 @@ use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum ToolExposure {
-    #[default]
     CodeModeOnly,
 
+    #[default]
     DirectAndCodeMode,
 
     DirectOnly,
