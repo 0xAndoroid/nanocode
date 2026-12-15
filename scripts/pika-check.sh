@@ -90,7 +90,8 @@ if failed:
 print("No changed-line warnings or new allow attributes", flush=True)
 
 for name in (
-    "home", "process", "code-mode", "tool-host", "backend-claude-client", "backend-claude",
+    "home", "process", "code-mode", "tool-host", "agent", "gates",
+    "backend-claude-client", "backend-claude",
     "backend-codex-client",
     "backend-codex", "backend-antigravity-client", "backend-antigravity", "backend-pi", "cli",
 ):

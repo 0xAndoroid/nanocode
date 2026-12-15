@@ -673,11 +673,27 @@ async fn handle_turn_start(
     if params.prompt.trim().is_empty() {
         return Err("turn.start requires a non-empty prompt".into());
     }
-    if let Some(thinking_str) = params.thinking.as_deref() {
-        let thinking = crate::host::parse_thinking(thinking_str)?;
+    let thinking = params
+        .thinking
+        .as_deref()
+        .map(crate::host::parse_thinking)
+        .transpose()?;
+    if let Some(thinking) = thinking {
         open.model
             .capabilities(nanocode::ModelTransport::Native)
             .check_thinking(thinking)?;
+    }
+    let durable_req_id = params
+        .input_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or(turn_req_id);
+    open.host
+        .runtime
+        .prepare_serial_turn(&open.agent, durable_req_id)
+        .await?;
+    if let Some(thinking) = thinking {
         open.agent.set_thinking(thinking).await?;
         open.thinking = thinking;
     }
@@ -689,12 +705,6 @@ async fn handle_turn_start(
     {
         open.agent.append_developer_message(instructions).await?;
     }
-    let durable_req_id = params
-        .input_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .unwrap_or(turn_req_id);
     let mut turn = open
         .agent
         .prompt(PromptRequest::new(params.prompt).request_id(durable_req_id))
@@ -780,11 +790,12 @@ async fn handle_turn_start(
 
         let _ = done_tx.send(());
 
-        if let Some(event) = terminal_event {
-            seq = seq.saturating_add(1);
+        seq = seq.saturating_add(1);
+        if let Some(event) = terminal_event
+            && (outcome.is_ok() || event.kind == AgentEventKind::RunFailed)
+        {
             outbound.agent_event(&req_id, seq, &event);
         } else {
-            seq = seq.saturating_add(1);
             match outcome {
                 Ok(result) => {
                     outbound.event(

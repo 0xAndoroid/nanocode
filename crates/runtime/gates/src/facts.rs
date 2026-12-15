@@ -472,10 +472,6 @@ fn eager<V>(tools: &dyn Tools, intent: &Intent<V>) -> bool {
 fn gates(fact: &StoredFact, at_risk: bool, tools: &dyn Tools) -> bool {
     match fact {
         Fact::Intent(intent) => eager(tools, intent),
-        Fact::Marker(Marker::Status { status, .. }) => {
-            matches!(status, TurnStatus::Finished { .. })
-                && !crate::sim::mutated(crate::sim::Mutation::ReplyBeforeGate)
-        }
         Fact::ModelOut(_) => at_risk,
         _ => false,
     }
@@ -523,7 +519,7 @@ fn clone_named_blobs(
 }
 
 impl GateSession {
-    pub(crate) async fn rollback_input(
+    pub(crate) async fn rollback(
         &mut self,
         extract: &dyn Extract,
         tools: &dyn Tools,
@@ -1682,7 +1678,17 @@ impl GateSession {
         self.log.blobs.extend(blobs.iter().cloned());
         self.log.last = next - 1;
         let at_risk = self.policy().at_risk.max.is_some();
-        let gate = facts.iter().any(|fact| gates(fact, at_risk, tools))
+        let closes = facts.iter().any(|fact| {
+            matches!(
+                fact,
+                Fact::Marker(Marker::Status {
+                    status: TurnStatus::Finished { .. },
+                    ..
+                })
+            )
+        });
+        let gate = (closes && !crate::sim::mutated(crate::sim::Mutation::ReplyBeforeGate))
+            || facts.iter().any(|fact| gates(fact, at_risk, tools))
             || (facts.iter().any(|fact| self.compaction(fact, extract)) && self.between(&facts));
         let opens = facts
             .iter()
@@ -1692,8 +1698,13 @@ impl GateSession {
             facts,
             blobs,
         });
-        if gate || opens {
-            self.drain(extract, tools, keys).await?;
+        if (gate || opens)
+            && let Err(error) = self.drain(extract, tools, keys).await
+        {
+            if closes {
+                self.rollback(extract, tools, keys).await?;
+            }
+            return Err(error);
         }
         if opens {
             self.ack().await?;
@@ -1897,6 +1908,10 @@ impl GateFactLog {
     #[must_use]
     pub fn rejected_input(&self) -> Option<String> {
         self.rejected_input.read(Clone::clone)
+    }
+
+    pub fn note_rejected(&self, turn: String) {
+        self.rejected_input.set(Some(turn));
     }
 
     fn clear_rejection(&self, turn: &str) {
