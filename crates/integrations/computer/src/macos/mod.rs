@@ -275,12 +275,19 @@ pub(crate) fn clipboard_write_text(text: &str) -> Result<(), String> {
 pub(crate) fn paste(pid: i64, text: &str) -> Result<String, String> {
     let saved = clipboard_read().ok();
     clipboard_write_text(text)?;
+    thread::sleep(Duration::from_millis(12));
     let chord = Chord::parse("cmd+v")?;
     let pressed = press_key(pid, &chord, None);
-    if let Some(previous) = saved {
-        thread::sleep(Duration::from_millis(35));
-        let _ = clipboard_write_text(&previous);
-    }
+    let guard = crate::session::ClipboardGuard::new(saved, text);
+    let _ = thread::Builder::new()
+        .name("nanocode-clip-restore".into())
+        .spawn(move || {
+            thread::sleep(Duration::from_millis(180));
+            let current = clipboard_read().ok();
+            if let Some(previous) = guard.restore_value(current.as_deref()) {
+                let _ = clipboard_write_text(previous);
+            }
+        });
     pressed?;
     Ok("Pasted text.".into())
 }

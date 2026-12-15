@@ -3,17 +3,17 @@ use std::{ops::Range, process::ExitCode, sync::Arc};
 use nanocode_computer::{
     App, Leases,
     session::{
-        AdmitOutcome, AstraProfile, CONTEXT_APPEND_MAX_BYTES, HandoffAdmission, HandoffChannel,
-        HandoffMode, ImageDetailMode, LiveHud, LiveStep, SidebandCommand, chunk_bem_context,
-        sideband_context_events, synth_pcm_wav,
+        AdmitOutcome, AstraProfile, AstraWireSession, CONTEXT_APPEND_MAX_BYTES, ClipboardGuard,
+        HandoffAdmission, HandoffChannel, HandoffMode, ImageDetailMode, LiveHud, LiveStep,
+        SidebandCommand, WireTurnEvent, chunk_bem_context, sideband_context_events, synth_pcm_wav,
     },
     stream::{
         AudioWireOutcome, BATCH_STEPS_MAX, BatchStep, CaptureSource, ControlGate, DesktopMode,
         DispatchState, FastLoop, FocusTarget, Frame, FrameAccept, FrameFlow, Freshness,
         HOLD_DURATION_MAX_MS, InterruptReason, ObservationMode, ObservationStep, SteerEvent,
         SteerQueue, StepExecutor, TargetCache, WAIT_BUDGET_MAX_MS, WindowStream, check_deadline,
-        evaluate_freshness, hash_bytes, run_batch, sim as stream_sim, step_line,
-        validate_hold_duration_ms, validate_wait_budget_ms,
+        evaluate_freshness, hash_bytes, repl_should_abort, run_batch, settle_budget_for_action,
+        sim as stream_sim, step_line, validate_hold_duration_ms, validate_wait_budget_ms,
     },
     ax_diff::{AxDiffEngine, AxNode},
     voice::{BemChannelParser, BemPhase, PersistentWsPool, VoiceAction, VoiceConfig, VoicePipe},
@@ -721,6 +721,10 @@ fn run(seed: u64, stats: &mut ComputerFastStats) -> Result<u64, String> {
     run_turbo_phase(&mut rng, &gate, now_ms, stats, &mut digest)?;
     run_hand_integration_phase(&mut rng, now_ms, &mut digest)?;
     run_voice_and_ws_phase(&mut rng, &mut digest)?;
+    run_astra_wire_phase(&mut rng, &mut digest)?;
+    run_sky_ax_and_settle_phase(&mut rng, &mut digest)?;
+    run_frameless_voice_and_bem_phase(&mut rng, &mut digest)?;
+    run_repl_interrupt_phase(&mut rng, &mut digest)?;
     run_sideband_phase(&mut rng, stats, &mut digest)?;
     for _ in 0..rounds {
         stats.rounds += 1;
@@ -1034,3 +1038,294 @@ fn run_voice_and_ws_phase(rng: &mut Rng, digest: &mut u64) -> Result<(), String>
     *digest = fnv(*digest, &(diff.modified as u64).to_le_bytes());
     Ok(())
 }
+
+fn run_astra_wire_phase(rng: &mut Rng, digest: &mut u64) -> Result<(), String> {
+    let tools = serde_json::json!([
+        {"type": "function", "name": "js", "parameters": {"type": "object"}},
+        {"type": "function", "name": "click", "parameters": {"type": "object"}},
+        {"type": "function", "name": "screen_annotate", "parameters": {"type": "object"}},
+    ]);
+    let session_id = format!("sim-cua-{}", rng.range(100, 9999));
+    let mut wire = AstraWireSession::new(
+        AstraProfile::turbo(),
+        true,
+        session_id,
+        "You are a fast CUA agent.".into(),
+        tools,
+    );
+    let sticky = format!("ts-{}", rng.range(1000, 99999));
+    wire.record_upgrade_turn_state(Some(&sticky));
+    if wire.sticky_turn_state() != Some(sticky.as_str()) {
+        return Err("AstraWireSession dropped sticky x-codex-turn-state header".into());
+    }
+    let Some(prewarm) = wire.build_prewarm_request() else {
+        return Err("AstraWireSession skipped generate=false WS prewarm".into());
+    };
+    if prewarm["generate"] != false || prewarm["type"] != "response.create" {
+        return Err(format!("invalid WS prewarm payload: {prewarm}"));
+    }
+    if prewarm.get("service_tier").is_some() {
+        return Err("ChatGPT Codex WS prewarm sent forbidden service_tier".into());
+    }
+    if prewarm["client_metadata"]["x-codex-responses-lite"] != "true" {
+        return Err("ChatGPT Codex WS prewarm missing x-codex-responses-lite metadata".into());
+    }
+    let prewarm_fp = AstraWireSession::continuation_fingerprint(&prewarm);
+    let prewarm_id = format!("resp_prewarm_{}", rng.range(1, 9999));
+    wire.set_previous_response_id(Some(prewarm_id.clone()));
+    if wire.previous_response_id() != Some(prewarm_id.as_str()) {
+        return Err("AstraWireSession failed to seed Turn 1 previous_response_id from prewarm".into());
+    }
+
+    let turns = 3 + rng.range(1, 5);
+    for t in 0..turns {
+        wire.begin_turn();
+        let req = wire.build_turn_request(serde_json::json!([
+            {"role": "user", "content": [{"type": "input_text", "text": format!("turn {t}")}]}
+        ]));
+        if req.get("service_tier").is_some() {
+            return Err("ChatGPT Codex WS turn sent forbidden service_tier".into());
+        }
+        if req["previous_response_id"].as_str().is_none() {
+            return Err(format!("turn {t} lost incremental previous_response_id"));
+        }
+        let fp = AstraWireSession::continuation_fingerprint(&req);
+        if fp != prewarm_fp {
+            return Err(format!(
+                "WS continuation properties drifted on turn {t} (fp {fp:016x} != {prewarm_fp:016x}), busting server cache"
+            ));
+        }
+
+        let call_id = format!("call_{t}_{}", rng.range(1, 999));
+        let fn_item = serde_json::json!({
+            "type": "function_call",
+            "call_id": call_id,
+            "name": "js",
+            "arguments": "{\"code\":\"await sky.click(10, 20)\"}",
+        });
+        let early = wire.on_ws_event(&serde_json::json!({
+            "type": "response.output_item.done",
+            "item": fn_item,
+        }));
+        let early_calls = early
+            .iter()
+            .filter(|ev| matches!(ev, WireTurnEvent::FunctionCall(_)))
+            .count();
+        if early_calls != 1 {
+            return Err(format!("expected 1 early streamed FunctionCall, got {early_calls}"));
+        }
+
+        let resp_id = format!("resp_turn_{t}_{}", rng.range(1, 9999));
+        let done = wire.on_ws_event(&serde_json::json!({
+            "type": "response.completed",
+            "response": {
+                "id": resp_id,
+                "output": [fn_item],
+            }
+        }));
+        let dup_calls = done
+            .iter()
+            .filter(|ev| matches!(ev, WireTurnEvent::FunctionCall(_)))
+            .count();
+        if dup_calls != 0 {
+            return Err(format!(
+                "streamed function_call was duplicated on response.completed ({dup_calls} extra)"
+            ));
+        }
+        if wire.previous_response_id() != Some(resp_id.as_str()) {
+            return Err("response.completed did not advance previous_response_id".into());
+        }
+        *digest = fnv(*digest, &fp.to_le_bytes());
+    }
+
+    let _ = wire.on_ws_event(&serde_json::json!({
+        "type": "error",
+        "error": {"code": "previous_response_not_found"}
+    }));
+    if wire.previous_response_id().is_some() {
+        return Err("previous_response_not_found did not reset continuation chain".into());
+    }
+    Ok(())
+}
+
+fn run_sky_ax_and_settle_phase(rng: &mut Rng, digest: &mut u64) -> Result<(), String> {
+    let mut engine = AxDiffEngine::new();
+    let pid = 100 + rng.range(1, 900) as i64;
+    let count = 4 + rng.range(1, 6) as usize;
+    let mut nodes: Vec<AxNode> = (0..count)
+        .map(|i| AxNode {
+            index: i,
+            role: if i % 2 == 0 {
+                "AXButton".into()
+            } else {
+                "AXTextField".into()
+            },
+            title: format!("Item {i}"),
+            value: format!("v{i}"),
+            actions: vec!["AXPress".into()],
+            frame: Some(((i * 40) as f64, 20.0, 80.0, 28.0)),
+        })
+        .collect();
+    let first = engine.update(pid, nodes.clone(), false);
+    if first.is_diff || !first.changed || first.node_count != count {
+        return Err(format!("first AX observation must emit full tree: {first:?}"));
+    }
+    let unchanged = engine.update(pid, nodes.clone(), false);
+    if !unchanged.is_diff || unchanged.changed {
+        return Err(format!("identical AX observation must emit unchanged diff: {unchanged:?}"));
+    }
+    let target_idx = rng.range(0, count as u64 - 1) as usize;
+    nodes[target_idx].value = format!("edited-{}", rng.range(10, 999));
+    let modified = engine.update(pid, nodes.clone(), false);
+    if !modified.is_diff || !modified.changed || modified.modified != 1 || modified.added != 0 || modified.removed != 0 {
+        return Err(format!("AXDiffEngine did not emit exact 1-node delta: {modified:?}"));
+    }
+    if engine.lookup(pid, target_idx).map(|n| n.value.as_str()) != Some(nodes[target_idx].value.as_str()) {
+        return Err("AXDiffEngine lookup returned stale element value".into());
+    }
+    let forced_full = engine.update(pid, nodes, true);
+    if forced_full.is_diff {
+        return Err("disable_diff=true did not force full AX snapshot".into());
+    }
+
+    let user_clip = format!("user-clipboard-{}", rng.range(100, 999));
+    let pasted = format!("sk-secret-{}", rng.range(100, 999));
+    let guard = ClipboardGuard::new(Some(user_clip.clone()), &pasted);
+    if guard.restore_value(Some(&pasted)) != Some(user_clip.as_str()) {
+        return Err("ClipboardGuard failed to restore previous user clipboard after paste".into());
+    }
+    if guard.restore_value(Some("newer-user-copy")).is_some() {
+        return Err("ClipboardGuard clobbered a newer user copy made after paste".into());
+    }
+
+    for key_act in ["press_key", "type_text", "paste", "set_value", "select_text"] {
+        let wait = settle_budget_for_action(key_act);
+        if wait > 120 {
+            return Err(format!("keyboard/AX action {key_act} used slow settle budget {wait}ms"));
+        }
+        *digest = fnv(*digest, &wait.to_le_bytes());
+    }
+    for ptr_act in ["click", "drag", "scroll", "perform_secondary_action"] {
+        let wait = settle_budget_for_action(ptr_act);
+        if wait > 260 {
+            return Err(format!("pointer action {ptr_act} used slow settle budget {wait}ms"));
+        }
+        *digest = fnv(*digest, &wait.to_le_bytes());
+    }
+    *digest = fnv(*digest, &(modified.modified as u64).to_le_bytes());
+    Ok(())
+}
+
+fn run_frameless_voice_and_bem_phase(rng: &mut Rng, digest: &mut u64) -> Result<(), String> {
+    let frameless = VoicePipe::new(VoiceConfig::frameless_bidi(true));
+    let Some(fu) = frameless.session_update_frameless(&[serde_json::json!({"role": "system", "text": "skydive"})]) else {
+        return Err("frameless_bidi session_update_frameless returned None".into());
+    };
+    if fu["session"]["delegation"]["type"] != "client"
+        || fu["session"]["delegation"]["ack_filler"] != true
+    {
+        return Err(format!("frameless_bidi missing client delegation + ack_filler: {fu}"));
+    }
+
+    let gate = ControlGate::new();
+    let steers = SteerQueue::new();
+    let admission = HandoffAdmission::new();
+    let del_id = format!("del-{}", rng.range(10, 9999));
+    let del_ev = serde_json::json!({
+        "type": "delegation.created",
+        "id": del_id,
+        "prompt": "hit 5 green tiles and ship",
+    });
+    match frameless.on_server_event(&del_ev, &gate, &steers, &admission) {
+        VoiceAction::Delegate { handoff_id, mode, .. }
+            if handoff_id == del_id && mode == HandoffMode::Start => {}
+        other => return Err(format!("frameless delegation.created failed: {other:?}")),
+    }
+
+    let stream = "[ANALYSIS] internal plan [COMMENTARY] clicking tile 1 [FINAL] All 5 hits shipped!";
+    let mut bem = BemChannelParser::new();
+    let mut pos = 0usize;
+    let mut analysis_out = String::new();
+    let mut commentary_out = String::new();
+    let mut final_out = String::new();
+    let bytes = stream.as_bytes();
+    while pos < bytes.len() {
+        let step = (1 + rng.range(0, 4) as usize).min(bytes.len() - pos);
+        let chunk = std::str::from_utf8(&bytes[pos..pos + step]).unwrap_or_default();
+        for (phase, text) in bem.push_delta(chunk) {
+            if text.contains("[COM") || text.contains("[FIN") || text.contains("[ANA") {
+                return Err(format!("BemChannelParser leaked partial BEM tag: {text:?}"));
+            }
+            match phase {
+                BemPhase::Analysis => analysis_out.push_str(&text),
+                BemPhase::Commentary => commentary_out.push_str(&text),
+                BemPhase::Final => final_out.push_str(&text),
+            }
+        }
+        pos += step;
+    }
+    for (phase, text) in bem.finish() {
+        match phase {
+            BemPhase::Analysis => analysis_out.push_str(&text),
+            BemPhase::Commentary => commentary_out.push_str(&text),
+            BemPhase::Final => final_out.push_str(&text),
+        }
+    }
+    if analysis_out.trim() != "internal plan"
+        || commentary_out.trim() != "clicking tile 1"
+        || final_out.trim() != "All 5 hits shipped!"
+    {
+        return Err(format!(
+            "BEM split-chunk routing mismatch: analysis={analysis_out:?} commentary={commentary_out:?} final={final_out:?}"
+        ));
+    }
+    if BemPhase::Analysis.channel().is_some()
+        || BemPhase::Commentary.channel() != Some(HandoffChannel::Commentary)
+        || BemPhase::Final.channel() != Some(HandoffChannel::Speakable)
+    {
+        return Err("BEM phase-to-voice-channel mapping violated".into());
+    }
+
+    let unicode_big = "π✓".repeat(320);
+    let chunks = frameless.delegation_context_append_events(
+        &del_id,
+        HandoffChannel::Speakable,
+        &unicode_big,
+    );
+    if chunks.len() < 3 {
+        return Err("frameless delegation_context_append_events failed to chunk multi-byte UTF-8".into());
+    }
+    for ev in &chunks {
+        let len = ev["text"].as_str().map_or(0, str::len);
+        if ev["type"] != "delegation.context.append" || len == 0 || len > CONTEXT_APPEND_MAX_BYTES {
+            return Err(format!("invalid delegation.context.append chunk: {ev}"));
+        }
+    }
+    *digest = fnv(*digest, &(chunks.len() as u64).to_le_bytes());
+    Ok(())
+}
+
+fn run_repl_interrupt_phase(rng: &mut Rng, digest: &mut u64) -> Result<(), String> {
+    let gate = ControlGate::new();
+    let total_calls = 4 + rng.range(2, 8) as usize;
+    let interrupt_at = rng.range(1, (total_calls - 1) as u64) as usize;
+    let reason = INTERRUPT_REASONS[(rng.draw() as usize) % INTERRUPT_REASONS.len()];
+    let mut executed = 0usize;
+    for step in 0..total_calls {
+        if repl_should_abort(&gate).is_some() {
+            break;
+        }
+        executed += 1;
+        if step == interrupt_at {
+            gate.interrupt(reason);
+        }
+    }
+    if executed != interrupt_at + 1 {
+        return Err(format!(
+            "JS REPL executed {executed} calls after interrupt at step {interrupt_at} (expected zero post-interrupt dispatch)"
+        ));
+    }
+    *digest = fnv(*digest, &(executed as u64).to_le_bytes());
+    Ok(())
+}
+

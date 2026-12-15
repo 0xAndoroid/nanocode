@@ -1,9 +1,6 @@
 use std::{process::Stdio, sync::Arc, time::Instant};
 
-use nanocode_computer::{
-    session::{TURBO_KEY_WAIT_MS, TURBO_POINTER_WAIT_MS},
-    stream::ControlGate,
-};
+use nanocode_computer::stream::{ControlGate, repl_should_abort, settle_budget_for_action};
 use nanocode_executor::process::{Child, ChildStdin, ChildStdout, Command};
 use nanocode_io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use serde_json::{Value, json};
@@ -93,6 +90,16 @@ const sky = {
   },
   annotate(opts) { return callHost("screen_annotate", opts || {}); },
   screen_annotate(opts) { return callHost("screen_annotate", opts || {}); },
+  axTree(opts) {
+    return callHost("observe", Object.assign({ include_ax: true, include_screenshot: false }, opts || {}));
+  },
+  waitForChange(timeout_ms) {
+    return callHost("observe", { include_ax: false, include_screenshot: true, wait_for_change_ms: Math.min(Math.max(10, Number(timeout_ms) || 250), 2000) });
+  },
+  listApps(best_effort) { return callHost("list_apps", { best_effort: Boolean(best_effort) }); },
+  listWindows() { return callHost("list_windows", {}); },
+  clipboardRead() { return callHost("clipboard_read", {}); },
+  clipboardWrite(text) { return callHost("clipboard_write", { text: String(text) }); },
   sleep(ms) {
     const clamped = Math.min(Math.max(0, Number(ms) || 0), 5000);
     return new Promise((r) => setTimeout(r, clamped));
@@ -195,6 +202,10 @@ impl CuaJsRepl {
         }
     }
 
+    pub(super) fn prewarm(&mut self) {
+        let _ = self.ensure_started();
+    }
+
     pub(super) fn reset(&mut self) {
         self.stdin = None;
         self.lines = None;
@@ -262,7 +273,7 @@ impl CuaJsRepl {
                     let call_id = msg["id"].as_u64().unwrap_or(0);
                     let tool = msg["tool"].as_str().unwrap_or_default().to_owned();
                     let mut args = msg["args"].clone();
-                    if let Some(reason) = gate.interrupted() {
+                    if let Some(reason) = repl_should_abort(gate) {
                         let mut reply = serde_json::to_string(&json!({
                             "type": "call_result",
                             "id": call_id,
@@ -400,11 +411,7 @@ impl Drop for CuaJsRepl {
 }
 
 pub(super) fn settle_wait_ms(tool: &str) -> u64 {
-    match tool {
-        "press_key" | "type_text" | "paste" | "set_value" | "select_text" => TURBO_KEY_WAIT_MS,
-        "click" | "drag" | "scroll" | "perform_secondary_action" => TURBO_POINTER_WAIT_MS,
-        _ => TURBO_POINTER_WAIT_MS,
-    }
+    settle_budget_for_action(tool)
 }
 
 fn extract_text(result: &Value) -> String {

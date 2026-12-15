@@ -75,8 +75,9 @@ impl AxDiffEngine {
     pub fn update(&mut self, pid: i64, nodes: Vec<AxNode>, disable_diff: bool) -> AxDiffResult {
         let node_count = nodes.len();
         let prev = self.snapshots.get(&pid);
+        let force_full = disable_diff || crate::stream::sim::mutated(crate::stream::sim::Mutation::SkipAxDiff);
         let result = match prev {
-            Some(previous) if !disable_diff => Self::compute_diff(previous, &nodes),
+            Some(previous) if !force_full => Self::compute_diff(previous, &nodes),
             _ => {
                 let text = if nodes.is_empty() {
                     "(empty AX tree)".to_owned()

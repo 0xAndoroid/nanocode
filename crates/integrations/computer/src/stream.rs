@@ -40,10 +40,21 @@ pub mod sim {
         IgnoreVoiceBargeIn,
         ReopenWsPerStep,
         CoupleVoiceToHeadless,
+        SkipWsPrewarm,
+        MutateContinuationProps,
+        SendPriorityTierOnChatGpt,
+        DropStickyTurnState,
+        DuplicateStreamedToolCall,
+        SkipAxDiff,
+        ClobberClipboardOnPaste,
+        FlatSlowSettleBudget,
+        FlushPartialBemTag,
+        DropFramelessDelegation,
+        ReplSkipInterrupt,
     }
 
     impl Mutation {
-        pub const ALL: [Self; 21] = [
+        pub const ALL: [Self; 32] = [
             Self::AcceptStaleFrame,
             Self::AcceptReorderedFrame,
             Self::SkipFocusCheck,
@@ -65,6 +76,17 @@ pub mod sim {
             Self::IgnoreVoiceBargeIn,
             Self::ReopenWsPerStep,
             Self::CoupleVoiceToHeadless,
+            Self::SkipWsPrewarm,
+            Self::MutateContinuationProps,
+            Self::SendPriorityTierOnChatGpt,
+            Self::DropStickyTurnState,
+            Self::DuplicateStreamedToolCall,
+            Self::SkipAxDiff,
+            Self::ClobberClipboardOnPaste,
+            Self::FlatSlowSettleBudget,
+            Self::FlushPartialBemTag,
+            Self::DropFramelessDelegation,
+            Self::ReplSkipInterrupt,
         ];
 
         #[must_use]
@@ -92,6 +114,17 @@ pub mod sim {
                 Self::IgnoreVoiceBargeIn => "ignore_voice_barge_in",
                 Self::ReopenWsPerStep => "reopen_ws_per_step",
                 Self::CoupleVoiceToHeadless => "couple_voice_to_headless",
+                Self::SkipWsPrewarm => "skip_ws_prewarm",
+                Self::MutateContinuationProps => "mutate_continuation_props",
+                Self::SendPriorityTierOnChatGpt => "send_priority_tier_on_chatgpt",
+                Self::DropStickyTurnState => "drop_sticky_turn_state",
+                Self::DuplicateStreamedToolCall => "duplicate_streamed_tool_call",
+                Self::SkipAxDiff => "skip_ax_diff",
+                Self::ClobberClipboardOnPaste => "clobber_clipboard_on_paste",
+                Self::FlatSlowSettleBudget => "flat_slow_settle_budget",
+                Self::FlushPartialBemTag => "flush_partial_bem_tag",
+                Self::DropFramelessDelegation => "drop_frameless_delegation",
+                Self::ReplSkipInterrupt => "repl_skip_interrupt",
             }
         }
 
@@ -113,6 +146,30 @@ pub mod sim {
     pub fn mutated(mutation: Mutation) -> bool {
         MUTATION.load(Ordering::Relaxed) == mutation as u8
     }
+}
+
+#[must_use]
+pub fn settle_budget_for_action(action: &str) -> u64 {
+    if sim::mutated(sim::Mutation::FlatSlowSettleBudget) {
+        return crate::session::TURBO_WAIT_BUDGET_MS;
+    }
+    match action {
+        "press_key" | "type_text" | "paste" | "set_value" | "select_text" => {
+            crate::session::TURBO_KEY_WAIT_MS
+        }
+        "click" | "drag" | "scroll" | "perform_secondary_action" => {
+            crate::session::TURBO_POINTER_WAIT_MS
+        }
+        _ => crate::session::TURBO_POINTER_WAIT_MS,
+    }
+}
+
+#[must_use]
+pub fn repl_should_abort(gate: &ControlGate) -> Option<InterruptReason> {
+    if sim::mutated(sim::Mutation::ReplSkipInterrupt) {
+        return None;
+    }
+    gate.interrupted()
 }
 
 #[must_use]

@@ -12,6 +12,17 @@ use serde_json::{Value, json};
 pub const DEFAULT_REALTIME_MODEL: &str = "gpt-realtime-1.5";
 pub const DEFAULT_VOICE_NAME: &str = "marin";
 pub const REALTIME_SAMPLE_RATE_HZ: u32 = 24_000;
+pub const CODEX_REALTIME_WS: &str = "wss://chatgpt.com/backend-api/codex/realtime";
+pub const OPENAI_REALTIME_WS: &str = "wss://api.openai.com/v1/realtime?model=gpt-realtime-1.5";
+
+#[must_use]
+pub const fn default_voice_url(codex_chatgpt: bool) -> &'static str {
+    if codex_chatgpt {
+        CODEX_REALTIME_WS
+    } else {
+        OPENAI_REALTIME_WS
+    }
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum TransportMode {
@@ -143,7 +154,7 @@ impl BemChannelParser {
                     self.phase = Some(next_phase);
                     continue;
                 }
-                if partial && !flush {
+                if partial && !flush && !sim::mutated(sim::Mutation::FlushPartialBemTag) {
                     break;
                 }
                 let ch_len = self.pending.chars().next().map_or(1, char::len_utf8);
@@ -371,6 +382,16 @@ impl VoicePipe {
         let cfg = self.state.read(|state| state.config.clone());
         if !cfg.enabled && !sim::mutated(sim::Mutation::CoupleVoiceToHeadless) {
             return None;
+        }
+        if sim::mutated(sim::Mutation::DropFramelessDelegation) {
+            return Some(json!({
+                "type": "session.update",
+                "session": {
+                    "type": "realtime",
+                    "model": cfg.realtime_model,
+                    "voice": cfg.voice,
+                },
+            }));
         }
         Some(json!({
             "type": "session.update",

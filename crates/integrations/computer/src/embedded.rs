@@ -26,8 +26,7 @@ const METHOD_NOT_FOUND: i64 = -32601;
 const INTERNAL_ERROR: i64 = -32603;
 const SHIM_THREAD: &str = "nanocode-cua-driver";
 const MAX_SCREENSHOT_B64: usize = 2_000_000;
-const DEFAULT_POINTER_WAIT_MS: u64 = 220;
-const DEFAULT_KEY_WAIT_MS: u64 = 90;
+
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Permissions {
@@ -299,8 +298,13 @@ impl DesktopSession {
             && snapshot.frontmost.is_none_or(|(pid, _)| pid != app.pid)
         {
             macos::focus_app(app.pid);
-            std::thread::sleep(Duration::from_millis(12));
-            snapshot = macos::window_snapshot(app.pid);
+            for _ in 0..6 {
+                std::thread::sleep(Duration::from_millis(10));
+                snapshot = macos::window_snapshot(app.pid);
+                if snapshot.frontmost.is_some_and(|(pid, _)| pid == app.pid) {
+                    break;
+                }
+            }
         }
         let focus_epoch = self.gate.set_focus(
             snapshot
@@ -374,13 +378,9 @@ impl DesktopSession {
         if args["include_screenshot"] != true {
             return Ok(done(message, json!({})));
         }
-        let default_wait = match action {
-            "press_key" | "type_text" | "paste" | "set_value" | "select_text" => DEFAULT_KEY_WAIT_MS,
-            _ => DEFAULT_POINTER_WAIT_MS,
-        };
         let wait_ms = match args["wait_for_change_ms"].as_u64() {
             Some(ms) => validate_wait_budget_ms(ms)?,
-            None => default_wait,
+            None => crate::stream::settle_budget_for_action(action),
         };
         let fence = self.fences.remove(&app.pid);
         let mut structured = Map::new();

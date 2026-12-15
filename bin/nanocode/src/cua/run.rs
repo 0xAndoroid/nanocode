@@ -2,14 +2,16 @@ use std::{path::PathBuf, sync::Arc, time::Instant};
 
 use nanocode_computer::{
     session::{
-        AdmitOutcome, AstraProfile, HandoffAdmission, HandoffChannel, HudEvent, ImageDetailMode,
-        LiveSnapshot, SidebandCommand, sideband_context_events,
+        AdmitOutcome, AstraProfile, AstraWireSession, HandoffAdmission, HandoffChannel, HudEvent,
+        ImageDetailMode, LiveSnapshot, SidebandCommand, WireTurnEvent, sideband_context_events,
     },
     stream::{
         AudioWireOutcome, CaptureSource, ControlGate, Frame, FrameFlow, InterruptReason,
         SteerEvent, SteerQueue, hash_bytes, summarize_latencies,
     },
-    voice::{PersistentWsPool, TransportMode, VoiceAction, VoiceConfig, VoicePipe},
+    voice::{
+        PersistentWsPool, TransportMode, VoiceAction, VoiceConfig, VoicePipe, default_voice_url,
+    },
 };
 use nanocode_executor::process::{Child, ChildStdin, ChildStdout, Command};
 use nanocode_io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -293,10 +295,50 @@ fn ws_endpoint_url(base: &str) -> String {
     }
 }
 
-enum TurnStreamEvent {
-    FunctionCall(Value),
-    Completed(Value),
-    Failed(u16, Value),
+async fn connect_voice_ws(
+    voice_url: &str,
+    auth: &ResolvedAuth,
+    session_id: &str,
+    voice_pipe: &VoicePipe,
+) -> Result<WsConn> {
+    let connector = if voice_url.starts_with("wss://") {
+        Connector::Rustls(nanocode_tls::native_client_config().await?)
+    } else {
+        Connector::Plain
+    };
+    let mut request = voice_url
+        .into_client_request()
+        .map_err(|error| format!("invalid voice websocket url {voice_url}: {error}"))?;
+    let headers = request.headers_mut();
+    if let Some(bearer) = &auth.bearer
+        && let Ok(val) = nanocode_http::types::HeaderValue::from_str(&format!("Bearer {bearer}"))
+    {
+        headers.insert(nanocode_http::types::header::AUTHORIZATION, val);
+    }
+    if let Some(account_id) = &auth.account_id
+        && let Ok(val) = nanocode_http::types::HeaderValue::from_str(account_id)
+    {
+        headers.insert("ChatGPT-Account-ID", val);
+    }
+    headers.insert(
+        "OpenAI-Beta",
+        nanocode_http::types::HeaderValue::from_static("realtime=v1"),
+    );
+    headers.insert(
+        "originator",
+        nanocode_http::types::HeaderValue::from_static("nanocode"),
+    );
+    if let Ok(val) = nanocode_http::types::HeaderValue::from_str(session_id) {
+        headers.insert("session-id", val.clone());
+        headers.insert("x-client-request-id", val);
+    }
+    let (mut sock, _) = connect_async_tls_with_config(request, None, true, connector)
+        .await
+        .map_err(|error| format!("voice websocket connect failed: {error}"))?;
+    if let Some(update) = voice_pipe.session_update_frameless(&[]) {
+        let _ = sock.send(Message::Text(update.to_string().into())).await;
+    }
+    Ok(sock)
 }
 
 enum ModelLink {
@@ -399,15 +441,10 @@ impl ModelLink {
         })
     }
 
-    async fn prewarm(&mut self, base_body: &Value) -> Option<String> {
+    async fn prewarm(&mut self, payload: &Value) -> Option<String> {
         let Self::WebSocket { socket, .. } = self else {
             return None;
         };
-        let mut obj = base_body.as_object().cloned().unwrap_or_default();
-        obj.insert("type".into(), "response.create".into());
-        obj.insert("generate".into(), false.into());
-        obj.insert("input".into(), json!([]));
-        let payload = Value::Object(obj);
         if socket
             .send(Message::Text(payload.to_string().into()))
             .await
@@ -468,16 +505,19 @@ impl ModelLink {
         }
     }
 
-    async fn next_event(&mut self) -> std::result::Result<TurnStreamEvent, String> {
+    async fn next_events(
+        &mut self,
+        wire: &mut AstraWireSession,
+    ) -> std::result::Result<Vec<WireTurnEvent>, String> {
         match self {
             Self::Http { pending_http, .. } => {
                 let (status, resp) = pending_http
                     .take()
                     .ok_or_else(|| "http turn already consumed".to_owned())?;
                 if status >= 400 {
-                    Ok(TurnStreamEvent::Failed(status, resp))
+                    Ok(vec![WireTurnEvent::Failed(status, resp)])
                 } else {
-                    Ok(TurnStreamEvent::Completed(resp))
+                    Ok(wire.on_ws_event(&resp))
                 }
             }
             Self::WebSocket { socket, .. } => {
@@ -487,26 +527,9 @@ impl ModelLink {
                         Message::Text(text) => {
                             let parsed: Value = serde_json::from_str(&text)
                                 .map_err(|error| format!("ws invalid json: {error}"))?;
-                            match parsed["type"].as_str() {
-                                Some("response.output_item.done") => {
-                                    if parsed["item"]["type"] == "function_call" {
-                                        return Ok(TurnStreamEvent::FunctionCall(
-                                            parsed["item"].clone(),
-                                        ));
-                                    }
-                                }
-                                Some("response.completed") => {
-                                    return Ok(TurnStreamEvent::Completed(
-                                        parsed["response"].clone(),
-                                    ));
-                                }
-                                Some("response.failed" | "error") => {
-                                    return Ok(TurnStreamEvent::Failed(400, parsed));
-                                }
-                                None if parsed.get("output").is_some() => {
-                                    return Ok(TurnStreamEvent::Completed(parsed));
-                                }
-                                _ => {}
+                            let events = wire.on_ws_event(&parsed);
+                            if !events.is_empty() {
+                                return Ok(events);
                             }
                         }
                         Message::Ping(bytes) => {
@@ -538,48 +561,7 @@ impl ModelLink {
     }
 }
 
-fn build_request_body(
-    auth: &ResolvedAuth,
-    profile: &AstraProfile,
-    tools_schema: &Value,
-    session_id: &str,
-    input_items: Value,
-    previous_response_id: Option<&str>,
-) -> Value {
-    let mut body = if auth.codex_chatgpt {
-        json!({
-            "model": profile.model,
-            "instructions": SKYDIVE_INSTRUCTIONS,
-            "input": input_items,
-            "tools": tools_schema,
-            "tool_choice": "auto",
-            "parallel_tool_calls": true,
-            "reasoning": {"effort": profile.thinking},
-            "store": false,
-            "prompt_cache_key": session_id,
-            "client_metadata": {
-                "x-codex-responses-lite": if profile.responses_lite { "true" } else { "false" }
-            }
-        })
-    } else {
-        json!({
-            "model": profile.model,
-            "instructions": SKYDIVE_INSTRUCTIONS,
-            "input": input_items,
-            "tools": tools_schema,
-            "tool_choice": "auto",
-            "parallel_tool_calls": true,
-            "reasoning": {"effort": profile.thinking},
-            "service_tier": profile.service_tier,
-            "prompt_cache_key": session_id,
-            "prompt_cache_retention": "in-memory"
-        })
-    };
-    if let Some(prev) = previous_response_id {
-        body["previous_response_id"] = prev.into();
-    }
-    body
-}
+
 
 fn emit_hud_socket(
     path: Option<&std::path::Path>,
@@ -1395,7 +1377,7 @@ pub(super) async fn execute(args: CuaRunArgs) -> Result<()> {
     let auth = resolve_auth(args.api_base.clone(), args.transport.as_deref())?;
     profile.transport = auth.transport.as_str().to_owned();
     let voice_pipe = Arc::new(if args.voice {
-        VoicePipe::new(VoiceConfig::realtime(args.consent_audio))
+        VoicePipe::new(VoiceConfig::frameless_bidi(args.consent_audio))
     } else {
         VoicePipe::headless()
     });
@@ -1414,22 +1396,24 @@ pub(super) async fn execute(args: CuaRunArgs) -> Result<()> {
     );
     let tools_schema = driver_tools_schema();
 
+    let mut wire = AstraWireSession::new(
+        profile.clone(),
+        auth.codex_chatgpt,
+        session_id.clone(),
+        SKYDIVE_INSTRUCTIONS.to_owned(),
+        tools_schema,
+    );
+    let prewarm_payload = if auth.codex_chatgpt {
+        wire.build_prewarm_request()
+    } else {
+        None
+    };
     let prewarm_auth = auth.clone();
-    let prewarm_profile = profile.clone();
-    let prewarm_tools = tools_schema.clone();
     let prewarm_sid = session_id.clone();
     let prewarm_handle = nanocode_executor::spawn(async move {
         let mut link = ModelLink::connect(&prewarm_auth, &prewarm_sid, None).await?;
-        let prewarm_resp = if prewarm_profile.websocket_warmup && prewarm_auth.codex_chatgpt {
-            let base_body = build_request_body(
-                &prewarm_auth,
-                &prewarm_profile,
-                &prewarm_tools,
-                &prewarm_sid,
-                json!([]),
-                None,
-            );
-            link.prewarm(&base_body).await
+        let prewarm_resp = if let Some(payload) = prewarm_payload.as_ref() {
+            link.prewarm(payload).await
         } else {
             None
         };
@@ -1451,6 +1435,7 @@ pub(super) async fn execute(args: CuaRunArgs) -> Result<()> {
     let _ = admission.admit(&initial_handoff_id, &gate);
     let flow = FrameFlow::new();
     let mut js_repl = CuaJsRepl::new();
+    js_repl.prewarm();
 
     if let Some(wav_path) = &args.audio_wav {
         let wav_bytes = std::fs::read(wav_path)?;
@@ -1522,25 +1507,15 @@ pub(super) async fn execute(args: CuaRunArgs) -> Result<()> {
     let (mut model_link, prewarm_resp_id) = prewarm_handle
         .await
         .map_err(|e| format!("model prewarm task failed: {e}"))??;
-    let _sticky_turn_state = model_link.turn_state().map(str::to_owned);
+    wire.record_upgrade_turn_state(model_link.turn_state());
+    wire.set_previous_response_id(prewarm_resp_id);
 
-    let mut voice_ws: Option<WsConn> = if let Some(voice_url) = args.voice_url.as_deref() {
-        if voice_pipe.enabled() {
-            let connector = if voice_url.starts_with("wss://") {
-                Connector::Rustls(nanocode_tls::native_client_config().await?)
-            } else {
-                Connector::Plain
-            };
-            let (mut sock, _) = connect_async_tls_with_config(voice_url, None, true, connector)
-                .await
-                .map_err(|error| format!("voice websocket connect failed: {error}"))?;
-            if let Some(update) = voice_pipe.session_update_frameless(&[]) {
-                let _ = sock.send(Message::Text(update.to_string().into())).await;
-            }
-            Some(sock)
-        } else {
-            None
-        }
+    let mut voice_ws: Option<WsConn> = if voice_pipe.enabled() {
+        let voice_url = args
+            .voice_url
+            .as_deref()
+            .unwrap_or_else(|| default_voice_url(auth.codex_chatgpt));
+        Some(connect_voice_ws(voice_url, &auth, &session_id, &voice_pipe).await?)
     } else {
         None
     };
@@ -1554,7 +1529,6 @@ pub(super) async fn execute(args: CuaRunArgs) -> Result<()> {
         false,
     );
     let max_steps = args.max_steps.unwrap_or(24).clamp(1, 200);
-    let mut previous_response_id: Option<String> = prewarm_resp_id;
     let mut pending_outputs: Vec<Value> = Vec::new();
     let mut consecutive_unchanged = 0u32;
     let mut driver_latencies = Vec::new();
@@ -1686,14 +1660,9 @@ pub(super) async fn execute(args: CuaRunArgs) -> Result<()> {
             input_items.push(json!({"role": "user", "content": user_content}));
         }
 
-        let mut body = build_request_body(
-            &auth,
-            &profile,
-            &tools_schema,
-            &session_id,
-            Value::Array(input_items),
-            previous_response_id.as_deref(),
-        );
+        let had_prev = wire.previous_response_id().is_some();
+        wire.begin_turn();
+        let mut body = wire.build_turn_request(Value::Array(input_items));
 
         if let Some(sock) = &mut voice_ws {
             while let Ok(Some(Ok(Message::Text(raw)))) = nanocode_platform::timeout(
@@ -1751,123 +1720,161 @@ pub(super) async fn execute(args: CuaRunArgs) -> Result<()> {
         let model_t0 = Instant::now();
         model_link.start_turn(&body, has_frame).await?;
 
-        let mut dispatched_call_ids: Vec<String> = Vec::new();
         let mut saw_call = false;
+        let mut turn_dispatch_ms = 0u64;
         let completed_resp = loop {
-            match model_link.next_event().await? {
-                TurnStreamEvent::FunctionCall(item) => {
-                    saw_call = true;
-                    let cid = item["call_id"].as_str().unwrap_or_default().to_owned();
-                    dispatched_call_ids.push(cid);
-                    match execute_function_call(
-                        &item,
-                        pid,
-                        window_id,
-                        &args,
-                        skydive_mode,
-                        ws_connections,
-                        &initial_handoff_id,
-                        &gate,
-                        &admission,
-                        &voice_pipe,
-                        &flow,
-                        &mut driver,
-                        &mut js_repl,
-                        &mut voice_ws,
-                        &mut seq_fallback,
-                        &mut consecutive_unchanged,
-                        &mut driver_latencies,
-                        &mut steps_done,
-                        &mut pending_outputs,
-                    )
-                    .await?
-                    {
-                        DispatchOutcome::Continue => {}
-                        DispatchOutcome::Done(summary) => {
-                            model_latencies.push(model_t0.elapsed().as_millis() as u64);
+            let batch = model_link.next_events(&mut wire).await?;
+            let mut finished_resp: Option<Value> = None;
+            let mut retry_audio = false;
+            for ev in batch {
+                match ev {
+                    WireTurnEvent::TextDelta { phase, text } => {
+                        if let Some(channel) = phase.channel()
+                            && let Some(sock) = voice_ws.as_mut()
+                        {
+                            for voice_ev in voice_pipe.delegation_context_append_events(
+                                &initial_handoff_id,
+                                channel,
+                                &text,
+                            ) {
+                                let _ = sock.send(Message::Text(voice_ev.to_string().into())).await;
+                            }
+                        }
+                    }
+                    WireTurnEvent::FunctionCall(item) => {
+                        saw_call = true;
+                        let dispatch_t0 = Instant::now();
+                        let outcome = execute_function_call(
+                            &item,
+                            pid,
+                            window_id,
+                            &args,
+                            skydive_mode,
+                            ws_connections,
+                            &initial_handoff_id,
+                            &gate,
+                            &admission,
+                            &voice_pipe,
+                            &flow,
+                            &mut driver,
+                            &mut js_repl,
+                            &mut voice_ws,
+                            &mut seq_fallback,
+                            &mut consecutive_unchanged,
+                            &mut driver_latencies,
+                            &mut steps_done,
+                            &mut pending_outputs,
+                        )
+                        .await?;
+                        turn_dispatch_ms += dispatch_t0.elapsed().as_millis() as u64;
+                        match outcome {
+                            DispatchOutcome::Continue => {}
+                            DispatchOutcome::Done(summary) => {
+                                if let Some(sock) = voice_ws.as_mut() {
+                                    for voice_ev in voice_pipe.delegation_context_append_events(
+                                        &initial_handoff_id,
+                                        HandoffChannel::Speakable,
+                                        &summary,
+                                    ) {
+                                        let _ = sock
+                                            .send(Message::Text(voice_ev.to_string().into()))
+                                            .await;
+                                    }
+                                }
+                                let pure_ms = (model_t0.elapsed().as_millis() as u64)
+                                    .saturating_sub(turn_dispatch_ms);
+                                model_latencies.push(pure_ms);
+                                emit_hud(
+                                    &HudEvent::Completed {
+                                        steps: steps_done,
+                                        driver_latency: summarize_latencies(&driver_latencies),
+                                        model_latency: summarize_latencies(&model_latencies),
+                                        summary,
+                                    },
+                                    args.json,
+                                    args.sideband,
+                                    &initial_handoff_id,
+                                );
+                                return Ok(());
+                            }
+                            DispatchOutcome::Interrupted(reason) => {
+                                emit_hud(
+                                    &HudEvent::Interrupted { reason },
+                                    args.json,
+                                    args.sideband,
+                                    &initial_handoff_id,
+                                );
+                                return Ok(());
+                            }
+                        }
+                    }
+                    WireTurnEvent::Completed(resp) => {
+                        finished_resp = Some(resp);
+                    }
+                    WireTurnEvent::Failed(status, resp) => {
+                        if status >= 400
+                            && endpoint_supports_audio
+                            && body.to_string().contains("\"input_audio\"")
+                            && let Some(transcript) = args.audio_transcript.as_deref()
+                        {
+                            endpoint_supports_audio = false;
                             emit_hud(
-                                &HudEvent::Completed {
-                                    steps: steps_done,
-                                    driver_latency: summarize_latencies(&driver_latencies),
-                                    model_latency: summarize_latencies(&model_latencies),
-                                    summary,
+                                &HudEvent::AudioFallback {
+                                    reason: format!("http_{status}_rejected_input_audio"),
+                                    transcript: transcript.to_owned(),
                                 },
                                 args.json,
                                 args.sideband,
                                 &initial_handoff_id,
                             );
-                            return Ok(());
+                            if let Some(arr) = body["input"].as_array_mut() {
+                                for item in arr.iter_mut() {
+                                    if let Some(parts) = item["content"].as_array_mut() {
+                                        for part in parts.iter_mut() {
+                                            if part["type"] == "input_audio" {
+                                                *part = json!({
+                                                    "type": "input_text",
+                                                    "text": format!("Live user voice steering (fallback transcript): {transcript}")
+                                                });
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            model_link.start_turn(&body, has_frame).await?;
+                            retry_audio = true;
+                            break;
                         }
-                        DispatchOutcome::Interrupted(reason) => {
-                            emit_hud(
-                                &HudEvent::Interrupted { reason },
-                                args.json,
-                                args.sideband,
-                                &initial_handoff_id,
-                            );
-                            return Ok(());
-                        }
-                    }
-                }
-                TurnStreamEvent::Completed(resp) => break resp,
-                TurnStreamEvent::Failed(status, resp) => {
-                    if status >= 400
-                        && endpoint_supports_audio
-                        && body.to_string().contains("\"input_audio\"")
-                        && let Some(transcript) = args.audio_transcript.as_deref()
-                    {
-                        endpoint_supports_audio = false;
+                        let message = format!("model HTTP {status}: {resp}");
                         emit_hud(
-                            &HudEvent::AudioFallback {
-                                reason: format!("http_{status}_rejected_input_audio"),
-                                transcript: transcript.to_owned(),
+                            &HudEvent::Error {
+                                message: message.clone(),
                             },
                             args.json,
                             args.sideband,
                             &initial_handoff_id,
                         );
-                        if let Some(arr) = body["input"].as_array_mut() {
-                            for item in arr.iter_mut() {
-                                if let Some(parts) = item["content"].as_array_mut() {
-                                    for part in parts.iter_mut() {
-                                        if part["type"] == "input_audio" {
-                                            *part = json!({
-                                                "type": "input_text",
-                                                "text": format!("Live user voice steering (fallback transcript): {transcript}")
-                                            });
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        model_link.start_turn(&body, has_frame).await?;
-                        continue;
+                        return Err(message.into());
                     }
-                    let message = format!("model HTTP {status}: {resp}");
-                    emit_hud(
-                        &HudEvent::Error {
-                            message: message.clone(),
-                        },
-                        args.json,
-                        args.sideband,
-                        &initial_handoff_id,
-                    );
-                    return Err(message.into());
                 }
+            }
+            if retry_audio {
+                continue;
+            }
+            if let Some(resp) = finished_resp {
+                break resp;
             }
         };
 
-        let model_ms = model_t0.elapsed().as_millis() as u64;
+        let model_ms = (model_t0.elapsed().as_millis() as u64).saturating_sub(turn_dispatch_ms);
         model_latencies.push(model_ms);
 
         let resp_id = completed_resp["id"].as_str().unwrap_or("resp").to_owned();
-        let incremental = previous_response_id.is_some();
-        previous_response_id = Some(resp_id.clone());
         emit_hud(
             &HudEvent::ModelTurn {
                 turn,
                 response_id: resp_id,
-                incremental,
+                incremental: had_prev,
                 detail,
                 latency_ms: model_ms,
             },
@@ -1875,69 +1882,6 @@ pub(super) async fn execute(args: CuaRunArgs) -> Result<()> {
             args.sideband,
             &initial_handoff_id,
         );
-
-        let output_items = completed_resp["output"]
-            .as_array()
-            .cloned()
-            .unwrap_or_default();
-        for item in output_items {
-            if item["type"] != "function_call" {
-                continue;
-            }
-            let cid = item["call_id"].as_str().unwrap_or_default();
-            if dispatched_call_ids.iter().any(|seen| seen == cid) {
-                continue;
-            }
-            saw_call = true;
-            match execute_function_call(
-                &item,
-                pid,
-                window_id,
-                &args,
-                skydive_mode,
-                ws_connections,
-                &initial_handoff_id,
-                &gate,
-                &admission,
-                &voice_pipe,
-                &flow,
-                &mut driver,
-                &mut js_repl,
-                &mut voice_ws,
-                &mut seq_fallback,
-                &mut consecutive_unchanged,
-                &mut driver_latencies,
-                &mut steps_done,
-                &mut pending_outputs,
-            )
-            .await?
-            {
-                DispatchOutcome::Continue => {}
-                DispatchOutcome::Done(summary) => {
-                    emit_hud(
-                        &HudEvent::Completed {
-                            steps: steps_done,
-                            driver_latency: summarize_latencies(&driver_latencies),
-                            model_latency: summarize_latencies(&model_latencies),
-                            summary,
-                        },
-                        args.json,
-                        args.sideband,
-                        &initial_handoff_id,
-                    );
-                    return Ok(());
-                }
-                DispatchOutcome::Interrupted(reason) => {
-                    emit_hud(
-                        &HudEvent::Interrupted { reason },
-                        args.json,
-                        args.sideband,
-                        &initial_handoff_id,
-                    );
-                    return Ok(());
-                }
-            }
-        }
 
         if !saw_call {
             let text = completed_resp["output_text"]

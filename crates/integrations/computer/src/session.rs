@@ -851,3 +851,286 @@ pub struct LiveStep<'a> {
     pub cursor: Option<(f64, f64)>,
     pub updated_ms: u64,
 }
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WireTurnEvent {
+    TextDelta {
+        phase: crate::voice::BemPhase,
+        text: String,
+    },
+    FunctionCall(Value),
+    Completed(Value),
+    Failed(u16, Value),
+}
+
+pub struct AstraWireSession {
+    profile: AstraProfile,
+    codex_chatgpt: bool,
+    session_id: String,
+    instructions: String,
+    tools_schema: Value,
+    turn_state: Option<String>,
+    previous_response_id: Option<String>,
+    turn_index: u64,
+    dispatched_call_ids: Vec<String>,
+    bem: crate::voice::BemChannelParser,
+}
+
+impl AstraWireSession {
+    #[must_use]
+    pub fn new(
+        profile: AstraProfile,
+        codex_chatgpt: bool,
+        session_id: String,
+        instructions: String,
+        tools_schema: Value,
+    ) -> Self {
+        Self {
+            profile,
+            codex_chatgpt,
+            session_id,
+            instructions,
+            tools_schema,
+            turn_state: None,
+            previous_response_id: None,
+            turn_index: 0,
+            dispatched_call_ids: Vec::new(),
+            bem: crate::voice::BemChannelParser::new(),
+        }
+    }
+
+    pub fn record_upgrade_turn_state(&mut self, header: Option<&str>) {
+        if sim::mutated(sim::Mutation::DropStickyTurnState) {
+            self.turn_state = None;
+            return;
+        }
+        if let Some(value) = header.map(str::trim).filter(|s| !s.is_empty()) {
+            self.turn_state = Some(value.to_owned());
+        }
+    }
+
+    #[must_use]
+    pub fn sticky_turn_state(&self) -> Option<&str> {
+        if sim::mutated(sim::Mutation::DropStickyTurnState) {
+            return None;
+        }
+        self.turn_state.as_deref()
+    }
+
+    #[must_use]
+    pub fn previous_response_id(&self) -> Option<&str> {
+        self.previous_response_id.as_deref()
+    }
+
+    pub fn set_previous_response_id(&mut self, id: Option<String>) {
+        if sim::mutated(sim::Mutation::SkipWsPrewarm) && self.turn_index == 0 {
+            self.previous_response_id = None;
+            return;
+        }
+        self.previous_response_id = id;
+    }
+
+    #[must_use]
+    pub fn build_prewarm_request(&self) -> Option<Value> {
+        if !self.profile.websocket_warmup || sim::mutated(sim::Mutation::SkipWsPrewarm) {
+            return None;
+        }
+        let mut body = self.base_request(json!([]), false);
+        body["type"] = "response.create".into();
+        body["generate"] = false.into();
+        Some(body)
+    }
+
+    #[must_use]
+    pub fn build_turn_request(&mut self, input_items: Value) -> Value {
+        self.turn_index += 1;
+        let mutate_props =
+            sim::mutated(sim::Mutation::MutateContinuationProps) && self.turn_index >= 2;
+        let mut body = self.base_request(input_items, mutate_props);
+        if let Some(prev) = &self.previous_response_id {
+            body["previous_response_id"] = prev.clone().into();
+        }
+        body
+    }
+
+    fn base_request(&self, input_items: Value, mutate_props: bool) -> Value {
+        let effort = if mutate_props {
+            self.profile.escalate_thinking.as_str()
+        } else {
+            self.profile.thinking.as_str()
+        };
+        if self.codex_chatgpt {
+            let mut body = json!({
+                "model": self.profile.model,
+                "instructions": self.instructions,
+                "input": input_items,
+                "tools": self.tools_schema,
+                "tool_choice": "auto",
+                "parallel_tool_calls": true,
+                "reasoning": {"effort": effort},
+                "store": false,
+                "prompt_cache_key": self.session_id,
+                "client_metadata": {
+                    "x-codex-responses-lite": if self.profile.responses_lite { "true" } else { "false" }
+                }
+            });
+            if sim::mutated(sim::Mutation::SendPriorityTierOnChatGpt) {
+                body["service_tier"] = "priority".into();
+            }
+            body
+        } else {
+            json!({
+                "model": self.profile.model,
+                "instructions": self.instructions,
+                "input": input_items,
+                "tools": self.tools_schema,
+                "tool_choice": "auto",
+                "parallel_tool_calls": true,
+                "reasoning": {"effort": effort},
+                "service_tier": self.profile.service_tier,
+                "prompt_cache_key": self.session_id,
+                "prompt_cache_retention": "in-memory"
+            })
+        }
+    }
+
+    #[must_use]
+    pub fn continuation_fingerprint(request: &Value) -> u64 {
+        let projected = json!({
+            "model": request["model"],
+            "instructions": request["instructions"],
+            "tools": request["tools"],
+            "tool_choice": request["tool_choice"],
+            "parallel_tool_calls": request["parallel_tool_calls"],
+            "reasoning": request["reasoning"],
+            "store": request["store"],
+            "prompt_cache_key": request["prompt_cache_key"],
+            "service_tier": request["service_tier"],
+            "client_metadata": request["client_metadata"],
+        });
+        let raw = projected.to_string();
+        crate::stream::hash_bytes(raw.as_bytes())
+    }
+
+    pub fn begin_turn(&mut self) {
+        self.dispatched_call_ids.clear();
+        self.bem = crate::voice::BemChannelParser::new();
+    }
+
+    pub fn on_ws_event(&mut self, event: &Value) -> Vec<WireTurnEvent> {
+        let mut out = Vec::new();
+        match event["type"].as_str() {
+            Some("response.output_text.delta") => {
+                if let Some(delta) = event["delta"].as_str() {
+                    for (phase, text) in self.bem.push_delta(delta) {
+                        out.push(WireTurnEvent::TextDelta { phase, text });
+                    }
+                }
+            }
+            Some("response.output_item.done") => {
+                if event["item"]["type"] == "function_call" {
+                    let cid = event["item"]["call_id"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_owned();
+                    let already = !cid.is_empty()
+                        && self.dispatched_call_ids.iter().any(|seen| seen == &cid);
+                    if !already || sim::mutated(sim::Mutation::DuplicateStreamedToolCall) {
+                        if !cid.is_empty() {
+                            self.dispatched_call_ids.push(cid);
+                        }
+                        out.push(WireTurnEvent::FunctionCall(event["item"].clone()));
+                    }
+                }
+            }
+            Some("response.completed") => {
+                for (phase, text) in self.bem.finish() {
+                    out.push(WireTurnEvent::TextDelta { phase, text });
+                }
+                let resp = event["response"].clone();
+                if let Some(id) = resp["id"].as_str().filter(|s| !s.is_empty()) {
+                    self.previous_response_id = Some(id.to_owned());
+                }
+                if let Some(items) = resp["output"].as_array() {
+                    for item in items {
+                        if item["type"] != "function_call" {
+                            continue;
+                        }
+                        let cid = item["call_id"].as_str().unwrap_or_default();
+                        let already = !cid.is_empty()
+                            && self.dispatched_call_ids.iter().any(|seen| seen == cid);
+                        if !already || sim::mutated(sim::Mutation::DuplicateStreamedToolCall) {
+                            if !cid.is_empty() {
+                                self.dispatched_call_ids.push(cid.to_owned());
+                            }
+                            out.push(WireTurnEvent::FunctionCall(item.clone()));
+                        }
+                    }
+                }
+                out.push(WireTurnEvent::Completed(resp));
+            }
+            Some("response.failed" | "error") => {
+                let raw = event.to_string();
+                if raw.contains("previous_response_not_found")
+                    || raw.contains("responses_request_properties_mismatch")
+                {
+                    self.previous_response_id = None;
+                }
+                out.push(WireTurnEvent::Failed(400, event.clone()));
+            }
+            None if event.get("output").is_some() => {
+                if let Some(id) = event["id"].as_str().filter(|s| !s.is_empty()) {
+                    self.previous_response_id = Some(id.to_owned());
+                }
+                if let Some(items) = event["output"].as_array() {
+                    for item in items {
+                        if item["type"] == "function_call" {
+                            let cid = item["call_id"].as_str().unwrap_or_default();
+                            let already = !cid.is_empty()
+                                && self.dispatched_call_ids.iter().any(|seen| seen == cid);
+                            if !already || sim::mutated(sim::Mutation::DuplicateStreamedToolCall) {
+                                if !cid.is_empty() {
+                                    self.dispatched_call_ids.push(cid.to_owned());
+                                }
+                                out.push(WireTurnEvent::FunctionCall(item.clone()));
+                            }
+                        }
+                    }
+                }
+                out.push(WireTurnEvent::Completed(event.clone()));
+            }
+            _ => {}
+        }
+        out
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClipboardGuard {
+    previous: Option<String>,
+    pasted: String,
+}
+
+impl ClipboardGuard {
+    #[must_use]
+    pub fn new(previous: Option<String>, pasted: &str) -> Self {
+        Self {
+            previous,
+            pasted: pasted.to_owned(),
+        }
+    }
+
+    #[must_use]
+    pub fn restore_value(&self, current: Option<&str>) -> Option<&str> {
+        if sim::mutated(sim::Mutation::ClobberClipboardOnPaste) {
+            return None;
+        }
+        let prev = self.previous.as_deref()?;
+        if current == Some(self.pasted.as_str()) {
+            Some(prev)
+        } else {
+            None
+        }
+    }
+}
+
