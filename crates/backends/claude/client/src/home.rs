@@ -211,10 +211,7 @@ impl ClaudeSubscription {
     }
 
     pub fn home_account(name: &str) -> Result<Self, ClaudeSubscriptionError> {
-        if !is_account_name(name) {
-            return Err(ClaudeSubscriptionError::Invalid);
-        }
-        HomeHost::home()?.subscription(format!("{ACCOUNT_PREFIX}{name}"))
+        HomeHost::home()?.subscription(account_key(name)?)
     }
 }
 

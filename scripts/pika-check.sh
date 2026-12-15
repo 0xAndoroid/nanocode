@@ -90,7 +90,8 @@ if failed:
 print("No changed-line warnings or new allow attributes", flush=True)
 
 for name in (
-    "process", "code-mode", "tool-host", "backend-claude-client", "backend-codex-client",
+    "home", "process", "code-mode", "tool-host", "backend-claude-client", "backend-claude",
+    "backend-codex-client",
     "backend-codex", "backend-antigravity-client", "backend-antigravity", "backend-pi", "cli",
 ):
     command = ["cargo", "nextest", "run", "--cargo-quiet", "--locked", "--build-jobs", jobs,
@@ -98,9 +99,16 @@ for name in (
     if name == "tool-host":
         command.append("--test-threads=1")
     subprocess.run(command, check=True)
+print("Checking Code Mode and tool host for wasm32-unknown-unknown", flush=True)
+subprocess.run(["cargo", "check", "--message-format=short", "--locked", "-j", jobs,
+                "--lib", "--target", "wasm32-unknown-unknown",
+                "-p", "nanocode-code-mode", "-p", "nanocode-tool-host"], check=True)
 if args.release:
     print("Building nanocode-cli --release", flush=True)
     subprocess.run(["cargo", "build", "-q", "--message-format=short", "--locked", "-j", jobs,
                     "--release", "-p", "nanocode-cli"], check=True)
+    target = Path(os.environ.get("CARGO_TARGET_DIR", "target"))
+    subprocess.run(["python3", "bin/nanocode/tests/rpc_sessions.py",
+                    str(target / "release" / "nanocode")], check=True)
 print("Pika checks passed")
 PY

@@ -89,18 +89,15 @@ pub async fn run(hook_command: &str, command: &str, cwd: &Path) -> Decision {
         Err(error) => return Decision::Deny(format!("pre-tool hook failed: {error}")),
     };
     if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
-        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-        let detail = if !stderr.is_empty() {
-            stderr
-        } else if !stdout.is_empty() {
-            stdout
-        } else {
-            format!("pre-tool hook exited with status {}", output.status)
-        };
-        return Decision::Deny(detail);
+        return Decision::Deny(format!(
+            "pre-tool hook exited with status {}",
+            output.status
+        ));
     }
-    parse_stdout(&output.stdout)
+    match parse_stdout(&output.stdout) {
+        Decision::Deny(reason) => Decision::Deny(crate::redact_output(reason)),
+        Decision::Allow => Decision::Allow,
+    }
 }
 
 pub async fn check(command: &str, cwd: &Path) -> Result<(), String> {
@@ -236,7 +233,9 @@ mod tests {
                     &dir,
                 )
                 .await;
-            assert_eq!(crashed.error.as_deref(), Some("hook exploded"));
+            assert!(crashed.error.is_some_and(
+                |reason| reason.contains("status") && !reason.contains("hook exploded")
+            ));
             assert!(!forbidden_marker.exists());
 
             let allowed = shell
@@ -297,5 +296,34 @@ mod tests {
         });
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hook_errors_omit_diagnostics_and_redact_explicit_values() {
+        let cwd = Path::new("/");
+        set_redacted_environment(vec![
+            ("SAMPLE".into(), "abcde".into()),
+            ("SHORT".into(), "xy".into()),
+        ]);
+        let redactor = crate::output_redactor(&[]);
+        assert_eq!(
+            crate::redact_bytes(b"abcde xy", &redactor),
+            b"[REDACTED] [REDACTED]"
+        );
+        let failure = run_async(run(
+            "cat >/dev/null; echo arbitrary-private-output >&2; exit 17",
+            "test",
+            cwd,
+        ));
+        assert!(
+            matches!(failure,Decision::Deny(reason) if !reason.contains("arbitrary-private-output") && reason.contains("17"))
+        );
+        let denied = run_async(run(
+            r#"cat >/dev/null; echo '{"hookSpecificOutput":{"permissionDecision":"deny","permissionDecisionReason":"no abcde"}}'"#,
+            "test",
+            cwd,
+        ));
+        assert_eq!(denied, Decision::Deny("no [REDACTED]".into()));
+        set_redacted_environment(Vec::new());
     }
 }

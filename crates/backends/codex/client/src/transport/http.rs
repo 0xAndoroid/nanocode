@@ -283,12 +283,7 @@ impl ResponsesHttp {
             .map_err(map_http_error)?;
         let status = response.status();
         if !status.is_success() {
-            if let Some(observed) = super::rate_limit::parse_codex_rate_limit_headers(
-                response.headers(),
-                status.as_u16() == 429,
-            ) {
-                let _ = observer.emit(crate::client::AgentEventKind::RateLimitObserved, observed);
-            }
+            let reset_at = rejection_reset(response.headers(), status.as_u16(), observer);
             let retry_after = RetryAfter::from_headers(response.headers());
             let should_retry = retry::should_retry(response.headers());
 
@@ -304,6 +299,7 @@ impl ResponsesHttp {
                 body,
                 retry_after,
                 should_retry,
+                reset_at,
             ));
         }
         let metadata = HttpMetadata {
@@ -346,17 +342,14 @@ impl ResponsesHttp {
             .map_err(map_layer_error)?;
         let (status, headers, body, events) = response.into_parts();
         if !status.is_success() {
-            if let Some(observed) =
-                super::rate_limit::parse_codex_rate_limit_headers(&headers, status.as_u16() == 429)
-            {
-                let _ = observer.emit(crate::client::AgentEventKind::RateLimitObserved, observed);
-            }
+            let reset_at = rejection_reset(&headers, status.as_u16(), observer);
             let body = collect_layered(body).await.unwrap_or_default();
             return Err(ResponsesError::http_rejected(
                 status.as_u16(),
                 body,
                 RetryAfter::from_headers(&headers),
                 retry::should_retry(&headers),
+                reset_at,
             ));
         }
         let metadata = HttpMetadata {
@@ -385,6 +378,18 @@ impl ResponsesHttp {
             metadata,
         ))
     }
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn rejection_reset(
+    headers: &header::HeaderMap,
+    status: u16,
+    observer: &crate::client::attempt::ResponsesObserver,
+) -> Option<u64> {
+    let observed = super::rate_limit::parse_codex_rate_limit_headers(headers, status == 429)?;
+    let reset_at = observed.rejected_reset();
+    let _ = observer.emit(crate::client::AgentEventKind::RateLimitObserved, observed);
+    reset_at
 }
 
 #[cfg(not(target_family = "wasm"))]
@@ -798,7 +803,7 @@ pub(crate) fn map_host_error(error: HostError) -> ResponsesError {
             body,
             retry_after,
             should_retry,
-        } => ResponsesError::http_rejected(status, body, retry_after, should_retry),
+        } => ResponsesError::http_rejected(status, body, retry_after, should_retry, None),
         HostError::Interrupted { detail } => ResponsesError::Interrupted { detail },
         HostError::Transport {
             detail,

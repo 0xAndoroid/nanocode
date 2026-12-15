@@ -154,6 +154,10 @@ pub trait FactLog: Send + Sync {
 
     fn append(&self, after: u64, write: Append) -> StoreFuture<'_, Result<u64, StoreError>>;
 
+    fn acknowledge_input(&self) -> StoreFuture<'_, Result<(), StoreError>> {
+        self.pin()
+    }
+
     fn pin(&self) -> StoreFuture<'_, Result<(), StoreError>> {
         Box::pin(async { Ok(()) })
     }

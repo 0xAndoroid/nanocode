@@ -79,8 +79,8 @@ pub async fn fetch(
     let account_label = account
         .map(str::trim)
         .filter(|value| !value.is_empty())
-        .unwrap_or("default")
-        .to_owned();
+        .unwrap_or("default");
+    let account = Some(account_label);
     match harness {
         QuotaHarness::Antigravity => {
             let path = antigravity_account_file_in(home, account)?;
@@ -96,15 +96,22 @@ pub async fn fetch(
                 )
                 .into());
             }
-            let sender = Client::native_sender()?;
-            let auth = SubscriptionStore::new(path).load_auth(sender).await?;
-            let payload = auth.available_models().await?;
-            Ok(parse_antigravity_quota(&payload, &account_label))
+            let sender =
+                Client::native_sender().map_err(|_| "Antigravity quota client unavailable")?;
+            let auth = SubscriptionStore::new(path)
+                .load_auth(sender)
+                .await
+                .map_err(|_| "Antigravity quota auth failed")?;
+            let payload = auth
+                .available_models()
+                .await
+                .map_err(|_| "Antigravity quota request failed")?;
+            Ok(parse_antigravity_quota(&payload, account_label))
         }
         QuotaHarness::Claude => {
             let token = nanocode::claude::claude_home_access_token_at(home, account)
                 .await
-                .map_err(|error| format!("Claude quota auth failed: {error}"))?;
+                .map_err(|_| "Claude quota auth failed")?;
             nanocode::codex::transport::install_default_rustls_crypto_provider();
             let response = nanocode_http::client()
                 .get(CLAUDE_USAGE_URL)
@@ -118,25 +125,17 @@ pub async fn fetch(
                 .send()
                 .await
                 .map(nanocode_http::decode_flate_response)
-                .map_err(|error| format!("Claude quota request failed: {error}"))?;
-            let status = response.status();
-            let body = response
-                .text()
-                .await
-                .map_err(|error| format!("Claude quota response read failed: {error}"))?;
-            if !status.is_success() {
-                return Err(format!("Claude quota endpoint returned HTTP {status}: {body}").into());
-            }
-            let payload: Value = serde_json::from_str(&body)
-                .map_err(|error| format!("Claude quota JSON decode failed: {error}"))?;
-            Ok(parse_claude_usage_quota(&payload, &account_label))
+                .map_err(|_| "Claude quota request failed")?;
+            let payload = usage_body("Claude", response).await?;
+            Ok(parse_claude_usage_quota(&payload, account_label))
         }
         QuotaHarness::Codex => {
-            let auth = nanocode::codex::auth::load_chatgpt_home_account_from(home, account)?;
+            let auth = nanocode::codex::auth::load_chatgpt_home_account_from(home, account)
+                .map_err(|_| "Codex quota account is not signed in")?;
             let snapshot = auth
                 .snapshot()
                 .await
-                .map_err(|error| format!("Codex quota auth failed: {error}"))?;
+                .map_err(|_| "Codex quota auth failed")?;
             nanocode::codex::transport::install_default_rustls_crypto_provider();
             let mut request = nanocode_http::client()
                 .get(CODEX_USAGE_URL)
@@ -153,21 +152,28 @@ pub async fn fetch(
                 .send()
                 .await
                 .map(nanocode_http::decode_flate_response)
-                .map_err(|error| format!("Codex quota request failed: {error}"))?;
-            let status = response.status();
-            let body = response
-                .text()
-                .await
-                .map_err(|error| format!("Codex quota response read failed: {error}"))?;
-            if !status.is_success() {
-                return Err(format!("Codex quota endpoint returned HTTP {status}: {body}").into());
-            }
-            let payload: Value = serde_json::from_str(&body)
-                .map_err(|error| format!("Codex quota JSON decode failed: {error}"))?;
+                .map_err(|_| "Codex quota request failed")?;
+            let payload = usage_body("Codex", response).await?;
             let now_secs = nanocode_platform::unix_millis() / 1000;
-            Ok(parse_codex_usage_quota(&payload, &account_label, now_secs))
+            Ok(parse_codex_usage_quota(&payload, account_label, now_secs))
         }
     }
+}
+
+async fn usage_body(provider: &str, response: nanocode_http::Response) -> Result<Value> {
+    let status = response.status();
+    if !status.is_success() {
+        return Err(format!(
+            "{provider} quota endpoint returned HTTP {}",
+            status.as_u16()
+        )
+        .into());
+    }
+    let body = response
+        .text()
+        .await
+        .map_err(|_| format!("{provider} quota response read failed"))?;
+    serde_json::from_str(&body).map_err(|_| format!("{provider} quota JSON decode failed").into())
 }
 
 fn status_from_remaining(remaining: Option<f64>) -> Option<String> {
@@ -373,10 +379,7 @@ pub fn parse_claude_usage_quota(payload: &Value, account: &str) -> QuotaReport {
         if utilization.is_none() && resets_at.is_none() {
             continue;
         }
-        let remaining_fraction = utilization.map(|used| {
-            let normalized = if used > 1.0 { used / 100.0 } else { used };
-            (1.0 - normalized).clamp(0.0, 1.0)
-        });
+        let remaining_fraction = utilization.map(|used| (1.0 - used / 100.0).clamp(0.0, 1.0));
         buckets.push(QuotaBucket {
             bucket_id: bucket_id.to_owned(),
             remaining_fraction,
@@ -395,7 +398,6 @@ pub fn parse_claude_usage_quota(payload: &Value, account: &str) -> QuotaReport {
 pub fn parse_codex_usage_quota(payload: &Value, account: &str, now_secs: u64) -> QuotaReport {
     let mut buckets = Vec::new();
     if let Some(rate_limit) = payload.get("rate_limit").and_then(Value::as_object) {
-        let rejected = rate_limit.get("limit_reached").and_then(Value::as_bool) == Some(true);
         for (field, default_bucket) in [
             ("primary_window", "codex-5h"),
             ("secondary_window", "codex-weekly"),
@@ -425,11 +427,7 @@ pub fn parse_codex_usage_quota(payload: &Value, account: &str, now_secs: u64) ->
                 continue;
             }
             let remaining_fraction = used.map(|percent| (1.0 - percent / 100.0).clamp(0.0, 1.0));
-            let status = if rejected {
-                Some("rejected".to_owned())
-            } else {
-                status_from_remaining(remaining_fraction)
-            };
+            let status = status_from_remaining(remaining_fraction);
             buckets.push(QuotaBucket {
                 bucket_id: bucket_id.to_owned(),
                 remaining_fraction,
@@ -561,5 +559,75 @@ mod tests {
         assert_eq!(codex.buckets[1].bucket_id, "codex-weekly");
         assert_eq!(codex.buckets[1].remaining_fraction, Some(0.0));
         assert_eq!(codex.buckets[1].status.as_deref(), Some("rejected"));
+    }
+
+    #[test]
+    fn oauth_percentages_and_window_exhaustion_are_independent() {
+        let codex = parse_codex_usage_quota(
+            &json!({"rate_limit":{
+                "limit_reached":true,"primary_window":{"used_percent":100},
+                "secondary_window":{"used_percent":5}
+            }}),
+            "work",
+            0,
+        );
+        assert_eq!(codex.buckets[0].status.as_deref(), Some("rejected"));
+        assert_eq!(codex.buckets[1].status.as_deref(), Some("allowed"));
+        let claude = parse_claude_usage_quota(&json!({"five_hour":{"utilization":1}}), "work");
+        assert_eq!(claude.buckets[0].remaining_fraction, Some(0.99));
+        assert_eq!(claude.buckets[0].status.as_deref(), Some("allowed"));
+    }
+
+    #[test]
+    fn failed_quota_response_never_renders_the_body() {
+        use std::io::{BufRead as _, BufReader, Write as _};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/usage", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            for line in BufReader::new(&stream).lines() {
+                if line.unwrap().is_empty() {
+                    break;
+                }
+            }
+            write!(stream,"HTTP/1.1 403 Forbidden\r\nContent-Length: 11\r\nConnection: close\r\n\r\nprivatebody").unwrap();
+        });
+        nanocode_executor::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                nanocode::codex::transport::install_default_rustls_crypto_provider();
+                let response = nanocode_http::client().get(url).send().await.unwrap();
+                let error = usage_body("Codex", response).await.unwrap_err().to_string();
+                assert!(error.contains("403"));
+                assert!(!error.contains("privatebody"));
+            });
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn omitted_quota_account_does_not_select_a_named_only_pool() {
+        let home = std::env::temp_dir().join(format!("quota-{}", nanocode_platform::uuid_v4()));
+        let dir = home.join("chatgpt-accounts");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("work.json"),json!({"tokens":{"id_token":"e30.e30.fixture","access_token":"fixture","refresh_token":"fixture","account_id":"work"}}).to_string()).unwrap();
+        nanocode_executor::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                assert!(
+                    nanocode::codex::auth::load_chatgpt_home_account_from(&home, Some("work"))
+                        .is_ok()
+                );
+                for account in [None, Some("default")] {
+                    let error = fetch(QuotaHarness::Codex, account, &home)
+                        .await
+                        .unwrap_err();
+                    assert!(error.to_string().contains("not signed in"));
+                }
+            });
+        std::fs::remove_dir_all(home).unwrap();
     }
 }

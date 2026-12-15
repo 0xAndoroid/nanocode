@@ -137,7 +137,7 @@ pub fn unified_reset_unix_secs(headers: &HeaderMap) -> Option<u64> {
         return Some(reset);
     }
     if let Some(observed) = parse_unified_rate_limit(headers, None)
-        && let Some(reset) = observed.reset_at()
+        && let Some(reset) = observed.rejected_reset()
     {
         return Some(reset);
     }

@@ -785,4 +785,87 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&home);
     }
+
+    #[test]
+    fn strict_hosts_reject_unconfigured_families_and_pin_child_admission() {
+        use crate::{
+            cli::{HarnessArg, SessionArgs},
+            host::Host,
+        };
+        let home = temp_home("strict-host");
+        write_claude_home(&home, &["claude/work"], "fixture");
+        let rt = nanocode_executor::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let args = SessionArgs {
+                home: Some(home.clone()),
+                workspace: Some(home.clone()),
+                ephemeral: true,
+                account: Some("work".into()),
+                harness: Some(HarnessArg::Claude),
+                auth_mode: Some(AuthModeArg::Plan),
+                model: Some("claude-sonnet-4-6".into()),
+                ..SessionArgs::default()
+            };
+            let mut prepared =
+                crate::prepare(&args, ModelClients::default(), &mut |_| Ok(()), true)
+                    .await
+                    .unwrap();
+            for mode in [AuthModeArg::Plan, AuthModeArg::ApiKey] {
+                if mode == AuthModeArg::ApiKey {
+                    let mut config = prepared.host.config.clone();
+                    config.auth_mode = mode;
+                    (config.clients, config.google_override) = apply(
+                        ResolvedAuth::ClaudeApiKey {
+                            api_key: "fixture".into(),
+                            endpoint: ANTHROPIC_MESSAGES_URL,
+                        },
+                        &home,
+                        ModelClients::default(),
+                    )
+                    .unwrap();
+                    prepared.host = Host::build(config, &prepared.model, prepared.thinking)
+                        .await
+                        .unwrap();
+                }
+                let runtime = &prepared.host.runtime;
+                let policy = runtime.subagents().unwrap().spawn_policy();
+                assert!(policy.admit_model(&prepared.model).is_ok());
+                let (parent, _) = runtime
+                    .spawn()
+                    .harness_model(prepared.model.clone())
+                    .build()
+                    .await
+                    .unwrap();
+                let (child, _) = parent.spawn().await.unwrap();
+                let (grandchild, _) = child.spawn().await.unwrap();
+                assert_eq!(grandchild.settings().await.unwrap().0, prepared.model);
+                for other in [
+                    HarnessFamily::Codex.default_model(),
+                    nanocode::pi::PiHarness::selection("gpt-5.4"),
+                    HarnessFamily::new(nanocode::antigravity::FAMILY).default_model(),
+                ] {
+                    assert!(
+                        runtime
+                            .spawn()
+                            .harness_model(other.clone())
+                            .build()
+                            .await
+                            .is_err(),
+                        "{mode:?}: {other}"
+                    );
+                    assert!(policy.admit_model(&other).is_err(), "{mode:?}: {other}");
+                    let options = nanocode::agent::SpawnOptions::new().harness_model(other.clone());
+                    assert!(
+                        grandchild.spawn_with(options).await.is_err(),
+                        "{mode:?}: {other}"
+                    );
+                }
+                runtime.shutdown().await.unwrap();
+            }
+        });
+        std::fs::remove_dir_all(home).unwrap();
+    }
 }

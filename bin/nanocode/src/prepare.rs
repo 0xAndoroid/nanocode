@@ -14,7 +14,10 @@ pub(super) fn prepare<'a>(
             None => std::env::current_dir()?,
         };
         let home = host::home_dir(args.home.as_deref())?;
-        let auth_mode = args.auth_mode.unwrap_or_default();
+        let auth_mode = match (args.auth_mode.unwrap_or_default(), &args.account) {
+            (AuthModeArg::Auto, Some(_)) => AuthModeArg::Plan,
+            (mode, _) => mode,
+        };
         let system_prompt = match (&args.system_prompt, &args.system_prompt_file) {
             (Some(text), _) => Some(text.clone()),
             (None, Some(path)) => Some(
@@ -29,12 +32,7 @@ pub(super) fn prepare<'a>(
                 passed_env.push((name.clone(), value));
             }
         }
-        nanocode_process::set_redacted_environment(
-            passed_env
-                .iter()
-                .map(|(name, value)| (name.into(), value.into()))
-                .collect(),
-        );
+        register_pass_env(args.pass_env.iter());
         let clients = clients.tool_environment(passed_env);
         nanocode_process::set_pre_tool_hook(args.pre_tool_hook.clone());
         let gateway = host::gateway(&args.gateway)?;

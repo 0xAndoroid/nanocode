@@ -2372,6 +2372,10 @@ impl GateFactLog {
 }
 
 impl FactLog for GateFactLog {
+    fn acknowledge_input(&self) -> StoreFuture<'_, Result<(), StoreError>> {
+        Box::pin(async move { self.ack().await.map(drop).map_err(stored) })
+    }
+
     fn pin(&self) -> StoreFuture<'_, Result<(), StoreError>> {
         Box::pin(self.pinned())
     }
@@ -2449,6 +2453,10 @@ struct GateReader {
 }
 
 impl FactLog for GateReader {
+    fn acknowledge_input(&self) -> StoreFuture<'_, Result<(), StoreError>> {
+        Box::pin(async move { self.log.ack().await.map(drop).map_err(stored) })
+    }
+
     fn pin(&self) -> StoreFuture<'_, Result<(), StoreError>> {
         Box::pin(self.log.pinned())
     }

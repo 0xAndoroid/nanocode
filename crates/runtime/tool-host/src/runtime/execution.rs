@@ -638,7 +638,7 @@ struct NativeToolRuntime {
     text_pins: Option<Arc<dyn crate::TextPins>>,
     layout: crate::code_mode_description::ExecLayout,
     cell_yield: Option<std::time::Duration>,
-    exec_yield: Option<std::time::Duration>,
+    legacy_settings: bool,
     output_budget: Option<usize>,
 }
 
@@ -707,7 +707,7 @@ impl NativeToolRuntime {
             text_pins: None,
             layout: crate::code_mode_description::ExecLayout::default(),
             cell_yield: None,
-            exec_yield: None,
+            legacy_settings: false,
             output_budget: None,
         }
     }
@@ -782,13 +782,8 @@ impl NativeToolRuntime {
                     ),
                     None => executors.clone(),
                 });
-        if let Some(journals) = &tools.cell_journals {
-            if let Some(session) = tools.session()
-                && session.session_id() == session.root_session_id()
-            {
-                journals.preempt_recovery(session.session_id());
-            }
-            self.code_mode.set_journals(journals.clone());
+        if let Some(code_mode::CellJournalMode::Recovery(journals)) = &tools.cell_journals {
+            self.code_mode.set_legacy_cell_recovery(journals.clone());
         }
         if let Some(limit) = tools.nested_call_limit {
             self.code_mode.set_nested_call_limit(limit);
@@ -796,14 +791,12 @@ impl NativeToolRuntime {
         if let Some(guard) = tools.cell_guard {
             self.code_mode.set_cell_guard(guard);
         }
-        if let Some(after) = tools.cell_yield {
-            self.code_mode.set_default_yield(after);
-            self.cell_yield = Some(after);
-        }
-        if let Some(after) = tools.exec_yield() {
-            self.code_mode.set_exec_yield(after);
-            self.exec_yield = Some(after);
-        }
+        self.cell_yield = tools.cell_yield;
+        self.legacy_settings = tools.exec_yield().is_some()
+            || matches!(
+                tools.cell_journals,
+                Some(code_mode::CellJournalMode::Recording(_))
+            );
         self.output_budget = tools.output_budget();
         registry.also_direct(&tools.direct_code_tools);
         registry.hand_calls = tools
@@ -879,7 +872,11 @@ impl NativeToolRuntime {
                 .await);
         }
         let session_id = self.executors.is_some().then(|| context.session_id.clone());
-        self.code_mode.adopt(self.registry.clone(), &context).await;
+        if self.legacy_settings {
+            return Err(CodeModeHostError::unsent(
+                "Python does not support JavaScript cell yields or journals",
+            ));
+        }
         let execution = match observer {
             Some(observer) => {
                 self.code_mode
@@ -1106,12 +1103,6 @@ impl NativeToolRuntime {
                     code_mode::wait_budgeted(input, tokens)
                 });
             let input = input.as_ref();
-            self.code_mode
-                .adopt(
-                    self.registry.clone(),
-                    &OwnedToolContext::from_context(context),
-                )
-                .await;
             let Some(executors) = &self.executors else {
                 return Ok(self
                     .code_mode
@@ -1225,7 +1216,7 @@ impl NativeToolRuntime {
                     });
                 }
                 return Ok(ToolOutput::error(format!(
-                    "Code Mode for this session runs on hand {}; call `tools.{name}` inside exec to run it there. No direct handler was invoked.",
+                    "Code Mode for this session runs on hand {}; call `tools.call({name:?}, ...)` inside `python` to run it there. No direct handler was invoked.",
                     hand.name
                 )));
             }
@@ -1723,7 +1714,6 @@ mod pyrepl_tests {
             assert!(call2.success, "call 2 failed: {}", text_of(&call2.output));
             assert_eq!(text_of(&call2.output).trim(), "42");
 
-            // Fresh ToolRuntime sharing the same session_id keeps live Python state via lease file.
             let runtime2 = ToolRuntime::new_with_tools(&home, Vec::new(), &tools);
             let call3 = runtime2
                 .execute_code_owned_with_updates(
@@ -1742,7 +1732,6 @@ mod pyrepl_tests {
             assert!(call3.success, "call 3 failed: {}", text_of(&call3.output));
             assert_eq!(text_of(&call3.output).trim(), "82");
 
-            // Timeout interrupts via SIGINT and preserves live variables.
             let timed_out = runtime2
                 .execute_code_owned_with_updates(
                     &json!({"code": "import time; time.sleep(10)", "timeout": 0.4}).to_string(),
@@ -1779,7 +1768,6 @@ mod pyrepl_tests {
             );
             assert_eq!(text_of(&after_timeout.output).trim(), "51");
 
-            // Explicit restart resets the interpreter namespace.
             let restarted = runtime2
                 .execute_code_owned_with_updates(
                     &json!({"code": "'x' in globals()", "restart": true}).to_string(),
@@ -1806,26 +1794,119 @@ mod pyrepl_tests {
         nanocode_home::set_nanocode_home_override(None);
     }
 
+    struct EchoHandler;
+    impl FunctionHandler for EchoHandler {
+        fn call<'a>(
+            &'a self,
+            _name: &'a str,
+            input: Value,
+            _context: ToolContext<'a>,
+        ) -> HostFuture<'a, Result<Value, String>> {
+            Box::pin(async move {
+                let msg = input["name"].as_str().unwrap_or("");
+                if msg == "fail" {
+                    return Err("fixture failure".into());
+                }
+                Ok(Value::String(format!("echo:{msg}")))
+            })
+        }
+    }
+
+    fn echo_tool() -> FunctionTool {
+        FunctionTool::new(
+            "echo_text",
+            "Echo a message",
+            json!({
+                "type": "object",
+                "properties": { "name": { "type": "string" } },
+                "required": ["name"]
+            }),
+            Arc::new(EchoHandler),
+        )
+    }
+
+    #[test]
+    fn python_nested_policy_stops_refused_calls_before_dispatch() {
+        let home = temp_dir("limits");
+        nanocode_home::set_nanocode_home_override(Some(home.clone()));
+        run_async(async {
+            let session = nanocode_platform::uuid_v4().to_string();
+            for (limit, code, count) in [
+                (0, "tools.echo_text(name='blocked')", 0),
+                (
+                    1,
+                    "tools.echo_text(name='first'); tools.call('echo_text',name='second')",
+                    1,
+                ),
+                (
+                    1,
+                    "try:\n tools.echo_text(name='fail')\nexcept ToolCallError:\n tools.echo_text(name='again')",
+                    1,
+                ),
+            ] {
+                let tools = Tools::builder()
+                    .without_defaults()
+                    .tool(echo_tool())
+                    .nested_call_limit(limit)
+                    .cell_guard(code_mode::CellGuard {
+                        calls_per_tool: if code.contains("fail") { 2 } else { 1 },
+                        refused_before_stop: 1,
+                        failing_streak: 1,
+                        failing_stall: std::time::Duration::ZERO,
+                    })
+                    .build()
+                    .unwrap();
+                let runtime = ToolRuntime::new_with_tools(&home, Vec::new(), &tools);
+                let mut obs = RecordingObserver::new();
+                let result = runtime
+                    .execute_code_owned_with_updates(
+                        &json!({"code":code,"timeout":5}).to_string(),
+                        OwnedToolContext::new("test", &session, "outer", Arc::default(), 4096),
+                        &mut obs,
+                    )
+                    .await
+                    .unwrap();
+                assert!(!result.success, "{code}");
+                assert_eq!(obs.started.len(), count);
+                assert_eq!(obs.completed.len(), count);
+                assert!(
+                    text_of(&result.output).contains("nested"),
+                    "{}",
+                    text_of(&result.output)
+                );
+            }
+        });
+        nanocode_home::set_nanocode_home_override(None);
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn python_rejects_unimplemented_cell_configuration() {
+        let delay = std::time::Duration::from_secs(1);
+        let plain = Tools::builder().without_defaults().build().unwrap();
+        for tools in [
+            Tools::builder()
+                .without_defaults()
+                .cell_yield(delay)
+                .build()
+                .unwrap(),
+            plain.clone().with_exec_yield(delay),
+            plain.with_cell_journals(code_mode::CellJournals::new()),
+        ] {
+            let runtime = ToolRuntime::new_with_tools(std::env::temp_dir(), Vec::new(), &tools);
+            let result = run_async(runtime.execute_code_owned(
+                "print(1)",
+                OwnedToolContext::new("test", "unsupported", "call", Arc::default(), 4096),
+            ));
+            assert!(result.is_err());
+        }
+    }
+
     #[test]
     fn native_pyrepl_tool_bridge_calls_harness_and_mcp_tools_and_emits_nested_events() {
         let home = temp_dir("bridge");
         nanocode_home::set_nanocode_home_override(Some(home.clone()));
         let session_id = format!("pyrepl-bridge-{}", nanocode_platform::uuid_v4());
-
-        struct EchoHandler;
-        impl FunctionHandler for EchoHandler {
-            fn call<'a>(
-                &'a self,
-                _name: &'a str,
-                input: Value,
-                _context: ToolContext<'a>,
-            ) -> HostFuture<'a, Result<Value, String>> {
-                Box::pin(async move {
-                    let msg = input["msg"].as_str().unwrap_or("");
-                    Ok(Value::String(format!("echo:{msg}")))
-                })
-            }
-        }
 
         struct McpAddHandler;
         impl FunctionHandler for McpAddHandler {
@@ -1843,16 +1924,6 @@ mod pyrepl_tests {
         }
 
         run_async(async {
-            let echo_tool = FunctionTool::new(
-                "echo_text",
-                "Echo a message",
-                json!({
-                    "type": "object",
-                    "properties": { "msg": { "type": "string" } },
-                    "required": ["msg"]
-                }),
-                Arc::new(EchoHandler),
-            );
             let mcp_add = FunctionTool::new(
                 "mcp__demo__add",
                 "Add two numbers via MCP",
@@ -1865,7 +1936,7 @@ mod pyrepl_tests {
             );
             let tools = Tools::builder()
                 .without_defaults()
-                .tool(echo_tool)
+                .tool(echo_tool())
                 .tool(mcp_add)
                 .build()
                 .expect("tools");
@@ -1873,8 +1944,8 @@ mod pyrepl_tests {
 
             let mut obs = RecordingObserver::new();
             let code = r#"
-a = tools.echo_text(msg="hello")
-b = tools.call("echo_text", msg="world")
+a = tools.echo_text(name="hello", self="x")
+b = tools.call("echo_text", name="world", self="y")
 c = tools.mcp_demo_add(a=19, b=23)
 names = sorted(t["name"] for t in tools.list())
 print(json.dumps({"a": a, "b": b, "c": c, "names": names}))
@@ -1928,7 +1999,7 @@ print(json.dumps({"a": a, "b": b, "c": c, "names": names}))
         let hook_script = home.join("deny-pretool.sh");
         std::fs::write(
             &hook_script,
-            "#!/bin/sh\nbody=$(cat)\ncase \"$body\" in\n  *FORBIDDEN_PY_CMD*) printf '{\"hookSpecificOutput\":{\"permissionDecision\":\"deny\",\"permissionDecisionReason\":\"blocked by deny-pretool\"}}' ;;\n  *) exit 0 ;;\nesac\n",
+            "#!/bin/sh\nbody=$(cat)\ncase \"$body\" in\n  *CRASH_HOOK*) echo private-diagnostic >&2; exit 17 ;;\n  *FORBIDDEN_PY_CMD*) printf '{\"hookSpecificOutput\":{\"permissionDecision\":\"deny\",\"permissionDecisionReason\":\"blocked by deny-pretool\"}}' ;;\n  *) exit 0 ;;\nesac\n",
         )
         .expect("write hook");
         std::fs::set_permissions(&hook_script, std::fs::Permissions::from_mode(0o755))
@@ -1953,7 +2024,6 @@ print(json.dumps({"a": a, "b": b, "c": c, "names": names}))
             let runtime = ToolRuntime::new_with_tools(&home, Vec::new(), &tools);
             let mut obs = RecordingObserver::new();
 
-            // Blocked subprocess command is refused by pre-tool hook.
             let denied = runtime
                 .execute_code_owned_with_updates(
                     &json!({"code": "subprocess.run(['echo', 'FORBIDDEN_PY_CMD'], check=True)"})
@@ -1976,8 +2046,19 @@ print(json.dumps({"a": a, "b": b, "c": c, "names": names}))
                 "expected hook reason, got: {denied_text}"
             );
 
-            // Allowed subprocess command succeeds, and secret env var is preserved in Python
-            // while redacted from stdout.
+            let crashed = runtime
+                .execute_code_owned(
+                    "subprocess.run(['echo','CRASH_HOOK'])",
+                    OwnedToolContext::new("test", &session_id, "crash", Arc::default(), 4096),
+                )
+                .await
+                .unwrap();
+            let output = text_of(&crashed.output);
+            assert!(
+                !crashed.success && !output.contains("private-diagnostic"),
+                "{output}"
+            );
+
             let allowed = runtime
                 .execute_code_owned_with_updates(
                     &json!({"code": "out = subprocess.check_output(['echo', 'ALLOWED_PY_CMD'], text=True).strip()\ntok = os.environ.get('PIKA_TEST_TOKEN', '')\nprint(out, len(tok), tok)"})

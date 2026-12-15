@@ -480,7 +480,7 @@ mod tests {
             })
         }
 
-        nanocode_platform::block_on(async {
+        nanocode_executor::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
             let store = Arc::new(MemoryGates::new());
             let config = || GateConfig {
                 store: Arc::clone(&store) as nanocode_gates::SharedGates,

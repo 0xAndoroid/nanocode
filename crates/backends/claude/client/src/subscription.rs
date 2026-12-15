@@ -1129,3 +1129,18 @@ fn continuity_assertion(new: Option<String>, old: Option<&String>) -> Result<Opt
     }
     Ok(new.or_else(|| old.cloned()))
 }
+
+#[cfg(all(test, not(target_family = "wasm")))]
+#[test]
+fn explicit_default_login_uses_the_primary_subscription_key() {
+    let home = std::env::temp_dir().join(format!("default-{}", nanocode_platform::uuid_v4()));
+    nanocode_home::set_nanocode_home_override(Some(home));
+    let primary = ClaudeSubscription::home().unwrap();
+    let named = ClaudeSubscription::home_account("default").unwrap();
+    assert_eq!(named.inner.key, primary.inner.key);
+    assert_ne!(
+        ClaudeSubscription::home_account("work").unwrap().inner.key,
+        primary.inner.key
+    );
+    nanocode_home::set_nanocode_home_override(None);
+}

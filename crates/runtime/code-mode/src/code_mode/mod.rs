@@ -2,19 +2,15 @@ mod local;
 pub mod pyrepl;
 mod replay;
 
+#[cfg(not(target_family = "wasm"))]
+use std::{ffi::OsString, path::PathBuf};
 use std::{
-    collections::HashMap,
     sync::{
         Arc,
-        atomic::{AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicU64, Ordering},
     },
     time::Duration,
 };
-#[cfg(not(target_family = "wasm"))]
-use std::{ffi::OsString, path::PathBuf};
-
-use nanocode_sync::Atom;
-use serde_json::value::RawValue;
 
 use super::{ToolContext, ToolOutputBody};
 pub use crate::code_mode_spec::{
@@ -36,22 +32,6 @@ pub use replay::{
     CellJournalState, CellJournalUpdate, CellJournals, JournaledCall, JournaledCallState,
     MovedCells, PendingRestore,
 };
-
-static CELL_MEMORY: AtomicUsize = AtomicUsize::new(0);
-static INTERRUPT_CHECKS: AtomicU64 = AtomicU64::new(0);
-
-#[must_use]
-pub fn cell_memory() -> usize {
-    CELL_MEMORY.load(Ordering::Relaxed)
-}
-
-pub fn set_cell_memory(bytes: usize) {
-    CELL_MEMORY.store(bytes, Ordering::Relaxed);
-}
-
-pub fn set_interrupt_checks(checks: u64) {
-    INTERRUPT_CHECKS.store(checks, Ordering::Relaxed);
-}
 
 #[cfg(any(not(target_family = "wasm"), feature = "local-cells"))]
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -120,7 +100,22 @@ impl CodeModeObserver for IgnoreCodeModeUpdates {
     fn update(&mut self, _update: CodeModeUpdate<'_>) {}
 }
 
+#[derive(Clone)]
+pub enum CellJournalMode {
+    Recovery(CellJournals),
+    Recording(CellJournals),
+}
+
+impl CellJournalMode {
+    pub const fn journals(&self) -> &CellJournals {
+        match self {
+            Self::Recording(journals) | Self::Recovery(journals) => journals,
+        }
+    }
+}
+
 pub struct CodeModeRuntime {
+    journals: Option<CellJournalMode>,
     engine: Arc<pyrepl::PyReplEngine>,
     current_turn: Arc<AtomicU64>,
 }
@@ -142,6 +137,7 @@ impl CodeModeRuntime {
         Self {
             engine: Arc::new(pyrepl::PyReplEngine::new()),
             current_turn,
+            journals: None,
         }
     }
 
@@ -155,30 +151,23 @@ impl CodeModeRuntime {
         self.engine.set_process_environment(environment);
     }
 
-    #[must_use]
-    pub fn with_stored(self, _stored: Arc<Atom<HashMap<String, Arc<RawValue>>>>) -> Self {
-        self
+    pub fn set_journals(&mut self, journals: CellJournals) {
+        self.journals = Some(CellJournalMode::Recording(journals));
     }
 
-    #[must_use]
-    pub fn with_prelude(self, _prelude: Arc<str>) -> Self {
-        self
+    pub fn set_legacy_cell_recovery(&mut self, journals: CellJournals) {
+        self.journals = Some(CellJournalMode::Recovery(journals));
     }
 
-    #[must_use]
-    pub fn with_journals(self, _journals: CellJournals) -> Self {
-        self
+    #[cfg(not(target_family = "wasm"))]
+    pub fn set_nested_call_limit(&mut self, limit: usize) {
+        self.engine.set_nested_call_limit(limit);
     }
 
-    pub fn set_journals(&mut self, _journals: CellJournals) {}
-
-    pub const fn set_nested_call_limit(&mut self, _limit: usize) {}
-
-    pub const fn set_cell_guard(&mut self, _guard: CellGuard) {}
-
-    pub const fn set_default_yield(&mut self, _after: Duration) {}
-
-    pub const fn set_exec_yield(&mut self, _after: Duration) {}
+    #[cfg(not(target_family = "wasm"))]
+    pub fn set_cell_guard(&mut self, guard: CellGuard) {
+        self.engine.set_cell_guard(guard);
+    }
 
     #[must_use]
     pub fn quiet(&self) -> bool {
@@ -191,8 +180,6 @@ impl CodeModeRuntime {
             engine: Arc::clone(&self.engine),
         }
     }
-
-    pub async fn adopt(&self, _tools: Arc<dyn CodeModeToolset>, _context: &OwnedToolContext) {}
 
     pub async fn execute(
         &self,
@@ -212,6 +199,9 @@ impl CodeModeRuntime {
         context: OwnedToolContext,
         observer: &mut dyn CodeModeObserver,
     ) -> CodeModeExecution {
+        if matches!(self.journals, Some(CellJournalMode::Recording(_))) {
+            return failed("Python cannot record JavaScript cell journals".into());
+        }
         self.engine.execute(source, tools, context, observer).await
     }
 
@@ -226,17 +216,10 @@ impl CodeModeRuntime {
         _context: ToolContext<'_>,
         _observer: &mut dyn CodeModeObserver,
     ) -> CodeModeExecution {
-        CodeModeExecution {
-            cell: None,
-            output: ToolOutputBody::Text(
-                "JavaScript code mode `wait` has been removed; use the stateful `python` tool directly."
-                    .to_owned(),
-            ),
-            success: false,
-            nested_calls: Vec::new(),
-            notifications: Vec::new(),
-            truncated: false,
-        }
+        failed(
+            "Use the stateful `python` tool directly; JavaScript cell waits are unsupported."
+                .into(),
+        )
     }
 
     #[must_use]
@@ -247,14 +230,31 @@ impl CodeModeRuntime {
     pub async fn recover_with_updates(
         &self,
         _tools: Arc<dyn CodeModeToolset>,
-        _context: OwnedToolContext,
+        context: OwnedToolContext,
         _observer: &mut dyn CodeModeObserver,
     ) -> Option<CodeModeExecution> {
-        None
+        let journals = self.journals.as_ref()?.journals();
+        let error = match journals.has_legacy_cells(&context.session_id).await {
+            Ok(false) => return None,
+            Ok(true) => "Interrupted JavaScript cells cannot resume in Python. Prior effects are unknown and were not replayed.".to_owned(),
+            Err(error) => format!("Cannot check prior cell outcomes: {error}"),
+        };
+        Some(failed(error))
     }
 
     pub fn current_turn(&self) -> u64 {
         self.current_turn.load(Ordering::Acquire)
+    }
+}
+
+const fn failed(error: String) -> CodeModeExecution {
+    CodeModeExecution {
+        cell: None,
+        output: ToolOutputBody::Text(error),
+        success: false,
+        nested_calls: Vec::new(),
+        notifications: Vec::new(),
+        truncated: false,
     }
 }
 
