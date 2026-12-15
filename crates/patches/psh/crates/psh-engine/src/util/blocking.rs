@@ -757,7 +757,7 @@ impl Pipe {
         Pipe::wake(&mut st);
         loop {
             if self.cancelled() {
-                return Err(io::ErrorKind::Interrupted.into());
+                return Err(io::ErrorKind::BrokenPipe.into());
             }
             if let Some(ans) = st.read_answer.take() {
                 let data = ans?;
