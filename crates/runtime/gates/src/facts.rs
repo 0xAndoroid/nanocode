@@ -523,6 +523,22 @@ fn clone_named_blobs(
 }
 
 impl GateSession {
+    pub(crate) async fn rollback_input(
+        &mut self,
+        extract: &dyn Extract,
+        tools: &dyn Tools,
+        keys: &AtomMap<String, Key>,
+    ) -> Result<(), GatesError> {
+        self.discard_uncommitted()?;
+        self.log = FactSeq {
+            last: self.log.last,
+            ..FactSeq::default()
+        };
+        self.facts = FactState::default();
+        keys.update(nanocode_sync::Map::clear);
+        self.reopened(extract, tools, keys).await
+    }
+
     pub(crate) async fn facts(
         &mut self,
         appended: Vec<Appended>,
@@ -1867,6 +1883,7 @@ pub struct GateFactLog {
     pins: bool,
     acked: Atom<HashSet<String>>,
     running: Atom<HashSet<String>>,
+    rejected_input: Arc<Atom<Option<String>>>,
     preloaded: nanocode_sync::Slot<crate::open::Preloaded>,
 }
 
@@ -1877,7 +1894,19 @@ impl GateFactLog {
         }
     }
 
+    #[must_use]
+    pub fn rejected_input(&self) -> Option<String> {
+        self.rejected_input.read(Clone::clone)
+    }
+
+    fn clear_rejection(&self, turn: &str) {
+        if self.rejected_input.read(|id| id.as_deref() == Some(turn)) {
+            self.rejected_input.update(|id| id.take_if(|id| id == turn));
+        }
+    }
+
     pub fn note_running(&self, turn: &str) {
+        self.clear_rejection(turn);
         if !self.running.read(|running| running.contains(turn)) {
             self.running
                 .update(|running| running.insert(turn.to_owned()));
@@ -1885,6 +1914,7 @@ impl GateFactLog {
     }
 
     pub fn note_closed(&self, turn: &str) {
+        self.clear_rejection(turn);
         if self.acked.read(|acked| acked.contains(turn)) {
             self.acked.update(|acked| acked.remove(turn));
         }
@@ -1913,6 +1943,7 @@ impl GateFactLog {
             pins: false,
             acked: Atom::new(HashSet::new()),
             running: Atom::new(HashSet::new()),
+            rejected_input: Arc::default(),
             preloaded: nanocode_sync::Slot::new(None),
         }
     }
@@ -2098,6 +2129,20 @@ impl GateFactLog {
     pub async fn ack(&self) -> Result<Option<Committed>, GatesError> {
         self.apply(None).await?;
         self.task().await?.ack().await
+    }
+
+    async fn ack_input(&self) -> Result<(), StoreError> {
+        self.task()
+            .await
+            .map_err(stored)?
+            .ack_input(
+                self.extract(),
+                Arc::clone(&self.config.tools),
+                Arc::clone(&self.keys),
+                Arc::clone(&self.rejected_input),
+            )
+            .await
+            .map_err(stored)
     }
 
     pub(crate) async fn apply(&self, call: Option<String>) -> Result<(), GatesError> {
@@ -2373,7 +2418,7 @@ impl GateFactLog {
 
 impl FactLog for GateFactLog {
     fn acknowledge_input(&self) -> StoreFuture<'_, Result<(), StoreError>> {
-        Box::pin(async move { self.ack().await.map(drop).map_err(stored) })
+        Box::pin(self.ack_input())
     }
 
     fn pin(&self) -> StoreFuture<'_, Result<(), StoreError>> {
@@ -2454,7 +2499,7 @@ struct GateReader {
 
 impl FactLog for GateReader {
     fn acknowledge_input(&self) -> StoreFuture<'_, Result<(), StoreError>> {
-        Box::pin(async move { self.log.ack().await.map(drop).map_err(stored) })
+        Box::pin(self.log.ack_input())
     }
 
     fn pin(&self) -> StoreFuture<'_, Result<(), StoreError>> {

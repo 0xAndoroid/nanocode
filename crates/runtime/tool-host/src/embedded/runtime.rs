@@ -25,7 +25,7 @@ pub struct EmbeddedToolRuntime {
     layout: crate::code_mode_description::ExecLayout,
     text_pins: Option<Arc<dyn crate::TextPins>>,
     cell_yield: Option<Duration>,
-    exec_yield: Option<Duration>,
+    python_policy: Result<(), &'static str>,
     output_budget: Option<usize>,
     full_exec_description: bool,
     direct: bool,
@@ -78,7 +78,7 @@ impl EmbeddedToolRuntime {
             layout: crate::code_mode_description::ExecLayout::default(),
             text_pins: None,
             cell_yield: None,
-            exec_yield: None,
+            python_policy: Ok(()),
             output_budget: None,
             full_exec_description: true,
             direct: false,
@@ -121,7 +121,7 @@ impl EmbeddedToolRuntime {
         self.layout.clone_from(&tools.code_tools_layout);
         self.text_pins.clone_from(&tools.text_pins);
         self.cell_yield = tools.cell_yield;
-        self.exec_yield = tools.exec_yield();
+        self.python_policy = tools.python_policy();
         self.output_budget = tools.output_budget();
         self.full_exec_description = tools.full_exec_description;
         self.direct = tools.exposure() == ToolExposure::DirectOnly;
@@ -608,12 +608,8 @@ impl EmbeddedToolRuntime {
         let Some(host) = self.host() else {
             return Ok(code_mode_unavailable("exec"));
         };
-        let source = self.yielding(
-            host,
-            self.exec_yield,
-            source,
-            crate::code_mode_spec::source_yielding,
-        );
+        self.python_policy.map_err(CodeModeHostError::unsent)?;
+        let source = Cow::Borrowed(source);
         let deferred = crate::effects::Deferred::new(self.effect_gate.as_ref(), context, &source);
         let hook = deferred.as_ref().map(crate::effects::Deferred::hook);
         let context = context.with_cell_gate(hook.as_ref());
@@ -665,12 +661,8 @@ impl EmbeddedToolRuntime {
         let Some(host) = self.host() else {
             return Ok(code_mode_unavailable("exec"));
         };
-        let source = self.yielding(
-            host,
-            self.exec_yield,
-            source,
-            crate::code_mode_spec::source_yielding,
-        );
+        self.python_policy.map_err(CodeModeHostError::unsent)?;
+        let source = Cow::Borrowed(source);
         let deferred =
             crate::effects::Deferred::new(self.effect_gate.as_ref(), context.as_context(), &source);
         let context = context.with_cell_gate(deferred.as_ref().map(crate::effects::Deferred::hook));

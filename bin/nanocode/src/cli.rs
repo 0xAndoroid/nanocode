@@ -40,6 +40,7 @@ pub enum Command {
 
 #[derive(Clone, Debug, Default)]
 pub struct RpcArgs {
+    pub no_subagents: bool,
     pub auth_mode: Option<AuthModeArg>,
     pub account: Option<String>,
     pub home: Option<PathBuf>,
@@ -53,6 +54,7 @@ impl RpcArgs {
         Self {
             auth_mode: None,
             account: None,
+            no_subagents: false,
             home: matches.path("home"),
             no_tempo_tools: matches.flag("no_tempo_tools"),
             pre_tool_hook: matches.text("pre_tool_hook"),
@@ -328,9 +330,9 @@ pub enum CodexOrchestrationArg {
 impl CodexOrchestrationArg {
     const ALL: [Self; 2] = [Self::CodeMode, Self::Direct];
     const CHOICES: [Choice; 2] = [
-        Choice::new("code-mode").help("Codex models call their tools from stateful Python"),
-        Choice::new("direct")
-            .help("Codex models call their tools directly, as Codex CLI does (the default)"),
+        Choice::new("code-mode")
+            .help("Codex models call their tools from stateful Python (the default)"),
+        Choice::new("direct").help("Codex models call tools directly instead of using Python"),
     ];
 }
 
@@ -607,11 +609,11 @@ const SESSION: Group = Group::new(&[
     Argument::value("codex_orchestration", "MODE", Parser::Choice(&CodexOrchestrationArg::CHOICES))
         .long("codex-orchestration")
         .env("NANOCODE_CODEX_ORCHESTRATION")
-        .help("How Codex models call tools: code-mode (the default, as Codex CLI does) or direct"),
+        .help("How Codex models call tools: code-mode (native Python, the default) or direct"),
     Argument::value("direct_tools", "TOOLS", Parser::Text)
         .long("direct-tools")
         .env("NANOCODE_DIRECT_TOOLS")
-        .help("Comma-separated tools to offer as direct tool calls as well as inside Code Mode's exec, such as Edit,Write so Claude models edit files without escaping them into JavaScript strings"),
+        .help("Also offer these comma-separated tools directly alongside native Python, for example Edit,Write"),
     Argument::flag("no_codesign")
         .long("no-codesign")
         .env("NANOCODE_NO_CODESIGN")

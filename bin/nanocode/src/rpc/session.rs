@@ -1,6 +1,7 @@
 use super::*;
 
 pub(crate) fn inherit_root(mut rpc: RpcArgs, root: SessionArgs) -> Result<RpcArgs> {
+    rpc.no_subagents |= root.no_subagents;
     rpc.auth_mode = root.auth_mode;
     rpc.account = root.account;
     rpc.home = rpc.home.or(root.home);
@@ -141,7 +142,7 @@ pub fn build_session_args(
         system_prompt: params.instructions.clone(),
         system_prompt_file: params.instructions_file.as_ref().map(PathBuf::from),
         context_window: params.context_window,
-        no_subagents: params.no_subagents.unwrap_or(false),
+        no_subagents: rpc_args.no_subagents || params.no_subagents.unwrap_or(false),
         skip_finish_check: !params.finish_check.unwrap_or(false),
         pass_env,
         pre_tool_hook,

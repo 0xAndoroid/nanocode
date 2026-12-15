@@ -293,20 +293,138 @@ class Session(unittest.TestCase):
             self.assertIn("committed instruction", str(self.body["input"]))
             self.terminal()
 
+    def pi_history(self):
+        return [(item["role"], part["text"]) for item in self.body["input"]
+                if item.get("role") in ("user", "assistant") for part in item["content"]]
+
     def test_pi_failed_steer_write(self):
+        for follow_up in ["independent", "retry", "eof"]:
+            with self.subTest(follow_up=follow_up):
+                with self.rpc(OPENAI_API_KEY="fixture"):
+                    session = self.open()
+                    self.start()
+                    turn = self.request_id
+                    held = self.request()
+                    self.call("turn.steer", steer_id="uncommitted", text="color was rejected")
+                    with contextlib.closing(sqlite3.connect(self.home / "gates.sqlite")) as db:
+                        db.execute("CREATE TRIGGER fail_write BEFORE INSERT ON mws_gate "
+                                   "BEGIN SELECT RAISE(FAIL, 'test write failure'); END")
+                        self.reply(held, responses())
+                        self.terminal("run.failed")
+                        self.assertEqual([e["payload"] for e in self.events if e.get("type") == "steer.consumed"],
+                                         [dict(steer_id="uncommitted", recorded=False)])
+                        self.assertFalse(any(e.get("type") == "run.steered" for e in self.events))
+                        db.execute("DROP TRIGGER fail_write")
+                    history = []
+                    if follow_up != "eof":
+                        if follow_up == "retry":
+                            self.call("turn.start", prompt="first", rpc_id=turn)
+                        else:
+                            self.start("independent")
+                        self.reply(self.request(), responses())
+                        history.append(("user", "first" if follow_up == "retry" else "independent"))
+                        self.assertEqual(self.pi_history(), history)
+                        self.terminal()
+                        history.append(("assistant", "done"))
+                        self.assertFalse(any(e.get("type") == "run.steered" for e in self.events))
+                with self.rpc(OPENAI_API_KEY="fixture"):
+                    self.open(resume_session_id=session)
+                    self.start("third")
+                    self.reply(self.request(), responses())
+                    self.assertEqual(self.pi_history(), history + [("user", "third")])
+                    self.terminal()
+
+    def test_pi_fork_excludes_cancelled_tail(self):
         with self.rpc(OPENAI_API_KEY="fixture"):
-            self.open()
-            self.start()
+            session = self.open()
+            self.start("kept input")
+            self.reply(self.request(), responses())
+            self.terminal()
+            self.start("cancelled input")
             held = self.request()
-            self.call("turn.steer", steer_id="uncommitted", text="fail the write")
-            with contextlib.closing(sqlite3.connect(self.home / "gates.sqlite")) as db:
-                db.execute("CREATE TRIGGER fail_write BEFORE INSERT ON mws_gate "
-                           "BEGIN SELECT RAISE(FAIL, 'test write failure'); END")
-            self.reply(held, responses())
+            self.call("turn.cancel", mode="immediate")
             self.terminal("run.failed")
-            self.assertEqual([e["payload"] for e in self.events if e.get("type") == "steer.consumed"],
-                             [dict(steer_id="uncommitted", recorded=False)])
-            self.assertFalse(any(e.get("type") == "run.steered" for e in self.events))
+            held.close()
+            first = self.call("session.fork")["session_id"]
+        with self.rpc(OPENAI_API_KEY="fixture"):
+            self.open(resume_session_id=session)
+            second = self.call("session.fork")["session_id"]
+        for fork in [first, second]:
+            with self.rpc(OPENAI_API_KEY="fixture"):
+                self.open(resume_session_id=fork)
+                self.start("fork follow-up")
+                self.reply(self.request(), responses())
+                self.assertEqual(self.pi_history(), [
+                    ("user", "kept input"), ("assistant", "done"), ("user", "fork follow-up")])
+                self.terminal()
+
+    def test_pi_cancelled_tool_round_is_not_a_fork_point(self):
+        with self.rpc(OPENAI_API_KEY="fixture"):
+            session = self.open()
+            self.start()
+            self.reply(self.request(), responses("print(911*1000-61)"))
+            held = self.request()
+            self.assert_python_output()
+            self.call("turn.cancel", mode="immediate")
+            self.terminal("run.failed")
+            held.close()
+            self.assertIn("boundary", self.call("session.fork", False))
+        with self.rpc(OPENAI_API_KEY="fixture"):
+            self.open(resume_session_id=session)
+            self.assertIn("boundary", self.call("session.fork", False))
+            self.call("session.close", retire_pyrepl=True)
+
+    def test_no_subagents_process_ban(self):
+        for override in [{}, {"no_subagents": False}]:
+            with self.subTest(override=override), self.rpc("--no-subagents",
+                    NANOCODE_ANTHROPIC_BASE_URL=self.url, NANOCODE_ANTHROPIC_API_KEY="fixture"):
+                self.open("claude", **override)
+                self.start()
+                self.reply(self.request(), message("done"))
+                names = {tool["name"] for tool in self.body["tools"]}
+                self.assertIn("python", names)
+                self.assertFalse(names & {"spawn_agent", "send_agent_message", "wait_agent",
+                                          "interrupt_agent", "list_agents", "close_agent", "submit_result"}, names)
+                self.terminal()
+
+    def test_http_diagnostics_redact_pass_env(self):
+        color = "violet-indigo"
+        for harness, env in [
+            ("pi", dict(OPENAI_API_KEY="fixture")),
+            ("claude", dict(NANOCODE_ANTHROPIC_BASE_URL=self.url, NANOCODE_ANTHROPIC_API_KEY="fixture")),
+            ("codex", dict(NANOCODE_OPENAI_BASE_URL=self.url, NANOCODE_OPENAI_API_KEY="fixture")),
+        ]:
+            with self.subTest(harness=harness), self.rpc(
+                    "--pass-env", "COLOR", "--pass-env", "IDENT", COLOR=color, IDENT="turquoise", **env):
+                self.open(harness)
+                self.call("turn.start", prompt="first", rpc_id="turn-turquoise")
+                self.reply(self.request(), json.dumps({"error": {"message": color, "type": "bad_request"}}),
+                           400, "x-should-retry: false\r\n")
+                self.terminal("run.failed")
+                events = [e for e in self.events if "payload" in e and e["type"] != "session.started"]
+                self.assertTrue(all(e["request_id"] == "turn-turquoise" for e in events))
+                errors = [e["payload"] for e in events if e["type"] == "run.error" or e["type"].endswith(".failed")]
+                self.assertNotIn(color, str(self.events))
+                self.assertIn("[REDACTED]", str(errors))
+
+    def test_python_hook_diagnostics(self):
+        for output, reason in [
+            ("malformed diagnostic", "invalid pre-tool hook response"),
+            (json.dumps({"hookSpecificOutput": {"permissionDecision": "deny",
+                         "permissionDecisionReason": "blocked violet-indigo"}}), "blocked [REDACTED]"),
+        ]:
+            with self.subTest(output=output), self.rpc("--pre-tool-hook", f"echo '{output}'",
+                    "--pass-env", "COLOR", COLOR="violet-indigo", OPENAI_API_KEY="fixture"):
+                self.open()
+                self.start()
+                self.reply(self.request(), responses("import subprocess; subprocess.run(['echo', 'x'])"))
+                self.reply(self.request(), responses())
+                result = next(item["output"] for item in self.body["input"] if item.get("type") == "function_call_output")
+                self.assertNotIn("malformed diagnostic", str(result))
+                self.assertNotIn("violet-indigo", str(result))
+                self.assertIn(reason, str(result))
+                self.terminal()
+                self.call("session.close", retire_pyrepl=True)
 
     def test_pi_cancelled_steer(self):
         with self.rpc(OPENAI_API_KEY="fixture"):

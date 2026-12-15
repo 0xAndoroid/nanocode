@@ -41,23 +41,34 @@ struct RpcErrResponse<'a> {
 }
 
 #[derive(Debug, Serialize)]
-struct WireEvent<'a> {
+struct WireEvent<'a, K, P> {
     protocol_version: u32,
     request_id: &'a str,
     seq: u64,
     #[serde(rename = "type")]
-    kind: &'a str,
-    payload: Value,
+    kind: K,
+    payload: P,
 }
 
-#[derive(Debug, Serialize)]
-struct RawWireEvent<'a> {
-    protocol_version: u32,
-    request_id: &'a str,
-    seq: u64,
-    #[serde(rename = "type")]
-    kind: AgentEventKind,
-    payload: &'a serde_json::value::RawValue,
+fn redact_diagnostics(value: &mut Value) {
+    match value {
+        Value::Object(fields) => {
+            for (key, field) in fields {
+                if let Value::String(text) = field
+                    && matches!(
+                        key.as_str(),
+                        "message" | "error" | "reason" | "detail" | "diagnostic"
+                    )
+                {
+                    *text = nanocode_process::redact_output(std::mem::take(text));
+                } else {
+                    redact_diagnostics(field);
+                }
+            }
+        }
+        Value::Array(items) => items.iter_mut().for_each(redact_diagnostics),
+        _ => {}
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -149,7 +160,7 @@ impl Outbound {
         }
     }
 
-    fn event(&self, request_id: &str, seq: u64, kind: &str, payload: Value) {
+    fn event(&self, request_id: &str, seq: u64, kind: impl Serialize, payload: impl Serialize) {
         if let Ok(line) = serde_json::to_string(&WireEvent {
             protocol_version: AGENT_EVENT_PROTOCOL_VERSION,
             request_id,
@@ -162,14 +173,23 @@ impl Outbound {
     }
 
     fn agent_event(&self, request_id: &str, seq: u64, event: &AgentEvent) {
-        if let Ok(line) = serde_json::to_string(&RawWireEvent {
-            protocol_version: AGENT_EVENT_PROTOCOL_VERSION,
-            request_id,
-            seq,
-            kind: event.kind,
-            payload: &event.payload,
-        }) {
-            self.send_line(line);
+        if matches!(
+            event.kind,
+            AgentEventKind::RunError
+                | AgentEventKind::RunFailed
+                | AgentEventKind::ModelCallFailed
+                | AgentEventKind::ModelWarmupFailed
+                | AgentEventKind::ModelCompactionFailed
+                | AgentEventKind::ModelAttemptFailed
+                | AgentEventKind::ModelAttemptRetrying
+                | AgentEventKind::ModelConnectionFailed
+        ) {
+            let mut payload = serde_json::from_str(event.payload.get())
+                .unwrap_or_else(|_| json!({"error":"invalid diagnostic event payload"}));
+            redact_diagnostics(&mut payload);
+            self.event(request_id, seq, event.kind, payload);
+        } else {
+            self.event(request_id, seq, event.kind, event.payload.as_ref());
         }
     }
 }
@@ -797,7 +817,7 @@ async fn handle_turn_start(
                         "run.failed",
                         json!({
                             "status": "failed",
-                            "error": error.to_string(),
+                            "error": nanocode_process::redact_output(error.to_string()),
                         }),
                     );
                 }

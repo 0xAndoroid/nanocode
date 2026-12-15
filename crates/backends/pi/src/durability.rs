@@ -19,6 +19,9 @@ pub struct PiCheckpointPayload {
     pub thinking: String,
     pub messages: Vec<PiMessage>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) completed: Option<crate::fold::ForkBoundary>,
+
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub template: Option<crate::fold::PiPinnedTemplate>,
     #[serde(default)]
     pub cache_one_hour: bool,
@@ -41,6 +44,7 @@ impl PiCheckpointPayload {
             thinking: thinking_str(thinking).to_owned(),
             messages,
             template: None,
+            completed: None,
             cache_one_hour: false,
             cache_retention: None,
             last_request_unix_ms: 0,

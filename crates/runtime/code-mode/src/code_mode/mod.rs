@@ -2,15 +2,12 @@ mod local;
 pub mod pyrepl;
 mod replay;
 
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
+};
 #[cfg(not(target_family = "wasm"))]
 use std::{ffi::OsString, path::PathBuf};
-use std::{
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    },
-    time::Duration,
-};
 
 use super::{ToolContext, ToolOutputBody};
 pub use crate::code_mode_spec::{
@@ -86,13 +83,7 @@ pub(crate) fn nested_overlap(calls: &[NestedToolCall]) -> (u64, u64) {
     (busy_ns, max_concurrent)
 }
 
-#[derive(Clone, Copy, Debug)]
-pub struct CellGuard {
-    pub calls_per_tool: u64,
-    pub refused_before_stop: usize,
-    pub failing_streak: usize,
-    pub failing_stall: Duration,
-}
+pub use nanocode_tool_contracts::CellGuard;
 
 struct IgnoreCodeModeUpdates;
 

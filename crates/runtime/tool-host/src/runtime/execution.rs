@@ -7,6 +7,7 @@ use crate::effects::{Deferred, ended};
 
 pub struct ToolRuntime {
     inner: Runtime,
+    python_policy: Result<(), &'static str>,
     recovery: Option<Arc<dyn crate::ToolRecovery>>,
     effect_gate: Option<Arc<dyn crate::effects::EffectGate>>,
     tool_settings: nanocode_tool_contracts::ToolSettings,
@@ -38,6 +39,7 @@ impl ToolRuntime {
     }
 
     async fn barrier(&self) -> Result<(), CodeModeHostError> {
+        self.python_policy.map_err(CodeModeHostError::unsent)?;
         let Some(gate) = &self.effect_gate else {
             return Ok(());
         };
@@ -56,6 +58,7 @@ impl ToolRuntime {
     pub fn new(workspace: impl Into<PathBuf>, builtin_tools: Vec<Arc<dyn Tool>>) -> Self {
         Self {
             inner: Runtime::Native(NativeToolRuntime::new(workspace, builtin_tools)),
+            python_policy: Ok(()),
             recovery: None,
             effect_gate: None,
             tool_settings: nanocode_tool_contracts::ToolSettings::DEFAULT,
@@ -89,6 +92,7 @@ impl ToolRuntime {
         };
         Self {
             inner,
+            python_policy: tools.python_policy(),
             recovery: tools.recovery(),
             effect_gate: tools.effect_gate(),
             tool_settings: tools.tool_settings(),
@@ -638,7 +642,6 @@ struct NativeToolRuntime {
     text_pins: Option<Arc<dyn crate::TextPins>>,
     layout: crate::code_mode_description::ExecLayout,
     cell_yield: Option<std::time::Duration>,
-    legacy_settings: bool,
     output_budget: Option<usize>,
 }
 
@@ -707,7 +710,6 @@ impl NativeToolRuntime {
             text_pins: None,
             layout: crate::code_mode_description::ExecLayout::default(),
             cell_yield: None,
-            legacy_settings: false,
             output_budget: None,
         }
     }
@@ -785,18 +787,7 @@ impl NativeToolRuntime {
         if let Some(code_mode::CellJournalMode::Recovery(journals)) = &tools.cell_journals {
             self.code_mode.set_legacy_cell_recovery(journals.clone());
         }
-        if let Some(limit) = tools.nested_call_limit {
-            self.code_mode.set_nested_call_limit(limit);
-        }
-        if let Some(guard) = tools.cell_guard {
-            self.code_mode.set_cell_guard(guard);
-        }
         self.cell_yield = tools.cell_yield;
-        self.legacy_settings = tools.exec_yield().is_some()
-            || matches!(
-                tools.cell_journals,
-                Some(code_mode::CellJournalMode::Recording(_))
-            );
         self.output_budget = tools.output_budget();
         registry.also_direct(&tools.direct_code_tools);
         registry.hand_calls = tools
@@ -872,11 +863,6 @@ impl NativeToolRuntime {
                 .await);
         }
         let session_id = self.executors.is_some().then(|| context.session_id.clone());
-        if self.legacy_settings {
-            return Err(CodeModeHostError::unsent(
-                "Python does not support JavaScript cell yields or journals",
-            ));
-        }
         let execution = match observer {
             Some(observer) => {
                 self.code_mode
@@ -1794,7 +1780,8 @@ mod pyrepl_tests {
         nanocode_home::set_nanocode_home_override(None);
     }
 
-    struct EchoHandler;
+    #[derive(Default)]
+    struct EchoHandler(AtomicU64);
     impl FunctionHandler for EchoHandler {
         fn call<'a>(
             &'a self,
@@ -1803,6 +1790,7 @@ mod pyrepl_tests {
             _context: ToolContext<'a>,
         ) -> HostFuture<'a, Result<Value, String>> {
             Box::pin(async move {
+                self.0.fetch_add(1, Ordering::Relaxed);
                 let msg = input["name"].as_str().unwrap_or("");
                 if msg == "fail" {
                     return Err("fixture failure".into());
@@ -1812,7 +1800,7 @@ mod pyrepl_tests {
         }
     }
 
-    fn echo_tool() -> FunctionTool {
+    fn echo_tool(handler: Arc<EchoHandler>) -> FunctionTool {
         FunctionTool::new(
             "echo_text",
             "Echo a message",
@@ -1821,7 +1809,7 @@ mod pyrepl_tests {
                 "properties": { "name": { "type": "string" } },
                 "required": ["name"]
             }),
-            Arc::new(EchoHandler),
+            handler,
         )
     }
 
@@ -1846,7 +1834,7 @@ mod pyrepl_tests {
             ] {
                 let tools = Tools::builder()
                     .without_defaults()
-                    .tool(echo_tool())
+                    .tool(echo_tool(Arc::default()))
                     .nested_call_limit(limit)
                     .cell_guard(code_mode::CellGuard {
                         calls_per_tool: if code.contains("fail") { 2 } else { 1 },
@@ -1878,6 +1866,55 @@ mod pyrepl_tests {
         });
         nanocode_home::set_nanocode_home_override(None);
         std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn python_dispatch_policy_is_identical_on_native_and_local_cells() {
+        let home = temp_dir("dispatch");
+        nanocode_home::set_nanocode_home_override(Some(home.clone()));
+        let calls = run_async(async {
+            let mut calls = Vec::new();
+            for embedded in [false, true] {
+                let session = nanocode_platform::uuid_v4().to_string();
+                let builder = || Tools::builder().without_defaults();
+                for options in [
+                    builder(),
+                    builder().nested_call_limit(0),
+                    builder().cell_guard(code_mode::CellGuard {
+                        calls_per_tool: 0,
+                        refused_before_stop: 1,
+                        failing_streak: 1,
+                        failing_stall: std::time::Duration::ZERO,
+                    }),
+                    builder().cell_journals(code_mode::CellJournals::new()),
+                    builder().cell_yield(std::time::Duration::from_secs(1)),
+                ] {
+                    let handler = Arc::new(EchoHandler::default());
+                    let options = if embedded {
+                        options.code_mode_host(code_mode::LocalCells::new())
+                    } else {
+                        options
+                    };
+                    let tools = options.tool(echo_tool(handler.clone())).build().unwrap();
+                    let runtime = ToolRuntime::new_with_tools(&home, Vec::new(), &tools);
+                    let result = runtime
+                        .execute_code_owned(
+                            "tools.echo_text(name='green')",
+                            OwnedToolContext::new("test", &session, "outer", Arc::default(), 4096),
+                        )
+                        .await;
+                    calls.push((
+                        handler.0.load(Ordering::Relaxed),
+                        result.is_ok_and(|run| run.success),
+                    ));
+                }
+            }
+            calls
+        });
+        nanocode_home::set_nanocode_home_override(None);
+        std::fs::remove_dir_all(home).unwrap();
+        let expected = [(1, true), (0, false), (0, false), (0, false), (0, false)];
+        assert_eq!(calls, expected.repeat(2));
     }
 
     #[test]
@@ -1936,7 +1973,7 @@ mod pyrepl_tests {
             );
             let tools = Tools::builder()
                 .without_defaults()
-                .tool(echo_tool())
+                .tool(echo_tool(Arc::default()))
                 .tool(mcp_add)
                 .build()
                 .expect("tools");

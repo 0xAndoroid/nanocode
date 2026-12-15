@@ -1,6 +1,6 @@
 use crate::anthropic::{self, AnthropicEndpoint};
 use crate::durability::{FAMILY, PiCheckpointPayload, decode_messages, prompt_messages};
-use crate::fold::{PiCompacted, PiDecision, PiFold, PiPinnedTemplate};
+use crate::fold::{ForkBoundary, PiCompacted, PiDecision, PiFold, PiPinnedTemplate};
 use crate::google::{self, GoogleEndpoint};
 use crate::openai::{self, OpenAiEndpoint};
 use crate::prompts::{
@@ -505,6 +505,7 @@ pub struct DriverConfig {
     pub fact_log: Option<Arc<dyn FactLog>>,
     pub initial_fold: Option<Folded<PiFold>>,
     pub initial_messages: Vec<PiMessage>,
+    pub(crate) initial_completed: Option<ForkBoundary>,
     pub initial_template: Option<PiPinnedTemplate>,
     pub cache_retention: CacheRetention,
     pub initial_last_request_unix_ms: u64,
@@ -532,6 +533,7 @@ pub struct Inner {
     thinking: Atom<Thinking>,
     auto_compact: Atom<Option<u64>>,
     messages: Atom<Vec<PiMessage>>,
+    completed: Atom<Option<ForkBoundary>>,
     folded: Atom<Option<Folded<PiFold>>>,
     active: Atom<Option<ActiveTurn>>,
     turn_counter: AtomicU64,
@@ -560,6 +562,7 @@ impl Driver {
         let messages = config.initial_messages.clone();
         let initial_round = u64::try_from(messages.len()).unwrap_or(0);
         let folded = config.initial_fold.take();
+        let completed = config.initial_completed.take();
         let initial_template = config.initial_template.take();
         let initial_date = initial_template
             .as_ref()
@@ -580,6 +583,7 @@ impl Driver {
                 thinking: Atom::new(thinking),
                 auto_compact: Atom::new(auto_compact),
                 messages: Atom::new(messages),
+                completed: Atom::new(completed),
                 folded: Atom::new(folded),
                 active: Atom::new(None),
                 turn_counter: AtomicU64::new(0),
@@ -1142,6 +1146,7 @@ impl Inner {
             self.thinking(),
             (*self.messages.get()).clone(),
         );
+        payload.completed = (*self.completed.get()).clone();
         payload.template = (*self.pinned_template.get()).clone();
         payload.cache_one_hour = self.cache_retention == CacheRetention::Long;
         payload.cache_retention = Some(self.cache_retention);
@@ -1155,20 +1160,22 @@ impl Inner {
         if self.life() != OPEN {
             return Err(NanocodeError::AgentStopped);
         }
-        if self.busy.load(Ordering::Acquire)
-            || self.folded.read(|fold| {
-                fold.as_ref()
-                    .is_some_and(|fold| fold.state().active_turn.is_some())
-            })
-            || !self.messages.read(|messages| {
-                messages
-                    .iter()
-                    .any(|message| matches!(message, PiMessage::Assistant { .. }))
-            })
-        {
+        if self.busy.load(Ordering::Acquire) {
             return Err(NanocodeError::ForkBeforeCompletedTurn);
         }
-        Ok(self.checkpoint())
+        let mut payload = self.build_checkpoint_payload();
+        let boundary = payload
+            .completed
+            .take()
+            .ok_or(NanocodeError::ForkBeforeCompletedTurn)?;
+        payload.messages = boundary
+            .history(&payload.messages)
+            .ok_or_else(|| {
+                NanocodeError::InvalidCheckpoint("Pi fork boundary exceeds history".into())
+            })?
+            .to_vec();
+        payload.completed = Some(ForkBoundary::Prefix(payload.messages.len()));
+        Ok(self.checkpoint_with(payload))
     }
 
     pub(crate) async fn seed_fork(&self) -> Result<()> {
@@ -1190,7 +1197,10 @@ impl Inner {
     }
 
     fn checkpoint(&self) -> SessionCheckpoint {
-        let payload = self.build_checkpoint_payload();
+        self.checkpoint_with(self.build_checkpoint_payload())
+    }
+
+    fn checkpoint_with(&self, payload: PiCheckpointPayload) -> SessionCheckpoint {
         SessionCheckpoint::native(
             self.config.session_id.clone(),
             self.config.model.clone(),
@@ -1535,10 +1545,18 @@ impl Inner {
     async fn commit_input(&self, decision: PiDecision, steered: bool) -> Result<()> {
         self.commit_pi_fact(Fact::Decision(Decision::Backend(decision)))
             .await?;
-        if steered && let Some(log) = &self.config.fact_log {
-            log.acknowledge_input()
+        if steered
+            && let Some(log) = &self.config.fact_log
+            && let Err(error) = log.acknowledge_input().await
+        {
+            self.folded.set(None);
+            let restored = fold_facts::<PiFold>(log.as_ref())
                 .await
                 .map_err(|error| agent_error(error.into()))?;
+            self.messages.set(restored.state().messages.clone());
+            self.pinned_template.set(restored.state().template.clone());
+            self.folded.set(Some(restored));
+            return Err(agent_error(error.into()));
         }
         Ok(())
     }
@@ -1587,6 +1605,18 @@ impl Inner {
         active_turn: Option<String>,
         messages: &[PiMessage],
     ) {
+        let previous = self.messages.get();
+        let completed = self.completed.read(|boundary| match boundary {
+            Some(ForkBoundary::Prefix(len)) if *len == previous.len() && active_turn.is_none() => {
+                Some(ForkBoundary::Prefix(messages.len()))
+            }
+            Some(boundary) => boundary
+                .history(&previous)
+                .map(|history| ForkBoundary::BeforeCompaction(history.to_vec())),
+            None => None,
+        });
+        self.completed.set(completed.clone());
+        self.messages.set(messages.to_vec());
         if self.config.fact_log.is_none() {
             return;
         }
@@ -1603,6 +1633,7 @@ impl Inner {
                 .await;
         }
         let Ok(raw) = serde_json::value::to_raw_value(&PiCompacted {
+            completed,
             messages: messages.to_vec(),
         }) else {
             return;
@@ -1980,7 +2011,6 @@ impl Inner {
                     last_est_tokens = 0;
                     self.last_input_tokens.store(0, Ordering::Release);
                     self.last_est_tokens.store(0, Ordering::Release);
-                    self.messages.set(messages.clone());
                     self.commit_compaction(
                         &request_id_str,
                         Some(request_id_str.clone()),
@@ -2023,7 +2053,6 @@ impl Inner {
                             last_est_tokens = 0;
                             self.last_input_tokens.store(0, Ordering::Release);
                             self.last_est_tokens.store(0, Ordering::Release);
-                            self.messages.set(messages.clone());
                             self.commit_compaction(
                                 &request_id_str,
                                 Some(request_id_str.clone()),
@@ -2426,6 +2455,10 @@ impl Inner {
             )))
             .await?;
         }
+        if outcome.is_ok() {
+            self.completed
+                .set(Some(ForkBoundary::Prefix(messages.len())));
+        }
         self.messages.set(messages);
         self.persist_checkpoint().await?;
 
@@ -2728,7 +2761,6 @@ impl LifecycleBackend for Driver {
             let (events, _) = AgentEventPublisher::channel(inner.config.session_id.clone());
             let mut msgs = (*inner.messages.get()).clone();
             inner.compact_messages(&mut msgs, &events).await?;
-            inner.messages.set(msgs.clone());
             inner.last_input_tokens.store(0, Ordering::Release);
             inner.last_est_tokens.store(0, Ordering::Release);
             inner.commit_compaction("", None, &msgs).await;
