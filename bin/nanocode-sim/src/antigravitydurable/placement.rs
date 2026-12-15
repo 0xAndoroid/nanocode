@@ -382,21 +382,38 @@ async fn children(fork: &Agent, placement: &Placement) -> Result<(), String> {
         .await
         .map_err(|error| error.to_string())?;
     check(&child, "placed cross-harness child", OVERRIDE_TEXT).await?;
+    let asked = nanocode_platform::uuid_v7().to_string();
     let (claude, _) = fork
         .spawn_with(
             SpawnOptions::new()
-                .harness_model(ModelSelection::Claude(nanocode::ClaudeModel::Haiku55)),
+                .harness_model(ModelSelection::Claude(nanocode::ClaudeModel::Haiku55))
+                .session_id(asked.clone()),
         )
         .await
         .map_err(|error| error.to_string())?;
+    if claude.session_id() != asked {
+        return Err(format!(
+            "placement: cross-harness Claude child asked for session {asked} opened {}",
+            claude.session_id()
+        ));
+    }
     context(&claude, OVERRIDE).await?;
     check(&claude, "cross-harness Claude child", OVERRIDE_TEXT).await?;
+    let asked = nanocode_platform::uuid_v7().to_string();
     let (codex, _) = fork
         .spawn_with(
-            SpawnOptions::new().harness_model(ModelSelection::Codex(nanocode::codex::Model::Luna)),
+            SpawnOptions::new()
+                .harness_model(ModelSelection::Codex(nanocode::codex::Model::Luna))
+                .session_id(asked.clone()),
         )
         .await
         .map_err(|error| error.to_string())?;
+    if codex.session_id() != asked {
+        return Err(format!(
+            "placement: explicit Codex child asked for session {asked} opened {}",
+            codex.session_id()
+        ));
+    }
     context(&codex, OVERRIDE).await?;
     check(&codex, "explicit Codex child", OVERRIDE_TEXT).await?;
     placement.next.set(PathBuf::from(CHILD));

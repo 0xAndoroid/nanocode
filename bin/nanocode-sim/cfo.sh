@@ -431,6 +431,7 @@ default_table='
 1 canary_antigravity_gemini4_defaults_high canary:8 --scenario antigravity_durable --mutation antigravity_gemini4_defaults_high
 1 canary_antigravity_ignore_workspace_override canary:8 --scenario antigravity_durable --mutation antigravity_ignore_workspace_override
 1 canary_antigravity_ignore_placement_resolver canary:8 --scenario antigravity_durable --mutation antigravity_ignore_placement_resolver
+1 canary_antigravity_routed_session_dropped canary:8 --scenario antigravity_durable --mutation antigravity_routed_session_dropped
 1 canary_antigravity_fact_sync_skipped canary:8 --scenario antigravity_durable --mutation antigravity_fact_sync_skipped
 1 canary_antigravity_steer_joins_responses canary:8 --scenario antigravity_durable --mutation antigravity_steer_joins_responses
 1 canary_antigravity_direct_tools_ignored canary:8 --scenario antigravity_durable --mutation antigravity_direct_tools_ignored

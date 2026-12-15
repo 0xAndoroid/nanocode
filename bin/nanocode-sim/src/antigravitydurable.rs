@@ -91,6 +91,7 @@ pub enum AntigravityMutation {
     OwnerIsConversation,
     IgnoreWorkspaceOverride,
     IgnorePlacementResolver,
+    RoutedSessionDropped,
     OutputKept,
     LogRewritten,
     DirectToolsIgnored,
@@ -127,7 +128,7 @@ pub enum AntigravityMutation {
 }
 
 impl AntigravityMutation {
-    const ALL: [Self; 56] = [
+    const ALL: [Self; 57] = [
         Self::None,
         Self::MovedForgetsResults,
         Self::ReplayReruns,
@@ -151,6 +152,7 @@ impl AntigravityMutation {
         Self::OwnerIsConversation,
         Self::IgnoreWorkspaceOverride,
         Self::IgnorePlacementResolver,
+        Self::RoutedSessionDropped,
         Self::OutputKept,
         Self::LogRewritten,
         Self::DirectToolsIgnored,
@@ -217,6 +219,7 @@ impl AntigravityMutation {
             Self::OwnerIsConversation => "antigravity_owner_is_conversation",
             Self::IgnoreWorkspaceOverride => "antigravity_ignore_workspace_override",
             Self::IgnorePlacementResolver => "antigravity_ignore_placement_resolver",
+            Self::RoutedSessionDropped => "antigravity_routed_session_dropped",
             Self::OutputKept => "antigravity_output_kept",
             Self::LogRewritten => "antigravity_log_rewritten",
             Self::DirectToolsIgnored => "antigravity_direct_tools_ignored",
@@ -300,6 +303,7 @@ impl AntigravityMutation {
             | Self::Gemini4OffersNone
             | Self::Gemini4DefaultsHigh
             | Self::IgnorePlacementResolver
+            | Self::RoutedSessionDropped
             | Self::CloseEndsWholeShell
             | Self::CloseForgetsLateCommand
             | Self::FailedPollReleases
@@ -311,6 +315,13 @@ impl AntigravityMutation {
             | Self::EnvironmentDropped
             | Self::RedispatchOnResume
             | Self::RecoverSkipped => Production::None,
+        }
+    }
+
+    const fn router(self) -> nanocode::router_sim::Mutation {
+        match self {
+            Self::RoutedSessionDropped => nanocode::router_sim::Mutation::RoutedSessionDropped,
+            _ => nanocode::router_sim::Mutation::None,
         }
     }
 
@@ -368,6 +379,7 @@ impl AntigravityMutation {
             | Self::OwnerIsConversation
             | Self::IgnoreWorkspaceOverride
             | Self::IgnorePlacementResolver
+            | Self::RoutedSessionDropped
             | Self::OutputKept
             | Self::LogRewritten
             | Self::DirectToolsIgnored
@@ -1397,6 +1409,7 @@ fn simulate(seed: u64, mutation: AntigravityMutation) -> Outcome {
     nanocode_types_core::sim::mutate(mutation.types_core());
     nanocode_backend_antigravity_tools::sim::mutate(mutation.tools());
     nanocode_gates::sim::mutate(mutation.gates());
+    nanocode::router_sim::mutate(mutation.router());
     let mut rng = Rng::derive(seed, "antigravity_durable cases");
     let mut stats = AntigravityStats {
         seeds: 1,
