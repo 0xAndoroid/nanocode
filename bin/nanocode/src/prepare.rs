@@ -155,6 +155,22 @@ pub(super) fn prepare<'a>(
             gateway.check(&model)?;
         }
         let process_env: Vec<(String, String)> = std::env::vars().collect();
+        let has_custom_base_url = args
+            .pi_base_url
+            .as_deref()
+            .is_some_and(|url| !url.trim().is_empty());
+        if has_custom_base_url && auth_mode == AuthModeArg::ApiKey {
+            return Err(
+                "--auth-mode api-key forbids custom base_url; use first-party endpoints only"
+                    .into(),
+            );
+        }
+        if has_custom_base_url && auth_mode == AuthModeArg::Plan {
+            return Err(
+                "--auth-mode plan forbids custom base_url; use $NANOCODE_HOME subscription credentials only"
+                    .into(),
+            );
+        }
         let resolved_auth = auth_mode::validate_and_resolve(
             auth_mode,
             &model,
@@ -231,6 +247,15 @@ pub(super) fn prepare<'a>(
             clients,
             headless,
             cyber_access_program: args.cyber_access_program.map(Into::into),
+            cache_ttl: args.cache_ttl.map(Into::into),
+            pi_endpoint: if args.pi_provider.is_some() || args.pi_base_url.is_some() {
+                Some(host::PiEndpointConfig {
+                    provider: args.pi_provider.clone(),
+                    base_url: args.pi_base_url.clone(),
+                })
+            } else {
+                None
+            },
             context_window: args.context_window,
             max_output_tokens: args
                 .max_output_tokens
@@ -248,6 +273,7 @@ pub(super) fn prepare<'a>(
                 .map(str::to_owned)
                 .collect(),
             codesign: !args.no_codesign,
+            skip_finish_check: args.skip_finish_check,
             no_reasoning_replay: args.no_reasoning_replay,
             tool_output_token_limit: args
                 .tool_output_token_limit

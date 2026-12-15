@@ -2,7 +2,10 @@ use std::path::{Path, PathBuf};
 
 use nanocode::{
     HarnessFamily, ModelSelection, OpenAi,
-    antigravity::{AuthMethod, GoogleConfig, PLAN_STATE_FILE, SUBSCRIPTION_STATE_FILE},
+    antigravity::{
+        AuthMethod, GoogleConfig, PLAN_STATE_FILE, SUBSCRIPTION_STATE_FILE,
+        antigravity_account_file_in, antigravity_signed_in_accounts,
+    },
     claude::{ANTHROPIC_MESSAGES_URL, ClaudeClient, claude_home_accounts},
     codex::OpenAiAuth,
 };
@@ -93,8 +96,22 @@ pub fn validate_and_resolve(
                         account: Some(name.to_owned()),
                     });
                 }
+                if family.as_str() == nanocode::antigravity::FAMILY {
+                    let state = antigravity_account_file_in(home, Some(name))?;
+                    if !state.is_file() {
+                        return Err(format!(
+                            "Antigravity account {name:?} is not signed in at {}; run `nc login antigravity --account {name}`",
+                            state.display()
+                        )
+                        .into());
+                    }
+                    return Ok(ResolvedAuth::AntigravityPlan {
+                        method: AuthMethod::Antigravity,
+                        state,
+                    });
+                }
                 return Err(format!(
-                    "--account is only supported for the claude and codex harnesses (got {family})"
+                    "--account is only supported for the claude, codex, and antigravity harnesses (got {family})"
                 )
                 .into());
             }
@@ -237,13 +254,41 @@ pub fn validate_and_resolve(
                 });
             }
             if family.as_str() == nanocode::antigravity::FAMILY {
-                if account.is_some() {
-                    return Err(
-                        "--account is only supported for the claude and codex harnesses".into(),
-                    );
+                if let Some(name) = account {
+                    if matches!(google.auth, Some(GoogleAuthArg::GoogleAiPlan)) {
+                        return Err(
+                            "--account is only supported for Antigravity subscription logins, not google-ai-plan"
+                                .into(),
+                        );
+                    }
+                    if let Some(other) = google.auth
+                        && !matches!(other, GoogleAuthArg::Auto | GoogleAuthArg::Antigravity)
+                    {
+                        return Err(format!(
+                            "--auth-mode plan forbids --google-auth {other:?}; use $NANOCODE_HOME subscription credentials only"
+                        )
+                        .into());
+                    }
+                    let state = antigravity_account_file_in(home, Some(name))?;
+                    if !state.is_file() {
+                        return Err(format!(
+                            "--auth-mode plan: Antigravity account {name:?} is not signed in at {}; run `nc login antigravity --account {name}`",
+                            state.display()
+                        )
+                        .into());
+                    }
+                    return Ok(ResolvedAuth::AntigravityPlan {
+                        method: AuthMethod::Antigravity,
+                        state,
+                    });
                 }
                 let plan_path = home.join(PLAN_STATE_FILE);
                 let sub_path = home.join(SUBSCRIPTION_STATE_FILE);
+                let first_named_sub = || -> Option<PathBuf> {
+                    let accounts = antigravity_signed_in_accounts(home).ok()?;
+                    let name = accounts.into_iter().find(|name| name != "default")?;
+                    antigravity_account_file_in(home, Some(&name)).ok()
+                };
                 let (method, state) = match google.auth {
                     Some(GoogleAuthArg::GoogleAiPlan) => {
                         if !plan_path.is_file() {
@@ -256,20 +301,25 @@ pub fn validate_and_resolve(
                         (AuthMethod::GoogleAiPlan, plan_path)
                     }
                     Some(GoogleAuthArg::Antigravity) => {
-                        if !sub_path.is_file() {
+                        if sub_path.is_file() {
+                            (AuthMethod::Antigravity, sub_path)
+                        } else if let Some(named) = first_named_sub() {
+                            (AuthMethod::Antigravity, named)
+                        } else {
                             return Err(format!(
                                 "--auth-mode plan: no Antigravity subscription login found at {}; run `nc login antigravity`",
                                 sub_path.display()
                             )
                             .into());
                         }
-                        (AuthMethod::Antigravity, sub_path)
                     }
                     None | Some(GoogleAuthArg::Auto) => {
                         if plan_path.is_file() {
                             (AuthMethod::GoogleAiPlan, plan_path)
                         } else if sub_path.is_file() {
                             (AuthMethod::Antigravity, sub_path)
+                        } else if let Some(named) = first_named_sub() {
+                            (AuthMethod::Antigravity, named)
                         } else {
                             return Err(format!(
                                 "--auth-mode plan: no Google subscription login found in {} (expected {} or {}); run `nc login antigravity` or `nc login google-ai-plan`",
@@ -658,6 +708,97 @@ mod tests {
                 &api_key_google,
                 &home,
                 &keys_env,
+            )
+            .is_err()
+        );
+
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn antigravity_named_accounts_resolve_in_plan_and_auto_and_fail_in_api_key() {
+        let home = temp_home("agy-multi");
+        let agy = nanocode::antigravity::AntigravityHarness::selection("gemini-4-neon");
+        let google = GoogleArgs::default();
+        let accounts_dir = home.join(nanocode::antigravity::SUBSCRIPTION_ACCOUNTS_DIR);
+        std::fs::create_dir_all(&accounts_dir).expect("create accounts dir");
+
+        for name in ["gemini0", "gemini1", "gemini2", "gemini3"] {
+            let creds = nanocode::antigravity::SubscriptionCredentials {
+                access_token: format!("ya29.{name}"),
+                refresh_token: format!("1//refresh-{name}"),
+                expires_at: 9_999_999_999,
+                project: format!("proj-{name}"),
+            };
+            std::fs::write(
+                accounts_dir.join(format!("{name}.json")),
+                serde_json::to_vec(&creds).unwrap(),
+            )
+            .unwrap();
+        }
+
+        let resolved_plan = validate_and_resolve(
+            AuthModeArg::Plan,
+            &agy,
+            Route::Native,
+            false,
+            Some("gemini2"),
+            &google,
+            &home,
+            &[],
+        )
+        .expect("gemini2 in plan mode");
+        assert_eq!(
+            resolved_plan,
+            ResolvedAuth::AntigravityPlan {
+                method: AuthMethod::Antigravity,
+                state: accounts_dir.join("gemini2.json"),
+            }
+        );
+
+        let resolved_auto = validate_and_resolve(
+            AuthModeArg::Auto,
+            &agy,
+            Route::Native,
+            false,
+            Some("gemini0"),
+            &google,
+            &home,
+            &[],
+        )
+        .expect("gemini0 in auto mode");
+        assert_eq!(
+            resolved_auto,
+            ResolvedAuth::AntigravityPlan {
+                method: AuthMethod::Antigravity,
+                state: accounts_dir.join("gemini0.json"),
+            }
+        );
+
+        assert!(
+            validate_and_resolve(
+                AuthModeArg::Plan,
+                &agy,
+                Route::Native,
+                false,
+                Some("gemini9"),
+                &google,
+                &home,
+                &[],
+            )
+            .is_err()
+        );
+
+        assert!(
+            validate_and_resolve(
+                AuthModeArg::ApiKey,
+                &agy,
+                Route::Native,
+                false,
+                Some("gemini0"),
+                &google,
+                &home,
+                &env_of(&[("GEMINI_API_KEY", "AIza-test")]),
             )
             .is_err()
         );

@@ -6578,6 +6578,38 @@ impl State {
         };
         let usage = result.as_ref().ok().and_then(TurnResult::usage).or(spent);
         let cost = usage.and_then(TurnUsage::estimated_cost);
+        let (rate_limited, reset_at) = match result {
+            Err(error) => {
+                let claude_error = match error {
+                    NanocodeError::Response(backend) => std::error::Error::source(backend)
+                        .and_then(|source| source.downcast_ref::<ClaudeError>()),
+                    _ => None,
+                };
+                match claude_error {
+                    Some(ClaudeError::Http {
+                        status: 429,
+                        retry_after,
+                        ..
+                    }) => {
+                        let reset = self.client.last_reset_at().or_else(|| {
+                            retry_after.map(|delay| {
+                                nanocode_platform::unix_millis()
+                                    .saturating_div(1000)
+                                    .saturating_add(delay.as_secs())
+                            })
+                        });
+                        (Some(true), reset)
+                    }
+                    Some(ClaudeError::StreamError { kind, .. })
+                        if kind.eq_ignore_ascii_case("rate_limit_error") =>
+                    {
+                        (Some(true), self.client.last_reset_at())
+                    }
+                    _ => (None, None),
+                }
+            }
+            Ok(_) => (None, None),
+        };
         self.emit(
             events,
             kind,
@@ -6594,6 +6626,8 @@ impl State {
                 estimated_cost: cost,
                 cost_usd: cost.map(|cost| cost.amount().as_f64()),
                 cost_status: usage.map_or(CostStatus::Other, TurnUsage::cost_status),
+                rate_limited,
+                reset_at,
             },
         );
     }

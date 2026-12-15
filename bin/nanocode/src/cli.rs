@@ -29,9 +29,63 @@ pub enum Command {
     Cua(CuaArgs),
     Setup(SetupArgs),
     Login(LoginArgs),
+    Rpc(RpcArgs),
+    Quota(QuotaArgs),
     Default {
         words: Vec<String>,
     },
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct RpcArgs {
+    pub home: Option<PathBuf>,
+    pub no_tempo_tools: bool,
+    pub pre_tool_hook: Option<String>,
+    pub pass_env: Vec<String>,
+}
+
+impl RpcArgs {
+    fn from_matches(matches: &Matches) -> Self {
+        Self {
+            home: matches.path("home"),
+            no_tempo_tools: matches.flag("no_tempo_tools"),
+            pre_tool_hook: matches.text("pre_tool_hook"),
+            pass_env: matches.texts("pass_env"),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct QuotaArgs {
+    pub harness: crate::quota::QuotaHarness,
+    pub account: Option<String>,
+    pub home: Option<PathBuf>,
+    pub json: bool,
+}
+
+impl QuotaArgs {
+    const HARNESS_ALL: [crate::quota::QuotaHarness; 3] = [
+        crate::quota::QuotaHarness::Antigravity,
+        crate::quota::QuotaHarness::Claude,
+        crate::quota::QuotaHarness::Codex,
+    ];
+    const HARNESS_CHOICES: [Choice; 3] = [
+        Choice::new("antigravity"),
+        Choice::new("claude"),
+        Choice::new("codex"),
+    ];
+
+    fn from_matches(matches: &Matches) -> Self {
+        let index = matches
+            .choice("quota_harness")
+            .expect("quota --harness is required");
+        Self {
+            harness: Self::HARNESS_ALL[index],
+            account: matches.text("account"),
+            home: matches.path("home"),
+            json: matches.flag("json"),
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -55,6 +109,7 @@ pub enum LoginCommand {
     },
     Google {
         google: GoogleArgs,
+        account: Option<String>,
         no_browser: bool,
     },
     OpenCode,
@@ -88,6 +143,7 @@ impl LoginArgs {
                 }
                 LoginCommand::Google {
                     google,
+                    account: matches.text("account"),
                     no_browser: matches.flag("no_browser"),
                 }
             }
@@ -206,6 +262,45 @@ impl CyberAccessProgramArg {
         Choice::new("daybreak_blue"),
         Choice::new("daybreak_red"),
     ];
+
+    pub fn parse(value: &str) -> Result<Self, String> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "standard" => Ok(Self::Standard),
+            "daybreak_blue" | "daybreak-blue" => Ok(Self::DaybreakBlue),
+            "daybreak_red" | "daybreak-red" => Ok(Self::DaybreakRed),
+            other => Err(format!(
+                "unknown cyber_access_program {other:?}; expected standard, daybreak_blue, or daybreak_red"
+            )),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CacheTtlArg {
+    FiveMinutes,
+    OneHour,
+}
+
+impl CacheTtlArg {
+    const ALL: [Self; 2] = [Self::FiveMinutes, Self::OneHour];
+    const CHOICES: [Choice; 2] = [Choice::new("5m"), Choice::new("1h")];
+
+    pub fn parse(value: &str) -> Result<Self, String> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "5m" | "5min" | "five_minutes" => Ok(Self::FiveMinutes),
+            "1h" | "1hr" | "one_hour" => Ok(Self::OneHour),
+            other => Err(format!("unknown cache_ttl {other:?}; expected 5m or 1h")),
+        }
+    }
+}
+
+impl From<CacheTtlArg> for nanocode::claude::CacheTtl {
+    fn from(ttl: CacheTtlArg) -> Self {
+        match ttl {
+            CacheTtlArg::FiveMinutes => Self::FiveMinutes,
+            CacheTtlArg::OneHour => Self::OneHour,
+        }
+    }
 }
 
 impl From<CyberAccessProgramArg> for nanocode::codex::CyberAccessProgram {
@@ -452,6 +547,9 @@ const SESSION: Group = Group::new(&[
         .help(
             "Request an experimental Cyber access program on Codex models (OpenAI only, not with --gateway), as Codex's --cyber-access-program; omit to use server defaults",
         ),
+    Argument::value("cache_ttl", "TTL", Parser::Choice(&CacheTtlArg::CHOICES))
+        .long("cache-ttl")
+        .help("Claude prompt cache TTL (5m or 1h); sets Anthropic ephemeral cache_control ttl"),
     Argument::value("workspace", "WORKSPACE", Parser::Path)
         .short('C')
         .long("cd")
@@ -907,10 +1005,63 @@ const LOGIN_STATUS: Group = Group::named(
 
 const LOGIN_GOOGLE: Group = Group::named(
     "LoginGoogle",
-    &[Argument::flag("no_browser")
-        .long("no-browser")
-        .help("Print the subscription sign-in link without opening a browser, then immediately prompt for the authorization code or full callback URL")],
+    &[
+        Argument::value("account", "NAME", Parser::NonEmptyText)
+            .long("account")
+            .help("Named Antigravity account in $NANOCODE_HOME/antigravity-accounts/<name>.json"),
+        Argument::flag("no_browser")
+            .long("no-browser")
+            .help("Print the subscription sign-in link without opening a browser, then immediately prompt for the authorization code or full callback URL"),
+    ],
 );
+
+const RPC: arguments::Command = arguments::Command::new("rpc")
+    .about("Run bidirectional JSONL stdio RPC server for programmatic session and turn control")
+    .groups(&[Group::named(
+        "RpcArgs",
+        &[
+            Argument::value("home", "HOME", Parser::Path)
+                .long("home")
+                .env("NANOCODE_HOME")
+                .help("Directory for saved sessions and credentials (defaults to ~/.nanocode)"),
+            Argument::flag("no_tempo_tools")
+                .long("no-tempo-tools")
+                .env("NANOCODE_NO_TEMPO_TOOLS")
+                .help("Disable Tempo gateway tools, proxy, and catalog fetches"),
+            Argument::value("pre_tool_hook", "COMMAND", Parser::NonEmptyText)
+                .long("pre-tool-hook")
+                .help("Run COMMAND before executing any shell tool command; fails closed on non-zero exit or deny"),
+            Argument::repeated("pass_env", "NAME", Parser::NonEmptyText)
+                .long("pass-env")
+                .help("Forward the named environment variable to tool subprocesses while redacting its value from output"),
+        ],
+    )]);
+
+const QUOTA: arguments::Command = arguments::Command::new("quota")
+    .about("Query subscription quota buckets for a provider account in $NANOCODE_HOME")
+    .groups(&[Group::named(
+        "QuotaArgs",
+        &[
+            Argument::value(
+                "quota_harness",
+                "HARNESS",
+                Parser::Choice(&QuotaArgs::HARNESS_CHOICES),
+            )
+            .long("harness")
+            .required()
+            .help("Provider harness to query (antigravity, claude, or codex)"),
+            Argument::value("account", "NAME", Parser::NonEmptyText)
+                .long("account")
+                .help("Named account in $NANOCODE_HOME (defaults to default)"),
+            Argument::value("home", "HOME", Parser::Path)
+                .long("home")
+                .env("NANOCODE_HOME")
+                .help("Directory for saved credentials (defaults to ~/.nanocode)"),
+            Argument::flag("json")
+                .long("json")
+                .help("Print quota buckets as JSON"),
+        ],
+    )]);
 
 const LOGIN: arguments::Command = arguments::Command::new("login")
     .about("Sign in to a model provider")
@@ -1016,6 +1167,8 @@ pub static COMMAND: arguments::Command = arguments::Command::new("nanocode")
         CUA,
         SETUP,
         LOGIN,
+        RPC,
+        QUOTA,
         DEFAULT,
     ]);
 
@@ -1065,6 +1218,8 @@ impl Command {
             "cua" => Self::Cua(CuaArgs::from_matches(matches)),
             "setup" => Self::Setup(SetupArgs::from_matches(matches)),
             "login" => Self::Login(LoginArgs::from_matches(matches)),
+            "rpc" => Self::Rpc(RpcArgs::from_matches(matches)),
+            "quota" => Self::Quota(QuotaArgs::from_matches(matches)),
             "default" => Self::Default {
                 words: matches.texts("words"),
             },
@@ -1097,7 +1252,7 @@ impl CuaArgs {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct SessionArgs {
     pub prompt: Option<String>,
     pub attempts: Option<u64>,
@@ -1119,6 +1274,9 @@ pub struct SessionArgs {
     pub hedge_cap_percent: Option<u64>,
     pub hedge_window: Option<u64>,
     pub cyber_access_program: Option<CyberAccessProgramArg>,
+    pub cache_ttl: Option<CacheTtlArg>,
+    pub pi_provider: Option<String>,
+    pub pi_base_url: Option<String>,
     pub workspace: Option<PathBuf>,
     pub resume: Option<String>,
     pub reload_state: Option<PathBuf>,
@@ -1135,6 +1293,7 @@ pub struct SessionArgs {
     pub codex_orchestration: Option<CodexOrchestrationArg>,
     pub direct_tools: Option<String>,
     pub no_codesign: bool,
+    pub skip_finish_check: bool,
     pub no_subagents: bool,
     pub subagents: bool,
     pub lenient_patches: bool,
@@ -1299,6 +1458,11 @@ impl SessionArgs {
             cyber_access_program: matches
                 .choice("cyber_access_program")
                 .map(|index| CyberAccessProgramArg::ALL[index]),
+            cache_ttl: matches
+                .choice("cache_ttl")
+                .map(|index| CacheTtlArg::ALL[index]),
+            pi_provider: None,
+            pi_base_url: None,
             workspace: matches.path("workspace"),
             resume: matches.text("resume"),
             reload_state: matches.path("reload_state"),
@@ -1317,6 +1481,7 @@ impl SessionArgs {
                 .map(|index| CodexOrchestrationArg::ALL[index]),
             direct_tools: matches.text("direct_tools"),
             no_codesign: matches.flag("no_codesign"),
+            skip_finish_check: false,
             no_subagents: matches.flag("no_subagents"),
             subagents: matches.flag("subagents"),
             lenient_patches: matches.flag("lenient_patches"),
@@ -1358,6 +1523,9 @@ impl SessionArgs {
             hedge_cap_percent: self.hedge_cap_percent.or(root.hedge_cap_percent),
             hedge_window: self.hedge_window.or(root.hedge_window),
             cyber_access_program: self.cyber_access_program.or(root.cyber_access_program),
+            cache_ttl: self.cache_ttl.or(root.cache_ttl),
+            pi_provider: self.pi_provider.or(root.pi_provider),
+            pi_base_url: self.pi_base_url.or(root.pi_base_url),
             workspace: self.workspace.or(root.workspace),
             resume: self.resume.or(root.resume),
             reload_state: self.reload_state.or(root.reload_state),
@@ -1376,6 +1544,7 @@ impl SessionArgs {
             codex_orchestration: self.codex_orchestration.or(root.codex_orchestration),
             direct_tools: self.direct_tools.or(root.direct_tools),
             no_codesign: self.no_codesign || root.no_codesign,
+            skip_finish_check: self.skip_finish_check || root.skip_finish_check,
             no_subagents: self.no_subagents || root.no_subagents,
             subagents: self.subagents || root.subagents,
             lenient_patches: self.lenient_patches || root.lenient_patches,

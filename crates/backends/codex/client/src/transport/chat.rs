@@ -528,6 +528,7 @@ const fn chat_metadata() -> HttpMetadata {
     HttpMetadata {
         reasoning_included: false,
         turn_state: None,
+        rate_limit: None,
     }
 }
 

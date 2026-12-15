@@ -812,6 +812,14 @@ async fn publish_received<'a>(
         },
         Some(received.received_ns),
     )?;
+    if event.raw.contains("rate_limits")
+        && let Some(observed) =
+            crate::client::transport::rate_limit::parse_codex_rate_limit_event(event.raw)
+    {
+        let _ = context
+            .observer
+            .emit(AgentEventKind::RateLimitObserved, observed);
+    }
     let emitted_ns = monotonic_now_ns();
     timing.pipeline.emit_duration_ns = timing
         .pipeline

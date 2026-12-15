@@ -96,9 +96,16 @@ pub(crate) fn login_config(mut config: GoogleConfig) -> GoogleConfig {
     config
 }
 
-pub(crate) async fn login(google_args: GoogleArgs, no_browser: bool) -> Result<()> {
+pub(crate) async fn login(
+    google_args: GoogleArgs,
+    account: Option<String>,
+    no_browser: bool,
+) -> Result<()> {
     let config = login_config(google_args.config());
     if config.method == Some(AuthMethod::GoogleAiPlan) {
+        if account.is_some() {
+            return Err("--account is only supported for Antigravity subscription login, not google-ai-plan".into());
+        }
         plan::login(
             &mut Report::Terminal,
             crate::login::opens_browser(no_browser),
@@ -119,12 +126,21 @@ pub(crate) async fn login(google_args: GoogleArgs, no_browser: bool) -> Result<(
         subscription::login(
             &mut Report::Terminal,
             crate::login::opens_browser(no_browser),
+            account.as_deref(),
         )
         .await?;
-        eprintln!(
-            "Signed in to Antigravity. Run: nanocode -m {DEFAULT_MODEL}\nUse --google-auth antigravity to override configured Google API keys, gateways or Vertex settings."
-        );
+        match account {
+            Some(name) => eprintln!(
+                "Signed in to Antigravity (account: {name}). Run: nanocode -m {DEFAULT_MODEL} --account {name}"
+            ),
+            None => eprintln!(
+                "Signed in to Antigravity. Run: nanocode -m {DEFAULT_MODEL}\nUse --google-auth antigravity to override configured Google API keys, gateways or Vertex settings."
+            ),
+        }
     } else {
+        if account.is_some() {
+            return Err("--account is only supported for Antigravity subscription login".into());
+        }
         google(&config, DEFAULT_MODEL, &mut Report::Terminal).await?;
         eprintln!("Done. Run: nanocode -m {DEFAULT_MODEL} --google-auth vertex");
     }
@@ -166,7 +182,7 @@ pub async fn setup(args: SetupArgs) -> Result<()> {
                 true => self::check(&config, &model).await,
                 false => {
                     if no_browser {
-                        subscription::login(&mut Report::Terminal, false).await?;
+                        subscription::login(&mut Report::Terminal, false, None).await?;
                     } else {
                         self::google(&config, &model, &mut Report::Terminal).await?;
                     }
@@ -417,7 +433,7 @@ pub(crate) async fn google(
     report: &mut Report,
 ) -> Result<String> {
     if config.method == Some(AuthMethod::Antigravity) {
-        return subscription::login(report, crate::login::opens_browser(false)).await;
+        return subscription::login(report, crate::login::opens_browser(false), None).await;
     }
     if config.method == Some(AuthMethod::GoogleAiPlan) {
         return plan::login(report, crate::login::opens_browser(false)).await;

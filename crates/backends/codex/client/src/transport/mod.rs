@@ -20,6 +20,7 @@ mod retry_after;
 pub(crate) use host::socket;
 pub(crate) mod http;
 pub(crate) mod platform;
+pub mod rate_limit;
 #[cfg(not(target_family = "wasm"))]
 pub(crate) mod socket;
 pub(crate) mod telemetry;

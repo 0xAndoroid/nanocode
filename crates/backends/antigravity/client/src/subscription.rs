@@ -1,7 +1,10 @@
 pub(crate) mod storage;
 mod wire;
 
-pub use storage::{SubscriptionStorage, SubscriptionStore};
+pub use storage::{
+    SubscriptionStorage, SubscriptionStore, antigravity_account_file, antigravity_account_file_in,
+    antigravity_signed_in_accounts, validate_account_name,
+};
 
 use nanocode_digest::Sha256;
 use nanocode_http::layer::Sender;
@@ -15,6 +18,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 pub const SUBSCRIPTION_REDIRECT_URI: &str = "https://antigravity.google/oauth-callback";
 pub const SUBSCRIPTION_STATE_FILE: &str = "antigravity-subscription.json";
+pub const SUBSCRIPTION_ACCOUNTS_DIR: &str = "antigravity-accounts";
 pub const SUBSCRIPTION_CLIENT_ID: &str =
     "1071006060591-tmhssin2h21lcre235vtolojh4g403ep.apps.googleusercontent.com";
 const CLIENT_SECRET: &str = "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";
@@ -43,7 +47,7 @@ impl fmt::Debug for SubscriptionCredentials {
 }
 
 impl SubscriptionCredentials {
-    fn validate(&self) -> Result<(), String> {
+    pub(super) fn validate(&self) -> Result<(), String> {
         if self.access_token.trim().is_empty()
             || self.refresh_token.trim().is_empty()
             || self.expires_at == 0

@@ -192,6 +192,11 @@ async fn run_once(
         mut response,
     } = opened;
     record_hedge(&span, hedge);
+    if let Some(observed) = metadata.rate_limit {
+        let _ = request
+            .observer
+            .emit(crate::client::AgentEventKind::RateLimitObserved, observed);
+    }
     connection.observe_turn_state(metadata.turn_state.as_deref());
     let send_duration_ns = elapsed_ns(send_started_at);
     span.record("request.send.duration_ns", send_duration_ns);
@@ -293,6 +298,7 @@ async fn open(
         encoded,
         credentials,
         turn_state,
+        &request.observer,
     )
     .await
     .map_err(|error| ResponsesServiceError::responses(error, FailurePhase::Send, 0))?;
@@ -320,6 +326,7 @@ async fn send_with_auth_recovery(
     request: &OutgoingRequest,
     credentials: &mut Credentials,
     turn_state: Option<&str>,
+    observer: &crate::client::attempt::ResponsesObserver,
 ) -> Result<(ResponsesHttpStream, HttpMetadata, OpenAiAuthSnapshot), ResponsesError> {
     let (auth, result) = service
         .send_rotating(credentials, |auth, rotated| async move {
@@ -333,6 +340,7 @@ async fn send_with_auth_recovery(
                     thread_id,
                     if rotated { None } else { turn_state },
                     request,
+                    observer,
                 )
                 .await
         })

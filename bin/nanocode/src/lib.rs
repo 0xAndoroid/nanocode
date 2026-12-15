@@ -30,9 +30,11 @@ mod opencode_go;
 mod patch;
 mod prepare;
 mod python;
+mod quota;
 mod rewind;
 mod rex;
 mod rex_mentions;
+mod rpc;
 mod sessions;
 mod setup;
 mod side;
@@ -119,6 +121,8 @@ fn explicit_home(cli: &Cli) -> Option<&Path> {
             command: LogCommand::Dump(args),
         })) => args.home.as_deref(),
         Some(Command::Login(args)) => args.home.as_deref(),
+        Some(Command::Rpc(args)) => args.home.as_deref(),
+        Some(Command::Quota(args)) => args.home.as_deref(),
         _ => None,
     }
     .or(cli.session.home.as_deref())
@@ -162,6 +166,8 @@ fn telemetry(
                 | Command::Models
                 | Command::Default { .. }
                 | Command::Login(_)
+                | Command::Rpc(_)
+                | Command::Quota(_)
         )
     ) && !is_cua(cli);
     let output = match (args.log_filter().is_some(), interactive, local_files) {
@@ -178,7 +184,13 @@ fn telemetry(
             output,
             if matches!(
                 cli.command,
-                Some(Command::Hand(_) | Command::Sessions(_) | Command::Log(_) | Command::Login(_))
+                Some(
+                    Command::Hand(_)
+                        | Command::Sessions(_)
+                        | Command::Log(_)
+                        | Command::Login(_)
+                        | Command::Quota(_)
+                )
             ) {
                 nanocode_observability::Telemetry::Off
             } else {
@@ -342,7 +354,9 @@ fn start<const EXEC: bool>(clients: ModelClients) -> ExitCode {
     let gateway = session_gateway(&cli);
     let auth_mode = session_auth_mode(&cli);
     let requested = gateway.as_ref().is_some_and(|args| args.gateway.is_some());
-    let clients = if auth_mode == AuthModeArg::Auto {
+    let clients = if auth_mode == AuthModeArg::Auto
+        && !matches!(cli.command, Some(Command::Rpc(_) | Command::Quota(_)))
+    {
         match custom_endpoint::apply(clients, requested).and_then(opencode_go::apply) {
             Ok(clients) => clients,
             Err(error) => {
@@ -476,6 +490,12 @@ fn start<const EXEC: bool>(clients: ModelClients) -> ExitCode {
             #[cfg(unix)]
             Some(Command::Cua(args)) => cua::cua(args).await,
             Some(Command::Setup(args)) => setup::setup(args).await,
+            Some(Command::Rpc(args)) => {
+                return on_worker(rpc::rpc(args, clients)).await;
+            }
+            Some(Command::Quota(args)) => {
+                quota::run(args.harness, args.account.as_deref(), &home, args.json).await
+            }
             Some(Command::Login(args)) => match args.command {
                 LoginCommand::Claude {
                     account,
@@ -487,9 +507,11 @@ fn start<const EXEC: bool>(clients: ModelClients) -> ExitCode {
                 } => login::cli_codex(account, no_browser).await,
                 LoginCommand::Status { json } => login::cli_status(&home, json).await,
                 LoginCommand::OpenCode => opencode_login().await,
-                LoginCommand::Google { google, no_browser } => {
-                    setup::login(google.or(cli.session.google), no_browser).await
-                }
+                LoginCommand::Google {
+                    google,
+                    account,
+                    no_browser,
+                } => setup::login(google.or(cli.session.google), account, no_browser).await,
             },
             Some(Command::Sessions(mut args)) => {
                 args.home = args.home.or(cli.session.home);
@@ -1340,5 +1362,188 @@ mod tests {
         assert!(err.to_string().contains("--system-prompt-file"));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cli_parses_rpc_quota_cache_ttl_cyber_access_and_antigravity_account() {
+        let rpc = parse(&[
+            "nc",
+            "rpc",
+            "--home",
+            "/tmp/rpc-home",
+            "--no-tempo-tools",
+            "--pre-tool-hook",
+            "/tmp/hook.py",
+            "--pass-env",
+            "SECRET_A",
+            "--pass-env",
+            "SECRET_B",
+        ]);
+        assert_eq!(explicit_home(&rpc), Some(Path::new("/tmp/rpc-home")));
+        let Some(Command::Rpc(rpc_args)) = rpc.command else {
+            panic!("expected rpc command");
+        };
+        assert!(rpc_args.no_tempo_tools);
+        assert_eq!(rpc_args.pre_tool_hook.as_deref(), Some("/tmp/hook.py"));
+        assert_eq!(rpc_args.pass_env, vec!["SECRET_A", "SECRET_B"]);
+
+        let quota = parse(&[
+            "nc",
+            "quota",
+            "--harness",
+            "antigravity",
+            "--account",
+            "gemini2",
+            "--home",
+            "/tmp/q-home",
+            "--json",
+        ]);
+        assert_eq!(explicit_home(&quota), Some(Path::new("/tmp/q-home")));
+        let Some(Command::Quota(quota_args)) = quota.command else {
+            panic!("expected quota command");
+        };
+        assert_eq!(quota_args.harness, quota::QuotaHarness::Antigravity);
+        assert_eq!(quota_args.account.as_deref(), Some("gemini2"));
+        assert!(quota_args.json);
+
+        let login_agy = parse(&[
+            "nc",
+            "login",
+            "antigravity",
+            "--account",
+            "gemini3",
+            "--no-browser",
+            "--home",
+            "/tmp/agy-home",
+        ]);
+        assert!(matches!(
+            login_agy.command,
+            Some(Command::Login(cli::LoginArgs {
+                command: LoginCommand::Google {
+                    account: Some(ref name),
+                    no_browser: true,
+                    ..
+                },
+                ..
+            })) if name == "gemini3"
+        ));
+
+        let exec_flags = parse(&[
+            "nc",
+            "exec",
+            "--cache-ttl",
+            "1h",
+            "--cyber-access-program",
+            "daybreak_blue",
+            "--tier",
+            "ultrafast",
+            "-m",
+            "gpt-6-astra",
+            "hello",
+        ]);
+        let Some(Command::Exec(exec_args)) = exec_flags.command else {
+            panic!("expected exec");
+        };
+        assert_eq!(exec_args.cache_ttl, Some(cli::CacheTtlArg::OneHour));
+        assert_eq!(
+            exec_args.cyber_access_program,
+            Some(cli::CyberAccessProgramArg::DaybreakBlue)
+        );
+        assert_eq!(exec_args.tier.as_deref(), Some("ultrafast"));
+    }
+
+    #[test]
+    fn login_status_lists_multiple_antigravity_accounts() {
+        let dir = std::env::temp_dir().join(format!(
+            "nanocode-agy-status-{}",
+            nanocode_platform::uuid_v4()
+        ));
+        let accounts_dir = dir.join(nanocode::antigravity::SUBSCRIPTION_ACCOUNTS_DIR);
+        std::fs::create_dir_all(&accounts_dir).expect("accounts dir");
+        for name in ["gemini0", "gemini1", "gemini2", "gemini3"] {
+            let creds = nanocode::antigravity::SubscriptionCredentials {
+                access_token: format!("secret-token-{name}"),
+                refresh_token: format!("secret-refresh-{name}"),
+                expires_at: 9_999_999_999,
+                project: format!("proj-{name}"),
+            };
+            std::fs::write(
+                accounts_dir.join(format!("{name}.json")),
+                serde_json::to_vec(&creds).unwrap(),
+            )
+            .unwrap();
+        }
+        let runtime = nanocode_executor::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let report = runtime
+            .block_on(login::collect_status(&dir))
+            .expect("collect status");
+        assert!(report.providers.antigravity.signed_in);
+        assert_eq!(
+            report.providers.antigravity.accounts,
+            vec!["gemini0", "gemini1", "gemini2", "gemini3"]
+        );
+        let encoded = serde_json::to_string(&report).unwrap();
+        assert!(!encoded.contains("secret-token"));
+        assert!(!encoded.contains("secret-refresh"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn configure_pi_harness_supports_openrouter_sparks_google_and_requires_custom_base_url() {
+        let env = vec![
+            ("OPENROUTER_API_KEY".to_owned(), "sk-or-test".to_owned()),
+            ("GEMINI_API_KEY".to_owned(), "AIza-test".to_owned()),
+        ];
+
+        assert!(
+            host::configure_pi_harness(
+                nanocode::pi::PiHarness::new(),
+                Some(&host::PiEndpointConfig {
+                    provider: Some("openrouter".to_owned()),
+                    base_url: None,
+                }),
+                &env,
+            )
+            .is_ok()
+        );
+
+        assert!(
+            host::configure_pi_harness(
+                nanocode::pi::PiHarness::new(),
+                Some(&host::PiEndpointConfig {
+                    provider: Some("sparks".to_owned()),
+                    base_url: Some("http://127.0.0.1:8000/v1".to_owned()),
+                }),
+                &env,
+            )
+            .is_ok()
+        );
+
+        assert!(
+            host::configure_pi_harness(
+                nanocode::pi::PiHarness::new(),
+                Some(&host::PiEndpointConfig {
+                    provider: Some("google".to_owned()),
+                    base_url: None,
+                }),
+                &env,
+            )
+            .is_ok()
+        );
+
+        assert!(
+            host::configure_pi_harness(
+                nanocode::pi::PiHarness::new(),
+                Some(&host::PiEndpointConfig {
+                    provider: Some("sparks".to_owned()),
+                    base_url: None,
+                }),
+                &[],
+            )
+            .is_err()
+        );
     }
 }
