@@ -170,11 +170,15 @@ impl HomeHost {
     fn home() -> Result<Arc<Self>, ClaudeSubscriptionError> {
         let home =
             nanocode_home::AgentHome::from_env().map_err(|_| ClaudeSubscriptionError::Host)?;
+        Ok(Self::at(home.nanocode_home()))
+    }
+
+    fn at(home: &Path) -> Arc<Self> {
         nanocode_tls::install_default_rustls_crypto_provider();
-        Ok(Arc::new(Self {
-            path: home.nanocode_home().join(FILE),
+        Arc::new(Self {
+            path: home.join(FILE),
             http: nanocode_http::client(),
-        }))
+        })
     }
 
     fn signed_in_keys(path: &Path, known: Option<u64>) -> io::Result<Option<(u64, Vec<String>)>> {
@@ -212,6 +216,22 @@ impl ClaudeSubscription {
 
     pub fn home_account(name: &str) -> Result<Self, ClaudeSubscriptionError> {
         HomeHost::home()?.subscription(account_key(name)?)
+    }
+
+    pub async fn home_token_at(
+        home: &Path,
+        account: &str,
+        min_ttl_secs: u64,
+    ) -> Result<(String, u64), ClaudeSubscriptionError> {
+        let subscription = HomeHost::at(home).subscription(account_key(account)?)?;
+        let margin = min_ttl_secs
+            .checked_mul(1000)
+            .ok_or(ClaudeSubscriptionError::Invalid)?;
+        let _lock = nanocode_home::claim::refresh_lock(home.join(format!("claude-{account}")))
+            .await
+            .map_err(|_| ClaudeSubscriptionError::Host)?;
+        let (access, expiry_ms) = subscription.resolve_token(margin).await?;
+        Ok((access, expiry_ms / 1000))
     }
 }
 
@@ -471,12 +491,7 @@ impl HomeOnly {
     }
 
     pub(crate) fn at(home: &Path, account: Option<&str>) -> Result<Self, ClaudeSubscriptionError> {
-        nanocode_tls::install_default_rustls_crypto_provider();
-        let host = Arc::new(HomeHost {
-            path: home.join(FILE),
-            http: nanocode_http::client(),
-        });
-        Self::with_host(host, account)
+        Self::with_host(HomeHost::at(home), account)
     }
 
     fn with_host(

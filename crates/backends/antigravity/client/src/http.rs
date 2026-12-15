@@ -797,11 +797,32 @@ impl Endpoint {
         }
     }
 
-    async fn authorized_headers(&self) -> Result<(HeaderMap, Option<String>), ClientError> {
+    async fn authorized_headers(
+        &self,
+        body: &mut RequestBody,
+    ) -> Result<(HeaderMap, Option<String>), ClientError> {
         let mut headers = self.headers();
         let token = match &self.auth {
             Auth::Subscription(auth) => {
-                Some(auth.token().await.map_err(ClientError::SubscriptionAuth)?)
+                let (token, project) = auth
+                    .snapshot()
+                    .await
+                    .map_err(ClientError::SubscriptionAuth)?;
+                if project != auth.project() {
+                    let bytes = body
+                        .collect()
+                        .await
+                        .map_err(|error| ClientError::Transport(error.to_string()))?;
+                    let mut fields: serde_json::Map<String, Value> = serde_json::from_slice(&bytes)
+                        .map_err(|error| ClientError::InvalidRequest(error.to_string()))?;
+                    if project.is_empty() {
+                        fields.remove("project");
+                    } else {
+                        fields.insert("project".into(), Value::String(project));
+                    }
+                    *body = Value::Object(fields).to_string().into();
+                }
+                Some(token)
             }
             Auth::Plan(auth) => Some(auth.token().await.map_err(ClientError::PlanAuth)?),
             Auth::ApiKey(_) | Auth::Bearer(_) | Auth::Google(_) | Auth::None => None,
@@ -983,9 +1004,10 @@ impl Client {
         path: &str,
         body: &RequestBody,
     ) -> Result<nanocode_http::layer::Response, Attempt> {
+        let mut body = body.clone();
         let (headers, token) = self
             .endpoint
-            .authorized_headers()
+            .authorized_headers(&mut body)
             .await
             .map_err(Attempt::Fatal)?;
         let response = self
@@ -994,7 +1016,7 @@ impl Client {
                 method,
                 url: self.url(path),
                 headers,
-                body: body.clone(),
+                body,
             })
             .await
             .map_err(|error| Attempt::transport(&error, true))?;
@@ -1008,6 +1030,11 @@ impl Client {
                 true
             }
             (Auth::Subscription(auth), Some(token)) if status.as_u16() == 401 => {
+                if auth.is_injected() {
+                    return Err(Attempt::Fatal(ClientError::SubscriptionAuth(
+                        "Antigravity rejected the injected access token (HTTP 401); call session.update_auth_token".into(),
+                    )));
+                }
                 auth.invalidate(token);
                 true
             }

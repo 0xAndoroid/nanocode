@@ -14,7 +14,7 @@ mod subscription;
 #[cfg(not(target_family = "wasm"))]
 pub use chatgpt::{
     ChatGptAuthError, ChatGptAuthStatus, ChatGptLogin, chatgpt_access_token, chatgpt_auth_status,
-    load_chatgpt_auth, logout_chatgpt, resolve_chatgpt_auth_status,
+    chatgpt_home_token_at, load_chatgpt_auth, logout_chatgpt, resolve_chatgpt_auth_status,
 };
 pub use subscription::{
     ChatGptCredential, ChatGptCredentialSeed, ChatGptLoginStatus, ChatGptSubscription,
@@ -177,6 +177,10 @@ pub type OpenAiAuthFuture<'a, T> = Pin<Box<dyn Future<Output = T> + 'a>>;
 pub trait OpenAiAuthSource: Send + Sync {
     fn validate(&self) -> Result<(), OpenAiAuthError>;
 
+    fn is_current(&self, _snapshot: &OpenAiAuthSnapshot) -> bool {
+        true
+    }
+
     fn snapshot(&self) -> OpenAiAuthFuture<'_, Result<OpenAiAuthSnapshot, OpenAiAuthError>>;
 
     fn recover_unauthorized(
@@ -273,6 +277,10 @@ impl OpenAiAuth {
 
     pub async fn snapshot(&self) -> Result<OpenAiAuthSnapshot, OpenAiAuthError> {
         self.source.snapshot().await
+    }
+
+    pub(crate) fn is_current(&self, snapshot: &OpenAiAuthSnapshot) -> bool {
+        self.source.is_current(snapshot)
     }
 
     pub async fn recover_unauthorized(

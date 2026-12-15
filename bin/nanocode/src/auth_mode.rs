@@ -63,6 +63,22 @@ fn non_empty<'a>(env: &'a [(String, String)], name: &str) -> Option<&'a str> {
         .filter(|value| !value.is_empty())
 }
 
+pub(crate) fn validate_plan_route(model: &ModelSelection, direct_native: bool) -> Result<()> {
+    if !direct_native {
+        return Err("--auth-mode plan forbids gateways and non-native routes".into());
+    }
+    let family = model.family();
+    if (family == HarnessFamily::Claude && model.is_openai_model())
+        || (family == HarnessFamily::Codex && model.is_anthropic_model())
+    {
+        return Err(format!(
+            "--auth-mode plan forbids cross-provider model {model} on the {family} harness"
+        )
+        .into());
+    }
+    Ok(())
+}
+
 pub fn validate_and_resolve(
     mode: AuthModeArg,
     model: &ModelSelection,
@@ -194,20 +210,9 @@ pub fn validate_and_resolve(
             .into())
         }
         AuthModeArg::Plan => {
-            if !direct_native {
-                return Err(
-                    "--auth-mode plan forbids gateways and non-native routes; use $NANOCODE_HOME subscription credentials only"
-                        .into(),
-                );
-            }
+            validate_plan_route(model, direct_native)?;
             let family = model.family();
             if family == HarnessFamily::Claude {
-                if model.is_openai_model() {
-                    return Err(format!(
-                        "--auth-mode plan forbids cross-provider model {model} on the claude harness"
-                    )
-                    .into());
-                }
                 let accounts = claude_home_accounts(home)?;
                 match account {
                     Some(name) => {
@@ -234,12 +239,6 @@ pub fn validate_and_resolve(
                 });
             }
             if family == HarnessFamily::Codex {
-                if model.is_anthropic_model() {
-                    return Err(format!(
-                        "--auth-mode plan forbids cross-provider model {model} on the codex harness"
-                    )
-                    .into());
-                }
                 nanocode::codex::auth::load_chatgpt_home_account_from(home, account).map_err(
                     |error| {
                         format!(
@@ -791,6 +790,7 @@ mod tests {
         use crate::{
             cli::{HarnessArg, SessionArgs},
             host::Host,
+            injected_auth::InjectedAuth,
         };
         let home = temp_home("strict-host");
         write_claude_home(&home, &["claude/work"], "fixture");
@@ -813,8 +813,25 @@ mod tests {
                 crate::prepare(&args, ModelClients::default(), &mut |_| Ok(()), true)
                     .await
                     .unwrap();
-            for mode in [AuthModeArg::Plan, AuthModeArg::ApiKey] {
-                if mode == AuthModeArg::ApiKey {
+            let injected = InjectedAuth::new(HarnessArg::Claude, serde_json::from_value(
+                serde_json::json!({"access_token":"child-fixture", "expires_at":9_999_999_999u64})
+            ).unwrap()).unwrap();
+            for (mode, auth) in [
+                (AuthModeArg::Plan, None),
+                (AuthModeArg::ApiKey, None),
+                (AuthModeArg::Plan, Some(injected)),
+            ] {
+                if let Some(auth) = auth {
+                    prepared = crate::prepare::prepare(
+                        &args,
+                        ModelClients::default(),
+                        &mut |_| Ok(()),
+                        true,
+                        Some(auth),
+                    )
+                    .await
+                    .unwrap();
+                } else if mode == AuthModeArg::ApiKey {
                     let mut config = prepared.host.config.clone();
                     config.auth_mode = mode;
                     (config.clients, config.google_override) = apply(
