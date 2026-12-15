@@ -4,9 +4,39 @@ use std::{
     io::{self, Write},
 };
 
-use nanocode::agent::events::{AgentEvent, AgentEventKind, TextDeltaRef};
-use serde::Deserialize;
+use nanocode::agent::events::{
+    AGENT_EVENT_PROTOCOL_VERSION, AgentEvent, AgentEventKind, TextDeltaRef,
+};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
+
+#[derive(Serialize)]
+struct SessionStartedEvent<'a> {
+    protocol_version: u32,
+    request_id: &'a str,
+    seq: u64,
+    #[serde(rename = "type")]
+    kind: &'static str,
+    payload: SessionStartedPayload<'a>,
+}
+
+#[derive(Serialize)]
+struct SessionStartedPayload<'a> {
+    session_id: &'a str,
+}
+
+pub fn write_session_started(mut out: impl Write, session_id: &str) -> io::Result<()> {
+    let event = SessionStartedEvent {
+        protocol_version: AGENT_EVENT_PROTOCOL_VERSION,
+        request_id: "",
+        seq: 0,
+        kind: "session.started",
+        payload: SessionStartedPayload { session_id },
+    };
+    serde_json::to_writer(&mut out, &event)?;
+    out.write_all(b"\n")?;
+    out.flush()
+}
 
 #[derive(Eq, PartialEq)]
 enum Block {

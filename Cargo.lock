@@ -1153,6 +1153,7 @@ dependencies = [
  "graviola",
  "nanocode-bytes",
  "nanocode-executor",
+ "nanocode-home",
  "nanocode-http",
  "nanocode-io",
  "nanocode-platform",

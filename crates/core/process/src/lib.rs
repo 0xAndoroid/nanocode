@@ -263,6 +263,14 @@ pub trait ForegroundExecutor: Send + Sync {
         &'a self,
         command: ForegroundCommand<'a>,
     ) -> ProcessFuture<'a, Result<ForegroundOutput, String>>;
+
+    fn execute_hooked<'a>(
+        &'a self,
+        command: ForegroundCommand<'a>,
+        _hook_command: &'a str,
+    ) -> ProcessFuture<'a, Result<ForegroundOutput, String>> {
+        self.execute(command)
+    }
 }
 
 pub trait FileHost: Send + Sync {

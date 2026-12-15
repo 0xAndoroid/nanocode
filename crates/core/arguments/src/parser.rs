@@ -1099,13 +1099,27 @@ impl Run<'_> {
 
 fn parse_value(level: &Level, argument: &Argument, raw: &OsStr) -> Result<Value, Error> {
     match argument.kind {
-        Kind::Flag => match raw.to_str() {
-            Some("true") => Ok(Value::Flag(true)),
-            Some("false") => Ok(Value::Flag(false)),
+        Kind::Flag => match raw.to_str().map(str::trim) {
+            Some(value)
+                if value.eq_ignore_ascii_case("true")
+                    || value == "1"
+                    || value.eq_ignore_ascii_case("yes")
+                    || value.eq_ignore_ascii_case("on") =>
+            {
+                Ok(Value::Flag(true))
+            }
+            Some(value)
+                if value.eq_ignore_ascii_case("false")
+                    || value == "0"
+                    || value.eq_ignore_ascii_case("no")
+                    || value.eq_ignore_ascii_case("off") =>
+            {
+                Ok(Value::Flag(false))
+            }
             _ => Err(error::invalid_value(
                 level,
                 raw.to_string_lossy().into_owned(),
-                &["true", "false"],
+                &["true", "false", "1", "0"],
                 help::display(argument),
             )),
         },

@@ -323,9 +323,13 @@ impl Store {
 
     pub fn locate(configured: Option<PathBuf>, lookup: &dyn Fn(&str) -> Option<String>) -> Self {
         let path = configured.or_else(|| {
-            nanocode_home::AgentHome::from_vars(|name| lookup(name).map(Into::into))
-                .ok()
-                .map(|home| home.nanocode_home().join(STATE_FILE))
+            nanocode_home::nanocode_home_override()
+                .or_else(|| {
+                    nanocode_home::AgentHome::from_vars(|name| lookup(name).map(Into::into))
+                        .ok()
+                        .map(|home| home.nanocode_home().to_path_buf())
+                })
+                .map(|home| home.join(STATE_FILE))
         });
         Self { path }
     }

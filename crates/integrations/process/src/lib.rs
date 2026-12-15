@@ -19,9 +19,11 @@ pub use marked::terminate_marked;
 #[cfg(unix)]
 mod embedded;
 mod output;
+pub mod pre_tool_hook;
 mod process;
 #[cfg(unix)]
 pub use embedded::{Contained, Embedded, Running, Sink, embed};
+pub use pre_tool_hook::{pre_tool_hook, set_pre_tool_hook};
 #[cfg(unix)]
 mod login;
 #[cfg(unix)]
@@ -58,6 +60,17 @@ static COMMAND_ENVIRONMENT: std::sync::LazyLock<Atom<Vec<(OsString, OsString)>>>
 
 pub fn set_command_environment(environment: Vec<(OsString, OsString)>) {
     COMMAND_ENVIRONMENT.set(environment);
+}
+
+static REDACTED_ENVIRONMENT: std::sync::LazyLock<Atom<Vec<(OsString, OsString)>>> =
+    std::sync::LazyLock::new(|| Atom::new(Vec::new()));
+
+pub fn set_redacted_environment(environment: Vec<(OsString, OsString)>) {
+    REDACTED_ENVIRONMENT.set(environment);
+}
+
+pub(crate) fn redacted_environment() -> Arc<Vec<(OsString, OsString)>> {
+    REDACTED_ENVIRONMENT.get()
 }
 
 const UNSET_MIN_WAIT_MS: u64 = u64::MAX;
@@ -181,6 +194,25 @@ impl ForegroundExecutor for EnvironmentForeground {
         foreground::run_bash_with_environment(
             request.workspace,
             request.command,
+            None,
+            request.timeout,
+            request.max_stdout,
+            request.max_stderr,
+            request.session,
+            &self.0,
+            request.output,
+        )
+    }
+
+    fn execute_hooked<'a>(
+        &'a self,
+        request: ForegroundCommand<'a>,
+        hook_command: &'a str,
+    ) -> nanocode_process_contracts::ProcessFuture<'a, Result<ForegroundOutput, String>> {
+        foreground::run_bash_with_environment(
+            request.workspace,
+            request.command,
+            Some(hook_command),
             request.timeout,
             request.max_stdout,
             request.max_stderr,
@@ -403,6 +435,9 @@ impl ShellSessions {
             let started_at = Instant::now();
             let session_id = self.next_session_id.fetch_add(1, Ordering::Relaxed);
             let workdir = resolve_workdir(workspace, command.workdir.as_deref());
+            if let Err(reason) = pre_tool_hook::check(&command.script, &workdir).await {
+                return ExecCommandResult::failed(started_at.elapsed(), reason);
+            }
             let Some(shell) = selection::chosen() else {
                 return ExecCommandResult::failed(
                     started_at.elapsed(),
@@ -447,9 +482,14 @@ impl ShellSessions {
             if login && let Some(login_shell) = self.login_shell.get_or_init(selection::login_shell)
             {
                 let login_timeout = Duration::from_secs(10).max(yield_time);
+                let login_secrets: Vec<_> = host_secrets
+                    .iter()
+                    .cloned()
+                    .chain(redacted_environment().iter().cloned())
+                    .collect();
                 let reported = timeout(
                     login_timeout,
-                    login::environment(login_shell, &workdir, &environment, &host_secrets),
+                    login::environment(login_shell, &workdir, &environment, &login_secrets),
                 )
                 .await
                 .unwrap_or_else(|_| {
@@ -1569,6 +1609,24 @@ impl ForegroundExecutor for NativeForeground {
             request.max_stdout,
             request.max_stderr,
             request.session,
+            request.output,
+        )
+    }
+
+    fn execute_hooked<'a>(
+        &'a self,
+        request: ForegroundCommand<'a>,
+        hook_command: &'a str,
+    ) -> nanocode_process_contracts::ProcessFuture<'a, Result<ForegroundOutput, String>> {
+        foreground::run_bash_with_environment(
+            request.workspace,
+            request.command,
+            Some(hook_command),
+            request.timeout,
+            request.max_stdout,
+            request.max_stderr,
+            request.session,
+            &[],
             request.output,
         )
     }

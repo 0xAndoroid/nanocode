@@ -430,6 +430,172 @@ impl HomeFirst {
     }
 }
 
+pub fn claude_home_accounts(home: &Path) -> io::Result<Vec<String>> {
+    let entries = HomeHost::read(&home.join(FILE))?;
+    let mut accounts = Vec::new();
+    for (key, entry) in entries {
+        let Some(payload) = entry.payload.as_deref() else {
+            continue;
+        };
+        if !crate::subscription::is_authenticated_payload(payload) {
+            continue;
+        }
+        if key == KEY {
+            accounts.push("default".to_owned());
+        } else if let Some(name) = key.strip_prefix(ACCOUNT_PREFIX)
+            && is_account_name(name)
+        {
+            accounts.push(name.to_owned());
+        }
+    }
+    Ok(accounts)
+}
+
+fn account_key(account: &str) -> Result<String, ClaudeSubscriptionError> {
+    if account == "default" {
+        return Ok(KEY.to_owned());
+    }
+    if !is_account_name(account) {
+        return Err(ClaudeSubscriptionError::Invalid);
+    }
+    Ok(format!("{ACCOUNT_PREFIX}{account}"))
+}
+
+pub(crate) struct HomeOnly {
+    home: Arc<HomeHost>,
+    key: Option<String>,
+    accounts: Atom<HomeAccounts>,
+}
+
+impl HomeOnly {
+    pub(crate) fn new(account: Option<&str>) -> Result<Self, ClaudeSubscriptionError> {
+        let home = HomeHost::home()?;
+        Self::with_host(home, account)
+    }
+
+    pub(crate) fn at(home: &Path, account: Option<&str>) -> Result<Self, ClaudeSubscriptionError> {
+        nanocode_tls::install_default_rustls_crypto_provider();
+        let host = Arc::new(HomeHost {
+            path: home.join(FILE),
+            http: nanocode_http::client(),
+        });
+        Self::with_host(host, account)
+    }
+
+    fn with_host(
+        home: Arc<HomeHost>,
+        account: Option<&str>,
+    ) -> Result<Self, ClaudeSubscriptionError> {
+        let key = account.map(account_key).transpose()?;
+        Ok(Self {
+            home,
+            key,
+            accounts: Atom::default(),
+        })
+    }
+
+    async fn members(&self) -> Result<Option<Arc<HomeMembers>>, ClaudeAuthUnavailable> {
+        let current = self.accounts.get();
+        let (path, known) = (self.home.path.clone(), current.revision);
+        let scanned =
+            nanocode_platform::spawn_blocking(move || HomeHost::signed_in_keys(&path, known))
+                .await
+                .map_err(|error| ClaudeAuthUnavailable::new(error.to_string()))?
+                .map_err(|error| {
+                    ClaudeAuthUnavailable::new(format!(
+                        "{} is unreadable: {error}",
+                        self.home.path.display()
+                    ))
+                })?;
+        let Some((revision, mut keys)) = scanned else {
+            return Ok(current.members.clone());
+        };
+        if let Some(wanted) = &self.key {
+            keys.retain(|key| key == wanted);
+        }
+        let members = match &current.members {
+            _ if keys.is_empty() => None,
+            Some(members) if members.keys == keys => Some(Arc::clone(members)),
+            _ => Some(Arc::new(HomeMembers::new(&self.home, keys)?)),
+        };
+        self.accounts.set(HomeAccounts {
+            revision: Some(revision),
+            members: members.clone(),
+        });
+        Ok(members)
+    }
+
+    fn known(&self) -> Option<Arc<HomeMembers>> {
+        self.accounts.get().members.clone()
+    }
+}
+
+impl ClaudeAuthProvider for HomeOnly {
+    fn headers(&self) -> ClaudeAuthFuture<'_, Result<HeaderMap, ClaudeAuthUnavailable>> {
+        Box::pin(async move {
+            let Some(members) = self.members().await? else {
+                return Err(ClaudeAuthUnavailable::new(match &self.key {
+                    Some(key) => format!(
+                        "Claude account {key} is not signed in at {}; run `nc login claude`",
+                        self.home.path.display()
+                    ),
+                    None => format!(
+                        "no Claude subscription login found in {}; run `nc login claude`",
+                        self.home.path.display()
+                    ),
+                }));
+            };
+            members.pool.headers().await
+        })
+    }
+
+    fn recover_unauthorized<'a>(
+        &'a self,
+        rejected: &'a HeaderMap,
+    ) -> ClaudeAuthFuture<'a, Result<bool, ClaudeAuthUnavailable>> {
+        Box::pin(async move {
+            match self.known() {
+                Some(members) if members.issued(rejected) => {
+                    members.pool.recover_unauthorized(rejected).await
+                }
+                _ => Ok(false),
+            }
+        })
+    }
+
+    fn recover_throttled<'a>(
+        &'a self,
+        rejected: &'a HeaderMap,
+        response: &'a HeaderMap,
+    ) -> ClaudeAuthFuture<'a, Result<bool, ClaudeAuthUnavailable>> {
+        Box::pin(async move {
+            match self.known() {
+                Some(members) if members.issued(rejected) => {
+                    members.pool.recover_throttled(rejected, response).await
+                }
+                _ => Ok(false),
+            }
+        })
+    }
+}
+
+impl crate::ClaudeClient {
+    pub fn home_subscription_only(account: Option<&str>) -> Result<Self, ClaudeSubscriptionError> {
+        let http = Self::http_client();
+        let login = Arc::new(HomeOnly::new(account)?);
+        Ok(Self::subscription(http, login))
+    }
+
+    pub fn home_subscription_only_at(
+        home: &Path,
+        account: Option<&str>,
+    ) -> Result<Self, ClaudeSubscriptionError> {
+        let http = Self::http_client();
+        let login = Arc::new(HomeOnly::at(home, account)?);
+        Ok(Self::subscription(http, login))
+    }
+}
+
 impl ClaudeAuthProvider for HomeFirst {
     fn headers(&self) -> ClaudeAuthFuture<'_, Result<HeaderMap, ClaudeAuthUnavailable>> {
         Box::pin(async move {

@@ -9,10 +9,10 @@ use crate::de::{
 use crate::de::{MapAccess, Unexpected};
 
 pub use self::content::{
-    content_as_str, Content, ContentDeserializer, ContentRefDeserializer, ContentVisitor,
-    EnumDeserializer, InternallyTaggedUnitVisitor, TagContentOtherField,
-    TagContentOtherFieldVisitor, TagOrContentField, TagOrContentFieldVisitor, TaggedContentVisitor,
-    UntaggedUnitVisitor,
+    Content, ContentDeserializer, ContentRefDeserializer, ContentVisitor, EnumDeserializer,
+    InternallyTaggedUnitVisitor, TagContentOtherField, TagContentOtherFieldVisitor,
+    TagOrContentField, TagOrContentFieldVisitor, TaggedContentVisitor, UntaggedUnitVisitor,
+    content_as_str,
 };
 
 pub use crate::serde_core_private::InPlaceSeed;
@@ -200,8 +200,8 @@ mod content {
         self, Deserialize, DeserializeSeed, Deserializer, EnumAccess, Expected, IgnoredAny,
         MapAccess, SeqAccess, Unexpected, Visitor,
     };
-    use crate::serde_core_private::size_hint;
     pub use crate::serde_core_private::Content;
+    use crate::serde_core_private::size_hint;
 
     pub fn content_as_str<'a, 'de>(content: &'a Content<'de>) -> Option<&'a str> {
         match *content {
@@ -3105,6 +3105,9 @@ where
     where
         V: Visitor<'de>,
     {
+        if fields.is_empty() {
+            return self.deserialize_map(visitor);
+        }
         visitor.visit_map(FlatStructAccess {
             iter: self.0.iter_mut(),
             pending_content: None,
@@ -3263,11 +3266,7 @@ fn flat_map_take_entry<'de>(
         Some((k, _v)) => content_as_str(k).map_or(false, |name| recognized.contains(&name)),
     };
 
-    if is_recognized {
-        entry.take()
-    } else {
-        None
-    }
+    if is_recognized { entry.take() } else { None }
 }
 
 pub struct AdjacentlyTaggedEnumVariantSeed<F> {

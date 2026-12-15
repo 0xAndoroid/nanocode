@@ -180,6 +180,8 @@ async fn admit_prompt(state: Arc<State>, mut request: BackendPrompt) -> Result<A
             Err(_) => ("failed", AgentEventKind::RunFailed),
         };
 
+        let usage = result.as_ref().ok().and_then(TurnResult::usage);
+        let cost = usage.and_then(TurnUsage::estimated_cost);
         state.emit(
             &request.events,
             kind,
@@ -190,9 +192,11 @@ async fn admit_prompt(state: Arc<State>, mut request: BackendPrompt) -> Result<A
                 "replayed":true,"model_calls":0,"tool_calls":0,
                 "duration_ms":0,"duration_ns":0,
                 "final_message":result.as_ref().ok().map(TurnResult::final_message),
-                "usage":result.as_ref().ok().and_then(TurnResult::usage),
+                "usage":event::RunUsage::from(usage),
                 "error":result.as_ref().err().map(ToString::to_string),
-                "estimated_cost":null,"cost_usd":null,"cost_status":"other"
+                "estimated_cost":cost,
+                "cost_usd":cost.map(|cost| cost.amount().as_f64()),
+                "cost_status":usage.map_or(CostStatus::Other, TurnUsage::cost_status)
             }),
         );
         return Ok(AdmittedTurn {
