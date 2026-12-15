@@ -20,12 +20,13 @@ use nanocode_computer::{
     },
     ax_diff::{AxDiffEngine, AxNode},
     transceiver::{
-        BootstrapSession, CONTEXT_MAX_BYTES, ClientEvent, CloseReason, DEFAULT_SIGNALING_URL,
+        BootstrapSession, CONTEXT_MAX_BYTES, ClientEvent, CloseReason, DATA_CHANNEL_ID,
+        DATA_CHANNEL_LABEL, DATA_CHANNEL_NEGOTIATED, DEFAULT_SIGNALING_URL, DEFAULT_SKYDIVE_MODEL,
         EVENT_MAX_BYTES, INPUT_TEXT_MAX_BYTES, ReasoningEffort, ServerEvent, SessionEffect,
         SessionLifecycle, TelemetryEvent, TransceiverSession, WebRtcReservation, audio_clear_json,
-        build_offer_headers, command_to_ink_actions, decode_server_event, encode_client_event,
-        encode_offer_payload, is_valid_history_item_id, parse_cache_expires_at, parse_command_line,
-        resolve_signaling_url,
+        build_offer_headers, command_to_ink_actions, decode_answer_payload, decode_server_event,
+        encode_client_event, encode_offer_payload, is_valid_history_item_id,
+        parse_cache_expires_at, parse_command_line, resolve_signaling_url,
     },
     usage::{
         PlanType, RateLimitReachedType, ReadinessBlocker, ReadinessInput, UsageHudState,
@@ -1812,9 +1813,21 @@ fn run_webrtc_call_lifecycle_phase(rng: &mut Rng, digest: &mut u64) -> Result<()
 }
 
 fn run_transceiver_protocol_phase(rng: &mut Rng, digest: &mut u64) -> Result<(), String> {
+    if DEFAULT_SKYDIVE_MODEL != "gpt-6.1-terra"
+        || DATA_CHANNEL_ID != 0
+        || !DATA_CHANNEL_NEGOTIATED
+        || !DATA_CHANNEL_LABEL.is_empty()
+    {
+        return Err("transceiver Skydive constants mismatch".into());
+    }
     let url = resolve_signaling_url(DEFAULT_SIGNALING_URL).map_err(|e| e.to_string())?;
     if url != "https://chatgpt.com/realtime/sd" {
         return Err(format!("resolved signaling URL mismatch: {url}"));
+    }
+    let stripped = resolve_signaling_url("https+skydive-v1://chatgpt.com/realtime/sd?foo=bar#frag")
+        .map_err(|e| e.to_string())?;
+    if stripped != "https://chatgpt.com/realtime/sd" {
+        return Err(format!("signaling URL did not strip query/fragment: {stripped}"));
     }
     if resolve_signaling_url("http://insecure.local/realtime/sd").is_ok() {
         return Err("insecure http signaling URL was accepted".into());
@@ -1833,7 +1846,15 @@ fn run_transceiver_protocol_phase(rng: &mut Rng, digest: &mut u64) -> Result<(),
         return Err("cache expiry seconds conversion failed".into());
     }
 
-    let mut boot = BootstrapSession::new("gpt-6.3-astra");
+    let server_default = BootstrapSession::server_default();
+    let default_val: serde_json::Value =
+        serde_json::from_str(&server_default.validate_and_encode().map_err(|e| e.to_string())?)
+            .map_err(|e| e.to_string())?;
+    if default_val.get("model").is_some() {
+        return Err(format!("server_default unexpectedly emitted model: {default_val}"));
+    }
+
+    let mut boot = BootstrapSession::default_terra();
     boot.reasoning_effort = ReasoningEffort::XLow;
     boot.context = Some("x".repeat(CONTEXT_MAX_BYTES + 1));
     if boot.validate_and_encode().is_ok() {
@@ -1845,12 +1866,29 @@ fn run_transceiver_protocol_phase(rng: &mut Rng, digest: &mut u64) -> Result<(),
         return Err("state_checkpoint without history_id was accepted".into());
     }
     boot.history_id = Some("hist-1".into());
-    let offer = encode_offer_payload("v=0
-o=- 0 0 IN IP4 127.0.0.1
-", &boot)
+    let offer = encode_offer_payload("v=0\r\no=- 0 0 IN IP4 127.0.0.1\r\n", &boot)
         .map_err(|e| e.to_string())?;
-    if offer.is_empty() {
-        return Err("empty encoded offer".into());
+    let offer_val: serde_json::Value = serde_json::from_str(&offer).map_err(|e| e.to_string())?;
+    if offer_val.get("sdp").is_some()
+        || offer_val["transport"]["type"] != "webrtc"
+        || offer_val["transport"]["sdp"] != "v=0\r\no=- 0 0 IN IP4 127.0.0.1\r\n"
+        || offer_val["session"]["model"] != "gpt-6.1-terra"
+    {
+        return Err(format!("offer wire format violated /realtime/sd schema: {offer_val}"));
+    }
+    let ans = decode_answer_payload(
+        r#"{"session":{"id":"sd_ans_1"},"transport":{"type":"webrtc","sdp":"v=0\r\n"}}"#,
+    )
+    .map_err(|e| e.to_string())?;
+    if ans.session_id != "sd_ans_1" || ans.transport_type != "webrtc" || ans.sdp != "v=0\r\n" {
+        return Err(format!("answer decode mismatch: {ans:?}"));
+    }
+    if decode_answer_payload(r#"{"session":{"id":"sd_1"},"transport":{"type":"ws","sdp":"v=0"}}"#)
+        .is_ok()
+        || decode_answer_payload(r#"{"session":{"id":""},"transport":{"type":"webrtc","sdp":"v=0"}}"#)
+            .is_ok()
+    {
+        return Err("invalid WebRTC answer payload was accepted".into());
     }
 
     if !is_valid_history_item_id("session12345/window0/item000001")
@@ -1877,7 +1915,9 @@ o=- 0 0 IN IP4 127.0.0.1
     }
 
     let all_cmds = [
+        "move 0.25,0.25",
         "click 0.5,0.5 left",
+        "hold 0.3,0.4 left",
         "drag 0.1,0.2 0.8,0.9",
         "scroll 0.5,0.5 0 -120",
         "press Return",
@@ -1891,7 +1931,10 @@ o=- 0 0 IN IP4 127.0.0.1
         "clear",
         "box 0.1,0.1 0.3,0.2 #ff00aa",
         "fill 0.2,0.2 0.4,0.3 blue",
+        "rect 0.15,0.15 0.25,0.2 red",
+        "platter 0.2,0.2 0.3,0.25 #11223380",
         "line 0.1,0.1 0.9,0.9 green 3",
+        "circle 0.5,0.5 0.15 yellow",
         "arc 0.5,0.5 0.2 0 180 cyan",
         "polyline 0.1,0.1 0.5,0.5 0.9,0.2 #00ff00 2.5",
         "canvas clear c1",
@@ -1905,7 +1948,9 @@ o=- 0 0 IN IP4 127.0.0.1
         "ink copy",
         "ink cut",
         "ink paste",
+        "ink pen2",
         "ink pen3",
+        "ink selection",
         "ink bg on #112233",
         "ink bg off",
         "angle 45",
@@ -2049,6 +2094,28 @@ stop").is_ok()
         },
     })
     .map_err(|e| e.to_string())?;
+    let tel_val: serde_json::Value = serde_json::from_str(&tel).map_err(|e| e.to_string())?;
+    if tel_val["type"] != "telemetry.report"
+        || tel_val["records"][0]["type"] != "command"
+        || tel_val["records"][0]["observed_at_ntp_ms"] != 9000
+        || tel_val["records"][0]["data"]["command_id"] != "cmd-1"
+    {
+        return Err(format!("telemetry.report wire format violated /realtime/sd schema: {tel_val}"));
+    }
+    let guardian_tel = encode_client_event(&ClientEvent::TelemetryReport {
+        event_id: "ev-2".into(),
+        observed_at_ntp_ms: 9010,
+        payload: TelemetryEvent::Guardian {
+            check_id: "chk-1".into(),
+            outcome: "allowed".into(),
+            client_wait_ms: 12,
+        },
+    })
+    .map_err(|e| e.to_string())?;
+    let g_val: serde_json::Value = serde_json::from_str(&guardian_tel).map_err(|e| e.to_string())?;
+    if g_val["records"][0]["type"] != "guardian" || g_val["records"][0]["data"]["client_wait_ms"] != 12 {
+        return Err(format!("guardian telemetry record mismatch: {g_val}"));
+    }
     let _ = sess
         .apply_server_event(ServerEvent::SessionClosed {
             reason: CloseReason::ClientClosed,

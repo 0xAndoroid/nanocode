@@ -6,8 +6,12 @@ use std::collections::HashSet;
 use std::fmt;
 
 pub const DEFAULT_SIGNALING_URL: &str = "https+skydive-v1://chatgpt.com/realtime/sd";
+pub const DEFAULT_SKYDIVE_MODEL: &str = "gpt-6.1-terra";
 pub const SIGNALING_SCHEME: &str = "https+skydive-v1";
 pub const USER_AGENT: &str = "Skydive/1.0 (macOS) SkydiveEvents/1";
+pub const DATA_CHANNEL_LABEL: &str = "";
+pub const DATA_CHANNEL_ID: i32 = 0;
+pub const DATA_CHANNEL_NEGOTIATED: bool = true;
 pub const HEADER_PREVIEW: &str = "X-Skydive-Preview";
 pub const HEADER_ACCOUNT_ID: &str = "ChatGPT-Account-ID";
 pub const HEADER_CLIENT_VERSION: &str = "OAI-Client-Version";
@@ -71,11 +75,12 @@ pub fn resolve_signaling_url(raw: &str) -> Result<String, TransceiverError> {
     } else {
         return Err(TransceiverError::InvalidSignalingUrl(format!("unsupported scheme in {trimmed}")));
     };
-    let host = rest.split('/').next().unwrap_or_default();
+    let without_query = rest.split(['?', '#']).next().unwrap_or_default();
+    let host = without_query.split('/').next().unwrap_or_default();
     if host.is_empty() || host.starts_with(':') {
         return Err(TransceiverError::InvalidSignalingUrl("missing host".into()));
     }
-    Ok(format!("https://{rest}"))
+    Ok(format!("https://{without_query}"))
 }
 
 pub fn validate_bearer_token(token: &str) -> Result<&str, TransceiverError> {
@@ -229,7 +234,7 @@ impl WebRtcReservation {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct BootstrapSession {
-    pub model: String,
+    pub model: Option<String>,
     pub messages: Vec<Value>,
     pub context: Option<String>,
     pub reasoning_effort: ReasoningEffort,
@@ -252,8 +257,23 @@ pub struct BootstrapSession {
 impl BootstrapSession {
     #[must_use]
     pub fn new(model: impl Into<String>) -> Self {
+        Self::with_optional_model(Some(model.into()))
+    }
+
+    #[must_use]
+    pub fn default_terra() -> Self {
+        Self::with_optional_model(Some(DEFAULT_SKYDIVE_MODEL.to_owned()))
+    }
+
+    #[must_use]
+    pub const fn server_default() -> Self {
+        Self::with_optional_model(None)
+    }
+
+    #[must_use]
+    pub const fn with_optional_model(model: Option<String>) -> Self {
         Self {
-            model: model.into(),
+            model,
             messages: Vec::new(),
             context: None,
             reasoning_effort: ReasoningEffort::Low,
@@ -275,8 +295,10 @@ impl BootstrapSession {
     }
 
     pub fn validate_and_encode(&self) -> Result<String, TransceiverError> {
-        if self.model.trim().is_empty() {
-            return Err(TransceiverError::InvalidBootstrap("missing model".into()));
+        if let Some(m) = &self.model
+            && m.trim().is_empty()
+        {
+            return Err(TransceiverError::InvalidBootstrap("empty model".into()));
         }
         if let Some(ctx) = &self.context
             && ctx.len() > CONTEXT_MAX_BYTES
@@ -321,7 +343,9 @@ impl BootstrapSession {
             }
         }
         let mut obj = Map::new();
-        obj.insert("model".into(), json!(self.model));
+        if let Some(model) = &self.model {
+            obj.insert("model".into(), json!(model));
+        }
         obj.insert("messages".into(), Value::Array(self.messages.clone()));
         if let Some(ctx) = &self.context {
             obj.insert("context".into(), json!(ctx));
@@ -369,6 +393,13 @@ impl BootstrapSession {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AnswerPayload {
+    pub session_id: String,
+    pub transport_type: String,
+    pub sdp: String,
+}
+
 pub fn encode_offer_payload(
     sdp: &str,
     bootstrap: &BootstrapSession,
@@ -380,8 +411,11 @@ pub fn encode_offer_payload(
     let boot_val: Value =
         serde_json::from_str(&boot_json).map_err(|e| TransceiverError::InvalidJson(e.to_string()))?;
     let payload = serde_json::to_string(&json!({
-        "sdp": sdp,
         "session": boot_val,
+        "transport": {
+            "type": "webrtc",
+            "sdp": sdp,
+        },
     }))
     .map_err(|e| TransceiverError::InvalidJson(e.to_string()))?;
     if payload.len() > OFFER_MAX_BYTES && !sim::mutated(sim::Mutation::IgnoreTransceiverLimits) {
@@ -392,6 +426,32 @@ pub fn encode_offer_payload(
         });
     }
     Ok(payload)
+}
+
+pub fn decode_answer_payload(raw: &str) -> Result<AnswerPayload, TransceiverError> {
+    let val: Value =
+        serde_json::from_str(raw).map_err(|e| TransceiverError::InvalidJson(e.to_string()))?;
+    let session_id = val["session"]["id"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| TransceiverError::InvalidEvent("Invalid Skydive session answer.".into()))?
+        .to_owned();
+    let transport_type = val["transport"]["type"]
+        .as_str()
+        .filter(|s| *s == "webrtc")
+        .ok_or_else(|| TransceiverError::InvalidEvent("Invalid WebRTC answer.".into()))?
+        .to_owned();
+    let sdp = val["transport"]["sdp"]
+        .as_str()
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| TransceiverError::InvalidEvent("Invalid WebRTC answer.".into()))?
+        .to_owned();
+    Ok(AnswerPayload {
+        session_id,
+        transport_type,
+        sdp,
+    })
 }
 
 #[must_use]
@@ -447,7 +507,9 @@ pub enum InkCommand {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum SkydiveCommand {
+    Move { x: f64, y: f64 },
     Click { x: f64, y: f64, button: Option<String> },
+    Hold { x: f64, y: f64, button: Option<String> },
     Drag { from: (f64, f64), to: (f64, f64) },
     Scroll { x: f64, y: f64, dx: f64, dy: f64 },
     Press { key: String },
@@ -461,7 +523,10 @@ pub enum SkydiveCommand {
     Clear,
     Box { x: f64, y: f64, w: f64, h: f64, color: Option<String> },
     Fill { x: f64, y: f64, w: f64, h: f64, color: Option<String> },
+    Rect { x: f64, y: f64, w: f64, h: f64, color: Option<String> },
+    Platter { x: f64, y: f64, w: f64, h: f64, color: Option<String> },
     Line { x1: f64, y1: f64, x2: f64, y2: f64, color: Option<String>, width: Option<f64> },
+    Circle { cx: f64, cy: f64, radius: f64, color: Option<String> },
     Arc { cx: f64, cy: f64, radius: f64, start_deg: f64, end_deg: f64, color: Option<String> },
     Polyline { points: Vec<(f64, f64)>, color: Option<String>, width: Option<f64> },
     Canvas { action: String, id: Option<String> },
@@ -550,10 +615,19 @@ pub fn parse_command_line(raw: &str) -> Result<SkydiveCommand, TransceiverError>
         "release" => Ok(SkydiveCommand::Release),
         "confirm.cancel" => Ok(SkydiveCommand::ConfirmCancel),
         "canvas.list" => Ok(SkydiveCommand::CanvasList),
+        "move" => {
+            let (x, y) = parse_point_token(rest.first().copied().unwrap_or_default())?;
+            Ok(SkydiveCommand::Move { x, y })
+        }
         "click" => {
             let (x, y) = parse_point_token(rest.first().copied().unwrap_or_default())?;
             let button = rest.get(1).map(|s| (*s).to_owned());
             Ok(SkydiveCommand::Click { x, y, button })
+        }
+        "hold" => {
+            let (x, y) = parse_point_token(rest.first().copied().unwrap_or_default())?;
+            let button = rest.get(1).map(|s| (*s).to_owned());
+            Ok(SkydiveCommand::Hold { x, y, button })
         }
         "drag" => {
             let from = parse_point_token(rest.first().copied().unwrap_or_default())?;
@@ -611,18 +685,32 @@ pub fn parse_command_line(raw: &str) -> Result<SkydiveCommand, TransceiverError>
                 .ok_or_else(|| TransceiverError::InvalidCommand("Invalid Skydive wait timestamp.".into()))?;
             Ok(SkydiveCommand::Wait { timestamp_ms })
         }
-        "box" | "fill" => {
+        "box" | "fill" | "rect" | "platter" => {
             let (x, y) = parse_point_token(rest.first().copied().unwrap_or_default())?;
             let (w, h) = parse_point_token(rest.get(1).copied().unwrap_or_default())?;
             let color = match rest.get(2) {
                 Some(c) => Some(parse_color_token(c)?),
                 None => None,
             };
-            if head == "box" {
-                Ok(SkydiveCommand::Box { x, y, w, h, color })
-            } else {
-                Ok(SkydiveCommand::Fill { x, y, w, h, color })
+            match head {
+                "box" => Ok(SkydiveCommand::Box { x, y, w, h, color }),
+                "fill" => Ok(SkydiveCommand::Fill { x, y, w, h, color }),
+                "rect" => Ok(SkydiveCommand::Rect { x, y, w, h, color }),
+                _ => Ok(SkydiveCommand::Platter { x, y, w, h, color }),
             }
+        }
+        "circle" => {
+            let (cx, cy) = parse_point_token(rest.first().copied().unwrap_or_default())?;
+            let radius = rest
+                .get(1)
+                .and_then(|s| s.parse::<f64>().ok())
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .ok_or_else(|| TransceiverError::InvalidCommand("Invalid circle radius.".into()))?;
+            let color = match rest.get(2) {
+                Some(c) => Some(parse_color_token(c)?),
+                None => None,
+            };
+            Ok(SkydiveCommand::Circle { cx, cy, radius, color })
         }
         "line" => {
             let (x1, y1) = parse_point_token(rest.first().copied().unwrap_or_default())?;
@@ -704,7 +792,7 @@ pub fn parse_command_line(raw: &str) -> Result<SkydiveCommand, TransceiverError>
                     for tok in sub_rest {
                         if tok.contains(',') {
                             points.push(parse_point_token(tok)?);
-                        } else if matches!(*tok, "pen3" | "pen5" | "pen7" | "eraser") {
+                        } else if matches!(*tok, "pen" | "pen2" | "pen3" | "pen4" | "pen5" | "pen6" | "pen7" | "eraser" | "selection") {
                             tool = Some((*tok).to_owned());
                         } else {
                             color = Some(parse_color_token(tok)?);
@@ -732,7 +820,7 @@ pub fn parse_command_line(raw: &str) -> Result<SkydiveCommand, TransceiverError>
                 "copy" => InkCommand::Copy,
                 "cut" => InkCommand::Cut,
                 "paste" => InkCommand::Paste,
-                "pen3" | "pen5" | "pen7" | "eraser" => InkCommand::Tool(sub.to_owned()),
+                "pen" | "pen2" | "pen3" | "pen4" | "pen5" | "pen6" | "pen7" | "eraser" | "selection" => InkCommand::Tool(sub.to_owned()),
                 "bg" => match sub_rest.first().copied() {
                     Some("on") => {
                         let color = match sub_rest.get(1) {
@@ -791,7 +879,8 @@ pub fn parse_command_line(raw: &str) -> Result<SkydiveCommand, TransceiverError>
 pub fn command_to_ink_actions(cmd: &SkydiveCommand, id_prefix: &str) -> Vec<InkAction> {
     match cmd {
         SkydiveCommand::Clear => vec![InkAction::Clear],
-        SkydiveCommand::Box { x, y, w, h, color } => vec![InkAction::Upsert(ScreenAnnotation {
+        SkydiveCommand::Box { x, y, w, h, color }
+        | SkydiveCommand::Rect { x, y, w, h, color } => vec![InkAction::Upsert(ScreenAnnotation {
             id: format!("{id_prefix}-box"),
             kind: "rect".into(),
             x: x.clamp(0.0, 1.0),
@@ -811,7 +900,8 @@ pub fn command_to_ink_actions(cmd: &SkydiveCommand, id_prefix: &str) -> Vec<InkA
             symbol: None,
             points: Vec::new(),
         })],
-        SkydiveCommand::Fill { x, y, w, h, color } => vec![InkAction::Upsert(ScreenAnnotation {
+        SkydiveCommand::Fill { x, y, w, h, color }
+        | SkydiveCommand::Platter { x, y, w, h, color } => vec![InkAction::Upsert(ScreenAnnotation {
             id: format!("{id_prefix}-fill"),
             kind: "platter".into(),
             x: x.clamp(0.0, 1.0),
@@ -853,7 +943,8 @@ pub fn command_to_ink_actions(cmd: &SkydiveCommand, id_prefix: &str) -> Vec<InkA
                 points: Vec::new(),
             })]
         }
-        SkydiveCommand::Arc { cx, cy, radius, color, .. } => {
+        SkydiveCommand::Circle { cx, cy, radius, color }
+        | SkydiveCommand::Arc { cx, cy, radius, color, .. } => {
             vec![InkAction::Upsert(ScreenAnnotation {
                 id: format!("{id_prefix}-arc"),
                 kind: "circle".into(),
@@ -966,6 +1057,7 @@ pub enum TelemetryEvent {
     Guardian {
         check_id: String,
         outcome: String,
+        client_wait_ms: u64,
     },
 }
 
@@ -1126,44 +1218,60 @@ pub fn encode_client_event(event: &ClientEvent) -> Result<String, TransceiverErr
             observed_at_ntp_ms,
             payload,
         } => {
-            let body = match payload {
+            let (record_type, data) = match payload {
                 TelemetryEvent::Startup {
                     offer_to_channel_open_ms,
                     channel_open_to_session_created_ms,
-                } => json!({
-                    "kind": "startup",
-                    "offer_to_channel_open_ms": offer_to_channel_open_ms,
-                    "channel_open_to_session_created_ms": channel_open_to_session_created_ms,
-                }),
-                TelemetryEvent::FirstAcceptedToken { elapsed_ms } => json!({
-                    "kind": "first_accepted_token",
-                    "elapsed_ms": elapsed_ms,
-                }),
+                } => (
+                    "startup",
+                    json!({
+                        "offer_to_data_channel_open_ms": offer_to_channel_open_ms,
+                        "data_channel_open_to_session_created_ms": channel_open_to_session_created_ms,
+                    }),
+                ),
+                TelemetryEvent::FirstAcceptedToken { elapsed_ms } => (
+                    "first_accepted_token",
+                    json!({
+                        "prompt_send_to_first_accepted_token_ms": elapsed_ms,
+                    }),
+                ),
                 TelemetryEvent::Command {
                     command_id,
                     input_video_capture_ntp_ms,
                     capture_to_ready_ms,
                     ready_to_start_ms,
                     execution_ms,
-                } => json!({
-                    "kind": "command",
-                    "command_id": command_id,
-                    "input_video_capture_ntp_ms": input_video_capture_ntp_ms,
-                    "capture_to_ready_ms": capture_to_ready_ms,
-                    "ready_to_start_ms": ready_to_start_ms,
-                    "execution_ms": execution_ms,
-                }),
-                TelemetryEvent::Guardian { check_id, outcome } => json!({
-                    "kind": "guardian",
-                    "check_id": check_id,
-                    "outcome": outcome,
-                }),
+                } => (
+                    "command",
+                    json!({
+                        "command_id": command_id,
+                        "input_video_capture_ntp_ms": input_video_capture_ntp_ms,
+                        "capture_to_ready_ms": capture_to_ready_ms,
+                        "ready_to_start_ms": ready_to_start_ms,
+                        "execution_ms": execution_ms,
+                    }),
+                ),
+                TelemetryEvent::Guardian {
+                    check_id,
+                    outcome,
+                    client_wait_ms,
+                } => (
+                    "guardian",
+                    json!({
+                        "check_id": check_id,
+                        "outcome": outcome,
+                        "client_wait_ms": client_wait_ms,
+                    }),
+                ),
             };
             json!({
                 "type": "telemetry.report",
                 "event_id": event_id,
-                "observed_at_ntp_ms": observed_at_ntp_ms,
-                "metrics": body,
+                "records": [{
+                    "type": record_type,
+                    "observed_at_ntp_ms": observed_at_ntp_ms,
+                    "data": data,
+                }],
             })
         }
         ClientEvent::AnnotationsClear => json!({"type": "annotations.clear"}),
@@ -1324,7 +1432,7 @@ pub fn decode_server_event(raw: &str) -> Result<ServerEvent, TransceiverError> {
             chunk_count: val["chunk_count"].as_u64().unwrap_or(0),
             data: val["data"].as_str().unwrap_or_default().to_owned(),
         }),
-        "frame_telemetry" => Ok(ServerEvent::FrameTelemetry {
+        "frame_telemetry" | "frame.telemetry" => Ok(ServerEvent::FrameTelemetry {
             frame_id: val["frame_id"].as_str().unwrap_or_default().to_owned(),
             input_tokens: val["input_tokens"].as_u64().unwrap_or(0),
             output_tokens: val["output_tokens"].as_u64().unwrap_or(0),
