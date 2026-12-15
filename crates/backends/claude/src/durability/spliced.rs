@@ -760,7 +760,7 @@ impl Log<'_> {
         };
         let limit = match target.name.as_str() {
             "Read" => None,
-            "exec" | "wait" => Some(self.tool_result_tokens),
+            "python" | "exec" | "wait" => Some(self.tool_result_tokens),
             _ => Some(crate::agent::DIRECT_TOOL_RESULT_TOKEN_LIMIT),
         };
         let raw_output = &bytes[output_range.clone()];

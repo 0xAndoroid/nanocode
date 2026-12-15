@@ -407,7 +407,7 @@ pub(super) fn build_inner(mut builder: ClaudeBuilder) -> Result<(Arc<State>, Age
     if let Some(every) = builder.stall_nudge {
         let stall = Arc::new(crate::deadline::Stall::new(every));
         for (name, handler) in &mut handlers {
-            if matches!(name.as_str(), "exec" | "wait" | "Bash") {
+            if matches!(name.as_str(), "python" | "exec" | "wait" | "Bash") {
                 *handler = stall_nudge_handler(handler.clone(), stall.clone(), builder.deadline);
             }
         }

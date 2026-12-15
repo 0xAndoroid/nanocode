@@ -694,7 +694,7 @@ impl ToolRegistry {
             .map(|(index, definition)| (definition.name().into(), index))
             .collect();
         Self {
-            exposures: vec![ToolExposure::CodeModeOnly; definitions.len()],
+            exposures: vec![ToolExposure::default(); definitions.len()],
             ordered,
             definitions,
             by_name,

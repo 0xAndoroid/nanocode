@@ -454,7 +454,7 @@ pub(super) fn validate_provider_response_id(response_id: &str) -> Result<()> {
 
 pub(super) fn unsupported_tool_message(tools: &ToolRuntime, call: &CodeCall) -> Option<String> {
     let qualified_name = qualified_tool_name(call);
-    if (call.namespace.is_none() && matches!(call.name.as_str(), "exec" | "wait"))
+    if (call.namespace.is_none() && call.name == nanocode_tool_host::code_mode::PYTHON_TOOL_NAME)
         || tools.contains(&qualified_name)
     {
         return None;
@@ -525,11 +525,11 @@ pub(super) fn owned_code_context(
     host_context: Option<&str>,
     instruction_revision: Option<u64>,
 ) -> Result<Option<OwnedToolContext>> {
-    if call.name != "exec" {
+    if call.name != nanocode_tool_host::code_mode::PYTHON_TOOL_NAME {
         return Ok(None);
     }
     let history = history.ok_or(NanocodeError::MalformedResponse {
-        detail: "exec call did not have an owned history snapshot",
+        detail: "python call did not have an owned history snapshot",
     })?;
     Ok(Some(
         OwnedToolContext::new(

@@ -58,7 +58,7 @@ fn prefix_has_code_mode_tools(prefix: &[ResponseItem]) -> bool {
             matches!(
                 tool,
                 ToolDefinition::Custom { name, .. } | ToolDefinition::Function { name, .. }
-                    if name.as_ref() == "exec"
+                    if matches!(name.as_ref(), "python" | "exec")
             )
         }),
         _ => false,
