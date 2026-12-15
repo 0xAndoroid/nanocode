@@ -533,7 +533,7 @@ pub struct Inner {
     thinking: Atom<Thinking>,
     auto_compact: Atom<Option<u64>>,
     messages: Atom<Vec<PiMessage>>,
-    completed: Atom<Option<ForkBoundary>>,
+    local_completed: Atom<Option<ForkBoundary>>,
     folded: Atom<Option<Folded<PiFold>>>,
     active: Atom<Option<ActiveTurn>>,
     turn_counter: AtomicU64,
@@ -583,7 +583,7 @@ impl Driver {
                 thinking: Atom::new(thinking),
                 auto_compact: Atom::new(auto_compact),
                 messages: Atom::new(messages),
-                completed: Atom::new(completed),
+                local_completed: Atom::new(completed),
                 folded: Atom::new(folded),
                 active: Atom::new(None),
                 turn_counter: AtomicU64::new(0),
@@ -1140,30 +1140,41 @@ impl Inner {
         *self.thinking.get()
     }
 
-    fn build_checkpoint_payload(&self) -> PiCheckpointPayload {
-        let mut payload = PiCheckpointPayload::new(
-            self.model_name().to_owned(),
-            self.thinking(),
-            (*self.messages.get()).clone(),
-        );
-        payload.completed = (*self.completed.get()).clone();
-        payload.template = (*self.pinned_template.get()).clone();
+    async fn checkpoint_payload(&self) -> Result<PiCheckpointPayload> {
+        let mut payload =
+            PiCheckpointPayload::new(self.model_name().to_owned(), self.thinking(), Vec::new());
+        if let Some(log) = &self.config.fact_log {
+            let mut folded = fold_facts::<PiFold>(log.as_ref())
+                .await
+                .map_err(|error| agent_error(error.into()))?;
+            let state = folded.state_mut();
+            payload.messages = std::mem::take(&mut state.messages);
+            payload.completed = state.completed.take();
+            payload.template = state.template.take();
+            payload.last_request_unix_ms = state.last_request_unix_ms;
+            payload.last_input_tokens = state.last_input_tokens;
+            payload.last_est_tokens = state.last_est_tokens;
+        } else {
+            payload.messages = (*self.messages.get()).clone();
+            payload.completed = (*self.local_completed.get()).clone();
+            payload.template = (*self.pinned_template.get()).clone();
+            payload.last_request_unix_ms = self.last_request_unix_ms.load(Ordering::Acquire);
+            payload.last_input_tokens = self.last_input_tokens.load(Ordering::Acquire);
+            payload.last_est_tokens = self.last_est_tokens.load(Ordering::Acquire);
+        }
         payload.cache_one_hour = self.cache_retention == CacheRetention::Long;
         payload.cache_retention = Some(self.cache_retention);
-        payload.last_request_unix_ms = self.last_request_unix_ms.load(Ordering::Acquire);
-        payload.last_input_tokens = self.last_input_tokens.load(Ordering::Acquire);
-        payload.last_est_tokens = self.last_est_tokens.load(Ordering::Acquire);
-        payload
+        Ok(payload)
     }
 
-    pub(crate) fn fork_point(&self) -> Result<SessionCheckpoint> {
+    pub(crate) async fn fork_point(&self) -> Result<SessionCheckpoint> {
         if self.life() != OPEN {
             return Err(NanocodeError::AgentStopped);
         }
         if self.busy.load(Ordering::Acquire) {
             return Err(NanocodeError::ForkBeforeCompletedTurn);
         }
-        let mut payload = self.build_checkpoint_payload();
+        let mut payload = self.checkpoint_payload().await?;
         let boundary = payload
             .completed
             .take()
@@ -1194,10 +1205,6 @@ impl Inner {
             .await?;
         }
         self.persist_checkpoint().await
-    }
-
-    fn checkpoint(&self) -> SessionCheckpoint {
-        self.checkpoint_with(self.build_checkpoint_payload())
     }
 
     fn checkpoint_with(&self, payload: PiCheckpointPayload) -> SessionCheckpoint {
@@ -1512,10 +1519,17 @@ impl Inner {
     }
 
     async fn persist_checkpoint(&self) -> Result<()> {
+        self.persist_checkpoint_with(None).await
+    }
+
+    async fn persist_checkpoint_with(&self, completed: Option<usize>) -> Result<()> {
         let Some(durable) = &self.config.durable else {
             return Ok(());
         };
-        let payload = self.build_checkpoint_payload();
+        let mut payload = self.checkpoint_payload().await?;
+        if let Some(len) = completed {
+            payload.completed = Some(ForkBoundary::Prefix(len));
+        }
         let encoded = EncodedPayload::encode(&payload.to_value()).map_err(agent_error)?;
         durable
             .commit_checkpoint(encoded)
@@ -1545,17 +1559,17 @@ impl Inner {
     async fn commit_input(&self, decision: PiDecision, steered: bool) -> Result<()> {
         self.commit_pi_fact(Fact::Decision(Decision::Backend(decision)))
             .await?;
-        if steered
-            && let Some(log) = &self.config.fact_log
+        if steered {
+            self.acknowledge_input().await?;
+        }
+        Ok(())
+    }
+
+    async fn acknowledge_input(&self) -> Result<()> {
+        if let Some(log) = &self.config.fact_log
             && let Err(error) = log.acknowledge_input().await
         {
-            self.folded.set(None);
-            let restored = fold_facts::<PiFold>(log.as_ref())
-                .await
-                .map_err(|error| agent_error(error.into()))?;
-            self.messages.set(restored.state().messages.clone());
-            self.pinned_template.set(restored.state().template.clone());
-            self.folded.set(Some(restored));
+            self.refresh_history().await?;
             return Err(agent_error(error.into()));
         }
         Ok(())
@@ -1606,7 +1620,7 @@ impl Inner {
         messages: &[PiMessage],
     ) {
         let previous = self.messages.get();
-        let completed = self.completed.read(|boundary| match boundary {
+        let before = |boundary: &Option<ForkBoundary>| match boundary {
             Some(ForkBoundary::Prefix(len)) if *len == previous.len() && active_turn.is_none() => {
                 Some(ForkBoundary::Prefix(messages.len()))
             }
@@ -1614,16 +1628,19 @@ impl Inner {
                 .history(&previous)
                 .map(|history| ForkBoundary::BeforeCompaction(history.to_vec())),
             None => None,
-        });
-        self.completed.set(completed.clone());
+        };
         self.messages.set(messages.to_vec());
         if self.config.fact_log.is_none() {
+            self.local_completed.set(self.local_completed.read(before));
             return;
         }
-        let has_template = self
-            .folded
-            .read(|opt| opt.as_ref().map(|folded| folded.state().has_template()))
-            .unwrap_or(false);
+        let (completed, has_template) = self.folded.read(|held| {
+            let state = held.as_ref().map(Folded::state);
+            (
+                state.and_then(|s| before(&s.completed)),
+                state.is_some_and(PiFold::has_template),
+            )
+        });
         if !has_template {
             let pinned = (*self.pinned_template.get()).clone().unwrap_or_default();
             let _ = self
@@ -1657,27 +1674,41 @@ impl Inner {
             .await;
     }
 
-    async fn refold_for_turn(&self, request_id: Option<&str>) -> Result<(bool, Option<String>)> {
+    async fn refresh_history(&self) -> Result<()> {
         let Some(log) = &self.config.fact_log else {
-            return Ok((false, None));
+            return Ok(());
         };
         let folded = fold_facts::<PiFold>(log.as_ref())
             .await
             .map_err(|error| agent_error(error.into()))?;
+        self.messages.set(folded.state().messages.clone());
+        self.pinned_template.set(folded.state().template.clone());
+        self.folded.set(Some(folded));
+        Ok(())
+    }
+
+    async fn refold_for_turn(&self, request_id: Option<&str>) -> Result<(bool, Option<String>)> {
+        self.refresh_history().await?;
+        let held = self.folded.get();
+        let Some(folded) = held.as_ref() else {
+            return Ok((false, None));
+        };
         let state = folded.state();
         let resuming = request_id.is_some() && state.active_turn.as_deref() == request_id;
         let pending = state.pending_tool_calls();
-        let tail = if resuming && pending.is_empty() {
-            state.completed_tail_text()
-        } else {
-            None
-        };
+        if pending.is_empty() {
+            return Ok((
+                resuming,
+                if resuming {
+                    state.completed_tail_text()
+                } else {
+                    None
+                },
+            ));
+        }
         let mut messages = state.messages.clone();
         let intended = state.intended_calls.clone();
-        self.folded.set(Some(folded));
-        if !messages.is_empty() {
-            self.messages.set(messages.clone());
-        }
+        drop(held);
         for call in pending {
             let reason = if intended.contains(&call.id) {
                 "Interrupted after dispatch intent. The outcome is unknown. Check effects before retrying."
@@ -1687,7 +1718,7 @@ impl Inner {
             self.close_unfinished_calls(&mut messages, std::slice::from_ref(&call), true, reason)
                 .await?;
         }
-        Ok((resuming, tail))
+        Ok((resuming, None))
     }
 
     async fn close_unfinished_calls(
@@ -2408,6 +2439,7 @@ impl Inner {
                     break;
                 }
             }
+            self.acknowledge_input().await?;
             self.persist_checkpoint().await?;
 
             if cancelled_at.is_none() {
@@ -2455,12 +2487,13 @@ impl Inner {
             )))
             .await?;
         }
-        if outcome.is_ok() {
-            self.completed
-                .set(Some(ForkBoundary::Prefix(messages.len())));
-        }
+        let completed =
+            (outcome.is_ok() && self.config.fact_log.is_none()).then_some(messages.len());
         self.messages.set(messages);
-        self.persist_checkpoint().await?;
+        self.persist_checkpoint_with(completed).await?;
+        if let Some(len) = completed {
+            self.local_completed.set(Some(ForkBoundary::Prefix(len)));
+        }
 
         let elapsed_ns =
             u64::try_from(nanocode_platform::elapsed(started).as_nanos()).unwrap_or(u64::MAX);
@@ -2758,6 +2791,7 @@ impl LifecycleBackend for Driver {
     fn compact(&self) -> BackendFuture<Result<()>> {
         let inner = Arc::clone(&self.inner);
         Box::pin(async move {
+            inner.refresh_history().await?;
             let (events, _) = AgentEventPublisher::channel(inner.config.session_id.clone());
             let mut msgs = (*inner.messages.get()).clone();
             inner.compact_messages(&mut msgs, &events).await?;
@@ -2809,8 +2843,8 @@ impl LifecycleBackend for Driver {
     }
 
     fn checkpoint(&self) -> BackendFuture<Result<SessionCheckpoint>> {
-        let cp = self.inner.checkpoint();
-        Box::pin(async move { Ok(cp) })
+        let inner = Arc::clone(&self.inner);
+        Box::pin(async move { Ok(inner.checkpoint_with(inner.checkpoint_payload().await?)) })
     }
 
     fn spawn(&self, options: SpawnOptions) -> BackendFuture<Result<(Agent, AgentEvents)>> {

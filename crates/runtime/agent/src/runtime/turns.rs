@@ -1,14 +1,15 @@
 use std::fmt;
 
+use nanocode_agent_core::backend::{DurableTurns, TurnEnding};
+
 use super::{AgentRuntime, catalog_error};
 use crate::{
     Agent, ExecutionPolicyDisposition, HarnessFamily, NanocodeError, PromptRequest,
-    durability::{StoreError, TurnStatus},
+    durability::{StoreError, TurnStatus, facts::COMPLETION_REQUEST_PREFIX},
     input::Prompt,
     session_log::{TurnRecord, TurnState},
     turn_log::TurnLog,
 };
-use crate::durability::facts::COMPLETION_REQUEST_PREFIX;
 
 fn gate_error(error: StoreError) -> NanocodeError {
     NanocodeError::Backend {
@@ -193,6 +194,28 @@ impl AgentRuntime {
             return Ok(None);
         }
         gated.turns(session_id).await.map(Some)
+    }
+
+    pub async fn prepare_serial_turn(
+        &self,
+        agent: &Agent,
+        request_id: &str,
+    ) -> Result<(), NanocodeError> {
+        let Some(turns) = self.gate_turns(agent.session_id()).await? else {
+            return Ok(());
+        };
+        agent.leave_interrupted_turns_to_host();
+        if turns.log().facts().rejected_input().is_some() {
+            agent.reopen().await?;
+        }
+        for (id, _) in turns.interrupted().await.map_err(gate_error)? {
+            if id != request_id {
+                turns
+                    .end(id, TurnEnding::Failed("turn was interrupted".into()))
+                    .await?;
+            }
+        }
+        Ok(())
     }
 
     async fn gate_pending(&self, session_id: &str) -> Result<Vec<TurnRecord>, NanocodeError> {

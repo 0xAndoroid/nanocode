@@ -185,11 +185,12 @@ class Session(unittest.TestCase):
                     self.reply(conn, responses())
                 self.terminal()
 
-    def assert_python_output(self):
+    def assert_python_output(self, expected="910939"):
         outputs = [item for item in self.body["input"] if item.get("type") == "function_call_output"]
         self.assertEqual(len(outputs), 1, outputs)
         self.assertEqual(outputs[0]["call_id"], "py1")
-        self.assertIn("910939", str(outputs[0]["output"]))
+        self.assertIn(expected, str(outputs[0]["output"]))
+        self.assertNotIn("outcome unknown", str(outputs[0]["output"]))
 
     def test_pi_python_reopen(self):
         with self.rpc(OPENAI_API_KEY="fixture"):
@@ -297,6 +298,135 @@ class Session(unittest.TestCase):
         return [(item["role"], part["text"]) for item in self.body["input"]
                 if item.get("role") in ("user", "assistant") for part in item["content"]]
 
+    @contextlib.contextmanager
+    def fail_writes(self):
+        with contextlib.closing(sqlite3.connect(self.home / "gates.sqlite")) as db:
+            db.execute("CREATE TRIGGER fail_write BEFORE INSERT ON mws_gate "
+                       "BEGIN SELECT RAISE(FAIL,'test write failure'); END")
+            try:
+                yield
+            finally:
+                db.execute("DROP TRIGGER fail_write")
+
+    def providers(self):
+        return [
+            ("pi", dict(OPENAI_API_KEY="fixture")),
+            ("claude", dict(NANOCODE_ANTHROPIC_BASE_URL=self.url, NANOCODE_ANTHROPIC_API_KEY="fixture")),
+            ("codex", dict(NANOCODE_OPENAI_BASE_URL=self.url, NANOCODE_OPENAI_API_KEY="fixture")),
+        ]
+
+    def test_failed_final_write(self):
+        for harness, env in self.providers():
+            with self.subTest(harness=harness):
+                answer = message("done") if harness == "claude" else responses()
+                with self.rpc(**env):
+                    session = self.open(harness)
+                    self.start()
+                    held = self.request()
+                    with self.fail_writes():
+                        self.reply(held, answer)
+                        failure = self.terminal("run.failed")
+                        self.assertIn("commit", failure["error"])
+                        self.expected_exits = [1]
+                        self.assertIn("commit", self.call("session.close", False))
+                        self.assertFalse(any(e.get("type") == "run.completed" for e in self.events))
+                with self.rpc(**env):
+                    self.open(harness, resume_session_id=session)
+                    self.start("new prompt")
+                    self.reply(self.request(), answer)
+                    history = self.body["messages" if harness == "claude" else "input"]
+                    self.assertIn("new prompt", str(history[-1]["content"]))
+                    self.assertFalse(any(item.get("role") == "assistant" for item in history))
+                    self.terminal()
+
+    def test_live_retry_after_failed_final_write(self):
+        for harness, env in self.providers():
+            with self.subTest(harness=harness):
+                answer = message("done") if harness == "claude" else responses()
+                with self.rpc(**env):
+                    session = self.open(harness)
+                    self.start()
+                    turn = self.request_id
+                    held = self.request()
+                    with self.fail_writes():
+                        self.reply(held, answer)
+                        self.terminal("run.failed")
+                    self.call("turn.start", prompt="first", rpc_id=turn)
+                    self.reply(self.request(), answer)
+                    history = self.body["messages" if harness == "claude" else "input"]
+                    self.assertFalse(any(item.get("role") == "assistant" for item in history))
+                    self.terminal()
+                with self.rpc(**env):
+                    self.open(harness, resume_session_id=session)
+                    self.start("check retry")
+                    self.reply(self.request(), answer)
+                    history = self.body["messages" if harness == "claude" else "input"]
+                    self.assertEqual(sum(item.get("role") == "assistant" for item in history), 1)
+                    self.terminal()
+
+    def test_pi_fork_after_failed_final_write(self):
+        with self.rpc(OPENAI_API_KEY="fixture"):
+            session = self.open()
+            self.start("keep")
+            self.reply(self.request(), responses())
+            self.terminal()
+            self.start("uncommitted")
+            held = self.request()
+            with self.fail_writes():
+                self.reply(held, responses())
+                self.terminal("run.failed")
+            live = self.call("session.fork")["session_id"]
+            self.call("session.close")
+        with self.rpc(OPENAI_API_KEY="fixture"):
+            self.open(resume_session_id=session)
+            reopened = self.call("session.fork")["session_id"]
+        for fork in [live, reopened]:
+            with self.rpc(OPENAI_API_KEY="fixture"):
+                self.open(resume_session_id=fork)
+                self.start("fork check")
+                self.reply(self.request(), responses())
+                self.assertEqual(self.pi_history(), [
+                    ("user", "keep"), ("assistant", "done"), ("user", "fork check")])
+                self.terminal()
+
+    def reject_steer(self, held):
+        self.call("turn.steer", steer_id="uncommitted", text="color was rejected")
+        with self.fail_writes():
+            self.reply(held, responses())
+            self.terminal("run.failed")
+            self.assertEqual([e["payload"] for e in self.events if e.get("type") == "steer.consumed"],
+                             [dict(steer_id="uncommitted", recorded=False)])
+            self.assertFalse(any(e.get("type") == "run.steered" for e in self.events))
+
+    def test_pi_tool_result_survives_failed_steer(self):
+        for follow_up in ["retry", "independent", "eof"]:
+            with self.subTest(follow_up=follow_up):
+                with self.rpc(OPENAI_API_KEY="fixture"):
+                    session = self.open()
+                    self.start()
+                    turn = self.request_id
+                    self.reply(self.request(), responses("print(928*23)"))
+                    held = self.request()
+                    self.assert_python_output("21344")
+                    self.reject_steer(held)
+                    if follow_up != "eof":
+                        if follow_up == "retry":
+                            self.call("turn.start", prompt="first", rpc_id=turn)
+                        else:
+                            self.start("independent")
+                        self.reply(self.request(), responses())
+                        self.assert_python_output("21344")
+                        self.assertNotIn("color was rejected", str(self.body["input"]))
+                        self.terminal()
+                with self.rpc(OPENAI_API_KEY="fixture"):
+                    self.open(resume_session_id=session)
+                    self.start("after reopen")
+                    self.reply(self.request(), responses())
+                    self.assert_python_output("21344")
+                    self.assertNotIn("color was rejected", str(self.body["input"]))
+                    self.terminal()
+                    self.call("session.close", retire_pyrepl=True)
+
     def test_pi_failed_steer_write(self):
         for follow_up in ["independent", "retry", "eof"]:
             with self.subTest(follow_up=follow_up):
@@ -304,17 +434,7 @@ class Session(unittest.TestCase):
                     session = self.open()
                     self.start()
                     turn = self.request_id
-                    held = self.request()
-                    self.call("turn.steer", steer_id="uncommitted", text="color was rejected")
-                    with contextlib.closing(sqlite3.connect(self.home / "gates.sqlite")) as db:
-                        db.execute("CREATE TRIGGER fail_write BEFORE INSERT ON mws_gate "
-                                   "BEGIN SELECT RAISE(FAIL, 'test write failure'); END")
-                        self.reply(held, responses())
-                        self.terminal("run.failed")
-                        self.assertEqual([e["payload"] for e in self.events if e.get("type") == "steer.consumed"],
-                                         [dict(steer_id="uncommitted", recorded=False)])
-                        self.assertFalse(any(e.get("type") == "run.steered" for e in self.events))
-                        db.execute("DROP TRIGGER fail_write")
+                    self.reject_steer(self.request())
                     history = []
                     if follow_up != "eof":
                         if follow_up == "retry":
@@ -389,11 +509,7 @@ class Session(unittest.TestCase):
 
     def test_http_diagnostics_redact_pass_env(self):
         color = "violet-indigo"
-        for harness, env in [
-            ("pi", dict(OPENAI_API_KEY="fixture")),
-            ("claude", dict(NANOCODE_ANTHROPIC_BASE_URL=self.url, NANOCODE_ANTHROPIC_API_KEY="fixture")),
-            ("codex", dict(NANOCODE_OPENAI_BASE_URL=self.url, NANOCODE_OPENAI_API_KEY="fixture")),
-        ]:
+        for harness, env in self.providers():
             with self.subTest(harness=harness), self.rpc(
                     "--pass-env", "COLOR", "--pass-env", "IDENT", COLOR=color, IDENT="turquoise", **env):
                 self.open(harness)

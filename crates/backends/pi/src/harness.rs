@@ -59,12 +59,7 @@ impl AgentFactory for PiFactory {
     }
 
     fn fork(&self, parent: AgentHandle, request: ForkRequest) -> BackendFuture<AgentResult> {
-        let snapshot = self
-            .owner
-            .get()
-            .and_then(std::sync::Weak::upgrade)
-            .ok_or(NanocodeError::AgentStopped)
-            .and_then(|inner| inner.fork_point());
+        let owner = self.owner.get().and_then(std::sync::Weak::upgrade);
         let harness = self.harness.clone();
         let settings = self.settings.clone();
         let services = Arc::clone(&self.services);
@@ -77,7 +72,10 @@ impl AgentFactory for PiFactory {
                     capability: "fork_at",
                 });
             }
-            let snapshot = snapshot?;
+            let snapshot = owner
+                .ok_or(NanocodeError::AgentStopped)?
+                .fork_point()
+                .await?;
             let session_id = request.requested_session_id().map_or_else(
                 || format!("pi-{}", nanocode_platform::uuid_v7()),
                 str::to_owned,
@@ -691,14 +689,9 @@ impl RuntimeBackend for PiHarness {
                 } else {
                     (0, 0)
                 };
-            let initial_completed = initial_fold
-                .as_ref()
-                .and_then(|fold| fold.state().completed.clone())
-                .or_else(|| {
-                    checkpoint_payload
-                        .as_ref()
-                        .and_then(|payload| payload.completed.clone())
-                });
+            let initial_completed = checkpoint_payload
+                .filter(|_| fact_log.is_none())
+                .and_then(|payload| payload.completed);
             let driver = Driver::new(DriverConfig {
                 initial_completed,
                 session_id,

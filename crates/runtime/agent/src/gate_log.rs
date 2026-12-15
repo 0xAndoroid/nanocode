@@ -659,7 +659,7 @@ impl GateLog {
         {
             let fields = Map::from_iter([(
                 "error".to_owned(),
-                Json::String("input was not committed".into()),
+                Json::String("turn was not committed".into()),
             )]);
             TurnLog::finish(self, &previous, TurnState::Failed, &fields)
                 .await
@@ -2785,6 +2785,7 @@ impl DurableTurns for GateTurns {
             };
             TurnLog::finish(&*log, &request_id, state, &fields)
                 .await
+                .inspect_err(|_| log.facts.note_rejected(request_id))
                 .map(drop)
                 .map_err(turn_error)
         })
