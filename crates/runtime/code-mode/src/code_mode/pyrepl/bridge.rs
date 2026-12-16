@@ -213,7 +213,7 @@ pub(super) struct InFlightOutcome {
     pub(super) stream: UnixStream,
     pub(super) response_line: Vec<u8>,
     pub(super) call: NestedToolCall,
-    pub(super) images: Vec<ToolOutputContent>,
+    pub(super) attachments: Vec<ToolOutputContent>,
 }
 
 pub(super) async fn handle_bridge_connection(
@@ -314,7 +314,14 @@ pub(super) async fn handle_bridge_connection(
             u64::try_from(nanocode_platform::elapsed(call_started).as_nanos()).unwrap_or(u64::MAX);
 
         let mut structured = output.take_structured_result();
-        let (text_output, images) = extract_body_text_and_images(&output.output);
+        let forward_files = matches!(output.output, ToolOutputBody::Content(_))
+            && output
+                .metadata
+                .as_deref()
+                .and_then(|raw| serde_json::from_str::<Value>(raw.get()).ok())
+                .is_some_and(|meta| meta["forward_file_attachments"] == true);
+        let (text_output, attachments) =
+            extract_body_text_and_attachments(&output.output, forward_files);
         let reply = if output.success {
             json!({
                 "ok": true,
@@ -338,9 +345,11 @@ pub(super) async fn handle_bridge_connection(
             name: canonical_name,
             input: arguments,
             structured_result: structured,
-            output: output
-                .event_text
-                .map_or(output.output, ToolOutputBody::Text),
+            output: match output.event_text {
+                Some(text) => ToolOutputBody::Text(text),
+                None if forward_files => ToolOutputBody::Text(text_output),
+                None => output.output,
+            },
             metadata: output.metadata,
             success: output.success,
             started_after_ns,
@@ -352,30 +361,36 @@ pub(super) async fn handle_bridge_connection(
             stream,
             response_line: format!("{reply}\n").into_bytes(),
             call: nested_call,
-            images,
+            attachments,
         }
     };
 
     Some(Box::pin(fut))
 }
 
-fn extract_body_text_and_images(body: &ToolOutputBody) -> (String, Vec<ToolOutputContent>) {
+fn extract_body_text_and_attachments(
+    body: &ToolOutputBody,
+    forward_files: bool,
+) -> (String, Vec<ToolOutputContent>) {
     match body {
         ToolOutputBody::Text(text) => (text.clone(), Vec::new()),
         ToolOutputBody::Content(items) => {
             let mut texts = Vec::new();
-            let mut images = Vec::new();
+            let mut attachments = Vec::new();
             for item in items {
                 match item {
                     ToolOutputContent::InputText { text } => texts.push(text.as_str()),
                     ToolOutputContent::InputImage { .. }
-                    | ToolOutputContent::InputImageFile { .. } => images.push(item.clone()),
-                    ToolOutputContent::InputAudio { .. }
-                    | ToolOutputContent::InputFile { .. }
+                    | ToolOutputContent::InputImageFile { .. } => attachments.push(item.clone()),
+                    ToolOutputContent::InputFile { .. } if forward_files => {
+                        attachments.push(item.clone());
+                    }
+                    ToolOutputContent::InputFile { .. }
+                    | ToolOutputContent::InputAudio { .. }
                     | ToolOutputContent::EncryptedContent { .. } => {}
                 }
             }
-            (texts.join("\n"), images)
+            (texts.join("\n"), attachments)
         }
     }
 }

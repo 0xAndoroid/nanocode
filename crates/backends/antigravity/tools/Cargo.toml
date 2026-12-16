@@ -11,9 +11,12 @@ publish.workspace = true
 description = "Antigravity engine tools: read_file, write_file, edit_file, run_command, manage_task, schedule and ask_question with agy's schemas and output formats"
 
 [dependencies]
+nanocode-image.workspace = true
 nanocode-platform.workspace = true
 nanocode-process-contracts.workspace = true
 nanocode-sync.workspace = true
+nanocode-sys.workspace = true
+nanocode-types-core.workspace = true
 serde_json.workspace = true
 
 [target.'cfg(not(target_family = "wasm"))'.dependencies]

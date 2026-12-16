@@ -353,10 +353,13 @@ dependencies = [
 name = "nanocode-backend-antigravity-tools"
 version = "1.0.0"
 dependencies = [
+ "nanocode-image",
  "nanocode-platform",
  "nanocode-process",
  "nanocode-process-contracts",
  "nanocode-sync",
+ "nanocode-sys",
+ "nanocode-types-core",
  "serde_json",
 ]
 

@@ -329,7 +329,7 @@ mod native {
                 settings.nested_call_limit.or(*self.nested_limit.get()),
                 settings.cell_guard.or(*self.guard.get()),
             );
-            let mut collected_images: Vec<ToolOutputContent> = Vec::new();
+            let mut collected_attachments: Vec<ToolOutputContent> = Vec::new();
             let mut in_flight: FuturesUnordered<
                 nanocode_sync::future::BoxFuture<'static, InFlightOutcome>,
             > = FuturesUnordered::new();
@@ -372,7 +372,7 @@ mod native {
                             observer.update(CodeModeUpdate::NestedCallCompleted(&outcome.call));
                             policy.completed(&outcome.call);
                             completed_calls.push(outcome.call);
-                            collected_images.extend(outcome.images);
+                            collected_attachments.extend(outcome.attachments);
                             let mut stream = outcome.stream;
                             let _ = stream.write_all(&outcome.response_line).await;
                             let _ = stream.shutdown().await;
@@ -471,12 +471,12 @@ mod native {
                 text = format!("[Python session restarted]\n{text}");
             }
 
-            let output = if collected_images.is_empty() {
+            let output = if collected_attachments.is_empty() {
                 ToolOutputBody::Text(text)
             } else {
-                let mut content = Vec::with_capacity(collected_images.len() + 1);
+                let mut content = Vec::with_capacity(collected_attachments.len() + 1);
                 content.push(ToolOutputContent::InputText { text });
-                content.extend(collected_images);
+                content.extend(collected_attachments);
                 ToolOutputBody::Content(content)
             };
 

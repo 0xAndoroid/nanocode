@@ -1,13 +1,16 @@
-use crate::files;
 use crate::format::{
     Preview, TRUNCATE_LIMIT, duration_label, go_json, system_message, timestamp, with_header,
 };
 use crate::schedule::Cron;
+use crate::{Execution, files};
 use nanocode_process_contracts::{
     ExecCommand, ExecCommandResult, FileHost, OutputUnit, SessionEnvironment, ShellExecutor,
     WriteStdin,
 };
 use nanocode_sync::{Atom, Notify};
+use nanocode_sys::base64::STANDARD;
+use nanocode_types_core::ImageDetail;
+use nanocode_types_core::tools::{ToolOutput, ToolOutputBody, ToolOutputContent};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::future::Future;
@@ -30,6 +33,34 @@ pub enum Outcome {
     Output(String),
     Background(String),
     Error(String),
+}
+
+const MEDIA_REQUIRES_CONTENT: &str = "media reads require Engine::run_with_content";
+
+fn media_output(created: SystemTime, mime: &str, bytes: &[u8]) -> ToolOutput {
+    let text = with_header(
+        created,
+        now(),
+        &format!("Read {mime} ({} bytes)", bytes.len()),
+    );
+    let mut url = format!("data:{mime};base64,");
+    STANDARD.encode_string(bytes, &mut url);
+    let attachment = if mime.starts_with("image/") {
+        ToolOutputContent::InputImage {
+            image_url: url,
+            detail: ImageDetail::Original,
+        }
+    } else {
+        ToolOutputContent::InputFile { file_data: url }
+    };
+    let mut output = ToolOutput::content(vec![
+        ToolOutputContent::InputText { text: text.clone() },
+        attachment,
+    ])
+    .with_structured_result(Value::String(text.clone()))
+    .with_metadata(json!({"forward_file_attachments": true}));
+    output.event_text = Some(text);
+    output
 }
 
 #[derive(Clone, Debug)]
@@ -406,7 +437,10 @@ impl Engine {
 
     pub async fn call(&self, conversation: &str, name: &str, args: &Value) -> Outcome {
         let session = self.session(conversation);
-        self.outcome(&session, None, name, args, next_step()).await
+        match self.outcome(&session, None, name, args, next_step()).await {
+            Execution::Text(outcome) => outcome,
+            Execution::Media { .. } => Outcome::Error(MEDIA_REQUIRES_CONTENT.to_owned()),
+        }
     }
 
     pub async fn run(
@@ -426,6 +460,19 @@ impl Engine {
         name: &str,
         args: &Value,
     ) -> Result<(String, Option<String>), String> {
+        let output = self.run_with_content(environment, name, args).await?;
+        match output.output {
+            ToolOutputBody::Text(text) => Ok((text, output.event_text)),
+            ToolOutputBody::Content(_) => Err(MEDIA_REQUIRES_CONTENT.to_owned()),
+        }
+    }
+
+    pub async fn run_with_content(
+        &self,
+        environment: &SessionEnvironment,
+        name: &str,
+        args: &Value,
+    ) -> Result<ToolOutput, String> {
         let session = self.session(environment.session_id());
         let step = next_step();
         let created = now();
@@ -433,12 +480,16 @@ impl Engine {
             .outcome(&session, Some(environment), name, args, step)
             .await
         {
-            Outcome::Output(body) => {
+            Execution::Media { mime, bytes } => Ok(media_output(created, mime, &bytes)),
+            Execution::Text(Outcome::Output(body)) => {
                 let full = with_header(created, now(), &body);
-                Ok(self.finish_output(&session, name, step, full).await)
+                let (text, full) = self.finish_output(&session, name, step, full).await;
+                let mut output = ToolOutput::text(text);
+                output.event_text = full;
+                Ok(output)
             }
-            Outcome::Background(text) => Ok((text, None)),
-            Outcome::Error(error) => Err(error),
+            Execution::Text(Outcome::Background(text)) => Ok(ToolOutput::text(text)),
+            Execution::Text(Outcome::Error(error)) => Err(error),
         }
     }
 
@@ -473,14 +524,21 @@ impl Engine {
         name: &str,
         args: &Value,
         step: u128,
-    ) -> Outcome {
+    ) -> Execution {
         if let Some(declaration) = crate::declaration(name)
             && let Err(error) = crate::validate::validate(declaration, args)
         {
-            return Outcome::Error(format!("Encountered error in tool validation: {error}"));
+            return Execution::Text(Outcome::Error(format!(
+                "Encountered error in tool validation: {error}"
+            )));
         }
-        let result = match name {
-            "read_file" => files::read_file(
+        let failed = |error| {
+            Execution::Text(Outcome::Error(format!(
+                "Encountered error in tool execution: {error}"
+            )))
+        };
+        if name == "read_file" {
+            return files::read_file(
                 self.inner.files.as_ref(),
                 text(args, "Path").unwrap_or_default(),
                 integer(args, "StartLine"),
@@ -488,7 +546,9 @@ impl Engine {
                 integer(args, "ByteOffset"),
             )
             .await
-            .map(Outcome::Output),
+            .unwrap_or_else(failed);
+        }
+        let result = match name {
             "write_file" => files::write_file(
                 self.inner.files.as_ref(),
                 text(args, "Path").unwrap_or_default(),
@@ -513,9 +573,7 @@ impl Engine {
             "ask_question" => Ok(Outcome::Output(ask_question(args))),
             _ => Err(format!("unknown tool {name:?}")),
         };
-        result.unwrap_or_else(|error| {
-            Outcome::Error(format!("Encountered error in tool execution: {error}"))
-        })
+        result.map_or_else(failed, Execution::Text)
     }
 
     async fn search_web(&self, args: &Value) -> Result<Outcome, String> {
