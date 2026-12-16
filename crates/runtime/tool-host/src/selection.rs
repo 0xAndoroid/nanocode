@@ -474,10 +474,10 @@ impl Tools {
     }
 
     #[must_use]
-    pub fn replacement_hand(&self) -> Option<nanocode_code_mode::remote::HandDescription> {
+    pub fn replacement_workspace(&self) -> Option<(String, Option<String>)> {
         #[cfg(not(target_family = "wasm"))]
         if let Some(pool) = &self.runner_pool {
-            return pool.code_mode_executors()?.required_hand();
+            return pool.code_mode_executors()?.required_workspace();
         }
         None
     }

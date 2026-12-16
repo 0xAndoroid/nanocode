@@ -186,7 +186,8 @@ struct State {
 
 struct Replacement {
     name: Arc<str>,
-    hand: HandDescription,
+    workspace: String,
+    platform: Option<String>,
 }
 
 #[derive(Clone)]
@@ -1115,48 +1116,49 @@ impl CodeModeExecutors {
         self.state.read(|state| state.default_name().cloned())
     }
 
-    pub fn require_replacement(&self, name: &str) -> Result<HandDescription, CodeModeHostError> {
-        let host = self.connected(name)?;
+    pub async fn require_replacement(&self) -> Result<HandDescription, CodeModeHostError> {
+        let (name, host) = self
+            .replacement()
+            .await
+            .ok_or_else(|| CodeModeHostError::unsent("no replacement hand connected"))?;
         let hand = host
             .describe()
             .filter(|hand| !hand.tools_only)
             .ok_or_else(|| CodeModeHostError::unsent("replacement hand must run Code Mode"))?;
-        if hand
+        let workspace = hand
             .workspace
-            .as_deref()
-            .is_none_or(|path| path.trim().is_empty())
-        {
-            return Err(CodeModeHostError::unsent(
-                "replacement hand must advertise its workspace",
-            ));
-        }
+            .as_ref()
+            .filter(|path| !path.trim().is_empty())
+            .ok_or_else(|| {
+                CodeModeHostError::unsent("replacement hand must advertise its workspace")
+            })?;
         let binding = Arc::new(Replacement {
-            name: Arc::from(name),
-            hand: hand.clone(),
+            name: Arc::clone(&name),
+            workspace: workspace.clone(),
+            platform: hand
+                .environment
+                .as_ref()
+                .and_then(|facts| facts.platform.clone()),
         });
         self.state
             .try_update(|state| {
-                if !state
-                    .default_name()
-                    .is_some_and(|current| current.as_ref() == name)
-                    || !state
-                        .executors
-                        .get(name)
-                        .is_some_and(|current| Arc::ptr_eq(current, &host))
-                {
+                let current = state.executors.get(&name)?;
+                if state.default_name() != Some(&name) || !Arc::ptr_eq(current, &host) {
                     return None;
                 }
                 state.required = Some(Arc::clone(&binding));
                 Some(())
             })
-            .ok_or_else(|| disconnected(name))?;
+            .ok_or_else(|| disconnected(&name))?;
         Ok(hand)
     }
 
     #[must_use]
-    pub fn required_hand(&self) -> Option<HandDescription> {
-        self.state
-            .read(|state| state.required.as_ref().map(|binding| binding.hand.clone()))
+    pub fn required_workspace(&self) -> Option<(String, Option<String>)> {
+        self.state.read(|state| {
+            let binding = state.required.as_ref()?;
+            Some((binding.workspace.clone(), binding.platform.clone()))
+        })
     }
 
     pub fn clear_selections(&self, name: &str) {

@@ -27,8 +27,8 @@ const RETRY_DELAY: Duration = Duration::from_millis(200);
 async fn command_web(
     workspace: &std::path::Path,
     commands: &SearchCommands,
+    settings: &nanocode_home::SessionSettings,
 ) -> Option<Result<String, String>> {
-    let settings = nanocode_home::session_settings();
     let mut calls = Vec::new();
     if let (Some(argv), Some(queries)) = (&settings.web_search_command, &commands.search_query) {
         calls.extend(queries.iter().map(|query| nanocode_process::WebCommand {
@@ -63,20 +63,26 @@ impl nanocode_tool_host::FunctionHandler for CommandWeb {
             let settings = nanocode_home::session_settings();
             let fields = input.as_object().ok_or("expected hand web operations")?;
             for (field, value) in fields {
-                let command = match field.as_str() {
-                    "search_query" => &settings.web_search_command,
-                    "open" => &settings.web_fetch_command,
-                    "response_length" => continue,
+                let (command, argument) = match field.as_str() {
+                    "search_query" => (&settings.web_search_command, "q"),
+                    "open" => (&settings.web_fetch_command, "ref_id"),
                     _ => return Err(format!("unsupported hand web operation: {field}")),
                 };
-                if value.as_array().is_some_and(|items| !items.is_empty())
-                    && command.as_ref().is_none_or(Vec::is_empty)
+                if let Some(items) = value.as_array()
+                    && !items.is_empty()
+                    && (command.as_ref().is_none_or(Vec::is_empty)
+                        || items.iter().any(|item| {
+                            item.as_object().is_some_and(|args| {
+                                args.iter()
+                                    .any(|(key, arg)| key != argument && !arg.is_null())
+                            })
+                        }))
                 {
                     return Err(format!("unsupported hand web operation: {field}"));
                 }
             }
             let commands = serde_json::from_value(input).map_err(|issue| issue.to_string())?;
-            command_web(&self.0, &commands)
+            command_web(&self.0, &commands, &settings)
                 .await
                 .ok_or("unsupported hand web operation")?
                 .map(serde_json::Value::String)
@@ -136,7 +142,9 @@ impl WebSearchHandler {
         let workspace = context
             .directory()
             .unwrap_or_else(|| std::path::Path::new("."));
-        if let Some(result) = command_web(workspace, &commands).await {
+        if let Some(result) =
+            command_web(workspace, &commands, &nanocode_home::session_settings()).await
+        {
             return match result {
                 Ok(text) => ToolOutput::text(text),
                 Err(error) => ToolOutput::error(error),

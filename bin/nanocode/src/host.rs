@@ -1359,12 +1359,10 @@ impl Host {
 
     async fn replacement_hand(&self) -> Result<()> {
         let pool = self.runtime.runner_pool();
-        let replacement = pool.replacement_hand().await;
         if self.config.replace {
-            let (name, _) = replacement.ok_or("no replacement hand connected")?;
-            let hand = pool.code_mode_executors().require_replacement(&name)?;
+            let hand = pool.code_mode_executors().require_replacement().await?;
             self.hand.set(Some(hand));
-        } else if let Some((_, description)) = replacement {
+        } else if let Some((_, description)) = pool.replacement_hand().await {
             self.hand
                 .set(description.filter(|description| !description.tools_only));
         }

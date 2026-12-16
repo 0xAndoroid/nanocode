@@ -556,21 +556,22 @@ impl AntigravityHarness {
             .for_backend(handle.session_id(), FAMILY);
         let runtime = ToolRuntime::new_with_tools(workspace.to_path_buf(), Vec::new(), &selected);
         let nano = NanoTools::new(runtime, &selected, &session, profile.claude_read_file);
-        let hand = selected.replacement_hand();
+        let hand = selected.replacement_workspace();
         let skills = if hand.is_some() {
             Vec::new()
         } else {
             skills(&workspace)
         };
         let mut system = crate::prompts::system(&crate::prompts::Environment {
-            os: hand
-                .as_ref()
-                .and_then(|hand| hand.environment.as_ref()?.platform.as_deref())
-                .unwrap_or(OS),
+            os: hand.as_ref().map_or(OS, |(_, platform)| {
+                platform
+                    .as_deref()
+                    .filter(|os| !os.is_empty())
+                    .unwrap_or("unknown")
+            }),
             workspace: hand
                 .as_ref()
-                .and_then(|hand| hand.workspace.as_deref())
-                .map_or(&*workspace, Path::new),
+                .map_or(workspace.as_ref(), |(path, _)| Path::new(path)),
             skills: &skills,
         });
         #[cfg(not(target_family = "wasm"))]
