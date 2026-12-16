@@ -258,6 +258,9 @@ fn hand_tools(directory: &Path, configured: bool) -> Result<nanocode::Tools> {
         )),
     )?;
     let mut tools = tools.add_shared_tools(agy.registered_tools().cloned())?;
+    for policy in agy.code_mode_policies() {
+        tools = tools.with_code_mode_policy(policy);
+    }
     let settings = nanocode_home::session_settings();
     if [&settings.web_search_command, &settings.web_fetch_command]
         .into_iter()
