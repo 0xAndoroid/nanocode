@@ -4,6 +4,7 @@ import http.client
 import json
 import os
 from pathlib import Path
+import re
 import select
 import socket
 import sqlite3
@@ -23,22 +24,29 @@ def sse(*events):
     return "".join(f"event: {event['type']}\ndata: {json.dumps(event)}\n\n" for event in events)
 
 
-def responses(code=None, *, text="done"):
-    item = (dict(type="function_call", name="python", call_id="py1",
-                 arguments=json.dumps({"code": code})) if code else
+def responses(code=None, *, text="done", tool="python", call_id="py1", **arguments):
+    if code is not None:
+        arguments["code"] = code
+    item = (dict(type="function_call", name=tool, call_id=call_id,
+                 arguments=json.dumps(arguments)) if arguments else
             dict(type="message", role="assistant", content=[dict(type="output_text", text=text)]))
     return sse(dict(type="response.output_item.done", item=item),
                dict(type="response.completed", response=dict(id="r", status="completed", output=[item])))
 
 
-def message(text):
+def message(text, *, bash=None):
+    block = dict(type="text", text="")
+    delta = dict(type="text_delta", text=text)
+    if bash:
+        block = dict(type="tool_use", id="sh1", name="Bash", input={})
+        delta = dict(type="input_json_delta", partial_json=json.dumps(bash))
     return sse(
         dict(type="message_start", message=dict(id="msg", type="message", role="assistant",
              model=MODELS["claude"], content=[], usage=dict(input_tokens=10, output_tokens=0))),
-        dict(type="content_block_start", index=0, content_block=dict(type="text", text="")),
-        dict(type="content_block_delta", index=0, delta=dict(type="text_delta", text=text)),
+        dict(type="content_block_start", index=0, content_block=block),
+        dict(type="content_block_delta", index=0, delta=delta),
         dict(type="content_block_stop", index=0),
-        dict(type="message_delta", delta=dict(stop_reason="end_turn"), usage=dict(output_tokens=2)),
+        dict(type="message_delta", delta=dict(stop_reason="tool_use" if bash else "end_turn"), usage=dict(output_tokens=2)),
         dict(type="message_stop"))
 
 
@@ -198,6 +206,81 @@ class Session(RpcCase):
         self.assertEqual(outputs[0]["call_id"], "py1")
         self.assertIn(expected, str(outputs[0]["output"]))
         self.assertNotIn("outcome unknown", str(outputs[0]["output"]))
+
+    def test_pika_execution_deadline(self):
+        cases = [
+            ("pi", "bash", responses(tool="bash", command="sleep 2")),
+            ("claude", "Bash", message("", bash=dict(command="/bin/sleep 2", timeout=10_000))),
+            ("pi", "python", responses("import time; time.sleep(2)", timeout=10)),
+        ]
+        for harness, tool, call in cases:
+            with self.subTest(tool=tool), self.rpc(PIKA_BASH_TIMEOUT_MS="300", **dict(self.providers())[harness]):
+                self.open(harness)
+                self.start()
+                conn = self.request()
+                start = time.monotonic()
+                self.reply(conn, call)
+                followup = self.request()
+                elapsed = time.monotonic() - start
+                self.reply(followup, message("done") if harness == "claude" else responses())
+                self.terminal()
+                if harness == "claude":
+                    result = self.body["messages"][-1]["content"][0]
+                    self.assertTrue(result["is_error"], result)
+                    output = result["content"]
+                else:
+                    output = next(i["output"] for i in self.body["input"] if i.get("type") == "function_call_output")
+                self.assertIn("timed out", str(output).lower())
+                self.assertGreaterEqual(elapsed, 0.25)
+                self.assertLess(elapsed, 1.5)
+
+    def test_codex_deadline_kills_yielded_process_before_next_poll(self):
+        fifo = self.home / "running"
+        os.mkfifo(fifo)
+        reader = os.open(fifo, os.O_RDONLY | os.O_NONBLOCK)
+        self.addCleanup(os.close, reader)
+        with self.rpc(PIKA_BASH_TIMEOUT_MS="600", **dict(self.providers())["codex"]):
+            self.open("codex")
+            self.start()
+            self.reply(self.request(), responses(tool="exec_command", cmd="exec /bin/sleep 3 > running",
+                                                 shell="/bin/sh", login=False, yield_time_ms=0))
+            poll = self.request()
+            output = next(i["output"] for i in self.body["input"] if i.get("type") == "function_call_output")
+            session = re.search(r"session ID (\d+)", output)
+            self.assertIsNotNone(session, output)
+            self.assertTrue(select.select([reader], [], [], 1.5)[0], "process still holds the pipe")
+            self.assertEqual(os.read(reader, 1), b"")
+            self.reply(poll, responses(tool="write_stdin", call_id="poll", session_id=int(session[1]), chars=""))
+            self.reply(self.request(), responses())
+            result = next(i["output"] for i in self.body["input"]
+                          if i.get("type") == "function_call_output" and i["call_id"] == "poll")
+            self.assertIn("timed out", result)
+            self.terminal()
+
+    def test_log_dump_reads_legacy_gate_log_without_writes(self):
+        for prompt in ["another session", "dump this session"]:
+            with self.rpc(OPENAI_API_KEY="fixture"):
+                session = self.open()
+                self.start(prompt)
+                self.reply(self.request(), responses())
+                self.terminal()
+        path = self.home / "gates.sqlite"
+        with contextlib.closing(sqlite3.connect(path)) as db:
+            db.execute("PRAGMA journal_mode=DELETE")
+            db.execute("ALTER TABLE mws_gate DROP COLUMN root")
+        original = path.read_bytes()
+        (self.home / session).write_text("not a database")
+        for mode, args in [(0o444, []), (0o444, [session]), (0o644, [])]:
+            with self.subTest(mode=mode, args=args):
+                path.chmod(mode)
+                result = subprocess.run([BINARY, "log", "dump", "--home", self.home, "--session", session, *args],
+                                        cwd=self.home, env=self.env, capture_output=True, timeout=10)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual({json.loads(line)["session"] for line in result.stdout.splitlines()}, {session})
+                self.assertIn(b"dump this session", result.stdout)
+                with contextlib.closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
+                    self.assertEqual(db.execute("PRAGMA journal_mode").fetchone(), ("delete",))
+                self.assertEqual(path.read_bytes(), original)
 
     def test_pi_python_reopen(self):
         with self.rpc(OPENAI_API_KEY="fixture"):

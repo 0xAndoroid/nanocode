@@ -55,6 +55,7 @@ pub(super) struct ProcessChild {
 #[derive(Default)]
 pub(super) struct Exit {
     done: AtomicBool,
+    timed_out: AtomicBool,
     ended: nanocode_sync::Notify,
     waiters: std::sync::OnceLock<Arc<nanocode_sync::Notify>>,
 }
@@ -249,6 +250,24 @@ impl ProcessChild {
 
     pub(super) fn exited(&self) -> Arc<Exit> {
         Arc::clone(&self.exited)
+    }
+
+    pub(super) fn enforce_timeout(&self, limit: Duration) {
+        let exited = self.exited();
+        let group = self.process_group.clone();
+        nanocode_platform::spawn(async move {
+            if nanocode_platform::timeout(limit, exited.wait())
+                .await
+                .is_err()
+            {
+                exited.timed_out.store(true, Ordering::Release);
+                group.terminate_and_disarm();
+            }
+        });
+    }
+
+    pub(super) fn timed_out(&self) -> bool {
+        self.exited.timed_out.load(Ordering::Acquire)
     }
 
     pub(super) async fn wait(&mut self) -> io::Result<i32> {

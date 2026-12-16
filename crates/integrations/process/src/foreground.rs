@@ -103,6 +103,8 @@ pub(crate) fn run_bash_with_environment<'call>(
             }
         }
         let cleanup = Cleanup(spawned.process_group);
+        let timeout = nanocode_home::bash_timeout_ms()
+            .map_or(timeout, |ms| timeout.min(Duration::from_millis(ms)));
         let outcome = nanocode_platform::timeout(timeout, async {
             match spawned.output {
                 process::ProcessOutput::Pipes { stdout, stderr } => {

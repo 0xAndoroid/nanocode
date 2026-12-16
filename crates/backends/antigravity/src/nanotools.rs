@@ -147,7 +147,14 @@ fn builtin(
     ))
 }
 
-fn declaration(name: &str, description: &str, schema: Value) -> String {
+fn declaration(name: &str, description: &str, mut schema: Value) -> String {
+    if name == "spawn_agent"
+        && let Some(required) = schema
+            .pointer_mut("/$defs/array/required")
+            .and_then(Value::as_array_mut)
+    {
+        required.retain(|key| key != "items");
+    }
     Json::object([
         ("name", Json::str(name)),
         ("description", Json::str(description)),
@@ -578,6 +585,30 @@ mod python_tool_tests {
         {
             Box::pin(async { Ok(serde_json::Value::String("ok".to_owned())) })
         }
+    }
+
+    #[test]
+    fn spawn_agent_breaks_the_required_array_cycle_only_for_gemini() {
+        let schema = json!({
+            "$defs": {
+                "node": {"anyOf": [{"$ref": "#/$defs/array"}]},
+                "array": {
+                    "properties": {
+                        "kind": {"const": "array"},
+                        "items": {"$ref": "#/$defs/node"}
+                    },
+                    "required": ["kind", "items"]
+                }
+            }
+        });
+        let wire: Value = serde_json::from_str(&declaration("spawn_agent", "", schema.clone()))
+            .expect("Gemini declaration");
+        let array = &wire["parametersJsonSchema"]["$defs"]["array"];
+        assert_eq!(array["required"], json!(["kind"]));
+        assert_eq!(array["properties"]["items"]["$ref"], "#/$defs/node");
+        let other: Value = serde_json::from_str(&declaration("other", "", schema.clone()))
+            .expect("unrelated tool declaration");
+        assert_eq!(other["parametersJsonSchema"], schema);
     }
 
     #[test]

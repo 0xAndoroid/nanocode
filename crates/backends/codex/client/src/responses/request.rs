@@ -1138,7 +1138,7 @@ fn inspect_tool_definitions(tools: &[ToolDefinition], saw_tool: &mut bool, has_e
         match tool {
             ToolDefinition::Function { name, .. } | ToolDefinition::Custom { name, .. } => {
                 *saw_tool = true;
-                if &**name == "exec" {
+                if matches!(&**name, "exec" | "python") {
                     *has_exec = true;
                 }
             }
@@ -1895,7 +1895,21 @@ mod tests {
             direct_mode_tools.clone(),
         )];
 
-        for model in [Model::Sol62, Model::Astra62] {
+        let python = ToolDefinition::function(
+            "python",
+            "run python",
+            serde_json::json!({"type": "object", "properties": {"code": {"type": "string"}}}),
+        );
+        for model in [Model::Luna, Model::Sol62, Model::Astra62] {
+            assert!(!render_parallel_tool_calls(model, vec![python.clone()]));
+            assert!(!render_parallel_tool_calls(
+                model,
+                vec![ToolDefinition::namespace(
+                    DEFAULT_FUNCTION_NAMESPACE,
+                    "",
+                    vec![python.clone()],
+                )]
+            ));
             assert!(!render_parallel_tool_calls(model, code_mode_tools.clone()));
             assert!(!render_parallel_tool_calls(
                 model,
