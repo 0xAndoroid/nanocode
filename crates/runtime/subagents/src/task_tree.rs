@@ -2,6 +2,12 @@ use super::model::AgentId;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::Bound;
 
+pub(super) fn unknown_agent(id: AgentId) -> std::io::Error {
+    std::io::Error::other(format!(
+        "unknown agent_id {id}: no agent in this task tree has that id. Call list_agents with include_completed=true for the ids that exist; do not retry this id."
+    ))
+}
+
 #[derive(Default)]
 pub(super) struct TaskTree {
     next_id: u64,
@@ -94,7 +100,7 @@ impl TaskTree {
 
     pub(super) fn authorize(&self, session_id: &str, id: AgentId) -> std::io::Result<()> {
         if !self.contains(id) {
-            return Err(std::io::Error::other(format!("unknown agent_id {id}")));
+            return Err(unknown_agent(id));
         }
 
         if let Some(caller) = self.agent_for_session(session_id)
@@ -133,7 +139,7 @@ impl TaskTree {
 
     pub(super) fn subtree_postorder(&self, id: AgentId) -> std::io::Result<Vec<AgentId>> {
         if !self.contains(id) {
-            return Err(std::io::Error::other(format!("unknown agent_id {id}")));
+            return Err(unknown_agent(id));
         }
 
         let mut order = Vec::new();

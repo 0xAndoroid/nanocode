@@ -3460,7 +3460,7 @@ impl RegistryState {
         let root_session_id = self.root_session_id(session_id);
         self.scopes
             .get(root_session_id)
-            .ok_or_else(|| std::io::Error::other(format!("unknown agent_id {id}")))?
+            .ok_or_else(|| crate::task_tree::unknown_agent(id))?
             .topology
             .authorize(session_id, id)?;
         Ok(root_session_id.to_owned())
