@@ -43,9 +43,9 @@ nanocode-executor.workspace = true
 nanocode-store-sql = { path = "../integrations/store-sql" }
 
 [target.'cfg(all(unix, not(target_family = "wasm")))'.dev-dependencies]
-nanocode-psh.workspace = true
-nanocode-psh-embedded.workspace = true
-psh.workspace = true
+nanocode-psh = { path = "../integrations/psh" }
+nanocode-psh-embedded = { path = "../integrations/psh-embedded" }
+psh = { package = "nanocode-psh-shell", path = "../patches/psh/crates/psh" }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 nanocode-sys.workspace = true
