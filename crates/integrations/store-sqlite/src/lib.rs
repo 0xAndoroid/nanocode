@@ -24,9 +24,11 @@ use rusqlite::{
     types::{Value, ValueRef},
 };
 
+mod archive;
 mod log_dump;
 pub mod sim;
 
+pub use archive::{export_session, has_session, import_session};
 pub use log_dump::{DumpOptions, DumpStats, dump_jsonl, resolve_db_and_session};
 
 pub const GATES: &str = "gates.sqlite";

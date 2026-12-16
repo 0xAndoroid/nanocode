@@ -351,6 +351,19 @@ pub(crate) fn effort(profile: &Profile) -> String {
     }
 }
 
+fn reply_usage(model: &str, reply: &Reply) -> TurnUsage {
+    reported(
+        model,
+        crate::driver::Usage {
+            input: reply.usage.prompt_token_count,
+            cached: reply.usage.cached_content_token_count,
+            output: reply.usage.candidates_token_count + reply.usage.thoughts_token_count,
+            reasoning: reply.usage.thoughts_token_count,
+            total: reply.usage.total_token_count,
+        },
+    )
+}
+
 pub(crate) fn reported(model: &str, usage: crate::driver::Usage) -> TurnUsage {
     let has_usage = usage.input > 0 || usage.output > 0 || usage.total > 0;
     let estimated_cost = (has_usage && !crate::sim::mutated(crate::sim::Mutation::CostDropped))
@@ -839,7 +852,7 @@ impl Inner {
         &self,
         state: &mut State,
         events: &AgentEventPublisher,
-    ) -> Result<()> {
+    ) -> Result<TurnUsage> {
         emit(events, AgentEventKind::ModelCompactionStarted, json!({}));
         self.write_transcript(state).await;
         let extra = Content::user(vec![Part::text(prompts::COMPACTION)]);
@@ -893,7 +906,7 @@ impl Inner {
         state.prompt_tokens = 0;
         state.streak = 0;
         emit(events, AgentEventKind::ModelCompactionCompleted, json!({}));
-        Ok(())
+        Ok(reply_usage(&self.profile.get().model, &reply))
     }
 
     fn context<'a>(
@@ -1649,19 +1662,7 @@ impl Inner {
             ));
         }
         let model = self.profile.get().model.clone();
-        Ok(SideAnswer::new(
-            text,
-            Some(reported(
-                &model,
-                crate::driver::Usage {
-                    input: reply.usage.prompt_token_count,
-                    cached: reply.usage.cached_content_token_count,
-                    output: reply.usage.candidates_token_count + reply.usage.thoughts_token_count,
-                    reasoning: reply.usage.thoughts_token_count,
-                    total: reply.usage.total_token_count,
-                },
-            )),
-        ))
+        Ok(SideAnswer::new(text, Some(reply_usage(&model, &reply))))
     }
 }
 

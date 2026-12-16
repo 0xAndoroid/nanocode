@@ -462,7 +462,7 @@ impl AuthModeArg {
     const CHOICES: [Choice; 3] = [
         Choice::new("auto").help("Default upstream credential resolution"),
         Choice::new("plan").help("Strict subscription-only mode: use $NANOCODE_HOME subscription logins only; never fall back to API keys, ~/.claude, or Keychain"),
-        Choice::new("api-key").help("Strict fail-closed ZDR API-key mode: Claude or Codex only, first-party endpoints only, refuses base URL/token/cloud env vars and saved subscription credentials"),
+        Choice::new("api-key").help("Claude/Codex: strict first-party ZDR API keys only; refuses base URL/token/cloud env vars and saved subscription credentials. Pi: provider API keys, including custom base_url endpoints"),
     ];
 }
 
@@ -652,7 +652,7 @@ const SESSION: Group = Group::new(&[
     Argument::value("auth_mode", "MODE", Parser::Choice(&AuthModeArg::CHOICES))
         .long("auth-mode")
         .env("NANOCODE_AUTH_MODE")
-        .help("Credential selection mode: auto (default), plan (strict $NANOCODE_HOME subscription only), or api-key (strict first-party Claude/Codex API key only)"),
+        .help("Credential selection mode: auto (default), plan (strict $NANOCODE_HOME subscription only), or api-key (strict first-party Claude/Codex, or Pi provider keys with optional custom base_url)"),
     Argument::value("account", "NAME", Parser::NonEmptyText)
         .long("account")
         .help("Pin a specific named subscription pool account in $NANOCODE_HOME (e.g. default or account name)"),
@@ -940,12 +940,46 @@ const LOG_DUMP: Group = Group::named(
     ],
 );
 
+const LOG_HOME: Group = Group::named(
+    "LogHome",
+    &[Argument::value("home", "HOME", Parser::Path)
+        .long("home")
+        .env("NANOCODE_HOME")],
+);
+
 const LOG: arguments::Command = arguments::Command::new("log")
     .about("Inspect compressed session gate logs")
     .subcommand_required()
-    .subcommands(&[arguments::Command::new("dump")
-        .about("Decode and stream compressed SQLite gate log entries as JSONL")
-        .groups(&[LOG_DUMP])]);
+    .subcommands(&[
+        arguments::Command::new("dump")
+            .about("Decode and stream compressed SQLite gate log entries as JSONL")
+            .groups(&[LOG_DUMP]),
+        arguments::Command::new("export")
+            .about("Archive one session as a portable SQLite gate log")
+            .groups(&[
+                LOG_HOME,
+                Group::named(
+                    "LogExport",
+                    &[
+                        Argument::value("session", "SESSION", Parser::Text)
+                            .long("session")
+                            .required(),
+                        Argument::value("out", "PATH", Parser::Path)
+                            .long("out")
+                            .required(),
+                    ],
+                ),
+            ]),
+        arguments::Command::new("import")
+            .about("Restore one archived session without replacing existing history")
+            .groups(&[
+                LOG_HOME,
+                Group::named(
+                    "LogImport",
+                    &[Argument::positional("path", "PATH", Parser::Path).required()],
+                ),
+            ]),
+    ]);
 
 #[cfg(unix)]
 const CUA: arguments::Command = arguments::Command::new("cua")
@@ -1795,6 +1829,15 @@ pub struct LogArgs {
 #[derive(Clone, Debug)]
 pub enum LogCommand {
     Dump(LogDumpArgs),
+    Export {
+        home: Option<PathBuf>,
+        session: String,
+        out: PathBuf,
+    },
+    Import {
+        home: Option<PathBuf>,
+        path: PathBuf,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -1809,6 +1852,15 @@ impl LogArgs {
     fn from_matches(matches: &Matches) -> Self {
         let (name, matches) = matches.subcommand().expect("log requires a subcommand");
         let command = match name {
+            "export" => LogCommand::Export {
+                home: matches.path("home"),
+                session: matches.text("session").expect("required session"),
+                out: matches.path("out").expect("required output"),
+            },
+            "import" => LogCommand::Import {
+                home: matches.path("home"),
+                path: matches.path("path").expect("required path"),
+            },
             "dump" => LogCommand::Dump(LogDumpArgs {
                 jsonl: matches.flag("jsonl"),
                 home: matches.path("home"),

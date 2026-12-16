@@ -55,7 +55,10 @@ pub fn tool_runtime(
     tools: &nanocode_tool_host::Tools,
 ) -> nanocode_tool_host::runtime::ToolRuntime {
     let workspace = workspace.as_ref();
-    let tools = match tools.background_jobs_enabled() {
+    let settings = nanocode_home::session_settings();
+    let tools = match tools.background_jobs_enabled()
+        && settings.disable_background_tasks_tool != Some(true)
+    {
         true => tools.clone(),
         false => tools
             .clone()
@@ -83,7 +86,15 @@ pub fn tool_runtime(
         } else {
             tools
         };
-        let standalone_search = tools.web_search_enabled() && config.model.uses_responses_lite();
+        let standalone_search = tools.web_search_enabled()
+            && (config.model.uses_responses_lite()
+                || settings.web_search_command.is_some()
+                || settings.web_fetch_command.is_some())
+            && (settings.web_search_command.as_deref() != Some(&[])
+                || settings
+                    .web_fetch_command
+                    .as_ref()
+                    .is_some_and(|argv| !argv.is_empty()));
         let mut handlers = if standalone_search || tools.image_generation_enabled() {
             nanocode_tls::install_default_rustls_crypto_provider();
             handlers(
@@ -118,7 +129,7 @@ pub fn tool_runtime(
                 &format!("the {} Chat Completions gateway", gateway.name()),
             );
         }
-        if tools.workspace_enabled() {
+        if tools.workspace_enabled() && settings.disable_todo_tool != Some(true) {
             handlers.push(std::sync::Arc::new(plan::UpdatePlanTool::new()));
         }
         nanocode_tool_host::runtime::ToolRuntime::new_with_tools(workspace, handlers, &tools)
@@ -159,7 +170,11 @@ pub(crate) fn validate_tool_selection(
     let names = [
         (tools.workspace_enabled(), StandardTool::ExecCommand.name()),
         (tools.workspace_enabled(), StandardTool::WriteStdin.name()),
-        (tools.workspace_enabled(), StandardTool::UpdatePlan.name()),
+        (
+            tools.workspace_enabled()
+                && nanocode_home::session_settings().disable_todo_tool != Some(true),
+            StandardTool::UpdatePlan.name(),
+        ),
         (tools.workspace_enabled(), StandardTool::ApplyPatch.name()),
         (tools.workspace_enabled(), StandardTool::ViewImage.name()),
         (tools.web_search_enabled(), "web__run"),

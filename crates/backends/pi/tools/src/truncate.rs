@@ -22,16 +22,7 @@ pub struct TruncationResult {
     pub max_bytes: usize,
 }
 
-#[must_use]
-pub fn format_size(bytes: usize) -> String {
-    if bytes < 1024 {
-        format!("{bytes}B")
-    } else if bytes < 1024 * 1024 {
-        format!("{:.1}KB", bytes as f64 / 1024.0)
-    } else {
-        format!("{:.1}MB", bytes as f64 / (1024.0 * 1024.0))
-    }
-}
+pub use nanocode_process_contracts::format_size;
 
 #[must_use]
 pub fn truncate_head(content: &str, max_lines: usize, max_bytes: usize) -> TruncationResult {
@@ -143,8 +134,11 @@ pub fn truncate_tail(content: &str, max_lines: usize, max_bytes: usize) -> Trunc
         let line_bytes = line.len() + usize::from(!output_lines.is_empty());
         if output_bytes + line_bytes > max_bytes {
             truncated_by = TruncatedBy::Bytes;
-            if output_lines.is_empty() {
-                let partial = truncate_string_to_bytes_from_end(line, max_bytes);
+            if output_bytes == 0 && line_bytes > max_bytes {
+                let partial = truncate_string_to_bytes_from_end(
+                    line,
+                    max_bytes.saturating_sub(usize::from(!output_lines.is_empty())),
+                );
                 output_lines.push(partial);
                 last_line_partial = true;
             }

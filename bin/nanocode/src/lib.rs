@@ -119,9 +119,10 @@ fn explicit_home(cli: &Cli) -> Option<&Path> {
     match &cli.command {
         Some(Command::Exec(args)) => args.home.as_deref(),
         Some(Command::Sessions(args)) => args.home.as_deref(),
-        Some(Command::Log(LogArgs {
-            command: LogCommand::Dump(args),
-        })) => args.home.as_deref(),
+        Some(Command::Log(args)) => match &args.command {
+            LogCommand::Dump(dump) => dump.home.as_deref(),
+            LogCommand::Import { home, .. } | LogCommand::Export { home, .. } => home.as_deref(),
+        },
         Some(Command::Login(args)) => args.home.as_deref(),
         Some(Command::Rpc(args)) => args.home.as_deref(),
         Some(Command::Quota(args) | Command::Token { args, .. }) => args.home.as_deref(),
@@ -138,10 +139,21 @@ fn install_telemetry(
     cli: &Cli,
     home: &Path,
 ) -> Result<Option<nanocode_observability::ObservabilityGuard>> {
-    if matches!(cli.command, Some(Command::Token { .. })) {
+    if matches!(cli.command, Some(Command::Token { .. } | Command::Rpc(_))) {
         return Ok(None);
     }
-    match telemetry(cli, home, true).install() {
+    install_local(telemetry(cli, home, true), home, || {
+        telemetry(cli, home, false)
+    })
+    .map(Some)
+}
+
+fn install_local(
+    local: nanocode_observability::ObservabilityBuilder,
+    home: &Path,
+    fallback: impl FnOnce() -> nanocode_observability::ObservabilityBuilder,
+) -> Result<nanocode_observability::ObservabilityGuard> {
+    match local.install() {
         Err(nanocode_observability::ObservabilityError::LocalFile(path, error))
             if path.starts_with(home) =>
         {
@@ -149,9 +161,9 @@ fn install_telemetry(
                 "running without local logs and telemetry: cannot write {}: {error}; set --home or NANOCODE_HOME to a writable directory to keep them",
                 path.display()
             ));
-            Ok(Some(telemetry(cli, home, false).install()?))
+            Ok(fallback().install()?)
         }
-        installed => Ok(Some(installed?)),
+        installed => Ok(installed?),
     }
 }
 
@@ -425,14 +437,20 @@ fn start<const EXEC: bool>(clients: ModelClients) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let clients = match mcp_config::apply(clients, &home) {
-        Ok(clients) => clients,
-        Err(error) => {
-            report_error(error);
-            return ExitCode::FAILURE;
+    let clients = if matches!(cli.command, Some(Command::Rpc(_))) {
+        clients
+    } else {
+        match mcp_config::apply(clients, &home) {
+            Ok(clients) => clients,
+            Err(error) => {
+                report_error(error);
+                return ExitCode::FAILURE;
+            }
         }
     };
     let telemetry_started = std::time::Instant::now();
+    let rpc_telemetry =
+        matches!(cli.command, Some(Command::Rpc(_))).then(|| telemetry(&cli, &home, false));
     let telemetry = match install_telemetry(&cli, &home) {
         Ok(telemetry) => telemetry,
         Err(error) => {
@@ -527,7 +545,7 @@ fn start<const EXEC: bool>(clients: ModelClients) -> ExitCode {
             Some(Command::Rpc(args)) => {
                 nanocode_home::set_nanocode_home_override(Some(home));
                 let args = rpc::inherit_root(args, cli.session)?;
-                return on_worker(rpc::rpc(args, clients)).await;
+                return on_worker(rpc::rpc(args, clients, rpc_telemetry)).await;
             }
             Some(Command::Token { args, min_ttl_secs }) => {
                 token::run(
@@ -1020,6 +1038,20 @@ async fn list_sessions(args: SessionsArgs) -> Result<()> {
 
 async fn run_log(args: LogArgs, fallback_home: Option<PathBuf>) -> Result<()> {
     match args.command {
+        LogCommand::Export { home, session, out } => {
+            let home = host::home_dir(home.or(fallback_home).as_deref())?;
+            nanocode_platform::spawn_blocking(move || {
+                nanocode_store_sqlite::export_session(&home, &session, &out)
+            })
+            .await?
+        }
+        LogCommand::Import { home, path } => {
+            let home = host::home_dir(home.or(fallback_home).as_deref())?;
+            nanocode_platform::spawn_blocking(move || {
+                nanocode_store_sqlite::import_session(&home, &path)
+            })
+            .await?
+        }
         LogCommand::Dump(mut dump) => {
             let _ = dump.jsonl;
             dump.home = dump.home.or(fallback_home);
@@ -1188,16 +1220,16 @@ mod tests {
     }
 
     #[test]
-    fn cli_parses_pika_exec_flags_login_commands_and_tempo_disable() {
+    fn cli_parses_exec_flags_login_commands_and_tempo_disable() {
         let cli = parse(&[
             "nc",
             "exec",
             "--home",
-            "/tmp/pika-home",
+            "/tmp/fixture-home",
             "--system-prompt-file",
             "/tmp/sys.md",
             "--pass-env",
-            "PIKA_CLI_TOKEN",
+            "FIXTURE_CLI_TOKEN",
             "--pass-env",
             "CUSTOM_SECRET",
             "--pre-tool-hook",
@@ -1212,7 +1244,7 @@ mod tests {
             "claude-sonnet-4-6",
             "hello",
         ]);
-        assert_eq!(explicit_home(&cli), Some(Path::new("/tmp/pika-home")));
+        assert_eq!(explicit_home(&cli), Some(Path::new("/tmp/fixture-home")));
         assert_eq!(session_auth_mode(&cli), AuthModeArg::ApiKey);
         assert!(!wants_tempo_model(&cli));
         let Some(Command::Exec(args)) = &cli.command else {
@@ -1222,7 +1254,7 @@ mod tests {
             args.system_prompt_file.as_deref(),
             Some(Path::new("/tmp/sys.md"))
         );
-        assert_eq!(args.pass_env, vec!["PIKA_CLI_TOKEN", "CUSTOM_SECRET"]);
+        assert_eq!(args.pass_env, vec!["FIXTURE_CLI_TOKEN", "CUSTOM_SECRET"]);
         assert_eq!(
             args.pre_tool_hook.as_deref(),
             Some("/path/to/deny-pretool.py")

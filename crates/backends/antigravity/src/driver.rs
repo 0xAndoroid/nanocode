@@ -4,7 +4,7 @@ use crate::request::{Ids, Prefix};
 use nanocode_agent_core::{
     Agent, AgentSessionContext, Capabilities, ForkRequest, HarnessFamily, Lineage, ModelSelection,
     ModelTransport, NanocodeError, Persistence, Result, SessionCheckpoint, SideAnswer,
-    SpawnOptions, SteerReceiptStatus, Thinking,
+    SpawnOptions, SteerReceiptStatus, Thinking, TurnUsage,
     backend::{
         BackendFuture, BackendPrompt, BackendPromptRoute, BackendTurn, BackendTurnKey,
         LifecycleBackend, ParkedCall, TurnBoundary,
@@ -538,6 +538,11 @@ impl Driver {
             return Ok(());
         }
         let settled = self.inner.settled.get();
+        if self.inner.facts_only() {
+            let turn = crate::control::candidate_id("fork");
+            self.inner.sync_inherited(&turn, &settled).await?;
+            return self.inner.sync_facts(&turn, &settled.contents).await;
+        }
         self.inner
             .write(&settled, |payload| owner.commit_checkpoint(payload))
             .await?
@@ -757,6 +762,11 @@ impl LifecycleBackend for Driver {
     }
 
     fn compact(&self) -> BackendFuture<Result<()>> {
+        let task = self.compact_with_usage();
+        Box::pin(async move { task.await.map(drop) })
+    }
+
+    fn compact_with_usage(&self) -> BackendFuture<Result<Option<TurnUsage>>> {
         let inner = Arc::clone(&self.inner);
         Box::pin(async move { inner.queue_compaction().await })
     }

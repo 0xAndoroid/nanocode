@@ -835,7 +835,10 @@ fn append_web_search(
     model: Model,
     tool_specs: &mut Vec<ToolDefinition>,
 ) {
+    let settings = nanocode_home::session_settings();
     if tools.web_search_enabled()
+        && settings.web_search_command.is_none()
+        && settings.web_fetch_command.is_none()
         && !model.uses_responses_lite()
         && config.responses_gateway.is_none()
         && config.chat_gateway.is_none()

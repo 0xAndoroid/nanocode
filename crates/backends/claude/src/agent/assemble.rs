@@ -473,6 +473,9 @@ pub(super) fn build_inner(mut builder: ClaudeBuilder) -> Result<(Arc<State>, Age
             )
         });
     restored.developer_notices.extend(stopped);
+    if nanocode_home::session_settings().overrides_prefix() {
+        restored.context = None;
+    }
     let kept_prefix = restored
         .context
         .as_ref()

@@ -1297,7 +1297,7 @@ impl Inner {
         owner.discard_unused().await.map_err(agent_error)
     }
 
-    pub(crate) async fn queue_compaction(self: &Arc<Self>) -> Result<()> {
+    pub(crate) async fn queue_compaction(self: &Arc<Self>) -> Result<Option<TurnUsage>> {
         let (sender, receiver) = nanocode_sync::oneshot::channel();
         let inner = Arc::clone(self);
         let job: crate::driver::Job =
@@ -1308,22 +1308,23 @@ impl Inner {
         receiver.await.unwrap_or(Err(NanocodeError::TurnStopped))
     }
 
-    async fn compaction(&self) -> Result<()> {
+    async fn compaction(&self) -> Result<Option<TurnUsage>> {
         if self.life() != OPEN {
             return Err(stopped());
         }
         let mut state = self.settled_state();
         if state.contents.is_empty() {
-            return Ok(());
+            return Ok(None);
         }
         let events = self.config.events.clone();
         let Some(owner) = &self.config.durable else {
-            self.compaction_origin(None)
+            let usage = self
+                .compaction_origin(None)
                 .scope(self.compact(&mut state, &events))
                 .await?;
             self.save(&state);
             self.settled.set(state);
-            return Ok(());
+            return Ok(Some(usage));
         };
         let (id, admission) = owner
             .admit_automatic_typed::<_, Value, Value>(
@@ -1334,7 +1335,7 @@ impl Inner {
             .map_err(agent_error)?
             .into_parts();
         match admission {
-            Admission::Completed { .. } => return Ok(()),
+            Admission::Completed { .. } => return Ok(None),
             Admission::Failed { error, .. } => {
                 return Err(NanocodeError::ReplayedExecutionFailed(error));
             }
@@ -1358,9 +1359,9 @@ impl Inner {
         let written = match &result {
             Err(error) if error.execution_policy_disposition().is_some() => {
                 self.stop();
-                return result.map_err(reopen);
+                return result.map(Some).map_err(reopen);
             }
-            Ok(()) => {
+            Ok(_) => {
                 self.write(&state, |payload| {
                     owner.complete(id.clone(), payload, &Value::Null)
                 })
@@ -1380,7 +1381,7 @@ impl Inner {
             self.save(&state);
             self.settled.set(state);
         }
-        result
+        result.map(Some)
     }
 
     pub(crate) async fn append_notice(

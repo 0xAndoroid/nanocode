@@ -12,7 +12,7 @@ import re
 import subprocess
 import tomllib
 
-parser = argparse.ArgumentParser(description="Check Pika changes against the fork point.")
+parser = argparse.ArgumentParser(description="Check changes against the fork point.")
 parser.add_argument("--base", help="reference to compare against (default: origin/master, upstream/master, HEAD~1)")
 parser.add_argument("--release", action=argparse.BooleanOptionalAction, default=True)
 args = parser.parse_args()
@@ -86,7 +86,7 @@ if packages:
         if cargo.wait():
             raise SystemExit(cargo.returncode)
 if failed:
-    raise SystemExit("Pika lint checks failed")
+    raise SystemExit("Fork lint checks failed")
 print("No changed-line warnings or new allow attributes", flush=True)
 
 for name in (
@@ -112,5 +112,5 @@ if args.release:
     for suite in ("rpc_sessions", "rpc_injected_auth"):
         subprocess.run(["python3", "-B", f"bin/nanocode/tests/{suite}.py",
                         str(target / "release" / "nanocode")], check=True)
-print("Pika checks passed")
+print("Fork checks passed")
 PY

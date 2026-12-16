@@ -758,11 +758,7 @@ impl Log<'_> {
             b"false" => true,
             _ => return None,
         };
-        let limit = match target.name.as_str() {
-            "Read" => None,
-            "python" | "exec" | "wait" => Some(self.tool_result_tokens),
-            _ => Some(crate::agent::DIRECT_TOOL_RESULT_TOKEN_LIMIT),
-        };
+        let limit = crate::agent::tool_result_limit(&target.name, self.tool_result_tokens);
         let raw_output = &bytes[output_range.clone()];
         let fits_raw = limit.is_none_or(|limit| {
             (raw_output.len().saturating_sub(2) as u64) <= limit.saturating_mul(4)

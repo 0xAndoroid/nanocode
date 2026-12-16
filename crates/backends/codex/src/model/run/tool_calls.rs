@@ -414,13 +414,18 @@ pub(super) const fn tool_output_tokens(model: Model, custom: Option<usize>) -> u
     }
 }
 
-pub(super) const fn history_tool_output_tokens(model: Model, budget: usize) -> usize {
+pub(super) fn history_tool_output_tokens(model: Model, budget: usize) -> usize {
     use crate::client::session::{TOOL_OUTPUT_TOKEN_LIMIT, with_serialization_allowance};
-    if model.truncates_tool_output_by_bytes() {
+    let native = if model.truncates_tool_output_by_bytes() {
         with_serialization_allowance(budget)
     } else {
         TOOL_OUTPUT_TOKEN_LIMIT
-    }
+    };
+    nanocode_home::session_settings()
+        .tool_output_max_chars
+        .map_or(native, |chars| {
+            native.max(with_serialization_allowance(chars))
+        })
 }
 
 fn visible_output(output: &ToolOutputBody, token_limit: usize) -> Option<ToolOutputBody> {
@@ -1328,6 +1333,7 @@ impl ModelRun {
             )
             .with_instruction_revision(instruction_revision)
             .with_host_context(host_context)
+            .with_directory(Some(std::path::Path::new(tools.working_directory())))
             .with_turn_id(Some(turn_id));
             let mut execution = if recover {
                 let Some(recovered) = tools.recover_tool(&qualified_name, context).await else {

@@ -1,5 +1,7 @@
 use crate::path::resolve_to_cwd;
-use crate::truncate::{DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, TruncatedBy, format_size, truncate_head};
+use crate::truncate::{
+    DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, TruncatedBy, format_size, truncate_head,
+};
 use nanocode_process_contracts::FileHost;
 use serde_json::Value;
 use std::path::Path;
@@ -63,7 +65,9 @@ fn number_arg(args: &Value, key: &str) -> Option<usize> {
         return usize::try_from(unsigned).ok();
     }
     if let Some(signed) = value.as_i64() {
-        return (signed >= 0).then(|| usize::try_from(signed).ok()).flatten();
+        return (signed >= 0)
+            .then(|| usize::try_from(signed).ok())
+            .flatten();
     }
     value
         .as_f64()
@@ -80,10 +84,12 @@ pub async fn run(files: &dyn FileHost, cwd: &Path, args: &Value) -> Result<ReadO
     let limit = number_arg(args, "limit");
     let absolute_path = resolve_to_cwd(raw_path, cwd);
 
-    let bytes = files
-        .read_bytes(&absolute_path)
-        .await?
-        .ok_or_else(|| format!("ENOENT: no such file or directory, open '{}'", absolute_path.display()))?;
+    let bytes = files.read_bytes(&absolute_path).await?.ok_or_else(|| {
+        format!(
+            "ENOENT: no such file or directory, open '{}'",
+            absolute_path.display()
+        )
+    })?;
 
     if let Some(mime) = image_mime_from_bytes(&bytes) {
         return Ok(ReadOutput::Image {
@@ -108,13 +114,29 @@ pub async fn run(files: &dyn FileHost, cwd: &Path, args: &Value) -> Result<ReadO
     }
 
     let (selected_content, user_limited_lines) = if let Some(limit_lines) = limit {
-        let end_line = (start_line + limit_lines).min(total_file_lines);
+        let end_line = start_line.saturating_add(limit_lines).min(total_file_lines);
         let slice = all_lines[start_line..end_line].join("\n");
         (slice, Some(end_line - start_line))
     } else {
         (all_lines[start_line..].join("\n"), None)
     };
 
+    #[cfg(not(target_family = "wasm"))]
+    if let Some(cap) = nanocode_process_contracts::session_settings().tool_output_max_chars {
+        let (mut text, truncated) =
+            nanocode_process::SpillOutput::file_read(&selected_content, cap);
+        if !truncated
+            && let Some(lines) = user_limited_lines
+            && start_line + lines < total_file_lines
+        {
+            let remaining = total_file_lines - start_line - lines;
+            let next = start_line_display + lines;
+            text.push_str(&format!(
+                "\n\n[{remaining} more lines in file. Use offset={next} to continue.]"
+            ));
+        }
+        return Ok(ReadOutput::Text(text));
+    }
     let truncation = truncate_head(&selected_content, DEFAULT_MAX_LINES, DEFAULT_MAX_BYTES);
 
     let output_text = if truncation.first_line_exceeds_limit {

@@ -5,8 +5,11 @@ import http.client
 import json
 import os
 from pathlib import Path
+import random
 import re
 import select
+import shlex
+import shutil
 import socket
 import sqlite3
 import subprocess
@@ -18,28 +21,34 @@ import uuid
 
 
 BINARY = Path(sys.argv.pop(1)).resolve()
-MODELS = {"pi": "gpt-5.4", "claude": "claude-sonnet-4-6", "codex": "gpt-6-astra"}
+MODELS = {"pi": "gpt-5.4", "claude": "claude-sonnet-4-6", "codex": "gpt-6-astra",
+          "antigravity": "gemini-3-pro-high"}
 
 
 def sse(*events):
     return "".join(f"event: {event['type']}\ndata: {json.dumps(event)}\n\n" for event in events)
 
 
-def responses(code=None, *, text="done", tool="python", call_id="py1", **arguments):
+def responses(code=None, *, text="done", tool="python", call_id="py1", usage=None, **arguments):
     if code is not None:
         arguments["code"] = code
     item = (dict(type="function_call", name=tool, call_id=call_id,
                  arguments=json.dumps(arguments)) if arguments else
             dict(type="message", role="assistant", content=[dict(type="output_text", text=text)]))
     return sse(dict(type="response.output_item.done", item=item),
-               dict(type="response.completed", response=dict(id="r", status="completed", output=[item])))
+               dict(type="response.completed", response=dict(id="r", status="completed", output=[item], usage=usage)))
 
 
-def message(text, *, bash=None):
+def gemini(part, **usage):
+    candidate = dict(content=dict(role="model", parts=[part]), finishReason="STOP")
+    return "data: " + json.dumps(dict(candidates=[candidate], usageMetadata=usage)) + "\n\n"
+
+
+def message(text, *, bash=None, tool="Bash"):
     block = dict(type="text", text="")
     delta = dict(type="text_delta", text=text)
     if bash:
-        block = dict(type="tool_use", id="sh1", name="Bash", input={})
+        block = dict(type="tool_use", id=uuid.uuid4().hex, name=tool, input={})
         delta = dict(type="input_json_delta", partial_json=json.dumps(bash))
     return sse(
         dict(type="message_start", message=dict(id="msg", type="message", role="assistant",
@@ -62,15 +71,15 @@ class RpcCase(unittest.TestCase):
         self.listener.bind(("127.0.0.1", 0))
         self.listener.listen()
         self.url = f"http://127.0.0.1:{self.listener.getsockname()[1]}/v1"
-        self.env = dict(HOME=directory.name, PATH=os.environ["PATH"], PIKA_SESSION="1",
+        self.env = dict(HOME=directory.name, PATH=os.environ["PATH"], TMPDIR=directory.name,
                         NANOCODE_NO_TEMPO_TOOLS="1", UV_OFFLINE="1",
                         UV_CACHE_DIR=os.environ.get("UV_CACHE_DIR", str(Path.home() / ".cache/uv")),
                         UV_PYTHON_INSTALL_DIR=os.environ.get("UV_PYTHON_INSTALL_DIR", str(Path.home() / ".local/share/uv/python")))
 
     @contextlib.contextmanager
-    def rpc(self, *args, **env):
+    def rpc(self, *args, home=None, **env):
         with tempfile.TemporaryFile() as stderr, subprocess.Popen(
-                [BINARY, *args, "rpc", "--home", self.home], env=self.env | env,
+                [BINARY, *args, "rpc", "--home", home or self.home], env=self.env | env,
                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=stderr, bufsize=0) as rpc:
             self.proc = rpc
             self.expected_exits = [0]
@@ -182,11 +191,135 @@ class Session(RpcCase):
                 self.assertNotEqual(p.returncode, 0)
                 self.assertIn(name.encode(), p.stderr)
 
+    def test_resume_and_archive(self):
+        with self.rpc(OPENAI_API_KEY="fixture"):
+            missing = self.call("session.open", False, harness="pi", model=MODELS["pi"],
+                                cwd=str(self.home), resume_session_id="unknown")
+            self.assertEqual(missing, {"code": "session_not_found", "message": "session not found: unknown"})
+            other = self.open()
+            self.start("unrelated")
+            self.reply(self.request(), responses())
+            self.terminal()
+        with self.rpc(OPENAI_API_KEY="fixture"):
+            session = self.open()
+            self.start("prior prompt")
+            self.reply(self.request(), responses(text="prior answer"))
+            self.terminal()
+        bundle = self.home / "session.bundle"
+
+        def database():
+            return {p: p.read_bytes() for p in self.home.glob("gates.sqlite*")}
+
+        before = database()
+        subprocess.run([BINARY, "log", "export", "--home", self.home, "--session", session,
+                        "--out", bundle], env=self.env, check=True)
+        self.assertEqual(database(), before)
+        self.home = self.home / "restored"
+        restore = [BINARY, "log", "import", "--home", self.home, bundle]
+        for _ in range(2):
+            subprocess.run(restore, env=self.env, check=True)
+        with self.rpc(OPENAI_API_KEY="fixture"):
+            self.call("session.open", False, harness="pi", model=MODELS["pi"],
+                      cwd=str(self.home), resume_session_id=other)
+            self.assertEqual(self.open(resume_session_id=session), session)
+            self.start("continue")
+            self.reply(self.request(), responses())
+            self.assertEqual(self.pi_history()[:3], [("user", "prior prompt"), ("assistant", "prior answer"),
+                                                 ("user", "continue")])
+            self.terminal()
+        rows = self.gate_rows()
+        self.assertNotEqual(subprocess.run(restore, env=self.env, capture_output=True).returncode, 0)
+        self.assertEqual(self.gate_rows(), rows)
+
+    def test_missing_resume_is_read_only(self):
+        def refuse(home, session):
+            with self.rpc(home=home, OPENAI_API_KEY="fixture"):
+                error = self.call("session.open", False, harness="pi", model=MODELS["pi"],
+                                  cwd=str(self.home), resume_session_id=session)
+                self.assertEqual(error["code"], "session_not_found")
+
+        cold = self.home / "cold"
+        refuse(cold, "missing")
+        self.assertFalse(cold.exists())
+        path, session = self.wal_log()
+        with contextlib.closing(sqlite3.connect(path, isolation_level=None)) as db:
+            self.assertEqual(db.execute("PRAGMA journal_mode=DELETE").fetchone(), ("delete",))
+            db.execute("UPDATE mws_root SET id='different' WHERE id=?", (session,))
+        for legacy in (False, True):
+            if legacy:
+                with contextlib.closing(sqlite3.connect(path)) as db:
+                    db.execute("ALTER TABLE mws_gate DROP COLUMN root")
+            before = path.read_bytes()
+            refuse(self.home, session)
+            self.assertEqual(path.read_bytes(), before)
+            self.assertFalse(list(self.home.glob("gates.sqlite-*")))
+            with contextlib.closing(sqlite3.connect(path)) as db:
+                self.assertEqual(db.execute("PRAGMA journal_mode").fetchone(), ("delete",))
+
+    def test_archive_rejects_source_aliases(self):
+        path, session = self.wal_log()
+        original = path.read_bytes()
+        alias = self.home / "alias"
+        alias.mkdir()
+        (alias / path.name).symlink_to(path)
+        cases = [(self.home, "GATES.SQLITE" + suffix) for suffix in ("", "-WAL", "-SHM", "-JOURNAL")]
+        for home, name in cases + [(alias, "gates.sqlite-journal")]:
+            with self.subTest(home=home, name=name):
+                out = self.home / name
+                result = subprocess.run([BINARY, "log", "export", "--home", home, "--session", session,
+                                         "--out", out], env=self.env, capture_output=True)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(path.read_bytes(), original)
+                self.assertFalse(list(self.home.glob("gates.sqlite-*")))
+
+    def test_archive_compacted_gap(self):
+        data = random.Random(33).randbytes(16000).hex()
+        with self.rpc(OPENAI_API_KEY="fixture"):
+            session = self.open()
+            self.start()
+            for index in range(2):
+                command = "printf " + data[:600] + (" #" + data if index else "")
+                self.reply(self.request(), responses(tool="bash", call_id=f"b{index}", command=command))
+            self.reply(self.request(), responses())
+            self.terminal()
+            self.send("session.compact")
+            self.reply(self.request(), responses(text="gap summary"))
+            self.assertTrue(self.read_until(lambda e: e.get("id") == self.request_id)["ok"])
+        rows = self.gate_rows()
+        ids = {row[0] for row in rows}
+        self.assertTrue(any(i - 1 not in ids and body[:1] in (b"D", b"E") for i, body, _, _ in rows))
+        archive = self.home / "archive"
+        subprocess.run([BINARY, "log", "export", "--home", self.home, "--session", session,
+                        "--out", archive], env=self.env, check=True)
+        self.home = self.home / "restore"
+        subprocess.run([BINARY, "log", "import", "--home", self.home, archive], env=self.env, check=True)
+        self.assertEqual(self.gate_rows(), rows)
+        with self.rpc(OPENAI_API_KEY="fixture"):
+            self.open(resume_session_id=session)
+            self.start("after gap")
+            self.reply(self.request(), responses())
+            self.assertIn("gap summary", str(self.body["input"]))
+            self.terminal()
+
+    def test_strict_routes(self):
+        with self.rpc(OPENAI_API_KEY="fixture", ANTHROPIC_API_KEY="fixture"):
+            for harness in MODELS:
+                params = dict(harness=harness, model=MODELS[harness], cwd=str(self.home))
+                if harness == "antigravity":
+                    self.assertIn("api-key", self.call("session.open", False, **params, auth_mode="api-key"))
+                elif harness == "pi":
+                    self.assertIn("plan", self.call("session.open", False, **params, auth_mode="plan"))
+                else:
+                    self.assertIn("base_url", self.call("session.open", False, **params,
+                                                      auth_mode="api-key", base_url=self.url))
+
     def test_pi_endpoints(self):
-        for provider in ["openrouter", "sparks", "google"]:
-            with self.subTest(provider=provider), self.rpc(OPENROUTER_API_KEY="router-fixture",
+        for provider, explicit in [("openrouter", True), ("sparks", True), ("google", True),
+                                   ("openrouter", False), ("google", False)]:
+            with self.subTest(provider=provider, explicit=explicit), self.rpc(OPENROUTER_API_KEY="router-fixture",
+                    OPENROUTER_BASE_URL=self.url + "/openrouter", GEMINI_BASE_URL=self.url + "/google",
                     SPARKS_API_KEY="sparks-fixture", GEMINI_API_KEY="google-fixture"):
-                self.open(provider=provider, base_url=self.url + "/" + provider)
+                self.open(provider=provider, base_url=self.url + "/" + provider if explicit else None, auth_mode="api-key")
                 self.start()
                 conn = self.request()
                 if provider == "google":
@@ -208,14 +341,14 @@ class Session(RpcCase):
         self.assertIn(expected, str(outputs[0]["output"]))
         self.assertNotIn("outcome unknown", str(outputs[0]["output"]))
 
-    def test_pika_execution_deadline(self):
+    def test_tool_execution_deadline(self):
         cases = [
             ("pi", "bash", responses(tool="bash", command="sleep 2")),
             ("claude", "Bash", message("", bash=dict(command="/bin/sleep 2", timeout=10_000))),
             ("pi", "python", responses("import time; time.sleep(2)", timeout=10)),
         ]
         for harness, tool, call in cases:
-            with self.subTest(tool=tool), self.rpc(PIKA_BASH_TIMEOUT_MS="300", **dict(self.providers())[harness]):
+            with self.subTest(tool=tool), self.rpc(NANOCODE_TOOL_TIMEOUT_MAX_MS="300", **dict(self.providers())[harness]):
                 self.open(harness)
                 self.start()
                 conn = self.request()
@@ -240,7 +373,7 @@ class Session(RpcCase):
         os.mkfifo(fifo)
         reader = os.open(fifo, os.O_RDONLY | os.O_NONBLOCK)
         self.addCleanup(os.close, reader)
-        with self.rpc(PIKA_BASH_TIMEOUT_MS="600", **dict(self.providers())["codex"]):
+        with self.rpc(NANOCODE_TOOL_TIMEOUT_MAX_MS="600", **dict(self.providers())["codex"]):
             self.open("codex")
             self.start()
             self.reply(self.request(), responses(tool="exec_command", cmd="exec /bin/sleep 3 > running",
@@ -269,6 +402,9 @@ class Session(RpcCase):
                     self.reply(self.request(), 'data: {"candidates":[{"content":{"role":"model",'
                                '"parts":[{"text":"done"}]},"finishReason":"STOP"}]}\n\n')
                     self.terminal()
+                    if turn == "fork":
+                        self.assertTrue(any("<USER_REQUEST>\nresume" in part.get("text", "")
+                                            for content in self.body["contents"] for part in content["parts"]))
                     self.assertIn(f"/models/{model}:streamGenerateContent", self.path)
                     spawn = next(d for t in self.body["tools"] for d in t["functionDeclarations"]
                                  if d["name"] == "spawn_agent")
@@ -308,7 +444,7 @@ class Session(RpcCase):
                 fd = os.pidfd_open(leader)
                 self.addCleanup(os.close, fd)
                 reaped = select.poll()
-                reaped.register(fd, select.POLLHUP)
+                reaped.register(fd, select.POLLIN)
             if yield_first:
                 followup = self.request()
                 self.assertRegex(self.body["input"][-1]["output"], r"session ID \d+")
@@ -317,13 +453,111 @@ class Session(RpcCase):
         if not yield_first:
             followup = self.request()
         if hasattr(os, "pidfd_open"):
-            self.assertTrue(reaped.poll(500), "leader not reaped")
-        with self.assertRaises(ProcessLookupError):
-            os.kill(leader, 0)
+            self.assertTrue(reaped.poll(500), "leader still running")
+        os.kill(leader, 0)
         return child, followup, start
 
+    def test_closed_fds_group_lifetime(self):
+        for harness in ("claude", "codex"):
+            for stop in ("stdin", "session.close", "timeout"):
+                with self.subTest(harness=harness, stop=stop), self.rpc(**dict(self.providers())[harness]):
+                    self.open(harness, tool_timeout_max_ms=800)
+                    self.start()
+                    request = self.request()
+                    listener = socket.socket()
+                    self.addCleanup(listener.close)
+                    listener.bind(("127.0.0.1", 0))
+                    listener.listen()
+                    listener.settimeout(2)
+                    child = ("import socket; s=socket.create_connection("
+                             f"{listener.getsockname()!r}); s.sendall(b'r'); s.recv(1)")
+                    command = ("exec python3 -c 'import subprocess,sys; "
+                               "subprocess.Popen([sys.executable, \"-c\", sys.argv[1]], "
+                               "close_fds=True, stdin=-3, stdout=-3, stderr=-3)' " + shlex.quote(child))
+                    start = time.monotonic()
+                    self.reply(request, message("", bash=dict(command=command)) if harness == "claude"
+                               else responses(tool="exec_command", cmd=command, shell="/bin/sh", login=False))
+                    probe, _ = listener.accept()
+                    self.addCleanup(probe.close)
+                    probe.settimeout(2)
+                    http = self.request()
+                    self.assertEqual(probe.recv(1), b"r")
+                    self.assertFalse(select.select([probe], [], [], 0)[0])
+                    self.reply(http, message("done") if harness == "claude" else responses())
+                    self.terminal()
+                    if stop == "session.close":
+                        self.call(stop)
+                    elif stop == "stdin":
+                        self.proc.stdin.close()
+                        self.proc.wait(timeout=2)
+                    self.assertEqual(probe.recv(1), b"")
+                    elapsed = time.monotonic() - start
+                    if stop == "timeout":
+                        self.assertGreaterEqual(elapsed, 0.75)
+                        self.assertLess(elapsed, 1.5)
+                    else:
+                        self.assertLess(elapsed, 0.8)
+
+    def uncapped_group(self, harness):
+        listener = socket.socket()
+        self.addCleanup(listener.close)
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        listener.settimeout(3)
+        child = ("import os, socket; s=socket.create_connection("
+                 f"{listener.getsockname()!r}); s.sendall(os.getpgrp().to_bytes(4, 'big')); s.recv(1)")
+        launch = ("import subprocess, sys; subprocess.Popen([sys.executable, '-c', sys.argv[1]], "
+                  "stdin=-3, stdout=-3, stderr=-3, close_fds=True)")
+        cmd = "exec python3 -c " + shlex.quote(launch) + " " + shlex.quote(child)
+        if harness == "claude":
+            self.tool_round(harness, "Bash", dict(command=cmd))
+        else:
+            self.tool_round(harness, "exec_command", dict(cmd=cmd, shell="/bin/sh", login=False))
+        child, _ = listener.accept()
+        self.addCleanup(child.close)
+        child.settimeout(2)
+        with child.makefile("rb") as stream:
+            leader = int.from_bytes(stream.read(4), "big")
+        self.assertGreater(leader, 1)
+        os.kill(leader, 0)
+        return leader, child
+
+    def release_groups(self, groups):
+        for _, child in groups:
+            child.sendall(b"x")
+            self.assertEqual(child.recv(1), b"")
+        deadline = time.monotonic() + 2
+        for leader, _ in groups:
+            while time.monotonic() < deadline:
+                try:
+                    os.kill(leader, 0)
+                except ProcessLookupError:
+                    break
+                select.select([self.proc.stdout], [], [], 0.01)
+            else:
+                self.fail(f"uncapped shell leader {leader} still present after descendant exited")
+        self.assertIsNone(self.proc.poll())
+
+    def test_uncapped_group_reaps_after_last_member(self):
+        for harness in ("claude", "codex"):
+            with self.subTest(harness=harness), self.rpc(**self.all_providers()[harness]):
+                self.open(harness)
+                self.release_groups([self.uncapped_group(harness)])
+
+    def test_uncapped_groups_reap_with_unrelated_zombie(self):
+        for harness in ("claude", "codex"):
+            with self.subTest(harness=harness), subprocess.Popen(["true"]) as zombie, self.rpc(
+                    **self.all_providers()[harness]):
+                self.open(harness)
+                groups = [self.uncapped_group(harness) for _ in range(2)]
+                pids = [zombie.pid, *(leader for leader, _ in groups)]
+                states = subprocess.check_output(["ps", "-p", ",".join(map(str, pids)), "-o", "state="])
+                self.assertEqual([state[:1] for state in states.split()], [b"Z"] * 3, pids)
+                self.release_groups(groups)
+                os.kill(zombie.pid, 0)
+
     def test_codex_deadline_outlives_group_leader(self):
-        with self.rpc(PIKA_BASH_TIMEOUT_MS="700", **dict(self.providers())["codex"]):
+        with self.rpc(NANOCODE_TOOL_TIMEOUT_MAX_MS="700", **dict(self.providers())["codex"]):
             child, followup, start = self.orphaned_group()
             self.assertEqual(child.recv(1), b"")
             elapsed = time.monotonic() - start
@@ -335,7 +569,7 @@ class Session(RpcCase):
     def test_codex_shutdown_stops_yielded_group_after_leader_exit(self):
         for close in ("stdin", "session.close"):
             with self.subTest(close=close):
-                with self.rpc(PIKA_BASH_TIMEOUT_MS="700", **dict(self.providers())["codex"]):
+                with self.rpc(NANOCODE_TOOL_TIMEOUT_MAX_MS="700", **dict(self.providers())["codex"]):
                     child, followup, start = self.orphaned_group(yield_first=True)
                     self.reply(followup, responses())
                     self.terminal()
@@ -347,7 +581,7 @@ class Session(RpcCase):
                 self.assertEqual(child.recv(1), b"")
 
     def test_pi_bash_caller_deadline(self):
-        with self.rpc(OPENAI_API_KEY="fixture", PIKA_BASH_TIMEOUT_MS="850"):
+        with self.rpc(OPENAI_API_KEY="fixture", NANOCODE_TOOL_TIMEOUT_MAX_MS="850"):
             self.open()
             self.start()
             request = self.request()
@@ -361,8 +595,8 @@ class Session(RpcCase):
             self.assertGreaterEqual(elapsed, 0.14)
             self.assertLess(elapsed, 0.5)
 
-    def test_python_ignores_fractional_pika_cap(self):
-        with self.rpc(OPENAI_API_KEY="fixture", PIKA_BASH_TIMEOUT_MS="200.5"):
+    def test_python_ignores_fractional_timeout_cap(self):
+        with self.rpc(OPENAI_API_KEY="fixture", NANOCODE_TOOL_TIMEOUT_MAX_MS="200.5"):
             self.open()
             self.start()
             self.reply(self.request(), responses("import time; time.sleep(0.23); print(911 * 1000 - 61)"))
@@ -371,41 +605,338 @@ class Session(RpcCase):
             self.assert_python_output()
             self.call("session.close", retire_pyrepl=True)
 
-    def test_python_deadline_stops_execution_before_return(self):
-        with self.rpc(OPENAI_API_KEY="fixture", PIKA_BASH_TIMEOUT_MS="800"):
-            session = self.open()
+    def all_providers(self):
+        providers = dict(self.providers(), antigravity=dict(AGY_LLM_GATEWAY_URL=self.url))
+        return {h: dict(env, home=self.home / h) for h, env in providers.items()}
+
+    def done_reply(self, harness):
+        if harness == "claude":
+            return message("done")
+        if harness == "antigravity":
+            return gemini(dict(text="done"))
+        return responses()
+
+    def tool_round(self, harness, tool, arguments):
+        self.start()
+        if harness == "claude":
+            call = message("", bash=arguments, tool=tool)
+        elif harness == "antigravity":
+            call = gemini(dict(functionCall=dict(name=tool, args=arguments)))
+        else:
+            call = responses(tool=tool, **arguments)
+        self.reply(self.request(), call)
+        self.reply(self.request(), self.done_reply(harness))
+        self.terminal()
+        if harness == "claude":
+            return str(self.body["messages"][-1]["content"][0]["content"])
+        if harness == "antigravity":
+            return str(self.body["contents"][-1]["parts"][0]["functionResponse"]["response"])
+        return str(self.body["input"][-1]["output"])
+
+    def test_session_settings(self):
+        workspace = self.home / "workspace"
+        workspace.mkdir()
+        (workspace / "CLAUDE.md").write_text("project-marker")
+        ambient = self.home / "user" / ".agents" / "skills" / "ambient-marker"
+        ambient.mkdir(parents=True)
+        (ambient / "SKILL.md").write_text("---\ndescription: Ambient marker\n---\n")
+        for harness, env in self.all_providers().items():
+            session = None
+            for enabled, resume in [(True, False), (False, True), (False, False)]:
+                with self.subTest(harness=harness, enabled=enabled, resume=resume), self.rpc(
+                        HOME=str(self.home / "user"), **env):
+                    opts = {} if enabled else dict(disable_todo_tool=True, disable_background_tasks_tool=True,
+                            web_fetch_command=[], web_search_command=[], load_project_instructions=False,
+                            load_user_settings=False)
+                    if harness == "pi":
+                        opts.update(provider="openai", base_url=self.url)
+                    session = self.call("session.open", harness=harness, model=MODELS[harness], cwd=str(workspace),
+                                        instructions="explicit-marker", resume_session_id=session if resume else None,
+                                        **opts)["session_id"]
+                    self.start()
+                    self.reply(self.request(), self.done_reply(harness))
+                    self.terminal()
+                    if harness == "codex" and resume:
+                        self.assertIn("previously provided AGENTS.md instructions no longer apply", str(self.body))
+                    else:
+                        self.assertEqual("project-marker" in str(self.body), enabled)
+                    self.assertIn("explicit-marker", str(self.body))
+                    if harness == "antigravity":
+                        self.assertEqual("ambient-marker" in str(self.body), enabled)
+                        tools = [d for t in self.body["tools"] for d in t["functionDeclarations"]]
+                    elif harness == "codex":
+                        tools = [d for t in self.body["input"][0]["tools"] for d in t["tools"]]
+                    else:
+                        tools = self.body["tools"]
+                    names = {t["name"] for t in tools}
+                    self.assertIn("python", names)
+                    self.assertIn(dict(pi="bash", claude="Bash", codex="exec_command",
+                                       antigravity="run_command")[harness], names)
+                    for name in dict(pi=[], claude=["TaskStop"], codex=["update_plan", "job_start",
+                            "job_kill", "job_wait", "run"], antigravity=["manage_task", "schedule", "search_web"])[harness]:
+                        self.assertEqual(name in names, enabled, name)
+                        if not enabled:
+                            self.assertNotIn("tools." + name + "(", str(tools))
+
+    def test_user_settings_independent_of_project(self):
+        workspace = self.home / "project"
+        workspace.mkdir()
+        (workspace / "AGENTS.md").write_text("from-project")
+        for harness, env in self.all_providers().items():
+            home = env["home"]
+            home.mkdir()
+            (home / "AGENTS.md").write_text("from-home")
+            defaults = home / "defaults.json"
+            for enabled in (True, False):
+                defaults.write_text("{}" if enabled else "not json")
+                if not enabled:
+                    (home / "mcp.json").write_text("not json")
+                with self.subTest(harness=harness, enabled=enabled), self.rpc(**env):
+                    opts = dict(provider="openai", base_url=self.url) if harness == "pi" else {}
+                    self.call("session.open", harness=harness, model=MODELS[harness], cwd=str(workspace),
+                              load_user_settings=enabled, **opts)
+                    self.start()
+                    self.reply(self.request(), self.done_reply(harness))
+                    self.terminal()
+                    self.assertIn("from-project", str(self.body))
+                    if not enabled:
+                        self.assertNotIn("from-home", str(self.body))
+                    elif harness == "claude":
+                        self.assertIn("from-home", str(self.body))
+
+    def test_no_subagents_on_resume(self):
+        for harness in ("claude", "codex", "antigravity"):
+            session = None
+            for disabled in (False, True):
+                with self.subTest(harness=harness, disabled=disabled), self.rpc(**self.all_providers()[harness]):
+                    session = self.open(harness, resume_session_id=session, no_subagents=disabled)
+                    self.start()
+                    self.reply(self.request(), self.done_reply(harness))
+                    self.terminal()
+                    tools = self.body["input"][0]["tools"] if harness == "codex" else self.body["tools"]
+                    self.assertEqual("spawn_agent" in str(tools), not disabled)
+
+    def test_web_pass_env(self):
+        with self.rpc("--pass-env", "WEB_TOKEN", WEB_TOKEN="synthetic-web-value", **self.all_providers()["claude"]):
+            echo = [sys.executable, "-c", "import os; print('seen', os.environ['WEB_TOKEN'])"]
+            self.open("claude", web_search_command=echo)
+            output = self.tool_round("claude", "WebSearch", dict(query="hello"))
+            self.assertIn("seen [REDACTED]", output)
+            self.assertNotIn("synthetic-web-value", output)
+
+    def test_web_commands(self):
+        echo = [sys.executable, "-c", "import sys; print('|'.join(sys.argv[1:]))", "prefix arg"]
+        query = "literal $HOME; $(echo hello)"
+        for harness, tool, args in [
+                ("claude", "WebSearch", dict(query=query)),
+                ("claude", "WebFetch", dict(url="https://example.com/", prompt=query)),
+                ("antigravity", "search_web", dict(query=query)),
+                ("codex", "web__run", dict(search_query=[dict(q=query)]))]:
+            with self.subTest(tool=tool), self.rpc(**self.all_providers()[harness]):
+                self.open(harness, web_search_command=echo, web_fetch_command=echo)
+                output = self.tool_round(harness, tool, args)
+                prefix = "prefix arg|" + ("https://example.com/|" if tool == "WebFetch" else "")
+                self.assertIn(prefix + query, output)
+        with self.rpc(**self.all_providers()["claude"]):
+            self.open("claude", web_search_command=echo, web_fetch_command=[sys.executable, "-c",
+                      "import time; time.sleep(10)"], tool_timeout_max_ms=250, tool_output_max_chars=10)
+            output = self.tool_round("claude", "WebSearch", dict(query=query))
+            self.assertEqual(self.spilled(output), "prefix arg|" + query + "\n")
+            output = self.tool_round("claude", "WebFetch", dict(url="https://example.com/", prompt=query))
+            self.assertIn("timed out", output)
+
+    def spilled(self, output):
+        path = re.search(r"Full output: ([^\s\]'\"\\]+)", output)
+        self.assertIsNotNone(path, output[-300:])
+        file = Path(path[1])
+        self.assertEqual(file.stat().st_mode & 0o777, 0o600)
+        return file.read_text()
+
+    def test_file_read_caps(self):
+        path = self.home / "long.txt"
+        data = "é" * 400000 + "END"
+        path.write_text("omit\n" + data + "\nomit")
+        for harness, tool, args, prefix in [
+                ("pi", "read", dict(path=str(path), offset=2, limit=1), ""),
+                ("claude", "Read", dict(file_path=str(path), offset=2, limit=1), "2\t"),
+                ("antigravity", "read_file", dict(Path=str(path), StartLine=2, EndLine=2), "2: ")]:
+            with self.subTest(tool=tool), self.rpc(**self.all_providers()[harness]):
+                self.open(harness, tool_output_max_chars=200000)
+                output = self.tool_round(harness, tool, args)
+                self.assertEqual(output.count("é"), 200000 - len(prefix), output[-300:])
+                self.assertEqual(self.spilled(output).rstrip("\n"), prefix + data)
+
+    def test_whole_output_spill(self):
+        for harness, tool, cap in (("claude", "Bash", 200000), ("pi", "bash", 1025), ("pi", "python", 1025),
+                                   ("codex", "exec_command", 200000), ("antigravity", "run_command", 200000),
+                                   ("codex", "python", 200000), ("claude", "python", 200000),
+                                   ("antigravity", "python", 200000)):
+            with self.subTest(harness=harness, tool=tool), self.rpc(**self.all_providers()[harness]):
+                self.open(harness, tool_output_max_chars=cap, tool_timeout_max_ms=5000)
+                code = "print('é' * 600000 + 'END')"
+                command = "python3 -c " + shlex.quote(code)
+                if tool == "run_command":
+                    args = dict(CommandLine=command, toolSummary="Print text", WaitMsBeforeAsync=5000)
+                elif tool == "exec_command":
+                    args = dict(cmd=command, login=False, shell="/bin/sh")
+                elif tool == "python":
+                    args = dict(code=code)
+                else:
+                    args = dict(command=command)
+                output = self.tool_round(harness, tool, args)
+                self.assertEqual(output.count("é"), cap, output[-300:])
+                self.assertEqual(self.spilled(output), "é" * 600000 + "END\n")
+
+    def test_pi_bounded_tail(self):
+        with self.rpc(OPENAI_API_KEY="fixture"):
+            self.open()
+            code = "print('START' + 'a'*1048571)"
+            output = self.tool_round("pi", "bash", dict(command="python3 -c " + shlex.quote(code)))
+            self.assertIn("line is 1.0MB", output[-300:])
+            self.assertTrue(output.startswith("a" * 51199 + "\n"))
+            self.assertEqual(self.spilled(output), "START" + "a" * 1048571 + "\n")
+            output = self.tool_round("pi", "bash", dict(command="seq 1 2500"))
+            self.assertIn("Showing lines 502-2501 of 2501", output[-300:])
+            self.assertTrue(output.startswith("502\n503\n"))
+            self.assertEqual(self.spilled(output), "".join(f"{i}\n" for i in range(1, 2501)))
+
+    def test_interleaved_output(self):
+        code = ("import os; os.write(1, b'\\xf0\\x9f'); os.write(2, b'X' * 1000000); "
+                "os.write(1, b'\\x8c\\x8d')")
+        with self.rpc(**self.all_providers()["codex"]):
+            self.open("codex", tool_output_max_chars=50)
+            output = self.tool_round("codex", "exec_command", dict(
+                cmd="exec python3 -c " + shlex.quote(code), shell="/bin/sh", login=False))
+            text = self.spilled(output)
+            self.assertEqual(text.count("X"), 1000000)
+            self.assertEqual(text.replace("X", ""), "🌍")
+
+    def test_interactive_prompt_before_split_secret(self):
+        with self.rpc("--pass-env", "WEB_TOKEN", WEB_TOKEN="synthetic-web-value",
+                      **self.all_providers()["codex"]):
+            self.open("codex")
             self.start()
-            self.reply(self.request(), responses("import socket; v = 81; print(v)", call_id="warm"))
-            request = self.request()
-            self.assertEqual(self.body["input"][-1]["output"].strip(), "81")
-            lease = (self.home / "pyrepl" / f"{session}.lease").open("rb")
-            self.addCleanup(lease.close)
-            code = ("import signal\nsignal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+            script = ("import os, tty; tty.setraw(0); v = os.environ['WEB_TOKEN'].encode(); "
+                      "os.write(1, b'Begin? '); os.read(0, 1); os.write(1, b'Ready? ' + v[:9]); "
+                      "os.read(0, 1); os.write(1, v[9:] + b'END')")
+            self.reply(self.request(), responses(tool="exec_command", tty=True, yield_time_ms=500,
+                       cmd="exec python3 -c " + shlex.quote(script), shell="/bin/sh", login=False))
+            poll = self.request()
+            prompt = self.body["input"][-1]["output"]
+            self.assertIn("Begin? ", prompt)
+            session = re.search(r"session ID (\d+)", prompt)
+            self.assertIsNotNone(session, prompt)
+            self.reply(poll, responses(tool="write_stdin", call_id="begin", session_id=int(session[1]),
+                                       chars="x", yield_time_ms=400))
+            poll = self.request()
+            prompt = self.body["input"][-1]["output"]
+            self.assertIn("Ready? ", prompt)
+            self.assertNotIn("synthetic", prompt)
+            self.reply(poll, responses(tool="write_stdin", call_id="reply", session_id=int(session[1]), chars="x"))
+            self.reply(self.request(), responses())
+            output = self.body["input"][-1]["output"]
+            self.assertIn("[REDACTED]END", output)
+            self.assertNotIn("web-value", output)
+            self.terminal()
+
+    def test_background_prompt_before_exit(self):
+        with self.rpc("--pass-env", "WEB_TOKEN", WEB_TOKEN="synthetic-web-value",
+                      **self.all_providers()["claude"]), socket.socket() as listener:
+            listener.bind(("127.0.0.1", 0))
+            listener.listen()
+            listener.settimeout(3)
+            self.open("claude")
+            self.start()
+            code = ("import socket; print('Ready? ', end='', flush=True); "
+                    f"s = socket.create_connection({listener.getsockname()!r}); s.recv(1)")
+            command = "python3 -c " + shlex.quote(code)
+            self.reply(self.request(), message("", bash=dict(command=command, run_in_background=True)))
+            with listener.accept()[0] as child:
+                followup = self.request()
+                path, = self.home.rglob("*.output")
+                deadline = time.monotonic() + 2
+                while not path.stat().st_size and time.monotonic() < deadline:
+                    self.assertFalse(select.select([child], [], [], 0.01)[0], "child exited before input")
+                self.assertEqual(path.read_text(), "Ready? ")
+                child.sendall(b"x")
+            self.reply(followup, message("done"))
+            self.reply(self.request(), message("done"))
+            self.terminal()
+
+    def test_background_output_redaction(self):
+        with self.rpc("--pass-env", "BG_TOKEN", BG_TOKEN="synthetic-split-secret",
+                      **self.all_providers()["claude"]):
+            self.open("claude", tool_output_max_chars=25)
+            self.start()
+            code = ("import os, sys; sys.stdout.buffer.write(b'A'*8187 + "
+                    "os.environ['BG_TOKEN'].encode() + b'END')")
+            command = "python3 -c " + shlex.quote(code)
+            self.reply(self.request(), message("", bash=dict(command=command, run_in_background=True)))
+            self.reply(self.request(), message("done"))
+            self.reply(self.request(), message("done"))
+            self.terminal()
+            path, = self.home.rglob("*.output")
+            self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+            data = path.read_bytes()
+            self.assertIn(b"[REDACTED]END", data[-100:])
+            self.assertNotIn(b"synthetic-split-secret", data)
+
+    def test_python_cancel_stops_worker(self):
+        with self.rpc(OPENAI_API_KEY="fixture"):
+            lease = self.home / "shared.lease"
+            self.open(python_lease=str(lease))
+            self.start()
+            code = ("import socket,signal\nsignal.signal(signal.SIGTERM,signal.SIG_IGN)\n"
                     f"s = socket.create_connection({self.listener.getsockname()!r})\n"
-                    "try:\n    s.recv(1)\nfinally:\n    s.sendall(b'F')\n    s.recv(1)\n    v += 7")
-            start = time.monotonic()
-            self.reply(request, responses(code, call_id="blocked"))
+                    "try:\n    s.recv(1)\nfinally:\n    s.recv(1)\n    cancelled_mutation = 1")
+            self.reply(self.request(), responses(code))
             held, _ = self.listener.accept()
             with held:
-                held.settimeout(2)
-                self.assertEqual(held.recv(1), b"F")
-                followup = self.request()
-                self.assertLess(time.monotonic() - start, 0.8)
-                self.assertTrue(select.select([held], [], [], 0)[0], "finally still running")
+                self.call("turn.cancel", mode="immediate")
+                self.terminal("run.failed")
+                self.assertTrue(select.select([held], [], [], 1)[0], "cancelled worker still running")
                 self.assertEqual(held.recv(1), b"")
-                with contextlib.suppress(BrokenPipeError):
-                    held.sendall(b"x")
-            error = self.body["input"][-1]["output"]
-            self.assertIn("timed out", error)
-            self.assertIn("reset", error)
-            self.reply(followup, responses("print(globals().get('v', 'fresh'))", call_id="after"))
-            self.reply(self.request(), responses())
-            self.assertEqual(self.body["input"][-1]["output"].strip(), "fresh")
-            self.terminal()
-            self.call("session.close", retire_pyrepl=True)
+            self.assertTrue(lease.is_file())
+
+    def test_python_deadline_stops_execution_before_return(self):
+        for cap, args in [(800, {}), (8000, {"timeout": 0.05})]:
+            with self.subTest(cap=cap), self.rpc(OPENAI_API_KEY="fixture", NANOCODE_TOOL_TIMEOUT_MAX_MS=str(cap)):
+                self.assert_worker_stopped(args)
+
+    def assert_worker_stopped(self, args):
+        session = self.open()
+        self.start()
+        self.reply(self.request(), responses("import socket; v = 81; print(v)", call_id="warm"))
+        request = self.request()
+        self.assertEqual(self.body["input"][-1]["output"].strip(), "81")
+        lease = (self.home / "pyrepl" / f"{session}.lease").open("rb")
+        self.addCleanup(lease.close)
+        code = ("import signal\nsignal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+                f"s = socket.create_connection({self.listener.getsockname()!r})\n"
+                "try:\n    s.recv(1)\nfinally:\n    s.sendall(b'F')\n    s.recv(1)\n    v += 7")
+        start = time.monotonic()
+        self.reply(request, responses(code, call_id="blocked", **args))
+        held, _ = self.listener.accept()
+        with held:
+            held.settimeout(2)
+            self.assertEqual(held.recv(1), b"F")
+            followup = self.request()
+            self.assertLess(time.monotonic() - start, 0.8)
+            self.assertTrue(select.select([held], [], [], 0)[0], "finally still running")
+            self.assertEqual(held.recv(1), b"")
+            with contextlib.suppress(BrokenPipeError):
+                held.sendall(b"x")
+        error = self.body["input"][-1]["output"]
+        self.assertIn("timed out", error)
+        self.assertIn("reset", error)
+        self.reply(followup, responses("print(globals().get('v', 'fresh'))", call_id="after"))
+        self.reply(self.request(), responses())
+        self.assertEqual(self.body["input"][-1]["output"].strip(), "fresh")
+        self.terminal()
+        self.call("session.close", retire_pyrepl=True)
 
     def test_python_full_execution_timeout(self):
-        for env, args in [({}, {"timeout": 0.8}), ({"PIKA_BASH_TIMEOUT_MS": "800"}, {})]:
+        for env, args in [({}, {"timeout": 0.8}), ({"NANOCODE_TOOL_TIMEOUT_MAX_MS": "800"}, {})]:
             with self.subTest(env=env), self.rpc(OPENAI_API_KEY="fixture", **env):
                 self.open()
                 self.start()
@@ -430,7 +961,7 @@ class Session(RpcCase):
             self.call("session.close", retire_pyrepl=True)
 
     def test_python_clean_interrupt_preserves_state(self):
-        with self.rpc(OPENAI_API_KEY="fixture", PIKA_BASH_TIMEOUT_MS="800"):
+        with self.rpc(OPENAI_API_KEY="fixture", NANOCODE_TOOL_TIMEOUT_MAX_MS="800"):
             self.open()
             self.start()
             self.reply(self.request(), responses("import time; v = 81; time.sleep(2)", timeout=0.2))
@@ -504,6 +1035,29 @@ class Session(RpcCase):
             self.addCleanup(folder.chmod, 0o700)
             self.assert_wal_dump(folder / path.name, session)
 
+    @contextlib.contextmanager
+    def blocked_dump(self, path, session):
+        if not shutil.which("strace"):
+            self.skipTest("requires strace to observe SQLite lock contention")
+        scratch = self.home / "dump-scratch"
+        scratch.mkdir(exist_ok=True)
+        read_fd, write_fd = os.pipe()
+        with os.fdopen(read_fd, "rb", buffering=0) as trace, os.fdopen(write_fd, "wb") as log:
+            with subprocess.Popen(["strace", "-f", "-e", "trace=fcntl", "-o", f"/dev/fd/{write_fd}",
+                                   BINARY, "log", "dump", str(path), "--session", session],
+                                  env=self.env | dict(TMPDIR=str(scratch)), stdout=subprocess.PIPE,
+                                  stderr=subprocess.PIPE, pass_fds=(write_fd,)) as dump:
+                log.close()
+                deadline = time.monotonic() + 5
+                while select.select([trace], [], [], max(0, deadline - time.monotonic()))[0]:
+                    line = trace.readline()
+                    if not line:
+                        break
+                    if b"F_SETLK" in line and b"F_RDLCK" in line and b"EAGAIN" in line:
+                        yield dump
+                        return
+                self.fail("dump did not contend on the SQLite read lock")
+
     def test_log_dump_last_wal_writer_closes_during_open(self):
         path, session = self.wal_log()
         with contextlib.closing(sqlite3.connect(path)) as db, path.open("r+b") as main:
@@ -511,10 +1065,7 @@ class Session(RpcCase):
             self.assertTrue(path.with_name(path.name + "-shm").exists())
             sqlite_pending_byte = 0x40000000
             fcntl.lockf(main, fcntl.LOCK_EX, 1, sqlite_pending_byte)
-            with subprocess.Popen([BINARY, "log", "dump", str(path), "--session", session],
-                                  env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as dump:
-                with self.assertRaises(subprocess.TimeoutExpired):
-                    dump.communicate(timeout=0.15)
+            with self.blocked_dump(path, session) as dump:
                 db.close()
                 modified = path.parent.stat().st_mtime_ns
                 out, err = dump.communicate(timeout=10)
@@ -548,13 +1099,8 @@ class Session(RpcCase):
                         db.execute("DELETE FROM mws_root")
                     db.execute("INSERT INTO spill VALUES (zeroblob(?))", (size * 32,))
                     self.assertNotEqual(os.pread(main.fileno(), size, offset), committed)
-                    with subprocess.Popen([BINARY, "log", "dump", str(path), "--session", session],
-                                          env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as dump:
-                        try:
-                            with self.assertRaises(subprocess.TimeoutExpired):
-                                dump.communicate(timeout=0.15)
-                        finally:
-                            db.rollback()
+                    with self.blocked_dump(path, session) as dump:
+                        db.rollback()
                         out, err = dump.communicate(timeout=10)
                         if action == "insert":
                             self.assertNotEqual(dump.returncode, 0)
@@ -732,9 +1278,15 @@ class Session(RpcCase):
             with self.subTest(action=action):
                 with self.rpc(OPENAI_API_KEY="fixture"):
                     session, held = self.pi_compaction_request("user 1", "user 2")
-                    self.reply(held, responses(text="summary-101"))
+                    usage = dict(input_tokens=17, output_tokens=9, input_tokens_details=dict(cached_tokens=5))
+                    self.reply(held, responses(text="summary-101", usage=usage))
                     result = self.read_until(lambda e: e.get("id") == self.request_id)
-                    self.assertTrue(result["result"]["compacted"], result)
+                    compact = result["result"]
+                    self.assertTrue(compact["compacted"], result)
+                    self.assertEqual(compact["model"], MODELS["pi"])
+                    self.assertEqual(compact["usage"], dict(input_tokens=12, output_tokens=9,
+                                     cache_read_input_tokens=5, cache_creation_input_tokens=0))
+                    self.assertIsNone(compact["cost_usd"])
                     if action == "compact":
                         self.send("session.compact")
                         if self.listener in select.select([self.listener, self.proc.stdout], [], [], 10)[0]:
@@ -825,6 +1377,16 @@ class Session(RpcCase):
                                 seen = [(item.get("role"), marker) for item in history
                                         for marker in markers if marker in str(item.get("content"))]
                                 self.assertEqual(seen, [("user", "keep-1097"), ("assistant", "persist-9664")])
+
+    def test_failed_input_ack_releases_turn(self):
+        with self.rpc(OPENAI_API_KEY="fixture"):
+            self.open()
+            with self.fail_writes():
+                self.assertIn("commit", self.call("turn.start", False, prompt="rejected"))
+            self.start("new prompt")
+            self.reply(self.request(), responses())
+            self.assertEqual(self.pi_history(), [("user", "new prompt")])
+            self.terminal()
 
     def test_failed_final_write(self):
         for harness, env in self.providers():
@@ -1105,6 +1667,47 @@ class Session(RpcCase):
             self.assertIs(failure.get("rate_limited"), True)
             self.assertNotIn("reset_at", failure)
 
+    def test_antigravity_compaction_settings(self):
+        for setting in ("auto_compact_token_limit", "context_window"):
+            with self.subTest(setting=setting), self.rpc(AGY_LLM_GATEWAY_URL=self.url):
+                self.open("antigravity", **{setting: 50000})
+                self.start()
+                self.reply(self.request(), gemini(dict(text="prior"), promptTokenCount=50001))
+                self.terminal()
+                self.start("continue")
+                self.reply(self.request(), gemini(dict(text="prior summary")))
+                self.assertIn("continuation summary", str(self.body["contents"]))
+                self.reply(self.request(), gemini(dict(text="done")))
+                self.assertIn("prior summary", str(self.body["contents"]))
+                self.terminal()
+
+    def test_compaction_usage(self):
+        for harness in ("codex", "antigravity"):
+            with self.subTest(harness=harness), self.rpc(**self.all_providers()[harness]):
+                self.open(harness)
+                self.start()
+                self.reply(self.request(), self.done_reply(harness))
+                self.terminal()
+                self.send("session.compact")
+                if harness == "codex":
+                    item = dict(type="compaction", encrypted_content="fixture")
+                    usage = dict(input_tokens=13, input_tokens_details=dict(cached_tokens=4),
+                                 output_tokens=9, total_tokens=22)
+                    answer = sse(dict(type="response.output_item.done", item=item),
+                                 dict(type="response.completed", response=dict(id="resp_1",
+                                      status="completed", output=[item], usage=usage)))
+                else:
+                    answer = gemini(dict(text="summary"), promptTokenCount=13, cachedContentTokenCount=4,
+                                    candidatesTokenCount=9, totalTokenCount=22)
+                self.reply(self.request(), answer)
+                compact = self.read_until(lambda e: e.get("id") == self.request_id)["result"]
+                self.assertTrue(compact["compacted"])
+                self.assertEqual(compact["model"], MODELS[harness])
+                self.assertEqual(compact["usage"], dict(input_tokens=13, output_tokens=9,
+                                 cache_read_input_tokens=4, cache_creation_input_tokens=0))
+                if harness == "codex":
+                    self.assertGreater(compact["cost_usd"], 0)
+
     def test_claude_compaction(self):
         with self.rpc(NANOCODE_ANTHROPIC_BASE_URL=self.url, NANOCODE_ANTHROPIC_API_KEY="fixture"):
             session = self.open("claude")
@@ -1114,10 +1717,17 @@ class Session(RpcCase):
             self.send("session.compact")
             self.reply(self.request(), message("verified conversation summary"))
             self.assertIn("remember compact source", str(self.body["messages"]))
+            calls = 1
             while self.listener in select.select([self.listener, self.proc.stdout], [], [], 10)[0]:
                 self.reply(self.request(), message("<summary>verified conversation summary</summary>"))
+                calls += 1
             result = self.read_until(lambda e: e.get("id") == self.request_id)
-            self.assertTrue(result["result"]["compacted"], result)
+            compact = result["result"]
+            self.assertTrue(compact["compacted"])
+            self.assertEqual(compact["model"], MODELS["claude"])
+            self.assertEqual(compact["usage"], dict(input_tokens=10 * calls, output_tokens=2 * calls,
+                             cache_read_input_tokens=0, cache_creation_input_tokens=0))
+            self.assertGreater(compact["cost_usd"], 0)
         with self.rpc(NANOCODE_ANTHROPIC_BASE_URL=self.url, NANOCODE_ANTHROPIC_API_KEY="fixture"):
             self.open("claude", resume_session_id=session)
             self.start("next")
@@ -1130,8 +1740,10 @@ class Session(RpcCase):
         home = self.home / "short"
         home.mkdir()
         (home / "log").touch()
+        request = dict(id="open", method="session.open", params=dict(
+            harness="pi", model=MODELS["pi"], cwd=str(self.home)))
         result = subprocess.run([BINARY, "--pass-env", "VALUE", "rpc", "--home", home],
-                                env=self.env | {"VALUE": "short"}, input=b"",
+                                env=self.env | {"VALUE": "short"}, input=json.dumps(request).encode(),
                                 capture_output=True, timeout=10, check=True)
         self.assertIn(b"[REDACTED]", result.stderr)
         self.assertNotIn(b"short", result.stderr)

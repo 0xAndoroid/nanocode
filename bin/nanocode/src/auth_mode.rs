@@ -146,6 +146,9 @@ pub fn validate_and_resolve(
                 );
             }
             let family = model.family();
+            if family.as_str() == nanocode::pi::FAMILY {
+                return Ok(ResolvedAuth::Auto);
+            }
             if family == HarnessFamily::Claude {
                 if model.is_openai_model() {
                     return Err(format!(
@@ -205,7 +208,7 @@ pub fn validate_and_resolve(
                 });
             }
             Err(format!(
-                "--auth-mode api-key only allows the claude or codex harness (got {family})"
+                "--auth-mode api-key only allows the claude, codex or pi harness (got {family})"
             )
             .into())
         }
@@ -472,7 +475,7 @@ mod tests {
                 &home,
                 &env_of(&[("ANTHROPIC_API_KEY", "sk-ant-test")]),
             )
-            .is_err()
+            .is_ok()
         );
 
         assert!(

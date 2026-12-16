@@ -1,4 +1,4 @@
-pub use nanocode_home::SessionEnvironment;
+pub use nanocode_home::{SessionEnvironment, session_settings};
 use serde::Serialize;
 use std::{
     ffi::OsString,
@@ -35,6 +35,17 @@ pub enum OutputUnit {
     #[default]
     Tokens,
     Chars,
+}
+
+#[must_use]
+pub fn format_size(bytes: usize) -> String {
+    if bytes < 1024 {
+        format!("{bytes}B")
+    } else if bytes < 1024 * 1024 {
+        format!("{:.1}KB", bytes as f64 / 1024.0)
+    } else {
+        format!("{:.1}MB", bytes as f64 / (1024.0 * 1024.0))
+    }
 }
 
 impl ExecCommand {
@@ -174,6 +185,9 @@ pub struct ForegroundOutput {
 }
 
 pub trait ShellExecutor: Send + Sync {
+    fn streams_tail(&self) -> bool {
+        false
+    }
     fn execute<'a>(
         &'a self,
         command: ExecCommand,
@@ -186,6 +200,16 @@ pub trait ShellExecutor: Send + Sync {
         _timeout: Option<Duration>,
     ) -> ProcessFuture<'a, ExecCommandResult> {
         self.execute(command, workspace)
+    }
+    fn execute_with_tail<'a>(
+        &'a self,
+        command: ExecCommand,
+        workspace: &'a Path,
+        timeout: Option<Duration>,
+        _bytes: usize,
+        _lines: usize,
+    ) -> ProcessFuture<'a, ExecCommandResult> {
+        self.execute_with_timeout(command, workspace, timeout)
     }
     fn write_stdin(&self, request: WriteStdin) -> ProcessFuture<'_, ExecCommandResult>;
     fn terminate_all(&self) -> ProcessFuture<'_, ()>;
@@ -282,6 +306,13 @@ pub trait ForegroundExecutor: Send + Sync {
 }
 
 pub trait FileHost: Send + Sync {
+    /// None delegates to write. A failed private spill must not retry with weaker permissions.
+    fn spill_output<'a>(
+        &'a self,
+        _contents: &'a str,
+    ) -> Option<ProcessFuture<'a, Result<PathBuf, String>>> {
+        None
+    }
     fn read<'a>(&'a self, path: &'a Path) -> ProcessFuture<'a, Result<Option<String>, String>>;
     fn write<'a>(
         &'a self,
@@ -419,7 +450,9 @@ fn cut_middle(output: &str, limit: usize, unit: OutputUnit) -> String {
             "{} tokens",
             output.len().saturating_sub(limit).saturating_add(3) / BYTES_PER_TOKEN
         ),
-        OutputUnit::Chars => format!("{} chars", output[prefix_end..suffix_start].chars().count()),
+        OutputUnit::Chars => {
+            format!("{} chars", output[prefix_end..suffix_start].chars().count())
+        }
     };
     format!(
         "{}…{removed} truncated…{}",

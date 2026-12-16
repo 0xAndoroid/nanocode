@@ -1459,6 +1459,10 @@ impl Agent {
         self.backend.compact().await
     }
 
+    pub async fn compact_with_usage(&self) -> Result<Option<TurnUsage>> {
+        self.backend.compact_with_usage().await
+    }
+
     pub async fn preconnect(&self) -> Result<()> {
         self.backend.preconnect().await
     }

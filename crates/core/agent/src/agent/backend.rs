@@ -596,6 +596,11 @@ pub trait LifecycleBackend: Send + Sync + 'static {
 
     fn compact(&self) -> BackendFuture<Result<()>>;
 
+    fn compact_with_usage(&self) -> BackendFuture<Result<Option<TurnUsage>>> {
+        let task = self.compact();
+        Box::pin(async move { task.await.map(|()| None) })
+    }
+
     fn preconnect(&self) -> BackendFuture<Result<()>> {
         Box::pin(async { Ok(()) })
     }

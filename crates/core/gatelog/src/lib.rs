@@ -16,7 +16,7 @@ mod shard;
 mod spill;
 mod sql;
 mod sqlite;
-pub use sqlite::RETIRED_GATE_BYTES;
+pub use sqlite::{ADD_ROOT, RETIRED_GATE_BYTES, SCHEMA as SQLITE_SCHEMA, SPAN as SQLITE_SPAN};
 mod store;
 pub use spill::install_native_external_store;
 mod wire;
@@ -42,8 +42,8 @@ pub use memory::{Fault, MemoryGates, Meter, Reads};
 pub use shard::{Flushed, PackStore, ShardGates, ShardPolicy, Spilled};
 pub use sql::SqlGates;
 pub use store::{
-    CELLS_PREFIX, ChunkKey, ChunkSink, GateError, GateStore, Head, LiveSink,
-    NotifyingGates, Opened, OpenedLive, RECORD_PREFIX, Resolution, Session, SnapshotBytes, SnapshotRows,
+    CELLS_PREFIX, ChunkKey, ChunkSink, GateError, GateStore, Head, LiveSink, NotifyingGates,
+    Opened, OpenedLive, RECORD_PREFIX, Resolution, Session, SnapshotBytes, SnapshotRows,
     SnapshotSink, Tip, cells_key, check, record_key, resolve, snapshot_chunks_range, snapshot_key,
     snapshot_rows_range,
 };

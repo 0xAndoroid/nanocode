@@ -5175,16 +5175,9 @@ fn rendered(
     {
         return Ok(None);
     }
-    let content = match name {
-        "Read" => reply.content,
-        "python" | "exec" | "wait" => crate::agent::bound_tool_result(reply.content, tokens).0,
-        _ => {
-            crate::agent::bound_tool_result(
-                reply.content,
-                crate::agent::DIRECT_TOOL_RESULT_TOKEN_LIMIT,
-            )
-            .0
-        }
+    let content = match crate::agent::tool_result_limit(name, tokens) {
+        None => reply.content,
+        Some(limit) => crate::agent::bound_tool_result(reply.content, limit).0,
     };
     if crate::agent::detached(reply.metadata.as_ref()) {
         return Ok(Some(ContentBlock::tool_result_with_status(

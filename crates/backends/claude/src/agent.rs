@@ -80,7 +80,22 @@ use std::{
 };
 
 pub(crate) const TOOL_RESULT_TOKEN_LIMIT: u64 = 25_000;
-pub(crate) const DIRECT_TOOL_RESULT_TOKEN_LIMIT: u64 = 25_000;
+const DIRECT_TOOL_RESULT_TOKEN_LIMIT: u64 = 25_000;
+
+pub(crate) fn tool_result_limit(name: &str, code_tokens: u64) -> Option<u64> {
+    match name {
+        "Read" => None,
+        "Bash" | "python" | "WebFetch" | "WebSearch"
+            if nanocode_home::session_settings()
+                .tool_output_max_chars
+                .is_some() =>
+        {
+            None
+        }
+        "python" | "exec" | "wait" => Some(code_tokens),
+        _ => Some(DIRECT_TOOL_RESULT_TOKEN_LIMIT),
+    }
+}
 const RETRY_BASE_MS: u64 = 500;
 const RETRY_CAP_MS: u64 = 32_000;
 const RETRY_JITTER_PERCENT: u64 = 25;
@@ -2007,11 +2022,18 @@ impl ClaudeBuilder {
 
     #[cfg(not(target_family = "wasm"))]
     pub fn tasks(mut self, tasks: Arc<crate::tools::tasks::ClaudeTasks>) -> Self {
+        let settings = nanocode_home::session_settings();
         self.task_board = Some(tasks.clone());
         for schema in crate::tools::tasks::ClaudeTasks::definitions() {
             let definition: ToolDefinition = serde_json::from_value(schema)
                 .expect("built-in Claude task schema must remain valid");
             let name = definition.name.clone();
+            if (name == "TodoWrite" && settings.disable_todo_tool == Some(true))
+                || (name.starts_with("Task")
+                    && settings.disable_background_tasks_tool == Some(true))
+            {
+                continue;
+            }
             let tasks = tasks.clone();
             self = self.tool(definition, move |input| {
                 let tasks = tasks.clone();
@@ -2101,7 +2123,17 @@ impl ClaudeBuilder {
     }
 
     #[cfg(not(target_family = "wasm"))]
-    pub fn upstream_web(mut self) -> Self {
+    pub fn upstream_web(self) -> Self {
+        self.web_tools(true)
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) fn web_tools(mut self, native: bool) -> Self {
+        let settings = nanocode_home::session_settings();
+        if !native && settings.web_search_command.is_none() && settings.web_fetch_command.is_none()
+        {
+            return self;
+        }
         let side = Arc::new(web::Side {
             client: self.claude.client.clone(),
             model: self.claude.model.clone(),
@@ -2111,7 +2143,13 @@ impl ClaudeBuilder {
                 format: None,
             }),
         });
-        for name in ["WebSearch", "WebFetch"] {
+        for (name, argv) in [
+            ("WebSearch", &settings.web_search_command),
+            ("WebFetch", &settings.web_fetch_command),
+        ] {
+            if argv.as_ref().map_or(!native, Vec::is_empty) {
+                continue;
+            }
             let upstream = crate::upstream::tool_definition(name).expect("upstream web definition");
             let definition = ToolDefinition {
                 name: name.into(),
@@ -2121,6 +2159,38 @@ impl ClaudeBuilder {
                 defer_loading: false,
                 cache_control: None,
             };
+            if let Some(argv) = argv {
+                let argv = argv.clone();
+                let workspace = std::path::PathBuf::from(&self.workspace);
+                self = self.tool_with_context(definition, move |input, _| {
+                    let argv = argv.clone();
+                    let workspace = workspace.clone();
+                    async move {
+                        let key = if name == "WebFetch" { "url" } else { "query" };
+                        let arg = input[key]
+                            .as_str()
+                            .ok_or_else(|| format!("{name} requires {key}"))?;
+                        let question = if name == "WebFetch" {
+                            input["prompt"]
+                                .as_str()
+                                .or_else(|| input["question"].as_str())
+                        } else {
+                            None
+                        };
+                        let text = nanocode_process::run_web_commands(
+                            &workspace,
+                            &[nanocode_process::WebCommand {
+                                argv: &argv,
+                                input: arg,
+                                question,
+                            }],
+                        )
+                        .await?;
+                        Ok(ClaudeToolReply::success(ToolResultContent::Text(text)))
+                    }
+                });
+                continue;
+            }
             let side = Arc::clone(&side);
             self = self.tool_with_context(definition, move |input, invocation| {
                 let side = Arc::clone(&side);
@@ -7619,6 +7689,7 @@ impl State {
         cursor: &Cursor,
         step: &str,
         template: &MessagesRequest,
+        usage: &mut Usage,
     ) -> Result<Option<(crate::MessageResponse, ContentBlock)>> {
         let mut template = template.clone();
         template.compaction = Some(json!({"type":"summarize"}));
@@ -7666,6 +7737,7 @@ impl State {
         if let Some(upgrade) = outcome.upgrade {
             context.recovery_notices.push(upgrade.notice);
         }
+        add_usage(usage, &outcome.message.usage);
         let block = outcome
             .message
             .content
@@ -8574,6 +8646,11 @@ impl LifecycleBackend for Driver {
     }
 
     fn compact(&self) -> BackendFuture<Result<()>> {
+        let task = self.compact_with_usage();
+        Box::pin(async move { task.await.map(drop) })
+    }
+
+    fn compact_with_usage(&self) -> BackendFuture<Result<Option<TurnUsage>>> {
         driver::compact(self)
     }
     fn append_developer_message(&self, text: String) -> BackendFuture<Result<AgentSessionContext>> {

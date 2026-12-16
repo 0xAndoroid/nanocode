@@ -44,9 +44,56 @@ pub const NANOCODE_HOME_ENV: &str = "NANOCODE_HOME";
 
 pub const CLAUDE_CONFIG_DIR_ENV: &str = "CLAUDE_CONFIG_DIR";
 
+#[derive(Default, serde::Deserialize)]
+pub struct SessionSettings {
+    pub no_subagents: Option<bool>,
+    pub tool_timeout_max_ms: Option<u64>,
+    pub tool_output_max_chars: Option<usize>,
+    pub python_lease: Option<String>,
+    pub disable_todo_tool: Option<bool>,
+    pub disable_background_tasks_tool: Option<bool>,
+    pub web_fetch_command: Option<Vec<String>>,
+    pub web_search_command: Option<Vec<String>>,
+    pub load_project_instructions: Option<bool>,
+    pub load_user_settings: Option<bool>,
+}
+
+impl SessionSettings {
+    #[must_use]
+    pub const fn overrides_prefix(&self) -> bool {
+        self.no_subagents.is_some()
+            || self.disable_todo_tool.is_some()
+            || self.disable_background_tasks_tool.is_some()
+            || self.web_fetch_command.is_some()
+            || self.web_search_command.is_some()
+            || self.load_project_instructions.is_some()
+            || self.load_user_settings.is_some()
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+static SETTINGS: std::sync::LazyLock<nanocode_sync::Atom<SessionSettings>> =
+    std::sync::LazyLock::new(nanocode_sync::Atom::default);
+
+#[cfg(not(target_family = "wasm"))]
+pub fn set_session_settings(settings: SessionSettings) {
+    SETTINGS.set(settings);
+}
+
+#[must_use]
+pub fn session_settings() -> std::sync::Arc<SessionSettings> {
+    #[cfg(not(target_family = "wasm"))]
+    return SETTINGS.get();
+    #[cfg(target_family = "wasm")]
+    std::sync::Arc::default()
+}
+
 #[must_use]
 pub fn bash_timeout_ms() -> Option<u64> {
-    std::env::var("PIKA_BASH_TIMEOUT_MS")
+    if let Some(limit) = session_settings().tool_timeout_max_ms {
+        return Some(limit);
+    }
+    std::env::var("NANOCODE_TOOL_TIMEOUT_MAX_MS")
         .ok()?
         .trim()
         .parse()
@@ -194,6 +241,9 @@ impl AgentHome {
                 .ok_or(HomeError::Unavailable(NANOCODE_HOME_ENV))?
                 .join(".nanocode"),
         };
+        if session_settings().load_user_settings == Some(false) {
+            return Ok(Self::new(&nanocode_home, nanocode_home.join("claude")));
+        }
         let claude_home = match get(CLAUDE_CONFIG_DIR_ENV) {
             Some(path) => path,
             None => user_home

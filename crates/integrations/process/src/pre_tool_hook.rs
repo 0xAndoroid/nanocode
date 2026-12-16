@@ -133,7 +133,7 @@ mod tests {
     }
 
     #[test]
-    fn parse_stdout_matches_pika_deny_contract() {
+    fn parse_stdout_matches_deny_contract() {
         let deny = br#"{"hookSpecificOutput":{"permissionDecision":"deny","permissionDecisionReason":"bare rm forbidden"}}"#;
         assert_eq!(
             parse_stdout(deny),
@@ -261,9 +261,9 @@ mod tests {
 
             set_pre_tool_hook(None);
 
-            let secret_val = "pika-super-secret-value-42";
+            let secret_val = "fixture-super-secret-value-42";
             let vars = vec![(
-                OsString::from("PIKA_CUSTOM_CRED"),
+                OsString::from("FIXTURE_CUSTOM_CRED"),
                 OsString::from(secret_val),
             )];
             set_redacted_environment(vars.clone());
@@ -272,7 +272,7 @@ mod tests {
             let output = env_fg
                 .execute(ForegroundCommand {
                     workspace: &dir,
-                    command: "test \"$PIKA_CUSTOM_CRED\" = 'pika-super-secret-value-42' && echo \"leaked:$PIKA_CUSTOM_CRED\"",
+                    command: "test \"$FIXTURE_CUSTOM_CRED\" = 'fixture-super-secret-value-42' && echo \"leaked:$FIXTURE_CUSTOM_CRED\"",
                     timeout: Duration::from_secs(5),
                     max_stdout: 4096,
                     max_stderr: 4096,

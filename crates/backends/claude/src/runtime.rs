@@ -245,11 +245,9 @@ impl RuntimeBackend for ClaudeHarness {
                 builder = builder.deadline(deadline);
             }
             builder = builder.headless(headless).codesign(codesign);
+            #[cfg(not(target_family = "wasm"))]
+            let mut builder = builder.web_tools(direct);
             if direct {
-                #[cfg(not(target_family = "wasm"))]
-                {
-                    builder = builder.upstream_web();
-                }
                 builder = builder.upstream_context();
             }
             if remote && let Some(AgentTools::Shared(hand)) = settings.tools.clone() {

@@ -438,7 +438,13 @@ impl Engine {
         step: u128,
         full: String,
     ) -> String {
-        if tool == "read_file" || full.len() <= TRUNCATE_LIMIT {
+        if tool == "read_file"
+            || full.len() <= TRUNCATE_LIMIT
+            || (matches!(tool, "run_command" | "search_web")
+                && nanocode_process_contracts::session_settings()
+                    .tool_output_max_chars
+                    .is_some())
+        {
             return full;
         }
         let file = session.step_file(step);
@@ -501,12 +507,25 @@ impl Engine {
     }
 
     async fn search_web(&self, args: &Value) -> Result<Outcome, String> {
+        let query = text(args, "query").unwrap_or_default();
+        #[cfg(not(target_family = "wasm"))]
+        if let Some(argv) = &nanocode_process_contracts::session_settings().web_search_command {
+            return nanocode_process::run_web_commands(
+                &self.inner.workspace,
+                &[nanocode_process::WebCommand {
+                    argv,
+                    input: query,
+                    question: None,
+                }],
+            )
+            .await
+            .map(Outcome::Output);
+        }
         let web = self
             .inner
             .web
             .as_ref()
             .ok_or("no summary returned from GenerateContent")?;
-        let query = text(args, "query").unwrap_or_default();
         web.search(
             query,
             text(args, "domain").filter(|domain| !domain.is_empty()),

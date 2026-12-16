@@ -34,6 +34,12 @@ pub(super) fn prepare<'a>(
             }
         }
         register_pass_env(args.pass_env.iter());
+        nanocode_process::set_command_environment(
+            passed_env
+                .iter()
+                .map(|(name, value)| (name.into(), value.into()))
+                .collect(),
+        );
         let clients = clients.tool_environment(passed_env);
         nanocode_process::set_pre_tool_hook(args.pre_tool_hook.clone());
         let gateway = host::gateway(&args.gateway)?;
@@ -48,7 +54,11 @@ pub(super) fn prepare<'a>(
                 "this binary supplies its own Codex client; --gateway is unavailable".into(),
             );
         }
-        let saved = defaults::load(&home).await?;
+        let saved = if nanocode_home::session_settings().load_user_settings == Some(false) {
+            defaults::Defaults::default()
+        } else {
+            defaults::load(&home).await?
+        };
         let saved_harness = saved.harness()?;
         let saved_model = saved.model.clone().filter(|_| {
             args.model.is_none()
@@ -146,7 +156,7 @@ pub(super) fn prepare<'a>(
             .pi_base_url
             .as_deref()
             .is_some_and(|url| !url.trim().is_empty());
-        if has_custom_base_url && auth_mode == AuthModeArg::ApiKey {
+        if !pi && has_custom_base_url && auth_mode == AuthModeArg::ApiKey {
             return Err(
                 "--auth-mode api-key forbids custom base_url; use first-party endpoints only"
                     .into(),
