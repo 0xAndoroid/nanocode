@@ -3,13 +3,13 @@ use std::{
     io,
     net::Ipv4Addr,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, LazyLock},
     time::Duration,
 };
 
 use nanocode_credential_pool::{UNHINTED_COOLDOWN, is_account_name};
 use nanocode_executor::{TcpListener, TcpStream};
-use nanocode_home::claim::RefreshLock;
+use nanocode_home::claim::{RefreshLock, lock_file};
 use nanocode_http::types::header::HeaderMap;
 use nanocode_io::{AsyncReadExt as _, AsyncWriteExt as _};
 use nanocode_platform::Revisioned;
@@ -21,8 +21,9 @@ use crate::{
     subscription::{
         ClaudeLoginMode, ClaudeSubscription, ClaudeSubscriptionCommit, ClaudeSubscriptionConfig,
         ClaudeSubscriptionError, ClaudeSubscriptionHost, ClaudeSubscriptionHostError,
-        ClaudeSubscriptionHttpRequest, ClaudeSubscriptionHttpResponse, ClaudeSubscriptionStatus,
-        ClaudeSubscriptionStoreValue, TokenResolution, now,
+        ClaudeSubscriptionHttpRequest, ClaudeSubscriptionHttpResponse, ClaudeSubscriptionLock,
+        ClaudeSubscriptionStatus, ClaudeSubscriptionStoreValue, TokenResolution,
+        WeakClaudeSubscription, now,
     },
 };
 
@@ -36,13 +37,16 @@ const MAX_CALLBACK_BYTES: usize = 16 * 1024;
 const SIGNED_IN: &str = "<!doctype html><title>nanocode</title><p>Signed in to Claude. You can close this tab and return to nanocode.</p>";
 const FAILED: &str = "<!doctype html><title>nanocode</title><p>Claude sign-in failed. Return to nanocode for details.</p>";
 
+static SUBSCRIPTIONS: LazyLock<Atom<BTreeMap<(PathBuf, String), WeakClaudeSubscription>>> =
+    LazyLock::new(Atom::default);
+
 #[derive(Default, Deserialize, Serialize)]
 struct Entry {
     revision: u64,
     payload: Option<String>,
 }
 
-struct HomeHost {
+pub(crate) struct HomeHost {
     path: PathBuf,
     http: nanocode_http::Client,
 }
@@ -165,6 +169,24 @@ impl ClaudeSubscriptionHost for HomeHost {
             })
         })
     }
+
+    fn exchange_lock<'a>(
+        &'a self,
+        key: &'a str,
+    ) -> ClaudeAuthFuture<'a, Result<Option<ClaudeSubscriptionLock>, ClaudeSubscriptionHostError>>
+    {
+        let path = self.path.with_file_name(key.replace(
+            |c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '_'),
+            "-",
+        ));
+        Box::pin(async move {
+            nanocode_platform::spawn_blocking(move || lock_file(&path, ".exchange.lock"))
+                .await
+                .map_err(|_| ClaudeSubscriptionHostError)?
+                .map(|held| Some(ClaudeSubscriptionLock::new(held)))
+                .map_err(|_| ClaudeSubscriptionHostError)
+        })
+    }
 }
 
 impl HomeHost {
@@ -174,7 +196,7 @@ impl HomeHost {
         Ok(Self::at(home.nanocode_home()))
     }
 
-    fn at(home: &Path) -> Arc<Self> {
+    pub(crate) fn at(home: &Path) -> Arc<Self> {
         nanocode_tls::install_default_rustls_crypto_provider();
         Arc::new(Self {
             path: home.join(FILE),
@@ -198,15 +220,23 @@ impl HomeHost {
         Ok(Some((revision.number, keys)))
     }
 
-    fn subscription(
+    pub(crate) fn subscription(
         self: &Arc<Self>,
         key: String,
     ) -> Result<ClaudeSubscription, ClaudeSubscriptionError> {
-        ClaudeSubscription::new(
-            Arc::clone(self) as Arc<dyn ClaudeSubscriptionHost>,
-            key,
-            ClaudeSubscriptionConfig::default(),
-        )
+        let id = (self.path.clone(), key);
+        SUBSCRIPTIONS.modify(|live| {
+            if let Some(shared) = live.get(&id).and_then(WeakClaudeSubscription::upgrade) {
+                return Ok(shared);
+            }
+            let created = ClaudeSubscription::new(
+                Arc::clone(self) as Arc<dyn ClaudeSubscriptionHost>,
+                id.1.clone(),
+                ClaudeSubscriptionConfig::default(),
+            )?;
+            live.insert(id.clone(), created.downgrade());
+            Ok(created)
+        })
     }
 }
 
@@ -334,27 +364,6 @@ async fn reply(stream: &mut TcpStream, status: u16, body: &str) {
     drop(stream.shutdown().await);
 }
 
-struct HomeAccount(ClaudeSubscription);
-
-impl ClaudeAuthProvider for HomeAccount {
-    fn headers(&self) -> ClaudeAuthFuture<'_, Result<HeaderMap, ClaudeAuthUnavailable>> {
-        Box::pin(async move {
-            self.0
-                .ready_headers()
-                .await
-                .unwrap_or(Err(ClaudeSubscriptionError::LoginRequired))
-                .map_err(|error| ClaudeAuthUnavailable::new(error.to_string()))
-        })
-    }
-
-    fn recover_unauthorized<'a>(
-        &'a self,
-        rejected: &'a HeaderMap,
-    ) -> ClaudeAuthFuture<'a, Result<bool, ClaudeAuthUnavailable>> {
-        self.0.recover_unauthorized(rejected)
-    }
-}
-
 struct HomeMembers {
     keys: Vec<String>,
     subscriptions: Vec<ClaudeSubscription>,
@@ -372,9 +381,7 @@ impl HomeMembers {
             .collect::<Result<Vec<_>, _>>()?;
         let members = subscriptions
             .iter()
-            .map(|subscription| {
-                Arc::new(HomeAccount(subscription.clone())) as Arc<dyn ClaudeAuthProvider>
-            })
+            .map(|subscription| Arc::new(subscription.clone()) as Arc<dyn ClaudeAuthProvider>)
             .collect();
         Ok(Self {
             keys,

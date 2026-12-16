@@ -1,14 +1,18 @@
 use super::{
-    ClaudeSubscription, ClaudeSubscriptionCommit, ClaudeSubscriptionConfig, ClaudeSubscriptionHost,
-    ClaudeSubscriptionHostError, ClaudeSubscriptionHttpRequest, ClaudeSubscriptionHttpResponse,
-    ClaudeSubscriptionStatus, ClaudeSubscriptionStoreValue, Identity, State, Token,
-    is_authenticated_payload,
+    ClaudeSubscription, ClaudeSubscriptionCommit, ClaudeSubscriptionConfig,
+    ClaudeSubscriptionError, ClaudeSubscriptionHost, ClaudeSubscriptionHostError,
+    ClaudeSubscriptionHttpRequest, ClaudeSubscriptionHttpResponse, ClaudeSubscriptionLock,
+    ClaudeSubscriptionStatus, ClaudeSubscriptionStoreValue, Identity, Restore, State, Token,
+    TokenResolution, is_authenticated_payload, now,
 };
-use crate::{ClaudeAuthFuture, ClaudeAuthProvider};
+use crate::{
+    ClaudeAuthFuture, ClaudeAuthProvider,
+    home::{HomeHost, HomeOnly},
+};
 use nanocode_executor::Builder;
 use nanocode_http::types::header::AUTHORIZATION;
-use nanocode_sync::{Atom, FutureExt as _, Signal, Slot, oneshot};
-use std::{pin::pin, sync::Arc};
+use nanocode_sync::{Atom, FutureExt as _, Semaphore, Signal, Slot, oneshot};
+use std::{path::PathBuf, pin::pin, sync::Arc};
 
 #[derive(Default)]
 struct RenewalHost {
@@ -17,6 +21,8 @@ struct RenewalHost {
     requested: Signal,
     persisted: Signal,
     response: Slot<oneshot::Receiver<()>>,
+    exchange: Option<Arc<Semaphore>>,
+    expires_in: Option<u64>,
 }
 
 impl ClaudeSubscriptionHost for RenewalHost {
@@ -71,7 +77,8 @@ impl ClaudeSubscriptionHost for RenewalHost {
                     reply.await.unwrap();
                     serde_json::json!({
                         "access_token": "renewed", "refresh_token": "rotated",
-                        "expires_in": 3600, "scope": "user:profile user:inference"
+                        "expires_in": self.expires_in.unwrap_or(3600),
+                        "scope": "user:profile user:inference"
                     })
                 }
                 "GET" => serde_json::json!({
@@ -85,37 +92,71 @@ impl ClaudeSubscriptionHost for RenewalHost {
             })
         })
     }
+
+    fn exchange_lock<'a>(
+        &'a self,
+        _: &'a str,
+    ) -> ClaudeAuthFuture<'a, Result<Option<ClaudeSubscriptionLock>, ClaudeSubscriptionHostError>>
+    {
+        Box::pin(async {
+            let Some(exchange) = &self.exchange else {
+                return Ok(None);
+            };
+            let held = Arc::clone(exchange)
+                .acquire_owned_within(std::future::pending())
+                .await
+                .unwrap();
+            Ok(Some(ClaudeSubscriptionLock::new(held)))
+        })
+    }
 }
 
-async fn expired_subscription() -> (ClaudeSubscription, Arc<RenewalHost>, oneshot::Sender<()>) {
+fn token(access: &str, expires_at: u64) -> Token {
+    Token {
+        access: access.into(),
+        refresh: "original".into(),
+        expires_at,
+        scopes: vec![],
+        refresh_expires_at: None,
+        expected_account: None,
+        expected_organization: None,
+    }
+}
+
+fn identity() -> Identity {
+    Identity {
+        account: "account".into(),
+        organization: "org".into(),
+    }
+}
+
+fn scratch_home() -> PathBuf {
+    let home = std::env::temp_dir().join(format!("nc-claude-{}", nanocode_platform::uuid_v4()));
+    std::fs::create_dir_all(&home).unwrap();
+    home
+}
+
+async fn expired_subscription(
+    exchange: Option<Arc<Semaphore>>,
+) -> (ClaudeSubscription, Arc<RenewalHost>, oneshot::Sender<()>) {
     let (reply, response) = oneshot::channel();
     let host = Arc::new(RenewalHost {
         response: Slot::new(Some(response)),
+        exchange,
         ..RenewalHost::default()
     });
     let subscription =
         ClaudeSubscription::new(host.clone(), "test", ClaudeSubscriptionConfig::default()).unwrap();
     let expired = State::Ready {
-        token: Token {
-            access: "expired".into(),
-            refresh: "original".into(),
-            expires_at: 0,
-            scopes: vec![],
-            refresh_expires_at: None,
-            expected_account: None,
-            expected_organization: None,
-        },
-        identity: Identity {
-            account: "account".into(),
-            organization: "org".into(),
-        },
+        token: token("expired", 0),
+        identity: identity(),
     };
     subscription.save(0, expired).await.unwrap();
     (subscription, host, reply)
 }
 
 async fn cancel_during_renewal() -> (ClaudeSubscription, Arc<RenewalHost>, oneshot::Sender<()>) {
-    let (subscription, host, reply) = expired_subscription().await;
+    let (subscription, host, reply) = expired_subscription(None).await;
     nanocode_sync::select! {
         _ = subscription.headers() => panic!("renewal has not returned yet"),
         () = host.requested.wait() => (),
@@ -133,18 +174,25 @@ fn readiness_loads_that_cross_a_renewal_use_the_renewed_token() {
         .build()
         .unwrap()
         .block_on(async {
-            let (subscription, host, reply) = expired_subscription().await;
+            let (subscription, host, reply) = expired_subscription(None).await;
+            let access = || async {
+                let (access, _) = subscription
+                    .resolve_token(&mut TokenResolution::Client)
+                    .await
+                    .unwrap();
+                access
+            };
             let hold_load = || {
                 let (release, load) = oneshot::channel();
                 assert!(host.next_load.put(load).is_none());
-                let mut headers = Box::pin(subscription.ready_headers());
-                assert!(headers.as_mut().now_or_never().is_none());
-                (release, headers)
+                let mut access = Box::pin(access());
+                assert!(access.as_mut().now_or_never().is_none());
+                (release, access)
             };
             let (release, mut early) = hold_load();
             let (delayed, stale) = hold_load();
             nanocode_sync::select! {
-                _ = subscription.ready_headers() => panic!("renewal has not returned yet"),
+                _ = access() => panic!("renewal has not returned yet"),
                 () = host.requested.wait() => (),
             }
             assert_eq!(
@@ -152,34 +200,184 @@ fn readiness_loads_that_cross_a_renewal_use_the_renewed_token() {
                 ClaudeSubscriptionStatus::ExchangeUncertain
             );
             let claim = host.stored.read(Clone::clone);
-            let mut late = pin!(subscription.ready_headers());
+            let mut late = pin!(access());
             assert!(late.as_mut().now_or_never().is_none());
             release.send(claim.clone()).unwrap();
             assert_eq!(early.as_mut().now_or_never(), None);
 
             reply.send(()).expect("renewal must survive cancellation");
-            let headers = late.await.unwrap().unwrap();
-            assert_eq!(headers[AUTHORIZATION], "Bearer renewed");
-            assert_eq!(early.await.unwrap().unwrap(), headers);
+            let renewed = late.await;
+            assert_eq!(renewed, "renewed");
+            assert_eq!(early.await, renewed);
             delayed.send(claim).unwrap();
-            assert_eq!(stale.await.unwrap().unwrap(), headers);
+            assert_eq!(stale.await, renewed);
         });
 }
 
 #[test]
-fn readiness_skips_an_unowned_exchange_without_waiting() {
+fn a_second_subscription_waits_for_another_holders_renewal() {
+    Builder::new_current_thread()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let exchange = Some(Arc::new(Semaphore::new(1)));
+            let (refresher, host, reply) = expired_subscription(exchange).await;
+            let other =
+                ClaudeSubscription::new(host.clone(), "test", ClaudeSubscriptionConfig::default())
+                    .unwrap();
+            let mut renewing = Box::pin(refresher.headers());
+            nanocode_sync::select! {
+                _ = renewing.as_mut() => panic!("renewal has not returned yet"),
+                () = host.requested.wait() => (),
+            }
+            let mut waiting = Box::pin(other.headers());
+            assert!(waiting.as_mut().now_or_never().is_none());
+            reply.send(()).unwrap();
+            let renewed = renewing.await.unwrap();
+            assert_eq!(renewed[AUTHORIZATION], "Bearer renewed");
+            assert_eq!(waiting.await.unwrap(), renewed);
+        });
+}
+
+#[test]
+fn an_unguarded_store_never_takes_over_an_unowned_exchange() {
     nanocode_sync::block_on(async {
         let host = Arc::new(RenewalHost::default());
         let subscription =
             ClaudeSubscription::new(host.clone(), "test", ClaudeSubscriptionConfig::default())
                 .unwrap();
-        subscription.save(0, State::Exchanging).await.unwrap();
-        assert!(matches!(
-            subscription.ready_headers().now_or_never(),
-            Some(None)
-        ));
+        let restore = Restore {
+            token: token("old", now() + 3_600_000),
+            identity: identity(),
+        };
+        let claim = subscription
+            .save(
+                0,
+                State::Exchanging {
+                    restore: Some(restore),
+                },
+            )
+            .await
+            .unwrap();
+        let error = subscription.headers().now_or_never().unwrap().unwrap_err();
+        assert_eq!(
+            error.reason(),
+            ClaudeSubscriptionError::ExchangeUncertain.to_string()
+        );
+        assert_eq!(host.stored.read(|stored| stored.revision), claim);
         assert!(!host.requested.is_fired());
     });
+}
+
+#[test]
+fn a_refresh_claim_its_holder_abandoned_restores_the_login() {
+    Builder::new_current_thread()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let home = scratch_home();
+            let stored = HomeHost::at(&home)
+                .subscription("claude/acct".into())
+                .unwrap();
+            let login = || State::Ready {
+                token: token("old", now() + 3_600_000),
+                identity: identity(),
+            };
+            let ready = stored.save(0, login()).await.unwrap();
+            let session = HomeOnly::at(&home, Some("acct")).unwrap();
+            let holder = stored
+                .inner
+                .host
+                .exchange_lock(&stored.inner.key)
+                .await
+                .unwrap();
+            let State::Ready { token, identity } = login() else {
+                unreachable!()
+            };
+            let restore = Some(Restore { token, identity });
+            let claim = stored
+                .save(ready, State::Exchanging { restore })
+                .await
+                .unwrap();
+            drop(holder);
+            assert_eq!(
+                session.headers().await.unwrap()[AUTHORIZATION],
+                "Bearer old"
+            );
+            let (revision, State::Ready { token, .. }) = stored.load().await.unwrap() else {
+                panic!("the abandoned claim was not restored")
+            };
+            assert_eq!((revision, token.refresh.as_str()), (claim + 1, "original"));
+            std::fs::remove_dir_all(&home).unwrap();
+        });
+}
+
+#[test]
+fn a_refresh_token_the_provider_answered_is_never_sent_again() {
+    Builder::new_current_thread()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let (reply, response) = oneshot::channel();
+            let host = Arc::new(RenewalHost {
+                response: Slot::new(Some(response)),
+                exchange: Some(Arc::new(Semaphore::new(1))),
+                expires_in: Some(60),
+                ..RenewalHost::default()
+            });
+            let subscription =
+                ClaudeSubscription::new(host.clone(), "test", ClaudeSubscriptionConfig::default())
+                    .unwrap();
+            let expired = State::Ready {
+                token: token("expired", 0),
+                identity: identity(),
+            };
+            subscription.save(0, expired).await.unwrap();
+            reply.send(()).unwrap();
+            let rejected = subscription.headers().await.unwrap_err();
+            assert_eq!(
+                rejected.reason(),
+                ClaudeSubscriptionError::Invalid.to_string()
+            );
+            let error = subscription.headers().await.unwrap_err();
+            assert_eq!(
+                error.reason(),
+                ClaudeSubscriptionError::ExchangeUncertain.to_string()
+            );
+        });
+}
+
+#[test]
+fn a_held_home_account_reports_its_hold() {
+    Builder::new_current_thread()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let home = scratch_home();
+            HomeHost::at(&home)
+                .subscription("claude/acct".into())
+                .unwrap()
+                .save(0, State::AccountOnHold)
+                .await
+                .unwrap();
+            let error = HomeOnly::at(&home, Some("acct"))
+                .unwrap()
+                .headers()
+                .await
+                .unwrap_err();
+            let hold = ClaudeSubscriptionError::AccountOnHold.to_string();
+            assert!(error.reason().ends_with(&hold), "{error}");
+            std::fs::remove_dir_all(&home).unwrap();
+        });
+}
+
+#[test]
+fn a_process_shares_one_subscription_per_home_account() {
+    let home = std::env::temp_dir().join(format!("nc-claude-{}", nanocode_platform::uuid_v4()));
+    let shared = |key: &str| HomeHost::at(&home).subscription(key.into()).unwrap();
+    let first = shared("claude/acct");
+    assert!(Arc::ptr_eq(&first.inner, &shared("claude/acct").inner));
+    assert!(!Arc::ptr_eq(&first.inner, &shared("claude/other").inner));
 }
 
 #[test]
@@ -191,7 +389,7 @@ fn cancelling_headers_during_renewal_keeps_the_account_usable() {
             let (subscription, _, reply) = cancel_during_renewal().await;
             assert!(subscription.headers().now_or_never().is_none());
             reply.send(()).expect("renewal must survive cancellation");
-            let headers = subscription.ready_headers().await.unwrap().unwrap();
+            let headers = subscription.headers().await.unwrap();
             assert_eq!(headers[AUTHORIZATION], "Bearer renewed");
         });
 }
