@@ -15,6 +15,8 @@ pub enum Mutation {
     NestedToolsUnsorted,
     DirectToolsUnsorted,
     CodeModePinsSkipped,
+    PythonOnlyIgnored,
+    PythonOnlyDropsMcp,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);

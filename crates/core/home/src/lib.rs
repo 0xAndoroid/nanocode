@@ -64,6 +64,7 @@ pub struct SessionSettings {
     pub web_search_command: Option<Vec<String>>,
     pub load_project_instructions: Option<bool>,
     pub load_user_settings: Option<bool>,
+    pub python_only: Option<bool>,
 }
 
 impl SessionSettings {
@@ -77,6 +78,7 @@ impl SessionSettings {
             || self.web_search_command.is_some()
             || self.load_project_instructions.is_some()
             || self.load_user_settings.is_some()
+            || self.python_only.is_some()
     }
 }
 

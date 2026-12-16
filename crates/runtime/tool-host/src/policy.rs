@@ -54,6 +54,10 @@ pub trait CodeModeToolPolicy: Send + Sync {
         &[]
     }
 
+    fn code_mode_only(&self, name: &str) -> bool {
+        self.code_mode_only_tools().contains(&name)
+    }
+
     fn direct_host_tool(&self, _name: &str) -> bool {
         false
     }
@@ -114,9 +118,17 @@ pub trait CodeModeToolPolicy: Send + Sync {
 }
 
 pub(crate) fn code_mode_only(policies: &[Arc<dyn CodeModeToolPolicy>], name: &str) -> bool {
-    policies
-        .iter()
-        .any(|policy| policy.code_mode_only_tools().contains(&name))
+    policies.iter().any(|policy| policy.code_mode_only(name))
+}
+
+#[cfg(not(target_family = "wasm"))]
+pub(crate) struct PythonOnly;
+
+#[cfg(not(target_family = "wasm"))]
+impl CodeModeToolPolicy for PythonOnly {
+    fn code_mode_only(&self, name: &str) -> bool {
+        name != crate::code_mode::PYTHON_TOOL_NAME
+    }
 }
 
 pub(crate) fn effective_exposure(
