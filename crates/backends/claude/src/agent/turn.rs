@@ -245,15 +245,12 @@ pub(super) fn call_tool<'a>(
                 });
             }
         }
-        let (content, original_bytes) = match name {
-            "Read" => (content, None),
-            "python" | "exec" | "wait" => bound_tool_result(
-                content,
-                state
-                    .tool_result_tokens
-                    .map_or(TOOL_RESULT_TOKEN_LIMIT, std::num::NonZeroU64::get),
-            ),
-            _ => bound_tool_result(content, DIRECT_TOOL_RESULT_TOKEN_LIMIT),
+        let code_tokens = state
+            .tool_result_tokens
+            .map_or(TOOL_RESULT_TOKEN_LIMIT, std::num::NonZeroU64::get);
+        let (content, original_bytes) = match tool_result_limit(name, code_tokens) {
+            None => (content, None),
+            Some(limit) => bound_tool_result(content, limit),
         };
         let code_truncated = metadata
             .as_ref()
@@ -482,6 +479,7 @@ pub(super) fn summarize_locked<'a>(
                 }
             }
         }
+        let mut usage = Usage::default();
         let served = if matches!(mode, CompactionMode::ContextRecovery)
             || state.summary_refused.load(Ordering::SeqCst)
             || state.holds_back_formats()
@@ -495,7 +493,9 @@ pub(super) fn summarize_locked<'a>(
             None
         } else {
             state
-                .summarized_by_server(context, &messages, &tools, cancel, cursor, step, &template)
+                .summarized_by_server(
+                    context, &messages, &tools, cancel, cursor, step, &template, &mut usage,
+                )
                 .await?
         };
         if state.summary_refused.load(Ordering::SeqCst) {
@@ -599,6 +599,7 @@ pub(super) fn summarize_locked<'a>(
                     if let Some(upgrade) = outcome.upgrade {
                         context.recovery_notices.push(upgrade.notice);
                     }
+                    add_usage(&mut usage, &outcome.message.usage);
                     let calls_tools = outcome
                         .message
                         .content
@@ -721,7 +722,7 @@ pub(super) fn summarize_locked<'a>(
             )
             .await?;
         State::hook_context(context, &outcome);
-        Ok(response.usage)
+        Ok(usage)
     })
 }
 

@@ -354,6 +354,7 @@ name = "nanocode-backend-antigravity-tools"
 version = "1.0.0"
 dependencies = [
  "nanocode-platform",
+ "nanocode-process",
  "nanocode-process-contracts",
  "nanocode-sync",
  "serde_json",
@@ -427,6 +428,7 @@ dependencies = [
  "nanocode-home",
  "nanocode-image",
  "nanocode-platform",
+ "nanocode-process",
  "nanocode-sync",
  "nanocode-sys",
  "nanocode-tools",
@@ -524,6 +526,7 @@ name = "nanocode-backend-pi-tools"
 version = "1.0.0"
 dependencies = [
  "nanocode-platform",
+ "nanocode-process",
  "nanocode-process-contracts",
  "serde_json",
 ]

@@ -64,6 +64,36 @@ impl WebSearchHandler {
                 }
             }
         };
+        let settings = nanocode_home::session_settings();
+        let mut calls = Vec::new();
+        if let (Some(argv), Some(queries)) = (&settings.web_search_command, &commands.search_query)
+        {
+            calls.extend(queries.iter().map(|query| nanocode_process::WebCommand {
+                argv,
+                input: &query.q,
+                question: None,
+            }));
+        }
+        if let (Some(argv), Some(pages)) = (&settings.web_fetch_command, &commands.open) {
+            calls.extend(pages.iter().map(|page| nanocode_process::WebCommand {
+                argv,
+                input: &page.ref_id,
+                question: None,
+            }));
+        }
+        if !calls.is_empty() {
+            return match nanocode_process::run_web_commands(
+                context
+                    .directory()
+                    .unwrap_or_else(|| std::path::Path::new(".")),
+                &calls,
+            )
+            .await
+            {
+                Ok(text) => ToolOutput::text(text),
+                Err(error) => ToolOutput::error(error),
+            };
+        }
         let input = recent_input(context.history());
         let request = SearchRequest {
             id: context.session_id(),

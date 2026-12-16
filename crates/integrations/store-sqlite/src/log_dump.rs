@@ -29,7 +29,7 @@ pub struct DumpStats {
     pub entries: u64,
 }
 
-struct TempDir(PathBuf);
+pub(super) struct TempDir(PathBuf);
 
 impl Drop for TempDir {
     fn drop(&mut self) {
@@ -121,7 +121,7 @@ fn begin_read(connection: Connection) -> rusqlite::Result<Connection> {
     Ok(connection)
 }
 
-fn open_reader(db: &Path) -> Result<(Sqlite, Option<TempDir>), StoreError> {
+pub(super) fn read_transaction(db: &Path) -> Result<(Connection, Option<TempDir>), StoreError> {
     if !db.is_file() {
         return Err(StoreError::Backend(format!(
             "gate log database does not exist: {}",
@@ -150,7 +150,12 @@ fn open_reader(db: &Path) -> Result<(Sqlite, Option<TempDir>), StoreError> {
             break (connection, Some(temp));
         }
     };
-    let host = Sqlite::worker(&db, connection, Synchronous::Normal, Level::Normal)?;
+    Ok((connection, snapshot))
+}
+
+fn open_reader(db: &Path) -> Result<(Sqlite, Option<TempDir>), StoreError> {
+    let (connection, snapshot) = read_transaction(db)?;
+    let host = Sqlite::worker(db, connection, Synchronous::Normal, Level::Normal)?;
     Ok((host, snapshot))
 }
 

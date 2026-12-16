@@ -17,7 +17,7 @@ use crate::types::{
 use nanocode_agent_core::{
     Agent, AgentHandle, AgentSessionContext, Capabilities, ForkRequest, HarnessFamily, Lineage,
     ModelSelection, Mutability, NanocodeError, Persistence, Result, SessionCheckpoint, SideAnswer,
-    SpawnOptions, Thinking, TurnResult,
+    SpawnOptions, Thinking, TurnResult, TurnUsage,
     backend::{
         BackendFuture, BackendPrompt, BackendPromptRoute, BackendTurn, BackendTurnKey,
         LifecycleBackend,
@@ -1436,10 +1436,11 @@ impl Inner {
         &self,
         messages: &mut Vec<PiMessage>,
         events: &AgentEventPublisher,
-    ) -> Result<()> {
+    ) -> Result<Option<TurnUsage>> {
         let Some(plan) = plan_compaction_split(messages, DEFAULT_KEEP_RECENT_TOKENS) else {
-            return Ok(());
+            return Ok(None);
         };
+        let mut usage = PiUsage::default();
         let split_idx = plan.split_idx;
         let history_end = plan.turn_start_idx.unwrap_or(split_idx);
         let history_msgs = &messages[plan.history_start..history_end];
@@ -1467,6 +1468,7 @@ impl Inner {
                         events,
                     )
                     .await?;
+                usage.accumulate(&resp.usage);
                 validate_compaction_response(&resp, "Summarization")?
             };
             let prefix_transcript =
@@ -1483,6 +1485,7 @@ impl Inner {
                     events,
                 )
                 .await?;
+            usage.accumulate(&prefix_resp.usage);
             let prefix_text =
                 validate_compaction_response(&prefix_resp, "Turn prefix summarization")?;
             format!("{history_text}\n\n---\n\n**Turn Context (split turn):**\n\n{prefix_text}")
@@ -1500,6 +1503,7 @@ impl Inner {
                     events,
                 )
                 .await?;
+            usage.accumulate(&resp.usage);
             validate_compaction_response(&resp, "Summarization")?
         };
 
@@ -1515,7 +1519,7 @@ impl Inner {
         )));
         compacted.extend_from_slice(&messages[split_idx..]);
         *messages = compacted;
-        Ok(())
+        Ok(Some(usage.to_turn_usage(None)))
     }
 
     async fn persist_checkpoint(&self) -> Result<()> {
@@ -1913,7 +1917,9 @@ impl Inner {
             let today = utc_date_ymd(nanocode_platform::unix_millis());
             let (system_prompt, specs, pinned_cache_key) = if crate::sim::mutated(
                 crate::sim::Mutation::ResumeRebuildsPrefix,
-            ) {
+            )
+                || nanocode_process_contracts::session_settings().overrides_prefix()
+            {
                 (self.system_prompt(&live_specs), live_specs, None)
             } else if let Some(pinned) = (*self.pinned_template.get()).clone() {
                 if !self.template_drift_checked.swap(true, Ordering::AcqRel) {
@@ -2783,14 +2789,20 @@ impl LifecycleBackend for Driver {
     }
 
     fn compact(&self) -> BackendFuture<Result<()>> {
+        let task = self.compact_with_usage();
+        Box::pin(async move { task.await.map(drop) })
+    }
+
+    fn compact_with_usage(&self) -> BackendFuture<Result<Option<TurnUsage>>> {
         let inner = Arc::clone(&self.inner);
         Box::pin(async move {
             inner.refresh_history().await?;
             let (events, _) = AgentEventPublisher::channel(inner.config.session_id.clone());
             let mut msgs = (*inner.messages.get()).clone();
-            inner.compact_messages(&mut msgs, &events).await?;
+            let usage = inner.compact_messages(&mut msgs, &events).await?;
             inner.commit_compaction("", None, &msgs).await?;
-            inner.persist_checkpoint().await
+            inner.persist_checkpoint().await?;
+            Ok(usage)
         })
     }
 

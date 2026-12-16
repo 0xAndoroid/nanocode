@@ -38,7 +38,7 @@ struct RpcOkResponse<'a> {
 struct RpcErrResponse<'a> {
     id: &'a str,
     ok: bool,
-    error: String,
+    error: Value,
 }
 
 #[derive(Debug, Serialize)]
@@ -153,10 +153,17 @@ impl Outbound {
     }
 
     fn err(&self, id: &str, error: impl Into<String>) {
+        self.error(
+            id,
+            Value::String(nanocode_process::redact_output(error.into())),
+        );
+    }
+
+    fn error(&self, id: &str, error: Value) {
         if let Ok(line) = serde_json::to_string(&RpcErrResponse {
             id,
             ok: false,
-            error: nanocode_process::redact_output(error.into()),
+            error,
         }) {
             self.send_line(line);
         }
@@ -241,6 +248,7 @@ impl Signals {
 pub fn rpc(
     args: RpcArgs,
     clients: ModelClients,
+    telemetry: Option<nanocode_observability::ObservabilityBuilder>,
 ) -> nanocode_sync::future::BoxFuture<'static, Result<ExitCode>> {
     Box::pin(async move {
         let (in_tx, in_rx) = mpsc::unbounded_channel::<String>();
@@ -290,7 +298,15 @@ pub fn rpc(
 
         let mut signals = Signals::listen()?;
         let outbound = Outbound::new(out_tx.clone());
-        let outcome = run_loop(args, clients, in_rx, outbound, Some(&mut signals)).await;
+        let outcome = run_loop(
+            args,
+            clients,
+            in_rx,
+            outbound,
+            Some(&mut signals),
+            telemetry,
+        )
+        .await;
         drop(out_tx);
         let _ = nanocode_platform::spawn_blocking(move || {
             let _ = writer.join();
@@ -308,7 +324,7 @@ pub async fn run_io(
     out_tx: mpsc::UnboundedSender<String>,
 ) -> Result<()> {
     let outbound = Outbound::new(out_tx);
-    run_loop(args, clients, lines_rx, outbound, None).await
+    run_loop(args, clients, lines_rx, outbound, None, None).await
 }
 
 async fn run_loop(
@@ -317,8 +333,21 @@ async fn run_loop(
     mut lines_rx: mpsc::UnboundedReceiver<String>,
     outbound: Outbound,
     mut signals: Option<&mut Signals>,
+    mut telemetry: Option<nanocode_observability::ObservabilityBuilder>,
 ) -> Result<()> {
     let mut session: Option<OpenSession> = None;
+    let mut guard = None;
+    let mut start_telemetry = |home: &std::path::Path| {
+        if let Some(builder) = telemetry.take() {
+            let local = builder
+                .clone()
+                .otlp_directory(home.join("log").join("otel"));
+            let installed = crate::install_local(local, home, || builder)?;
+            installed.exporter_threads().start();
+            guard = Some(installed);
+        }
+        Ok(())
+    };
 
     loop {
         if let Some(open) = session.as_mut()
@@ -371,7 +400,8 @@ async fn run_loop(
                         continue;
                     }
                 };
-                match handle_session_open(&args, &base_clients, params, &outbound).await {
+                match handle_session_open(&args, &base_clients, params, &mut start_telemetry).await
+                {
                     Ok(open) => {
                         let session_id = open.agent.session_id().to_owned();
                         outbound.event(
@@ -383,9 +413,14 @@ async fn run_loop(
                         outbound.ok(&request.id, json!({ "session_id": session_id }));
                         session = Some(open);
                     }
-                    Err(error) => {
-                        outbound.err(&request.id, error.to_string());
-                    }
+                    Err(error) if error.is::<SessionNotFound>() => outbound.error(
+                        &request.id,
+                        json!({
+                            "code": "session_not_found",
+                            "message": nanocode_process::redact_output(error.to_string())
+                        }),
+                    ),
+                    Err(error) => outbound.err(&request.id, error.to_string()),
                 }
             }
             "session.update_auth_token" => {
@@ -527,7 +562,7 @@ async fn run_loop(
                         }
                     }
                 };
-                let result: Result<()> = async {
+                let result: Result<Option<nanocode::agent::TurnUsage>> = async {
                     if let Some(instructions) = params
                         .instructions
                         .as_deref()
@@ -536,12 +571,25 @@ async fn run_loop(
                     {
                         open.agent.append_developer_message(instructions).await?;
                     }
-                    open.agent.compact().await?;
-                    Ok(())
+                    Ok(open.agent.compact_with_usage().await?)
                 }
                 .await;
                 match result {
-                    Ok(()) => outbound.ok(&request.id, json!({ "compacted": true })),
+                    Ok(None) => outbound.ok(&request.id, json!({ "compacted": true })),
+                    Ok(Some(usage)) => outbound.ok(
+                        &request.id,
+                        json!({
+                            "compacted": true,
+                            "model": open.model.as_str(),
+                            "usage": {
+                                "input_tokens": usage.input_tokens(),
+                                "output_tokens": usage.output_tokens(),
+                                "cache_read_input_tokens": usage.cached_input_tokens(),
+                                "cache_creation_input_tokens": usage.cache_write_input_tokens(),
+                            },
+                            "cost_usd": usage.estimated_cost().map(|cost| cost.amount().as_f64()),
+                        }),
+                    ),
                     Err(error) => outbound.err(&request.id, error.to_string()),
                 }
             }
@@ -619,14 +667,53 @@ async fn run_loop(
     Ok(())
 }
 
+#[derive(Debug)]
+struct SessionNotFound(String);
+
+impl std::fmt::Display for SessionNotFound {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "session not found: {}", self.0)
+    }
+}
+
+impl std::error::Error for SessionNotFound {}
+
 async fn handle_session_open(
     rpc_args: &RpcArgs,
     base_clients: &ModelClients,
     params: SessionOpenParams,
-    _outbound: &Outbound,
+    start_telemetry: &mut (dyn FnMut(&std::path::Path) -> Result<()> + Send),
 ) -> Result<OpenSession> {
     crate::register_pass_env(rpc_args.pass_env.iter().chain(&params.pass_env));
     let (session_args, auth_mode) = build_session_args(rpc_args, &params)?;
+    if let Some(lease) = &params.settings.python_lease
+        && !std::path::Path::new(lease).is_absolute()
+    {
+        return Err("python_lease must be an absolute path".into());
+    }
+    let mut settings = params.settings;
+    if rpc_args.no_subagents {
+        settings.no_subagents = Some(true);
+    }
+    nanocode_home::set_session_settings(settings);
+    let home = crate::host::home_dir(session_args.home.as_deref())?;
+    if let Some(id) = &session_args.resume {
+        let home = home.clone();
+        let session = id.clone();
+        if !nanocode_platform::spawn_blocking(move || {
+            nanocode_store_sqlite::has_session(&home, &session)
+        })
+        .await??
+        {
+            return Err(SessionNotFound(id.clone()).into());
+        }
+    }
+    let clients = if nanocode_home::session_settings().load_user_settings == Some(false) {
+        base_clients.clone()
+    } else {
+        crate::mcp_config::apply(base_clients.clone(), &home)?
+    };
+    start_telemetry(&home)?;
     let injected_auth = params
         .injected_auth
         .map(|state| {
@@ -641,10 +728,9 @@ async fn handle_session_open(
         && session_args.account.is_none()
         && session_args.harness != Some(HarnessArg::Pi)
     {
-        crate::custom_endpoint::apply(base_clients.clone(), false)
-            .and_then(crate::opencode_go::apply)?
+        crate::custom_endpoint::apply(clients, false).and_then(crate::opencode_go::apply)?
     } else {
-        base_clients.clone()
+        clients
     };
 
     let prepared = prepare::prepare(
@@ -683,10 +769,16 @@ async fn handle_session_open(
                 .boxed()
                 .await?;
             app::apply_tier(&agent, &prepared.model, prepared.tier).await?;
+            if let Some(gates) = &host.config.gates {
+                gates.facts().log(agent.session_id()).claim().await?;
+            }
             (agent, events)
         }
     };
     drop(events);
+    if let Some(limit) = params.auto_compact_token_limit {
+        agent.set_auto_compact_token_limit(Some(limit)).await?;
+    }
     Ok(OpenSession {
         injected_auth,
         host,
@@ -744,7 +836,11 @@ async fn handle_turn_start(
         .agent
         .prompt(PromptRequest::new(params.prompt).request_id(durable_req_id))
         .await?;
-    open.agent.acknowledge().await?;
+    if let Err(error) = open.agent.acknowledge().await {
+        let _ = turn.control().cancel().await;
+        let _ = turn.result().await;
+        return Err(error.into());
+    }
 
     let control = turn.control();
     let (steer_tx, mut steer_rx) = mpsc::unbounded_channel::<SteerTrack>();
@@ -916,6 +1012,9 @@ async fn handle_session_fork(open: &OpenSession, params: SessionForkParams) -> R
     drop(events);
     let new_id = forked.session_id().to_owned();
     forked.flush().await?;
+    if let Some(gates) = &open.host.config.gates {
+        gates.facts().log(&new_id).ack().await?;
+    }
     let _ = forked.shutdown().await;
     Ok(new_id)
 }

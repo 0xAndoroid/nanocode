@@ -121,7 +121,6 @@ esac
         .env_clear()
         .env("PATH", std::env::var_os("PATH").unwrap())
         .env("HOME", home)
-        .env("PIKA_SESSION", "1")
         .env("UV_OFFLINE", "1")
         .env(
             "UV_CACHE_DIR",
@@ -131,7 +130,7 @@ esac
             "UV_PYTHON_INSTALL_DIR",
             Path::new(&std::env::var_os("HOME").unwrap()).join(".local/share/uv/python"),
         )
-        .env("PIKA_PYREPL_LEASE", home.join("parent.lease"))
+        .env("PYREPL_LEASE", home.join("parent.lease"))
         .env("NANOCODE_ANTHROPIC_BASE_URL", endpoint)
         .env("NANOCODE_ANTHROPIC_API_KEY", "local-fixture")
         .env("RPC_SAMPLE", "abcde")

@@ -353,6 +353,12 @@ impl<E: BashExecutor> ClaudeBash<E> {
         };
         let kept = kept.as_ref().map(|(file, bytes)| (file.as_str(), *bytes));
         let (stdout, stderr, truncated) = match kept.filter(|_| !nested) {
+            None if nanocode_home::session_settings()
+                .tool_output_max_chars
+                .is_some() =>
+            {
+                (result.stdout, result.stderr, result.truncated)
+            }
             Some((file, bytes)) if result.exit_code == 0 => (
                 persisted(&result.stdout, file, bytes),
                 result.stderr.clone(),

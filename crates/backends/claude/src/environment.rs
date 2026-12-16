@@ -463,6 +463,10 @@ pub(crate) fn project_instructions(workspace: &str) -> Option<String> {
     }
     let global = nanocode_home::AgentHome::from_env()
         .ok()
+        .filter(|home| {
+            nanocode_home::session_settings().load_project_instructions != Some(false)
+                || home.nanocode_home() != std::path::Path::new(workspace)
+        })
         .map(|home| home.global_instructions_cached());
     let project = nanocode_home::project_instructions_cached(workspace);
     for diagnostic in global

@@ -2042,10 +2042,10 @@ print(json.dumps({"a": a, "b": b, "c": c, "names": names}))
         std::fs::set_permissions(&hook_script, std::fs::Permissions::from_mode(0o755))
             .expect("chmod hook");
 
-        let secret_val = "pika-super-secret-token-987654";
+        let secret_val = "fixture-super-secret-token-987654";
         nanocode_process::set_pre_tool_hook(Some(hook_script.to_string_lossy().into_owned()));
         nanocode_process::set_redacted_environment(vec![(
-            OsString::from("PIKA_TEST_TOKEN"),
+            OsString::from("FIXTURE_TEST_TOKEN"),
             OsString::from(secret_val),
         )]);
 
@@ -2053,7 +2053,7 @@ print(json.dumps({"a": a, "b": b, "c": c, "names": names}))
             let tools = Tools::builder()
                 .without_defaults()
                 .process_environment(vec![(
-                    OsString::from("PIKA_TEST_TOKEN"),
+                    OsString::from("FIXTURE_TEST_TOKEN"),
                     OsString::from(secret_val),
                 )])
                 .build()
@@ -2098,7 +2098,7 @@ print(json.dumps({"a": a, "b": b, "c": c, "names": names}))
 
             let allowed = runtime
                 .execute_code_owned_with_updates(
-                    &json!({"code": "out = subprocess.check_output(['echo', 'ALLOWED_PY_CMD'], text=True).strip()\ntok = os.environ.get('PIKA_TEST_TOKEN', '')\nprint(out, len(tok), tok)"})
+                    &json!({"code": "out = subprocess.check_output(['echo', 'ALLOWED_PY_CMD'], text=True).strip()\ntok = os.environ.get('FIXTURE_TEST_TOKEN', '')\nprint(out, len(tok), tok)"})
                         .to_string(),
                     OwnedToolContext::new("test-model", &session_id, "hook-2", Arc::default(), 4096),
                     &mut obs,

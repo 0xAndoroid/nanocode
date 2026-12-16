@@ -210,17 +210,6 @@ pub fn peer_pid(socket: impl std::os::fd::AsFd) -> io::Result<u32> {
 
 #[cfg(target_os = "linux")]
 pub fn pidfd_signal(fd: &OwnedFd, signal: i32) -> io::Result<()> {
-    send_signal(fd, signal, 0)
-}
-
-#[cfg(target_os = "linux")]
-pub fn pidfd_signal_group(fd: &OwnedFd, signal: i32) -> io::Result<()> {
-    const PIDFD_SIGNAL_PROCESS_GROUP: u32 = 1 << 2;
-    send_signal(fd, signal, PIDFD_SIGNAL_PROCESS_GROUP)
-}
-
-#[cfg(target_os = "linux")]
-fn send_signal(fd: &OwnedFd, signal: i32, flags: u32) -> io::Result<()> {
     // SAFETY: The borrowed pidfd stays open and a null siginfo selects kernel-provided data.
     let result = unsafe {
         libc::syscall(
@@ -228,7 +217,7 @@ fn send_signal(fd: &OwnedFd, signal: i32, flags: u32) -> io::Result<()> {
             super::raw(fd),
             signal,
             std::ptr::null::<()>(),
-            flags,
+            0_u32,
         )
     };
     if result == -1 {

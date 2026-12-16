@@ -93,6 +93,9 @@ struct Login {
 
 impl Login {
     async fn load() -> Result<Self, ClaudeAuthUnavailable> {
+        if nanocode_home::session_settings().load_user_settings == Some(false) {
+            return Err(unavailable("Claude Code login disabled for this session"));
+        }
         let home = nanocode_home::AgentHome::from_env()
             .map_err(|error| unavailable(&error.to_string()))?;
         let path = credentials_path(&home);

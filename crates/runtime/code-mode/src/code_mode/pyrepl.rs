@@ -27,7 +27,7 @@ mod native {
         UnixListener,
         process::{Child, Command},
     };
-    use nanocode_io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use nanocode_io::AsyncWriteExt as _;
     use nanocode_process::ProcessGroupGuard;
     use nanocode_sync::{Atom, StreamExt as _, stream::FuturesUnordered, watch};
 
@@ -198,6 +198,7 @@ mod native {
                 false,
                 input.timeout.or(cap.map(|_| 0.0)),
             );
+            cmd.arg("--max-output").arg(usize::MAX.to_string());
             let mut child = match cmd.spawn() {
                 Ok(child) => child,
                 Err(error) => {
@@ -280,27 +281,32 @@ mod native {
                 }
             }
 
-            let mut worker = if cap.is_some() || input.timeout.is_some_and(|t| t > 0.0) {
-                let Some(directory) = daemon_directory(&lease_path) else {
-                    return failed("cannot locate pyrepl worker".into());
-                };
-                match Worker::connect(directory).await {
-                    Ok(worker) => Some(worker),
-                    Err(error) => {
-                        return failed(format!("cannot connect to pyrepl worker: {error}"));
-                    }
-                }
-            } else {
-                None
+            let Some(directory) = daemon_directory(&lease_path) else {
+                return failed("cannot locate pyrepl worker".into());
+            };
+            let mut worker = match Worker::connect(directory).await {
+                Ok(worker) => worker,
+                Err(error) => return failed(format!("cannot connect to pyrepl worker: {error}")),
             };
             let deadline = cap.map(|limit| Deadline::at_dispatch(started, limit));
             if deadline.is_some_and(|limit| Instant::now() >= limit.interrupt) {
                 return failed("Python execution timed out during initialization".into());
             }
+            let client_deadline = input
+                .timeout
+                .filter(|secs| *secs > 0.0)
+                .and_then(|secs| Duration::try_from_secs_f64(secs).ok())
+                .and_then(|timeout| Deadline::stopping(None).end.checked_add(timeout));
+            let interrupt = deadline
+                .map(|limit| limit.interrupt)
+                .into_iter()
+                .chain(client_deadline)
+                .min();
             let mut stdin = child.stdin.take();
-            let stdout_pipe = child.stdout.take();
-            let stderr_pipe = child.stderr.take();
+            let stdout = child.stdout.take().expect("piped pyrepl stdout");
+            let stderr = child.stderr.take().expect("piped pyrepl stderr");
 
+            worker.active = true;
             let code_bytes = input.code.into_bytes();
             let write_stdin = nanocode_executor::spawn(async move {
                 if let Some(mut pipe) = stdin.take() {
@@ -308,20 +314,13 @@ mod native {
                     let _ = pipe.shutdown().await;
                 }
             });
-            let read_stdout = nanocode_executor::spawn(async move {
-                let mut buf = Vec::new();
-                if let Some(mut pipe) = stdout_pipe {
-                    let _ = pipe.read_to_end(&mut buf).await;
-                }
-                buf
-            });
-            let read_stderr = nanocode_executor::spawn(async move {
-                let mut buf = Vec::new();
-                if let Some(mut pipe) = stderr_pipe {
-                    let _ = pipe.read_to_end(&mut buf).await;
-                }
-                buf
-            });
+            let capture = nanocode_process::SpillOutput::new(
+                nanocode_home::session_settings()
+                    .tool_output_max_chars
+                    .unwrap_or(16_000),
+                &nanocode_process::output_redactor(&extra_env),
+            );
+            let read_output = nanocode_executor::spawn(capture.read(stdout, stderr));
 
             let started_at = nanocode_platform::now();
             let context = Arc::new(context);
@@ -383,8 +382,8 @@ mod native {
             };
             let result = nanocode_sync::select! {
                 result = async {
-                    match deadline {
-                        Some(deadline) => nanocode_executor::timeout_at(deadline.interrupt, serve).await,
+                    match interrupt {
+                        Some(at) => nanocode_executor::timeout_at(at, serve).await,
                         None => Ok(serve.await),
                     }
                 } => result,
@@ -399,10 +398,8 @@ mod native {
                 }
                 Ok(None) | Err(_) => {
                     drop(client);
+                    let reset = self.stop_worker(&lease_path, &mut worker, deadline).await;
                     let message = if result.is_err() {
-                        let reset = self
-                            .stop_worker(&lease_path, worker.as_mut(), deadline)
-                            .await;
                         reset.unwrap_or_else(|| {
                             "Python execution timed out; the session keeps its state".into()
                         })
@@ -423,9 +420,7 @@ mod native {
             if exit_status
                 .as_ref()
                 .is_ok_and(|status| status.code() == Some(124))
-                && let Some(message) = self
-                    .stop_worker(&lease_path, worker.as_mut(), deadline)
-                    .await
+                && let Some(message) = self.stop_worker(&lease_path, &mut worker, deadline).await
             {
                 return CodeModeExecution::failed(
                     started.elapsed().as_secs_f64(),
@@ -433,9 +428,13 @@ mod native {
                     completed_calls,
                 );
             }
+            worker.active = false;
             let _ = write_stdin.await;
-            let stdout_bytes = read_stdout.await.unwrap_or_default();
-            let stderr_bytes = read_stderr.await.unwrap_or_default();
+            let mut text = match read_output.await {
+                Ok(Ok(text)) => text,
+                Ok(Err(error)) => return failed(format!("pyrepl output: {error}")),
+                Err(error) => return failed(format!("pyrepl output task: {error}")),
+            };
 
             if let Some(fp) = daemon_fingerprint(&lease_path) {
                 self.bootstrapped.update(|map| {
@@ -457,8 +456,6 @@ mod native {
                 }
             };
 
-            let redactor = nanocode_process::output_redactor(&extra_env);
-            let mut text = format_output(&stdout_bytes, &stderr_bytes, &redactor);
             let success = exit_code == 0;
             if text.is_empty() {
                 if success {
@@ -496,19 +493,22 @@ mod native {
         async fn stop_worker(
             &self,
             lease: &Path,
-            worker: Option<&mut Worker>,
+            worker: &mut Worker,
             deadline: Option<Deadline>,
         ) -> Option<String> {
-            let worker = worker?;
-            let deadline = deadline.unwrap_or_else(Deadline::after_client_timeout);
+            let deadline = Deadline::stopping(deadline);
             if worker.acknowledged(deadline).await {
+                worker.active = false;
                 return None;
             }
             self.bootstrapped.update(|map| {
                 map.remove(lease);
             });
             Some(match worker.terminate(deadline).await {
-                Ok(()) => "Python execution timed out; Python session reset (state lost)".into(),
+                Ok(()) => {
+                    worker.active = false;
+                    "Python execution timed out; Python session reset (state lost)".into()
+                }
                 Err(error) => {
                     format!("Python execution timed out; worker stop unconfirmed: {error}")
                 }
@@ -587,13 +587,13 @@ mod native {
         for (name, value) in extra_env {
             set(&mut env_map, name.clone(), value.clone());
         }
-        env_map.retain(|(key, _)| key != "PIKA_BASH_TIMEOUT_MS");
+        env_map.retain(|(key, _)| key != "NANOCODE_TOOL_TIMEOUT_MAX_MS");
         if let Some(ms) = nanocode_home::bash_timeout_ms() {
-            env_map.push(("PIKA_BASH_TIMEOUT_MS".into(), ms.to_string().into()));
+            env_map.push(("NANOCODE_TOOL_TIMEOUT_MAX_MS".into(), ms.to_string().into()));
         }
         set(
             &mut env_map,
-            OsString::from("PIKA_PYREPL_LEASE"),
+            OsString::from("PYREPL_LEASE"),
             lease_path.as_os_str().to_os_string(),
         );
         if let Some(sock) = bridge_sock {
@@ -722,10 +722,10 @@ mod native {
     }
 
     fn inherited_lease() -> Option<PathBuf> {
-        if nanocode_home::nanocode_home_override().is_some() {
-            return None;
+        if let Some(path) = &nanocode_home::session_settings().python_lease {
+            return Some(PathBuf::from(path));
         }
-        let lease = std::env::var("PIKA_PYREPL_LEASE").ok()?;
+        let lease = std::env::var("NANOCODE_PYTHON_LEASE").ok()?;
         let lease = lease.trim();
         (!lease.is_empty()).then(|| PathBuf::from(lease))
     }
@@ -733,7 +733,7 @@ mod native {
     pub fn resolve_lease_path(session_id: &str) -> Result<PathBuf, String> {
         let path = match inherited_lease() {
             Some(path) if !path.is_absolute() => {
-                return Err("PIKA_PYREPL_LEASE must be an absolute path".to_owned());
+                return Err("NANOCODE_PYTHON_LEASE must be an absolute path".to_owned());
             }
             Some(path) => path,
             None => session_lease(session_id)?,

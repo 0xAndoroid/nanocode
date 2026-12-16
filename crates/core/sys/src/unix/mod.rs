@@ -237,29 +237,29 @@ pub fn open_pseudoterminal() -> io::Result<(OwnedFd, OwnedFd)> {
     Ok((controller, unsafe { OwnedFd::from_raw_fd(terminal) }))
 }
 
-pub fn child_sentinel(command: &mut Command) -> io::Result<io::PipeReader> {
-    let (reader, writer) = io::pipe()?;
-    // SAFETY: The closure owns the writer and only calls async-signal-safe fcntl after fork.
-    unsafe { command.pre_exec(move || set_close_on_exec(&writer, false)) };
-    Ok(reader)
-}
+pub fn peek_exit(pid: u32) -> io::Result<Option<std::process::ExitStatus>> {
+    use std::os::unix::process::ExitStatusExt;
 
-pub fn pipe_closed(reader: &io::PipeReader, wait: std::time::Duration) -> io::Result<bool> {
-    let mut descriptor = libc::pollfd {
-        fd: raw(&reader),
-        events: 0,
-        revents: 0,
+    let mut info = MaybeUninit::<libc::siginfo_t>::zeroed();
+    // SAFETY: waitid writes a siginfo_t, or leaves the zeroed PID on WNOHANG.
+    let info = unsafe {
+        checked(libc::waitid(
+            libc::P_PID,
+            pid,
+            info.as_mut_ptr(),
+            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+        ))?;
+        info.assume_init()
     };
-    let started = std::time::Instant::now();
-    loop {
-        let remaining = wait.saturating_sub(started.elapsed());
-        let timeout = libc::c_int::try_from(remaining.as_millis()).map_err(io::Error::other)?;
-        // SAFETY: poll receives one live descriptor and cannot outlive the borrowed reader.
-        match checked(unsafe { libc::poll(&raw mut descriptor, 1, timeout) }) {
-            Err(error) if error.kind() == io::ErrorKind::Interrupted && !remaining.is_zero() => {}
-            result => return result.map(|count| count != 0),
-        }
-    }
+    // SAFETY: WEXITED selects the child-status fields of siginfo_t.
+    let (child, status) = unsafe { (info.si_pid(), info.si_status()) };
+    Ok((child != 0).then(|| {
+        std::process::ExitStatus::from_raw(if info.si_code == libc::CLD_EXITED {
+            status << 8
+        } else {
+            status
+        })
+    }))
 }
 
 pub fn lead_session(command: &mut Command, default_signals: &'static [libc::c_int]) {

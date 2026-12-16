@@ -105,7 +105,8 @@ pub fn read_view<I: Iterator<Item = Result<String, String>>>(
             TOO_LARGE_FOR_ROOM
         }
     };
-    if limit.is_none() && size > limits.bytes {
+    let cap = nanocode_home::session_settings().tool_output_max_chars;
+    if cap.is_none() && limit.is_none() && size > limits.bytes {
         return Err(format!(
             "File content ({}) exceeds maximum allowed size ({}). Use offset and limit parameters to read specific portions of the file, or search for specific content instead of reading the whole file.{}",
             size_text(size),
@@ -127,7 +128,7 @@ pub fn read_view<I: Iterator<Item = Result<String, String>>>(
         }
         if total >= start && end.is_none_or(|end| total < end) {
             selected += line.len() as u64 + u64::from(!lines.is_empty());
-            if limit.is_some() && selected > max_selected {
+            if cap.is_none() && limit.is_some() && selected > max_selected {
                 return Err(format!(
                     "The requested line range contains over {} of text, more than a read can return. Use a smaller limit \u{2014} or, if a single line is this large, no limit will fit it: search for specific content instead.{}",
                     size_text(max_selected),
@@ -145,7 +146,7 @@ pub fn read_view<I: Iterator<Item = Result<String, String>>>(
     let mut banner = None;
     let mut shown = lines.len();
     let mut text = content;
-    if tokens > limits.tokens {
+    if cap.is_none() && tokens > limits.tokens {
         if offset > 1 || limit.is_some() {
             return Err(format!(
                 "File content ({tokens} tokens) exceeds maximum allowed tokens ({}). Use offset and limit parameters to read specific portions of the file, or search for specific content instead of reading the whole file.{}",
@@ -216,6 +217,11 @@ pub fn read_view<I: Iterator<Item = Result<String, String>>>(
             "<system-reminder>Warning: the file exists but is shorter than the provided offset ({first}). The file has {total} lines.</system-reminder>"
         )
     };
+    #[cfg(not(target_family = "wasm"))]
+    if let Some(limit) = cap {
+        let (preview, truncated) = nanocode_process::SpillOutput::file_read(&out, limit);
+        return Ok((preview, whole && !truncated));
+    }
     let whole = whole && banner.is_none();
     if let Some(banner) = banner {
         out.push_str(&format!("\n<system-reminder>{banner}</system-reminder>"));
@@ -332,12 +338,7 @@ impl<'a> Edit<'a> {
         self.replace_exact(content, old, new)
     }
 
-    fn replace_fuzzy(
-        &self,
-        content: &str,
-        old: &str,
-        new: &str,
-    ) -> Option<(String, usize)> {
+    fn replace_fuzzy(&self, content: &str, old: &str, new: &str) -> Option<(String, usize)> {
         let (wanted, _) = normalize_fuzzy_mapped(old);
         if wanted.is_empty() {
             return None;
@@ -680,13 +681,22 @@ mod tests {
     #[test]
     fn missing_edit_keeps_prefix_and_appends_nearest_numbered_excerpt() {
         let content = "line 1\nline 2\nfn compute_threshold(window: u64) -> u64 {\n    window - 33_000\n}\nline 6\nline 7\nline 8\n";
-        let input = edit_input("fn compute_threshold(win: u64) -> u64 {", "fn changed() {", false);
+        let input = edit_input(
+            "fn compute_threshold(win: u64) -> u64 {",
+            "fn changed() {",
+            false,
+        );
         let edit = Edit::parse(&input).unwrap();
         let err = edit.apply(content).unwrap_err();
-        assert!(err.starts_with("String to replace not found in file.\nString: fn compute_threshold(win: u64) -> u64 {"));
+        assert!(err.starts_with(
+            "String to replace not found in file.\nString: fn compute_threshold(win: u64) -> u64 {"
+        ));
         assert!(err.contains("Nearest matching lines in file:\n"));
         assert!(err.contains("3\tfn compute_threshold(window: u64) -> u64 {"));
-        let excerpt = err.split_once("Nearest matching lines in file:\n").unwrap().1;
+        let excerpt = err
+            .split_once("Nearest matching lines in file:\n")
+            .unwrap()
+            .1;
         assert!(excerpt.lines().count() <= 6);
         assert!(excerpt.chars().count() <= 500);
     }

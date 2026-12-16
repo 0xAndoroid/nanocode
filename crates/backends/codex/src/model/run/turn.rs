@@ -153,7 +153,10 @@ impl ModelRun {
         let checkpoint =
             Self::checkpoint_from_session(&session, false, self.global_instructions.clone());
         self.session = Some(session);
-        Ok(ModelCompactOutcome::Completed(checkpoint))
+        Ok(ModelCompactOutcome::Completed(
+            checkpoint,
+            self.stats.turn_usage(),
+        ))
     }
 
     pub(crate) fn emit_cancelled_before_start(

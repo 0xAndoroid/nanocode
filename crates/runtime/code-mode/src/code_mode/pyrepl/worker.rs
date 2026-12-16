@@ -26,21 +26,34 @@ impl Deadline {
         }
     }
 
-    pub(super) fn after_client_timeout() -> Self {
+    pub(super) fn stopping(limit: Option<Self>) -> Self {
         let interrupt = Instant::now();
         Self {
             interrupt,
-            end: interrupt + ESCALATION,
+            end: limit
+                .map_or(interrupt + ESCALATION, |limit| {
+                    limit.end.min(interrupt + ESCALATION)
+                })
+                .max(interrupt),
         }
     }
 }
 
 pub(super) struct Worker {
+    pub(super) active: bool,
     control: BufReader<UnixStream>,
     #[cfg(target_os = "linux")]
     process: nanocode_executor::Source<std::os::fd::OwnedFd>,
     #[cfg(not(target_os = "linux"))]
     process: i32,
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        if self.active {
+            let _ = self.signal(libc::SIGKILL);
+        }
+    }
 }
 
 impl Worker {
@@ -62,6 +75,7 @@ impl Worker {
                 return Err(io::Error::other("pyrepl worker changed during connection"));
             }
             Ok(Self {
+                active: false,
                 control: BufReader::new(UnixStream::from_std(socket)?),
                 process,
             })

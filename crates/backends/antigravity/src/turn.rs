@@ -368,6 +368,12 @@ impl crate::driver::Usage {
     }
 }
 
+fn reply_usage(model: &str, reply: &Reply, priority: bool) -> TurnUsage {
+    let mut usage = crate::driver::Usage::default();
+    usage.add(reply.usage, priority);
+    reported(model, usage)
+}
+
 pub(crate) fn reported(model: &str, usage: crate::driver::Usage) -> TurnUsage {
     let has_usage = usage.input > 0 || usage.output > 0 || usage.total > 0;
     let estimated_cost = (has_usage && !crate::sim::mutated(crate::sim::Mutation::CostDropped))
@@ -807,7 +813,7 @@ impl Inner {
         state: &State,
         extra: &Content,
         events: &AgentEventPublisher,
-    ) -> Result<(Reply, u64)> {
+    ) -> Result<(Reply, u64, bool)> {
         let output_tokens = self.profile.get().compaction_output_tokens;
         let output = match crate::sim::mutated(crate::sim::Mutation::CompactionStreamed) {
             true => Output::Published,
@@ -830,10 +836,10 @@ impl Inner {
                 )
                 .await;
             match reply {
-                Ok(RequestOutcome::Reply(reply, _)) => {
+                Ok(RequestOutcome::Reply(reply, meta)) => {
                     assert!(call >= state.calls);
                     assert!(call < u64::MAX || state.calls == u64::MAX);
-                    return Ok((reply, call.saturating_add(1)));
+                    return Ok((reply, call.saturating_add(1), meta.priority));
                 }
                 Ok(RequestOutcome::Preempted) => return Err(NanocodeError::TurnCancelled),
                 Err(error)
@@ -866,11 +872,11 @@ impl Inner {
         &self,
         state: &mut State,
         events: &AgentEventPublisher,
-    ) -> Result<()> {
+    ) -> Result<TurnUsage> {
         emit(events, AgentEventKind::ModelCompactionStarted, json!({}));
         self.write_transcript(state).await;
         let extra = Content::user(vec![Part::text(prompts::COMPACTION)]);
-        let (reply, next_calls) = match self.compact_reply(state, &extra, events).await {
+        let (reply, next_calls, priority) = match self.compact_reply(state, &extra, events).await {
             Ok(outcome) => outcome,
             Err(NanocodeError::TurnCancelled) => return Err(NanocodeError::TurnCancelled),
             Err(error) => {
@@ -920,7 +926,7 @@ impl Inner {
         state.prompt_tokens = 0;
         state.streak = 0;
         emit(events, AgentEventKind::ModelCompactionCompleted, json!({}));
-        Ok(())
+        Ok(reply_usage(&self.profile.get().model, &reply, priority))
     }
 
     fn context<'a>(
@@ -1697,9 +1703,10 @@ impl Inner {
             ));
         }
         let model = self.profile.get().model.clone();
-        let mut usage = crate::driver::Usage::default();
-        usage.add(reply.usage, meta.priority);
-        Ok(SideAnswer::new(text, Some(reported(&model, usage))))
+        Ok(SideAnswer::new(
+            text,
+            Some(reply_usage(&model, &reply, meta.priority)),
+        ))
     }
 }
 

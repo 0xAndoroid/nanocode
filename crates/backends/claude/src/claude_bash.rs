@@ -314,7 +314,11 @@ async fn output_file(
     builder.mode(0o700);
     builder.create(&directory).await.ok()?;
     let path = directory.join(format!("{id}.output"));
-    let mut file = nanocode_executor::fs::File::create(&path).await.ok()?;
+    let mut options = nanocode_executor::fs::File::options();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    options.mode(0o600);
+    let mut file = options.open(&path).await.ok()?;
     let (sender, mut chunks) = mpsc::unbounded_channel::<Vec<u8>>();
     let written = Arc::new(Signal::new());
     let done = Arc::clone(&written);
@@ -956,7 +960,17 @@ impl BashExecutor for LocalBash {
         } else {
             self.workspace.clone()
         };
-        let (output, file, written) = match output_file(&session, &id, Arc::clone(&capped)).await {
+        let capture_job = background
+            || !killed_on_timeout
+            || nanocode_home::session_settings()
+                .tool_output_max_chars
+                .is_none();
+        let file = if capture_job {
+            output_file(&session, &id, Arc::clone(&capped)).await
+        } else {
+            None
+        };
+        let (output, file, written) = match file {
             Some((path, file, written)) => (Some(path), Some(file), written),
             None => {
                 let written = Arc::new(Signal::new());
@@ -1204,6 +1218,9 @@ pub(super) fn install(
         jobs: executor.jobs.clone(),
         session,
     });
+    if nanocode_home::session_settings().disable_background_tasks_tool == Some(true) {
+        return tools;
+    }
     tools.tool(TaskStopTool {
         jobs: executor.jobs,
     })
@@ -1299,6 +1316,13 @@ fn rendered(value: &Value, direct: bool) -> ToolOutput {
     match (code, text.is_empty()) {
         (0, true) => ToolOutput::text("(Bash completed with no output)"),
         (0, false) => ToolOutput::text(text),
+        _ if direct
+            && nanocode_home::session_settings()
+                .tool_output_max_chars
+                .is_some() =>
+        {
+            ToolOutput::error(text)
+        }
         _ if direct => ToolOutput::error(truncated_error(text)),
         _ => ToolOutput::text(text),
     }

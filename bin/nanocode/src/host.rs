@@ -1338,8 +1338,20 @@ impl Host {
             });
             builder = builder.claude(claude);
         }
-        if !strict {
-            let mut pi = nanocode::pi::PiHarness::new().headless(config.headless);
+        if !strict || family.as_str() == nanocode::pi::FAMILY {
+            let files = nanocode_home::project_instructions_cached(&config.workspace);
+            let mut pi = nanocode::pi::PiHarness::new()
+                .headless(config.headless)
+                .context_files(
+                    files
+                        .sources
+                        .iter()
+                        .map(|source| nanocode::pi::ContextFile {
+                            path: source.path.display().to_string(),
+                            content: source.text.clone(),
+                        })
+                        .collect(),
+                );
             if let Some(tokens) = config.max_output_tokens {
                 pi = pi.max_output_tokens(tokens);
             }
@@ -1370,7 +1382,8 @@ impl Host {
                             .map_err(nanocode::NanocodeError::InvalidRequest)
                     })
                 })
-                .direct_subagents(config.subagents == Subagents::AllModels);
+                .direct_subagents(config.subagents == Subagents::AllModels)
+                .context_window_tokens(config.context_window);
             builder = builder.google(google);
         }
         builder = builder
