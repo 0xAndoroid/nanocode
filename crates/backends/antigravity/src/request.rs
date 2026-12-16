@@ -1,9 +1,11 @@
 use std::sync::Arc;
 
+use crate::fold::PinnedTemplate;
 use crate::profile::{Profile, Thinking};
 use nanocode_backend_antigravity_client::{
     BodyFacts, Content, ContentsBody, Json, Route, Trajectory,
 };
+use serde_json::Value;
 
 pub struct Ids {
     pub cascade: String,
@@ -11,31 +13,46 @@ pub struct Ids {
 }
 
 pub struct Prefix {
-    pub system: Json,
-    pub tools: Json,
+    system: Json,
+    tools: Vec<Declaration>,
+}
+
+struct Declaration {
+    raw: String,
+    gemini: Option<String>,
+}
+
+fn gemini_declaration(raw: &str) -> Option<String> {
+    let mut declaration: Value = serde_json::from_str(raw).ok()?;
+    if declaration["name"] != "spawn_agent" {
+        return None;
+    }
+    let required = declaration
+        .pointer_mut("/parametersJsonSchema/$defs/array/required")?
+        .as_array_mut()?;
+    let index = required.iter().position(|key| key == "items")?;
+    required.remove(index);
+    Some(declaration.to_string())
 }
 
 impl Prefix {
-    pub fn new(system: &str, declarations: &[String]) -> Self {
+    pub fn new(template: &PinnedTemplate) -> Self {
         Self {
             system: Json::object([
                 ("role", Json::str("user")),
                 (
                     "parts",
-                    Json::Array(vec![Json::object([("text", Json::str(system))])]),
+                    Json::Array(vec![Json::object([("text", Json::str(&template.system))])]),
                 ),
             ]),
-            tools: Json::Array(
-                declarations
-                    .iter()
-                    .map(|declaration| {
-                        Json::object([(
-                            "functionDeclarations",
-                            Json::Array(vec![Json::Raw(declaration.clone())]),
-                        )])
-                    })
-                    .collect(),
-            ),
+            tools: template
+                .declarations
+                .iter()
+                .map(|raw| Declaration {
+                    raw: raw.clone(),
+                    gemini: gemini_declaration(raw),
+                })
+                .collect(),
         }
     }
 }
@@ -107,8 +124,20 @@ impl Request<'_> {
         let mut out = String::from("]");
         out.push_str(", \"systemInstruction\":");
         self.prefix.system.write(&mut out);
-        out.push_str(", \"tools\":");
-        self.prefix.tools.write(&mut out);
+        out.push_str(", \"tools\":[");
+        for (index, declaration) in self.prefix.tools.iter().enumerate() {
+            if index != 0 {
+                out.push_str(", ");
+            }
+            let raw = match &declaration.gemini {
+                Some(projected) if self.profile.gemini => projected,
+                _ => &declaration.raw,
+            };
+            out.push_str("{\"functionDeclarations\":[");
+            out.push_str(raw);
+            out.push_str("]}");
+        }
+        out.push(']');
         if let Some(labels) = self.labels() {
             out.push_str(", \"labels\":");
             labels.write(&mut out);
@@ -141,13 +170,12 @@ impl Request<'_> {
                 )]))
             }
             LabelsMode::Full => {
-                let trajectory_source = (!crate::sim::mutated(
-                    crate::sim::Mutation::GatewayTrajectorySourceOmitted,
-                ))
-                .then_some((
-                    "trajectory_source",
-                    Json::str("CORTEX_TRAJECTORY_SOURCE_CLI"),
-                ));
+                let trajectory_source =
+                    (!crate::sim::mutated(crate::sim::Mutation::GatewayTrajectorySourceOmitted))
+                        .then_some((
+                            "trajectory_source",
+                            Json::str("CORTEX_TRAJECTORY_SOURCE_CLI"),
+                        ));
                 Some(Json::Object(
                     [
                         ("cascade_id", Json::str(self.ids.cascade.clone())),

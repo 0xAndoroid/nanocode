@@ -663,7 +663,6 @@ dependencies = [
  "nanocode-process",
  "nanocode-process-contracts",
  "nanocode-sync",
- "nanocode-sys",
  "nanocode-tool-contracts",
  "nanocode-tools",
  "nanocode-trace",
@@ -1560,6 +1559,7 @@ version = "1.0.0"
 dependencies = [
  "nanocode-durability-core",
  "nanocode-gatelog",
+ "nanocode-platform",
  "nanocode-sync",
  "rusqlite",
  "serde_json",

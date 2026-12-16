@@ -7,6 +7,7 @@ use nanocode_process_contracts::{
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 const POLL_WINDOW_MS: u64 = 10_000;
 const UNLIMITED: usize = 64 * 1024 * 1024;
@@ -56,6 +57,7 @@ pub async fn run(
     .with_output_unit(OutputUnit::Chars)
     .from_caller(caller.to_owned());
 
+    request.timeout = timeout_ms.map(Duration::from_millis);
     if let Some(env) = environment {
         request = request.with_session(env.clone());
     }

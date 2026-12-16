@@ -611,6 +611,10 @@ impl ShellSessions {
                 Ok(spawned) => spawned,
                 Err(error) => return create_process_failed(started_at, &error),
             };
+            let env_limit = nanocode_home::bash_timeout_ms().map(Duration::from_millis);
+            if let Some(limit) = command.timeout.into_iter().chain(env_limit).min() {
+                spawned.child.enforce_timeout(limit);
+            }
             let launch = Launch {
                 command: command.script.clone(),
                 workdir,
@@ -989,9 +993,6 @@ impl Session {
         };
         let process_group = spawned.process_group;
         exited.notify(exits);
-        if let Some(ms) = nanocode_home::bash_timeout_ms() {
-            spawned.child.enforce_timeout(Duration::from_millis(ms));
-        }
         let owner = Actor::spawn(SessionState {
             id,
             tty,

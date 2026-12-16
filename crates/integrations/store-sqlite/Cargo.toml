@@ -14,6 +14,7 @@ description = "Native SQLite `Sql` host on an owning worker thread, the one-call
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
 nanocode-durability-core.workspace = true
 nanocode-gatelog.workspace = true
+nanocode-platform.workspace = true
 nanocode-sync.workspace = true
 serde_json.workspace = true
 rusqlite = { version = "0.38", features = ["bundled", "hooks", "limits"] }
