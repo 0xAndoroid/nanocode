@@ -33,6 +33,8 @@ const SC_FRAME_STATUS_COMPLETE: i64 = 0;
 const CAPTURE_FPS: i32 = 60;
 const SHAREABLE_TIMEOUT_MS: u64 = 1500;
 const FIRST_FRAME_WAIT_MS: u64 = 250;
+const IDLE_STREAM_TTL: Duration = Duration::from_secs(10);
+const CAPTURE_START_BACKOFF: Duration = Duration::from_secs(15);
 const POLL_STEP_MS: u64 = 1;
 const BLOCK_HAS_COPY_DISPOSE: i32 = 0;
 const CV_LOCK_READ_ONLY: u64 = 1;
@@ -482,7 +484,9 @@ unsafe extern "C" fn did_output_sample(
             let encoded =
                 ax::encode_bgra_jpeg(bytes, width, height, stride, &JPEG_QUALITIES, max_bytes)?;
             let arc: Arc<[u8]> = Arc::from(encoded);
-            state.last_jpeg.update(|slot| *slot = Some(Arc::clone(&arc)));
+            state
+                .last_jpeg
+                .update(|slot| *slot = Some(Arc::clone(&arc)));
             state.last_hash.store(content_hash, Ordering::Relaxed);
             Some(arc)
         });
@@ -832,6 +836,7 @@ struct WindowEntry {
     stream: Arc<WindowStream>,
     live: Option<LiveStream>,
     next_fallback_seq: u64,
+    last_used: Instant,
 }
 
 pub struct CaptureRequest {
@@ -845,6 +850,7 @@ pub struct CaptureRequest {
 pub struct CaptureHub {
     origin: Instant,
     windows: HashMap<u32, WindowEntry>,
+    capture_blocked_until: Option<Instant>,
 }
 
 impl Default for CaptureHub {
@@ -859,6 +865,7 @@ impl CaptureHub {
         Self {
             origin: Instant::now(),
             windows: HashMap::new(),
+            capture_blocked_until: None,
         }
     }
 
@@ -867,40 +874,94 @@ impl CaptureHub {
         self.origin.elapsed().as_millis() as u64
     }
 
+    pub fn evict_idle(&mut self, max_idle: Duration) {
+        let now = Instant::now();
+        self.windows
+            .retain(|_, entry| now.saturating_duration_since(entry.last_used) < max_idle);
+    }
+
+    pub fn evict_all(&mut self) {
+        self.windows.clear();
+    }
+
+    fn start_live(
+        &mut self,
+        window_id: u32,
+        size: Option<(usize, usize)>,
+        stream: Arc<WindowStream>,
+        max_bytes: usize,
+    ) -> Option<LiveStream> {
+        let now = Instant::now();
+        if self.capture_blocked_until.is_some_and(|until| now < until) {
+            return None;
+        }
+        match LiveStream::start(window_id, size, stream, self.origin, max_bytes) {
+            Ok(live) => {
+                self.capture_blocked_until = None;
+                Some(live)
+            }
+            Err(_) => {
+                self.capture_blocked_until = Some(now + CAPTURE_START_BACKOFF);
+                None
+            }
+        }
+    }
+
     pub fn ensure(
         &mut self,
         window_id: u32,
         size: Option<(usize, usize)>,
         max_bytes: usize,
     ) -> Arc<WindowStream> {
-        let origin = self.origin;
-        let entry = self.windows.entry(window_id).or_insert_with(|| {
+        self.evict_idle(IDLE_STREAM_TTL);
+        let now = Instant::now();
+        if !self.windows.contains_key(&window_id) {
             let stream = Arc::new(WindowStream::new(window_id));
-            let live =
-                LiveStream::start(window_id, size, Arc::clone(&stream), origin, max_bytes).ok();
-            WindowEntry {
-                stream,
-                live,
-                next_fallback_seq: 0,
-            }
-        });
-        let needs_restart = match &entry.live {
-            Some(live) => {
-                if !live.alive() || (size.is_some() && live.size != size) {
-                    true
-                } else {
-                    live.set_max_bytes(max_bytes);
-                    false
+            let live = self.start_live(window_id, size, Arc::clone(&stream), max_bytes);
+            self.windows.insert(
+                window_id,
+                WindowEntry {
+                    stream,
+                    live,
+                    next_fallback_seq: 0,
+                    last_used: now,
+                },
+            );
+        }
+        let needs_restart = {
+            let entry = self
+                .windows
+                .get_mut(&window_id)
+                .expect("window entry exists after insert");
+            entry.last_used = now;
+            match &entry.live {
+                Some(live) => {
+                    if !live.alive() || (size.is_some() && live.size != size) {
+                        true
+                    } else {
+                        live.set_max_bytes(max_bytes);
+                        false
+                    }
                 }
+                None => false,
             }
-            None => false,
         };
         if needs_restart {
-            entry.live = None;
-            let prev_seq = entry.stream.latest().map_or(0, |frame| frame.seq);
-            entry.live =
-                LiveStream::start(window_id, size, Arc::clone(&entry.stream), origin, max_bytes)
-                    .ok();
+            let (stream_arc, prev_seq) = {
+                let entry = self
+                    .windows
+                    .get_mut(&window_id)
+                    .expect("window entry exists before restart");
+                entry.live = None;
+                let prev = entry.stream.latest().map_or(0, |frame| frame.seq);
+                (Arc::clone(&entry.stream), prev)
+            };
+            let restarted = self.start_live(window_id, size, stream_arc, max_bytes);
+            let entry = self
+                .windows
+                .get_mut(&window_id)
+                .expect("window entry exists after restart");
+            entry.live = restarted;
             let ready_frame = |frame: crate::stream::Frame| {
                 frame.seq > prev_seq
                     && size.is_none_or(|(w, h)| {
@@ -928,7 +989,13 @@ impl CaptureHub {
                 }
             }
         }
-        Arc::clone(&entry.stream)
+        Arc::clone(
+            &self
+                .windows
+                .get(&window_id)
+                .expect("window entry exists")
+                .stream,
+        )
     }
 
     pub fn fence(

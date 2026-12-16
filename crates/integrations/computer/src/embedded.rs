@@ -15,9 +15,9 @@ use crate::{
     },
     worker::{STOPPED, Worker},
 };
-use nanocode_sync::Atom;
 use nanocode_io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use nanocode_mcp::RpcError;
+use nanocode_sync::Atom;
 use nanocode_sys::base64::STANDARD;
 use serde_json::{Map, Value, json};
 use std::{collections::HashMap, sync::Arc, time::Duration};
@@ -29,7 +29,6 @@ const METHOD_NOT_FOUND: i64 = -32601;
 const INTERNAL_ERROR: i64 = -32603;
 const SHIM_THREAD: &str = "nanocode-cua-driver";
 const MAX_SCREENSHOT_B64: usize = 2_000_000;
-
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Permissions {
@@ -76,8 +75,8 @@ pub async fn app_permissions(app: &std::path::Path, request: bool) -> Result<Per
         .await
         .map_err(|error| format!("read from {} failed: {error}", app.display()))?
         .ok_or_else(|| format!("{} closed before answering permissions", app.display()))?;
-    let parsed: Value =
-        serde_json::from_str(&reply).map_err(|error| format!("bad JSON from {}: {error}", app.display()))?;
+    let parsed: Value = serde_json::from_str(&reply)
+        .map_err(|error| format!("bad JSON from {}: {error}", app.display()))?;
     let granted = &parsed["result"];
     let flag = |name: &str| {
         granted[name]
@@ -139,6 +138,7 @@ pub struct DesktopSession {
 
 impl Drop for DesktopSession {
     fn drop(&mut self) {
+        self.capture.evict_all();
         macos::flush_pending_clipboard_restore();
     }
 }
@@ -161,7 +161,13 @@ impl DesktopSession {
         leases: Arc<Atom<Leases>>,
         config: SessionConfig,
     ) -> Self {
-        Self::with_shared_mode(gate, hud, leases, Arc::new(Atom::new(config.mode)), config.policy)
+        Self::with_shared_mode(
+            gate,
+            hud,
+            leases,
+            Arc::new(Atom::new(config.mode)),
+            config.policy,
+        )
     }
 
     #[must_use]
@@ -194,6 +200,7 @@ impl DesktopSession {
                 mode.as_str()
             ));
         }
+        self.capture.evict_idle(Duration::from_secs(10));
         let now_ms = self.capture.now_ms();
         check_deadline(now_ms, args["deadline_ms"].as_u64())?;
         if matches!(
@@ -210,8 +217,10 @@ impl DesktopSession {
                 | "run_steps"
         ) && macos::escape_pressed()
         {
+            self.capture.evict_all();
             self.gate.interrupt(InterruptReason::UserEscape);
-            self.hud.record_interrupt(InterruptReason::UserEscape, now_ms);
+            self.hud
+                .record_interrupt(InterruptReason::UserEscape, now_ms);
             return Err(
                 "Execution was interrupted (user_escape); call resume before continuing.".into(),
             );
@@ -235,6 +244,7 @@ impl DesktopSession {
             "stream_status" => self.stream_status(args),
             "interrupt" => {
                 let reason = parse_interrupt(args["reason"].as_str());
+                self.capture.evict_all();
                 self.gate.interrupt(reason);
                 self.hud.record_interrupt(reason, now_ms);
                 Ok(done(
@@ -250,6 +260,7 @@ impl DesktopSession {
             "turn_ended" => {
                 let session_id = args["session_id"].as_str().unwrap_or_default();
                 let turn_id = args["turn_id"].as_str().unwrap_or_default();
+                self.capture.evict_all();
                 self.leases.update(|leases| leases.end(session_id, turn_id));
                 self.hud.end_turn(session_id, now_ms);
                 Ok(done(
@@ -283,7 +294,11 @@ impl DesktopSession {
         }
         if let Some(session_id) = args["session_id"].as_str().filter(|s| !s.is_empty()) {
             let turn_id = args["turn_id"].as_str().unwrap_or("default");
-            let key = if app.id.is_empty() { &app.name } else { &app.id };
+            let key = if app.id.is_empty() {
+                &app.name
+            } else {
+                &app.id
+            };
             let leased = self
                 .leases
                 .update(|leases| leases.take(key, session_id, turn_id, std::time::Instant::now()));
@@ -455,7 +470,11 @@ impl DesktopSession {
                 format!(
                     "{}{}",
                     app["name"].as_str().unwrap_or_default(),
-                    if app["running"] == true { " (running)" } else { "" }
+                    if app["running"] == true {
+                        " (running)"
+                    } else {
+                        ""
+                    }
                 )
             })
             .collect::<Vec<_>>()
@@ -606,7 +625,10 @@ impl DesktopSession {
         let cached = self
             .resolve_live_window(&app, true, args)?
             .ok_or("window has no place on screen, so nothing ran.")?;
-        if let Some(idx) = args["element_index"].as_u64().and_then(|v| usize::try_from(v).ok()) {
+        if let Some(idx) = args["element_index"]
+            .as_u64()
+            .and_then(|v| usize::try_from(v).ok())
+        {
             self.record_fence(app.pid, cached);
             let (msg, cursor) =
                 macos::click_ax_element(app.pid, &cached, idx, button, count, modifiers, duration)?;
@@ -616,7 +638,8 @@ impl DesktopSession {
             return Err("click needs element_index or x and y coordinates, so nothing ran.".into());
         };
         self.record_fence(app.pid, cached);
-        let msg = macos::click_at_frame(app.pid, &cached, (x, y), button, count, modifiers, duration);
+        let msg =
+            macos::click_at_frame(app.pid, &cached, (x, y), button, count, modifiers, duration);
         self.finish_action("click", msg, &app, cached, Some((x, y)), args)
     }
 
@@ -702,7 +725,11 @@ impl DesktopSession {
             .and_then(Direction::parse)
             .ok_or("scroll needs direction up|down|left|right, so nothing ran.")?;
         let cached = self
-            .resolve_live_window(&app, self.mode.read(|m| *m) == DesktopMode::Interactive, args)?
+            .resolve_live_window(
+                &app,
+                self.mode.read(|m| *m) == DesktopMode::Interactive,
+                args,
+            )?
             .ok_or("window has no place on screen, so nothing ran.")?;
         let x = args["x"].as_f64().unwrap_or(cached.frame.2 / 2.0);
         let y = args["y"].as_f64().unwrap_or(cached.frame.3 / 2.0);
@@ -914,7 +941,10 @@ impl DesktopSession {
             }
             "clear" => {
                 self.hud.clear_annotations(now_ms);
-                Ok(done("Cleared on-screen annotations.", json!({"op": "clear"})))
+                Ok(done(
+                    "Cleared on-screen annotations.",
+                    json!({"op": "clear"}),
+                ))
             }
             "remove" => {
                 let id = args["id"]
@@ -1055,7 +1085,9 @@ impl DesktopSession {
                     json!({"op": "upsert", "id": id}),
                 ))
             }
-            other => Err(format!("Unsupported screen_annotate op {other:?}, so nothing ran.")),
+            other => Err(format!(
+                "Unsupported screen_annotate op {other:?}, so nothing ran."
+            )),
         }
     }
 
@@ -1071,10 +1103,13 @@ impl DesktopSession {
             "window_resizes": cache.window_resizes,
             "window_evictions": cache.window_evictions,
         });
-        let window_id = args["window_id"].as_u64().and_then(|v| u32::try_from(v).ok()).or_else(|| {
-            let pid = args["pid"].as_i64()?;
-            macos::window_snapshot(pid).target.map(|(id, _)| id)
-        });
+        let window_id = args["window_id"]
+            .as_u64()
+            .and_then(|v| u32::try_from(v).ok())
+            .or_else(|| {
+                let pid = args["pid"].as_i64()?;
+                macos::window_snapshot(pid).target.map(|(id, _)| id)
+            });
         let hud = self.hud.snapshot().meta_json();
         let mode = self.mode.read(|m| m.as_str());
         let Some(window_id) = window_id else {
@@ -1085,7 +1120,12 @@ impl DesktopSession {
         };
         match self.capture.status(window_id) {
             Some((source, stats, live)) => Ok(done(
-                format!("Stream {} ({}, {} frames).", window_id, source.name(), stats.accepted),
+                format!(
+                    "Stream {} ({}, {} frames).",
+                    window_id,
+                    source.name(),
+                    stats.accepted
+                ),
                 json!({
                     "active": true,
                     "mode": mode,
@@ -1212,7 +1252,9 @@ impl Server {
                 } else {
                     permissions()
                 };
-                Ok(json!({"accessibility": granted.accessibility, "screen_recording": granted.screen_recording}))
+                Ok(
+                    json!({"accessibility": granted.accessibility, "screen_recording": granted.screen_recording}),
+                )
             }
             (Some("tools/list"), Some(_)) => Ok(self.tools.clone()),
             (Some("tools/call"), Some(_)) => self
@@ -1267,7 +1309,12 @@ impl Server {
 
 pub async fn serve_stdio() -> Result<(), String> {
     let server = Server::start("stdio").await?;
-    serve(&server, nanocode_executor::fs::stdin(), nanocode_executor::fs::stdout()).await
+    serve(
+        &server,
+        nanocode_executor::fs::stdin(),
+        nanocode_executor::fs::stdout(),
+    )
+    .await
 }
 
 pub async fn serve_socket(socket: &std::path::Path) -> Result<(), String> {
@@ -1344,7 +1391,10 @@ fn attach_freshness(
             structured.insert("capture_source".into(), frame.source.name().into());
             structured.insert("frame_seq".into(), frame.seq.into());
             structured.insert("frame_at_ms".into(), frame.captured_at_ms.into());
-            structured.insert("frame_hash".into(), format!("{:016x}", frame.content_hash).into());
+            structured.insert(
+                "frame_hash".into(),
+                format!("{:016x}", frame.content_hash).into(),
+            );
             structured.insert("frame_fresh".into(), true.into());
             structured.insert("frame_changed".into(), true.into());
             structured.insert("action_to_frame_ms".into(), latency_ms.into());
@@ -1368,7 +1418,10 @@ fn attach_freshness(
             structured.insert("capture_source".into(), frame.source.name().into());
             structured.insert("frame_seq".into(), frame.seq.into());
             structured.insert("frame_at_ms".into(), frame.captured_at_ms.into());
-            structured.insert("frame_hash".into(), format!("{:016x}", frame.content_hash).into());
+            structured.insert(
+                "frame_hash".into(),
+                format!("{:016x}", frame.content_hash).into(),
+            );
             structured.insert("frame_fresh".into(), true.into());
             structured.insert("frame_changed".into(), false.into());
             structured.insert("action_to_frame_ms".into(), waited_ms.into());
@@ -1393,7 +1446,10 @@ fn attach_freshness(
                 structured.insert("capture_source".into(), frame.source.name().into());
                 structured.insert("frame_seq".into(), frame.seq.into());
                 structured.insert("frame_at_ms".into(), frame.captured_at_ms.into());
-                structured.insert("frame_hash".into(), format!("{:016x}", frame.content_hash).into());
+                structured.insert(
+                    "frame_hash".into(),
+                    format!("{:016x}", frame.content_hash).into(),
+                );
                 content.push(json!({
                     "type": "image",
                     "mimeType": "image/jpeg",
@@ -1451,7 +1507,9 @@ fn parse_modifiers(args: &Value) -> Result<Modifiers, String> {
                 "alt" | "option" | "opt" => modifiers.alt = true,
                 "shift" => modifiers.shift = true,
                 other => {
-                    return Err(format!("{other} is not a modifier; use cmd, ctrl, alt or shift"));
+                    return Err(format!(
+                        "{other} is not a modifier; use cmd, ctrl, alt or shift"
+                    ));
                 }
             }
         }

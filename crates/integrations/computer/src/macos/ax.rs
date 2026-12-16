@@ -238,7 +238,8 @@ impl Element {
     pub fn set_string_attribute(&self, attribute: &str, value: &str) -> Result<(), AXError> {
         let attr = Object::string(attribute);
         let val = Object::string(value);
-        let err = unsafe { AXUIElementSetAttributeValue(self.0.as_ptr(), attr.as_ptr(), val.as_ptr()) };
+        let err =
+            unsafe { AXUIElementSetAttributeValue(self.0.as_ptr(), attr.as_ptr(), val.as_ptr()) };
         if err == AX_SUCCESS { Ok(()) } else { Err(err) }
     }
 
@@ -310,6 +311,8 @@ const MOUSE_BUTTON_RIGHT: u32 = 1;
 const MOUSE_BUTTON_CENTER: u32 = 2;
 const FIELD_CLICK_STATE: u32 = 1;
 const FIELD_BUTTON_NUMBER: u32 = 3;
+const FIELD_MOUSE_DELTA_X: u32 = 4;
+const FIELD_MOUSE_DELTA_Y: u32 = 5;
 const FIELD_SUBTYPE: u32 = 7;
 const FIELD_TARGET_PID: u32 = 40;
 const FIELD_WINDOW_NUMBER: u32 = 51;
@@ -322,6 +325,8 @@ const SCROLL_AXES: u32 = 2;
 const PRIMER_SETTLE: Duration = Duration::from_millis(4);
 const PRESS_HOLD: Duration = Duration::from_millis(8);
 const CLICK_GAP: Duration = Duration::from_millis(80);
+const DRAG_STEPS: usize = 12;
+const DRAG_STEP_DELAY: Duration = Duration::from_millis(8);
 
 static GESTURES: AtomicI64 = AtomicI64::new(0);
 
@@ -376,7 +381,15 @@ impl Gesture {
         unsafe { CGEventPostToPid(self.pid, event.as_ptr()) };
     }
 
-    fn mouse(&self, kind: u32, at: (f64, f64), button: u32, clicks: u32, flags: u64) {
+    fn mouse_with_delta(
+        &self,
+        kind: u32,
+        at: (f64, f64),
+        button: u32,
+        clicks: u32,
+        flags: u64,
+        delta: Option<(i64, i64)>,
+    ) {
         let source = unsafe { Object::from_create_rule(CGEventSourceCreate(HID_SYSTEM_STATE)) };
         let source_pointer = source.as_ref().map_or(ptr::null(), Object::as_ptr);
         let event = unsafe {
@@ -395,10 +408,18 @@ impl Gesture {
                 }
                 CGEventSetIntegerValueField(event.as_ptr(), FIELD_CLICK_STATE, clicks.into());
                 CGEventSetIntegerValueField(event.as_ptr(), FIELD_BUTTON_NUMBER, button.into());
+                if let Some((dx, dy)) = delta {
+                    CGEventSetIntegerValueField(event.as_ptr(), FIELD_MOUSE_DELTA_X, dx);
+                    CGEventSetIntegerValueField(event.as_ptr(), FIELD_MOUSE_DELTA_Y, dy);
+                }
                 CGEventSetIntegerValueField(event.as_ptr(), FIELD_SUBTYPE, SUBTYPE_TOUCH);
             }
         }
         self.post(event);
+    }
+
+    fn mouse(&self, kind: u32, at: (f64, f64), button: u32, clicks: u32, flags: u64) {
+        self.mouse_with_delta(kind, at, button, clicks, flags, None);
     }
 
     fn prime(&self, at: (f64, f64), button: u32) {
@@ -444,8 +465,16 @@ pub fn drag(pid: i32, window: Option<u32>, from: (f64, f64), to: (f64, f64)) {
     gesture.prime(from, number);
     gesture.mouse(down, from, number, 1, 0);
     thread::sleep(PRESS_HOLD);
-    gesture.mouse(LEFT_MOUSE_DRAGGED, to, number, 1, 0);
-    thread::sleep(PRESS_HOLD);
+    let mut prev = from;
+    for step in 1..=DRAG_STEPS {
+        let t = step as f64 / DRAG_STEPS as f64;
+        let next = (from.0 + (to.0 - from.0) * t, from.1 + (to.1 - from.1) * t);
+        let dx = (next.0 - prev.0).round() as i64;
+        let dy = (next.1 - prev.1).round() as i64;
+        gesture.mouse_with_delta(LEFT_MOUSE_DRAGGED, next, number, 1, 0, Some((dx, dy)));
+        prev = next;
+        thread::sleep(DRAG_STEP_DELAY);
+    }
     gesture.mouse(up, to, number, 1, 0);
 }
 
