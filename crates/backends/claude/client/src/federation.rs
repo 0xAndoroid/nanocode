@@ -153,6 +153,7 @@ impl ClaudeClient {
     ) -> Result<Self, nanocode_http::Error> {
         nanocode_tls::install_default_rustls_crypto_provider();
         let http = nanocode_http::Client::builder()
+            .http1_header_order(crate::transport::HTTP1_HEADER_ORDER)
             .connect_timeout(connect_timeout)
             .read_timeout(idle_timeout)
             .default_headers(nanocode_http::accept_encoding(

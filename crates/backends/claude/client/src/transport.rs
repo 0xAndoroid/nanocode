@@ -21,6 +21,38 @@ pub(crate) const fn is_transient(error: &HttpError) -> bool {
 }
 
 #[cfg(not(target_family = "wasm"))]
+pub(crate) const HTTP1_HEADER_ORDER: &[&str] = &[
+    "Accept",
+    "Authorization",
+    "Content-Type",
+    "User-Agent",
+    "X-Claude-Code-Session-Id",
+    "X-Stainless-Arch",
+    "X-Stainless-Lang",
+    "X-Stainless-OS",
+    "X-Stainless-Package-Version",
+    "X-Stainless-Retry-Count",
+    "X-Stainless-Runtime",
+    "X-Stainless-Runtime-Version",
+    "X-Stainless-Timeout",
+    "anthropic-beta",
+    "anthropic-dangerous-direct-browser-access",
+    "anthropic-version",
+    "x-api-key",
+    "x-app",
+    "x-claude-1p-request-class",
+    "x-claude-code-prompt-id",
+    "x-claude-code-request-class",
+    "x-claude-code-sandy-plover",
+    "x-client-request-id",
+    "Content-Encoding",
+    "Connection",
+    "Host",
+    "Accept-Encoding",
+    "Content-Length",
+];
+
+#[cfg(not(target_family = "wasm"))]
 const GZIP_LEVEL: u32 = 2;
 #[cfg(not(target_family = "wasm"))]
 const GZIP_PADDING_LENGTHS: usize = 257;
@@ -39,7 +71,7 @@ pub(crate) async fn post(
     headers
         .entry(nanocode_http::types::header::ACCEPT_ENCODING)
         .or_insert(nanocode_http::types::HeaderValue::from_static(
-            "gzip, br, deflate, zstd",
+            "gzip, deflate, br, zstd",
         ));
     let span = nanocode_trace::Span::current();
     span.record("request.bytes", body.length());

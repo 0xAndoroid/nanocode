@@ -424,6 +424,15 @@ fn write_headers(output: &mut Vec<u8>, headers: &HeaderMap) {
 
 #[must_use]
 pub fn request_head(method: &Method, target: &str, headers: &HeaderMap) -> Vec<u8> {
+    request_head_with_order(method, target, headers, &[])
+}
+
+pub(crate) fn request_head_with_order(
+    method: &Method,
+    target: &str,
+    headers: &HeaderMap,
+    order: &[(HeaderName, String)],
+) -> Vec<u8> {
     let line: [&[u8]; _] = [
         method.as_str().as_bytes(),
         b" ",
@@ -432,7 +441,27 @@ pub fn request_head(method: &Method, target: &str, headers: &HeaderMap) -> Vec<u
     ];
     let mut output = Vec::with_capacity(line_bytes(&line) + headers_bytes(headers));
     write_line(&mut output, &line);
-    write_headers(&mut output, headers);
+    if order.is_empty() {
+        write_headers(&mut output, headers);
+    } else {
+        for (name, spelling) in order {
+            for value in headers.get_all(name) {
+                write_line(
+                    &mut output,
+                    &[spelling.as_bytes(), HEADER_SEPARATOR, value.as_bytes()],
+                );
+            }
+        }
+        for (name, value) in headers {
+            if !order.iter().any(|(ordered, _)| ordered == name) {
+                write_line(
+                    &mut output,
+                    &[name.as_str().as_bytes(), HEADER_SEPARATOR, value.as_bytes()],
+                );
+            }
+        }
+        output.extend_from_slice(CRLF);
+    }
     output
 }
 

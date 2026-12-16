@@ -11,7 +11,7 @@ use std::{
 };
 
 use crate::types::{
-    HeaderMap, HeaderValue, Method, StatusCode, Version,
+    HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Version,
     header::{
         CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, Entry, HOST, LOCATION, PROXY_AUTHORIZATION,
         REFERER, TRANSFER_ENCODING, USER_AGENT,
@@ -72,6 +72,7 @@ pub struct Client {
 
 struct Inner {
     headers: HeaderMap,
+    http1_header_order: Vec<(HeaderName, String)>,
     redirect: redirect::Policy,
     referer: bool,
     timeout: Option<Duration>,
@@ -89,6 +90,7 @@ struct Inner {
 #[must_use]
 pub struct ClientBuilder {
     headers: HeaderMap,
+    http1_header_order: Vec<(HeaderName, String)>,
     redirect: redirect::Policy,
     referer: bool,
     timeout: Option<Duration>,
@@ -120,6 +122,7 @@ impl ClientBuilder {
         );
         Self {
             headers,
+            http1_header_order: Vec::new(),
             redirect: redirect::Policy::default(),
             referer: true,
             timeout: None,
@@ -145,6 +148,7 @@ impl ClientBuilder {
         Ok(Client {
             inner: Arc::new(Inner {
                 headers: self.headers,
+                http1_header_order: self.http1_header_order,
                 redirect: self.redirect,
                 referer: self.referer,
                 timeout: self.timeout,
@@ -165,6 +169,36 @@ impl ClientBuilder {
         for (key, value) in &headers {
             self.headers.insert(key, value.clone());
         }
+        self
+    }
+
+    pub fn http1_header_order<I, S>(mut self, names: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        let mut order = Vec::new();
+        for name in names {
+            let name = name.as_ref();
+            let parsed = match HeaderName::from_bytes(name.as_bytes()) {
+                Ok(parsed) => parsed,
+                Err(error) => {
+                    self.error.get_or_insert_with(|| Error::builder(error));
+                    return self;
+                }
+            };
+            if order.iter().any(|(existing, _)| *existing == parsed) {
+                self.error.get_or_insert_with(|| {
+                    Error::builder(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        format!("duplicate HTTP/1 header name {name:?}"),
+                    ))
+                });
+                return self;
+            }
+            order.push((parsed, name.to_owned()));
+        }
+        self.http1_header_order = order;
         self
     }
 
@@ -522,7 +556,12 @@ impl Client {
             entry.insert(HeaderValue::from_str(&value).map_err(Error::builder)?);
         }
         let mut body = Payload::new(body, &outgoing.method, &mut headers)?;
-        let head = wire::request_head(&outgoing.method, &target, &headers);
+        let head = wire::request_head_with_order(
+            &outgoing.method,
+            &target,
+            &headers,
+            &self.inner.http1_header_order,
+        );
         let reusable = wire::keeps_alive(Version::HTTP_11, &headers);
         let idempotent = matches!(
             outgoing.method,

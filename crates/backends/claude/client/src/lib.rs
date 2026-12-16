@@ -2922,6 +2922,7 @@ pub struct ClaudeClient {
     prompt_cache_key: Option<Arc<str>>,
 
     subscription_cache_tail: bool,
+    request_gzip: bool,
     gzip_rejected: Arc<std::sync::atomic::AtomicBool>,
     http_layer: Option<Arc<dyn transport::Layer>>,
     root: Option<Arc<Root>>,
@@ -2979,6 +2980,7 @@ impl ClaudeClient {
             subscription_session: Arc::from(nanocode_platform::uuid_v4().to_string()),
             prompt_cache_key: None,
             subscription_cache_tail: true,
+            request_gzip: false,
             gzip_rejected: Arc::default(),
             http_layer: None,
             root: None,
@@ -2990,6 +2992,7 @@ impl ClaudeClient {
     pub fn http_client() -> HttpClient {
         nanocode_tls::install_default_rustls_crypto_provider();
         nanocode_http::Client::builder()
+            .http1_header_order(transport::HTTP1_HEADER_ORDER)
             .connect_timeout(MESSAGES_CONNECT_TIMEOUT)
             .read_timeout(MESSAGES_STREAM_IDLE_TIMEOUT)
             .head_timeout(MESSAGES_HEAD_TIMEOUT)
@@ -3009,6 +3012,7 @@ impl ClaudeClient {
     ) -> Result<Self, nanocode_http::Error> {
         nanocode_tls::install_default_rustls_crypto_provider();
         let http = nanocode_http::Client::builder()
+            .http1_header_order(transport::HTTP1_HEADER_ORDER)
             .connect_timeout(connect_timeout)
             .read_timeout(idle_timeout)
             .default_headers(nanocode_http::accept_encoding(
@@ -3034,6 +3038,7 @@ impl ClaudeClient {
             subscription_session: Arc::from(nanocode_platform::uuid_v4().to_string()),
             prompt_cache_key: None,
             subscription_cache_tail: true,
+            request_gzip: false,
             gzip_rejected: Arc::default(),
             http_layer: None,
             root: None,
@@ -3055,10 +3060,17 @@ impl ClaudeClient {
             subscription_session: Arc::from(nanocode_platform::uuid_v4().to_string()),
             prompt_cache_key: None,
             subscription_cache_tail: true,
+            request_gzip: false,
             gzip_rejected: Arc::default(),
             http_layer: None,
             root: None,
         }
+    }
+
+    #[must_use]
+    pub const fn with_request_gzip(mut self, enabled: bool) -> Self {
+        self.request_gzip = enabled;
+        self
     }
 
     #[must_use]
@@ -3688,6 +3700,7 @@ impl ClaudeClient {
 
     fn gzip_request_body(&self, bytes: usize) -> bool {
         cfg!(not(target_family = "wasm"))
+            && self.request_gzip
             && matches!(self.http, HttpConnection::Client(_))
             && bytes >= GZIP_MIN_BODY_BYTES
             && !self

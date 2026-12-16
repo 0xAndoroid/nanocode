@@ -10,6 +10,12 @@
 
 Nanocode 1.0 is an open-source durable agent harness you can run directly as a single binary (`nc`, no Rust required) or embed in the cloud. Sign in with your existing ChatGPT, Claude, or Google subscriptions (or API keys and Tempo Machine Payments) to orchestrate Codex, Claude, Antigravity, and Pi in one place, switch harnesses mid-thread, spawn cross-model subagents, and pair your browser tab (`nanocode --tab`) or remote devices (`nanocode hand`). Across frontier models on [Terminal Bench 4.1](https://github.com/nanocodexyz/nanocode-eval-results), Nanocode is competitive with each lab's own frontier harness while outperforming existing harnesses by orders of magnitude on durability, resource usage, and cost. It is built in Rust, compiles to [TypeScript/WASM](https://github.com/nanocodexyz/nanocode-ts), and runs in production across Pyramid (Tempo's internal agent platform) and [Centaur](https://github.com/paradigmxyz/centaur) (Paradigm's open-source agentic infrastructure).
 
+### Subscription access
+
+Nanocode is an independent client, not an official product of Anthropic, OpenAI, or Google. Subscription access remains subject to each provider's terms and enforcement.
+
+Providers can distinguish third-party clients through network traffic, request content, and usage patterns. Protocol compatibility does not guarantee acceptance or prevent account restrictions. API keys, supported cloud-provider integrations, and Machine Payments offer alternative access paths.
+
 <p align="center">
   <img alt="nc in a terminal: a question about this workspace, one Code Mode cell that reads it, and the answer after 10.5 seconds" src="assets/nc.gif" width="100%" />
 </p>

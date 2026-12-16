@@ -39,6 +39,16 @@ impl ClientBuilder {
         }
     }
 
+    pub fn http1_header_order<I, S>(self, names: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        Self {
+            builder: self.builder.http1_header_order(names),
+        }
+    }
+
     pub fn timeout(self, timeout: Duration) -> Self {
         Self {
             builder: self.builder.timeout(timeout),
