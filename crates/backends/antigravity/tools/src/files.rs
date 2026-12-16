@@ -1,3 +1,5 @@
+use crate::{Execution, Outcome};
+use nanocode_image::Format;
 use nanocode_process_contracts::{FileHost, ProcessFuture};
 use std::io::Write;
 use std::path::Path;
@@ -15,13 +17,25 @@ fn absolute(path: &str) -> Result<&Path, String> {
     }
 }
 
-pub async fn read_file(
+fn media_type(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(b"%PDF-") {
+        return Some("application/pdf");
+    }
+    match nanocode_image::guess_format(bytes)? {
+        format @ (Format::Png | Format::Jpeg | Format::WebP | Format::Gif) => {
+            Some(format.mime_type())
+        }
+        _ => None,
+    }
+}
+
+pub(crate) async fn read_file(
     files: &dyn FileHost,
     path: &str,
     start: Option<i64>,
     end: Option<i64>,
     offset: Option<i64>,
-) -> Result<String, String> {
+) -> Result<Execution, String> {
     let file = absolute(path)?;
     if let Some(start) = start
         && start < 1
@@ -44,10 +58,24 @@ pub async fn read_file(
         .read_bytes(file)
         .await?
         .ok_or_else(|| "file does not exist".to_owned())?;
-    if bytes.is_empty() {
-        return Ok("File is empty".to_owned());
+    if let Some(mime) = media_type(&bytes)
+        && !crate::sim::mutated(crate::sim::Mutation::ReadMediaAsText)
+    {
+        if start.is_some() || end.is_some() || offset.is_some() {
+            return Err("StartLine, EndLine and ByteOffset only apply to text files".to_owned());
+        }
+        return Ok(Execution::Media { mime, bytes });
     }
-    let text = String::from_utf8_lossy(&bytes);
+    Ok(Execution::Text(Outcome::Output(render_text(
+        &bytes, start, end, offset,
+    ))))
+}
+
+fn render_text(bytes: &[u8], start: Option<i64>, end: Option<i64>, offset: Option<i64>) -> String {
+    if bytes.is_empty() {
+        return "File is empty".to_owned();
+    }
+    let text = String::from_utf8_lossy(bytes);
     let trailing = text.ends_with('\n');
     let mut lines = text.split('\n').collect::<Vec<_>>();
     if trailing {
@@ -74,7 +102,7 @@ pub async fn read_file(
     if let Some(limit) = cap {
         let from = floor(&rendered, skip.min(rendered.len()));
         let (text, _) = nanocode_process::SpillOutput::file_read(&rendered[from..], limit);
-        return Ok(format!("Showing lines {first}-{last} of {total}\n{text}"));
+        return format!("Showing lines {first}-{last} of {total}\n{text}");
     }
     if skip == 0 && rendered.len() <= MAX_BYTES {
         rendered.pop();
@@ -82,7 +110,7 @@ pub async fn read_file(
         if !trailing && last == total {
             out.push_str("\n(no newline at end of file)");
         }
-        return Ok(out);
+        return out;
     }
     let size = rendered.len();
     let from = floor(&rendered, skip.min(size));
@@ -97,7 +125,7 @@ pub async fn read_file(
     }
     out.push_str(".\n");
     out.push_str(&rendered[from..to]);
-    Ok(out)
+    out
 }
 
 const fn floor(text: &str, mut index: usize) -> usize {

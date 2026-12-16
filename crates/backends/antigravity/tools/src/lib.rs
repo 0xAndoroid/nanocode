@@ -13,6 +13,11 @@ pub use format::{
 };
 pub use validate::validate;
 
+enum Execution {
+    Text(Outcome),
+    Media { mime: &'static str, bytes: Vec<u8> },
+}
+
 pub const DECLARATIONS: &str = include_str!("tools.jsonl");
 pub const READ_FILE_CLAUDE: &str = include_str!("read_file.claude.json");
 
