@@ -111,7 +111,7 @@ impl ModelRun {
             self.session = Some(session);
             return Ok(ModelCompactOutcome::Cancelled(checkpoint));
         };
-        let (item, _usage, server_reasoning_included) = match compacted {
+        let (item, content, server_reasoning_included) = match compacted {
             Ok(compacted) => compacted,
             Err(error) => {
                 session
@@ -155,7 +155,10 @@ impl ModelRun {
         self.session = Some(session);
         Ok(ModelCompactOutcome::Completed(
             checkpoint,
-            self.stats.turn_usage(),
+            CompactionResult {
+                usage: self.stats.turn_usage(),
+                content,
+            },
         ))
     }
 

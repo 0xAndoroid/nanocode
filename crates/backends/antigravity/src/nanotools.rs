@@ -1,10 +1,13 @@
-use nanocode_agent_core::events::{AgentEventKind, AgentEventPublisher};
+use nanocode_agent_core::events::{AgentEventKind, AgentEventPublisher, OpenToolCalls};
 use nanocode_backend_antigravity_client::{InlineData, Json, Part};
 use nanocode_backend_antigravity_tools::READ_FILE_CLAUDE;
 use nanocode_tool_host::contract::{ToolOutputBody, ToolOutputContent};
 use nanocode_tool_host::embedded::{CodeModeObserver, CodeModeUpdate, OwnedToolContext};
 use nanocode_tool_host::runtime::ToolRuntime;
-use nanocode_tool_host::{CodeModeToolPolicy, ToolContext, ToolDefinition, ToolInput, Tools};
+use nanocode_tool_host::{
+    CodeModeToolPolicy, ToolContext, ToolDefinition, ToolInput, ToolOutput, Tools,
+};
+use nanocode_types::preview;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -30,14 +33,34 @@ pub struct Notices {
 
 pub(crate) struct ToolCallOutput {
     pub(crate) text: String,
+    pub(crate) full: Option<String>,
     pub(crate) parts: Vec<Part>,
     pub(crate) truncated: bool,
 }
 
 impl ToolCallOutput {
-    fn error(text: String) -> Self {
+    fn direct(output: ToolOutput) -> std::result::Result<Self, Self> {
+        let (text, parts) = match output.output {
+            ToolOutputBody::Text(text) => (text, Vec::new()),
+            body => body_parts(&body),
+        };
+        let result = Self {
+            text,
+            full: output.event_text,
+            parts,
+            truncated: false,
+        };
+        if output.success {
+            Ok(result)
+        } else {
+            Err(result)
+        }
+    }
+
+    const fn error(text: String) -> Self {
         Self {
             text,
+            full: None,
             parts: Vec::new(),
             truncated: false,
         }
@@ -53,6 +76,7 @@ enum Route {
 
 struct Observer<'a> {
     events: &'a AgentEventPublisher,
+    pending: OpenToolCalls<'a>,
     parent_call_id: &'a str,
     model_call_index: u64,
 }
@@ -77,6 +101,7 @@ impl CodeModeObserver for Observer<'_> {
                 input,
             } => {
                 let parent = self.parent(call_id);
+                self.pending.start(call_id, name, Some(parent));
                 crate::driver::emit(
                     self.events,
                     AgentEventKind::ToolCall,
@@ -90,19 +115,25 @@ impl CodeModeObserver for Observer<'_> {
                 );
             }
             CodeModeUpdate::NestedCallCompleted(call) => {
+                self.pending.complete(&call.call_id);
+                let output = preview::EventOutput::new(
+                    &call.output,
+                    &call.structured_result,
+                    call.metadata.as_deref(),
+                );
                 let mut payload = json!({
                     "call_id": call.call_id,
                     "tool": call.name,
                     "status": if call.success { "completed" } else { "failed" },
                     "duration_ns": call.duration_ns,
                     "started_after_ns": call.started_after_ns,
-                    "result": call.output,
+                    "result": output.result,
                 });
                 if !crate::sim::mutated(crate::sim::Mutation::NestedResultUnparented) {
                     payload["parent_call_id"] = json!(self.parent(&call.call_id));
                 }
-                if !call.structured_result.is_null() {
-                    payload["structured_result"] = call.structured_result.clone();
+                if !output.structured_result.is_null() {
+                    payload["structured_result"] = output.structured_result.into_owned();
                 }
                 crate::driver::emit(self.events, AgentEventKind::ToolResult, payload);
             }
@@ -416,6 +447,7 @@ impl NanoTools {
             .ok_or_else(|| ToolCallOutput::error(format!("unknown tool {name:?}")))?;
         let mut observer = Observer {
             events,
+            pending: OpenToolCalls::new(events),
             parent_call_id: context.call_id(),
             model_call_index,
         };
@@ -443,16 +475,7 @@ impl NanoTools {
                     .execute_tool(&target, ToolInput::Freeform(input.to_owned()), context)
                     .await
                     .map_err(|error| ToolCallOutput::error(error.to_string()))?;
-                let (text, parts) = body_parts(&output.output);
-                let result = ToolCallOutput {
-                    text,
-                    parts,
-                    truncated: false,
-                };
-                match output.success {
-                    true => Ok(result),
-                    false => Err(result),
-                }
+                ToolCallOutput::direct(output)
             }
             Route::Function(target) => {
                 let raw = serde_json::value::to_raw_value(args)
@@ -462,16 +485,7 @@ impl NanoTools {
                     .execute_tool(&target, ToolInput::Function(raw), context)
                     .await
                     .map_err(|error| ToolCallOutput::error(error.to_string()))?;
-                let (text, parts) = body_parts(&output.output);
-                let result = ToolCallOutput {
-                    text,
-                    parts,
-                    truncated: false,
-                };
-                match output.success {
-                    true => Ok(result),
-                    false => Err(result),
-                }
+                ToolCallOutput::direct(output)
             }
         }
     }
@@ -575,16 +589,7 @@ impl NanoTools {
             }
             Route::Function(target) | Route::Freeform(target) => {
                 let output = self.runtime.recover_tool(target, context).await?;
-                let (text, parts) = body_parts(&output.output);
-                let result = ToolCallOutput {
-                    text,
-                    parts,
-                    truncated: false,
-                };
-                Some(match output.success {
-                    true => Ok(result),
-                    false => Err(result),
-                })
+                Some(ToolCallOutput::direct(output))
             }
         }
     }
@@ -632,6 +637,7 @@ fn rendered(
         .join("\n\n");
     let result = ToolCallOutput {
         text,
+        full: None,
         parts,
         truncated,
     };

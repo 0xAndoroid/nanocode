@@ -996,6 +996,7 @@ pub async fn run_stream_call(
         NanocodeError::InvalidRequest(format!("serialize Anthropic body: {error}"))
     })?;
 
+    let started = nanocode_platform::now();
     let mut attempt = 0u32;
     loop {
         let mut headers = HeaderMap::new();
@@ -1093,6 +1094,7 @@ pub async fn run_stream_call(
         }
 
         let mut decoder = SseDecoder::default();
+        let mut first_event = None;
         let mut body_stream = response.body;
         let mut state = StreamAccumulator {
             model_call_index,
@@ -1104,6 +1106,7 @@ pub async fn run_stream_call(
                 NanocodeError::InvalidRequest(format!("Pi Anthropic stream read failed: {error}"))
             })?;
             for data in decoder.push(&bytes) {
+                first_event.get_or_insert_with(|| nanocode_platform::elapsed(started));
                 state.handle_sse(&data, tools, endpoint.subscription, events)?;
             }
         }
@@ -1111,7 +1114,16 @@ pub async fn run_stream_call(
             state.handle_sse(&data, tools, endpoint.subscription, events)?;
         }
 
-        return state.finish();
+        let result = state.finish()?;
+        result.emit_completed(
+            events,
+            model_call_index,
+            body.get("model").and_then(Value::as_str),
+            attempt + 1,
+            started,
+            first_event,
+        );
+        return Ok(result);
     }
 }
 

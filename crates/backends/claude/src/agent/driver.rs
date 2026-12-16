@@ -1,7 +1,7 @@
 use super::*;
 use serde_json::json;
 
-pub(super) fn compact(this: &Driver) -> BackendFuture<Result<Option<TurnUsage>>> {
+pub(super) fn compact(this: &Driver) -> BackendFuture<Result<Option<CompactionResult>>> {
     let state = this.state.clone();
     Box::pin(async move {
         let (accepted, receipt) = oneshot::channel();
@@ -370,7 +370,7 @@ fn compact_held(
     state: Arc<State>,
     context: &mut Conversation,
     cancellation: Arc<Cancellation>,
-) -> AgentFuture<'_, Result<Option<TurnUsage>>> {
+) -> AgentFuture<'_, Result<Option<CompactionResult>>> {
     Box::pin(async move {
         let mut operation = None;
         let mut _compaction_attempt = None;
@@ -433,9 +433,9 @@ fn compact_held(
             )
             .await;
         let (kind, payload) = match &result {
-            Ok(_) => (
+            Ok((usage, summary)) => (
                 AgentEventKind::ModelCompactionCompleted,
-                State::compacted_payload(0, compaction_started),
+                State::compacted_payload(0, compaction_started, usage, summary),
             ),
             Err(error) => (
                 AgentEventKind::ModelCompactionFailed,
@@ -475,7 +475,7 @@ fn compact_held(
             }
         }
         result
-            .map(|usage| Some(turn_usage(&usage)))
+            .map(|(usage, summary)| Some(CompactionResult::plaintext(turn_usage(&usage), summary)))
             .map_err(|error| match error.execution_policy_disposition() {
                 Some(nanocode_agent_core::ExecutionPolicyDisposition::Retry) => {
                     durable::recovery_error(error)

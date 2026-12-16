@@ -1,4 +1,5 @@
 use super::*;
+use nanocode_agent_core::backend::CompactionResult;
 #[derive(Clone, Copy, Eq, PartialEq)]
 
 pub(super) struct TurnKey(pub(super) u64);
@@ -98,7 +99,7 @@ pub(super) enum Command {
     },
     Compact {
         parent: Option<nanocode_trace::Span>,
-        result: oneshot::Sender<Result<Option<TurnUsage>>>,
+        result: oneshot::Sender<Result<Option<CompactionResult>>>,
     },
     AppendDeveloperMessage {
         text: String,

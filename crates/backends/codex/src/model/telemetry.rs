@@ -8,14 +8,14 @@ use crate::client::{
     tower::{ResponsePipelineStats, ResponseTiming},
     transport::TransportStatsDelta,
 };
-use nanocode_agent_core::hedge::HedgeOutcome;
+use nanocode_agent_core::{backend::CompactionContent, hedge::HedgeOutcome};
 use nanocode_platform::Instant;
-use serde::{Deserialize, Serialize, Serializer, ser::SerializeSeq as _};
+use serde::{Deserialize, Serialize, Serializer};
 use serde_json::{Value, value::RawValue};
 
 use crate::usage::{CostStatus, TurnUsage};
 
-use nanocode_code_mode::contract::{ToolOutputBody, ToolOutputContent};
+use nanocode_types::preview::{EventOutput, event_value, provider_media};
 
 #[derive(Serialize)]
 pub(super) struct ModelCallStarted<'a> {
@@ -171,6 +171,8 @@ pub(super) struct CompactionStarted<'a> {
 
 #[derive(Serialize)]
 pub(super) struct CompactionCompleted<'a> {
+    #[serde(flatten)]
+    pub(super) content: &'a CompactionContent,
     pub(super) after_model_call_index: u32,
     pub(super) response_id: &'a str,
     pub(super) attempt: u32,
@@ -204,10 +206,6 @@ pub(super) struct ToolCallEvent<'a, T> {
     pub(super) model_call_index: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) parent_call_id: Option<&'a str>,
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    pub(super) truncated: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) original_bytes: Option<usize>,
 }
 
 #[derive(Serialize)]
@@ -225,10 +223,8 @@ pub(super) struct ToolResultEvent<'a> {
     pub(super) duration_ns: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) started_after_ns: Option<u64>,
-    #[serde(serialize_with = "serialize_event_tool_output")]
-    pub(super) result: &'a ToolOutputBody,
-    #[serde(serialize_with = "serialize_event_value")]
-    pub(super) structured_result: &'a Value,
+    #[serde(flatten)]
+    pub(super) output: EventOutput<'a>,
     #[serde(
         skip_serializing_if = "Option::is_none",
         serialize_with = "serialize_event_metadata"
@@ -238,8 +234,6 @@ pub(super) struct ToolResultEvent<'a> {
     pub(super) cell: Option<&'a nanocode_code_mode::code_mode::CodeModeCell>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub(super) truncated: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) original_bytes: Option<usize>,
 }
 
 #[derive(Serialize)]
@@ -520,157 +514,6 @@ pub(super) fn display_endpoint(endpoint: &str) -> &str {
     endpoint.split_once('?').map_or(endpoint, |(base, _)| base)
 }
 
-fn redact_base64_data_url(url: &str) -> Option<(String, usize)> {
-    if url.len() < 5 || !url.is_char_boundary(5) || !url[..5].eq_ignore_ascii_case("data:") {
-        return None;
-    }
-    let rest = &url[5..];
-    let marker = rest
-        .as_bytes()
-        .windows(8)
-        .position(|window| window.eq_ignore_ascii_case(b";base64,"))?;
-    let media_type = &rest[..marker];
-    let data = &rest[marker + 8..];
-    let data_len = data.len();
-    if data_len <= 256 {
-        return None;
-    }
-    Some((
-        format!("data:{media_type};base64,[omitted base64: {data_len} bytes]"),
-        data_len,
-    ))
-}
-
-fn contains_base64_marker(text: &str) -> bool {
-    text.as_bytes()
-        .windows(8)
-        .any(|window| window.eq_ignore_ascii_case(b";base64,"))
-}
-
-fn needs_event_sanitization(value: &Value) -> bool {
-    match value {
-        Value::Array(items) => items.iter().any(needs_event_sanitization),
-        Value::Object(object) => {
-            if object.get("type").and_then(Value::as_str) == Some("image")
-                && let Some(source) = object.get("source").and_then(Value::as_object)
-                && source.get("type").and_then(Value::as_str) == Some("base64")
-                && source
-                    .get("data")
-                    .and_then(Value::as_str)
-                    .is_some_and(|data| data.len() > 256)
-            {
-                return true;
-            }
-            if object
-                .get("image_url")
-                .and_then(Value::as_str)
-                .and_then(redact_base64_data_url)
-                .is_some()
-            {
-                return true;
-            }
-            object.values().any(needs_event_sanitization)
-        }
-        _ => false,
-    }
-}
-
-fn sanitize_event_value_in_place(value: &mut Value) -> bool {
-    match value {
-        Value::Array(items) => {
-            let mut changed = false;
-            for item in items {
-                changed |= sanitize_event_value_in_place(item);
-            }
-            changed
-        }
-        Value::Object(object) => {
-            let mut changed = false;
-            if object.get("type").and_then(Value::as_str) == Some("image")
-                && let Some(source) = object.get_mut("source").and_then(Value::as_object_mut)
-                && source.get("type").and_then(Value::as_str) == Some("base64")
-                && let Some(data_len) = source
-                    .get("data")
-                    .and_then(Value::as_str)
-                    .map(str::len)
-                    .filter(|len| *len > 256)
-            {
-                source.insert(
-                    "data".to_owned(),
-                    Value::String(format!("[omitted base64: {data_len} bytes]")),
-                );
-                source.insert("encoded_bytes".to_owned(), Value::from(data_len));
-                changed = true;
-            }
-            if let Some((redacted, data_len)) = object
-                .get("image_url")
-                .and_then(Value::as_str)
-                .and_then(redact_base64_data_url)
-            {
-                object.insert("image_url".to_owned(), Value::String(redacted));
-                object.insert("encoded_bytes".to_owned(), Value::from(data_len));
-                changed = true;
-            }
-            for (key, child) in object.iter_mut() {
-                if key != "image_url" {
-                    changed |= sanitize_event_value_in_place(child);
-                }
-            }
-            changed
-        }
-        _ => false,
-    }
-}
-
-#[derive(Serialize)]
-struct RedactedInputImage {
-    #[serde(rename = "type")]
-    kind: &'static str,
-    image_url: String,
-    detail: nanocode_agent_core::input::ImageDetail,
-    encoded_bytes: usize,
-}
-
-fn serialize_event_tool_output<S: Serializer>(
-    output: &&ToolOutputBody,
-    serializer: S,
-) -> Result<S::Ok, S::Error> {
-    match *output {
-        ToolOutputBody::Text(text) => text.serialize(serializer),
-        ToolOutputBody::Content(items) => {
-            let mut seq = serializer.serialize_seq(Some(items.len()))?;
-            for item in items {
-                match item {
-                    ToolOutputContent::InputImage { image_url, detail } => {
-                        if let Some((redacted, encoded_bytes)) = redact_base64_data_url(image_url) {
-                            seq.serialize_element(&RedactedInputImage {
-                                kind: "input_image",
-                                image_url: redacted,
-                                detail: *detail,
-                                encoded_bytes,
-                            })?;
-                        } else {
-                            seq.serialize_element(item)?;
-                        }
-                    }
-                    _ => seq.serialize_element(item)?,
-                }
-            }
-            seq.end()
-        }
-    }
-}
-
-fn serialize_event_value<S: Serializer>(value: &&Value, serializer: S) -> Result<S::Ok, S::Error> {
-    if needs_event_sanitization(value) {
-        let mut sanitized = (*value).clone();
-        sanitize_event_value_in_place(&mut sanitized);
-        sanitized.serialize(serializer)
-    } else {
-        value.serialize(serializer)
-    }
-}
-
 fn serialize_event_metadata<S: Serializer>(
     metadata: &Option<&RawValue>,
     serializer: S,
@@ -678,12 +521,11 @@ fn serialize_event_metadata<S: Serializer>(
     match metadata {
         None => serializer.serialize_none(),
         Some(raw) => {
-            if raw.get().len() > 256
-                && contains_base64_marker(raw.get())
-                && let Ok(mut value) = serde_json::from_str::<Value>(raw.get())
-                && sanitize_event_value_in_place(&mut value)
+            if let Ok(value) = serde_json::from_str::<Value>(raw.get())
+                && let std::borrow::Cow::Owned(projected) =
+                    event_value(&value, provider_media(&value))
             {
-                return value.serialize(serializer);
+                return projected.serialize(serializer);
             }
             raw.serialize(serializer)
         }
@@ -694,6 +536,7 @@ fn serialize_event_metadata<S: Serializer>(
 mod tests {
     use super::*;
     use nanocode_agent_core::input::ImageDetail;
+    use nanocode_code_mode::contract::{ToolOutputBody, ToolOutputContent};
     use serde_json::{json, value::to_raw_value};
 
     #[test]
@@ -747,12 +590,10 @@ mod tests {
             status: "completed",
             duration_ns: 42,
             started_after_ns: None,
-            result: &output,
-            structured_result: &structured,
+            output: EventOutput::new(&output, &structured, Some(&raw_meta)),
             metadata: Some(raw_meta.as_ref()),
             cell: None,
             truncated: false,
-            original_bytes: None,
         };
         let top_val = serde_json::to_value(&top_event).unwrap();
         let top_str = serde_json::to_string(&top_val).unwrap();
@@ -787,12 +628,10 @@ mod tests {
             status: "completed",
             duration_ns: 10,
             started_after_ns: Some(2),
-            result: &output,
-            structured_result: &structured,
+            output: EventOutput::new(&output, &structured, None),
             metadata: None,
             cell: None,
             truncated: true,
-            original_bytes: Some(765_100),
         };
         let nested_val = serde_json::to_value(&nested_event).unwrap();
         let nested_str = serde_json::to_string(&nested_val).unwrap();

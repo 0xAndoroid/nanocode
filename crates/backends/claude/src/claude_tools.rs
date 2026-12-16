@@ -1107,9 +1107,9 @@ fn block(item: ToolOutputContent) -> Value {
                 None => json!({"type": "document", "source": {"type": "url", "url": file_data}}),
             }
         }
-        other => json!({
+        ToolOutputContent::EncryptedContent { encrypted_content } => json!({
             "type": "text",
-            "text": serde_json::to_string(&other).unwrap_or_default(),
+            "text": nanocode_types::preview::opaque(&encrypted_content).to_string(),
         }),
     }
 }

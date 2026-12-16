@@ -2,7 +2,7 @@ use crate::driver::{CLOSING, Inner, OPEN, STOPPED, State, Steer, Turn, emit, pro
 use crate::turn::{INTERRUPTED, effort};
 use nanocode_agent_core::{
     ExecutionPolicyDisposition, NanocodeError, Result, TurnResult, TurnUsage,
-    backend::{BackendPrompt, BackendPromptRoute, BackendTurn},
+    backend::{BackendPrompt, BackendPromptRoute, BackendTurn, CompactionResult},
     events::{AgentEventKind, AgentEventPublisher},
     input::Prompt,
 };
@@ -1297,7 +1297,7 @@ impl Inner {
         owner.discard_unused().await.map_err(agent_error)
     }
 
-    pub(crate) async fn queue_compaction(self: &Arc<Self>) -> Result<Option<TurnUsage>> {
+    pub(crate) async fn queue_compaction(self: &Arc<Self>) -> Result<Option<CompactionResult>> {
         let (sender, receiver) = nanocode_sync::oneshot::channel();
         let inner = Arc::clone(self);
         let job: crate::driver::Job =
@@ -1308,7 +1308,7 @@ impl Inner {
         receiver.await.unwrap_or(Err(NanocodeError::TurnStopped))
     }
 
-    async fn compaction(&self) -> Result<Option<TurnUsage>> {
+    async fn compaction(&self) -> Result<Option<CompactionResult>> {
         if self.life() != OPEN {
             return Err(stopped());
         }
@@ -1318,13 +1318,13 @@ impl Inner {
         }
         let events = self.config.events.clone();
         let Some(owner) = &self.config.durable else {
-            let usage = self
+            let result = self
                 .compaction_origin(None)
                 .scope(self.compact(&mut state, &events))
                 .await?;
             self.save(&state);
             self.settled.set(state);
-            return Ok(Some(usage));
+            return Ok(Some(result));
         };
         let (id, admission) = owner
             .admit_automatic_typed::<_, Value, Value>(
