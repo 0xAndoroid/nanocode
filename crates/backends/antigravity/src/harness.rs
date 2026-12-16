@@ -496,6 +496,19 @@ impl AntigravityHarness {
             .clone()
             .unwrap_or_else(|| home(&workspace).join(".nanocode").join("antigravity"));
         let brain = app_data.join("brain").join(&session);
+        #[cfg(not(target_family = "wasm"))]
+        let hand_search = services.runner_routing().and_then(|pool| {
+            let executors = pool.code_mode_executors()?;
+            let name = executors.default_executor()?;
+            Some(
+                executors
+                    .get(&name)
+                    .and_then(|host| host.describe())
+                    .is_some_and(|hand| hand.tools.iter().any(|tool| tool == "search_web")),
+            )
+        });
+        #[cfg(target_family = "wasm")]
+        let hand_search = None;
         let selected = match &settings.tools {
             Some(tools) => tools.materialize(handle.clone()),
             None if crate::sim::mutated(crate::sim::Mutation::DefaultToolsMissing) => {
@@ -507,6 +520,7 @@ impl AntigravityHarness {
                 workspace.to_path_buf(),
                 app_data.clone(),
                 default_shell(services.as_ref())?,
+                hand_search,
                 Arc::new(crate::search::GoogleSearch {
                     client: client.clone(),
                     model: profile.model.clone(),

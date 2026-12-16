@@ -65,6 +65,18 @@ pub fn set_command_environment(environment: Vec<(OsString, OsString)>) {
     COMMAND_ENVIRONMENT.set(environment);
 }
 
+static CHILD_ENVIRONMENT: std::sync::OnceLock<Vec<(OsString, OsString)>> =
+    std::sync::OnceLock::new();
+
+pub fn restrict_child_environment() {
+    CHILD_ENVIRONMENT.get_or_init(|| process::sanitized_environment(&[], &[]).0);
+}
+
+#[must_use]
+pub fn child_environment() -> Option<&'static [(OsString, OsString)]> {
+    CHILD_ENVIRONMENT.get().map(Vec::as_slice)
+}
+
 static REDACTED_ENVIRONMENT: std::sync::LazyLock<Atom<Vec<(OsString, OsString)>>> =
     std::sync::LazyLock::new(|| Atom::new(Vec::new()));
 

@@ -24,6 +24,60 @@ const MAX_ATTEMPTS: usize = 2;
 const TOOL_TIMEOUT: Duration = Duration::from_secs(45);
 const RETRY_DELAY: Duration = Duration::from_millis(200);
 
+async fn command_web(
+    workspace: &std::path::Path,
+    commands: &SearchCommands,
+) -> Option<Result<String, String>> {
+    let settings = nanocode_home::session_settings();
+    let mut calls = Vec::new();
+    if let (Some(argv), Some(queries)) = (&settings.web_search_command, &commands.search_query) {
+        calls.extend(queries.iter().map(|query| nanocode_process::WebCommand {
+            argv,
+            input: &query.q,
+            question: None,
+        }));
+    }
+    if let (Some(argv), Some(pages)) = (&settings.web_fetch_command, &commands.open) {
+        calls.extend(pages.iter().map(|page| nanocode_process::WebCommand {
+            argv,
+            input: &page.ref_id,
+            question: None,
+        }));
+    }
+    if calls.is_empty() {
+        return None;
+    }
+    Some(nanocode_process::run_web_commands(workspace, &calls).await)
+}
+
+struct CommandWeb(std::path::PathBuf);
+
+impl nanocode_tool_host::FunctionHandler for CommandWeb {
+    fn call<'a>(
+        &'a self,
+        _: &'a str,
+        input: serde_json::Value,
+        _: ToolContext<'a>,
+    ) -> nanocode_tool_host::embedded::HostFuture<'a, Result<serde_json::Value, String>> {
+        Box::pin(async move {
+            let commands = serde_json::from_value(input).map_err(|issue| issue.to_string())?;
+            command_web(&self.0, &commands)
+                .await
+                .ok_or("unsupported hand web operation")?
+                .map(serde_json::Value::String)
+        })
+    }
+}
+
+pub fn command_tool(workspace: std::path::PathBuf) -> nanocode_tool_host::FunctionTool {
+    nanocode_tool_host::FunctionTool::new(
+        "web__run",
+        DESCRIPTION,
+        commands_schema(),
+        std::sync::Arc::new(CommandWeb(workspace)),
+    )
+}
+
 pub struct WebSearchHandler {
     client: nanocode_http::Client,
     endpoint: String,
@@ -64,32 +118,11 @@ impl WebSearchHandler {
                 }
             }
         };
-        let settings = nanocode_home::session_settings();
-        let mut calls = Vec::new();
-        if let (Some(argv), Some(queries)) = (&settings.web_search_command, &commands.search_query)
-        {
-            calls.extend(queries.iter().map(|query| nanocode_process::WebCommand {
-                argv,
-                input: &query.q,
-                question: None,
-            }));
-        }
-        if let (Some(argv), Some(pages)) = (&settings.web_fetch_command, &commands.open) {
-            calls.extend(pages.iter().map(|page| nanocode_process::WebCommand {
-                argv,
-                input: &page.ref_id,
-                question: None,
-            }));
-        }
-        if !calls.is_empty() {
-            return match nanocode_process::run_web_commands(
-                context
-                    .directory()
-                    .unwrap_or_else(|| std::path::Path::new(".")),
-                &calls,
-            )
-            .await
-            {
+        let workspace = context
+            .directory()
+            .unwrap_or_else(|| std::path::Path::new("."));
+        if let Some(result) = command_web(workspace, &commands).await {
+            return match result {
                 Ok(text) => ToolOutput::text(text),
                 Err(error) => ToolOutput::error(error),
             };

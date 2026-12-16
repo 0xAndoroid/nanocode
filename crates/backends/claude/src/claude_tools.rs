@@ -797,7 +797,7 @@ impl Call {
     }
 }
 
-fn tool_context(invocation: &ClaudeToolInvocation) -> ToolContext<'_> {
+pub(crate) fn tool_context(invocation: &ClaudeToolInvocation) -> ToolContext<'_> {
     tool_context_as(invocation, &invocation.call_id)
 }
 
