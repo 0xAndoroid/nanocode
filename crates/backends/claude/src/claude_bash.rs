@@ -391,6 +391,9 @@ async fn head(path: &Path, bytes: usize) -> Option<String> {
 }
 fn timed_out_after(timeout: Duration) -> String {
     let milliseconds = timeout.as_millis();
+    if milliseconds < 1000 {
+        return format!("{milliseconds}ms");
+    }
     if milliseconds < 60_000 {
         return format!("{}s", milliseconds / 1000);
     }
@@ -920,13 +923,14 @@ impl BashExecutor for LocalBash {
                 .as_ref()
                 .is_some_and(|call| call.contains("/code-"));
         let marker = std::env::temp_dir().join(format!("nanocode-{session}-{id}-cwd"));
-        let killed_on_timeout = direct
-            && request
-                .command
-                .split(['&', '|', ';', '\n'])
-                .next()
-                .and_then(|first| first.split_whitespace().next())
-                == Some("sleep");
+        let killed_on_timeout = nanocode_home::bash_timeout_ms().is_some()
+            || direct
+                && request
+                    .command
+                    .split(['&', '|', ';', '\n'])
+                    .next()
+                    .and_then(|first| first.split_whitespace().next())
+                    == Some("sleep");
         let mut request = request;
         let original_command = request.command.clone();
         let given = request.directory.take();

@@ -744,7 +744,7 @@ impl ShellSessions {
                 .owner
                 .run(move |state| {
                     Box::pin(async move {
-                        if !chars.is_empty() {
+                        if !chars.is_empty() && !state.child.timed_out() {
                             let written = if state.tty {
                                 state.write(&chars).await
                             } else {
@@ -757,7 +757,7 @@ impl ShellSessions {
                                             .await,
                                         Ok(Ok(_))
                                     );
-                                if !exited {
+                                if !exited && !state.child.timed_out() {
                                     return ExecCommandResult::failed(
                                         started_at.elapsed(),
                                         format!("write_stdin failed: {error}"),
@@ -989,6 +989,9 @@ impl Session {
         };
         let process_group = spawned.process_group;
         exited.notify(exits);
+        if let Some(ms) = nanocode_home::bash_timeout_ms() {
+            spawned.child.enforce_timeout(Duration::from_millis(ms));
+        }
         let owner = Actor::spawn(SessionState {
             id,
             tty,
@@ -1071,6 +1074,13 @@ impl SessionState {
         started_at: Instant,
     ) -> ExecCommandResult {
         let status = timeout(yield_time, self.child.wait()).await;
+        if self.child.timed_out() {
+            self.close().await;
+            return ExecCommandResult::failed(
+                started_at.elapsed(),
+                "Shell command timed out".into(),
+            );
+        }
         let exit_code = match status {
             Ok(Ok(exit_code)) => {
                 self.finish_drains().await;

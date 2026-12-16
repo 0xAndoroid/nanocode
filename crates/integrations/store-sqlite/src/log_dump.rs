@@ -5,12 +5,13 @@ use std::{
     sync::Arc,
 };
 
+use crate::{DEFAULT_BUSY, Level, Sqlite, Synchronous, backend};
 use nanocode_durability_core::{Sql, SqlAccess, SqlStatement, StoreError};
 use nanocode_gatelog::{
     Block, ChunkKey, ChunkRow, ChunkSink, Content, Decoded, Entry, GateStore, Hash, Head,
     InputClass, Kind, LiveSink, Outcome, Session, SqlGates, Status, ValueKind, chunk_body, decode,
 };
-use crate::{DEFAULT_BUSY, Sqlite, Synchronous};
+use rusqlite::{Connection, OpenFlags};
 use serde_json::{Value, json};
 
 #[derive(Clone, Debug)]
@@ -36,10 +37,27 @@ pub async fn dump_jsonl(
             options.db.display()
         )));
     }
-    let host = Arc::new(Sqlite::waiting(
+    let connection = Connection::open_with_flags(&options.db, OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .map_err(backend)?;
+    connection.busy_timeout(DEFAULT_BUSY).map_err(backend)?;
+    if !connection
+        .column_exists(None, c"mws_gate", c"root")
+        .map_err(backend)?
+    {
+        connection
+            .execute_batch(
+                "CREATE TEMP VIEW mws_gate AS SELECT id, body, chunks, NULL AS root FROM main.mws_gate",
+            )
+            .map_err(backend)?;
+    }
+    connection
+        .execute_batch("PRAGMA query_only = ON")
+        .map_err(backend)?;
+    let host = Arc::new(Sqlite::worker(
         &options.db,
+        connection,
         Synchronous::Normal,
-        DEFAULT_BUSY,
+        Level::Normal,
     )?);
     let outcome = dump_from_host(&host, options.session.as_deref(), out).await;
     let close = host.close().await;
@@ -55,7 +73,6 @@ async fn dump_from_host(
 ) -> Result<DumpStats, StoreError> {
     let sessions = select_sessions(host, session_filter).await?;
     let gates = SqlGates::reader(Arc::clone(host))?;
-    gates.carry_roots().await?;
     let mut stats = DumpStats::default();
     for session_id in sessions {
         let count = dump_session(&gates, &session_id, out).await?;
@@ -76,7 +93,9 @@ async fn select_sessions(
         sql: "SELECT id FROM mws_root ORDER BY slot",
         params: Vec::new(),
     }];
-    let rows = host.run(SqlAccess::Read, "log_dump_sessions", &stmt).await?;
+    let rows = host
+        .run(SqlAccess::Read, "log_dump_sessions", &stmt)
+        .await?;
     let all: Vec<String> = rows
         .into_iter()
         .flatten()
@@ -88,10 +107,7 @@ async fn select_sessions(
     if let Some(exact) = all.iter().find(|id| id.as_str() == query) {
         return Ok(vec![exact.clone()]);
     }
-    let prefixed: Vec<String> = all
-        .into_iter()
-        .filter(|id| id.starts_with(query))
-        .collect();
+    let prefixed: Vec<String> = all.into_iter().filter(|id| id.starts_with(query)).collect();
     match prefixed.len() {
         0 => Err(StoreError::Backend(format!(
             "session '{query}' was not found in the gate log"
@@ -195,10 +211,7 @@ async fn dump_session(
     Ok((total_gates, total_entries))
 }
 
-fn collect_missing_chunks(
-    gates: &[Decoded],
-    loaded: &BTreeMap<Hash, Vec<u8>>,
-) -> Vec<ChunkKey> {
+fn collect_missing_chunks(gates: &[Decoded], loaded: &BTreeMap<Hash, Vec<u8>>) -> Vec<ChunkKey> {
     let mut keys = Vec::new();
     for gate in gates {
         let mut ord = 0_u32;
@@ -329,7 +342,10 @@ fn format_content(
             resolved.insert((seq, entry_index), bytes.clone());
             format_bytes(bytes)
         }
-        Content::Chunks { total, chunks: refs } => {
+        Content::Chunks {
+            total,
+            chunks: refs,
+        } => {
             let mut combined = Vec::with_capacity((*total).min(16 * 1024 * 1024) as usize);
             let mut complete = true;
             for chunk in refs {
@@ -382,8 +398,8 @@ fn format_block(block: &Block, tools: &[String]) -> Value {
         Block::Text(text) => json!({ "type": "text", "text": text }),
         Block::ToolUse { id, tool, input } => {
             let name = tools.get(*tool as usize).cloned();
-            let parsed = serde_json::from_slice::<Value>(input)
-                .unwrap_or_else(|_| format_bytes(input));
+            let parsed =
+                serde_json::from_slice::<Value>(input).unwrap_or_else(|_| format_bytes(input));
             json!({
                 "type": "tool_use",
                 "id": id,
@@ -426,7 +442,7 @@ pub fn resolve_db_and_session(
     session: Option<String>,
 ) -> DumpOptions {
     let default_db = home.join(crate::GATES);
-    let Some(target) = target else {
+    let Some(target) = target.filter(|target| Some(*target) != session.as_deref()) else {
         return DumpOptions {
             db: default_db,
             session,

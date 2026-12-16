@@ -238,6 +238,18 @@ impl Sqlite {
         let fresh = !path.try_exists().map_err(io)?;
         let connection = Connection::open(path).map_err(backend)?;
         let current = configure_connection(&connection, fresh, synchronous, busy, exclusive)?;
+        if fresh && synchronous == Synchronous::Full {
+            sync_header(path)?;
+        }
+        Self::worker(path, connection, synchronous, current)
+    }
+
+    fn worker(
+        path: &Path,
+        connection: Connection,
+        synchronous: Synchronous,
+        current: Level,
+    ) -> Result<Self, StoreError> {
         let length = connection
             .limit(Limit::SQLITE_LIMIT_LENGTH)
             .map_err(backend)?;
@@ -247,24 +259,9 @@ impl Sqlite {
         assert!(row_bytes_max > 0);
         let (jobs, receiver) = unbounded::channel();
         let db_path = path.to_path_buf();
-        let unsynced_header = if fresh && synchronous == Synchronous::Full {
-            sync_header(path)?;
-            false
-        } else {
-            false
-        };
         std::thread::Builder::new()
             .name("nanocode-sqlite".to_owned())
-            .spawn(move || {
-                serve(
-                    connection,
-                    db_path,
-                    synchronous,
-                    current,
-                    unsynced_header,
-                    receiver,
-                )
-            })
+            .spawn(move || serve(connection, db_path, synchronous, current, false, receiver))
             .map_err(|error| StoreError::Backend(error.to_string()))?;
         Ok(Self {
             jobs,
@@ -718,7 +715,9 @@ fn run_parallel_reads(
         )
         .map_err(backend)?;
         connection
-            .execute_batch("PRAGMA cache_size = -256; PRAGMA mmap_size = 0; PRAGMA query_only = ON;")
+            .execute_batch(
+                "PRAGMA cache_size = -256; PRAGMA mmap_size = 0; PRAGMA query_only = ON;",
+            )
             .map_err(backend)?;
         return run(&connection, SqlAccess::Read, statements, reply);
     }
@@ -767,7 +766,9 @@ fn run_parallel_reads(
                                 }
                                 batch.cells.push(Some(start..batch.data.len()));
                             }
-                            batch.rows.push((base + offset, cell_start..batch.cells.len()));
+                            batch
+                                .rows
+                                .push((base + offset, cell_start..batch.cells.len()));
                         }
                     }
                     Ok(batch)
@@ -777,8 +778,9 @@ fn run_parallel_reads(
         handles
             .into_iter()
             .map(|h| {
-                h.join()
-                    .map_err(|_| StoreError::Backend("parallel SQLite reader panicked".to_owned()))?
+                h.join().map_err(|_| {
+                    StoreError::Backend("parallel SQLite reader panicked".to_owned())
+                })?
             })
             .collect()
     });
@@ -794,7 +796,6 @@ fn run_parallel_reads(
     }
     Ok(last)
 }
-
 
 fn push_int(out: &mut Vec<u8>, value: i64) {
     let mut buf = [0u8; 20];
