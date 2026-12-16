@@ -233,6 +233,7 @@ nanocode-code-mode-engine = { version = "1.0.0", path = "crates/runtime/code-mod
 nanocode-tools-macros = { version = "1.0.0", path = "crates/core/tools-macros" }
 nanocode-macro-support = { version = "1.0.0", path = "crates/core/macro-support" }
 graviola = "0.4.1"
+signal-hook-registry = "1.4.8"
 rustls = { version = "0.23.45", default-features = false, features = ["std"] }
 djs-embed = { package = "nanocode-djs-embed", version = "1.0.0", path = "crates/patches/djs/crates/djs-embed" }
 psh-engine = { package = "nanocode-psh-engine", version = "1.0.0", path = "crates/patches/psh/crates/psh-engine" }
