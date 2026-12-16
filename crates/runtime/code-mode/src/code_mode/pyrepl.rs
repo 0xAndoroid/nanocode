@@ -1,10 +1,13 @@
 #[cfg(not(target_family = "wasm"))]
 mod bridge;
 #[cfg(not(target_family = "wasm"))]
+mod worker;
+#[cfg(not(target_family = "wasm"))]
 mod native {
     use super::bridge::{
         BOOTSTRAP_PY, BridgeCatalog, InFlightOutcome, Policy, handle_bridge_connection,
     };
+    use super::worker::{Deadline, Worker};
     use crate::code_mode::{CellGuard, failed};
     use std::{
         collections::HashMap,
@@ -21,7 +24,7 @@ mod native {
     };
 
     use nanocode_executor::{
-        UnixListener, UnixStream,
+        UnixListener,
         process::{Child, Command},
     };
     use nanocode_io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -101,11 +104,26 @@ mod native {
         ) -> CodeModeExecution {
             let started = Instant::now();
             let cap = nanocode_home::bash_timeout_ms().map(Duration::from_millis);
-            let (input, timeout) = match PythonInput::parse_str(raw_input).and_then(|input| {
-                let timeout = input.watchdog()?;
-                Ok((input, timeout))
-            }) {
-                Ok(pair) => pair,
+            let run = self.run(raw_input, tools, context, observer, started, cap);
+            match cap {
+                Some(limit) => nanocode_executor::timeout_at(started + limit, run)
+                    .await
+                    .unwrap_or_else(|_| failed("Python execution timed out".into())),
+                None => run.await,
+            }
+        }
+
+        async fn run(
+            &self,
+            raw_input: &str,
+            tools: Arc<dyn CodeModeToolset>,
+            context: OwnedToolContext,
+            observer: &mut dyn CodeModeObserver,
+            started: Instant,
+            cap: Option<Duration>,
+        ) -> CodeModeExecution {
+            let input = match PythonInput::parse_str(raw_input) {
+                Ok(input) => input,
                 Err(error) => return failed(error),
             };
             let mut completed_calls = Vec::new();
@@ -137,6 +155,68 @@ mod native {
             let mut cancel_rx = self.cancel.subscribe();
             let _ = *cancel_rx.borrow_and_update();
 
+            let catalog = BridgeCatalog::from_toolset(tools.as_ref());
+            let sock_path = std::env::temp_dir().join(format!(
+                "nc-py-{}-{}.sock",
+                std::process::id(),
+                SOCKET_SEQ.fetch_add(1, Ordering::Relaxed)
+            ));
+            let _ = fs::remove_file(&sock_path);
+            let listener = match UnixListener::bind(&sock_path) {
+                Ok(listener) => listener,
+                Err(error) => {
+                    return CodeModeExecution {
+                        cell: None,
+                        output: ToolOutputBody::Text(format!(
+                            "failed to create Python tool bridge socket: {error}"
+                        )),
+                        success: false,
+                        nested_calls: Vec::new(),
+                        notifications: Vec::new(),
+                        truncated: false,
+                    };
+                }
+            };
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                let _ = fs::set_permissions(&sock_path, fs::Permissions::from_mode(0o600));
+            }
+            let _socket_guard = SocketGuard(sock_path.clone());
+
+            let env = build_pyrepl_env(
+                &lease_path,
+                &extra_env,
+                exec_hook.as_deref(),
+                Some(&sock_path),
+            );
+            let mut cmd = build_pyrepl_command(
+                &pyrepl_bin,
+                &cwd,
+                &env,
+                exec_hook.as_deref(),
+                false,
+                input.timeout.or(cap.map(|_| 0.0)),
+            );
+            let mut child = match cmd.spawn() {
+                Ok(child) => child,
+                Err(error) => {
+                    return CodeModeExecution {
+                        cell: None,
+                        output: ToolOutputBody::Text(format!(
+                            "failed to spawn pyrepl ({}): {error}",
+                            pyrepl_bin.display()
+                        )),
+                        success: false,
+                        nested_calls: Vec::new(),
+                        notifications: Vec::new(),
+                        truncated: false,
+                    };
+                }
+            };
+
+            let mut client = child.id().map(ProcessGroupGuard::new);
+
             let needs_bootstrap = input.restart || !self.is_bootstrapped(&lease_path);
             if needs_bootstrap {
                 let bootstrap = bootstrap_pyrepl(
@@ -147,22 +227,7 @@ mod native {
                     exec_hook.as_deref(),
                     input.restart,
                 );
-                let result = match cap {
-                    Some(limit) => {
-                        match nanocode_executor::timeout_at(started + limit, bootstrap).await {
-                            Ok(result) => result,
-                            Err(_) => {
-                                return CodeModeExecution::failed(
-                                    started.elapsed().as_secs_f64(),
-                                    "Python execution timed out during initialization",
-                                    completed_calls,
-                                );
-                            }
-                        }
-                    }
-                    None => bootstrap.await,
-                };
-                match result {
+                match bootstrap.await {
                     Ok(output) if output.exit_code == 0 => {
                         if let Some(fp) = daemon_fingerprint(&lease_path) {
                             self.bootstrapped.update(|map| {
@@ -215,80 +280,23 @@ mod native {
                 }
             }
 
-            let catalog = BridgeCatalog::from_toolset(tools.as_ref());
-            let sock_path = std::env::temp_dir().join(format!(
-                "nc-py-{}-{}.sock",
-                std::process::id(),
-                SOCKET_SEQ.fetch_add(1, Ordering::Relaxed)
-            ));
-            let _ = fs::remove_file(&sock_path);
-            let listener = match UnixListener::bind(&sock_path) {
-                Ok(listener) => listener,
-                Err(error) => {
-                    return CodeModeExecution {
-                        cell: None,
-                        output: ToolOutputBody::Text(format!(
-                            "failed to create Python tool bridge socket: {error}"
-                        )),
-                        success: false,
-                        nested_calls: Vec::new(),
-                        notifications: Vec::new(),
-                        truncated: false,
-                    };
+            let mut worker = if cap.is_some() || input.timeout.is_some_and(|t| t > 0.0) {
+                let Some(directory) = daemon_directory(&lease_path) else {
+                    return failed("cannot locate pyrepl worker".into());
+                };
+                match Worker::connect(directory).await {
+                    Ok(worker) => Some(worker),
+                    Err(error) => {
+                        return failed(format!("cannot connect to pyrepl worker: {error}"));
+                    }
                 }
+            } else {
+                None
             };
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt as _;
-                let _ = fs::set_permissions(&sock_path, fs::Permissions::from_mode(0o600));
+            let deadline = cap.map(|limit| Deadline::at_dispatch(started, limit));
+            if deadline.is_some_and(|limit| Instant::now() >= limit.interrupt) {
+                return failed("Python execution timed out during initialization".into());
             }
-            let _socket_guard = SocketGuard(sock_path.clone());
-
-            let env = build_pyrepl_env(
-                &lease_path,
-                &extra_env,
-                exec_hook.as_deref(),
-                Some(&sock_path),
-            );
-            let remaining = cap.map(|limit| limit.saturating_sub(started.elapsed()));
-            let limit = timeout.into_iter().chain(remaining).min();
-            let deadline = limit.map(Deadline::new);
-            if limit == Some(Duration::ZERO) {
-                return CodeModeExecution::failed(
-                    started.elapsed().as_secs_f64(),
-                    "Python execution timed out",
-                    completed_calls,
-                );
-            }
-            let mut cmd = build_pyrepl_command(
-                &pyrepl_bin,
-                &cwd,
-                &env,
-                exec_hook.as_deref(),
-                false,
-                deadline
-                    .as_ref()
-                    .map(|d| d.interrupt_after.as_secs_f64())
-                    .or(input.timeout),
-            );
-            let mut child = match cmd.spawn() {
-                Ok(child) => child,
-                Err(error) => {
-                    return CodeModeExecution {
-                        cell: None,
-                        output: ToolOutputBody::Text(format!(
-                            "failed to spawn pyrepl ({}): {error}",
-                            pyrepl_bin.display()
-                        )),
-                        success: false,
-                        nested_calls: Vec::new(),
-                        notifications: Vec::new(),
-                        truncated: false,
-                    };
-                }
-            };
-
-            let mut client = child.id().map(ProcessGroupGuard::new);
             let mut stdin = child.stdin.take();
             let stdout_pipe = child.stdout.take();
             let stderr_pipe = child.stderr.take();
@@ -376,7 +384,7 @@ mod native {
             let result = nanocode_sync::select! {
                 result = async {
                     match deadline {
-                        Some(deadline) => nanocode_executor::timeout_at(deadline.stop_at, serve).await,
+                        Some(deadline) => nanocode_executor::timeout_at(deadline.interrupt, serve).await,
                         None => Ok(serve.await),
                     }
                 } => result,
@@ -391,22 +399,20 @@ mod native {
                 }
                 Ok(None) | Err(_) => {
                     drop(client);
-                    let _ = child.kill().await;
                     let message = if result.is_err() {
-                        self.reset_timed_out(
-                            &lease_path,
-                            &pyrepl_bin,
-                            &cwd,
-                            &extra_env,
-                            exec_hook.as_deref(),
-                        )
-                        .await
+                        let reset = self
+                            .stop_worker(&lease_path, worker.as_mut(), deadline)
+                            .await;
+                        reset.unwrap_or_else(|| {
+                            "Python execution timed out; the session keeps its state".into()
+                        })
                     } else {
                         policy
                             .stopped
                             .unwrap_or("Python execution cancelled")
                             .to_owned()
                     };
+                    let _ = child.wait().await;
                     return CodeModeExecution::failed(
                         started.elapsed().as_secs_f64(),
                         &message,
@@ -414,6 +420,19 @@ mod native {
                     );
                 }
             };
+            if exit_status
+                .as_ref()
+                .is_ok_and(|status| status.code() == Some(124))
+                && let Some(message) = self
+                    .stop_worker(&lease_path, worker.as_mut(), deadline)
+                    .await
+            {
+                return CodeModeExecution::failed(
+                    started.elapsed().as_secs_f64(),
+                    &message,
+                    completed_calls,
+                );
+            }
             let _ = write_stdin.await;
             let stdout_bytes = read_stdout.await.unwrap_or_default();
             let stderr_bytes = read_stderr.await.unwrap_or_default();
@@ -474,34 +493,26 @@ mod native {
             }
         }
 
-        async fn reset_timed_out(
+        async fn stop_worker(
             &self,
             lease: &Path,
-            bin: &Path,
-            cwd: &Path,
-            env: &[(OsString, OsString)],
-            hook: Option<&Path>,
-        ) -> String {
+            worker: Option<&mut Worker>,
+            deadline: Option<Deadline>,
+        ) -> Option<String> {
+            let worker = worker?;
+            let deadline = deadline.unwrap_or_else(Deadline::after_client_timeout);
+            if worker.acknowledged(deadline).await {
+                return None;
+            }
             self.bootstrapped.update(|map| {
                 map.remove(lease);
             });
-            if inherited_lease().is_some() || retire_worker(lease).await.is_err() {
-                match bootstrap_pyrepl(bin, lease, cwd, env, hook, true).await {
-                    Ok(output) if output.exit_code == 0 => {}
-                    Ok(output) => {
-                        return format!(
-                            "Python execution timed out; session reset failed (exit {})",
-                            output.exit_code
-                        );
-                    }
-                    Err(error) => {
-                        return format!(
-                            "Python execution timed out; session reset failed: {error}"
-                        );
-                    }
+            Some(match worker.terminate(deadline).await {
+                Ok(()) => "Python execution timed out; Python session reset (state lost)".into(),
+                Err(error) => {
+                    format!("Python execution timed out; worker stop unconfirmed: {error}")
                 }
-            }
-            "Python execution timed out; Python session reset (state lost)".into()
+            })
         }
 
         fn is_bootstrapped(&self, lease_path: &Path) -> bool {
@@ -526,41 +537,6 @@ mod native {
     impl Drop for SocketGuard {
         fn drop(&mut self) {
             let _ = fs::remove_file(&self.0);
-        }
-    }
-
-    struct Deadline {
-        interrupt_after: Duration,
-        stop_at: Instant,
-    }
-
-    impl Deadline {
-        fn new(limit: Duration) -> Self {
-            const PYREPL_GRACE: Duration = Duration::from_secs(5);
-            let grace = (limit / 2).min(PYREPL_GRACE);
-            let shutdown = if inherited_lease().is_some() {
-                grace / 2
-            } else {
-                grace / 8
-            };
-            Self {
-                interrupt_after: limit - grace,
-                stop_at: Instant::now() + (limit - shutdown),
-            }
-        }
-    }
-
-    async fn retire_worker(lease: &Path) -> io::Result<()> {
-        let dir = daemon_directory(lease).ok_or(io::ErrorKind::NotFound)?;
-        let mut worker = UnixStream::connect(dir.join("sock")).await?;
-        fs::remove_file(lease)?;
-        match worker.read(&mut [0]).await {
-            Ok(0) => Ok(()),
-            Err(error) if error.kind() == io::ErrorKind::ConnectionReset => Ok(()),
-            Err(error) => Err(error),
-            Ok(_) => Err(io::Error::other(
-                "unexpected pyrepl response on idle connection",
-            )),
         }
     }
 

@@ -1,4 +1,5 @@
 import contextlib
+import fcntl
 import gzip
 import http.client
 import json
@@ -277,37 +278,73 @@ class Session(RpcCase):
                     if turn == "resume":
                         session = self.call("session.fork")["session_id"]
 
-    def test_codex_deadline_outlives_group_leader(self):
+    def orphaned_group(self, *, yield_first=False):
         probe = socket.socket()
         self.addCleanup(probe.close)
         probe.bind(("127.0.0.1", 0))
         probe.listen()
         probe.settimeout(2)
         command = ("exec python3 -c 'import os, socket\n"
-                   "if os.fork(): os._exit(0)\n"
                    f's = socket.create_connection(("127.0.0.1", {probe.getsockname()[1]}))\n'
-                   "s.sendall(str(os.getpgrp()).encode() + b\"\\n\")\n"
-                   "s.recv(1)'")
-        with self.rpc(PIKA_BASH_TIMEOUT_MS="700", **dict(self.providers())["codex"]):
-            self.open("codex")
-            self.start()
-            request = self.request()
-            start = time.monotonic()
-            self.reply(request, responses(tool="exec_command", cmd=command, shell="/bin/sh",
-                                          login=False, yield_time_ms=0))
-            child, _ = probe.accept()
-            with child:
-                child.settimeout(1.5)
-                leader = int(child.recv(64))
+                   's.sendall(str(os.getpgrp()).encode() + b"\\n")\n'
+                   "s.recv(1)\n"
+                   "if os.fork(): os._exit(0)\n"
+                   's.sendall(b"ready")\n'
+                   "if s.recv(1): s.sendall(b\"alive\")'")
+        self.open("codex")
+        self.start()
+        request = self.request()
+        start = time.monotonic()
+        self.reply(request, responses(tool="exec_command", cmd=command, shell="/bin/sh",
+                                      login=False, yield_time_ms=0))
+        child, _ = probe.accept()
+        self.addCleanup(child.close)
+        child.settimeout(1.5)
+        with child.makefile("rb") as stream:
+            line = stream.readline()
+            self.assertTrue(line.endswith(b"\n"), line)
+            leader = int(line)
+            if hasattr(os, "pidfd_open"):
+                fd = os.pidfd_open(leader)
+                self.addCleanup(os.close, fd)
+                reaped = select.poll()
+                reaped.register(fd, select.POLLHUP)
+            if yield_first:
                 followup = self.request()
-                with self.assertRaises(ProcessLookupError):
-                    os.kill(leader, 0)
-                self.assertEqual(child.recv(1), b"")
-                elapsed = time.monotonic() - start
-                self.assertGreaterEqual(elapsed, 0.65)
-                self.assertLess(elapsed, 1.2)
+                self.assertRegex(self.body["input"][-1]["output"], r"session ID \d+")
+            child.sendall(b"x")
+            self.assertEqual(stream.read(5), b"ready")
+        if not yield_first:
+            followup = self.request()
+        if hasattr(os, "pidfd_open"):
+            self.assertTrue(reaped.poll(500), "leader not reaped")
+        with self.assertRaises(ProcessLookupError):
+            os.kill(leader, 0)
+        return child, followup, start
+
+    def test_codex_deadline_outlives_group_leader(self):
+        with self.rpc(PIKA_BASH_TIMEOUT_MS="700", **dict(self.providers())["codex"]):
+            child, followup, start = self.orphaned_group()
+            self.assertEqual(child.recv(1), b"")
+            elapsed = time.monotonic() - start
+            self.assertGreaterEqual(elapsed, 0.65)
+            self.assertLess(elapsed, 1.2)
             self.reply(followup, responses())
             self.terminal()
+
+    def test_codex_shutdown_stops_yielded_group_after_leader_exit(self):
+        for close in ("stdin", "session.close"):
+            with self.subTest(close=close):
+                with self.rpc(PIKA_BASH_TIMEOUT_MS="700", **dict(self.providers())["codex"]):
+                    child, followup, start = self.orphaned_group(yield_first=True)
+                    self.reply(followup, responses())
+                    self.terminal()
+                    if close == "session.close":
+                        self.call(close)
+                        self.assertTrue(select.select([child], [], [], 0)[0], "child survived session.close")
+                self.assertLess(time.monotonic() - start, 0.7)
+                self.assertTrue(select.select([child], [], [], 0)[0], "child survived RPC shutdown")
+                self.assertEqual(child.recv(1), b"")
 
     def test_pi_bash_caller_deadline(self):
         with self.rpc(OPENAI_API_KEY="fixture", PIKA_BASH_TIMEOUT_MS="850"):
@@ -336,12 +373,15 @@ class Session(RpcCase):
 
     def test_python_deadline_stops_execution_before_return(self):
         with self.rpc(OPENAI_API_KEY="fixture", PIKA_BASH_TIMEOUT_MS="800"):
-            self.open()
+            session = self.open()
             self.start()
             self.reply(self.request(), responses("import socket; v = 81; print(v)", call_id="warm"))
             request = self.request()
             self.assertEqual(self.body["input"][-1]["output"].strip(), "81")
-            code = (f"s = socket.create_connection({self.listener.getsockname()!r})\n"
+            lease = (self.home / "pyrepl" / f"{session}.lease").open("rb")
+            self.addCleanup(lease.close)
+            code = ("import signal\nsignal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+                    f"s = socket.create_connection({self.listener.getsockname()!r})\n"
                     "try:\n    s.recv(1)\nfinally:\n    s.sendall(b'F')\n    s.recv(1)\n    v += 7")
             start = time.monotonic()
             self.reply(request, responses(code, call_id="blocked"))
@@ -361,6 +401,31 @@ class Session(RpcCase):
             self.reply(followup, responses("print(globals().get('v', 'fresh'))", call_id="after"))
             self.reply(self.request(), responses())
             self.assertEqual(self.body["input"][-1]["output"].strip(), "fresh")
+            self.terminal()
+            self.call("session.close", retire_pyrepl=True)
+
+    def test_python_full_execution_timeout(self):
+        for env, args in [({}, {"timeout": 0.8}), ({"PIKA_BASH_TIMEOUT_MS": "800"}, {})]:
+            with self.subTest(env=env), self.rpc(OPENAI_API_KEY="fixture", **env):
+                self.open()
+                self.start()
+                self.reply(self.request(), responses("import time; print(81)", call_id="warm"))
+                self.reply(self.request(), responses("time.sleep(0.52); print(42)", **args))
+                self.reply(self.request(), responses())
+                self.assertEqual(self.body["input"][-1]["output"].strip(), "42")
+                self.terminal()
+                self.call("session.close", retire_pyrepl=True)
+
+    def test_python_short_timeout_preserves_warm_state(self):
+        with self.rpc(OPENAI_API_KEY="fixture"):
+            self.open()
+            self.start()
+            self.reply(self.request(), responses("v = 81", call_id="warm"))
+            self.reply(self.request(), responses("print(42)", timeout=0.05))
+            self.reply(self.request(), responses("print(v)", call_id="after"))
+            self.assertEqual(self.body["input"][-1]["output"].strip(), "42")
+            self.reply(self.request(), responses())
+            self.assertEqual(self.body["input"][-1]["output"].strip(), "81")
             self.terminal()
             self.call("session.close", retire_pyrepl=True)
 
@@ -438,6 +503,66 @@ class Session(RpcCase):
             folder.chmod(0o555)
             self.addCleanup(folder.chmod, 0o700)
             self.assert_wal_dump(folder / path.name, session)
+
+    def test_log_dump_last_wal_writer_closes_during_open(self):
+        path, session = self.wal_log()
+        with contextlib.closing(sqlite3.connect(path)) as db, path.open("r+b") as main:
+            db.execute("SELECT * FROM mws_root").fetchall()
+            self.assertTrue(path.with_name(path.name + "-shm").exists())
+            sqlite_pending_byte = 0x40000000
+            fcntl.lockf(main, fcntl.LOCK_EX, 1, sqlite_pending_byte)
+            with subprocess.Popen([BINARY, "log", "dump", str(path), "--session", session],
+                                  env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as dump:
+                with self.assertRaises(subprocess.TimeoutExpired):
+                    dump.communicate(timeout=0.15)
+                db.close()
+                modified = path.parent.stat().st_mtime_ns
+                out, err = dump.communicate(timeout=10)
+                self.assertEqual(dump.returncode, 0, err)
+                self.assertIn(b"committed prompt", out)
+                self.assertFalse(list(path.parent.glob("gates.sqlite-*")))
+                self.assertEqual(path.parent.stat().st_mtime_ns, modified)
+
+    def test_log_dump_waits_for_spilled_rollback_journal(self):
+        path, session = self.wal_log()
+        with contextlib.closing(sqlite3.connect(path, isolation_level=None)) as db:
+            self.assertEqual(db.execute("PRAGMA journal_mode=DELETE").fetchone(), ("delete",))
+            db.execute("CREATE TABLE spill(data BLOB)")
+            db.execute("PRAGMA cache_size=1")
+            db.execute("PRAGMA cache_spill=ON")
+            page = db.execute("SELECT rootpage FROM sqlite_master WHERE name='mws_root'").fetchone()[0]
+            size = db.execute("PRAGMA page_size").fetchone()[0]
+            main = path.open("rb")
+            self.addCleanup(main.close)
+            offset = (page - 1) * size
+            row = db.execute("SELECT * FROM mws_root").fetchone()
+            for action in ("delete", "insert"):
+                with self.subTest(action=action):
+                    if action == "insert":
+                        db.execute("DELETE FROM mws_root")
+                    committed = os.pread(main.fileno(), size, offset)
+                    db.execute("BEGIN IMMEDIATE")
+                    if action == "insert":
+                        db.execute("INSERT INTO mws_root VALUES (?, ?, ?, ?)", row)
+                    else:
+                        db.execute("DELETE FROM mws_root")
+                    db.execute("INSERT INTO spill VALUES (zeroblob(?))", (size * 32,))
+                    self.assertNotEqual(os.pread(main.fileno(), size, offset), committed)
+                    with subprocess.Popen([BINARY, "log", "dump", str(path), "--session", session],
+                                          env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as dump:
+                        try:
+                            with self.assertRaises(subprocess.TimeoutExpired):
+                                dump.communicate(timeout=0.15)
+                        finally:
+                            db.rollback()
+                        out, err = dump.communicate(timeout=10)
+                        if action == "insert":
+                            self.assertNotEqual(dump.returncode, 0)
+                            self.assertIn(b"not found", err)
+                            self.assertEqual(out, b"")
+                        else:
+                            self.assertEqual(dump.returncode, 0, err)
+                            self.assertIn(b"committed prompt", out)
 
     def test_log_dump_reads_legacy_gate_log_without_writes(self):
         for prompt in ["another session", "dump this session"]:

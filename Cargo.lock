@@ -667,6 +667,7 @@ dependencies = [
  "nanocode-process",
  "nanocode-process-contracts",
  "nanocode-sync",
+ "nanocode-sys",
  "nanocode-tool-contracts",
  "nanocode-tools",
  "nanocode-trace",
@@ -1533,6 +1534,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "nanocode-sqlite-vfs"
+version = "1.0.0"
+dependencies = [
+ "rusqlite",
+]
+
+[[package]]
 name = "nanocode-store-sql"
 version = "1.0.0"
 dependencies = [
@@ -1557,6 +1565,7 @@ dependencies = [
  "nanocode-durability-core",
  "nanocode-gatelog",
  "nanocode-platform",
+ "nanocode-sqlite-vfs",
  "nanocode-sync",
  "rusqlite",
  "serde_json",

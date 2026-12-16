@@ -17,7 +17,8 @@ nanocode-gatelog.workspace = true
 nanocode-platform.workspace = true
 nanocode-sync.workspace = true
 serde_json.workspace = true
-rusqlite = { version = "0.38", features = ["bundled", "hooks", "limits"] }
+nanocode-sqlite-vfs.workspace = true
+rusqlite.workspace = true
 
 [lints]
 workspace = true
