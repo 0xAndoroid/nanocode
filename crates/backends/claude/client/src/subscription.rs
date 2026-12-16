@@ -237,6 +237,13 @@ struct Inner {
 }
 redacted_debug!(ClaudeSubscription);
 
+pub(crate) enum TokenResolution {
+    Client,
+    #[cfg(not(target_family = "wasm"))]
+    Export(u64),
+    Refresh,
+}
+
 #[derive(Serialize, Deserialize)]
 struct Envelope {
     version: u8,
@@ -452,7 +459,8 @@ impl ClaudeSubscription {
         let (revision, state) = self.load().await?;
         match state {
             State::Validating { token, prior } => {
-                self.resume_validation(revision, token, prior).await?;
+                self.resume_validation(revision, token, prior, &mut TokenResolution::Client)
+                    .await?;
             }
             State::Pending {
                 verifier,
@@ -751,7 +759,7 @@ impl ClaudeSubscription {
         mut token: Token,
         prior: Option<Identity>,
     ) -> Result<()> {
-        let mut headers = token_headers(&token)?;
+        let mut headers = token_headers(&token.access)?;
         headers.remove("anthropic-beta");
         headers.insert("content-type", HeaderValue::from_static("application/json"));
         headers.insert("cache-control", HeaderValue::from_static("no-cache"));
@@ -803,8 +811,10 @@ impl ClaudeSubscription {
         revision: u64,
         token: Token,
         prior: Option<Identity>,
+        resolution: &mut TokenResolution,
     ) -> Result<()> {
         if token.expires_at.saturating_sub(now()) <= self.inner.config.refresh_margin_millis {
+            *resolution = TokenResolution::Refresh;
             self.refresh_token(revision, token, prior).await
         } else {
             self.validate_profile(revision, token, prior).await
@@ -851,7 +861,12 @@ impl ClaudeSubscription {
         let subscription = self.clone();
         self.inner
             .resolving
-            .run(|| async move { subscription.resolve_loaded(None).await })
+            .run(|| async move {
+                let (access, _) = subscription
+                    .resolve_token(&mut TokenResolution::Client)
+                    .await?;
+                token_headers(&access)
+            })
             .await
     }
 
@@ -863,26 +878,37 @@ impl ClaudeSubscription {
         }
     }
 
-    async fn resolve_loaded(&self, mut loaded: Option<(u64, State)>) -> Result<HeaderMap> {
+    pub(crate) async fn resolve_token(
+        &self,
+        resolution: &mut TokenResolution,
+    ) -> Result<(String, u64)> {
         for _ in 0..RETRIES {
-            let (revision, state) = match loaded.take() {
-                Some(loaded) => loaded,
-                None => self.load().await?,
-            };
+            let (revision, state) = self.load().await?;
             match state {
                 State::Ready { token, identity } => {
-                    if token.expires_at.saturating_sub(now())
-                        > self.inner.config.refresh_margin_millis
-                    {
-                        return token_headers(&token);
+                    let remaining = token.expires_at.saturating_sub(now());
+                    let fresh = match *resolution {
+                        TokenResolution::Client => {
+                            remaining > self.inner.config.refresh_margin_millis
+                        }
+                        #[cfg(not(target_family = "wasm"))]
+                        TokenResolution::Export(minimum) => remaining >= minimum,
+                        TokenResolution::Refresh => true,
+                    };
+                    if remaining > 0 && fresh {
+                        return Ok((token.access, token.expires_at));
                     }
                     match self.refresh_token(revision, token, Some(identity)).await {
                         Err(ClaudeSubscriptionError::Conflict) => continue,
-                        result => result?,
+                        result => {
+                            *resolution = TokenResolution::Refresh;
+                            result?;
+                        }
                     }
                 }
                 State::Validating { token, prior } => {
-                    self.resume_validation(revision, token, prior).await?;
+                    self.resume_validation(revision, token, prior, resolution)
+                        .await?;
                 }
                 State::Exchanging => return Err(ClaudeSubscriptionError::ExchangeUncertain),
                 State::AccountOnHold => return Err(ClaudeSubscriptionError::AccountOnHold),
@@ -1036,9 +1062,9 @@ fn bearer(value: &str) -> Result<HeaderValue> {
     header.set_sensitive(true);
     Ok(header)
 }
-fn token_headers(token: &Token) -> Result<HeaderMap> {
+pub fn token_headers(access: &str) -> Result<HeaderMap> {
     let mut headers = HeaderMap::new();
-    headers.insert(AUTHORIZATION, bearer(&token.access)?);
+    headers.insert(AUTHORIZATION, bearer(access)?);
     headers.insert(
         "anthropic-beta",
         HeaderValue::from_static(CLAUDE_OAUTH_BETA),

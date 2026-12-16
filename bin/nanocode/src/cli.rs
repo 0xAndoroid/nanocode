@@ -33,6 +33,10 @@ pub enum Command {
     Login(LoginArgs),
     Rpc(RpcArgs),
     Quota(QuotaArgs),
+    Token {
+        args: QuotaArgs,
+        min_ttl_secs: u64,
+    },
     Default {
         words: Vec<String>,
     },
@@ -86,7 +90,7 @@ impl QuotaArgs {
     fn from_matches(matches: &Matches) -> Self {
         let index = matches
             .choice("quota_harness")
-            .expect("quota --harness is required");
+            .expect("--harness is required");
         Self {
             harness: Self::HARNESS_ALL[index],
             account: matches.text("account"),
@@ -1048,31 +1052,47 @@ const RPC: arguments::Command = arguments::Command::new("rpc")
         ],
     )]);
 
+const PLAN_ACCOUNT: Group = Group::new(&[
+    Argument::value(
+        "quota_harness",
+        "HARNESS",
+        Parser::Choice(&QuotaArgs::HARNESS_CHOICES),
+    )
+    .long("harness")
+    .required()
+    .help("Provider harness to query (antigravity, claude, or codex)"),
+    Argument::value("account", "NAME", Parser::NonEmptyText)
+        .long("account")
+        .help("Named account in $NANOCODE_HOME (defaults to default)"),
+    Argument::value("home", "HOME", Parser::Path)
+        .long("home")
+        .env("NANOCODE_HOME")
+        .help("Directory for saved credentials (defaults to ~/.nanocode)"),
+]);
+
 const QUOTA: arguments::Command = arguments::Command::new("quota")
     .about("Query subscription quota buckets for a provider account in $NANOCODE_HOME")
-    .groups(&[Group::named(
-        "QuotaArgs",
-        &[
-            Argument::value(
-                "quota_harness",
-                "HARNESS",
-                Parser::Choice(&QuotaArgs::HARNESS_CHOICES),
-            )
-            .long("harness")
-            .required()
-            .help("Provider harness to query (antigravity, claude, or codex)"),
-            Argument::value("account", "NAME", Parser::NonEmptyText)
-                .long("account")
-                .help("Named account in $NANOCODE_HOME (defaults to default)"),
-            Argument::value("home", "HOME", Parser::Path)
-                .long("home")
-                .env("NANOCODE_HOME")
-                .help("Directory for saved credentials (defaults to ~/.nanocode)"),
+    .groups(&[
+        PLAN_ACCOUNT,
+        Group::new(&[Argument::flag("json")
+            .long("json")
+            .help("Print quota buckets as JSON")]),
+    ]);
+
+const TOKEN: arguments::Command = arguments::Command::new("token")
+    .about("Print a short-lived plan access token as JSON, refreshing the local login if needed")
+    .groups(&[
+        PLAN_ACCOUNT,
+        Group::new(&[
+            Argument::value("min_ttl_secs", "SECONDS", Parser::U64)
+                .long("min-ttl-secs")
+                .help("Refresh when the token expires within this many seconds (default: 600)"),
             Argument::flag("json")
                 .long("json")
-                .help("Print quota buckets as JSON"),
-        ],
-    )]);
+                .required()
+                .help("Write the access token and its Unix expiry to stdout"),
+        ]),
+    ]);
 
 const LOGIN: arguments::Command = arguments::Command::new("login")
     .about("Sign in to a model provider")
@@ -1183,6 +1203,7 @@ pub static COMMAND: arguments::Command = arguments::Command::new("nanocode")
         LOGIN,
         RPC,
         QUOTA,
+        TOKEN,
         DEFAULT,
     ]);
 
@@ -1236,6 +1257,10 @@ impl Command {
             "login" => Self::Login(LoginArgs::from_matches(matches)),
             "rpc" => Self::Rpc(RpcArgs::from_matches(matches)),
             "quota" => Self::Quota(QuotaArgs::from_matches(matches)),
+            "token" => Self::Token {
+                args: QuotaArgs::from_matches(matches),
+                min_ttl_secs: matches.u64("min_ttl_secs").unwrap_or(600),
+            },
             "default" => Self::Default {
                 words: matches.texts("words"),
             },
