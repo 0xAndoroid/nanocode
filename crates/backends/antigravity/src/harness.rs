@@ -542,38 +542,51 @@ impl AntigravityHarness {
             .for_backend(handle.session_id(), FAMILY);
         let runtime = ToolRuntime::new_with_tools(workspace.to_path_buf(), Vec::new(), &selected);
         let nano = NanoTools::new(runtime, &selected, &session, profile.claude_read_file);
-        let skills = skills(&workspace);
-        let mut system = crate::prompts::system(&crate::prompts::Environment {
-            os: OS,
-            workspace: &workspace,
-            skills: &skills,
-        });
-        #[cfg(not(target_family = "wasm"))]
-        if let Some(project) = nanocode_home::project_instructions_cached(&workspace).combined() {
-            system.push_str(&format!(
-                "\n<project_instructions>\n{project}\n</project_instructions>"
-            ));
-        }
-        let local_paths = durable.is_none() || settings.tools.is_none();
-        let extra = settings
-            .instructions
-            .as_deref()
-            .filter(|extra| !extra.trim().is_empty());
-        let before_instructions = crate::sim::mutated(crate::sim::Mutation::SessionPrefixUnique)
-            || (local_paths
-                && crate::sim::mutated(crate::sim::Mutation::SessionPathsBeforeInstructions));
-        if before_instructions {
-            system.push('\n');
-            system.push_str(&crate::prompts::session_information(&app_data, &session));
-        }
-        if let Some(extra) = extra {
-            system.push('\n');
-            system.push_str(extra);
-        }
-        if local_paths && !before_instructions {
-            system.push('\n');
-            system.push_str(&crate::prompts::session_information(&app_data, &session));
-        }
+        let system = if nanocode_home::session_settings().exact_instructions {
+            settings
+                .instructions
+                .as_deref()
+                .unwrap_or_default()
+                .to_owned()
+        } else {
+            let skills = skills(&workspace);
+            let mut system = crate::prompts::system(&crate::prompts::Environment {
+                os: OS,
+                workspace: &workspace,
+                skills: &skills,
+            });
+            #[cfg(not(target_family = "wasm"))]
+            if let Some(project) = nanocode_home::project_instructions_cached(&workspace).combined()
+            {
+                system.push_str(&format!(
+                    "\n<project_instructions>\n{project}\n</project_instructions>"
+                ));
+            }
+            let local_paths = durable.is_none() || settings.tools.is_none();
+            let extra = settings
+                .instructions
+                .as_deref()
+                .filter(|extra| !extra.trim().is_empty());
+            let before_instructions =
+                crate::sim::mutated(crate::sim::Mutation::SessionPrefixUnique)
+                    || (local_paths
+                        && crate::sim::mutated(
+                            crate::sim::Mutation::SessionPathsBeforeInstructions,
+                        ));
+            if before_instructions {
+                system.push('\n');
+                system.push_str(&crate::prompts::session_information(&app_data, &session));
+            }
+            if let Some(extra) = extra {
+                system.push('\n');
+                system.push_str(extra);
+            }
+            if local_paths && !before_instructions {
+                system.push('\n');
+                system.push_str(&crate::prompts::session_information(&app_data, &session));
+            }
+            system
+        };
         let is_fork = matches!(
             lineage.origin,
             nanocode_agent_core::Origin::Fork | nanocode_agent_core::Origin::SideConversation

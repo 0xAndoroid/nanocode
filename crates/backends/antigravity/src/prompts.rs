@@ -65,6 +65,13 @@ pub fn user_request(text: &str, local_time: &str, settings_change: Option<&str>)
     out
 }
 
+pub(crate) fn request_text(rendered: &str) -> Option<&str> {
+    let (text, _) = rendered
+        .strip_prefix(REQUEST_HEAD)?
+        .rsplit_once(REQUEST_TIME)?;
+    request_parts(text, rendered).map(|_| text)
+}
+
 pub(crate) fn request_parts(text: &str, rendered: &str) -> Option<(String, Option<String>)> {
     let rest = rendered
         .strip_prefix(REQUEST_HEAD)?

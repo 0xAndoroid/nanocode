@@ -3504,8 +3504,9 @@ impl Conversation {
         rounds > Self::CODE_CALL_ROUNDS || (bytes > Self::CODE_CALL_BYTES as u64 && rounds > 0)
     }
 
-    const fn allows_auto_compaction(&self) -> bool {
+    fn allows_auto_compaction(&self) -> bool {
         !self.auto_compaction_suppressed
+            && nanocode_home::session_settings().auto_compact != Some(false)
             && (self.rapid_compactions < 2 || self.rounds_since_compaction >= 3)
     }
 
@@ -6068,6 +6069,9 @@ impl State {
         }
     }
     fn context_notices(&self, conversation: &Conversation) -> Vec<String> {
+        if nanocode_home::session_settings().exact_instructions {
+            return Vec::new();
+        }
         let context = self.context.get_or_init(|| self.resolve_context());
         let noticed = self.mentions_any(&conversation.messages, &[DEVELOPER_NOTICE_OPEN]);
         let delivered = |prefix: &str| {
@@ -6275,6 +6279,9 @@ impl State {
         self.build_system_from(environment, instructions)
     }
     fn build_system_from(&self, environment: &str, instructions: Option<&str>) -> Option<Value> {
+        if nanocode_home::session_settings().exact_instructions {
+            return (!self.system.is_empty()).then(|| json!(self.system));
+        }
         if let Some(blocks) = &self.system_blocks
             && self.system_resolver.is_none()
         {

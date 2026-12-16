@@ -527,7 +527,12 @@ impl ModelRun {
         );
         let canonical_context = current_context.full_item();
         let host_instructions = self.config.host_instructions();
-        if let Some(update) = session.context.update(current_context) {
+        if nanocode_home::session_settings().exact_instructions {
+            session.context.establish(current_context);
+            session
+                .conversation
+                .set_canonical_context(canonical_context);
+        } else if let Some(update) = session.context.update(current_context) {
             if update.full {
                 session.conversation.append_canonical_context(
                     developer_context(
@@ -643,14 +648,6 @@ impl ModelRun {
                 &tools.context_shell(),
                 self.context_source.execution_environment(),
             );
-            let mut history = task_input(
-                &self.config,
-                self.thinking,
-                &task,
-                user_content,
-                &context_snapshot,
-                tools.contains("spawn_agent"),
-            );
             let mut pending = std::mem::take(&mut self.pending_developer_messages);
             for item in &mut pending {
                 assign_missing_response_item_id(item);
@@ -659,9 +656,18 @@ impl ModelRun {
                 .iter()
                 .filter_map(|item| item.id().map(ToString::to_string))
                 .collect();
-            history.splice(2..2, pending);
+            let canonical = context_snapshot.full_item();
+            let history = task_input(
+                &self.config,
+                self.thinking,
+                &task,
+                user_content,
+                &canonical,
+                tools.contains("spawn_agent"),
+                pending,
+            );
             context.establish(context_snapshot);
-            let mut conversation = ConversationState::new(history)?;
+            let mut conversation = ConversationState::new(canonical, history);
             conversation
                 .managed
                 .restore_client_authored(client_authored);
@@ -957,6 +963,9 @@ impl ModelRun {
         session: &mut ModelSessionState,
         new_turn: bool,
     ) -> Result<()> {
+        if nanocode_home::session_settings().exact_instructions {
+            return Ok(());
+        }
         let current = persistent_mode_instructions(&self.config, self.thinking);
         let previous = session.context.observe_persistent_mode(current.clone());
         if let Some(item) = persistent_mode_update(previous.as_deref(), current.as_deref()) {
@@ -1265,6 +1274,7 @@ impl ModelRun {
                     return Ok(checked_final);
                 }
                 if self.config.headless_tuning()
+                    && !nanocode_home::session_settings().exact_instructions
                     && !refusal_nudged
                     && (has_refusal
                         || message
@@ -1288,6 +1298,7 @@ impl ModelRun {
                     continue;
                 }
                 if self.config.headless_tuning()
+                    && nanocode_home::session_settings().persistence_nudge != Some(false)
                     && !incomplete_nudged
                     && message
                         .as_deref()

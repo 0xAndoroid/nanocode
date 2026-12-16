@@ -10,20 +10,23 @@ use nanocode_code_mode::contract::{ToolOutputBody, ToolOutputContent};
 use nanocode_tool_host::Tools;
 use serde_json::Value;
 
-use super::context::{ContextSnapshot, HOST_INSTRUCTIONS_ID_PREFIX, permissions_instructions};
+use super::context::{HOST_INSTRUCTIONS_ID_PREFIX, permissions_instructions};
 
 pub(in crate::model) fn task_input(
     config: &ModelConfig,
     thinking: Thinking,
     prompt: &Prompt,
     user_content: Vec<ContentItem>,
-    context: &ContextSnapshot,
+    context: &ResponseItem,
     has_subagents: bool,
+    pending: Vec<ResponseItem>,
 ) -> Vec<ResponseItem> {
-    let mut input = vec![
-        developer_context(config, thinking, has_subagents),
-        context.full_item(),
-    ];
+    let mut input = Vec::new();
+    if !nanocode_home::session_settings().exact_instructions {
+        input.push(developer_context(config, thinking, has_subagents));
+        input.push(context.clone());
+    }
+    input.extend(pending);
     input.extend(prompt_messages(prompt, user_content));
     input
 }
