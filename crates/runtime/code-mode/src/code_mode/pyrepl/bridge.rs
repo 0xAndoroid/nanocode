@@ -244,6 +244,29 @@ pub(super) async fn handle_bridge_connection(
 
     let op = request.get("op").and_then(Value::as_str).unwrap_or("call");
 
+    if op == "exec_check" {
+        let command = request.get("command").and_then(Value::as_str);
+        let cwd = request
+            .get("cwd")
+            .and_then(Value::as_str)
+            .map(std::path::Path::new);
+        let result = match (command, cwd) {
+            (Some(command), Some(cwd))
+                if cwd.is_absolute() && nanocode_process::SessionScope::current().is_some() =>
+            {
+                nanocode_process::pre_tool_hook::check(command, cwd).await
+            }
+            _ => Err("exec_check requires a scoped command and absolute cwd".to_owned()),
+        };
+        let reply = match result {
+            Ok(()) => json!({"ok": true}),
+            Err(error) => json!({"ok": false, "error": error}),
+        };
+        let _ = stream.write_all(format!("{reply}\n").as_bytes()).await;
+        let _ = stream.shutdown().await;
+        return None;
+    }
+
     if op == "list" {
         let reply = json!({
             "ok": true,

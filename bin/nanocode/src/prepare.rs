@@ -30,21 +30,7 @@ pub(super) fn prepare<'a>(
             }
             (None, None) => None,
         };
-        let mut passed_env = Vec::new();
-        for name in &args.pass_env {
-            if let Ok(value) = std::env::var(name) {
-                passed_env.push((name.clone(), value));
-            }
-        }
-        register_pass_env(args.pass_env.iter());
-        nanocode_process::set_command_environment(
-            passed_env
-                .iter()
-                .map(|(name, value)| (name.into(), value.into()))
-                .collect(),
-        );
-        let clients = clients.tool_environment(passed_env);
-        nanocode_process::set_pre_tool_hook(args.pre_tool_hook.clone());
+        let clients = clients.tool_environment(tool_environment(args)?);
         let gateway = host::gateway(&args.gateway)?;
         if args.cyber_access_program.is_some() && gateway.is_some() {
             return Err(
@@ -222,7 +208,18 @@ pub(super) fn prepare<'a>(
         if let Some(time_limit) = args.time_limit {
             nanocode_process::set_time_limit(std::time::Duration::from_secs(time_limit));
         }
-        let runner_configs = host::runner_configs(&args.remote)?;
+        let mut runner_configs = host::runner_configs(&args.remote)?;
+        let once = if args.remote.connect_once {
+            Some(
+                runner_configs
+                    .runners
+                    .pop()
+                    .ok_or("missing RPC runner")?
+                    .require_advertised_name(),
+            )
+        } else {
+            None
+        };
         let tab_notice = runner_configs.tab.as_deref().map(host::tab_notice);
         if let Some(message) = &tab_notice {
             notify(message)?;
@@ -236,6 +233,7 @@ pub(super) fn prepare<'a>(
                 (false, false) => host::Subagents::NativeModels,
                 (false, true) => host::Subagents::AllModels,
             },
+            replace: args.remote.replaces_workspace(),
             runners: runner_configs.runners,
             runner_servers: runner_configs.servers,
             gateway,
@@ -304,6 +302,18 @@ pub(super) fn prepare<'a>(
                 false => failures.join("; ").into(),
             });
         }
+        if let Some(runner) = once {
+            let connect = host.runtime.connect_runner(runner);
+            if let Some(ms) = args.remote.runner_connect_timeout_ms {
+                nanocode_platform::timeout(std::time::Duration::from_millis(ms), connect)
+                    .await
+                    .map_err(|error| {
+                        format!("runner connection timed out after {ms} ms: {error}")
+                    })??;
+            } else {
+                connect.await?;
+            }
+        }
         if headless {
             for server in host.runtime.runner_servers() {
                 notify(&host::listener_notice(&server))?;
@@ -320,4 +330,35 @@ pub(super) fn prepare<'a>(
             tab_notice,
         })
     })
+}
+
+pub(super) fn tool_environment(args: &SessionArgs) -> Result<Vec<(String, String)>> {
+    let mut passed = Vec::new();
+    for name in &args.pass_env {
+        if name.eq_ignore_ascii_case(RUNNER_TOKEN) {
+            return Err("cannot pass runner credentials to tools".into());
+        }
+        if let Ok(value) = std::env::var(name) {
+            passed.push((name.clone(), value));
+        }
+    }
+    register_pass_env(args.pass_env.iter());
+    nanocode_process::set_command_environment(
+        passed
+            .iter()
+            .map(|(name, value)| (name.into(), value.into()))
+            .collect(),
+    );
+    nanocode_process::set_pre_tool_hook(args.pre_tool_hook.clone());
+    Ok(passed)
+}
+
+pub(super) fn session_settings(settings: nanocode_home::SessionSettings) -> Result<()> {
+    if let Some(lease) = &settings.python_lease
+        && !Path::new(lease).is_absolute()
+    {
+        return Err("python_lease must be an absolute path".into());
+    }
+    nanocode_home::set_session_settings(settings);
+    Ok(())
 }

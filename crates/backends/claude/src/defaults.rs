@@ -76,15 +76,69 @@ pub fn hand_tools_with(directory: PathBuf, files: HandFiles) -> Result<Tools> {
             directory.display()
         ))
     })?;
-    crate::claude_files::selection(
+    let tools = crate::claude_files::selection(
         &Arc::new(files),
         directory.clone(),
-        Arc::new(nanocode_sync::Atom::new(directory)),
+        Arc::new(nanocode_sync::Atom::new(directory.clone())),
         None,
         Arc::new(crate::claude_bash::Jobs::default()),
         Arc::new(nanocode_process::NativeForeground),
     )
-    .map_err(|error| NanocodeError::InvalidRequest(error.to_string()))
+    .map_err(|error| NanocodeError::InvalidRequest(error.to_string()))?;
+    let mut builder = tools.into_builder();
+    let settings = nanocode_home::session_settings();
+    for (name, command) in [
+        ("WebFetch", &settings.web_fetch_command),
+        ("WebSearch", &settings.web_search_command),
+    ] {
+        if let Some(argv) = command.as_ref().filter(|argv| !argv.is_empty()) {
+            let upstream = nanocode_backend_claude_tools::upstream::tool(name);
+            builder = builder.tool(nanocode_tool_host::FunctionTool::new(
+                name,
+                upstream.description.to_string(),
+                upstream.input_schema(),
+                Arc::new(CommandWeb {
+                    directory: directory.clone(),
+                    argv: argv.clone(),
+                }),
+            ));
+        }
+    }
+    builder
+        .build()
+        .map_err(|error| NanocodeError::InvalidRequest(error.to_string()))
+}
+
+struct CommandWeb {
+    directory: PathBuf,
+    argv: Vec<String>,
+}
+
+impl nanocode_tool_host::FunctionHandler for CommandWeb {
+    fn call<'a>(
+        &'a self,
+        name: &'a str,
+        input: serde_json::Value,
+        _: nanocode_tool_host::ToolContext<'a>,
+    ) -> nanocode_tool_host::embedded::HostFuture<'a, std::result::Result<serde_json::Value, String>>
+    {
+        Box::pin(async move {
+            let supported: &[&str] = match name {
+                "WebSearch" => &["query"],
+                "WebFetch" => &["url", "prompt"],
+                _ => return Err(format!("unsupported Hand web tool {name}")),
+            };
+            if let Some(key) = input
+                .as_object()
+                .and_then(|args| args.keys().find(|key| !supported.contains(&key.as_str())))
+            {
+                return Err(format!("unsupported {name} option: {key}"));
+            }
+            crate::agent::command_web(&self.directory, &self.argv, name, &input)
+                .await
+                .map(serde_json::Value::String)
+        })
+    }
 }
 
 pub fn install_default_tools_with_runner_pool(

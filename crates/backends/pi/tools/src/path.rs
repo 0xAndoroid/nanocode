@@ -27,6 +27,13 @@ pub fn expand_path(file_path: &str) -> String {
 fn home_dir() -> Option<String> {
     #[cfg(not(target_family = "wasm"))]
     {
+        if let Some(scope) = nanocode_process::SessionScope::current() {
+            return scope
+                .var_os("HOME")
+                .or_else(|| scope.var_os("USERPROFILE"))
+                .and_then(|path| path.into_string().ok())
+                .filter(|path| !path.is_empty());
+        }
         std::env::var("HOME")
             .ok()
             .filter(|value| !value.is_empty())

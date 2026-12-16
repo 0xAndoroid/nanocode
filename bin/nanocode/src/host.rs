@@ -40,6 +40,7 @@ enum Served {
 #[derive(Clone, Default)]
 pub struct ModelClients {
     pub(crate) antigravity: Option<AntigravityHarness>,
+    pub(crate) pi: Option<nanocode::pi::PiHarness>,
     openai: Option<std::sync::Arc<dyn Fn() -> nanocode::codex::OpenAiBuilder + Send + Sync>>,
     claude: Option<std::sync::Arc<dyn Fn() -> ClaudeClient + Send + Sync>>,
     warm_up: Option<std::sync::Arc<dyn Fn() -> WarmUp + Send + Sync>>,
@@ -751,6 +752,7 @@ pub struct HostConfig {
     pub store: Option<SessionStore>,
     pub gates: Option<nanocode_agent_host::GateLogs>,
     pub subagents: Subagents,
+    pub replace: bool,
     pub runners: Vec<Runner>,
     pub runner_servers: Vec<RunnerServerConfig>,
     pub gateway: Option<Gateway>,
@@ -997,6 +999,39 @@ pub struct Host {
     pub config: HostConfig,
     pub runtime: Nanocode,
     hand: std::sync::Arc<nanocode_sync::Atom<Option<nanocode::HandDescription>>>,
+}
+
+pub(crate) struct TurnSettings {
+    pub(crate) thinking: Thinking,
+    pub(crate) tier: ServiceTier,
+    pub(crate) auto_compact_token_limit: Option<u64>,
+}
+
+impl TurnSettings {
+    pub(crate) async fn prepare(
+        &mut self,
+        host: &Host,
+        agent: &Agent,
+        model: &ModelSelection,
+        durable_id: &str,
+        thinking: Option<Thinking>,
+    ) -> Result<()> {
+        let reopened = host
+            .runtime
+            .prepare_serial_turn_with_status(agent, durable_id)
+            .await?;
+        if reopened {
+            crate::app::apply_tier(agent, model, self.tier).await?;
+            if let Some(limit) = self.auto_compact_token_limit {
+                agent.set_auto_compact_token_limit(Some(limit)).await?;
+            }
+        }
+        if let Some(level) = thinking.or(reopened.then_some(self.thinking)) {
+            agent.set_thinking(level).await?;
+            self.thinking = level;
+        }
+        Ok(())
+    }
 }
 
 pub fn listener_notice(server: &nanocode::RunnerServer) -> String {
@@ -1339,10 +1374,15 @@ impl Host {
             builder = builder.claude(claude);
         }
         if !strict || family.as_str() == nanocode::pi::FAMILY {
-            let files = nanocode_home::project_instructions_cached(&config.workspace);
-            let mut pi = nanocode::pi::PiHarness::new()
-                .headless(config.headless)
-                .context_files(
+            let mut pi = config
+                .clients
+                .pi
+                .clone()
+                .unwrap_or_default()
+                .headless(config.headless);
+            if !config.replace {
+                let files = nanocode_home::project_instructions_cached(&config.workspace);
+                pi = pi.context_files(
                     files
                         .sources
                         .iter()
@@ -1352,14 +1392,17 @@ impl Host {
                         })
                         .collect(),
                 );
+            }
             if let Some(tokens) = config.max_output_tokens {
                 pi = pi.max_output_tokens(tokens);
             }
             if let Some(tokens) = config.context_window {
                 pi = pi.context_window_tokens(tokens);
             }
-            let process_env: Vec<(String, String)> = std::env::vars().collect();
-            pi = configure_pi_harness(pi, config.pi_endpoint.as_ref(), &process_env)?;
+            if config.clients.pi.is_none() {
+                let process_env: Vec<(String, String)> = std::env::vars().collect();
+                pi = configure_pi_harness(pi, config.pi_endpoint.as_ref(), &process_env)?;
+            }
             builder = builder.pi(pi);
         }
         if !strict || family.as_str() == FAMILY {
@@ -1393,7 +1436,9 @@ impl Host {
         if let Some(instructions) = &config.system_prompt {
             builder = builder.instructions(instructions.as_str());
         }
-        if !config.clients.mcp_servers.is_empty() {
+        if config.replace {
+            builder = builder.without_cua().runner_management(false);
+        } else if !config.clients.mcp_servers.is_empty() {
             let mcp = config
                 .clients
                 .mcp_servers
@@ -1443,11 +1488,16 @@ impl Host {
         })
     }
 
-    pub async fn replacement_hand(&self) {
-        if let Some((_, description)) = self.runtime.runner_pool().replacement_hand().await {
+    pub(crate) async fn replacement_hand(&self) -> Result<()> {
+        let pool = self.runtime.runner_pool();
+        if self.config.replace {
+            let hand = pool.code_mode_executors().require_replacement().await?;
+            self.hand.set(Some(hand));
+        } else if let Some((_, description)) = pool.replacement_hand().await {
             self.hand
                 .set(description.filter(|description| !description.tools_only));
         }
+        Ok(())
     }
 
     pub async fn start(
@@ -1457,7 +1507,7 @@ impl Host {
         route: Route,
     ) -> Result<(Agent, AgentEvents)> {
         self.window_listed(model).await?;
-        self.replacement_hand().await;
+        self.replacement_hand().await?;
         let spawn = match route.provider() {
             Some(provider) => self.runtime.spawn().provider(provider),
             None => self.runtime.spawn(),
@@ -1490,7 +1540,7 @@ impl Host {
         route: Route,
     ) -> Result<(Agent, AgentEvents)> {
         self.window_listed(model).await?;
-        self.replacement_hand().await;
+        self.replacement_hand().await?;
         let spawn = match route.provider() {
             Some(provider) => self.runtime.spawn().provider(provider),
             None => self.runtime.spawn(),
@@ -1509,7 +1559,7 @@ impl Host {
         stored: nanocode::durability::StoredSession,
     ) -> Result<(Agent, AgentEvents)> {
         self.window_listed(&stored.summary.record.model).await?;
-        self.replacement_hand().await;
+        self.replacement_hand().await?;
         Ok(self.runtime.open_loaded_owned(store, stored).await?)
     }
 
@@ -1726,17 +1776,16 @@ pub fn runner_configs(args: &RemoteArgs) -> Result<RunnerConfigs> {
             tab: Some(format!("{HAND_PAGE}#url={HAND_RELAY}&token={token}")),
         });
     }
+    let token = args.runner_token.as_deref().or(crate::runner_token());
     match (&args.runner_connect, args.runner_host) {
         (Some(url), _) => {
-            let token = args
-                .runner_token
-                .as_ref()
-                .ok_or("--runner-connect requires --runner-token or NANOCODE_RUNNER_TOKEN")?;
+            let token =
+                token.ok_or("--runner-connect requires --runner-token or NANOCODE_RUNNER_TOKEN")?;
             let mut runner = Runner::connect(url).token(token);
             if let Some(name) = &args.runner_name {
                 runner = runner.name(name);
             }
-            runner = match args.runner_mode {
+            runner = match args.runner_mode.unwrap_or_default() {
                 RunnerModeArg::Alongside => runner.alongside(),
                 RunnerModeArg::Replace => runner.replace(),
             };
@@ -1753,10 +1802,10 @@ pub fn runner_configs(args: &RemoteArgs) -> Result<RunnerConfigs> {
         }
         (None, Some(address)) => {
             let mut server = RunnerServerConfig::listen(address.to_string());
-            if let Some(token) = &args.runner_token {
+            if let Some(token) = token {
                 server = server.token(token);
             }
-            server = match args.runner_mode {
+            server = match args.runner_mode.unwrap_or_default() {
                 RunnerModeArg::Alongside => server.alongside(),
                 RunnerModeArg::Replace => server.replace(),
             };
@@ -1768,7 +1817,7 @@ pub fn runner_configs(args: &RemoteArgs) -> Result<RunnerConfigs> {
             }
             servers.push(server);
         }
-        (None, None) if matches!(args.runner_mode, RunnerModeArg::Replace) => {
+        (None, None) if args.runner_mode == Some(RunnerModeArg::Replace) => {
             return Err("replace mode requires --runner-connect or --runner-host".into());
         }
         (None, None) => {}

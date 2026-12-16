@@ -63,6 +63,8 @@ pub use lanes::{Bounds, Lanes, together};
 pub use map::AtomMap;
 #[cfg(not(target_family = "wasm"))]
 pub use map::{Kept, Throttle};
+#[cfg(not(target_family = "wasm"))]
+pub use nanocode_executor::TaskContext;
 pub use nanocode_sys::AtomicWaker;
 pub use notify::{Notified, Notify};
 pub use once_cell::{OnceCell, SetError};

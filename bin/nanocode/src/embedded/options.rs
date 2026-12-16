@@ -1,0 +1,379 @@
+use std::{
+    collections::HashMap,
+    ffi::OsString,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
+
+use nanocode::{
+    ModelSelection, ModelTransport, ServiceTier, Thinking,
+    durability::SessionStore,
+    pi::{PiHarness, ProviderKind},
+};
+use nanocode_agent_host::GateLogs;
+
+use super::{CommandPolicy, SessionScope, SessionSettings};
+use crate::{
+    auth_mode,
+    cli::{AuthModeArg, CacheTtlArg, CyberAccessProgramArg, GoogleArgs, HarnessArg},
+    host::{self, HostConfig, ModelClients, PiEndpointConfig, Result, Subagents},
+};
+
+pub struct Hand {
+    pub endpoint: String,
+    pub name: String,
+    pub token: String,
+    pub connect_timeout: Duration,
+    pub call_timeout: Duration,
+}
+
+#[derive(Default)]
+pub struct OpenOptions {
+    pub home: PathBuf,
+    pub cwd: String,
+    pub harness: String,
+    pub model: String,
+    pub thinking: Option<String>,
+    pub tier: Option<String>,
+    pub cyber_access_program: Option<String>,
+    pub cache_ttl: Option<String>,
+    pub provider: Option<String>,
+    pub base_url: Option<String>,
+    pub auth_mode: Option<String>,
+    pub account: Option<String>,
+    pub resume_session_id: Option<String>,
+    pub instructions: Option<String>,
+    pub instructions_file: Option<String>,
+    pub context_window: Option<u64>,
+    pub auto_compact_token_limit: Option<u64>,
+    pub settings: SessionSettings,
+    pub finish_check: Option<bool>,
+    pub env: HashMap<String, String>,
+    pub environment: Vec<(OsString, OsString)>,
+    pub pass_env: Vec<(OsString, OsString)>,
+    pub pyrepl: Option<PathBuf>,
+    pub policy: Option<CommandPolicy>,
+    pub hand: Option<Hand>,
+}
+
+pub(super) struct Plan {
+    pub(super) config: HostConfig,
+    pub(super) model: ModelSelection,
+    pub(super) launch: Launch,
+}
+
+pub(super) struct Launch {
+    pub(super) resume: Option<String>,
+    pub(super) thinking: Thinking,
+    pub(super) tier: ServiceTier,
+    pub(super) auto_compact_token_limit: Option<u64>,
+    pub(super) hand: Option<(Hand, PathBuf)>,
+}
+
+impl OpenOptions {
+    pub(super) fn take_scope(&mut self) -> Result<Arc<SessionScope>> {
+        if !self.home.is_absolute() || !Path::new(&self.cwd).is_absolute() {
+            return Err("session home and cwd must be absolute paths".into());
+        }
+        if self.pyrepl.as_ref().is_some_and(|path| !path.is_absolute())
+            || self
+                .settings
+                .python_lease
+                .as_deref()
+                .is_some_and(|path| !Path::new(path).is_absolute())
+        {
+            return Err("Python worker and lease paths must be absolute".into());
+        }
+        if let Some(hand) = &self.hand {
+            if hand.name.trim().is_empty()
+                || hand.token.trim().is_empty()
+                || hand.endpoint.trim().is_empty()
+            {
+                return Err("a replacement hand requires a name, endpoint and token".into());
+            }
+            if self.pyrepl.is_some()
+                || self.policy.is_some()
+                || !self.environment.is_empty()
+                || !self.pass_env.is_empty()
+                || self.settings.python_lease.is_some()
+            {
+                return Err("configure tool execution on the replacement hand".into());
+            }
+            self.settings.load_project_instructions = Some(false);
+            self.settings.load_user_settings = Some(false);
+        } else {
+            if !self.environment.iter().any(|(key, _)| key == "SHELL") {
+                self.environment.push((
+                    "SHELL".into(),
+                    nanocode_home::shell::default_shell_path().into(),
+                ));
+            }
+            self.check_environment()?;
+        }
+        Ok(Arc::new(SessionScope {
+            settings: Arc::new(std::mem::take(&mut self.settings)),
+            nanocode_home: self.home.clone(),
+            environment: std::mem::take(&mut self.environment),
+            pass_env: std::mem::take(&mut self.pass_env),
+            pyrepl_bin: self.pyrepl.take(),
+            pre_tool_hook: self.policy.take(),
+        }))
+    }
+
+    fn check_environment(&self) -> Result<()> {
+        let home = self.environment.iter().rev().find(|(key, _)| key == "HOME");
+        if !home.is_some_and(|(_, value)| Path::new(value).is_absolute()) {
+            return Err("local tools require an absolute HOME".into());
+        }
+        if self.pass_env.iter().any(|(key, _)| {
+            ["HOME", "NANOCODE_HOME", "PATH", "SHELL"]
+                .iter()
+                .any(|name| key.eq_ignore_ascii_case(name))
+        }) {
+            return Err("pass_env cannot override the home or shell environment".into());
+        }
+        for (name, value) in self.environment.iter().chain(&self.pass_env) {
+            if [
+                "NANOCODE_RUNNER_TOKEN",
+                "OPENAI_API_KEY",
+                "ANTHROPIC_API_KEY",
+                "GEMINI_API_KEY",
+                "GOOGLE_API_KEY",
+                "OPENROUTER_API_KEY",
+            ]
+            .iter()
+            .any(|key| name.eq_ignore_ascii_case(key))
+                || nanocode_home::SessionEnvironment::controls(name)
+                || self.env.iter().any(|(key, credential)| {
+                    name.eq_ignore_ascii_case(key)
+                        || (!credential.is_empty() && value == credential.as_str())
+                })
+            {
+                return Err(
+                    "reserved session and provider variables cannot be passed to tools".into(),
+                );
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn selection(&self) -> Result<ModelSelection> {
+        let harness = HarnessArg::named(&self.harness).ok_or("unknown session harness")?;
+        let model = self.model.trim();
+        if model.is_empty() {
+            return Err("a session requires a non-empty model".into());
+        }
+        let selected = match harness {
+            HarnessArg::Pi => PiHarness::selection(model),
+            HarnessArg::Antigravity => nanocode::antigravity::AntigravityHarness::selection(model),
+            HarnessArg::Claude | HarnessArg::Codex => host::parse_model(model)?,
+        };
+        if selected.family() != crate::family(harness) {
+            return Err(format!(
+                "model {model} does not belong to the {} harness",
+                self.harness
+            )
+            .into());
+        }
+        Ok(selected)
+    }
+
+    pub(super) fn prepare(
+        self,
+        model: ModelSelection,
+        store: SessionStore,
+        gates: GateLogs,
+    ) -> Result<Plan> {
+        let thinking = self
+            .thinking
+            .as_deref()
+            .map(host::parse_thinking)
+            .transpose()?
+            .unwrap_or_else(|| model.default_thinking());
+        let tier = self
+            .tier
+            .as_deref()
+            .map(host::parse_tier)
+            .transpose()?
+            .unwrap_or(ServiceTier::Standard);
+        let capabilities = model.capabilities(ModelTransport::Native);
+        capabilities.check_thinking(thinking)?;
+        capabilities.check_service_tier(tier)?;
+        let workspace = match &self.hand {
+            Some(_) => self.home.clone(),
+            None => {
+                let shell = nanocode_home::shell::chosen()
+                    .ok_or("local tools require an absolute SHELL")?;
+                let file = std::fs::metadata(shell.path())?;
+                if !file.is_file() {
+                    return Err("local SHELL must be a file".into());
+                }
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    if file.permissions().mode() & 0o111 == 0 {
+                        return Err("local SHELL must be executable".into());
+                    }
+                }
+                std::fs::canonicalize(&self.cwd)?
+            }
+        };
+        if !workspace.is_dir() {
+            return Err("session workspace must be a directory".into());
+        }
+        let config = self.config(&model, workspace, store, gates)?;
+        Ok(Plan {
+            config,
+            model,
+            launch: Launch {
+                resume: self.resume_session_id,
+                thinking,
+                tier,
+                auto_compact_token_limit: self.auto_compact_token_limit,
+                hand: self.hand.map(|hand| (hand, self.cwd.into())),
+            },
+        })
+    }
+
+    fn instructions(&self) -> Result<Option<String>> {
+        match (&self.instructions, &self.instructions_file) {
+            (Some(_), Some(_)) => Err("choose instructions or instructions_file, not both".into()),
+            (None, Some(_)) if self.hand.is_some() => {
+                Err("supply the hand's instructions as text".into())
+            }
+            (None, Some(path)) if !Path::new(path).is_absolute() => {
+                Err("instructions_file must be absolute".into())
+            }
+            (None, Some(path)) => Ok(Some(std::fs::read_to_string(path)?)),
+            (None, None) if nanocode_home::session_settings().exact_instructions => {
+                Ok(Some(String::new()))
+            }
+            (text, None) => Ok(text.clone()),
+        }
+    }
+
+    fn config(
+        &self,
+        model: &ModelSelection,
+        workspace: PathBuf,
+        store: SessionStore,
+        gates: GateLogs,
+    ) -> Result<HostConfig> {
+        let settings = nanocode_home::session_settings();
+        let system_prompt = self.instructions()?;
+        let cache_ttl = self
+            .cache_ttl
+            .as_deref()
+            .map(CacheTtlArg::parse)
+            .transpose()?
+            .or_else(|| {
+                (model.family() == nanocode::HarnessFamily::Claude).then_some(CacheTtlArg::OneHour)
+            });
+        let auth_mode = match self.auth_mode.as_deref() {
+            Some("api-key" | "api_key") => AuthModeArg::ApiKey,
+            Some("plan") => AuthModeArg::Plan,
+            _ => return Err("select plan or api-key authentication".into()),
+        };
+        let google = GoogleArgs::default();
+        let (clients, google_override) = self.clients(auth_mode, model, &google)?;
+        Ok(HostConfig {
+            workspace,
+            store: Some(store),
+            gates: Some(gates),
+            subagents: if settings.no_subagents == Some(true) {
+                Subagents::Off
+            } else {
+                Subagents::NativeModels
+            },
+            replace: self.hand.is_some(),
+            runners: Vec::new(),
+            runner_servers: Vec::new(),
+            gateway: None,
+            google,
+            google_override,
+            auth_mode,
+            system_prompt,
+            clients,
+            headless: true,
+            cyber_access_program: self
+                .cyber_access_program
+                .as_deref()
+                .map(CyberAccessProgramArg::parse)
+                .transpose()?
+                .map(Into::into),
+            cache_ttl: cache_ttl.map(Into::into),
+            pi_endpoint: None,
+            context_window: self.context_window,
+            max_output_tokens: None,
+            compact_instructions: false,
+            codex_direct: false,
+            direct_tools: Vec::new(),
+            codesign: true,
+            skip_finish_check: !self.finish_check.unwrap_or(false),
+            no_reasoning_replay: false,
+            tool_output_token_limit: None,
+            lean_tool_arguments: false,
+            working_state: None,
+            hedge: nanocode::hedge::HedgePolicy::DEFAULT,
+        })
+    }
+
+    fn clients(
+        &self,
+        mode: AuthModeArg,
+        model: &ModelSelection,
+        google: &GoogleArgs,
+    ) -> Result<(ModelClients, Option<nanocode::antigravity::GoogleConfig>)> {
+        let pi = model.family().as_str() == nanocode::pi::FAMILY;
+        if self.base_url.is_some() && (!pi || mode == AuthModeArg::Plan) {
+            return Err(
+                "a custom base URL requires the Pi harness and API key authentication".into(),
+            );
+        }
+        let mut env: Vec<_> = self
+            .env
+            .iter()
+            .map(|(name, value)| (name.clone(), value.clone()))
+            .collect();
+        env.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        let resolved = auth_mode::validate_and_resolve(
+            mode,
+            model,
+            true,
+            self.account.as_deref(),
+            google,
+            &self.home,
+            &env,
+        )?;
+        let mut clients = ModelClients::default();
+        if pi {
+            let provider = match &self.provider {
+                Some(name) if name.trim().is_empty() => return Err("empty Pi provider".into()),
+                None if self.base_url.is_none() => Some(
+                    match ProviderKind::for_model(model.as_str()) {
+                        ProviderKind::Anthropic => "anthropic",
+                        ProviderKind::OpenAi => "openai",
+                        ProviderKind::Google => "google",
+                    }
+                    .to_owned(),
+                ),
+                name => name.clone(),
+            };
+            let endpoint = PiEndpointConfig {
+                provider,
+                base_url: self.base_url.clone(),
+            };
+            clients.pi = Some(
+                host::configure_pi_harness(PiHarness::new(), Some(&endpoint), &env)?
+                    .require_explicit_api_key()?,
+            );
+        } else if model.family().as_str() == nanocode::antigravity::FAMILY {
+            clients.antigravity = Some(
+                nanocode::antigravity::AntigravityHarness::new()
+                    .app_data(self.home.join("antigravity")),
+            );
+        }
+        auth_mode::apply(resolved, &self.home, clients)
+    }
+}
