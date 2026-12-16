@@ -442,7 +442,10 @@ fn checkpoint_passive(connection: &Connection) -> Result<(i64, i64, i64), StoreE
 }
 
 fn sync_data(path: &Path) -> Result<(), StoreError> {
-    File::open(path)
+    File::options()
+        .read(true)
+        .write(cfg!(windows))
+        .open(path)
         .and_then(|file| file.sync_data())
         .map_err(io)
 }
@@ -472,7 +475,10 @@ fn passive_checkpoint(
 }
 
 fn sync_header(path: &Path) -> Result<(), StoreError> {
-    File::open(path)
+    File::options()
+        .read(true)
+        .write(cfg!(windows))
+        .open(path)
         .and_then(|file| file.sync_all())
         .map_err(io)
 }
