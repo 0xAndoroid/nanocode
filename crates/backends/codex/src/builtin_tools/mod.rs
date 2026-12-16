@@ -20,6 +20,7 @@ pub mod jobs;
 pub use host::{host_file_tools, host_tools};
 mod plan;
 mod shell;
+mod up_next;
 mod view_image;
 #[cfg(not(target_family = "wasm"))]
 pub mod workspace_runtime;
@@ -69,10 +70,11 @@ pub fn tool_runtime(
         .with_exec_yield(CODE_MODE_EXEC_YIELD)
         .with_output_budget(CODE_MODE_OUTPUT_TOKENS);
     let tools = tools.with_full_exec_description();
+    let up_next = up_next::offered(config.model);
     if tools.has_code_mode_host() {
         return nanocode_tool_host::runtime::ToolRuntime::new_with_tools(
             workspace,
-            Vec::new(),
+            up_next::handlers(up_next),
             &tools,
         );
     }
@@ -125,12 +127,16 @@ pub fn tool_runtime(
         if tools.workspace_enabled() {
             handlers.push(std::sync::Arc::new(plan::UpdatePlanTool::new()));
         }
+        handlers.extend(up_next::handlers(up_next));
         nanocode_tool_host::runtime::ToolRuntime::new_with_tools(workspace, handlers, &tools)
     }
     #[cfg(target_family = "wasm")]
     {
-        let _ = config;
-        nanocode_tool_host::runtime::ToolRuntime::new_with_tools(workspace, Vec::new(), &tools)
+        nanocode_tool_host::runtime::ToolRuntime::new_with_tools(
+            workspace,
+            up_next::handlers(up_next),
+            &tools,
+        )
     }
 }
 
