@@ -162,3 +162,96 @@ pub fn build_session_args(
     args.gateway.no_tempo_tools = true;
     Ok((args, auth_mode))
 }
+
+pub(super) fn runner(root: &RemoteArgs, params: &Value) -> Result<RemoteArgs> {
+    use crate::cli::RunnerModeArg;
+    let mut args = root.clone();
+    if args.runner_host.is_some() || args.runner_workspace.is_some() || args.tab {
+        return Err("RPC supports only a connected replacement hand".into());
+    }
+    if args.runner_token.is_some() {
+        return Err("RPC runner credentials require NANOCODE_RUNNER_TOKEN".into());
+    }
+    for (key, value) in params.as_object().into_iter().flatten() {
+        match key.as_str() {
+            "runner_connect" => {
+                args.runner_connect = constrained(
+                    key,
+                    args.runner_connect,
+                    Some(value.as_str().ok_or("invalid runner_connect")?.to_owned()),
+                )?
+            }
+            "runner_name" => {
+                args.runner_name = constrained(
+                    key,
+                    args.runner_name,
+                    Some(value.as_str().ok_or("invalid runner_name")?.to_owned()),
+                )?
+            }
+            "runner_mode" if value == "replace" => {
+                args.runner_mode = constrained(key, args.runner_mode, Some(RunnerModeArg::Replace))?
+            }
+            "runner_call_timeout_ms" => {
+                args.runner_call_timeout_ms = constrained(
+                    key,
+                    args.runner_call_timeout_ms,
+                    Some(value.as_u64().ok_or("invalid runner_call_timeout_ms")?),
+                )?
+            }
+            "runner_connect_timeout_ms" => {
+                args.runner_connect_timeout_ms = constrained(
+                    key,
+                    args.runner_connect_timeout_ms,
+                    Some(value.as_u64().ok_or("invalid runner_connect_timeout_ms")?),
+                )?
+            }
+            "tab" => return Err("RPC does not support tab".into()),
+            field if field.starts_with("runner") => {
+                return Err("unsupported RPC runner setting".into());
+            }
+            _ => {}
+        }
+    }
+    let Some(endpoint) = &args.runner_connect else {
+        if args.runner_mode.is_some()
+            || args.runner_name.is_some()
+            || args.runner_call_timeout_ms.is_some()
+            || args.runner_connect_timeout_ms.is_some()
+            || crate::runner_token().is_some()
+        {
+            return Err("RPC runner settings require runner_connect".into());
+        }
+        return Ok(args);
+    };
+    if args.runner_mode != Some(RunnerModeArg::Replace) {
+        return Err("RPC requires runner_mode replace".into());
+    }
+    if args.runner_connect_timeout_ms == Some(0) || args.runner_call_timeout_ms == Some(0) {
+        return Err("runner timeouts must be positive".into());
+    }
+    let address = endpoint.strip_prefix("ws://").and_then(|host| {
+        host.strip_suffix('/')
+            .unwrap_or(host)
+            .parse::<std::net::SocketAddr>()
+            .ok()
+    });
+    if !address.is_some_and(|address| address.ip().is_loopback() && address.port() != 0) {
+        return Err("RPC runner_connect requires a loopback ws:// address and port".into());
+    }
+    args.connect_once = true;
+    Ok(args)
+}
+
+pub(super) fn connected_hand(host: &Host, expected: Option<&str>) -> Result<String> {
+    let executors = host.runtime.runner_pool().code_mode_executors();
+    let name = executors
+        .default_executor()
+        .ok_or("no replacement hand connected")?;
+    if expected.is_some_and(|expected| expected != name.as_ref()) {
+        return Err("connected hand does not match runner_name".into());
+    }
+    if !executors.connected(&name)?.runs_cells() {
+        return Err("RPC replacement hand must run Code Mode".into());
+    }
+    Ok(name.to_string())
+}

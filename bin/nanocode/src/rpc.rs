@@ -13,7 +13,10 @@ use serde_json::{Value, json};
 
 use crate::{
     app,
-    cli::{AuthModeArg, CacheTtlArg, CyberAccessProgramArg, HarnessArg, RpcArgs, SessionArgs},
+    cli::{
+        AuthModeArg, CacheTtlArg, CyberAccessProgramArg, HarnessArg, RemoteArgs, RpcArgs,
+        SessionArgs,
+    },
     host::{Host, ModelClients, Result, Route},
     injected_auth::{InjectedAuth, InjectedAuthState},
     prepare,
@@ -119,6 +122,7 @@ struct ActiveTurn {
 }
 
 struct OpenSession {
+    runner: Option<String>,
     injected_auth: Option<InjectedAuth>,
     host: Host,
     agent: Agent,
@@ -248,6 +252,7 @@ impl Signals {
 
 pub fn rpc(
     args: RpcArgs,
+    remote: RemoteArgs,
     clients: ModelClients,
     telemetry: Option<nanocode_observability::ObservabilityBuilder>,
 ) -> nanocode_sync::future::BoxFuture<'static, Result<ExitCode>> {
@@ -301,6 +306,7 @@ pub fn rpc(
         let outbound = Outbound::new(out_tx.clone());
         let outcome = run_loop(
             args,
+            remote,
             clients,
             in_rx,
             outbound,
@@ -325,11 +331,21 @@ pub async fn run_io(
     out_tx: mpsc::UnboundedSender<String>,
 ) -> Result<()> {
     let outbound = Outbound::new(out_tx);
-    run_loop(args, clients, lines_rx, outbound, None, None).await
+    run_loop(
+        args,
+        RemoteArgs::default(),
+        clients,
+        lines_rx,
+        outbound,
+        None,
+        None,
+    )
+    .await
 }
 
 async fn run_loop(
     args: RpcArgs,
+    remote: RemoteArgs,
     base_clients: ModelClients,
     mut lines_rx: mpsc::UnboundedReceiver<String>,
     outbound: Outbound,
@@ -415,6 +431,13 @@ async fn run_loop(
                     );
                     continue;
                 }
+                let selection = match session::runner(&remote, &request.params) {
+                    Ok(selection) => selection,
+                    Err(error) => {
+                        outbound.err(&request.id, error.to_string());
+                        continue;
+                    }
+                };
                 let params: SessionOpenParams = match serde_json::from_value(request.params) {
                     Ok(params) => params,
                     Err(error) => {
@@ -422,7 +445,14 @@ async fn run_loop(
                         continue;
                     }
                 };
-                match handle_session_open(&args, &base_clients, params, &mut start_telemetry).await
+                match handle_session_open(
+                    &args,
+                    selection,
+                    &base_clients,
+                    params,
+                    &mut start_telemetry,
+                )
+                .await
                 {
                     Ok(open) => {
                         let session_id = open.agent.session_id().to_owned();
@@ -432,7 +462,12 @@ async fn run_loop(
                             "session.started",
                             json!({ "session_id": session_id }),
                         );
-                        outbound.ok(&request.id, json!({ "session_id": session_id }));
+                        let mut result = json!({ "session_id": session_id });
+                        if let Some(name) = &open.runner {
+                            result["runner_mode"] = json!("replace");
+                            result["runner_name"] = json!(name);
+                        }
+                        outbound.ok(&request.id, result);
                         session = Some(open);
                     }
                     Err(error) if error.is::<SessionNotFound>() => outbound.error(
@@ -660,11 +695,13 @@ async fn run_loop(
                 };
                 if let Some(open) = session.take() {
                     let id = open.agent.session_id().to_owned();
+                    let local = open.runner.is_none();
                     if let Err(error) = shutdown_session(open).await {
                         outbound.err(&request.id, error.to_string());
                         return Err(error);
                     }
-                    if close.retire_pyrepl
+                    if local
+                        && close.retire_pyrepl
                         && let Err(error) = nanocode::code_mode::pyrepl::retire_lease(&id)
                     {
                         outbound.err(&request.id, error);
@@ -699,22 +736,20 @@ impl std::error::Error for SessionNotFound {}
 
 async fn handle_session_open(
     rpc_args: &RpcArgs,
+    mut remote: RemoteArgs,
     base_clients: &ModelClients,
     params: SessionOpenParams,
     start_telemetry: &mut (dyn FnMut(&std::path::Path) -> Result<()> + Send),
 ) -> Result<OpenSession> {
     crate::register_pass_env(rpc_args.pass_env.iter().chain(&params.pass_env));
-    let (session_args, auth_mode) = build_session_args(rpc_args, &params)?;
-    if let Some(lease) = &params.settings.python_lease
-        && !std::path::Path::new(lease).is_absolute()
-    {
-        return Err("python_lease must be an absolute path".into());
-    }
+    let (mut session_args, auth_mode) = build_session_args(rpc_args, &params)?;
+    let expected_name = remote.runner_name.take();
+    session_args.remote = remote;
     let mut settings = params.settings;
     if rpc_args.no_subagents {
         settings.no_subagents = Some(true);
     }
-    nanocode_home::set_session_settings(settings);
+    prepare::session_settings(settings)?;
     let home = crate::host::home_dir(session_args.home.as_deref())?;
     if let Some(id) = &session_args.resume {
         let home = home.clone();
@@ -727,7 +762,9 @@ async fn handle_session_open(
             return Err(SessionNotFound(id.clone()).into());
         }
     }
-    let clients = if nanocode_home::session_settings().load_user_settings == Some(false) {
+    let clients = if session_args.remote.connect_once
+        || nanocode_home::session_settings().load_user_settings == Some(false)
+    {
         base_clients.clone()
     } else {
         crate::mcp_config::apply(base_clients.clone(), &home)?
@@ -766,6 +803,11 @@ async fn handle_session_open(
     nanocode_platform::spawn_task(async move { while runner_events.recv().await.is_some() {} });
 
     let host = prepared.host;
+    let runner = if session_args.remote.connect_once {
+        Some(session::connected_hand(&host, expected_name.as_deref())?)
+    } else {
+        None
+    };
     let resume_id = session_args.resume.clone();
     let (agent, events) = match resume_id {
         Some(id) if host.config.gates.is_some() => {
@@ -798,7 +840,11 @@ async fn handle_session_open(
     if let Some(limit) = params.auto_compact_token_limit {
         agent.set_auto_compact_token_limit(Some(limit)).await?;
     }
+    if let Some(name) = &runner {
+        session::connected_hand(&host, Some(name))?;
+    }
     Ok(OpenSession {
+        runner,
         injected_auth,
         host,
         agent,

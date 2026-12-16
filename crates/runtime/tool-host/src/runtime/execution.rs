@@ -659,6 +659,7 @@ struct NativeToolRuntime {
     default_shell_name: Arc<str>,
     working_directory: Arc<str>,
     executors: Option<CodeModeExecutors>,
+    replacement: Option<Arc<str>>,
     sessions: Arc<Atom<HashSet<Arc<str>>>>,
     text_pins: Option<Arc<dyn crate::TextPins>>,
     layout: crate::code_mode_description::ExecLayout,
@@ -733,6 +734,7 @@ impl NativeToolRuntime {
             default_shell_name,
             working_directory,
             executors: None,
+            replacement: None,
             sessions: Arc::default(),
             text_pins: None,
             layout: crate::code_mode_description::ExecLayout::default(),
@@ -742,7 +744,14 @@ impl NativeToolRuntime {
     }
 
     fn with_tools(mut self, tools: &Tools) -> Self {
-        tools.start_providers();
+        self.replacement = tools
+            .runner_pool
+            .as_ref()
+            .and_then(crate::attachment::RunnerRouting::code_mode_executors)
+            .and_then(CodeModeExecutors::default_executor);
+        if self.replacement.is_none() {
+            tools.start_providers();
+        }
         self.text_pins.clone_from(&tools.text_pins);
         self.layout.clone_from(&tools.code_tools_layout);
         let registry = Arc::make_mut(&mut self.registry);
@@ -840,6 +849,12 @@ impl NativeToolRuntime {
             return Placement::Local;
         };
         self.track(session_id);
+        if let Some(name) = &self.replacement {
+            return Placement::Hand(HandRoute {
+                name: Arc::clone(name),
+                host: executors.get(name),
+            });
+        }
         executors.placement(session_id)
     }
 
@@ -848,6 +863,9 @@ impl NativeToolRuntime {
             return Placement::Local;
         };
         self.track(session_id);
+        if self.replacement.is_some() {
+            return self.placement(session_id);
+        }
         executors.ready_placement(session_id).await
     }
 
@@ -868,7 +886,7 @@ impl NativeToolRuntime {
                 return HandTools::default();
             }
         };
-        let callbacks = if host.supports_local_tools(session_id) {
+        let callbacks = if self.replacement.is_none() && host.supports_local_tools(session_id) {
             let names = definitions
                 .iter()
                 .map(|tool| tool.name().to_owned())
@@ -1172,7 +1190,10 @@ impl NativeToolRuntime {
             let input = input.as_ref();
             let session_id = context.session_id();
             self.track(session_id);
-            let places = executors.wait_route(session_id);
+            let places = match &self.replacement {
+                Some(name) => vec![Some(Arc::clone(name))],
+                None => executors.wait_route(session_id),
+            };
             let remaining = places.len();
             let mut failure = None;
             let mut missing = None;
@@ -1259,6 +1280,13 @@ impl NativeToolRuntime {
         Result<ToolOutput, crate::embedded::CodeModeHostError>,
     > {
         Box::pin(async move {
+            if let (Some(executors), Some(hand)) = (&self.executors, &self.replacement) {
+                self.track(context.session_id());
+                return Ok(match crate::embedded::runtime::hand_input(name, input) {
+                    Ok(input) => executors.call_on(hand, name, input, context).await,
+                    Err(output) => output,
+                });
+            }
             if self.registry.workspace_tool(name)
                 && let Placement::Hand(hand) = self.placement(context.session_id())
             {
@@ -1286,6 +1314,10 @@ impl NativeToolRuntime {
         input: Value,
         context: ToolContext<'call>,
     ) -> nanocode_sync::future::BoxFuture<'call, ToolOutput> {
+        if let (Some(executors), Some(hand)) = (&self.executors, &self.replacement) {
+            self.track(context.session_id());
+            return Box::pin(executors.call_on(hand, name, input, context));
+        }
         Box::pin(self.registry.execute_nested(name, input, context))
     }
 }
