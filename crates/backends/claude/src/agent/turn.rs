@@ -379,10 +379,26 @@ pub(super) fn summarize_locked<'a>(
         if messages.is_empty() {
             return Err(unsupported("Claude cannot compact empty history"));
         }
-        if !crate::sim::mutated(crate::sim::Mutation::CompactionUnrendered) {
+        let operation = cursor.operation.as_deref().unwrap_or_default();
+        if let Some(facts) = state.facts()
+            && facts.read(|fold| fold.template().is_none()).await?
+        {
             state
-                .render_round(cursor.operation.as_deref().unwrap_or_default(), &messages)
+                .sync_facts(
+                    operation,
+                    (&cursor.template, cursor.wire_profile.as_ref()),
+                    (
+                        context.container.as_deref(),
+                        context.previous_message_id.as_deref(),
+                    ),
+                    &messages,
+                    context,
+                )
                 .await?;
+            state.pin_facts().await?;
+        }
+        if !crate::sim::mutated(crate::sim::Mutation::CompactionUnrendered) {
+            state.render_round(operation, &messages).await?;
         }
         let trigger = match mode {
             CompactionMode::Manual => "manual",
