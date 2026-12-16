@@ -195,9 +195,13 @@ pub(crate) async fn git_status(workspace: String) -> Option<String> {
         return None;
     }
     nanocode_platform::spawn_blocking(move || {
+        let scope = nanocode_home::SessionScope::current();
         let start = |arguments: &[&str]| {
-            std::process::Command::new("git")
-                .args(["-c", "safe.directory=*"])
+            let mut git = std::process::Command::new("git");
+            if let Some(scope) = &scope {
+                git.env_clear().envs(scope.environment.iter().cloned());
+            }
+            git.args(["-c", "safe.directory=*"])
                 .args(arguments)
                 .current_dir(&workspace)
                 .stdin(std::process::Stdio::null())
@@ -270,7 +274,7 @@ fn upstream_host_lines() -> Vec<String> {
         "windows" => "win32",
         other => other,
     };
-    let shell = std::env::var_os("SHELL")
+    let shell = nanocode_home::var_os("SHELL")
         .map(std::path::PathBuf::from)
         .and_then(|shell| {
             shell
@@ -524,7 +528,7 @@ fn host_lines() -> Vec<String> {
         other => other,
     };
     let mut lines = vec![format!("Platform: {platform}")];
-    if let Some(shell) = std::env::var_os("SHELL")
+    if let Some(shell) = nanocode_home::var_os("SHELL")
         .map(std::path::PathBuf::from)
         .and_then(|shell| {
             shell

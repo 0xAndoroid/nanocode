@@ -68,6 +68,18 @@ impl ToolRuntime {
     }
 
     #[must_use]
+    pub fn has_replacement(&self) -> bool {
+        match &self.inner {
+            Runtime::Native(runtime) => runtime
+                .executors
+                .as_ref()
+                .and_then(CodeModeExecutors::required_executor)
+                .is_some(),
+            Runtime::Host(_) => false,
+        }
+    }
+
+    #[must_use]
     pub const fn web_search_enabled(&self) -> bool {
         self.web_search
     }
@@ -742,7 +754,14 @@ impl NativeToolRuntime {
     }
 
     fn with_tools(mut self, tools: &Tools) -> Self {
-        tools.start_providers();
+        if tools
+            .code_mode_executors
+            .as_ref()
+            .and_then(CodeModeExecutors::required_executor)
+            .is_none()
+        {
+            tools.start_providers();
+        }
         self.text_pins.clone_from(&tools.text_pins);
         self.layout.clone_from(&tools.code_tools_layout);
         let registry = Arc::make_mut(&mut self.registry);
@@ -873,7 +892,16 @@ impl NativeToolRuntime {
                 .iter()
                 .map(|tool| tool.name().to_owned())
                 .collect();
-            self.registry.callback_tools(&names)
+            let mut callbacks = self.registry.callback_tools(&names);
+            if self
+                .executors
+                .as_ref()
+                .and_then(CodeModeExecutors::required_executor)
+                .is_some()
+            {
+                callbacks.retain(|tool| tool.brain_owned());
+            }
+            callbacks
         } else {
             Vec::new()
         };
@@ -1259,6 +1287,18 @@ impl NativeToolRuntime {
         Result<ToolOutput, crate::embedded::CodeModeHostError>,
     > {
         Box::pin(async move {
+            if !self.registry.brain_owned(name)
+                && self
+                    .executors
+                    .as_ref()
+                    .and_then(CodeModeExecutors::required_executor)
+                    .is_some()
+            {
+                return Ok(match crate::embedded::runtime::hand_input(name, input) {
+                    Ok(input) => self.execute_nested_tool(name, input, context).await,
+                    Err(output) => output,
+                });
+            }
             if self.registry.workspace_tool(name)
                 && let Placement::Hand(hand) = self.placement(context.session_id())
             {
@@ -1286,6 +1326,21 @@ impl NativeToolRuntime {
         input: Value,
         context: ToolContext<'call>,
     ) -> nanocode_sync::future::BoxFuture<'call, ToolOutput> {
+        if !self.registry.brain_owned(name)
+            && let Some(executors) = &self.executors
+            && let Some(hand) = executors.required_executor()
+        {
+            self.track(context.session_id());
+            return Box::pin(async move {
+                match nanocode_code_mode::embedded::take_hand(false, false, input) {
+                    Ok((_, Some(target))) if target != hand.as_ref() => ToolOutput::error(format!(
+                        "only replacement hand `{hand}` is available; nothing was dispatched"
+                    )),
+                    Ok((input, _)) => executors.call_on(&hand, name, input, context).await,
+                    Err(output) => output,
+                }
+            });
+        }
         Box::pin(self.registry.execute_nested(name, input, context))
     }
 }

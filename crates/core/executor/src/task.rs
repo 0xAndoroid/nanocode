@@ -15,7 +15,7 @@ use std::{
 
 use nanocode_sys::{AtomicBox, AtomicPinBox, AtomicWaker, Exclusive};
 
-use crate::runtime::Shared;
+use crate::{context::Inherited, runtime::Shared};
 
 const IDLE: u8 = 0;
 const SCHEDULED: u8 = 1;
@@ -227,10 +227,19 @@ pub(crate) struct Task<F: Future> {
     finished: AtomicBool,
     id: Id,
     shared: Arc<Shared>,
+    context: Inherited,
     future: AtomicPinBox<F>,
     output: AtomicBox<Result<F::Output, JoinError>>,
     joiner: AtomicWaker,
     home: AtomicUsize,
+}
+
+impl<F: Future> Drop for Task<F> {
+    fn drop(&mut self) {
+        if let Some(future) = self.future.take() {
+            self.context.take().enter(|| drop(future));
+        }
+    }
 }
 
 impl<F> Task<F>
@@ -245,6 +254,7 @@ where
             finished: AtomicBool::new(false),
             id: Id::next(),
             shared,
+            context: Inherited::capture(),
             future: AtomicPinBox::new(future),
             output: AtomicBox::empty(),
             joiner: AtomicWaker::new(),
@@ -315,8 +325,9 @@ where
         let Some(mut future) = self.future.take() else {
             return;
         };
+        let scope = self.context.take();
         if self.aborted.load(Ordering::Acquire) || self.shared.is_shutdown() {
-            drop(future);
+            scope.enter(|| drop(future));
             self.complete(Err(JoinError::cancelled(self.id)));
             return;
         }
@@ -325,14 +336,17 @@ where
             let _current = Current::enter(Some(self.id));
             let _budget = crate::coop::Budget::enter();
             let mut context = Context::from_waker(&waker);
-            catch_unwind(AssertUnwindSafe(|| future.as_mut().poll(&mut context)))
+            catch_unwind(AssertUnwindSafe(|| {
+                scope.enter(|| future.as_mut().poll(&mut context))
+            }))
         };
         match polled {
             Ok(Poll::Ready(output)) => {
-                drop(future);
+                scope.enter(|| drop(future));
                 self.complete(Ok(output));
             }
             Ok(Poll::Pending) => {
+                self.context.store(scope);
                 self.future.store(Some(future));
                 if self
                     .state
@@ -344,7 +358,7 @@ where
                 }
             }
             Err(payload) => {
-                let _ = catch_unwind(AssertUnwindSafe(|| drop(future)));
+                let _ = catch_unwind(AssertUnwindSafe(|| scope.enter(|| drop(future))));
                 self.complete(Err(JoinError::panic(self.id, payload)));
             }
         }
@@ -358,7 +372,8 @@ where
         self.aborted.store(true, Ordering::Release);
         if let Some(future) = self.future.take() {
             let _current = Current::enter(Some(self.id));
-            let _ = catch_unwind(AssertUnwindSafe(|| drop(future)));
+            let scope = self.context.take();
+            let _ = catch_unwind(AssertUnwindSafe(|| scope.enter(|| drop(future))));
             self.complete(Err(JoinError::cancelled(self.id)));
         }
     }

@@ -166,7 +166,7 @@ nanocode-computer = { version = "1.0.0", path = "crates/integrations/computer" }
 nanocode-computer-repl = { version = "1.0.0", path = "crates/integrations/computer-repl" }
 nanocode-tools = { version = "1.0.0", path = "crates/core/tools" }
 nanocode-tool-contracts = { version = "1.0.0", path = "crates/core/tool-contracts" }
-rusqlite = { version = "0.38", features = ["bundled", "hooks", "limits"] }
+rusqlite = { version = "0.40.2", features = ["bundled", "hooks", "limits"] }
 nanocode-sqlite-vfs = { version = "1.0.0", path = "crates/integrations/store-sqlite/vfs" }
 nanocode-store-sqlite = { version = "1.0.0", path = "crates/integrations/store-sqlite" }
 memchr = "2.8.3"

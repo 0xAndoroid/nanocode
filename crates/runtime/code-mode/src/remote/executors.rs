@@ -177,10 +177,44 @@ struct State {
     executors: BTreeMap<Arc<str>, Arc<dyn CodeModeHost>>,
     selections: nanocode_sync::Map<Box<str>, SessionSelection>,
     default: Option<Arc<str>>,
+    required: Option<Arc<Replacement>>,
     fallback: Option<Arc<str>>,
     awaiting: bool,
     sessions: nanocode_sync::Map<Box<str>, Session>,
     authorizer: Option<Arc<dyn HandAuthorizer>>,
+}
+
+#[derive(PartialEq, Eq)]
+struct Replacement {
+    name: Arc<str>,
+    advertised: Option<Arc<str>>,
+    workspace: String,
+    platform: Option<String>,
+}
+
+impl Replacement {
+    fn new(
+        name: Arc<str>,
+        advertised: Option<&str>,
+        host: &dyn CodeModeHost,
+    ) -> Result<Self, CodeModeHostError> {
+        let hand = host
+            .describe()
+            .filter(|hand| !hand.tools_only && host.runs_cells())
+            .ok_or_else(|| CodeModeHostError::unsent("replacement hand must run Code Mode"))?;
+        let workspace = hand
+            .workspace
+            .filter(|path| !path.trim().is_empty())
+            .ok_or_else(|| {
+                CodeModeHostError::unsent("replacement hand must advertise its workspace")
+            })?;
+        Ok(Self {
+            name,
+            advertised: advertised.map(Arc::from),
+            workspace,
+            platform: hand.environment.and_then(|facts| facts.platform),
+        })
+    }
 }
 
 #[derive(Clone)]
@@ -218,10 +252,18 @@ struct Session {
 }
 
 impl State {
+    fn default_name(&self) -> Option<&Arc<str>> {
+        self.required
+            .as_ref()
+            .map(|binding| &binding.name)
+            .or(self.default.as_ref())
+    }
+
     fn idle(&self) -> bool {
         self.executors.is_empty()
             && self.selections.is_empty()
             && self.default.is_none()
+            && self.required.is_none()
             && self.fallback.is_none()
             && !self.awaiting
     }
@@ -249,6 +291,12 @@ impl State {
         &self,
         selection: Option<(&SessionSelection, ExecutorReason)>,
     ) -> (ExecutorSelection, ExecutorReason) {
+        if let Some(required) = &self.required {
+            return (
+                ExecutorSelection::Executor(Arc::clone(&required.name)),
+                ExecutorReason::Default,
+            );
+        }
         if let Some((selection, reason)) = selection {
             let selection = selection
                 .executor()
@@ -283,6 +331,7 @@ impl State {
 
     fn awaits_replacement(&self, has_session_selection: bool) -> bool {
         self.awaiting
+            && self.required.is_none()
             && !has_session_selection
             && self
                 .default
@@ -763,17 +812,51 @@ impl CodeModeExecutors {
         name: impl Into<Arc<str>>,
         host: Arc<dyn CodeModeHost>,
     ) -> Option<Arc<dyn CodeModeHost>> {
-        let name = name.into();
-        host.route_hands(&name, self.calls());
-        let previous = self.state.update(|state| {
-            let previous = state.executors.insert(Arc::clone(&name), Arc::clone(&host));
-            if previous.is_some() {
-                state.forget_executor(&name);
+        match self.register(name.into(), Arc::clone(&host), None, false) {
+            Ok(previous) => previous,
+            Err(error) => {
+                nanocode_trace::warn!(%error, "Code Mode executor registration refused");
+                Some(host)
             }
-            previous
-        });
+        }
+    }
+
+    pub fn register(
+        &self,
+        name: Arc<str>,
+        host: Arc<dyn CodeModeHost>,
+        advertised: Option<&str>,
+        replace: bool,
+    ) -> Result<Option<Arc<dyn CodeModeHost>>, CodeModeHostError> {
+        let binding = replace
+            .then(|| Replacement::new(Arc::clone(&name), advertised, host.as_ref()).map(Arc::new))
+            .transpose()?;
+        host.route_hands(&name, self.calls());
+        let previous = self
+            .state
+            .try_update(|state| {
+                if let Some(required) = &state.required {
+                    if (replace || required.name == name)
+                        && binding.as_deref() != Some(required.as_ref())
+                    {
+                        return None;
+                    }
+                } else if let Some(binding) = &binding {
+                    state.required = Some(Arc::clone(binding));
+                }
+                let previous = state.executors.insert(Arc::clone(&name), Arc::clone(&host));
+                if previous.is_some() {
+                    state.forget_executor(&name);
+                }
+                Some(previous)
+            })
+            .ok_or_else(|| {
+                CodeModeHostError::unsent(
+                    "replacement hand identity or workspace changed; open a new binding",
+                )
+            })?;
         self.changed.notify_waiters();
-        previous
+        Ok(previous)
     }
 
     pub fn set_authorizer(&self, authorizer: Option<Arc<dyn HandAuthorizer>>) {
@@ -798,8 +881,8 @@ impl CodeModeExecutors {
             notified.as_mut().enable();
             let (awaiting, connected) = self.state.read(|state| {
                 (
-                    state.awaiting,
-                    state.default.as_ref().and_then(|name| {
+                    state.awaiting && state.required.is_none(),
+                    state.default_name().and_then(|name| {
                         state
                             .executors
                             .get(name)
@@ -943,6 +1026,14 @@ impl CodeModeExecutors {
             return ToolOutput::error(refusal);
         }
         let host = self.state.modify(|state| {
+            if let Some(required) = &state.required
+                && required.name.as_ref() != hand
+            {
+                return Err(format!(
+                    "only replacement hand `{}` is available",
+                    required.name
+                ));
+            }
             let Some((hand, host)) = state
                 .executors
                 .get_key_value(hand)
@@ -1091,7 +1182,46 @@ impl CodeModeExecutors {
 
     #[must_use]
     pub fn default_executor(&self) -> Option<Arc<str>> {
-        self.state.read(|state| state.default.clone())
+        self.state.read(|state| state.default_name().cloned())
+    }
+
+    pub async fn require_replacement(&self) -> Result<HandDescription, CodeModeHostError> {
+        let (name, host) = self
+            .replacement()
+            .await
+            .ok_or_else(|| CodeModeHostError::unsent("no replacement hand connected"))?;
+        let current = self.state.read(|state| {
+            state
+                .required
+                .as_ref()
+                .is_some_and(|binding| binding.name == name)
+                && state
+                    .executors
+                    .get(&name)
+                    .is_some_and(|current| Arc::ptr_eq(current, &host))
+        });
+        if !current {
+            return Err(disconnected(&name));
+        }
+        host.describe().ok_or_else(|| disconnected(&name))
+    }
+
+    #[must_use]
+    pub fn required_executor(&self) -> Option<Arc<str>> {
+        self.state.read(|state| {
+            state
+                .required
+                .as_ref()
+                .map(|binding| Arc::clone(&binding.name))
+        })
+    }
+
+    #[must_use]
+    pub fn required_workspace(&self) -> Option<(String, Option<String>)> {
+        self.state.read(|state| {
+            let binding = state.required.as_ref()?;
+            Some((binding.workspace.clone(), binding.platform.clone()))
+        })
     }
 
     pub fn clear_selections(&self, name: &str) {
@@ -1174,6 +1304,9 @@ impl CodeModeExecutors {
     #[must_use]
     pub fn wait_route(&self, session_id: &str) -> Vec<Option<Arc<str>>> {
         self.read(session_id, |state| {
+            if let Some(required) = &state.required {
+                return vec![Some(Arc::clone(&required.name))];
+            }
             let mut places = Vec::new();
             if let Some(session) = state.sessions.get(session_id) {
                 for (_, place) in session.cells.iter().rev() {
@@ -1509,6 +1642,9 @@ impl CodeModeHost for CodeModeExecutors {
                 routes.push((name, host));
             }
             if let Some((name, host)) = self.state.read(|state| {
+                if state.required.is_some() {
+                    return None;
+                }
                 let name = state.fallback.clone()?;
                 let host = state.executors.get(&name).cloned()?;
                 Some((name, host))
