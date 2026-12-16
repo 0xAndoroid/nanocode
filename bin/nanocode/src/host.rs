@@ -48,6 +48,7 @@ pub struct ModelClients {
     tool_environment: Vec<(String, String)>,
     mcp_servers: Vec<(String, nanocode::tools::mcp::McpServer)>,
     models: Option<Served>,
+    custom_claude_endpoint: bool,
     unlisted: Option<nanocode::HarnessFamily>,
     tempo: Option<Tempo>,
     opencode_go: Option<OpenCodeGo>,
@@ -349,6 +350,23 @@ impl ModelClients {
     pub(crate) fn unlisted_models(mut self, family: nanocode::HarnessFamily) -> Self {
         self.unlisted = Some(family);
         self
+    }
+
+    #[must_use]
+    pub(crate) const fn with_custom_claude_endpoint(mut self) -> Self {
+        self.custom_claude_endpoint = true;
+        self
+    }
+
+    pub(crate) const fn has_custom_claude_endpoint(&self) -> bool {
+        self.custom_claude_endpoint
+    }
+
+    pub(crate) fn codex_listing_url(&self) -> Option<&str> {
+        match &self.models {
+            Some(Served::Listed(url, _)) => Some(url),
+            _ => None,
+        }
     }
 
     pub(crate) fn codex_models(&self) -> Option<std::result::Result<&[Model], String>> {

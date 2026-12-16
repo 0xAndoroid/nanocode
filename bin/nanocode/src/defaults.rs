@@ -359,6 +359,7 @@ fn harness_of(family: &nanocode::HarnessFamily) -> HarnessArg {
 enum Source {
     Saved,
     Harness,
+    Listed,
     BuiltIn,
 }
 
@@ -367,6 +368,7 @@ impl Source {
         match self {
             Self::Saved => "saved",
             Self::Harness => "the saved harness's default",
+            Self::Listed => "listed",
             Self::BuiltIn => "built-in",
         }
     }
@@ -386,7 +388,7 @@ fn effective_model(
         };
         return Ok((Source::Saved, resolved));
     }
-    Ok(match defaults.harness()? {
+    let (source, model) = match defaults.harness()? {
         Some(HarnessArg::Antigravity) => (
             Source::Harness,
             nanocode::antigravity::AntigravityHarness::selection(
@@ -402,7 +404,15 @@ fn effective_model(
             clients.default_model(Some(&family(harness)))?,
         ),
         None => (Source::BuiltIn, clients.default_model(None)?),
-    })
+    };
+    let source = if model.family() == nanocode::HarnessFamily::Codex
+        && clients.codex_listing_url().is_some()
+    {
+        Source::Listed
+    } else {
+        source
+    };
+    Ok((source, model))
 }
 
 fn show(

@@ -195,7 +195,9 @@ fn anthropic(clients: ModelClients) -> Result<ModelClients, String> {
             "{ANTHROPIC_BASE_URL} needs NANOCODE_ANTHROPIC_API_KEY, NANOCODE_ANTHROPIC_AUTH_TOKEN, ANTHROPIC_API_KEY or ANTHROPIC_AUTH_TOKEN"
         ));
     };
-    let clients = clients.unlisted_models(nanocode::HarnessFamily::Claude);
+    let clients = clients
+        .unlisted_models(nanocode::HarnessFamily::Claude)
+        .with_custom_claude_endpoint();
     let url = format!("{}/messages", base.trim_end_matches('/'));
     nanocode::codex::transport::install_default_rustls_crypto_provider();
     let http = nanocode::claude::ClaudeClient::http_client();
