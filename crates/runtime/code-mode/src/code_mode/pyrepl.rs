@@ -175,7 +175,6 @@ mod native {
                 .unwrap_or_else(|| PathBuf::from("/"));
 
             let extra_env = Arc::clone(&self.process_environment.get());
-            let redactor = nanocode_process::output_redactor(&extra_env);
 
             let run_id = SOCKET_SEQ.fetch_add(1, Ordering::Relaxed);
             self.active_count.fetch_add(1, Ordering::AcqRel);
@@ -207,6 +206,7 @@ mod native {
                         }
                     }
                     Ok(output) => {
+                        let redactor = nanocode_process::output_redactor(&extra_env);
                         let text = format_output(&output.stdout, &output.stderr, &redactor);
                         return CodeModeExecution {
                             cell: None,
@@ -452,6 +452,7 @@ mod native {
                 }
             };
 
+            let redactor = nanocode_process::output_redactor(&extra_env);
             let mut text = format_output(&stdout_bytes, &stderr_bytes, &redactor);
             let success = exit_code == 0 && policy.stopped.is_none();
             if let Some(error) = policy.stopped {

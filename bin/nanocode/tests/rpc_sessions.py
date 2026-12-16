@@ -42,7 +42,7 @@ def message(text):
         dict(type="message_stop"))
 
 
-class Session(unittest.TestCase):
+class RpcCase(unittest.TestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
@@ -60,9 +60,9 @@ class Session(unittest.TestCase):
 
     @contextlib.contextmanager
     def rpc(self, *args, **env):
-        with subprocess.Popen([BINARY, *args, "rpc", "--home", self.home],
-                              env=self.env | env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                              bufsize=0) as rpc:
+        with tempfile.TemporaryFile() as stderr, subprocess.Popen(
+                [BINARY, *args, "rpc", "--home", self.home], env=self.env | env,
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=stderr, bufsize=0) as rpc:
             self.proc = rpc
             self.expected_exits = [0]
             self.events = []
@@ -75,6 +75,8 @@ class Session(unittest.TestCase):
                 if rpc.poll() is None:
                     rpc.kill()
                     rpc.wait(timeout=10)
+                stderr.seek(0)
+                self.stderr = stderr.read()
 
     def read_until(self, predicate):
         while True:
@@ -140,6 +142,8 @@ class Session(unittest.TestCase):
             conn.sendall((f"HTTP/1.1 {status} Response\r\nContent-Type: {mime}\r\n"
                           f"{headers}Connection: close\r\nContent-Length: {len(body)}\r\n\r\n").encode() + body)
 
+
+class Session(RpcCase):
     def test_root_auth(self):
         for mode in ["api-key", "plan"]:
             for args, env in [(("--auth-mode", mode), {}), ((), {"NANOCODE_AUTH_MODE": mode})]:
