@@ -250,8 +250,13 @@ fn alive(pid: u32) -> bool {
     }
 }
 
-#[cfg(not(unix))]
-fn alive(_pid: u32) -> bool {
+#[cfg(windows)]
+fn alive(pid: u32) -> bool {
+    crate::windows::probe_process(pid).unwrap_or(true)
+}
+
+#[cfg(not(any(unix, windows)))]
+const fn alive(_pid: u32) -> bool {
     true
 }
 
