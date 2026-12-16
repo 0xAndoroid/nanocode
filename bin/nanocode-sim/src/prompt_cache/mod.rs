@@ -17,6 +17,8 @@ pub enum PromptCacheMutation {
     ToolHostNestedToolsUnsorted,
     ToolHostDirectToolsUnsorted,
     ToolHostCodeModePinsSkipped,
+    ToolHostPythonOnlyIgnored,
+    ToolHostPythonOnlyDropsMcp,
     CodeModeExecDescPlatformDrift,
     CodeModeReplayWallTimeResets,
     SubagentsIdBeforePreamble,
@@ -83,6 +85,8 @@ impl PromptCacheMutation {
         Self::ToolHostNestedToolsUnsorted,
         Self::ToolHostDirectToolsUnsorted,
         Self::ToolHostCodeModePinsSkipped,
+        Self::ToolHostPythonOnlyIgnored,
+        Self::ToolHostPythonOnlyDropsMcp,
         Self::CodeModeExecDescPlatformDrift,
         Self::CodeModeReplayWallTimeResets,
         Self::SubagentsIdBeforePreamble,
@@ -157,6 +161,8 @@ impl PromptCacheMutation {
             Self::ToolHostNestedToolsUnsorted => "tool_host_nested_tools_unsorted",
             Self::ToolHostDirectToolsUnsorted => "tool_host_direct_tools_unsorted",
             Self::ToolHostCodeModePinsSkipped => "tool_host_code_mode_pins_skipped",
+            Self::ToolHostPythonOnlyIgnored => "tool_host_python_only_ignored",
+            Self::ToolHostPythonOnlyDropsMcp => "tool_host_python_only_drops_mcp",
             Self::CodeModeExecDescPlatformDrift => "code_mode_exec_desc_platform_drift",
             Self::CodeModeReplayWallTimeResets => "code_mode_replay_wall_time_resets",
             Self::SubagentsIdBeforePreamble => "subagents_id_before_preamble",
@@ -260,6 +266,16 @@ impl PromptCacheMutation {
             Self::ToolHostCodeModePinsSkipped => {
                 nanocode_tool_host::sim::mutate(
                     nanocode_tool_host::sim::Mutation::CodeModePinsSkipped,
+                );
+            }
+            Self::ToolHostPythonOnlyIgnored => {
+                nanocode_tool_host::sim::mutate(
+                    nanocode_tool_host::sim::Mutation::PythonOnlyIgnored,
+                );
+            }
+            Self::ToolHostPythonOnlyDropsMcp => {
+                nanocode_tool_host::sim::mutate(
+                    nanocode_tool_host::sim::Mutation::PythonOnlyDropsMcp,
                 );
             }
             Self::CodeModeExecDescPlatformDrift => {

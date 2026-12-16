@@ -90,6 +90,15 @@ impl ToolRuntime {
         builtin_tools: Vec<Arc<dyn Tool>>,
         tools: &Tools,
     ) -> Self {
+        let scoped;
+        let tools = if nanocode_home::session_settings().python_only == Some(true)
+            && !crate::sim::mutated(crate::sim::Mutation::PythonOnlyIgnored)
+        {
+            scoped = tools.clone().python_only();
+            &scoped
+        } else {
+            tools
+        };
         let inner = if tools.embedded_host.is_some() {
             Runtime::Host(crate::embedded::EmbeddedToolRuntime::new_with_tools(
                 workspace,

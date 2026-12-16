@@ -183,10 +183,13 @@ impl RuntimeBackend for ClaudeHarness {
             .unwrap_or_else(|| self.client.clone());
         let settings = settings.or(&self.settings.clone().or(&defaults));
         let configure = self.configure.clone();
-        let direct = self
-            .direct_tools_for
-            .as_ref()
-            .is_some_and(|direct_tools_for| direct_tools_for(&spec));
+        let python_only = nanocode_home::session_settings().python_only == Some(true)
+            && !crate::sim::mutated(crate::sim::Mutation::PythonOnlyOffersDirect);
+        let direct = !python_only
+            && self
+                .direct_tools_for
+                .as_ref()
+                .is_some_and(|direct_tools_for| direct_tools_for(&spec));
         let direct_subagents = self.direct_subagents;
         let deadline = self.deadline;
         let headless = self.headless;
@@ -386,10 +389,11 @@ impl RuntimeBackend for ClaudeHarness {
                 }
             });
             builder = builder.code_only(
-                !direct
-                    && !mixed
-                    && code_only_selected
-                    && (cfg!(not(target_family = "wasm")) || remote),
+                python_only
+                    || (!direct
+                        && !mixed
+                        && code_only_selected
+                        && (cfg!(not(target_family = "wasm")) || remote)),
             );
             if let Some(checkpoint) = spec.checkpoint {
                 builder = builder.resume(checkpoint)?;
