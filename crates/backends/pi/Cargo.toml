@@ -30,6 +30,10 @@ serde_json.workspace = true
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
 nanocode-tls.workspace = true
 
+[target.'cfg(not(target_family = "wasm"))'.dev-dependencies]
+nanocode-agent.workspace = true
+nanocode-executor.workspace = true
+
 [lints]
 workspace = true
 

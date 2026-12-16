@@ -503,10 +503,12 @@ dependencies = [
 name = "nanocode-backend-pi"
 version = "1.0.0"
 dependencies = [
+ "nanocode-agent",
  "nanocode-agent-config",
  "nanocode-agent-core",
  "nanocode-backend-pi-tools",
  "nanocode-durability",
+ "nanocode-executor",
  "nanocode-gatelog",
  "nanocode-gates",
  "nanocode-http",
