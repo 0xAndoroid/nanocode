@@ -5,7 +5,7 @@ mod native {
     use super::bridge::{
         BOOTSTRAP_PY, BridgeCatalog, InFlightOutcome, Policy, handle_bridge_connection,
     };
-    use crate::code_mode::CellGuard;
+    use crate::code_mode::{CellGuard, failed};
     use std::{
         collections::HashMap,
         ffi::OsString,
@@ -17,22 +17,21 @@ mod native {
             Arc,
             atomic::{AtomicU64, Ordering},
         },
-        time::Duration,
+        time::{Duration, Instant},
     };
 
     use nanocode_executor::{
-        UnixListener,
+        UnixListener, UnixStream,
         process::{Child, Command},
     };
     use nanocode_io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use nanocode_process::ProcessGroupGuard;
     use nanocode_sync::{Atom, StreamExt as _, stream::FuturesUnordered, watch};
 
     use crate::{
         CodeModeToolset, ToolOutputBody, ToolOutputContent,
         code_mode_spec::PythonInput,
-        embedded::{
-            CodeModeExecution, CodeModeObserver, CodeModeUpdate, NestedToolCall, OwnedToolContext,
-        },
+        embedded::{CodeModeExecution, CodeModeObserver, CodeModeUpdate, OwnedToolContext},
     };
 
     static SOCKET_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -41,7 +40,6 @@ mod native {
         working_directory: Atom<Option<PathBuf>>,
         process_environment: Atom<Arc<Vec<(OsString, OsString)>>>,
         bootstrapped: Atom<HashMap<PathBuf, String>>,
-        active_leases: Atom<Vec<(u64, PathBuf)>>,
         cancel: watch::Sender<u64>,
         active_count: AtomicU64,
         nested_limit: Atom<Option<usize>>,
@@ -62,7 +60,6 @@ mod native {
                 working_directory: Atom::new(None),
                 process_environment: Atom::new(Arc::new(Vec::new())),
                 bootstrapped: Atom::new(HashMap::new()),
-                active_leases: Atom::new(Vec::new()),
                 cancel,
                 active_count: AtomicU64::new(0),
                 nested_limit: Atom::default(),
@@ -93,14 +90,6 @@ mod native {
         pub fn signal_cancel(&self) {
             let next = self.cancel.borrow().wrapping_add(1);
             let _ = self.cancel.send(next);
-            let leases: Vec<PathBuf> = self
-                .active_leases
-                .read(|leases| leases.iter().map(|(_, lease)| lease.clone()).collect());
-            if let Ok(pyrepl_bin) = resolve_pyrepl_bin() {
-                for lease in leases {
-                    spawn_interrupt(&pyrepl_bin, &lease);
-                }
-            }
         }
 
         pub async fn execute(
@@ -110,88 +99,30 @@ mod native {
             context: OwnedToolContext,
             observer: &mut dyn CodeModeObserver,
         ) -> CodeModeExecution {
-            let mut completed_calls = Vec::new();
-            let run = self.run(raw_input, tools, context, observer, &mut completed_calls);
-            let Some(ms) = nanocode_home::bash_timeout_ms() else {
-                return run.await;
-            };
-            let limit = Duration::from_millis(ms);
-            nanocode_executor::timeout(limit, run)
-                .await
-                .unwrap_or_else(|_| {
-                    CodeModeExecution::failed(
-                        limit.as_secs_f64(),
-                        "Python execution timed out",
-                        completed_calls,
-                    )
-                })
-        }
-
-        async fn run(
-            &self,
-            raw_input: &str,
-            tools: Arc<dyn CodeModeToolset>,
-            context: OwnedToolContext,
-            observer: &mut dyn CodeModeObserver,
-            completed_calls: &mut Vec<NestedToolCall>,
-        ) -> CodeModeExecution {
-            let (input, outer_timeout) = match PythonInput::parse_str(raw_input).and_then(|input| {
+            let started = Instant::now();
+            let cap = nanocode_home::bash_timeout_ms().map(Duration::from_millis);
+            let (input, timeout) = match PythonInput::parse_str(raw_input).and_then(|input| {
                 let timeout = input.watchdog()?;
                 Ok((input, timeout))
             }) {
                 Ok(pair) => pair,
-                Err(error) => {
-                    return CodeModeExecution {
-                        cell: None,
-                        output: ToolOutputBody::Text(error),
-                        success: false,
-                        nested_calls: Vec::new(),
-                        notifications: Vec::new(),
-                        truncated: false,
-                    };
-                }
+                Err(error) => return failed(error),
             };
+            let mut completed_calls = Vec::new();
 
             let pyrepl_bin = match resolve_pyrepl_bin() {
                 Ok(bin) => bin,
-                Err(error) => {
-                    return CodeModeExecution {
-                        cell: None,
-                        output: ToolOutputBody::Text(error),
-                        success: false,
-                        nested_calls: Vec::new(),
-                        notifications: Vec::new(),
-                        truncated: false,
-                    };
-                }
+                Err(error) => return failed(error),
             };
 
             let lease_path = match resolve_lease_path(&context.session_id) {
                 Ok(path) => path,
-                Err(error) => {
-                    return CodeModeExecution {
-                        cell: None,
-                        output: ToolOutputBody::Text(error),
-                        success: false,
-                        nested_calls: Vec::new(),
-                        notifications: Vec::new(),
-                        truncated: false,
-                    };
-                }
+                Err(error) => return failed(error),
             };
 
             let exec_hook = match resolve_exec_hook() {
                 Ok(hook) => hook,
-                Err(error) => {
-                    return CodeModeExecution {
-                        cell: None,
-                        output: ToolOutputBody::Text(error),
-                        success: false,
-                        nested_calls: Vec::new(),
-                        notifications: Vec::new(),
-                        truncated: false,
-                    };
-                }
+                Err(error) => return failed(error),
             };
 
             let cwd = (*self.working_directory.get())
@@ -201,28 +132,37 @@ mod native {
 
             let extra_env = Arc::clone(&self.process_environment.get());
 
-            let run_id = SOCKET_SEQ.fetch_add(1, Ordering::Relaxed);
             self.active_count.fetch_add(1, Ordering::AcqRel);
-            self.active_leases.update(|leases| {
-                leases.push((run_id, lease_path.clone()));
-            });
-            let _active_guard = ActiveLeaseGuard {
-                engine: self,
-                run_id,
-            };
+            let _active_guard = ActiveLeaseGuard(&self.active_count);
+            let mut cancel_rx = self.cancel.subscribe();
+            let _ = *cancel_rx.borrow_and_update();
 
             let needs_bootstrap = input.restart || !self.is_bootstrapped(&lease_path);
             if needs_bootstrap {
-                match bootstrap_pyrepl(
+                let bootstrap = bootstrap_pyrepl(
                     &pyrepl_bin,
                     &lease_path,
                     &cwd,
                     &extra_env,
                     exec_hook.as_deref(),
                     input.restart,
-                )
-                .await
-                {
+                );
+                let result = match cap {
+                    Some(limit) => {
+                        match nanocode_executor::timeout_at(started + limit, bootstrap).await {
+                            Ok(result) => result,
+                            Err(_) => {
+                                return CodeModeExecution::failed(
+                                    started.elapsed().as_secs_f64(),
+                                    "Python execution timed out during initialization",
+                                    completed_calls,
+                                );
+                            }
+                        }
+                    }
+                    None => bootstrap.await,
+                };
+                match result {
                     Ok(output) if output.exit_code == 0 => {
                         if let Some(fp) = daemon_fingerprint(&lease_path) {
                             self.bootstrapped.update(|map| {
@@ -310,13 +250,26 @@ mod native {
                 exec_hook.as_deref(),
                 Some(&sock_path),
             );
+            let remaining = cap.map(|limit| limit.saturating_sub(started.elapsed()));
+            let limit = timeout.into_iter().chain(remaining).min();
+            let deadline = limit.map(Deadline::new);
+            if limit == Some(Duration::ZERO) {
+                return CodeModeExecution::failed(
+                    started.elapsed().as_secs_f64(),
+                    "Python execution timed out",
+                    completed_calls,
+                );
+            }
             let mut cmd = build_pyrepl_command(
                 &pyrepl_bin,
                 &cwd,
                 &env,
                 exec_hook.as_deref(),
                 false,
-                input.timeout,
+                deadline
+                    .as_ref()
+                    .map(|d| d.interrupt_after.as_secs_f64())
+                    .or(input.timeout),
             );
             let mut child = match cmd.spawn() {
                 Ok(child) => child,
@@ -335,7 +288,7 @@ mod native {
                 }
             };
 
-            let child_pid = child.id();
+            let mut client = child.id().map(ProcessGroupGuard::new);
             let mut stdin = child.stdin.take();
             let stdout_pipe = child.stdout.take();
             let stderr_pipe = child.stderr.take();
@@ -362,16 +315,6 @@ mod native {
                 buf
             });
 
-            let mut run_guard = ChildInterruptGuard {
-                pyrepl_bin: pyrepl_bin.clone(),
-                lease_path: lease_path.clone(),
-                child_pid,
-                completed: false,
-            };
-
-            let mut cancel_rx = self.cancel.subscribe();
-            let _ = *cancel_rx.borrow_and_update();
-
             let started_at = nanocode_platform::now();
             let context = Arc::new(context);
             let settings = context.tool_settings;
@@ -384,74 +327,93 @@ mod native {
                 nanocode_sync::future::BoxFuture<'static, InFlightOutcome>,
             > = FuturesUnordered::new();
 
-            let mut child_wait = Box::pin(async {
-                match outer_timeout {
-                    Some(limit) => match nanocode_executor::timeout(limit, child.wait()).await {
-                        Ok(status) => status,
-                        Err(_) => {
-                            interrupt_child_and_session(child_pid, &pyrepl_bin, &lease_path);
-                            let _ = child.kill().await;
-                            child.wait().await
-                        }
-                    },
-                    None => child.wait().await,
-                }
-            });
-
-            let exit_status = loop {
-                let remaining = policy.remaining();
-                if remaining == Some(Duration::ZERO) {
-                    policy.stopped = Some("nested calls kept failing without progress");
-                }
-                if policy.stopped.is_some() {
-                    interrupt_child_and_session(child_pid, &pyrepl_bin, &lease_path);
-                    break child_wait.await;
-                }
-                let ready = policy
-                    .concurrent
-                    .is_none_or(|max| max == 0 || in_flight.len() < max);
-                nanocode_sync::select! {
-                    _ = async {
-                        if let Some(delay) = remaining {
-                            nanocode_platform::sleep(delay).await;
-                        }
-                    }, if remaining.is_some() => {},
-                    status = &mut child_wait => {
-                        break status;
+            let serve = async {
+                loop {
+                    let remaining = policy.remaining();
+                    if remaining == Some(Duration::ZERO) {
+                        policy.stopped = Some("nested calls kept failing without progress");
                     }
-                    accepted = listener.accept(), if ready => {
-                        if let Ok((stream, _)) = accepted
-                            && let Some(call) = handle_bridge_connection(
-                                stream,
-                                &catalog,
-                                Arc::clone(&tools),
-                                Arc::clone(&context),
-                                started_at,
-                                &mut policy,
-                                observer,
-                            ).await
-                        {
-                            in_flight.push(call);
+                    if policy.stopped.is_some() {
+                        break None;
+                    }
+                    let ready = policy
+                        .concurrent
+                        .is_none_or(|max| max == 0 || in_flight.len() < max);
+                    nanocode_sync::select! {
+                        _ = async {
+                            if let Some(delay) = remaining {
+                                nanocode_platform::sleep(delay).await;
+                            }
+                        }, if remaining.is_some() => {},
+                        status = child.wait() => break Some(status),
+                        accepted = listener.accept(), if ready => {
+                            if let Ok((stream, _)) = accepted
+                                && let Some(call) = handle_bridge_connection(
+                                    stream,
+                                    &catalog,
+                                    Arc::clone(&tools),
+                                    Arc::clone(&context),
+                                    started_at,
+                                    &mut policy,
+                                    observer,
+                                ).await
+                            {
+                                in_flight.push(call);
+                            }
                         }
-                    }
-                    Some(outcome) = in_flight.next(), if !in_flight.is_empty() => {
-                        observer.update(CodeModeUpdate::NestedCallCompleted(&outcome.call));
-                        policy.completed(&outcome.call);
-                        completed_calls.push(outcome.call);
-                        collected_images.extend(outcome.images);
-                        let mut stream = outcome.stream;
-                        let _ = stream.write_all(&outcome.response_line).await;
-                        let _ = stream.shutdown().await;
-                    }
-                    changed = cancel_rx.changed() => {
-                        if changed.is_ok() {
-                            interrupt_child_and_session(child_pid, &pyrepl_bin, &lease_path);
+                        Some(outcome) = in_flight.next(), if !in_flight.is_empty() => {
+                            observer.update(CodeModeUpdate::NestedCallCompleted(&outcome.call));
+                            policy.completed(&outcome.call);
+                            completed_calls.push(outcome.call);
+                            collected_images.extend(outcome.images);
+                            let mut stream = outcome.stream;
+                            let _ = stream.write_all(&outcome.response_line).await;
+                            let _ = stream.shutdown().await;
                         }
                     }
                 }
             };
-
-            run_guard.completed = true;
+            let result = nanocode_sync::select! {
+                result = async {
+                    match deadline {
+                        Some(deadline) => nanocode_executor::timeout_at(deadline.stop_at, serve).await,
+                        None => Ok(serve.await),
+                    }
+                } => result,
+                _ = cancel_rx.changed() => Ok(None),
+            };
+            let exit_status = match result {
+                Ok(Some(status)) => {
+                    if let Some(guard) = &mut client {
+                        guard.disarm();
+                    }
+                    status
+                }
+                Ok(None) | Err(_) => {
+                    drop(client);
+                    let _ = child.kill().await;
+                    let message = if result.is_err() {
+                        self.reset_timed_out(
+                            &lease_path,
+                            &pyrepl_bin,
+                            &cwd,
+                            &extra_env,
+                            exec_hook.as_deref(),
+                        )
+                        .await
+                    } else {
+                        policy
+                            .stopped
+                            .unwrap_or("Python execution cancelled")
+                            .to_owned()
+                    };
+                    return CodeModeExecution::failed(
+                        started.elapsed().as_secs_f64(),
+                        &message,
+                        completed_calls,
+                    );
+                }
+            };
             let _ = write_stdin.await;
             let stdout_bytes = read_stdout.await.unwrap_or_default();
             let stderr_bytes = read_stderr.await.unwrap_or_default();
@@ -469,7 +431,7 @@ mod native {
                         cell: None,
                         output: ToolOutputBody::Text(format!("pyrepl wait failed: {error}")),
                         success: false,
-                        nested_calls: std::mem::take(completed_calls),
+                        nested_calls: completed_calls,
                         notifications: Vec::new(),
                         truncated: false,
                     };
@@ -478,11 +440,7 @@ mod native {
 
             let redactor = nanocode_process::output_redactor(&extra_env);
             let mut text = format_output(&stdout_bytes, &stderr_bytes, &redactor);
-            let success = exit_code == 0 && policy.stopped.is_none();
-            if let Some(error) = policy.stopped {
-                text.push('\n');
-                text.push_str(error);
-            }
+            let success = exit_code == 0;
             if text.is_empty() {
                 if success {
                     text = if input.restart {
@@ -510,10 +468,40 @@ mod native {
                 cell: None,
                 output,
                 success,
-                nested_calls: std::mem::take(completed_calls),
+                nested_calls: completed_calls,
                 notifications: Vec::new(),
                 truncated: false,
             }
+        }
+
+        async fn reset_timed_out(
+            &self,
+            lease: &Path,
+            bin: &Path,
+            cwd: &Path,
+            env: &[(OsString, OsString)],
+            hook: Option<&Path>,
+        ) -> String {
+            self.bootstrapped.update(|map| {
+                map.remove(lease);
+            });
+            if inherited_lease().is_some() || retire_worker(lease).await.is_err() {
+                match bootstrap_pyrepl(bin, lease, cwd, env, hook, true).await {
+                    Ok(output) if output.exit_code == 0 => {}
+                    Ok(output) => {
+                        return format!(
+                            "Python execution timed out; session reset failed (exit {})",
+                            output.exit_code
+                        );
+                    }
+                    Err(error) => {
+                        return format!(
+                            "Python execution timed out; session reset failed: {error}"
+                        );
+                    }
+                }
+            }
+            "Python execution timed out; Python session reset (state lost)".into()
         }
 
         fn is_bootstrapped(&self, lease_path: &Path) -> bool {
@@ -525,17 +513,11 @@ mod native {
         }
     }
 
-    struct ActiveLeaseGuard<'a> {
-        engine: &'a PyReplEngine,
-        run_id: u64,
-    }
+    struct ActiveLeaseGuard<'a>(&'a AtomicU64);
 
     impl Drop for ActiveLeaseGuard<'_> {
         fn drop(&mut self) {
-            self.engine.active_leases.update(|leases| {
-                leases.retain(|(id, _)| *id != self.run_id);
-            });
-            self.engine.active_count.fetch_sub(1, Ordering::AcqRel);
+            self.0.fetch_sub(1, Ordering::AcqRel);
         }
     }
 
@@ -547,44 +529,38 @@ mod native {
         }
     }
 
-    struct ChildInterruptGuard {
-        pyrepl_bin: PathBuf,
-        lease_path: PathBuf,
-        child_pid: Option<u32>,
-        completed: bool,
+    struct Deadline {
+        interrupt_after: Duration,
+        stop_at: Instant,
     }
 
-    impl Drop for ChildInterruptGuard {
-        fn drop(&mut self) {
-            if !self.completed {
-                interrupt_child_and_session(self.child_pid, &self.pyrepl_bin, &self.lease_path);
+    impl Deadline {
+        fn new(limit: Duration) -> Self {
+            const PYREPL_GRACE: Duration = Duration::from_secs(5);
+            let grace = (limit / 2).min(PYREPL_GRACE);
+            let shutdown = if inherited_lease().is_some() {
+                grace / 2
+            } else {
+                grace / 8
+            };
+            Self {
+                interrupt_after: limit - grace,
+                stop_at: Instant::now() + (limit - shutdown),
             }
         }
     }
 
-    fn interrupt_child_and_session(child_pid: Option<u32>, pyrepl_bin: &Path, lease_path: &Path) {
-        #[cfg(unix)]
-        if let Some(pid) = child_pid
-            && let Ok(pid) = i32::try_from(pid)
-        {
-            let _ = nanocode_platform::unix::signal_process(pid, nanocode_sys::libc::SIGINT);
-        }
-        #[cfg(not(unix))]
-        let _ = child_pid;
-        spawn_interrupt(pyrepl_bin, lease_path);
-    }
-
-    fn spawn_interrupt(pyrepl_bin: &Path, lease_path: &Path) {
-        let mut cmd = std::process::Command::new(pyrepl_bin);
-        cmd.arg("--interrupt")
-            .env("PIKA_PYREPL_LEASE", lease_path)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        if let Ok(mut child) = cmd.spawn() {
-            std::thread::spawn(move || {
-                let _ = child.wait();
-            });
+    async fn retire_worker(lease: &Path) -> io::Result<()> {
+        let dir = daemon_directory(lease).ok_or(io::ErrorKind::NotFound)?;
+        let mut worker = UnixStream::connect(dir.join("sock")).await?;
+        fs::remove_file(lease)?;
+        match worker.read(&mut [0]).await {
+            Ok(0) => Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::ConnectionReset => Ok(()),
+            Err(error) => Err(error),
+            Ok(_) => Err(io::Error::other(
+                "unexpected pyrepl response on idle connection",
+            )),
         }
     }
 
@@ -605,11 +581,15 @@ mod native {
         let env = build_pyrepl_env(lease_path, extra_env, exec_hook, None);
         let mut cmd = build_pyrepl_command(pyrepl_bin, cwd, &env, exec_hook, restart, Some(30.0));
         let mut child: Child = cmd.spawn()?;
+        let mut guard = child.id().map(ProcessGroupGuard::new);
         if let Some(mut stdin) = child.stdin.take() {
             let _ = stdin.write_all(BOOTSTRAP_PY.as_bytes()).await;
             let _ = stdin.shutdown().await;
         }
         let output = child.wait_with_output().await?;
+        if let Some(guard) = &mut guard {
+            guard.disarm();
+        }
         Ok(SimpleOutput {
             exit_code: output.status.code().unwrap_or(1),
             stdout: output.stdout,
@@ -630,6 +610,10 @@ mod native {
         };
         for (name, value) in extra_env {
             set(&mut env_map, name.clone(), value.clone());
+        }
+        env_map.retain(|(key, _)| key != "PIKA_BASH_TIMEOUT_MS");
+        if let Some(ms) = nanocode_home::bash_timeout_ms() {
+            env_map.push(("PIKA_BASH_TIMEOUT_MS".into(), ms.to_string().into()));
         }
         set(
             &mut env_map,
@@ -678,16 +662,12 @@ mod native {
         env: &[(OsString, OsString)],
         exec_hook: Option<&Path>,
         restart: bool,
-        mut timeout: Option<f64>,
+        timeout: Option<f64>,
     ) -> Command {
         let mut cmd = Command::new(pyrepl_bin);
-        if let Some(ms) = nanocode_home::bash_timeout_ms() {
-            cmd.kill_on_drop(true);
-            let limit = Duration::from_millis(ms).as_secs_f64();
-            if timeout.is_none_or(|seconds| seconds == 0.0 || seconds > limit) {
-                timeout = Some(limit);
-            }
-        }
+        cmd.kill_on_drop(true);
+        #[cfg(unix)]
+        cmd.process_group(0);
         if restart {
             cmd.arg("--restart");
         }
@@ -765,21 +745,23 @@ mod native {
         )
     }
 
-    pub fn resolve_lease_path(session_id: &str) -> Result<PathBuf, String> {
-        if nanocode_home::nanocode_home_override().is_none()
-            && let Ok(lease) = std::env::var("PIKA_PYREPL_LEASE")
-        {
-            let trimmed = lease.trim();
-            if !trimmed.is_empty() {
-                let path = PathBuf::from(trimmed);
-                if !path.is_absolute() {
-                    return Err("PIKA_PYREPL_LEASE must be an absolute path".to_owned());
-                }
-                ensure_lease_file(&path)?;
-                return Ok(path);
-            }
+    fn inherited_lease() -> Option<PathBuf> {
+        if nanocode_home::nanocode_home_override().is_some() {
+            return None;
         }
-        let path = session_lease(session_id)?;
+        let lease = std::env::var("PIKA_PYREPL_LEASE").ok()?;
+        let lease = lease.trim();
+        (!lease.is_empty()).then(|| PathBuf::from(lease))
+    }
+
+    pub fn resolve_lease_path(session_id: &str) -> Result<PathBuf, String> {
+        let path = match inherited_lease() {
+            Some(path) if !path.is_absolute() => {
+                return Err("PIKA_PYREPL_LEASE must be an absolute path".to_owned());
+            }
+            Some(path) => path,
+            None => session_lease(session_id)?,
+        };
         ensure_lease_file(&path)?;
         Ok(path)
     }
@@ -942,7 +924,7 @@ print(json.dumps({{"hookSpecificOutput": {{"permissionDecision":"deny", "permiss
     }
 
     #[cfg(unix)]
-    fn daemon_fingerprint(lease_path: &Path) -> Option<String> {
+    fn daemon_directory(lease_path: &Path) -> Option<PathBuf> {
         use std::os::unix::fs::MetadataExt as _;
         let home = std::env::var_os("HOME").map(PathBuf::from)?;
         let meta = fs::symlink_metadata(lease_path).ok()?;
@@ -959,17 +941,16 @@ print(json.dumps({{"hookSpecificOutput": {{"permissionDecision":"deny", "permiss
         );
         let digest = nanocode_digest::Sha256::digest(token.as_bytes());
         let key: String = digest.iter().take(12).map(|b| format!("{b:02x}")).collect();
-        let marker = home
-            .join(".cache")
-            .join("pyrepl")
-            .join(format!("p-{key}"))
-            .join("exec-hooks");
-        fs::read_to_string(marker).ok()
+        Some(home.join(".cache").join("pyrepl").join(format!("p-{key}")))
     }
 
     #[cfg(not(unix))]
-    fn daemon_fingerprint(_lease_path: &Path) -> Option<String> {
+    fn daemon_directory(_lease_path: &Path) -> Option<PathBuf> {
         None
+    }
+
+    fn daemon_fingerprint(lease_path: &Path) -> Option<String> {
+        fs::read_to_string(daemon_directory(lease_path)?.join("exec-hooks")).ok()
     }
 }
 

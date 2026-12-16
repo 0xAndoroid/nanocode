@@ -593,7 +593,7 @@ impl AntigravityHarness {
                 };
                 (pinned, self.tool_result_clearing, None)
             };
-        let prefix = Prefix::new(&pinned_template.system, &pinned_template.declarations);
+        let prefix = Prefix::new(&pinned_template);
         let ids = Ids {
             cascade: session.clone(),
             trajectory: new_id(&format!("trajectory{session}")),

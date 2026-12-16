@@ -1,8 +1,10 @@
 use std::{
     collections::BTreeMap,
-    io::Write,
+    fs,
+    io::{self, Write},
     path::{Path, PathBuf},
     sync::Arc,
+    time::SystemTime,
 };
 
 use crate::{DEFAULT_BUSY, Level, Sqlite, Synchronous, backend};
@@ -27,18 +29,100 @@ pub struct DumpStats {
     pub entries: u64,
 }
 
-pub async fn dump_jsonl(
-    options: &DumpOptions,
-    out: &mut (dyn Write + Send),
-) -> Result<DumpStats, StoreError> {
-    if !options.db.is_file() {
+struct TempDir(PathBuf);
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn revision(path: &Path) -> io::Result<Option<(SystemTime, u64)>> {
+    match fs::metadata(path) {
+        Ok(meta) => Ok(Some((meta.modified()?, meta.len()))),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+fn snapshot(db: &Path) -> io::Result<Option<TempDir>> {
+    let sidecar = |suffix: &str| {
+        let mut path = db.as_os_str().to_owned();
+        path.push(suffix);
+        PathBuf::from(path)
+    };
+    let wal = sidecar("-wal");
+    let shm = sidecar("-shm");
+    let started = nanocode_platform::now();
+    loop {
+        let before = revision(db)?;
+        let frames = revision(&wal)?;
+        if frames.is_some() && shm.try_exists()? {
+            return Ok(None);
+        }
+        let path =
+            std::env::temp_dir().join(format!("nanocode-dump-{}", nanocode_platform::uuid_v4()));
+        let mut builder = fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder.create(&path)?;
+        let temp = TempDir(path);
+        fs::copy(db, temp.0.join(crate::GATES))?;
+        if frames.is_some()
+            && let Err(error) = fs::copy(&wal, temp.0.join(format!("{}-wal", crate::GATES)))
+            && error.kind() != io::ErrorKind::NotFound
+        {
+            return Err(error);
+        }
+        if before == revision(db)? && frames == revision(&wal)? {
+            return Ok(Some(temp));
+        }
+        if started.elapsed() >= DEFAULT_BUSY {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "gate log changed during snapshot",
+            ));
+        }
+    }
+}
+
+fn live_reader(db: &Path) -> rusqlite::Result<Connection> {
+    let mut uri = String::from("file:");
+    for &byte in db.as_os_str().as_encoded_bytes() {
+        if byte.is_ascii() && !matches!(byte, b'%' | b'?' | b'#') {
+            uri.push(char::from(byte));
+        } else {
+            uri.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    uri.push_str("?readonly_shm=1");
+    Connection::open_with_flags(
+        uri,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI,
+    )
+}
+
+fn open_reader(db: &Path) -> Result<(Sqlite, Option<TempDir>), StoreError> {
+    if !db.is_file() {
         return Err(StoreError::Backend(format!(
             "gate log database does not exist: {}",
-            options.db.display()
+            db.display()
         )));
     }
-    let connection = Connection::open_with_flags(&options.db, OpenFlags::SQLITE_OPEN_READ_ONLY)
-        .map_err(backend)?;
+    let db = fs::canonicalize(db).map_err(crate::io)?;
+    let snapshot = snapshot(&db).map_err(crate::io)?;
+    let (path, connection) = if let Some(temp) = &snapshot {
+        let path = temp.0.join(crate::GATES);
+        let connection = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .map_err(backend)?;
+        (path, connection)
+    } else {
+        let connection = live_reader(&db).map_err(backend)?;
+        (db, connection)
+    };
     connection.busy_timeout(DEFAULT_BUSY).map_err(backend)?;
     if !connection
         .column_exists(None, c"mws_gate", c"root")
@@ -53,12 +137,19 @@ pub async fn dump_jsonl(
     connection
         .execute_batch("PRAGMA query_only = ON")
         .map_err(backend)?;
-    let host = Arc::new(Sqlite::worker(
-        &options.db,
-        connection,
-        Synchronous::Normal,
-        Level::Normal,
-    )?);
+    let host = Sqlite::worker(&path, connection, Synchronous::Normal, Level::Normal)?;
+    Ok((host, snapshot))
+}
+
+pub async fn dump_jsonl(
+    options: &DumpOptions,
+    out: &mut (dyn Write + Send),
+) -> Result<DumpStats, StoreError> {
+    let db = options.db.clone();
+    let (host, _snapshot) = nanocode_platform::spawn_blocking(move || open_reader(&db))
+        .await
+        .map_err(|error| StoreError::Backend(error.to_string()))??;
+    let host = Arc::new(host);
     let outcome = dump_from_host(&host, options.session.as_deref(), out).await;
     let close = host.close().await;
     let stats = outcome?;

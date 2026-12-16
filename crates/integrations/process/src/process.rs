@@ -56,6 +56,8 @@ pub(super) struct ProcessChild {
 pub(super) struct Exit {
     done: AtomicBool,
     timed_out: AtomicBool,
+    #[cfg(unix)]
+    survivors: std::sync::OnceLock<i32>,
     ended: nanocode_sync::Notify,
     waiters: std::sync::OnceLock<Arc<nanocode_sync::Notify>>,
 }
@@ -155,6 +157,12 @@ impl ProcessChild {
                 match try_wait() {
                     Ok(None) => {}
                     Ok(Some(status)) => {
+                        #[cfg(unix)]
+                        if let Some(Guarded::Group(pgid)) = guard.guarded
+                            && group_exists(pgid)
+                        {
+                            let _ = reaped.survivors.set(pgid);
+                        }
                         guard.disarm();
                         reaped.mark();
                         return Ok(status);
@@ -255,13 +263,32 @@ impl ProcessChild {
     pub(super) fn enforce_timeout(&self, limit: Duration) {
         let exited = self.exited();
         let group = self.process_group.clone();
+        let deadline = nanocode_platform::now() + limit;
         nanocode_platform::spawn(async move {
-            if nanocode_platform::timeout(limit, exited.wait())
+            if nanocode_platform::timeout_at(deadline, exited.wait())
                 .await
                 .is_err()
             {
                 exited.timed_out.store(true, Ordering::Release);
-                group.terminate_and_disarm();
+                if let Err(error) = group.terminate().await {
+                    nanocode_trace::warn!(%error, "failed to terminate timed-out shell");
+                }
+            }
+            #[cfg(unix)]
+            if let Some(&pgid) = exited.survivors.get() {
+                while group_exists(pgid) {
+                    let now = nanocode_platform::now();
+                    if now >= deadline {
+                        let mut guard = ProcessGroupGuard {
+                            guarded: Some(Guarded::Group(pgid)),
+                        };
+                        if let Err(error) = guard.terminate_and_disarm() {
+                            nanocode_trace::warn!(%error, "failed to terminate shell descendants");
+                        }
+                        break;
+                    }
+                    nanocode_platform::sleep_until(deadline.min(now + REAP_POLL_INTERVAL)).await;
+                }
             }
         });
     }
@@ -604,6 +631,11 @@ fn exit_code(status: ExitStatus) -> i32 {
     status.code().unwrap_or(1)
 }
 
+#[cfg(unix)]
+fn group_exists(pgid: i32) -> bool {
+    !matches!(nanocode_platform::unix::signal_group(pgid, 0), Err(error) if error.raw_os_error() == Some(libc::ESRCH))
+}
+
 enum Guarded {
     #[cfg(unix)]
     Group(i32),
@@ -634,13 +666,16 @@ impl ProcessGroupGuard {
     }
 
     #[cfg(unix)]
-    pub(super) fn interrupt(&self) -> io::Result<()> {
+    pub(super) fn interrupt(&mut self) -> io::Result<()> {
         match &self.guarded {
             None => Ok(()),
             Some(Guarded::Group(process_group)) => {
                 match nanocode_platform::unix::signal_group(*process_group, libc::SIGINT) {
-                    Err(error) if error.raw_os_error() != Some(libc::ESRCH) => Err(error),
-                    Ok(()) | Err(_) => Ok(()),
+                    Err(error) if error.raw_os_error() == Some(libc::ESRCH) => {
+                        self.disarm();
+                        Ok(())
+                    }
+                    result => result,
                 }
             }
             #[cfg(unix)]
@@ -697,7 +732,7 @@ impl ProcessGroupGuard {
         Ok(false)
     }
 
-    pub(super) fn disarm(&mut self) {
+    pub fn disarm(&mut self) {
         self.guarded = None;
     }
 
