@@ -34,11 +34,18 @@ pub struct Runner {
     endpoint: String,
     token: String,
     name: String,
-    named: bool,
+    naming: Naming,
     mode: RemoteMode,
     timeout: Option<Duration>,
     connect_within: Option<Duration>,
     workspace: Option<PathBuf>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Naming {
+    Automatic,
+    Alias,
+    Advertised,
 }
 
 pub struct RunnerSpec {
@@ -54,7 +61,7 @@ impl Runner {
         RunnerSpec {
             endpoint: self.endpoint.clone(),
             token: self.token.clone(),
-            name: self.named.then(|| self.name.clone()),
+            name: (self.naming == Naming::Alias).then(|| self.name.clone()),
             replace: self.mode == RemoteMode::Replace,
             call_timeout: self.timeout,
         }
@@ -85,7 +92,7 @@ impl Runner {
             endpoint: url.into(),
             token: String::new(),
             name: "runner".into(),
-            named: false,
+            naming: Naming::Automatic,
             mode: RemoteMode::Alongside,
             timeout: None,
             connect_within: None,
@@ -98,7 +105,11 @@ impl Runner {
     }
     pub fn name(mut self, name: impl Into<String>) -> Self {
         self.name = name.into();
-        self.named = true;
+        self.naming = Naming::Alias;
+        self
+    }
+    pub const fn require_advertised_name(mut self) -> Self {
+        self.naming = Naming::Advertised;
         self
     }
     pub const fn alongside(mut self) -> Self {
@@ -586,7 +597,12 @@ impl RunnerPool {
             .await
             .map_err(|failure| AttachmentError::Catalog(failure.to_string().into()))?;
             let name = match transport.name() {
-                Some(advertised) if !config.named => {
+                None if config.naming == Naming::Advertised => {
+                    return Err(AttachmentError::Catalog(
+                        "the hand must advertise its name".into(),
+                    ));
+                }
+                Some(advertised) if config.naming != Naming::Alias => {
                     self.inner
                         .state
                         .read(|state| validate_registration(state, advertised, config.mode))?;
@@ -596,7 +612,7 @@ impl RunnerPool {
             };
             let redial = Runner {
                 name: name.clone(),
-                named: true,
+                naming: Naming::Alias,
                 ..config.clone()
             };
             return self.register_executor(
@@ -1136,6 +1152,10 @@ async fn supervise(
         };
         match pool_handle.connect_detected(config.clone()).await {
             Ok(handle) => {
+                if config.mode == RemoteMode::Replace && matches!(handle.kind, HandleKind::Tools(_))
+                {
+                    pool_handle.inner.code_mode.await_replacement(false);
+                }
                 started(Ok(()));
                 connected = true;
                 backoff = super::INITIAL_TRANSPORT_BACKOFF;
@@ -1207,7 +1227,7 @@ async fn supervise(
                     );
                     reported = true;
                 }
-                if remaining.is_none() {
+                if remaining.is_none() && config.mode == RemoteMode::Alongside {
                     started(Ok(()));
                 }
                 drop(pool_handle);

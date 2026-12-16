@@ -496,6 +496,19 @@ impl AntigravityHarness {
             .clone()
             .unwrap_or_else(|| home(&workspace).join(".nanocode").join("antigravity"));
         let brain = app_data.join("brain").join(&session);
+        #[cfg(not(target_family = "wasm"))]
+        let hand_search = services.runner_routing().and_then(|pool| {
+            let executors = pool.code_mode_executors()?;
+            let name = executors.default_executor()?;
+            Some(
+                executors
+                    .get(&name)
+                    .and_then(|host| host.describe())
+                    .is_some_and(|hand| hand.tools.iter().any(|tool| tool == "search_web")),
+            )
+        });
+        #[cfg(target_family = "wasm")]
+        let hand_search = None;
         let selected = match &settings.tools {
             Some(tools) => tools.materialize(handle.clone()),
             None if crate::sim::mutated(crate::sim::Mutation::DefaultToolsMissing) => {
@@ -507,6 +520,7 @@ impl AntigravityHarness {
                 workspace.to_path_buf(),
                 app_data.clone(),
                 default_shell(services.as_ref())?,
+                hand_search,
                 Arc::new(crate::search::GoogleSearch {
                     client: client.clone(),
                     model: profile.model.clone(),
@@ -542,19 +556,33 @@ impl AntigravityHarness {
             .for_backend(handle.session_id(), FAMILY);
         let runtime = ToolRuntime::new_with_tools(workspace.to_path_buf(), Vec::new(), &selected);
         let nano = NanoTools::new(runtime, &selected, &session, profile.claude_read_file);
-        let skills = skills(&workspace);
+        let hand = selected.replacement_workspace();
+        let skills = if hand.is_some() {
+            Vec::new()
+        } else {
+            skills(&workspace)
+        };
         let mut system = crate::prompts::system(&crate::prompts::Environment {
-            os: OS,
-            workspace: &workspace,
+            os: hand.as_ref().map_or(OS, |(_, platform)| {
+                platform
+                    .as_deref()
+                    .filter(|os| !os.is_empty())
+                    .unwrap_or("unknown")
+            }),
+            workspace: hand
+                .as_ref()
+                .map_or(workspace.as_ref(), |(path, _)| Path::new(path)),
             skills: &skills,
         });
         #[cfg(not(target_family = "wasm"))]
-        if let Some(project) = nanocode_home::project_instructions_cached(&workspace).combined() {
+        if hand.is_none()
+            && let Some(project) = nanocode_home::project_instructions_cached(&workspace).combined()
+        {
             system.push_str(&format!(
                 "\n<project_instructions>\n{project}\n</project_instructions>"
             ));
         }
-        let local_paths = durable.is_none() || settings.tools.is_none();
+        let local_paths = hand.is_none() && (durable.is_none() || settings.tools.is_none());
         let extra = settings
             .instructions
             .as_deref()
@@ -584,6 +612,7 @@ impl AntigravityHarness {
             .filter(|_| is_fork && !crate::sim::mutated(crate::sim::Mutation::ForkPrefixDiverges));
         let (pinned_template, tool_result_clearing, pending_system_notice) = if let Some(pinned) =
             resumed_pinned.or(fork_pinned)
+            && hand.is_none()
             && pinned.declarations == nano.declarations
             && !nanocode_home::session_settings().overrides_prefix()
         {

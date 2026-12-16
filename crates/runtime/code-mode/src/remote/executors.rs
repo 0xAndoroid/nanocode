@@ -177,10 +177,17 @@ struct State {
     executors: BTreeMap<Arc<str>, Arc<dyn CodeModeHost>>,
     selections: nanocode_sync::Map<Box<str>, SessionSelection>,
     default: Option<Arc<str>>,
+    required: Option<Arc<Replacement>>,
     fallback: Option<Arc<str>>,
     awaiting: bool,
     sessions: nanocode_sync::Map<Box<str>, Session>,
     authorizer: Option<Arc<dyn HandAuthorizer>>,
+}
+
+struct Replacement {
+    name: Arc<str>,
+    workspace: String,
+    platform: Option<String>,
 }
 
 #[derive(Clone)]
@@ -218,10 +225,18 @@ struct Session {
 }
 
 impl State {
+    fn default_name(&self) -> Option<&Arc<str>> {
+        self.required
+            .as_ref()
+            .map(|binding| &binding.name)
+            .or(self.default.as_ref())
+    }
+
     fn idle(&self) -> bool {
         self.executors.is_empty()
             && self.selections.is_empty()
             && self.default.is_none()
+            && self.required.is_none()
             && self.fallback.is_none()
             && !self.awaiting
     }
@@ -249,6 +264,12 @@ impl State {
         &self,
         selection: Option<(&SessionSelection, ExecutorReason)>,
     ) -> (ExecutorSelection, ExecutorReason) {
+        if let Some(required) = &self.required {
+            return (
+                ExecutorSelection::Executor(Arc::clone(&required.name)),
+                ExecutorReason::Default,
+            );
+        }
         if let Some((selection, reason)) = selection {
             let selection = selection
                 .executor()
@@ -283,6 +304,7 @@ impl State {
 
     fn awaits_replacement(&self, has_session_selection: bool) -> bool {
         self.awaiting
+            && self.required.is_none()
             && !has_session_selection
             && self
                 .default
@@ -798,8 +820,8 @@ impl CodeModeExecutors {
             notified.as_mut().enable();
             let (awaiting, connected) = self.state.read(|state| {
                 (
-                    state.awaiting,
-                    state.default.as_ref().and_then(|name| {
+                    state.awaiting && state.required.is_none(),
+                    state.default_name().and_then(|name| {
                         state
                             .executors
                             .get(name)
@@ -1091,7 +1113,52 @@ impl CodeModeExecutors {
 
     #[must_use]
     pub fn default_executor(&self) -> Option<Arc<str>> {
-        self.state.read(|state| state.default.clone())
+        self.state.read(|state| state.default_name().cloned())
+    }
+
+    pub async fn require_replacement(&self) -> Result<HandDescription, CodeModeHostError> {
+        let (name, host) = self
+            .replacement()
+            .await
+            .ok_or_else(|| CodeModeHostError::unsent("no replacement hand connected"))?;
+        let hand = host
+            .describe()
+            .filter(|hand| !hand.tools_only)
+            .ok_or_else(|| CodeModeHostError::unsent("replacement hand must run Code Mode"))?;
+        let workspace = hand
+            .workspace
+            .as_ref()
+            .filter(|path| !path.trim().is_empty())
+            .ok_or_else(|| {
+                CodeModeHostError::unsent("replacement hand must advertise its workspace")
+            })?;
+        let binding = Arc::new(Replacement {
+            name: Arc::clone(&name),
+            workspace: workspace.clone(),
+            platform: hand
+                .environment
+                .as_ref()
+                .and_then(|facts| facts.platform.clone()),
+        });
+        self.state
+            .try_update(|state| {
+                let current = state.executors.get(&name)?;
+                if state.default_name() != Some(&name) || !Arc::ptr_eq(current, &host) {
+                    return None;
+                }
+                state.required = Some(Arc::clone(&binding));
+                Some(())
+            })
+            .ok_or_else(|| disconnected(&name))?;
+        Ok(hand)
+    }
+
+    #[must_use]
+    pub fn required_workspace(&self) -> Option<(String, Option<String>)> {
+        self.state.read(|state| {
+            let binding = state.required.as_ref()?;
+            Some((binding.workspace.clone(), binding.platform.clone()))
+        })
     }
 
     pub fn clear_selections(&self, name: &str) {
