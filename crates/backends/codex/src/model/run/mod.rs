@@ -904,7 +904,7 @@ pub(crate) fn prepare_resumed_checkpoint(
                 .is_some()
             && checkpoint.conversation.managed.delta_start()
                 < checkpoint.conversation.managed.history().len();
-    checkpoint.global_instructions = context_source.global_instructions().or_else(|| {
+    checkpoint.global_instructions = context_source.global_instructions().or({
         if replaced {
             None
         } else {

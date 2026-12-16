@@ -636,19 +636,19 @@ impl RuntimeBackend for PiHarness {
                     })
                     .flatten();
             let thinking = restored_thinking.unwrap_or(spec.thinking);
-            let initial_template = (selected_tools.replacement_workspace().is_none()
-                && !crate::sim::mutated(crate::sim::Mutation::ResumeRebuildsPrefix))
-            .then(|| {
-                initial_fold
-                    .as_ref()
-                    .and_then(|folded| folded.state().template.clone())
-                    .or_else(|| {
-                        checkpoint_payload
+            let initial_template =
+                (!crate::sim::mutated(crate::sim::Mutation::ResumeRebuildsPrefix))
+                    .then(|| {
+                        initial_fold
                             .as_ref()
-                            .and_then(|payload| payload.template.clone())
+                            .and_then(|folded| folded.state().template.clone())
+                            .or_else(|| {
+                                checkpoint_payload
+                                    .as_ref()
+                                    .and_then(|payload| payload.template.clone())
+                            })
                     })
-            })
-            .flatten();
+                    .flatten();
             let (restored_cache_retention, initial_last_request_unix_ms) =
                 if crate::sim::mutated(crate::sim::Mutation::ResumeDropsOneHourCache) {
                     (None, 0)

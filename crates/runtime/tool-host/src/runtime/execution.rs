@@ -68,6 +68,18 @@ impl ToolRuntime {
     }
 
     #[must_use]
+    pub fn has_replacement(&self) -> bool {
+        match &self.inner {
+            Runtime::Native(runtime) => runtime
+                .executors
+                .as_ref()
+                .and_then(CodeModeExecutors::required_executor)
+                .is_some(),
+            Runtime::Host(_) => false,
+        }
+    }
+
+    #[must_use]
     pub const fn web_search_enabled(&self) -> bool {
         self.web_search
     }
