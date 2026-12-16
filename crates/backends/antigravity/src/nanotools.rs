@@ -148,7 +148,132 @@ fn builtin(
     ))
 }
 
+fn inline_cyclic_defs(schema: Value) -> Value {
+    let Value::Object(mut root) = schema else {
+        return schema;
+    };
+    let Some(Value::Object(defs)) = root.remove("$defs") else {
+        return Value::Object(root);
+    };
+    expand_defs(Value::Object(root), &defs)
+}
+
+enum ExpandFrame {
+    Object {
+        entries: serde_json::map::IntoIter,
+        built: serde_json::Map<String, Value>,
+        key: Option<String>,
+    },
+    Array {
+        items: std::vec::IntoIter<Value>,
+        built: Vec<Value>,
+    },
+    PopDef(String),
+}
+
+fn expand_defs(root: Value, defs: &serde_json::Map<String, Value>) -> Value {
+    let mut visiting: Vec<String> = Vec::new();
+    let mut stack: Vec<ExpandFrame> = Vec::new();
+    let mut current = root;
+
+    loop {
+        match current {
+            Value::Object(map) => {
+                if let Some(name) = map
+                    .get("$ref")
+                    .and_then(Value::as_str)
+                    .and_then(|reference| reference.strip_prefix("#/$defs/"))
+                    .map(str::to_owned)
+                    && let Some(target) = defs.get(&name)
+                {
+                    if visiting.iter().any(|seen| seen == &name) {
+                        current = json!({ "type": "object" });
+                    } else {
+                        visiting.push(name.clone());
+                        assert!(visiting.len() <= defs.len());
+                        stack.push(ExpandFrame::PopDef(name));
+                        current = target.clone();
+                        continue;
+                    }
+                } else {
+                    let mut entries = map.into_iter();
+                    if let Some((key, value)) = entries.next() {
+                        stack.push(ExpandFrame::Object {
+                            entries,
+                            built: serde_json::Map::new(),
+                            key: Some(key),
+                        });
+                        current = value;
+                        continue;
+                    }
+                    current = Value::Object(serde_json::Map::new());
+                }
+            }
+            Value::Array(items) => {
+                let mut items = items.into_iter();
+                if let Some(first) = items.next() {
+                    stack.push(ExpandFrame::Array {
+                        items,
+                        built: Vec::new(),
+                    });
+                    current = first;
+                    continue;
+                }
+                current = Value::Array(Vec::new());
+            }
+            other => {
+                current = other;
+            }
+        }
+
+        loop {
+            match stack.last_mut() {
+                None => {
+                    assert!(visiting.is_empty());
+                    return current;
+                }
+                Some(ExpandFrame::PopDef(_)) => {
+                    let Some(ExpandFrame::PopDef(done)) = stack.pop() else {
+                        unreachable!()
+                    };
+                    let popped = visiting.pop();
+                    assert_eq!(popped.as_deref(), Some(done.as_str()));
+                }
+                Some(ExpandFrame::Object {
+                    entries,
+                    built,
+                    key,
+                }) => {
+                    let finished_key = key.take().expect("object frame holds its active key");
+                    built.insert(finished_key, current);
+                    if let Some((next_key, next_value)) = entries.next() {
+                        *key = Some(next_key);
+                        current = next_value;
+                        break;
+                    }
+                    let Some(ExpandFrame::Object { built, .. }) = stack.pop() else {
+                        unreachable!()
+                    };
+                    current = Value::Object(built);
+                }
+                Some(ExpandFrame::Array { items, built }) => {
+                    built.push(current);
+                    if let Some(next_item) = items.next() {
+                        current = next_item;
+                        break;
+                    }
+                    let Some(ExpandFrame::Array { built, .. }) = stack.pop() else {
+                        unreachable!()
+                    };
+                    current = Value::Array(built);
+                }
+            }
+        }
+    }
+}
+
 fn declaration(name: &str, description: &str, schema: Value) -> String {
+    let schema = inline_cyclic_defs(schema);
     Json::object([
         ("name", Json::str(name)),
         ("description", Json::str(description)),

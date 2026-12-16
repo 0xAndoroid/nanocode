@@ -82,6 +82,20 @@ const fn status(success: bool) -> Status {
 }
 
 impl Extract for AntigravityExtract {
+    fn text(&self, block: &Block) -> Option<String> {
+        let Block::Native(bytes) = block else {
+            return match block {
+                Block::Text(text) => Some(text.clone()),
+                _ => None,
+            };
+        };
+        let part: Part = serde_json::from_slice(bytes).ok()?;
+        if part.thought.unwrap_or(false) {
+            return None;
+        }
+        part.text.filter(|text| !text.is_empty())
+    }
+
     fn blocks(&self, response: &RawValue) -> Result<Extracted, String> {
         let read: Read = serde_json::from_str(response.get())
             .map_err(|error| format!("an antigravity reply does not decode: {error}"))?;

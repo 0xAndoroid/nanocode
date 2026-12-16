@@ -2763,10 +2763,7 @@ fn final_text(extract: &dyn Extract, response: &RawValue) -> Option<String> {
     });
     let text: String = blocks
         .iter()
-        .filter_map(|block| match block {
-            Block::Text(text) => Some(text.as_str()),
-            _ => None,
-        })
+        .filter_map(|block| extract.text(block))
         .collect();
     (!calls && !text.is_empty()).then_some(text)
 }

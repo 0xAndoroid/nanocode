@@ -117,6 +117,13 @@ pub trait Extract: Send + Sync {
         Err("this backend writes no compaction summary to a gate log".to_owned())
     }
 
+    fn text(&self, block: &Block) -> Option<String> {
+        match block {
+            Block::Text(text) => Some(text.clone()),
+            _ => None,
+        }
+    }
+
     fn summary(&self, _bytes: &[u8]) -> Result<Summarized, String> {
         Err("this backend rebuilds no compaction summary from a gate log".to_owned())
     }

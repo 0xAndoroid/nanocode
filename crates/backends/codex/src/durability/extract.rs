@@ -7,7 +7,7 @@ use nanocode_tool_host::{
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 
-use crate::client::responses::ResponseItem;
+use crate::client::responses::{ContentItem, MessageRole, ResponseItem};
 
 const TOOL_SEARCH: &str = "tool_search";
 const COMPACTING: &str = "compacting";
@@ -236,6 +236,31 @@ fn raw(bytes: &[u8]) -> Result<&RawValue, String> {
 }
 
 impl Extract for CodexExtract {
+    fn text(&self, block: &Block) -> Option<String> {
+        let Block::Native(bytes) = block else {
+            return match block {
+                Block::Text(text) => Some(text.clone()),
+                _ => None,
+            };
+        };
+        let ResponseItem::Message {
+            role: MessageRole::Assistant,
+            content,
+            ..
+        } = item(bytes).ok()?
+        else {
+            return None;
+        };
+        let text: String = content
+            .into_iter()
+            .filter_map(|part| match part {
+                ContentItem::OutputText { text, .. } if !text.is_empty() => Some(text),
+                _ => None,
+            })
+            .collect();
+        (!text.is_empty()).then_some(text)
+    }
+
     fn blocks(&self, response: &RawValue) -> Result<Extracted, String> {
         let read: Read = serde_json::from_str(response.get())
             .map_err(|error| format!("a Codex response does not decode: {error}"))?;
