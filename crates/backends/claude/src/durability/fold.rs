@@ -4545,7 +4545,7 @@ impl ClaudeFold {
                 .ok()
                 .or_else(|| template_model.and_then(|model| model.parse().ok()));
             usage.estimated_cost = model.and_then(|model| {
-                model.estimate_cost(usage.tokens(ttl), speed == Some(crate::Speed::Fast))
+                model.estimate_cost(usage.tokens(ttl), usage.served_fast(speed))
             });
         }
         usage

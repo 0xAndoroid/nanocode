@@ -68,6 +68,8 @@ pub enum CrossProviderParityMutation {
     CodexAnthropicFreeformDrift,
     CodexAnthropicFirstPartyRetarget,
     UnpricedAsZero,
+    CodexServedTierIgnored,
+    ClaudeServedSpeedIgnored,
 }
 
 impl CrossProviderParityMutation {
@@ -82,6 +84,8 @@ impl CrossProviderParityMutation {
             "codex_anthropic_freeform_drift" => Some(Self::CodexAnthropicFreeformDrift),
             "codex_anthropic_first_party_retarget" => Some(Self::CodexAnthropicFirstPartyRetarget),
             "unpriced_as_zero" => Some(Self::UnpricedAsZero),
+            "codex_served_tier_ignored" => Some(Self::CodexServedTierIgnored),
+            "claude_served_speed_ignored" => Some(Self::ClaudeServedSpeedIgnored),
             _ => None,
         }
     }
@@ -97,6 +101,8 @@ impl CrossProviderParityMutation {
             Self::CodexAnthropicFreeformDrift => "codex_anthropic_freeform_drift",
             Self::CodexAnthropicFirstPartyRetarget => "codex_anthropic_first_party_retarget",
             Self::UnpricedAsZero => "unpriced_as_zero",
+            Self::CodexServedTierIgnored => "codex_served_tier_ignored",
+            Self::ClaudeServedSpeedIgnored => "claude_served_speed_ignored",
         }
     }
 
@@ -110,6 +116,8 @@ impl CrossProviderParityMutation {
             "codex_anthropic_freeform_drift",
             "codex_anthropic_first_party_retarget",
             "unpriced_as_zero",
+            "codex_served_tier_ignored",
+            "claude_served_speed_ignored",
         ]
         .join("|")
     }
@@ -117,6 +125,7 @@ impl CrossProviderParityMutation {
     const fn claude_client_rule(self) -> ClaudeClientRule {
         match self {
             Self::ClaudeOpenAiFirstPartyRetarget => ClaudeClientRule::OpenAiFirstPartyRetarget,
+            Self::ClaudeServedSpeedIgnored => ClaudeClientRule::ServedSpeedIgnored,
             _ => ClaudeClientRule::None,
         }
     }
@@ -2680,6 +2689,8 @@ async fn codex_pricing_turn(
     clock: &Arc<Clock>,
     model: &str,
     reported: Option<f64>,
+    tier: nanocode::ServiceTier,
+    served: Option<&str>,
 ) -> Result<nanocode::TurnUsage, String> {
     let usage = json!({ "input_tokens": 1000, "output_tokens": 100, "total_tokens": 1100 });
     let item = json!({
@@ -2693,6 +2704,9 @@ async fn codex_pricing_turn(
     });
     if let Some(cost) = reported {
         completed["response"]["usage"]["cost"] = json!(cost);
+    }
+    if let Some(served) = served {
+        completed["response"]["service_tier"] = json!(served);
     }
     let sender = Arc::new(ScriptedCodexSender::new(vec![openai_sse(&[
         json!({ "type": "response.created", "response": { "id": "resp_price", "model": model } }),
@@ -2723,6 +2737,12 @@ async fn codex_pricing_turn(
         .await
         .map_err(|error| error.to_string())?;
     drop(events);
+    if tier != nanocode::ServiceTier::Standard {
+        agent
+            .set_service_tier(tier)
+            .await
+            .map_err(|error| error.to_string())?;
+    }
     let done = agent
         .prompt(PromptRequest::new("Finish the pricing probe"))
         .await
@@ -2746,6 +2766,8 @@ async fn codex_pricing_turn(
 struct PricingCase {
     model: &'static str,
     reported: Option<f64>,
+    tier: nanocode::ServiceTier,
+    served: Option<&'static str>,
     status: &'static str,
     nano_usd: Option<u64>,
 }
@@ -2755,53 +2777,111 @@ async fn check_codex_pricing(seed: u64, clock: &Arc<Clock>) -> Result<(), String
         PricingCase {
             model: "gpt-6-luna",
             reported: None,
+            tier: nanocode::ServiceTier::Standard,
+            served: None,
             status: "estimated_from_usage",
             nano_usd: Some(150_000),
         },
         PricingCase {
             model: "sim/custom-model",
             reported: None,
+            tier: nanocode::ServiceTier::Standard,
+            served: None,
             status: "unpriced",
             nano_usd: None,
         },
         PricingCase {
             model: "sim/custom-model",
             reported: Some(0.42),
+            tier: nanocode::ServiceTier::Standard,
+            served: None,
             status: "reported_by_provider",
             nano_usd: Some(420_000_000),
         },
         PricingCase {
             model: "sim/custom-model",
             reported: Some(0.0),
+            tier: nanocode::ServiceTier::Standard,
+            served: None,
             status: "reported_by_provider",
             nano_usd: Some(0),
+        },
+        PricingCase {
+            model: "gpt-6-luna",
+            reported: None,
+            tier: nanocode::ServiceTier::Fast,
+            served: Some("default"),
+            status: "estimated_from_usage",
+            nano_usd: Some(150_000),
+        },
+        PricingCase {
+            model: "gpt-6-luna",
+            reported: None,
+            tier: nanocode::ServiceTier::Fast,
+            served: Some("priority"),
+            status: "estimated_from_usage",
+            nano_usd: Some(300_000),
+        },
+        PricingCase {
+            model: "gpt-6-luna",
+            reported: None,
+            tier: nanocode::ServiceTier::Standard,
+            served: Some("priority"),
+            status: "estimated_from_usage",
+            nano_usd: Some(300_000),
         },
     ];
     let mut totals = nanocode_agent_core::AgentUsage::default();
     for PricingCase {
         model,
         reported,
+        tier,
+        served,
         status: expected_status,
         nano_usd: expected_cost,
     } in cases
     {
-        let usage = codex_pricing_turn(seed, clock, model, reported).await?;
+        let usage = codex_pricing_turn(seed, clock, model, reported, tier, served).await?;
         let status = usage.cost_status().as_str();
         let cost = usage.estimated_cost().map(|cost| cost.amount().nano_usd());
         if status != expected_status || cost != expected_cost || usage.total_tokens() != 1100 {
             return Err(format!(
-                "{model} pricing probe expected {expected_status} {expected_cost:?}, got {status} {cost:?} and {} tokens",
+                "{model} {tier:?} served {served:?} pricing probe expected {expected_status} {expected_cost:?}, got {status} {cost:?} and {} tokens",
                 usage.total_tokens()
             ));
         }
         totals.record(&usage);
     }
     if totals.unpriced_turns != 1
-        || totals.cost_usd.map(|cost| cost.nano_usd()) != Some(420_150_000)
+        || totals.cost_usd.map(|cost| cost.nano_usd()) != Some(420_900_000)
     {
         return Err(format!(
             "pricing total did not flag one unpriced turn: {totals:?}"
         ));
+    }
+    Ok(())
+}
+
+fn check_claude_served_speed() -> Result<(), String> {
+    use nanocode_backend_claude_client::{Speed, Usage};
+    for (requested, reported, fast) in [
+        (Some(Speed::Fast), None, true),
+        (Some(Speed::Fast), Some("fast"), true),
+        (Some(Speed::Fast), Some("standard"), false),
+        (None, Some("fast"), true),
+        (None, None, false),
+    ] {
+        let mut usage = json!({ "input_tokens": 1000, "output_tokens": 100 });
+        if let Some(reported) = reported {
+            usage["speed"] = json!(reported);
+        }
+        let usage: Usage = serde_json::from_value(usage).map_err(|error| error.to_string())?;
+        if usage.served_fast(requested) != fast {
+            return Err(format!(
+                "claude requested {requested:?} served {reported:?} priced fast={}, expected {fast}",
+                !fast
+            ));
+        }
     }
     Ok(())
 }
@@ -3086,6 +3166,9 @@ fn run_checks(
     if mutation == CrossProviderParityMutation::UnpricedAsZero {
         sim::mutate(Mutation::UnpricedAsZero);
     }
+    if mutation == CrossProviderParityMutation::CodexServedTierIgnored {
+        sim::mutate(Mutation::ServedTierIgnored);
+    }
     let checked = run_checks_mutated(seed, mutation);
     sim::mutate(Mutation::None);
     claude_client_sim::mutate(ClaudeClientRule::None);
@@ -3104,6 +3187,7 @@ fn run_checks_mutated(
         check_claude_openai_wire(seed, mutation, &mut digest, &mut stats)?;
         check_codex_anthropic_wire(seed, mutation, &mut digest, &mut stats)?;
         check_model_selection_matrix(&mut digest, &mut stats)?;
+        check_claude_served_speed()?;
 
         let async_result: RefCell<Option<Result<(u64, u64, u64, u64, u64), String>>> =
             RefCell::new(None);

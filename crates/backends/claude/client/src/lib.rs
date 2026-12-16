@@ -12,7 +12,7 @@ use std::{
     time::Duration,
 };
 
-use nanocode_agent_types::{ClaudeTokens, EstimatedUsdCost, UsdAmount};
+use nanocode_agent_types::{ClaudeTokens, EstimatedUsdCost, ServiceTier, UsdAmount};
 use nanocode_sync::{Stream, StreamExt, stream};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -2355,6 +2355,8 @@ pub struct Usage {
     pub iterations: Vec<UsageIteration>,
     #[serde(default, skip_serializing_if = "no_tokens")]
     pub hedge_input_tokens: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speed: Option<Speed>,
 }
 
 const fn no_tokens(tokens: &u64) -> bool {
@@ -2391,6 +2393,21 @@ impl Usage {
                 total.ephemeral_1h_input_tokens += created.ephemeral_1h_input_tokens;
             }
         }
+    }
+
+    #[must_use]
+    pub fn served_fast(&self, requested: Option<Speed>) -> bool {
+        if crate::sim::mutated(crate::sim::Mutation::ServedSpeedIgnored) {
+            return requested == Some(Speed::Fast);
+        }
+        let tier = |speed| match speed {
+            Speed::Fast => ServiceTier::Fast,
+            Speed::Standard => ServiceTier::Standard,
+        };
+        requested
+            .map_or(ServiceTier::Standard, tier)
+            .served(self.speed.map(tier))
+            != ServiceTier::Standard
     }
 
     #[must_use]
@@ -2441,6 +2458,8 @@ pub struct UsageDelta {
     pub cost: Option<UsdAmount>,
     #[serde(default)]
     pub iterations: Vec<UsageIteration>,
+    #[serde(default)]
+    pub speed: Option<Speed>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -6208,6 +6227,9 @@ impl MessageAccumulator {
                 }
                 if let Some(cost) = usage.cost {
                     self.message.usage.cost = Some(cost);
+                }
+                if let Some(speed) = usage.speed {
+                    self.message.usage.speed = Some(speed);
                 }
                 self.message.usage.iterations = usage.iterations;
                 self.message.usage.count_iterations();

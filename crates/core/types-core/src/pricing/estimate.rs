@@ -287,6 +287,26 @@ impl ServiceTier {
     }
 
     #[must_use]
+    pub fn from_reported(value: &str) -> Option<Self> {
+        match value.to_ascii_lowercase().as_str() {
+            "standard" | "default" => Some(Self::Standard),
+            "priority" => Some(Self::Priority),
+            "fast" => Some(Self::Fast),
+            "ultrafast" => Some(Self::Ultrafast),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub const fn served(self, reported: Option<Self>) -> Self {
+        match (self, reported) {
+            (_, Some(Self::Standard)) => Self::Standard,
+            (Self::Standard, Some(tier)) => tier,
+            _ => self,
+        }
+    }
+
+    #[must_use]
     pub const fn for_model(model: Model, fast_mode: bool) -> Self {
         Self::from_fast_mode(fast_mode).effective_for_model(model)
     }

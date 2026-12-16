@@ -109,7 +109,7 @@ impl ModelCheckpoint {
             })?;
         let mut stats = RunStats::default();
         if let Some(usage) = &response.usage {
-            stats.usage.add(usage, model, service_tier);
+            stats.usage.add(usage, model, service_tier.served(response.service_tier));
         }
         Ok(SideAnswer::new(text, Some(stats.turn_usage())))
     }

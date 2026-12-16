@@ -335,6 +335,11 @@ impl ModelRun {
             preparation_ns,
         } = recorded_result;
         validate_provider_response_id(&response.id)?;
+        let served = if crate::sim::mutated(crate::sim::Mutation::ServedTierIgnored) {
+            service_tier
+        } else {
+            service_tier.served(response.service_tier)
+        };
         if let (Some(facts), Some(steps)) = (facts, &execution_steps) {
             super::facts::fact_model(
                 facts,
@@ -357,11 +362,11 @@ impl ModelRun {
         span.record("otel.status_code", "OK");
         span.record("duration_ns", duration_ns);
         if let Some(usage) = &response.usage {
-            record_usage(&span, usage, model, service_tier);
+            record_usage(&span, usage, model, served);
         }
         self.stats.model_duration_ns += duration_ns;
         if let Some(usage) = &response.usage {
-            self.stats.usage.add(usage, model, service_tier);
+            self.stats.usage.add(usage, model, served);
             if response.hedge.dispatched() {
                 let duplicate = Usage {
                     input_tokens: usage.input_tokens,
@@ -369,7 +374,7 @@ impl ModelRun {
                     total_tokens: usage.input_tokens,
                     ..Usage::default()
                 };
-                self.stats.usage.add(&duplicate, model, service_tier);
+                self.stats.usage.add(&duplicate, model, served);
                 self.stats.hedge_input_tokens = self
                     .stats
                     .hedge_input_tokens

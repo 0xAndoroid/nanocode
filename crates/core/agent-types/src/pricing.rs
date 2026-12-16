@@ -122,13 +122,26 @@ struct GeminiRates {
     output: u64,
 }
 
-const GEMINI_4_NEON: GeminiRates = GeminiRates {
-    input: 3_000,
-    cached_input: 150,
-    output: 15_000,
+#[derive(Clone, Copy)]
+struct GeminiTiers {
+    standard: GeminiRates,
+    priority: GeminiRates,
+}
+
+const GEMINI_4_NEON: GeminiTiers = GeminiTiers {
+    standard: GeminiRates {
+        input: 3_000,
+        cached_input: 150,
+        output: 15_000,
+    },
+    priority: GeminiRates {
+        input: 5_400,
+        cached_input: 270,
+        output: 27_000,
+    },
 };
 
-fn gemini_rates(model: &str) -> Option<GeminiRates> {
+fn gemini_rates(model: &str) -> Option<GeminiTiers> {
     let lower = model.trim().to_ascii_lowercase();
     let name = lower.strip_prefix("models/").unwrap_or(&lower);
     let matches = |prefix: &str| {
@@ -143,17 +156,13 @@ pub fn estimate_gemini_cost(model: &str, tokens: GeminiTokens) -> Option<Estimat
     tokens.estimate_with_priority(model, GeminiTokens::default())
 }
 
-const GEMINI_4_NEON_PRIORITY: GeminiRates = GeminiRates {
-    input: 5_400,
-    cached_input: 270,
-    output: 27_000,
-};
-
 impl GeminiTokens {
     #[must_use]
     pub fn estimate_with_priority(self, model: &str, priority: Self) -> Option<EstimatedUsdCost> {
-        let rates = gemini_rates(model)?;
-        let premium = GEMINI_4_NEON_PRIORITY;
+        let GeminiTiers {
+            standard: rates,
+            priority: premium,
+        } = gemini_rates(model)?;
         let cached = self.cached_input_tokens.min(self.input_tokens);
         let priority_cached = priority.cached_input_tokens.min(priority.input_tokens);
         let charge = |total: u64, fast: u64, standard_rate, priority_rate| {

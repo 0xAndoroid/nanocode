@@ -640,7 +640,9 @@ impl Inner {
                 return Err(model_error(&error));
             }
         };
-        let priority = served_priority.unwrap_or(request.fast_mode);
+        let priority = nanocode_agent_core::ServiceTier::from_fast_mode(request.fast_mode)
+            .served(served_priority.map(nanocode_agent_core::ServiceTier::from_fast_mode))
+            != nanocode_agent_core::ServiceTier::Standard;
         let usage = reply.usage;
         let output_tokens = usage.candidates_token_count + usage.thoughts_token_count;
         let duration_ns = elapsed_ns(started);

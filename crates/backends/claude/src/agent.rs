@@ -6424,7 +6424,7 @@ impl State {
         model
             .parse::<nanocode_agent_core::ClaudeModel>()
             .ok()?
-            .estimate_cost(usage.tokens(ttl), speed == Some(crate::Speed::Fast))
+            .estimate_cost(usage.tokens(ttl), usage.served_fast(speed))
     }
 
     fn speed(&self) -> Option<crate::Speed> {

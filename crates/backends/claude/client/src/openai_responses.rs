@@ -1482,6 +1482,7 @@ fn extract_usage_delta(resp: Option<&Value>) -> UsageDelta {
         reasoning_output_tokens: Some(reasoning_tokens),
         cost: None,
         iterations: Vec::new(),
+        speed: None,
     }
 }
 

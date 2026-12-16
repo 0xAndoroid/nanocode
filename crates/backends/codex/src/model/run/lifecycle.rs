@@ -81,6 +81,8 @@ struct RecordedCompactionResult {
     duration_ns: u64,
     time_to_first_event_ns: u64,
     time_to_first_output_ns: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    service_tier: Option<ServiceTier>,
 }
 
 pub(super) enum ModelTaskOutcome {
@@ -633,6 +635,7 @@ impl ModelRun {
                     duration_ns: elapsed_ns(started_at),
                     time_to_first_event_ns: response.time_to_first_event_ns,
                     time_to_first_output_ns: response.time_to_first_output_ns,
+                    service_tier: response.service_tier,
                 };
                 validate_provider_response_id(&output.response_id)?;
                 let output = RecordedCompactionOutcome::Success(output);
@@ -666,7 +669,9 @@ impl ModelRun {
                 duration_ns,
                 time_to_first_event_ns,
                 time_to_first_output_ns,
+                service_tier,
             } = recorded_result;
+            let service_tier = self.service_tier.served(service_tier);
             validate_provider_response_id(&response_id)?;
             span.record("model.response.id", response_id.as_str());
             if let Some(content) = serialize_trace_content(&item) {
@@ -693,8 +698,8 @@ impl ModelRun {
             lifecycle.stats.model_duration_ns += duration_ns;
             lifecycle.stats.compaction_duration_ns += duration_ns;
             if let Some(usage) = &usage {
-                record_usage(&span, usage, model, self.service_tier);
-                lifecycle.stats.usage.add(usage, model, self.service_tier);
+                record_usage(&span, usage, model, service_tier);
+                lifecycle.stats.usage.add(usage, model, service_tier);
             }
             lifecycle.stats.last_response_id = Some(response_id);
             Ok((item, usage, server_reasoning_included))

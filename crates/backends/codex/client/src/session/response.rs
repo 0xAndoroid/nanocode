@@ -561,7 +561,11 @@ where
         .unwrap_or_else(|| output_text(&output))
         .into();
     let (estimated_cost, cost_status) =
-        estimate_cost(response.usage.as_ref(), session.model, session.service_tier);
+        estimate_cost(
+            response.usage.as_ref(),
+            session.model,
+            session.service_tier.served(response.service_tier),
+        );
     let completed = CompletedResponse {
         output,
         output_text,
@@ -685,7 +689,11 @@ where
     session.canonical_context_reinjection_pending = !mid_turn;
 
     let (estimated_cost, cost_status) =
-        estimate_cost(response.usage.as_ref(), session.model, session.service_tier);
+        estimate_cost(
+            response.usage.as_ref(),
+            session.model,
+            session.service_tier.served(response.service_tier),
+        );
     Ok(CompletedCompaction {
         usage: response.usage,
         estimated_cost,

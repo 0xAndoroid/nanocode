@@ -5,7 +5,8 @@ use std::{
 
 use crate::client::{
     AgentEventKind, ContentItem, EventSink, MessagePhase, MessageRole, ResponseEvent, ResponseItem,
-    ResponseItemId, events::TextDeltaRef, monotonic_now_ns, responses::Usage,
+    ResponseItemId, events::TextDeltaRef, monotonic_now_ns, pricing::ServiceTier,
+    responses::Usage,
 };
 use nanocode_hedge::HedgeOutcome;
 use nanocode_platform::Instant;
@@ -53,6 +54,9 @@ pub struct GenerationOutput {
 
     #[serde(default, skip_serializing_if = "HedgeOutcome::unneeded")]
     pub hedge: HedgeOutcome,
+
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_tier: Option<ServiceTier>,
 }
 
 impl GenerationOutput {
@@ -77,6 +81,8 @@ pub struct CompactionOutput {
     pub time_to_first_output_ns: Option<u64>,
 
     pub pipeline_stats: ResponsePipelineStats,
+
+    pub service_tier: Option<ServiceTier>,
 }
 
 #[derive(Clone, Copy, Default, Deserialize, Serialize)]
@@ -430,6 +436,8 @@ struct CompletedResponse<'a> {
     output: Option<&'a RawValue>,
     #[serde(default)]
     usage: Option<Usage>,
+    #[serde(default, borrow)]
+    service_tier: Option<Cow<'a, str>>,
 }
 
 #[derive(Deserialize)]
@@ -1151,6 +1159,10 @@ where
                         ..ResponseTiming::default()
                     },
                     hedge: HedgeOutcome::Unneeded,
+                    service_tier: response
+                        .service_tier
+                        .as_deref()
+                        .and_then(ServiceTier::from_reported),
                 });
             }
             StreamEvent::Failure | StreamEvent::Other => {}
@@ -1448,6 +1460,10 @@ where
                     time_to_first_event_ns: timing.first_event_ns.unwrap_or_default(),
                     time_to_first_output_ns: timing.first_output_ns,
                     pipeline_stats: timing.pipeline,
+                    service_tier: response
+                        .service_tier
+                        .as_deref()
+                        .and_then(ServiceTier::from_reported),
                 });
             }
             _ => {}
