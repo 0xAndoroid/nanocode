@@ -321,6 +321,8 @@ struct Journals {
     finished: Atom<Vec<RetiredCell>>,
     dormant: Atom<Vec<(Arc<CellJournal>, Arc<Restored>)>>,
     loaded: Atom<Set<String>>,
+    listed: Atom<Set<String>>,
+    calls: Atom<Set<(String, String)>>,
     preempted: Atom<Set<String>>,
     stored: Atom<HashMap<String, HashMap<String, Arc<RawValue>>>>,
     saving_stored: Arc<OnceCell<StoredJobs>>,
@@ -703,7 +705,20 @@ impl CellJournals {
             return;
         }
         match sink.load(session_id).await {
-            Ok(cells) => self.restore(session_id, cells, None, HashMap::new()),
+            Ok(cells) => {
+                self.0.calls.update(|calls| {
+                    for cell in &cells {
+                        calls.insert((cell.session_id.clone(), cell.origin_call_id.clone()));
+                        if let Some(observer) = &cell.observer_call_id {
+                            calls.insert((cell.session_id.clone(), observer.clone()));
+                        }
+                    }
+                });
+                self.0
+                    .listed
+                    .update(|listed| listed.insert(session_id.to_owned()));
+                self.restore(session_id, cells, None, HashMap::new());
+            }
             Err(error) => nanocode_trace::warn!(
                 target: "nanocode_code_mode",
                 %error,
@@ -803,7 +818,18 @@ impl CellJournals {
         })
     }
 
+    pub(super) fn never_recorded(&self, session_id: &str, call_id: &str) -> bool {
+        self.0.listed.read(|listed| listed.contains(session_id))
+            && !self
+                .0
+                .calls
+                .read(|calls| calls.contains(&(session_id.to_owned(), call_id.to_owned())))
+    }
+
     pub(super) fn register(&self, record: &Arc<CellRecord>) {
+        self.0.calls.update(|calls| {
+            calls.insert((record.session_id.clone(), record.origin_call_id.clone()))
+        });
         let record = Arc::downgrade(record);
         self.0.cells.update(|cells| {
             cells.retain(|cell| cell.strong_count() > 0);

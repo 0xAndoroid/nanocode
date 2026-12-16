@@ -378,10 +378,12 @@ impl CodeModeHost for LocalCells {
         let tools = self.toolset(Vec::new());
         let context = OwnedToolContext::from_context(context);
         Box::pin(async move {
-            Ok(session
+            let (session_id, call_id) = (context.session_id.clone(), context.call_id.clone());
+            let recovered = session
                 .runtime
                 .recover_with_updates(tools, context, &mut IgnoreCodeModeUpdates)
-                .await)
+                .await;
+            unrecorded(&session.runtime, recovered, &session_id, &call_id)
         })
     }
 
@@ -395,10 +397,12 @@ impl CodeModeHost for LocalCells {
         let owned = OwnedToolContext::from_context(context);
         Box::pin(async move {
             self.adopt(context, tools).await;
-            Ok(session
+            let (session_id, call_id) = (owned.session_id.clone(), owned.call_id.clone());
+            let recovered = session
                 .runtime
                 .recover_with_updates(toolset, owned, &mut IgnoreCodeModeUpdates)
-                .await)
+                .await;
+            unrecorded(&session.runtime, recovered, &session_id, &call_id)
         })
     }
 
@@ -520,5 +524,19 @@ impl CodeModeHost for LocalCells {
             self.release_stored(session_id);
             Ok(())
         })
+    }
+}
+
+fn unrecorded(
+    runtime: &CodeModeRuntime,
+    recovered: Option<CodeModeExecution>,
+    session_id: &str,
+    call_id: &str,
+) -> Result<Option<CodeModeExecution>, CodeModeHostError> {
+    match recovered {
+        None if runtime.never_recorded(session_id, call_id) => Err(CodeModeHostError::unsent(
+            "the cell recorded no call before its host stopped, so none of its calls ran",
+        )),
+        recovered => Ok(recovered),
     }
 }

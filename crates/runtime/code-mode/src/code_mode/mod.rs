@@ -874,6 +874,24 @@ impl CodeModeRuntime {
         Some(Ok(cell))
     }
 
+    #[must_use]
+    pub fn never_recorded(&self, session_id: &str, call_id: &str) -> bool {
+        let Some(journals) = &self.journals else {
+            return false;
+        };
+        journals.never_recorded(session_id, call_id)
+            && !self.cells.read(|registry| {
+                registry.live_cells.values().any(|cell| {
+                    cell.record.as_ref().is_some_and(|record| {
+                        record.origin_call_id == call_id
+                            || record.status(|status| {
+                                status.observer_call_id.as_deref() == Some(call_id)
+                            })
+                    })
+                })
+            })
+    }
+
     pub async fn recover_with_updates(
         &self,
         tools: Arc<dyn CodeModeToolset>,
