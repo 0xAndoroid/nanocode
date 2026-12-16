@@ -695,6 +695,7 @@ default_table='
 1 write_set_sql_delta_gates pass --scenario write_set --subject sql --delta-gates
 1 pg_pool_delta_gates pass --scenario pg_pool --delta-gates
 1 canary_write_set_sqlite_delta_check_skipped canary:16 --scenario write_set --subject sqlite --delta-gates --mutation delta_check_skipped
+1 canary_write_set_sqlite_delta_window_as_previous canary:1 --scenario write_set --subject sqlite --delta-gates --mutation delta_window_as_previous
 1 canary_write_set_sqlite_delta_keyframe_skipped canary:64 --scenario write_set --subject sqlite --delta-gates --mutation delta_keyframe_skipped
 1 canary_write_set_sqlite_delta_compaction_chained canary:32 --scenario write_set --subject sqlite --delta-gates --mutation delta_compaction_chained
 1 canary_write_set_sqlite_compaction_rows_kept canary:16 --scenario write_set --subject sqlite --mutation compaction_rows_kept
