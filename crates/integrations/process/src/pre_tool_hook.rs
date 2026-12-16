@@ -72,6 +72,9 @@ pub async fn run(hook_command: &str, command: &str, cwd: &Path) -> Decision {
         cmd.arg("-c").arg(hook_command);
         cmd
     };
+    if let Some(environment) = crate::child_environment() {
+        process.env_clear().envs(environment.iter().cloned());
+    }
     process
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

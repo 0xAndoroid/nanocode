@@ -163,6 +163,16 @@ pub fn build_session_args(
     Ok((args, auth_mode))
 }
 
+fn runner_setting<T: PartialEq + serde::de::DeserializeOwned>(
+    key: &str,
+    field: &mut Option<T>,
+    value: &Value,
+) -> Result<()> {
+    let requested = T::deserialize(value).map_err(|error| format!("invalid {key}: {error}"))?;
+    *field = constrained(key, field.take(), Some(requested))?;
+    Ok(())
+}
+
 pub(super) fn runner(root: &RemoteArgs, params: &Value) -> Result<RemoteArgs> {
     use crate::cli::RunnerModeArg;
     let mut args = root.clone();
@@ -174,36 +184,17 @@ pub(super) fn runner(root: &RemoteArgs, params: &Value) -> Result<RemoteArgs> {
     }
     for (key, value) in params.as_object().into_iter().flatten() {
         match key.as_str() {
-            "runner_connect" => {
-                args.runner_connect = constrained(
-                    key,
-                    args.runner_connect,
-                    Some(value.as_str().ok_or("invalid runner_connect")?.to_owned()),
-                )?
-            }
-            "runner_name" => {
-                args.runner_name = constrained(
-                    key,
-                    args.runner_name,
-                    Some(value.as_str().ok_or("invalid runner_name")?.to_owned()),
-                )?
-            }
+            "runner_connect" => runner_setting(key, &mut args.runner_connect, value)?,
+            "runner_name" => runner_setting(key, &mut args.runner_name, value)?,
             "runner_mode" if value == "replace" => {
-                args.runner_mode = constrained(key, args.runner_mode, Some(RunnerModeArg::Replace))?
+                args.runner_mode =
+                    constrained(key, args.runner_mode, Some(RunnerModeArg::Replace))?;
             }
             "runner_call_timeout_ms" => {
-                args.runner_call_timeout_ms = constrained(
-                    key,
-                    args.runner_call_timeout_ms,
-                    Some(value.as_u64().ok_or("invalid runner_call_timeout_ms")?),
-                )?
+                runner_setting(key, &mut args.runner_call_timeout_ms, value)?
             }
             "runner_connect_timeout_ms" => {
-                args.runner_connect_timeout_ms = constrained(
-                    key,
-                    args.runner_connect_timeout_ms,
-                    Some(value.as_u64().ok_or("invalid runner_connect_timeout_ms")?),
-                )?
+                runner_setting(key, &mut args.runner_connect_timeout_ms, value)?
             }
             "tab" => return Err("RPC does not support tab".into()),
             field if field.starts_with("runner") => {
@@ -223,6 +214,9 @@ pub(super) fn runner(root: &RemoteArgs, params: &Value) -> Result<RemoteArgs> {
         }
         return Ok(args);
     };
+    if crate::runner_token().is_none_or(|token| token.trim().is_empty()) {
+        return Err("RPC runner requires NANOCODE_RUNNER_TOKEN".into());
+    }
     if args.runner_mode != Some(RunnerModeArg::Replace) {
         return Err("RPC requires runner_mode replace".into());
     }

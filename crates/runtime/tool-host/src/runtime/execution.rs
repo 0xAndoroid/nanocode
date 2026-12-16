@@ -1280,10 +1280,9 @@ impl NativeToolRuntime {
         Result<ToolOutput, crate::embedded::CodeModeHostError>,
     > {
         Box::pin(async move {
-            if let (Some(executors), Some(hand)) = (&self.executors, &self.replacement) {
-                self.track(context.session_id());
+            if self.replacement.is_some() {
                 return Ok(match crate::embedded::runtime::hand_input(name, input) {
-                    Ok(input) => executors.call_on(hand, name, input, context).await,
+                    Ok(input) => self.execute_nested_tool(name, input, context).await,
                     Err(output) => output,
                 });
             }
@@ -1316,7 +1315,15 @@ impl NativeToolRuntime {
     ) -> nanocode_sync::future::BoxFuture<'call, ToolOutput> {
         if let (Some(executors), Some(hand)) = (&self.executors, &self.replacement) {
             self.track(context.session_id());
-            return Box::pin(executors.call_on(hand, name, input, context));
+            return Box::pin(async move {
+                match nanocode_code_mode::embedded::take_hand(false, false, input) {
+                    Ok((_, Some(target))) if target != hand.as_ref() => ToolOutput::error(format!(
+                        "only replacement hand `{hand}` is available; nothing was dispatched"
+                    )),
+                    Ok((input, _)) => executors.call_on(hand, name, input, context).await,
+                    Err(output) => output,
+                }
+            });
         }
         Box::pin(self.registry.execute_nested(name, input, context))
     }

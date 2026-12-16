@@ -215,6 +215,9 @@ pub(super) fn configure_hand(args: &HandArgs, session: &SessionArgs) -> Result<(
         prepare::session_settings(serde_json::from_value(value)?)?;
     }
     prepare::tool_environment(session)?;
+    if args.session_settings_stdin {
+        nanocode_process::restrict_child_environment();
+    }
     Ok(())
 }
 

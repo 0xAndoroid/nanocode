@@ -579,7 +579,8 @@ mod native {
         exec_hook: Option<&Path>,
         bridge_sock: Option<&Path>,
     ) -> Vec<(OsString, OsString)> {
-        let mut env_map: Vec<(OsString, OsString)> = std::env::vars_os().collect();
+        let mut env_map = nanocode_process::child_environment()
+            .map_or_else(|| std::env::vars_os().collect(), <[_]>::to_vec);
         let set = |env: &mut Vec<(OsString, OsString)>, key: OsString, val: OsString| {
             env.retain(|(existing, _)| existing != &key);
             env.push((key, val));
