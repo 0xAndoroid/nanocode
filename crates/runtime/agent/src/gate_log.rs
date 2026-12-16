@@ -1508,7 +1508,11 @@ fn estimate_model_out_cost(response: &RawValue, fallback_model: Option<&str>) ->
         return None;
     }
 
-    if let Some(usage) = obj.get("counters").and_then(|c| c.get("usage")) {
+    if let Some(counters) = obj.get("counters") {
+        if let Some(cost) = counters.get("call_cost") {
+            return serde_json::from_value(cost.clone()).ok();
+        }
+        let usage = counters.get("usage")?;
         let model_str = model_str?;
         let input = usage.get("input").and_then(Json::as_u64).unwrap_or(0);
         let cached = usage.get("cached").and_then(Json::as_u64).unwrap_or(0);

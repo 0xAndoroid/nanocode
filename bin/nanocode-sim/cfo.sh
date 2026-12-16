@@ -397,6 +397,7 @@ default_table='
 1 canary_antigravity_owner_is_conversation canary:8 --scenario antigravity_durable --mutation antigravity_owner_is_conversation
 1 canary_antigravity_output_kept canary:8 --scenario antigravity_durable --mutation antigravity_output_kept
 1 canary_antigravity_log_rewritten canary:8 --scenario antigravity_durable --mutation antigravity_log_rewritten
+1 canary_antigravity_priority_omitted canary:8 --scenario antigravity_durable --mutation antigravity_priority_omitted
 1 canary_antigravity_xhigh_as_high canary:8 --scenario antigravity_durable --mutation antigravity_xhigh_as_high
 1 canary_antigravity_harness_defaults_high canary:8 --scenario antigravity_durable --mutation antigravity_harness_defaults_high
 1 canary_antigravity_gemini4_offers_none canary:8 --scenario antigravity_durable --mutation antigravity_gemini4_offers_none

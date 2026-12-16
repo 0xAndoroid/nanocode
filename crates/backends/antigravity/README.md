@@ -53,6 +53,10 @@ nanocode --harness antigravity -m gemini-3-pro
 nanocode -m gemini-4-neon                      # a gemini-* model picks this harness
 ```
 
+For Gemini 4 Neon, add `--tier fast` to request [Priority inference](https://ai.google.dev/gemini-api/docs/priority-inference) through the Gemini API or a compatible gateway.
+The SDK accepts `agent.set_service_tier(ServiceTier::Priority).await?` or `agent.set_fast_mode(true).await?`.
+Priority costs more. Google can serve individual requests at Standard rates when Priority capacity runs out.
+
 Credentials: pick a method with `--google-auth auto|api-key|vertex|vertex-express|gateway|antigravity|google-ai-plan` (or `NANOCODE_GOOGLE_AUTH`).
 
 | Method | Endpoint | Auth | Configured by |

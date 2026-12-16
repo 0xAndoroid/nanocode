@@ -1248,7 +1248,7 @@ impl Client {
             }
         })
         .await
-        .map(|(reply, _)| reply)
+        .map(|(reply, _, _)| reply)
     }
 
     pub async fn stream_contents(
@@ -1265,7 +1265,7 @@ impl Client {
             }
         })
         .await
-        .map(|(reply, _)| reply)
+        .map(|(reply, _, _)| reply)
     }
 
     pub async fn stream_contents_events(
@@ -1275,6 +1275,18 @@ impl Client {
         facts: &BodyFacts,
         on_event: &mut (dyn FnMut(StreamEvent<'_>) + Send),
     ) -> Result<(Reply, u32), ClientError> {
+        self.stream_contents_with_tier(model, body, facts, on_event)
+            .await
+            .map(|(reply, attempt, _)| (reply, attempt))
+    }
+
+    pub async fn stream_contents_with_tier(
+        &self,
+        model: &str,
+        body: ContentsBody,
+        facts: &BodyFacts,
+        on_event: &mut (dyn FnMut(StreamEvent<'_>) + Send),
+    ) -> Result<(Reply, u32, Option<bool>), ClientError> {
         let body = self.contents_body(model, body, facts)?;
         self.stream_request(model, &body, on_event).await
     }
@@ -1397,7 +1409,7 @@ impl Client {
         model: &str,
         body: &RequestBody,
         on_event: &mut (dyn FnMut(StreamEvent<'_>) + Send),
-    ) -> Result<(Reply, u32), ClientError> {
+    ) -> Result<(Reply, u32, Option<bool>), ClientError> {
         let path = self
             .endpoint
             .model_path(model, "streamGenerateContent?alt=sse");
@@ -1409,7 +1421,7 @@ impl Client {
         let result = loop {
             on_event(StreamEvent::AttemptStarted { attempt });
             match self.stream_once(&path, body, attempt, on_event).await {
-                Ok(reply) => break Ok((reply, attempt)),
+                Ok((reply, priority)) => break Ok((reply, attempt, priority)),
                 Err(Attempt::ServiceDisabled(error)) => {
                     let Some(wait) = disabled.next() else {
                         break Err(error);
@@ -1464,15 +1476,22 @@ impl Client {
         body: &RequestBody,
         attempt: u32,
         on_event: &mut (dyn FnMut(StreamEvent<'_>) + Send),
-    ) -> Result<Reply, Attempt> {
+    ) -> Result<(Reply, Option<bool>), Attempt> {
         let started = nanocode_platform::now();
         let response = self.send_once(Method::POST, path, body).await?;
         let send_ns =
             u64::try_from(nanocode_platform::elapsed(started).as_nanos()).unwrap_or(u64::MAX);
         on_event(StreamEvent::ResponseHeaders { attempt, send_ns });
         if self.endpoint.route == Route::GoogleAiPlan {
-            return plan_events(response.body, on_event).await;
+            return plan_events(response.body, on_event)
+                .await
+                .map(|reply| (reply, None));
         }
+        let mut priority = response
+            .headers
+            .get("x-gemini-service-tier")
+            .and_then(|value| value.to_str().ok())
+            .and_then(priority_tier);
         let mut body = response.body;
         let mut decoder = SseDecoder::default();
         let mut reply = Reply::default();
@@ -1500,6 +1519,17 @@ impl Client {
             for event in events {
                 if event.trim().is_empty() || event.trim() == "[DONE]" {
                     continue;
+                }
+                if priority.is_none() && event.contains("\"serviceTier\"") {
+                    priority = serde_json::from_str::<Value>(&event)
+                        .ok()
+                        .and_then(|value| {
+                            value
+                                .get("usageMetadata")?
+                                .get("serviceTier")?
+                                .as_str()
+                                .and_then(priority_tier)
+                        });
                 }
                 let response = match self.endpoint.route {
                     Route::Antigravity { .. } => {
@@ -1535,7 +1565,17 @@ impl Client {
                 true => Attempt::Fatal(error),
             });
         }
-        Ok(reply)
+        Ok((reply, priority))
+    }
+}
+
+const fn priority_tier(value: &str) -> Option<bool> {
+    if value.eq_ignore_ascii_case("priority") {
+        Some(true)
+    } else if value.eq_ignore_ascii_case("standard") {
+        Some(false)
+    } else {
+        None
     }
 }
 

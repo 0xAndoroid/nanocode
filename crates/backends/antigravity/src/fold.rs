@@ -29,6 +29,8 @@ pub enum AntigravityDecision {
     Settings {
         model: ModelSelection,
         thinking: Thinking,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        fast_mode: bool,
     },
     Requests(Vec<String>),
     Prompted {
@@ -54,6 +56,8 @@ pub enum AntigravityDecision {
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Compaction {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    fast_mode: bool,
     requests: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     settings: Option<(ModelSelection, Thinking)>,
@@ -69,12 +73,14 @@ impl Compaction {
     pub(crate) fn new(
         requests: Vec<String>,
         settings: (ModelSelection, Thinking),
+        fast_mode: bool,
         (turn, call): (Option<String>, Option<u32>),
         placed_steers: Vec<String>,
     ) -> Self {
         Self {
             requests,
             settings: Some(settings),
+            fast_mode,
             turn,
             call,
             placed_steers,
@@ -91,6 +97,8 @@ pub(crate) struct Summary {
 
 #[derive(Clone, Default, Deserialize, Serialize)]
 pub struct AntigravityFold {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    fast_mode: bool,
     contents: Vec<Content>,
     answered: Option<(String, u32)>,
     nested: BTreeSet<String>,
@@ -128,6 +136,8 @@ pub(crate) struct Counters {
     pub(crate) prompt_tokens: u64,
     pub(crate) settings_sent: bool,
     pub(crate) usage: crate::driver::Usage,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) call_cost: Option<nanocode_agent_core::UsdAmount>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) instruction_revision: Option<u64>,
 }
@@ -246,6 +256,7 @@ struct Call {
 }
 
 pub(crate) struct Seed {
+    pub(crate) fast_mode: bool,
     pub(crate) settings: Option<(ModelSelection, Thinking)>,
     pub(crate) requests: Vec<String>,
     pub(crate) contents: Vec<Content>,
@@ -263,6 +274,8 @@ pub(crate) struct Reply {
 
 #[derive(Deserialize)]
 struct Checkpoint {
+    #[serde(default)]
+    fast_mode: bool,
     #[serde(default)]
     contents: Vec<Content>,
     #[serde(default)]
@@ -441,6 +454,10 @@ impl AntigravityFold {
             .map(|(_, text)| text.as_str())
     }
 
+    pub(crate) const fn fast_mode(&self) -> bool {
+        self.fast_mode
+    }
+
     pub(crate) const fn settings(&self) -> Option<&(ModelSelection, Thinking)> {
         self.settings.as_ref()
     }
@@ -573,6 +590,7 @@ impl AntigravityFold {
             (crate::driver::payload_model(&payload), checkpoint.thinking)
         {
             self.settings = Some((model, thinking));
+            self.fast_mode = checkpoint.fast_mode;
         }
         self.counters = Some(Counters {
             step: checkpoint.step,
@@ -584,6 +602,7 @@ impl AntigravityFold {
                 .settings_sent
                 .unwrap_or(!checkpoint.contents.is_empty()),
             usage: crate::driver::Usage::default(),
+            call_cost: None,
             instruction_revision: None,
         });
         self.contents = checkpoint.contents;
@@ -605,6 +624,7 @@ impl AntigravityFold {
         assert!(fold.ready(), "a based fold opens no round");
         Ok(Seed {
             settings: fold.settings,
+            fast_mode: fold.fast_mode,
             requests: fold.requests,
             contents: fold.contents,
             counters: fold.counters,
@@ -740,6 +760,7 @@ impl AntigravityFold {
         }
         if let Some(settings) = compaction.settings {
             self.settings = Some(settings);
+            self.fast_mode = compaction.fast_mode;
         }
         if let Some(turn) = compaction.turn {
             self.answered = compaction.call.map(|call| (turn.clone(), call));
@@ -950,7 +971,12 @@ impl AntigravityFold {
                 self.place();
                 Ok(())
             }
-            AntigravityDecision::Settings { model, thinking } => {
+            AntigravityDecision::Settings {
+                model,
+                thinking,
+                fast_mode,
+            } => {
+                self.fast_mode = *fast_mode;
                 self.settings = Some((model.clone(), *thinking));
                 Ok(())
             }

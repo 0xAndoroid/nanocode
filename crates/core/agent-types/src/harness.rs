@@ -364,7 +364,8 @@ impl ModelSelection {
                         true => High,
                         false => default_thinking,
                     };
-                    (thinking, default_thinking, false, false, false)
+                    let fast_mode = lower == "gemini-4-neon";
+                    (thinking, default_thinking, fast_mode, false, false)
                 }
                 _ => (
                     set(&Thinking::ALL) & !thinking_bit(Thinking::Persistent),

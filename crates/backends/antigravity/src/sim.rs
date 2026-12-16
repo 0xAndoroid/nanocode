@@ -28,6 +28,7 @@ pub enum Mutation {
     SteerBoundaryPerProcess,
     RunSteeredMissing,
     CostDropped,
+    PriorityOmitted,
     TranscriptRewritten,
     FactsResumeExecutes,
     FactsTurnUnseeded,
@@ -108,6 +109,7 @@ pub fn compaction_decision_for_sim(
             nanocode_agent_core::ModelSelection::default(),
             nanocode_agent_core::Thinking::default(),
         ),
+        fold.fast_mode(),
         (turn, call),
         fold.placed_steers(),
     ))

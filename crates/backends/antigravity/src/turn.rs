@@ -5,7 +5,7 @@ use crate::prompts;
 use crate::request::Request;
 use nanocode_agent_core::{
     BackendError, BackendFailure, CostStatus, GeminiTokens, NanocodeError, ReportedTurnUsage,
-    Result, SideAnswer, TurnResult, TurnUsage, estimate_gemini_cost,
+    Result, SideAnswer, TurnResult, TurnUsage,
     events::{AgentEventKind, AgentEventPublisher},
     input::{Prompt, PromptMessageRole},
 };
@@ -351,18 +351,33 @@ pub(crate) fn effort(profile: &Profile) -> String {
     }
 }
 
+impl crate::driver::Usage {
+    fn add(&mut self, usage: nanocode_backend_antigravity_client::Usage, priority: bool) {
+        let output = usage.candidates_token_count + usage.thoughts_token_count;
+        self.input += usage.prompt_token_count;
+        self.cached += usage.cached_content_token_count;
+        self.output += output;
+        self.reasoning += usage.thoughts_token_count;
+        self.total += usage.total_token_count;
+        if priority {
+            let tokens = self.priority.get_or_insert_default();
+            tokens.input_tokens += usage.prompt_token_count;
+            tokens.cached_input_tokens += usage.cached_content_token_count;
+            tokens.output_tokens += output;
+        }
+    }
+}
+
 pub(crate) fn reported(model: &str, usage: crate::driver::Usage) -> TurnUsage {
     let has_usage = usage.input > 0 || usage.output > 0 || usage.total > 0;
     let estimated_cost = (has_usage && !crate::sim::mutated(crate::sim::Mutation::CostDropped))
         .then(|| {
-            estimate_gemini_cost(
-                model,
-                GeminiTokens {
-                    input_tokens: usage.input,
-                    cached_input_tokens: usage.cached,
-                    output_tokens: usage.output,
-                },
-            )
+            GeminiTokens {
+                input_tokens: usage.input,
+                cached_input_tokens: usage.cached,
+                output_tokens: usage.output,
+            }
+            .estimate_with_priority(model, usage.priority.unwrap_or_default())
         })
         .flatten();
     let cost_status = match (has_usage, estimated_cost.is_some()) {
@@ -390,18 +405,19 @@ enum Phase {
 
 enum Replayed {
     None,
-    Reply(Reply),
+    Reply(Reply, bool),
     Preempted,
 }
 
-pub(crate) struct ModelTiming {
+pub(crate) struct CallMetadata {
+    priority: bool,
     pub duration_ns: u64,
     pub time_to_first_event_ns: Option<u64>,
     pub time_to_first_output_ns: Option<u64>,
 }
 
 pub(crate) enum RequestOutcome {
-    Reply(Reply, ModelTiming),
+    Reply(Reply, CallMetadata),
     Preempted,
 }
 
@@ -555,6 +571,7 @@ impl Inner {
             max_output_tokens,
             execution: state.last_execution.as_deref(),
             labels: crate::request::LabelsMode::for_route(&config.client.endpoint().route),
+            fast_mode: self.fast_mode(),
         };
         let body = request.body();
         let facts = request.facts();
@@ -598,7 +615,7 @@ impl Inner {
                 );
                 return Ok(RequestOutcome::Preempted);
             }
-            reply = config.client.stream_contents_events(
+            reply = config.client.stream_contents_with_tier(
                 &profile.model,
                 body,
                 &facts,
@@ -606,7 +623,7 @@ impl Inner {
             ) => reply,
         };
         drop(on_event);
-        let (reply, attempt) = match reply {
+        let (reply, attempt, served_priority) = match reply {
             Ok(reply) => reply,
             Err(error) => {
                 emit(
@@ -623,6 +640,7 @@ impl Inner {
                 return Err(model_error(&error));
             }
         };
+        let priority = served_priority.unwrap_or(request.fast_mode);
         let usage = reply.usage;
         let output_tokens = usage.candidates_token_count + usage.thoughts_token_count;
         let duration_ns = elapsed_ns(started);
@@ -659,6 +677,12 @@ impl Inner {
             },
         });
         if let Some(object) = completed.as_object_mut() {
+            if request.fast_mode || priority {
+                object.insert(
+                    "service_tier".to_owned(),
+                    json!(if priority { "priority" } else { "standard" }),
+                );
+            }
             if !crate::sim::mutated(crate::sim::Mutation::TimingDropped) {
                 object.insert(
                     "timing".to_owned(),
@@ -673,7 +697,8 @@ impl Inner {
         self.log_usage(call, &profile.model, usage);
         Ok(RequestOutcome::Reply(
             reply,
-            ModelTiming {
+            CallMetadata {
+                priority,
                 duration_ns,
                 time_to_first_event_ns: stream.first_event,
                 time_to_first_output_ns: stream.first_output,
@@ -803,7 +828,7 @@ impl Inner {
                 )
                 .await;
             match reply {
-                Ok(RequestOutcome::Reply(reply, _timing)) => {
+                Ok(RequestOutcome::Reply(reply, _)) => {
                     assert!(call >= state.calls);
                     assert!(call < u64::MAX || state.calls == u64::MAX);
                     return Ok((reply, call.saturating_add(1)));
@@ -1286,11 +1311,18 @@ impl Inner {
             .map_err(|error| NanocodeError::InvalidCheckpoint(error.to_string()))?;
         let usage = serde_json::from_value(output["usage"].clone())
             .map_err(|error| NanocodeError::InvalidCheckpoint(error.to_string()))?;
-        Ok(Replayed::Reply(Reply {
-            parts,
-            usage,
-            ..Reply::default()
-        }))
+        let priority = output
+            .get("priority")
+            .and_then(Value::as_bool)
+            .unwrap_or_default();
+        Ok(Replayed::Reply(
+            Reply {
+                parts,
+                usage,
+                ..Reply::default()
+            },
+            priority,
+        ))
     }
 
     async fn finish_model(&self, state: &State, step: &str, output: &Value) -> Result<()> {
@@ -1348,13 +1380,13 @@ impl Inner {
             self.sync_facts(&turn.id, &state.contents).await?;
             self.pin_facts().await?;
         }
-        let (reply, model_timing) = match replayed {
+        let (reply, priority, metadata) = match replayed {
             Replayed::Preempted => {
                 state.calls += 1;
                 state.progress.calls = index;
                 return Ok(ReplyOutcome::Preempted);
             }
-            Replayed::Reply(reply) => (reply, None),
+            Replayed::Reply(reply, priority) => (reply, priority, None),
             Replayed::None => {
                 let max_output_tokens = self.profile.get().max_output_tokens;
                 let mut preempt = (self.config.steer_preempts_model
@@ -1378,7 +1410,7 @@ impl Inner {
                     )
                     .await?
                 {
-                    RequestOutcome::Reply(reply, timing) => (reply, Some(timing)),
+                    RequestOutcome::Reply(reply, meta) => (reply, meta.priority, Some(meta)),
                     RequestOutcome::Preempted => {
                         state.calls += 1;
                         state.progress.calls = index;
@@ -1392,12 +1424,7 @@ impl Inner {
         state.calls += 1;
         state.progress.calls = index;
         let output_tokens = reply.usage.candidates_token_count + reply.usage.thoughts_token_count;
-        let usage = &mut state.progress.usage;
-        usage.input += reply.usage.prompt_token_count;
-        usage.cached += reply.usage.cached_content_token_count;
-        usage.output += reply.usage.candidates_token_count + reply.usage.thoughts_token_count;
-        usage.reasoning += reply.usage.thoughts_token_count;
-        usage.total += reply.usage.total_token_count;
+        state.progress.usage.add(reply.usage, priority);
         state.prompt_tokens = reply.usage.prompt_token_count;
         state.step += 1;
         let parts = normalize(reply.parts, self.profile.get().skip_signature);
@@ -1419,7 +1446,25 @@ impl Inner {
         }
         if !recorded {
             let ids = crate::record::call_ids(&turn.id, call_index, &parts);
+            let call_cost = if self.fast_mode() || priority {
+                let tokens = GeminiTokens {
+                    input_tokens: reply.usage.prompt_token_count,
+                    cached_input_tokens: reply.usage.cached_content_token_count,
+                    output_tokens,
+                };
+                let premium = if priority {
+                    tokens
+                } else {
+                    GeminiTokens::default()
+                };
+                tokens
+                    .estimate_with_priority(self.config.model.as_str(), premium)
+                    .map(|cost| cost.amount())
+            } else {
+                None
+            };
             let counters = crate::fold::Counters {
+                call_cost,
                 step: state.step,
                 calls: state.calls,
                 executions: state.executions,
@@ -1435,15 +1480,16 @@ impl Inner {
                 &parts,
                 &ids,
                 (counters, output_tokens),
-                model_timing.as_ref().map(|t| t.duration_ns),
-                model_timing.as_ref().and_then(|t| t.time_to_first_event_ns),
-                model_timing
-                    .as_ref()
-                    .and_then(|t| t.time_to_first_output_ns),
+                metadata.as_ref().map(|t| t.duration_ns),
+                metadata.as_ref().and_then(|t| t.time_to_first_event_ns),
+                metadata.as_ref().and_then(|t| t.time_to_first_output_ns),
             )
             .await?;
         }
-        let output = json!({"parts": parts, "usage": reply.usage});
+        let mut output = json!({"parts": parts, "usage": reply.usage});
+        if priority {
+            output["priority"] = Value::Bool(true);
+        }
         if !parts.is_empty() && (called || !message.trim().is_empty()) {
             state.push(Content::model(parts));
         }
@@ -1630,7 +1676,7 @@ impl Inner {
                 None,
             ))
             .await?;
-        let RequestOutcome::Reply(reply, _timing) = reply else {
+        let RequestOutcome::Reply(reply, meta) = reply else {
             return Err(NanocodeError::TurnCancelled);
         };
         if let Some(error) = finish_reason_error(reply.finish_reason.as_deref(), false) {
@@ -1649,19 +1695,9 @@ impl Inner {
             ));
         }
         let model = self.profile.get().model.clone();
-        Ok(SideAnswer::new(
-            text,
-            Some(reported(
-                &model,
-                crate::driver::Usage {
-                    input: reply.usage.prompt_token_count,
-                    cached: reply.usage.cached_content_token_count,
-                    output: reply.usage.candidates_token_count + reply.usage.thoughts_token_count,
-                    reasoning: reply.usage.thoughts_token_count,
-                    total: reply.usage.total_token_count,
-                },
-            )),
-        ))
+        let mut usage = crate::driver::Usage::default();
+        usage.add(reply.usage, meta.priority);
+        Ok(SideAnswer::new(text, Some(reported(&model, usage))))
     }
 }
 

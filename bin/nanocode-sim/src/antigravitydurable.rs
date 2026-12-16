@@ -10,6 +10,7 @@ mod notices;
 mod output;
 mod placement;
 mod prefix;
+mod priority;
 mod retry;
 mod steers;
 mod streak;
@@ -105,6 +106,7 @@ pub enum AntigravityMutation {
     RunSteeredMissing,
     EnvironmentDropped,
     CostDropped,
+    PriorityOmitted,
     TranscriptRewritten,
     ToolSteerWaits,
     ModelSteerWaits,
@@ -132,7 +134,7 @@ pub enum AntigravityMutation {
 }
 
 impl AntigravityMutation {
-    const ALL: [Self; 60] = [
+    const ALL: [Self; 61] = [
         Self::None,
         Self::MovedForgetsResults,
         Self::ReplayReruns,
@@ -169,6 +171,7 @@ impl AntigravityMutation {
         Self::RunSteeredMissing,
         Self::EnvironmentDropped,
         Self::CostDropped,
+        Self::PriorityOmitted,
         Self::TranscriptRewritten,
         Self::ToolSteerWaits,
         Self::ModelSteerWaits,
@@ -239,6 +242,7 @@ impl AntigravityMutation {
             Self::RunSteeredMissing => "antigravity_run_steered_missing",
             Self::EnvironmentDropped => "antigravity_environment_dropped",
             Self::CostDropped => "antigravity_cost_dropped",
+            Self::PriorityOmitted => "antigravity_priority_omitted",
             Self::TranscriptRewritten => "antigravity_transcript_rewritten",
             Self::ToolSteerWaits => "antigravity_tool_steer_waits",
             Self::ModelSteerWaits => "antigravity_model_steer_waits",
@@ -292,6 +296,7 @@ impl AntigravityMutation {
             Self::SteerBoundaryPerProcess => Production::SteerBoundaryPerProcess,
             Self::RunSteeredMissing => Production::RunSteeredMissing,
             Self::CostDropped => Production::CostDropped,
+            Self::PriorityOmitted => Production::PriorityOmitted,
             Self::TranscriptRewritten => Production::TranscriptRewritten,
             Self::ToolSteerWaits => Production::ToolSteerWaits,
             Self::ModelSteerWaits => Production::ModelSteerWaits,
@@ -405,6 +410,7 @@ impl AntigravityMutation {
             | Self::RunSteeredMissing
             | Self::EnvironmentDropped
             | Self::CostDropped
+            | Self::PriorityOmitted
             | Self::TranscriptRewritten
             | Self::ToolSteerWaits
             | Self::ModelSteerWaits
@@ -1559,6 +1565,7 @@ fn simulate(seed: u64, mutation: AntigravityMutation) -> Outcome {
     digest = fnv(digest, &calls.to_le_bytes());
     wrong.extend(errors);
     wrong.extend(check_levels(seed, &mut stats, &mut digest));
+    wrong.extend(priority::simulate(seed, &mut stats, &mut digest));
     let (polls, errors) = output::simulate(seed, &mut digest);
     stats.output_polls += polls;
     wrong.extend(errors);

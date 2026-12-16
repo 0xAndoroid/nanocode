@@ -119,6 +119,7 @@ impl AntigravityFactory {
     }
 
     async fn build(&self, parent: AgentHandle, child: Child) -> Result<(Agent, AgentEvents)> {
+        let inherited_fast = child.model.supports_fast_mode() && self.owner()?.fast_mode();
         let durable_state = self.durable(&child).await?;
         let recipe = &self.recipe;
         let request = RuntimeRequest {
@@ -140,7 +141,12 @@ impl AntigravityFactory {
         };
         recipe
             .harness
-            .assemble_child(request, Some(child.lineage), child.parent_template)
+            .assemble_child(
+                request,
+                Some(child.lineage),
+                child.parent_template,
+                inherited_fast,
+            )
             .await
     }
 

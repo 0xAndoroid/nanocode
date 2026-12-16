@@ -2,7 +2,7 @@ use crate::driver::payload_model;
 use crate::fold::AntigravityDecision;
 use crate::harness::FAMILY;
 use nanocode_agent_core::{
-    HarnessFamily, SessionCheckpoint, Thinking,
+    HarnessFamily, ServiceTier, SessionCheckpoint, Thinking,
     backend::TranscriptBuilder,
     input::PromptMessage,
     session::{ToolOutcome, TranscriptItem},
@@ -220,6 +220,7 @@ impl CheckpointFormat for AntigravityCheckpointFormat {
     ) -> Result<SessionCheckpoint> {
         let model = payload_model(&checkpoint).unwrap_or_else(|| record.model.clone());
         let thinking = checkpoint_thinking(record, &checkpoint)?;
+        let tier = self.service_tier(&checkpoint)?;
         if let Some(map) = checkpoint.as_object_mut() {
             map.insert("operation".to_owned(), Value::Null);
             map.insert("progress".to_owned(), Value::Null);
@@ -233,7 +234,12 @@ impl CheckpointFormat for AntigravityCheckpointFormat {
             None,
             true,
             checkpoint,
-        ))
+        )
+        .with_service_tier(tier))
+    }
+
+    fn service_tier(&self, checkpoint: &Value) -> Result<Option<ServiceTier>> {
+        checkpoint_fast_mode(checkpoint).map(|fast| Some(ServiceTier::from_fast_mode(fast)))
     }
 
     fn thinking(&self, record: &SessionRecord, checkpoint: &Value) -> Result<Thinking> {
@@ -288,7 +294,11 @@ impl CheckpointFormat for AntigravityCheckpointFormat {
         let decided = |decision| decided(turn, decision);
         let mut facts = Vec::new();
         if let Some((model, thinking)) = seed.settings {
-            facts.push(decided(AntigravityDecision::Settings { model, thinking })?);
+            facts.push(decided(AntigravityDecision::Settings {
+                model,
+                thinking,
+                fast_mode: seed.fast_mode,
+            })?);
         }
         let counted = seed.counters.and_then(counted);
         if let Some(counters) = counted {
@@ -559,6 +569,13 @@ impl AntigravityCheckpointFormat {
                     .0,
             ))
         })
+    }
+}
+
+pub(crate) fn checkpoint_fast_mode(checkpoint: &Value) -> Result<bool> {
+    match checkpoint.get("fast_mode") {
+        None => Ok(false),
+        Some(value) => serde_json::from_value(value.clone()).map_err(Error::InvalidPayload),
     }
 }
 

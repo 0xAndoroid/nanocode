@@ -190,6 +190,7 @@ impl Inner {
             prompt_tokens: state.prompt_tokens,
             settings_sent: state.settings_sent,
             usage: state.progress.usage,
+            call_cost: None,
             instruction_revision: state.progress.instruction_revision,
         };
         self.fact_summary(turn, (summary, counters), kept.to_vec(), within)

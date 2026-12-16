@@ -321,6 +321,7 @@ impl Inner {
         let compaction = Compaction::new(
             requests,
             settings,
+            self.fast_mode(),
             (within.then(|| turn.to_owned()), call),
             placed_steers,
         );
@@ -358,14 +359,21 @@ impl Inner {
     async fn sync_settings(&self, facts: &AntigravityFacts, turn: &str) -> Result<()> {
         let model = self.config.model.clone();
         let thinking = self.thinking();
+        let fast_mode = self.fast_mode();
         let held = model.clone();
         let changed = facts
-            .read(move |fold| fold.settings() != Some(&(held, thinking)))
+            .read(move |fold| {
+                fold.settings() != Some(&(held, thinking)) || fold.fast_mode() != fast_mode
+            })
             .await?;
         if !changed {
             return Ok(());
         }
-        let decision = AntigravityDecision::Settings { model, thinking };
+        let decision = AntigravityDecision::Settings {
+            model,
+            thinking,
+            fast_mode,
+        };
         facts
             .commit(decided(facts, turn, decision)?)
             .await

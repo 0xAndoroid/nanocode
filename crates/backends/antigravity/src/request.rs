@@ -51,6 +51,7 @@ pub struct Request<'a> {
     pub max_output_tokens: u32,
     pub execution: Option<&'a str>,
     pub labels: LabelsMode,
+    pub fast_mode: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -112,6 +113,9 @@ impl Request<'_> {
         if let Some(labels) = self.labels() {
             out.push_str(", \"labels\":");
             labels.write(&mut out);
+        }
+        if self.fast_mode && !crate::sim::mutated(crate::sim::Mutation::PriorityOmitted) {
+            out.push_str(r#", "serviceTier":"priority""#);
         }
         out.push_str(", \"generationConfig\":");
         self.profile
