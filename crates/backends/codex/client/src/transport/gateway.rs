@@ -287,6 +287,7 @@ impl ResponsesGateway {
             (Provider::Vercel, Model::Glm53) => Some(ZAI_VENDOR),
             (Provider::Vercel, Model::Kimi) => Some(MOONSHOT_VENDOR),
             (Provider::Vercel, Model::Mimo) => Some(XIAOMI_VENDOR),
+            (Provider::OpenRouter, Model::Custom(model)) if names_vendor(model.as_str()) => None,
             _ => self.model_id_prefix(),
         }
     }
@@ -435,6 +436,18 @@ impl ResponsesGateway {
         }
         Ok(())
     }
+}
+
+const fn names_vendor(model: &str) -> bool {
+    let bytes = model.as_bytes();
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'/' {
+            return true;
+        }
+        index += 1;
+    }
+    false
 }
 
 pub(crate) fn validate_base_url(url: &str) -> Result<(), &'static str> {

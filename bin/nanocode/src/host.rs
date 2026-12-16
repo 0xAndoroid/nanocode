@@ -13,6 +13,7 @@ use nanocode::{
 use crate::{
     cli::{GatewayArg, GatewayArgs, RemoteArgs, RunnerModeArg},
     opencode_go::{Api, OpenCodeGo},
+    openrouter::OpenRouter,
     tempo::Tempo,
 };
 
@@ -52,6 +53,7 @@ pub struct ModelClients {
     unlisted: Option<nanocode::HarnessFamily>,
     tempo: Option<Tempo>,
     opencode_go: Option<OpenCodeGo>,
+    openrouter: Option<OpenRouter>,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -61,6 +63,7 @@ pub enum Route {
     Tempo,
     Boundless,
     OpenCodeGo,
+    OpenRouter,
 }
 
 impl Route {
@@ -70,6 +73,7 @@ impl Route {
             Self::Tempo => Some(Tempo::NAME),
             Self::Boundless => Some(Tempo::BOUNDLESS),
             Self::OpenCodeGo => Some(OpenCodeGo::NAME),
+            Self::OpenRouter => Some(OpenRouter::NAME),
         }
     }
 
@@ -79,6 +83,7 @@ impl Route {
             Some(Tempo::NAME) => Ok(Self::Tempo),
             Some(Tempo::BOUNDLESS) => Ok(Self::Boundless),
             Some(OpenCodeGo::NAME) => Ok(Self::OpenCodeGo),
+            Some(OpenRouter::NAME) => Ok(Self::OpenRouter),
             Some(other) => Err(format!("this build does not route models through {other}").into()),
         }
     }
@@ -89,6 +94,7 @@ impl Route {
             Self::Tempo => format!("{}{model}", Tempo::PREFIX),
             Self::Boundless => format!("{}{}/{model}", Tempo::PREFIX, Tempo::BOUNDLESS),
             Self::OpenCodeGo => format!("{}{model}", OpenCodeGo::PREFIX),
+            Self::OpenRouter => format!("{}{model}", OpenRouter::PREFIX),
         }
     }
 }
@@ -116,7 +122,7 @@ pub fn follows_harness(
                     .as_codex()
                     .is_none_or(|model| !Model::ALL.contains(&model))
         }
-        Route::Boundless | Route::OpenCodeGo => false,
+        Route::Boundless | Route::OpenCodeGo | Route::OpenRouter => false,
     }
 }
 
@@ -335,6 +341,9 @@ impl ModelClients {
         if let Some(go) = &self.opencode_go {
             go.load().await?;
         }
+        if let Some(openrouter) = &self.openrouter {
+            openrouter.load().await?;
+        }
         match &self.models {
             Some(Served::Listed(_, listing)) => listing
                 .wait()
@@ -440,11 +449,22 @@ impl ModelClients {
         self.opencode_go.as_ref()
     }
 
+    #[must_use]
+    pub(crate) fn openrouter(mut self, openrouter: OpenRouter) -> Self {
+        self.openrouter = Some(openrouter);
+        self
+    }
+
+    pub(crate) const fn openrouter_models(&self) -> Option<&OpenRouter> {
+        self.openrouter.as_ref()
+    }
+
     pub(crate) fn serves_route(&self, route: Route) -> bool {
         match route {
             Route::Native => true,
             Route::Tempo | Route::Boundless => self.tempo.is_some(),
             Route::OpenCodeGo => self.opencode_go.is_some(),
+            Route::OpenRouter => self.openrouter.is_some(),
         }
     }
 
@@ -457,6 +477,14 @@ impl ModelClients {
                 )
             })?;
             return Ok((Route::OpenCodeGo, go.model(id.trim())?));
+        }
+        if let Some(id) = value.strip_prefix(OpenRouter::PREFIX) {
+            let openrouter = self.openrouter.as_ref().ok_or_else(|| {
+                format!(
+                    "{value} runs on OpenRouter; set OPENROUTER_API_KEY to your OpenRouter API key"
+                )
+            })?;
+            return Ok((Route::OpenRouter, openrouter.model(id.trim())?));
         }
         let Some(id) = value.strip_prefix(Tempo::PREFIX) else {
             return Ok((Route::Native, self.parse_model(value)?));
@@ -935,6 +963,19 @@ impl Host {
             ),
             None => (None, None, None),
         };
+        let (openrouter_responses, openrouter_claude) = match &config.clients.openrouter {
+            Some(openrouter) => (
+                Some(
+                    openrouter
+                        .responses()
+                        .raw_api_events(false)
+                        .hedging(std::sync::Arc::clone(&hedging))
+                        .build()?,
+                ),
+                Some(identified(openrouter.claude()?)),
+            ),
+            None => (None, None),
+        };
         let go_api = config.clients.opencode_go.clone();
         let route = |request: &nanocode::HarnessRequest| {
             Route::of(request.options.selected_provider()).ok()
@@ -965,6 +1006,8 @@ impl Host {
         let lean_tool_arguments = config.lean_tool_arguments;
         let go_windows = config.clients.opencode_go.clone();
         let claude_go_windows = config.clients.opencode_go.clone();
+        let openrouter_windows = config.clients.openrouter.clone();
+        let claude_openrouter_windows = config.clients.openrouter.clone();
         let codex_anthropic = CrossProvider::anthropic()
             .map(|credential| {
                 OpenAi::builder(match credential {
@@ -1001,6 +1044,7 @@ impl Host {
                     Some(Api::Responses) => go_responses.clone(),
                     _ => go_chat.clone(),
                 },
+                Some(Route::OpenRouter) => openrouter_responses.clone(),
                 Some(Route::Native) | None if request.model.is_anthropic_model() => {
                     codex_anthropic.clone()
                 }
@@ -1017,6 +1061,11 @@ impl Host {
                         go_windows
                             .as_ref()
                             .and_then(|go| go.window(builder.selected_model().as_str()))
+                    })
+                    .or_else(|| {
+                        openrouter_windows.as_ref().and_then(|openrouter| {
+                            openrouter.window(builder.selected_model().as_str())
+                        })
                     });
                 let builder = match window {
                     Some(tokens) => builder.context_window_tokens(tokens),
@@ -1062,6 +1111,7 @@ impl Host {
         .client_for(move |request| match route(request) {
             Some(Route::Tempo) => tempo_claude.clone(),
             Some(Route::OpenCodeGo) => go_claude.clone(),
+            Some(Route::OpenRouter) => openrouter_claude.clone(),
             Some(Route::Native) | None if request.model.is_openai_model() => claude_openai.clone(),
             _ => None,
         })
@@ -1083,6 +1133,11 @@ impl Host {
                     claude_go_windows
                         .as_ref()
                         .and_then(|go| go.window(builder.selected_model()))
+                })
+                .or_else(|| {
+                    claude_openrouter_windows
+                        .as_ref()
+                        .and_then(|openrouter| openrouter.window(builder.selected_model()))
                 });
             let builder = match window {
                 Some(tokens) => builder.context_window_tokens(tokens),

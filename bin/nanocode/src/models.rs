@@ -8,7 +8,7 @@ use nanocode_tui::{
     theme::Theme,
 };
 
-use crate::{host::Route, opencode_go::OpenCodeGo, tempo::Tempo};
+use crate::{host::Route, opencode_go::OpenCodeGo, openrouter::OpenRouter, tempo::Tempo};
 
 pub type Choices = Vec<Option<(Route, ModelSelection)>>;
 
@@ -61,6 +61,20 @@ pub fn catalog(clients: &crate::host::ModelClients) -> Vec<Group> {
             models: models
                 .into_iter()
                 .map(|(model, about)| (Route::OpenCodeGo, model, about))
+                .collect(),
+        });
+    }
+    if let Some(openrouter) = clients.openrouter_models() {
+        let (models, note) = match openrouter.group() {
+            Ok(models) => (models, None),
+            Err(note) => (Vec::new(), Some(note)),
+        };
+        groups.push(Group {
+            title: format!("OpenRouter · {}", OpenRouter::ABOUT),
+            note,
+            models: models
+                .into_iter()
+                .map(|(model, about)| (Route::OpenRouter, model, about))
                 .collect(),
         });
     }

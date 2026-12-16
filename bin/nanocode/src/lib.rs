@@ -26,6 +26,7 @@ mod models;
 mod naming;
 mod opencode_console;
 mod opencode_go;
+mod openrouter;
 mod patch;
 mod prepare;
 mod python;
@@ -318,7 +319,10 @@ fn start<const EXEC: bool>(clients: ModelClients) -> ExitCode {
     }
     let gateway = session_gateway(&cli);
     let requested = gateway.as_ref().is_some_and(|args| args.gateway.is_some());
-    let clients = match custom_endpoint::apply(clients, requested).and_then(opencode_go::apply) {
+    let clients = match custom_endpoint::apply(clients, requested)
+        .and_then(opencode_go::apply)
+        .and_then(openrouter::apply)
+    {
         Ok(clients) => clients,
         Err(error) => {
             eprintln!("nanocode: {error}");
