@@ -81,6 +81,8 @@ pub struct PiCompacted {
     pub messages: Vec<PiMessage>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) completed: Option<ForkBoundary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) output_limits: Option<u32>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -90,6 +92,10 @@ pub struct PiFold {
     pub(crate) completed: Option<ForkBoundary>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_turn: Option<String>,
+    #[serde(default)]
+    pub(crate) tail_stop: Option<String>,
+    #[serde(default)]
+    pub(crate) output_limits: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     awaiting_outcome: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
@@ -116,6 +122,21 @@ pub struct PiFold {
     pub last_est_tokens: u64,
 }
 
+pub(crate) const MAX_OUTPUT_CONTINUATIONS: u32 = 3;
+pub(crate) const OUTPUT_CONTINUATION_PROMPT: &str =
+    "Output token limit hit. Resume directly — no apology, no recap of what you already wrote.";
+
+pub(crate) fn output_limit(stop: &str) -> bool {
+    matches!(stop, "maxtokens" | "max_tokens" | "incomplete" | "length")
+}
+
+pub(crate) fn before_trailing_users(messages: &[PiMessage]) -> usize {
+    messages
+        .iter()
+        .rposition(|message| !matches!(message, PiMessage::User { .. }))
+        .map_or(0, |index| index + 1)
+}
+
 impl PiFold {
     #[must_use]
     pub const fn has_template(&self) -> bool {
@@ -138,7 +159,8 @@ impl PiFold {
                     answered.insert(tool_call_id.as_str());
                     idx -= 1;
                 }
-                _ => break,
+                PiMessage::User { .. } => idx -= 1,
+                PiMessage::Assistant { .. } => break,
             }
         }
         let Some(PiMessage::Assistant { content, .. }) =
@@ -167,9 +189,23 @@ impl PiFold {
 
     #[must_use]
     pub fn completed_tail_text(&self) -> Option<String> {
-        let PiMessage::Assistant { content, .. } = self.messages.last()? else {
+        let PiMessage::Assistant {
+            content, provider, ..
+        } = self.messages.last()?
+        else {
             return None;
         };
+        if !matches!(
+            (provider, self.tail_stop.as_deref()),
+            (Some(ProviderKind::OpenAi), Some("completed"))
+                | (Some(ProviderKind::Google), Some("stop"))
+                | (
+                    Some(ProviderKind::Anthropic),
+                    Some("end_turn" | "stop_sequence")
+                )
+        ) {
+            return None;
+        }
         if content
             .iter()
             .any(|block| matches!(block, PiContent::ToolCall { .. }))
@@ -190,7 +226,7 @@ impl PiFold {
 
 impl DurableFold for PiFold {
     const FAMILY: &'static str = FAMILY;
-    const FORMAT: u32 = 1;
+    const FORMAT: u32 = 2;
     type Decision = PiDecision;
 
     fn apply(&mut self, seq: u64, fact: Seen<'_, Self::Decision>) -> Result<(), FoldError> {
@@ -204,6 +240,7 @@ impl DurableFold for PiFold {
                         }
                     })?;
                 self.messages = decode_messages(&value);
+                self.tail_stop = None;
                 self.active_turn = None;
                 self.answered_calls.clear();
                 self.intended_calls.clear();
@@ -233,6 +270,8 @@ impl DurableFold for PiFold {
                     steers,
                 } => {
                     self.active_turn = Some(request_id.clone());
+                    self.tail_stop = None;
+                    self.output_limits = 0;
                     self.answered_calls.clear();
                     self.intended_calls.clear();
                     self.messages.push(PiMessage::User {
@@ -245,11 +284,18 @@ impl DurableFold for PiFold {
                     }
                 }
                 PiDecision::UserMessage { content } => {
+                    if let [PiContent::Text { text }] = content.as_slice()
+                        && text == OUTPUT_CONTINUATION_PROMPT
+                        && self.output_limits <= MAX_OUTPUT_CONTINUATIONS
+                    {
+                        self.tail_stop = None;
+                    }
                     self.messages.push(PiMessage::User {
                         content: content.clone(),
                     });
                 }
                 PiDecision::Compacted { messages } => {
+                    self.tail_stop = None;
                     self.messages.clone_from(messages);
                     self.completed = Some(ForkBoundary::Prefix(messages.len()));
                     self.last_input_tokens = 0;
@@ -297,6 +343,8 @@ impl DurableFold for PiFold {
                     self.messages = compacted.messages;
                     self.completed = compacted.completed;
                     self.active_turn = active_turn;
+                    self.tail_stop = None;
+                    self.output_limits = compacted.output_limits.unwrap_or_default();
                     self.answered_calls.clear();
                     self.intended_calls.clear();
                     self.last_input_tokens = 0;
@@ -324,8 +372,20 @@ impl DurableFold for PiFold {
                             .map(crate::types::ProviderKind::for_model)
                     });
                 let reported_context = response.usage.context_tokens();
-                let has_visible =
-                    !response.text().trim().is_empty() || !response.tool_calls().is_empty();
+                let has_tools = response
+                    .content
+                    .iter()
+                    .any(|item| matches!(item, PiContent::ToolCall { .. }));
+                let has_visible = !response.text().trim().is_empty() || has_tools;
+                self.tail_stop = response.stop_reason.as_deref().map(str::to_ascii_lowercase);
+                if has_tools {
+                    self.tail_stop = None;
+                    self.output_limits = 0;
+                } else if self.tail_stop.as_deref().is_some_and(output_limit) {
+                    self.output_limits += 1;
+                } else if !has_visible {
+                    self.tail_stop = None;
+                }
                 let has_reasoning =
                     provider.is_some_and(|p| {
                         crate::types::has_preservable_reasoning(&response.content, p)
@@ -379,12 +439,15 @@ impl DurableFold for PiFold {
                     .and_then(Value::as_bool)
                     .unwrap_or_else(|| result.status.as_deref() == Some("failed"));
                 if self.answered_calls.insert(result.call_id.clone()) {
-                    self.messages.push(PiMessage::ToolResult {
-                        tool_call_id: result.call_id,
-                        tool_name,
-                        content,
-                        is_error,
-                    });
+                    self.messages.insert(
+                        before_trailing_users(&self.messages),
+                        PiMessage::ToolResult {
+                            tool_call_id: result.call_id,
+                            tool_name,
+                            content,
+                            is_error,
+                        },
+                    );
                 }
             }
             Fact::Marker(Marker::Status {
