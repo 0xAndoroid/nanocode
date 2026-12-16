@@ -890,6 +890,9 @@ pub(crate) fn prepare_resumed_checkpoint(
     }
 
     let replaced = tools.replacement_workspace().is_some();
+    if replaced && let ContextBaseline::Known(snapshot) = &mut checkpoint.context_baseline {
+        snapshot.environment = None;
+    }
     let refresh = replaced || nanocode_home::session_settings().overrides_prefix();
     if refresh || !config.store_responses {
         checkpoint.conversation.reset_for_full_request();

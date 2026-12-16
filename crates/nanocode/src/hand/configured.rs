@@ -129,6 +129,12 @@ pub async fn listen_configured(
         .map(PathBuf::from)
         .filter(|path| path.is_absolute())
         .ok_or_else(|| invalid("hand requires an absolute HOME"))?;
+    if !scope
+        .var_os("SHELL")
+        .is_some_and(|path| Path::new(&path).is_absolute())
+    {
+        return Err(invalid("hand requires an absolute SHELL"));
+    }
     let local = Arc::clone(&scope);
     scope
         .run(async move {
