@@ -1,10 +1,9 @@
 use super::*;
 use crate::client::responses::FunctionOutputContent;
-use nanocode_code_mode::code_mode::NestedToolCall;
 use nanocode_code_mode::contract::ToolOutputContent;
 use nanocode_sync::{Slot, Swap, SwapOption};
 use nanocode_tool_host::deadline::{Cap, Deadline};
-use nanocode_types::preview;
+use nanocode_types::preview::{self, EventBody, EventOutput};
 
 #[derive(Clone)]
 pub(super) struct ActiveToolCall {
@@ -53,6 +52,7 @@ pub(super) struct CompletedToolCall {
     pub(super) duration_ns: u64,
     pub(super) work_duration_ns: u64,
     pub(super) output: ToolOutputBody,
+    event_text: Option<String>,
     pub(super) structured_result: Value,
     pub(super) metadata: Option<Box<RawValue>>,
     pub(super) response_items: Vec<ResponseItem>,
@@ -107,6 +107,7 @@ impl TryFrom<CompletedToolCallRecord> for CompletedToolCall {
             .structured_result
             .unwrap_or_else(|| output.structured_result());
         Ok(Self {
+            event_text: None,
             cell: record.cell,
             call_id: record.call_id,
             tool: record.tool,
@@ -256,21 +257,18 @@ impl CodeModeObserver for NestedToolEventObserver<'_> {
             } => {
                 let started_at = Instant::now();
                 let (call_id, call_index) = self.event_context(call_id);
-                let logged = preview::shortened(input);
                 let result = self.events.emit(
                     AgentEventKind::ToolCall,
                     ToolCallEvent {
                         call_id: &call_id,
                         tool: name,
-                        arguments: logged.as_ref().map_or(input, |(arguments, _)| arguments),
+                        arguments: input,
                         model_call_index: call_index,
                         parent_call_id: Some(
                             call_id
                                 .rsplit_once("/code-")
                                 .map_or(self.parent_call_id, |(parent, _)| parent),
                         ),
-                        truncated: logged.is_some(),
-                        original_bytes: logged.as_ref().map(|(_, bytes)| *bytes),
                     },
                 );
                 if result.is_ok() {
@@ -302,7 +300,6 @@ impl CodeModeObserver for NestedToolEventObserver<'_> {
                     progress
                 });
 
-                let logged = logged_nested_result(call);
                 self.events.emit(
                     AgentEventKind::ToolResult,
                     ToolResultEvent {
@@ -311,19 +308,17 @@ impl CodeModeObserver for NestedToolEventObserver<'_> {
                         status: status(call.success),
                         duration_ns: call.duration_ns,
                         started_after_ns: Some(call.started_after_ns),
-                        result: logged
-                            .as_ref()
-                            .map_or(&call.output, |logged| &logged.result),
-                        structured_result: logged
-                            .as_ref()
-                            .map_or(&call.structured_result, |logged| &logged.structured_result),
-                        metadata: match &logged {
-                            Some(logged) if !logged.metadata => None,
-                            _ => call.metadata.as_deref(),
-                        },
+                        output: EventOutput::new(
+                            &call.output,
+                            &call.structured_result,
+                            call.metadata.as_deref(),
+                        ),
+                        metadata: call
+                            .metadata
+                            .as_deref()
+                            .filter(|raw| raw.get().len() <= preview::RESULT_BYTES),
                         cell: None,
-                        truncated: logged.is_some(),
-                        original_bytes: logged.as_ref().map(|logged| logged.original_bytes),
+                        truncated: false,
                     },
                 )
             }
@@ -339,72 +334,6 @@ impl CodeModeObserver for NestedToolEventObserver<'_> {
             self.error = Some(error.into());
         }
     }
-}
-
-struct LoggedResult {
-    result: ToolOutputBody,
-    structured_result: Value,
-    metadata: bool,
-    original_bytes: usize,
-}
-
-fn output_prefix(output: &ToolOutputBody, bytes: usize) -> ToolOutputBody {
-    match output {
-        ToolOutputBody::Text(text) => {
-            ToolOutputBody::Text(preview::utf8_prefix(text, bytes).to_owned())
-        }
-        ToolOutputBody::Content(content) => {
-            let mut budget = bytes;
-            ToolOutputBody::Content(
-                content
-                    .iter()
-                    .map(|item| match item {
-                        ToolOutputContent::InputText { text } => {
-                            let kept = preview::utf8_prefix(text, budget);
-                            budget -= kept.len();
-                            ToolOutputContent::InputText {
-                                text: kept.to_owned(),
-                            }
-                        }
-                        item => item.clone(),
-                    })
-                    .collect(),
-            )
-        }
-    }
-}
-
-fn logged_nested_result(call: &NestedToolCall) -> Option<LoggedResult> {
-    let structured = &call.structured_result;
-    let (output_bytes, duplicate) = match &call.output {
-        ToolOutputBody::Text(text) => (
-            text.len(),
-            structured.as_str() == Some(text.as_str())
-                || (text.len() == preview::encoded_len(structured)
-                    && serde_json::from_str::<Value>(text).ok().as_ref() == Some(structured)),
-        ),
-        ToolOutputBody::Content(content) => {
-            let bytes = serde_json::to_string(content).map_or(0, |text| text.len());
-            (bytes, bytes == preview::encoded_len(structured))
-        }
-    };
-    let metadata_bytes = call.metadata.as_deref().map_or(0, |raw| raw.get().len());
-    let original_bytes = output_bytes
-        + if duplicate {
-            0
-        } else {
-            preview::encoded_len(structured)
-        }
-        + metadata_bytes;
-    if original_bytes <= preview::RESULT_BYTES {
-        return None;
-    }
-    Some(LoggedResult {
-        result: output_prefix(&call.output, preview::PREVIEW_BYTES),
-        structured_result: preview::image_reference(structured),
-        metadata: metadata_bytes <= preview::METADATA_BYTES,
-        original_bytes,
-    })
 }
 
 pub(super) const fn tool_output_tokens(model: Model, custom: Option<usize>) -> usize {
@@ -426,90 +355,6 @@ pub(super) fn history_tool_output_tokens(model: Model, budget: usize) -> usize {
         .map_or(native, |chars| {
             native.max(with_serialization_allowance(chars))
         })
-}
-
-fn visible_output(output: &ToolOutputBody, token_limit: usize) -> Option<ToolOutputBody> {
-    use crate::client::session::truncate_middle_with_token_budget;
-    match output {
-        ToolOutputBody::Text(text) => (text.len().div_ceil(4) > token_limit)
-            .then(|| ToolOutputBody::Text(truncate_middle_with_token_budget(text, token_limit))),
-        ToolOutputBody::Content(content) => {
-            let mut remaining = token_limit;
-            let mut omitted = 0_usize;
-            let mut changed = false;
-            let mut visible = Vec::with_capacity(content.len());
-            for item in content {
-                match item {
-                    ToolOutputContent::InputText { text } => {
-                        if remaining == 0 {
-                            omitted += 1;
-                            continue;
-                        }
-                        let tokens = text.len().div_ceil(4);
-                        if tokens <= remaining {
-                            remaining -= tokens;
-                            visible.push(item.clone());
-                            continue;
-                        }
-                        changed = true;
-                        let kept = truncate_middle_with_token_budget(text, remaining);
-                        if kept.is_empty() {
-                            omitted += 1;
-                        } else {
-                            visible.push(ToolOutputContent::InputText { text: kept });
-                        }
-                        remaining = 0;
-                    }
-                    ToolOutputContent::InputAudio { .. } => changed = true,
-                    item => visible.push(item.clone()),
-                }
-            }
-            if omitted > 0 {
-                visible.push(ToolOutputContent::InputText {
-                    text: format!("[omitted {omitted} text items ...]"),
-                });
-            }
-            (changed || omitted > 0).then_some(ToolOutputBody::Content(visible))
-        }
-    }
-}
-
-fn logged_top_level_result(
-    completed: &CompletedToolCall,
-    token_limit: usize,
-) -> Option<LoggedResult> {
-    let visible = visible_output(&completed.output, token_limit);
-    let text_bytes = match &completed.output {
-        ToolOutputBody::Text(text) => text.len(),
-        ToolOutputBody::Content(content) => content
-            .iter()
-            .map(|item| match item {
-                ToolOutputContent::InputText { text } => text.len(),
-                _ => 0,
-            })
-            .sum(),
-    };
-    let structured_bytes = preview::encoded_len(&completed.structured_result);
-    let metadata_bytes = completed
-        .metadata
-        .as_deref()
-        .map_or(0, |raw| raw.get().len());
-    if visible.is_none()
-        && structured_bytes <= preview::RESULT_BYTES
-        && metadata_bytes <= preview::RESULT_BYTES
-    {
-        return None;
-    }
-    Some(LoggedResult {
-        result: visible.unwrap_or_else(|| completed.output.clone()),
-        structured_result: if structured_bytes > preview::RESULT_BYTES {
-            preview::image_reference(&completed.structured_result)
-        } else {
-            completed.structured_result.clone()
-        },
-        metadata: metadata_bytes <= preview::RESULT_BYTES,
-        original_bytes: text_bytes + structured_bytes + metadata_bytes,
-    })
 }
 
 pub(super) struct DetachedNestedToolEvents {
@@ -945,12 +790,7 @@ impl ModelRun {
                                 (None, _) => {}
                             }
                         }
-                        Self::emit_completed_tool_result(
-                            &events,
-                            &completed,
-                            model,
-                            output_tokens,
-                        )?;
+                        Self::emit_completed_tool_result(&events, &completed)?;
                         drop(active.completion.put(completed));
                         Ok(active)
                     }
@@ -1018,8 +858,6 @@ impl ModelRun {
                 arguments,
                 model_call_index: call_index,
                 parent_call_id: None,
-                truncated: false,
-                original_bytes: None,
             },
         )?;
         self.stats.tool_calls += 1;
@@ -1096,11 +934,15 @@ impl ModelRun {
     pub(super) fn emit_completed_tool_result(
         events: &EventSink,
         completed: &CompletedToolCall,
-        model: Model,
-        output_tokens: usize,
     ) -> Result<()> {
-        let logged =
-            logged_top_level_result(completed, history_tool_output_tokens(model, output_tokens));
+        let mut output = EventOutput::new(
+            &completed.output,
+            &completed.structured_result,
+            completed.metadata.as_deref(),
+        );
+        if let Some(text) = &completed.event_text {
+            output.result = EventBody::Text(text);
+        }
         events.emit(
             AgentEventKind::ToolResult,
             ToolResultEvent {
@@ -1109,21 +951,13 @@ impl ModelRun {
                 status: status(completed.success),
                 duration_ns: completed.duration_ns,
                 started_after_ns: None,
-                result: logged
-                    .as_ref()
-                    .map_or(&completed.output, |logged| &logged.result),
-                structured_result: logged
-                    .as_ref()
-                    .map_or(&completed.structured_result, |logged| {
-                        &logged.structured_result
-                    }),
-                metadata: match &logged {
-                    Some(logged) if !logged.metadata => None,
-                    _ => completed.metadata.as_deref(),
-                },
+                output,
+                metadata: completed
+                    .metadata
+                    .as_deref()
+                    .filter(|raw| raw.get().len() <= preview::RESULT_BYTES),
                 cell: completed.cell.as_ref(),
-                truncated: completed.truncated || logged.is_some(),
-                original_bytes: logged.as_ref().map(|logged| logged.original_bytes),
+                truncated: completed.truncated,
             },
         )?;
         Ok(())
@@ -1164,12 +998,10 @@ impl ModelRun {
                 status: "cancelled",
                 duration_ns,
                 started_after_ns,
-                result: &output,
-                structured_result: &structured_result,
+                output: EventOutput::new(&output, &structured_result, None),
                 metadata: None,
                 cell: None,
                 truncated: false,
-                original_bytes: None,
             },
         )?;
         Ok(output)
@@ -1191,6 +1023,7 @@ impl ModelRun {
             CodeCallKind::ToolSearch => tool_search_output(active.call_id.clone(), Vec::new()),
         };
         CompletedToolCall {
+            event_text: None,
             cell: None,
             call_id: active.call_id.clone(),
             tool: active.name.clone(),
@@ -1210,6 +1043,7 @@ impl ModelRun {
         let structured_result = output.structured_result();
         record_tool_span_terminal(&active.span, "failed", "ERROR", 0, &output);
         CompletedToolCall {
+            event_text: None,
             cell: None,
             call_id: active.call_id.clone(),
             tool: active.name.clone(),
@@ -1238,6 +1072,7 @@ impl ModelRun {
             CodeCallKind::ToolSearch => tool_search_output(call_id.to_owned(), Vec::new()),
         };
         CompletedToolCall {
+            event_text: None,
             cell: None,
             call_id: call_id.to_owned(),
             tool: name.to_owned(),
@@ -1307,6 +1142,7 @@ impl ModelRun {
                 CodeCallKind::ToolSearch => tool_search_output(call.call_id.clone(), Vec::new()),
             };
             return Ok(CompletedToolCall {
+                event_text: None,
                 cell: None,
                 call_id: call.call_id,
                 tool: qualified_name,
@@ -1379,7 +1215,8 @@ impl ModelRun {
                 .prepare_output_images(&mut execution.output)
                 .await
                 .map_err(nanocode_durability::agent_store_error)?;
-            let structured_result = execution.take_structured_result();
+            let mut structured_result = execution.take_structured_result();
+            execution.project_event_fields(&mut structured_result);
             if let Some(content) = serialize_trace_content(&execution.output) {
                 record_span_content(tool_span, "tool.output", &content);
             }
@@ -1388,6 +1225,7 @@ impl ModelRun {
             tool_span.record("otel.status_code", otel_status(execution.success));
             tool_span.record("duration_ns", duration_ns);
             return Ok(CompletedToolCall {
+                event_text: execution.event_text,
                 cell: None,
                 call_id: call.call_id.clone(),
                 tool: qualified_name,
@@ -1459,6 +1297,7 @@ impl ModelRun {
                 Vec::new()
             };
             return Ok(CompletedToolCall {
+                event_text: None,
                 cell: None,
                 call_id: call.call_id.clone(),
                 tool: qualified_name,
@@ -1609,6 +1448,7 @@ impl ModelRun {
             }),
         );
         Ok(CompletedToolCall {
+            event_text: None,
             cell: execution.cell,
             call_id: call.call_id,
             tool: qualified_name,

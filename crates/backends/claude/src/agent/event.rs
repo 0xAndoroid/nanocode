@@ -174,10 +174,6 @@ pub(super) struct ToolCall<'a> {
     pub(super) model_call_index: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) parent_call_id: Option<&'a Value>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) truncated: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) original_bytes: Option<usize>,
 }
 
 impl<'a> ToolCall<'a> {
@@ -188,21 +184,12 @@ impl<'a> ToolCall<'a> {
         model_call_index: u32,
         parent: &'a Value,
     ) -> Self {
-        let (arguments, original_bytes) = match input {
-            None => (Cow::Owned(Value::Null), None),
-            Some(input) => match preview::shortened(input) {
-                Some((arguments, size)) => (Cow::Owned(arguments), Some(size)),
-                None => (Cow::Borrowed(input), None),
-            },
-        };
         Self {
             call_id,
             tool,
-            arguments,
+            arguments: Cow::Borrowed(input.unwrap_or(&Value::Null)),
             model_call_index,
             parent_call_id: Some(parent),
-            truncated: original_bytes.map(|_| true),
-            original_bytes,
         }
     }
 }
@@ -255,150 +242,26 @@ impl Serialize for Metadata<'_> {
             Some(value) if preview::encoded_len(value) > preview::RESULT_BYTES => {
                 serializer.serialize_unit()
             }
-            Some(value) => sanitize_event_value(value).serialize(serializer),
+            Some(value) => preview::event_value(value, false).serialize(serializer),
             None => serializer.serialize_none(),
         }
     }
 }
 
-fn redact_base64_data_url(url: &str) -> Option<(String, usize)> {
-    if url.len() < 5 || !url.is_char_boundary(5) || !url[..5].eq_ignore_ascii_case("data:") {
-        return None;
-    }
-    let rest = &url[5..];
-    let marker = rest
-        .as_bytes()
-        .windows(8)
-        .position(|window| window.eq_ignore_ascii_case(b";base64,"))?;
-    let media_type = &rest[..marker];
-    let data = &rest[marker + 8..];
-    let data_len = data.len();
-    if data_len <= 256 {
-        return None;
-    }
-    Some((
-        format!("data:{media_type};base64,[omitted base64: {data_len} bytes]"),
-        data_len,
-    ))
-}
-
-fn needs_event_sanitization(value: &Value) -> bool {
-    match value {
-        Value::Array(items) => items.iter().any(needs_event_sanitization),
-        Value::Object(object) => {
-            if object.get("type").and_then(Value::as_str) == Some("image")
-                && let Some(source) = object.get("source").and_then(Value::as_object)
-                && source.get("type").and_then(Value::as_str) == Some("base64")
-                && source
-                    .get("data")
-                    .and_then(Value::as_str)
-                    .is_some_and(|data| data.len() > 256)
-            {
-                return true;
-            }
-            if object
-                .get("image_url")
-                .and_then(Value::as_str)
-                .and_then(redact_base64_data_url)
-                .is_some()
-            {
-                return true;
-            }
-            object.values().any(needs_event_sanitization)
-        }
-        _ => false,
-    }
-}
-
-fn sanitize_event_value_in_place(value: &mut Value) -> bool {
-    match value {
-        Value::Array(items) => {
-            let mut changed = false;
-            for item in items {
-                changed |= sanitize_event_value_in_place(item);
-            }
-            changed
-        }
-        Value::Object(object) => {
-            let mut changed = false;
-            if object.get("type").and_then(Value::as_str) == Some("image")
-                && let Some(source) = object.get_mut("source").and_then(Value::as_object_mut)
-                && source.get("type").and_then(Value::as_str) == Some("base64")
-                && let Some(data_len) = source
-                    .get("data")
-                    .and_then(Value::as_str)
-                    .map(str::len)
-                    .filter(|len| *len > 256)
-            {
-                source.insert(
-                    "data".to_owned(),
-                    Value::String(format!("[omitted base64: {data_len} bytes]")),
-                );
-                source.insert("encoded_bytes".to_owned(), Value::from(data_len));
-                changed = true;
-            }
-            if let Some((redacted, data_len)) = object
-                .get("image_url")
-                .and_then(Value::as_str)
-                .and_then(redact_base64_data_url)
-            {
-                object.insert("image_url".to_owned(), Value::String(redacted));
-                object.insert("encoded_bytes".to_owned(), Value::from(data_len));
-                changed = true;
-            }
-            for (key, child) in object.iter_mut() {
-                if key != "image_url" {
-                    changed |= sanitize_event_value_in_place(child);
-                }
-            }
-            changed
-        }
-        _ => false,
-    }
-}
-
-fn sanitize_event_value<'a>(value: &'a Value) -> Cow<'a, Value> {
-    if !needs_event_sanitization(value) {
-        return Cow::Borrowed(value);
-    }
-    let mut sanitized = value.clone();
-    sanitize_event_value_in_place(&mut sanitized);
-    Cow::Owned(sanitized)
-}
-
-pub(super) fn sanitize_event_blocks(blocks: &[Value]) -> Vec<Value> {
+pub(super) fn sanitize_event_blocks(blocks: &[Value], metadata: Option<&Value>) -> Vec<Value> {
+    let provider_only = metadata.is_some_and(preview::provider_media);
     blocks
         .iter()
-        .cloned()
-        .map(|mut block| {
-            sanitize_event_value_in_place(&mut block);
-            block
-        })
+        .map(|block| preview::event_value(block, provider_only).into_owned())
         .collect()
-}
-
-fn encoded_len(value: Option<&Value>) -> usize {
-    value.map_or(0, preview::encoded_len)
-}
-
-fn image_reference(value: Option<&Value>) -> Value {
-    let mut reference = value.map_or(Value::Null, preview::image_reference);
-    sanitize_event_value_in_place(&mut reference);
-    reference
 }
 
 #[derive(Serialize)]
 pub(super) struct ToolResult<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     truncated: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    original_bytes: Option<usize>,
     result: Shown<'a>,
     structured_result: Cow<'a, Value>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    structured_result_truncated: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    structured_result_bytes: Option<usize>,
     metadata: Metadata<'a>,
     call_id: &'a str,
     tool: &'a str,
@@ -418,30 +281,22 @@ impl<'a> ToolResult<'a> {
     pub(super) fn new(
         call: Call<'a>,
         content: &'a ToolResultContent,
-        original_bytes: Option<usize>,
         code_truncated: bool,
         structured_result: Option<&'a Value>,
         metadata: Option<&'a Value>,
     ) -> Self {
-        let sanitized_structured = structured_result.map(sanitize_event_value);
-        let structured_len = encoded_len(sanitized_structured.as_deref());
-        let large = structured_len > preview::RESULT_BYTES;
+        let structured = structured_result.unwrap_or(&Value::Null);
+        let (result, text) = match content {
+            ToolResultContent::Text(text) => (Shown::Text(text), Some(text.as_str())),
+            ToolResultContent::Blocks(blocks) => (
+                Shown::ContentBlocks(sanitize_event_blocks(blocks, metadata)),
+                None,
+            ),
+        };
         Self {
-            truncated: (original_bytes.is_some() || code_truncated).then_some(true),
-            original_bytes,
-            result: match content {
-                ToolResultContent::Text(text) => Shown::Text(text),
-                ToolResultContent::Blocks(blocks) => {
-                    Shown::ContentBlocks(sanitize_event_blocks(blocks))
-                }
-            },
-            structured_result: if large {
-                Cow::Owned(image_reference(structured_result))
-            } else {
-                sanitized_structured.unwrap_or(Cow::Owned(Value::Null))
-            },
-            structured_result_truncated: large.then_some(true),
-            structured_result_bytes: large.then_some(structured_len),
+            truncated: code_truncated.then_some(true),
+            result,
+            structured_result: preview::event_structured_result(text, structured),
             metadata: Metadata(metadata),
             call_id: call.call_id,
             tool: call.tool,
@@ -460,7 +315,7 @@ pub(super) struct NestedToolResult<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     truncated: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    original_bytes: Option<Cow<'a, Value>>,
+    original_bytes: Option<&'a Value>,
     call_id: &'a str,
     tool: &'a str,
     status: &'static str,
@@ -472,68 +327,23 @@ pub(super) struct NestedToolResult<'a> {
 impl<'a> NestedToolResult<'a> {
     pub(super) fn new(call_id: &'a str, tool: &'a str, call: &'a Value, parent: &'a Value) -> Self {
         let output = call.get("output");
-        let structured = call.get("structured_result");
+        let structured = call.get("structured_result").unwrap_or(&Value::Null);
         let metadata = call.get("metadata");
         let host_truncated = call.get("event_truncated").and_then(Value::as_bool) == Some(true);
-        let duplicate = structured.is_some_and(|value| {
-            output.and_then(Value::as_str).is_some_and(|text| {
-                text.len() == encoded_len(Some(value))
-                    && serde_json::from_str::<Value>(text).ok().as_ref() == Some(value)
-            })
-        });
-        let sanitized_structured = structured.map(sanitize_event_value);
-        let sanitized_output =
-            if duplicate && let Some(Cow::Owned(sanitized)) = &sanitized_structured {
-                Some(Cow::Owned(Value::String(sanitized.to_string())))
-            } else {
-                output.map(sanitize_event_value)
-            };
-        let sanitized_metadata = metadata.map(sanitize_event_value);
-        let size = encoded_len(sanitized_output.as_deref())
-            + if duplicate {
-                0
-            } else {
-                encoded_len(sanitized_structured.as_deref())
-            }
-            + encoded_len(sanitized_metadata.as_deref());
-        let whole = host_truncated || size <= preview::RESULT_BYTES;
-        let borrowed =
-            |value: Option<&'a Value>| value.map_or(Cow::Owned(Value::Null), Cow::Borrowed);
+        let text = output.and_then(Value::as_str);
+        let sanitized = preview::event_structured_result(text, structured);
+        let result = preview::event_value(
+            output.unwrap_or(&Value::Null),
+            metadata.is_some_and(preview::provider_media),
+        );
+        let sanitized_metadata = metadata.map(|value| preview::event_value(value, false));
         Self {
-            result: Text {
-                text: if whole {
-                    sanitized_output.unwrap_or(Cow::Owned(Value::Null))
-                } else {
-                    let text = match sanitized_output.as_deref() {
-                        Some(Value::String(text)) => Cow::Borrowed(text.as_str()),
-                        Some(value) if !value.is_null() => Cow::Owned(value.to_string()),
-                        _ => Cow::Owned(
-                            sanitized_structured
-                                .as_deref()
-                                .map(Value::to_string)
-                                .unwrap_or_default(),
-                        ),
-                    };
-                    Cow::Owned(Value::String(
-                        preview::utf8_prefix(&text, preview::PREVIEW_BYTES).to_owned(),
-                    ))
-                },
-            },
-            structured_result: if whole {
-                sanitized_structured.unwrap_or(Cow::Owned(Value::Null))
-            } else {
-                Cow::Owned(image_reference(structured))
-            },
+            result: Text { text: result },
+            structured_result: sanitized,
             metadata: sanitized_metadata
-                .filter(|meta| whole || encoded_len(Some(meta)) <= preview::METADATA_BYTES),
-            truncated: (host_truncated || !whole).then_some(true),
-            original_bytes: if host_truncated {
-                Some(borrowed(call.get("event_original_bytes")))
-            } else if whole {
-                None
-            } else {
-                Some(Cow::Owned(Value::from(size)))
-            },
+                .filter(|meta| preview::encoded_len(meta) <= preview::RESULT_BYTES),
+            truncated: host_truncated.then_some(true),
+            original_bytes: call.get("event_original_bytes"),
             call_id,
             tool,
             status: if call.get("success").and_then(Value::as_bool) == Some(true) {
@@ -567,7 +377,7 @@ mod tests {
                 }
             }),
         ];
-        let sanitized = sanitize_event_blocks(&blocks);
+        let sanitized = sanitize_event_blocks(&blocks, None);
         let encoded = serde_json::to_string(&sanitized).unwrap();
         assert!(
             encoded.len() < 512,
@@ -605,7 +415,7 @@ mod tests {
                 "detail": "auto",
             }),
         ];
-        let sanitized = sanitize_event_blocks(&blocks);
+        let sanitized = sanitize_event_blocks(&blocks, None);
         let encoded = serde_json::to_string(&sanitized).unwrap();
         assert!(encoded.len() < 1024, "got {} bytes", encoded.len());
         assert!(!encoded.contains("AAAAAAAAAAAA"));
@@ -663,14 +473,18 @@ mod tests {
                 duration_ns: 10,
             },
             &content,
-            None,
             false,
             Some(&structured),
             None,
         );
         let top_json = serde_json::to_value(&top).unwrap();
         let top_encoded = serde_json::to_string(&top_json).unwrap();
-        assert!(top_encoded.len() < 1024, "got {} bytes", top_encoded.len());
+        assert_eq!(top_json["structured_result"]["note"], structured["note"]);
+        assert!(
+            top_encoded.len() < structured["note"].as_str().unwrap().len() + 1024,
+            "got {} bytes",
+            top_encoded.len()
+        );
         assert!(!top_encoded.contains("BBBBBBBBBBBB"));
         assert_eq!(
             top_json["result"]["content_blocks"][0]["image_url"],

@@ -307,13 +307,13 @@ pub(super) async fn handle_bridge_connection(
         .with_tool_settings(context.tool_settings)
         .with_cell_gate(context.cell_gate.as_ref());
 
-        let output = tools
+        let mut output = tools
             .execute_nested(&canonical_name, arguments.clone(), nested_ctx)
             .await;
         let duration_ns =
             u64::try_from(nanocode_platform::elapsed(call_started).as_nanos()).unwrap_or(u64::MAX);
 
-        let structured = output.structured_result();
+        let mut structured = output.take_structured_result();
         let (text_output, images) = extract_body_text_and_images(&output.output);
         let reply = if output.success {
             json!({
@@ -332,12 +332,15 @@ pub(super) async fn handle_bridge_connection(
             })
         };
 
+        output.project_event_fields(&mut structured);
         let nested_call = NestedToolCall {
             call_id,
             name: canonical_name,
             input: arguments,
-            output: output.output,
             structured_result: structured,
+            output: output
+                .event_text
+                .map_or(output.output, ToolOutputBody::Text),
             metadata: output.metadata,
             success: output.success,
             started_after_ns,

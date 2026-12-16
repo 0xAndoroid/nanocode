@@ -49,6 +49,7 @@ use std::{
 
 use nanocode_executor::JoinHandle;
 use nanocode_platform::timeout;
+use nanocode_process_contracts::SpilledOutput;
 use nanocode_sync::Notify;
 use nanocode_sync::{Actor, Atom};
 
@@ -498,7 +499,7 @@ impl ShellSessions {
         workspace: &'call Path,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ExecCommandResult> + Send + 'call>>
     {
-        self.launch(command, workspace, None, None)
+        self.launch(command, workspace, None, None, None)
     }
 
     fn launch<'call>(
@@ -506,7 +507,8 @@ impl ShellSessions {
         command: ExecCommand,
         workspace: &'call Path,
         limit: Option<Duration>,
-        tail: Option<(usize, usize)>,
+        preview: Option<spill::Preview>,
+        spill: Option<&'call mut Option<SpilledOutput>>,
     ) -> nanocode_process_contracts::ProcessFuture<'call, ExecCommandResult> {
         Box::pin(async move {
             let _ends = CallEnds(self);
@@ -636,7 +638,7 @@ impl ShellSessions {
                 command: command.script.clone(),
                 workdir,
                 started_at: SystemTime::now(),
-                tail,
+                preview,
                 caller: command.caller,
             };
             let session = match Session::new(
@@ -690,9 +692,12 @@ impl ShellSessions {
                 session.terminate().await;
             }
 
-            let result = initial
+            let (result, spilled) = initial
                 .await
-                .unwrap_or_else(|_| session.stopped(started_at));
+                .unwrap_or_else(|_| (session.stopped(started_at), None));
+            if let Some(spill) = spill {
+                *spill = spilled;
+            }
             drop(busy);
             cancellation.session = None;
             if result.exit_code.is_some() {
@@ -707,6 +712,14 @@ impl ShellSessions {
         request: WriteStdin,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ExecCommandResult> + Send + 'call>>
     {
+        self.write(request, None)
+    }
+
+    fn write<'call>(
+        &'call self,
+        request: WriteStdin,
+        spill: Option<&'call mut Option<SpilledOutput>>,
+    ) -> nanocode_process_contracts::ProcessFuture<'call, ExecCommandResult> {
         Box::pin(async move {
             let _ends = CallEnds(self);
             let started_at = Instant::now();
@@ -762,7 +775,7 @@ impl ShellSessions {
                 .last_used
                 .store(self.uses.fetch_add(1, Ordering::Relaxed), Ordering::Relaxed);
             let busy = Busy::new(&session);
-            let result = session
+            let (result, spilled) = session
                 .owner
                 .run(move |state| {
                     Box::pin(async move {
@@ -780,9 +793,12 @@ impl ShellSessions {
                                         Ok(Ok(_))
                                     );
                                 if !exited && !state.child.timed_out() {
-                                    return ExecCommandResult::failed(
-                                        started_at.elapsed(),
-                                        format!("write_stdin failed: {error}"),
+                                    return (
+                                        ExecCommandResult::failed(
+                                            started_at.elapsed(),
+                                            format!("write_stdin failed: {error}"),
+                                        ),
+                                        None,
                                     );
                                 }
                             } else if state.tty {
@@ -795,7 +811,10 @@ impl ShellSessions {
                     })
                 })
                 .await
-                .unwrap_or_else(|_| session.stopped(started_at));
+                .unwrap_or_else(|_| (session.stopped(started_at), None));
+            if let Some(spill) = spill {
+                *spill = spilled;
+            }
             drop(busy);
             if result.exit_code.is_some() {
                 self.forget(session_id);
@@ -874,7 +893,7 @@ impl ShellSessions {
 }
 
 struct Launch {
-    tail: Option<(usize, usize)>,
+    preview: Option<spill::Preview>,
     timeout: Option<Duration>,
     command: String,
     workdir: PathBuf,
@@ -961,7 +980,7 @@ impl Session {
         id: i64,
         spawned: process::SpawnedProcess,
         secrets: nanocode_process_contracts::Redactor,
-        launch: Launch,
+        mut launch: Launch,
         exits: &Arc<Notify>,
         output_limit: usize,
         output_token_budget: Option<usize>,
@@ -977,9 +996,7 @@ impl Session {
         };
         let preview = match nanocode_home::session_settings().tool_output_max_chars {
             Some(limit) => Some(spill::Preview::head(limit)),
-            None => launch
-                .tail
-                .map(|(bytes, lines)| spill::Preview::tail(bytes, lines)),
+            None => launch.preview.take(),
         };
         let output = output::Capture::new(output_limit, output_bound, preview)?;
         let chunks = || output.sender(&secrets);
@@ -1114,13 +1131,13 @@ impl SessionState {
         max_output_tokens: Option<usize>,
         output_unit: OutputUnit,
         started_at: Instant,
-    ) -> ExecCommandResult {
+    ) -> (ExecCommandResult, Option<SpilledOutput>) {
         let status = timeout(yield_time, self.child.wait()).await;
         if self.child.timed_out() {
             self.close().await;
-            return ExecCommandResult::failed(
-                started_at.elapsed(),
-                "Shell command timed out".into(),
+            return (
+                ExecCommandResult::failed(started_at.elapsed(), "Shell command timed out".into()),
+                None,
             );
         }
         let exit_code = match status {
@@ -1136,25 +1153,37 @@ impl SessionState {
             }
             Err(_) => None,
         };
+        let mut spill = None;
         let (output, original_token_count) = match self
-            .take_output(max_output_tokens, output_unit, exit_code.is_some())
+            .take_output(
+                max_output_tokens,
+                output_unit,
+                exit_code.is_some(),
+                &mut spill,
+            )
             .await
         {
             Ok(output) => output,
             Err(error) => {
-                return ExecCommandResult::failed(started_at.elapsed(), error.to_string());
+                return (
+                    ExecCommandResult::failed(started_at.elapsed(), error.to_string()),
+                    None,
+                );
             }
         };
-        ExecCommandResult {
-            error: None,
-            chunk_id: Some(generate_chunk_id()),
-            wall_time_seconds: started_at.elapsed().as_secs_f64(),
-            exit_code,
-            session_id: exit_code.is_none().then_some(self.id),
-            original_token_count,
-            output,
-            time_left_seconds: time_left(),
-        }
+        (
+            ExecCommandResult {
+                error: None,
+                chunk_id: Some(generate_chunk_id()),
+                wall_time_seconds: started_at.elapsed().as_secs_f64(),
+                exit_code,
+                session_id: exit_code.is_none().then_some(self.id),
+                original_token_count,
+                output,
+                time_left_seconds: time_left(),
+            },
+            spill,
+        )
     }
 
     async fn finish_drains(&mut self) {
@@ -1177,10 +1206,16 @@ impl SessionState {
         max_output_tokens: Option<usize>,
         output_unit: OutputUnit,
         finished: bool,
+        spill: &mut Option<SpilledOutput>,
     ) -> Result<(String, Option<usize>), nanocode_sync::Stopped> {
         let mut captured = match self.output.take(finished).await? {
             output::Chunk::Bounded(chunk) => chunk,
             output::Chunk::Text(text, bytes) => return Ok((text, Some(bytes.div_ceil(4)))),
+            output::Chunk::Spill(captured, bytes) => {
+                let text = captured.preview(usize::MAX, output_unit);
+                *spill = Some(captured);
+                return Ok((text, Some(bytes.div_ceil(4))));
+            }
         };
         let limit = output::effective_token_limit(max_output_tokens).min(self.output_bound);
         let original_token_count = captured.total_bytes.saturating_add(3) / 4;
@@ -1721,13 +1756,34 @@ impl ShellExecutor for ShellSessions {
     ) -> nanocode_process_contracts::ProcessFuture<'a, ExecCommandResult> {
         Self::execute(self, command, workspace)
     }
+    fn execute_with_spill<'a>(
+        &'a self,
+        command: ExecCommand,
+        workspace: &'a Path,
+        spill: &'a mut Option<SpilledOutput>,
+    ) -> nanocode_process_contracts::ProcessFuture<'a, ExecCommandResult> {
+        self.launch(
+            command,
+            workspace,
+            None,
+            Some(spill::Preview::bytes(self.output_limit)),
+            Some(spill),
+        )
+    }
+    fn write_stdin_with_spill<'a>(
+        &'a self,
+        request: WriteStdin,
+        spill: &'a mut Option<SpilledOutput>,
+    ) -> nanocode_process_contracts::ProcessFuture<'a, ExecCommandResult> {
+        self.write(request, Some(spill))
+    }
     fn execute_with_timeout<'a>(
         &'a self,
         command: ExecCommand,
         workspace: &'a Path,
         timeout: Option<Duration>,
     ) -> nanocode_process_contracts::ProcessFuture<'a, ExecCommandResult> {
-        self.launch(command, workspace, timeout, None)
+        self.launch(command, workspace, timeout, None, None)
     }
     fn execute_with_tail<'a>(
         &'a self,
@@ -1737,7 +1793,13 @@ impl ShellExecutor for ShellSessions {
         bytes: usize,
         lines: usize,
     ) -> nanocode_process_contracts::ProcessFuture<'a, ExecCommandResult> {
-        self.launch(command, workspace, timeout, Some((bytes, lines)))
+        self.launch(
+            command,
+            workspace,
+            timeout,
+            Some(spill::Preview::tail(bytes, lines)),
+            None,
+        )
     }
     fn write_stdin(
         &self,

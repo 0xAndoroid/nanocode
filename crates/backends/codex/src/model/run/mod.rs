@@ -70,6 +70,7 @@ use crate::{
     prompt_cache::ModelPromptCache,
     usage::TurnUsage,
 };
+use nanocode_agent_core::backend::{CompactionContent, CompactionResult, EncryptedCompaction};
 use nanocode_code_mode::contract::{HistorySource, SharedHistory};
 use nanocode_tool_host::{
     ToolContext, Tools,
@@ -151,7 +152,7 @@ pub(crate) enum ModelTurnOutcome {
 }
 
 pub(crate) enum ModelCompactOutcome {
-    Completed(ModelCheckpoint, TurnUsage),
+    Completed(ModelCheckpoint, CompactionResult),
     Cancelled(ModelCheckpoint),
     Failed {
         error: NanocodeError,

@@ -48,6 +48,7 @@ use nanocode_mcp_events::{
 use nanocode_platform::{sleep, unix_millis};
 use nanocode_tools::ToolDefinition;
 use nanocode_trace::{Instrument, info_span};
+use nanocode_types::preview;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -1375,43 +1376,33 @@ async fn call_mcp_entry_outcome(
 }
 
 pub fn tool_output(
-    result: CallToolResult,
+    mut result: CallToolResult,
     server_name: &str,
     remote_name: &str,
 ) -> Result<ToolOutput, serde_json::Error> {
     let success = !result.is_error();
-    let value = serde_json::to_value(&result)?;
-    let result_metadata = result.meta.as_ref();
-    let direct_content = direct_mcp_content(&result.content)?;
-    let contains_encrypted_content = direct_content.as_ref().is_some_and(|content| {
-        content
-            .iter()
-            .any(|item| matches!(item, ToolOutputContent::EncryptedContent { .. }))
-    });
-    let mut output = if contains_encrypted_content {
-        let mut output = ToolOutput::content(direct_content.unwrap_or_default());
-        output.success = success;
-        output.with_structured_result(value)
-    } else if let Some(content) = direct_content {
-        let mut output = ToolOutput::content(content);
-        output.success = success;
-        output.with_structured_result(value)
-    } else if let Some(structured_content) = result
-        .structured_content
-        .as_ref()
-        .filter(|content| !content.is_null())
-    {
-        ToolOutput::from_json(structured_content.clone(), success).with_structured_result(value)
+    project_blocks(&mut result.structured_content);
+    if let Some(meta) = &mut result.meta {
+        project_block(meta, false);
+        project_blocks(meta.values_mut());
+    }
+    let mut output = if let Some(content) = direct_mcp_content(&mut result.content)? {
+        ToolOutput::content(content)
     } else {
-        ToolOutput::from_json(serde_json::to_value(&result.content)?, success)
-            .with_structured_result(value)
+        let body = match &result.structured_content {
+            Some(value) if !value.is_null() => value.clone(),
+            _ => serde_json::to_value(&result.content)?,
+        };
+        ToolOutput::from_json(body, success)
     };
-    output = output.with_metadata(json!({
-        "mcp_server": server_name,
-        "mcp_tool": remote_name,
-        "mcp_result_meta": result_metadata,
-    }));
-    Ok(output)
+    output.success = success;
+    Ok(output
+        .with_structured_result(serde_json::to_value(&result)?)
+        .with_metadata(json!({
+            "mcp_server": server_name,
+            "mcp_tool": remote_name,
+            "mcp_result_meta": result.meta,
+        })))
 }
 
 pub fn value_output(result: &Value, server_name: &str, remote_name: &str) -> ToolOutput {
@@ -1421,35 +1412,89 @@ pub fn value_output(result: &Value, server_name: &str, remote_name: &str) -> Too
         .unwrap_or_else(|| ToolOutput::json(result))
 }
 
+fn project_blocks<'a>(roots: impl IntoIterator<Item = &'a mut Value>) {
+    let mut pending: Vec<_> = roots.into_iter().collect();
+    while let Some(value) = pending.pop() {
+        match value {
+            Value::Array(items) => pending.extend(items),
+            Value::Object(fields) => {
+                project_block(fields, false);
+                pending.extend(fields.values_mut());
+            }
+            _ => {}
+        }
+    }
+}
+
+fn project_block(fields: &mut JsonObject, direct: bool) -> Option<ToolOutputContent> {
+    if !fields.contains_key("type") {
+        return None;
+    }
+    let block = ContentBlock(std::mem::take(fields));
+    let (display, provider) = match block.kind() {
+        ContentKind::Text { text, meta }
+            if content_meta_bool(meta, CODEX_ENCRYPTED_CONTENT_META_KEY) =>
+        {
+            (
+                preview::opaque(text),
+                direct.then(|| ToolOutputContent::EncryptedContent {
+                    encrypted_content: text.to_owned(),
+                }),
+            )
+        }
+        ContentKind::Image {
+            data,
+            mime_type,
+            meta,
+        } => (
+            json!({"type": "image", "mimeType": mime_type, "encoded_bytes": data.len()}),
+            direct.then(|| ToolOutputContent::InputImage {
+                image_url: media_data_url(data, mime_type),
+                detail: image_detail(meta),
+            }),
+        ),
+        ContentKind::Other
+            if block.content_type() == Some("resource")
+                && let Some(resource) = block.0.get("resource")
+                && let Some(blob) = resource["blob"].as_str() =>
+        {
+            (
+                json!({
+                    "type": "resource",
+                    "uri": resource["uri"],
+                    "mimeType": resource["mimeType"],
+                    "byte_len": blob.len(),
+                }),
+                None,
+            )
+        }
+        _ => {
+            *fields = block.0;
+            return None;
+        }
+    };
+    if let Value::Object(projected) = display {
+        *fields = projected;
+    }
+    provider
+}
+
 fn direct_mcp_content(
-    content: &[ContentBlock],
+    content: &mut [ContentBlock],
 ) -> Result<Option<Vec<ToolOutputContent>>, serde_json::Error> {
     let mut has_typed_content = false;
     let mut output = Vec::with_capacity(content.len());
     for item in content {
+        if let Some(provider) = project_block(&mut item.0, true) {
+            output.push(provider);
+            has_typed_content = true;
+            continue;
+        }
+        project_blocks(item.0.values_mut());
         let item = match item.kind() {
-            ContentKind::Text { text, meta }
-                if content_meta_bool(meta, CODEX_ENCRYPTED_CONTENT_META_KEY) =>
-            {
-                has_typed_content = true;
-                ToolOutputContent::EncryptedContent {
-                    encrypted_content: text.to_owned(),
-                }
-            }
             ContentKind::Text { text, .. } => ToolOutputContent::InputText {
                 text: text.to_owned(),
             },
-            ContentKind::Image {
-                data,
-                mime_type,
-                meta,
-            } => {
-                has_typed_content = true;
-                ToolOutputContent::InputImage {
-                    image_url: media_data_url(data, mime_type),
-                    detail: image_detail(meta),
-                }
-            }
             ContentKind::Audio {
                 data, mime_type, ..
             } => {
@@ -1458,7 +1503,7 @@ fn direct_mcp_content(
                     audio_url: media_data_url(data, mime_type),
                 }
             }
-            ContentKind::Other => ToolOutputContent::InputText {
+            _ => ToolOutputContent::InputText {
                 text: serde_json::to_string(item)?,
             },
         };

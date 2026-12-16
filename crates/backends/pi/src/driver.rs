@@ -20,12 +20,12 @@ use crate::types::{
 use nanocode_agent_core::{
     Agent, AgentHandle, AgentSessionContext, Capabilities, ForkRequest, HarnessFamily, Lineage,
     ModelSelection, Mutability, NanocodeError, Persistence, Result, SessionCheckpoint, SideAnswer,
-    SpawnOptions, Thinking, TurnResult, TurnUsage,
+    SpawnOptions, Thinking, TurnResult,
     backend::{
         BackendFuture, BackendPrompt, BackendPromptRoute, BackendTurn, BackendTurnKey,
-        LifecycleBackend,
+        CompactionResult, LifecycleBackend,
     },
-    events::{AgentEventKind, AgentEventPublisher, AgentEvents},
+    events::{AgentEventKind, AgentEventPublisher, AgentEvents, OpenToolCalls},
     input::{Prompt, PromptInput, PromptMessage, UserInput},
 };
 use nanocode_durability::{
@@ -41,6 +41,7 @@ use nanocode_sync::{Atom, Signal, join_in_order};
 use nanocode_tool_contracts::{ToolContext, ToolDefinition, ToolInput};
 use nanocode_tool_host::runtime::ToolRuntime;
 use nanocode_types::events::EventPayload;
+use nanocode_types::preview;
 use serde_json::{Value, json};
 use std::path::PathBuf;
 use std::pin::pin;
@@ -108,6 +109,17 @@ pub struct CompactionPlan {
     pub history_start: usize,
     pub turn_start_idx: Option<usize>,
     pub previous_summary: Option<String>,
+}
+
+impl CompactionPlan {
+    fn replacement(&self, messages: &[PiMessage], summary: &str) -> Vec<PiMessage> {
+        let mut replacement = Vec::with_capacity(messages.len() - self.split_idx + 1);
+        replacement.push(PiMessage::user_text(format!(
+            "The conversation history before this point was compacted into the following summary:\n\n<summary>\n{summary}\n</summary>"
+        )));
+        replacement.extend_from_slice(&messages[self.split_idx..]);
+        replacement
+    }
 }
 
 pub fn extract_previous_summary(message: &PiMessage) -> Option<String> {
@@ -404,14 +416,6 @@ pub fn validate_compaction_response(response: &PiModelResponse, label: &str) -> 
 }
 const EMPTY_TURN_RECOVERY_PROMPT: &str = "Your previous response contained no output or tool calls. Continue working on the task or provide your final verified summary.";
 const INCOMPLETE_TURN_NUDGE_PROMPT: &str = "You indicated work is still unfinished or unverified. Diagnose the blocker and complete and verify the remaining work before finishing.";
-
-#[cfg(test)]
-const fn usage_input_tokens(usage: &PiUsage) -> u64 {
-    usage
-        .input_tokens
-        .saturating_add(usage.cached_input_tokens)
-        .saturating_add(usage.cache_write_input_tokens)
-}
 
 const fn calibrated_tokens(est_now: u64, last_input_tokens: u64, last_est_tokens: u64) -> u64 {
     if last_input_tokens > 0 {
@@ -881,6 +885,7 @@ async fn run_one_tool(
 
 struct PiCodeModeObserver<'a> {
     events: &'a AgentEventPublisher,
+    pending: OpenToolCalls<'a>,
     parent_call_id: &'a str,
     model_call_index: u64,
 }
@@ -896,6 +901,7 @@ impl nanocode_tool_host::embedded::CodeModeObserver for PiCodeModeObserver<'_> {
                 let parent = call_id
                     .rsplit_once("/code-")
                     .map_or(self.parent_call_id, |(parent, _)| parent);
+                self.pending.start(call_id, name, Some(parent));
                 emit_event(
                     self.events,
                     AgentEventKind::ToolCall,
@@ -909,10 +915,16 @@ impl nanocode_tool_host::embedded::CodeModeObserver for PiCodeModeObserver<'_> {
                 );
             }
             nanocode_tool_host::embedded::CodeModeUpdate::NestedCallCompleted(call) => {
+                self.pending.complete(&call.call_id);
                 let parent = call
                     .call_id
                     .rsplit_once("/code-")
                     .map_or(self.parent_call_id, |(parent, _)| parent);
+                let output = preview::EventOutput::new(
+                    &call.output,
+                    &call.structured_result,
+                    call.metadata.as_deref(),
+                );
                 let mut payload = json!({
                     "call_id": call.call_id,
                     "parent_call_id": parent,
@@ -920,10 +932,10 @@ impl nanocode_tool_host::embedded::CodeModeObserver for PiCodeModeObserver<'_> {
                     "status": if call.success { "completed" } else { "failed" },
                     "duration_ns": call.duration_ns,
                     "started_after_ns": call.started_after_ns,
-                    "result": call.output,
+                    "result": output.result,
                 });
-                if !call.structured_result.is_null() {
-                    payload["structured_result"] = call.structured_result.clone();
+                if !output.structured_result.is_null() {
+                    payload["structured_result"] = output.structured_result.into_owned();
                 }
                 emit_event(self.events, AgentEventKind::ToolResult, payload);
             }
@@ -955,6 +967,7 @@ async fn execute_routed_tool(
         ToolRoute::Python => {
             let mut observer = PiCodeModeObserver {
                 events,
+                pending: OpenToolCalls::new(events),
                 parent_call_id: ctx.call_id(),
                 model_call_index,
             };
@@ -1268,7 +1281,10 @@ impl Inner {
         cache_retention: CacheRetention,
         events: &AgentEventPublisher,
     ) -> Result<PiModelResponse> {
-        let model_call_index = self.model_calls.fetch_add(1, Ordering::AcqRel);
+        let model_call_index = self
+            .model_calls
+            .fetch_add(1, Ordering::AcqRel)
+            .saturating_add(1);
         let model = self.model_name();
         let max_tokens = self
             .config
@@ -1443,92 +1459,79 @@ impl Inner {
         turn: &str,
         events: &AgentEventPublisher,
         cancel: &Signal,
+        total_usage: &mut PiUsage,
     ) -> Result<bool> {
-        let Either::Right((Ok(Some(_)), _)) = select(
-            pin!(cancel.wait()),
-            pin!(self.compact_messages(messages, events)),
-        )
-        .await
-        else {
-            return Ok(false);
-        };
-        if estimate_messages_tokens(messages) >= before || cancel.is_fired() {
-            messages.clone_from(&self.messages.get());
-            return Ok(false);
-        }
-        self.commit_compaction(turn, Some(turn.to_owned()), messages)
-            .await?;
-        Ok(true)
-    }
-
-    async fn compact_messages(
-        &self,
-        messages: &mut Vec<PiMessage>,
-        events: &AgentEventPublisher,
-    ) -> Result<Option<TurnUsage>> {
         let Some(plan) = plan_compaction_split(messages, DEFAULT_KEEP_RECENT_TOKENS) else {
-            return Ok(None);
+            return Ok(false);
         };
+        let after_model_call_index = self.model_calls.load(Ordering::Acquire);
+        let started = nanocode_platform::now();
+        emit_event(
+            events,
+            AgentEventKind::ModelCompactionStarted,
+            json!({
+                "after_model_call_index": after_model_call_index,
+                "active_context_tokens": calibrated_tokens(
+                    before,
+                    self.last_input_tokens.load(Ordering::Acquire),
+                    self.last_est_tokens.load(Ordering::Acquire),
+                ),
+                "auto_compact_token_limit": effective_auto_compact_window(
+                    *self.auto_compact.get(),
+                    self.config.context_window,
+                    default_context_window(self.model_name()),
+                    self.provider_kind(),
+                ),
+            }),
+        );
         let (private, _) = AgentEventPublisher::channel(events.request_id().to_owned());
         let mut usage = PiUsage::default();
-        let split_idx = plan.split_idx;
-        let history_end = plan.turn_start_idx.unwrap_or(split_idx);
-        let history_msgs = &messages[plan.history_start..history_end];
-        let turn_prefix_msgs = plan
-            .turn_start_idx
-            .map(|start| &messages[start..split_idx])
-            .unwrap_or(&[]);
-
-        let summary_body = if let Some(turn_start) = plan.turn_start_idx {
-            let history_text = if history_msgs.is_empty() {
-                plan.previous_summary
-                    .clone()
-                    .unwrap_or_else(|| "No prior history.".to_owned())
-            } else {
-                let transcript = serialize_messages_for_summary(history_msgs);
-                let prompt = build_compaction_prompt(&transcript, plan.previous_summary.as_deref());
-                let resp = self
-                    .call_model(
-                        SUMMARIZATION_SYSTEM_PROMPT,
-                        &[PiMessage::user_text(prompt)],
-                        &[],
-                        Thinking::Low,
-                        None,
-                        CacheRetention::None,
-                        &private,
-                    )
-                    .await?;
-                usage.accumulate(&resp.usage);
-                validate_compaction_response(&resp, "Summarization")?
-            };
-            let prefix_transcript =
-                serialize_messages_for_summary(&messages[turn_start..split_idx]);
-            let prefix_prompt = build_turn_prefix_prompt(&prefix_transcript);
-            if self
-                .active
-                .read(|active| active.as_ref().is_some_and(|turn| turn.cancel.is_fired()))
-            {
-                return Err(NanocodeError::TurnCancelled);
+        let summary = {
+            let summary = self.summarize(messages, &plan, &mut usage, &private);
+            match select(pin!(cancel.wait()), pin!(summary)).await {
+                Either::Right((result, _)) => result.ok(),
+                Either::Left(_) => None,
             }
-            let prefix_resp = self
-                .call_model(
-                    SUMMARIZATION_SYSTEM_PROMPT,
-                    &[PiMessage::user_text(prefix_prompt)],
-                    &[],
-                    Thinking::Low,
-                    None,
-                    CacheRetention::None,
-                    &private,
-                )
-                .await?;
-            usage.accumulate(&prefix_resp.usage);
-            let prefix_text =
-                validate_compaction_response(&prefix_resp, "Turn prefix summarization")?;
-            format!("{history_text}\n\n---\n\n**Turn Context (split turn):**\n\n{prefix_text}")
+        };
+        total_usage.accumulate(&usage);
+        let replacement = summary
+            .as_ref()
+            .map(|text| plan.replacement(messages, text));
+        let applied = if let Some(replacement) = replacement
+            && estimate_messages_tokens(&replacement) < before
+            && !cancel.is_fired()
+        {
+            self.commit_compaction(turn, Some(turn.to_owned()), &replacement)
+                .await
+                .map(|()| {
+                    *messages = replacement;
+                    true
+                })
         } else {
-            let transcript = serialize_messages_for_summary(history_msgs);
-            let prompt = build_compaction_prompt(&transcript, plan.previous_summary.as_deref());
-            let resp = self
+            Ok(false)
+        };
+        let mut payload = json!({
+            "after_model_call_index": after_model_call_index,
+            "status": if matches!(applied, Ok(true)) { "completed" } else { "failed" },
+            "duration_ns": u64::try_from(nanocode_platform::elapsed(started).as_nanos()).unwrap_or(u64::MAX),
+            "usage": usage,
+        });
+        if let Some(summary) = summary {
+            payload["summary"] = Value::String(summary);
+        }
+        emit_event(events, AgentEventKind::ModelCompactionCompleted, payload);
+        applied
+    }
+
+    async fn summarize(
+        &self,
+        messages: &[PiMessage],
+        plan: &CompactionPlan,
+        usage: &mut PiUsage,
+        private: &AgentEventPublisher,
+    ) -> Result<String> {
+        let mut generate = async |prompt: String, label: &str| {
+            let response = self
                 .call_model(
                     SUMMARIZATION_SYSTEM_PROMPT,
                     &[PiMessage::user_text(prompt)],
@@ -1536,26 +1539,43 @@ impl Inner {
                     Thinking::Low,
                     None,
                     CacheRetention::None,
-                    &private,
+                    private,
                 )
                 .await?;
-            usage.accumulate(&resp.usage);
-            validate_compaction_response(&resp, "Summarization")?
+            usage.accumulate(&response.usage);
+            validate_compaction_response(&response, label)
         };
-
-        let mut summarized_msgs = Vec::with_capacity(history_msgs.len() + turn_prefix_msgs.len());
-        summarized_msgs.extend_from_slice(history_msgs);
-        summarized_msgs.extend_from_slice(turn_prefix_msgs);
-        let file_ops = extract_file_ops(&summarized_msgs, plan.previous_summary.as_deref());
-        let summary_text = format!("{summary_body}{}", format_file_ops_xml(&file_ops));
-
-        let mut compacted = Vec::with_capacity(messages.len() - split_idx + 1);
-        compacted.push(PiMessage::user_text(format!(
-            "The conversation history before this point was compacted into the following summary:\n\n<summary>\n{summary_text}\n</summary>"
-        )));
-        compacted.extend_from_slice(&messages[split_idx..]);
-        *messages = compacted;
-        Ok(Some(usage.to_turn_usage(None)))
+        let previous = plan.previous_summary.as_deref();
+        let history = &messages[plan.history_start..plan.turn_start_idx.unwrap_or(plan.split_idx)];
+        let mut summary = if plan.turn_start_idx.is_some() && history.is_empty() {
+            previous.unwrap_or("No prior history.").to_owned()
+        } else {
+            let transcript = serialize_messages_for_summary(history);
+            generate(
+                build_compaction_prompt(&transcript, previous),
+                "Summarization",
+            )
+            .await?
+        };
+        if let Some(start) = plan.turn_start_idx {
+            let prefix = serialize_messages_for_summary(&messages[start..plan.split_idx]);
+            if self
+                .active
+                .read(|active| active.as_ref().is_some_and(|turn| turn.cancel.is_fired()))
+            {
+                return Err(NanocodeError::TurnCancelled);
+            }
+            let text = generate(
+                build_turn_prefix_prompt(&prefix),
+                "Turn prefix summarization",
+            )
+            .await?;
+            summary.push_str("\n\n---\n\n**Turn Context (split turn):**\n\n");
+            summary.push_str(&text);
+        }
+        let file_ops = extract_file_ops(&messages[plan.history_start..plan.split_idx], previous);
+        summary.push_str(&format_file_ops_xml(&file_ops));
+        Ok(summary)
     }
 
     async fn persist_checkpoint(&self) -> Result<()> {
@@ -1924,7 +1944,6 @@ impl Inner {
         let mut empty_recovered = false;
         let mut incomplete_nudged = false;
         let mut total_usage = PiUsage::default();
-        let mut final_message = String::new();
         let mut outcome: Result<TurnResult> = Err(NanocodeError::InvalidRequest(format!(
             "Pi turn reached maximum tool rounds ({MAX_ROUNDS_PER_TURN}) without completing"
         )));
@@ -1941,12 +1960,11 @@ impl Inner {
         let mut consecutive_tool_errors: usize = 0;
 
         if resuming_turn && let Some(text) = resumed_completed_text {
-            final_message = text;
             let turn_usage = total_usage.to_turn_usage(None);
             outcome = Ok(TurnResult {
                 request_id: prompt.request_id.clone(),
                 turn_id: Some(turn_id.clone()),
-                final_message: final_message.clone(),
+                final_message: text,
                 usage: Some(turn_usage),
                 boundary: None,
             });
@@ -2110,7 +2128,14 @@ impl Inner {
             if context_window > DEFAULT_RESERVE_TOKENS
                 && est_tokens > context_window.saturating_sub(DEFAULT_RESERVE_TOKENS)
                 && self
-                    .auto_compact(&mut messages, est_now, &request_id_str, &events, &cancel)
+                    .auto_compact(
+                        &mut messages,
+                        est_now,
+                        &request_id_str,
+                        &events,
+                        &cancel,
+                        &mut total_usage,
+                    )
                     .await?
             {
                 last_input_tokens = 0;
@@ -2149,6 +2174,7 @@ impl Inner {
                                 &request_id_str,
                                 &events,
                                 &cancel,
+                                &mut total_usage,
                             )
                             .await?
                         {
@@ -2268,12 +2294,11 @@ impl Inner {
                     ));
                     break;
                 }
-                final_message = text;
                 let turn_usage = total_usage.to_turn_usage(None);
                 outcome = Ok(TurnResult {
                     request_id: prompt.request_id.clone(),
                     turn_id: Some(turn_id.clone()),
-                    final_message: final_message.clone(),
+                    final_message: text,
                     usage: Some(turn_usage),
                     boundary: None,
                 });
@@ -2294,6 +2319,7 @@ impl Inner {
                     break;
                 }
 
+                let mut pending = OpenToolCalls::new(&events);
                 for idx in batch.clone() {
                     let call = &tool_calls[idx];
                     let is_extractable_tool = specs.iter().any(|spec| spec.name == call.name)
@@ -2315,6 +2341,7 @@ impl Inner {
                         extract_block_idx = extract_block_idx.saturating_add(1);
                     }
 
+                    pending.start(&call.id, &call.name, None);
                     emit_event(
                         &events,
                         AgentEventKind::ToolCall,
@@ -2384,7 +2411,7 @@ impl Inner {
                         let tool_duration_ns =
                             u64::try_from(nanocode_platform::elapsed(tool_started).as_nanos())
                                 .unwrap_or(u64::MAX);
-                        outcome.map(|(content, is_error)| (content, is_error, tool_duration_ns))
+                        (outcome, tool_duration_ns)
                     }
                 }))
                 .await;
@@ -2393,11 +2420,12 @@ impl Inner {
                 let batch_start = messages.len();
                 for (idx, result) in batch.clone().zip(batch_results) {
                     let call = &tool_calls[idx];
-                    let Some((result_content, is_error, tool_duration_ns)) = result else {
+                    let (result, tool_duration_ns) = result;
+                    let Some((result_content, is_error)) = result else {
                         batch_cancelled = true;
                         outcome = Err(NanocodeError::TurnCancelled);
                         let cancelled_content = vec![PiContent::Text {
-                            text: "Interrupted tool call. The outcome is unknown; check effects before retrying.".to_owned(),
+                            text: OpenToolCalls::INTERRUPTED.to_owned(),
                         }];
                         if self.life() == OPEN
                             && let Ok(output_raw) = serde_json::value::to_raw_value(&json!({
@@ -2410,7 +2438,7 @@ impl Inner {
                             self.commit_pi_fact(Fact::EffectResult(EffectResult {
                                 call_id: call.id.clone(),
                                 output: output_raw,
-                                duration_ns: Some(0),
+                                duration_ns: Some(tool_duration_ns),
                                 status: Some("failed".to_owned()),
                                 tool: Some(call.name.clone()),
                                 structured_result: None,
@@ -2426,6 +2454,7 @@ impl Inner {
                         continue;
                     };
 
+                    pending.complete(&call.id);
                     emit_event(
                         &events,
                         AgentEventKind::ToolResult,
@@ -2434,6 +2463,10 @@ impl Inner {
                             "tool": call.name,
                             "status": if is_error { "failed" } else { "completed" },
                             "duration_ns": tool_duration_ns,
+                            "result": result_content.iter().filter_map(|block| match block {
+                                PiContent::Text { text } => Some(text.as_str()),
+                                _ => None,
+                            }).collect::<String>(),
                         }),
                     );
 
@@ -2550,7 +2583,9 @@ impl Inner {
         let elapsed_ns =
             u64::try_from(nanocode_platform::elapsed(started).as_nanos()).unwrap_or(u64::MAX);
         match &outcome {
-            Ok(_) => {
+            Ok(result) => {
+                let mut usage = json!(total_usage);
+                usage["total_tokens"] = total_usage.context_tokens().into();
                 emit_event(
                     &events,
                     AgentEventKind::RunCompleted,
@@ -2560,7 +2595,8 @@ impl Inner {
                         "transport": provider.transport_label(),
                         "orchestration": FAMILY,
                         "duration_ns": elapsed_ns,
-                        "final_message": final_message,
+                        "final_message": result.final_message,
+                        "usage": usage,
                     }),
                 );
             }
@@ -2841,20 +2877,30 @@ impl LifecycleBackend for Driver {
     }
 
     fn compact(&self) -> BackendFuture<Result<()>> {
-        let task = self.compact_with_usage();
+        let task = self.compact_with_result();
         Box::pin(async move { task.await.map(drop) })
     }
 
-    fn compact_with_usage(&self) -> BackendFuture<Result<Option<TurnUsage>>> {
+    fn compact_with_result(&self) -> BackendFuture<Result<Option<CompactionResult>>> {
         let inner = Arc::clone(&self.inner);
         Box::pin(async move {
             inner.refresh_history().await?;
-            let (events, _) = AgentEventPublisher::channel(inner.config.session_id.clone());
-            let mut msgs = (*inner.messages.get()).clone();
-            let usage = inner.compact_messages(&mut msgs, &events).await?;
-            inner.commit_compaction("", None, &msgs).await?;
+            let messages = inner.messages.get();
+            let Some(plan) = plan_compaction_split(&messages, DEFAULT_KEEP_RECENT_TOKENS) else {
+                return Ok(None);
+            };
+            let (private, _) = AgentEventPublisher::channel(inner.config.session_id.clone());
+            let mut usage = PiUsage::default();
+            let summary = inner
+                .summarize(&messages, &plan, &mut usage, &private)
+                .await?;
+            let replacement = plan.replacement(&messages, &summary);
+            inner.commit_compaction("", None, &replacement).await?;
             inner.persist_checkpoint().await?;
-            Ok(usage)
+            Ok(Some(CompactionResult::plaintext(
+                usage.to_turn_usage(None),
+                summary,
+            )))
         })
     }
 
@@ -2998,7 +3044,7 @@ mod tests {
             output_tokens: 4_000,
             reasoning_output_tokens: 1_000,
         };
-        assert_eq!(usage_input_tokens(&usage), 95_000);
+        assert_eq!(usage.total_input_tokens(), 95_000);
     }
 
     #[test]

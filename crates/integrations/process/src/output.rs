@@ -1,6 +1,6 @@
 use std::{io::Read, sync::Arc};
 
-use nanocode_process_contracts::LastActivity;
+use nanocode_process_contracts::{LastActivity, SpilledOutput};
 use nanocode_sync::{Actor, Stopped};
 
 use nanocode_io::{AsyncRead, AsyncReadExt};
@@ -16,6 +16,7 @@ pub(super) use nanocode_process_contracts::effective_token_limit;
 pub(super) enum Chunk {
     Bounded(super::CapturedChunk),
     Text(String, usize),
+    Spill(SpilledOutput, usize),
 }
 
 enum Buffer {
@@ -76,7 +77,11 @@ impl Capture {
                     match buffer {
                         Buffer::Bounded(captured) => Chunk::Bounded(captured.take()),
                         Buffer::Spilling(output, total) => {
-                            Chunk::Text(output.take(finished), std::mem::take(total))
+                            let bytes = std::mem::take(total);
+                            match output.take_spill() {
+                                Some(spill) => Chunk::Spill(spill, bytes),
+                                None => Chunk::Text(output.take(finished), bytes),
+                            }
                         }
                     }
                 })

@@ -419,11 +419,11 @@ impl LifecycleBackend for LocalLifecycle {
     }
 
     fn compact(&self) -> BackendFuture<Result<()>> {
-        let task = self.compact_with_usage();
+        let task = self.compact_with_result();
         Box::pin(async move { task.await.map(drop) })
     }
 
-    fn compact_with_usage(&self) -> BackendFuture<Result<Option<TurnUsage>>> {
+    fn compact_with_result(&self) -> BackendFuture<Result<Option<CompactionResult>>> {
         let commands = self.commands.clone();
         let shutdown = self.shutdown.clone();
         Box::pin(async move {

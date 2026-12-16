@@ -74,6 +74,8 @@ struct RecordedCompactionResult {
     response_id: String,
     status: String,
     item: ResponseItem,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    summary: Option<String>,
     usage: Option<Usage>,
     attempt: u32,
     connection_generation: u32,
@@ -163,7 +165,7 @@ impl ModelRun {
         if !self.force_compaction && active_context_tokens < auto_compact_token_limit {
             return Ok(false);
         }
-        let (item, _usage, server_reasoning_included) = self
+        let (item, _, server_reasoning_included) = self
             .perform_compaction(
                 after_model_call_index,
                 conversation.managed.compaction_request(),
@@ -426,7 +428,7 @@ impl ModelRun {
         auto_compact_token_limit: u64,
         factory: &ResponsesAttemptFactory,
         effort: CompactionEffort,
-    ) -> Result<(ResponseItem, Option<Usage>, bool)> {
+    ) -> Result<(ResponseItem, CompactionContent, bool)> {
         let step_id = format!("compaction-{after_model_call_index}");
         let model = self.model;
         let service_tier = self.service_tier;
@@ -628,6 +630,7 @@ impl ModelRun {
                     response_id: response.id,
                     status: response.status,
                     item: response.item,
+                    summary: response.summary,
                     usage: response.usage,
                     attempt,
                     connection_generation,
@@ -662,6 +665,7 @@ impl ModelRun {
                 response_id,
                 status,
                 item,
+                summary,
                 usage,
                 attempt,
                 connection_generation,
@@ -680,9 +684,20 @@ impl ModelRun {
             span.record("status", "completed");
             span.record("otel.status_code", "OK");
             span.record("duration_ns", duration_ns);
+            let content = match &item {
+                ResponseItem::Compaction { encrypted_content, .. }
+                | ResponseItem::ContextCompaction { encrypted_content: Some(encrypted_content), .. } => {
+                    CompactionContent::EncryptedCompaction(EncryptedCompaction {
+                        provider: "openai",
+                        byte_len: encrypted_content.len(),
+                    })
+                }
+                _ => CompactionContent::Summary(summary),
+            };
             self.events.emit(
                 AgentEventKind::ModelCompactionCompleted,
                 CompactionCompleted {
+                    content: &content,
                     after_model_call_index,
                     response_id: &response_id,
                     attempt,
@@ -702,7 +717,7 @@ impl ModelRun {
                 lifecycle.stats.usage.add(usage, model, service_tier);
             }
             lifecycle.stats.last_response_id = Some(response_id);
-            Ok((item, usage, server_reasoning_included))
+            Ok((item, content, server_reasoning_included))
         }
         .await;
         if let Err(error) = &result {

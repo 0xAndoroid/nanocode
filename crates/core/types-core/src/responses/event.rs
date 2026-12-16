@@ -1,5 +1,35 @@
 use super::ResponseItem;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+#[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
+pub enum ReasoningPart {
+    Content(i64),
+    Summary(i64),
+}
+
+#[derive(Default)]
+pub struct StreamedReasoning {
+    parts: BTreeMap<(u64, ReasoningPart), String>,
+}
+
+impl StreamedReasoning {
+    pub fn push(&mut self, output: u64, part: ReasoningPart, delta: &str) {
+        self.parts
+            .entry((output, part))
+            .or_default()
+            .push_str(delta);
+    }
+
+    pub fn remaining<'a>(&mut self, output: u64, part: ReasoningPart, text: &'a str) -> &'a str {
+        let streamed = self.parts.entry((output, part)).or_default();
+        let rest = text.strip_prefix(streamed.as_str()).unwrap_or(text);
+        if !rest.is_empty() {
+            text.clone_into(streamed);
+        }
+        rest
+    }
+}
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct Usage {

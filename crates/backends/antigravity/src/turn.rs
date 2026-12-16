@@ -6,7 +6,8 @@ use crate::request::Request;
 use nanocode_agent_core::{
     BackendError, BackendFailure, CostStatus, GeminiTokens, NanocodeError, ReportedTurnUsage,
     Result, SideAnswer, TurnResult, TurnUsage,
-    events::{AgentEventKind, AgentEventPublisher},
+    backend::CompactionResult,
+    events::{AgentEventKind, AgentEventPublisher, OpenToolCalls},
     input::{Prompt, PromptMessageRole},
 };
 use nanocode_backend_antigravity_client::{
@@ -301,6 +302,7 @@ struct Ran {
     key: &'static str,
     body: String,
     parts: Vec<Part>,
+    full: Option<String>,
     wrapped: Option<(String, Wrap)>,
     truncated: bool,
 }
@@ -872,7 +874,7 @@ impl Inner {
         &self,
         state: &mut State,
         events: &AgentEventPublisher,
-    ) -> Result<TurnUsage> {
+    ) -> Result<CompactionResult> {
         emit(events, AgentEventKind::ModelCompactionStarted, json!({}));
         self.write_transcript(state).await;
         let extra = Content::user(vec![Part::text(prompts::COMPACTION)]);
@@ -925,8 +927,13 @@ impl Inner {
         state.step += 1;
         state.prompt_tokens = 0;
         state.streak = 0;
-        emit(events, AgentEventKind::ModelCompactionCompleted, json!({}));
-        Ok(reply_usage(&self.profile.get().model, &reply, priority))
+        let usage = reply_usage(&self.profile.get().model, &reply, priority);
+        emit(
+            events,
+            AgentEventKind::ModelCompactionCompleted,
+            json!({"summary": summary, "usage": usage}),
+        );
+        Ok(CompactionResult::plaintext(usage, summary))
     }
 
     fn context<'a>(
@@ -967,6 +974,7 @@ impl Inner {
                 key: "error",
                 body: format!("Encountered error in tool validation: tool {name:?} not found"),
                 parts: Vec::new(),
+                full: None,
                 wrapped: None,
                 truncated: false,
             };
@@ -981,6 +989,7 @@ impl Inner {
                     key: "output",
                     body: output.text,
                     parts: output.parts,
+                    full: output.full,
                     wrapped: None,
                     truncated: output.truncated,
                 };
@@ -990,6 +999,7 @@ impl Inner {
                     key: "error",
                     body: output.text,
                     parts: output.parts,
+                    full: output.full,
                     wrapped: None,
                     truncated: false,
                 };
@@ -1010,6 +1020,7 @@ impl Inner {
             key,
             body: rendered,
             parts: output.parts,
+            full: output.full,
             wrapped: Some((output.text, wrap)),
             truncated: output.truncated || cut_by_wrap,
         }
@@ -1048,6 +1059,7 @@ impl Inner {
                     key: "output",
                     body: output.text,
                     parts: output.parts,
+                    full: output.full,
                     wrapped: None,
                     truncated: output.truncated,
                 },
@@ -1055,6 +1067,7 @@ impl Inner {
                     key: "error",
                     body: output.text,
                     parts: output.parts,
+                    full: output.full,
                     wrapped: None,
                     truncated: false,
                 },
@@ -1062,6 +1075,7 @@ impl Inner {
                     key: "error",
                     body: format!("Encountered error in tool execution: {}", output.text),
                     parts: output.parts,
+                    full: output.full,
                     wrapped: None,
                     truncated: false,
                 },
@@ -1071,6 +1085,7 @@ impl Inner {
             key: "error",
             body: MOVED.to_owned(),
             parts: Vec::new(),
+            full: None,
             wrapped: None,
             truncated: false,
         }
@@ -1525,6 +1540,7 @@ impl Inner {
             .unwrap_or_default();
         let mut preempt = turn.preempt.subscribe();
         preempt.mark_unchanged();
+        let mut pending = OpenToolCalls::new(events);
         for (index, call) in calls.iter().enumerate().skip(start) {
             state.step += 1;
             let call_id = ids[index].clone();
@@ -1538,6 +1554,7 @@ impl Inner {
             let unstarted =
                 recover && settled.is_none() && self.undispatched(&call_id, replayed).await?;
             let context = self.context(&call_id, turn, state.progress.instruction_revision);
+            let started = nanocode_platform::now();
             let mut ran = match settled {
                 Some(settled) if settled.raw && self.facts_only() => {
                     let (key, body, truncated) =
@@ -1546,6 +1563,7 @@ impl Inner {
                         key,
                         body,
                         parts: settled.parts,
+                        full: None,
                         wrapped: None,
                         truncated,
                     }
@@ -1554,11 +1572,13 @@ impl Inner {
                     key: settled.key,
                     body: settled.body,
                     parts: settled.parts,
+                    full: None,
                     wrapped: None,
                     truncated: false,
                 },
                 None if recover && !unstarted => self.recover(&call.name, context).await,
                 None => {
+                    pending.start(&call_id, &call.name, None);
                     emit(
                         events,
                         AgentEventKind::ToolCall,
@@ -1586,6 +1606,8 @@ impl Inner {
                     }
                 }
             };
+            let duration_ns =
+                u64::try_from(nanocode_platform::elapsed(started).as_nanos()).unwrap_or(u64::MAX);
             crate::images::offload_parts(&self.config.images, &mut ran.parts).await?;
             self.fact_result(
                 &call_id,
@@ -1596,12 +1618,26 @@ impl Inner {
                 None,
             )
             .await?;
-            let mut event = json!({"call_id": call_id, "tool": call.name, "result": ran.body, "status": if ran.key == "error" { "failed" } else { "completed" }});
+            let full = ran.full.as_ref().or_else(|| {
+                ran.wrapped
+                    .as_ref()
+                    .filter(|_| ran.truncated)
+                    .map(|(text, _)| text)
+            });
+            let mut event = json!({
+                "call_id": call_id,
+                "tool": call.name,
+                "result": full.unwrap_or(&ran.body),
+                "status": if ran.key == "error" { "failed" } else { "completed" },
+                "duration_ns": duration_ns,
+            });
             if ran.truncated
+                && full.is_none()
                 && let Some(object) = event.as_object_mut()
             {
                 object.insert("truncated".to_owned(), Value::Bool(true));
             }
+            pending.complete(&call_id);
             emit(events, AgentEventKind::ToolResult, event);
             state
                 .progress

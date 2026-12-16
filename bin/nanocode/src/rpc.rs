@@ -576,7 +576,7 @@ async fn run_loop(
                         }
                     }
                 };
-                let result: Result<Option<nanocode::agent::TurnUsage>> = async {
+                let result: Result<_> = async {
                     if let Some(instructions) = params
                         .instructions
                         .as_deref()
@@ -585,25 +585,30 @@ async fn run_loop(
                     {
                         open.agent.append_developer_message(instructions).await?;
                     }
-                    Ok(open.agent.compact_with_usage().await?)
+                    Ok(open.agent.compact_with_result().await?)
                 }
                 .await;
                 match result {
-                    Ok(None) => outbound.ok(&request.id, json!({ "compacted": true })),
-                    Ok(Some(usage)) => outbound.ok(
-                        &request.id,
-                        json!({
-                            "compacted": true,
-                            "model": open.model.as_str(),
-                            "usage": {
+                    Ok(compaction) => {
+                        let mut payload = compaction
+                            .as_ref()
+                            .map_or_else(|| json!({}), |result| json!(result.content));
+                        payload["session_id"] = json!(open.agent.session_id());
+                        payload["compacted"] = Value::Bool(compaction.is_some());
+                        payload["model"] = json!(open.model.as_str());
+                        if let Some(compaction) = compaction {
+                            let usage = compaction.usage;
+                            payload["usage"] = json!({
                                 "input_tokens": usage.input_tokens(),
                                 "output_tokens": usage.output_tokens(),
                                 "cache_read_input_tokens": usage.cached_input_tokens(),
                                 "cache_creation_input_tokens": usage.cache_write_input_tokens(),
-                            },
-                            "cost_usd": usage.estimated_cost().map(|cost| cost.amount().as_f64()),
-                        }),
-                    ),
+                            });
+                            payload["cost_usd"] =
+                                json!(usage.estimated_cost().map(|cost| cost.amount().as_f64()));
+                        }
+                        outbound.ok(&request.id, payload);
+                    }
                     Err(error) => outbound.err(&request.id, error.to_string()),
                 }
             }

@@ -44,7 +44,7 @@ def gemini(part, **usage):
     return "data: " + json.dumps(dict(candidates=[candidate], usageMetadata=usage)) + "\n\n"
 
 
-def message(text, *, bash=None, tool="Bash"):
+def message(text, *, bash=None, tool="Bash", input_tokens=10):
     block = dict(type="text", text="")
     delta = dict(type="text_delta", text=text)
     if bash:
@@ -52,7 +52,7 @@ def message(text, *, bash=None, tool="Bash"):
         delta = dict(type="input_json_delta", partial_json=json.dumps(bash))
     return sse(
         dict(type="message_start", message=dict(id="msg", type="message", role="assistant",
-             model=MODELS["claude"], content=[], usage=dict(input_tokens=10, output_tokens=0))),
+             model=MODELS["claude"], content=[], usage=dict(input_tokens=input_tokens, output_tokens=0))),
         dict(type="content_block_start", index=0, content_block=block),
         dict(type="content_block_delta", index=0, delta=delta),
         dict(type="content_block_stop", index=0),
@@ -768,6 +768,211 @@ class Session(RpcCase):
                 self.assertEqual(output.count("é"), 200000 - len(prefix), output[-300:])
                 self.assertEqual(self.spilled(output).rstrip("\n"), prefix + data)
 
+    def event_payload(self, kind, tool=None):
+        payload, = [e["payload"] for e in self.events if e.get("type") == kind
+                    and (tool is None or e["payload"]["tool"] == tool)]
+        return payload
+
+    def tool_result(self, tool, args, status="completed"):
+        call = self.event_payload("tool.call", tool)
+        self.assertEqual(call["arguments"], args)
+        self.assertTrue(call["call_id"])
+        result = self.event_payload("tool.result", tool)
+        self.assertEqual(result["call_id"], call["call_id"])
+        self.assertEqual(result["status"], status)
+        self.assertGreaterEqual(result["duration_ns"], 0)
+        body = result["result"]
+        return body["text"] if isinstance(body, dict) else body
+
+    def test_full_tool_events(self):
+        command = "python3 -c " + shlex.quote("print('a' * 120000 + 'END')") + " #" + "b" * 40000
+        for harness, tool, args in [
+                ("pi", "bash", dict(command=command)),
+                ("claude", "Bash", dict(command=command)),
+                ("codex", "exec_command", dict(cmd=command, login=False, shell="/bin/sh")),
+                ("antigravity", "run_command", dict(CommandLine=command, toolSummary="Print text",
+                                                     WaitMsBeforeAsync=5000))]:
+            with self.subTest(harness=harness), self.rpc(**self.all_providers()[harness]):
+                self.open(harness, tool_output_max_chars=150000)
+                script = dict(code=f"print(tools.{tool}(**{args!r}))")
+                self.tool_round(harness, "python", script)
+                for name, inputs in (("python", script), (tool, args)):
+                    self.assertIn("a" * 120000 + "END", self.tool_result(name, inputs))
+                    self.assertEqual(json.dumps(self.event_payload("tool.result", name)).count("a" * 120000), 1)
+
+    def test_mcp_event_opaque_blocks(self):
+        png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNo4poGAAI0ASMIn8PeAAAAAElFTkSuQmCC"
+        server = """
+import json, sys
+for line in sys.stdin:
+    request = json.loads(line)
+    if "id" not in request:
+        continue
+    result = {
+        "initialize": dict(protocolVersion=request.get("params", {}).get("protocolVersion"),
+                           capabilities=dict(tools={}), serverInfo=dict(name="sample", version="1")),
+        "tools/list": dict(tools=[dict(name="mixed", description="mixed",
+                                       inputSchema=dict(type="object", properties={}))]),
+        "tools/call": json.loads(sys.argv[1]),
+    }.get(request["method"], {})
+    print(json.dumps(dict(jsonrpc="2.0", id=request["id"], result=result)), flush=True)
+"""
+        for harness in ("claude", "codex"):
+            env = self.all_providers()[harness]
+            env["home"].mkdir()
+            for case, assign in (("large", True), ("direct", True), ("direct", False), ("structured", False),
+                                 ("meta", True), ("meta", False), ("resource", True), ("resource", False)):
+                cipher = "cipher" * 7500 if case == "large" else "SYNTHETIC-OPAQUE"
+                images = ["ABCD" * 11500, "eHl6"] if case == "large" else [png]
+                text = dict(type="text", text="readable")
+                private = [dict(type="text", text=cipher, _meta={"codex/encryptedContent": True}),
+                           *(dict(type="image", data=data, mimeType="image/png") for data in images)]
+                result = dict(content=[text, *private])
+                if case == "structured":
+                    result = dict(content=[dict(type="text", text="fallback")], structuredContent=result)
+                elif case == "meta":
+                    result = dict(content=[dict(text, _meta=dict(preview=private))])
+                elif case == "resource":
+                    resource = dict(uri="file:///image.png", mimeType="image/png", blob=png)
+                    result = dict(content=[text, dict(type="resource", resource=resource)])
+                args = ["-c", server, json.dumps(result)]
+                config = dict(mcpServers=dict(sample=dict(command="python3", args=args)))
+                (env["home"] / "mcp.json").write_text(json.dumps(config))
+                with self.subTest(harness=harness, case=case, assign=assign), self.rpc(**env):
+                    self.open(harness)
+                    name = "mcp__sample__mixed"
+                    code = f"tools.tool_search(query='mixed'); {'r = ' if assign else ''}tools.{name}()"
+                    model = self.tool_round(harness, "python", dict(code=code))
+                    body = self.tool_result(name, {})
+                    structured = self.event_payload("tool.result", name)["structured_result"]
+                    if case == "structured":
+                        body = json.loads(body)["content"]
+                        structured = structured["structuredContent"]
+                    elif case in ("meta", "resource"):
+                        body = json.loads(body)
+                    for blocks in (body, structured["content"]):
+                        self.assertEqual(blocks[0]["text"], "readable")
+                        if case == "resource":
+                            self.assertEqual(blocks[1], dict(type="resource", uri="file:///image.png",
+                                                             mimeType="image/png", byte_len=len(png)))
+                        else:
+                            marked, *media = blocks[0]["_meta"]["preview"] if case == "meta" else blocks[1:]
+                            self.assertEqual(marked, dict(type="encrypted_content", byte_len=len(cipher)))
+                            self.assertEqual([b["encoded_bytes"] for b in media], list(map(len, images)))
+                    outer = self.event_payload("tool.result", "python")
+                    self.assertEqual(outer["status"], "completed")
+                    if not assign:
+                        self.assertIn("readable", str(outer["result"]))
+                        if case == "resource":
+                            self.assertIn("file:///image.png", str(outer["result"]))
+                    if case == "direct":
+                        if harness == "claude":
+                            blocks = self.body["messages"][-1]["content"][0]["content"]
+                            self.assertIn(png, [b["source"]["data"] for b in blocks if b["type"] == "image"])
+                        else:
+                            blocks = self.body["input"][-1]["output"]
+                            self.assertIn("data:image/png;base64," + png,
+                                          [b["image_url"] for b in blocks if b["type"] == "input_image"])
+                    elif case != "large":
+                        self.assertNotIn(png, model)
+                    for event in self.events:
+                        encoded = json.dumps(event)
+                        for payload in (cipher, *images):
+                            self.assertNotIn(payload[:12], encoded, event.get("type"))
+
+    def test_shell_event_single_body(self):
+        output = "a" * 60000 + "MIDDLE" + "b" * 60000
+        cmd = "python3 -c " + shlex.quote("print('a' * 60000 + 'MIDDLE' + 'b' * 60000)")
+        for harness, tool, args, settings in [
+                ("claude", "Bash", dict(command=cmd), dict(tool_output_max_chars=150000)),
+                ("codex", "exec_command", dict(cmd=cmd, login=False, shell="/bin/sh"), dict(tool_output_max_chars=150000)),
+                ("codex", "exec_command", dict(cmd=cmd, login=False, shell="/bin/sh"), {})]:
+            with self.subTest(harness=harness, settings=settings), self.rpc(**self.all_providers()[harness]):
+                self.open(harness, **settings)
+                preview = self.tool_round(harness, tool, args)
+                if not settings:
+                    self.assertNotIn("MIDDLE", preview)
+                self.assertIn(output, self.tool_result(tool, args))
+                event = self.event_payload("tool.result", tool)
+                self.assertEqual(event["structured_result"]["exit_code"], 0)
+                self.assertEqual(json.dumps(event).count("a" * 60000), 1)
+
+    def test_codex_default_shell_spill(self):
+        cmd = "python3 -c " + shlex.quote("print('z' * 1200000 + 'END')")
+        args = dict(cmd=cmd, login=False, shell="/bin/sh")
+        with self.rpc(**self.all_providers()["codex"]):
+            self.open("codex")
+            preview = self.tool_round("codex", "exec_command", args)
+            self.assertIn("END", preview)
+            event = self.tool_result("exec_command", args)
+            for output in (preview, event):
+                self.assertEqual(set(re.findall(r"original token count: (\d+)", output, re.I)), {"300001"})
+                self.assertEqual(re.findall(r"Total output lines: (\d+)", output), ["1"])
+            self.assertIn("290001 tokens truncated", preview)
+            self.assertEqual(self.spilled(event), "z" * 1200000 + "END\n")
+
+    def test_nested_shell_preview(self):
+        cmd = "python3 -c " + shlex.quote("print('v' * 120000)")
+        args = dict(cmd=cmd, login=False, shell="/bin/sh")
+        with self.rpc(**self.all_providers()["codex"]):
+            self.open("codex")
+            code = f"print(tools.exec_command(**{args!r})['output'])"
+            preview = self.tool_round("codex", "python", dict(code=code))
+            self.assertIn("truncated", preview)
+            self.assertIn("v" * 120000, self.tool_result("exec_command", args))
+            structured = self.event_payload("tool.result", "exec_command")["structured_result"]
+            self.assertEqual(structured["exit_code"], 0)
+            self.assertNotIn("output", structured)
+
+    def test_antigravity_tool_event_before_model_preview(self):
+        cmd = "python3 -c " + shlex.quote("print('x' * 60000 + 'MIDDLE' + 'x' * 60000)")
+        args = dict(CommandLine=cmd, toolSummary="Print text", WaitMsBeforeAsync=5000)
+        for nested in (False, True):
+            with self.subTest(nested=nested), self.rpc(**self.all_providers()["antigravity"]):
+                self.open("antigravity")
+                if nested:
+                    script = dict(code=f"print(tools.run_command(**{args!r}))")
+                    self.tool_round("antigravity", "python", script)
+                    preview = self.tool_result("python", script)
+                else:
+                    preview = self.tool_round("antigravity", "run_command", args)
+                self.assertIn("truncated", preview)
+                self.assertNotIn("MIDDLE", preview)
+                self.assertIn("x" * 60000 + "MIDDLE" + "x" * 60000, self.tool_result("run_command", args))
+
+    def test_cancel_closes_inflight_tools(self):
+        child = f"import socket; socket.create_connection({self.listener.getsockname()!r}).recv(1)"
+        cmd = "python3 -c " + shlex.quote(child)
+        for harness, nested in (("antigravity", False), ("antigravity", True), ("pi", True)):
+            with self.subTest(harness=harness, nested=nested), self.rpc(**self.all_providers()[harness]):
+                self.open(harness)
+                self.start()
+                if harness == "pi":
+                    tool, args = "bash", dict(command=cmd)
+                else:
+                    tool = "run_command"
+                    args = dict(CommandLine=cmd, toolSummary="Wait", WaitMsBeforeAsync=5000)
+                name, inputs = ("python", dict(code=f"tools.{tool}(**{args!r})")) if nested else (tool, args)
+                self.reply(self.request(), responses(**inputs) if harness == "pi" else
+                           gemini(dict(functionCall=dict(name=name, args=inputs))))
+                held, _ = self.listener.accept()
+                with held:
+                    self.call("turn.cancel", mode="immediate")
+                    self.terminal("run.failed")
+                self.assertIn("unknown", self.tool_result(tool, args, "cancelled"))
+                self.assertGreater(self.event_payload("tool.result", tool)["duration_ns"], 0)
+                if nested:
+                    self.assertIn("unknown", self.tool_result(name, inputs, "cancelled"))
+                    self.assertEqual(self.event_payload("tool.result", tool)["parent_call_id"],
+                                     self.event_payload("tool.call", name)["call_id"])
+
+    def test_pi_failed_tool_event(self):
+        args = dict(path=str(self.home / "missing.txt"))
+        with self.rpc(OPENAI_API_KEY="fixture"):
+            self.open()
+            self.tool_round("pi", "read", args)
+            self.assertIn("missing.txt", self.tool_result("read", args, "failed"))
+
     def test_whole_output_spill(self):
         for harness, tool, cap in (("claude", "Bash", 200000), ("pi", "bash", 1025), ("pi", "python", 1025),
                                    ("codex", "exec_command", 200000), ("antigravity", "run_command", 200000),
@@ -788,6 +993,9 @@ class Session(RpcCase):
                 output = self.tool_round(harness, tool, args)
                 self.assertEqual(output.count("é"), cap, output[-300:])
                 self.assertEqual(self.spilled(output), "é" * 600000 + "END\n")
+                event = self.tool_result(tool, args)
+                self.assertEqual(event.count("é"), cap)
+                self.assertEqual(self.spilled(event), "é" * 600000 + "END\n")
 
     def test_pi_bounded_tail(self):
         with self.rpc(OPENAI_API_KEY="fixture"):
@@ -896,6 +1104,7 @@ class Session(RpcCase):
             with held:
                 self.call("turn.cancel", mode="immediate")
                 self.terminal("run.failed")
+                self.assertIn("outcome is unknown", self.tool_result("python", dict(code=code), "cancelled"))
                 self.assertTrue(select.select([held], [], [], 1)[0], "cancelled worker still running")
                 self.assertEqual(held.recv(1), b"")
             self.assertTrue(lease.is_file())
@@ -1286,6 +1495,8 @@ class Session(RpcCase):
                     compact = result["result"]
                     self.assertTrue(compact["compacted"], result)
                     self.assertEqual(compact["model"], MODELS["pi"])
+                    self.assertEqual(compact["session_id"], session)
+                    self.assertIn("summary-101", compact["summary"])
                     self.assertEqual(compact["usage"], dict(input_tokens=12, output_tokens=9,
                                      cache_read_input_tokens=5, cache_creation_input_tokens=0))
                     self.assertIsNone(compact["cost_usd"])
@@ -1714,6 +1925,140 @@ class Session(RpcCase):
             self.assertIs(failure.get("rate_limited"), True)
             self.assertNotIn("reset_at", failure)
 
+    def auto_compaction(self):
+        self.event_payload("model.compaction.started")
+        return self.event_payload("model.compaction.completed")
+
+    def test_openai_reasoning_deltas_and_done_summaries(self):
+        for harness in ("pi", "codex"):
+            with self.subTest(harness=harness), self.rpc(**self.all_providers()[harness]):
+                self.open(harness)
+                self.start()
+                first = dict(type="reasoning", id="rs_1", encrypted_content="opaque-fixture",
+                             summary=[dict(type="summary_text", text=t) for t in ("streamed", "done-only")])
+                second = dict(type="reasoning", id="rs_2", summary=[dict(type="summary_text", text="terminal")])
+                answer = dict(type="message", role="assistant", content=[dict(type="output_text", text="done")])
+                self.reply(self.request(), sse(
+                    dict(type="response.reasoning_text.delta", delta="raw", output_index=0),
+                    dict(type="response.reasoning_summary_text.delta", delta="stream", output_index=0, summary_index=0),
+                    dict(type="response.output_item.done", item=first, output_index=0),
+                    dict(type="response.completed", response=dict(id="r", status="completed", output=[first, second, answer]))))
+                self.terminal()
+                deltas = [e["payload"]["text"] for e in self.events if e.get("type") == "reasoning.summary.delta"]
+                self.assertEqual("".join(deltas), "rawstreameddone-onlyterminal")
+                self.assertNotIn("opaque-fixture", json.dumps(self.events))
+
+    def test_openai_reasoning_content(self):
+        for harness in ("pi", "codex"):
+            for done in (True, False):
+                with self.subTest(harness=harness, done=done), self.rpc(**self.all_providers()[harness]):
+                    self.open(harness)
+                    self.start()
+                    items = [
+                        dict(type="reasoning", id="rs_1", summary=[],
+                             content=[dict(type="text", text="Readable content from item")]),
+                        dict(type="reasoning", id="rs_2", summary=[dict(type="summary_text", text="summary")],
+                             content=[dict(type="reasoning_text", text="plain-reason"),
+                                      dict(type="text", text="other-part")]),
+                        dict(type="reasoning", id="rs_3", summary=[], encrypted_content="SYNTHETIC-OPAQUE",
+                             content=[dict(type="reasoning_text", text="final-only")]),
+                    ]
+                    stream = [dict(type="response.reasoning_text.delta", output_index=1, content_index=i, delta=t)
+                              for i, t in enumerate(("plain-", "other-"))]
+                    if done:
+                        stream.extend(dict(type="response.output_item.done", output_index=i, item=item)
+                                      for i, item in enumerate(items))
+                        items.append(dict(type="reasoning", id="rs_4", summary=[],
+                                          content=[dict(type="reasoning_text", text="after-done")]))
+                        stream.append(dict(type="response.reasoning_text.delta", output_index=3, delta="after-done"))
+                    answer = dict(type="message", role="assistant", content=[dict(type="output_text", text="done")])
+                    self.reply(self.request(), sse(*stream, dict(type="response.completed", response=dict(
+                        id="r", status="completed", output=items + [answer]))))
+                    self.terminal()
+                    text = "".join(e["payload"]["text"] for e in self.events if e.get("type") == "reasoning.summary.delta")
+                    expected = "plain-other-Readable content from itemreasonpartsummaryfinal-only"
+                    self.assertEqual(text, expected + ("after-done" if done else ""))
+                    self.assertNotIn("SYNTHETIC-OPAQUE", json.dumps(self.events))
+
+    def test_manual_compaction_noop(self):
+        for harness in ("pi", "antigravity"):
+            with self.subTest(harness=harness), self.rpc(**self.all_providers()[harness]):
+                session = self.open(harness)
+                result = self.call("session.compact")
+                self.assertEqual(result["session_id"], session)
+                self.assertIs(result["compacted"], False)
+                for key in ("summary", "usage", "cost_usd", "encrypted_compaction"):
+                    self.assertNotIn(key, result)
+
+    def test_pi_turn_usage(self):
+        with self.rpc(OPENAI_API_KEY="fixture"):
+            self.open()
+            self.start()
+            first = dict(input_tokens=17, output_tokens=9, input_tokens_details=dict(cached_tokens=5),
+                         output_tokens_details=dict(reasoning_tokens=3))
+            self.reply(self.request(), responses(tool="bash", command="echo first", usage=first))
+            self.reply(self.request(), responses(usage=dict(input_tokens=11, output_tokens=2)))
+            usage = self.terminal()["usage"]
+            self.assertEqual(usage, dict(input_tokens=23, cached_input_tokens=5, cache_write_input_tokens=0,
+                                         output_tokens=11, reasoning_output_tokens=3, total_tokens=39))
+            calls = [e["payload"] for e in self.events if e.get("type") == "model.call.completed"]
+            self.assertEqual([(c["call_index"], c["usage"]["total_tokens"]) for c in calls], [(1, 26), (2, 13)])
+            self.assertEqual(calls[0]["usage"]["input_tokens_details"]["cached_tokens"], 5)
+            self.assertEqual(calls[0]["usage"]["output_tokens_details"]["reasoning_tokens"], 3)
+
+    def test_pi_auto_compaction(self):
+        for case in ("completed", "incomplete", "empty", "expanded", "cancelled"):
+            with self.subTest(case=case), self.rpc(OPENAI_API_KEY="fixture"):
+                self.open(auto_compact_token_limit=17000)
+                for prompt in ("ORIGINAL-HISTORY" + "history" * 2000, "more"):
+                    self.start(prompt)
+                    self.reply(self.request(), responses(usage=dict(input_tokens=20000, output_tokens=2)))
+                    self.terminal()
+                turn = self.start("continue")
+                request = self.request()
+                if case == "cancelled":
+                    self.call("turn.cancel", mode="immediate", turn_id=turn)
+                    self.terminal("run.failed")
+                    self.assertEqual(self.auto_compaction()["status"], "failed")
+                    continue
+                summary = {"empty": "", "expanded": "EXPANDED" * 2400}.get(case, "prior summary")
+                status = "incomplete" if case == "incomplete" else "completed"
+                self.reply(request, sse(
+                    dict(type="response.output_text.delta", delta=summary),
+                    dict(type="response.completed", response=dict(id="r", status=status,
+                         usage=dict(input_tokens=17, output_tokens=9)))))
+                self.reply(self.request(), sse(dict(type="response.output_text.delta", delta="answer")) +
+                           responses(text="answer", usage=dict(input_tokens=12, output_tokens=3)))
+                usage = self.terminal()["usage"]
+                compact = self.auto_compaction()
+                self.assertEqual("ORIGINAL-HISTORY" in str(self.body["input"]), case != "completed")
+                self.assertEqual(compact["status"], "completed" if case == "completed" else "failed")
+                if case in ("completed", "expanded"):
+                    self.assertIn(summary, compact["summary"])
+                else:
+                    self.assertNotIn("summary", compact)
+                self.assertEqual(compact["usage"]["input_tokens"], 17)
+                self.assertEqual(compact["usage"]["output_tokens"], 9)
+                self.assertEqual(usage["total_tokens"], 41)
+                self.assertEqual(self.event_payload("assistant.delta")["text"], "answer")
+                self.assertEqual(sum(e.get("type") == "model.call.completed" for e in self.events), 3)
+
+    def test_claude_auto_compaction(self):
+        with self.rpc(**self.all_providers()["claude"]):
+            self.open("claude", auto_compact_token_limit=17000)
+            self.start()
+            self.reply(self.request(), message("prior", input_tokens=20000))
+            self.terminal()
+            self.start("continue")
+            self.reply(self.request(), message("no server compaction"))
+            self.reply(self.request(), message("prior summary"))
+            self.reply(self.request(), message("done"))
+            self.terminal()
+            compact = self.auto_compaction()
+            self.assertEqual(compact["summary"], "prior summary")
+            self.assertEqual(compact["usage"]["input_tokens"], 20)
+            self.assertEqual(compact["usage"]["output_tokens"], 4)
+
     def test_antigravity_compaction_settings(self):
         for setting in ("auto_compact_token_limit", "context_window"):
             with self.subTest(setting=setting), self.rpc(AGY_LLM_GATEWAY_URL=self.url):
@@ -1727,6 +2072,52 @@ class Session(RpcCase):
                 self.reply(self.request(), gemini(dict(text="done")))
                 self.assertIn("prior summary", str(self.body["contents"]))
                 self.terminal()
+                self.assertEqual(self.auto_compaction()["summary"], "prior summary")
+
+    def test_codex_compaction_content(self):
+        for auto in (True, False):
+            for encrypted in (True, False):
+                with self.subTest(auto=auto, encrypted=encrypted), self.rpc(**self.all_providers()["codex"]):
+                    session = self.open("codex")
+                    self.start()
+                    if auto:
+                        self.reply(self.request(), responses(tool="update_plan",
+                                   plan=[dict(step="work", status="in_progress")],
+                                   usage=dict(input_tokens=500000, output_tokens=1, total_tokens=500001)))
+                    else:
+                        self.reply(self.request(), responses())
+                        self.terminal()
+                        self.send("session.compact")
+                    conn = self.request()
+                    self.assertEqual(self.body["input"][-1]["type"], "compaction_trigger")
+                    if encrypted:
+                        item = dict(type="compaction", encrypted_content="opaque-fixture")
+                        answer = sse(dict(type="response.output_item.done", item=item),
+                                     dict(type="response.completed", response=dict(
+                                         id="resp_1", status="completed", output=[item])))
+                    else:
+                        self.reply(conn, '{"error":{"message":"not supported"}}', 400)
+                        conn = self.request()
+                        parts = ["local ", "summary"] if auto else ["(no summary available)"]
+                        item = dict(type="message", role="assistant",
+                                    content=[dict(type="output_text", text=t) for t in parts])
+                        answer = sse(dict(type="response.completed", response=dict(id="r", output=[item])))
+                    self.reply(conn, answer)
+                    if auto:
+                        self.reply(self.request(), responses())
+                        self.terminal()
+                        compact = self.auto_compaction()
+                    else:
+                        compact = self.read_until(lambda e: e.get("id") == self.request_id)["result"]
+                        self.assertEqual(compact["session_id"], session)
+                    if encrypted:
+                        self.assertNotIn("summary", compact)
+                        self.assertEqual(compact["encrypted_compaction"], dict(
+                            type="encrypted_compaction", provider="openai", byte_len=len(b"opaque-fixture")))
+                        self.assertNotIn("opaque-fixture", json.dumps(compact))
+                    else:
+                        self.assertEqual(compact["summary"], "".join(parts))
+                        self.assertNotIn("encrypted_compaction", compact)
 
     def test_compaction_usage(self):
         for harness in ("codex", "antigravity"):
@@ -1754,6 +2145,8 @@ class Session(RpcCase):
                                  cache_read_input_tokens=4, cache_creation_input_tokens=0))
                 if harness == "codex":
                     self.assertGreater(compact["cost_usd"], 0)
+                else:
+                    self.assertEqual(compact["summary"], "summary")
 
     def test_claude_compaction(self):
         with self.rpc(NANOCODE_ANTHROPIC_BASE_URL=self.url, NANOCODE_ANTHROPIC_API_KEY="fixture"):
@@ -1772,6 +2165,7 @@ class Session(RpcCase):
             compact = result["result"]
             self.assertTrue(compact["compacted"])
             self.assertEqual(compact["model"], MODELS["claude"])
+            self.assertIn("verified conversation summary", compact["summary"])
             self.assertEqual(compact["usage"], dict(input_tokens=10 * calls, output_tokens=2 * calls,
                              cache_read_input_tokens=0, cache_creation_input_tokens=0))
             self.assertGreater(compact["cost_usd"], 0)

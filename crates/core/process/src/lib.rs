@@ -193,6 +193,21 @@ pub trait ShellExecutor: Send + Sync {
         command: ExecCommand,
         workspace: &'a Path,
     ) -> ProcessFuture<'a, ExecCommandResult>;
+    fn execute_with_spill<'a>(
+        &'a self,
+        command: ExecCommand,
+        workspace: &'a Path,
+        _spill: &'a mut Option<SpilledOutput>,
+    ) -> ProcessFuture<'a, ExecCommandResult> {
+        self.execute(command, workspace)
+    }
+    fn write_stdin_with_spill<'a>(
+        &'a self,
+        request: WriteStdin,
+        _spill: &'a mut Option<SpilledOutput>,
+    ) -> ProcessFuture<'a, ExecCommandResult> {
+        self.write_stdin(request)
+    }
     fn execute_with_timeout<'a>(
         &'a self,
         command: ExecCommand,
@@ -461,6 +476,21 @@ fn cut_middle(output: &str, limit: usize, unit: OutputUnit) -> String {
     )
 }
 
+pub struct SpilledOutput {
+    pub cut: OutputCut,
+    pub note: String,
+}
+
+impl SpilledOutput {
+    #[must_use]
+    pub fn preview(&self, limit: usize, unit: OutputUnit) -> String {
+        let mut preview = self.cut.preview(limit.min(self.cut.limit), unit);
+        preview.push_str("\n\n");
+        preview.push_str(&self.note);
+        preview
+    }
+}
+
 pub struct OutputCut {
     chars: usize,
     first: String,
@@ -521,14 +551,19 @@ impl OutputCut {
         if !self.trimmed {
             return redact_and_limit_in(self.first + &self.last, &[], self.limit, unit);
         }
-        let original_token_count = self.len.saturating_add(3) / BYTES_PER_TOKEN;
+        (self.preview(self.limit, unit), true)
+    }
+
+    fn preview(&self, limit: usize, unit: OutputUnit) -> String {
+        let original_token_count = self.len.div_ceil(BYTES_PER_TOKEN);
         let total_lines = self.newlines + usize::from(!self.newline_last);
-        let cut = self.cut(unit);
-        (
-            format!(
-                "Warning: truncated output (original token count: {original_token_count})\nTotal output lines: {total_lines}\n\n{cut}"
-            ),
-            true,
+        let cut = if self.trimmed {
+            self.cut(limit, unit)
+        } else {
+            cut_middle(&format!("{}{}", self.first, self.last), limit, unit)
+        };
+        format!(
+            "Warning: truncated output (original token count: {original_token_count})\nTotal output lines: {total_lines}\n\n{cut}"
         )
     }
 
@@ -547,7 +582,7 @@ impl OutputCut {
                 original_token_count,
             );
         }
-        let kept = self.cut(unit);
+        let kept = self.cut(self.limit, unit);
         let notice = if kept.contains(marker) {
             String::new()
         } else {
@@ -561,15 +596,15 @@ impl OutputCut {
         )
     }
 
-    fn cut(&self, unit: OutputUnit) -> String {
-        let prefix_end = self.first.floor_char_boundary(self.left);
-        let right = self.limit - self.left;
+    fn cut(&self, limit: usize, unit: OutputUnit) -> String {
+        let prefix_end = self.first.floor_char_boundary(limit / 2);
+        let right = limit - limit / 2;
         let start = self.len - self.last.len();
         let suffix_start = self.last.ceil_char_boundary(self.len - right - start);
         let removed = match unit {
             OutputUnit::Tokens => format!(
                 "{} tokens",
-                self.len.saturating_sub(self.limit).saturating_add(3) / BYTES_PER_TOKEN
+                self.len.saturating_sub(limit).saturating_add(3) / BYTES_PER_TOKEN
             ),
             OutputUnit::Chars => format!(
                 "{} chars",

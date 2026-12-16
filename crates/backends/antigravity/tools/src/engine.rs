@@ -415,6 +415,17 @@ impl Engine {
         name: &str,
         args: &Value,
     ) -> Result<String, String> {
+        self.run_with_output(environment, name, args)
+            .await
+            .map(|(text, _)| text)
+    }
+
+    pub async fn run_with_output(
+        &self,
+        environment: &SessionEnvironment,
+        name: &str,
+        args: &Value,
+    ) -> Result<(String, Option<String>), String> {
         let session = self.session(environment.session_id());
         let step = next_step();
         let created = now();
@@ -426,7 +437,7 @@ impl Engine {
                 let full = with_header(created, now(), &body);
                 Ok(self.finish_output(&session, name, step, full).await)
             }
-            Outcome::Background(text) => Ok(text),
+            Outcome::Background(text) => Ok((text, None)),
             Outcome::Error(error) => Err(error),
         }
     }
@@ -437,7 +448,7 @@ impl Engine {
         tool: &str,
         step: u128,
         full: String,
-    ) -> String {
+    ) -> (String, Option<String>) {
         if tool == "read_file"
             || full.len() <= TRUNCATE_LIMIT
             || (matches!(tool, "run_command" | "search_web")
@@ -445,13 +456,14 @@ impl Engine {
                     .tool_output_max_chars
                     .is_some())
         {
-            return full;
+            return (full, None);
         }
         let file = session.step_file(step);
-        match self.inner.files.write(&file, &full).await {
+        let preview = match self.inner.files.write(&file, &full).await {
             Ok(()) => crate::format::truncate(&full, Some(&file.to_string_lossy())),
             Err(_) => crate::format::truncate(&full, None),
-        }
+        };
+        (preview, Some(full))
     }
 
     async fn outcome(
