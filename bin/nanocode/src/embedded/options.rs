@@ -377,3 +377,33 @@ impl OpenOptions {
         auth_mode::apply(resolved, &self.home, clients)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use nanocode::{Model, codex::CyberAccessProgram};
+
+    use super::{CyberAccessProgramArg, OpenOptions, Result};
+
+    #[test]
+    fn codex_app_server_daybreak_profile_selects_gpt_6_sol_with_daybreak_blue() -> Result<()> {
+        let options = OpenOptions {
+            harness: "codex".into(),
+            model: "gpt-6-sol".into(),
+            cyber_access_program: Some("daybreakBlue".into()),
+            ..OpenOptions::default()
+        };
+        let selected = options.selection()?;
+        assert_eq!(
+            selected
+                .as_codex()
+                .filter(|model| !model.is_custom())
+                .map(Model::as_str),
+            Some("gpt-6-sol")
+        );
+        assert_eq!(
+            CyberAccessProgramArg::parse("daybreakBlue").map(CyberAccessProgram::from),
+            Ok(CyberAccessProgram::DaybreakBlue)
+        );
+        Ok(())
+    }
+}

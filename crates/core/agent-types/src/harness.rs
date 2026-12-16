@@ -299,6 +299,7 @@ impl ModelSelection {
                                 | Model::Terra
                                 | Model::Luna
                                 | Model::DaybreakBlue
+                                | Model::Sol60
                         ),
                         matches!(transport, ModelTransport::Native)
                             && matches!(
@@ -704,6 +705,7 @@ fn display_name(model: &ModelSelection) -> &'static str {
         (Some(Model::Kimi), _, _) => "Kimi K3",
         (Some(Model::Mimo), _, _) => "MiMo V2.6 Pro",
         (Some(Model::DaybreakBlue), _, _) => "GPT Daybreak Blue",
+        (Some(Model::Sol60), _, _) => "GPT-6 Sol",
         (_, Some(ClaudeModel::Opus55), _) => "Claude Opus 5.5",
         (_, Some(ClaudeModel::Sonnet55), _) => "Claude Sonnet 5.5",
         (_, Some(ClaudeModel::Haiku55), _) => "Claude Haiku 5.5",
