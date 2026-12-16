@@ -1758,6 +1758,10 @@ pub struct RemoteArgs {
 }
 
 impl RemoteArgs {
+    pub(crate) fn replaces_workspace(&self) -> bool {
+        self.tab || self.runner_mode == Some(RunnerModeArg::Replace)
+    }
+
     fn from_matches(matches: &Matches) -> Self {
         Self {
             runner_connect: matches.text("runner_connect"),

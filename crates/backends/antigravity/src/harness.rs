@@ -556,19 +556,32 @@ impl AntigravityHarness {
             .for_backend(handle.session_id(), FAMILY);
         let runtime = ToolRuntime::new_with_tools(workspace.to_path_buf(), Vec::new(), &selected);
         let nano = NanoTools::new(runtime, &selected, &session, profile.claude_read_file);
-        let skills = skills(&workspace);
+        let hand = selected.replacement_hand();
+        let skills = if hand.is_some() {
+            Vec::new()
+        } else {
+            skills(&workspace)
+        };
         let mut system = crate::prompts::system(&crate::prompts::Environment {
-            os: OS,
-            workspace: &workspace,
+            os: hand
+                .as_ref()
+                .and_then(|hand| hand.environment.as_ref()?.platform.as_deref())
+                .unwrap_or(OS),
+            workspace: hand
+                .as_ref()
+                .and_then(|hand| hand.workspace.as_deref())
+                .map_or(&*workspace, Path::new),
             skills: &skills,
         });
         #[cfg(not(target_family = "wasm"))]
-        if let Some(project) = nanocode_home::project_instructions_cached(&workspace).combined() {
+        if hand.is_none()
+            && let Some(project) = nanocode_home::project_instructions_cached(&workspace).combined()
+        {
             system.push_str(&format!(
                 "\n<project_instructions>\n{project}\n</project_instructions>"
             ));
         }
-        let local_paths = durable.is_none() || settings.tools.is_none();
+        let local_paths = hand.is_none() && (durable.is_none() || settings.tools.is_none());
         let extra = settings
             .instructions
             .as_deref()
@@ -598,6 +611,7 @@ impl AntigravityHarness {
             .filter(|_| is_fork && !crate::sim::mutated(crate::sim::Mutation::ForkPrefixDiverges));
         let (pinned_template, tool_result_clearing, pending_system_notice) = if let Some(pinned) =
             resumed_pinned.or(fork_pinned)
+            && hand.is_none()
             && pinned.declarations == nano.declarations
             && !nanocode_home::session_settings().overrides_prefix()
         {

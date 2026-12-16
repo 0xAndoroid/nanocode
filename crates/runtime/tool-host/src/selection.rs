@@ -474,6 +474,15 @@ impl Tools {
     }
 
     #[must_use]
+    pub fn replacement_hand(&self) -> Option<nanocode_code_mode::remote::HandDescription> {
+        #[cfg(not(target_family = "wasm"))]
+        if let Some(pool) = &self.runner_pool {
+            return pool.code_mode_executors()?.required_hand();
+        }
+        None
+    }
+
+    #[must_use]
     pub fn hand_working_directory(&self, session_id: &str) -> Option<String> {
         self.embedded()?.working_directory(session_id)
     }

@@ -60,6 +60,21 @@ impl nanocode_tool_host::FunctionHandler for CommandWeb {
         _: ToolContext<'a>,
     ) -> nanocode_tool_host::embedded::HostFuture<'a, Result<serde_json::Value, String>> {
         Box::pin(async move {
+            let settings = nanocode_home::session_settings();
+            let fields = input.as_object().ok_or("expected hand web operations")?;
+            for (field, value) in fields {
+                let command = match field.as_str() {
+                    "search_query" => &settings.web_search_command,
+                    "open" => &settings.web_fetch_command,
+                    "response_length" => continue,
+                    _ => return Err(format!("unsupported hand web operation: {field}")),
+                };
+                if value.as_array().is_some_and(|items| !items.is_empty())
+                    && command.as_ref().is_none_or(Vec::is_empty)
+                {
+                    return Err(format!("unsupported hand web operation: {field}"));
+                }
+            }
             let commands = serde_json::from_value(input).map_err(|issue| issue.to_string())?;
             command_web(&self.0, &commands)
                 .await

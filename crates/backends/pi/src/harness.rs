@@ -696,7 +696,10 @@ impl RuntimeBackend for PiHarness {
                 initial_completed,
                 session_id,
                 lineage,
-                workspace: workspace.to_path_buf(),
+                workspace: selected_tools
+                    .replacement_hand()
+                    .and_then(|hand| hand.workspace)
+                    .map_or_else(|| workspace.to_path_buf(), PathBuf::from),
                 model,
                 thinking,
                 max_output_tokens: harness.max_output_tokens,

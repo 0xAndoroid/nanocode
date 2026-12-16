@@ -216,7 +216,13 @@ pub(super) fn prepare<'a>(
         }
         let mut runner_configs = host::runner_configs(&args.remote)?;
         let once = if args.remote.connect_once {
-            Some(runner_configs.runners.pop().ok_or("missing RPC runner")?)
+            Some(
+                runner_configs
+                    .runners
+                    .pop()
+                    .ok_or("missing RPC runner")?
+                    .require_advertised_name(),
+            )
         } else {
             None
         };
@@ -233,7 +239,7 @@ pub(super) fn prepare<'a>(
                 (false, false) => host::Subagents::NativeModels,
                 (false, true) => host::Subagents::AllModels,
             },
-            replace: args.remote.runner_mode == Some(cli::RunnerModeArg::Replace),
+            replace: args.remote.replaces_workspace(),
             runners: runner_configs.runners,
             runner_servers: runner_configs.servers,
             gateway,

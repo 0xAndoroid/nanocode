@@ -1250,10 +1250,10 @@ impl Host {
             builder = builder.claude(claude);
         }
         if !strict || family.as_str() == nanocode::pi::FAMILY {
-            let files = nanocode_home::project_instructions_cached(&config.workspace);
-            let mut pi = nanocode::pi::PiHarness::new()
-                .headless(config.headless)
-                .context_files(
+            let mut pi = nanocode::pi::PiHarness::new().headless(config.headless);
+            if !config.replace {
+                let files = nanocode_home::project_instructions_cached(&config.workspace);
+                pi = pi.context_files(
                     files
                         .sources
                         .iter()
@@ -1263,6 +1263,7 @@ impl Host {
                         })
                         .collect(),
                 );
+            }
             if let Some(tokens) = config.max_output_tokens {
                 pi = pi.max_output_tokens(tokens);
             }
@@ -1356,11 +1357,18 @@ impl Host {
         })
     }
 
-    pub async fn replacement_hand(&self) {
-        if let Some((_, description)) = self.runtime.runner_pool().replacement_hand().await {
+    async fn replacement_hand(&self) -> Result<()> {
+        let pool = self.runtime.runner_pool();
+        let replacement = pool.replacement_hand().await;
+        if self.config.replace {
+            let (name, _) = replacement.ok_or("no replacement hand connected")?;
+            let hand = pool.code_mode_executors().require_replacement(&name)?;
+            self.hand.set(Some(hand));
+        } else if let Some((_, description)) = replacement {
             self.hand
                 .set(description.filter(|description| !description.tools_only));
         }
+        Ok(())
     }
 
     pub async fn start(
@@ -1370,7 +1378,7 @@ impl Host {
         route: Route,
     ) -> Result<(Agent, AgentEvents)> {
         self.window_listed(model).await?;
-        self.replacement_hand().await;
+        self.replacement_hand().await?;
         let spawn = match route.provider() {
             Some(provider) => self.runtime.spawn().provider(provider),
             None => self.runtime.spawn(),
@@ -1390,7 +1398,7 @@ impl Host {
         route: Route,
     ) -> Result<(Agent, AgentEvents)> {
         self.window_listed(model).await?;
-        self.replacement_hand().await;
+        self.replacement_hand().await?;
         let spawn = match route.provider() {
             Some(provider) => self.runtime.spawn().provider(provider),
             None => self.runtime.spawn(),
@@ -1409,7 +1417,7 @@ impl Host {
         stored: nanocode::durability::StoredSession,
     ) -> Result<(Agent, AgentEvents)> {
         self.window_listed(&stored.summary.record.model).await?;
-        self.replacement_hand().await;
+        self.replacement_hand().await?;
         Ok(self.runtime.open_loaded_owned(store, stored).await?)
     }
 
