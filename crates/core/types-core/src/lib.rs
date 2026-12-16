@@ -53,6 +53,9 @@ pub enum Model {
     #[serde(rename = "gpt-daybreak-blue-latest", alias = "daybreak-blue")]
     DaybreakBlue,
 
+    #[serde(rename = "gpt-6-sol")]
+    Sol60,
+
     #[serde(untagged)]
     Custom(CustomModel),
 }
@@ -156,7 +159,7 @@ impl Model {
             | Self::Kimi
             | Self::Mimo
             | Self::Custom(_) => Thinking::Low,
-            Self::Luna => Thinking::Medium,
+            Self::Luna | Self::Sol60 => Thinking::Medium,
         }
     }
 
@@ -174,6 +177,7 @@ impl Model {
             Self::Kimi => "kimi-k3",
             Self::Mimo => "mimo-v2.6-pro",
             Self::DaybreakBlue => "gpt-daybreak-blue-latest",
+            Self::Sol60 => "gpt-6-sol",
             Self::Custom(model) => model.as_str(),
         }
     }
@@ -195,9 +199,12 @@ impl Model {
             }
             Self::Terra => !matches!(thinking, Thinking::Persistent),
             Self::Astra63 => !matches!(thinking, Thinking::None),
-            Self::Astra62 | Self::Sol62 | Self::Astra | Self::Sol | Self::DaybreakBlue => {
-                !matches!(thinking, Thinking::None | Thinking::Persistent)
-            }
+            Self::Astra62
+            | Self::Sol62
+            | Self::Astra
+            | Self::Sol
+            | Self::DaybreakBlue
+            | Self::Sol60 => !matches!(thinking, Thinking::None | Thinking::Persistent),
         }
     }
 
@@ -267,6 +274,7 @@ impl Model {
                 | Self::Terra
                 | Self::Luna
                 | Self::DaybreakBlue
+                | Self::Sol60
         )
     }
 
@@ -281,6 +289,7 @@ impl Model {
                 | Self::Sol
                 | Self::Terra
                 | Self::DaybreakBlue
+                | Self::Sol60
         )
     }
 
@@ -346,6 +355,7 @@ impl Model {
             "kimi-k3" | "kimi" => Some(Self::Kimi),
             "mimo-v2.6-pro" | "mimo" => Some(Self::Mimo),
             "gpt-daybreak-blue-latest" | "daybreak-blue" => Some(Self::DaybreakBlue),
+            "gpt-6-sol" => Some(Self::Sol60),
             _ => None,
         }
     }
