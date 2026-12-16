@@ -689,6 +689,7 @@ pub struct HostConfig {
     pub store: Option<SessionStore>,
     pub gates: Option<nanocode_agent_host::GateLogs>,
     pub subagents: Subagents,
+    pub replace: bool,
     pub runners: Vec<Runner>,
     pub runner_servers: Vec<RunnerServerConfig>,
     pub gateway: Option<Gateway>,
@@ -1249,10 +1250,10 @@ impl Host {
             builder = builder.claude(claude);
         }
         if !strict || family.as_str() == nanocode::pi::FAMILY {
-            let files = nanocode_home::project_instructions_cached(&config.workspace);
-            let mut pi = nanocode::pi::PiHarness::new()
-                .headless(config.headless)
-                .context_files(
+            let mut pi = nanocode::pi::PiHarness::new().headless(config.headless);
+            if !config.replace {
+                let files = nanocode_home::project_instructions_cached(&config.workspace);
+                pi = pi.context_files(
                     files
                         .sources
                         .iter()
@@ -1262,6 +1263,7 @@ impl Host {
                         })
                         .collect(),
                 );
+            }
             if let Some(tokens) = config.max_output_tokens {
                 pi = pi.max_output_tokens(tokens);
             }
@@ -1303,7 +1305,9 @@ impl Host {
         if let Some(instructions) = &config.system_prompt {
             builder = builder.instructions(instructions.as_str());
         }
-        if !config.clients.mcp_servers.is_empty() {
+        if config.replace {
+            builder = builder.without_cua().runner_management(false);
+        } else if !config.clients.mcp_servers.is_empty() {
             let mcp = config
                 .clients
                 .mcp_servers
@@ -1353,11 +1357,16 @@ impl Host {
         })
     }
 
-    pub async fn replacement_hand(&self) {
-        if let Some((_, description)) = self.runtime.runner_pool().replacement_hand().await {
+    async fn replacement_hand(&self) -> Result<()> {
+        let pool = self.runtime.runner_pool();
+        if self.config.replace {
+            let hand = pool.code_mode_executors().require_replacement().await?;
+            self.hand.set(Some(hand));
+        } else if let Some((_, description)) = pool.replacement_hand().await {
             self.hand
                 .set(description.filter(|description| !description.tools_only));
         }
+        Ok(())
     }
 
     pub async fn start(
@@ -1367,7 +1376,7 @@ impl Host {
         route: Route,
     ) -> Result<(Agent, AgentEvents)> {
         self.window_listed(model).await?;
-        self.replacement_hand().await;
+        self.replacement_hand().await?;
         let spawn = match route.provider() {
             Some(provider) => self.runtime.spawn().provider(provider),
             None => self.runtime.spawn(),
@@ -1387,7 +1396,7 @@ impl Host {
         route: Route,
     ) -> Result<(Agent, AgentEvents)> {
         self.window_listed(model).await?;
-        self.replacement_hand().await;
+        self.replacement_hand().await?;
         let spawn = match route.provider() {
             Some(provider) => self.runtime.spawn().provider(provider),
             None => self.runtime.spawn(),
@@ -1406,7 +1415,7 @@ impl Host {
         stored: nanocode::durability::StoredSession,
     ) -> Result<(Agent, AgentEvents)> {
         self.window_listed(&stored.summary.record.model).await?;
-        self.replacement_hand().await;
+        self.replacement_hand().await?;
         Ok(self.runtime.open_loaded_owned(store, stored).await?)
     }
 
@@ -1623,17 +1632,16 @@ pub fn runner_configs(args: &RemoteArgs) -> Result<RunnerConfigs> {
             tab: Some(format!("{HAND_PAGE}#url={HAND_RELAY}&token={token}")),
         });
     }
+    let token = args.runner_token.as_deref().or(crate::runner_token());
     match (&args.runner_connect, args.runner_host) {
         (Some(url), _) => {
-            let token = args
-                .runner_token
-                .as_ref()
-                .ok_or("--runner-connect requires --runner-token or NANOCODE_RUNNER_TOKEN")?;
+            let token =
+                token.ok_or("--runner-connect requires --runner-token or NANOCODE_RUNNER_TOKEN")?;
             let mut runner = Runner::connect(url).token(token);
             if let Some(name) = &args.runner_name {
                 runner = runner.name(name);
             }
-            runner = match args.runner_mode {
+            runner = match args.runner_mode.unwrap_or_default() {
                 RunnerModeArg::Alongside => runner.alongside(),
                 RunnerModeArg::Replace => runner.replace(),
             };
@@ -1650,10 +1658,10 @@ pub fn runner_configs(args: &RemoteArgs) -> Result<RunnerConfigs> {
         }
         (None, Some(address)) => {
             let mut server = RunnerServerConfig::listen(address.to_string());
-            if let Some(token) = &args.runner_token {
+            if let Some(token) = token {
                 server = server.token(token);
             }
-            server = match args.runner_mode {
+            server = match args.runner_mode.unwrap_or_default() {
                 RunnerModeArg::Alongside => server.alongside(),
                 RunnerModeArg::Replace => server.replace(),
             };
@@ -1665,7 +1673,7 @@ pub fn runner_configs(args: &RemoteArgs) -> Result<RunnerConfigs> {
             }
             servers.push(server);
         }
-        (None, None) if matches!(args.runner_mode, RunnerModeArg::Replace) => {
+        (None, None) if args.runner_mode == Some(RunnerModeArg::Replace) => {
             return Err("replace mode requires --runner-connect or --runner-host".into());
         }
         (None, None) => {}

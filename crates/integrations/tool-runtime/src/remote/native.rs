@@ -72,6 +72,7 @@ impl Drop for FireOnDrop {
 
 pub struct SocketTransport {
     client: RemoteClient,
+    call_deadline: Option<Duration>,
     closed: Arc<watch::Sender<Option<String>>>,
     definitions: Vec<ToolDefinition>,
     name: Option<String>,
@@ -98,7 +99,7 @@ pub fn local_environment() -> HandEnvironment {
         os_version: nanocode_home::shell::os_version()
             .filter(|version| !version.is_empty())
             .map(str::to_owned),
-        shell: std::env::var_os("SHELL")
+        shell: nanocode_home::var_os("SHELL")
             .map(PathBuf::from)
             .and_then(|shell| {
                 shell
@@ -736,7 +737,28 @@ impl SocketTransport {
         operation_timeout: Option<Duration>,
     ) -> Result<Self, CodeModeHostError> {
         validate_policy(policy)?;
-        Self::start(socket, Some(catalog), decoder, policy, operation_timeout).await
+        let mut transport =
+            Self::start(socket, Some(catalog), decoder, policy, operation_timeout).await?;
+        transport.call_deadline = operation_timeout;
+        Ok(transport)
+    }
+
+    fn bounded<'a, T: Send + 'a>(
+        &self,
+        operation: HostFuture<'a, Result<T, CodeModeHostError>>,
+    ) -> HostFuture<'a, Result<T, CodeModeHostError>> {
+        let Some(limit) = self.call_deadline else {
+            return operation;
+        };
+        Box::pin(async move {
+            nanocode_platform::timeout(limit, operation)
+                .await
+                .map_err(|issue| {
+                    error(format!(
+                        "remote operation deadline elapsed: {issue}; outcome unknown; no retry"
+                    ))
+                })?
+        })
     }
     pub fn definitions(&self) -> Vec<ToolDefinition> {
         self.definitions.clone()
@@ -923,6 +945,7 @@ impl SocketTransport {
         });
         Ok(Self {
             client,
+            call_deadline: None,
             closed,
             definitions,
             name,
@@ -1093,17 +1116,17 @@ impl RemoteTransport for SocketTransport {
         tools: Vec<Arc<dyn Tool>>,
         observer: Option<&'a mut dyn CodeModeObserver>,
     ) -> HostFuture<'a, Result<Option<CodeModeExecution>, CodeModeHostError>> {
-        self.client.request(operation, tools, observer)
+        self.bounded(self.client.request(operation, tools, observer))
     }
     fn call(&self, operation: RemoteOperation) -> HostFuture<'_, Result<Value, CodeModeHostError>> {
-        self.client.call(operation)
+        self.bounded(self.client.call(operation))
     }
     fn call_output(
         &self,
         operation: RemoteOperation,
         barrier: Option<Arc<dyn RemoteBarrier>>,
     ) -> HostFuture<'_, Result<ToolOutput, CodeModeHostError>> {
-        self.client.call_output(operation, barrier)
+        self.bounded(self.client.call_output(operation, barrier))
     }
     fn route_hands(&self, hands: Arc<dyn HandCalls>) {
         self.client.route_hands(hands);

@@ -2167,26 +2167,7 @@ impl ClaudeBuilder {
                     let argv = argv.clone();
                     let workspace = workspace.clone();
                     async move {
-                        let key = if name == "WebFetch" { "url" } else { "query" };
-                        let arg = input[key]
-                            .as_str()
-                            .ok_or_else(|| format!("{name} requires {key}"))?;
-                        let question = if name == "WebFetch" {
-                            input["prompt"]
-                                .as_str()
-                                .or_else(|| input["question"].as_str())
-                        } else {
-                            None
-                        };
-                        let text = nanocode_process::run_web_commands(
-                            &workspace,
-                            &[nanocode_process::WebCommand {
-                                argv: &argv,
-                                input: arg,
-                                question,
-                            }],
-                        )
-                        .await?;
+                        let text = command_web(&workspace, &argv, name, &input).await?;
                         Ok(ClaudeToolReply::success(ToolResultContent::Text(text)))
                     }
                 });
@@ -2352,6 +2333,35 @@ fn host_reply(output: crate::tools::ToolOutput) -> std::result::Result<ClaudeToo
         metadata: output.metadata,
         structured_result: output.structured_result,
     })
+}
+
+#[cfg(not(target_family = "wasm"))]
+pub(crate) async fn command_web(
+    workspace: &std::path::Path,
+    argv: &[String],
+    name: &str,
+    input: &Value,
+) -> std::result::Result<String, String> {
+    let key = if name == "WebFetch" { "url" } else { "query" };
+    let arg = input[key]
+        .as_str()
+        .ok_or_else(|| format!("{name} requires {key}"))?;
+    let question = if name == "WebFetch" {
+        input["prompt"]
+            .as_str()
+            .or_else(|| input["question"].as_str())
+    } else {
+        None
+    };
+    nanocode_process::run_web_commands(
+        workspace,
+        &[nanocode_process::WebCommand {
+            argv,
+            input: arg,
+            question,
+        }],
+    )
+    .await
 }
 
 #[must_use]

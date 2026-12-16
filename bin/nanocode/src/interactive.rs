@@ -194,15 +194,68 @@ pub(super) fn list_sessions(
     })
 }
 
+pub(super) fn configure_hand(args: &HandArgs, session: &SessionArgs) -> Result<()> {
+    let token = args
+        .token
+        .as_deref()
+        .or(runner_token())
+        .filter(|token| !token.trim().is_empty())
+        .ok_or("hand requires --token or NANOCODE_RUNNER_TOKEN")?;
+    nanocode_process::register_output_secret(token);
+    if args.session_settings_stdin {
+        if session.remote.runner_token.is_some() || args.listen.is_none() {
+            return Err(
+                "--session-settings-stdin requires --listen and NANOCODE_RUNNER_TOKEN".into(),
+            );
+        }
+        let value: serde_json::Value = serde_json::from_reader(std::io::stdin().lock())?;
+        if !value.is_object() {
+            return Err("expected a session settings object".into());
+        }
+        prepare::session_settings(serde_json::from_value(value)?)?;
+    }
+    prepare::tool_environment(session)?;
+    if args.session_settings_stdin {
+        nanocode_process::restrict_child_environment();
+    }
+    Ok(())
+}
+
+fn report_hand(endpoint: &str, name: &str, directory: &Path) -> Result<()> {
+    let project_instructions = (nanocode_home::session_settings().load_project_instructions
+        != Some(false))
+    .then(|| {
+        nanocode_home::ProjectHome::discover(directory)
+            .read_instructions()
+            .combined()
+    })
+    .flatten();
+    let record = serde_json::json!({
+        "endpoint": endpoint,
+        "name": name,
+        "cwd": directory.to_str().ok_or("hand directory must be UTF-8")?,
+        "project_instructions": project_instructions,
+    });
+    let mut out = std::io::stdout().lock();
+    writeln!(out, "{record}")?;
+    out.flush()?;
+    Ok(())
+}
+
 #[inline(never)]
 pub(super) fn hand(args: HandArgs) -> nanocode_sync::future::BoxFuture<'static, Result<()>> {
     Box::pin(async move {
         use nanocode::hand::{Hand, HandEvent};
-        let directory = match &args.directory {
-            Some(path) => std::fs::canonicalize(path)?,
-            None => std::env::current_dir()?,
-        };
-        let mut tools = nanocode::hand::tools(directory.clone())?.into_builder();
+        let directory = nanocode_executor::fs::canonicalize(
+            args.directory.as_deref().unwrap_or(Path::new(".")),
+        )
+        .await?;
+        let mut tools = if args.session_settings_stdin {
+            nanocode::hand::configured_tools(&directory)?
+        } else {
+            nanocode::hand::tools(&directory)?
+        }
+        .into_builder();
         if args.cua {
             let computer = nanocode_computer_repl::ComputerTools::connect(
                 nanocode_computer_repl::ComputerConfig::detect()?,
@@ -218,9 +271,13 @@ pub(super) fn hand(args: HandArgs) -> nanocode_sync::future::BoxFuture<'static, 
             Some(name) => name,
             None => Hand::machine_name()?,
         };
+        let token = args
+            .token
+            .or_else(|| runner_token().map(str::to_owned))
+            .ok_or("missing runner credential")?;
         let hand = match (args.url, args.listen) {
-            (Some(url), _) => Hand::connect(url, args.token, tools),
-            (None, Some(address)) => Hand::listen(address, args.token, tools),
+            (Some(url), _) => Hand::connect(url, token, tools),
+            (None, Some(address)) => Hand::listen(address, token, tools),
             (None, None) => return Err("pass the brain URL or --listen <ADDR>".into()),
         }
         .name(&name)
@@ -242,10 +299,17 @@ pub(super) fn hand(args: HandArgs) -> nanocode_sync::future::BoxFuture<'static, 
                 "hand: a cell whose call names no yield_time_ms yields after {after} ms; a brain that names none and gives up on an operation sooner takes the cell for lost: set the brain's cell yield instead"
             );
         }
-        let run = hand.run(|event| match event {
+        let (ready, listening) = nanocode_sync::oneshot::channel();
+        let mut ready = Some(ready);
+        let run = hand.run(move |event| match event {
             HandEvent::Connecting { endpoint } => eprintln!("hand: connecting {endpoint}"),
             HandEvent::Connected { endpoint, .. } => eprintln!("hand: connected to {endpoint}"),
-            HandEvent::Listening { endpoint } => eprintln!("hand: listening {endpoint}"),
+            HandEvent::Listening { endpoint } => {
+                eprintln!("hand: listening {endpoint}");
+                if let Some(ready) = ready.take() {
+                    let _ = ready.send(endpoint);
+                }
+            }
             HandEvent::BrainConnected { peer } => eprintln!("hand: brain connected from {peer}"),
             HandEvent::Disconnected { reason } => eprintln!("hand: disconnected ({reason})"),
             HandEvent::Retrying { delay } => eprintln!("hand: retrying in {}ms", delay.as_millis()),
@@ -256,6 +320,14 @@ pub(super) fn hand(args: HandArgs) -> nanocode_sync::future::BoxFuture<'static, 
             other => eprintln!("hand: {other:?}"),
         });
         let mut run = std::pin::pin!(run);
+        if args.session_settings_stdin {
+            let endpoint = nanocode_sync::select! {
+                result = &mut run => return Ok(result?),
+                endpoint = listening => endpoint?,
+            };
+            nanocode_platform::spawn_blocking(move || report_hand(&endpoint, &name, &directory))
+                .await??;
+        }
         nanocode_sync::select! {
             result = &mut run => {
                 let left = leave_reader();

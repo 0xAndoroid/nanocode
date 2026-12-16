@@ -1057,7 +1057,12 @@ pub(super) fn sanitized_environment(
             redactor.add(value, &format!("[secret {}]", name.to_string_lossy()));
         }
     }
-    for (name, value) in env::vars_os() {
+    let scope = crate::SessionScope::current();
+    let inherited = scope.as_ref().map_or_else(
+        || env::vars_os().collect(),
+        |scope| scope.environment.clone(),
+    );
+    for (name, value) in inherited {
         if crate::SessionEnvironment::controls(&name) {
             continue;
         }
@@ -1100,6 +1105,14 @@ fn normalize_environment(environment: &mut Vec<(OsString, OsString)>) {
 
 #[must_use]
 pub fn ambient_sensitive_environment() -> Vec<(OsString, OsString)> {
+    if let Some(scope) = crate::SessionScope::current() {
+        return scope
+            .environment
+            .iter()
+            .filter(|(name, _)| is_sensitive_name(name))
+            .cloned()
+            .collect();
+    }
     env::vars_os()
         .filter(|(name, _)| is_sensitive_name(name))
         .collect()

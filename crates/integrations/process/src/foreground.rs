@@ -83,15 +83,19 @@ pub(crate) fn run_bash_with_environment<'call>(
         environment.push((OsString::from("PSH_NAME"), bash));
         let shell = selection::chosen().ok_or("this host has not made psh its shell")?;
         #[cfg(unix)]
-        let warm = match super::embedded::spawn(
-            command,
-            workspace,
-            &environment,
-            false,
-            super::embedded::Streams::Apart,
-        ) {
-            Some(spawned) => Some(spawned),
-            None => super::warm::spawn(command, workspace, &shell, false, &environment).await,
+        let warm = if crate::SessionScope::current().is_some() {
+            None
+        } else {
+            match super::embedded::spawn(
+                command,
+                workspace,
+                &environment,
+                false,
+                super::embedded::Streams::Apart,
+            ) {
+                Some(spawned) => Some(spawned),
+                None => super::warm::spawn(command, workspace, &shell, false, &environment).await,
+            }
         };
         #[cfg(not(unix))]
         let warm = None;

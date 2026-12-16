@@ -825,7 +825,7 @@ const REMOTE: Group = Group::named(
             .help("Listen on a loopback address for a hand started with 'nanocode hand URL'"),
         Argument::value("runner_token", "RUNNER_TOKEN", Parser::Text)
             .long("runner-token")
-            .env("NANOCODE_RUNNER_TOKEN")
+            .env(crate::RUNNER_TOKEN)
             .hide_env_values()
             .help(
                 "Shared credential. Required with --runner-connect. With --runner-host, the listener generates one if omitted",
@@ -840,7 +840,6 @@ const REMOTE: Group = Group::named(
             .help("Override the physical workspace advertised by the runner"),
         Argument::value("runner_mode", "RUNNER_MODE", Parser::Choice(&RunnerModeArg::CHOICES))
             .long("runner-mode")
-            .default("alongside")
             .help("Use the runner alongside local tools or instead of them"),
         Argument::value("runner_call_timeout_ms", "MS", Parser::U64)
             .long("runner-call-timeout-ms")
@@ -873,9 +872,8 @@ const HAND: Group = Group::named(
             .help("Listen on a loopback address for --runner-connect or /hands connect"),
         Argument::value("token", "TOKEN", Parser::Text)
             .long("token")
-            .env("NANOCODE_RUNNER_TOKEN")
+            .env(crate::RUNNER_TOKEN)
             .hide_env_values()
-            .required()
             .help("Use the same credential on the brain and the hand"),
         Argument::value("name", "NAME", Parser::Text)
             .long("name")
@@ -890,6 +888,10 @@ const HAND: Group = Group::named(
         Argument::value("cell_yield_ms", "MS", Parser::U64)
             .long("cell-yield-ms")
             .help("How long a cell runs before it yields when the brain's call names no yield_time_ms (defaults to 10000). A brain whose host set a cell yield, or that has an operation deadline, names one in every call, so this reaches only a brain with neither"),
+        Argument::flag("session_settings_stdin")
+            .long("session-settings-stdin")
+            .conflicts(&["url", "token"])
+            .help("Read JSON session settings through EOF and report listener readiness on stdout"),
         Argument::flag("own_processes")
             .long("own-processes")
             .help("Run every command in a process of its own, never in the hand's: one that exhausts memory then ends alone"),
@@ -1685,6 +1687,7 @@ impl SessionArgs {
                     .runner_connect_timeout_ms
                     .or(root.remote.runner_connect_timeout_ms),
                 tab: self.remote.tab || root.remote.tab,
+                runner_mode: self.remote.runner_mode.or(root.remote.runner_mode),
                 ..self.remote
             },
         }
@@ -1747,13 +1750,18 @@ pub struct RemoteArgs {
     pub runner_token: Option<String>,
     pub runner_name: Option<String>,
     pub runner_workspace: Option<PathBuf>,
-    pub runner_mode: RunnerModeArg,
+    pub runner_mode: Option<RunnerModeArg>,
+    pub connect_once: bool,
     pub runner_call_timeout_ms: Option<u64>,
     pub runner_connect_timeout_ms: Option<u64>,
     pub tab: bool,
 }
 
 impl RemoteArgs {
+    pub(crate) fn replaces_workspace(&self) -> bool {
+        self.tab || self.runner_mode == Some(RunnerModeArg::Replace)
+    }
+
     fn from_matches(matches: &Matches) -> Self {
         Self {
             runner_connect: matches.text("runner_connect"),
@@ -1761,9 +1769,10 @@ impl RemoteArgs {
             runner_token: matches.text("runner_token"),
             runner_name: matches.text("runner_name"),
             runner_workspace: matches.path("runner_workspace"),
-            runner_mode: RunnerModeArg::ALL[matches
+            runner_mode: matches
                 .choice("runner_mode")
-                .expect("runner_mode has a default")],
+                .map(|index| RunnerModeArg::ALL[index]),
+            connect_once: false,
             runner_call_timeout_ms: matches.u64("runner_call_timeout_ms"),
             runner_connect_timeout_ms: matches.u64("runner_connect_timeout_ms"),
             tab: matches.flag("tab"),
@@ -1775,7 +1784,8 @@ impl RemoteArgs {
 pub struct HandArgs {
     pub url: Option<String>,
     pub listen: Option<SocketAddr>,
-    pub token: String,
+    pub token: Option<String>,
+    pub session_settings_stdin: bool,
     pub name: Option<String>,
     pub directory: Option<PathBuf>,
     pub cua: bool,
@@ -1790,7 +1800,8 @@ impl HandArgs {
         Self {
             url: matches.text("url"),
             listen: matches.address("listen"),
-            token: matches.text("token").expect("token is required"),
+            token: matches.text("token"),
+            session_settings_stdin: matches.flag("session_settings_stdin"),
             name: matches.text("name"),
             directory: matches.path("directory"),
             cua: matches.flag("cua"),

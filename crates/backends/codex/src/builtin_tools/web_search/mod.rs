@@ -24,6 +24,81 @@ const MAX_ATTEMPTS: usize = 2;
 const TOOL_TIMEOUT: Duration = Duration::from_secs(45);
 const RETRY_DELAY: Duration = Duration::from_millis(200);
 
+async fn command_web(
+    workspace: &std::path::Path,
+    commands: &SearchCommands,
+    settings: &nanocode_home::SessionSettings,
+) -> Option<Result<String, String>> {
+    let mut calls = Vec::new();
+    if let (Some(argv), Some(queries)) = (&settings.web_search_command, &commands.search_query) {
+        calls.extend(queries.iter().map(|query| nanocode_process::WebCommand {
+            argv,
+            input: &query.q,
+            question: None,
+        }));
+    }
+    if let (Some(argv), Some(pages)) = (&settings.web_fetch_command, &commands.open) {
+        calls.extend(pages.iter().map(|page| nanocode_process::WebCommand {
+            argv,
+            input: &page.ref_id,
+            question: None,
+        }));
+    }
+    if calls.is_empty() {
+        return None;
+    }
+    Some(nanocode_process::run_web_commands(workspace, &calls).await)
+}
+
+struct CommandWeb(std::path::PathBuf);
+
+impl nanocode_tool_host::FunctionHandler for CommandWeb {
+    fn call<'a>(
+        &'a self,
+        _: &'a str,
+        input: serde_json::Value,
+        _: ToolContext<'a>,
+    ) -> nanocode_tool_host::embedded::HostFuture<'a, Result<serde_json::Value, String>> {
+        Box::pin(async move {
+            let settings = nanocode_home::session_settings();
+            let fields = input.as_object().ok_or("expected hand web operations")?;
+            for (field, value) in fields {
+                let (command, argument) = match field.as_str() {
+                    "search_query" => (&settings.web_search_command, "q"),
+                    "open" => (&settings.web_fetch_command, "ref_id"),
+                    _ => return Err(format!("unsupported hand web operation: {field}")),
+                };
+                if let Some(items) = value.as_array()
+                    && !items.is_empty()
+                    && (command.as_ref().is_none_or(Vec::is_empty)
+                        || items.iter().any(|item| {
+                            item.as_object().is_some_and(|args| {
+                                args.iter()
+                                    .any(|(key, arg)| key != argument && !arg.is_null())
+                            })
+                        }))
+                {
+                    return Err(format!("unsupported hand web operation: {field}"));
+                }
+            }
+            let commands = serde_json::from_value(input).map_err(|issue| issue.to_string())?;
+            command_web(&self.0, &commands, &settings)
+                .await
+                .ok_or("unsupported hand web operation")?
+                .map(serde_json::Value::String)
+        })
+    }
+}
+
+pub fn command_tool(workspace: std::path::PathBuf) -> nanocode_tool_host::FunctionTool {
+    nanocode_tool_host::FunctionTool::new(
+        "web__run",
+        DESCRIPTION,
+        commands_schema(),
+        std::sync::Arc::new(CommandWeb(workspace)),
+    )
+}
+
 pub struct WebSearchHandler {
     client: nanocode_http::Client,
     endpoint: String,
@@ -64,32 +139,13 @@ impl WebSearchHandler {
                 }
             }
         };
-        let settings = nanocode_home::session_settings();
-        let mut calls = Vec::new();
-        if let (Some(argv), Some(queries)) = (&settings.web_search_command, &commands.search_query)
+        let workspace = context
+            .directory()
+            .unwrap_or_else(|| std::path::Path::new("."));
+        if let Some(result) =
+            command_web(workspace, &commands, &nanocode_home::session_settings()).await
         {
-            calls.extend(queries.iter().map(|query| nanocode_process::WebCommand {
-                argv,
-                input: &query.q,
-                question: None,
-            }));
-        }
-        if let (Some(argv), Some(pages)) = (&settings.web_fetch_command, &commands.open) {
-            calls.extend(pages.iter().map(|page| nanocode_process::WebCommand {
-                argv,
-                input: &page.ref_id,
-                question: None,
-            }));
-        }
-        if !calls.is_empty() {
-            return match nanocode_process::run_web_commands(
-                context
-                    .directory()
-                    .unwrap_or_else(|| std::path::Path::new(".")),
-                &calls,
-            )
-            .await
-            {
+            return match result {
                 Ok(text) => ToolOutput::text(text),
                 Err(error) => ToolOutput::error(error),
             };
