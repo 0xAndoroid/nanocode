@@ -201,21 +201,37 @@ impl AgentRuntime {
         agent: &Agent,
         request_id: &str,
     ) -> Result<(), NanocodeError> {
+        self.prepare_serial_turn_with_status(agent, request_id)
+            .await
+            .map(drop)
+    }
+
+    pub async fn prepare_serial_turn_with_status(
+        &self,
+        agent: &Agent,
+        request_id: &str,
+    ) -> Result<bool, NanocodeError> {
         let Some(turns) = self.gate_turns(agent.session_id()).await? else {
-            return Ok(());
+            return Ok(false);
         };
         agent.leave_interrupted_turns_to_host();
-        if turns.log().facts().rejected_input().is_some() {
+        let rejected = turns.log().facts().rejected_input().is_some();
+        if rejected {
             agent.reopen().await?;
         }
+        let mut interrupted = false;
         for (id, _) in turns.interrupted().await.map_err(gate_error)? {
             if id != request_id {
                 turns
                     .end(id, TurnEnding::Failed("turn was interrupted".into()))
                     .await?;
+                interrupted = true;
             }
         }
-        Ok(())
+        if interrupted {
+            agent.reopen().await?;
+        }
+        Ok(rejected || interrupted)
     }
 
     async fn gate_pending(&self, session_id: &str) -> Result<Vec<TurnRecord>, NanocodeError> {

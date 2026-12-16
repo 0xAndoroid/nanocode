@@ -1182,6 +1182,7 @@ impl GateSession {
                 let last = walk.seq();
                 let cost = walk.pending_cost.take();
                 walk.push(out, closed(turn, *outcome, last, cost));
+                walk.ungated.clear();
                 walk.state.closed();
                 return Ok(true);
             }
