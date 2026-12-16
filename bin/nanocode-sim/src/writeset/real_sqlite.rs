@@ -29,6 +29,7 @@ pub enum Mutation {
     AtRiskRoundsIgnored,
     AtRiskCancelDropsCost,
     DeltaCheckSkipped,
+    DeltaWindowAsPrevious,
     DeltaKeyframeSkipped,
     DeltaCompactionChained,
     SpillUnprobed,
@@ -36,7 +37,7 @@ pub enum Mutation {
     RowsKept,
 }
 
-pub const ALL: [Mutation; 16] = [
+pub const ALL: [Mutation; 17] = [
     Mutation::DuplicateCommitted,
     Mutation::UncertainRetried,
     Mutation::LiveErrorMasked,
@@ -48,6 +49,7 @@ pub const ALL: [Mutation; 16] = [
     Mutation::AtRiskRoundsIgnored,
     Mutation::AtRiskCancelDropsCost,
     Mutation::DeltaCheckSkipped,
+    Mutation::DeltaWindowAsPrevious,
     Mutation::DeltaKeyframeSkipped,
     Mutation::DeltaCompactionChained,
     Mutation::SpillUnprobed,
@@ -95,6 +97,7 @@ impl Mutation {
                 self.gates_mutation().name()
             }
             Self::RootWrittenEveryGate => "sqlite_root_written_every_gate",
+            Self::DeltaWindowAsPrevious => "delta_window_as_previous",
             _ => self.crate_mutation().name(),
         }
     }
@@ -108,6 +111,7 @@ impl Mutation {
             | Self::AtRiskRoundsIgnored
             | Self::AtRiskCancelDropsCost
             | Self::DeltaCheckSkipped
+            | Self::DeltaWindowAsPrevious
             | Self::DeltaKeyframeSkipped
             | Self::DeltaCompactionChained
             | Self::SpillUnprobed
@@ -135,6 +139,7 @@ impl Mutation {
             Self::LiveErrorMasked
             | Self::ClaimUnchecked
             | Self::StaleClaimed
+            | Self::DeltaWindowAsPrevious
             | Self::RootWrittenEveryGate => gatelog::sim::Mutation::None,
         }
     }
@@ -2119,6 +2124,13 @@ pub fn drive(run: &mut Run, _workload: &Workload) {
     let (acked, fenced, restarts) = (sim.acked.len() as u64, sim.fenced, sim.restarts);
     drop(sim);
     templated(run, &db, layout, binary);
+    if gatelog::formats::gate_delta_default() >= Some(gatelog::formats::GATE_DELTA_WINDOW_VERSION) {
+        run.checked(Invariant::D1);
+        let mislabel = picked == Some(Mutation::DeltaWindowAsPrevious);
+        if let Err(error) = block_on(check_large_predecessor(run.seed, mislabel)) {
+            run.fail(Invariant::D1, error);
+        }
+    }
     if let Err(error) = block_on(check_at_risk_and_busy_dst(run)) {
         run.fail(Invariant::D1, error);
     }
@@ -2558,5 +2570,169 @@ async fn check_at_risk_and_busy_dst(run: &mut Run) -> Result<(), String> {
         }
     }
 
+    Ok(())
+}
+
+async fn check_large_predecessor(seed: u64, mislabel: bool) -> Result<(), String> {
+    let sql = super::Lite::open()?;
+    let gates = gatelog::SqlGates::sole(Arc::clone(&sql))
+        .await
+        .map_err(|e| e.to_string())?;
+    let session = gatelog::Session::new("sqlite-large-predecessor");
+    let key = session.key();
+    let mut head = gates.claim(&session).await.map_err(|e| e.to_string())?;
+    let dictionary = gatelog::Dictionary::GATELOG_V1;
+    let codec = Codec::Zstd {
+        level: gatelog::Level::new(1).expect("zstd level"),
+        dictionary,
+    };
+    let mut shared = bytes(&mut Rng::derive(seed, session.id()), 1024);
+    let mut summary = vec![0; 64 * 1024];
+    summary.extend_from_slice(&shared);
+    shared.extend_from_slice(dictionary.bytes());
+    let encode = |seq, kind, entry| {
+        let header = gatelog::Header {
+            kind,
+            epoch: head.epoch,
+            seq,
+            turn: 1,
+        };
+        gatelog::encode(key, header, &[entry], Vec::new(), codec).expect("encode synthetic gate")
+    };
+    let first = encode(
+        1,
+        Kind::Compaction,
+        Entry::Summary(gatelog::Content::Inline(summary)),
+    );
+    let next = encode(
+        2,
+        Kind::AtRisk,
+        Entry::Output {
+            call: 1,
+            blocks: vec![Block::Native(shared)],
+        },
+    );
+    for gate in [&first, &next] {
+        head = gates
+            .append(&session, head, gate)
+            .await
+            .map_err(|e| format!("{e:?}"))?;
+    }
+    drop(gates);
+    if mislabel {
+        let fault = SqlStatement {
+            sql: "UPDATE mws_gate SET body = CAST(x'44' || substr(body, 2) AS BLOB) WHERE id = (SELECT max(id) FROM mws_gate)",
+            params: Vec::new(),
+        };
+        sql.transaction("mislabel_delta", &[fault])
+            .await
+            .map_err(|e| e.to_string())?;
+    }
+    let mut live = Collect(Vec::new(), None);
+    let reader = gatelog::SqlGates::reader(Arc::clone(&sql)).map_err(|e| e.to_string())?;
+    reader
+        .live(&session, &mut live)
+        .await
+        .map_err(|e| e.to_string())?;
+    if live.0.len() != 2 || live.0[0].1 != first.bytes || live.0[1].1 != next.bytes {
+        return Err("the delta after a large compaction changed on reopen".to_owned());
+    }
+    check_delta_bases(sql, &session, &first, &next).await
+}
+
+async fn check_delta_bases(
+    sql: Arc<super::Lite>,
+    session: &gatelog::Session,
+    first: &gatelog::Encoded,
+    next: &gatelog::Encoded,
+) -> Result<(), String> {
+    let query = SqlStatement {
+        sql: "SELECT hex(body) FROM mws_gate ORDER BY id DESC LIMIT 1",
+        params: Vec::new(),
+    };
+    let rows = sql
+        .transaction("delta_row", &[query])
+        .await
+        .map_err(|e| e.to_string())?;
+    let mut row = unhex(rows[0][0][0].as_deref().expect("stored delta"));
+    if row[0] != 0x45 {
+        return Err(format!(
+            "a bounded delta uses mark {:#x} instead of 0x45",
+            row[0]
+        ));
+    }
+    let key = session.key();
+    let rebuild = |row: &[u8]| {
+        gatelog::rebuild_gate_rows(key, &[(1, &first.bytes), (2, row)])
+            .pop()
+            .expect("two gate rows")
+    };
+    let (_, plain) = first.plain_bytes.as_ref().expect("compressed predecessor");
+    let full = gatelog::delta::encode(key, &next.bytes, None, Some((plain, plain)))
+        .row
+        .expect("delta against the entire predecessor");
+    row[0] = 0x44;
+    for legacy in [&full, &row] {
+        if legacy[0] != 0x44 || rebuild(legacy).map_err(|e| e.to_string())? != next.bytes {
+            return Err("legacy delta did not rebuild its record".to_owned());
+        }
+    }
+    check_legacy_live(sql, session, first, next, row).await
+}
+
+async fn check_legacy_live(
+    sql: Arc<super::Lite>,
+    session: &gatelog::Session,
+    first: &gatelog::Encoded,
+    next: &gatelog::Encoded,
+    mut row: Vec<u8>,
+) -> Result<(), String> {
+    let reader = gatelog::SqlGates::reader(Arc::clone(&sql)).map_err(|e| e.to_string())?;
+    let record_len = 4 + [
+        next.header.epoch,
+        next.header.seq,
+        next.header.turn,
+        gatelog::Dictionary::GATELOG_V1.id(),
+        next.plain as u64,
+    ]
+    .into_iter()
+    .map(gatelog::var_len)
+    .sum::<usize>();
+    let record_check = row.len() - gatelog::CHECK_BYTES;
+    let plain_check = record_check - gatelog::CHECK_BYTES;
+    for fault in [
+        None,
+        Some(record_check),
+        Some(record_len),
+        Some(plain_check),
+    ] {
+        if let Some(at) = fault {
+            row[at] ^= 1;
+        }
+        let update = SqlQuery {
+            sql: "UPDATE mws_gate SET body = ?1 WHERE id = (SELECT max(id) FROM mws_gate)",
+            params: vec![SqlParam::Bytes(&row)],
+        };
+        sql.stream(
+            SqlAccess::Write,
+            Settle::Durable,
+            "legacy_delta",
+            &[update],
+            &mut |_, _: &[Option<&[u8]>]| Ok(()),
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+        let mut sink = gatelog::Resume::new(session.key());
+        let result = reader.live(session, &mut sink).await;
+        if let Some(at) = fault {
+            if result.is_ok() || sink.read() != first.bytes.len() as u64 {
+                return Err(format!("legacy delta delivered despite corrupt byte {at}"));
+            }
+            row[at] ^= 1;
+        } else {
+            let head = result.map_err(|e| e.to_string())?;
+            sink.finish(head).map_err(|e| e.to_string())?;
+        }
+    }
     Ok(())
 }
