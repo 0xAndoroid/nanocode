@@ -357,6 +357,7 @@ default_table='
 1 canary_request_close_answers_unread canary:8 --scenario request_close --mutation gates_answers_unread
 1 canary_request_close_unlogged_cancel_ignored canary:8 --scenario request_close --mutation unlogged_cancel_ignored
 1 canary_request_close_resume_replays_active canary:8 --scenario request_close --mutation resume_replays_active
+1 canary_request_close_cancel_mark_unread canary:8 --scenario request_close --mutation cancel_mark_unread
 # blind_restart: gatelog unifies turn log and durable state; the split this mutation tests cannot occur.
 # handoff_flush_skipped: turnlog::thread_scope_sim removed; no gatelog equivalent exists.
 # session_reads_last_section: turnlog-only fold logic; gatelog does not use turnlog.

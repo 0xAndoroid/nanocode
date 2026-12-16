@@ -115,7 +115,8 @@ impl Requests {
     }
 
     pub(super) fn is_cancelled(&self, id: &str) -> bool {
-        self.cancelled.load().contains(id)
+        !super::backend::sim::mutated(super::backend::sim::Mutation::CancelMarkUnread)
+            && self.cancelled.load().contains(id)
     }
 
     pub(super) fn clear_cancelled(&self, id: &str) {
