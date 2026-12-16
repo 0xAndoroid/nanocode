@@ -915,7 +915,7 @@ fn native_sender() -> Result<Arc<dyn Sender>> {
 
 #[cfg(not(target_family = "wasm"))]
 fn home(_workspace: &std::path::Path) -> std::path::PathBuf {
-    std::env::var_os("HOME").map_or_else(std::env::temp_dir, std::path::PathBuf::from)
+    nanocode_home::var_os("HOME").map_or_else(std::env::temp_dir, std::path::PathBuf::from)
 }
 
 #[cfg(not(target_family = "wasm"))]

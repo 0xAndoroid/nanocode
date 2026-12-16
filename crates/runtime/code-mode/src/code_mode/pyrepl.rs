@@ -921,9 +921,7 @@ print(json.dumps({{"hookSpecificOutput": {{"permissionDecision":"deny", "permiss
     #[cfg(unix)]
     fn daemon_directory(lease_path: &Path) -> Option<PathBuf> {
         use std::os::unix::fs::MetadataExt as _;
-        let home = nanocode_process::SessionScope::current()
-            .map_or_else(|| std::env::var_os("HOME"), |scope| scope.var_os("HOME"))
-            .map(PathBuf::from)?;
+        let home = nanocode_home::var_os("HOME").map(PathBuf::from)?;
         let meta = fs::symlink_metadata(lease_path).ok()?;
         if !meta.is_file() {
             return None;

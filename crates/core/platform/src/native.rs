@@ -268,20 +268,22 @@ impl Handle {
 
     #[inline]
     pub fn spawn(&self, future: impl Future<Output = ()> + Send + 'static) {
-        let future: HostFuture = future.pinned();
         match self {
-            Self::Host(host) => host.spawn(future),
-            Self::Executor(runtime) => drop(runtime.spawn(future)),
+            Self::Host(host) => host.spawn(
+                nanocode_executor::TaskContext::current()
+                    .run(future)
+                    .pinned(),
+            ),
+            Self::Executor(runtime) => drop(runtime.spawn(future.pinned())),
         }
     }
 }
 
 #[inline]
 pub fn spawn(future: impl Future<Output = ()> + Send + 'static) {
-    let future: HostFuture = future.pinned();
     match host() {
-        Some(host) => host.spawn(future),
-        None => drop(nanocode_executor::spawn(future)),
+        Some(host) => Handle::Host(host).spawn(future),
+        None => drop(nanocode_executor::spawn(future.pinned())),
     }
 }
 
