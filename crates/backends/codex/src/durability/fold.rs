@@ -272,9 +272,16 @@ impl DurableFold for CodexFold {
             Fact::Decision(decision) => self.decision(seq, decision),
             Fact::Marker(Marker::Status {
                 turn,
-                status: TurnStatus::Finished { .. },
+                status: TurnStatus::Finished { outcome, .. },
             }) => {
                 if self.open.as_ref() == Some(&turn) {
+                    if outcome == nanocode_durability_core::Outcome::Failed
+                        && matches!(self.phase, Phase::Tools { .. })
+                    {
+                        self.history = self.resumable_history();
+                        self.queued.clear();
+                        self.phase = Phase::Ready;
+                    }
                     self.open = None;
                 }
                 Ok(())

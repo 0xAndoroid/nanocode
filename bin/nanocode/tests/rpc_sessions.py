@@ -1436,6 +1436,42 @@ for line in sys.stdin:
             self.call("session.close", retire_pyrepl=True)
             self.assertFalse(lease.exists())
 
+    def test_codex_interrupted_python_does_not_repeat_on_a_new_turn(self):
+        env = self.all_providers()["codex"]
+        marker = self.home / "effect"
+        command = f"echo called >> {shlex.quote(str(marker))}"
+        with self.rpc(**env):
+            session = self.open("codex", tier="fast", thinking="high")
+            self.start(input_id="original")
+            request = self.request()
+            self.assertEqual(self.body.get("service_tier"), "priority")
+            self.reply(request, responses(f"print(tools.exec_command(cmd={command!r}))"))
+            with self.request():
+                self.assertEqual(marker.read_text().splitlines(), ["called"])
+                self.expected_exits = [-9]
+                self.proc.kill()
+                self.proc.wait(timeout=10)
+        with self.rpc(**env):
+            self.open("codex", resume_session_id=session, tier="standard", thinking="medium")
+            self.start("continue", input_id="next")
+            request = self.request()
+            self.assertEqual(marker.read_text().splitlines(), ["called"])
+            self.assertNotIn("service_tier", self.body)
+            updates = [i for i in self.body["input"] if i.get("type") == "configuration_update"]
+            self.assertEqual(updates[-1]["reasoning"]["effort"], "medium")
+            outputs = [i["output"] for i in self.body["input"] if i.get("type") == "function_call_output"]
+            self.assertEqual(len(outputs), 1)
+            self.assertIn("unknown", str(outputs[0]))
+            self.reply(request, responses("print(42)", call_id="py2"))
+            self.reply(self.request(), responses())
+            self.terminal()
+        with self.rpc(**env):
+            self.open("codex", resume_session_id=session)
+            self.start("verify")
+            self.reply(self.request(), responses())
+            self.terminal()
+            self.assertEqual(marker.read_text().splitlines(), ["called"])
+
     def test_pi_interrupted_python(self):
         marker = self.home / "effect"
         code = (f"with open({str(marker)!r}, 'a') as f: f.write('called\\n')\n"
