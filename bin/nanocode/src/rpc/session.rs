@@ -54,8 +54,9 @@ pub struct SessionOpenParams {
     pub instructions_file: Option<String>,
     #[serde(default)]
     pub context_window: Option<u64>,
-    #[serde(default)]
-    pub no_subagents: Option<bool>,
+    pub auto_compact_token_limit: Option<u64>,
+    #[serde(flatten)]
+    pub settings: nanocode_home::SessionSettings,
     #[serde(default)]
     pub finish_check: Option<bool>,
     #[serde(default)]
@@ -145,14 +146,11 @@ pub fn build_session_args(
         pi_base_url: params.base_url.clone(),
         workspace: Some(PathBuf::from(&params.cwd)),
         home: rpc_args.home.clone(),
-        resume: params
-            .resume_session_id
-            .clone()
-            .filter(|value| !value.trim().is_empty()),
+        resume: params.resume_session_id.clone(),
         system_prompt: params.instructions.clone(),
         system_prompt_file: params.instructions_file.as_ref().map(PathBuf::from),
         context_window: params.context_window,
-        no_subagents: rpc_args.no_subagents || params.no_subagents.unwrap_or(false),
+        no_subagents: rpc_args.no_subagents || params.settings.no_subagents.unwrap_or(false),
         skip_finish_check: !params.finish_check.unwrap_or(false),
         pass_env,
         pre_tool_hook,

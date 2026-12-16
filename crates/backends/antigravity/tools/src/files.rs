@@ -58,12 +58,24 @@ pub async fn read_file(
         .unwrap_or(1)
         .clamp(1, total);
     let requested = end.map_or(total, |end| usize::try_from(end).unwrap_or(total));
-    let last = requested.min(total).min(first + MAX_LINES - 1).max(first);
+    let cap = nanocode_process_contracts::session_settings().tool_output_max_chars;
+    let last = requested.min(total).max(first);
+    let last = if cap.is_some() {
+        last
+    } else {
+        last.min(first + MAX_LINES - 1)
+    };
     let mut rendered = String::new();
     for (index, line) in lines.iter().enumerate().take(last).skip(first - 1) {
         rendered.push_str(&format!("{}: {}\n", index + 1, line.trim_end_matches('\r')));
     }
     let skip = usize::try_from(offset.unwrap_or(0)).unwrap_or(0);
+    #[cfg(not(target_family = "wasm"))]
+    if let Some(limit) = cap {
+        let from = floor(&rendered, skip.min(rendered.len()));
+        let (text, _) = nanocode_process::SpillOutput::file_read(&rendered[from..], limit);
+        return Ok(format!("Showing lines {first}-{last} of {total}\n{text}"));
+    }
     if skip == 0 && rendered.len() <= MAX_BYTES {
         rendered.pop();
         let mut out = format!("Showing lines {first}-{last} of {total}\n{rendered}");

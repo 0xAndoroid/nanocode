@@ -134,7 +134,10 @@ fn builtin(
     let pinned = nanocode_backend_antigravity_tools::declaration(name)?;
     let parsed: Value = serde_json::from_str(pinned).ok()?;
     if parsed["description"].as_str() != Some(description) {
-        return None;
+        return description
+            .strip_prefix(parsed["description"].as_str()?)
+            .filter(|suffix| suffix.starts_with("\n\nexec tool declaration:"))
+            .map(|_| Builtin::Wrapped);
     }
     if crate::tools::normalize_schema(parsed["parameters"].clone()) != *parameters {
         return Some(Builtin::Wrapped);

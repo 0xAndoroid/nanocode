@@ -1082,8 +1082,10 @@ impl AgentDriver {
                         };
                         drop(execution);
                         let mut compact_checkpoint_committed = false;
+                        let mut usage = None;
                         let outcome = match completed {
-                            Ok(ModelCompactOutcome::Completed(checkpoint)) => {
+                            Ok(ModelCompactOutcome::Completed(checkpoint, spent)) => {
+                                usage = Some(spent);
                                 let checkpoint = Arc::new(CommittedSession::new(
                                     Arc::clone(&self.spawner.lineage_id),
                                     thread_model,
@@ -1221,7 +1223,7 @@ impl AgentDriver {
                             )));
                             }
                         }
-                        drop(result.send(outcome));
+                        drop(result.send(outcome.map(|()| usage)));
                         if intake.is_open() && reopen_after_compaction {
                             begin_shutdown(
                                 &mut self.commands,

@@ -31,11 +31,14 @@ pub fn host_tools(
             Arc::clone(&shell),
             Patches::Host(files),
         ));
-    match shell.keeps_sessions() {
+    let tools = match shell.keeps_sessions() {
         true => tools.tool(WriteStdinHandler::new(shell)),
         false => tools,
+    };
+    match nanocode_home::session_settings().disable_todo_tool {
+        Some(true) => tools,
+        _ => tools.tool(UpdatePlanTool::new()),
     }
-    .tool(UpdatePlanTool::new())
     .build()
     .map(|tools| tools.with_code_mode_policy(standard_tool_policy()))
 }

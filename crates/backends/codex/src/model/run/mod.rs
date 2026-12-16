@@ -151,7 +151,7 @@ pub(crate) enum ModelTurnOutcome {
 }
 
 pub(crate) enum ModelCompactOutcome {
-    Completed(ModelCheckpoint),
+    Completed(ModelCheckpoint, TurnUsage),
     Cancelled(ModelCheckpoint),
     Failed {
         error: NanocodeError,
@@ -804,7 +804,7 @@ impl ModelRun {
     }
 }
 
-pub(crate) const fn spawned_tool_output_tokens(model: Model) -> usize {
+pub(crate) fn spawned_tool_output_tokens(model: Model) -> usize {
     history_tool_output_tokens(model, tool_output_tokens(model, None))
 }
 
@@ -887,7 +887,8 @@ pub(crate) fn prepare_resumed_checkpoint(
         checkpoint.preserve_inherited_delta = false;
     }
 
-    if !config.store_responses {
+    let refresh = nanocode_home::session_settings().overrides_prefix();
+    if refresh || !config.store_responses {
         checkpoint.conversation.reset_for_full_request();
         checkpoint.preserve_inherited_delta = false;
     }
@@ -910,7 +911,7 @@ pub(crate) fn prepare_resumed_checkpoint(
         config,
         tools,
     );
-    if checkpoint.request_prefix.is_empty() {
+    if refresh || checkpoint.request_prefix.is_empty() {
         let tool_specs = model_tools(&runtime, config, config.model, session_id);
         checkpoint.request_prefix = request_profile(
             session_id,

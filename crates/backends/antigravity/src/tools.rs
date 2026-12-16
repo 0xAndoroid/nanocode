@@ -44,7 +44,14 @@ fn build(
     names: impl IntoIterator<Item = &'static str>,
 ) -> Result<Tools, ToolsBuildError> {
     let mut builder = Tools::builder().without_defaults();
+    let settings = nanocode_home::session_settings();
     for name in names {
+        if (matches!(name, "manage_task" | "schedule")
+            && settings.disable_background_tasks_tool == Some(true))
+            || (name == "search_web" && settings.web_search_command.as_deref() == Some(&[]))
+        {
+            continue;
+        }
         builder = builder.tool(AgyTool::new(name, engine.clone())?);
     }
     Ok(builder

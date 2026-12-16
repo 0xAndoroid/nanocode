@@ -238,7 +238,9 @@ impl WorkspaceToolRuntime {
 
     #[must_use]
     pub fn with_job_tools(mut self) -> Self {
-        self.jobs = JobHandler::all(&self.workspace, &self.sessions);
+        if nanocode_home::session_settings().disable_background_tasks_tool != Some(true) {
+            self.jobs = JobHandler::all(&self.workspace, &self.sessions);
+        }
         self
     }
 

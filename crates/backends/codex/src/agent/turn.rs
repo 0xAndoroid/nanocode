@@ -98,7 +98,7 @@ pub(super) enum Command {
     },
     Compact {
         parent: Option<nanocode_trace::Span>,
-        result: oneshot::Sender<Result<()>>,
+        result: oneshot::Sender<Result<Option<TurnUsage>>>,
     },
     AppendDeveloperMessage {
         text: String,

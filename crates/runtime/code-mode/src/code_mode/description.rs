@@ -414,7 +414,7 @@ pub fn image_reader(name: &str) -> Option<&'static str> {
 
 const PYTHON_DESCRIPTION: &str = r#"Run Python 3.13 in a persistent, unsandboxed interpreter session backed by `pyrepl`.
 - Live state (variables, imports, functions, DataFrames, SQLite connections, open handles) persists across calls in this session and survives compactions/restarts when leased.
-- Runs real CPython 3.13 directly on the host with full packages and network access. Pre-imported modules: `collections`, `csv`, `datetime`, `hashlib`, `json`, `math`, `os`, `pathlib`, `re`, `sqlite3`, `statistics`, `subprocess`, `sys`. Pre-installed: `numpy`, `pillow`, `shape(value)`, and lazy `pika` bindings when `pika-cli` is available.
+- Runs real CPython 3.13 directly on the host with full packages and network access. Pre-imported modules: `collections`, `csv`, `datetime`, `hashlib`, `json`, `math`, `os`, `pathlib`, `re`, `sqlite3`, `statistics`, `subprocess`, `sys`. Pre-installed: `numpy`, `pillow` and `shape(value)`.
 - The value of a final expression is printed automatically, along with stdout, stderr, and tracebacks.
 - Use `timeout` (seconds) to interrupt long-running code via SIGINT without losing session variables. Use `restart: true` to start a fresh interpreter.
 - All harness and MCP tools are exposed synchronously on the `tools` namespace:

@@ -194,6 +194,12 @@ fn shell_output_limit(
     requested: Option<usize>,
     context: ToolContext<'_>,
 ) -> (Option<usize>, OutputUnit) {
+    if nanocode_home::session_settings()
+        .tool_output_max_chars
+        .is_some()
+    {
+        return (None, OutputUnit::Chars);
+    }
     if context.deferred_output() {
         return (requested, OutputUnit::Tokens);
     }

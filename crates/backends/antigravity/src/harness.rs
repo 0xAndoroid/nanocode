@@ -50,6 +50,7 @@ pub struct AntigravityHarness {
     sender: Option<Arc<dyn Sender>>,
     direct_tools_for: Option<Direct>,
     direct_subagents: bool,
+    context_window: Option<u64>,
     host_reinvokes_root: bool,
     steer_preempts_model: bool,
     tool_result_clearing: Option<(u32, u64)>,
@@ -98,6 +99,12 @@ impl AntigravityHarness {
     #[must_use]
     pub const fn retry(mut self, retry: RetryPolicy) -> Self {
         self.retry = Some(retry);
+        self
+    }
+
+    #[must_use]
+    pub const fn context_window_tokens(mut self, tokens: Option<u64>) -> Self {
+        self.context_window = tokens;
         self
     }
 
@@ -453,7 +460,11 @@ impl AntigravityHarness {
                 })
             })
             .unwrap_or_else(|| Lineage::root(session.clone()));
-        let profile = Profile::for_model(model.as_str()).with_level(level(&model, thinking));
+        let mut profile = Profile::for_model(model.as_str()).with_level(level(&model, thinking));
+        if let Some(window) = self.context_window {
+            profile.context_window = window;
+            profile.compaction_limit = profile.compaction_limit.min(window);
+        }
         let root = spec.parent.as_ref().map_or_else(
             || session.clone(),
             |parent| parent.root_session_id().to_owned(),
@@ -551,6 +562,12 @@ impl AntigravityHarness {
             workspace: &workspace,
             skills: &skills,
         });
+        #[cfg(not(target_family = "wasm"))]
+        if let Some(project) = nanocode_home::project_instructions_cached(&workspace).combined() {
+            system.push_str(&format!(
+                "\n<project_instructions>\n{project}\n</project_instructions>"
+            ));
+        }
         let local_paths = durable.is_none() || settings.tools.is_none();
         let extra = settings
             .instructions
@@ -579,20 +596,23 @@ impl AntigravityHarness {
             .filter(|_| !crate::sim::mutated(crate::sim::Mutation::ResumeRebuildsPrefix));
         let fork_pinned = parent_template
             .filter(|_| is_fork && !crate::sim::mutated(crate::sim::Mutation::ForkPrefixDiverges));
-        let (pinned_template, tool_result_clearing, pending_system_notice) =
-            if let Some(pinned) = resumed_pinned.or(fork_pinned) {
-                let notice = (system != pinned.system)
-                    .then(|| template_drift_notice(&pinned.system, &system));
-                let clearing = pinned.clearing;
-                (pinned, clearing, notice)
-            } else {
-                let pinned = crate::fold::PinnedTemplate {
-                    system,
-                    declarations: nano.declarations.clone(),
-                    clearing: self.tool_result_clearing,
-                };
-                (pinned, self.tool_result_clearing, None)
+        let (pinned_template, tool_result_clearing, pending_system_notice) = if let Some(pinned) =
+            resumed_pinned.or(fork_pinned)
+            && pinned.declarations == nano.declarations
+            && !nanocode_home::session_settings().overrides_prefix()
+        {
+            let notice =
+                (system != pinned.system).then(|| template_drift_notice(&pinned.system, &system));
+            let clearing = pinned.clearing;
+            (pinned, clearing, notice)
+        } else {
+            let pinned = crate::fold::PinnedTemplate {
+                system,
+                declarations: nano.declarations.clone(),
+                clearing: self.tool_result_clearing,
             };
+            (pinned, self.tool_result_clearing, None)
+        };
         let prefix = Prefix::new(&pinned_template);
         let ids = Ids {
             cascade: session.clone(),

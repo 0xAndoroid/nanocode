@@ -51,11 +51,13 @@ pub fn host_tools(
         shell,
         jobs: Arc::clone(&jobs),
     })));
-    for tool in [HostTool::TaskOutput, HostTool::TaskStop] {
-        tools = tools.tool(HostTaskTool {
-            tool,
-            jobs: Arc::clone(&jobs),
-        });
+    if nanocode_process_contracts::session_settings().disable_background_tasks_tool != Some(true) {
+        for tool in [HostTool::TaskOutput, HostTool::TaskStop] {
+            tools = tools.tool(HostTaskTool {
+                tool,
+                jobs: Arc::clone(&jobs),
+            });
+        }
     }
     tools
         .build()

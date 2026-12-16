@@ -1,9 +1,12 @@
-use super::{process, selection};
+use super::{CaptureText, Redaction, process, selection, spill::Preview};
 use nanocode_io::{AsyncRead, AsyncReadExt};
 use std::{
     ffi::OsString,
     path::Path,
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
     time::Duration,
 };
 
@@ -35,6 +38,7 @@ pub fn run_bash<'call>(
         max_stderr,
         session,
         &[],
+        None,
         output,
     )
 }
@@ -49,6 +53,7 @@ pub(crate) fn run_bash_with_environment<'call>(
     max_stderr: usize,
     session: Option<&'call crate::SessionEnvironment>,
     environment: &'call [(OsString, OsString)],
+    descendants: Option<&'call nanocode_sync::Atom<Vec<Arc<process::Workload>>>>,
     output: Option<&'call dyn OutputSink>,
 ) -> std::pin::Pin<
     Box<dyn std::future::Future<Output = Result<ForegroundOutput, String>> + Send + 'call>,
@@ -105,22 +110,23 @@ pub(crate) fn run_bash_with_environment<'call>(
         let cleanup = Cleanup(spawned.process_group);
         let timeout = nanocode_home::bash_timeout_ms()
             .map_or(timeout, |ms| timeout.min(Duration::from_millis(ms)));
+        let workload = Arc::new(process::Workload::new(&spawned.child, Some(timeout)));
         let outcome = nanocode_platform::timeout(timeout, async {
             match spawned.output {
                 process::ProcessOutput::Pipes { stdout, stderr } => {
                     let captures = (
-                        Capture::new(stdout, max_stdout),
-                        Capture::new(stderr, max_stderr),
+                        Capture::new(stdout, max_stdout, &secrets),
+                        Capture::new(stderr, max_stderr, &secrets),
                     );
-                    collect(&mut spawned.child, captures, output, &secrets).await
+                    collect(&mut spawned.child, captures, output).await
                 }
                 #[cfg(unix)]
                 process::ProcessOutput::Streams { stdout, stderr } => {
                     let captures = (
-                        Capture::new(Some(stdout), max_stdout),
-                        Capture::new(Some(stderr), max_stderr),
+                        Capture::new(Some(stdout), max_stdout, &secrets),
+                        Capture::new(Some(stderr), max_stderr, &secrets),
                     );
-                    collect(&mut spawned.child, captures, output, &secrets).await
+                    collect(&mut spawned.child, captures, output).await
                 }
                 _ => Err(std::io::Error::other("foreground execution requires pipes")),
             }
@@ -128,7 +134,15 @@ pub(crate) fn run_bash_with_environment<'call>(
         .await;
         drop(cleanup);
         match outcome {
-            Ok(Ok(mut output)) => {
+            Ok(Ok(mut output)) if !spawned.child.timed_out() => {
+                if let Some(owners) = descendants
+                    && workload.has_descendants()
+                {
+                    owners.update(|owners| {
+                        owners.retain(|owner| owner.has_descendants());
+                        owners.push(Arc::clone(&workload));
+                    });
+                }
                 let found = nanocode_platform::spawn_blocking(move || {
                     nanocode_executor::process::survivors(group, (MARK_VARIABLE, &mark))
                 })
@@ -146,7 +160,7 @@ pub(crate) fn run_bash_with_environment<'call>(
                 Ok(output)
             }
             Ok(Err(error)) => Err(error.to_string()),
-            Err(_) => {
+            Err(_) | Ok(Ok(_)) => {
                 let _ = spawned.child.wait().await;
                 Err("Bash command timed out".into())
             }
@@ -202,27 +216,25 @@ async fn collect<O: Pipe, E: Pipe>(
     child: &mut process::ProcessChild,
     (mut stdout, mut stderr): (Capture<O>, Capture<E>),
     output: Option<&dyn OutputSink>,
-    secrets: &nanocode_process_contracts::Redactor,
 ) -> std::io::Result<ForegroundOutput> {
-    let exit_code = {
-        let read = async {
-            nanocode_sync::try_join!(stdout.read(output, secrets), stderr.read(output, secrets))
-        };
-        let mut read = std::pin::pin!(read);
+    let mut spill = nanocode_home::session_settings()
+        .tool_output_max_chars
+        .map(Preview::head);
+    let mut out = vec![0; crate::output::READ_BUFFER_LENGTH];
+    let mut err = vec![0; crate::output::READ_BUFFER_LENGTH];
+    let exit_code = loop {
         nanocode_sync::select! {
-            status = child.wait() => status?,
-            ended = &mut read => {
-                ended?;
-                child.wait().await?
-            }
+            status = child.wait() => break status?,
+            n = stdout.read(&mut out), if stdout.pipe.is_some() => stdout.keep(&out[..n?], output, &mut spill),
+            n = stderr.read(&mut err), if stderr.pipe.is_some() => stderr.keep(&err[..n?], output, &mut spill),
         }
     };
-    stdout.rest(output, secrets)?;
-    stderr.rest(output, secrets)?;
+    stdout.rest(output, &mut spill)?;
+    stderr.rest(output, &mut spill)?;
     Ok(ForegroundOutput {
         truncated: stdout.truncated || stderr.truncated,
-        stdout: stdout.text(secrets),
-        stderr: stderr.text(secrets),
+        stdout: spill.map_or_else(|| stdout.text, |mut output| output.take(true)),
+        stderr: stderr.text,
         exit_code,
     })
 }
@@ -233,79 +245,71 @@ impl<P: AsyncRead + process::Ready + Unpin + Send + 'static> Pipe for P {}
 
 struct Capture<P> {
     pipe: Option<P>,
-    bytes: Vec<u8>,
+    text: String,
+    decoder: Redaction<String>,
     limit: usize,
     truncated: bool,
     _open: crate::output::Open,
 }
 
 impl<P: Pipe> Capture<P> {
-    fn new(pipe: Option<P>, limit: usize) -> Self {
+    fn new(pipe: Option<P>, limit: usize, secrets: &nanocode_process_contracts::Redactor) -> Self {
         Self {
             _open: pipe
                 .as_ref()
                 .map_or_else(crate::output::Open::none, process::Ready::open),
             pipe,
-            bytes: Vec::new(),
+            text: String::new(),
+            decoder: Redaction::new(secrets, String::new()),
             limit,
             truncated: false,
         }
     }
 
-    fn keep(
-        &mut self,
-        chunk: &[u8],
-        output: Option<&dyn OutputSink>,
-        secrets: &nanocode_process_contracts::Redactor,
-    ) {
-        if let Some(output) = output {
-            output.write(&crate::redact(chunk, secrets));
+    fn keep(&mut self, chunk: &[u8], output: Option<&dyn OutputSink>, spill: &mut Option<Preview>) {
+        if chunk.is_empty() {
+            self.pipe = None;
         }
-        let keep = chunk.len().min(self.limit.saturating_sub(self.bytes.len()));
-        self.bytes.extend_from_slice(&chunk[..keep]);
-        self.truncated |= keep < chunk.len();
+        let text = self.decoder.chunk(chunk);
+        if let Some(output) = output {
+            output.write(text.as_bytes());
+        }
+        if let Some(spill) = spill {
+            spill.write(text);
+        } else if !self.truncated {
+            let keep = text
+                .floor_char_boundary(self.limit.saturating_sub(self.text.len()).min(text.len()));
+            self.text.push_str(&text[..keep]);
+            self.truncated = keep < text.len();
+        }
     }
 
-    async fn read(
-        &mut self,
-        output: Option<&dyn OutputSink>,
-        secrets: &nanocode_process_contracts::Redactor,
-    ) -> std::io::Result<()> {
-        let mut buffer = vec![0_u8; crate::output::READ_BUFFER_LENGTH];
-        while let Some(pipe) = self.pipe.as_mut() {
-            match pipe.read(&mut buffer).await? {
-                0 => self.pipe = None,
-                read => self.keep(&buffer[..read], output, secrets),
-            }
-        }
-        Ok(())
+    async fn read(&mut self, bytes: &mut [u8]) -> std::io::Result<usize> {
+        self.pipe.as_mut().expect("open pipe").read(bytes).await
     }
 
     fn rest(
         &mut self,
         output: Option<&dyn OutputSink>,
-        secrets: &nanocode_process_contracts::Redactor,
+        spill: &mut Option<Preview>,
     ) -> std::io::Result<()> {
         let mut buffer = vec![0_u8; crate::output::READ_BUFFER_LENGTH];
         while let Some(mut pipe) = self.pipe.take() {
             match pipe.ready(&mut buffer)? {
                 None => {
+                    self.keep(&[], output, spill);
                     let open = pipe.open();
                     drop(nanocode_platform::spawn_task(crate::output::discard(
                         pipe, open,
                     )));
                 }
-                Some(0) => {}
+                Some(0) => self.keep(&[], output, spill),
                 Some(read) => {
-                    self.keep(&buffer[..read], output, secrets);
+                    self.keep(&buffer[..read], output, spill);
                     self.pipe = Some(pipe);
                 }
             }
         }
         Ok(())
-    }
-
-    fn text(&self, secrets: &nanocode_process_contracts::Redactor) -> String {
-        String::from_utf8_lossy(&crate::redact(&self.bytes, secrets)).into_owned()
     }
 }

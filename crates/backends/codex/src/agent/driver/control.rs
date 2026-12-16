@@ -310,8 +310,10 @@ pub(super) async fn begin_shutdown(
             | Command::SetAutoCompactTokenLimit { result, .. }
             | Command::SetCompactionThinking { result, .. }
             | Command::SetServiceTier { result, .. }
-            | Command::Preconnect { result }
-            | Command::Compact { result, .. } => {
+            | Command::Preconnect { result } => {
+                drop(result.send(Err(NanocodeError::AgentStopped)));
+            }
+            Command::Compact { result, .. } => {
                 drop(result.send(Err(NanocodeError::AgentStopped)));
             }
             Command::Shutdown => {}
