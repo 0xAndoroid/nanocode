@@ -46,6 +46,10 @@ pub const CLAUDE_CONFIG_DIR_ENV: &str = "CLAUDE_CONFIG_DIR";
 
 #[derive(Default, serde::Deserialize)]
 pub struct SessionSettings {
+    #[serde(default)]
+    pub exact_instructions: bool,
+    pub auto_compact: Option<bool>,
+    pub persistence_nudge: Option<bool>,
     pub no_subagents: Option<bool>,
     pub tool_timeout_max_ms: Option<u64>,
     pub tool_output_max_chars: Option<usize>,
@@ -61,7 +65,8 @@ pub struct SessionSettings {
 impl SessionSettings {
     #[must_use]
     pub const fn overrides_prefix(&self) -> bool {
-        self.no_subagents.is_some()
+        self.exact_instructions
+            || self.no_subagents.is_some()
             || self.disable_todo_tool.is_some()
             || self.disable_background_tasks_tool.is_some()
             || self.web_fetch_command.is_some()

@@ -291,6 +291,7 @@ pub(super) fn run_rounds<'a>(
                     Err(failure)
                         if !cursor.context_recovery_attempted
                             && failure.recovery.is_none()
+                            && nanocode_home::session_settings().auto_compact != Some(false)
                             && request_too_large(&failure.error) =>
                     {
                         compact_request_too_large(
@@ -1299,7 +1300,10 @@ fn prepare_turn_prompt<'a>(
         }
         let is_first_user = !pending.iter().any(|message| message.role() == Role::User);
         let first = state.upstream_context && is_first_user;
-        if is_first_user && let Some(message) = prompt.last_mut() {
+        if is_first_user
+            && !nanocode_home::session_settings().exact_instructions
+            && let Some(message) = prompt.last_mut()
+        {
             if first {
                 if let Some(status) = state.git_status().await {
                     message.content.insert(0, ContentBlock::text(status));
@@ -1485,6 +1489,9 @@ fn handle_non_tool_stop<'a>(
         if exhausted {
             if cancel.is_cancelled() {
                 return Err(NanocodeError::TurnCancelled);
+            }
+            if nanocode_home::session_settings().auto_compact == Some(false) {
+                return Err(provider_error("context window exhausted"));
             }
             if cursor.context_recovery_attempted {
                 return Err(provider_error("context window exhausted after recovery"));
