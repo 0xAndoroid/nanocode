@@ -747,18 +747,37 @@ class Session(RpcCase):
                     self.assertEqual(self.body["model"], model)
                     self.assert_codex_tool_exposure()
 
-    def test_codex_multiline_tool_arguments_stay_on_one_rpc_line(self):
+    def multiline_python(self):
         args = dict(code="value = 6\nprint(value * 7)", description="Compute a product")
         item = dict(type="function_call", name="python", call_id="py1",
                     arguments=json.dumps(args, separators=("\n,\r\n", ":")))
+        self.reply(self.request(), response_item(item))
+        self.reply(self.request(), responses())
+        return args
+
+    def test_codex_multiline_tool_arguments_stay_on_one_rpc_line(self):
         with self.rpc(**self.all_providers()["codex"]):
             self.open("codex")
             self.start()
-            self.reply(self.request(), response_item(item))
-            self.reply(self.request(), responses())
+            args = self.multiline_python()
             self.terminal()
             self.assertIn("42", self.tool_result("python", args))
             self.call("session.close", retire_pyrepl=True)
+
+    def test_codex_multiline_tool_arguments_stay_on_one_exec_line(self):
+        with subprocess.Popen([BINARY, "exec", "--json", "--model", MODELS["codex"], "Compute"],
+                              env=self.env | dict(self.providers())["codex"], cwd=self.home,
+                              stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
+            try:
+                args = self.multiline_python()
+                stdout, stderr = proc.communicate(timeout=15)
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+            self.assertEqual(proc.returncode, 0, stderr)
+            self.events = [json.loads(line) for line in stdout.splitlines()]
+            self.assertIn("42", self.tool_result("python", args))
+            self.assertEqual(self.events[-1]["type"], "run.completed")
 
     def test_codex_image_generation_from_python(self):
         with self.rpc(**self.all_providers()["codex"]):
