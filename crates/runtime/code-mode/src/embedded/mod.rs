@@ -158,7 +158,7 @@ pub fn tool_panicked() -> ToolOutput {
 #[must_use]
 pub fn tool_not_available(name: &str) -> ToolOutput {
     let message = format!(
-        "TOOL_NOT_AVAILABLE: Tool \"{name}\" is not available in this Code Mode execution. Check ALL_TOOLS for callable names. A tool exposed directly by the host may need to be called through its direct tool entry instead."
+        "TOOL_NOT_AVAILABLE: Tool \"{name}\" is not available in this Code Mode execution. Check ALL_TOOLS for callable names. A tool exposed directly by the host may need to be called through its direct tool entry instead. Nothing ran; calling this name again fails the same way, so don't retry it."
     );
     ToolOutput::error(message.clone()).with_structured_result(serde_json::json!({
         "message": message,

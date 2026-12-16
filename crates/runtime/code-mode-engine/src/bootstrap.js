@@ -547,7 +547,7 @@
     const callHostSync = (name, input) => invokeToolSync(name, input, true);
     const unavailable = async (name) => {
       const error = new Error(
-        'TOOL_NOT_AVAILABLE: Tool "' + name + '" is not available in this Code Mode execution. Check ALL_TOOLS for callable names. A tool exposed directly by the host may need to be called through its direct tool entry instead.'
+        'TOOL_NOT_AVAILABLE: Tool "' + name + '" is not available in this Code Mode execution. Check ALL_TOOLS for callable names. A tool exposed directly by the host may need to be called through its direct tool entry instead. Nothing ran; calling this name again fails the same way, so don\'t retry it.'
       );
       error.code = "TOOL_NOT_AVAILABLE";
       error.tool = name;

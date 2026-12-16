@@ -12,7 +12,7 @@ export function createCodeTools(names, invoke) {
       try { return invoke(name, input); } catch (error) { return helpers.observe(Promise.reject(error)); }
     },
     async unavailable(name) {
-      const error = new Error(`TOOL_NOT_AVAILABLE: Tool "${name}" is not available in this Code Mode execution. Check ALL_TOOLS for callable names. A tool exposed directly by the host may need to be called through its direct tool entry instead.`);
+      const error = new Error(`TOOL_NOT_AVAILABLE: Tool "${name}" is not available in this Code Mode execution. Check ALL_TOOLS for callable names. A tool exposed directly by the host may need to be called through its direct tool entry instead. Nothing ran; calling this name again fails the same way, so don't retry it.`);
       error.code = "TOOL_NOT_AVAILABLE";
       error.tool = name;
       throw error;
