@@ -5976,6 +5976,9 @@ impl State {
         if let Some(status) = self.explicit_git_status() {
             return Some(status);
         }
+        if self.hand().is_some() {
+            return None;
+        }
         crate::environment::git_status(self.workspace()).await
     }
     fn resolve_context(&self) -> SystemText {

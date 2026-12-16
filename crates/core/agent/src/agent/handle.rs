@@ -253,8 +253,8 @@ fn tracked(
             .admitted
             .settlement
             .store(settlement as u8, Ordering::Release);
-        drop(sender.send(outcome));
         drop(claim);
+        drop(sender.send(outcome));
     };
     #[cfg(not(target_family = "wasm"))]
     match nanocode_platform::Handle::try_current() {

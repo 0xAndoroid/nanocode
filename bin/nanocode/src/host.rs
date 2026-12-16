@@ -39,6 +39,7 @@ enum Served {
 #[derive(Clone, Default)]
 pub struct ModelClients {
     pub(crate) antigravity: Option<AntigravityHarness>,
+    pub(crate) pi: Option<nanocode::pi::PiHarness>,
     openai: Option<std::sync::Arc<dyn Fn() -> nanocode::codex::OpenAiBuilder + Send + Sync>>,
     claude: Option<std::sync::Arc<dyn Fn() -> ClaudeClient + Send + Sync>>,
     warm_up: Option<std::sync::Arc<dyn Fn() -> WarmUp + Send + Sync>>,
@@ -1250,7 +1251,12 @@ impl Host {
             builder = builder.claude(claude);
         }
         if !strict || family.as_str() == nanocode::pi::FAMILY {
-            let mut pi = nanocode::pi::PiHarness::new().headless(config.headless);
+            let mut pi = config
+                .clients
+                .pi
+                .clone()
+                .unwrap_or_default()
+                .headless(config.headless);
             if !config.replace {
                 let files = nanocode_home::project_instructions_cached(&config.workspace);
                 pi = pi.context_files(
@@ -1270,8 +1276,10 @@ impl Host {
             if let Some(tokens) = config.context_window {
                 pi = pi.context_window_tokens(tokens);
             }
-            let process_env: Vec<(String, String)> = std::env::vars().collect();
-            pi = configure_pi_harness(pi, config.pi_endpoint.as_ref(), &process_env)?;
+            if config.clients.pi.is_none() {
+                let process_env: Vec<(String, String)> = std::env::vars().collect();
+                pi = configure_pi_harness(pi, config.pi_endpoint.as_ref(), &process_env)?;
+            }
             builder = builder.pi(pi);
         }
         if !strict || family.as_str() == FAMILY {
@@ -1357,7 +1365,7 @@ impl Host {
         })
     }
 
-    async fn replacement_hand(&self) -> Result<()> {
+    pub(crate) async fn replacement_hand(&self) -> Result<()> {
         let pool = self.runtime.runner_pool();
         if self.config.replace {
             let hand = pool.code_mode_executors().require_replacement().await?;

@@ -233,6 +233,7 @@ fn default_shell(
 
 #[derive(Clone, Default)]
 pub struct PiHarness {
+    explicit_credentials: bool,
     anthropic: Option<AnthropicEndpoint>,
     anthropic_sender: Option<Arc<dyn Sender>>,
     openai: Option<OpenAiEndpoint>,
@@ -256,6 +257,25 @@ impl PiHarness {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn require_explicit_api_key(mut self) -> Result<Self> {
+        use crate::types::ProviderKind;
+        let key = match self.provider_override {
+            Some(ProviderKind::Anthropic) => {
+                self.anthropic.as_ref().and_then(|e| e.api_key.as_deref())
+            }
+            Some(ProviderKind::OpenAi) => self.openai.as_ref().and_then(|e| e.api_key.as_deref()),
+            Some(ProviderKind::Google) => self.google.as_ref().and_then(|e| e.api_key.as_deref()),
+            None => None,
+        };
+        if key.is_none_or(|value| value.trim().is_empty()) {
+            return Err(NanocodeError::InvalidRequest(
+                "the selected Pi provider requires an explicit API key".into(),
+            ));
+        }
+        self.explicit_credentials = true;
+        Ok(self)
     }
 
     #[must_use]
@@ -604,12 +624,14 @@ impl RuntimeBackend for PiHarness {
             let tool_runtime =
                 ToolRuntime::new_with_tools(workspace.to_path_buf(), Vec::new(), &selected_tools);
 
-            let anthropic = harness
-                .anthropic
-                .clone()
-                .or_else(default_anthropic_endpoint);
-            let openai = harness.openai.clone().or_else(default_openai_endpoint);
-            let google = harness.google.clone().or_else(default_google_endpoint);
+            let mut anthropic = harness.anthropic.clone();
+            let mut openai = harness.openai.clone();
+            let mut google = harness.google.clone();
+            if !harness.explicit_credentials {
+                anthropic = anthropic.or_else(default_anthropic_endpoint);
+                openai = openai.or_else(default_openai_endpoint);
+                google = google.or_else(default_google_endpoint);
+            }
             let sender = match harness.sender.clone() {
                 Some(sender) => Some(sender),
                 None => native_sender().ok(),
