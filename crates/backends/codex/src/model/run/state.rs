@@ -67,28 +67,16 @@ pub(super) struct ConversationState {
 
 impl ConversationState {
     pub(super) fn empty(canonical_context: ResponseItem) -> Self {
-        Self {
-            canonical_context: Arc::new(canonical_context),
-            managed: ManagedSessionState::new(Vec::new()),
-            continuation_policy: None,
-            reasoning: Default::default(),
-        }
+        Self::new(canonical_context, Vec::new())
     }
 
-    pub(super) fn new(history: Vec<ResponseItem>) -> Result<Self> {
-        let canonical_context = history
-            .iter()
-            .find(|item| item.is_user_message())
-            .cloned()
-            .ok_or(NanocodeError::MalformedResponse {
-                detail: "task input did not include initial context",
-            })?;
-        Ok(Self {
+    pub(super) fn new(canonical_context: ResponseItem, history: Vec<ResponseItem>) -> Self {
+        Self {
             canonical_context: Arc::new(canonical_context),
             managed: ManagedSessionState::new(history),
             continuation_policy: None,
             reasoning: Default::default(),
-        })
+        }
     }
 
     pub(super) fn resume(

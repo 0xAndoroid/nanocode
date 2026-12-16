@@ -113,6 +113,9 @@ pub(super) struct CompactionContext<'a> {
 
 impl ModelRun {
     pub(super) fn auto_compact_token_limit(&self) -> Option<u64> {
+        if nanocode_home::session_settings().auto_compact == Some(false) {
+            return None;
+        }
         let window = self.config.context_window_tokens;
         self.config
             .auto_compact_token_limit
@@ -177,10 +180,7 @@ impl ModelRun {
             .await?;
         conversation.observe_server_reasoning(server_reasoning_included);
         match phase {
-            CompactionPhase::PreTurn => {
-                conversation.install_pre_turn_compaction(item, factory.profile().prefix());
-            }
-            CompactionPhase::MidTurn => {
+            CompactionPhase::MidTurn if !nanocode_home::session_settings().exact_instructions => {
                 let snapshot = snapshot.ok_or(NanocodeError::InvalidAttemptState {
                     detail: "mid-turn compaction is missing its context snapshot",
                 })?;
@@ -195,6 +195,9 @@ impl ModelRun {
                 if let Some(item) = budget {
                     conversation.append([item]);
                 }
+            }
+            CompactionPhase::PreTurn | CompactionPhase::MidTurn => {
+                conversation.install_pre_turn_compaction(item, factory.profile().prefix());
             }
         }
         super::facts::fact_compaction(
