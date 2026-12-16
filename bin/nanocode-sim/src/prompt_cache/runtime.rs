@@ -65,6 +65,7 @@ pub fn run(
 ) -> Result<(), String> {
     check_gates_compaction_context_notice(seed, stats, digest)?;
     check_gatelog_reply_cancel_thinking(seed, stats, digest)?;
+    check_tool_host_python_only(seed, stats, digest)?;
     check_tool_host_nested_tools_sorted(seed, stats, digest)?;
     check_tool_host_direct_tools_sorted(seed, stats, digest)?;
     check_tool_host_code_mode_pins(seed, stats, digest)?;
@@ -746,6 +747,134 @@ impl CodeModeHost for StubEmbeddedCodeHost {
         _context: ToolContext<'a>,
     ) -> HostFuture<'a, Result<CodeModeExecution, CodeModeHostError>> {
         Box::pin(async { Err(CodeModeHostError::new("unused in pin test")) })
+    }
+}
+
+fn check_tool_host_python_only(
+    seed: u64,
+    stats: &mut PromptCacheStats,
+    digest: &mut u64,
+) -> Result<(), String> {
+    use nanocode::tool_contract::ToolCollection as _;
+    let mut rng = Rng::derive(seed, "runtime:tool-host-python-only");
+    let workspace = ["Bash", "Edit", "Read", "Write"];
+    let names = ["Bash", "Edit", "Read", "Write", "mcp__cua_stub__js"];
+    let provided = "mcp__stub__echo";
+    let dispatcher = nanocode_code_mode::MCP_DISPATCH_TOOL;
+    let servers = "MCP servers (each starts on its first use):\n- `stub`: stub MCP server\n";
+    let dispatch = nanocode_tool_runtime::mcp::Mcp::builder()
+        .server(
+            "stub",
+            nanocode_tool_runtime::mcp::McpServer::stdio("false").description("stub MCP server"),
+        )
+        .build_dispatch()
+        .map_err(|error| format!("mcp dispatch python only: {error}"))?;
+    let mut builder = Tools::builder().without_defaults();
+    for name in workspace {
+        let tag = rng.draw();
+        builder = builder.tool(StubTool::new(
+            name,
+            format!("Session tool {name} doc tag={tag:08x}"),
+            "input",
+        ));
+    }
+    let built = builder
+        .shared_provider(Arc::new(StubProvider(StubTool::new(
+            provided,
+            "Provider tool echo",
+            "text",
+        ))))
+        .shared_provider(Arc::new(dispatch))
+        .build()
+        .and_then(|tools| {
+            tools.add_shared_tools([Arc::new(StubTool::new(
+                "mcp__cua_stub__js",
+                "Shared computer tool",
+                "code",
+            )) as Arc<dyn Tool>])
+        })
+        .map_err(|error| format!("tools build python only: {error}"))?;
+    let specs = |python_only: Option<bool>| {
+        let scope = Arc::new(nanocode_home::SessionScope {
+            settings: Arc::new(nanocode_home::SessionSettings {
+                python_only,
+                ..Default::default()
+            }),
+            nanocode_home: PathBuf::from("/sim-home"),
+            environment: Vec::new(),
+            pass_env: Vec::new(),
+            pyrepl_bin: None,
+            pre_tool_hook: None,
+        });
+        scope.enter(|| {
+            let runtime =
+                ToolRuntime::new_with_tools(PathBuf::from("/sim-workspace"), Vec::new(), &built);
+            (
+                runtime.model_specs("pc-python-only"),
+                runtime.can_call_direct(provided),
+                runtime.contains(provided),
+                runtime.contains(dispatcher) && !runtime.can_call_direct(dispatcher),
+            )
+        })
+    };
+    let offered = |specs: &[ToolDefinition]| {
+        let mut offered = specs
+            .iter()
+            .map(ToolDefinition::name)
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        offered.sort();
+        offered
+    };
+    let (unset, unset_direct, _, unset_dispatch) = specs(None);
+    if offered(&unset) != ["Bash", "Edit", "Read", "Write", "mcp__cua_stub", "python"]
+        || !unset_direct
+    {
+        return Err(format!(
+            "tool_host_python_only_ignored: unset session offered {:?}, provider tool direct: {unset_direct}",
+            offered(&unset)
+        ));
+    }
+    let (set, set_direct, set_nested, set_dispatch) = specs(Some(true));
+    if offered(&set) != ["python"] || set_direct || !set_nested {
+        return Err(format!(
+            "tool_host_python_only_ignored: python-only session offered {:?}, provider tool direct: {set_direct}, nested: {set_nested}",
+            offered(&set)
+        ));
+    }
+    let described = set
+        .iter()
+        .find(|spec| spec.name() == "python")
+        .map(ToolDefinition::description)
+        .unwrap_or_default();
+    if !unset_dispatch || !set_dispatch || !described.contains(servers) {
+        return Err(format!(
+            "tool_host_python_only_drops_mcp: MCP dispatcher nested only (unset: {unset_dispatch}, python-only: {set_dispatch}), python lists the servers: {}",
+            described.contains(servers)
+        ));
+    }
+    if !described.contains("`python` is the primary top-level tool")
+        || names
+            .iter()
+            .any(|name| !described.contains(&format!("tools.{name}(")))
+    {
+        return Err(
+            "tool_host_python_only_ignored: python does not describe every tool as nested"
+                .to_owned(),
+        );
+    }
+    let bytes = serde_json::to_vec(&set)
+        .map_err(|error| format!("serialize python-only specs: {error}"))?;
+    *digest = fnv(*digest, &bytes);
+    stats.runtime_checks += 1;
+    Ok(())
+}
+
+struct StubProvider(StubTool);
+
+impl nanocode_tool_host::runtime::DynamicToolProvider for StubProvider {
+    fn available_definitions(&self) -> Vec<ToolDefinition> {
+        vec![self.0.definition()]
     }
 }
 

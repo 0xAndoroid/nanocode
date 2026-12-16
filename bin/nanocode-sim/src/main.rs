@@ -67,6 +67,7 @@ mod pgpool;
 mod pi_parity;
 mod plog;
 mod prompt_cache;
+mod pythononly;
 mod refusals;
 mod repocache;
 mod requestclose;

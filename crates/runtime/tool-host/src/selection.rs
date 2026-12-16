@@ -445,6 +445,16 @@ impl Tools {
         self
     }
 
+    #[cfg(not(target_family = "wasm"))]
+    #[must_use]
+    pub(crate) fn python_only(mut self) -> Self {
+        self.exposure = ToolExposure::CodeModeOnly;
+        if crate::sim::mutated(crate::sim::Mutation::PythonOnlyDropsMcp) {
+            self.provider_code.clear();
+        }
+        self.with_code_mode_policy(Arc::new(crate::policy::PythonOnly))
+    }
+
     #[must_use]
     pub fn with_code_mode_policy(mut self, policy: Arc<dyn crate::CodeModeToolPolicy>) -> Self {
         if !self
