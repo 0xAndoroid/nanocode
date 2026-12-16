@@ -350,5 +350,21 @@
       "additionalProperties": false,
       "type": "object"
     }
+  },
+  {
+    "description": "Set Up Next: a short casual first-person line saying what you will do after waking, with history_summary when meaningful progress occurred. Call with no up_next to clear it.",
+    "name": "update_up_next",
+    "parameters": {
+      "additionalProperties": false,
+      "properties": {
+        "history_summary": {
+          "type": "string"
+        },
+        "up_next": {
+          "type": "string"
+        }
+      },
+      "type": "object"
+    }
   }
 ]
