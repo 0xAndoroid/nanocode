@@ -8,7 +8,7 @@ pub use auth::{
 pub use storage::{PLAN_STATE_FILE, PlanStorage, PlanStore};
 
 use crate::http::ClientError;
-use crate::wire::{Content, FunctionCall, Part, Usage};
+use crate::wire::{Content, FunctionCall, FunctionResponse, Part, Usage};
 use nanocode_sys::base64::STANDARD;
 use serde_json::{Map, Value, json};
 use std::collections::{HashMap, VecDeque};
@@ -217,6 +217,39 @@ fn text(text: &str) -> Value {
     json!({"type": "text", "text": text})
 }
 
+fn function_result(response: &FunctionResponse) -> Result<Value, ClientError> {
+    if response.parts.is_empty() {
+        return Ok(response.response.clone());
+    }
+    let mut content = Vec::with_capacity(response.parts.len() + 1);
+    let body = &response.response;
+    let summary = body
+        .as_object()
+        .filter(|fields| fields.len() == 1)
+        .and_then(|fields| fields.get("output"))
+        .and_then(Value::as_str);
+    content.push(summary.map_or_else(|| text(&body.to_string()), text));
+    for part in &response.parts {
+        let blob = part
+            .inline_data
+            .as_ref()
+            .ok_or_else(|| invalid("expected inline data in a function result attachment"))?;
+        let kind = match blob.mime_type.as_str() {
+            "application/pdf" => "document",
+            mime if mime.starts_with("image/") => "image",
+            mime if mime.starts_with("audio/") => "audio",
+            mime if mime.starts_with("video/") => "video",
+            mime => {
+                return Err(invalid(format!(
+                    "unsupported function result media type: {mime}"
+                )));
+            }
+        };
+        content.push(json!({"type": kind, "mime_type": blob.mime_type, "data": blob.data}));
+    }
+    Ok(Value::Array(content))
+}
+
 fn steps(value: Value) -> Result<Vec<Value>, ClientError> {
     let contents: Vec<Content> =
         serde_json::from_value(value).map_err(|error| invalid(error.to_string()))?;
@@ -259,30 +292,11 @@ fn user(
                             response.name
                         ))
                     })?;
-                let mut result = response.response.clone();
-                let media: Vec<Value> = response
-                    .parts
-                    .iter()
-                    .filter_map(|p| {
-                        p.inline_data.as_ref().map(|blob| {
-                            json!({
-                                "type": "image",
-                                "mime_type": blob.mime_type,
-                                "data": blob.data,
-                            })
-                        })
-                    })
-                    .collect();
-                if !media.is_empty()
-                    && let Some(obj) = result.as_object_mut()
-                {
-                    obj.insert("parts".to_owned(), Value::Array(media));
-                }
                 steps.push(json!({
                     "type": "function_result",
                     "call_id": call_id,
                     "name": response.name,
-                    "result": result,
+                    "result": function_result(response)?,
                 }));
             }
             (None, Some(value)) => texts.push(text(value)),

@@ -116,21 +116,9 @@ impl Tool for AgyTool {
                 session: Some(Arc::from(session)),
             };
             let output = scope
-                .scope(async {
-                    match self
-                        .engine
-                        .run_with_output(&environment, self.name, &args)
-                        .await
-                    {
-                        Ok((text, full)) => {
-                            let mut output = ToolOutput::text(text);
-                            output.event_text = full;
-                            output
-                        }
-                        Err(error) => ToolOutput::error(error),
-                    }
-                })
-                .await;
+                .scope(self.engine.run_with_content(&environment, self.name, &args))
+                .await
+                .unwrap_or_else(ToolOutput::error);
             Ok(output)
         })
     }
