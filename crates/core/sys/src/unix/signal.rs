@@ -107,6 +107,24 @@ pub fn listen(signal: libc::c_int) -> io::Result<()> {
         )));
     }
     wakeups()?;
+    if signal == SIGCHLD {
+        static CHILD: OnceLock<io::Result<signal_hook_registry::SigId>> = OnceLock::new();
+        CHILD
+            .get_or_init(|| {
+                // SAFETY: share the host's registry; handle uses only atomics and a nonblocking write.
+                unsafe {
+                    signal_hook_registry::register(SIGCHLD, move || {
+                        if INSTALLED[index].load(Ordering::SeqCst) {
+                            handle(SIGCHLD);
+                        }
+                    })
+                }
+            })
+            .as_ref()
+            .map_err(|error| io::Error::new(error.kind(), error.to_string()))?;
+        INSTALLED[index].store(true, Ordering::SeqCst);
+        return Ok(());
+    }
     if INSTALLED[index].swap(true, Ordering::SeqCst) {
         return Ok(());
     }
@@ -130,6 +148,9 @@ pub fn listen(signal: libc::c_int) -> io::Result<()> {
 
 pub fn unlisten(signal: libc::c_int) -> io::Result<bool> {
     let index = index(signal)?;
+    if signal == SIGCHLD {
+        return Ok(INSTALLED[index].swap(false, Ordering::SeqCst));
+    }
     let Some(original) = ORIGINAL[index].get() else {
         return Ok(false);
     };
