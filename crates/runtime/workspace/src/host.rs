@@ -168,6 +168,15 @@ impl ShellExecutor for Workspace {
         command: ExecCommand,
         workspace: &'a Path,
     ) -> ProcessFuture<'a, ExecCommandResult> {
+        self.execute_with_timeout(command, workspace, None)
+    }
+
+    fn execute_with_timeout<'a>(
+        &'a self,
+        command: ExecCommand,
+        workspace: &'a Path,
+        timeout: Option<Duration>,
+    ) -> ProcessFuture<'a, ExecCommandResult> {
         Box::pin(async move {
             let started = nanocode_platform::now();
             let cwd = command.workdir.as_deref().map_or_else(
@@ -188,7 +197,7 @@ impl ShellExecutor for Workspace {
                         .filter(|_| !sim::mutated(Mutation::ShellEnvironmentDropped)),
                 ),
                 stdin: None,
-                timeout: command.timeout,
+                timeout,
             });
             let finished = match run.await {
                 Ok(finished) => finished,

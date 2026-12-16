@@ -76,6 +76,7 @@ fn identity(directory: &Path) -> Option<(u64, u64)> {
 
 struct Idle {
     child: Child,
+    sentinel: io::PipeReader,
     stdin: ChildStdin,
     stdout: ChildStdout,
     stderr: ChildStderr,
@@ -107,6 +108,7 @@ impl Idle {
     async fn start(self, input: &[u8]) -> io::Result<process::SpawnedProcess> {
         let Self {
             mut child,
+            sentinel,
             stdin,
             stdout,
             stderr,
@@ -124,8 +126,9 @@ impl Idle {
                     .map(|status| status.map(process::Completion::piped))
             },
             pid,
+            sentinel,
             true,
-        );
+        )?;
         if !ready {
             let mut marker = [0_u8; 1];
             stdout.read_exact(&mut marker).await?;
@@ -219,7 +222,9 @@ impl Lane {
 
     fn launch(&self) -> io::Result<Idle> {
         let workdir = identity(&self.workdir).ok_or_else(|| io::Error::other("workdir is gone"))?;
-        let mut child = Command::new(&self.shell)
+        let mut command = Command::new(&self.shell);
+        let sentinel = nanocode_sys::unix::child_sentinel(&mut command)?;
+        let mut child = command
             .args(&self.args)
             .current_dir(&self.workdir)
             .env_clear()
@@ -229,6 +234,7 @@ impl Lane {
             .stderr(Stdio::piped())
             .process_group(0)
             .spawn()?;
+        drop(command);
         let (Some(stdin), Some(stdout), Some(stderr)) =
             (child.stdin.take(), child.stdout.take(), child.stderr.take())
         else {
@@ -238,6 +244,7 @@ impl Lane {
         };
         let idle = Idle {
             child,
+            sentinel,
             stdin,
             stdout,
             stderr,

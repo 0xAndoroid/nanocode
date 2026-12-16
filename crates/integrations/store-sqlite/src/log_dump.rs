@@ -1,7 +1,7 @@
 use std::{
     collections::BTreeMap,
     fs,
-    io::{self, Write},
+    io::{self, Read, Write},
     path::{Path, PathBuf},
     sync::Arc,
     time::SystemTime,
@@ -13,7 +13,7 @@ use nanocode_gatelog::{
     Block, ChunkKey, ChunkRow, ChunkSink, Content, Decoded, Entry, GateStore, Hash, Head,
     InputClass, Kind, LiveSink, Outcome, Session, SqlGates, Status, ValueKind, chunk_body, decode,
 };
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::{Connection, ErrorCode, OpenFlags};
 use serde_json::{Value, json};
 
 #[derive(Clone, Debug)]
@@ -37,12 +37,33 @@ impl Drop for TempDir {
     }
 }
 
-fn revision(path: &Path) -> io::Result<Option<(SystemTime, u64)>> {
+#[derive(PartialEq)]
+struct Revision {
+    modified: SystemTime,
+    size: u64,
+    #[cfg(unix)]
+    identity: (u64, u64, i64, i64),
+}
+
+fn revision(path: &Path) -> io::Result<Option<Revision>> {
+    #[cfg(unix)]
+    use std::os::unix::fs::MetadataExt;
     match fs::metadata(path) {
-        Ok(meta) => Ok(Some((meta.modified()?, meta.len()))),
+        Ok(meta) => Ok(Some(Revision {
+            modified: meta.modified()?,
+            size: meta.len(),
+            #[cfg(unix)]
+            identity: (meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec()),
+        })),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error),
     }
+}
+
+fn wal_header(db: &Path) -> io::Result<bool> {
+    let mut header = [0; 20];
+    fs::File::open(db)?.read_exact(&mut header)?;
+    Ok(header[18..20] == [2, 2])
 }
 
 fn snapshot(db: &Path) -> io::Result<Option<TempDir>> {
@@ -53,56 +74,51 @@ fn snapshot(db: &Path) -> io::Result<Option<TempDir>> {
     };
     let wal = sidecar("-wal");
     let shm = sidecar("-shm");
-    let started = nanocode_platform::now();
-    loop {
-        let before = revision(db)?;
-        let frames = revision(&wal)?;
-        if frames.is_some() && shm.try_exists()? {
+    let before = revision(db)?;
+    let frames = revision(&wal)?;
+    let index = revision(&shm)?;
+    if (frames.is_some() && index.is_some()) || !wal_header(db)? {
+        return Ok(None);
+    }
+    let path = std::env::temp_dir().join(format!("nanocode-dump-{}", nanocode_platform::uuid_v4()));
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(&path)?;
+    let temp = TempDir(path);
+    let copy = temp.0.join(crate::GATES);
+    fs::copy(db, &copy)?;
+    if frames.is_some()
+        && let Err(error) = fs::copy(&wal, temp.0.join(format!("{}-wal", crate::GATES)))
+    {
+        if error.kind() == io::ErrorKind::NotFound {
             return Ok(None);
         }
-        let path =
-            std::env::temp_dir().join(format!("nanocode-dump-{}", nanocode_platform::uuid_v4()));
-        let mut builder = fs::DirBuilder::new();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::DirBuilderExt;
-            builder.mode(0o700);
-        }
-        builder.create(&path)?;
-        let temp = TempDir(path);
-        fs::copy(db, temp.0.join(crate::GATES))?;
-        if frames.is_some()
-            && let Err(error) = fs::copy(&wal, temp.0.join(format!("{}-wal", crate::GATES)))
-            && error.kind() != io::ErrorKind::NotFound
-        {
-            return Err(error);
-        }
-        if before == revision(db)? && frames == revision(&wal)? {
-            return Ok(Some(temp));
-        }
-        if started.elapsed() >= DEFAULT_BUSY {
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "gate log changed during snapshot",
-            ));
-        }
+        return Err(error);
     }
+    if before != revision(db)?
+        || frames != revision(&wal)?
+        || index != revision(&shm)?
+        || !wal_header(&copy)?
+    {
+        return Ok(None);
+    }
+    Ok(Some(temp))
 }
 
-fn live_reader(db: &Path) -> rusqlite::Result<Connection> {
-    let mut uri = String::from("file:");
-    for &byte in db.as_os_str().as_encoded_bytes() {
-        if byte.is_ascii() && !matches!(byte, b'%' | b'?' | b'#') {
-            uri.push(char::from(byte));
-        } else {
-            uri.push_str(&format!("%{byte:02X}"));
-        }
+fn begin_read(connection: Connection) -> rusqlite::Result<Connection> {
+    connection.busy_timeout(DEFAULT_BUSY)?;
+    connection.execute_batch("BEGIN; SELECT 1 FROM main.sqlite_schema LIMIT 1")?;
+    if !connection.column_exists(None, c"mws_gate", c"root")? {
+        connection.execute_batch(
+            "CREATE TEMP VIEW mws_gate AS SELECT id, body, chunks, NULL AS root FROM main.mws_gate",
+        )?;
     }
-    uri.push_str("?readonly_shm=1");
-    Connection::open_with_flags(
-        uri,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI,
-    )
+    connection.execute_batch("PRAGMA query_only = ON")?;
+    Ok(connection)
 }
 
 fn open_reader(db: &Path) -> Result<(Sqlite, Option<TempDir>), StoreError> {
@@ -113,31 +129,28 @@ fn open_reader(db: &Path) -> Result<(Sqlite, Option<TempDir>), StoreError> {
         )));
     }
     let db = fs::canonicalize(db).map_err(crate::io)?;
-    let snapshot = snapshot(&db).map_err(crate::io)?;
-    let (path, connection) = if let Some(temp) = &snapshot {
-        let path = temp.0.join(crate::GATES);
-        let connection = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY)
-            .map_err(backend)?;
-        (path, connection)
-    } else {
-        let connection = live_reader(&db).map_err(backend)?;
-        (db, connection)
+    let started = nanocode_platform::now();
+    let (connection, snapshot) = loop {
+        let wal = wal_header(&db).map_err(crate::io)?;
+        match nanocode_sqlite_vfs::reader(&db).and_then(begin_read) {
+            Ok(connection) => break (connection, None),
+            Err(error)
+                if matches!(
+                    error.sqlite_error_code(),
+                    Some(ErrorCode::CannotOpen | ErrorCode::ReadOnly)
+                ) && started.elapsed() < DEFAULT_BUSY
+                    && (wal || wal_header(&db).map_err(crate::io)?) => {}
+            Err(error) => return Err(backend(error)),
+        }
+        if let Some(temp) = snapshot(&db).map_err(crate::io)? {
+            let path = temp.0.join(crate::GATES);
+            let connection = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+                .and_then(begin_read)
+                .map_err(backend)?;
+            break (connection, Some(temp));
+        }
     };
-    connection.busy_timeout(DEFAULT_BUSY).map_err(backend)?;
-    if !connection
-        .column_exists(None, c"mws_gate", c"root")
-        .map_err(backend)?
-    {
-        connection
-            .execute_batch(
-                "CREATE TEMP VIEW mws_gate AS SELECT id, body, chunks, NULL AS root FROM main.mws_gate",
-            )
-            .map_err(backend)?;
-    }
-    connection
-        .execute_batch("PRAGMA query_only = ON")
-        .map_err(backend)?;
-    let host = Sqlite::worker(&path, connection, Synchronous::Normal, Level::Normal)?;
+    let host = Sqlite::worker(&db, connection, Synchronous::Normal, Level::Normal)?;
     Ok((host, snapshot))
 }
 

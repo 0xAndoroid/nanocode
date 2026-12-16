@@ -386,6 +386,7 @@ pub struct ShellSessions {
     terminations: AtomicU64,
     uses: AtomicU64,
     sessions: Arc<Sessions>,
+    descendants: Atom<Vec<Arc<process::Workload>>>,
     next_session_id: AtomicI64,
     #[cfg(unix)]
     login_shell: std::sync::OnceLock<Option<PathBuf>>,
@@ -411,6 +412,7 @@ impl ShellSessions {
             terminations: AtomicU64::new(0),
             uses: AtomicU64::new(0),
             sessions: Arc::new(Sessions::new()),
+            descendants: Atom::default(),
             next_session_id: AtomicI64::new(1),
             #[cfg(unix)]
             login_shell: std::sync::OnceLock::new(),
@@ -489,6 +491,15 @@ impl ShellSessions {
         workspace: &'call Path,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ExecCommandResult> + Send + 'call>>
     {
+        self.launch(command, workspace, None)
+    }
+
+    fn launch<'call>(
+        &'call self,
+        command: ExecCommand,
+        workspace: &'call Path,
+        limit: Option<Duration>,
+    ) -> nanocode_process_contracts::ProcessFuture<'call, ExecCommandResult> {
         Box::pin(async move {
             let _ends = CallEnds(self);
             let started_at = Instant::now();
@@ -612,10 +623,8 @@ impl ShellSessions {
                 Err(error) => return create_process_failed(started_at, &error),
             };
             let env_limit = nanocode_home::bash_timeout_ms().map(Duration::from_millis);
-            if let Some(limit) = command.timeout.into_iter().chain(env_limit).min() {
-                spawned.child.enforce_timeout(limit);
-            }
             let launch = Launch {
+                timeout: limit.into_iter().chain(env_limit).min(),
                 command: command.script.clone(),
                 workdir,
                 started_at: SystemTime::now(),
@@ -668,8 +677,8 @@ impl ShellSessions {
                 });
             }
             if self.terminations.load(Ordering::SeqCst) != terminations {
-                self.forget(session_id);
-                session.process_group.terminate_and_disarm();
+                self.sessions.remove(session_id);
+                session.terminate().await;
             }
 
             let result = initial
@@ -813,6 +822,9 @@ impl ShellSessions {
             for session in self.sessions.take() {
                 session.terminate().await;
             }
+            for workload in self.descendants.set(Vec::new()).iter() {
+                workload.stop().await;
+            }
         })
     }
 
@@ -840,11 +852,20 @@ impl ShellSessions {
     }
 
     fn forget(&self, session_id: i64) {
+        if let Some(session) = self.sessions.get(session_id)
+            && session.workload.has_descendants()
+        {
+            self.descendants.update(|workloads| {
+                workloads.retain(|workload| workload.has_descendants());
+                workloads.push(Arc::clone(&session.workload));
+            });
+        }
         self.sessions.remove(session_id);
     }
 }
 
 struct Launch {
+    timeout: Option<Duration>,
     command: String,
     workdir: PathBuf,
     started_at: SystemTime,
@@ -852,6 +873,7 @@ struct Launch {
 }
 
 struct Session {
+    workload: Arc<process::Workload>,
     id: i64,
     tty: bool,
     process_group: process::SharedProcessGroup,
@@ -927,13 +949,14 @@ struct SessionState {
 impl Session {
     fn new(
         id: i64,
-        spawned: process::SpawnedProcess,
+        mut spawned: process::SpawnedProcess,
         secrets: nanocode_process_contracts::Redactor,
         launch: Launch,
         exits: &Arc<Notify>,
         output_limit: usize,
         output_token_budget: Option<usize>,
     ) -> std::io::Result<Arc<Self>> {
+        let workload = Arc::new(process::Workload::new(&mut spawned.child, launch.timeout));
         let tty = matches!(spawned.stdin.as_ref(), Some(process::ProcessStdin::Pty(_)));
         let output_bound = match secrets.forms().next() {
             Some(_) => usize::MAX,
@@ -1005,6 +1028,7 @@ impl Session {
             secrets,
         })?;
         Ok(Arc::new(Self {
+            workload,
             id,
             tty,
             process_group,
@@ -1037,6 +1061,7 @@ impl Session {
                 );
                 false
             });
+        self.workload.stop().await;
         let killed = self.owner.run(|state| Box::pin(state.close())).await;
         signaled && killed.unwrap_or(false)
     }
@@ -1645,6 +1670,14 @@ impl ShellExecutor for ShellSessions {
         workspace: &'a Path,
     ) -> nanocode_process_contracts::ProcessFuture<'a, ExecCommandResult> {
         Self::execute(self, command, workspace)
+    }
+    fn execute_with_timeout<'a>(
+        &'a self,
+        command: ExecCommand,
+        workspace: &'a Path,
+        timeout: Option<Duration>,
+    ) -> nanocode_process_contracts::ProcessFuture<'a, ExecCommandResult> {
+        self.launch(command, workspace, timeout)
     }
     fn write_stdin(
         &self,
