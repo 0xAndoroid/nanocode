@@ -35,6 +35,10 @@ def responses(code=None, *, text="done", tool="python", call_id="py1", usage=Non
     item = (dict(type="function_call", name=tool, call_id=call_id,
                  arguments=json.dumps(arguments)) if arguments else
             dict(type="message", role="assistant", content=[dict(type="output_text", text=text)]))
+    return response_item(item, usage)
+
+
+def response_item(item, usage=None):
     return sse(dict(type="response.output_item.done", item=item),
                dict(type="response.completed", response=dict(id="r", status="completed", output=[item], usage=usage)))
 
@@ -742,6 +746,19 @@ class Session(RpcCase):
                     self.terminal()
                     self.assertEqual(self.body["model"], model)
                     self.assert_codex_tool_exposure()
+
+    def test_codex_multiline_tool_arguments_stay_on_one_rpc_line(self):
+        args = dict(code="value = 6\nprint(value * 7)", description="Compute a product")
+        item = dict(type="function_call", name="python", call_id="py1",
+                    arguments=json.dumps(args, separators=("\n,\r\n", ":")))
+        with self.rpc(**self.all_providers()["codex"]):
+            self.open("codex")
+            self.start()
+            self.reply(self.request(), response_item(item))
+            self.reply(self.request(), responses())
+            self.terminal()
+            self.assertIn("42", self.tool_result("python", args))
+            self.call("session.close", retire_pyrepl=True)
 
     def test_codex_image_generation_from_python(self):
         with self.rpc(**self.all_providers()["codex"]):
