@@ -246,7 +246,51 @@ impl RuntimeBackend for ClaudeHarness {
             }
             builder = builder.headless(headless).codesign(codesign);
             #[cfg(not(target_family = "wasm"))]
-            let mut builder = builder.web_tools(direct);
+            let mut builder = match services.runner_routing().and_then(|pool| {
+                let executors = pool.code_mode_executors()?;
+                Some((executors.default_executor()?, executors.clone()))
+            }) {
+                Some((name, executors)) => {
+                    let advertised = executors.get(&name).and_then(|hand| hand.describe());
+                    if let Some((directory, _)) = executors.required_workspace() {
+                        let facts = advertised
+                            .as_ref()
+                            .and_then(|hand| hand.environment.clone());
+                        builder = builder.hand_environment(move |_| {
+                            Some(crate::ClaudeEnvironment::of_hand(
+                                directory.clone(),
+                                facts.clone(),
+                            ))
+                        });
+                    }
+                    for tool in ["WebFetch", "WebSearch"] {
+                        if advertised
+                            .as_ref()
+                            .is_some_and(|hand| hand.tools.iter().any(|t| t == tool))
+                            && let Some(definition) = crate::upstream::tool_definition(tool)
+                        {
+                            let name = name.clone();
+                            let executors = executors.clone();
+                            builder = builder.tool_with_context(
+                                definition.clone(),
+                                move |input, invocation| {
+                                    let name = name.clone();
+                                    let executors = executors.clone();
+                                    async move {
+                                        let context =
+                                            crate::claude_tools::tool_context(&invocation);
+                                        crate::claude_tools::tool_reply(
+                                            executors.call_on(&name, tool, input, context).await,
+                                        )
+                                    }
+                                },
+                            );
+                        }
+                    }
+                    builder
+                }
+                None => builder.web_tools(direct),
+            };
             if direct {
                 builder = builder.upstream_context();
             }

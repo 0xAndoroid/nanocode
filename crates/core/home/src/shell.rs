@@ -13,6 +13,9 @@ pub fn choose(shell: Shell) -> Result<(), Shell> {
 }
 
 pub fn chosen() -> Option<Shell> {
+    if let Some(scope) = crate::SessionScope::current() {
+        return scope.shell().map(|program| Shell::psh(program, Vec::new()));
+    }
     CHOSEN.get().cloned()
 }
 
@@ -92,6 +95,9 @@ pub const fn requested(_: &str, _: Option<&std::ffi::OsStr>) -> Option<Shell> {
 
 #[cfg(unix)]
 fn user_shell_path() -> Option<PathBuf> {
+    if let Some(scope) = crate::SessionScope::current() {
+        return scope.shell();
+    }
     static SHELL: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
     SHELL
         .get_or_init(|| {
@@ -111,6 +117,9 @@ pub fn login_shell() -> Option<PathBuf> {
             .is_some_and(|name| matches!(name, "zsh" | "bash" | "sh"))
             && path.is_file()
     };
+    if let Some(scope) = crate::SessionScope::current() {
+        return scope.shell().filter(|path| runs_profiles(path));
+    }
     let fallbacks: &[&str] = if cfg!(target_os = "macos") {
         &["/bin/zsh", "/bin/bash", "/bin/sh"]
     } else {

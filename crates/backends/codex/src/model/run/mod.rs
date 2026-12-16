@@ -889,7 +889,11 @@ pub(crate) fn prepare_resumed_checkpoint(
         checkpoint.preserve_inherited_delta = false;
     }
 
-    let refresh = nanocode_home::session_settings().overrides_prefix();
+    let replaced = tools.replacement_workspace().is_some();
+    if replaced && let ContextBaseline::Known(snapshot) = &mut checkpoint.context_baseline {
+        snapshot.environment = None;
+    }
+    let refresh = replaced || nanocode_home::session_settings().overrides_prefix();
     if refresh || !config.store_responses {
         checkpoint.conversation.reset_for_full_request();
         checkpoint.preserve_inherited_delta = false;
@@ -903,9 +907,13 @@ pub(crate) fn prepare_resumed_checkpoint(
                 .is_some()
             && checkpoint.conversation.managed.delta_start()
                 < checkpoint.conversation.managed.history().len();
-    checkpoint.global_instructions = context_source
-        .global_instructions()
-        .or(checkpoint.global_instructions);
+    checkpoint.global_instructions = context_source.global_instructions().or({
+        if replaced {
+            None
+        } else {
+            checkpoint.global_instructions
+        }
+    });
     let runtime = tool_runtime(
         context_source
             .working_directory()

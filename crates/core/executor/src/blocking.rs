@@ -13,6 +13,7 @@ use std::{
 use nanocode_sys::{AtomicBox, AtomicWaker, SwapOption};
 
 use crate::{
+    TaskContext,
     queue::Shared,
     runtime::Handle,
     sim::{self, Mutation},
@@ -264,11 +265,15 @@ impl<T: Send + 'static> Abortable for Blocking<T> {
 
 struct Run<T: Send + 'static, F> {
     task: Arc<Blocking<T>>,
+    context: TaskContext,
     work: Option<F>,
 }
 
 impl<T: Send + 'static, F> Drop for Run<T, F> {
     fn drop(&mut self) {
+        if let Some(work) = self.work.take() {
+            self.context.enter(|| drop(work));
+        }
         if !self.task.finished.load(Ordering::Acquire) {
             self.task.complete(Err(JoinError::cancelled(self.task.id)));
         }
@@ -281,14 +286,14 @@ where
     F: FnOnce() -> T + Send + 'static,
 {
     fn run(mut self: Box<Self>) {
-        let Some(work) = self.work.take() else {
-            return;
-        };
         if self.task.aborted.load(Ordering::Acquire) {
             return;
         }
+        let Some(work) = self.work.take() else {
+            return;
+        };
         let _current = Current::enter(Some(self.task.id));
-        let output = catch_unwind(AssertUnwindSafe(work))
+        let output = catch_unwind(AssertUnwindSafe(|| self.context.enter(work)))
             .map_err(|payload| JoinError::panic(self.task.id, payload));
         self.task.complete(output);
     }
@@ -334,6 +339,7 @@ where
     });
     let run = Run {
         task: task.clone(),
+        context: TaskContext::current(),
         work: Some(work),
     };
     pool.spawn(handle, Box::new(run));

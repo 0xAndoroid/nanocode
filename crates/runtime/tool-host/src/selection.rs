@@ -474,6 +474,15 @@ impl Tools {
     }
 
     #[must_use]
+    pub fn replacement_workspace(&self) -> Option<(String, Option<String>)> {
+        #[cfg(not(target_family = "wasm"))]
+        if let Some(pool) = &self.runner_pool {
+            return pool.code_mode_executors()?.required_workspace();
+        }
+        None
+    }
+
+    #[must_use]
     pub fn hand_working_directory(&self, session_id: &str) -> Option<String> {
         self.embedded()?.working_directory(session_id)
     }
@@ -915,6 +924,10 @@ impl Tool for Described {
         self.inner
             .definition()
             .with_description(Arc::clone(&self.description))
+    }
+
+    fn brain_owned(&self) -> bool {
+        self.inner.brain_owned()
     }
 
     fn supports_parallel_tool_calls(&self) -> bool {

@@ -2013,10 +2013,12 @@ impl Inner {
             let (live_specs, tool_routes) =
                 collect_tool_specs(&self.config.runtime, &self.config.session_id)?;
             let today = utc_date_ymd(nanocode_platform::unix_millis());
+            let refresh = nanocode_process_contracts::session_settings().overrides_prefix();
+            #[cfg(not(target_family = "wasm"))]
+            let refresh = refresh || self.config.runtime.has_replacement();
             let (system_prompt, specs, pinned_cache_key) = if crate::sim::mutated(
                 crate::sim::Mutation::ResumeRebuildsPrefix,
-            )
-                || nanocode_process_contracts::session_settings().overrides_prefix()
+            ) || refresh
             {
                 (self.system_prompt(&live_specs), live_specs, None)
             } else if let Some(pinned) = (*self.pinned_template.get()).clone() {
