@@ -1,9 +1,12 @@
-use std::{fmt, sync::Arc};
+use std::{
+    fmt,
+    sync::{Arc, Weak},
+};
 
 use nanocode_digest::Sha256;
 use nanocode_http::types::header::{AUTHORIZATION, HeaderMap, HeaderValue};
 use nanocode_platform::UNIX_EPOCH;
-use nanocode_sync::SingleFlight;
+use nanocode_sync::{Atom, FutureExt as _, SingleFlight, future::Shared, oneshot};
 use nanocode_sys::base64::URL_SAFE_NO_PAD;
 use nanocode_url::Url;
 use serde::{Deserialize, Serialize};
@@ -228,12 +231,15 @@ pub enum ClaudeSubscriptionStatus {
 pub struct ClaudeSubscription {
     inner: Arc<Inner>,
 }
+type Renewal = Shared<oneshot::Receiver<Result<()>>>;
+
 struct Inner {
     host: Arc<dyn ClaudeSubscriptionHost>,
     key: String,
     config: ClaudeSubscriptionConfig,
     binding: String,
     resolving: SingleFlight<Result<HeaderMap>>,
+    refreshing: Atom<Weak<Renewal>>,
 }
 redacted_debug!(ClaudeSubscription);
 
@@ -352,6 +358,7 @@ impl ClaudeSubscription {
                 config,
                 binding,
                 resolving: SingleFlight::default(),
+                refreshing: Atom::default(),
             }),
         })
     }
@@ -827,6 +834,37 @@ impl ClaudeSubscription {
         token: Token,
         prior: Option<Identity>,
     ) -> Result<()> {
+        let (send, receive) = oneshot::channel();
+        let result = receive.shared();
+        let renewal = Arc::new(result.clone());
+        if let Err(active) = self.inner.refreshing.modify(|pending| {
+            if let Some(active) = pending.upgrade() {
+                return Err((*active).clone());
+            }
+            *pending = Arc::downgrade(&renewal);
+            Ok(())
+        }) {
+            return active.await.map_err(|_| ClaudeSubscriptionError::Host)?;
+        }
+        let subscription = self.clone();
+        let refresh = async move {
+            let outcome = subscription.renew(revision, token, prior).await;
+            drop(renewal);
+            let _ = send.send(outcome);
+        };
+        #[cfg(not(target_family = "wasm"))]
+        match nanocode_platform::Handle::try_current() {
+            Ok(runtime) => runtime.spawn(refresh),
+            Err(_) => drop(nanocode_platform::spawn_blocking(move || {
+                nanocode_platform::block_on(refresh)
+            })),
+        }
+        #[cfg(target_family = "wasm")]
+        nanocode_platform::spawn(refresh);
+        result.await.map_err(|_| ClaudeSubscriptionError::Host)?
+    }
+
+    async fn renew(&self, revision: u64, token: Token, prior: Option<Identity>) -> Result<()> {
         if token
             .refresh_expires_at
             .is_some_and(|expiry| now() >= expiry)
@@ -857,6 +895,22 @@ impl ClaudeSubscription {
         self.exchange(claim, body, Some(token), prior).await
     }
 
+    async fn load_for_use(&self) -> Result<(u64, State)> {
+        let refreshing = &self.inner.refreshing;
+        for _ in 0..RETRIES {
+            let before = refreshing.read(Weak::clone);
+            let active = before.upgrade().as_deref().cloned();
+            if let Some(active) = active {
+                active.await.map_err(|_| ClaudeSubscriptionError::Host)??;
+            }
+            let loaded = self.load().await;
+            if refreshing.read(|after| before.ptr_eq(after)) {
+                return loaded;
+            }
+        }
+        Err(ClaudeSubscriptionError::Conflict)
+    }
+
     async fn resolve_headers(&self) -> Result<HeaderMap> {
         let subscription = self.clone();
         self.inner
@@ -872,7 +926,7 @@ impl ClaudeSubscription {
 
     #[cfg(not(target_family = "wasm"))]
     pub(crate) async fn ready_headers(&self) -> Option<Result<HeaderMap>> {
-        match self.load().await {
+        match self.load_for_use().await {
             Ok((_, State::Ready { .. })) => Some(self.resolve_headers().await),
             _ => None,
         }
@@ -883,7 +937,7 @@ impl ClaudeSubscription {
         resolution: &mut TokenResolution,
     ) -> Result<(String, u64)> {
         for _ in 0..RETRIES {
-            let (revision, state) = self.load().await?;
+            let (revision, state) = self.load_for_use().await?;
             match state {
                 State::Ready { token, identity } => {
                     let remaining = token.expires_at.saturating_sub(now());
@@ -1170,3 +1224,6 @@ fn explicit_default_login_uses_the_primary_subscription_key() {
     );
     nanocode_home::set_nanocode_home_override(None);
 }
+
+#[cfg(all(test, not(target_family = "wasm")))]
+mod tests;

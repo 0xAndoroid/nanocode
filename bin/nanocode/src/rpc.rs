@@ -112,6 +112,7 @@ enum SteerTrack {
 }
 
 struct ActiveTurn {
+    turn_id: String,
     control: TurnControl,
     steer_tx: mpsc::UnboundedSender<SteerTrack>,
     done_rx: oneshot::Receiver<()>,
@@ -336,6 +337,7 @@ async fn run_loop(
     mut telemetry: Option<nanocode_observability::ObservabilityBuilder>,
 ) -> Result<()> {
     let mut session: Option<OpenSession> = None;
+    let mut first_turn_id = None;
     let mut guard = None;
     let mut start_telemetry = |home: &std::path::Path| {
         if let Some(builder) = telemetry.take() {
@@ -383,6 +385,26 @@ async fn run_loop(
         {
             open.active_turn = None;
         }
+
+        let control_target = |idle_error: &str| {
+            let Some(open) = session.as_ref() else {
+                outbound.err(&request.id, "no session is open");
+                return None;
+            };
+            let Some(active) = open.active_turn.as_ref() else {
+                outbound.err(&request.id, idle_error);
+                return None;
+            };
+            let target = match request.params.get("turn_id") {
+                Some(id) => id.as_str(),
+                None => first_turn_id.as_deref(),
+            };
+            if target != Some(active.turn_id.as_str()) {
+                outbound.err(&request.id, "turn_id must match the active turn");
+                return None;
+            }
+            Some(active)
+        };
 
         match request.method.as_str() {
             "session.open" => {
@@ -457,8 +479,10 @@ async fn run_loop(
                 };
                 match handle_turn_start(open, &request.id, params, outbound.clone()).await {
                     Ok(active) => {
+                        first_turn_id.get_or_insert_with(|| active.turn_id.clone());
+                        let result = json!({ "accepted": true, "turn_id": active.turn_id });
                         open.active_turn = Some(active);
-                        outbound.ok(&request.id, json!({ "accepted": true }));
+                        outbound.ok(&request.id, result);
                     }
                     Err(error) => {
                         outbound.err(&request.id, error.to_string());
@@ -466,12 +490,7 @@ async fn run_loop(
                 }
             }
             "turn.steer" => {
-                let Some(open) = session.as_mut() else {
-                    outbound.err(&request.id, "no session is open");
-                    continue;
-                };
-                let Some(active) = open.active_turn.as_ref() else {
-                    outbound.err(&request.id, "no active turn to steer");
+                let Some(active) = control_target("no active turn to steer") else {
                     continue;
                 };
                 let params: TurnSteerParams = match serde_json::from_value(request.params) {
@@ -506,12 +525,7 @@ async fn run_loop(
                 }
             }
             "turn.cancel" => {
-                let Some(open) = session.as_mut() else {
-                    outbound.err(&request.id, "no session is open");
-                    continue;
-                };
-                let Some(active) = open.active_turn.as_ref() else {
-                    outbound.err(&request.id, "no active turn to cancel");
+                let Some(active) = control_target("no active turn to cancel") else {
                     continue;
                 };
                 let params: TurnCancelParams = match serde_json::from_value(request.params) {
@@ -968,6 +982,7 @@ async fn handle_turn_start(
     });
 
     Ok(ActiveTurn {
+        turn_id: nanocode_platform::uuid_v4().to_string(),
         control,
         steer_tx,
         done_rx,

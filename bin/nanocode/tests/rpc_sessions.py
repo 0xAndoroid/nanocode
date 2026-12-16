@@ -126,8 +126,10 @@ class RpcCase(unittest.TestCase):
         return self.call("session.open", cwd=str(self.home), harness=harness,
                          model=MODELS[harness], **params)["session_id"]
 
-    def start(self, prompt="first"):
-        self.assertTrue(self.call("turn.start", prompt=prompt)["accepted"])
+    def start(self, prompt="first", **params):
+        result = self.call("turn.start", prompt=prompt, **params)
+        self.assertTrue(result["accepted"])
+        return result["turn_id"]
 
     def terminal(self, kind="run.completed"):
         event = self.read_until(lambda e: e.get("type") in ("run.failed", "run.completed"))
@@ -1418,13 +1420,13 @@ class Session(RpcCase):
                 answer = message("done") if harness == "claude" else responses()
                 with self.rpc(**env):
                     session = self.open(harness)
-                    self.start()
+                    original = self.start()
                     turn = self.request_id
                     held = self.request()
                     with self.fail_writes():
                         self.reply(held, answer)
                         self.terminal("run.failed")
-                    self.call("turn.start", prompt="first", rpc_id=turn)
+                    self.assertNotEqual(self.start(rpc_id=turn), original)
                     self.reply(self.request(), answer)
                     history = self.body["messages" if harness == "claude" else "input"]
                     self.assertFalse(any(item.get("role") == "assistant" for item in history))
@@ -1533,9 +1535,9 @@ class Session(RpcCase):
             self.start("kept input")
             self.reply(self.request(), responses())
             self.terminal()
-            self.start("cancelled input")
+            turn = self.start("cancelled input")
             held = self.request()
-            self.call("turn.cancel", mode="immediate")
+            self.call("turn.cancel", mode="immediate", turn_id=turn)
             self.terminal("run.failed")
             held.close()
             first = self.call("session.fork")["session_id"]
@@ -1614,6 +1616,51 @@ class Session(RpcCase):
                 self.assertIn(reason, str(result))
                 self.terminal()
                 self.call("session.close", retire_pyrepl=True)
+
+    def test_turn_controls_target_one_start(self):
+        with self.rpc(**dict(self.providers())["codex"]):
+            self.open("codex")
+            previous = self.start(rpc_id="same", input_id="a")
+            self.reply(self.request(), responses())
+            self.terminal()
+            current = self.start("second", rpc_id="same", input_id="b")
+            held = self.request()
+            for target in (dict(turn_id=previous), {}, dict(turn_id=""), dict(turn_id=None)):
+                with self.subTest(target=target):
+                    for mode in ("immediate", "after_tools"):
+                        self.assertIn("turn_id", self.call("turn.cancel", False, mode=mode, **target))
+                    self.assertIn("turn_id", self.call("turn.steer", False, steer_id="late",
+                                                       text="stale instruction", **target))
+            self.reply(held, responses(tool="update_plan", call_id="one",
+                                       plan=[dict(step="work", status="in_progress")]))
+            followup = self.request()
+            self.assertNotIn("stale instruction", str(self.body["input"]))
+            self.assertTrue(self.call("turn.cancel", mode="after_tools", turn_id=current)["cancelled"])
+            self.reply(followup, responses(tool="update_plan", call_id="two",
+                                           plan=[dict(step="work", status="completed")]))
+            self.terminal()
+            self.assertEqual([e["payload"]["call_id"] for e in self.events
+                              if e.get("type") == "tool.result"], ["one", "two"])
+            self.assertFalse(any(e.get("type") == "steer.consumed" for e in self.events))
+            self.assertEqual(self.events[-1]["request_id"], "same")
+
+    def test_turn_control_after_resume(self):
+        with self.rpc(OPENAI_API_KEY="fixture"):
+            session = self.open()
+            previous = self.start()
+            self.reply(self.request(), responses())
+            self.terminal()
+            self.call("session.close")
+        with self.rpc(OPENAI_API_KEY="fixture"):
+            self.open(resume_session_id=session)
+            current = self.start("second")
+            held = self.request()
+            self.assertIn("turn_id", self.call("turn.cancel", False, mode="immediate", turn_id=previous))
+            self.call("turn.steer", turn_id=current, steer_id="new", text="current instruction")
+            self.reply(held, responses())
+            self.reply(self.request(), responses())
+            self.assertIn("current instruction", str(self.body["input"]))
+            self.terminal()
 
     def test_pi_cancelled_steer(self):
         with self.rpc(OPENAI_API_KEY="fixture"):
