@@ -110,6 +110,31 @@ mod native {
             context: OwnedToolContext,
             observer: &mut dyn CodeModeObserver,
         ) -> CodeModeExecution {
+            let mut completed_calls = Vec::new();
+            let run = self.run(raw_input, tools, context, observer, &mut completed_calls);
+            let Some(ms) = nanocode_home::bash_timeout_ms() else {
+                return run.await;
+            };
+            let limit = Duration::from_millis(ms);
+            nanocode_executor::timeout(limit, run)
+                .await
+                .unwrap_or_else(|_| {
+                    CodeModeExecution::failed(
+                        limit.as_secs_f64(),
+                        "Python execution timed out",
+                        completed_calls,
+                    )
+                })
+        }
+
+        async fn run(
+            &self,
+            raw_input: &str,
+            tools: Arc<dyn CodeModeToolset>,
+            context: OwnedToolContext,
+            observer: &mut dyn CodeModeObserver,
+            completed_calls: &mut Vec<NestedToolCall>,
+        ) -> CodeModeExecution {
             let (input, outer_timeout) = match PythonInput::parse_str(raw_input).and_then(|input| {
                 let timeout = input.watchdog()?;
                 Ok((input, timeout))
@@ -354,7 +379,6 @@ mod native {
                 settings.nested_call_limit.or(*self.nested_limit.get()),
                 settings.cell_guard.or(*self.guard.get()),
             );
-            let mut completed_calls: Vec<NestedToolCall> = Vec::new();
             let mut collected_images: Vec<ToolOutputContent> = Vec::new();
             let mut in_flight: FuturesUnordered<
                 nanocode_sync::future::BoxFuture<'static, InFlightOutcome>,
@@ -445,7 +469,7 @@ mod native {
                         cell: None,
                         output: ToolOutputBody::Text(format!("pyrepl wait failed: {error}")),
                         success: false,
-                        nested_calls: completed_calls,
+                        nested_calls: std::mem::take(completed_calls),
                         notifications: Vec::new(),
                         truncated: false,
                     };
@@ -486,7 +510,7 @@ mod native {
                 cell: None,
                 output,
                 success,
-                nested_calls: completed_calls,
+                nested_calls: std::mem::take(completed_calls),
                 notifications: Vec::new(),
                 truncated: false,
             }
@@ -654,9 +678,16 @@ mod native {
         env: &[(OsString, OsString)],
         exec_hook: Option<&Path>,
         restart: bool,
-        timeout: Option<f64>,
+        mut timeout: Option<f64>,
     ) -> Command {
         let mut cmd = Command::new(pyrepl_bin);
+        if let Some(ms) = nanocode_home::bash_timeout_ms() {
+            cmd.kill_on_drop(true);
+            let limit = Duration::from_millis(ms).as_secs_f64();
+            if timeout.is_none_or(|seconds| seconds == 0.0 || seconds > limit) {
+                timeout = Some(limit);
+            }
+        }
         if restart {
             cmd.arg("--restart");
         }

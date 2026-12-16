@@ -281,16 +281,11 @@ impl<E: BashExecutor> ClaudeBash<E> {
         } else {
             (DEFAULT_TIMEOUT_MS, MAX_TIMEOUT_MS)
         };
+        let limit = nanocode_home::bash_timeout_ms().map(|ms| ms.min(maximum));
+        let maximum = limit.unwrap_or(maximum);
         let requested = fields
             .get("timeout")
-            .map_or(Some(default), |value| {
-                value.as_u64().or_else(|| {
-                    value
-                        .as_f64()
-                        .filter(|number| number.is_finite() && *number >= 0.0)
-                        .map(|number| number.round().min(u64::MAX as f64) as u64)
-                })
-            })
+            .map_or(Some(limit.unwrap_or(default)), timeout_ms)
             .ok_or("invalid timeout")?;
         if requested == 0 {
             return Err("timeout must be at least 1 millisecond".into());
@@ -495,7 +490,10 @@ fn cap_head_tail(value: &str, max: usize) -> (Cow<'_, str>, bool) {
     }
     let marker_reserve = format!("\n...[truncated {} bytes]...\n", value.len()).len();
     if max <= marker_reserve + 8 {
-        return (Cow::Borrowed(&value[..value.floor_char_boundary(max)]), true);
+        return (
+            Cow::Borrowed(&value[..value.floor_char_boundary(max)]),
+            true,
+        );
     }
     let budget = max - marker_reserve;
     let head_budget = budget / 4;
@@ -503,7 +501,10 @@ fn cap_head_tail(value: &str, max: usize) -> (Cow<'_, str>, bool) {
     let head_end = value.floor_char_boundary(head_budget);
     let tail_start = value.ceil_char_boundary(value.len().saturating_sub(tail_budget));
     if head_end >= tail_start {
-        return (Cow::Borrowed(&value[..value.floor_char_boundary(max)]), true);
+        return (
+            Cow::Borrowed(&value[..value.floor_char_boundary(max)]),
+            true,
+        );
     }
     let omitted = tail_start - head_end;
     let mut out = String::with_capacity(head_end + (value.len() - tail_start) + marker_reserve);

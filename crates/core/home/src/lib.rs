@@ -44,6 +44,16 @@ pub const NANOCODE_HOME_ENV: &str = "NANOCODE_HOME";
 
 pub const CLAUDE_CONFIG_DIR_ENV: &str = "CLAUDE_CONFIG_DIR";
 
+#[must_use]
+pub fn bash_timeout_ms() -> Option<u64> {
+    std::env::var("PIKA_BASH_TIMEOUT_MS")
+        .ok()?
+        .trim()
+        .parse()
+        .ok()
+        .filter(|ms| *ms > 0)
+}
+
 #[cfg(not(target_family = "wasm"))]
 static NANOCODE_HOME_OVERRIDE: std::sync::LazyLock<nanocode_sync::Atom<Option<PathBuf>>> =
     std::sync::LazyLock::new(|| nanocode_sync::Atom::new(None));

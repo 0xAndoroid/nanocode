@@ -1865,7 +1865,21 @@ mod tests {
             direct_mode_tools.clone(),
         )];
 
-        for model in [Model::Sol62, Model::Astra62, Model::Astra63] {
+        let python = ToolDefinition::function(
+            "python",
+            "run python",
+            serde_json::json!({"type": "object", "properties": {"code": {"type": "string"}}}),
+        );
+        for model in [Model::Luna, Model::Sol62, Model::Astra62, Model::Astra63] {
+            assert!(!render_parallel_tool_calls(model, vec![python.clone()]));
+            assert!(!render_parallel_tool_calls(
+                model,
+                vec![ToolDefinition::namespace(
+                    DEFAULT_FUNCTION_NAMESPACE,
+                    "",
+                    vec![python.clone()],
+                )]
+            ));
             assert!(!render_parallel_tool_calls(model, code_mode_tools.clone()));
             assert!(!render_parallel_tool_calls(
                 model,
