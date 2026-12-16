@@ -731,11 +731,22 @@ pub mod Win32 {
     pub mod Security {
         #[derive(Clone, Copy, Default)]
         #[repr(C)]
+        pub struct ACL {
+            pub AclRevision: u8,
+            pub Sbz1: u8,
+            pub AclSize: u16,
+            pub AceCount: u16,
+            pub Sbz2: u16,
+        }
+        #[derive(Clone, Copy, Default)]
+        #[repr(C)]
         pub struct LUID_AND_ATTRIBUTES {
             pub Luid: super::Foundation::LUID,
             pub Attributes: TOKEN_PRIVILEGES_ATTRIBUTES,
         }
+        pub type OBJECT_SECURITY_INFORMATION = u32;
         pub type PSECURITY_DESCRIPTOR = *mut core::ffi::c_void;
+        pub type PSID = *mut core::ffi::c_void;
         #[derive(Clone, Copy)]
         #[repr(C)]
         pub struct SECURITY_ATTRIBUTES {
@@ -748,7 +759,20 @@ pub mod Win32 {
                 unsafe { core::mem::zeroed() }
             }
         }
+        #[derive(Clone, Copy)]
+        #[repr(C)]
+        pub struct SID_AND_ATTRIBUTES {
+            pub Sid: PSID,
+            pub Attributes: u32,
+        }
+        impl Default for SID_AND_ATTRIBUTES {
+            fn default() -> Self {
+                // SAFETY: all-zero bytes are a valid value: a null `PSID` and no attributes.
+                unsafe { core::mem::zeroed() }
+            }
+        }
         pub type TOKEN_ACCESS_MASK = u32;
+        pub type TOKEN_INFORMATION_CLASS = i32;
         #[derive(Clone, Copy)]
         #[repr(C)]
         pub struct TOKEN_PRIVILEGES {
@@ -761,6 +785,13 @@ pub mod Win32 {
             }
         }
         pub type TOKEN_PRIVILEGES_ATTRIBUTES = u32;
+        #[derive(Clone, Copy, Default)]
+        #[repr(C)]
+        pub struct TOKEN_USER {
+            pub User: SID_AND_ATTRIBUTES,
+        }
+        pub const DACL_SECURITY_INFORMATION: OBJECT_SECURITY_INFORMATION = 4u32;
+        pub const PROTECTED_DACL_SECURITY_INFORMATION: OBJECT_SECURITY_INFORMATION = 2147483648u32;
         pub const SE_CREATE_SYMBOLIC_LINK_NAME: crate::windows_sys::core::PCWSTR = {
             const INPUT: &[u8] = "SeCreateSymbolicLinkPrivilege".as_bytes();
             const OUTPUT_LEN: usize = crate::windows_sys::core::utf16_len(INPUT) + 1;
@@ -789,6 +820,8 @@ pub mod Win32 {
         };
         pub const SE_PRIVILEGE_ENABLED: TOKEN_PRIVILEGES_ATTRIBUTES = 2u32;
         pub const TOKEN_ADJUST_PRIVILEGES: TOKEN_ACCESS_MASK = 32u32;
+        pub const TOKEN_QUERY: TOKEN_ACCESS_MASK = 8u32;
+        pub const TokenUser: TOKEN_INFORMATION_CLASS = 1i32;
         #[link(name = "advapi32.dll", kind = "raw-dylib", modifiers = "+verbatim")]
         unsafe extern "system" {
             pub fn AdjustTokenPrivileges(
@@ -799,6 +832,19 @@ pub mod Win32 {
                 previousstate: *mut TOKEN_PRIVILEGES,
                 returnlength: *mut u32,
             ) -> crate::windows_sys::core::BOOL;
+            pub fn GetSecurityDescriptorDacl(
+                psecuritydescriptor: PSECURITY_DESCRIPTOR,
+                lpbdaclpresent: *mut crate::windows_sys::core::BOOL,
+                pdacl: *mut *mut ACL,
+                lpbdacldefaulted: *mut crate::windows_sys::core::BOOL,
+            ) -> crate::windows_sys::core::BOOL;
+            pub fn GetTokenInformation(
+                tokenhandle: super::Foundation::HANDLE,
+                tokeninformationclass: TOKEN_INFORMATION_CLASS,
+                tokeninformation: *mut core::ffi::c_void,
+                tokeninformationlength: u32,
+                returnlength: *mut u32,
+            ) -> crate::windows_sys::core::BOOL;
             pub fn LookupPrivilegeValueW(
                 lpsystemname: crate::windows_sys::core::PCWSTR,
                 lpname: crate::windows_sys::core::PCWSTR,
@@ -806,15 +852,30 @@ pub mod Win32 {
             ) -> crate::windows_sys::core::BOOL;
         }
         pub mod Authorization {
+            pub type SE_OBJECT_TYPE = i32;
             pub const SDDL_REVISION_1: u32 = 1u32;
+            pub const SE_FILE_OBJECT: SE_OBJECT_TYPE = 1i32;
             #[link(name = "advapi32.dll", kind = "raw-dylib", modifiers = "+verbatim")]
             unsafe extern "system" {
+                pub fn ConvertSidToStringSidW(
+                    sid: super::PSID,
+                    stringsid: *mut crate::windows_sys::core::PWSTR,
+                ) -> crate::windows_sys::core::BOOL;
                 pub fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
                     stringsecuritydescriptor: crate::windows_sys::core::PCWSTR,
                     stringsdrevision: u32,
                     securitydescriptor: *mut super::PSECURITY_DESCRIPTOR,
                     securitydescriptorsize: *mut u32,
                 ) -> crate::windows_sys::core::BOOL;
+                pub fn SetNamedSecurityInfoW(
+                    pobjectname: crate::windows_sys::core::PCWSTR,
+                    objecttype: SE_OBJECT_TYPE,
+                    securityinfo: super::OBJECT_SECURITY_INFORMATION,
+                    psidowner: super::PSID,
+                    psidgroup: super::PSID,
+                    pdacl: *const super::ACL,
+                    psacl: *const super::ACL,
+                ) -> super::super::Foundation::WIN32_ERROR;
             }
         }
         pub mod Cryptography {

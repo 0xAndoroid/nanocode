@@ -5,13 +5,13 @@ mod worker;
 #[cfg(not(target_family = "wasm"))]
 mod native {
     use super::bridge::{
-        BOOTSTRAP_PY, BridgeCatalog, InFlightOutcome, Policy, handle_bridge_connection,
+        BOOTSTRAP_PY, BridgeCallContext, BridgeCatalog, BridgeListener, Policy, serve_bridge,
     };
     use super::worker::{Deadline, Worker};
     use crate::code_mode::{CellGuard, failed};
     use std::{
         collections::HashMap,
-        ffi::OsString,
+        ffi::{OsStr, OsString},
         fs::{self, OpenOptions},
         io,
         path::{Path, PathBuf},
@@ -23,21 +23,16 @@ mod native {
         time::{Duration, Instant},
     };
 
-    use nanocode_executor::{
-        UnixListener,
-        process::{Child, Command},
-    };
+    use nanocode_executor::process::{Child, Command};
     use nanocode_io::AsyncWriteExt as _;
     use nanocode_process::ProcessGroupGuard;
-    use nanocode_sync::{Atom, StreamExt as _, stream::FuturesUnordered, watch};
+    use nanocode_sync::{Atom, watch};
 
     use crate::{
         CodeModeToolset, ToolOutputBody, ToolOutputContent,
         code_mode_spec::PythonInput,
-        embedded::{CodeModeExecution, CodeModeObserver, CodeModeUpdate, OwnedToolContext},
+        embedded::{CodeModeExecution, CodeModeObserver, OwnedToolContext},
     };
-
-    static SOCKET_SEQ: AtomicU64 = AtomicU64::new(1);
 
     pub struct PyReplEngine {
         working_directory: Atom<Option<PathBuf>>,
@@ -146,7 +141,7 @@ mod native {
             let cwd = (*self.working_directory.get())
                 .clone()
                 .or_else(|| std::env::current_dir().ok())
-                .unwrap_or_else(|| PathBuf::from("/"));
+                .unwrap_or_else(default_working_directory);
 
             let extra_env = Arc::clone(&self.process_environment.get());
 
@@ -156,13 +151,7 @@ mod native {
             let _ = *cancel_rx.borrow_and_update();
 
             let catalog = BridgeCatalog::from_toolset(tools.as_ref());
-            let sock_path = std::env::temp_dir().join(format!(
-                "nc-py-{}-{}.sock",
-                std::process::id(),
-                SOCKET_SEQ.fetch_add(1, Ordering::Relaxed)
-            ));
-            let _ = fs::remove_file(&sock_path);
-            let listener = match UnixListener::bind(&sock_path) {
+            let listener = match BridgeListener::bind() {
                 Ok(listener) => listener,
                 Err(error) => {
                     return CodeModeExecution {
@@ -177,27 +166,31 @@ mod native {
                     };
                 }
             };
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt as _;
-                let _ = fs::set_permissions(&sock_path, fs::Permissions::from_mode(0o600));
-            }
-            let _socket_guard = SocketGuard(sock_path.clone());
 
             let env = build_pyrepl_env(
                 &lease_path,
                 &extra_env,
                 exec_hook.as_deref(),
-                Some(&sock_path),
+                Some(listener.env_vars()),
             );
-            let mut cmd = build_pyrepl_command(
+            let mut cmd = match build_pyrepl_command(
                 &pyrepl_bin,
                 &cwd,
                 &env,
                 exec_hook.as_deref(),
                 false,
                 input.timeout.or(cap.map(|_| 0.0)),
-            );
+            )
+            .await
+            {
+                Ok(cmd) => cmd,
+                Err(error) => {
+                    return failed(format!(
+                        "failed to spawn pyrepl ({}): {error}",
+                        pyrepl_bin.display()
+                    ));
+                }
+            };
             cmd.arg("--max-output").arg(usize::MAX.to_string());
             if let Some(gate) = &context.cell_gate
                 && let Err(error) = gate.gate().await
@@ -337,56 +330,22 @@ mod native {
                 settings.cell_guard.or(*self.guard.get()),
             );
             let mut collected_attachments: Vec<ToolOutputContent> = Vec::new();
-            let mut in_flight: FuturesUnordered<
-                nanocode_sync::future::BoxFuture<'static, InFlightOutcome>,
-            > = FuturesUnordered::new();
 
-            let serve = async {
-                loop {
-                    let remaining = policy.remaining();
-                    if remaining == Some(Duration::ZERO) {
-                        policy.stopped = Some("nested calls kept failing without progress");
-                    }
-                    if policy.stopped.is_some() {
-                        break None;
-                    }
-                    let ready = policy
-                        .concurrent
-                        .is_none_or(|max| max == 0 || in_flight.len() < max);
-                    nanocode_sync::select! {
-                        _ = async {
-                            if let Some(delay) = remaining {
-                                nanocode_platform::sleep(delay).await;
-                            }
-                        }, if remaining.is_some() => {},
-                        status = child.wait() => break Some(status),
-                        accepted = listener.accept(), if ready => {
-                            if let Ok((stream, _)) = accepted
-                                && let Some(call) = handle_bridge_connection(
-                                    stream,
-                                    &catalog,
-                                    Arc::clone(&tools),
-                                    Arc::clone(&context),
-                                    started_at,
-                                    &mut policy,
-                                    observer,
-                                ).await
-                            {
-                                in_flight.push(call);
-                            }
-                        }
-                        Some(outcome) = in_flight.next(), if !in_flight.is_empty() => {
-                            observer.update(CodeModeUpdate::NestedCallCompleted(&outcome.call));
-                            policy.completed(&outcome.call);
-                            completed_calls.push(outcome.call);
-                            collected_attachments.extend(outcome.attachments);
-                            let mut stream = outcome.stream;
-                            let _ = stream.write_all(&outcome.response_line).await;
-                            let _ = stream.shutdown().await;
-                        }
-                    }
-                }
-            };
+            let serve = serve_bridge(
+                || listener.accept(),
+                child.wait(),
+                BridgeCallContext {
+                    token: listener.auth_token(),
+                    catalog: &catalog,
+                    tools: &tools,
+                    context: &context,
+                    parent_started: started_at,
+                },
+                &mut policy,
+                observer,
+                &mut completed_calls,
+                &mut collected_attachments,
+            );
             let result = nanocode_sync::select! {
                 result = async {
                     match interrupt {
@@ -539,18 +498,34 @@ mod native {
         }
     }
 
-    struct SocketGuard(PathBuf);
-
-    impl Drop for SocketGuard {
-        fn drop(&mut self) {
-            let _ = fs::remove_file(&self.0);
-        }
-    }
-
     struct SimpleOutput {
         exit_code: i32,
         stdout: Vec<u8>,
         stderr: Vec<u8>,
+    }
+
+    fn default_working_directory() -> PathBuf {
+        #[cfg(unix)]
+        {
+            PathBuf::from("/")
+        }
+        #[cfg(windows)]
+        {
+            std::env::temp_dir()
+        }
+    }
+
+    fn env_key_eq(existing: &OsStr, target: &OsStr) -> bool {
+        #[cfg(unix)]
+        {
+            existing == target
+        }
+        #[cfg(windows)]
+        {
+            existing
+                .as_encoded_bytes()
+                .eq_ignore_ascii_case(target.as_encoded_bytes())
+        }
     }
 
     async fn bootstrap_pyrepl(
@@ -562,7 +537,8 @@ mod native {
         restart: bool,
     ) -> io::Result<SimpleOutput> {
         let env = build_pyrepl_env(lease_path, extra_env, exec_hook, None);
-        let mut cmd = build_pyrepl_command(pyrepl_bin, cwd, &env, exec_hook, restart, Some(30.0));
+        let mut cmd =
+            build_pyrepl_command(pyrepl_bin, cwd, &env, exec_hook, restart, Some(30.0)).await?;
         let mut child: Child = cmd.spawn()?;
         let mut guard = child.id().map(ProcessGroupGuard::new);
         if let Some(mut stdin) = child.stdin.take() {
@@ -584,20 +560,20 @@ mod native {
         lease_path: &Path,
         extra_env: &[(OsString, OsString)],
         exec_hook: Option<&Path>,
-        bridge_sock: Option<&Path>,
+        bridge: Option<(OsString, Option<OsString>)>,
     ) -> Vec<(OsString, OsString)> {
         let mut env_map = nanocode_process::managed_environment().unwrap_or_else(|| {
             nanocode_process::child_environment()
                 .map_or_else(|| std::env::vars_os().collect(), <[_]>::to_vec)
         });
         let set = |env: &mut Vec<(OsString, OsString)>, key: OsString, val: OsString| {
-            env.retain(|(existing, _)| existing != &key);
+            env.retain(|(existing, _)| !env_key_eq(existing, &key));
             env.push((key, val));
         };
         for (name, value) in extra_env {
             set(&mut env_map, name.clone(), value.clone());
         }
-        env_map.retain(|(key, _)| key != "NANOCODE_TOOL_TIMEOUT_MAX_MS");
+        env_map.retain(|(key, _)| !env_key_eq(key, OsStr::new("NANOCODE_TOOL_TIMEOUT_MAX_MS")));
         if let Some(ms) = nanocode_home::bash_timeout_ms() {
             env_map.push(("NANOCODE_TOOL_TIMEOUT_MAX_MS".into(), ms.to_string().into()));
         }
@@ -606,20 +582,33 @@ mod native {
             OsString::from("PYREPL_LEASE"),
             lease_path.as_os_str().to_os_string(),
         );
-        if let Some(sock) = bridge_sock {
+        if let Some((sock, token)) = bridge {
             set(
                 &mut env_map,
                 OsString::from("NANOCODE_TOOL_BRIDGE_SOCK"),
-                sock.as_os_str().to_os_string(),
+                sock,
             );
+            if let Some(token) = token {
+                set(
+                    &mut env_map,
+                    OsString::from("NANOCODE_TOOL_BRIDGE_TOKEN"),
+                    token,
+                );
+            } else {
+                env_map
+                    .retain(|(key, _)| !env_key_eq(key, OsStr::new("NANOCODE_TOOL_BRIDGE_TOKEN")));
+            }
         } else {
-            env_map.retain(|(key, _)| key != "NANOCODE_TOOL_BRIDGE_SOCK");
+            env_map.retain(|(key, _)| {
+                !env_key_eq(key, OsStr::new("NANOCODE_TOOL_BRIDGE_SOCK"))
+                    && !env_key_eq(key, OsStr::new("NANOCODE_TOOL_BRIDGE_TOKEN"))
+            });
         }
         if let Some(hook) = exec_hook {
             let hook_str = hook.to_string_lossy();
             let existing = env_map
                 .iter()
-                .find(|(k, _)| k == "PYREPL_EXEC_HOOKS")
+                .find(|(k, _)| env_key_eq(k, OsStr::new("PYREPL_EXEC_HOOKS")))
                 .map(|(_, v)| v.to_string_lossy().into_owned())
                 .unwrap_or_default();
             let sep = if cfg!(windows) { ';' } else { ':' };
@@ -642,18 +631,194 @@ mod native {
         env_map
     }
 
-    fn build_pyrepl_command(
+    #[cfg(windows)]
+    fn find_in_env_path(env: &[(OsString, OsString)], names: &[&str]) -> Option<PathBuf> {
+        let path_var = env
+            .iter()
+            .find(|(key, _)| env_key_eq(key, OsStr::new("PATH")))
+            .map(|(_, value)| value)?;
+        for dir in std::env::split_paths(path_var) {
+            for name in names {
+                let candidate = dir.join(name);
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
+            }
+        }
+        None
+    }
+
+    // pyrepl workers pin CPython 3.13 or 3.14, and the lease key needs the `FILE_ID_INFO` file
+    // IDs CPython's `os.lstat` reports from 3.12 on, so an unversioned `python.exe` is never used.
+    #[cfg(any(windows, test))]
+    const PYREPL_PYTHONS: [&str; 3] = ["3.14", "3.13", "3.12"];
+    #[cfg(windows)]
+    const PYREPL_PYTHON_FLOOR: &str = ">=3.12";
+    #[cfg(windows)]
+    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+    #[cfg(windows)]
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    #[cfg(any(windows, test))]
+    fn script_requires_python(script: &str) -> Option<&str> {
+        let mut lines = script.lines().skip_while(|line| *line != "# /// script");
+        lines.next()?;
+        lines
+            .take_while(|line| *line != "# ///")
+            .filter_map(|line| line.strip_prefix('#'))
+            .take_while(|line| !line.trim_start().starts_with('['))
+            .find_map(|line| {
+                let (key, value) = line.split_once('=')?;
+                if key.trim() != "requires-python" {
+                    return None;
+                }
+                let value = value.trim_start();
+                let quote = value.chars().next().filter(|c| matches!(c, '"' | '\''))?;
+                value[1..].split_once(quote).map(|(spec, _)| spec)
+            })
+    }
+
+    #[cfg(any(windows, test))]
+    fn requires_python_allows(requires: &str, version: &str) -> bool {
+        fn release(text: &str) -> Option<Vec<u64>> {
+            text.split('.').map(|part| part.parse().ok()).collect()
+        }
+        fn padded(release: &[u64], len: usize) -> Vec<u64> {
+            (0..len)
+                .map(|index| release.get(index).copied().unwrap_or(0))
+                .collect()
+        }
+        let Some(version) = release(version) else {
+            return false;
+        };
+        requires
+            .split(',')
+            .map(str::trim)
+            .filter(|clause| !clause.is_empty())
+            .all(|clause| {
+                let Some(at) = clause.find(|c: char| c.is_ascii_digit()) else {
+                    return false;
+                };
+                let (op, spec) = (clause[..at].trim(), clause[at..].trim());
+                let (spec, wildcard) = spec
+                    .strip_suffix(".*")
+                    .map_or((spec, false), |spec| (spec, true));
+                let Some(spec) = release(spec) else {
+                    return false;
+                };
+                let len = spec.len().max(version.len());
+                let order = padded(&version, len).cmp(&padded(&spec, len));
+                let prefix = |count: usize| padded(&version, count) == spec[..count];
+                match (op, wildcard) {
+                    ("==", true) => prefix(spec.len()),
+                    ("!=", true) => !prefix(spec.len()),
+                    ("==", false) => order.is_eq(),
+                    ("!=", false) => order.is_ne(),
+                    (">=", false) => order.is_ge(),
+                    ("<=", false) => order.is_le(),
+                    (">", false) => order.is_gt(),
+                    ("<", false) => order.is_lt(),
+                    ("~=", false) if spec.len() > 1 => order.is_ge() && prefix(spec.len() - 1),
+                    _ => false,
+                }
+            })
+    }
+
+    #[cfg(windows)]
+    async fn py_launcher_has(py: &Path, selector: &str, env: &[(OsString, OsString)]) -> bool {
+        use std::os::windows::process::CommandExt as _;
+        let mut probe = Command::new(py);
+        probe
+            .arg(selector)
+            .arg("--version")
+            .kill_on_drop(true)
+            .env_clear()
+            .envs(env.iter().map(|(k, v)| (k, v)))
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        probe.as_std_mut().creation_flags(CREATE_NO_WINDOW);
+        probe.status().await.is_ok_and(|status| status.success())
+    }
+
+    #[cfg(windows)]
+    async fn base_pyrepl_command(
+        pyrepl_bin: &Path,
+        env: &[(OsString, OsString)],
+    ) -> io::Result<Command> {
+        if !pyrepl_bin
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("py"))
+        {
+            return Ok(Command::new(pyrepl_bin));
+        }
+        let script = fs::read_to_string(pyrepl_bin)?;
+        let requires = script_requires_python(&script);
+        if let Some(uv) = find_in_env_path(env, &["uv.exe", "uv.cmd", "uv.bat"]) {
+            let python = requires.map_or_else(
+                || PYREPL_PYTHON_FLOOR.to_owned(),
+                |spec| format!("{spec},{PYREPL_PYTHON_FLOOR}"),
+            );
+            let mut cmd = Command::new(uv);
+            cmd.args(["run", "--no-config", "--script", "--python", &python])
+                .arg(pyrepl_bin);
+            return Ok(cmd);
+        }
+        let allowed: Vec<&str> = PYREPL_PYTHONS
+            .into_iter()
+            .filter(|version| requires.is_none_or(|spec| requires_python_allows(spec, version)))
+            .collect();
+        for version in &allowed {
+            if let Some(python) = find_in_env_path(env, &[format!("python{version}.exe").as_str()])
+            {
+                let mut cmd = Command::new(python);
+                cmd.arg(pyrepl_bin);
+                return Ok(cmd);
+            }
+        }
+        if let Some(py) = find_in_env_path(env, &["py.exe"]) {
+            for version in &allowed {
+                let selector = format!("-{version}");
+                if py_launcher_has(&py, &selector, env).await {
+                    let mut cmd = Command::new(py);
+                    cmd.arg(selector).arg(pyrepl_bin);
+                    return Ok(cmd);
+                }
+            }
+        }
+        Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!(
+                "{} needs uv, or CPython {} within its requires-python ({}) as python3.N.exe \
+                 or through py.exe, on PATH",
+                pyrepl_bin.display(),
+                PYREPL_PYTHONS.join(", "),
+                requires.unwrap_or("unset"),
+            ),
+        ))
+    }
+
+    async fn build_pyrepl_command(
         pyrepl_bin: &Path,
         cwd: &Path,
         env: &[(OsString, OsString)],
         exec_hook: Option<&Path>,
         restart: bool,
         timeout: Option<f64>,
-    ) -> Command {
+    ) -> io::Result<Command> {
+        #[cfg(unix)]
         let mut cmd = Command::new(pyrepl_bin);
+        #[cfg(windows)]
+        let mut cmd = base_pyrepl_command(pyrepl_bin, env).await?;
         cmd.kill_on_drop(true);
         #[cfg(unix)]
         cmd.process_group(0);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt as _;
+            cmd.as_std_mut()
+                .creation_flags(CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW);
+        }
         if restart {
             cmd.arg("--restart");
         }
@@ -669,7 +834,7 @@ mod native {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        cmd
+        Ok(cmd)
     }
 
     fn format_output(
@@ -716,19 +881,37 @@ mod native {
                 ));
             }
         }
+        #[cfg(unix)]
+        let candidates: &[&str] = &["pyrepl"];
+        #[cfg(windows)]
+        let candidates: &[&str] = &[
+            "pyrepl.exe",
+            "pyrepl.cmd",
+            "pyrepl.bat",
+            "pyrepl.py",
+            "pyrepl",
+        ];
         if let Ok(path_var) = std::env::var("PATH") {
             for dir in std::env::split_paths(&path_var) {
-                let candidate = dir.join("pyrepl");
-                if candidate.is_file() {
-                    return Ok(candidate);
+                for name in candidates {
+                    let candidate = dir.join(name);
+                    if candidate.is_file() {
+                        return Ok(candidate);
+                    }
                 }
             }
         }
-        if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
-            for rel in [".local/bin/pyrepl", ".dotfiles/bin/pyrepl"] {
-                let candidate = home.join(rel);
-                if candidate.is_file() {
-                    return Ok(candidate);
+        #[cfg(unix)]
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        #[cfg(windows)]
+        let home = windows_home_from_vars(|name| std::env::var_os(name));
+        if let Some(home) = home {
+            for dir in [".local/bin", ".dotfiles/bin"] {
+                for name in candidates {
+                    let candidate = home.join(dir).join(name);
+                    if candidate.is_file() {
+                        return Ok(candidate);
+                    }
                 }
             }
         }
@@ -780,6 +963,38 @@ mod native {
         }
     }
 
+    #[cfg(any(windows, test))]
+    fn normalize_windows_verbatim_path(path: PathBuf) -> PathBuf {
+        let Some(raw) = path.to_str() else {
+            return path;
+        };
+        let Some(rest) = raw.strip_prefix(r"\\?\") else {
+            return path;
+        };
+        let bytes = rest.as_bytes();
+        if bytes.len() >= 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && (bytes[2] == b'\\' || bytes[2] == b'/')
+        {
+            PathBuf::from(rest)
+        } else {
+            path
+        }
+    }
+
+    fn canonical_path(path: &Path) -> PathBuf {
+        let resolved = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        #[cfg(windows)]
+        {
+            normalize_windows_verbatim_path(resolved)
+        }
+        #[cfg(not(windows))]
+        {
+            resolved
+        }
+    }
+
     fn session_lease(session_id: &str) -> Result<PathBuf, String> {
         let home = nanocode_home::AgentHome::from_env().map_err(|error| {
             format!("failed to resolve nanocode home for pyrepl lease: {error}")
@@ -796,7 +1011,11 @@ mod native {
             use std::os::unix::fs::PermissionsExt as _;
             let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
         }
-        let abs_dir = fs::canonicalize(&dir).unwrap_or(dir);
+        #[cfg(windows)]
+        {
+            let _ = nanocode_platform::windows::restrict_private_dir(&dir);
+        }
+        let abs_dir = canonical_path(&dir);
         let safe_id: String = session_id
             .chars()
             .map(|c| {
@@ -845,6 +1064,10 @@ mod native {
             use std::os::unix::fs::PermissionsExt as _;
             let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
         }
+        #[cfg(windows)]
+        {
+            let _ = nanocode_platform::windows::restrict_private_file(path);
+        }
         Ok(())
     }
 
@@ -871,11 +1094,23 @@ mod native {
             use std::os::unix::fs::PermissionsExt as _;
             let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
         }
+        #[cfg(windows)]
+        {
+            let _ = nanocode_platform::windows::restrict_private_dir(&dir);
+        }
         let command = serde_json::to_string(trimmed).map_err(|error| error.to_string())?;
+        #[cfg(unix)]
+        let run_line = format!(
+            "hook = subprocess.run([\"/bin/sh\", \"-c\", {command}], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)"
+        );
+        #[cfg(windows)]
+        let run_line = format!(
+            "hook = subprocess.run({command}, shell=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)"
+        );
         let script = format!(
             r#"#!/usr/bin/env python3
 import json, subprocess, sys
-hook = subprocess.run(["/bin/sh", "-c", {command}], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+{run_line}
 if hook.returncode:
     sys.exit(1)
 if not hook.stdout.strip():
@@ -914,6 +1149,15 @@ print(json.dumps({{"hookSpecificOutput": {{"permissionDecision":"deny", "permiss
                     )
                 })?;
             }
+            #[cfg(windows)]
+            {
+                nanocode_platform::windows::restrict_private_file(&tmp).map_err(|error| {
+                    format!(
+                        "failed to secure pyrepl hook wrapper {}: {error}",
+                        tmp.display()
+                    )
+                })?;
+            }
             fs::rename(&tmp, &wrapper).map_err(|error| {
                 let _ = fs::remove_file(&tmp);
                 format!(
@@ -922,7 +1166,26 @@ print(json.dumps({{"hookSpecificOutput": {{"permissionDecision":"deny", "permiss
                 )
             })?;
         }
-        Ok(Some(fs::canonicalize(&wrapper).unwrap_or(wrapper)))
+        Ok(Some(canonical_path(&wrapper)))
+    }
+
+    fn lease_key(dev: u64, ino: u128, ctime_ns: i128, lease_path: &Path) -> String {
+        let token = format!("{dev}:{ino}:{ctime_ns}:{}", lease_path.display());
+        let digest = nanocode_digest::Sha256::digest(token.as_bytes());
+        digest.iter().take(12).map(|b| format!("{b:02x}")).collect()
+    }
+
+    #[cfg(any(windows, test))]
+    fn windows_home_from_vars(var: impl Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
+        // pyrepl's `Path.home()` is CPython 3.13 `ntpath.expanduser("~")`: `USERPROFILE` whenever
+        // it is set, even empty, else `HOMEDRIVE` + `HOMEPATH`. It ignores `HOME`.
+        if let Some(profile) = var("USERPROFILE") {
+            return Some(PathBuf::from(profile));
+        }
+        let homepath = var("HOMEPATH")?;
+        let mut combined = var("HOMEDRIVE").unwrap_or_default();
+        combined.push(homepath);
+        Some(PathBuf::from(combined))
     }
 
     #[cfg(unix)]
@@ -934,25 +1197,120 @@ print(json.dumps({{"hookSpecificOutput": {{"permissionDecision":"deny", "permiss
             return None;
         }
         let ctime_ns = i128::from(meta.ctime()) * 1_000_000_000 + i128::from(meta.ctime_nsec());
-        let token = format!(
-            "{}:{}:{}:{}",
-            meta.dev(),
-            meta.ino(),
-            ctime_ns,
-            lease_path.display()
-        );
-        let digest = nanocode_digest::Sha256::digest(token.as_bytes());
-        let key: String = digest.iter().take(12).map(|b| format!("{b:02x}")).collect();
+        let key = lease_key(meta.dev(), u128::from(meta.ino()), ctime_ns, lease_path);
         Some(home.join(".cache").join("pyrepl").join(format!("p-{key}")))
     }
 
-    #[cfg(not(unix))]
-    fn daemon_directory(_lease_path: &Path) -> Option<PathBuf> {
-        None
+    #[cfg(windows)]
+    fn daemon_directory(lease_path: &Path) -> Option<PathBuf> {
+        let home = windows_home_from_vars(nanocode_home::var_os)?;
+        let id = nanocode_platform::windows::file_identity(lease_path).ok()??;
+        let key = lease_key(
+            id.volume_serial,
+            id.file_id,
+            id.creation_time_ns,
+            lease_path,
+        );
+        Some(home.join(".cache").join("pyrepl").join(format!("p-{key}")))
     }
 
     fn daemon_fingerprint(lease_path: &Path) -> Option<String> {
         fs::read_to_string(daemon_directory(lease_path)?.join("exec-hooks")).ok()
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn lease_key_matches_pyrepl_golden_vector_with_128bit_file_id() {
+            // pyrepl's own `lease_key` under CPython 3.13 gives this key for a regular file with
+            // these `st_dev`, `st_ino` (above 2^64, as `FILE_ID_INFO` allows) and `st_ctime_ns`.
+            assert_eq!(
+                lease_key(
+                    0x1234_5678_9abc_def0,
+                    (1 << 80) | 0xdead_beef,
+                    1_765_432_109_123_456_700,
+                    Path::new(r"C:\Users\pika\.nanocode\pyrepl\session.lease"),
+                ),
+                "13503c272a6e6c49cef4817d"
+            );
+        }
+
+        #[test]
+        fn pyrepl_python_choice_follows_pep723_requires_python() {
+            let block =
+                |body: &str| format!("#!/usr/bin/env python3\r\n# /// script\r\n{body}# ///\r\n");
+            assert_eq!(
+                script_requires_python(&block("# requires-python = \"==3.14.*\" # pin\r\n")),
+                Some("==3.14.*")
+            );
+            assert_eq!(
+                script_requires_python(&block("# [tool.uv]\r\n# requires-python = '>=3.8'\r\n")),
+                None
+            );
+            assert_eq!(
+                script_requires_python("# requires-python = \">=3.8\"\n"),
+                None
+            );
+            let allowed = |requires: &str| {
+                PYREPL_PYTHONS
+                    .into_iter()
+                    .filter(|version| requires_python_allows(requires, version))
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(allowed("==3.14.*"), ["3.14"]);
+            assert_eq!(allowed(">=3.12"), ["3.14", "3.13", "3.12"]);
+            assert_eq!(allowed(">=3.13, <3.14"), ["3.13"]);
+            assert_eq!(allowed("~=3.13"), ["3.14", "3.13"]);
+            assert_eq!(allowed("!=3.13.*"), ["3.14", "3.12"]);
+            assert!(allowed(">=3.14.0rc1").is_empty());
+        }
+
+        #[test]
+        fn windows_home_and_verbatim_path_normalization_follow_platform_rules() {
+            let home = |vars: &[(&str, &str)]| {
+                windows_home_from_vars(|name| {
+                    vars.iter()
+                        .find(|(key, _)| *key == name)
+                        .map(|(_, value)| OsString::from(value))
+                })
+            };
+            assert_eq!(
+                home(&[
+                    ("USERPROFILE", r"C:\Users\alice"),
+                    ("HOMEDRIVE", "D:"),
+                    ("HOMEPATH", r"\Users\bob"),
+                ]),
+                Some(PathBuf::from(r"C:\Users\alice"))
+            );
+            assert_eq!(
+                home(&[
+                    ("USERPROFILE", ""),
+                    ("HOMEDRIVE", "D:"),
+                    ("HOMEPATH", r"\Users\bob"),
+                ]),
+                Some(PathBuf::new())
+            );
+            assert_eq!(
+                home(&[
+                    ("HOME", r"C:\fallback"),
+                    ("HOMEDRIVE", "D:"),
+                    ("HOMEPATH", r"\Users\bob"),
+                ]),
+                Some(PathBuf::from(r"D:\Users\bob"))
+            );
+            assert_eq!(home(&[("HOME", r"C:\fallback")]), None);
+
+            assert_eq!(
+                normalize_windows_verbatim_path(PathBuf::from(r"\\?\C:\Users\pika\a.lease")),
+                PathBuf::from(r"C:\Users\pika\a.lease")
+            );
+            assert_eq!(
+                normalize_windows_verbatim_path(PathBuf::from(r"\\?\UNC\server\share\a.lease")),
+                PathBuf::from(r"\\?\UNC\server\share\a.lease")
+            );
+        }
     }
 }
 
