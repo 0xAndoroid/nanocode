@@ -140,11 +140,9 @@ impl Outbound {
         Self { tx }
     }
 
-    fn send_line(&self, mut line: String) {
-        if line.as_bytes().contains(&b'\n') || line.as_bytes().contains(&b'\r') {
-            line.retain(|ch| !matches!(ch, '\n' | '\r'));
-        }
-        let _ = self.tx.send(line);
+    fn send_line(&self, line: String) {
+        let line = crate::stream::single_line_json(line.into());
+        let _ = self.tx.send(line.into_owned());
     }
 
     fn ok(&self, id: &str, result: Value) {
