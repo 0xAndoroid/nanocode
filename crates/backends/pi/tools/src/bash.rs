@@ -57,12 +57,13 @@ pub async fn run(
     .with_output_unit(OutputUnit::Chars)
     .from_caller(caller.to_owned());
 
-    request.timeout = timeout_ms.map(Duration::from_millis);
     if let Some(env) = environment {
         request = request.with_session(env.clone());
     }
 
-    let mut result = shell.execute(request, cwd).await;
+    let mut result = shell
+        .execute_with_timeout(request, cwd, timeout_ms.map(Duration::from_millis))
+        .await;
     let mut full_output = result.output.clone();
     let mut timed_out = false;
 

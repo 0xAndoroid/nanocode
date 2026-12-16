@@ -567,6 +567,7 @@ fn serve(
                     reply,
                 } = job;
                 let outcome = if access == SqlAccess::Read
+                    && connection.is_autocommit()
                     && operation == "mws_row_read_many"
                     && statements.len() >= 4
                     && !path.as_os_str().is_empty()
@@ -656,7 +657,7 @@ fn run(
     let mut batch = RowBatch::default();
     let streamed = access == SqlAccess::Read;
     let begin = match access {
-        SqlAccess::Read if statements.len() == 1 => None,
+        SqlAccess::Read if statements.len() == 1 || !connection.is_autocommit() => None,
         SqlAccess::Read => Some(BEGIN_READ),
         SqlAccess::Write if statements.len() == 1 => None,
         SqlAccess::Write | SqlAccess::Schema => Some(BEGIN_WRITE),

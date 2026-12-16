@@ -237,6 +237,31 @@ pub fn open_pseudoterminal() -> io::Result<(OwnedFd, OwnedFd)> {
     Ok((controller, unsafe { OwnedFd::from_raw_fd(terminal) }))
 }
 
+pub fn child_sentinel(command: &mut Command) -> io::Result<io::PipeReader> {
+    let (reader, writer) = io::pipe()?;
+    // SAFETY: The closure owns the writer and only calls async-signal-safe fcntl after fork.
+    unsafe { command.pre_exec(move || set_close_on_exec(&writer, false)) };
+    Ok(reader)
+}
+
+pub fn pipe_closed(reader: &io::PipeReader, wait: std::time::Duration) -> io::Result<bool> {
+    let mut descriptor = libc::pollfd {
+        fd: raw(&reader),
+        events: 0,
+        revents: 0,
+    };
+    let started = std::time::Instant::now();
+    loop {
+        let remaining = wait.saturating_sub(started.elapsed());
+        let timeout = libc::c_int::try_from(remaining.as_millis()).map_err(io::Error::other)?;
+        // SAFETY: poll receives one live descriptor and cannot outlive the borrowed reader.
+        match checked(unsafe { libc::poll(&raw mut descriptor, 1, timeout) }) {
+            Err(error) if error.kind() == io::ErrorKind::Interrupted && !remaining.is_zero() => {}
+            result => return result.map(|count| count != 0),
+        }
+    }
+}
+
 pub fn lead_session(command: &mut Command, default_signals: &'static [libc::c_int]) {
     let lead = move || -> io::Result<()> {
         for &signal in default_signals {

@@ -21,7 +21,6 @@ pub struct ExecCommand {
     pub login: Option<bool>,
     pub tty: bool,
     pub yield_time_ms: Option<u64>,
-    pub timeout: Option<Duration>,
     pub max_output_tokens: Option<usize>,
     pub output_unit: OutputUnit,
     pub caller: Option<String>,
@@ -55,7 +54,6 @@ impl ExecCommand {
             login,
             tty,
             yield_time_ms,
-            timeout: None,
             max_output_tokens,
             output_unit: OutputUnit::Tokens,
             caller: None,
@@ -181,6 +179,14 @@ pub trait ShellExecutor: Send + Sync {
         command: ExecCommand,
         workspace: &'a Path,
     ) -> ProcessFuture<'a, ExecCommandResult>;
+    fn execute_with_timeout<'a>(
+        &'a self,
+        command: ExecCommand,
+        workspace: &'a Path,
+        _timeout: Option<Duration>,
+    ) -> ProcessFuture<'a, ExecCommandResult> {
+        self.execute(command, workspace)
+    }
     fn write_stdin(&self, request: WriteStdin) -> ProcessFuture<'_, ExecCommandResult>;
     fn terminate_all(&self) -> ProcessFuture<'_, ()>;
     fn terminate(&self, _session_id: i64, _caller: Option<String>) -> ProcessFuture<'_, ()> {
