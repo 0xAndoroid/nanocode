@@ -1,6 +1,9 @@
 use crate::anthropic::{self, AnthropicEndpoint};
 use crate::durability::{FAMILY, PiCheckpointPayload, decode_messages, prompt_messages};
-use crate::fold::{ForkBoundary, PiCompacted, PiDecision, PiFold, PiPinnedTemplate};
+use crate::fold::{
+    ForkBoundary, MAX_OUTPUT_CONTINUATIONS, OUTPUT_CONTINUATION_PROMPT, PiCompacted, PiDecision,
+    PiFold, PiPinnedTemplate, before_trailing_users, output_limit,
+};
 use crate::google::{self, GoogleEndpoint};
 use crate::openai::{self, OpenAiEndpoint};
 use crate::prompts::{
@@ -40,6 +43,7 @@ use nanocode_tool_host::runtime::ToolRuntime;
 use nanocode_types::events::EventPayload;
 use serde_json::{Value, json};
 use std::path::PathBuf;
+use std::pin::pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 
@@ -48,7 +52,6 @@ const CLOSING: u8 = 1;
 const STOPPED: u8 = 2;
 
 const MAX_ROUNDS_PER_TURN: usize = 256;
-const MAX_OUTPUT_CONTINUATIONS: u32 = 3;
 const MAX_OVERFLOW_COMPACTION_RECOVERIES: u32 = 2;
 const MAX_COMPACTION_TRANSCRIPT_BYTES: usize = 400_000;
 pub const COMPACTION_TOOL_RESULT_MAX_CHARS: usize = 2_000;
@@ -77,16 +80,22 @@ pub fn find_compaction_split_index(
     }
     let mut keep_tokens = 0u64;
     let mut split_idx = None;
+    let mut inside_batch = matches!(
+        messages[..before_trailing_users(messages)].last(),
+        Some(PiMessage::ToolResult { .. })
+    );
     for idx in (1..messages.len()).rev() {
         let est = estimate_messages_tokens(&messages[idx..=idx]);
         if keep_tokens + est > keep_recent_tokens && split_idx.is_some() {
             break;
         }
         keep_tokens = keep_tokens.saturating_add(est);
-        if matches!(
-            messages[idx],
-            PiMessage::User { .. } | PiMessage::Assistant { .. }
-        ) {
+        match messages[idx] {
+            PiMessage::ToolResult { .. } => inside_batch = true,
+            PiMessage::Assistant { .. } => inside_batch = false,
+            PiMessage::User { .. } => {}
+        }
+        if !inside_batch {
             split_idx = Some(idx);
         }
     }
@@ -371,10 +380,7 @@ pub fn build_turn_prefix_prompt(transcript: &str) -> String {
 pub fn validate_compaction_response(response: &PiModelResponse, label: &str) -> Result<String> {
     if let Some(stop) = response.stop_reason.as_deref() {
         let lower = stop.to_ascii_lowercase();
-        if matches!(
-            lower.as_str(),
-            "max_tokens" | "maxtokens" | "incomplete" | "length"
-        ) {
+        if output_limit(&lower) {
             return Err(NanocodeError::InvalidRequest(format!(
                 "{label} failed: generation hit the token cap and the summary is incomplete"
             )));
@@ -398,8 +404,6 @@ pub fn validate_compaction_response(response: &PiModelResponse, label: &str) -> 
 }
 const EMPTY_TURN_RECOVERY_PROMPT: &str = "Your previous response contained no output or tool calls. Continue working on the task or provide your final verified summary.";
 const INCOMPLETE_TURN_NUDGE_PROMPT: &str = "You indicated work is still unfinished or unverified. Diagnose the blocker and complete and verify the remaining work before finishing.";
-const OUTPUT_CONTINUATION_PROMPT: &str =
-    "Output token limit hit. Resume directly — no apology, no recap of what you already wrote.";
 
 #[cfg(test)]
 const fn usage_input_tokens(usage: &PiUsage) -> u64 {
@@ -1432,6 +1436,31 @@ impl Inner {
         }
     }
 
+    async fn auto_compact(
+        &self,
+        messages: &mut Vec<PiMessage>,
+        before: u64,
+        turn: &str,
+        events: &AgentEventPublisher,
+        cancel: &Signal,
+    ) -> Result<bool> {
+        let Either::Right((Ok(Some(_)), _)) = select(
+            pin!(cancel.wait()),
+            pin!(self.compact_messages(messages, events)),
+        )
+        .await
+        else {
+            return Ok(false);
+        };
+        if estimate_messages_tokens(messages) >= before || cancel.is_fired() {
+            messages.clone_from(&self.messages.get());
+            return Ok(false);
+        }
+        self.commit_compaction(turn, Some(turn.to_owned()), messages)
+            .await?;
+        Ok(true)
+    }
+
     async fn compact_messages(
         &self,
         messages: &mut Vec<PiMessage>,
@@ -1440,6 +1469,7 @@ impl Inner {
         let Some(plan) = plan_compaction_split(messages, DEFAULT_KEEP_RECENT_TOKENS) else {
             return Ok(None);
         };
+        let (private, _) = AgentEventPublisher::channel(events.request_id().to_owned());
         let mut usage = PiUsage::default();
         let split_idx = plan.split_idx;
         let history_end = plan.turn_start_idx.unwrap_or(split_idx);
@@ -1465,7 +1495,7 @@ impl Inner {
                         Thinking::Low,
                         None,
                         CacheRetention::None,
-                        events,
+                        &private,
                     )
                     .await?;
                 usage.accumulate(&resp.usage);
@@ -1474,6 +1504,12 @@ impl Inner {
             let prefix_transcript =
                 serialize_messages_for_summary(&messages[turn_start..split_idx]);
             let prefix_prompt = build_turn_prefix_prompt(&prefix_transcript);
+            if self
+                .active
+                .read(|active| active.as_ref().is_some_and(|turn| turn.cancel.is_fired()))
+            {
+                return Err(NanocodeError::TurnCancelled);
+            }
             let prefix_resp = self
                 .call_model(
                     SUMMARIZATION_SYSTEM_PROMPT,
@@ -1482,7 +1518,7 @@ impl Inner {
                     Thinking::Low,
                     None,
                     CacheRetention::None,
-                    events,
+                    &private,
                 )
                 .await?;
             usage.accumulate(&prefix_resp.usage);
@@ -1500,7 +1536,7 @@ impl Inner {
                     Thinking::Low,
                     None,
                     CacheRetention::None,
-                    events,
+                    &private,
                 )
                 .await?;
             usage.accumulate(&resp.usage);
@@ -1583,7 +1619,12 @@ impl Inner {
         if self.config.fact_log.is_none() {
             return Ok(());
         }
-        if self.busy.load(Ordering::Acquire) {
+        if self.busy.load(Ordering::Acquire)
+            || self.folded.read(|fold| {
+                fold.as_ref()
+                    .is_some_and(|fold| fold.state().active_turn.is_some())
+            })
+        {
             return self.commit_input(decision, true).await;
         }
         let null = serde_json::value::to_raw_value(&Value::Null)
@@ -1639,6 +1680,7 @@ impl Inner {
             })?;
             let response = serde_json::value::to_raw_value(&PiCompacted {
                 completed: before(&current.state().completed),
+                output_limits: active_turn.as_ref().map(|_| current.state().output_limits),
                 messages: messages.to_vec(),
             })
             .map_err(|error| NanocodeError::InvalidRequest(error.to_string()))?;
@@ -1752,12 +1794,15 @@ impl Inner {
                 }))
                 .await?;
             }
-            messages.push(PiMessage::ToolResult {
-                tool_call_id: call.id.clone(),
-                tool_name: call.name.clone(),
-                content: content.clone(),
-                is_error: true,
-            });
+            messages.insert(
+                before_trailing_users(messages),
+                PiMessage::ToolResult {
+                    tool_call_id: call.id.clone(),
+                    tool_name: call.name.clone(),
+                    content: content.clone(),
+                    is_error: true,
+                },
+            );
         }
         self.messages.set(messages.clone());
         Ok(())
@@ -1883,7 +1928,14 @@ impl Inner {
         let mut outcome: Result<TurnResult> = Err(NanocodeError::InvalidRequest(format!(
             "Pi turn reached maximum tool rounds ({MAX_ROUNDS_PER_TURN}) without completing"
         )));
-        let mut output_continuations: u32 = 0;
+        let (mut output_limits, mut continuation) = self.folded.read(|fold| {
+            let Some(fold) = fold.as_ref().filter(|_| resuming_turn) else {
+                return (0, None);
+            };
+            let state = fold.state();
+            let stop = state.tail_stop.as_deref().filter(|s| output_limit(s));
+            (state.output_limits, stop.map(str::to_owned))
+        });
         let mut overflow_recoveries: u32 = 0;
         let mut last_tool_error: Option<String> = None;
         let mut consecutive_tool_errors: usize = 0;
@@ -1911,6 +1963,26 @@ impl Inner {
             if cancel.is_fired() || self.life() != OPEN {
                 outcome = Err(NanocodeError::TurnCancelled);
                 break;
+            }
+            if let Some(reason) = continuation.take() {
+                if output_limits > MAX_OUTPUT_CONTINUATIONS {
+                    outcome = Err(NanocodeError::InvalidRequest(format!(
+                        "Pi model output truncated before completion (stop_reason={reason})"
+                    )));
+                    break;
+                }
+                let content = vec![PiContent::Text {
+                    text: OUTPUT_CONTINUATION_PROMPT.to_owned(),
+                }];
+                self.commit_input(
+                    PiDecision::UserMessage {
+                        content: content.clone(),
+                    },
+                    false,
+                )
+                .await?;
+                messages.push(PiMessage::User { content });
+                self.messages.set(messages.clone());
             }
             let (live_specs, tool_routes) =
                 collect_tool_specs(&self.config.runtime, &self.config.session_id)?;
@@ -2033,24 +2105,16 @@ impl Inner {
                 .await?;
             }
 
-            let mut est_now = estimate_messages_tokens(&messages);
+            let est_now = estimate_messages_tokens(&messages);
             let est_tokens = calibrated_tokens(est_now, last_input_tokens, last_est_tokens);
             if context_window > DEFAULT_RESERVE_TOKENS
                 && est_tokens > context_window.saturating_sub(DEFAULT_RESERVE_TOKENS)
+                && self
+                    .auto_compact(&mut messages, est_now, &request_id_str, &events, &cancel)
+                    .await?
             {
-                let _ = self.compact_messages(&mut messages, &events).await;
-                let after_est = estimate_messages_tokens(&messages);
-                if after_est < est_now {
-                    est_now = after_est;
-                    last_input_tokens = 0;
-                    last_est_tokens = 0;
-                    self.commit_compaction(
-                        &request_id_str,
-                        Some(request_id_str.clone()),
-                        &messages,
-                    )
-                    .await?;
-                }
+                last_input_tokens = 0;
+                last_est_tokens = 0;
             }
 
             let thinking = self.thinking();
@@ -2065,10 +2129,9 @@ impl Inner {
                     self.cache_retention,
                     &events,
                 );
-                let cancel_fut = cancel.wait();
-                match select(Box::pin(model_fut), Box::pin(cancel_fut)).await {
-                    Either::Left((res, _)) => res,
-                    Either::Right(((), _)) => Err(NanocodeError::TurnCancelled),
+                match select(pin!(cancel.wait()), Box::pin(model_fut)).await {
+                    Either::Left(_) => Err(NanocodeError::TurnCancelled),
+                    Either::Right((res, _)) => res,
                 }
             };
             let mut response = match model_result {
@@ -2079,18 +2142,23 @@ impl Inner {
                     {
                         overflow_recoveries += 1;
                         let before_est = estimate_messages_tokens(&messages);
-                        if self.compact_messages(&mut messages, &events).await.is_ok()
-                            && estimate_messages_tokens(&messages) < before_est
+                        if self
+                            .auto_compact(
+                                &mut messages,
+                                before_est,
+                                &request_id_str,
+                                &events,
+                                &cancel,
+                            )
+                            .await?
                         {
                             last_input_tokens = 0;
                             last_est_tokens = 0;
-                            self.commit_compaction(
-                                &request_id_str,
-                                Some(request_id_str.clone()),
-                                &messages,
-                            )
-                            .await?;
                             continue;
+                        }
+                        if cancel.is_fired() {
+                            outcome = Err(NanocodeError::TurnCancelled);
+                            break;
                         }
                     }
                     outcome = Err(error);
@@ -2140,10 +2208,7 @@ impl Inner {
                 Err(error) => return Err(NanocodeError::InvalidRequest(error.to_string())),
             };
 
-            let is_output_truncated = matches!(
-                stop_lower.as_deref(),
-                Some("maxtokens" | "max_tokens" | "incomplete")
-            );
+            let is_output_truncated = stop_lower.as_deref().is_some_and(output_limit);
             let preserve_reasoning_cut =
                 is_output_truncated && has_preservable_reasoning(&response.content, provider);
             if !response.content.is_empty() && (has_visible_content || preserve_reasoning_cut) {
@@ -2170,30 +2235,10 @@ impl Inner {
                 if matches!(stop_lower.as_deref(), Some("pauseturn" | "pause_turn")) {
                     continue;
                 }
-                if matches!(
-                    stop_lower.as_deref(),
-                    Some("maxtokens" | "max_tokens" | "incomplete")
-                ) {
-                    if output_continuations < MAX_OUTPUT_CONTINUATIONS {
-                        output_continuations += 1;
-                        let nudge = vec![PiContent::Text {
-                            text: OUTPUT_CONTINUATION_PROMPT.to_owned(),
-                        }];
-                        messages.push(PiMessage::User {
-                            content: nudge.clone(),
-                        });
-                        self.messages.set(messages.clone());
-                        self.commit_pi_fact(Fact::Decision(Decision::Backend(
-                            PiDecision::UserMessage { content: nudge },
-                        )))
-                        .await?;
-                        continue;
-                    }
-                    outcome = Err(NanocodeError::InvalidRequest(format!(
-                        "Pi model output truncated before completion (stop_reason={})",
-                        response.stop_reason.as_deref().unwrap_or("unknown")
-                    )));
-                    break;
+                if is_output_truncated {
+                    output_limits += 1;
+                    continuation = response.stop_reason;
+                    continue;
                 }
                 if self
                     .active
@@ -2235,7 +2280,7 @@ impl Inner {
                 break;
             }
 
-            output_continuations = 0;
+            output_limits = 0;
 
             let mut cancelled_at: Option<usize> = None;
             let mut round_all_errors = true;
@@ -2345,6 +2390,7 @@ impl Inner {
                 .await;
 
                 let mut batch_cancelled = false;
+                let batch_start = messages.len();
                 for (idx, result) in batch.clone().zip(batch_results) {
                     let call = &tool_calls[idx];
                     let Some((result_content, is_error, tool_duration_ns)) = result else {
@@ -2433,12 +2479,18 @@ impl Inner {
                         is_error,
                     });
                 }
-                self.messages.set(messages.clone());
+                self.messages.update(|current| {
+                    let end = before_trailing_users(current);
+                    current.splice(end..end, messages[batch_start..].iter().cloned());
+                });
                 if batch_cancelled {
                     cancelled_at = Some(batch.end);
                     break;
                 }
             }
+            self.messages.read(|current| {
+                messages.extend_from_slice(&current[before_trailing_users(current)..]);
+            });
             self.acknowledge_input().await?;
             self.persist_checkpoint().await?;
 
@@ -2823,11 +2875,11 @@ impl LifecycleBackend for Driver {
         let inner = Arc::clone(&self.inner);
         Box::pin(async move {
             let content = vec![PiContent::Text { text }];
-            let mut msgs = (*inner.messages.get()).clone();
-            msgs.push(PiMessage::User {
-                content: content.clone(),
+            inner.messages.update(|messages| {
+                messages.push(PiMessage::User {
+                    content: content.clone(),
+                });
             });
-            inner.messages.set(msgs);
             if !crate::sim::mutated(crate::sim::Mutation::ResumeDropsDeveloperMessage) {
                 inner
                     .commit_standalone_pi_decision(PiDecision::UserMessage { content })
@@ -2925,6 +2977,9 @@ fn template_drift_notice(pinned: &str, live: &str) -> String {
         format!("Updated session context (preserving cached system prefix):\n{trimmed}")
     }
 }
+
+#[cfg(all(test, not(target_family = "wasm")))]
+mod turn_tests;
 
 #[cfg(test)]
 mod tests {
