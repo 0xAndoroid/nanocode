@@ -477,21 +477,21 @@ fn rpc_streams_events_rate_limits_steer_unconsumed_and_cancel() {
                 .to_string(),
             )
             .unwrap();
-        loop {
+        let turn_id = loop {
             let line = out_rx.recv().await.expect("turn-1 accept");
             let msg: Value = serde_json::from_str(&line).unwrap();
             if msg.get("id").and_then(Value::as_str) == Some("turn-1") {
                 assert_eq!(msg["ok"], true);
                 assert_eq!(msg["result"]["accepted"], true);
-                break;
+                break msg["result"]["turn_id"].as_str().unwrap().to_owned();
             }
-        }
+        };
         in_tx
             .send(
                 json!({
                     "id": "steer-1",
                     "method": "turn.steer",
-                    "params": { "steer_id": "st-absorbed", "text": "follow up" }
+                    "params": { "turn_id": turn_id, "steer_id": "st-absorbed", "text": "follow up" }
                 })
                 .to_string(),
             )
@@ -502,7 +502,7 @@ fn rpc_streams_events_rate_limits_steer_unconsumed_and_cancel() {
         loop {
             let msg: Value = serde_json::from_str(&out_rx.recv().await.unwrap()).unwrap();
             if msg["id"] == "steer-1" {
-                assert_eq!(msg["ok"],true);
+                assert_eq!(msg["ok"], true);
                 release.send(()).unwrap();
                 break;
             }
@@ -594,20 +594,33 @@ fn rpc_streams_events_rate_limits_steer_unconsumed_and_cancel() {
                 .to_string(),
             )
             .unwrap();
-        loop {
+        let turn_id = loop {
             let line = out_rx.recv().await.expect("turn-2 accept");
             let msg: Value = serde_json::from_str(&line).unwrap();
             if msg.get("id").and_then(Value::as_str) == Some("turn-2") {
                 assert_eq!(msg["ok"], true);
-                break;
+                break msg["result"]["turn_id"].as_str().unwrap().to_owned();
             }
-        }
+        };
         let _held = pending.recv().await.unwrap();
-        in_tx.send(json!({"id":"steer-2","method":"turn.steer","params":{"steer_id":"cancelled","text":"not committed"}}).to_string()).unwrap();
+        in_tx
+            .send(
+                json!({
+                    "id": "steer-2",
+                    "method": "turn.steer",
+                    "params": {
+                        "turn_id": turn_id,
+                        "steer_id": "cancelled",
+                        "text": "not committed"
+                    }
+                })
+                .to_string(),
+            )
+            .unwrap();
         loop {
-            let msg:Value = serde_json::from_str(&out_rx.recv().await.unwrap()).unwrap();
-            if msg["id"]=="steer-2" {
-                assert_eq!(msg["ok"],true);
+            let msg: Value = serde_json::from_str(&out_rx.recv().await.unwrap()).unwrap();
+            if msg["id"] == "steer-2" {
+                assert_eq!(msg["ok"], true);
                 break;
             }
         }
@@ -616,7 +629,7 @@ fn rpc_streams_events_rate_limits_steer_unconsumed_and_cancel() {
                 json!({
                     "id": "cancel-2",
                     "method": "turn.cancel",
-                    "params": { "mode": "immediate" }
+                    "params": { "turn_id": turn_id, "mode": "immediate" }
                 })
                 .to_string(),
             )
@@ -624,7 +637,7 @@ fn rpc_streams_events_rate_limits_steer_unconsumed_and_cancel() {
 
         let mut saw_cancel_ok = false;
         let mut saw_failed = false;
-        let mut discarded=false;
+        let mut discarded = false;
         while !(saw_cancel_ok && saw_failed) {
             let line = out_rx.recv().await.expect("turn-2 cancel");
             let msg: Value = serde_json::from_str(&line).unwrap();
@@ -633,9 +646,12 @@ fn rpc_streams_events_rate_limits_steer_unconsumed_and_cancel() {
                 assert_eq!(msg["result"]["cancelled"], true);
                 saw_cancel_ok = true;
             }
-            if msg["type"]=="steer.consumed" {
-                assert_eq!(msg["payload"],json!({"steer_id":"cancelled","recorded":false}));
-                discarded=true;
+            if msg["type"] == "steer.consumed" {
+                assert_eq!(
+                    msg["payload"],
+                    json!({"steer_id":"cancelled","recorded":false})
+                );
+                discarded = true;
             }
             if msg.get("type").and_then(Value::as_str) == Some("run.failed") {
                 assert!(discarded);
@@ -643,7 +659,6 @@ fn rpc_streams_events_rate_limits_steer_unconsumed_and_cancel() {
                 saw_failed = true;
             }
         }
-
 
         mode.store(1, std::sync::atomic::Ordering::Release);
         in_tx

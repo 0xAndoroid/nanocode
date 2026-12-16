@@ -649,6 +649,7 @@ fn same_google_provider_and_model(
 
 #[derive(Default)]
 struct StreamAccumulator {
+    candidate_index: Option<u64>,
     content: Vec<PiContent>,
     current_text: String,
     current_text_sig: Option<String>,
@@ -734,11 +735,24 @@ impl StreamAccumulator {
             self.usage.reasoning_output_tokens = thoughts;
         }
 
-        if let Some(candidate) = val
-            .get("candidates")
-            .and_then(Value::as_array)
-            .and_then(|arr| arr.first())
+        if let Some(candidates) = val.get("candidates").and_then(Value::as_array)
+            && let Some(candidate) = candidates.first()
         {
+            let index = candidate.get("index").map_or(Some(0), Value::as_u64);
+            if candidates.len() != 1
+                || index.is_none()
+                || self.candidate_index.is_some() && self.candidate_index != index
+            {
+                return Err(NanocodeError::InvalidRequest(
+                    "Pi Google expected one consistent candidate index".into(),
+                ));
+            }
+            self.candidate_index = index;
+            if self.stop_reason.is_some() {
+                return Err(NanocodeError::InvalidRequest(
+                    "Pi Google returned another candidate after finishReason".into(),
+                ));
+            }
             if let Some(parts) = candidate
                 .pointer("/content/parts")
                 .and_then(Value::as_array)
@@ -816,34 +830,41 @@ impl StreamAccumulator {
                 }
             }
 
-            if let Some(reason) = candidate.get("finishReason").and_then(Value::as_str) {
-                self.stop_reason = Some(match reason {
-                    "STOP" => "stop".to_owned(),
-                    "MAX_TOKENS" => "max_tokens".to_owned(),
-                    other => other.to_ascii_lowercase(),
-                });
+            if let Some(reason) = candidate.get("finishReason").and_then(Value::as_str)
+                && !reason.trim().is_empty()
+                && reason != "FINISH_REASON_UNSPECIFIED"
+            {
+                let stop = match (reason, self.tool_call_seq) {
+                    ("STOP" | "stop", 0) => "stop",
+                    ("MAX_TOKENS" | "max_tokens", 0) => "max_tokens",
+                    ("STOP", _) => "tool_use",
+                    _ => {
+                        return Err(NanocodeError::InvalidRequest(format!(
+                            "Pi Google generation failed with finishReason {reason}"
+                        )));
+                    }
+                };
+                self.stop_reason = Some(stop.to_owned());
             }
         }
         Ok(())
     }
 
-    fn finish(mut self) -> PiModelResponse {
+    fn finish(mut self) -> Result<PiModelResponse> {
+        if self.stop_reason.is_none() {
+            return Err(NanocodeError::InvalidRequest(
+                "Pi Google stream ended without finishReason".into(),
+            ));
+        }
         self.flush_thinking();
         self.flush_text();
-        let has_tools = self
-            .content
-            .iter()
-            .any(|b| matches!(b, PiContent::ToolCall { .. }));
-        if has_tools && self.stop_reason.as_deref() == Some("stop") {
-            self.stop_reason = Some("tool_use".to_owned());
-        }
-        PiModelResponse {
+        Ok(PiModelResponse {
             content: self.content,
             usage: self.usage,
             stop_reason: self.stop_reason,
             reported_model: self.reported_model,
             provider: Some(ProviderKind::Google),
-        }
+        })
     }
 }
 
@@ -863,7 +884,7 @@ pub fn parse_sse_stream_with_round(sse: &str, round: usize) -> Result<PiModelRes
     for frame in decoder.finish() {
         state.handle_chunk(&frame, None)?;
     }
-    Ok(state.finish())
+    state.finish()
 }
 
 fn is_retryable_response(status: u16, body: &str) -> bool {
@@ -996,6 +1017,79 @@ pub async fn run_stream_round_call(
         for frame in decoder.finish() {
             state.handle_chunk(&frame, Some(events))?;
         }
-        return Ok(state.finish());
+        return state.finish();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn frame(candidate: Value) -> String {
+        format!("data: {}\n\n", json!({"candidates":[candidate]}))
+    }
+
+    fn call() -> String {
+        let part = json!({"functionCall":{"name":"probe","args":{}}});
+        frame(json!({"content":{"parts":[part]}}))
+    }
+
+    #[test]
+    fn stop_completes_calls_and_token_limit_preserves_text() -> Result<()> {
+        let stop = frame(json!({"finishReason":"STOP"}));
+        let response = parse_sse_stream(&(call() + &stop))?;
+        assert_eq!(response.stop_reason.as_deref(), Some("tool_use"));
+        assert_eq!(response.tool_calls().len(), 1);
+        let text = frame(json!({"content":{"parts":[{"text":"partial"}]}}));
+        assert_eq!(
+            parse_sse_stream(&format!("{text}{stop}"))?.text(),
+            "partial"
+        );
+        let limit = frame(json!({"finishReason":"MAX_TOKENS"}));
+        let response = parse_sse_stream(&(text + &limit))?;
+        assert_eq!(response.text(), "partial");
+        assert_eq!(response.stop_reason.as_deref(), Some("max_tokens"));
+        Ok(())
+    }
+
+    #[test]
+    fn eof_and_failed_generation_reject_calls_and_partial_text() {
+        let text = frame(json!({"content":{"parts":[{"text":"partial"}]}}));
+        for end in [
+            String::new(),
+            frame(json!({"finishReason":"FINISH_REASON_UNSPECIFIED"})),
+            frame(json!({"finishReason":"SAFETY"})),
+        ] {
+            assert!(parse_sse_stream(&(call() + &end)).is_err(), "call: {end:?}");
+            assert!(
+                parse_sse_stream(&format!("{text}{end}")).is_err(),
+                "text: {end:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn calls_must_precede_a_successful_stop() {
+        let limit = frame(json!({"finishReason":"MAX_TOKENS"}));
+        let stop = frame(json!({"finishReason":"STOP"}));
+        assert!(parse_sse_stream(&(call() + &limit)).is_err());
+        assert!(parse_sse_stream(&(stop + &call())).is_err());
+    }
+
+    #[test]
+    fn only_the_calling_candidate_can_finish_a_call() -> Result<()> {
+        let part = json!({"functionCall":{"name":"read","args":{"path":"one"}}});
+        let start = frame(json!({"index":0,"content":{"parts":[part]}}));
+        let stop = frame(json!({"index":0,"finishReason":"STOP"}));
+        let other = frame(json!({"index":1,"finishReason":"STOP"}));
+        assert_eq!(
+            parse_sse_stream(&format!("{start}{stop}"))?
+                .tool_calls()
+                .len(),
+            1
+        );
+        assert!(parse_sse_stream(&format!("{start}{other}")).is_err());
+        assert!(parse_sse_stream(&(call() + &other)).is_err());
+        Ok(())
     }
 }
