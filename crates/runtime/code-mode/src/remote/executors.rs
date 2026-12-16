@@ -184,10 +184,37 @@ struct State {
     authorizer: Option<Arc<dyn HandAuthorizer>>,
 }
 
+#[derive(PartialEq, Eq)]
 struct Replacement {
     name: Arc<str>,
+    advertised: Option<Arc<str>>,
     workspace: String,
     platform: Option<String>,
+}
+
+impl Replacement {
+    fn new(
+        name: Arc<str>,
+        advertised: Option<&str>,
+        host: &dyn CodeModeHost,
+    ) -> Result<Self, CodeModeHostError> {
+        let hand = host
+            .describe()
+            .filter(|hand| !hand.tools_only && host.runs_cells())
+            .ok_or_else(|| CodeModeHostError::unsent("replacement hand must run Code Mode"))?;
+        let workspace = hand
+            .workspace
+            .filter(|path| !path.trim().is_empty())
+            .ok_or_else(|| {
+                CodeModeHostError::unsent("replacement hand must advertise its workspace")
+            })?;
+        Ok(Self {
+            name,
+            advertised: advertised.map(Arc::from),
+            workspace,
+            platform: hand.environment.and_then(|facts| facts.platform),
+        })
+    }
 }
 
 #[derive(Clone)]
@@ -785,17 +812,51 @@ impl CodeModeExecutors {
         name: impl Into<Arc<str>>,
         host: Arc<dyn CodeModeHost>,
     ) -> Option<Arc<dyn CodeModeHost>> {
-        let name = name.into();
-        host.route_hands(&name, self.calls());
-        let previous = self.state.update(|state| {
-            let previous = state.executors.insert(Arc::clone(&name), Arc::clone(&host));
-            if previous.is_some() {
-                state.forget_executor(&name);
+        match self.register(name.into(), Arc::clone(&host), None, false) {
+            Ok(previous) => previous,
+            Err(error) => {
+                nanocode_trace::warn!(%error, "Code Mode executor registration refused");
+                Some(host)
             }
-            previous
-        });
+        }
+    }
+
+    pub fn register(
+        &self,
+        name: Arc<str>,
+        host: Arc<dyn CodeModeHost>,
+        advertised: Option<&str>,
+        replace: bool,
+    ) -> Result<Option<Arc<dyn CodeModeHost>>, CodeModeHostError> {
+        let binding = replace
+            .then(|| Replacement::new(Arc::clone(&name), advertised, host.as_ref()).map(Arc::new))
+            .transpose()?;
+        host.route_hands(&name, self.calls());
+        let previous = self
+            .state
+            .try_update(|state| {
+                if let Some(required) = &state.required {
+                    if (replace || required.name == name)
+                        && binding.as_deref() != Some(required.as_ref())
+                    {
+                        return None;
+                    }
+                } else if let Some(binding) = &binding {
+                    state.required = Some(Arc::clone(binding));
+                }
+                let previous = state.executors.insert(Arc::clone(&name), Arc::clone(&host));
+                if previous.is_some() {
+                    state.forget_executor(&name);
+                }
+                Some(previous)
+            })
+            .ok_or_else(|| {
+                CodeModeHostError::unsent(
+                    "replacement hand identity or workspace changed; open a new binding",
+                )
+            })?;
         self.changed.notify_waiters();
-        previous
+        Ok(previous)
     }
 
     pub fn set_authorizer(&self, authorizer: Option<Arc<dyn HandAuthorizer>>) {
@@ -965,6 +1026,14 @@ impl CodeModeExecutors {
             return ToolOutput::error(refusal);
         }
         let host = self.state.modify(|state| {
+            if let Some(required) = &state.required
+                && required.name.as_ref() != hand
+            {
+                return Err(format!(
+                    "only replacement hand `{}` is available",
+                    required.name
+                ));
+            }
             let Some((hand, host)) = state
                 .executors
                 .get_key_value(hand)
@@ -1121,36 +1190,30 @@ impl CodeModeExecutors {
             .replacement()
             .await
             .ok_or_else(|| CodeModeHostError::unsent("no replacement hand connected"))?;
-        let hand = host
-            .describe()
-            .filter(|hand| !hand.tools_only)
-            .ok_or_else(|| CodeModeHostError::unsent("replacement hand must run Code Mode"))?;
-        let workspace = hand
-            .workspace
-            .as_ref()
-            .filter(|path| !path.trim().is_empty())
-            .ok_or_else(|| {
-                CodeModeHostError::unsent("replacement hand must advertise its workspace")
-            })?;
-        let binding = Arc::new(Replacement {
-            name: Arc::clone(&name),
-            workspace: workspace.clone(),
-            platform: hand
-                .environment
+        let current = self.state.read(|state| {
+            state
+                .required
                 .as_ref()
-                .and_then(|facts| facts.platform.clone()),
+                .is_some_and(|binding| binding.name == name)
+                && state
+                    .executors
+                    .get(&name)
+                    .is_some_and(|current| Arc::ptr_eq(current, &host))
         });
-        self.state
-            .try_update(|state| {
-                let current = state.executors.get(&name)?;
-                if state.default_name() != Some(&name) || !Arc::ptr_eq(current, &host) {
-                    return None;
-                }
-                state.required = Some(Arc::clone(&binding));
-                Some(())
-            })
-            .ok_or_else(|| disconnected(&name))?;
-        Ok(hand)
+        if !current {
+            return Err(disconnected(&name));
+        }
+        host.describe().ok_or_else(|| disconnected(&name))
+    }
+
+    #[must_use]
+    pub fn required_executor(&self) -> Option<Arc<str>> {
+        self.state.read(|state| {
+            state
+                .required
+                .as_ref()
+                .map(|binding| Arc::clone(&binding.name))
+        })
     }
 
     #[must_use]
@@ -1241,6 +1304,9 @@ impl CodeModeExecutors {
     #[must_use]
     pub fn wait_route(&self, session_id: &str) -> Vec<Option<Arc<str>>> {
         self.read(session_id, |state| {
+            if let Some(required) = &state.required {
+                return vec![Some(Arc::clone(&required.name))];
+            }
             let mut places = Vec::new();
             if let Some(session) = state.sessions.get(session_id) {
                 for (_, place) in session.cells.iter().rev() {
@@ -1576,6 +1642,9 @@ impl CodeModeHost for CodeModeExecutors {
                 routes.push((name, host));
             }
             if let Some((name, host)) = self.state.read(|state| {
+                if state.required.is_some() {
+                    return None;
+                }
                 let name = state.fallback.clone()?;
                 let host = state.executors.get(&name).cloned()?;
                 Some((name, host))

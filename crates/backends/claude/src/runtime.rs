@@ -252,6 +252,17 @@ impl RuntimeBackend for ClaudeHarness {
             }) {
                 Some((name, executors)) => {
                     let advertised = executors.get(&name).and_then(|hand| hand.describe());
+                    if let Some((directory, _)) = executors.required_workspace() {
+                        let facts = advertised
+                            .as_ref()
+                            .and_then(|hand| hand.environment.clone());
+                        builder = builder.hand_environment(move |_| {
+                            Some(crate::ClaudeEnvironment::of_hand(
+                                directory.clone(),
+                                facts.clone(),
+                            ))
+                        });
+                    }
                     for tool in ["WebFetch", "WebSearch"] {
                         if advertised
                             .as_ref()

@@ -13,6 +13,9 @@ pub fn set_pre_tool_hook(command: Option<String>) {
 
 #[must_use]
 pub fn pre_tool_hook() -> Option<String> {
+    if crate::SessionScope::current().is_some() {
+        return None;
+    }
     PRE_TOOL_HOOK.get().as_ref().clone()
 }
 
@@ -104,6 +107,17 @@ pub async fn run(hook_command: &str, command: &str, cwd: &Path) -> Decision {
 }
 
 pub async fn check(command: &str, cwd: &Path) -> Result<(), String> {
+    if let Some(scope) = crate::SessionScope::current() {
+        let Some(policy) = scope.pre_tool_hook.clone() else {
+            return Ok(());
+        };
+        let cwd = cwd.to_path_buf();
+        let command = command.to_owned();
+        return nanocode_platform::spawn_blocking(move || policy(&command, &cwd))
+            .await
+            .map_err(|error| format!("command policy failed: {error}"))?
+            .map_err(crate::redact_output);
+    }
     let Some(hook) = pre_tool_hook() else {
         return Ok(());
     };

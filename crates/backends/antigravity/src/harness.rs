@@ -556,52 +556,65 @@ impl AntigravityHarness {
             .for_backend(handle.session_id(), FAMILY);
         let runtime = ToolRuntime::new_with_tools(workspace.to_path_buf(), Vec::new(), &selected);
         let nano = NanoTools::new(runtime, &selected, &session, profile.claude_read_file);
-        let hand = selected.replacement_workspace();
-        let skills = if hand.is_some() {
-            Vec::new()
+        let system = if nanocode_home::session_settings().exact_instructions {
+            settings
+                .instructions
+                .as_deref()
+                .unwrap_or_default()
+                .to_owned()
         } else {
-            skills(&workspace)
+            let hand = selected.replacement_workspace();
+            let skills = if hand.is_some() {
+                Vec::new()
+            } else {
+                skills(&workspace)
+            };
+            let mut system = crate::prompts::system(&crate::prompts::Environment {
+                os: hand.as_ref().map_or(OS, |(_, platform)| {
+                    platform
+                        .as_deref()
+                        .filter(|os| !os.is_empty())
+                        .unwrap_or("unknown")
+                }),
+                workspace: hand
+                    .as_ref()
+                    .map_or(workspace.as_ref(), |(path, _)| Path::new(path)),
+                skills: &skills,
+            });
+            #[cfg(not(target_family = "wasm"))]
+            if hand.is_none()
+                && let Some(project) =
+                    nanocode_home::project_instructions_cached(&workspace).combined()
+            {
+                system.push_str(&format!(
+                    "\n<project_instructions>\n{project}\n</project_instructions>"
+                ));
+            }
+            let local_paths = hand.is_none() && (durable.is_none() || settings.tools.is_none());
+            let extra = settings
+                .instructions
+                .as_deref()
+                .filter(|extra| !extra.trim().is_empty());
+            let before_instructions =
+                crate::sim::mutated(crate::sim::Mutation::SessionPrefixUnique)
+                    || (local_paths
+                        && crate::sim::mutated(
+                            crate::sim::Mutation::SessionPathsBeforeInstructions,
+                        ));
+            if before_instructions {
+                system.push('\n');
+                system.push_str(&crate::prompts::session_information(&app_data, &session));
+            }
+            if let Some(extra) = extra {
+                system.push('\n');
+                system.push_str(extra);
+            }
+            if local_paths && !before_instructions {
+                system.push('\n');
+                system.push_str(&crate::prompts::session_information(&app_data, &session));
+            }
+            system
         };
-        let mut system = crate::prompts::system(&crate::prompts::Environment {
-            os: hand.as_ref().map_or(OS, |(_, platform)| {
-                platform
-                    .as_deref()
-                    .filter(|os| !os.is_empty())
-                    .unwrap_or("unknown")
-            }),
-            workspace: hand
-                .as_ref()
-                .map_or(workspace.as_ref(), |(path, _)| Path::new(path)),
-            skills: &skills,
-        });
-        #[cfg(not(target_family = "wasm"))]
-        if hand.is_none()
-            && let Some(project) = nanocode_home::project_instructions_cached(&workspace).combined()
-        {
-            system.push_str(&format!(
-                "\n<project_instructions>\n{project}\n</project_instructions>"
-            ));
-        }
-        let local_paths = hand.is_none() && (durable.is_none() || settings.tools.is_none());
-        let extra = settings
-            .instructions
-            .as_deref()
-            .filter(|extra| !extra.trim().is_empty());
-        let before_instructions = crate::sim::mutated(crate::sim::Mutation::SessionPrefixUnique)
-            || (local_paths
-                && crate::sim::mutated(crate::sim::Mutation::SessionPathsBeforeInstructions));
-        if before_instructions {
-            system.push('\n');
-            system.push_str(&crate::prompts::session_information(&app_data, &session));
-        }
-        if let Some(extra) = extra {
-            system.push('\n');
-            system.push_str(extra);
-        }
-        if local_paths && !before_instructions {
-            system.push('\n');
-            system.push_str(&crate::prompts::session_information(&app_data, &session));
-        }
         let is_fork = matches!(
             lineage.origin,
             nanocode_agent_core::Origin::Fork | nanocode_agent_core::Origin::SideConversation
@@ -612,8 +625,8 @@ impl AntigravityHarness {
             .filter(|_| is_fork && !crate::sim::mutated(crate::sim::Mutation::ForkPrefixDiverges));
         let (pinned_template, tool_result_clearing, pending_system_notice) = if let Some(pinned) =
             resumed_pinned.or(fork_pinned)
-            && hand.is_none()
             && pinned.declarations == nano.declarations
+            && selected.replacement_workspace().is_none()
             && !nanocode_home::session_settings().overrides_prefix()
         {
             let notice =

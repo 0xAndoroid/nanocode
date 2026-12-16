@@ -259,6 +259,7 @@ impl ModelRun {
                 outcome = self.client.execute(request).instrument(span.clone()).await;
             }
             if self.config.headless_tuning()
+                && !nanocode_home::session_settings().exact_instructions
                 && !*refusal_nudged
                 && outcome.as_ref().is_err_and(|error| {
                     error

@@ -564,20 +564,65 @@ impl RunnerPool {
         nanocode_platform::spawn_task(supervise(Arc::downgrade(&self.inner), config, receipt));
         Ok(started)
     }
+    pub async fn bind_replacement(
+        &self,
+        config: Runner,
+        name: &str,
+        cwd: &std::path::Path,
+    ) -> Result<nanocode_code_mode::remote::HandDescription, AttachmentError> {
+        if config.mode != RemoteMode::Replace
+            || config.workspace.is_some()
+            || config.naming == Naming::Alias
+            || config.token.trim().is_empty()
+            || !cwd.is_absolute()
+            || cwd.to_str().is_none()
+        {
+            return Err(AttachmentError::Catalog("replacement binding requires an authenticated unaliased runner and an absolute UTF-8 workspace".into()));
+        }
+        RemoteRunner::new(name)?;
+        let limit = config.connect_within;
+        let connect = self.connect_detected(config.require_advertised_name(), Some((name, cwd)));
+        let handle = match limit {
+            Some(timeout) => nanocode_platform::timeout(timeout, connect)
+                .await
+                .map_err(error)??,
+            None => connect.await?,
+        };
+        let hand = self
+            .inner
+            .code_mode
+            .require_replacement()
+            .await
+            .map_err(error)?;
+        if self.inner.code_mode.required_executor().as_deref() != Some(name)
+            || hand.workspace.as_deref() != cwd.to_str()
+            || handle.status() != RunnerStatus::Ready
+        {
+            return Err(AttachmentError::Catalog(
+                "replacement hand changed during binding".into(),
+            ));
+        }
+        Ok(hand)
+    }
+
     pub fn connect<'call>(
         &'call self,
         config: Runner,
     ) -> nanocode_sync::future::BoxFuture<'call, Result<RunnerHandle, AttachmentError>> {
         Box::pin(async move {
             let name = config.name.clone();
-            let result = self.connect_detected(config).await;
+            let result = self.connect_detected(config, None).await;
             if let Err(error) = &result {
                 self.report_failure(name, error.to_string());
             }
             result
         })
     }
-    async fn connect_detected(&self, config: Runner) -> Result<RunnerHandle, AttachmentError> {
+    async fn connect_detected(
+        &self,
+        config: Runner,
+        expected: Option<(&str, &std::path::Path)>,
+    ) -> Result<RunnerHandle, AttachmentError> {
         config.validate()?;
         nanocode_platform::Handle::try_current().map_err(error)?;
         super::install_default_rustls_crypto_provider();
@@ -596,6 +641,13 @@ impl RunnerPool {
             )
             .await
             .map_err(|failure| AttachmentError::Catalog(failure.to_string().into()))?;
+            if let Some((name, cwd)) = expected
+                && (transport.name() != Some(name) || transport.workspace() != cwd.to_str())
+            {
+                return Err(AttachmentError::Catalog(
+                    "advertised hand identity or workspace does not match binding".into(),
+                ));
+            }
             let name = match transport.name() {
                 None if config.naming == Naming::Advertised => {
                     return Err(AttachmentError::Catalog(
@@ -624,6 +676,11 @@ impl RunnerPool {
                 false,
                 Some(redial),
             );
+        }
+        if expected.is_some() {
+            return Err(AttachmentError::Catalog(
+                "replacement hand must advertise a Code Mode catalog".into(),
+            ));
         }
         let timeout = config.timeout;
         let handle = self.start_inner(config, Some((socket, first)))?;
@@ -656,6 +713,7 @@ impl RunnerPool {
         config: Option<Runner>,
     ) -> Result<RunnerHandle, AttachmentError> {
         RemoteRunner::new(&name)?;
+        let advertised = transport.name().map(str::to_owned);
         let workspace = workspace.or_else(|| transport.workspace().map(PathBuf::from));
         let tool_count = transport.definitions().len();
         let runtime_id = transport.runtime_id().map(Box::<str>::from);
@@ -759,15 +817,29 @@ impl RunnerPool {
                 });
             }
         };
-        self.inner.publish(revision, Vec::new());
-        self.inner
-            .code_mode
-            .insert(name.as_str(), Arc::clone(&host));
-        if mode == RemoteMode::Replace {
-            self.inner
-                .code_mode
-                .set_default(Some(Arc::from(name.as_str())));
+        if let Err(reason) = self.inner.code_mode.register(
+            Arc::from(name.as_str()),
+            Arc::clone(&host),
+            advertised.as_deref(),
+            mode == RemoteMode::Replace,
+        ) {
+            shutdown.close();
+            if let Some(monitor) = entry.monitor.take() {
+                monitor.abort();
+            }
+            if let Some(revision) = self.inner.state.try_update(|state| {
+                if !Arc::ptr_eq(state.executors.get(&name)?, &entry) {
+                    return None;
+                }
+                state.executors.remove(&name);
+                state.revision += 1;
+                Some(state.revision)
+            }) {
+                self.inner.publish(revision, Vec::new());
+            }
+            return Err(AttachmentError::Catalog(reason.to_string().into()));
         }
+        self.inner.publish(revision, Vec::new());
         let current = self.inner.state.read(|state| {
             state
                 .executors
@@ -1150,7 +1222,7 @@ async fn supervise(
             inner,
             model_management: true,
         };
-        match pool_handle.connect_detected(config.clone()).await {
+        match pool_handle.connect_detected(config.clone(), None).await {
             Ok(handle) => {
                 if config.mode == RemoteMode::Replace && matches!(handle.kind, HandleKind::Tools(_))
                 {

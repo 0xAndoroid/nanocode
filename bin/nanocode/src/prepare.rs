@@ -25,6 +25,9 @@ pub(super) fn prepare<'a>(
                 std::fs::read_to_string(path)
                     .map_err(|error| format!("--system-prompt-file {}: {error}", path.display()))?,
             ),
+            (None, None) if nanocode_home::session_settings().exact_instructions => {
+                Some(String::new())
+            }
             (None, None) => None,
         };
         let clients = clients.tool_environment(tool_environment(args)?);

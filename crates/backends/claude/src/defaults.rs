@@ -123,6 +123,17 @@ impl nanocode_tool_host::FunctionHandler for CommandWeb {
     ) -> nanocode_tool_host::embedded::HostFuture<'a, std::result::Result<serde_json::Value, String>>
     {
         Box::pin(async move {
+            let supported: &[&str] = match name {
+                "WebSearch" => &["query"],
+                "WebFetch" => &["url", "prompt"],
+                _ => return Err(format!("unsupported Hand web tool {name}")),
+            };
+            if let Some(key) = input
+                .as_object()
+                .and_then(|args| args.keys().find(|key| !supported.contains(&key.as_str())))
+            {
+                return Err(format!("unsupported {name} option: {key}"));
+            }
             crate::agent::command_web(&self.directory, &self.argv, name, &input)
                 .await
                 .map(serde_json::Value::String)

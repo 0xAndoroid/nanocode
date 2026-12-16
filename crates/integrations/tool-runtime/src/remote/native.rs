@@ -99,7 +99,8 @@ pub fn local_environment() -> HandEnvironment {
         os_version: nanocode_home::shell::os_version()
             .filter(|version| !version.is_empty())
             .map(str::to_owned),
-        shell: std::env::var_os("SHELL")
+        shell: nanocode_process::SessionScope::current()
+            .map_or_else(|| std::env::var_os("SHELL"), |scope| scope.var_os("SHELL"))
             .map(PathBuf::from)
             .and_then(|shell| {
                 shell

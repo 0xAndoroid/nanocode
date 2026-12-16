@@ -242,41 +242,6 @@ fn report_hand(endpoint: &str, name: &str, directory: &Path) -> Result<()> {
     Ok(())
 }
 
-fn hand_tools(directory: &Path, configured: bool) -> Result<nanocode::Tools> {
-    use nanocode::tool_contract::ToolCollection as _;
-    let tools = nanocode::hand::tools(directory)?;
-    if !configured {
-        return Ok(tools);
-    }
-    let home = nanocode_home::AgentHome::from_env()?;
-    let agy = nanocode::antigravity::host_tools(
-        directory.to_owned(),
-        home.nanocode_home().join("antigravity"),
-        std::sync::Arc::new(nanocode::antigravity::LocalFiles),
-        std::sync::Arc::new(nanocode_process::ShellSessions::with_environment(
-            Default::default(),
-        )),
-    )?;
-    let mut tools = tools.add_shared_tools(agy.registered_tools().cloned())?;
-    for policy in agy.code_mode_policies() {
-        tools = tools.with_code_mode_policy(policy);
-    }
-    let settings = nanocode_home::session_settings();
-    if [&settings.web_search_command, &settings.web_fetch_command]
-        .into_iter()
-        .flatten()
-        .any(|argv| !argv.is_empty())
-    {
-        tools = tools
-            .into_builder()
-            .tool(nanocode::codex_tools::web_search::command_tool(
-                directory.to_owned(),
-            ))
-            .build()?;
-    }
-    Ok(tools)
-}
-
 #[inline(never)]
 pub(super) fn hand(args: HandArgs) -> nanocode_sync::future::BoxFuture<'static, Result<()>> {
     Box::pin(async move {
@@ -285,7 +250,12 @@ pub(super) fn hand(args: HandArgs) -> nanocode_sync::future::BoxFuture<'static, 
             args.directory.as_deref().unwrap_or(Path::new(".")),
         )
         .await?;
-        let mut tools = hand_tools(&directory, args.session_settings_stdin)?.into_builder();
+        let mut tools = if args.session_settings_stdin {
+            nanocode::hand::configured_tools(&directory)?
+        } else {
+            nanocode::hand::tools(&directory)?
+        }
+        .into_builder();
         if args.cua {
             let computer = nanocode_computer_repl::ComputerTools::connect(
                 nanocode_computer_repl::ComputerConfig::detect()?,

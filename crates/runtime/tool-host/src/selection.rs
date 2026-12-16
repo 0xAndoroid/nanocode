@@ -926,6 +926,10 @@ impl Tool for Described {
             .with_description(Arc::clone(&self.description))
     }
 
+    fn brain_owned(&self) -> bool {
+        self.inner.brain_owned()
+    }
+
     fn supports_parallel_tool_calls(&self) -> bool {
         self.inner.supports_parallel_tool_calls()
     }

@@ -539,6 +539,10 @@ impl ToolRegistry {
         }))
     }
 
+    pub(super) fn brain_owned(&self, name: &str) -> bool {
+        self.get(name).is_some_and(|(tool, _)| tool.brain_owned())
+    }
+
     pub(crate) fn workspace_tool(&self, name: &str) -> bool {
         self.policies
             .iter()

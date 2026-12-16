@@ -473,7 +473,8 @@ pub(super) fn build_inner(mut builder: ClaudeBuilder) -> Result<(Arc<State>, Age
             )
         });
     restored.developer_notices.extend(stopped);
-    if nanocode_home::session_settings().overrides_prefix() {
+    let settings = nanocode_home::session_settings();
+    if builder.hand_environment.is_some() || settings.overrides_prefix() {
         restored.context = None;
     }
     let kept_prefix = restored
@@ -549,7 +550,7 @@ pub(super) fn build_inner(mut builder: ClaudeBuilder) -> Result<(Arc<State>, Age
     let runtime = runtime.with_lineage(lineage.clone());
     let session_events = runtime.events();
     let system_blocks = builder.system_blocks.map(Arc::new).or_else(|| {
-        builder.system.is_empty().then(|| {
+        (builder.system.is_empty() && !settings.exact_instructions).then(|| {
             crate::instructions::default_system_blocks(
                 builder.code_only,
                 &builder.claude.model,
@@ -563,7 +564,11 @@ pub(super) fn build_inner(mut builder: ClaudeBuilder) -> Result<(Arc<State>, Age
         .environment
         .as_ref()
         .is_some_and(crate::ClaudeEnvironment::fixes_date);
-    let given_context = builder.system_context;
+    let given_context = if settings.exact_instructions {
+        Some((String::new(), None))
+    } else {
+        builder.system_context
+    };
     let kept_context = restored.context.clone();
     let requested_at = kept_context.as_ref().map_or(0, |context| context.requested);
     let finish_check = builder.finish_check
@@ -738,7 +743,9 @@ pub(super) fn build_inner(mut builder: ClaudeBuilder) -> Result<(Arc<State>, Age
         lean_cells: builder.lean_cells,
         low_effort_rounds: builder.low_effort_rounds,
         persist_finish: builder.persist_finish,
-        persistence_nudge: builder.persistence_nudge || builder.headless,
+        persistence_nudge: settings
+            .persistence_nudge
+            .unwrap_or(builder.persistence_nudge || builder.headless),
         codesign: builder.codesign,
         finish_ambiguity: builder.finish_ambiguity,
         finish_tool_truth: builder.finish_tool_truth,
@@ -764,7 +771,7 @@ pub(super) fn build_inner(mut builder: ClaudeBuilder) -> Result<(Arc<State>, Age
         handlers,
         discovered,
         client_tool_search: builder.client_tool_search,
-        upstream_context: builder.upstream_context,
+        upstream_context: builder.upstream_context && !settings.exact_instructions,
         code_only: builder.code_only,
         parallel_tools: builder.parallel_tools,
         parallel_safe_tools: builder.parallel_safe_tools,

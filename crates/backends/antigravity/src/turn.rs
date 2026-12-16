@@ -503,6 +503,20 @@ impl Inner {
         };
         assert!(contents.len() == state.contents.len());
         assert!(profile.gemini || Arc::ptr_eq(&contents, &state.contents));
+        if !nanocode_home::session_settings().exact_instructions {
+            return contents;
+        }
+        let mut contents = contents;
+        for content in Arc::make_mut(&mut contents) {
+            if content.role != "user" || !content.parts.iter().any(|part| part.text.is_some()) {
+                continue;
+            }
+            for part in content.parts_mut() {
+                if let Some(text) = part.text.as_deref().and_then(prompts::request_text) {
+                    part.text = Some(text.to_owned());
+                }
+            }
+        }
         contents
     }
 
@@ -1197,6 +1211,7 @@ impl Inner {
     }
 
     async fn rounds(&self, state: &mut State, turn: &Turn, mut recovering: bool) -> Result<()> {
+        let auto_compact = nanocode_home::session_settings().auto_compact != Some(false);
         let mut resumed = recovering;
         let subagent = self.config.lineage.origin == nanocode_agent_core::Origin::Subagent;
         let releases = self.config.host_reinvokes_root && !subagent;
@@ -1214,13 +1229,14 @@ impl Inner {
             let advance = !resumed;
             resumed = false;
             if !answered {
-                if state.prompt_tokens >= self.compaction_limit() {
+                if auto_compact && state.prompt_tokens >= self.compaction_limit() {
                     self.run_compaction(state, turn, advance).await?;
                 }
                 let outcome = match self.reply(state, turn, advance).await {
                     Ok(outcome) => outcome,
                     Err(error)
-                        if is_context_overflow(&error)
+                        if auto_compact
+                            && is_context_overflow(&error)
                             && !state.contents.is_empty()
                             && !crate::sim::mutated(
                                 crate::sim::Mutation::OverflowCompactionSkipped,
@@ -1622,7 +1638,7 @@ impl Inner {
     }
 
     fn reminds(&self) -> bool {
-        !self.config.nano.has_code_mode()
+        !nanocode_home::session_settings().exact_instructions && !self.config.nano.has_code_mode()
     }
 
     fn remind(&self, state: &mut State, calls: &[FunctionCall], responses: &mut [Part]) {

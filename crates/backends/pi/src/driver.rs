@@ -449,7 +449,10 @@ fn turn_recovery_prompt(
         *empty_recovered = true;
         return Some(EMPTY_TURN_RECOVERY_PROMPT);
     }
-    if !*incomplete_nudged && nanocode_tool_host::deadline::admits_incomplete(text) {
+    if !*incomplete_nudged
+        && nanocode_process_contracts::session_settings().persistence_nudge != Some(false)
+        && nanocode_tool_host::deadline::admits_incomplete(text)
+    {
         *incomplete_nudged = true;
         return Some(INCOMPLETE_TURN_NUDGE_PROMPT);
     }
@@ -1238,6 +1241,9 @@ impl Inner {
     }
 
     fn system_prompt(&self, specs: &[PiToolSpec]) -> String {
+        if nanocode_process_contracts::session_settings().exact_instructions {
+            return self.config.append_system_prompt.clone().unwrap_or_default();
+        }
         let selected_tools = specs.iter().map(|spec| spec.name.clone()).collect();
         let extra_tools = specs
             .iter()
@@ -1932,6 +1938,8 @@ impl Inner {
             }
         }
 
+        let auto_compact =
+            nanocode_process_contracts::session_settings().auto_compact != Some(false);
         let context_window = effective_auto_compact_window(
             *self.auto_compact.get(),
             self.config.context_window,
@@ -2125,7 +2133,8 @@ impl Inner {
 
             let est_now = estimate_messages_tokens(&messages);
             let est_tokens = calibrated_tokens(est_now, last_input_tokens, last_est_tokens);
-            if context_window > DEFAULT_RESERVE_TOKENS
+            if auto_compact
+                && context_window > DEFAULT_RESERVE_TOKENS
                 && est_tokens > context_window.saturating_sub(DEFAULT_RESERVE_TOKENS)
                 && self
                     .auto_compact(
@@ -2162,7 +2171,8 @@ impl Inner {
             let mut response = match model_result {
                 Ok(resp) => resp,
                 Err(error) => {
-                    if is_context_window_exceeded_error(&error)
+                    if auto_compact
+                        && is_context_window_exceeded_error(&error)
                         && overflow_recoveries < MAX_OVERFLOW_COMPACTION_RECOVERIES
                     {
                         overflow_recoveries += 1;
