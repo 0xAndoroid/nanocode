@@ -35,7 +35,7 @@ pub struct CellJournal {
     pub script: String,
     pub tools: Arc<[Value]>,
     #[serde(default)]
-    pub stored: BTreeMap<String, Value>,
+    pub stored: BTreeMap<String, Arc<RawValue>>,
     #[serde(default)]
     pub started_at_ms: Option<u64>,
     #[serde(default)]
@@ -79,8 +79,8 @@ pub struct CellJournalHeader {
     pub origin_call_id: String,
     pub script: String,
     pub tools: Arc<[Value]>,
-    #[serde(default, deserialize_with = "stored_values")]
-    pub stored: BTreeMap<String, Value>,
+    #[serde(default)]
+    pub stored: BTreeMap<String, Arc<RawValue>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub started_at_ms: Option<u64>,
     #[serde(default)]
@@ -269,11 +269,7 @@ impl CellJournal {
     pub(super) fn stored_values(&self) -> HashMap<String, Arc<RawValue>> {
         self.stored
             .iter()
-            .filter_map(|(key, value)| {
-                serde_json::value::to_raw_value(value)
-                    .ok()
-                    .map(|raw| (key.clone(), Arc::from(raw)))
-            })
+            .map(|(key, value)| (key.clone(), Arc::clone(value)))
             .collect()
     }
 }
@@ -1284,19 +1280,6 @@ pub(super) fn unknown_outcome() -> Value {
     })
 }
 
-fn stored_values<'de, D: serde::Deserializer<'de>>(
-    deserializer: D,
-) -> Result<BTreeMap<String, Value>, D::Error> {
-    BTreeMap::<String, Box<RawValue>>::deserialize(deserializer)?
-        .into_iter()
-        .map(|(key, value)| {
-            serde_json::from_str(value.get())
-                .map(|value| (key, value))
-                .map_err(serde::de::Error::custom)
-        })
-        .collect()
-}
-
 pub(super) fn divergence_text(fallback: Option<&str>, cell_id: u64, reason: &str) -> String {
     fallback.map_or_else(
         || {
@@ -1317,14 +1300,10 @@ impl CellRecord {
         self.status.update(change)
     }
 
-    fn stored_json(&self) -> BTreeMap<String, Value> {
+    fn stored_json(&self) -> BTreeMap<String, Arc<RawValue>> {
         self.stored
             .iter()
-            .filter_map(|(key, value)| {
-                serde_json::from_str(value.get())
-                    .ok()
-                    .map(|value| (key.clone(), value))
-            })
+            .map(|(key, value)| (key.clone(), Arc::clone(value)))
             .collect()
     }
 

@@ -17,6 +17,8 @@ use nanocode_tool_host::code_mode::{
 use nanocode_tool_host::embedded::HostFuture;
 #[cfg(not(nanocode_gates_only))]
 use serde::{Deserialize, Serialize};
+#[cfg(not(nanocode_gates_only))]
+use serde_json::value::RawValue;
 
 #[cfg(not(nanocode_gates_only))]
 mod pages;
@@ -342,7 +344,7 @@ impl Cells {
         for refs in self.refs.values() {
             named.extend(refs.named().map(|(name, slot)| (name.to_owned(), slot)));
         }
-        let mut values: BTreeMap<(String, u32), serde_json::Value> = BTreeMap::new();
+        let mut values: BTreeMap<(String, u32), Arc<RawValue>> = BTreeMap::new();
         let sessions: Vec<Session> = named
             .iter()
             .map(|(name, slot)| slot_session(session_id, name, *slot))
@@ -362,22 +364,23 @@ impl Cells {
                 .entry(name.clone())
                 .or_default()
                 .insert(slot, nanocode_gatelog::hash(&text));
+            let text = String::from_utf8(text).map_err(|error| error.to_string())?;
             values.insert(
                 (name, slot),
-                serde_json::from_slice(&text).map_err(|error| error.to_string())?,
+                Arc::from(RawValue::from_string(text).map_err(|error| error.to_string())?),
             );
         }
-        let gather = |slots: &Slots| -> BTreeMap<String, serde_json::Value> {
+        let gather = |slots: &Slots| -> BTreeMap<String, Arc<RawValue>> {
             slots
                 .iter()
                 .filter_map(|(name, slot)| {
                     values
                         .get(&(name.clone(), *slot))
-                        .map(|value| (name.clone(), value.clone()))
+                        .map(|value| (name.clone(), Arc::clone(value)))
                 })
                 .collect()
         };
-        let part = |name: &str, slot: Option<u32>| -> Result<Option<serde_json::Value>, String> {
+        let part = |name: &str, slot: Option<u32>| -> Result<Option<Arc<RawValue>>, String> {
             slot.map(|slot| {
                 values
                     .get(&(name.to_owned(), slot))
@@ -400,11 +403,11 @@ impl Cells {
                 header.stored = stored;
                 if let Some(script) = script {
                     header.script =
-                        serde_json::from_value(script).map_err(|error| error.to_string())?;
+                        serde_json::from_str(script.get()).map_err(|error| error.to_string())?;
                 }
                 if let Some(tools) = tools {
                     header.tools =
-                        serde_json::from_value(tools).map_err(|error| error.to_string())?;
+                        serde_json::from_str(tools.get()).map_err(|error| error.to_string())?;
                 }
             }
         }
