@@ -1,6 +1,6 @@
 use super::{CaptureText, Redaction};
 use nanocode_io::{AsyncRead, AsyncReadExt};
-use nanocode_process_contracts::{Redactor, format_size};
+use nanocode_process_contracts::{OutputCut, Redactor, SpilledOutput, format_size};
 use std::{
     fs::File,
     io::{self, Write},
@@ -15,6 +15,10 @@ pub(super) struct Preview {
 }
 
 enum Mode {
+    Bytes {
+        limit: usize,
+        cut: Option<OutputCut>,
+    },
     Head {
         remaining: usize,
         sent: usize,
@@ -29,6 +33,10 @@ enum Mode {
 }
 
 impl Preview {
+    pub(super) const fn bytes(limit: usize) -> Self {
+        Self::new(Mode::Bytes { limit, cut: None })
+    }
+
     pub(super) const fn head(remaining: usize) -> Self {
         Self::new(Mode::Head { remaining, sent: 0 })
     }
@@ -69,8 +77,20 @@ impl Preview {
         Ok((path, file))
     }
 
+    pub(super) fn take_spill(&mut self) -> Option<SpilledOutput> {
+        let Mode::Bytes { limit, ref mut cut } = self.mode else {
+            return None;
+        };
+        let cut = cut.take()?;
+        let mut note = String::new();
+        self.note(&mut note);
+        *self = Self::bytes(limit);
+        Some(SpilledOutput { cut, note })
+    }
+
     pub(super) fn take(&mut self, finished: bool) -> String {
         let mut text = match self.mode {
+            Mode::Bytes { .. } => return std::mem::take(&mut self.text),
             Mode::Head { ref mut sent, .. } => {
                 if finished && *sent == 0 {
                     std::mem::take(&mut self.text)
@@ -155,6 +175,19 @@ impl Preview {
 impl CaptureText for Preview {
     fn write(&mut self, text: &str) {
         let overflow = match &mut self.mode {
+            Mode::Bytes { limit, cut } => {
+                if cut.is_none() && self.text.len() + text.len() <= *limit {
+                    self.text.push_str(text);
+                    return;
+                }
+                let cut = cut.get_or_insert_with(|| {
+                    let mut cut = OutputCut::new(*limit);
+                    cut.write(&self.text);
+                    cut
+                });
+                cut.write(text);
+                text
+            }
             Mode::Head { remaining, .. } => {
                 let end = text
                     .char_indices()
@@ -196,6 +229,9 @@ impl CaptureText for Preview {
         let spill = self
             .spill
             .get_or_insert_with(|| Self::start_spill(&self.text));
+        if matches!(self.mode, Mode::Bytes { .. }) {
+            self.text = String::new();
+        }
         if let Ok((_, file)) = spill
             && let Err(error) = file.write_all(overflow.as_bytes())
         {

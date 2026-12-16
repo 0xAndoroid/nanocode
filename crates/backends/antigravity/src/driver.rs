@@ -4,10 +4,10 @@ use crate::request::{Ids, Prefix};
 use nanocode_agent_core::{
     Agent, AgentSessionContext, Capabilities, ForkRequest, HarnessFamily, Lineage, ModelSelection,
     ModelTransport, NanocodeError, Persistence, Result, SessionCheckpoint, SideAnswer,
-    SpawnOptions, SteerReceiptStatus, Thinking, TurnUsage,
+    SpawnOptions, SteerReceiptStatus, Thinking,
     backend::{
         BackendFuture, BackendPrompt, BackendPromptRoute, BackendTurn, BackendTurnKey,
-        LifecycleBackend, ParkedCall, TurnBoundary,
+        CompactionResult, LifecycleBackend, ParkedCall, TurnBoundary,
     },
     events::{AgentEventKind, AgentEventPublisher, AgentEvents},
     input::{Prompt, PromptInput},
@@ -762,11 +762,11 @@ impl LifecycleBackend for Driver {
     }
 
     fn compact(&self) -> BackendFuture<Result<()>> {
-        let task = self.compact_with_usage();
+        let task = self.compact_with_result();
         Box::pin(async move { task.await.map(drop) })
     }
 
-    fn compact_with_usage(&self) -> BackendFuture<Result<Option<TurnUsage>>> {
+    fn compact_with_result(&self) -> BackendFuture<Result<Option<CompactionResult>>> {
         let inner = Arc::clone(&self.inner);
         Box::pin(async move { inner.queue_compaction().await })
     }

@@ -10,7 +10,7 @@ use super::{
 
 use nanocode_process_contracts::{
     DEFAULT_MAX_OUTPUT_TOKENS, ExecCommand, ExecCommandResult, OutputUnit, ShellExecutor,
-    WriteStdin, effective_token_limit, redact_and_limit_in,
+    SpilledOutput, WriteStdin, effective_token_limit, redact_and_limit_in,
 };
 use nanocode_types::Model;
 
@@ -98,7 +98,7 @@ impl Tool for ExecCommandHandler {
                         let (direct_limit, output_unit) =
                             shell_output_limit(arguments.max_output_tokens, context);
                         return Ok(shell_execution(
-                            &ExecCommandResult {
+                            ExecCommandResult {
                                 chunk_id: None,
                                 error: None,
                                 exit_code: Some(0),
@@ -108,6 +108,8 @@ impl Tool for ExecCommandHandler {
                                 time_left_seconds: None,
                                 wall_time_seconds: 0.0,
                             },
+                            None,
+                            "",
                             direct_limit,
                             output_unit,
                         ));
@@ -122,17 +124,26 @@ impl Tool for ExecCommandHandler {
                     arguments.login,
                     arguments.tty,
                     arguments.yield_time_ms,
-                    direct_limit,
+                    None,
                 )
                 .with_output_unit(output_unit)
                 .with_min_wait_ms(context.tool_settings().min_wait_ms)
                 .from_caller(context.session_id());
-                let mut result = self.sessions.execute(command, &self.workspace).await;
+                let mut spill = None;
+                let result = self
+                    .sessions
+                    .execute_with_spill(command, &self.workspace, &mut spill)
+                    .await;
                 if !summary.is_empty() && !summary.ends_with('\n') && !result.output.is_empty() {
                     summary.push('\n');
                 }
-                result.output.insert_str(0, &summary);
-                Ok(shell_execution(&result, direct_limit, output_unit))
+                Ok(shell_execution(
+                    result,
+                    spill,
+                    &summary,
+                    direct_limit,
+                    output_unit,
+                ))
             };
             output
         })
@@ -177,13 +188,23 @@ impl Tool for WriteStdinHandler {
                     arguments.session_id,
                     arguments.chars,
                     arguments.yield_time_ms,
-                    direct_limit,
+                    None,
                 )
                 .with_output_unit(output_unit)
                 .with_min_wait_ms(context.tool_settings().min_wait_ms)
                 .from_caller(context.session_id());
-                let result = self.sessions.write_stdin(request).await;
-                Ok(shell_execution(&result, direct_limit, output_unit))
+                let mut spill = None;
+                let result = self
+                    .sessions
+                    .write_stdin_with_spill(request, &mut spill)
+                    .await;
+                Ok(shell_execution(
+                    result,
+                    spill,
+                    "",
+                    direct_limit,
+                    output_unit,
+                ))
             };
             output
         })
@@ -224,20 +245,37 @@ pub(crate) fn output_limit(
 }
 
 fn shell_execution(
-    result: &ExecCommandResult,
+    mut result: ExecCommandResult,
+    spill: Option<SpilledOutput>,
+    prefix: &str,
     direct_limit: Option<usize>,
     output_unit: OutputUnit,
 ) -> ToolOutput {
     if let Some(error) = &result.error {
         return ToolOutput::error(error);
     }
-    let structured_result = match serde_json::to_value(result) {
+    result.output.insert_str(0, prefix);
+    let limit = effective_token_limit(direct_limit);
+    let event_text = if result.output.len() > limit {
+        let full = shell_response_text(&result);
+        result.output = match spill {
+            Some(spill) => {
+                let body = spill.preview(limit.saturating_sub(prefix.len()), output_unit);
+                format!("{prefix}{body}")
+            }
+            None => redact_and_limit_in(result.output, &[], limit, output_unit).0,
+        };
+        Some(full)
+    } else {
+        None
+    };
+    let structured_result = match serde_json::to_value(&result) {
         Ok(value) => value,
         Err(error) => {
             return ToolOutput::error(format!("failed to encode tool result: {error}"));
         }
     };
-    ToolOutput::text(shell_response_text(result, direct_limit, output_unit))
+    let mut output = ToolOutput::text(shell_response_text(&result))
         .with_structured_result(structured_result)
         .with_process_trace(
             result.exit_code,
@@ -245,14 +283,12 @@ fn shell_execution(
             result.original_token_count,
             result.output.len(),
             result.wall_time_seconds,
-        )
+        );
+    output.event_text = event_text;
+    output
 }
 
-fn shell_response_text(
-    result: &ExecCommandResult,
-    direct_limit: Option<usize>,
-    output_unit: OutputUnit,
-) -> String {
+fn shell_response_text(result: &ExecCommandResult) -> String {
     let mut sections = Vec::new();
     if let Some(chunk_id) = result
         .chunk_id
@@ -278,19 +314,10 @@ fn shell_response_text(
         sections.push(format!("Original token count: {original_token_count}"));
     }
     sections.push("Output:".to_owned());
-    let direct_output = if result.original_token_count.is_some() {
-        result.output.clone()
-    } else {
-        redact_and_limit_in(
-            result.output.clone(),
-            &[],
-            effective_token_limit(direct_limit),
-            output_unit,
-        )
-        .0
-    };
-    sections.push(direct_output);
-    sections.join("\n")
+    let mut text = sections.join("\n");
+    text.push('\n');
+    text.push_str(&result.output);
+    text
 }
 
 #[derive(Deserialize)]

@@ -20,8 +20,6 @@ pub(super) fn call_tool<'a>(
             arguments,
             model_call_index: index,
             parent_call_id: None,
-            truncated: None,
-            original_bytes: None,
         };
         // A recorded input's bytes already lie in the response record, so the event shares them
         // rather than encoding a second copy of a large call's arguments.
@@ -245,13 +243,6 @@ pub(super) fn call_tool<'a>(
                 });
             }
         }
-        let code_tokens = state
-            .tool_result_tokens
-            .map_or(TOOL_RESULT_TOKEN_LIMIT, std::num::NonZeroU64::get);
-        let (content, original_bytes) = match tool_result_limit(name, code_tokens) {
-            None => (content, None),
-            Some(limit) => bound_tool_result(content, limit),
-        };
         let code_truncated = metadata
             .as_ref()
             .and_then(|value| value.get("_nanocode_code"))
@@ -277,12 +268,18 @@ pub(super) fn call_tool<'a>(
                         .min(u128::from(u64::MAX)) as u64,
                 },
                 &content,
-                original_bytes,
                 code_truncated,
                 structured_result.as_ref(),
                 metadata.as_ref(),
             ),
         );
+        let code_tokens = state
+            .tool_result_tokens
+            .map_or(TOOL_RESULT_TOKEN_LIMIT, std::num::NonZeroU64::get);
+        let content = match tool_result_limit(name, code_tokens) {
+            None => content,
+            Some(limit) => bound_tool_result(content, limit).0,
+        };
         let content = match super::async_tools::result(
             state,
             (events, cursor),
@@ -374,7 +371,7 @@ pub(super) fn summarize_locked<'a>(
     mode: CompactionMode,
     cursor: &'a Cursor,
     step: &'a str,
-) -> AgentFuture<'a, Result<Usage>> {
+) -> AgentFuture<'a, Result<(Usage, String)>> {
     Box::pin(async move {
         let summarized_notices = context.recovery_notices.len();
         state.load_all(&[&context.messages]).await?;
@@ -717,12 +714,12 @@ pub(super) fn summarize_locked<'a>(
                 &format!("{step}-post"),
                 crate::ClaudeLifecycleEvent::PostCompact {
                     trigger: trigger.into(),
-                    compact_summary: summary,
+                    compact_summary: summary.clone(),
                 },
             )
             .await?;
         State::hook_context(context, &outcome);
-        Ok(usage)
+        Ok((usage, summary))
     })
 }
 

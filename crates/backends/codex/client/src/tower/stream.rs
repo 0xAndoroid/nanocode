@@ -5,7 +5,10 @@ use std::{
 
 use crate::client::{
     AgentEventKind, ContentItem, EventSink, MessagePhase, MessageRole, ResponseEvent, ResponseItem,
-    ResponseItemId, events::TextDeltaRef, monotonic_now_ns, responses::Usage,
+    ResponseItemId,
+    events::TextDeltaRef,
+    monotonic_now_ns,
+    responses::{ReasoningContent, ReasoningPart, ReasoningSummary, StreamedReasoning, Usage},
 };
 use nanocode_hedge::HedgeOutcome;
 use nanocode_platform::Instant;
@@ -69,6 +72,8 @@ pub struct CompactionOutput {
     pub status: String,
 
     pub item: ResponseItem,
+
+    pub summary: Option<String>,
 
     pub usage: Option<Usage>,
 
@@ -458,6 +463,8 @@ enum StreamEvent<'a> {
         delta: Cow<'a, str>,
     },
     ReasoningDelta {
+        output_index: Option<u32>,
+        part: ReasoningPart,
         delta: Cow<'a, str>,
     },
     ToolInputDelta {
@@ -561,7 +568,14 @@ fn decode_wire_event(raw: &str, responses: bool) -> Result<DecodedEvent<'_>, ser
                 delta: delta.clone().into_owned(),
                 summary_index,
             });
-            (StreamEvent::ReasoningDelta { delta }, response)
+            (
+                StreamEvent::ReasoningDelta {
+                    output_index: optional(event.output_index)?,
+                    part: ReasoningPart::Summary(summary_index),
+                    delta,
+                },
+                response,
+            )
         }
         "response.reasoning_summary.delta" => {
             let delta = required_text(event.delta, "delta")?;
@@ -572,7 +586,14 @@ fn decode_wire_event(raw: &str, responses: bool) -> Result<DecodedEvent<'_>, ser
                     summary_index,
                 }
             });
-            (StreamEvent::ReasoningDelta { delta }, response)
+            (
+                StreamEvent::ReasoningDelta {
+                    output_index: optional(event.output_index)?,
+                    part: ReasoningPart::Summary(summary_index.unwrap_or(0)),
+                    delta,
+                },
+                response,
+            )
         }
         "response.reasoning_text.delta" => {
             let delta = required_text(event.delta, "delta")?;
@@ -581,7 +602,14 @@ fn decode_wire_event(raw: &str, responses: bool) -> Result<DecodedEvent<'_>, ser
                 delta: delta.clone().into_owned(),
                 content_index,
             });
-            (StreamEvent::ReasoningDelta { delta }, response)
+            (
+                StreamEvent::ReasoningDelta {
+                    output_index: optional(event.output_index)?,
+                    part: ReasoningPart::Content(content_index),
+                    delta,
+                },
+                response,
+            )
         }
         "response.output_item.added" => {
             let item = required::<ResponseItem>(event.item, "item")?;
@@ -880,6 +908,7 @@ where
     let mut done_items = Vec::with_capacity(2);
     let mut assistant_items = HashMap::new();
     let mut tool_items = HashMap::new();
+    let mut reasoning = StreamedReasoning::default();
     let mut assistant_texts = HashMap::<u32, (Option<MessagePhase>, String)>::new();
     let mut done_texts = HashMap::<u32, String>::new();
     let mut done_message = None::<DoneMessage>;
@@ -963,6 +992,51 @@ where
                     return Err(error);
                 }
             };
+        let emit_reasoning = |delta: &str, timing: &mut StreamTiming| {
+            emit_display_delta(
+                events,
+                timing,
+                AgentEventKind::ReasoningSummaryDelta,
+                TextDeltaRef {
+                    model_call_index: call_index,
+                    item_id: None,
+                    call_id: None,
+                    tool: None,
+                    phase: None,
+                    text: Cow::Borrowed(delta),
+                    model_elapsed_ns: None,
+                },
+                &received,
+                published,
+            )
+        };
+        let mut emit_remaining_reasoning = |index,
+                                            item: &ResponseItem,
+                                            timing: &mut StreamTiming|
+         -> Result<(), ResponsesServiceError> {
+            if let ResponseItem::Reasoning {
+                content, summary, ..
+            } = item
+            {
+                let raw = content.iter().flatten().enumerate().map(|(index, block)| {
+                    let (ReasoningContent::ReasoningText { text }
+                    | ReasoningContent::Text { text }) = block;
+                    (ReasoningPart::Content(index as i64), text)
+                });
+                let summaries = summary.iter().enumerate().map(
+                    |(index, ReasoningSummary::SummaryText { text })| {
+                        (ReasoningPart::Summary(index as i64), text)
+                    },
+                );
+                for (part, text) in raw.chain(summaries) {
+                    let rest = reasoning.remaining(index, part, text);
+                    if !rest.is_empty() {
+                        emit_reasoning(rest, timing)?;
+                    }
+                }
+            }
+            Ok(())
+        };
         match event {
             StreamEvent::ItemAdded {
                 output_index,
@@ -1037,23 +1111,14 @@ where
                     published,
                 )?;
             }
-            StreamEvent::ReasoningDelta { delta } => {
-                emit_display_delta(
-                    events,
-                    &mut timing,
-                    AgentEventKind::ReasoningSummaryDelta,
-                    TextDeltaRef {
-                        model_call_index: call_index,
-                        item_id: None,
-                        call_id: None,
-                        tool: None,
-                        phase: None,
-                        text: delta,
-                        model_elapsed_ns: None,
-                    },
-                    &received,
-                    published,
-                )?;
+            StreamEvent::ReasoningDelta {
+                output_index,
+                part,
+                delta,
+            } => {
+                let output = output_index.unwrap_or(done_items.len() as u32);
+                reasoning.push(u64::from(output), part, &delta);
+                emit_reasoning(&delta, &mut timing)?;
             }
             StreamEvent::ToolInputDelta {
                 output_index,
@@ -1114,6 +1179,7 @@ where
                 let index = output_index.unwrap_or(done_items.len() as u32);
                 normalize_stream_item(&mut item, index, &item_namespace, &mut assistant_items);
                 done_texts.remove(&index);
+                emit_remaining_reasoning(u64::from(index), &item, &mut timing)?;
                 if !emitted_message(&item, assistant_texts.remove(&index)) {
                     emit_assistant_message(events, call_index, &item)?;
                 }
@@ -1132,6 +1198,7 @@ where
                         &item_namespace,
                         &mut assistant_items,
                     );
+                    emit_remaining_reasoning(index as u64, item, &mut timing)?;
                     if item.id().is_some_and(|id| !emitted_ids.contains(id))
                         && !emitted_message(item, assistant_texts.remove(&(index as u32)))
                     {
@@ -1430,10 +1497,12 @@ where
             StreamEvent::ItemDone { item, .. } => done_items.push(item),
             StreamEvent::Completed(response) => {
                 let done_items = completed_output(response.output, done_items)?;
-                let item = if local {
-                    crate::client::session::compaction::summary_message(last_output_text(
-                        &done_items,
-                    ))
+                let (item, summary) = if local {
+                    let summary = last_output_text(&done_items);
+                    let item = crate::client::session::compaction::summary_message(
+                        summary.as_deref().unwrap_or_default(),
+                    );
+                    (item, summary)
                 } else {
                     let mut compactions = done_items
                         .into_iter()
@@ -1446,12 +1515,13 @@ where
                     let Some(item) = item else {
                         return Err(ResponsesServiceError::invalid_compaction(0));
                     };
-                    item
+                    (item, None)
                 };
                 return Ok(CompactionOutput {
                     id: response.id,
                     status: response.status,
                     item,
+                    summary,
                     usage: response.usage,
                     time_to_first_event_ns: timing.first_event_ns.unwrap_or_default(),
                     time_to_first_output_ns: timing.first_output_ns,
@@ -1517,30 +1587,19 @@ fn code_calls(items: &[ResponseItem]) -> Vec<CodeCall> {
     calls
 }
 
-fn last_output_text(items: &[ResponseItem]) -> &str {
-    items
-        .iter()
-        .rev()
-        .find_map(|item| {
-            let ResponseItem::Message {
-                role: MessageRole::Assistant,
-                content,
-                ..
-            } = item
-            else {
-                return None;
-            };
-            content.iter().rev().find_map(|part| match part {
-                ContentItem::OutputText { text, .. } | ContentItem::Refusal { refusal: text } => {
-                    Some(text.as_ref())
-                }
-                ContentItem::InputText { .. }
-                | ContentItem::InputImage { .. }
-                | ContentItem::InputImageFile { .. }
-                | ContentItem::InputAudio { .. } => None,
-            })
-        })
-        .unwrap_or_default()
+fn last_output_text(items: &[ResponseItem]) -> Option<String> {
+    items.iter().rev().find_map(|item| {
+        let ResponseItem::Message {
+            role: MessageRole::Assistant,
+            content,
+            ..
+        } = item
+        else {
+            return None;
+        };
+        let text = output_text(content);
+        (!text.is_empty()).then(|| text.into_owned())
+    })
 }
 
 fn final_message(items: &[ResponseItem]) -> Option<String> {
@@ -1625,7 +1684,10 @@ mod tests {
             content: vec![item],
             internal_chat_message_metadata_passthrough: None,
         }];
-        assert_eq!(last_output_text(&items), "I cannot help with that.");
+        assert_eq!(
+            last_output_text(&items).as_deref(),
+            Some("I cannot help with that.")
+        );
         assert_eq!(
             final_message(&items).as_deref(),
             Some("I cannot help with that.")

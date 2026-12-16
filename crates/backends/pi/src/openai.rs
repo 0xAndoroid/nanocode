@@ -7,6 +7,7 @@ use nanocode_http::layer::retry;
 use nanocode_http::layer::{Request, RequestBody, Sender};
 use nanocode_sync::StreamExt;
 use nanocode_types::events::EventPayload;
+use nanocode_types::responses::{ReasoningPart, StreamedReasoning};
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -603,6 +604,7 @@ pub async fn run_stream_call(
         NanocodeError::InvalidRequest(format!("serialize OpenAI body: {error}"))
     })?;
 
+    let started = nanocode_platform::now();
     let mut attempt = 0u32;
     loop {
         let mut headers = HeaderMap::new();
@@ -690,6 +692,7 @@ pub async fn run_stream_call(
         }
 
         let mut decoder = SseDecoder::default();
+        let mut first_event = None;
         let mut body_stream = response.body;
         let mut state = StreamAccumulator {
             model_call_index,
@@ -701,6 +704,7 @@ pub async fn run_stream_call(
             match chunk {
                 Ok(bytes) => {
                     for data in decoder.push(&bytes) {
+                        first_event.get_or_insert_with(|| nanocode_platform::elapsed(started));
                         state.handle_sse(&data, events)?;
                     }
                 }
@@ -725,7 +729,17 @@ pub async fn run_stream_call(
         }
 
         match state.finish() {
-            Ok(result) => return Ok(result),
+            Ok(result) => {
+                result.emit_completed(
+                    events,
+                    model_call_index,
+                    body.get("model").and_then(Value::as_str),
+                    attempt + 1,
+                    started,
+                    first_event,
+                );
+                return Ok(result);
+            }
             Err(_error) if attempt < MAX_RETRIES => {
                 attempt += 1;
                 nanocode_platform::sleep(retry_delay(attempt, None)).await;
@@ -761,6 +775,7 @@ struct StreamAccumulator {
     output: Vec<OutputItem>,
     positions: BTreeMap<OutputKey, usize>,
     streamed_text: String,
+    reasoning: StreamedReasoning,
     usage: PiUsage,
     stop_reason: Option<String>,
     reported_model: Option<String>,
@@ -819,21 +834,28 @@ impl StreamAccumulator {
                     }
                 }
             }
-            "response.reasoning_summary_text.delta" => {
-                if let Some(delta) = value.get("delta").and_then(Value::as_str)
-                    && !delta.is_empty()
-                    && let Ok(encoded) =
-                        EventPayload::encode(&crate::types::delta_payload(model_call_index, &delta))
-                {
-                    let _ = events.publish_next(AgentEventKind::ReasoningSummaryDelta, encoded);
+            "response.reasoning_summary_text.delta"
+            | "response.reasoning_summary.delta"
+            | "response.reasoning_text.delta" => {
+                if let Some(delta) = value["delta"].as_str() {
+                    let index = value["output_index"]
+                        .as_u64()
+                        .unwrap_or(self.output.len() as u64);
+                    let part = if kind == "response.reasoning_text.delta" {
+                        ReasoningPart::Content(value["content_index"].as_i64().unwrap_or(0))
+                    } else {
+                        ReasoningPart::Summary(value["summary_index"].as_i64().unwrap_or(0))
+                    };
+                    self.reasoning.push(index, part, delta);
+                    self.emit_reasoning(events, delta);
                 }
             }
             "response.output_item.done" => {
                 if let Some(item) = value.get("item") {
-                    self.push_output_item(item, value["output_index"].as_u64())?;
+                    self.push_output_item(item, value["output_index"].as_u64(), events)?;
                 }
             }
-            _ if terminal => self.apply_response_summary(kind, response)?,
+            _ if terminal => self.apply_response_summary(kind, response, events)?,
             "error" => {
                 let message = value
                     .get("message")
@@ -854,7 +876,21 @@ impl StreamAccumulator {
         Ok(())
     }
 
-    fn push_output_item(&mut self, item: &Value, index: Option<u64>) -> Result<()> {
+    fn emit_reasoning(&self, events: &AgentEventPublisher, text: &str) {
+        if !text.is_empty()
+            && let Ok(payload) =
+                EventPayload::encode(&crate::types::delta_payload(self.model_call_index, text))
+        {
+            let _ = events.publish_next(AgentEventKind::ReasoningSummaryDelta, payload);
+        }
+    }
+
+    fn push_output_item(
+        &mut self,
+        item: &Value,
+        index: Option<u64>,
+        events: &AgentEventPublisher,
+    ) -> Result<()> {
         let item_type = item.get("type").and_then(Value::as_str).unwrap_or_default();
         if let Some(status) = item.get("status")
             && status != "completed"
@@ -868,6 +904,22 @@ impl StreamAccumulator {
         }
         let content = match item_type {
             "reasoning" => {
+                let output = index.unwrap_or(self.output.len() as u64);
+                for field in ["content", "summary"] {
+                    for (i, block) in item[field].as_array().into_iter().flatten().enumerate() {
+                        let part = match (field, block["type"].as_str()) {
+                            ("content", Some("reasoning_text" | "text")) => {
+                                ReasoningPart::Content(i as i64)
+                            }
+                            ("summary", Some("summary_text")) => ReasoningPart::Summary(i as i64),
+                            _ => continue,
+                        };
+                        if let Some(text) = block["text"].as_str() {
+                            let rest = self.reasoning.remaining(output, part, text);
+                            self.emit_reasoning(events, rest);
+                        }
+                    }
+                }
                 let mut item = item.clone();
                 if let Some(object) = item.as_object_mut() {
                     object.remove("status");
@@ -984,7 +1036,12 @@ impl StreamAccumulator {
         Ok(())
     }
 
-    fn apply_response_summary(&mut self, kind: &str, resp: &Value) -> Result<()> {
+    fn apply_response_summary(
+        &mut self,
+        kind: &str,
+        resp: &Value,
+        events: &AgentEventPublisher,
+    ) -> Result<()> {
         if let Some(model) = resp.get("model").and_then(Value::as_str) {
             self.reported_model = Some(model.to_owned());
         }
@@ -1007,7 +1064,7 @@ impl StreamAccumulator {
         };
         if let Some(output) = resp.get("output").and_then(Value::as_array) {
             for (index, item) in output.iter().enumerate() {
-                self.push_output_item(item, Some(index as u64))?;
+                self.push_output_item(item, Some(index as u64), events)?;
             }
         }
         if status == "completed" && self.partial_output {

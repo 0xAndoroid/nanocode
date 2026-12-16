@@ -132,6 +132,8 @@ pub enum ToolOutputContent {
 pub struct ToolOutput {
     pub output: ToolOutputBody,
 
+    pub event_text: Option<String>,
+
     pub success: bool,
 
     pub metadata: Option<Box<RawValue>>,
@@ -193,6 +195,7 @@ impl ToolOutput {
             structured_result: None,
             process_trace: None,
             receipts: Vec::new(),
+            event_text: None,
             json_text: None,
         }
     }
@@ -206,6 +209,7 @@ impl ToolOutput {
             structured_result: None,
             process_trace: None,
             receipts: Vec::new(),
+            event_text: None,
             json_text: None,
         }
     }
@@ -222,6 +226,7 @@ impl ToolOutput {
     pub fn from_json(output: Value, success: bool) -> Self {
         match serde_json::to_string(&output) {
             Ok(encoded) => Self {
+                event_text: None,
                 json_text: Some((encoded.as_ptr() as usize, encoded.len())),
                 output: ToolOutputBody::Text(encoded),
                 success,
@@ -243,6 +248,7 @@ impl ToolOutput {
             structured_result: None,
             process_trace: None,
             receipts: Vec::new(),
+            event_text: None,
             json_text: None,
         }
     }
@@ -274,6 +280,15 @@ impl ToolOutput {
         self.structured_result
             .take()
             .unwrap_or_else(|| self.output.structured_result())
+    }
+
+    pub fn project_event_fields(&self, result: &mut Value) {
+        if self.event_text.is_some()
+            && self.process_trace.is_some()
+            && let Some(fields) = result.as_object_mut()
+        {
+            fields.remove("output");
+        }
     }
 
     #[must_use]
@@ -358,6 +373,7 @@ impl ToolOutput {
                 .transpose()?,
             process_trace: wire.process_trace.map(Into::into),
             receipts: Vec::new(),
+            event_text: None,
             json_text: None,
         })
     }

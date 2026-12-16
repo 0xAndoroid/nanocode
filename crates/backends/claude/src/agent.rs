@@ -12,7 +12,8 @@ use nanocode_agent_core::{
     Thinking, TurnResult, TurnUsage, UsdAmount,
     backend::{
         AgentFactory, BackendFuture, BackendPrompt, BackendPromptRoute, BackendRuntime,
-        BackendTurn, BackendTurnKey, BuilderBackend, LifecycleBackend, TurnBoundary,
+        BackendTurn, BackendTurnKey, BuilderBackend, CompactionResult, LifecycleBackend,
+        TurnBoundary,
     },
     events::{AgentEventKind, AgentEventPublisher, TextDeltaRef},
     hedge::HedgeOutcome,
@@ -6509,7 +6510,12 @@ impl State {
         (supported && self.fast_mode.load(Ordering::SeqCst)).then_some(crate::Speed::Fast)
     }
 
-    fn compacted_payload(after_model_call_index: u32, started: Instant) -> Value {
+    fn compacted_payload(
+        after_model_call_index: u32,
+        started: Instant,
+        usage: &Usage,
+        summary: &str,
+    ) -> Value {
         json!({
             "after_model_call_index": after_model_call_index,
             "attempt": 1,
@@ -6518,7 +6524,8 @@ impl State {
             "duration_ns": u64::try_from(nanocode_platform::elapsed(started).as_nanos()).unwrap_or(u64::MAX),
             "time_to_first_event_ns": 0,
             "time_to_first_output_ns": null,
-            "usage": null,
+            "usage": usage,
+            "summary": summary,
         })
     }
 
@@ -6561,10 +6568,10 @@ impl State {
         );
         let result = Box::pin(self.compact_locked(conversation, cancel, mode, cursor, step)).await;
         match &result {
-            Ok(_) => self.emit(
+            Ok((usage, summary)) => self.emit(
                 events,
                 AgentEventKind::ModelCompactionCompleted,
-                Self::compacted_payload(after_model_call_index, started),
+                Self::compacted_payload(after_model_call_index, started, usage, summary),
             ),
             Err(error) => self.emit(
                 events,
@@ -6576,7 +6583,7 @@ impl State {
                 }),
             ),
         }
-        result
+        result.map(|(usage, _)| usage)
     }
     fn emit_run_started(&self, request: &BackendPrompt) -> (&'static str, String) {
         let (reasoning_mode, effort) = self.run_labels();
@@ -7639,7 +7646,7 @@ impl State {
         mode: CompactionMode,
         cursor: &Cursor,
         step: &str,
-    ) -> Result<Usage> {
+    ) -> Result<(Usage, String)> {
         let span = telemetry::compaction_span(&telemetry::CompactionLabels {
             session_id: &self.session_id,
             model: &cursor.template.model,
@@ -7657,7 +7664,7 @@ impl State {
             .summarize_locked(context, cancel, mode, cursor, step)
             .instrument(span.clone())
             .await;
-        if let Ok(usage) = &result {
+        if let Ok((usage, _)) = &result {
             telemetry::record_compaction(&span, usage, context.active_context_tokens);
             if let Some(id) = &context.previous_message_id {
                 span.record("model.response.id", id.as_str());
@@ -7674,7 +7681,7 @@ impl State {
         mode: CompactionMode,
         cursor: &'a Cursor,
         step: &'a str,
-    ) -> AgentFuture<'a, Result<Usage>> {
+    ) -> AgentFuture<'a, Result<(Usage, String)>> {
         Box::pin(turn::summarize_locked(
             self, context, cancel, mode, cursor, step,
         ))
@@ -8646,11 +8653,11 @@ impl LifecycleBackend for Driver {
     }
 
     fn compact(&self) -> BackendFuture<Result<()>> {
-        let task = self.compact_with_usage();
+        let task = self.compact_with_result();
         Box::pin(async move { task.await.map(drop) })
     }
 
-    fn compact_with_usage(&self) -> BackendFuture<Result<Option<TurnUsage>>> {
+    fn compact_with_result(&self) -> BackendFuture<Result<Option<CompactionResult>>> {
         driver::compact(self)
     }
     fn append_developer_message(&self, text: String) -> BackendFuture<Result<AgentSessionContext>> {
@@ -9232,7 +9239,7 @@ pub fn check_claude_parity(timeout_float: f64) -> std::result::Result<ClaudePari
         ToolResultContent::Text(_) => false,
     };
     let sanitized_blocks = match large_image_reply.content {
-        ToolResultContent::Blocks(blocks) => event::sanitize_event_blocks(&blocks),
+        ToolResultContent::Blocks(blocks) => event::sanitize_event_blocks(&blocks, None),
         ToolResultContent::Text(_) => Vec::new(),
     };
     let sanitized_json = serde_json::to_string(&sanitized_blocks).unwrap_or_default();

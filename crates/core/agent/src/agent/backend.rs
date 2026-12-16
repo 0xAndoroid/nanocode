@@ -487,6 +487,34 @@ pub enum SteerReceiptStatus {
     Unknown,
 }
 
+pub struct CompactionResult {
+    pub usage: TurnUsage,
+    pub content: CompactionContent,
+}
+
+impl CompactionResult {
+    pub const fn plaintext(usage: TurnUsage, summary: String) -> Self {
+        Self {
+            usage,
+            content: CompactionContent::Summary(Some(summary)),
+        }
+    }
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CompactionContent {
+    Summary(Option<String>),
+    EncryptedCompaction(EncryptedCompaction),
+}
+
+#[derive(serde::Serialize)]
+#[serde(tag = "type", rename = "encrypted_compaction")]
+pub struct EncryptedCompaction {
+    pub provider: &'static str,
+    pub byte_len: usize,
+}
+
 #[doc(hidden)]
 pub trait LifecycleBackend: Send + Sync + 'static {
     fn decode_durable_prompt(&self, input: serde_json::Value) -> Result<Prompt> {
@@ -597,6 +625,11 @@ pub trait LifecycleBackend: Send + Sync + 'static {
     fn compact(&self) -> BackendFuture<Result<()>>;
 
     fn compact_with_usage(&self) -> BackendFuture<Result<Option<TurnUsage>>> {
+        let task = self.compact_with_result();
+        Box::pin(async move { Ok(task.await?.map(|result| result.usage)) })
+    }
+
+    fn compact_with_result(&self) -> BackendFuture<Result<Option<CompactionResult>>> {
         let task = self.compact();
         Box::pin(async move { task.await.map(|()| None) })
     }

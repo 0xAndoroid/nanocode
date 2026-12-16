@@ -933,6 +933,7 @@ pub async fn run_stream_round_call(
         NanocodeError::InvalidRequest(format!("serialize Google body: {error}"))
     })?;
 
+    let started = nanocode_platform::now();
     let mut attempt = 0u32;
     loop {
         let mut headers = HeaderMap::new();
@@ -1000,6 +1001,7 @@ pub async fn run_stream_round_call(
         }
 
         let mut decoder = SseDecoder::default();
+        let mut first_event = None;
         let mut body_stream = response.body;
         let mut state = StreamAccumulator {
             round,
@@ -1011,13 +1013,23 @@ pub async fn run_stream_round_call(
                 NanocodeError::InvalidRequest(format!("Pi Google stream read failed: {error}"))
             })?;
             for frame in decoder.push(&bytes) {
+                first_event.get_or_insert_with(|| nanocode_platform::elapsed(started));
                 state.handle_chunk(&frame, Some(events))?;
             }
         }
         for frame in decoder.finish() {
             state.handle_chunk(&frame, Some(events))?;
         }
-        return state.finish();
+        let result = state.finish()?;
+        result.emit_completed(
+            events,
+            model_call_index,
+            Some(model),
+            attempt + 1,
+            started,
+            first_event,
+        );
+        return Ok(result);
     }
 }
 

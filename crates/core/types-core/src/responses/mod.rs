@@ -14,8 +14,8 @@ pub use content::{
     ReasoningContent, ReasoningSummary, ToolCaller, WebSearchAction,
 };
 pub use event::{
-    CompletedResponse, InputTokenDetails, OutputTokenDetails, ResponseEvent, ServerEvent, Usage,
-    WarmupResponse, WarmupServerEvent,
+    CompletedResponse, InputTokenDetails, OutputTokenDetails, ReasoningPart, ResponseEvent,
+    ServerEvent, StreamedReasoning, Usage, WarmupResponse, WarmupServerEvent,
 };
 pub use format::StrictJsonSchema;
 pub use item::{ConfigurationUpdateReasoning, ResponseItem, ResponseItemId};
