@@ -139,7 +139,10 @@ impl Outbound {
         Self { tx }
     }
 
-    fn send_line(&self, line: String) {
+    fn send_line(&self, mut line: String) {
+        if line.as_bytes().contains(&b'\n') || line.as_bytes().contains(&b'\r') {
+            line.retain(|ch| !matches!(ch, '\n' | '\r'));
+        }
         let _ = self.tx.send(line);
     }
 
