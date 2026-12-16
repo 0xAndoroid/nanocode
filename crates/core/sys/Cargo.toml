@@ -10,6 +10,9 @@ description = "The one Nanocode crate with unsafe code: owned atomic pointers, a
 autotests = false
 autobenches = false
 
+[target.'cfg(unix)'.dependencies]
+signal-hook-registry.workspace = true
+
 [target.'cfg(all(target_os = "linux", target_env = "gnu"))'.dependencies]
 djs-libm = { package = "nanocode-djs-libm", version = "1.0.0",  path = "../../patches/djs/crates/djs-libm" }
 
