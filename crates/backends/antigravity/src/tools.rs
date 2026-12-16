@@ -26,7 +26,13 @@ pub fn host_tools(
     shell: Arc<dyn ShellExecutor>,
 ) -> Result<Tools, ToolsBuildError> {
     let engine = Engine::new(shell, files, workspace, app_data, None);
-    build(&engine, HOST_TOOLS)
+    let settings = nanocode_home::session_settings();
+    let search = settings
+        .web_search_command
+        .as_ref()
+        .filter(|command| !command.is_empty())
+        .map(|_| "search_web");
+    build(&engine, HOST_TOOLS.into_iter().chain(search))
 }
 
 pub(crate) fn default_tools(

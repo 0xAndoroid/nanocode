@@ -254,7 +254,21 @@ fn hand_tools(directory: &Path, configured: bool) -> Result<nanocode::Tools> {
             Default::default(),
         )),
     )?;
-    Ok(tools.add_shared_tools(agy.registered_tools().cloned())?)
+    let mut tools = tools.add_shared_tools(agy.registered_tools().cloned())?;
+    let settings = nanocode_home::session_settings();
+    if [&settings.web_search_command, &settings.web_fetch_command]
+        .into_iter()
+        .flatten()
+        .any(|argv| !argv.is_empty())
+    {
+        tools = tools
+            .into_builder()
+            .tool(nanocode::codex_tools::web_search::command_tool(
+                directory.to_owned(),
+            ))
+            .build()?;
+    }
+    Ok(tools)
 }
 
 #[inline(never)]
