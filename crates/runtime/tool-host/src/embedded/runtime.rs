@@ -1,4 +1,4 @@
-use std::{borrow::Cow, collections::HashSet, path::PathBuf, sync::Arc, time::Duration};
+use std::{borrow::Cow, collections::HashMap, path::PathBuf, sync::Arc, time::Duration};
 
 use nanocode_sync::Swap;
 
@@ -15,7 +15,7 @@ pub struct EmbeddedToolRuntime {
     host: Option<Arc<dyn CodeModeHost>>,
     session_id: Option<Arc<str>>,
     local: Vec<LocalTool>,
-    callable_tool_names: Swap<HashSet<String>>,
+    host_tools: Swap<HashMap<String, bool>>,
     policies: Vec<Arc<dyn crate::CodeModeToolPolicy>>,
     recovery: Option<Arc<dyn crate::ToolRecovery>>,
     effect_gate: Option<Arc<dyn crate::effects::EffectGate>>,
@@ -36,13 +36,28 @@ pub struct EmbeddedToolRuntime {
 struct LocalTool {
     name: Arc<str>,
     handler: Arc<dyn Tool>,
-    model_visible: bool,
+    exposure: ToolExposure,
 }
 
 #[derive(Clone, Default)]
 pub struct EmbeddedToolRuntimeControl {
     host: Option<Arc<dyn CodeModeHost>>,
     session_id: Option<Arc<str>>,
+}
+
+const fn deferred(tool: &ToolDefinition) -> bool {
+    matches!(
+        tool,
+        ToolDefinition::ToolSearch { .. }
+            | ToolDefinition::Function {
+                defer_loading: Some(true),
+                ..
+            }
+            | ToolDefinition::Custom {
+                defer_loading: Some(true),
+                ..
+            }
+    )
 }
 
 fn hosted(host: Option<&Arc<dyn CodeModeHost>>) -> Option<&Arc<dyn CodeModeHost>> {
@@ -65,10 +80,10 @@ impl EmbeddedToolRuntime {
                 .map(|handler| LocalTool {
                     name: Arc::from(handler.definition().name()),
                     handler,
-                    model_visible: true,
+                    exposure: ToolExposure::default(),
                 })
                 .collect(),
-            callable_tool_names: Swap::default(),
+            host_tools: Swap::default(),
             policies: Vec::new(),
             recovery: None,
             effect_gate: None,
@@ -127,13 +142,23 @@ impl EmbeddedToolRuntime {
         self.direct = tools.exposure() == ToolExposure::DirectOnly;
         self.tool_settings = tools.tool_settings();
         self.web_search = tools.web_search_enabled();
+        for tool in &mut self.local {
+            tool.exposure = tools.exposure();
+        }
         self.local
             .extend(tools.registered.iter().map(|registered| LocalTool {
                 name: Arc::from(registered.handler.definition().name()),
                 handler: Arc::clone(&registered.handler),
-                model_visible: registered.exposure.unwrap_or_else(|| tools.exposure())
-                    != ToolExposure::Hidden,
+                exposure: registered.exposure.unwrap_or_else(|| tools.exposure()),
             }));
+        for tool in &mut self.local {
+            tool.exposure = crate::policy::effective_exposure(
+                &self.policies,
+                &self.also_direct,
+                &tool.name,
+                tool.exposure,
+            );
+        }
         if let Some(holds) = tools.holds() {
             for tool in &mut self.local {
                 tool.handler = holds.wrap(Arc::clone(&tool.handler));
@@ -212,24 +237,21 @@ impl EmbeddedToolRuntime {
                         Vec::new()
                     }
                 });
-        self.assemble_model_contract(definitions)
+        self.assemble_model_contract(session_id, definitions)
     }
 
     pub(crate) fn try_model_contract(
         &self,
         session_id: &str,
     ) -> Result<(Vec<ToolDefinition>, Vec<(String, String)>), String> {
-        let mode = match self.host() {
-            Some(host) if !self.direct => host.tool_mode(),
-            _ => EmbeddedToolMode::Direct,
-        };
+        let mode = self.tool_mode();
         let definitions = match self.host() {
             Some(host) => host
                 .tool_definitions(session_id)
                 .map_err(|error| error.to_string())?,
             None => Vec::new(),
         };
-        let (specs, nested) = self.assemble_model_contract(definitions);
+        let (specs, nested) = self.assemble_model_contract(session_id, definitions);
         if mode == EmbeddedToolMode::Direct
             && specs.is_empty()
             && self
@@ -246,12 +268,10 @@ impl EmbeddedToolRuntime {
 
     fn assemble_model_contract(
         &self,
+        session_id: &str,
         mut definitions: Vec<ToolDefinition>,
     ) -> (Vec<ToolDefinition>, Vec<(String, String)>) {
-        let mode = match self.host() {
-            Some(host) if !self.direct => host.tool_mode(),
-            _ => EmbeddedToolMode::Direct,
-        };
+        let mode = self.tool_mode();
         definitions.retain(|definition| {
             !self.hidden_host_tool(definition.name())
                 && !self
@@ -259,18 +279,14 @@ impl EmbeddedToolRuntime {
                     .iter()
                     .any(|tool| tool.name.as_ref() == definition.name())
         });
-        crate::code_mode_order::sort_definitions(&mut definitions);
-        self.callable_tool_names.store(Arc::new(
-            definitions
-                .iter()
-                .map(|definition| definition.name().to_owned())
-                .collect(),
-        ));
+        self.host_tools
+            .store(Arc::new(self.host_catalog(&definitions)));
         if mode == EmbeddedToolMode::Direct {
+            definitions.retain(|tool| self.host_exposure(mode, tool.name()).is_direct());
             definitions.extend(
                 self.local
                     .iter()
-                    .filter(|tool| tool.model_visible)
+                    .filter(|tool| tool.exposure.is_direct())
                     .map(|tool| tool.handler.definition()),
             );
             if !crate::sim::mutated(crate::sim::Mutation::DirectToolsUnsorted) {
@@ -301,49 +317,29 @@ impl EmbeddedToolRuntime {
                     definition => definition,
                 })
                 .collect();
-            definitions.extend(
-                self.local
-                    .iter()
-                    .filter(|tool| tool.model_visible)
-                    .map(|tool| tool.handler.definition()),
-            );
-            crate::code_mode_order::sort_definitions(&mut definitions);
         }
-        let has_deferred_tools = definitions.iter().any(|definition| {
-            matches!(
-                definition,
-                ToolDefinition::ToolSearch { .. }
-                    | ToolDefinition::Function {
-                        defer_loading: Some(true),
-                        ..
-                    }
-                    | ToolDefinition::Custom {
-                        defer_loading: Some(true),
-                        ..
-                    }
-            )
-        });
-        let (mut direct_definitions, code_mode_definitions): (Vec<_>, Vec<_>) =
-            definitions.into_iter().partition(|definition| {
-                mode != EmbeddedToolMode::CodeOnly
-                    && (matches!(definition, ToolDefinition::ToolSearch { .. })
-                        || self
-                            .policies
-                            .iter()
-                            .any(|policy| policy.direct_host_tool(definition.name())))
-            });
-        if mode != EmbeddedToolMode::CodeOnly {
-            direct_definitions.extend(
-                code_mode_definitions
-                    .iter()
-                    .filter(|definition| {
-                        self.also_direct
-                            .iter()
-                            .any(|name| name == definition.name())
-                    })
-                    .cloned(),
-            );
+        let mut direct_definitions = Vec::new();
+        let mut code_mode_definitions = Vec::new();
+        for definition in definitions {
+            match self.host_exposure(mode, definition.name()) {
+                ToolExposure::DirectOnly => direct_definitions.push(definition),
+                ToolExposure::CodeModeOnly => code_mode_definitions.push(definition),
+                ToolExposure::DirectAndCodeMode => {
+                    direct_definitions.push(definition.clone());
+                    code_mode_definitions.push(definition);
+                }
+                ToolExposure::Hidden => {}
+            }
         }
+        code_mode_definitions.extend(
+            self.nested_locals(session_id)
+                .map(|tool| tool.handler.definition()),
+        );
+        crate::code_mode_order::sort_definitions(&mut code_mode_definitions);
+        let has_deferred_tools = direct_definitions
+            .iter()
+            .chain(&code_mode_definitions)
+            .any(deferred);
         let code_mode_definitions = code_mode_definitions
             .into_iter()
             .map(|definition| crate::policy::code_mode_definition(&self.policies, definition))
@@ -355,7 +351,7 @@ impl EmbeddedToolRuntime {
         direct_definitions.extend(
             self.local
                 .iter()
-                .filter(|tool| tool.model_visible && mode != EmbeddedToolMode::CodeOnly)
+                .filter(|tool| tool.exposure.is_direct() && mode != EmbeddedToolMode::CodeOnly)
                 .map(|tool| tool.handler.definition()),
         );
         if !crate::sim::mutated(crate::sim::Mutation::DirectToolsUnsorted) {
@@ -376,23 +372,11 @@ impl EmbeddedToolRuntime {
                 )
             })
             .collect();
-        let resumable = self.host().is_some_and(|host| host.supports_cells());
-        if resumable {
-            let visible_definitions = code_mode_definitions
-                .into_iter()
-                .filter(|definition| {
-                    !matches!(
-                        definition,
-                        ToolDefinition::Function {
-                            defer_loading: Some(true),
-                            ..
-                        } | ToolDefinition::Custom {
-                            defer_loading: Some(true),
-                            ..
-                        }
-                    )
-                })
-                .collect::<Vec<_>>();
+        let visible_definitions = code_mode_definitions
+            .into_iter()
+            .filter(|definition| !deferred(definition))
+            .collect::<Vec<_>>();
+        if self.host().is_some_and(|host| host.supports_cells()) {
             let (deferred, visible_definitions): (Vec<_>, Vec<_>) = visible_definitions
                 .into_iter()
                 .partition(|definition| definition.name().starts_with("mcp__"));
@@ -429,21 +413,6 @@ impl EmbeddedToolRuntime {
             model_definitions.extend(direct_definitions);
             return (model_definitions, code_mode_tool_names);
         }
-        let visible_definitions: Vec<_> = code_mode_definitions
-            .into_iter()
-            .filter(|definition| {
-                !matches!(
-                    definition,
-                    ToolDefinition::Function {
-                        defer_loading: Some(true),
-                        ..
-                    } | ToolDefinition::Custom {
-                        defer_loading: Some(true),
-                        ..
-                    }
-                )
-            })
-            .collect();
         let mut model_definitions = vec![crate::code_mode_spec::python_spec_with(
             &visible_definitions,
             &[],
@@ -471,7 +440,7 @@ impl EmbeddedToolRuntime {
     pub(crate) fn registered_code_mode_definitions(&self) -> Vec<ToolDefinition> {
         self.local
             .iter()
-            .filter(|tool| tool.model_visible)
+            .filter(|tool| tool.exposure.is_available_in_code_mode())
             .map(|tool| tool.handler.definition())
             .collect()
     }
@@ -493,35 +462,80 @@ impl EmbeddedToolRuntime {
             .any(|policy| policy.hidden_host_tool(name))
     }
 
+    fn tool_mode(&self) -> EmbeddedToolMode {
+        match self.host() {
+            Some(host) if !self.direct => host.tool_mode(),
+            _ => EmbeddedToolMode::Direct,
+        }
+    }
+
+    fn host_exposure(&self, mode: EmbeddedToolMode, name: &str) -> ToolExposure {
+        let exposure = match mode {
+            EmbeddedToolMode::Direct => ToolExposure::DirectOnly,
+            EmbeddedToolMode::CodeOnly => return ToolExposure::CodeModeOnly,
+            EmbeddedToolMode::Code
+                if name == "tool_search"
+                    || self
+                        .policies
+                        .iter()
+                        .any(|policy| policy.direct_host_tool(name)) =>
+            {
+                ToolExposure::DirectOnly
+            }
+            EmbeddedToolMode::Code => ToolExposure::CodeModeOnly,
+        };
+        crate::policy::effective_exposure(&self.policies, &self.also_direct, name, exposure)
+    }
+
+    fn host_catalog(&self, definitions: &[ToolDefinition]) -> HashMap<String, bool> {
+        definitions
+            .iter()
+            .filter(|tool| !self.hidden_host_tool(tool.name()))
+            .map(|tool| (tool.name().to_owned(), deferred(tool)))
+            .collect()
+    }
+
+    fn host_deferred(&self, name: &str) -> Option<bool> {
+        if let Some(&deferred) = self.host_tools.load().get(name) {
+            return Some(deferred);
+        }
+        let definitions = self
+            .host()?
+            .tool_definitions(self.session_id.as_deref()?)
+            .ok()?;
+        let catalog = self.host_catalog(&definitions);
+        let found = catalog.get(name).copied();
+        self.host_tools.store(Arc::new(catalog));
+        found
+    }
+
+    #[must_use]
+    pub fn can_call_direct(&self, name: &str) -> bool {
+        let mode = self.tool_mode();
+        if name == crate::code_mode::PYTHON_TOOL_NAME {
+            return mode != EmbeddedToolMode::Direct;
+        }
+        if mode == EmbeddedToolMode::CodeOnly {
+            return false;
+        }
+        if let Some(tool) = self.local.iter().find(|tool| tool.name.as_ref() == name) {
+            return tool.exposure.is_direct();
+        }
+        self.host_deferred(name).is_some_and(|deferred| {
+            self.host_exposure(mode, name).is_direct()
+                || (deferred && !crate::policy::code_mode_only(&self.policies, name))
+        })
+    }
+
     #[must_use]
     pub fn is_code_only(&self) -> bool {
-        !self.direct
-            && self
-                .host()
-                .is_some_and(|host| host.tool_mode() == EmbeddedToolMode::CodeOnly)
+        self.tool_mode() == EmbeddedToolMode::CodeOnly
     }
 
     #[must_use]
     pub fn contains(&self, name: &str) -> bool {
-        if self.local.iter().any(|tool| tool.name.as_ref() == name) {
-            return true;
-        }
-        if self.callable_tool_names.load().contains(name) {
-            return true;
-        }
-        if let (Some(host), Some(session_id)) = (self.host(), &self.session_id)
-            && let Ok(definitions) = host.tool_definitions(session_id)
-        {
-            let names = definitions
-                .into_iter()
-                .map(|definition| definition.name().to_owned())
-                .filter(|name| !self.hidden_host_tool(name))
-                .collect::<HashSet<_>>();
-            let found = names.contains(name);
-            self.callable_tool_names.store(Arc::new(names));
-            return found;
-        }
-        false
+        self.local.iter().any(|tool| tool.name.as_ref() == name)
+            || self.host_deferred(name).is_some()
     }
 
     pub async fn close_session(&self, session_id: &str) {
@@ -551,6 +565,11 @@ impl EmbeddedToolRuntime {
         input: ToolInput,
         context: ToolContext<'_>,
     ) -> Result<ToolOutput, CodeModeHostError> {
+        if !self.can_call_direct(name) {
+            return Ok(ToolOutput::error(format!(
+                "unsupported direct tool call: {name}"
+            )));
+        }
         let context = self.stamp(context);
         crate::effects::gated(
             self.effect_gate.as_ref(),
@@ -568,11 +587,6 @@ impl EmbeddedToolRuntime {
         input: ToolInput,
         context: ToolContext<'_>,
     ) -> Result<ToolOutput, CodeModeHostError> {
-        if self.is_code_only() {
-            return Ok(ToolOutput::error(format!(
-                "tool `{name}` requires Code Mode; no direct handler was invoked in this attempt. If this call was recovered, a previous attempt may have run with an unknown outcome; reconcile its effects before repeating through tools inside exec"
-            )));
-        }
         if let Some(tool) = self.local.iter().find(|tool| tool.name.as_ref() == name) {
             return Ok(tool
                 .handler
@@ -585,11 +599,6 @@ impl EmbeddedToolRuntime {
                 "tool `{name}` is unavailable because no embedded tool adapter is configured; no handler was invoked"
             )));
         };
-        if !self.contains(name) {
-            return Ok(ToolOutput::error(format!(
-                "direct embedded tool `{name}` is unavailable"
-            )));
-        }
         if !self.direct || host.tool_mode() == EmbeddedToolMode::Direct {
             return host.execute_tool(name, input, context).await;
         }
@@ -614,9 +623,9 @@ impl EmbeddedToolRuntime {
         let hook = deferred.as_ref().map(crate::effects::Deferred::hook);
         let context = context.with_cell_gate(hook.as_ref());
         let source = &*self.budgeted(host, source, crate::code_mode_spec::source_budgeted);
-        let execution = if host.tool_mode() == EmbeddedToolMode::CodeOnly {
-            host.adopt(context, self.cell_tools()).await;
-            host.execute_with_local_tools(source, context, self.cell_tools(), None)
+        let execution = if let Some(tools) = self.cell_tools(context.session_id()) {
+            host.adopt(context, tools.clone()).await;
+            host.execute_with_local_tools(source, context, tools, None)
                 .await
         } else {
             host.execute(source, context).await
@@ -667,15 +676,10 @@ impl EmbeddedToolRuntime {
             crate::effects::Deferred::new(self.effect_gate.as_ref(), context.as_context(), &source);
         let context = context.with_cell_gate(deferred.as_ref().map(crate::effects::Deferred::hook));
         let source = &*self.budgeted(host, source, crate::code_mode_spec::source_budgeted);
-        let execution = if host.tool_mode() == EmbeddedToolMode::CodeOnly {
-            host.adopt(context.as_context(), self.cell_tools()).await;
-            host.execute_with_local_tools(
-                source,
-                context.as_context(),
-                self.cell_tools(),
-                Some(observer),
-            )
-            .await
+        let execution = if let Some(tools) = self.cell_tools(&context.session_id) {
+            host.adopt(context.as_context(), tools.clone()).await;
+            host.execute_with_local_tools(source, context.as_context(), tools, Some(observer))
+                .await
         } else {
             host.execute_with_updates(source, context.as_context(), observer)
                 .await
@@ -712,12 +716,22 @@ impl EmbeddedToolRuntime {
         }
     }
 
-    fn cell_tools(&self) -> Vec<Arc<dyn Tool>> {
+    fn nested_locals(&self, session_id: &str) -> impl Iterator<Item = &LocalTool> {
+        let supported = self.tool_mode() != EmbeddedToolMode::Direct
+            && self
+                .host()
+                .is_some_and(|host| host.supports_local_tools(session_id));
         self.local
             .iter()
-            .filter(|tool| tool.model_visible)
+            .filter(move |tool| supported && tool.exposure.is_available_in_code_mode())
+    }
+
+    fn cell_tools(&self, session_id: &str) -> Option<Vec<Arc<dyn Tool>>> {
+        let tools: Vec<_> = self
+            .nested_locals(session_id)
             .map(|tool| Arc::clone(&tool.handler))
-            .collect()
+            .collect();
+        (!tools.is_empty()).then_some(tools)
     }
 
     pub async fn abandon(&self, call_id: &str) -> Result<Option<ToolOutput>, String> {
@@ -739,13 +753,10 @@ impl EmbeddedToolRuntime {
         context: ToolContext<'_>,
     ) -> Result<Option<CodeModeExecution>, CodeModeHostError> {
         let context = self.stamp(context);
-        match self.host() {
-            Some(host) if host.tool_mode() == EmbeddedToolMode::CodeOnly => {
-                host.recover_with_local_tools(context, self.cell_tools())
-                    .await
-            }
-            Some(host) => host.recover(context).await,
-            None => Ok(None),
+        match (self.host(), self.cell_tools(context.session_id())) {
+            (Some(host), Some(tools)) => host.recover_with_local_tools(context, tools).await,
+            (Some(host), None) => host.recover(context).await,
+            (None, _) => Ok(None),
         }
     }
 
@@ -775,8 +786,8 @@ impl EmbeddedToolRuntime {
             crate::code_mode_spec::wait_yielding,
         );
         let input = &*self.budgeted(host, input, crate::code_mode_spec::wait_budgeted);
-        if host.tool_mode() == EmbeddedToolMode::CodeOnly {
-            host.adopt(context, self.cell_tools()).await;
+        if let Some(tools) = self.cell_tools(context.session_id()) {
+            host.adopt(context, tools).await;
         }
         host.wait_with_updates(input, context, observer).await
     }

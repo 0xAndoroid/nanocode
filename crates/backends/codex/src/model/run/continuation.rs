@@ -1,4 +1,5 @@
 use super::*;
+use crate::client::responses::DEFAULT_FUNCTION_NAMESPACE;
 use crate::model::telemetry::UsageCost;
 
 #[derive(Deserialize, Serialize)]
@@ -63,6 +64,51 @@ fn prefix_has_code_mode_tools(prefix: &[ResponseItem]) -> bool {
         }),
         _ => false,
     })
+}
+
+fn restricted(namespace: &str, name: &str) -> bool {
+    use crate::builtin_tools::CODE_MODE_ONLY_TOOLS;
+
+    let qualified = if namespace == DEFAULT_FUNCTION_NAMESPACE {
+        if CODE_MODE_ONLY_TOOLS.contains(&name) {
+            return true;
+        }
+        name.split_once('.')
+    } else {
+        Some((namespace, name))
+    };
+    qualified.is_some_and(|pair| {
+        CODE_MODE_ONLY_TOOLS
+            .iter()
+            .any(|tool| tool.split_once("__") == Some(pair))
+    })
+}
+
+impl ConversationState {
+    pub(super) fn restore_tool_prefix(&mut self, prefix: &mut [ResponseItem]) {
+        for item in prefix {
+            let ResponseItem::AdditionalTools { tools, .. } = item else {
+                continue;
+            };
+            let mut changed = false;
+            tools.retain_mut(|tool| {
+                if let ToolDefinition::Namespace { name, tools, .. } = tool {
+                    let before = tools.len();
+                    tools.retain(|child| !restricted(name, child.name()));
+                    changed |= tools.len() != before;
+                    return before == 0 || !tools.is_empty();
+                }
+                let remove = restricted(DEFAULT_FUNCTION_NAMESPACE, tool.name());
+                changed |= remove;
+                !remove
+            });
+            if changed {
+                item.set_id(None);
+                assign_missing_response_item_id(item);
+                self.reset_for_full_request();
+            }
+        }
+    }
 }
 
 mod stored_stats {
@@ -179,7 +225,7 @@ impl ModelRun {
             .map_err(NanocodeError::InvalidExecutionPolicy)?;
         let mut prefix_changed = false;
         let mut history_changed = false;
-        let (history, prefix) = if session.tools.is_code_only() {
+        let (history, mut prefix) = if session.tools.is_code_only() {
             let mut history = history;
             history_changed = clear_code_only_schemas(&mut history);
 
@@ -246,19 +292,6 @@ impl ModelRun {
         config.context_window_tokens = saved.context_window_tokens;
         self.force_compaction = saved.force_compaction;
         self.instruction_revision = saved.instruction_revision;
-        session.factory = session
-            .factory
-            .with_request_content(
-                saved.prompt_cache_key,
-                prefix.into(),
-                saved.model_id_prefix,
-                saved
-                    .reasoning_mode
-                    .parse::<crate::ReasoningMode>()
-                    .map_err(NanocodeError::InvalidExecutionPolicy)?,
-                saved.store_responses,
-            )
-            .for_logical_turn(logical_turn);
         let restored_continuation =
             (!prefix_changed && !history_changed && self.config.store_responses)
                 .then(|| {
@@ -279,6 +312,17 @@ impl ModelRun {
                 Some(self.continuation_policy()),
             )?
         };
+        session.conversation.restore_tool_prefix(&mut prefix);
+        session.factory = session
+            .factory
+            .with_request_content(
+                saved.prompt_cache_key,
+                prefix.into(),
+                saved.model_id_prefix,
+                self.config.reasoning_mode,
+                saved.store_responses,
+            )
+            .for_logical_turn(logical_turn);
         session
             .conversation
             .managed
@@ -455,5 +499,95 @@ impl ModelRun {
                 next_step.map(|(step_id, kind)| (step_id, kind, &())),
             )
             .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::client::responses::{ResponsesInput, render_json_for_sim};
+
+    #[test]
+    fn saved_execution_only_loses_its_delta_when_the_prefix_changes() {
+        let user = ResponseItem::message(MessageRole::User, [ContentItem::input_text("hello")]);
+        let python = ToolDefinition::function("python", "old description", serde_json::json!({}));
+        let mut prefix = [ResponseItem::additional_tools(vec![
+            python.clone(),
+            ToolDefinition::function("image_gen__imagegen", "old adapter", serde_json::json!({})),
+        ])];
+        for previous in [None, Some("resp_saved")] {
+            let mut conversation = ConversationState::resume(
+                user.clone(),
+                vec![user.clone()],
+                None,
+                Some(("resp_saved", 1)),
+                None,
+            )
+            .expect("execution history");
+            conversation.restore_tool_prefix(&mut prefix);
+            assert_eq!(conversation.managed.previous_response_id(), previous);
+            assert!(
+                matches!(&prefix[0], ResponseItem::AdditionalTools {tools, ..} if tools == std::slice::from_ref(&python))
+            );
+        }
+    }
+
+    #[test]
+    fn resumed_requests_keep_pinned_tools_but_drop_incompatible_names_and_delta() {
+        let function = |name: &str| ToolDefinition::function(name, "pinned", serde_json::json!({}));
+        let saved = vec![
+            function("python"),
+            function("exec_command"),
+            ToolDefinition::namespace("image_gen", "", [function("imagegen")]),
+            ToolDefinition::namespace("web", "", [function("run"), function("other")]),
+            function("web__run"),
+        ];
+        let prefix = shared_request_prefix("key", saved, "original").expect("saved prefix");
+        let user = ResponseItem::message(MessageRole::User, [ContentItem::input_text("hello")]);
+        let checkpoint = ModelCheckpoint::resume_history(
+            ".".into(),
+            "session".into(),
+            prefix,
+            "key".into(),
+            user.clone(),
+            ResponseHistory::new(vec![user]),
+            Default::default(),
+            None,
+            None,
+            Some(("resp_old", 1)),
+            None,
+        )
+        .expect("resume");
+        let managed = &checkpoint.conversation.managed;
+        let profile = RequestProfile::new("session", "key", checkpoint.request_prefix);
+        let config = ModelConfig::for_sim(Model::Luna);
+        for (request, tail) in [
+            (managed.generation_request(), None),
+            (
+                managed.compaction_request(),
+                Some(ResponseItem::compaction_trigger()),
+            ),
+        ] {
+            assert_eq!(request.previous_response_id(), None);
+            assert_eq!(request.incremental_start(), 0);
+            let input = ResponsesInput::history(profile.prefix(), request.full(), tail.as_ref());
+            let body =
+                render_json_for_sim(&config, Model::Luna, input, None, &profile).expect("request");
+            let groups = body["input"][0]["tools"].as_array().expect("tool groups");
+            assert_eq!(groups.len(), 2);
+            let functions = groups
+                .iter()
+                .find(|g| g["name"] == "functions")
+                .expect("functions");
+            assert_eq!(functions["tools"][0]["name"], "python");
+            assert_eq!(functions["tools"][0]["description"], "pinned");
+            assert_eq!(functions["tools"].as_array().expect("functions").len(), 2);
+            let web = groups
+                .iter()
+                .find(|g| g["name"] == "web")
+                .expect("preserved namespace");
+            assert_eq!(web["tools"].as_array().expect("web tools").len(), 1);
+            assert_eq!(web["tools"][0]["name"], "other");
+        }
     }
 }

@@ -1013,6 +1013,19 @@ impl DynamicToolProvider for Mcp {
             .is_some_and(|entry| entry.tool_exposure.is_callable())
     }
 
+    fn callable_definition(&self, name: &str) -> Option<ToolDefinition> {
+        self.state
+            .entry(name)
+            .filter(|entry| entry.tool_exposure.is_callable())
+            .map(|entry| entry.definition.clone())
+    }
+
+    fn can_call_direct(&self, name: &str) -> bool {
+        self.state
+            .entry(name)
+            .is_some_and(|entry| entry.tool_exposure.is_deferred())
+    }
+
     fn supports_parallel_tool_calls(&self, name: &str) -> bool {
         self.state.entry(name).is_some_and(|entry| {
             entry.tool_exposure.is_callable() && entry.supports_parallel_tool_calls

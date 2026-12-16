@@ -48,6 +48,7 @@ pub use nanocode_tools::__private;
 pub use apply_patch::check_patch_parity_for_sim;
 
 const CODE_MODE_OUTPUT_TOKENS: usize = 10_000;
+pub(crate) const CODE_MODE_ONLY_TOOLS: &[&str] = &["image_gen__imagegen", "web__run"];
 
 pub fn tool_runtime(
     workspace: impl AsRef<std::path::Path>,
@@ -219,6 +220,266 @@ pub fn check_full_exec_description_for_sim(headless: bool) -> Result<(), String>
 #[cfg(test)]
 mod python_tool_tests {
     use super::*;
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn embedded_contract_restricts_local_and_promoted_host_adapters() {
+        use nanocode_tool_host::{
+            ToolDefinition, Tools,
+            embedded::{
+                CodeModeExecution, CodeModeHost, CodeModeHostError, EmbeddedToolMode, HostFuture,
+            },
+        };
+
+        use nanocode_code_mode::remote::{CodeModeExecutors, ExecutorSelection};
+        use std::sync::Arc;
+
+        struct Host(EmbeddedToolMode);
+
+        impl CodeModeHost for Host {
+            fn tool_mode(&self) -> EmbeddedToolMode {
+                self.0
+            }
+
+            fn tool_definitions(&self, _: &str) -> Result<Vec<ToolDefinition>, CodeModeHostError> {
+                Ok(vec![
+                    ToolDefinition::function("image_gen__imagegen", "image", serde_json::json!({})),
+                    ToolDefinition::function("lookup", "lookup", serde_json::json!({}))
+                        .with_deferred_loading(),
+                ])
+            }
+
+            fn execute<'a>(
+                &'a self,
+                source: &'a str,
+                _: ToolContext<'a>,
+            ) -> HostFuture<'a, Result<CodeModeExecution, CodeModeHostError>> {
+                assert_eq!(source, "print(1)");
+                Box::pin(async {
+                    Ok(CodeModeExecution {
+                        cell: None,
+                        output: ToolOutputBody::Text("1".into()),
+                        success: true,
+                        nested_calls: Vec::new(),
+                        notifications: Vec::new(),
+                        truncated: false,
+                    })
+                })
+            }
+        }
+
+        let config = crate::client::ModelConfig::for_sim(crate::client::Model::Luna);
+        let web = || {
+            web_search::WebSearchHandler::with_client(
+                WebSearchConfig {
+                    endpoint: config.search_endpoint(),
+                    auth: config.auth.clone(),
+                    http_layer: None,
+                },
+                nanocode_http::client(),
+            )
+        };
+        let execute = |runtime: &nanocode_tool_host::runtime::ToolRuntime| {
+            let context = ToolContext::new("model", "test", "call", &[], CODE_MODE_OUTPUT_TOKENS);
+            let result = nanocode_executor::Builder::new_current_thread()
+                .build()
+                .unwrap()
+                .block_on(runtime.execute_code("print(1)", context))
+                .unwrap();
+            assert!(result.success, "{:?}", result.output);
+        };
+        for mode in [
+            EmbeddedToolMode::Direct,
+            EmbeddedToolMode::Code,
+            EmbeddedToolMode::CodeOnly,
+        ] {
+            let tools = Tools::builder()
+                .code_mode_host(Host(mode))
+                .tool(web())
+                .direct_code_tools(["image_gen__imagegen".into()])
+                .build()
+                .expect("embedded tools");
+            let runtime = tool_runtime(".", &config, &tools);
+            let (direct, nested) =
+                crate::__private::try_model_contract(&runtime, "test").expect("embedded contract");
+            assert_eq!(
+                runtime.can_call_direct("lookup"),
+                mode != EmbeddedToolMode::CodeOnly
+            );
+            if mode != EmbeddedToolMode::Direct {
+                execute(&runtime);
+            }
+            for adapter in ["image_gen__imagegen", "web__run"] {
+                assert!(!direct.iter().any(|tool| tool.name() == adapter));
+                assert!(!runtime.can_call_direct(adapter));
+                assert_eq!(
+                    nested.iter().any(|(_, name)| name == adapter),
+                    mode != EmbeddedToolMode::Direct && adapter == "image_gen__imagegen"
+                );
+            }
+        }
+        for local_web in [true, false] {
+            let executors = CodeModeExecutors::new();
+            executors.insert("hand", Arc::new(Host(EmbeddedToolMode::Code)));
+            executors.select_prompt_hand("test", Some("hand"));
+            let builder = Tools::builder()
+                .without_defaults()
+                .code_mode_executors(executors.clone());
+            let tools = if local_web {
+                builder.tool(web())
+            } else {
+                builder
+            }
+            .build()
+            .unwrap();
+            let runtime = tool_runtime(".", &config, &tools);
+            execute(&runtime);
+            let (direct, nested) = crate::__private::try_model_contract(&runtime, "test").unwrap();
+            assert!(nested.iter().any(|(_, name)| name == "image_gen__imagegen"));
+            assert!(!nested.iter().any(|(_, name)| name == "web__run"));
+            let python = direct.iter().find(|tool| tool.name() == "python").unwrap();
+            let description = serde_json::to_value(python).unwrap();
+            assert!(
+                !description["description"]
+                    .as_str()
+                    .unwrap()
+                    .contains("web__run")
+            );
+            executors.select("test", Some(ExecutorSelection::Local));
+            let (_, nested) = crate::__private::try_model_contract(&runtime, "test").unwrap();
+            assert_eq!(nested.iter().any(|(_, name)| name == "web__run"), local_web);
+            assert!(!nested.iter().any(|(_, name)| name == "image_gen__imagegen"));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn embedded_local_promotion_preserves_nested_access() {
+        use nanocode_tool_host::{
+            ToolDefinition, ToolExposure, Tools,
+            code_mode::LocalCells,
+            contract::ToolCollection as _,
+            embedded::{
+                CodeModeExecution, CodeModeHost, CodeModeHostError, CodeModeObserver, HostFuture,
+            },
+        };
+        use std::sync::Arc;
+
+        struct Host(LocalCells);
+
+        impl CodeModeHost for Host {
+            fn supports_local_tools(&self, session_id: &str) -> bool {
+                self.0.supports_local_tools(session_id)
+            }
+
+            fn tool_definitions(&self, _: &str) -> Result<Vec<ToolDefinition>, CodeModeHostError> {
+                Ok(Vec::new())
+            }
+
+            fn execute<'a>(
+                &'a self,
+                source: &'a str,
+                context: ToolContext<'a>,
+            ) -> HostFuture<'a, Result<CodeModeExecution, CodeModeHostError>> {
+                self.0.execute(source, context)
+            }
+
+            fn execute_with_local_tools<'a>(
+                &'a self,
+                source: &'a str,
+                context: ToolContext<'a>,
+                tools: Vec<Arc<dyn Tool>>,
+                observer: Option<&'a mut dyn CodeModeObserver>,
+            ) -> HostFuture<'a, Result<CodeModeExecution, CodeModeHostError>> {
+                self.0
+                    .execute_with_local_tools(source, context, tools, observer)
+            }
+        }
+
+        #[tool(description = "Return the command")]
+        async fn exec_command(cmd: String) -> std::io::Result<String> {
+            Ok(cmd)
+        }
+
+        #[tool(name = "web__run", description = "Return the query")]
+        async fn search(query: String) -> std::io::Result<String> {
+            Ok(query)
+        }
+
+        let tools = Tools::builder()
+            .exposure(ToolExposure::CodeModeOnly)
+            .direct_code_tools(["exec_command".into(), "web__run".into()])
+            .code_mode_host(Arc::new(Host(LocalCells::new())))
+            .tool(search)
+            .build()
+            .unwrap()
+            .add_shared_tool(Arc::new(exec_command))
+            .unwrap();
+        let config = crate::client::ModelConfig::for_sim(crate::client::Model::Luna);
+        let runtime = tool_runtime(".", &config, &tools);
+        let session = nanocode_platform::uuid_v4().to_string();
+        let (direct, nested) = crate::__private::try_model_contract(&runtime, &session).unwrap();
+        assert!(direct.iter().any(|tool| tool.name() == "python"));
+        for (name, allowed) in [("exec_command", true), ("web__run", false)] {
+            assert_eq!(direct.iter().any(|tool| tool.name() == name), allowed);
+            assert_eq!(runtime.can_call_direct(name), allowed);
+            assert!(nested.iter().any(|(_, tool)| tool == name));
+        }
+        let context = ToolContext::new("model", &session, "call", &[], CODE_MODE_OUTPUT_TOKENS);
+        nanocode_executor::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let input = ToolInput::Function(
+                    serde_json::value::to_raw_value(&serde_json::json!({"cmd":"ok"})).unwrap(),
+                );
+                assert!(
+                    runtime
+                        .execute_tool("exec_command", input, context)
+                        .await
+                        .unwrap()
+                        .success
+                );
+                let run = runtime
+                    .execute_code("print(tools.web__run(query='fixture'))", context)
+                    .await
+                    .unwrap();
+                nanocode_code_mode::code_mode::pyrepl::retire_lease(&session).unwrap();
+                assert!(run.success, "{:?}", run.output);
+                assert!(matches!(&run.nested_calls[..], [call] if call.name == "web__run" && call.success));
+            });
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn direct_tool_selection_cannot_promote_local_adapters() {
+        use nanocode_tool_host::{ToolExposure, Tools};
+
+        let config = crate::client::ModelConfig::for_sim(crate::client::Model::Luna);
+        for exposure in [ToolExposure::DirectOnly, ToolExposure::CodeModeOnly] {
+            let tools = Tools::builder()
+                .exposure(exposure)
+                .direct_code_tools(
+                    ["image_gen__imagegen", "web__run", "exec_command"].map(String::from),
+                )
+                .build()
+                .expect("valid tool selection");
+            let runtime = tool_runtime(".", &config, &tools);
+            let (direct, nested) = crate::__private::try_model_contract(&runtime, "test")
+                .expect("codex model contract");
+            let names: Vec<_> = direct.iter().map(|tool| tool.name()).collect();
+            assert!(names.contains(&"exec_command"));
+            assert!(!names.contains(&"image_gen"));
+            assert!(!names.contains(&"web"));
+            for adapter in ["image_gen__imagegen", "web__run"] {
+                assert_eq!(
+                    nested.iter().any(|(_, name)| name == adapter),
+                    exposure == ToolExposure::CodeModeOnly
+                );
+            }
+        }
+    }
 
     #[test]
     fn codex_advertises_native_python_tool_with_no_js_exec() {

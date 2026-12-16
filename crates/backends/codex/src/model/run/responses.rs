@@ -449,15 +449,13 @@ pub(super) fn validate_provider_response_id(response_id: &str) -> Result<()> {
 
 pub(super) fn unsupported_tool_message(tools: &ToolRuntime, call: &CodeCall) -> Option<String> {
     let qualified_name = qualified_tool_name(call);
-    if (call.namespace.is_none() && call.name == nanocode_tool_host::code_mode::PYTHON_TOOL_NAME)
-        || tools.contains(&qualified_name)
-    {
+    if tools.can_call_direct(&qualified_name) {
         return None;
     }
     Some(match &call.kind {
         CodeCallKind::Custom => format!("unsupported custom tool call: {qualified_name}"),
         CodeCallKind::Function => format!("unsupported call: {qualified_name}"),
-        CodeCallKind::ToolSearch => return None,
+        CodeCallKind::ToolSearch => "unsupported tool search".to_owned(),
     })
 }
 

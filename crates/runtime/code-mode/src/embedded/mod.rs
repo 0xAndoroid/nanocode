@@ -192,6 +192,10 @@ pub trait CodeModeHost: Send + Sync + 'static {
         EmbeddedToolMode::Code
     }
 
+    fn supports_local_tools(&self, _session_id: &str) -> bool {
+        false
+    }
+
     fn supports_cells(&self) -> bool {
         false
     }
@@ -449,6 +453,9 @@ pub trait CodeModeHost: Send + Sync + 'static {
 impl<T: CodeModeHost + ?Sized> CodeModeHost for std::sync::Arc<T> {
     fn tool_mode(&self) -> EmbeddedToolMode {
         (**self).tool_mode()
+    }
+    fn supports_local_tools(&self, session_id: &str) -> bool {
+        (**self).supports_local_tools(session_id)
     }
     fn supports_cells(&self) -> bool {
         (**self).supports_cells()

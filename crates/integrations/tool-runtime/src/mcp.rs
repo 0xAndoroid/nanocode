@@ -94,6 +94,14 @@ impl DynamicToolProvider for Mcp {
         self.0.contains(name)
     }
 
+    fn callable_definition(&self, name: &str) -> Option<ToolDefinition> {
+        self.0.callable_definition(name)
+    }
+
+    fn can_call_direct(&self, name: &str) -> bool {
+        self.0.can_call_direct(name)
+    }
+
     fn supports_parallel_tool_calls(&self, name: &str) -> bool {
         self.0.supports_parallel_tool_calls(name)
     }

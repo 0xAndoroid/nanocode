@@ -301,6 +301,14 @@ mod provider {
             self.inner.contains(name)
         }
 
+        fn callable_definition(&self, name: &str) -> Option<ToolDefinition> {
+            self.inner.callable_definition(name)
+        }
+
+        fn can_call_direct(&self, name: &str) -> bool {
+            self.inner.can_call_direct(name)
+        }
+
         fn supports_parallel_tool_calls(&self, name: &str) -> bool {
             self.inner.supports_parallel_tool_calls(name)
         }

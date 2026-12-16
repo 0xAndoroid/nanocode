@@ -668,6 +668,8 @@ class Session(RpcCase):
                         tools = [d for t in self.body["tools"] for d in t["functionDeclarations"]]
                     elif harness == "codex":
                         tools = [d for t in self.body["input"][0]["tools"] for d in t["tools"]]
+                        python = next(t for t in tools if t["name"] == "python")
+                        self.assertEqual("tools.web__run(" in python["description"], enabled)
                     else:
                         tools = self.body["tools"]
                     names = {t["name"] for t in tools}
@@ -675,7 +677,7 @@ class Session(RpcCase):
                     self.assertIn(dict(pi="bash", claude="Bash", codex="exec_command",
                                        antigravity="run_command")[harness], names)
                     for name in dict(pi=[], claude=["TaskStop"], codex=["update_plan", "job_start",
-                            "job_kill", "job_wait", "run"], antigravity=["manage_task", "schedule", "search_web"])[harness]:
+                            "job_kill", "job_wait"], antigravity=["manage_task", "schedule", "search_web"])[harness]:
                         self.assertEqual(name in names, enabled, name)
                         if not enabled:
                             self.assertNotIn("tools." + name + "(", str(tools))
@@ -718,6 +720,42 @@ class Session(RpcCase):
                     tools = self.body["input"][0]["tools"] if harness == "codex" else self.body["tools"]
                     self.assertEqual("spawn_agent" in str(tools), not disabled)
 
+    def assert_codex_tool_exposure(self):
+        groups = self.body["input"][0]["tools"]
+        direct = {t["name"]: t for group in groups for t in group["tools"]}
+        names = {group["name"] for group in groups} | direct.keys()
+        reserved = {"image_gen", "image_gen.imagegen", "image_gen__imagegen", "web", "web.run", "web__run"}
+        self.assertFalse(names & reserved, names)
+        for name in ("python", "exec_command", "write_stdin", "update_plan", "apply_patch", "view_image"):
+            self.assertIn(name, direct)
+        for adapter in ("image_gen__imagegen", "web__run"):
+            self.assertIn(f"tools.{adapter}(", direct["python"]["description"])
+
+    def test_codex_reserved_tools_stay_in_code_mode(self):
+        commands = dict(web_search_command=["fixture-search"], web_fetch_command=["fixture-fetch"])
+        for model in ("gpt-6-luna", "gpt-6.1-terra", "gpt-6.2-sol", "gpt-6.2-astra"):
+            for options in ({}, commands):
+                with self.subTest(model=model, commands=bool(options)), self.rpc(**self.all_providers()["codex"]):
+                    self.call("session.open", harness="codex", model=model, cwd=str(self.home), **options)
+                    self.start()
+                    self.reply(self.request(), responses())
+                    self.terminal()
+                    self.assertEqual(self.body["model"], model)
+                    self.assert_codex_tool_exposure()
+
+    def test_codex_image_generation_from_python(self):
+        with self.rpc(**self.all_providers()["codex"]):
+            self.open("codex")
+            self.start()
+            self.reply(self.request(), responses("print(tools.image_gen__imagegen(prompt='test'))"))
+            conn = self.request()
+            self.assertEqual(self.path, "/v1/images/generations")
+            self.assertEqual(self.body["prompt"], "test")
+            self.reply(conn, json.dumps(dict(data=[dict(file_id="file-example")])))
+            self.reply(self.request(), responses())
+            self.terminal()
+            self.assertIn(dict(type="input_image", file_id="file-example"), self.body["input"][-1]["output"])
+
     def test_web_pass_env(self):
         with self.rpc("--pass-env", "WEB_TOKEN", WEB_TOKEN="synthetic-web-value", **self.all_providers()["claude"]):
             echo = [sys.executable, "-c", "import os; print('seen', os.environ['WEB_TOKEN'])"]
@@ -733,7 +771,7 @@ class Session(RpcCase):
                 ("claude", "WebSearch", dict(query=query)),
                 ("claude", "WebFetch", dict(url="https://example.com/", prompt=query)),
                 ("antigravity", "search_web", dict(query=query)),
-                ("codex", "web__run", dict(search_query=[dict(q=query)]))]:
+                ("codex", "python", dict(code=f"print(tools.web__run(search_query=[dict(q={query!r})]))"))]:
             with self.subTest(tool=tool), self.rpc(**self.all_providers()[harness]):
                 self.open(harness, web_search_command=echo, web_fetch_command=echo)
                 output = self.tool_round(harness, tool, args)
@@ -2090,6 +2128,7 @@ for line in sys.stdin:
                         self.send("session.compact")
                     conn = self.request()
                     self.assertEqual(self.body["input"][-1]["type"], "compaction_trigger")
+                    self.assert_codex_tool_exposure()
                     if encrypted:
                         item = dict(type="compaction", encrypted_content="opaque-fixture")
                         answer = sse(dict(type="response.output_item.done", item=item),

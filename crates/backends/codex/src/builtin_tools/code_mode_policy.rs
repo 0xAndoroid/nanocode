@@ -41,6 +41,10 @@ impl CodeModeToolPolicy for JobsHidden {
 struct StandardToolPolicy;
 
 impl CodeModeToolPolicy for StandardToolPolicy {
+    fn code_mode_only_tools(&self) -> &[&str] {
+        super::CODE_MODE_ONLY_TOOLS
+    }
+
     fn workspace_routing(&self, name: &str) -> Option<WorkspaceToolRouting> {
         [
             (
