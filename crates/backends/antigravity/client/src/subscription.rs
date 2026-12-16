@@ -8,7 +8,7 @@ pub use storage::{
 
 use nanocode_digest::Sha256;
 use nanocode_http::layer::Sender;
-use nanocode_sync::{Atom, SingleFlight};
+use nanocode_sync::{Atom, FutureExt as _, SingleFlight, future::Shared, oneshot};
 use nanocode_sys::base64::URL_SAFE_NO_PAD;
 use nanocode_url::Url;
 use serde::{Deserialize, Serialize};
@@ -212,13 +212,14 @@ impl SubscriptionLogin {
 }
 
 type Injected = Arc<dyn Fn() -> Result<(String, String), String> + Send + Sync>;
+type Pending = Shared<oneshot::Receiver<Result<(String, u64), String>>>;
 
 #[derive(Clone)]
 enum TokenState {
     Injected(Injected),
     Ready(SubscriptionCredentials),
     Rejected(SubscriptionCredentials),
-    Refreshing,
+    Refreshing(Pending),
     Unsaved {
         previous: SubscriptionCredentials,
         credentials: SubscriptionCredentials,
@@ -341,12 +342,15 @@ impl SubscriptionAuth {
                 credentials
             }
             TokenState::Rejected(credentials) => credentials,
-            TokenState::Unsaved { previous, credentials } => return self.persist(previous, credentials).await,
-            TokenState::Refreshing => return Err("Antigravity token refresh was interrupted and its outcome is unknown; sign in again".into()),
+            TokenState::Unsaved {
+                previous,
+                credentials,
+            } => return self.persist(previous, credentials).await,
+            TokenState::Refreshing(pending) => return joined(pending).await,
             TokenState::Failed(error) => return Err(error),
         };
         #[cfg(not(target_family = "wasm"))]
-        let _lock = if let Some(store) = self.inner.store.read(Clone::clone) {
+        let lock = if let Some(store) = self.inner.store.read(Clone::clone) {
             let lock = store.refresh_lock().await?;
             if lock.is_some() {
                 let current = store.load().await?;
@@ -362,11 +366,21 @@ impl SubscriptionAuth {
         } else {
             None
         };
-        self.refresh(credentials).await
+        let (send, receive) = oneshot::channel();
+        let pending = receive.shared();
+        self.inner
+            .state
+            .set(TokenState::Refreshing(pending.clone()));
+        let auth = self.clone();
+        crate::detach(async move {
+            #[cfg(not(target_family = "wasm"))]
+            let _lock = lock;
+            let _ = send.send(auth.refresh(credentials).await);
+        });
+        joined(pending).await
     }
 
     async fn refresh(&self, credentials: SubscriptionCredentials) -> Result<(String, u64), String> {
-        self.inner.state.set(TokenState::Refreshing);
         let started = now();
         let result = wire::token(
             self.inner.sender.as_ref(),
@@ -431,6 +445,15 @@ impl SubscriptionAuth {
             }
         });
     }
+}
+
+async fn joined(pending: Pending) -> Result<(String, u64), String> {
+    pending.await.unwrap_or_else(|_| {
+        Err(
+            "Antigravity token refresh was interrupted and its outcome is unknown; sign in again"
+                .into(),
+        )
+    })
 }
 
 fn random_secret<const N: usize>() -> Result<String, String> {
