@@ -685,6 +685,10 @@ impl RemoteCodeModeHost {
 }
 
 impl CodeModeHost for RemoteCodeModeHost {
+    fn supports_local_tools(&self, _session_id: &str) -> bool {
+        true
+    }
+
     fn tool_mode(&self) -> EmbeddedToolMode {
         EmbeddedToolMode::CodeOnly
     }

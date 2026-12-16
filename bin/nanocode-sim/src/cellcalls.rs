@@ -1555,36 +1555,33 @@ impl CodeModeHost for Severed {
         Box::pin(async { Err(CodeModeHostError::new(self.error)) })
     }
 
-    fn execute_with_local_tools<'a>(
+    fn execute_with_updates<'a>(
         &'a self,
         _source: &'a str,
         context: ToolContext<'a>,
-        _tools: Vec<Arc<dyn nanocode_code_mode::Tool>>,
-        observer: Option<&'a mut dyn CodeModeObserver>,
+        observer: &'a mut dyn CodeModeObserver,
     ) -> HostFuture<'a, Result<CodeModeExecution, CodeModeHostError>> {
         Box::pin(async move {
-            if let Some(observer) = observer {
-                if let Some(printed) = &self.printed {
-                    observer.update(CodeModeUpdate::Notification(&CodeModeNotification::new(
-                        context.call_id(),
-                        printed.clone(),
-                    )));
-                }
-                for call in &self.returned {
-                    observer.update(CodeModeUpdate::NestedCallStarted {
-                        call_id: &call.call_id,
-                        name: &call.name,
-                        input: &call.input,
-                    });
-                    observer.update(CodeModeUpdate::NestedCallCompleted(call));
-                }
-                for (index, name) in self.running.iter().enumerate() {
-                    observer.update(CodeModeUpdate::NestedCallStarted {
-                        call_id: &format!("running-{index}"),
-                        name,
-                        input: &Value::Null,
-                    });
-                }
+            if let Some(printed) = &self.printed {
+                observer.update(CodeModeUpdate::Notification(&CodeModeNotification::new(
+                    context.call_id(),
+                    printed.clone(),
+                )));
+            }
+            for call in &self.returned {
+                observer.update(CodeModeUpdate::NestedCallStarted {
+                    call_id: &call.call_id,
+                    name: &call.name,
+                    input: &call.input,
+                });
+                observer.update(CodeModeUpdate::NestedCallCompleted(call));
+            }
+            for (index, name) in self.running.iter().enumerate() {
+                observer.update(CodeModeUpdate::NestedCallStarted {
+                    call_id: &format!("running-{index}"),
+                    name,
+                    input: &Value::Null,
+                });
             }
             Err(CodeModeHostError::new(self.error))
         })

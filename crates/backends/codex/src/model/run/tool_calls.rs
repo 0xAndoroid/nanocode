@@ -1109,8 +1109,12 @@ impl ModelRun {
         output_tokens: usize,
     ) -> Result<CompletedToolCall> {
         let qualified_name = qualified_tool_name(&call);
-        let refused = match (unsupported_tool_message(tools, &call), before_tool_call) {
-            (None, Some(hook)) if !recover && !matches!(call.kind, CodeCallKind::ToolSearch) => {
+        let refused = match (recover, before_tool_call) {
+            (true, _) => None,
+            (false, _) if let Some(message) = unsupported_tool_message(tools, &call) => {
+                Some(message)
+            }
+            (false, Some(hook)) if !matches!(call.kind, CodeCallKind::ToolSearch) => {
                 let request = crate::execution::ToolCallRequest {
                     session_id: session_id.to_owned(),
                     turn_id: turn_id.to_owned(),
@@ -1128,7 +1132,7 @@ impl ModelRun {
                     )),
                 }
             }
-            (refused, _) => refused,
+            _ => None,
         };
         if let Some(message) = refused {
             let output = ToolOutputBody::Text(message);
@@ -1180,10 +1184,6 @@ impl ModelRun {
                     ));
                 };
                 recovered
-            } else if tools.is_code_only() {
-                ToolOutput::error(
-                    "This tool requires Code Mode; no direct handler was invoked. Call it through `tools` inside `python`.",
-                )
             } else {
                 match call.kind {
                     CodeCallKind::Function => match RawValue::from_string(call.input.clone()) {
@@ -1264,20 +1264,14 @@ impl ModelRun {
                 .with_instruction_revision(instruction_revision)
                 .with_host_context(host_context)
                 .with_turn_id(Some(turn_id));
-            let execution = if tools.is_code_only() {
-                ToolOutput::error(
-                    "Tool discovery requires Code Mode; call `tools.tool_search` inside `python`. No direct discovery was executed.",
-                )
-            } else {
-                match RawValue::from_string(call.input.clone()) {
-                    Ok(input) => tools
-                        .execute_tool("tool_search", ToolInput::Function(input), context)
-                        .instrument(tool_span.clone())
-                        .await
-                        .map_err(interrupted_tool_host)?,
-                    Err(error) => ToolOutput::error(format!(
-                        "failed to encode tool_search arguments: {error}"
-                    )),
+            let execution = match RawValue::from_string(call.input.clone()) {
+                Ok(input) => tools
+                    .execute_tool("tool_search", ToolInput::Function(input), context)
+                    .instrument(tool_span.clone())
+                    .await
+                    .map_err(interrupted_tool_host)?,
+                Err(error) => {
+                    ToolOutput::error(format!("failed to encode tool_search arguments: {error}"))
                 }
             };
             if let Some(content) = serialize_trace_content(&execution.output) {
@@ -1466,4 +1460,81 @@ impl ModelRun {
 
 fn code_cell(call: &CodeCall) -> bool {
     call.namespace.is_none() && call.name == nanocode_tool_host::code_mode::PYTHON_TOOL_NAME
+}
+
+#[cfg(all(test, not(target_family = "wasm")))]
+mod tests {
+    use super::*;
+    use nanocode_tool_host::ToolExposure;
+
+    #[test]
+    fn model_cannot_dispatch_nested_or_hidden_adapters() {
+        let config = ModelConfig::for_sim(Model::Luna);
+        for exposure in [ToolExposure::DirectAndCodeMode, ToolExposure::DirectOnly] {
+            let tools = Tools::builder().exposure(exposure).build().expect("tools");
+            let runtime = tool_runtime(".", &config, &tools);
+            for (namespace, name) in [("web", "run"), ("image_gen", "imagegen")] {
+                let call = CodeCall {
+                    call_id: "call".into(),
+                    name: name.into(),
+                    namespace: Some(namespace.into()),
+                    kind: CodeCallKind::Function,
+                    input: "{}".into(),
+                };
+                assert!(unsupported_tool_message(&runtime, &call).is_some());
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn model_can_dispatch_promoted_workspace_tool() {
+        use nanocode_home::shell::{Shell, choose};
+
+        choose(Shell::psh("/bin/sh".into(), Vec::new())).expect("test shell");
+        let tools = Tools::builder()
+            .exposure(ToolExposure::CodeModeOnly)
+            .direct_code_tools(["exec_command".into()])
+            .build()
+            .expect("tools");
+        let config = ModelConfig::for_sim(Model::Luna);
+        let runtime = tool_runtime(".", &config, &tools);
+        let (events, _receiver) = EventSink::channel("session".into());
+        let call = CodeCall {
+            call_id: "call".into(),
+            name: "exec_command".into(),
+            namespace: None,
+            kind: CodeCallKind::Function,
+            input:
+                serde_json::json!({"cmd": "printf promoted", "login": false, "shell": "/bin/sh"})
+                    .to_string(),
+        };
+        let result = nanocode_executor::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime")
+            .block_on(ModelRun::execute_model_tool_call(
+                &runtime,
+                &ImageHistory::default(),
+                &events,
+                &Default::default(),
+                0,
+                call,
+                None,
+                "session",
+                "turn",
+                Model::Luna,
+                None,
+                None,
+                None,
+                Instant::now(),
+                &Swap::default(),
+                &nanocode_trace::Span::none(),
+                false,
+                DEFAULT_TOOL_OUTPUT_TOKENS,
+            ))
+            .expect("tool execution");
+        assert!(result.success, "{:?}", result.output);
+        assert_eq!(result.structured_result["output"], "promoted");
+    }
 }

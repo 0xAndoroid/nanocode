@@ -1287,9 +1287,13 @@ impl CodeModeExecutors {
             return Self::failed(&disconnected(&hand.name));
         };
         let mut delivered = Delivered::new(observer);
-        let result = host
-            .execute_with_local_tools(source, context, tools, Some(&mut delivered))
-            .await;
+        let result = if host.supports_local_tools(context.session_id()) {
+            host.execute_with_local_tools(source, context, tools, Some(&mut delivered))
+                .await
+        } else {
+            host.execute_with_updates(source, context, &mut delivered)
+                .await
+        };
         match result {
             Ok(execution) => {
                 self.record(context.session_id(), Some(&hand.name), &execution);
@@ -1406,6 +1410,15 @@ impl CodeModeHost for CodeModeExecutors {
                 host: Some(host), ..
             }) => host.environment(session_id),
             Placement::Hand(_) | Placement::Local => None,
+        }
+    }
+
+    fn supports_local_tools(&self, session_id: &str) -> bool {
+        match self.placement(session_id) {
+            Placement::Hand(HandRoute {
+                host: Some(host), ..
+            }) => host.supports_local_tools(session_id),
+            Placement::Hand(_) | Placement::Local => false,
         }
     }
 
