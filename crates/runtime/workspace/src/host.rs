@@ -188,7 +188,7 @@ impl ShellExecutor for Workspace {
                         .filter(|_| !sim::mutated(Mutation::ShellEnvironmentDropped)),
                 ),
                 stdin: None,
-                timeout: None,
+                timeout: command.timeout,
             });
             let finished = match run.await {
                 Ok(finished) => finished,
@@ -212,8 +212,7 @@ impl ShellExecutor for Workspace {
             let output = String::from_utf8_lossy(&output).into_owned();
             let limit = effective_token_limit(command.max_output_tokens);
             let raw_tokens = output.len().div_ceil(4);
-            let (output, truncated) =
-                redact_and_limit_in(output, &[], limit, command.output_unit);
+            let (output, truncated) = redact_and_limit_in(output, &[], limit, command.output_unit);
             ExecCommandResult {
                 error: None,
                 chunk_id: None,

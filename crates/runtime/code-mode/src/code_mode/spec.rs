@@ -69,11 +69,8 @@ impl PythonInput {
         let Some(seconds) = self.timeout.filter(|seconds| *seconds != 0.0) else {
             return Ok(None);
         };
-        let duration = Duration::try_from_secs_f64(seconds)
+        let limit = Duration::try_from_secs_f64(seconds)
             .map_err(|error| format!("invalid python `timeout`: {error}"))?;
-        let limit = duration
-            .checked_add(Duration::from_secs(15))
-            .ok_or("python timeout exceeds watchdog range")?;
         #[cfg(not(target_family = "wasm"))]
         if std::time::Instant::now().checked_add(limit).is_none() {
             return Err("python timeout exceeds watchdog deadline".into());

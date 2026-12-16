@@ -271,14 +271,7 @@ fn expand_defs(root: Value, defs: &serde_json::Map<String, Value>) -> Value {
     }
 }
 
-fn declaration(name: &str, description: &str, mut schema: Value) -> String {
-    if name == "spawn_agent"
-        && let Some(required) = schema
-            .pointer_mut("/$defs/array/required")
-            .and_then(Value::as_array_mut)
-    {
-        required.retain(|key| key != "items");
-    }
+fn declaration(name: &str, description: &str, schema: Value) -> String {
     let schema = inline_cyclic_defs(schema);
     Json::object([
         ("name", Json::str(name)),
@@ -713,7 +706,12 @@ mod python_tool_tests {
     }
 
     #[test]
-    fn spawn_agent_breaks_the_required_array_cycle_only_for_gemini() {
+    fn pinned_spawn_agent_breaks_the_required_array_cycle_only_for_gemini() {
+        use crate::fold::{AntigravityDecision, AntigravityFold, PinnedTemplate};
+        use crate::profile::Profile;
+        use crate::request::{Ids, LabelsMode, Prefix, Request};
+        use nanocode_durability::facts::{Decision, DurableFold, Fact};
+
         let schema = json!({
             "$defs": {
                 "node": {"anyOf": [{"$ref": "#/$defs/array"}]},
@@ -726,14 +724,55 @@ mod python_tool_tests {
                 }
             }
         });
-        let wire: Value = serde_json::from_str(&declaration("spawn_agent", "", schema.clone()))
-            .expect("Gemini declaration");
-        let array = &wire["parametersJsonSchema"]["$defs"]["array"];
+        let old = json!({"name": "spawn_agent", "description": "", "parametersJsonSchema": schema});
+        let other = declaration("other", "", schema.clone());
+        let pinned = PinnedTemplate {
+            system: "pinned".into(),
+            declarations: vec![old.to_string(), other.clone()],
+            clearing: None,
+        };
+        let mut fold = AntigravityFold::default();
+        let fact = AntigravityDecision::Template(pinned.clone());
+        fold.apply(1, Fact::Decision(Decision::Backend(&fact)))
+            .expect("resume");
+        let inherited = fold.template().expect("inherited template");
+        let prefix = Prefix::new(inherited);
+        let wire = |model: &str| {
+            let profile = Profile::for_model(model);
+            let body = Request {
+                contents: &Arc::default(),
+                extra: None,
+                prefix: &prefix,
+                profile: &profile,
+                ids: &Ids {
+                    cascade: String::new(),
+                    trajectory: String::new(),
+                },
+                step: 1,
+                call: 1,
+                max_output_tokens: profile.max_output_tokens,
+                execution: None,
+                labels: LabelsMode::Full,
+                fast_mode: false,
+            }
+            .body()
+            .encode()
+            .expect("wire request");
+            assert!(body.contains(&other));
+            let value: Value = serde_json::from_str(&body).expect("request JSON");
+            value["tools"][0]["functionDeclarations"][0].clone()
+        };
+        let gemini = wire("gemini-3-pro");
+        let array = &gemini["parametersJsonSchema"]["$defs"]["array"];
         assert_eq!(array["required"], json!(["kind"]));
         assert_eq!(array["properties"]["items"]["$ref"], "#/$defs/node");
-        let other: Value = serde_json::from_str(&declaration("other", "", schema.clone()))
-            .expect("unrelated tool declaration");
-        assert_eq!(other["parametersJsonSchema"], schema);
+        assert_eq!(wire("claude-sonnet-4-6"), old);
+        assert_eq!(fold.template(), Some(&pinned));
+        let fresh: Value =
+            serde_json::from_str(&declaration("spawn_agent", "", schema)).expect("fresh template");
+        let mut expected_other: Value = serde_json::from_str(&other).expect("other template");
+        expected_other["name"] = json!("spawn_agent");
+        assert_eq!(fresh, expected_other);
     }
 
     #[test]

@@ -257,6 +257,188 @@ class Session(RpcCase):
             self.assertIn("timed out", result)
             self.terminal()
 
+    def test_antigravity_spawn_agent_on_resume_and_fork(self):
+        for model, required in [("gemini-3-pro-high", ["kind"]), ("claude-sonnet-4-6", ["kind", "items"])]:
+            session = None
+            for turn in ("new", "resume", "fork"):
+                with self.subTest(model=model, turn=turn), self.rpc(AGY_LLM_GATEWAY_URL=self.url):
+                    session = self.call("session.open", harness="antigravity", cwd=str(self.home),
+                                        model=model, resume_session_id=session)["session_id"]
+                    self.start(turn)
+                    self.reply(self.request(), 'data: {"candidates":[{"content":{"role":"model",'
+                               '"parts":[{"text":"done"}]},"finishReason":"STOP"}]}\n\n')
+                    self.terminal()
+                    self.assertIn(f"/models/{model}:streamGenerateContent", self.path)
+                    spawn = next(d for t in self.body["tools"] for d in t["functionDeclarations"]
+                                 if d["name"] == "spawn_agent")
+                    array = spawn["parametersJsonSchema"]["$defs"]["array"]
+                    self.assertEqual(array["required"], required)
+                    self.assertEqual(array["properties"]["items"]["$ref"], "#/$defs/node")
+                    if turn == "resume":
+                        session = self.call("session.fork")["session_id"]
+
+    def test_codex_deadline_outlives_group_leader(self):
+        probe = socket.socket()
+        self.addCleanup(probe.close)
+        probe.bind(("127.0.0.1", 0))
+        probe.listen()
+        probe.settimeout(2)
+        command = ("exec python3 -c 'import os, socket\n"
+                   "if os.fork(): os._exit(0)\n"
+                   f's = socket.create_connection(("127.0.0.1", {probe.getsockname()[1]}))\n'
+                   "s.sendall(str(os.getpgrp()).encode() + b\"\\n\")\n"
+                   "s.recv(1)'")
+        with self.rpc(PIKA_BASH_TIMEOUT_MS="700", **dict(self.providers())["codex"]):
+            self.open("codex")
+            self.start()
+            request = self.request()
+            start = time.monotonic()
+            self.reply(request, responses(tool="exec_command", cmd=command, shell="/bin/sh",
+                                          login=False, yield_time_ms=0))
+            child, _ = probe.accept()
+            with child:
+                child.settimeout(1.5)
+                leader = int(child.recv(64))
+                followup = self.request()
+                with self.assertRaises(ProcessLookupError):
+                    os.kill(leader, 0)
+                self.assertEqual(child.recv(1), b"")
+                elapsed = time.monotonic() - start
+                self.assertGreaterEqual(elapsed, 0.65)
+                self.assertLess(elapsed, 1.2)
+            self.reply(followup, responses())
+            self.terminal()
+
+    def test_pi_bash_caller_deadline(self):
+        with self.rpc(OPENAI_API_KEY="fixture", PIKA_BASH_TIMEOUT_MS="850"):
+            self.open()
+            self.start()
+            request = self.request()
+            start = time.monotonic()
+            self.reply(request, responses(tool="bash", command="sleep 0.6 && printf finished", timeout=0.15))
+            followup = self.request()
+            elapsed = time.monotonic() - start
+            self.reply(followup, responses())
+            self.terminal()
+            self.assertIn("timed out", self.body["input"][-1]["output"])
+            self.assertGreaterEqual(elapsed, 0.14)
+            self.assertLess(elapsed, 0.5)
+
+    def test_python_ignores_fractional_pika_cap(self):
+        with self.rpc(OPENAI_API_KEY="fixture", PIKA_BASH_TIMEOUT_MS="200.5"):
+            self.open()
+            self.start()
+            self.reply(self.request(), responses("import time; time.sleep(0.23); print(911 * 1000 - 61)"))
+            self.reply(self.request(), responses())
+            self.terminal()
+            self.assert_python_output()
+            self.call("session.close", retire_pyrepl=True)
+
+    def test_python_deadline_stops_execution_before_return(self):
+        with self.rpc(OPENAI_API_KEY="fixture", PIKA_BASH_TIMEOUT_MS="800"):
+            self.open()
+            self.start()
+            self.reply(self.request(), responses("import socket; v = 81; print(v)", call_id="warm"))
+            request = self.request()
+            self.assertEqual(self.body["input"][-1]["output"].strip(), "81")
+            code = (f"s = socket.create_connection({self.listener.getsockname()!r})\n"
+                    "try:\n    s.recv(1)\nfinally:\n    s.sendall(b'F')\n    s.recv(1)\n    v += 7")
+            start = time.monotonic()
+            self.reply(request, responses(code, call_id="blocked"))
+            held, _ = self.listener.accept()
+            with held:
+                held.settimeout(2)
+                self.assertEqual(held.recv(1), b"F")
+                followup = self.request()
+                self.assertLess(time.monotonic() - start, 0.8)
+                self.assertTrue(select.select([held], [], [], 0)[0], "finally still running")
+                self.assertEqual(held.recv(1), b"")
+                with contextlib.suppress(BrokenPipeError):
+                    held.sendall(b"x")
+            error = self.body["input"][-1]["output"]
+            self.assertIn("timed out", error)
+            self.assertIn("reset", error)
+            self.reply(followup, responses("print(globals().get('v', 'fresh'))", call_id="after"))
+            self.reply(self.request(), responses())
+            self.assertEqual(self.body["input"][-1]["output"].strip(), "fresh")
+            self.terminal()
+            self.call("session.close", retire_pyrepl=True)
+
+    def test_python_clean_interrupt_preserves_state(self):
+        with self.rpc(OPENAI_API_KEY="fixture", PIKA_BASH_TIMEOUT_MS="800"):
+            self.open()
+            self.start()
+            self.reply(self.request(), responses("import time; v = 81; time.sleep(2)", timeout=0.2))
+            self.reply(self.request(), responses("print(v)", call_id="after"))
+            self.assert_python_output("timed out")
+            self.reply(self.request(), responses())
+            self.assertEqual(self.body["input"][-1]["output"].strip(), "81")
+            self.terminal()
+            self.call("session.close", retire_pyrepl=True)
+
+    def wal_log(self):
+        with self.rpc(OPENAI_API_KEY="fixture"):
+            session = self.open()
+            self.start("committed prompt")
+            self.reply(self.request(), responses())
+            self.terminal()
+        path = self.home / "gates.sqlite"
+        with contextlib.closing(sqlite3.connect(path)) as db:
+            self.assertEqual(db.execute("PRAGMA journal_mode=WAL").fetchone(), ("wal",))
+        self.assertEqual(path.read_bytes()[18:20], b"\x02\x02")
+        return path, session
+
+    def assert_wal_dump(self, path, session):
+        before = {p: p.read_bytes() for p in path.parent.iterdir() if p.name.endswith(("sqlite", "-wal", "-shm"))}
+        files = set(path.parent.iterdir())
+        modified = path.parent.stat().st_mtime_ns
+        result = subprocess.run([BINARY, "log", "dump", str(path), "--session", session],
+                                env=self.env, capture_output=True, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(b"committed prompt", result.stdout)
+        self.assertEqual(set(path.parent.iterdir()), files)
+        self.assertEqual(path.parent.stat().st_mtime_ns, modified)
+        for file, data in before.items():
+            self.assertEqual(file.read_bytes(), data)
+
+    def test_log_dump_clean_wal_without_sidecars(self):
+        path, session = self.wal_log()
+        for mode, directory in [(0o444, 0o755), (0o644, 0o755), (0o444, 0o555)]:
+            with self.subTest(mode=mode, directory=directory):
+                folder = self.home / f"{mode}-{directory}"
+                folder.mkdir()
+                copy = folder / path.name
+                copy.write_bytes(path.read_bytes())
+                copy.chmod(mode)
+                folder.chmod(directory)
+                self.addCleanup(folder.chmod, 0o700)
+                self.assert_wal_dump(copy, session)
+
+    def test_log_dump_committed_wal_with_live_writer_and_wal_only_copy(self):
+        path, session = self.wal_log()
+        wal = path.with_name(path.name + "-wal")
+        with contextlib.closing(sqlite3.connect(path, isolation_level=None)) as db:
+            root = db.execute("SELECT * FROM mws_root").fetchone()
+            db.execute("DELETE FROM mws_root")
+            db.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchall()
+            main = path.read_bytes()
+            db.execute("INSERT INTO mws_root VALUES (?, ?, ?, ?)", root)
+            db.execute("BEGIN IMMEDIATE")
+            db.execute("DELETE FROM mws_root")
+            self.assertEqual(path.read_bytes(), main)
+            self.assertGreater(wal.stat().st_size, 0)
+            self.assertTrue(path.with_name(path.name + "-shm").exists())
+            self.assert_wal_dump(path, session)
+            folder = self.home / "wal-only"
+            folder.mkdir()
+            for source in (path, wal):
+                copy = folder / source.name
+                copy.write_bytes(source.read_bytes())
+                copy.chmod(0o444)
+            folder.chmod(0o555)
+            self.addCleanup(folder.chmod, 0o700)
+            self.assert_wal_dump(folder / path.name, session)
+
     def test_log_dump_reads_legacy_gate_log_without_writes(self):
         for prompt in ["another session", "dump this session"]:
             with self.rpc(OPENAI_API_KEY="fixture"):
