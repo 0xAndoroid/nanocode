@@ -163,7 +163,13 @@ pub use nanocode_agent::durability::DurableAgentExt;
 pub mod hand {
     use std::{net::SocketAddr, path::PathBuf};
 
+    #[cfg(feature = "antigravity")]
+    mod configured;
     pub use crate::claude::HandFiles;
+    #[cfg(feature = "antigravity")]
+    pub use configured::{
+        CommandPolicy, HandConfig, HandWorkspace, configured_tools, listen_configured,
+    };
     pub use nanocode_tool_runtime::remote::{
         Hand, HandCapabilities, HandEndpoint, HandEvent, HandPricing, PricedOperation,
         SocketPolicy, local_host_info,

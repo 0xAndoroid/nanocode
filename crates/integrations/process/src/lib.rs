@@ -1,6 +1,6 @@
 #![cfg(not(target_family = "wasm"))]
 
-pub use nanocode_home::SessionEnvironment;
+pub use nanocode_home::{CommandPolicy, SessionEnvironment, SessionScope};
 
 #[cfg(unix)]
 mod bounded;
@@ -65,6 +65,23 @@ pub fn set_command_environment(environment: Vec<(OsString, OsString)>) {
     COMMAND_ENVIRONMENT.set(environment);
 }
 
+static CHILD_ENVIRONMENT: std::sync::OnceLock<Vec<(OsString, OsString)>> =
+    std::sync::OnceLock::new();
+
+pub fn restrict_child_environment() {
+    CHILD_ENVIRONMENT.get_or_init(|| process::sanitized_environment(&[], &[]).0);
+}
+
+#[must_use]
+pub fn child_environment() -> Option<&'static [(OsString, OsString)]> {
+    CHILD_ENVIRONMENT.get().map(Vec::as_slice)
+}
+
+#[must_use]
+pub fn managed_environment() -> Option<Vec<(OsString, OsString)>> {
+    SessionScope::current().map(|_| process::sanitized_environment(&[], &[]).0)
+}
+
 static REDACTED_ENVIRONMENT: std::sync::LazyLock<Atom<Vec<(OsString, OsString)>>> =
     std::sync::LazyLock::new(|| Atom::new(Vec::new()));
 
@@ -90,7 +107,10 @@ fn redact_output_secrets(redactor: &mut nanocode_process_contracts::Redactor) {
 }
 
 pub(crate) fn redacted_environment() -> Arc<Vec<(OsString, OsString)>> {
-    REDACTED_ENVIRONMENT.get()
+    SessionScope::current().map_or_else(
+        || REDACTED_ENVIRONMENT.get(),
+        |scope| Arc::new(scope.pass_env.clone()),
+    )
 }
 
 #[must_use]
@@ -115,7 +135,9 @@ pub fn output_redactor(extra: &[(OsString, OsString)]) -> nanocode_process_contr
 }
 
 fn redact_pass_env(redactor: &mut nanocode_process_contracts::Redactor) {
-    redact_output_secrets(redactor);
+    if SessionScope::current().is_none() {
+        redact_output_secrets(redactor);
+    }
     for (_, value) in redacted_environment().iter() {
         redactor.add_explicit(
             &value.to_string_lossy(),
@@ -177,6 +199,9 @@ pub fn prepare_commands(prepare: impl FnOnce() + Send + 'static) {
 }
 
 pub(crate) fn command_environment() -> Arc<Vec<(OsString, OsString)>> {
+    if let Some(scope) = SessionScope::current() {
+        return Arc::new(scope.pass_env.clone());
+    }
     if let Some(prepare) = PREPARE.get() {
         Prepare::force(prepare);
     }
@@ -602,7 +627,7 @@ impl ShellSessions {
             let terminations = self.terminations.load(Ordering::SeqCst);
             let script = command.script.clone();
             #[cfg(unix)]
-            let warm = match command.tty || !stands_in {
+            let warm = match command.tty || !stands_in || SessionScope::current().is_some() {
                 true => None,
                 false => match embedded::spawn(
                     &script,

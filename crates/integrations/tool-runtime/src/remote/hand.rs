@@ -62,6 +62,7 @@ pub type ConfirmRefusal =
     std::sync::Arc<dyn Fn(u16) -> nanocode_sync::future::BoxFuture<'static, bool> + Send + Sync>;
 
 pub struct Hand {
+    scope: Option<std::sync::Arc<nanocode_process::SessionScope>>,
     endpoint: HandEndpoint,
     token: String,
     name: Option<String>,
@@ -93,6 +94,7 @@ impl Hand {
 
     fn new(endpoint: HandEndpoint, token: String, tools: crate::Tools) -> Self {
         Self {
+            scope: None,
             endpoint,
             token,
             name: None,
@@ -239,16 +241,27 @@ impl Hand {
         Ok(name)
     }
 
+    #[must_use]
+    pub fn session_scope(mut self, scope: std::sync::Arc<nanocode_process::SessionScope>) -> Self {
+        self.scope = Some(scope);
+        self
+    }
+
     pub fn run<F>(
-        self,
+        mut self,
         mut events: F,
     ) -> nanocode_sync::future::BoxFuture<'static, Result<(), CodeModeHostError>>
     where
         F: FnMut(HandEvent) + Send + 'static,
     {
+        if let Some(scope) = self.scope.take() {
+            return Box::pin(async move { scope.run(self.run(events)).await });
+        }
         Box::pin(async move {
             validate_policy(self.policy)?;
-            let _ = nanocode_process::raise_open_file_limit();
+            if nanocode_process::SessionScope::current().is_none() {
+                let _ = nanocode_process::raise_open_file_limit();
+            }
             let directory = match self.directory {
                 Some(directory) => directory,
                 None => std::env::current_dir().map_err(error)?,

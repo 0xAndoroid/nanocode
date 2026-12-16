@@ -543,6 +543,40 @@ fn spawn_stdin_line_reader() -> nanocode_sync::mpsc::Receiver<String> {
     rx
 }
 
+pub async fn login_at(
+    home: &std::path::Path,
+    provider: crate::quota::QuotaHarness,
+    account: Option<&str>,
+) -> crate::host::Result<()> {
+    use crate::quota::QuotaHarness;
+    if !home.is_absolute() {
+        return Err("login requires an absolute home directory".into());
+    }
+    let scope = std::sync::Arc::new(nanocode_process::SessionScope {
+        settings: std::sync::Arc::new(nanocode_home::SessionSettings {
+            load_user_settings: Some(false),
+            ..Default::default()
+        }),
+        nanocode_home: home.to_path_buf(),
+        environment: Vec::new(),
+        pass_env: Vec::new(),
+        pyrepl_bin: None,
+        pre_tool_hook: None,
+    });
+    let account = account.map(str::to_owned);
+    scope
+        .run(async move {
+            match provider {
+                QuotaHarness::Claude => cli_claude(account, true).await,
+                QuotaHarness::Codex => cli_codex(account, true).await,
+                QuotaHarness::Antigravity => {
+                    crate::setup::terminal_subscription(account.as_deref()).await
+                }
+            }
+        })
+        .await
+}
+
 pub(crate) async fn cli_claude(
     account: Option<String>,
     no_browser: bool,

@@ -458,6 +458,10 @@ pub struct RunningTask {
 pub trait Tool: Send + Sync + 'static {
     fn definition(&self) -> ToolDefinition;
 
+    fn brain_owned(&self) -> bool {
+        false
+    }
+
     fn supports_parallel_tool_calls(&self) -> bool {
         false
     }

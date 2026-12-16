@@ -43,8 +43,8 @@ fn resolve_path(workspace: &Path, raw: &str) -> Result<PathBuf, CodeModeHostErro
         return Err(err("path must be non-empty"));
     }
     if let Some(rest) = trimmed.strip_prefix("~/") {
-        let home =
-            std::env::var_os("HOME").ok_or_else(|| err("HOME is not set for ~ path expansion"))?;
+        let home = nanocode_home::var_os("HOME")
+            .ok_or_else(|| err("HOME is not set for ~ path expansion"))?;
         return Ok(PathBuf::from(home).join(rest));
     }
     let path = Path::new(trimmed);

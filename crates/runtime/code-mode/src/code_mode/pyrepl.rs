@@ -586,7 +586,10 @@ mod native {
         exec_hook: Option<&Path>,
         bridge_sock: Option<&Path>,
     ) -> Vec<(OsString, OsString)> {
-        let mut env_map: Vec<(OsString, OsString)> = std::env::vars_os().collect();
+        let mut env_map = nanocode_process::managed_environment().unwrap_or_else(|| {
+            nanocode_process::child_environment()
+                .map_or_else(|| std::env::vars_os().collect(), <[_]>::to_vec)
+        });
         let set = |env: &mut Vec<(OsString, OsString)>, key: OsString, val: OsString| {
             env.retain(|(existing, _)| existing != &key);
             env.push((key, val));
@@ -693,6 +696,13 @@ mod native {
     }
 
     pub fn resolve_pyrepl_bin() -> Result<PathBuf, String> {
+        if let Some(scope) = nanocode_process::SessionScope::current() {
+            return scope
+                .pyrepl_bin
+                .clone()
+                .filter(|path| path.is_absolute() && path.is_file())
+                .ok_or_else(|| "session requires an absolute pyrepl executable path".to_owned());
+        }
         if let Ok(explicit) = std::env::var("NANOCODE_PYREPL_BIN") {
             let trimmed = explicit.trim();
             if !trimmed.is_empty() {
@@ -732,6 +742,9 @@ mod native {
         if let Some(path) = &nanocode_home::session_settings().python_lease {
             return Some(PathBuf::from(path));
         }
+        if nanocode_process::SessionScope::current().is_some() {
+            return None;
+        }
         let lease = std::env::var("NANOCODE_PYTHON_LEASE").ok()?;
         let lease = lease.trim();
         (!lease.is_empty()).then(|| PathBuf::from(lease))
@@ -750,7 +763,13 @@ mod native {
     }
 
     pub fn retire_lease(session_id: &str) -> Result<(), String> {
-        let path = session_lease(session_id)?;
+        let path = match nanocode_process::SessionScope::current()
+            .and_then(|scope| scope.settings.python_lease.clone())
+        {
+            Some(path) if Path::new(&path).is_absolute() => PathBuf::from(path),
+            Some(_) => return Err("python_lease must be absolute".to_owned()),
+            None => session_lease(session_id)?,
+        };
         match fs::remove_file(&path) {
             Ok(()) => Ok(()),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
@@ -909,7 +928,7 @@ print(json.dumps({{"hookSpecificOutput": {{"permissionDecision":"deny", "permiss
     #[cfg(unix)]
     fn daemon_directory(lease_path: &Path) -> Option<PathBuf> {
         use std::os::unix::fs::MetadataExt as _;
-        let home = std::env::var_os("HOME").map(PathBuf::from)?;
+        let home = nanocode_home::var_os("HOME").map(PathBuf::from)?;
         let meta = fs::symlink_metadata(lease_path).ok()?;
         if !meta.is_file() {
             return None;

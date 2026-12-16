@@ -13,6 +13,7 @@ mod commands;
 mod cua;
 mod custom_endpoint;
 mod defaults;
+pub mod embedded;
 mod events;
 mod exec;
 mod extras;
@@ -22,7 +23,7 @@ mod history;
 mod host;
 mod injected_auth;
 mod interactive;
-mod login;
+pub mod login;
 mod mcp_config;
 mod models;
 mod naming;
@@ -33,7 +34,7 @@ mod openrouter;
 mod patch;
 mod prepare;
 mod python;
-mod quota;
+pub mod quota;
 mod rewind;
 mod rex;
 mod rex_mentions;
@@ -249,6 +250,11 @@ const fn is_cua(_: &Cli) -> bool {
 }
 
 pub const RESUME_TOKEN: &str = "OSC7577_TOKEN";
+pub const RUNNER_TOKEN: &str = "NANOCODE_RUNNER_TOKEN";
+
+fn runner_token() -> Option<&'static str> {
+    nanocode_sys::environment::taken(RUNNER_TOKEN)?.to_str()
+}
 
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 pub fn split_read_only_segments() {
@@ -364,7 +370,10 @@ fn start<const EXEC: bool>(clients: ModelClients) -> ExitCode {
         return code;
     }
     let entered = std::time::Instant::now();
-    let cli = Cli::parse();
+    let mut cli = Cli::parse();
+    if let Some(token) = runner_token() {
+        nanocode_process::register_output_secret(token);
+    }
     let extra = match &cli.command {
         Some(Command::Rpc(args)) => args.pass_env.as_slice(),
         Some(Command::Exec(args)) => args.pass_env.as_slice(),
@@ -373,6 +382,12 @@ fn start<const EXEC: bool>(clients: ModelClients) -> ExitCode {
     register_pass_env(cli.session.pass_env.iter().chain(extra));
     if let Some(home) = explicit_home(&cli) {
         nanocode_home::set_nanocode_home_override(Some(home.to_path_buf()));
+    }
+    if let Some(Command::Hand(args)) = &cli.command
+        && let Err(error) = interactive::configure_hand(args, &cli.session)
+    {
+        report_error(error);
+        return ExitCode::FAILURE;
     }
     if let Some(code) = fast_command(&cli, &clients) {
         return code;
@@ -403,7 +418,7 @@ fn start<const EXEC: bool>(clients: ModelClients) -> ExitCode {
     let clients = if auth_mode == AuthModeArg::Auto
         && !matches!(
             cli.command,
-            Some(Command::Rpc(_) | Command::Quota(_) | Command::Token { .. })
+            Some(Command::Rpc(_) | Command::Hand(_) | Command::Quota(_) | Command::Token { .. })
         ) {
         match custom_endpoint::apply(clients, requested)
             .and_then(opencode_go::apply)
@@ -444,7 +459,7 @@ fn start<const EXEC: bool>(clients: ModelClients) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let clients = if matches!(cli.command, Some(Command::Rpc(_))) {
+    let clients = if matches!(cli.command, Some(Command::Rpc(_) | Command::Hand(_))) {
         clients
     } else {
         match mcp_config::apply(clients, &home) {
@@ -553,8 +568,9 @@ fn start<const EXEC: bool>(clients: ModelClients) -> ExitCode {
             Some(Command::Setup(args)) => setup::setup(args).await,
             Some(Command::Rpc(args)) => {
                 nanocode_home::set_nanocode_home_override(Some(home));
+                let remote = std::mem::take(&mut cli.session.remote);
                 let args = rpc::inherit_root(args, cli.session)?;
-                return on_worker(rpc::rpc(args, clients, rpc_telemetry)).await;
+                return on_worker(rpc::rpc(args, remote, clients, rpc_telemetry)).await;
             }
             Some(Command::Token { args, min_ttl_secs }) => {
                 token::run(
