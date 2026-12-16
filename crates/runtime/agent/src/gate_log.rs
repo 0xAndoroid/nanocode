@@ -1467,7 +1467,10 @@ fn estimate_model_out_cost(response: &RawValue, fallback_model: Option<&str>) ->
         }
 
         if let Some(codex_model) = Model::known(model_str) {
-            if matches!(codex_model, Model::Custom(_) | Model::DaybreakBlue) {
+            if matches!(
+                codex_model,
+                Model::Custom(_) | Model::DaybreakBlue | Model::Sol60
+            ) {
                 return None;
             }
             let raw_input = usage

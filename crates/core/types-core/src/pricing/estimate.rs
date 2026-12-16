@@ -211,7 +211,7 @@ impl TokenRates {
             (Model::Glm53, _, _) => GLM53_STANDARD,
             (Model::Kimi, _, _) => KIMI_STANDARD,
             (Model::Mimo, _, _) => MIMO_STANDARD,
-            (Model::Custom(_) | Model::DaybreakBlue, _, _) => return None,
+            (Model::Custom(_) | Model::DaybreakBlue | Model::Sol60, _, _) => return None,
             (Model::Sol62 | Model::Sol, Standard, false) => SOL_STANDARD,
             (Model::Sol62 | Model::Sol, Priority | Fast, false) => SOL_PRIORITY,
             (Model::Sol62, Ultrafast, false) => SOL62_ULTRAFAST,

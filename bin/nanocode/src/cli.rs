@@ -276,8 +276,8 @@ impl CyberAccessProgramArg {
     pub fn parse(value: &str) -> Result<Self, String> {
         match value.trim().to_ascii_lowercase().as_str() {
             "standard" => Ok(Self::Standard),
-            "daybreak_blue" | "daybreak-blue" => Ok(Self::DaybreakBlue),
-            "daybreak_red" | "daybreak-red" => Ok(Self::DaybreakRed),
+            "daybreak_blue" | "daybreak-blue" | "daybreakblue" => Ok(Self::DaybreakBlue),
+            "daybreak_red" | "daybreak-red" | "daybreakred" => Ok(Self::DaybreakRed),
             other => Err(format!(
                 "unknown cyber_access_program {other:?}; expected standard, daybreak_blue, or daybreak_red"
             )),

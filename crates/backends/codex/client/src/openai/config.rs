@@ -6,6 +6,7 @@ use crate::client::{
 };
 
 const SOL_SYSTEM_PROMPT: &str = include_str!("../../prompts/sol.md");
+const SOL_6_SYSTEM_PROMPT: &str = include_str!("../../prompts/sol-6.md");
 const SOL_62_SYSTEM_PROMPT: &str = include_str!("../../prompts/sol-6.2.md");
 const ASTRA_63_SYSTEM_PROMPT: &str = include_str!("../../prompts/astra-6.3.md");
 const LUNA_SYSTEM_PROMPT: &str = include_str!("../../prompts/luna.md");
@@ -335,6 +336,7 @@ impl ModelConfig {
             Model::Glm53 | Model::Kimi | Model::Mimo => GLM_SYSTEM_PROMPT,
             Model::Custom(_) => UNKNOWN_MODEL_SYSTEM_PROMPT,
             Model::Sol | Model::DaybreakBlue => SOL_SYSTEM_PROMPT,
+            Model::Sol60 => SOL_6_SYSTEM_PROMPT,
             Model::Luna => LUNA_SYSTEM_PROMPT,
             _ => ASTRA_SYSTEM_PROMPT,
         });

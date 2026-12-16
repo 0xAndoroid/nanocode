@@ -1360,6 +1360,7 @@ impl RenderTemplate {
                     | crate::client::Model::Luna
                     | crate::client::Model::Astra
                     | crate::client::Model::DaybreakBlue
+                    | crate::client::Model::Sol60
             ),
         })
     }
@@ -1922,6 +1923,39 @@ mod tests {
             ));
             assert!(!render_parallel_tool_calls(model, Vec::new()));
         }
+    }
+
+    #[test]
+    fn gpt_6_sol_daybreak_request_names_the_model_and_cyber_access_program() {
+        let model = Model::known("gpt-6-sol").expect("gpt-6-sol is a catalog model");
+        let mut config = ModelConfig::for_sim(model);
+        config.thinking = Thinking::Max;
+        config.cyber_access_program = Some(crate::client::CyberAccessProgram::DaybreakBlue);
+        let prefix =
+            shared_request_prefix("cache-key", Vec::new(), "system").expect("prefix serializes");
+        let profile = RequestProfile::new("sess-daybreak", "cache-key", prefix);
+        let template = RenderTemplate::resolve(
+            &config,
+            model,
+            config.thinking,
+            config.service_tier,
+            &profile,
+        )
+        .expect("template resolves");
+        let user = [ResponseItem::message(
+            MessageRole::User,
+            [ContentItem::input_text("review this code")],
+        )];
+        let encoded = template
+            .render(ResponsesInput::new(profile.prefix(), &user, None), None, 1)
+            .expect("request renders");
+        let payload: serde_json::Value = serde_json::from_str(&encoded).expect("valid json");
+        assert_eq!(payload["model"], "gpt-6-sol");
+        assert_eq!(payload["reasoning"]["effort"], "max");
+        assert_eq!(
+            payload["access_programs"],
+            serde_json::json!({"cyber": "daybreak_blue"})
+        );
     }
 
     #[test]

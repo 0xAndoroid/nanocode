@@ -20,6 +20,13 @@
       "bytes": 21534
     },
     {
+      "file": "sol-6.md",
+      "model_slug": "gpt-6-sol",
+      "json_pointer": "/models/6/model_messages/instructions_template",
+      "sha256": "a8567d97e0fb03f19942650430e0905fd2e092f102e8d98c03fc1b89995619c2",
+      "bytes": 18754
+    },
+    {
       "file": "luna.md",
       "model_slug": "gpt-6-luna",
       "json_pointer": "/models/7/model_messages/instructions_template",
