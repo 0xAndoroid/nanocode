@@ -41,14 +41,12 @@ nanocode-home.workspace = true
 nanocode-sync.workspace = true
 nanocode-executor.workspace = true
 nanocode-store-sql = { path = "../integrations/store-sql" }
+nanocode-sys.workspace = true
 
 [target.'cfg(all(unix, not(target_family = "wasm")))'.dev-dependencies]
 nanocode-psh = { path = "../integrations/psh" }
 nanocode-psh-embedded = { path = "../integrations/psh-embedded" }
 psh = { package = "nanocode-psh-shell", path = "../patches/psh/crates/psh" }
-
-[target.'cfg(target_os = "linux")'.dev-dependencies]
-nanocode-sys.workspace = true
 
 [target.'cfg(not(nanocode_gates_only))'.dependencies]
 nanocode-agent-host.workspace = true
