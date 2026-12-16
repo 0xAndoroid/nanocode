@@ -4,7 +4,7 @@ use nanocode_digest::Sha256;
 use nanocode_http::Method;
 use nanocode_http::header::{HeaderMap, HeaderName, HeaderValue};
 use nanocode_http::layer::{Request, Sender};
-use nanocode_sync::{Atom, SingleFlight, StreamExt};
+use nanocode_sync::{Atom, FutureExt as _, SingleFlight, StreamExt, future::Shared, oneshot};
 use nanocode_sys::base64::URL_SAFE_NO_PAD;
 use nanocode_tempo::SigningKey;
 use nanocode_url::Url;
@@ -460,11 +460,13 @@ fn check_id_token(token: Option<&str>, nonce: &str, client_id: &str) -> Result<(
     matches.then_some(()).ok_or_else(invalid)
 }
 
+type Pending = Shared<oneshot::Receiver<Result<String, String>>>;
+
 #[derive(Clone)]
 enum TokenState {
     Ready(PlanCredentials),
     Rejected(PlanCredentials),
-    Refreshing,
+    Refreshing(Pending),
     Unsaved {
         previous: PlanCredentials,
         credentials: PlanCredentials,
@@ -541,14 +543,22 @@ impl PlanAuth {
                 previous,
                 credentials,
             } => return self.persist(previous, credentials).await,
-            TokenState::Refreshing => {
-                return Err(sign_in_again(
-                    "a token refresh was interrupted and its outcome is unknown",
-                ));
-            }
+            TokenState::Refreshing(pending) => return joined(pending).await,
             TokenState::Failed(error) => return Err(error),
         };
-        self.inner.state.set(TokenState::Refreshing);
+        let (send, receive) = oneshot::channel();
+        let pending = receive.shared();
+        self.inner
+            .state
+            .set(TokenState::Refreshing(pending.clone()));
+        let auth = self.clone();
+        crate::detach(async move {
+            let _ = send.send(auth.renew(credentials).await);
+        });
+        joined(pending).await
+    }
+
+    async fn renew(&self, credentials: PlanCredentials) -> Result<String, String> {
         match self.refresh(&credentials).await {
             Ok(refreshed) => {
                 self.inner.state.set(TokenState::Unsaved {
@@ -665,6 +675,14 @@ impl PlanAuth {
             }
         });
     }
+}
+
+async fn joined(pending: Pending) -> Result<String, String> {
+    pending.await.unwrap_or_else(|_| {
+        Err(sign_in_again(
+            "a token refresh was interrupted and its outcome is unknown",
+        ))
+    })
 }
 
 fn sign_in_again(why: &str) -> String {

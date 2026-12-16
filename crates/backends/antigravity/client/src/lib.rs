@@ -7,6 +7,8 @@ mod project;
 pub mod sim;
 mod sse;
 mod subscription;
+#[cfg(all(test, not(target_family = "wasm")))]
+mod tests;
 mod wire;
 
 pub use body::ContentsBody;
@@ -35,3 +37,18 @@ pub use wire::{
     Content, FunctionCall, FunctionResponse, GenerateResponse, InlineData, Part, Reply, Usage,
     merge_parts,
 };
+
+#[cfg(not(target_family = "wasm"))]
+fn detach(work: impl Future<Output = ()> + Send + 'static) {
+    match nanocode_platform::Handle::try_current() {
+        Ok(runtime) => runtime.spawn(work),
+        Err(_) => drop(nanocode_platform::spawn_blocking(move || {
+            nanocode_platform::block_on(work)
+        })),
+    }
+}
+
+#[cfg(target_family = "wasm")]
+fn detach(work: impl Future<Output = ()> + 'static) {
+    nanocode_platform::spawn(work);
+}
