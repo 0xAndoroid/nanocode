@@ -6,6 +6,7 @@ pub(super) fn prepare<'a>(
     clients: ModelClients,
     notify: &'a mut (dyn FnMut(&str) -> Result<()> + Send),
     headless: bool,
+    injected: Option<injected_auth::InjectedAuth>,
 ) -> nanocode_sync::future::BoxFuture<'a, Result<Prepared>> {
     Box::pin(async move {
         let workspace = match &args.workspace {
@@ -141,7 +142,6 @@ pub(super) fn prepare<'a>(
         {
             gateway.check(&model)?;
         }
-        let process_env: Vec<(String, String)> = std::env::vars().collect();
         let has_custom_base_url = args
             .pi_base_url
             .as_deref()
@@ -158,16 +158,25 @@ pub(super) fn prepare<'a>(
                     .into(),
             );
         }
-        let resolved_auth = auth_mode::validate_and_resolve(
-            auth_mode,
-            &model,
-            route == host::Route::Native && gateway.is_none(),
-            args.account.as_deref(),
-            &args.google,
-            &home,
-            &process_env,
-        )?;
-        let (clients, google_override) = auth_mode::apply(resolved_auth, &home, clients)?;
+        let direct_native = route == host::Route::Native && gateway.is_none();
+        let (clients, google_override) = if let Some(injected) = injected {
+            if auth_mode != AuthModeArg::Plan {
+                return Err("injected_auth requires auth_mode plan".into());
+            }
+            auth_mode::validate_plan_route(&model, direct_native)?;
+            (injected.apply(clients, args.account.as_deref())?, None)
+        } else {
+            let resolved_auth = auth_mode::validate_and_resolve(
+                auth_mode,
+                &model,
+                direct_native,
+                args.account.as_deref(),
+                &args.google,
+                &home,
+                &std::env::vars().collect::<Vec<_>>(),
+            )?;
+            auth_mode::apply(resolved_auth, &home, clients)?
+        };
         let defaulted = requested_model.is_none()
             && requested_harness.is_none()
             && clients.codex_models().is_none();

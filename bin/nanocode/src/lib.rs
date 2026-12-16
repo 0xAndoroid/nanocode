@@ -20,6 +20,7 @@ mod focus;
 mod help;
 mod history;
 mod host;
+mod injected_auth;
 mod interactive;
 mod login;
 mod mcp_config;
@@ -43,6 +44,7 @@ mod split;
 mod stream;
 mod telemetry;
 mod tempo;
+mod token;
 mod vertex_claude;
 mod view;
 
@@ -122,7 +124,7 @@ fn explicit_home(cli: &Cli) -> Option<&Path> {
         })) => args.home.as_deref(),
         Some(Command::Login(args)) => args.home.as_deref(),
         Some(Command::Rpc(args)) => args.home.as_deref(),
-        Some(Command::Quota(args)) => args.home.as_deref(),
+        Some(Command::Quota(args) | Command::Token { args, .. }) => args.home.as_deref(),
         _ => None,
     }
     .or(cli.session.home.as_deref())
@@ -136,6 +138,9 @@ fn install_telemetry(
     cli: &Cli,
     home: &Path,
 ) -> Result<Option<nanocode_observability::ObservabilityGuard>> {
+    if matches!(cli.command, Some(Command::Token { .. })) {
+        return Ok(None);
+    }
     match telemetry(cli, home, true).install() {
         Err(nanocode_observability::ObservabilityError::LocalFile(path, error))
             if path.starts_with(home) =>
@@ -380,8 +385,10 @@ fn start<const EXEC: bool>(clients: ModelClients) -> ExitCode {
     let auth_mode = session_auth_mode(&cli);
     let requested = gateway.as_ref().is_some_and(|args| args.gateway.is_some());
     let clients = if auth_mode == AuthModeArg::Auto
-        && !matches!(cli.command, Some(Command::Rpc(_) | Command::Quota(_)))
-    {
+        && !matches!(
+            cli.command,
+            Some(Command::Rpc(_) | Command::Quota(_) | Command::Token { .. })
+        ) {
         match custom_endpoint::apply(clients, requested).and_then(opencode_go::apply) {
             Ok(clients) => clients,
             Err(error) => {
@@ -522,6 +529,15 @@ fn start<const EXEC: bool>(clients: ModelClients) -> ExitCode {
                 let args = rpc::inherit_root(args, cli.session)?;
                 return on_worker(rpc::rpc(args, clients)).await;
             }
+            Some(Command::Token { args, min_ttl_secs }) => {
+                token::run(
+                    args.harness,
+                    args.account.as_deref().or(cli.session.account.as_deref()),
+                    &home,
+                    min_ttl_secs,
+                )
+                .await
+            }
             Some(Command::Quota(args)) => {
                 quota::run(
                     args.harness,
@@ -623,7 +639,7 @@ async fn prepare(
     notify: &mut (dyn FnMut(&str) -> Result<()> + Send),
     headless: bool,
 ) -> Result<Prepared> {
-    prepare::prepare(args, clients, notify, headless).await
+    prepare::prepare(args, clients, notify, headless, None).await
 }
 
 fn working_state_policy(

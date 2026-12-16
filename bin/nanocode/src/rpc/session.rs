@@ -23,7 +23,7 @@ fn constrained<T: PartialEq>(
     Ok(process.or(requested))
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 pub struct SessionOpenParams {
     pub harness: String,
     pub model: String,
@@ -41,6 +41,8 @@ pub struct SessionOpenParams {
     pub base_url: Option<String>,
     #[serde(default)]
     pub auth_mode: Option<String>,
+    #[serde(default, deserialize_with = "injected_auth")]
+    pub injected_auth: Option<InjectedAuthState>,
     #[serde(default)]
     pub account: Option<String>,
     pub cwd: String,
@@ -60,6 +62,14 @@ pub struct SessionOpenParams {
     pub pass_env: Vec<String>,
     #[serde(default)]
     pub pre_tool_hook: Option<String>,
+}
+
+fn injected_auth<'de, D: serde::Deserializer<'de>>(
+    value: D,
+) -> std::result::Result<Option<InjectedAuthState>, D::Error> {
+    InjectedAuthState::deserialize(value)
+        .map(Some)
+        .map_err(|_| serde::de::Error::custom("invalid injected_auth"))
 }
 
 fn parse_auth_mode(value: &str) -> std::result::Result<AuthModeArg, String> {
