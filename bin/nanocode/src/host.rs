@@ -371,19 +371,35 @@ impl ModelClients {
 
     pub(crate) fn default_model(
         &self,
-        family: &nanocode::HarnessFamily,
+        family: Option<&nanocode::HarnessFamily>,
     ) -> std::result::Result<ModelSelection, String> {
-        Ok(
-            match self
-                .codex_models()
-                .filter(|_| *family == nanocode::HarnessFamily::Codex)
-                .transpose()?
-                .and_then(<[_]>::first)
-            {
-                Some(model) => ModelSelection::Codex(*model),
-                None => family.default_model(),
-            },
-        )
+        let models = self
+            .codex_models()
+            .filter(|_| family.is_none_or(|family| *family == nanocode::HarnessFamily::Codex))
+            .transpose()?;
+        Ok(match (&self.models, models) {
+            (Some(Served::Listed(url, _)), Some(models)) => {
+                let default = nanocode::HarnessFamily::Codex.default_model();
+                match models {
+                    [model] => ModelSelection::Codex(*model),
+                    _ if models
+                        .iter()
+                        .any(|model| model.as_str() == default.as_str()) =>
+                    {
+                        default
+                    }
+                    _ => {
+                        return Err(format!(
+                            "cannot choose a default model from {url}; use -m <model> or 'nanocode default model <model>'"
+                        ));
+                    }
+                }
+            }
+            (_, Some([model, ..])) => ModelSelection::Codex(*model),
+            _ => family
+                .unwrap_or(&nanocode::HarnessFamily::Claude)
+                .default_model(),
+        })
     }
 
     #[must_use]

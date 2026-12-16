@@ -100,19 +100,10 @@ pub(super) fn prepare<'a>(
             }
             (None, harness) => {
                 let requested = harness.map(family);
-                let model = match clients.codex_models().transpose()?.and_then(<[_]>::first) {
-                    Some(model)
-                        if requested
-                            .as_ref()
-                            .is_none_or(|family| *family == nanocode::HarnessFamily::Codex) =>
-                    {
-                        nanocode::ModelSelection::Codex(*model)
-                    }
-                    _ => requested
-                        .unwrap_or(nanocode::HarnessFamily::Claude)
-                        .default_model(),
-                };
-                (host::Route::Native, model)
+                (
+                    host::Route::Native,
+                    clients.default_model(requested.as_ref())?,
+                )
             }
         };
         if let Some(gateway) = &gateway

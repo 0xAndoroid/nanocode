@@ -3567,7 +3567,7 @@ impl App {
             Route::Tempo => (Route::Tempo, crate::host::on_harness(&self.model, family)),
             Route::Native | Route::Boundless | Route::OpenCodeGo => (
                 Route::Native,
-                self.host.config.clients.default_model(family)?,
+                self.host.config.clients.default_model(Some(family))?,
             ),
         })
     }

@@ -33,6 +33,20 @@ fn env(name: &str) -> Option<String> {
         .filter(|value| !value.is_empty())
 }
 
+pub(crate) fn may_list_models(clients: &ModelClients) -> bool {
+    env(MODELS_URL).is_some()
+        || (!clients.supplies_openai()
+            && (env(BASE_URL).is_some()
+                || nanocode_home::AgentHome::from_env().is_ok_and(|home| {
+                    !matches!(
+                        home.nanocode_home()
+                            .join(SAVED_OPENAI_BASE_URL)
+                            .try_exists(),
+                        Ok(false)
+                    )
+                })))
+}
+
 pub fn apply(clients: ModelClients, gateway: bool) -> Result<ModelClients, String> {
     let mut clients = anthropic(clients)?;
     let (endpoint, key) = openai(&clients, gateway)?;

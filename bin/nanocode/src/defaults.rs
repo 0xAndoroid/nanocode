@@ -109,9 +109,6 @@ pub async fn command(words: Vec<String>, clients: ModelClients, home: PathBuf) -
 }
 
 pub async fn run(words: &[String], clients: &ModelClients, home: &Path) -> Result<String> {
-    if let Some(tempo) = clients.tempo_models() {
-        tempo.load().await;
-    }
     clients.listed().await?;
     let current = load(home).await?;
     let mut report = String::new();
@@ -400,14 +397,11 @@ fn effective_model(
             Source::Harness,
             nanocode::pi::PiHarness::selection(nanocode::pi::DEFAULT_MODEL),
         ),
-        Some(harness) => (Source::Harness, clients.default_model(&family(harness))?),
-        None => (
-            Source::BuiltIn,
-            match clients.codex_models().transpose()?.and_then(<[_]>::first) {
-                Some(model) => ModelSelection::Codex(*model),
-                None => nanocode::HarnessFamily::Claude.default_model(),
-            },
+        Some(harness) => (
+            Source::Harness,
+            clients.default_model(Some(&family(harness)))?,
         ),
+        None => (Source::BuiltIn, clients.default_model(None)?),
     })
 }
 

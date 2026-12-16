@@ -232,7 +232,8 @@ fn fast_command(cli: &Cli, clients: &ModelClients) -> Option<ExitCode> {
     match &cli.command {
         Some(Command::Default { words })
             if words.is_empty()
-                && session_gateway(cli).is_none_or(|args| args.gateway.is_none()) =>
+                && session_gateway(cli).is_none_or(|args| args.gateway.is_none())
+                && !custom_endpoint::may_list_models(clients) =>
         {
             let home = match host::home_dir(cli.session.home.as_deref()) {
                 Ok(home) => home,
