@@ -21,7 +21,6 @@ pub enum ToolExposure {
 }
 
 impl ToolExposure {
-    #[cfg(not(target_family = "wasm"))]
     pub const fn is_direct(self) -> bool {
         matches!(self, Self::DirectAndCodeMode | Self::DirectOnly)
     }
@@ -65,6 +64,16 @@ pub trait DynamicToolProvider: Send + Sync {
         self.available_definitions()
             .iter()
             .any(|definition| definition.name() == name)
+    }
+
+    fn callable_definition(&self, name: &str) -> Option<ToolDefinition> {
+        self.available_definitions()
+            .into_iter()
+            .find(|definition| definition.name() == name)
+    }
+
+    fn can_call_direct(&self, name: &str) -> bool {
+        self.contains(name)
     }
 
     fn supports_parallel_tool_calls(&self, _name: &str) -> bool {

@@ -949,9 +949,8 @@ impl RunnerProvider {
     fn definition(&self, snapshot: &Snapshot, name: &str) -> Option<ToolDefinition> {
         self.providers
             .iter()
-            .filter(|provider| provider.contains(name))
-            .flat_map(|provider| provider.available_definitions())
-            .find(|definition| definition.name() == name)
+            .find(|provider| provider.contains(name))
+            .and_then(|provider| provider.callable_definition(name))
             .or_else(|| {
                 snapshot
                     .pool
@@ -1018,6 +1017,16 @@ impl crate::DynamicToolProvider for RunnerProvider {
                 .routes()
                 .iter()
                 .any(|route| route.tools.iter().any(|tool| tool.remote_name() == name))
+    }
+    fn can_call_direct(&self, name: &str) -> bool {
+        match self
+            .providers
+            .iter()
+            .find(|provider| provider.contains(name))
+        {
+            Some(provider) => provider.can_call_direct(name),
+            None => self.contains(name),
+        }
     }
     fn available_definitions(&self) -> Vec<ToolDefinition> {
         let snapshot = self.snapshot();

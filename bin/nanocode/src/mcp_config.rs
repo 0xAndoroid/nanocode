@@ -82,3 +82,85 @@ impl Server {
         }
     }
 }
+
+#[cfg(all(test, unix))]
+#[test]
+fn mcp_direct_dispatch_requires_deferred_access() {
+    use nanocode::tools::{
+        ToolContext, ToolInput, Tools,
+        attachment::RunnerPool,
+        mcp::{Mcp, McpToolExposure},
+        runtime::ToolRuntime,
+    };
+
+    const SERVER: &str = r#"
+import json, sys
+for line in sys.stdin:
+    request = json.loads(line)
+    if "id" not in request:
+        continue
+    result = {
+        "initialize": {
+            "protocolVersion": request.get("params", {}).get("protocolVersion"),
+            "capabilities": {"tools": {}},
+            "serverInfo": {"name": "fixture", "version": "1"},
+        },
+        "tools/list": {"tools": [{"name": "ping", "inputSchema": {"type": "object"}}]},
+        "tools/call": {"content": [{"type": "text", "text": "pong"}]},
+    }[request["method"]]
+    print(json.dumps({"jsonrpc": "2.0", "id": request["id"], "result": result}), flush=True)
+"#;
+    nanocode_executor::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            for (exposure, direct) in [
+                (McpToolExposure::CodeModeOnly, false),
+                (McpToolExposure::DeferredOnly, true),
+                (McpToolExposure::DeferredAndCodeMode, true),
+            ] {
+                let server = McpServer::stdio("python3")
+                    .args(["-c", SERVER])
+                    .tool_exposure(exposure);
+                let mcp = Mcp::builder()
+                    .on_demand()
+                    .server("fixture", server)
+                    .build()
+                    .unwrap();
+                assert_eq!(mcp.handle().reload("fixture").await.unwrap(), 1);
+                let tools = Tools::builder().add(mcp).build().unwrap();
+                for pool in [false, true] {
+                    let tools = if pool {
+                        tools.clone().with_runner_pool(RunnerPool::new())
+                    } else {
+                        tools.clone()
+                    };
+                    let runtime = ToolRuntime::new_with_tools(".", Vec::new(), &tools);
+                    let name = "mcp__fixture__ping";
+                    assert!(runtime.contains(name));
+                    let (_, nested) =
+                        nanocode::tools::__private::try_model_contract(&runtime, "session")
+                            .unwrap();
+                    assert_eq!(
+                        nested.iter().any(|(_, tool)| tool == name),
+                        exposure != McpToolExposure::DeferredOnly
+                    );
+                    let input = ToolInput::Function(
+                        serde_json::value::to_raw_value(&serde_json::json!({})).unwrap(),
+                    );
+                    let context = ToolContext::new("model", "session", "call", &[], usize::MAX);
+                    let output = runtime.execute_tool(name, input, context).await.unwrap();
+                    assert_eq!(
+                        output.success, direct,
+                        "{exposure:?}, pool={pool}: {:?}",
+                        output.output
+                    );
+                    if direct {
+                        assert!(matches!(output.output, nanocode::tools::contract::ToolOutputBody::Text(text) if text.contains("pong")));
+                    }
+                    assert_eq!(runtime.can_call_direct(name), direct);
+                }
+            }
+        });
+}

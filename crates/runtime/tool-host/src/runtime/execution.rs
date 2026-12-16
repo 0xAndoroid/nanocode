@@ -1,3 +1,4 @@
+use super::registry::Catalog;
 use super::*;
 use crate::embedded::{CodeModeHost, CodeModeHostError};
 use nanocode_code_mode::remote::{CodeModeExecutors, HandRoute, Placement};
@@ -254,6 +255,21 @@ impl ToolRuntime {
         }
     }
 
+    #[must_use]
+    pub fn can_call_direct(&self, name: &str) -> bool {
+        match &self.inner {
+            Runtime::Native(runtime) => {
+                let exposure = runtime.exposure.unwrap_or_default();
+                if name == code_mode::PYTHON_TOOL_NAME {
+                    exposure.is_available_in_code_mode()
+                } else {
+                    runtime.registry.can_call_direct(name, exposure)
+                }
+            }
+            Runtime::Host(runtime) => runtime.can_call_direct(name),
+        }
+    }
+
     pub fn execute_code<'call>(
         &'call self,
         source: &'call str,
@@ -450,6 +466,11 @@ impl ToolRuntime {
         Box::pin(async move {
             match &self.inner {
                 Runtime::Native(runtime) => {
+                    if !self.can_call_direct(name) {
+                        return Ok(ToolOutput::error(format!(
+                            "unsupported direct tool call: {name}"
+                        )));
+                    }
                     crate::effects::gated(
                         self.effect_gate.as_ref(),
                         name,
@@ -662,6 +683,12 @@ impl CodeModeObserver for IgnoreUpdates {
     fn update(&mut self, _update: crate::embedded::CodeModeUpdate<'_>) {}
 }
 
+#[derive(Default)]
+struct HandTools {
+    definitions: Vec<ToolDefinition>,
+    callbacks: Vec<Arc<dyn Tool>>,
+}
+
 impl NativeToolRuntime {
     pub fn new(workspace: impl Into<PathBuf>, builtin_tools: Vec<Arc<dyn Tool>>) -> Self {
         Self::new_inner(workspace.into(), builtin_tools, None)
@@ -789,7 +816,7 @@ impl NativeToolRuntime {
         }
         self.cell_yield = tools.cell_yield;
         self.output_budget = tools.output_budget();
-        registry.also_direct(&tools.direct_code_tools);
+        registry.apply_exposure_overrides(&tools.direct_code_tools);
         registry.hand_calls = tools
             .hand_calls
             .clone()
@@ -830,21 +857,56 @@ impl NativeToolRuntime {
         }
     }
 
-    fn callbacks(
-        &self,
-        host: Option<&Arc<dyn CodeModeHost>>,
-        session_id: &str,
-    ) -> Vec<Arc<dyn Tool>> {
-        let Some(host) = host else {
-            return Vec::new();
+    fn hand_tools(&self, hand: &HandRoute, session_id: &str) -> HandTools {
+        let Some(host) = &hand.host else {
+            return HandTools::default();
         };
-        let remote = host
-            .tool_definitions(session_id)
+        let definitions = match host.tool_definitions(session_id) {
+            Ok(tools) => tools,
+            Err(error) => {
+                nanocode_trace::warn!(%error, "hand tool discovery failed");
+                return HandTools::default();
+            }
+        };
+        let callbacks = if host.supports_local_tools(session_id) {
+            let names = definitions
+                .iter()
+                .map(|tool| tool.name().to_owned())
+                .collect();
+            self.registry.callback_tools(&names)
+        } else {
+            Vec::new()
+        };
+        HandTools {
+            definitions,
+            callbacks,
+        }
+    }
+
+    fn hand_catalog(&self, session_id: &str) -> Option<Arc<Catalog>> {
+        let Placement::Hand(hand) = self.placement(session_id) else {
+            return None;
+        };
+        if !self
+            .exposure
             .unwrap_or_default()
-            .iter()
-            .map(|definition| definition.name().to_owned())
-            .collect::<HashSet<_>>();
-        self.registry.callback_tools(&remote)
+            .is_available_in_code_mode()
+        {
+            return None;
+        }
+        let HandTools {
+            mut definitions,
+            callbacks,
+        } = self.hand_tools(&hand, session_id);
+        definitions.retain(|tool| {
+            !self
+                .registry
+                .policies
+                .iter()
+                .any(|policy| policy.hidden_host_tool(tool.name()))
+        });
+        definitions.extend(callbacks.iter().map(|tool| tool.definition()));
+        Some(self.registry.hand_catalog(definitions))
     }
 
     async fn execute_routed(
@@ -857,7 +919,7 @@ impl NativeToolRuntime {
             &self.executors,
             self.ready_placement(&context.session_id).await,
         ) {
-            let tools = self.callbacks(hand.host.as_ref(), &context.session_id);
+            let tools = self.hand_tools(&hand, &context.session_id).callbacks;
             return Ok(executors
                 .execute_on(hand, tools, source, context.as_context(), observer)
                 .await);
@@ -922,10 +984,19 @@ impl NativeToolRuntime {
     }
 
     #[must_use]
-    pub fn model_specs(&self, _session_id: &str) -> Vec<ToolDefinition> {
-        let catalog = self.registry.catalog();
+    pub fn model_specs(&self, session_id: &str) -> Vec<ToolDefinition> {
+        self.specs_for(self.hand_catalog(session_id).as_deref())
+    }
+
+    fn specs_for(&self, hand: Option<&Catalog>) -> Vec<ToolDefinition> {
+        let (catalog, provider_summaries) = match hand {
+            Some(catalog) => (catalog, Vec::new()),
+            None => (
+                self.registry.catalog().as_ref(),
+                self.registry.code_mode_tool_summaries(),
+            ),
+        };
         let nested = &catalog.ordered;
-        let provider_summaries = self.registry.code_mode_tool_summaries();
         let exposure = self.exposure.unwrap_or_default();
         let mut native = if exposure.is_available_in_code_mode() {
             vec![code_mode::python_spec_with(
@@ -970,15 +1041,12 @@ impl NativeToolRuntime {
             &self.registry.policies,
         );
         native.append(&mut direct);
-        if !self.is_code_only() {
-            native.extend(
-                self.registry
-                    .definitions()
-                    .iter()
-                    .filter(|definition| matches!(definition, ToolDefinition::ToolSearch { .. }))
-                    .cloned(),
-            );
-        }
+        native.extend(
+            self.registry
+                .direct_definitions()
+                .filter(|definition| matches!(definition, ToolDefinition::ToolSearch { .. }))
+                .cloned(),
+        );
         native
     }
 
@@ -986,9 +1054,10 @@ impl NativeToolRuntime {
         &self,
         session_id: &str,
     ) -> (Vec<ToolDefinition>, Vec<(String, String)>) {
+        let hand = self.hand_catalog(session_id);
         (
-            self.model_specs(session_id),
-            self.registry.code_mode_tool_names(),
+            self.specs_for(hand.as_deref()),
+            self.registry.code_mode_tool_names(hand.as_deref()),
         )
     }
 

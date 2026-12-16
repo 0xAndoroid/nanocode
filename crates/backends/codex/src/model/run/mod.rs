@@ -306,7 +306,7 @@ impl ModelCheckpoint {
     pub(crate) fn resume_history(
         workspace: String,
         provider_session_id: Arc<str>,
-        request_prefix: Arc<[ResponseItem]>,
+        mut request_prefix: Arc<[ResponseItem]>,
         prompt_cache_key: Arc<str>,
         canonical_context: ResponseItem,
         loaded: ResponseHistory,
@@ -324,6 +324,7 @@ impl ModelCheckpoint {
             continuation,
             continuation_policy,
         )?;
+        conversation.restore_tool_prefix(Arc::make_mut(&mut request_prefix));
         conversation
             .managed
             .restore_client_authored(client_authored);
