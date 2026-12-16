@@ -27,4 +27,4 @@ pub use layouts::{
 };
 pub use stamps::{Landed, Stamps, tagged_row};
 pub use wake::{ArmedWake, Trigger, Unfit, Wake};
-pub use wake_index::{Statements, WakeRider, WakeSummary};
+pub use wake_index::{Statements, WakeIndex, WakeRider, WakeSummary};

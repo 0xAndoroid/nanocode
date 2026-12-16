@@ -12,6 +12,8 @@ mod gate_children;
 pub mod gate_log;
 mod gate_wakes;
 mod gate_holds;
+#[cfg(not(nanocode_gates_only))]
+mod handoff;
 mod log_common;
 mod record_formats;
 #[cfg(feature = "full")]
@@ -29,6 +31,10 @@ pub use gate_children::gate_children;
 pub use gate_log::{GateLog, GateTurns, SyncTurnFacts, TurnFacts, sim as gate_log_sim};
 pub use gate_wakes::GateWakes;
 pub use gate_holds::GateHolds;
+#[cfg(not(nanocode_gates_only))]
+pub use handoff::{
+    Base, Missing, ResumeError, Settled, Unresumable, base_checkpoint, settle_pending,
+};
 pub use log_common::{Fire, Heard, WakeError};
 pub use record_formats::{RECORD_FORMATS, RecordFormat};
 #[cfg(feature = "full")]
