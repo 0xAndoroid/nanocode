@@ -199,6 +199,13 @@ mod native {
                 input.timeout.or(cap.map(|_| 0.0)),
             );
             cmd.arg("--max-output").arg(usize::MAX.to_string());
+            if let Some(gate) = &context.cell_gate
+                && let Err(error) = gate.gate().await
+            {
+                return failed(format!(
+                    "Python did not run: could not record the call: {error}"
+                ));
+            }
             let mut child = match cmd.spawn() {
                 Ok(child) => child,
                 Err(error) => {

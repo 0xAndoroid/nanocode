@@ -407,6 +407,12 @@ impl FactsExecution {
                 })
                 .to_string(),
             ),
+            Some(RoundStep::Undispatched)
+                if call.namespace.is_none()
+                    && call.name == nanocode_tool_host::code_mode::PYTHON_TOOL_NAME =>
+            {
+                ExecutionStepAdmission::Interrupted
+            }
             Some(RoundStep::Intended)
                 if self.facts.reconciles()
                     && !(call.namespace.is_none()

@@ -125,6 +125,7 @@ struct OpenSession {
     model: nanocode::ModelSelection,
     thinking: nanocode::Thinking,
     tier: nanocode::ServiceTier,
+    auto_compact_token_limit: Option<u64>,
     route: Route,
     active_turn: Option<ActiveTurn>,
 }
@@ -480,7 +481,33 @@ async fn run_loop(
                         continue;
                     }
                 };
-                match handle_turn_start(open, &request.id, params, outbound.clone()).await {
+                let thinking = match validate_turn(open, &params) {
+                    Ok(thinking) => thinking,
+                    Err(error) => {
+                        outbound.err(&request.id, error.to_string());
+                        continue;
+                    }
+                };
+                let durable_id = params
+                    .input_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .unwrap_or(&request.id);
+                if let Err(error) = prepare_turn(open, durable_id, thinking).await {
+                    outbound.err(&request.id, error.to_string());
+                    break;
+                }
+                let prompt = PromptRequest::new(params.prompt).request_id(durable_id);
+                match handle_turn_start(
+                    open,
+                    &request.id,
+                    prompt,
+                    params.instructions,
+                    outbound.clone(),
+                )
+                .await
+                {
                     Ok(active) => {
                         first_turn_id.get_or_insert_with(|| active.turn_id.clone());
                         let result = json!({ "accepted": true, "turn_id": active.turn_id });
@@ -808,17 +835,16 @@ async fn handle_session_open(
         model: prepared.model,
         thinking: prepared.thinking,
         tier: prepared.tier,
+        auto_compact_token_limit: params.auto_compact_token_limit,
         route: prepared.route,
         active_turn: None,
     })
 }
 
-async fn handle_turn_start(
-    open: &mut OpenSession,
-    turn_req_id: &str,
-    params: TurnStartParams,
-    outbound: Outbound,
-) -> Result<ActiveTurn> {
+fn validate_turn(
+    open: &OpenSession,
+    params: &TurnStartParams,
+) -> Result<Option<nanocode::Thinking>> {
     if params.prompt.trim().is_empty() {
         return Err("turn.start requires a non-empty prompt".into());
     }
@@ -832,32 +858,47 @@ async fn handle_turn_start(
             .capabilities(nanocode::ModelTransport::Native)
             .check_thinking(thinking)?;
     }
-    let durable_req_id = params
-        .input_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .unwrap_or(turn_req_id);
-    open.host
+    Ok(thinking)
+}
+
+async fn prepare_turn(
+    open: &mut OpenSession,
+    durable_id: &str,
+    thinking: Option<nanocode::Thinking>,
+) -> Result<()> {
+    let reopened = open
+        .host
         .runtime
-        .prepare_serial_turn(&open.agent, durable_req_id)
+        .prepare_serial_turn_with_status(&open.agent, durable_id)
         .await?;
-    if let Some(thinking) = thinking {
+    if reopened {
+        app::apply_tier(&open.agent, &open.model, open.tier).await?;
+        if let Some(limit) = open.auto_compact_token_limit {
+            open.agent.set_auto_compact_token_limit(Some(limit)).await?;
+        }
+    }
+    if let Some(thinking) = thinking.or(reopened.then_some(open.thinking)) {
         open.agent.set_thinking(thinking).await?;
         open.thinking = thinking;
     }
-    if let Some(instructions) = params
-        .instructions
+    Ok(())
+}
+
+async fn handle_turn_start(
+    open: &mut OpenSession,
+    turn_req_id: &str,
+    prompt: PromptRequest,
+    instructions: Option<String>,
+    outbound: Outbound,
+) -> Result<ActiveTurn> {
+    if let Some(instructions) = instructions
         .as_deref()
         .map(str::trim)
         .filter(|value| !value.is_empty())
     {
         open.agent.append_developer_message(instructions).await?;
     }
-    let mut turn = open
-        .agent
-        .prompt(PromptRequest::new(params.prompt).request_id(durable_req_id))
-        .await?;
+    let mut turn = open.agent.prompt(prompt).await?;
     if let Err(error) = open.agent.acknowledge().await {
         let _ = turn.control().cancel().await;
         let _ = turn.result().await;
