@@ -885,6 +885,23 @@ fn check_folded_prefix(
     Ok(())
 }
 
+fn until_local_midnight() -> Duration {
+    let start =
+        nanocode_platform::UNIX_EPOCH + Duration::from_secs(crate::host::SIMULATED_START_UNIX_SECS);
+    let first_day = nanocode_platform::utc_date(start);
+    let mut before = 0;
+    let mut after = 2 * 24 * 60 * 60;
+    while before + 1 < after {
+        let mid = u64::midpoint(before, after);
+        if nanocode_platform::local_date(start + Duration::from_secs(mid)) <= first_day {
+            before = mid;
+        } else {
+            after = mid;
+        }
+    }
+    Duration::from_secs(after)
+}
+
 // 4. claude_folded_date_strict_ttl_match (FoldedDateStrictTtlMatch)
 fn check_folded_date_strict_ttl(
     seed: u64,
@@ -893,9 +910,8 @@ fn check_folded_date_strict_ttl(
 ) -> Result<(), String> {
     let mut rng = Rng::derive(seed, "claude_folded_date_strict_ttl");
     let clock = Clock::new();
-    // SIMULATED_START_UNIX_SECS is 00:00:00 UTC on Day 1.
-    // Advance to 23:55:xx UTC on Day 1, then +10m to 00:05:xx UTC on Day 2 (inside 1h TTL).
-    clock.skip(Duration::from_secs(23 * 3600 + 55 * 60 + rng.below(30)));
+    let before_midnight = Duration::from_secs(5 * 60 - rng.below(30));
+    clock.skip(until_local_midnight() - before_midnight);
     let rollover_step = Duration::from_secs(10 * 60 + rng.below(30));
     let session_id = format!("sim-folded-date-{seed}");
 
@@ -2869,9 +2885,9 @@ pub fn run(
     digest: &mut u64,
 ) -> Result<(), String> {
     check_folded_cache_ttl(seed, stats, digest)?;
+    check_folded_date_strict_ttl(seed, stats, digest)?;
     check_folded_requested_at(seed, stats, digest)?;
     check_folded_prefix(seed, stats, digest)?;
-    check_folded_date_strict_ttl(seed, stats, digest)?;
     check_build_mismatch_prefix(seed, stats, digest)?;
     check_dynamic_tools_template(seed, stats, digest)?;
     check_code_only_rebind(seed, stats, digest)?;
