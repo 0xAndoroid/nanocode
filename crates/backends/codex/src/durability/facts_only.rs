@@ -531,7 +531,7 @@ impl ExecutionPolicy for FactsExecution {
                     ))
                 })?,
                 tool_output_tokens: crate::model::run::spawned_tool_output_tokens(settings.model),
-                settings: None,
+                settings: nanocode_agent_core::pinned_settings(&nanocode_home::session_settings()),
             };
             let fact = crate::model::run::facts::decided_by(true, &self.state_id, decision)?;
             self.facts.commit(fact).await.map(drop)

@@ -917,6 +917,8 @@ default_table='
 1 canary_prompt_pin_codex_settings_change_keeps_pin canary:8 --scenario prompt_pin --mutation codex_settings_change_keeps_pin
 1 canary_prompt_pin_gemini_settings_change_keeps_pin canary:8 --scenario prompt_pin --mutation gemini_settings_change_keeps_pin
 1 canary_prompt_pin_pi_settings_change_keeps_pin canary:8 --scenario prompt_pin --mutation pi_settings_change_keeps_pin
+1 canary_prompt_pin_fingerprint_map_order canary:8 --scenario prompt_pin --mutation fingerprint_map_order
+1 canary_prompt_pin_repin_without_settings canary:8 --scenario prompt_pin --mutation repin_without_settings
 1 pi_unlisted_tools pass --scenario pi_unlisted_tools
 1 canary_pi_unlisted_tools_unlisted_dropped canary:8 --scenario pi_unlisted_tools --mutation unlisted_dropped
 1 canary_pi_unlisted_tools_unlisted_unread canary:8 --scenario pi_unlisted_tools --mutation unlisted_unread
