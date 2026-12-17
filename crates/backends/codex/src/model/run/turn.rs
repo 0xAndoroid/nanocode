@@ -1297,8 +1297,13 @@ impl ModelRun {
                     )?;
                     continue;
                 }
+                let persistence_nudge =
+                    nanocode_home::session_settings().persistence_nudge != Some(false);
+                if message.is_none() && !persistence_nudge {
+                    return Ok(String::new());
+                }
                 if self.config.headless_tuning()
-                    && nanocode_home::session_settings().persistence_nudge != Some(false)
+                    && persistence_nudge
                     && !incomplete_nudged
                     && message
                         .as_deref()
