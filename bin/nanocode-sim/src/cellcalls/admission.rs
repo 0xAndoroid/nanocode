@@ -1,0 +1,220 @@
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    task::{Context, Poll, Waker},
+};
+
+use nanocode_code_mode::{
+    CodeModeToolset, ToolContext, ToolOutput, ToolOutputBody,
+    code_mode::{CellJournals, CodeModeRuntime, JournaledCall, JournaledCallState},
+    contract::{CellGate, ToolCallFuture},
+    embedded::{CodeModeExecution, HostFuture},
+};
+use nanocode_home::{PythonLease, PythonWorker, SessionScope};
+use nanocode_sync::{FutureExt as _, Signal};
+use serde_json::{Value, json};
+
+use super::{Counted, cell_context, held_journal};
+
+#[derive(Default)]
+struct Admission {
+    attempts: AtomicU64,
+    refuse: Signal,
+}
+
+impl CellGate for Admission {
+    fn needs_row(&self, _tool: &str) -> bool {
+        true
+    }
+
+    fn gated(&self) -> bool {
+        false
+    }
+
+    fn gate(&self) -> ToolCallFuture<'_, Result<(), String>> {
+        Box::pin(async {
+            self.attempts.fetch_add(1, Ordering::SeqCst);
+            self.refuse.wait().await;
+            Err("simulated gate refusal".to_owned())
+        })
+    }
+}
+
+#[derive(Default)]
+struct Probe(AtomicU64);
+
+impl CodeModeToolset for Probe {
+    fn nested_tool_metadata(&self) -> Vec<Value> {
+        vec![json!({"kind": "function", "name": "probe", "tool_name": "probe"})]
+    }
+
+    fn execute_nested<'a>(
+        &'a self,
+        _name: &'a str,
+        _input: Value,
+        _context: ToolContext<'a>,
+    ) -> HostFuture<'a, ToolOutput> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async { ToolOutput::error("unexpected dispatch") })
+    }
+}
+
+fn refused(execution: &CodeModeExecution, expected: &str) -> Result<(), String> {
+    if execution.success
+        || execution.cell.is_some()
+        || !execution.nested_calls.is_empty()
+        || !execution.notifications.is_empty()
+        || execution.truncated
+        || !matches!(&execution.output, ToolOutputBody::Text(text) if text == expected)
+    {
+        return Err(format!(
+            "admission: expected {expected:?}, got {execution:?}"
+        ));
+    }
+    Ok(())
+}
+
+fn terminate(session: &str, tools: &Arc<Probe>) -> Result<(), String> {
+    let runtime = CodeModeRuntime::default();
+    let gate = Arc::new(Admission::default());
+    let context = cell_context(session, "python").with_cell_gate(Some(gate.clone()));
+    let mut observer = Counted(0);
+    let mut cx = Context::from_waker(Waker::noop());
+    {
+        let mut run = std::pin::pin!(runtime.execute_with_updates(
+            r#"{"code":"tools.probe()"}"#,
+            tools.clone(),
+            context,
+            &mut observer,
+        ));
+        if let Poll::Ready(execution) = run.as_mut().poll(&mut cx) {
+            return Err(format!(
+                "admission: Python did not wait for its gate: {execution:?}"
+            ));
+        }
+        let control = runtime.control();
+        if gate.attempts.load(Ordering::SeqCst) != 1 || control.quiet() {
+            return Err("admission: no active Python call at the gate".to_owned());
+        }
+        let mut stop = std::pin::pin!(control.terminate_turn(runtime.current_turn(), None));
+        if stop.as_mut().poll(&mut cx).is_pending() {
+            return Err("admission: termination blocked behind the gate".to_owned());
+        }
+        gate.refuse.fire();
+        let Poll::Ready(execution) = run.as_mut().poll(&mut cx) else {
+            return Err("admission: Python did not settle after gate refusal".to_owned());
+        };
+        refused(
+            &execution,
+            "Python did not run: could not record the call: simulated gate refusal",
+        )?;
+    }
+    if gate.attempts.load(Ordering::SeqCst) != 1 || observer.0 != 0 || !runtime.quiet() {
+        return Err(
+            "admission: a refused call retried, emitted updates or stayed active".to_owned(),
+        );
+    }
+    Ok(())
+}
+
+fn legacy(session: &str, tools: &Arc<Probe>) -> Result<(), String> {
+    let journals = CellJournals::new();
+    let mut runtime = CodeModeRuntime::default();
+    runtime.set_journals(journals.clone());
+    let mut observer = Counted(0);
+    let context = cell_context(session, "record");
+    let execution = runtime
+        .execute_with_updates("tools.probe()", tools.clone(), context, &mut observer)
+        .now_or_never()
+        .ok_or_else(|| "legacy: recording did not refuse immediately".to_owned())?;
+    refused(&execution, "Python cannot record JavaScript cell journals")?;
+    runtime.set_legacy_cell_recovery(journals.clone());
+    let context = cell_context(session, "wait");
+    let waited = runtime
+        .wait_with_updates(r#"{"cell_id":"1"}"#, context.as_context(), &mut observer)
+        .now_or_never()
+        .ok_or_else(|| "legacy: wait did not refuse immediately".to_owned())?;
+    refused(
+        &waited,
+        "Use the stateful `python` tool directly; JavaScript cell waits are unsupported.",
+    )?;
+    let journal = interrupted(session, tools);
+    let recover = || cell_context(session, &journal.origin_call_id);
+    let empty = runtime
+        .recover_with_updates(tools.clone(), recover(), &mut observer)
+        .now_or_never()
+        .ok_or_else(|| "legacy: empty recovery stalled".to_owned())?;
+    if empty.is_some() {
+        return Err(format!("legacy: empty recovery produced {empty:?}"));
+    }
+    let restore = journals.expect_restore(session);
+    {
+        let mut recovery =
+            std::pin::pin!(runtime.recover_with_updates(tools.clone(), recover(), &mut observer));
+        let mut cx = Context::from_waker(Waker::noop());
+        if recovery.as_mut().poll(&mut cx).is_ready() || restore.waiting() != 1 {
+            return Err("legacy: recovery did not await the pending restore".to_owned());
+        }
+        restore.restore(vec![journal], None, Default::default());
+        let Poll::Ready(Some(execution)) = recovery.as_mut().poll(&mut cx) else {
+            return Err("legacy: restored call produced no outcome".to_owned());
+        };
+        refused(
+            &execution,
+            "Interrupted JavaScript cells cannot resume in Python. Prior effects are unknown and were not replayed.",
+        )?;
+    }
+    if journals.state(session).running_calls != 1 || observer.0 != 0 || !runtime.quiet() {
+        return Err(
+            "legacy: recovery altered the running call, emitted updates or stayed active"
+                .to_owned(),
+        );
+    }
+    Ok(())
+}
+
+fn interrupted(session: &str, tools: &Probe) -> nanocode_code_mode::code_mode::CellJournal {
+    let mut journal = held_journal(tools.nested_tool_metadata().into(), 1, session);
+    journal.finished = false;
+    journal.script = "await tools.probe({})".to_owned();
+    journal.calls.push(JournaledCall {
+        id: 1,
+        call_id: format!("{}/code-1", journal.origin_call_id),
+        name: "probe".to_owned(),
+        input: json!({}),
+        host: false,
+        state: JournaledCallState::Running,
+    });
+    journal
+}
+
+pub(super) fn check(seed: u64) -> Result<(), String> {
+    let lease = nanocode_platform::TemporaryFile::new()
+        .map_err(|error| format!("admission: lease: {error}"))?;
+    let scope = Arc::new(SessionScope {
+        settings: Arc::default(),
+        nanocode_home: std::env::temp_dir(),
+        environment: Vec::new(),
+        pass_env: Vec::new(),
+        pyrepl_bin: Some(PythonWorker {
+            executable: std::env::current_exe()
+                .map_err(|error| format!("admission: executable: {error}"))?,
+            lease: PythonLease::Inherited(lease.path().to_owned()),
+        }),
+        pre_tool_hook: Some(Arc::new(|_, _| {
+            Err("no commands in the simulator".to_owned())
+        })),
+    });
+    let session = format!("cell-admission-{seed}");
+    let tools = Arc::new(Probe::default());
+    scope.enter(|| {
+        terminate(&session, &tools)?;
+        legacy(&session, &tools)
+    })?;
+    if tools.0.load(Ordering::SeqCst) != 0 {
+        return Err("admission: a refused or interrupted call dispatched a tool".to_owned());
+    }
+    Ok(())
+}
