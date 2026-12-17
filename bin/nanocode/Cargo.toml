@@ -30,6 +30,14 @@ path = "src/exec_main.rs"
 test = false
 bench = false
 
+[[example]]
+name = "embedded-scenario"
+path = "../nanocode-sim/embedded/session.rs"
+
+[[example]]
+name = "renewal-scenario"
+path = "../nanocode-sim/embedded/renewal.rs"
+
 [[test]]
 name = "rpc_python"
 

@@ -360,8 +360,15 @@ if args.sim:
 if args.release:
     print("Building nanocode-cli --release", flush=True)
     subprocess.run(["cargo", "build", "-q", "--message-format=short", "--locked", "-j", jobs,
-                    "--release", "-p", "nanocode-cli"], check=True)
+                    "--release", "-p", "nanocode-cli", "--bins", "--example", "embedded-scenario",
+                    "--example", "renewal-scenario"], check=True)
     target = Path(os.environ.get("CARGO_TARGET_DIR", "target"))
+    subprocess.run(["python3", "-B", "bin/nanocode-sim/embedded/sessions.py",
+                    str(target / "release" / "nanocode"),
+                    str(target / "release" / "examples" / "embedded-scenario")], check=True)
+    subprocess.run(["python3", "-B", "bin/nanocode-sim/embedded/renewal.py",
+                    str(target / "release" / "nanocode"),
+                    str(target / "release" / "examples" / "renewal-scenario")], check=True)
     for suite in ("rpc_sessions", "rpc_injected_auth"):
         subprocess.run(["python3", "-B", f"bin/nanocode/tests/{suite}.py",
                         str(target / "release" / "nanocode")], check=True)
