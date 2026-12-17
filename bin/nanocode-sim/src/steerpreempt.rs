@@ -6,7 +6,10 @@ use std::{
     time::Duration,
 };
 
-use nanocode::{Nanocode, PromptRequest, Thinking, Tools, backend::Prompt};
+use nanocode::{
+    Agent, Nanocode, PromptRequest, Thinking, Tools,
+    backend::{BuilderBackend as _, Prompt},
+};
 use nanocode_sync::Atom;
 use serde_json::{Value, json};
 
@@ -19,7 +22,7 @@ use crate::{
 
 const SESSION: &str = "0190f5a2-7c1e-7000-8000-0000005ee7c0";
 const TOOL: &str = "hold";
-const EXEC: &str = "exec";
+const EXEC: &str = "python";
 const BASE_URL: &str = "http://model.sim/v1";
 const REQUEST: &str = "turn-preempt";
 const STEER_ID: &str = "steer-preempt";
@@ -91,14 +94,13 @@ impl nanocode::http::Layer for CodexWire {
             let id = format!("resp_preempt{number}");
             let item = if number == 1 {
                 json!({
-                    "type": "custom_tool_call",
-                    "id": format!("ctc_preempt{number}"),
+                    "type": "function_call",
+                    "id": format!("fc_preempt{number}"),
                     "call_id": CALL_ID,
                     "name": EXEC,
-                    "input": format!(
-                        "// @exec: {{\"yield_time_ms\": {}}}\nconst held = await tools.{TOOL}({{}});\ntext(JSON.stringify(held));",
-                        YIELD_AFTER.as_millis()
-                    ),
+                    "arguments": json!({
+                        "code": format!("held = tools.{TOOL}()\nprint(json.dumps(held))")
+                    }).to_string(),
                 })
             } else {
                 json!({
@@ -135,7 +137,7 @@ impl nanocode::http::Layer for CodexWire {
     }
 }
 
-fn runtime(wire: &Arc<Wire>, kv: SimSql) -> Result<Nanocode, String> {
+async fn open_agent(wire: &Arc<Wire>, kv: Option<SimSql>) -> Result<Agent, String> {
     let tools = Tools::builder()
         .without_defaults()
         .tool(nanocode::FunctionTool::new(
@@ -145,7 +147,8 @@ fn runtime(wire: &Arc<Wire>, kv: SimSql) -> Result<Nanocode, String> {
             Arc::new(Hold(Arc::clone(wire))),
         ))
         .build()
-        .map_err(|error| format!("tools: {error}"))?;
+        .map_err(|error| format!("tools: {error}"))?
+        .code_mode_host(crate::simpython::SimPythonHost::code_only());
     let openai = nanocode::OpenAi::builder(nanocode::codex::OpenAiAuth::api_key("sk-sim"))
         .api_base_url(BASE_URL)
         .transport(nanocode::codex::transport::ResponsesTransport::Https)
@@ -153,30 +156,47 @@ fn runtime(wire: &Arc<Wire>, kv: SimSql) -> Result<Nanocode, String> {
         .model(nanocode::codex::Model::Luna)
         .build()
         .map_err(|error| format!("openai client: {error}"))?;
-    let store = nanocode::session_store(kv.store())
-        .map_err(|error| format!("session store: {error}"))?;
-    Nanocode::builder()
-        .tools(tools)
-        .runner_management(false)
-        .thinking(Thinking::Low)
-        .workspace(std::env::temp_dir())
-        .durability(store)
-        .openai(nanocode::CodexHarness::new(openai).direct_tools_for(|_| false))
-        .build()
-        .map_err(|error| format!("runtime build: {error}"))
+    match kv {
+        Some(kv) => {
+            let store = nanocode::session_store(kv.store())
+                .map_err(|error| format!("session store: {error}"))?;
+            let runtime = Nanocode::builder()
+                .tools(tools)
+                .runner_management(false)
+                .thinking(Thinking::Low)
+                .workspace(std::env::temp_dir())
+                .durability(store)
+                .openai(nanocode::CodexHarness::new(openai).direct_tools_for(|_| false))
+                .build()
+                .map_err(|error| format!("runtime build: {error}"))?;
+            let (agent, events) = runtime
+                .spawn()
+                .session_id(SESSION)
+                .backend::<nanocode::Codex>()
+                .model(nanocode::codex::Model::Luna)
+                .build()
+                .await
+                .map_err(|error| format!("open: {error}"))?;
+            drop(events);
+            Ok(agent)
+        }
+        None => {
+            let (agent, events) = openai
+                .into_builder()
+                .tools(tools)
+                .thinking(Thinking::Low)
+                .workspace(std::env::temp_dir())
+                .model(nanocode::codex::Model::Luna)
+                .build()
+                .map_err(|error| format!("open: {error}"))?;
+            drop(events);
+            Ok(agent)
+        }
+    }
 }
 
-async fn turn(wire: &Arc<Wire>, kv: SimSql, delay: Duration) -> Result<(), String> {
-    let runtime = runtime(wire, kv)?;
-    let (agent, events) = runtime
-        .spawn()
-        .session_id(SESSION)
-        .backend::<nanocode::Codex>()
-        .model(nanocode::codex::Model::Luna)
-        .build()
-        .await
-        .map_err(|error| format!("open: {error}"))?;
-    drop(events);
+async fn turn(wire: &Arc<Wire>, kv: Option<SimSql>, delay: Duration) -> Result<(), String> {
+    let agent = open_agent(wire, kv).await?;
     let turn = agent
         .prompt(PromptRequest::new("PREEMPTTURN check both ledgers").request_id(REQUEST))
         .await
@@ -248,8 +268,8 @@ fn judged(wire: &Wire) -> Vec<String> {
     wrong
 }
 
-fn case(seed: u64, clock: &Arc<Clock>, arrival: Arrival) -> Result<u64, String> {
-    let mut rng = Rng::derive(seed, &format!("steer_preempt {arrival:?}"));
+fn case(seed: u64, clock: &Arc<Clock>, arrival: Arrival, durable: bool) -> Result<u64, String> {
+    let mut rng = Rng::derive(seed, &format!("steer_preempt {arrival:?} {durable}"));
     let yield_ms = u64::try_from(YIELD_AFTER.as_millis()).unwrap_or(u64::MAX);
     let hold = match arrival {
         Arrival::Sampling => Duration::from_millis(rng.range(1, yield_ms)),
@@ -266,9 +286,9 @@ fn case(seed: u64, clock: &Arc<Clock>, arrival: Arrival) -> Result<u64, String> 
         entered: Atom::new(None),
         bodies: Atom::new(Vec::new()),
     });
-    let kv = SimSql::open(seed, clock);
+    let kv = durable.then(|| SimSql::open(seed, clock));
     let label = format!(
-        "steer_preempt {arrival:?} hold={}ms delay={}ms",
+        "steer_preempt {arrival:?} durable={durable} hold={}ms delay={}ms",
         hold.as_millis(),
         delay.as_millis()
     );
@@ -287,8 +307,12 @@ fn case(seed: u64, clock: &Arc<Clock>, arrival: Arrival) -> Result<u64, String> 
 
 pub fn check(seed: u64, clock: &Arc<Clock>) -> Result<u64, String> {
     let mut calls = 0;
-    for arrival in [Arrival::Sampling, Arrival::Tools] {
-        calls += case(seed, clock, arrival)?;
+    for (arrival, durable) in [
+        (Arrival::Sampling, true),
+        (Arrival::Sampling, false),
+        (Arrival::Tools, true),
+    ] {
+        calls += case(seed, clock, arrival, durable)?;
     }
     Ok(calls)
 }
