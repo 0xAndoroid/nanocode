@@ -24,15 +24,23 @@ pub fn host_tools(
     app_data: PathBuf,
     files: Arc<dyn FileHost>,
     shell: Arc<dyn ShellExecutor>,
+    context: Arc<nanocode_home::SessionContext>,
 ) -> Result<Tools, ToolsBuildError> {
-    let engine = Engine::new(shell, files, workspace, app_data, None);
-    let settings = nanocode_home::session_settings();
+    let engine = Engine::new(
+        shell,
+        files,
+        workspace,
+        app_data,
+        None,
+        Arc::clone(&context),
+    );
+    let settings = &context.settings;
     let search = settings
         .web_search_command
         .as_ref()
         .filter(|command| !command.is_empty())
         .map(|_| "search_web");
-    build(&engine, HOST_TOOLS.into_iter().chain(search))
+    build(&engine, settings, HOST_TOOLS.into_iter().chain(search))
 }
 
 pub(crate) fn default_tools(
@@ -41,16 +49,22 @@ pub(crate) fn default_tools(
     shell: Arc<dyn ShellExecutor>,
     hand_search: Option<bool>,
     web: Arc<dyn WebSearch>,
+    context: Arc<nanocode_home::SessionContext>,
 ) -> Result<Tools, ToolsBuildError> {
-    let engine = Engine::new(shell, Arc::new(LocalFiles), workspace, app_data, Some(web));
-    let search = hand_search.unwrap_or_else(|| {
-        nanocode_home::session_settings()
-            .web_search_command
-            .as_deref()
-            != Some(&[])
-    });
+    let search =
+        hand_search.unwrap_or_else(|| context.settings.web_search_command.as_deref() != Some(&[]));
+    let settings = &context.settings;
+    let engine = Engine::new(
+        shell,
+        Arc::new(LocalFiles),
+        workspace,
+        app_data,
+        Some(web),
+        Arc::clone(&context),
+    );
     build(
         &engine,
+        settings,
         NAMES
             .into_iter()
             .filter(|name| search || *name != "search_web"),
@@ -59,10 +73,10 @@ pub(crate) fn default_tools(
 
 fn build(
     engine: &Engine,
+    settings: &nanocode_home::SessionSettings,
     names: impl IntoIterator<Item = &'static str>,
 ) -> Result<Tools, ToolsBuildError> {
     let mut builder = Tools::builder().without_defaults();
-    let settings = nanocode_home::session_settings();
     for name in names {
         if matches!(name, "manage_task" | "schedule")
             && settings.disable_background_tasks_tool == Some(true)

@@ -170,11 +170,12 @@ impl<E: SandboxBashExecutor> BashExecutor for E {
 
 pub struct ClaudeBash<E: BashExecutor> {
     executor: E,
+    context: std::sync::Arc<nanocode_home::SessionContext>,
 }
 
 impl<E: BashExecutor> ClaudeBash<E> {
-    pub const fn new(executor: E) -> Self {
-        Self { executor }
+    pub const fn new(executor: E, context: std::sync::Arc<nanocode_home::SessionContext>) -> Self {
+        Self { executor, context }
     }
 
     #[must_use]
@@ -281,7 +282,7 @@ impl<E: BashExecutor> ClaudeBash<E> {
         } else {
             (DEFAULT_TIMEOUT_MS, MAX_TIMEOUT_MS)
         };
-        let limit = nanocode_home::bash_timeout_ms().map(|ms| ms.min(maximum));
+        let limit = self.context.bash_timeout_ms().map(|ms| ms.min(maximum));
         let maximum = limit.unwrap_or(maximum);
         let requested = fields
             .get("timeout")
@@ -353,10 +354,7 @@ impl<E: BashExecutor> ClaudeBash<E> {
         };
         let kept = kept.as_ref().map(|(file, bytes)| (file.as_str(), *bytes));
         let (stdout, stderr, truncated) = match kept.filter(|_| !nested) {
-            None if nanocode_home::session_settings()
-                .tool_output_max_chars
-                .is_some() =>
-            {
+            None if self.context.settings.tool_output_max_chars.is_some() => {
                 (result.stdout, result.stderr, result.truncated)
             }
             Some((file, bytes)) if result.exit_code == 0 => (

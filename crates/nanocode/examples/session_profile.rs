@@ -41,7 +41,10 @@ async fn gates(store: &str) -> support::Result<nanocode::gates::SharedGates> {
 }
 
 #[cfg(not(target_family = "wasm"))]
-fn runtime(tools: nanocode::Tools) -> support::Result<nanocode::NanocodeBuilder> {
+fn runtime(
+    tools: nanocode::Tools,
+    context: std::sync::Arc<nanocode_home::SessionContext>,
+) -> support::Result<nanocode::NanocodeBuilder> {
     use nanocode::{ClaudeClient, ClaudeHarness, CodexHarness, Nanocode, OpenAi, Thinking};
     let base = std::env::var("NANOCODE_EXAMPLE_API_BASE")?;
     let base = base.trim_end_matches('/');
@@ -55,7 +58,7 @@ fn runtime(tools: nanocode::Tools) -> support::Result<nanocode::NanocodeBuilder>
         format!("{base}/messages"),
         std::env::var("ANTHROPIC_API_KEY")?,
     );
-    Ok(Nanocode::builder()
+    Ok(Nanocode::builder(context)
         .openai(CodexHarness::new(openai).direct_tools_for(move |_| direct))
         .claude(ClaudeHarness::new(claude).direct_tools_for(move |_| direct))
         .tools(tools)
@@ -81,12 +84,13 @@ async fn run() -> support::Result<()> {
     );
     let store = nanocode::session_store(store)?;
     let directory = std::env::current_dir()?;
+    let context = support::context()?;
     let tools = if args[0] == "claude" && std::env::var_os("NANOCODE_EXAMPLE_DIRECT").is_some() {
-        nanocode::claude::hand_tools(directory)?
+        nanocode::claude::hand_tools(directory, std::sync::Arc::clone(&context))?
     } else {
-        nanocode::hand::tools(directory)?
+        nanocode::hand::tools(directory, std::sync::Arc::clone(&context))?
     };
-    let runtime = runtime(tools)?
+    let runtime = runtime(tools, context)?
         .durability(store.clone())
         .gate_turns(std::sync::Arc::clone(logs.facts()))
         .build_async()
@@ -159,7 +163,7 @@ async fn sdk(args: &[String]) -> support::Result<()> {
         defer_loading: false,
         cache_control: None,
     };
-    let (agent, _) = Claude::builder(client, "claude-haiku-5-5")
+    let (agent, _) = Claude::builder(client, "claude-haiku-5-5", support::context()?)
         .session_id(session.clone())
         .tools_factory(move |_| {
             Ok(ClaudeTools::new().tool_with_context(

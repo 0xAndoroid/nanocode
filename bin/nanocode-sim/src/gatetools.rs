@@ -350,7 +350,7 @@ fn runtime(lanes: &Arc<Lanes>, facts: Arc<nanocode_gates::GateFacts>) -> Result<
         .map_err(|error| format!("openai client: {error}"))?;
     let held = Arc::clone(lanes);
     let direct = lanes.mode != Mode::Cell;
-    Nanocode::builder()
+    Nanocode::builder(crate::context())
         .runner_management(false)
         .tools_factory(move |_| probe_tools(&held))
         .gates(facts)

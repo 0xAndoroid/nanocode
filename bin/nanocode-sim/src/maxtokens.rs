@@ -177,7 +177,7 @@ fn runtime(wire: &Arc<Wire>, kv: SimSql) -> Result<Nanocode, String> {
     .with_transport(ClaudeWire(Arc::clone(wire)));
     let store = nanocode::session_store(kv.store())
         .map_err(|error| format!("session store: {error}"))?;
-    Nanocode::builder()
+    Nanocode::builder(crate::context())
         .tools(tools)
         .runner_management(false)
         .thinking(Thinking::Max)

@@ -46,14 +46,17 @@ async fn stop(sessions: &ShellSessions, id: i64, caller: &str, legacy: bool) -> 
     }
 }
 
-async fn check(legacy: bool) -> io::Result<bool> {
+async fn check(context: Arc<nanocode_home::SessionContext>, legacy: bool) -> io::Result<bool> {
     let gate = TemporaryFile::new()?.into_temporary_path();
     std::fs::remove_file(gate.path())?;
     let workdir = std::env::temp_dir();
-    let sessions = ShellSessions::with_environment(Arc::new(vec![(
-        "SHELL_STOP_GATE".into(),
-        gate.path().as_os_str().to_owned(),
-    )]))
+    let sessions = ShellSessions::with_environment(
+        context,
+        Arc::new(vec![(
+            "SHELL_STOP_GATE".into(),
+            gate.path().as_os_str().to_owned(),
+        )]),
+    )
     .per_caller();
 
     let ended = start(
@@ -94,18 +97,17 @@ pub fn run(args: &[String]) -> ExitCode {
         let mut environment: Vec<_> = std::env::vars_os().collect();
         environment.retain(|(key, _)| key != "SHELL");
         environment.push(("SHELL".into(), "/bin/bash".into()));
-        let scope = Arc::new(nanocode_process::SessionScope {
-            settings: Arc::default(),
-            nanocode_home: std::env::temp_dir(),
+        let context = Arc::new(nanocode_home::SessionContext::new(
+            std::env::temp_dir(),
+            nanocode_home::SessionSettings::default(),
             environment,
-            pass_env: Vec::new(),
-            pyrepl_bin: None,
-            pre_tool_hook: Some(Arc::new(|_, _| Ok(()))),
-        });
+            nanocode_home::SessionShell::System(std::path::PathBuf::from("/bin/bash")),
+            Some(Arc::new(|_, _| Ok(()))),
+        ));
         runtime
-            .block_on(scope.run(async {
-                nanocode_platform::timeout(Duration::from_secs(10), check(legacy)).await
-            }))
+            .block_on(async {
+                nanocode_platform::timeout(Duration::from_secs(10), check(context, legacy)).await
+            })
             .map_err(io::Error::other)?
     })();
     match result {

@@ -169,7 +169,7 @@ fn serve_model(
     }
 }
 
-fn claude_options(root: &Path, cua: Cua) -> OpenOptions {
+fn claude_options(root: &Path) -> OpenOptions {
     let home = root.join("nanocode");
     let workspace = root.join("workspace");
     let tool_home = root.join("home");
@@ -188,7 +188,6 @@ fn claude_options(root: &Path, cua: Cua) -> OpenOptions {
             ("PATH".into(), std::env::var_os("PATH").unwrap_or_default()),
         ],
         policy: Some(Arc::new(|_, _| Ok(()))),
-        cua,
         ..OpenOptions::default()
     }
 }
@@ -226,7 +225,7 @@ fn embedded_claude_session_runs_configured_cua_driver_with_mcp_not_current_exe()
     fs::write(&driver, script).unwrap();
     fs::set_permissions(&driver, fs::Permissions::from_mode(0o755)).unwrap();
 
-    let options = claude_options(&dir.0, Cua::Driver(driver));
+    let options = claude_options(&dir.0);
     let (clients, requests) = mock_claude_clients(options.cwd.clone());
 
     let runtime = nanocode_executor::Builder::new_multi_thread()
@@ -234,7 +233,9 @@ fn embedded_claude_session_runs_configured_cua_driver_with_mcp_not_current_exe()
         .build()
         .unwrap();
     runtime.block_on(async {
-        let mut session = Session::open_with_clients(options, clients).await.unwrap();
+        let mut session = Session::open_with_clients(options, Cua::Driver(driver), clients)
+            .await
+            .unwrap();
         assert!(session.computer_use_unavailable().is_none());
         let mut events = session.agent().subscribe();
         let turn = session
@@ -294,7 +295,7 @@ fn embedded_claude_session_marks_cua_unavailable_on_config_error_and_tool_report
     let dir = TempDir::new();
     let missing = dir.0.join("no-such-cua-driver");
     let missing_str = missing.display().to_string();
-    let options = claude_options(&dir.0, Cua::Driver(missing));
+    let options = claude_options(&dir.0);
     let (clients, requests) = mock_claude_clients(options.cwd.clone());
 
     let runtime = nanocode_executor::Builder::new_multi_thread()
@@ -302,7 +303,9 @@ fn embedded_claude_session_marks_cua_unavailable_on_config_error_and_tool_report
         .build()
         .unwrap();
     let unavailable = runtime.block_on(async {
-        let mut session = Session::open_with_clients(options, clients).await.unwrap();
+        let mut session = Session::open_with_clients(options, Cua::Driver(missing), clients)
+            .await
+            .unwrap();
         let unavailable = session.computer_use_unavailable();
         let turn = session
             .start(
@@ -431,7 +434,7 @@ fn embedded_claude_and_codex_cache_python_while_the_dispatcher_changes() {
         )
         .unwrap();
         fs::set_permissions(&driver, fs::Permissions::from_mode(0o755)).unwrap();
-        let mut options = claude_options(&dir.0, Cua::Disabled);
+        let mut options = claude_options(&dir.0);
         options.settings.python_only = Some(true);
         options.pyrepl = std::env::split_paths(&std::env::var_os("PATH").unwrap())
             .map(|dir| dir.join("pyrepl"))
@@ -488,10 +491,13 @@ fn embedded_claude_and_codex_cache_python_while_the_dispatcher_changes() {
             serve_model(listener, replies, |body| send.send(body).unwrap())
         });
         runtime.block_on(async {
-            let mut session =
-                Session::open_with_clients(options, clients.mcp_dispatch(dispatch.clone()))
-                    .await
-                    .unwrap();
+            let mut session = Session::open_with_clients(
+                options,
+                Cua::Disabled,
+                clients.mcp_dispatch(dispatch.clone()),
+            )
+            .await
+            .unwrap();
             let mut events = session.agent().subscribe();
             let mut initial = None;
             for (index, server) in turns.into_iter().enumerate() {

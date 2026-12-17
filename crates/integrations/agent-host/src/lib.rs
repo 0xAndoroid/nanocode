@@ -38,6 +38,7 @@ mod runners;
 #[derive(Clone)]
 pub struct Defaults<C, A, F = ()> {
     backends: PhantomData<fn() -> (C, A, F)>,
+    context: Arc<nanocode_process_contracts::SessionContext>,
     #[cfg(not(target_family = "wasm"))]
     computer: Option<ComputerTools>,
     #[cfg(not(target_family = "wasm"))]
@@ -58,10 +59,11 @@ pub struct Defaults<C, A, F = ()> {
     direct_code_tools: Vec<String>,
 }
 
-impl<C, A, F> Default for Defaults<C, A, F> {
-    fn default() -> Self {
+impl<C, A, F> Defaults<C, A, F> {
+    fn with_context(context: Arc<nanocode_process_contracts::SessionContext>) -> Self {
         Self {
             backends: PhantomData,
+            context,
             #[cfg(not(target_family = "wasm"))]
             computer: None,
             #[cfg(not(target_family = "wasm"))]
@@ -85,6 +87,7 @@ impl<C, A, F> Default for Defaults<C, A, F> {
 }
 
 pub struct Services {
+    context: Arc<nanocode_process_contracts::SessionContext>,
     computer: computer::Cell,
     #[cfg(not(target_family = "wasm"))]
     pool: RunnerPool,
@@ -111,26 +114,30 @@ impl<C: DefaultRuntimeBackend, A: DefaultRuntimeBackend, F: BuiltinFormats + Clo
             .find(|id| existing.contains(id))
     }
 
-    fn default_backends(existing: &[BackendId]) -> Vec<Arc<dyn RuntimeBackend>> {
+    fn default_backends(&self, existing: &[BackendId]) -> Vec<Arc<dyn RuntimeBackend>> {
         let mut backends: Vec<Arc<dyn RuntimeBackend>> = Vec::new();
         if !existing.contains(&C::backend_id())
-            && let Some(backend) = C::native_default()
+            && let Some(backend) = C::native_default(&self.context)
         {
             backends.push(Arc::new(backend));
         }
         if !existing.contains(&A::backend_id())
-            && let Some(backend) = A::native_default()
+            && let Some(backend) = A::native_default(&self.context)
         {
             backends.push(Arc::new(backend));
         }
         backends
     }
 
-    fn default_store() -> nanocode_durability::Result<SessionStore> {
+    fn new(context: Arc<nanocode_process_contracts::SessionContext>) -> Self {
+        Self::with_context(context)
+    }
+
+    fn default_store(&self) -> nanocode_durability::Result<SessionStore> {
         #[cfg(not(target_family = "wasm"))]
         let store =
             SessionStore::new(nanocode_gates::GateStateStore::new(
-                default_gates::<C, A, F>()?,
+                default_gates::<C, A, F>(&self.context)?,
             ))?;
         #[cfg(target_family = "wasm")]
         let store = SessionStore::new(nanocode_durability::MemoryStore::new()?)?;
@@ -138,10 +145,10 @@ impl<C: DefaultRuntimeBackend, A: DefaultRuntimeBackend, F: BuiltinFormats + Clo
         Ok(store)
     }
 
-    fn default_gates() -> Option<nanocode_durability::Result<Arc<nanocode_gates::GateFacts>>> {
+    fn default_gates(&self) -> Option<nanocode_durability::Result<Arc<nanocode_gates::GateFacts>>> {
         #[cfg(not(target_family = "wasm"))]
         {
-            Some(default_gates::<C, A, F>())
+            Some(default_gates::<C, A, F>(&self.context))
         }
         #[cfg(target_family = "wasm")]
         {
@@ -169,19 +176,24 @@ impl<C: DefaultRuntimeBackend, A: DefaultRuntimeBackend, F: BuiltinFormats + Clo
             let pool = RunnerPool::new().with_model_management(!self.management_disabled);
             let agents = runners::RunnerAgents::new(pool.clone(), self.runners, self.servers);
             Ok(Arc::new(Services {
+                processes: nanocode_process::NativeProcessExecutors::with_environment(
+                    Arc::clone(&self.context),
+                    self.tool_environment,
+                ),
+                context: self.context,
                 computer: (!self.computer_disabled).then(|| computer::cell(self.computer)),
                 pool,
                 agents,
                 runners_disabled: self.runners_disabled,
-                processes: nanocode_process::NativeProcessExecutors::with_environment(
-                    self.tool_environment,
-                ),
                 direct_code_tools: self.direct_code_tools.into(),
             }))
         }
         #[cfg(target_family = "wasm")]
         {
-            Ok(Arc::new(Services { computer: None }))
+            Ok(Arc::new(Services {
+                context: self.context,
+                computer: None,
+            }))
         }
     }
 
@@ -234,6 +246,10 @@ impl<C: DefaultRuntimeBackend, A: DefaultRuntimeBackend, F: BuiltinFormats + Clo
 }
 
 impl HostServices for Services {
+    fn session_context(&self) -> Arc<nanocode_process_contracts::SessionContext> {
+        Arc::clone(&self.context)
+    }
+
     #[cfg(not(target_family = "wasm"))]
     fn process_executors(&self) -> Arc<dyn nanocode_process_contracts::ProcessExecutors> {
         Arc::new(self.processes.clone())
@@ -433,7 +449,7 @@ impl RunnerServices for Services {
 pub fn run_runner_with_workspace_tools(
     mut config: nanocode_tool_runtime::attachment::RunnerConfig,
     tools: Tools,
-    factory: fn(std::path::PathBuf) -> nanocode_tool_host::WorkspaceTools,
+    factory: impl FnOnce(std::path::PathBuf) -> nanocode_tool_host::WorkspaceTools + Send + 'static,
 ) -> BackendFuture<std::result::Result<(), AttachmentError>> {
     Box::pin(async move {
         config.workspace = nanocode_executor::fs::canonicalize(&config.workspace)
@@ -458,18 +474,17 @@ impl<C: DefaultRuntimeBackend, A: DefaultRuntimeBackend, F: BuiltinFormats + Clo
 }
 
 #[cfg(not(target_family = "wasm"))]
-fn default_gates<C: DefaultRuntimeBackend, A: DefaultRuntimeBackend, F: BuiltinFormats>()
--> nanocode_durability::Result<Arc<nanocode_gates::GateFacts>> {
-    let home = nanocode_home::AgentHome::from_env()
-        .map_err(|error| nanocode_durability::StoreError::Backend(error.to_string()))?;
-    let home = home.nanocode_home().to_path_buf();
+fn default_gates<C: DefaultRuntimeBackend, A: DefaultRuntimeBackend, F: BuiltinFormats>(
+    context: &Arc<nanocode_process_contracts::SessionContext>,
+) -> nanocode_durability::Result<Arc<nanocode_gates::GateFacts>> {
+    let home = context.nanocode_home.clone();
     let extracts = [
-        C::native_default().and_then(|backend| {
+        C::native_default(context).and_then(|backend| {
             backend
                 .gate_extract(Vec::new())
                 .map(|extract| (C::backend_id(), extract))
         }),
-        A::native_default().and_then(|backend| {
+        A::native_default(context).and_then(|backend| {
             backend
                 .gate_extract(Vec::new())
                 .map(|extract| (A::backend_id(), extract))

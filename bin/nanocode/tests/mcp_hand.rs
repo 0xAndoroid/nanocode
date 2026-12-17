@@ -252,7 +252,6 @@ impl Fixture {
             auth_mode: Some("api-key".into()),
             env: HashMap::from([("ANTHROPIC_API_KEY".to_owned(), "local-fixture".to_owned())]),
             mcp: Some(dispatch.clone()),
-            cua: Cua::Disabled,
             ..OpenOptions::default()
         }
     }
@@ -280,7 +279,7 @@ impl Fixture {
             .build()
             .unwrap();
         let (running, stopped) = runtime.block_on(async {
-            let mut session = Session::open(options).await.unwrap();
+            let mut session = Session::open(options, Cua::Disabled).await.unwrap();
             let mut events = session.agent().subscribe();
             dispatch.replace(self.dispatch());
             assert!(dispatch.running().is_empty());

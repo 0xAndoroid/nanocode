@@ -1,7 +1,6 @@
 #![cfg(not(target_family = "wasm"))]
 
 mod blocking;
-mod context;
 pub mod coop;
 #[cfg(target_os = "linux")]
 pub mod dns;
@@ -20,7 +19,6 @@ mod sys;
 mod task;
 mod time;
 
-pub use context::TaskContext;
 pub use join_set::JoinSet;
 pub use net::{Source, TcpListener, TcpStream, ToSocketAddrs, lookup_host};
 #[cfg(unix)]

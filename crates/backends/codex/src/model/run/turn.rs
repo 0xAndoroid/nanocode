@@ -533,7 +533,12 @@ impl ModelRun {
         );
         let canonical_context = current_context.full_item();
         let host_instructions = self.config.host_instructions();
-        if nanocode_home::session_settings().exact_instructions {
+        if self
+            .context_source
+            .session_context()
+            .settings
+            .exact_instructions
+        {
             session.context.establish(current_context);
             session
                 .conversation
@@ -663,12 +668,17 @@ impl ModelRun {
                 .filter_map(|item| item.id().map(ToString::to_string))
                 .collect();
             let canonical = context_snapshot.full_item();
+            let include_context = !self
+                .context_source
+                .session_context()
+                .settings
+                .exact_instructions;
             let history = task_input(
                 &self.config,
                 self.thinking,
                 &task,
                 user_content,
-                &canonical,
+                include_context.then_some(&canonical),
                 tools.contains("spawn_agent"),
                 pending,
             );
@@ -681,7 +691,9 @@ impl ModelRun {
                 workspace,
                 tools,
                 factory,
-                prefix_settings: super::live_prefix_settings(),
+                prefix_settings: super::live_prefix_settings(
+                    &self.context_source.session_context().settings,
+                ),
                 conversation,
                 context,
                 preserve_inherited_delta: false,
@@ -972,7 +984,12 @@ impl ModelRun {
         session: &mut ModelSessionState,
         new_turn: bool,
     ) -> Result<()> {
-        if nanocode_home::session_settings().exact_instructions {
+        if self
+            .context_source
+            .session_context()
+            .settings
+            .exact_instructions
+        {
             return Ok(());
         }
         let current = persistent_mode_instructions(&self.config, self.thinking);
@@ -1303,7 +1320,11 @@ impl ModelRun {
                     return Ok(checked_final);
                 }
                 if self.config.headless_tuning()
-                    && !nanocode_home::session_settings().exact_instructions
+                    && !self
+                        .context_source
+                        .session_context()
+                        .settings
+                        .exact_instructions
                     && !refusal_nudged
                     && (has_refusal
                         || message
@@ -1326,8 +1347,12 @@ impl ModelRun {
                     )?;
                     continue;
                 }
-                let persistence_nudge =
-                    nanocode_home::session_settings().persistence_nudge != Some(false);
+                let persistence_nudge = self
+                    .context_source
+                    .session_context()
+                    .settings
+                    .persistence_nudge
+                    != Some(false);
                 if message.is_none() && !persistence_nudge {
                     return Ok(String::new());
                 }
@@ -1408,7 +1433,9 @@ impl ModelRun {
                 self.global_instructions.as_ref(),
             )));
             let context = if replayed {
-                nanocode_home::session_settings()
+                self.context_source
+                    .session_context()
+                    .settings
                     .context_steps
                     .is_some()
                     .then_some(ResultContext::Replay)
@@ -1417,6 +1444,7 @@ impl ModelRun {
                     .as_ref()
                     .and_then(|usage| {
                         nanocode_tool_host::context_steps::for_session(
+                            &self.context_source.session_context().settings,
                             session.conversation.context_step,
                             usage.input_tokens,
                             self.config.context_window_tokens,

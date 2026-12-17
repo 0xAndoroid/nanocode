@@ -38,6 +38,7 @@ impl Fixture {
         let (agent, _) = Claude::builder(
             sim_client(Arc::clone(&self.transport), "http://claude.sim")?,
             MODEL_SONNET,
+            crate::context(),
         )
         .session_id(SESSION)
         .workspace(INITIAL)

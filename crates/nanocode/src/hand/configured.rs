@@ -1,7 +1,6 @@
 use super::Hand;
 use crate::{NanocodeError, Tools};
-use nanocode_home::{AgentHome, SessionSettings};
-use nanocode_process::SessionScope;
+use nanocode_home::{SessionContext, SessionSettings};
 use nanocode_tools::ToolCollection as _;
 use std::{
     ffi::OsString,
@@ -20,7 +19,7 @@ pub struct HandConfig {
     pub environment: Vec<(OsString, OsString)>,
     pub pass_env: Vec<(OsString, OsString)>,
     pub pyrepl: nanocode_home::PythonWorker,
-    pub pre_tool_hook: Option<CommandPolicy>,
+    pub policy: Option<CommandPolicy>,
 }
 
 #[derive(Clone, Debug)]
@@ -38,24 +37,28 @@ fn invalid(error: impl std::fmt::Display) -> NanocodeError {
     NanocodeError::InvalidRequest(error.to_string())
 }
 
-pub fn configured_tools(directory: &Path) -> Result<Tools, NanocodeError> {
-    let home = AgentHome::from_env().map_err(invalid)?;
+pub fn configured_tools(
+    directory: &Path,
+    context: Arc<SessionContext>,
+) -> Result<Tools, NanocodeError> {
     let agy = crate::antigravity::host_tools(
         directory.to_owned(),
-        home.nanocode_home().join("antigravity"),
+        context.nanocode_home.join("antigravity"),
         Arc::new(crate::antigravity::LocalFiles),
         Arc::new(nanocode_process::ShellSessions::with_environment(
+            Arc::clone(&context),
             Default::default(),
         )),
+        Arc::clone(&context),
     )
     .map_err(invalid)?;
-    let mut tools = super::tools(directory)?
+    let mut tools = super::tools(directory, Arc::clone(&context))?
         .add_shared_tools(agy.registered_tools().cloned())
         .map_err(invalid)?;
     for policy in agy.code_mode_policies() {
         tools = tools.with_code_mode_policy(policy);
     }
-    let settings = nanocode_home::session_settings();
+    let settings = &context.settings;
     if [&settings.web_search_command, &settings.web_fetch_command]
         .into_iter()
         .flatten()
@@ -65,6 +68,7 @@ pub fn configured_tools(directory: &Path) -> Result<Tools, NanocodeError> {
             .into_builder()
             .tool(crate::codex_tools::web_search::command_tool(
                 directory.to_owned(),
+                context,
             ))
             .build()
             .map_err(invalid)?;
@@ -111,75 +115,78 @@ pub async fn listen_configured(
             "pass_env cannot override the Hand's home or shell environment",
         ));
     }
-    if config.pre_tool_hook.is_none() {
+    let Some(policy) = config.policy else {
         return Err(invalid("configured hand requires a command policy"));
-    }
-    let scope = Arc::new(SessionScope {
-        settings: Arc::new(config.settings),
-        nanocode_home: config.nanocode_home,
-        environment: config.environment,
-        pass_env: config.pass_env,
-        pyrepl_bin: Some(config.pyrepl),
-        pre_tool_hook: config.pre_tool_hook,
-    });
-    let home = scope
-        .var_os("HOME")
-        .map(PathBuf::from)
+    };
+    let home = config
+        .environment
+        .iter()
+        .rev()
+        .find(|(key, _)| key == "HOME")
+        .map(|(_, value)| PathBuf::from(value))
         .filter(|path| path.is_absolute())
         .ok_or_else(|| invalid("hand requires an absolute HOME"))?;
-    if !scope
-        .var_os("SHELL")
-        .is_some_and(|path| Path::new(&path).is_absolute())
-    {
-        return Err(invalid("hand requires an absolute SHELL"));
-    }
-    let local = Arc::clone(&scope);
-    scope
-        .run(async move {
-            nanocode_platform::spawn_blocking(move || {
-                let cwd = config.directory.canonicalize().map_err(invalid)?;
-                if !cwd.is_dir() || cwd.to_str().is_none() {
-                    return Err(invalid("hand workspace must be a UTF-8 directory"));
-                }
-                let agent = AgentHome::from_env().map_err(invalid)?;
-                let project = agent.project(&cwd);
-                let project_instructions = (local.settings.load_project_instructions
-                    != Some(false))
-                .then(|| project.read_instructions().combined())
-                .flatten();
-                let user_instructions = agent.global_instructions().combined();
-                let mut roots = if local.settings.load_user_settings == Some(false) {
-                    Vec::new()
-                } else {
-                    agent.skill_roots()
-                };
-                if local.settings.load_project_instructions != Some(false) {
-                    roots.extend(project.skill_roots());
-                }
-                let skills = nanocode_home::resolve_skills(&roots)
-                    .skills
-                    .into_iter()
-                    .map(|entry| (entry.name, entry.skill_md))
-                    .collect();
-                let hand = Hand::listen(address, token, configured_tools(&cwd)?)
-                    .name(&config.name)
-                    .directory(&cwd)
-                    .session_scope(local);
-                Ok((
-                    hand,
-                    HandWorkspace {
-                        name: config.name,
-                        cwd,
-                        home,
-                        nanocode_home: agent.nanocode_home().to_owned(),
-                        project_instructions,
-                        user_instructions,
-                        skills,
-                    },
-                ))
-            })
-            .await
-            .map_err(invalid)?
-        })
-        .await
+    let shell = config
+        .environment
+        .iter()
+        .rev()
+        .find(|(key, _)| key == "SHELL")
+        .map(|(_, value)| PathBuf::from(value))
+        .filter(|path| path.is_absolute())
+        .ok_or_else(|| invalid("hand requires an absolute SHELL"))?;
+    let mut context = SessionContext::new(
+        config.nanocode_home,
+        config.settings,
+        config.environment,
+        nanocode_home::SessionShell::System(shell),
+        Some(policy),
+    );
+    context.pass_env = config.pass_env;
+    context.pyrepl = Ok(config.pyrepl);
+    let context = Arc::new(context);
+    nanocode_platform::spawn_blocking(move || {
+        let cwd = config.directory.canonicalize().map_err(invalid)?;
+        if !cwd.is_dir() || cwd.to_str().is_none() {
+            return Err(invalid("hand workspace must be a UTF-8 directory"));
+        }
+        let agent = context.agent_home().map_err(invalid)?;
+        let project = agent.project(&cwd);
+        let project_instructions = (context.settings.load_project_instructions != Some(false))
+            .then(|| project.read_instructions().combined())
+            .flatten();
+        let user_instructions = (context.settings.load_user_settings != Some(false))
+            .then(|| agent.global_instructions().combined())
+            .flatten();
+        let mut roots = if context.settings.load_user_settings == Some(false) {
+            Vec::new()
+        } else {
+            agent.skill_roots()
+        };
+        if context.settings.load_project_instructions != Some(false) {
+            roots.extend(project.skill_roots());
+        }
+        let skills = nanocode_home::resolve_skills(&roots)
+            .skills
+            .into_iter()
+            .map(|entry| (entry.name, entry.skill_md))
+            .collect();
+        let tools = configured_tools(&cwd, Arc::clone(&context))?;
+        let hand = Hand::listen(address, token, tools, context)
+            .name(&config.name)
+            .directory(&cwd);
+        Ok((
+            hand,
+            HandWorkspace {
+                name: config.name,
+                cwd,
+                home,
+                nanocode_home: agent.nanocode_home().to_owned(),
+                project_instructions,
+                user_instructions,
+                skills,
+            },
+        ))
+    })
+    .await
+    .map_err(invalid)?
 }

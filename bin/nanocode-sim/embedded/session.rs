@@ -73,7 +73,6 @@ impl Case {
             resume_session_id: self.resume,
             tier: self.tier,
             thinking: self.thinking,
-            cua: Cua::Disabled,
             compaction_trigger: self.compaction_trigger,
             context_window: self.context_window,
             instructions: self.instructions,
@@ -158,7 +157,7 @@ async fn exercise(mut case: Case) -> io::Result<()> {
     let fork = case.fork;
     let compact = case.compact;
     let action = std::mem::replace(&mut case.interrupt, Interrupt::Cancel);
-    let mut session = Session::open(case.options()?)
+    let mut session = Session::open(case.options()?, Cua::Disabled)
         .await
         .map_err(io::Error::other)?;
     writeln!(io::stdout(), "{}", session.id())?;

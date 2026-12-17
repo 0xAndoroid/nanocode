@@ -85,7 +85,7 @@ fn clearing_runtime(
         })
         .sender(sender)
         .app_data(std::env::temp_dir().join("nanocode-sim-antigravity"));
-    Nanocode::builder()
+    Nanocode::builder(crate::context())
         .tools(tools)
         .runner_management(false)
         .thinking(Thinking::Low)

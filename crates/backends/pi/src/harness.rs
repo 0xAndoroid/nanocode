@@ -632,6 +632,7 @@ impl RuntimeBackend for PiHarness {
                 .with_spawn_factory(spec.spawn_factory.clone())
                 .with_child_journal(durable_journal);
 
+            let session_context = services.session_context();
             let selected_tools = if let Some(tools) = harness.tools.clone() {
                 tools
             } else if let Some(tools) = settings.tools.as_ref() {
@@ -640,7 +641,7 @@ impl RuntimeBackend for PiHarness {
                     .map_err(|error| NanocodeError::InvalidRequest(error.to_string()))?
             } else {
                 let shell = default_shell(services.as_ref())?;
-                local_tools(workspace.to_path_buf(), shell)
+                local_tools(workspace.to_path_buf(), shell, Arc::clone(&session_context))
                     .map_err(|error| NanocodeError::InvalidRequest(error.to_string()))?
             };
 
@@ -660,8 +661,7 @@ impl RuntimeBackend for PiHarness {
                     .map_err(|error| NanocodeError::InvalidRequest(error.to_string()))?,
             };
 
-            let selected_tools = if nanocode_process_contracts::session_settings().python_only
-                == Some(true)
+            let selected_tools = if session_context.settings.python_only == Some(true)
                 && !crate::sim::mutated(crate::sim::Mutation::PythonOnlyNoShared)
             {
                 use nanocode_tool_contracts::ToolCollection as _;
@@ -678,8 +678,12 @@ impl RuntimeBackend for PiHarness {
                 .for_session(&handle.session_environment())
                 .for_backend(handle.session_id(), FAMILY);
 
-            let tool_runtime =
-                ToolRuntime::new_with_tools(workspace.to_path_buf(), Vec::new(), &selected_tools);
+            let tool_runtime = ToolRuntime::new_with_tools(
+                workspace.to_path_buf(),
+                Vec::new(),
+                &selected_tools,
+                Arc::clone(&session_context),
+            );
 
             let mut anthropic = harness.anthropic.clone();
             let mut openai = harness.openai.clone();
@@ -781,6 +785,7 @@ impl RuntimeBackend for PiHarness {
                 .filter(|_| fact_log.is_none())
                 .and_then(|payload| payload.completed);
             let driver = Driver::new(DriverConfig {
+                session_context,
                 initial_completed,
                 initial_steps,
                 session_id,

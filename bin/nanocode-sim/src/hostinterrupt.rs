@@ -703,7 +703,7 @@ where
     if delegated {
         tools = tools.code_mode_host(crate::simpython::SimPythonHost::code_only());
     }
-    let builder = Nanocode::builder()
+    let builder = Nanocode::builder(crate::context())
         .tools(tools)
         .runner_management(false)
         .thinking(Thinking::Low)

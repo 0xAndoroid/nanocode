@@ -360,7 +360,7 @@ async fn open(
         tools: Arc::new(ExternalEffects),
         workspace: None,
     }));
-    let builder = Nanocode::builder()
+    let builder = Nanocode::builder(crate::context())
         .runner_management(false)
         .workspace(std::env::temp_dir())
         .gates(Arc::clone(&facts));

@@ -274,7 +274,7 @@ fn runtime(
         .store(false)
         .build()
         .map_err(|error| format!("openai client: {error}"))?;
-    Nanocode::builder()
+    Nanocode::builder(crate::context())
         .runner_management(false)
         .tools(ledger_tools(table)?)
         .gates(facts)

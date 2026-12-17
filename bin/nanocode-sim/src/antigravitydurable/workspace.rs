@@ -189,13 +189,14 @@ fn runtime_for(
     let claude_harness = nanocode::ClaudeHarness::new(claude)
         .headless(true)
         .direct_tools_for(|_| true);
-    let builder = Nanocode::builder()
+    let builder = Nanocode::builder(crate::context())
         .tools(
             nanocode::antigravity::host_tools(
                 PathBuf::from(workspace),
                 std::env::temp_dir().join("nanocode-sim-antigravity"),
                 Arc::new(NoFiles),
                 Arc::new(ProbeShell),
+                crate::context(),
             )
             .map_err(|error| error.to_string())?,
         )

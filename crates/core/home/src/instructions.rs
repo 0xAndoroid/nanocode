@@ -170,9 +170,6 @@ pub(crate) fn push_unique(
 
 pub fn global_instructions(nanocode_home: &Path) -> GlobalInstructions {
     let mut result = GlobalInstructions::default();
-    if crate::session_settings().load_user_settings == Some(false) {
-        return result;
-    }
     for (name, kind) in [
         ("AGENTS.override.md", InstructionKind::AgentsOverride),
         ("AGENTS.md", InstructionKind::Agents),
@@ -196,9 +193,6 @@ pub fn global_instructions(nanocode_home: &Path) -> GlobalInstructions {
 
 #[cfg(not(target_family = "wasm"))]
 pub fn global_instructions_cached(nanocode_home: &Path) -> Arc<GlobalInstructions> {
-    if crate::session_settings().load_user_settings == Some(false) {
-        return Arc::default();
-    }
     static CACHE: OnceLock<Kept<PathBuf, Arc<GlobalInstructions>>> = OnceLock::new();
     let cache = CACHE.get_or_init(|| Kept::new(INSTRUCTION_CACHE_TTL, 64));
     let key = nanocode_home.to_path_buf();

@@ -116,17 +116,14 @@ pub struct CodeModeControl {
     engine: Arc<pyrepl::PyReplEngine>,
 }
 
-impl Default for CodeModeRuntime {
-    fn default() -> Self {
-        Self::new_with_turn(Arc::new(AtomicU64::new(0)))
-    }
-}
-
 impl CodeModeRuntime {
     #[must_use]
-    pub fn new_with_turn(current_turn: Arc<AtomicU64>) -> Self {
+    pub fn new_with_turn(
+        current_turn: Arc<AtomicU64>,
+        context: Arc<nanocode_process_contracts::SessionContext>,
+    ) -> Self {
         Self {
-            engine: Arc::new(pyrepl::PyReplEngine::new()),
+            engine: Arc::new(pyrepl::PyReplEngine::new(context)),
             current_turn,
             journals: None,
         }

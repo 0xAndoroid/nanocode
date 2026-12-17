@@ -430,6 +430,7 @@ pub(super) struct BridgeCallContext<'a> {
     pub(super) catalog: &'a BridgeCatalog,
     pub(super) tools: &'a Arc<dyn CodeModeToolset>,
     pub(super) context: &'a Arc<OwnedToolContext>,
+    pub(super) session_context: &'a nanocode_home::SessionContext,
     pub(super) parent_started: nanocode_platform::Instant,
 }
 
@@ -556,12 +557,15 @@ where
             .and_then(Value::as_str)
             .map(std::path::Path::new);
         let result = match (command, cwd) {
-            (Some(command), Some(cwd))
-                if cwd.is_absolute() && nanocode_process::SessionScope::current().is_some() =>
-            {
-                nanocode_process::pre_tool_hook::check_command(command, cwd).await
+            (Some(command), Some(cwd)) if cwd.is_absolute() => {
+                nanocode_process::command_policy::check_command(
+                    call_ctx.session_context,
+                    command,
+                    cwd,
+                )
+                .await
             }
-            _ => Err("exec_check requires a scoped command and absolute cwd".to_owned()),
+            _ => Err("exec_check requires a command and an absolute cwd".to_owned()),
         };
         let reply = match result {
             Ok(()) => json!({"ok": true}),
@@ -916,6 +920,13 @@ mod tests {
             let tools: Arc<dyn CodeModeToolset> = self.tools.clone();
             let catalog = BridgeCatalog::from_toolset(tools.as_ref());
             let accepted = &self.accepted;
+            let session_context = nanocode_home::SessionContext::new(
+                std::env::temp_dir(),
+                Default::default(),
+                Vec::new(),
+                nanocode_home::SessionShell::Disabled,
+                None,
+            );
             serve_bridge(
                 move || {
                     let stream = accept();
@@ -931,6 +942,7 @@ mod tests {
                     catalog: &catalog,
                     tools: &tools,
                     context: &self.context,
+                    session_context: &session_context,
                     parent_started: nanocode_platform::now(),
                 },
                 &mut Policy::new(None, None),

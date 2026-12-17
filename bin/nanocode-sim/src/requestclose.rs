@@ -555,7 +555,7 @@ async fn open_session_log(
         .build()
         .map_err(|error| format!("tools: {error}"))?
         .code_mode_host(crate::simpython::SimPythonHost::new());
-    let runtime = Nanocode::builder()
+    let runtime = Nanocode::builder(crate::context())
         .claude(nanocode::ClaudeHarness::new(claude))
         .tools(tools)
         .runner_management(false)
@@ -635,7 +635,7 @@ async fn open(
         .build()
         .map_err(|error| format!("tools: {error}"))?
         .code_mode_host(python);
-    let runtime = Nanocode::builder()
+    let runtime = Nanocode::builder(crate::context())
         .claude(nanocode::ClaudeHarness::new(claude))
         .tools(tools)
         .runner_management(false)

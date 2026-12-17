@@ -855,7 +855,7 @@ async fn claude_agent(
     .map_err(|error| error.to_string())?
     .with_transport(Wire(Arc::clone(shared)));
     let tools = Arc::clone(shared);
-    let (agent, _): (Agent, _) = Claude::builder(client, MODEL)
+    let (agent, _): (Agent, _) = Claude::builder(client, MODEL, crate::context())
         .session_id(SESSION)
         .context_window_tokens(WINDOW)
         .tools_factory(move |_| Ok(catalog(Arc::clone(&tools), gate.clone())))

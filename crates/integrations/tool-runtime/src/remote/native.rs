@@ -104,7 +104,7 @@ pub struct SocketTransport {
 }
 
 #[must_use]
-pub fn local_environment() -> HandEnvironment {
+pub fn local_environment(context: &nanocode_home::SessionContext) -> HandEnvironment {
     let platform = match std::env::consts::OS {
         "macos" => "darwin",
         "windows" => "win32",
@@ -115,7 +115,8 @@ pub fn local_environment() -> HandEnvironment {
         os_version: nanocode_home::shell::os_version()
             .filter(|version| !version.is_empty())
             .map(str::to_owned),
-        shell: nanocode_home::var_os("SHELL")
+        shell: context
+            .var_os("SHELL")
             .map(PathBuf::from)
             .and_then(|shell| {
                 shell
@@ -1267,13 +1268,18 @@ impl RemoteTransport for SocketTransport {
 struct NativeHost {
     workspace: PathBuf,
     tools: crate::Tools,
+    context: Arc<nanocode_home::SessionContext>,
 }
 
 impl HandHost for NativeHost {
     fn definitions(&self) -> HostFuture<'_, Vec<ToolDefinition>> {
         Box::pin(async move {
-            let runtime =
-                ToolRuntime::new_with_tools(self.workspace.clone(), Vec::new(), &self.tools);
+            let runtime = ToolRuntime::new_with_tools(
+                self.workspace.clone(),
+                Vec::new(),
+                &self.tools,
+                Arc::clone(&self.context),
+            );
             let definitions = runtime.registered_code_mode_definitions();
             runtime.control().cancel().await;
             definitions
@@ -1291,7 +1297,7 @@ impl HandHost for NativeHost {
                     .ancestors()
                     .any(|directory| directory.join(".git").exists()),
             ),
-            ..local_environment()
+            ..local_environment(&self.context)
         })
     }
 
@@ -1324,6 +1330,7 @@ impl HandHost for NativeHost {
                 self.workspace.clone(),
                 Vec::new(),
                 &tools,
+                Arc::clone(&self.context),
             )),
             session_id: Arc::from(session_id),
         }))
@@ -1351,7 +1358,8 @@ impl HandHost for NativeHost {
 
     fn peer(&self, operation: PeerOperation) -> HostFuture<'_, Result<Value, CodeModeHostError>> {
         let workspace = self.workspace.clone();
-        Box::pin(async move { super::peer::execute_peer(&workspace, operation).await })
+        let context = Arc::clone(&self.context);
+        Box::pin(async move { super::peer::execute_peer(&workspace, &context, operation).await })
     }
 }
 
@@ -1526,11 +1534,16 @@ impl crate::runtime::DynamicToolProvider for BrainProvider {
 pub(super) fn hand_core(
     workspace: PathBuf,
     tools: crate::Tools,
+    context: Arc<nanocode_home::SessionContext>,
     options: ExecutorOptions,
     activity: HandActivity,
 ) -> HandCore {
-    let (core, driver) =
-        HandCore::new(Arc::new(NativeHost { workspace, tools }), options, activity);
+    let host = NativeHost {
+        workspace,
+        tools,
+        context,
+    };
+    let (core, driver) = HandCore::new(Arc::new(host), options, activity);
     nanocode_platform::spawn_task(driver);
     core
 }
@@ -1558,15 +1571,25 @@ pub async fn serve_connect(
     target: crate::attachment::AttachmentTarget,
     workspace: &Path,
     tools: crate::Tools,
+    context: Arc<nanocode_home::SessionContext>,
     policy: SocketPolicy,
 ) -> Result<(), CodeModeHostError> {
-    serve_connect_with(target, workspace, tools, policy, policy_options(policy)).await
+    serve_connect_with(
+        target,
+        workspace,
+        tools,
+        context,
+        policy,
+        policy_options(policy),
+    )
+    .await
 }
 pub async fn serve_accept(
     listener: &TcpListener,
     bearer: &str,
     workspace: &Path,
     tools: crate::Tools,
+    context: Arc<nanocode_home::SessionContext>,
     policy: SocketPolicy,
 ) -> Result<(), CodeModeHostError> {
     let (socket, zstd) = accept(listener, bearer, policy).await?;
@@ -1574,6 +1597,7 @@ pub async fn serve_accept(
         socket,
         workspace,
         tools,
+        context,
         policy,
         policy_options(policy),
         HandActivity::default(),
@@ -1587,6 +1611,7 @@ pub async fn serve_connect_with(
     target: crate::attachment::AttachmentTarget,
     workspace: &Path,
     tools: crate::Tools,
+    context: Arc<nanocode_home::SessionContext>,
     policy: SocketPolicy,
     options: ExecutorOptions,
 ) -> Result<(), CodeModeHostError> {
@@ -1595,6 +1620,7 @@ pub async fn serve_connect_with(
         socket,
         workspace,
         tools,
+        context,
         policy,
         options,
         HandActivity::default(),
@@ -1609,6 +1635,7 @@ pub async fn serve_stream(
     bearer: &str,
     workspace: &Path,
     tools: crate::Tools,
+    context: Arc<nanocode_home::SessionContext>,
     policy: SocketPolicy,
     options: ExecutorOptions,
 ) -> Result<(), CodeModeHostError> {
@@ -1617,6 +1644,7 @@ pub async fn serve_stream(
         bearer,
         workspace,
         tools,
+        context,
         policy,
         options,
         HandActivity::default(),
@@ -1634,6 +1662,7 @@ pub(super) async fn serve_tracked_stream(
     bearer: &str,
     workspace: &Path,
     tools: crate::Tools,
+    context: Arc<nanocode_home::SessionContext>,
     policy: SocketPolicy,
     options: ExecutorOptions,
     activity: HandActivity,
@@ -1642,7 +1671,7 @@ pub(super) async fn serve_tracked_stream(
 ) -> Result<(), CodeModeHostError> {
     let (socket, zstd) = handshake(stream, bearer, policy).await?;
     serve_once(
-        socket, workspace, tools, policy, options, activity, meter, zstd, heard,
+        socket, workspace, tools, context, policy, options, activity, meter, zstd, heard,
     )
     .await
 }
@@ -1683,6 +1712,7 @@ async fn serve_once<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     socket: WebSocketStream<S>,
     workspace: &Path,
     tools: crate::Tools,
+    context: Arc<nanocode_home::SessionContext>,
     policy: SocketPolicy,
     options: ExecutorOptions,
     activity: HandActivity,
@@ -1690,7 +1720,7 @@ async fn serve_once<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     zstd: bool,
     heard: impl FnOnce() + Send,
 ) -> Result<(), CodeModeHostError> {
-    let core = hand_core(workspace.to_owned(), tools, options, activity);
+    let core = hand_core(workspace.to_owned(), tools, context, options, activity);
     let served = serve(
         socket,
         &core,

@@ -1,8 +1,8 @@
-use crate::path::resolve_to_cwd;
+use crate::path::{home_dir, resolve_to_cwd};
 use crate::truncate::{
     DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, TruncatedBy, format_size, truncate_head,
 };
-use nanocode_process_contracts::FileHost;
+use nanocode_process_contracts::{FileHost, SessionContext};
 use serde_json::Value;
 use std::path::Path;
 
@@ -75,14 +75,19 @@ fn number_arg(args: &Value, key: &str) -> Option<usize> {
         .map(|num| num.trunc() as usize)
 }
 
-pub async fn run(files: &dyn FileHost, cwd: &Path, args: &Value) -> Result<ReadOutput, String> {
+pub async fn run(
+    context: &SessionContext,
+    files: &dyn FileHost,
+    cwd: &Path,
+    args: &Value,
+) -> Result<ReadOutput, String> {
     let raw_path = args
         .get("path")
         .and_then(Value::as_str)
         .ok_or_else(|| "Missing required parameter: path".to_owned())?;
     let offset = number_arg(args, "offset");
     let limit = number_arg(args, "limit");
-    let absolute_path = resolve_to_cwd(raw_path, cwd);
+    let absolute_path = resolve_to_cwd(raw_path, cwd, home_dir(context).as_deref());
 
     let bytes = files.read_bytes(&absolute_path).await?.ok_or_else(|| {
         format!(
@@ -121,11 +126,10 @@ pub async fn run(files: &dyn FileHost, cwd: &Path, args: &Value) -> Result<ReadO
         (all_lines[start_line..].join("\n"), None)
     };
 
-    let max_bytes =
-        nanocode_process_contracts::session_settings().file_read_bytes(DEFAULT_MAX_BYTES);
+    let max_bytes = context.settings.file_read_bytes(DEFAULT_MAX_BYTES);
     #[cfg(not(target_family = "wasm"))]
     let (selected_content, spill) =
-        nanocode_process::SpillOutput::prepare_file(selected_content, 0);
+        nanocode_process::SpillOutput::prepare_file(context, selected_content, 0);
     let truncation = truncate_head(&selected_content, DEFAULT_MAX_LINES, max_bytes);
 
     let output_text = if truncation.first_line_exceeds_limit {

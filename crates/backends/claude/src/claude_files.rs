@@ -15,6 +15,7 @@ pub(super) fn selection(
     session: Option<SessionEnvironment>,
     jobs: Arc<super::claude_bash::Jobs>,
     executor: Arc<dyn nanocode_process_contracts::ForegroundExecutor>,
+    session_context: Arc<nanocode_home::SessionContext>,
 ) -> Result<Tools, ToolsBuildError> {
     let mut tools = Tools::builder().without_defaults();
     for name in ["Read", "Edit", "Write"] {
@@ -33,13 +34,21 @@ pub(super) fn selection(
         });
     }
     let notices = Arc::new(super::claude_bash::JobNotices(Arc::clone(&jobs)));
-    super::claude_bash::install(tools, workspace, cwd, session, jobs, executor)
-        .build()
-        .map(|tools| {
-            tools
-                .with_code_mode_policy(crate::code_mode_policy::claude_tool_policy())
-                .with_code_mode_policy(notices)
-        })
+    super::claude_bash::install(
+        tools,
+        workspace,
+        cwd,
+        session,
+        jobs,
+        executor,
+        session_context,
+    )
+    .build()
+    .map(|tools| {
+        tools
+            .with_code_mode_policy(crate::code_mode_policy::claude_tool_policy())
+            .with_code_mode_policy(notices)
+    })
 }
 
 struct ClaudeFileTool {

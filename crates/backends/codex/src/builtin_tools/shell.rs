@@ -18,6 +18,7 @@ pub(crate) struct ExecCommandHandler {
     patches: Patches,
     sessions: Arc<dyn ShellExecutor>,
     workspace: PathBuf,
+    session_context: Arc<nanocode_home::SessionContext>,
 }
 
 impl ExecCommandHandler {
@@ -25,11 +26,13 @@ impl ExecCommandHandler {
         workspace: PathBuf,
         sessions: Arc<dyn ShellExecutor>,
         patches: Patches,
+        session_context: Arc<nanocode_home::SessionContext>,
     ) -> Self {
         Self {
             patches,
             sessions,
             workspace,
+            session_context,
         }
     }
 }
@@ -95,8 +98,11 @@ impl Tool for ExecCommandHandler {
                     }
                     arguments.cmd = rest;
                     if arguments.cmd.is_empty() {
-                        let (direct_limit, output_unit) =
-                            shell_output_limit(arguments.max_output_tokens, context);
+                        let (direct_limit, output_unit) = shell_output_limit(
+                            arguments.max_output_tokens,
+                            context,
+                            &self.session_context,
+                        );
                         return Ok(shell_execution(
                             ExecCommandResult {
                                 chunk_id: None,
@@ -116,7 +122,7 @@ impl Tool for ExecCommandHandler {
                     }
                 }
                 let (direct_limit, output_unit) =
-                    shell_output_limit(arguments.max_output_tokens, context);
+                    shell_output_limit(arguments.max_output_tokens, context, &self.session_context);
                 let command = ExecCommand::new(
                     arguments.cmd,
                     arguments.workdir,
@@ -152,11 +158,18 @@ impl Tool for ExecCommandHandler {
 
 pub(crate) struct WriteStdinHandler {
     sessions: Arc<dyn ShellExecutor>,
+    session_context: Arc<nanocode_home::SessionContext>,
 }
 
 impl WriteStdinHandler {
-    pub(crate) const fn new(sessions: Arc<dyn ShellExecutor>) -> Self {
-        Self { sessions }
+    pub(crate) const fn new(
+        sessions: Arc<dyn ShellExecutor>,
+        session_context: Arc<nanocode_home::SessionContext>,
+    ) -> Self {
+        Self {
+            sessions,
+            session_context,
+        }
     }
 }
 
@@ -183,7 +196,7 @@ impl Tool for WriteStdinHandler {
             let output: ToolResult = {
                 let arguments = input.decode_json::<WriteStdinArguments>()?;
                 let (direct_limit, output_unit) =
-                    shell_output_limit(arguments.max_output_tokens, context);
+                    shell_output_limit(arguments.max_output_tokens, context, &self.session_context);
                 let request = WriteStdin::new(
                     arguments.session_id,
                     arguments.chars,
@@ -214,11 +227,9 @@ impl Tool for WriteStdinHandler {
 fn shell_output_limit(
     requested: Option<usize>,
     context: ToolContext<'_>,
+    session_context: &nanocode_home::SessionContext,
 ) -> (Option<usize>, OutputUnit) {
-    if nanocode_home::session_settings()
-        .tool_output_max_chars
-        .is_some()
-    {
+    if session_context.settings.tool_output_max_chars.is_some() {
         return (None, OutputUnit::Chars);
     }
     if context.deferred_output() {

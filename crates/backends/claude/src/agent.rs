@@ -85,16 +85,14 @@ use std::{
 pub(crate) const TOOL_RESULT_TOKEN_LIMIT: u64 = 25_000;
 const DIRECT_TOOL_RESULT_TOKEN_LIMIT: u64 = 25_000;
 
-pub(crate) fn tool_result_limit(name: &str, code_tokens: u64) -> Option<u64> {
+pub(crate) fn tool_result_limit(
+    name: &str,
+    code_tokens: u64,
+    tool_output_max_chars: Option<usize>,
+) -> Option<u64> {
     match name {
         "Read" => None,
-        "Bash" | "python" | "WebFetch" | "WebSearch"
-            if nanocode_home::session_settings()
-                .tool_output_max_chars
-                .is_some() =>
-        {
-            None
-        }
+        "Bash" | "python" | "WebFetch" | "WebSearch" if tool_output_max_chars.is_some() => None,
         "python" | "exec" | "wait" => Some(code_tokens),
         _ => Some(DIRECT_TOOL_RESULT_TOKEN_LIMIT),
     }
@@ -618,6 +616,7 @@ pub struct ClaudeTools {
         std::path::PathBuf,
         AgentHandle,
         crate::claude_tools::InstallMode,
+        Arc<nanocode_home::SessionContext>,
     )>,
     pub(crate) shared_tool_names: HashSet<String>,
     pub(crate) shared_shutdown: Option<ToolCleanup>,
@@ -637,9 +636,10 @@ impl nanocode_tools::ToolCollection for ClaudeTools {
         mut self,
         tools: impl IntoIterator<Item = Arc<dyn nanocode_tools::Tool>>,
     ) -> Result<Self> {
-        if let Some((catalog, workspace, handle, mode)) = self.shared_catalog.take() {
+        if let Some((catalog, workspace, handle, mode, context)) = self.shared_catalog.take() {
             let catalog = catalog.add_shared_tools(tools)?;
-            let replacement = crate::claude_tools::install(&catalog, workspace, &handle, mode)?;
+            let replacement =
+                crate::claude_tools::install(&catalog, workspace, &handle, mode, context)?;
             let names = replacement
                 .tools
                 .iter()
@@ -991,20 +991,30 @@ pub const LATEST_MODEL: &str = "claude-opus-5-5";
 pub struct Claude {
     client: ClaudeClient,
     model: String,
+    context: Arc<nanocode_home::SessionContext>,
 }
 impl Claude {
-    pub fn builder(client: ClaudeClient, model: impl Into<String>) -> ClaudeBuilder {
-        ClaudeBuilder::new(Self::new(client, model))
+    pub fn builder(
+        client: ClaudeClient,
+        model: impl Into<String>,
+        context: Arc<nanocode_home::SessionContext>,
+    ) -> ClaudeBuilder {
+        ClaudeBuilder::new(Self::new(client, model, context))
     }
 
-    pub fn latest(client: ClaudeClient) -> Self {
-        Self::new(client, LATEST_MODEL)
+    pub fn latest(client: ClaudeClient, context: Arc<nanocode_home::SessionContext>) -> Self {
+        Self::new(client, LATEST_MODEL, context)
     }
 
-    pub fn new(client: ClaudeClient, model: impl Into<String>) -> Self {
+    pub fn new(
+        client: ClaudeClient,
+        model: impl Into<String>,
+        context: Arc<nanocode_home::SessionContext>,
+    ) -> Self {
         Self {
             client,
             model: model.into(),
+            context,
         }
     }
 }
@@ -2100,8 +2110,9 @@ impl ClaudeBuilder {
 
     #[cfg(not(target_family = "wasm"))]
     pub fn tasks(mut self, tasks: Arc<crate::tools::tasks::ClaudeTasks>) -> Self {
+        let context = Arc::clone(&self.claude.context);
         self.task_board = Some(tasks.clone());
-        if nanocode_home::session_settings().disable_background_tasks_tool == Some(true) {
+        if context.settings.disable_background_tasks_tool == Some(true) {
             return self;
         }
         for schema in crate::tools::tasks::ClaudeTasks::definitions() {
@@ -2203,7 +2214,8 @@ impl ClaudeBuilder {
 
     #[cfg(not(target_family = "wasm"))]
     pub(crate) fn web_tools(mut self, native: bool) -> Self {
-        let settings = nanocode_home::session_settings();
+        let session_context = Arc::clone(&self.claude.context);
+        let settings = &session_context.settings;
         if !native && settings.web_search_command.is_none() && settings.web_fetch_command.is_none()
         {
             return self;
@@ -2236,11 +2248,14 @@ impl ClaudeBuilder {
             if let Some(argv) = argv {
                 let argv = argv.clone();
                 let workspace = std::path::PathBuf::from(&self.workspace);
+                let session_context = Arc::clone(&session_context);
                 self = self.tool_with_context(definition, move |input, _| {
                     let argv = argv.clone();
                     let workspace = workspace.clone();
+                    let session_context = Arc::clone(&session_context);
                     async move {
-                        let text = command_web(&workspace, &argv, name, &input).await?;
+                        let text =
+                            command_web(&workspace, &argv, name, &input, &session_context).await?;
                         Ok(ClaudeToolReply::success(ToolResultContent::Text(text)))
                     }
                 });
@@ -2414,6 +2429,7 @@ pub(crate) async fn command_web(
     argv: &[String],
     name: &str,
     input: &Value,
+    session_context: &nanocode_home::SessionContext,
 ) -> std::result::Result<String, String> {
     let key = if name == "WebFetch" { "url" } else { "query" };
     let arg = input[key]
@@ -2427,6 +2443,7 @@ pub(crate) async fn command_web(
         None
     };
     nanocode_process::run_web_commands(
+        session_context,
         workspace,
         &[nanocode_process::WebCommand {
             argv,
@@ -3599,10 +3616,15 @@ impl Conversation {
         rounds > Self::CODE_CALL_ROUNDS || (bytes > Self::CODE_CALL_BYTES as u64 && rounds > 0)
     }
 
-    fn should_auto_compact(&self, threshold: u64, incoming: u64) -> bool {
+    fn should_auto_compact(
+        &self,
+        threshold: u64,
+        incoming: u64,
+        settings: &nanocode_home::SessionSettings,
+    ) -> bool {
         self.active_context_tokens.saturating_add(incoming) >= threshold
             && !self.auto_compaction_suppressed
-            && nanocode_home::session_settings().auto_compact != Some(false)
+            && settings.auto_compact != Some(false)
             && (self.rapid_compactions < 2 || self.rounds_since_compaction >= 3)
     }
 
@@ -4425,6 +4447,7 @@ struct State {
     subagent_type: Option<String>,
     subagent_type_resolver: Option<SubagentTypeResolver>,
     session_id: String,
+    session_context: Arc<nanocode_home::SessionContext>,
 
     lineage: Lineage,
 
@@ -6156,7 +6179,7 @@ impl State {
         if self.hand().is_some() {
             return None;
         }
-        crate::environment::git_status(self.workspace()).await
+        crate::environment::git_status(self.workspace(), Arc::clone(&self.session_context)).await
     }
     fn resolve_context(&self) -> SystemText {
         let current = self.fresh_context();
@@ -6197,10 +6220,15 @@ impl State {
                 let workspace = self.workspace();
                 (
                     self.hand().map_or_else(
-                        || crate::environment::environment_section(&workspace),
+                        || {
+                            crate::environment::environment_section(
+                                &workspace,
+                                &self.session_context,
+                            )
+                        },
                         |hand| hand.render().0,
                     ),
-                    crate::environment::project_instructions(&workspace),
+                    crate::environment::project_instructions(&workspace, &self.session_context),
                 )
             }
         };
@@ -6275,7 +6303,7 @@ impl State {
         nanocode_agent_core::instructions_changed(sent, &live)
     }
     fn context_notices(&self, conversation: &Conversation) -> Vec<String> {
-        let exact = nanocode_home::session_settings().exact_instructions;
+        let exact = self.session_context.settings.exact_instructions;
         let drift = self.system_drift();
         if exact && drift.is_none() {
             return Vec::new();
@@ -6522,7 +6550,7 @@ impl State {
         )
     }
     fn build_system_from(&self, environment: &str, instructions: Option<&str>) -> Option<Value> {
-        if nanocode_home::session_settings().exact_instructions {
+        if self.session_context.settings.exact_instructions {
             return (!self.system.is_empty()).then(|| json!(self.system));
         }
         if let Some(blocks) = &self.system_blocks
@@ -9404,10 +9432,17 @@ impl ClaudeBuilder {
         if builder.tools_factory.is_none() {
             let workspace = request.workspace;
             let defaults = std::mem::take(&mut runtime);
+            let context = Arc::clone(&builder.claude.context);
             builder = builder
                 .tools_factory(move |handle| {
                     let additive = defaults.for_agent(&handle);
-                    crate::install_default_tools(workspace.clone(), &handle, None, additive)
+                    crate::install_default_tools(
+                        workspace.clone(),
+                        &handle,
+                        None,
+                        additive,
+                        Arc::clone(&context),
+                    )
                 })
                 .code_only(true);
         }
@@ -9456,7 +9491,10 @@ fn upstream_tool_defaults(content: &mut [ContentBlock]) {
 
 #[cfg(not(target_family = "wasm"))]
 #[doc(hidden)]
-pub fn check_cache_ttl(elapsed_secs: u64) -> std::result::Result<(bool, bool), String> {
+pub fn check_cache_ttl(
+    elapsed_secs: u64,
+    context: Arc<nanocode_home::SessionContext>,
+) -> std::result::Result<(bool, bool), String> {
     let api_client = nanocode_backend_claude_client::ClaudeClient::messages_api(
         "https://api.anthropic.com",
         "sk-ant-sim",
@@ -9470,8 +9508,12 @@ pub fn check_cache_ttl(elapsed_secs: u64) -> std::result::Result<(bool, bool), S
     let recorded = now_secs.saturating_sub(elapsed_secs);
 
     let explicit_5m = assemble::build_inner(
-        ClaudeBuilder::new(Claude::new(sub_client.clone(), "claude-sonnet-4-6"))
-            .cache_five_minutes(),
+        ClaudeBuilder::new(Claude::new(
+            sub_client.clone(),
+            "claude-sonnet-4-6",
+            Arc::clone(&context),
+        ))
+        .cache_five_minutes(),
     )
     .map_err(|error| error.to_string())?
     .0;
@@ -9481,6 +9523,7 @@ pub fn check_cache_ttl(elapsed_secs: u64) -> std::result::Result<(bool, bool), S
     let auto_sub = assemble::build_inner(ClaudeBuilder::new(Claude::new(
         sub_client,
         "claude-sonnet-4-6",
+        Arc::clone(&context),
     )))
     .map_err(|error| error.to_string())?
     .0;
@@ -9491,6 +9534,7 @@ pub fn check_cache_ttl(elapsed_secs: u64) -> std::result::Result<(bool, bool), S
     let auto_api = assemble::build_inner(ClaudeBuilder::new(Claude::new(
         api_client,
         "claude-sonnet-4-6",
+        Arc::clone(&context),
     )))
     .map_err(|error| error.to_string())?
     .0;
@@ -9540,7 +9584,10 @@ pub struct ClaudeParityProbe {
 
 #[cfg(not(target_family = "wasm"))]
 #[doc(hidden)]
-pub fn check_claude_parity(timeout_float: f64) -> std::result::Result<ClaudeParityProbe, String> {
+pub fn check_claude_parity(
+    timeout_float: f64,
+    context: Arc<nanocode_home::SessionContext>,
+) -> std::result::Result<ClaudeParityProbe, String> {
     let client = nanocode_backend_claude_client::ClaudeClient::messages_api(
         "https://api.anthropic.com",
         "sk-ant-sim",
@@ -9549,22 +9596,42 @@ pub fn check_claude_parity(timeout_float: f64) -> std::result::Result<ClaudePari
     )
     .map_err(|error| error.to_string())?;
     let headless_state = assemble::build_inner(
-        ClaudeBuilder::new(Claude::new(client.clone(), "claude-opus-5-5")).headless(true),
+        ClaudeBuilder::new(Claude::new(
+            client.clone(),
+            "claude-opus-5-5",
+            Arc::clone(&context),
+        ))
+        .headless(true),
     )
     .map_err(|error| error.to_string())?
     .0;
     let interactive_state = assemble::build_inner(
-        ClaudeBuilder::new(Claude::new(client.clone(), "claude-opus-5-5")).headless(false),
+        ClaudeBuilder::new(Claude::new(
+            client.clone(),
+            "claude-opus-5-5",
+            Arc::clone(&context),
+        ))
+        .headless(false),
     )
     .map_err(|error| error.to_string())?
     .0;
     let fable_state = assemble::build_inner(
-        ClaudeBuilder::new(Claude::new(client.clone(), "claude-fable-5-2")).headless(true),
+        ClaudeBuilder::new(Claude::new(
+            client.clone(),
+            "claude-fable-5-2",
+            Arc::clone(&context),
+        ))
+        .headless(true),
     )
     .map_err(|error| error.to_string())?
     .0;
     let sonnet_state = assemble::build_inner(
-        ClaudeBuilder::new(Claude::new(client.clone(), "claude-sonnet-5-5")).headless(true),
+        ClaudeBuilder::new(Claude::new(
+            client.clone(),
+            "claude-sonnet-5-5",
+            Arc::clone(&context),
+        ))
+        .headless(true),
     )
     .map_err(|error| error.to_string())?
     .0;
@@ -9626,6 +9693,7 @@ pub fn check_claude_parity(timeout_float: f64) -> std::result::Result<ClaudePari
     let api_cache_state = assemble::build_inner(ClaudeBuilder::new(Claude::new(
         client.clone(),
         "claude-opus-5-5",
+        Arc::clone(&context),
     )))
     .map_err(|error| error.to_string())?
     .0;
@@ -9701,9 +9769,10 @@ pub fn check_claude_parity(timeout_float: f64) -> std::result::Result<ClaudePari
     let cold_max_thinking_wire_ok = ["claude-opus-5-5", "claude-sonnet-5-5"]
         .iter()
         .all(|model| {
-            let Ok(builder) = ClaudeBuilder::new(Claude::new(client.clone(), *model))
-                .headless(true)
-                .thinking(Thinking::Max)
+            let Ok(builder) =
+                ClaudeBuilder::new(Claude::new(client.clone(), *model, Arc::clone(&context)))
+                    .headless(true)
+                    .thinking(Thinking::Max)
             else {
                 return false;
             };
@@ -9783,21 +9852,28 @@ pub fn check_claude_parity(timeout_float: f64) -> std::result::Result<ClaudePari
         prefix: None,
         settings: None,
     };
-    let (restored_builder, _, _) =
-        ClaudeBuilder::new(Claude::new(client.clone(), "claude-opus-5-5"))
-            .apply_folded_restored(make_restored(true))
-            .map_err(|error| error.to_string())?;
+    let (restored_builder, _, _) = ClaudeBuilder::new(Claude::new(
+        client.clone(),
+        "claude-opus-5-5",
+        Arc::clone(&context),
+    ))
+    .apply_folded_restored(make_restored(true))
+    .map_err(|error| error.to_string())?;
     let restored_state = assemble::build_inner(restored_builder)
         .map_err(|error| error.to_string())?
         .0;
-    let (empty_builder, _, _) = ClaudeBuilder::new(Claude::new(client.clone(), "claude-opus-5-5"))
-        .apply_folded_restored(make_restored(false))
-        .map_err(|error| error.to_string())?;
+    let (empty_builder, _, _) = ClaudeBuilder::new(Claude::new(
+        client.clone(),
+        "claude-opus-5-5",
+        Arc::clone(&context),
+    ))
+    .apply_folded_restored(make_restored(false))
+    .map_err(|error| error.to_string())?;
     let empty_state = assemble::build_inner(empty_builder)
         .map_err(|error| error.to_string())?
         .0;
     let (override_builder, _, _) =
-        ClaudeBuilder::new(Claude::new(client.clone(), "claude-opus-5-5"))
+        ClaudeBuilder::new(Claude::new(client, "claude-opus-5-5", Arc::clone(&context)))
             .thinking(Thinking::Low)
             .map_err(|error| error.to_string())?
             .apply_folded_restored(make_restored(true))
@@ -9845,17 +9921,18 @@ pub fn check_claude_parity(timeout_float: f64) -> std::result::Result<ClaudePari
     });
     let bash_preserved = crate::upstream::tool_definition("Bash").is_some();
     let upstream_prompts_preserved = system_preserved && bash_preserved;
-    let code_mode_bash_verbatim = crate::defaults::hand_tools(std::env::temp_dir())
-        .ok()
-        .and_then(|tools| {
-            tools.registered_tools().find_map(|tool| {
-                let def = tool.definition();
-                (def.name() == "Bash").then(|| def.description().to_owned())
+    let code_mode_bash_verbatim =
+        crate::defaults::hand_tools(std::env::temp_dir(), Arc::clone(&context))
+            .ok()
+            .and_then(|tools| {
+                tools.registered_tools().find_map(|tool| {
+                    let def = tool.definition();
+                    (def.name() == "Bash").then(|| def.description().to_owned())
+                })
             })
-        })
-        .is_some_and(|desc| {
-            desc.as_str() == &*nanocode_backend_claude_tools::upstream::tool("Bash").description
-        });
+            .is_some_and(|desc| {
+                desc.as_str() == &*nanocode_backend_claude_tools::upstream::tool("Bash").description
+            });
     let tool_res = |id: &str, text: &str| -> HistoryMessage {
         Message {
             role: Role::User,
@@ -10064,6 +10141,13 @@ mod durable_prompt_tests {
                 "https://api.anthropic.com/v1/messages",
                 "test-key",
             );
+            let context = Arc::new(nanocode_home::SessionContext::new(
+                std::env::temp_dir(),
+                nanocode_home::SessionSettings::default(),
+                Vec::new(),
+                nanocode_home::SessionShell::Disabled,
+                None,
+            ));
             let levels = [
                 (Thinking::Medium, crate::Effort::Medium, "medium"),
                 (Thinking::High, crate::Effort::High, "high"),
@@ -10073,10 +10157,14 @@ mod durable_prompt_tests {
 
             for model in ["claude-opus-5-5", "claude-sonnet-5-5", "claude-fable-5-2"] {
                 for (thinking, expected_effort, expected_str) in levels {
-                    let builder = ClaudeBuilder::new(Claude::new(client.clone(), model))
-                        .headless(true)
-                        .thinking(thinking)
-                        .expect("thinking supported for Claude model");
+                    let builder = ClaudeBuilder::new(Claude::new(
+                        client.clone(),
+                        model,
+                        Arc::clone(&context),
+                    ))
+                    .headless(true)
+                    .thinking(thinking)
+                    .expect("thinking supported for Claude model");
                     let (state, _, _) = assemble::build_inner(builder).expect("state builds");
                     assert_eq!(state.run_labels().1, expected_str);
                     let req = state.request_template(None, EffortPin::Unpinned);
@@ -10125,10 +10213,14 @@ mod durable_prompt_tests {
 
             for model in ["gpt-6.2-astra", "gpt-6.2-sol"] {
                 for (thinking, expected_effort, expected_str) in levels {
-                    let builder = ClaudeBuilder::new(Claude::new(client.clone(), model))
-                        .headless(true)
-                        .thinking(thinking)
-                        .expect("thinking supported for GPT-6.2 model on Claude backend");
+                    let builder = ClaudeBuilder::new(Claude::new(
+                        client.clone(),
+                        model,
+                        Arc::clone(&context),
+                    ))
+                    .headless(true)
+                    .thinking(thinking)
+                    .expect("thinking supported for GPT-6.2 model on Claude backend");
                     let (state, _, _) = assemble::build_inner(builder).expect("state builds");
                     assert_eq!(state.run_labels().1, expected_str);
                     let req = state.request_template(None, EffortPin::Unpinned);

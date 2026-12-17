@@ -187,7 +187,7 @@ fn build_agy_runtime(
         .map_err(|error| format!("tools build: {error}"))?;
     let store =
         nanocode::session_store(kv.store()).map_err(|error| format!("session store: {error}"))?;
-    Nanocode::builder()
+    Nanocode::builder(crate::context())
         .tools(tools)
         .durability(store)
         .runner_management(false)
@@ -542,7 +542,7 @@ async fn check_antigravity_blob_images(kv: SimSql) -> Result<(), String> {
         .map_err(|error| format!("blob tools build: {error}"))?;
     let store = nanocode::session_store(kv.store())
         .map_err(|error| format!("blob session store: {error}"))?;
-    let runtime = Nanocode::builder()
+    let runtime = Nanocode::builder(crate::context())
         .tools(tools)
         .durability(store)
         .images(ImageHistory::default().with_blob_store(Arc::clone(&blobs) as _))
@@ -679,7 +679,7 @@ async fn check_antigravity_blob_images(kv: SimSql) -> Result<(), String> {
         .tool(MultimodalTool)
         .build()
         .map_err(|error| format!("facts tools build: {error}"))?;
-    let facts_rt = Nanocode::builder()
+    let facts_rt = Nanocode::builder(crate::context())
         .tools(facts_tools)
         .gates(facts)
         .images(ImageHistory::default().with_blob_store(Arc::clone(&facts_blobs) as _))
@@ -792,7 +792,7 @@ async fn check_antigravity_blob_images(kv: SimSql) -> Result<(), String> {
     let missing_sender = ScriptedSender::new(vec![stop_chunk("should not send")]);
     let missing_store = nanocode::session_store(kv.store())
         .map_err(|error| format!("missing blob session store: {error}"))?;
-    let missing_rt = Nanocode::builder()
+    let missing_rt = Nanocode::builder(crate::context())
         .tools(agy_tools())
         .durability(missing_store)
         .images(ImageHistory::default().with_blob_store(empty_blobs))
@@ -1203,9 +1203,12 @@ fn check_eval_drilldown_3_sync(mutation: WireParityMutation) -> Result<(), Strin
 }
 
 async fn check_leading_sleep_gating(mutation: WireParityMutation) -> Result<(), String> {
-    let idle_bash = ClaudeBash::new(MockSleepExecutor {
-        busy: mutation == WireParityMutation::BlockSleepWithoutBgJobs,
-    });
+    let idle_bash = ClaudeBash::new(
+        MockSleepExecutor {
+            busy: mutation == WireParityMutation::BlockSleepWithoutBgJobs,
+        },
+        crate::context(),
+    );
     let idle_res = idle_bash
         .execute_call(
             "Bash",
@@ -1219,7 +1222,7 @@ async fn check_leading_sleep_gating(mutation: WireParityMutation) -> Result<(), 
             "leading_sleep must succeed when no background job is active, got {idle_res:?}"
         ));
     }
-    let busy_bash = ClaudeBash::new(MockSleepExecutor { busy: true });
+    let busy_bash = ClaudeBash::new(MockSleepExecutor { busy: true }, crate::context());
     let busy_res = busy_bash
         .execute_call(
             "Bash",
@@ -1305,7 +1308,7 @@ async fn check_async_wait() -> Result<(), String> {
         defer_loading: false,
         cache_control: None,
     };
-    let (agent, _events) = Claude::builder(client, "claude-opus-5-5")
+    let (agent, _events) = Claude::builder(client, "claude-opus-5-5", crate::context())
         .async_tools(true)
         .async_tool_yield(Duration::from_millis(1))
         .tool(tool, |_| async {
@@ -1394,11 +1397,12 @@ async fn check_claude_subagent_policy_inner() -> Result<(), String> {
         bodies: Arc::clone(&bodies),
         calls: &[],
     });
-    let (parent, _events): (Agent, _) = Claude::builder(client, "claude-opus-5-5")
-        .fast_mode(true)
-        .cache_one_hour()
-        .build()
-        .map_err(|error| format!("parent build: {error}"))?;
+    let (parent, _events): (Agent, _) =
+        Claude::builder(client, "claude-opus-5-5", crate::context())
+            .fast_mode(true)
+            .cache_one_hour()
+            .build()
+            .map_err(|error| format!("parent build: {error}"))?;
     parent
         .prompt(PromptRequest::new("parent turn"))
         .await
@@ -1554,7 +1558,10 @@ pub fn verify(
 async fn check_code_mode_image_paths_and_wait_guidance() -> Result<(), String> {
     use nanocode_code_mode::code_mode::CodeModeRuntime;
 
-    let runtime = CodeModeRuntime::new_with_turn(Arc::new(std::sync::atomic::AtomicU64::new(1)));
+    let runtime = CodeModeRuntime::new_with_turn(
+        Arc::new(std::sync::atomic::AtomicU64::new(1)),
+        crate::context(),
+    );
     let wait_context =
         ToolContext::new("sim", "sess", "wait-call", &[], 1000).with_turn_id(Some("turn-1"));
     let wait_result = runtime

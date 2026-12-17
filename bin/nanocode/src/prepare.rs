@@ -6,6 +6,8 @@ pub(super) fn prepare<'a>(
     clients: ModelClients,
     notify: &'a mut (dyn FnMut(&str) -> Result<()> + Send),
     headless: bool,
+    session_context: std::sync::Arc<nanocode_home::SessionContext>,
+    passed_env: Vec<(String, String)>,
 ) -> nanocode_sync::future::BoxFuture<'a, Result<Prepared>> {
     Box::pin(async move {
         let workspace = match &args.workspace {
@@ -13,7 +15,7 @@ pub(super) fn prepare<'a>(
                 .map_err(|error| format!("workspace {}: {error}", path.display()))?,
             None => std::env::current_dir()?,
         };
-        let home = host::home_dir(args.home.as_deref())?;
+        let home = session_context.nanocode_home.clone();
         let auth_mode = match (args.auth_mode.unwrap_or_default(), &args.account) {
             (AuthModeArg::Auto, Some(_)) => AuthModeArg::Plan,
             (mode, _) => mode,
@@ -24,12 +26,10 @@ pub(super) fn prepare<'a>(
                 std::fs::read_to_string(path)
                     .map_err(|error| format!("--system-prompt-file {}: {error}", path.display()))?,
             ),
-            (None, None) if nanocode_home::session_settings().exact_instructions => {
-                Some(String::new())
-            }
+            (None, None) if session_context.settings.exact_instructions => Some(String::new()),
             (None, None) => None,
         };
-        let clients = clients.tool_environment(tool_environment(args)?);
+        let clients = clients.tool_environment(passed_env);
         let gateway = host::gateway(&args.gateway)?;
         if args.cyber_access_program.is_some() && gateway.is_some() {
             return Err(
@@ -42,7 +42,7 @@ pub(super) fn prepare<'a>(
                 "this binary supplies its own Codex client; --gateway is unavailable".into(),
             );
         }
-        let saved = if nanocode_home::session_settings().load_user_settings == Some(false) {
+        let saved = if session_context.settings.load_user_settings == Some(false) {
             defaults::Defaults::default()
         } else {
             defaults::load(&home).await?
@@ -206,6 +206,7 @@ pub(super) fn prepare<'a>(
         }
         let config = HostConfig {
             workspace,
+            session_context,
             store,
             gates,
             subagents: match (args.no_subagents, args.subagents) {
@@ -303,7 +304,17 @@ pub(super) fn prepare<'a>(
     })
 }
 
-pub(super) fn tool_environment(args: &SessionArgs) -> Result<Vec<(String, String)>> {
+pub(super) type PreparedContext = (
+    std::sync::Arc<nanocode_home::SessionContext>,
+    Vec<(String, String)>,
+);
+
+pub(super) fn build_session_context(
+    home: PathBuf,
+    args: &SessionArgs,
+    settings: nanocode_home::SessionSettings,
+    runner_token: Option<&str>,
+) -> Result<PreparedContext> {
     let mut passed = Vec::new();
     for name in &args.pass_env {
         if name.eq_ignore_ascii_case(RUNNER_TOKEN) {
@@ -313,13 +324,40 @@ pub(super) fn tool_environment(args: &SessionArgs) -> Result<Vec<(String, String
             passed.push((name.clone(), value));
         }
     }
-    register_pass_env(args.pass_env.iter());
-    nanocode_process::set_command_environment(
-        passed
-            .iter()
-            .map(|(name, value)| (name.into(), value.into()))
-            .collect(),
+    let shell = nanocode_home::shell::chosen().ok_or("psh is not the chosen shell")?;
+    let mut context = nanocode_home::SessionContext::from_process_env(
+        home,
+        settings,
+        nanocode_home::SessionShell::Bundled(shell),
+        Some(std::sync::Arc::new(|_, _| Ok(()))),
     );
-    nanocode_process::set_allow_all_commands();
-    Ok(passed)
+    if args.home.is_some() {
+        context.environment.push((
+            nanocode_home::NANOCODE_HOME_ENV.into(),
+            context.nanocode_home.clone().into_os_string(),
+        ));
+    }
+    context.pass_env = passed
+        .iter()
+        .map(|(name, value)| (name.into(), value.into()))
+        .collect();
+    context.pyrepl =
+        nanocode::code_mode::pyrepl::discover_pyrepl_bin(&context.environment).map(|executable| {
+            nanocode_home::PythonWorker {
+                executable,
+                lease: nanocode_home::PythonLease::Session,
+            }
+        });
+    if let Some(token) = runner_token {
+        context.register_output_secret(token);
+    }
+    Ok((std::sync::Arc::new(context), passed))
+}
+
+#[cfg(test)]
+pub(crate) fn choose_test_shell() {
+    let shell = nanocode_home::shell::Shell::psh("/bin/sh".into(), Vec::new());
+    if nanocode_home::shell::choose(shell.clone()).is_err() {
+        assert_eq!(nanocode_home::shell::chosen(), Some(shell));
+    }
 }

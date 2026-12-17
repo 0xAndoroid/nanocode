@@ -415,7 +415,7 @@ fn runtime(
         .effect_gate(gate)
         .build()
         .map_err(|error| format!("tools: {error}"))?;
-    let builder = Nanocode::builder()
+    let builder = Nanocode::builder(crate::context())
         .tools(tools)
         .runner_management(false)
         .workspace(dir.to_owned())

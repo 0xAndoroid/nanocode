@@ -70,7 +70,7 @@ fn config(reply: impl Fn(&Value) -> Option<String> + Send + Sync + 'static) -> D
         google_sender: None,
         provider_override: None,
         sender: Some(Arc::new(Script(reply))),
-        runtime: ToolRuntime::new("/workspace", vec![]),
+        runtime: ToolRuntime::new("/workspace", vec![], session_context()),
         durable: None,
         fact_log: None,
         initial_fold: None,
@@ -82,7 +82,18 @@ fn config(reply: impl Fn(&Value) -> Option<String> + Send + Sync + 'static) -> D
         initial_steps: Default::default(),
         initial_last_input_tokens: 0,
         initial_last_est_tokens: 0,
+        session_context: session_context(),
     }
+}
+
+fn session_context() -> Arc<nanocode_home::SessionContext> {
+    Arc::new(nanocode_home::SessionContext::new(
+        PathBuf::from("/workspace"),
+        nanocode_home::SessionSettings::default(),
+        Vec::new(),
+        nanocode_home::SessionShell::Disabled,
+        None,
+    ))
 }
 
 struct NoTools;
@@ -489,7 +500,7 @@ fn compaction_keeps_calls_paired_across_a_developer_edit() {
             }
             Some(tool_calls(&["first", "second"]))
         });
-        cfg.runtime = ToolRuntime::new("/workspace", vec![tool.clone()]);
+        cfg.runtime = ToolRuntime::new("/workspace", vec![tool.clone()], session_context());
         let agent = BackendRuntime::new("session").0.bind(Driver::new(cfg));
         let turn = agent.prompt(large()).await.unwrap();
         tool.started.wait().await;
@@ -544,7 +555,7 @@ fn a_turn_runs_more_than_256_tool_rounds() {
             })
         });
         cfg.auto_compact_window = None;
-        cfg.runtime = ToolRuntime::new("/workspace", vec![tool.clone()]);
+        cfg.runtime = ToolRuntime::new("/workspace", vec![tool.clone()], session_context());
         let (agent, _) = open(cfg, gates(Arc::new(MemoryGates::new()))).await;
         let turn = agent.prompt("question").await.unwrap();
         assert_eq!(turn.await.unwrap().final_message, "done");
@@ -604,7 +615,7 @@ fn anthropic_keeps_edits_after_all_serial_results_live_and_on_replay() {
             if !compact {
                 cfg.auto_compact_window = None;
             }
-            cfg.runtime = ToolRuntime::new("/workspace", vec![tool.clone()]);
+            cfg.runtime = ToolRuntime::new("/workspace", vec![tool.clone()], session_context());
             let (agent, _) = open(cfg, gates(store.clone())).await;
             let turn = agent.prompt(large()).await.unwrap();
             tool.started.wait().await;
@@ -635,7 +646,7 @@ fn cold_reopen_closes_held_calls_across_an_edit_without_replaying_them() {
         let store = Arc::new(MemoryGates::new());
         let tool = Arc::new(HeldTool::default());
         let mut cfg = config(|_| Some(tool_calls(&["first", "second"])));
-        cfg.runtime = ToolRuntime::new("/workspace", vec![tool.clone()]);
+        cfg.runtime = ToolRuntime::new("/workspace", vec![tool.clone()], session_context());
         let (agent, _) = open(cfg, gates(store.clone())).await;
         let request = || PromptRequest::new("question").request_id("id");
         let turn = agent.prompt(request()).await.unwrap();
@@ -664,7 +675,7 @@ fn cold_reopen_closes_held_calls_across_an_edit_without_replaying_them() {
         });
         let replay = Arc::new(HeldTool::default());
         replay.release.fire();
-        cfg.runtime = ToolRuntime::new("/workspace", vec![replay.clone()]);
+        cfg.runtime = ToolRuntime::new("/workspace", vec![replay.clone()], session_context());
         let (agent, _) = open(cfg, cold).await;
         let resumed = agent.prompt(request()).await.unwrap();
         assert_eq!(resumed.await.unwrap().final_message, "done");

@@ -1262,7 +1262,14 @@ mod tests {
                 .build()
                 .unwrap()
                 .with_runner_pool(RunnerPool::new());
-            let tool_runtime = ToolRuntime::new_with_tools(&local_dir, Vec::new(), &tools);
+            let context = Arc::new(nanocode_home::SessionContext::new(
+                local_dir.clone(),
+                Default::default(),
+                Vec::new(),
+                nanocode_home::SessionShell::Disabled,
+                None,
+            ));
+            let tool_runtime = ToolRuntime::new_with_tools(&local_dir, Vec::new(), &tools, context);
 
             let defs = tool_runtime.registered_code_mode_definitions();
             for tool_name in ["mcp__cua_repl__js", "mcp__cua_repl__js_reset"] {

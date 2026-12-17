@@ -34,7 +34,8 @@ impl App {
                 nanocode_platform::spawn_task(tempo(tx));
             }
             "opencode" | "opencode-go" => {
-                nanocode_platform::spawn_task(opencode(tx));
+                let home = self.home.clone();
+                nanocode_platform::spawn_task(async move { opencode(tx, &home).await });
             }
             "antigravity" => self.login_google(
                 rest.trim(),
@@ -106,10 +107,11 @@ impl App {
                 let (sender, receiver) = channel(1);
                 *pending = Some(sender.downgrade());
                 let tx = self.tx.clone();
+                let home = self.home.clone();
                 nanocode_platform::spawn_task(async move {
                     match login {
-                        Pasting::Codex => codex(tx, receiver, account).await,
-                        Pasting::Claude => claude(tx, receiver, account).await,
+                        Pasting::Codex => codex(tx, receiver, &home, account).await,
+                        Pasting::Claude => claude(tx, receiver, &home, account).await,
                     }
                     drop(sender);
                 });
@@ -150,6 +152,7 @@ impl App {
                 };
                 nanocode_platform::spawn_task(google(
                     self.tx.clone(),
+                    self.home.clone(),
                     self.host.config.google.clone(),
                     method,
                     model,
@@ -268,12 +271,13 @@ impl Pasting {
 async fn codex(
     tx: UnboundedSender<AppEvent>,
     mut callbacks: Receiver<String>,
+    home: &std::path::Path,
     account: Option<String>,
 ) {
     let notice = |level, text| drop(tx.send(AppEvent::Notice(level, text)));
     let path = match &account {
-        Some(account) => chatgpt_account_file(account).map_err(|error| error.to_string()),
-        None => chatgpt_auth_file().map_err(|error| error.to_string()),
+        Some(account) => chatgpt_account_file(home, account).map_err(|error| error.to_string()),
+        None => Ok(chatgpt_auth_file(home)),
     };
     let path = match path {
         Ok(path) => path,
@@ -317,12 +321,13 @@ async fn codex(
 async fn claude(
     tx: UnboundedSender<AppEvent>,
     mut callbacks: Receiver<String>,
+    home: &std::path::Path,
     account: Option<String>,
 ) {
     let notice = |level, text| drop(tx.send(AppEvent::Notice(level, text)));
     let started = match &account {
-        Some(account) => ClaudeHomeLogin::start_account_with_paste_fallback(account).await,
-        None => ClaudeHomeLogin::start_with_paste_fallback().await,
+        Some(account) => ClaudeHomeLogin::start_account_with_paste_fallback(home, account).await,
+        None => ClaudeHomeLogin::start_with_paste_fallback(home).await,
     };
     let login = match started {
         Ok(login) => login,
@@ -362,6 +367,7 @@ async fn claude(
 
 async fn google(
     tx: UnboundedSender<AppEvent>,
+    home: std::path::PathBuf,
     args: crate::cli::GoogleArgs,
     method: Option<nanocode::antigravity::AuthMethod>,
     model: String,
@@ -382,7 +388,7 @@ async fn google(
             config.method = Some(method);
             config
         }
-        None => match args.resolved_config().await {
+        None => match args.resolved_config(&home).await {
             Ok(config) => crate::setup::login_config(config),
             Err(error) => {
                 notice(NoticeLevel::Error, format!("login google: {error}"));
@@ -390,7 +396,7 @@ async fn google(
             }
         },
     };
-    match crate::setup::google(&config, &model, &mut report).await {
+    match crate::setup::google(&config, &model, &mut report, &home).await {
         Ok(account) => {
             let text = match config.method {
                 Some(AuthMethod::GoogleAiPlan) => format!(
@@ -443,7 +449,7 @@ async fn tempo(tx: UnboundedSender<AppEvent>) {
     }
 }
 
-async fn opencode(tx: UnboundedSender<AppEvent>) {
+async fn opencode(tx: UnboundedSender<AppEvent>, home: &std::path::Path) {
     let notice = |level, text| drop(tx.send(AppEvent::Notice(level, text)));
     let login = match crate::opencode_console::DeviceLogin::start().await {
         Ok(login) => login,
@@ -457,7 +463,7 @@ async fn opencode(tx: UnboundedSender<AppEvent>) {
             login.user_code()
         ),
     );
-    match login.complete().await {
+    match login.complete(home).await {
         Ok(_) => notice(
             NoticeLevel::Info,
             "signed in to OpenCode; restart nanocode to run opencode-go/<model> on your OpenCode Go subscription".to_owned(),
@@ -552,38 +558,24 @@ pub async fn login_at(
     if !home.is_absolute() {
         return Err("login requires an absolute home directory".into());
     }
-    let scope = std::sync::Arc::new(nanocode_process::SessionScope {
-        settings: std::sync::Arc::new(nanocode_home::SessionSettings {
-            load_user_settings: Some(false),
-            ..Default::default()
-        }),
-        nanocode_home: home.to_path_buf(),
-        environment: Vec::new(),
-        pass_env: Vec::new(),
-        pyrepl_bin: None,
-        pre_tool_hook: None,
-    });
     let account = account.map(str::to_owned);
-    scope
-        .run(async move {
-            match provider {
-                QuotaHarness::Claude => cli_claude(account, true).await,
-                QuotaHarness::Codex => cli_codex(account, true).await,
-                QuotaHarness::Antigravity => {
-                    crate::setup::terminal_subscription(account.as_deref()).await
-                }
-            }
-        })
-        .await
+    match provider {
+        QuotaHarness::Claude => cli_claude(home, account, true).await,
+        QuotaHarness::Codex => cli_codex(home, account, true).await,
+        QuotaHarness::Antigravity => {
+            crate::setup::terminal_subscription(home, account.as_deref()).await
+        }
+    }
 }
 
 pub(crate) async fn cli_claude(
+    home: &std::path::Path,
     account: Option<String>,
     no_browser: bool,
 ) -> crate::host::Result<()> {
     let login = match &account {
-        Some(name) => ClaudeHomeLogin::start_account_with_paste_fallback(name).await?,
-        None => ClaudeHomeLogin::start_with_paste_fallback().await?,
+        Some(name) => ClaudeHomeLogin::start_account_with_paste_fallback(home, name).await?,
+        None => ClaudeHomeLogin::start_with_paste_fallback(home).await?,
     };
     let url = login.authorization_url().to_owned();
     let opened = opens_browser(no_browser) && crate::extras::open_url(&url);
@@ -635,12 +627,13 @@ pub(crate) async fn cli_claude(
 }
 
 pub(crate) async fn cli_codex(
+    home: &std::path::Path,
     account: Option<String>,
     no_browser: bool,
 ) -> crate::host::Result<()> {
     let path = match &account {
-        Some(name) => chatgpt_account_file(name)?,
-        None => chatgpt_auth_file()?,
+        Some(name) => chatgpt_account_file(home, name)?,
+        None => chatgpt_auth_file(home),
     };
     let login = ChatGptLogin::start_with_paste_fallback(path).await?;
     let url = login.authorization_url().to_owned();

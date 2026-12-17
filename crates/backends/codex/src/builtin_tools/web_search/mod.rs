@@ -25,10 +25,11 @@ const TOOL_TIMEOUT: Duration = Duration::from_secs(45);
 const RETRY_DELAY: Duration = Duration::from_millis(200);
 
 async fn command_web(
+    session_context: &nanocode_home::SessionContext,
     workspace: &std::path::Path,
     commands: &SearchCommands,
-    settings: &nanocode_home::SessionSettings,
 ) -> Option<Result<String, String>> {
+    let settings = &session_context.settings;
     let mut calls = Vec::new();
     if let (Some(argv), Some(queries)) = (&settings.web_search_command, &commands.search_query) {
         calls.extend(queries.iter().map(|query| nanocode_process::WebCommand {
@@ -47,10 +48,13 @@ async fn command_web(
     if calls.is_empty() {
         return None;
     }
-    Some(nanocode_process::run_web_commands(workspace, &calls).await)
+    Some(nanocode_process::run_web_commands(session_context, workspace, &calls).await)
 }
 
-struct CommandWeb(std::path::PathBuf);
+struct CommandWeb {
+    workspace: std::path::PathBuf,
+    session_context: std::sync::Arc<nanocode_home::SessionContext>,
+}
 
 impl nanocode_tool_host::FunctionHandler for CommandWeb {
     fn call<'a>(
@@ -60,7 +64,7 @@ impl nanocode_tool_host::FunctionHandler for CommandWeb {
         _: ToolContext<'a>,
     ) -> nanocode_tool_host::embedded::HostFuture<'a, Result<serde_json::Value, String>> {
         Box::pin(async move {
-            let settings = nanocode_home::session_settings();
+            let settings = &self.session_context.settings;
             let fields = input.as_object().ok_or("expected hand web operations")?;
             for (field, value) in fields {
                 let (command, argument) = match field.as_str() {
@@ -82,7 +86,7 @@ impl nanocode_tool_host::FunctionHandler for CommandWeb {
                 }
             }
             let commands = serde_json::from_value(input).map_err(|issue| issue.to_string())?;
-            command_web(&self.0, &commands, &settings)
+            command_web(&self.session_context, &self.workspace, &commands)
                 .await
                 .ok_or("unsupported hand web operation")?
                 .map(serde_json::Value::String)
@@ -90,12 +94,18 @@ impl nanocode_tool_host::FunctionHandler for CommandWeb {
     }
 }
 
-pub fn command_tool(workspace: std::path::PathBuf) -> nanocode_tool_host::FunctionTool {
+pub fn command_tool(
+    workspace: std::path::PathBuf,
+    session_context: std::sync::Arc<nanocode_home::SessionContext>,
+) -> nanocode_tool_host::FunctionTool {
     nanocode_tool_host::FunctionTool::new(
         "web__run",
         DESCRIPTION,
         commands_schema(),
-        std::sync::Arc::new(CommandWeb(workspace)),
+        std::sync::Arc::new(CommandWeb {
+            workspace,
+            session_context,
+        }),
     )
 }
 
@@ -104,15 +114,21 @@ pub struct WebSearchHandler {
     endpoint: String,
     auth: OpenAiAuth,
     http_layer: Option<std::sync::Arc<dyn nanocode_http::layer::Layer>>,
+    session_context: std::sync::Arc<nanocode_home::SessionContext>,
 }
 
 impl WebSearchHandler {
-    pub fn with_client(config: WebSearchConfig, client: nanocode_http::Client) -> Self {
+    pub fn with_client(
+        config: WebSearchConfig,
+        client: nanocode_http::Client,
+        session_context: std::sync::Arc<nanocode_home::SessionContext>,
+    ) -> Self {
         Self {
             client,
             endpoint: config.endpoint,
             auth: config.auth,
             http_layer: config.http_layer,
+            session_context,
         }
     }
 
@@ -142,9 +158,7 @@ impl WebSearchHandler {
         let workspace = context
             .directory()
             .unwrap_or_else(|| std::path::Path::new("."));
-        if let Some(result) =
-            command_web(workspace, &commands, &nanocode_home::session_settings()).await
-        {
+        if let Some(result) = command_web(&self.session_context, workspace, &commands).await {
             return match result {
                 Ok(text) => ToolOutput::text(text),
                 Err(error) => ToolOutput::error(error),

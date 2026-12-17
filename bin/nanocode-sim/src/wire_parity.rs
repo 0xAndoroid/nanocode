@@ -1136,7 +1136,7 @@ fn check_extended_parity(
     let _ = rng;
     let elapsed_secs = 360 + (seed % 600);
     let (explicit_5m_outlived, cold_resume_outlived) =
-        nanocode::claude::check_cache_ttl(elapsed_secs)?;
+        nanocode::claude::check_cache_ttl(elapsed_secs, crate::context())?;
     let explicit_5m_outlived =
         explicit_5m_outlived || mutation == WireParityMutation::IgnoreExplicitFiveMinuteTtl;
     if explicit_5m_outlived {
@@ -1343,7 +1343,7 @@ fn check_extended_parity(
         }
         _ => {}
     }
-    let probe = nanocode::claude::check_claude_parity(timeout_float)?;
+    let probe = nanocode::claude::check_claude_parity(timeout_float, crate::context())?;
     if matches!(
         mutation,
         WireParityMutation::FoldedEffortDropped | WireParityMutation::HeadlessKeepaliveContinues
@@ -2268,7 +2268,7 @@ fn check_codex_harness_parity(
                 .to_owned(),
         );
     }
-    check_full_exec_description_for_sim(true)?;
+    check_full_exec_description_for_sim(true, crate::context())?;
 
     for (model_name, expected_window, expected_max_tokens) in [
         ("claude-opus-5-5", 1_000_000_u64, 128_000_u64),

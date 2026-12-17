@@ -352,14 +352,26 @@ impl AntigravityHarness {
                 };
                 let endpoint = match self.endpoint.clone() {
                     Some(endpoint) => endpoint,
-                    None => Endpoint::discover(
-                        &self.google.resolve().await?,
-                        &|name: &str| std::env::var(name).ok(),
-                        Arc::clone(&sender),
-                        model.as_str(),
-                    )
-                    .await
-                    .map_err(invalid)?,
+                    None => {
+                        let context = services.session_context();
+                        let home = context.nanocode_home.to_str().ok_or_else(|| {
+                            invalid(format!(
+                                "the session's nanocode home {} is not UTF-8",
+                                context.nanocode_home.display()
+                            ))
+                        })?;
+                        Endpoint::discover(
+                            &self.google.resolve().await?,
+                            &|name: &str| match name {
+                                nanocode_home::NANOCODE_HOME_ENV => Some(home.to_owned()),
+                                name => std::env::var(name).ok(),
+                            },
+                            Arc::clone(&sender),
+                            model.as_str(),
+                        )
+                        .await
+                        .map_err(invalid)?
+                    }
                 };
                 let budget = self.max_requests.map(|n| Arc::new(RequestBudget::new(n)));
                 Ok::<_, NanocodeError>(Connection {
@@ -560,10 +572,12 @@ impl AntigravityHarness {
         .with_origin(lineage.origin)
         .with_spawn_factory(spec.spawn_factory.clone())
         .with_child_journal(durable.as_ref().map(|durable| durable.journal.clone()));
-        let app_data = self
-            .app_data
-            .clone()
-            .unwrap_or_else(|| home(&workspace).join(".nanocode").join("antigravity"));
+        let session_context = services.session_context();
+        let app_data = self.app_data.clone().unwrap_or_else(|| {
+            home(&workspace, &session_context)
+                .join(".nanocode")
+                .join("antigravity")
+        });
         let brain = app_data.join("brain").join(&session);
         #[cfg(not(target_family = "wasm"))]
         let hand_search = services.runner_routing().and_then(|pool| {
@@ -594,6 +608,7 @@ impl AntigravityHarness {
                     client: client.clone(),
                     model: profile.model.clone(),
                 }),
+                Arc::clone(&session_context),
             ),
         }
         .map_err(|error| invalid(error.to_string()))?;
@@ -635,9 +650,20 @@ impl AntigravityHarness {
             .add_shared_tools(additive)?
             .for_session(&handle.session_environment())
             .for_backend(handle.session_id(), FAMILY);
-        let runtime = ToolRuntime::new_with_tools(workspace.to_path_buf(), Vec::new(), &selected);
-        let nano = NanoTools::new(runtime, &selected, &session, profile.claude_read_file);
-        let system = if nanocode_home::session_settings().exact_instructions {
+        let runtime = ToolRuntime::new_with_tools(
+            workspace.to_path_buf(),
+            Vec::new(),
+            &selected,
+            Arc::clone(&session_context),
+        );
+        let nano = NanoTools::new(
+            runtime,
+            &selected,
+            &session,
+            profile.claude_read_file,
+            session_context.settings.shell_commands,
+        );
+        let system = if session_context.settings.exact_instructions {
             settings
                 .instructions
                 .as_deref()
@@ -648,7 +674,7 @@ impl AntigravityHarness {
             let skills = if hand.is_some() {
                 Vec::new()
             } else {
-                skills(&workspace)
+                skills(&workspace, &session_context)
             };
             let mut system = crate::prompts::system(&crate::prompts::Environment {
                 os: hand.as_ref().map_or(OS, |(_, platform)| {
@@ -661,13 +687,14 @@ impl AntigravityHarness {
                     .as_ref()
                     .map_or(workspace.as_ref(), |(path, _)| Path::new(path)),
                 skills: &skills,
-                messaging: nanocode_home::session_settings().shell_commands
+                messaging: session_context.settings.shell_commands
                     == nanocode_home::ShellCommands::Background,
             });
             #[cfg(not(target_family = "wasm"))]
             if hand.is_none()
-                && let Some(project) =
-                    nanocode_home::project_instructions_cached(&workspace).combined()
+                && let Some(project) = session_context
+                    .project_instructions_cached(&workspace)
+                    .combined()
             {
                 system.push_str(&format!(
                     "\n<project_instructions>\n{project}\n</project_instructions>"
@@ -721,9 +748,7 @@ impl AntigravityHarness {
                     system,
                     declarations: nano.declarations.clone(),
                     clearing: self.tool_result_clearing,
-                    settings: nanocode_agent_core::pinned_settings(
-                        &nanocode_home::session_settings(),
-                    ),
+                    settings: nanocode_agent_core::pinned_settings(&session_context.settings),
                 },
                 None,
             ),
@@ -731,7 +756,7 @@ impl AntigravityHarness {
         let (pinned_template, pending_system_notice) = if let Some(pinned) =
             resumed_pinned.or(fork_pinned)
             && !(crate::sim::mutated(crate::sim::Mutation::PinDropsOnSettings)
-                && nanocode_home::session_settings().overrides_prefix())
+                && session_context.settings.overrides_prefix())
             && (crate::sim::mutated(crate::sim::Mutation::SettingsChangeKeepsPin)
                 || crate::sim::mutated(crate::sim::Mutation::PythonOnlyStaleTools)
                 || !nanocode_agent_core::settings_repin(
@@ -791,6 +816,7 @@ impl AntigravityHarness {
             pinned_template,
             live,
             pending_system_notice,
+            session_context,
         });
         driver.inner.set_fast_mode(fast_mode)?;
         factory.bind(&driver.inner);
@@ -1001,8 +1027,13 @@ fn native_sender() -> Result<Arc<dyn Sender>> {
 }
 
 #[cfg(not(target_family = "wasm"))]
-fn home(_workspace: &std::path::Path) -> std::path::PathBuf {
-    nanocode_home::var_os("HOME").map_or_else(std::env::temp_dir, std::path::PathBuf::from)
+fn home(
+    _workspace: &std::path::Path,
+    context: &nanocode_home::SessionContext,
+) -> std::path::PathBuf {
+    context
+        .var_os("HOME")
+        .map_or_else(std::env::temp_dir, std::path::PathBuf::from)
 }
 
 #[cfg(not(target_family = "wasm"))]
@@ -1023,18 +1054,27 @@ fn default_shell(
 }
 
 #[cfg(target_family = "wasm")]
-fn home(workspace: &std::path::Path) -> std::path::PathBuf {
+fn home(
+    workspace: &std::path::Path,
+    _context: &nanocode_home::SessionContext,
+) -> std::path::PathBuf {
     workspace.to_path_buf()
 }
 
 #[cfg(target_family = "wasm")]
-const fn skills(_workspace: &std::path::Path) -> Vec<(String, String, String)> {
+const fn skills(
+    _workspace: &std::path::Path,
+    _context: &nanocode_home::SessionContext,
+) -> Vec<(String, String, String)> {
     Vec::new()
 }
 
 #[cfg(not(target_family = "wasm"))]
-fn skills(workspace: &std::path::Path) -> Vec<(String, String, String)> {
-    let Ok(home) = nanocode_home::AgentHome::from_env() else {
+fn skills(
+    workspace: &std::path::Path,
+    context: &nanocode_home::SessionContext,
+) -> Vec<(String, String, String)> {
+    let Ok(home) = context.agent_home() else {
         return Vec::new();
     };
     let project = nanocode_home::ProjectHome::discover(workspace);

@@ -21,8 +21,12 @@ pub const fn is_initial(step: &u8) -> bool {
     *step == 0
 }
 
-pub fn for_session(previous_step: u8, used: u64, window: u64) -> Option<ContextStepHeader> {
-    let settings = nanocode_home::session_settings();
+pub fn for_session(
+    settings: &nanocode_home::SessionSettings,
+    previous_step: u8,
+    used: u64,
+    window: u64,
+) -> Option<ContextStepHeader> {
     let policy = settings.context_steps.as_ref()?;
     let previous_step = if crate::sim::mutated(crate::sim::Mutation::ContextStepRepeated) {
         0

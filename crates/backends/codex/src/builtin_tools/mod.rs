@@ -54,9 +54,10 @@ pub fn tool_runtime(
     workspace: impl AsRef<std::path::Path>,
     config: &crate::client::tower::ResponsesServiceConfig,
     tools: &nanocode_tool_host::Tools,
+    session_context: std::sync::Arc<nanocode_home::SessionContext>,
 ) -> nanocode_tool_host::runtime::ToolRuntime {
     let workspace = workspace.as_ref();
-    let settings = nanocode_home::session_settings();
+    let settings = &session_context.settings;
     let tools = match tools.background_jobs_enabled()
         && settings.disable_background_tasks_tool != Some(true)
     {
@@ -75,14 +76,17 @@ pub fn tool_runtime(
             workspace,
             up_next::handlers(up_next),
             &tools,
+            session_context,
         );
     }
     #[cfg(not(target_family = "wasm"))]
     {
         let tools = if tools.workspace_enabled() && tools.workspace_source().is_none() {
             let source = match tools.background_jobs_enabled() {
-                true => WorkspaceTools::with_jobs(workspace),
-                false => WorkspaceTools::new(workspace),
+                true => {
+                    WorkspaceTools::with_jobs(workspace, std::sync::Arc::clone(&session_context))
+                }
+                false => WorkspaceTools::new(workspace, std::sync::Arc::clone(&session_context)),
             };
             tools.with_workspace_source(source.source)
         } else {
@@ -116,6 +120,7 @@ pub fn tool_runtime(
                 tools
                     .remote_http_client()
                     .unwrap_or_else(nanocode_http::client),
+                std::sync::Arc::clone(&session_context),
             )
         } else {
             Vec::new()
@@ -132,7 +137,12 @@ pub fn tool_runtime(
             );
         }
         handlers.extend(up_next::handlers(up_next));
-        nanocode_tool_host::runtime::ToolRuntime::new_with_tools(workspace, handlers, &tools)
+        nanocode_tool_host::runtime::ToolRuntime::new_with_tools(
+            workspace,
+            handlers,
+            &tools,
+            session_context,
+        )
     }
     #[cfg(target_family = "wasm")]
     {
@@ -140,6 +150,7 @@ pub fn tool_runtime(
             workspace,
             up_next::handlers(up_next),
             &tools,
+            session_context,
         )
     }
 }
@@ -149,11 +160,12 @@ pub fn handlers(
     web: Option<WebSearchConfig>,
     image: Option<ImageGenerationConfig>,
     client: nanocode_http::Client,
+    session_context: std::sync::Arc<nanocode_home::SessionContext>,
 ) -> Vec<std::sync::Arc<dyn Tool>> {
     let mut tools: Vec<std::sync::Arc<dyn Tool>> = Vec::new();
     if let Some(config) = web {
         tools.push(std::sync::Arc::new(
-            web_search::WebSearchHandler::with_client(config, client.clone()),
+            web_search::WebSearchHandler::with_client(config, client.clone(), session_context),
         ));
     }
     if let Some(config) = image {
@@ -186,7 +198,10 @@ pub(crate) fn validate_tool_selection(
 }
 
 #[doc(hidden)]
-pub fn check_full_exec_description_for_sim(headless: bool) -> Result<(), String> {
+pub fn check_full_exec_description_for_sim(
+    headless: bool,
+    session_context: std::sync::Arc<nanocode_home::SessionContext>,
+) -> Result<(), String> {
     let mut config = crate::client::ModelConfig::for_sim(crate::client::Model::Sol62);
     config.headless = headless;
     config.codesign = true;
@@ -194,6 +209,7 @@ pub fn check_full_exec_description_for_sim(headless: bool) -> Result<(), String>
         std::path::Path::new("."),
         &config,
         &nanocode_tool_host::Tools::default(),
+        session_context,
     );
     let (specs, _) = crate::__private::try_model_contract(&runtime, "sim")?;
     let python_desc = specs.iter().find_map(|spec| match spec {
@@ -217,6 +233,16 @@ pub fn check_full_exec_description_for_sim(headless: bool) -> Result<(), String>
 #[cfg(test)]
 mod python_tool_tests {
     use super::*;
+
+    fn context() -> std::sync::Arc<nanocode_home::SessionContext> {
+        std::sync::Arc::new(nanocode_home::SessionContext::new(
+            std::env::temp_dir(),
+            nanocode_home::SessionSettings::default(),
+            Vec::new(),
+            nanocode_home::SessionShell::Disabled,
+            None,
+        ))
+    }
 
     #[cfg(not(target_family = "wasm"))]
     #[test]
@@ -274,6 +300,7 @@ mod python_tool_tests {
                     http_layer: None,
                 },
                 nanocode_http::client(),
+                context(),
             )
         };
         let execute = |runtime: &nanocode_tool_host::runtime::ToolRuntime| {
@@ -296,7 +323,7 @@ mod python_tool_tests {
                 .direct_code_tools(["image_gen__imagegen".into()])
                 .build()
                 .expect("embedded tools");
-            let runtime = tool_runtime(".", &config, &tools);
+            let runtime = tool_runtime(".", &config, &tools, context());
             let (direct, nested) =
                 crate::__private::try_model_contract(&runtime, "test").expect("embedded contract");
             assert_eq!(
@@ -329,7 +356,7 @@ mod python_tool_tests {
             }
             .build()
             .unwrap();
-            let runtime = tool_runtime(".", &config, &tools);
+            let runtime = tool_runtime(".", &config, &tools, context());
             execute(&runtime);
             let (direct, nested) = crate::__private::try_model_contract(&runtime, "test").unwrap();
             assert!(nested.iter().any(|(_, name)| name == "image_gen__imagegen"));
@@ -403,17 +430,34 @@ mod python_tool_tests {
             Ok(query)
         }
 
+        let mut session_context = nanocode_home::SessionContext::from_process_env(
+            std::env::temp_dir(),
+            nanocode_home::SessionSettings::default(),
+            nanocode_home::SessionShell::Disabled,
+            Some(Arc::new(|_, _| Ok(()))),
+        );
+        session_context.pyrepl = nanocode_code_mode::code_mode::pyrepl::discover_pyrepl_bin(
+            &session_context.environment,
+        )
+        .map(|executable| nanocode_home::PythonWorker {
+            executable,
+            lease: nanocode_home::PythonLease::Session,
+        });
+        let session_context = Arc::new(session_context);
+
         let tools = Tools::builder()
             .exposure(ToolExposure::CodeModeOnly)
             .direct_code_tools(["exec_command".into(), "web__run".into()])
-            .code_mode_host(Arc::new(Host(LocalCells::new())))
+            .code_mode_host(Arc::new(Host(LocalCells::new(Arc::clone(
+                &session_context,
+            )))))
             .tool(search)
             .build()
             .unwrap()
             .add_shared_tool(Arc::new(exec_command))
             .unwrap();
         let config = crate::client::ModelConfig::for_sim(crate::client::Model::Luna);
-        let runtime = tool_runtime(".", &config, &tools);
+        let runtime = tool_runtime(".", &config, &tools, Arc::clone(&session_context));
         let session = nanocode_platform::uuid_v4().to_string();
         let (direct, nested) = crate::__private::try_model_contract(&runtime, &session).unwrap();
         assert!(direct.iter().any(|tool| tool.name() == "python"));
@@ -422,32 +466,12 @@ mod python_tool_tests {
             assert_eq!(runtime.can_call_direct(name), allowed);
             assert!(nested.iter().any(|(_, tool)| tool == name));
         }
-        let pyrepl_bin =
-            nanocode_code_mode::code_mode::pyrepl::resolve_pyrepl_bin().expect("pyrepl binary");
-        let mut environment: Vec<_> = std::env::vars_os().collect();
-        if !environment.iter().any(|(key, _)| key == "SHELL") {
-            environment.push((
-                "SHELL".into(),
-                nanocode_home::shell::default_shell_path().into(),
-            ));
-        }
-        let scope = Arc::new(nanocode_home::SessionScope {
-            settings: Arc::default(),
-            nanocode_home: std::env::temp_dir(),
-            environment,
-            pass_env: Vec::new(),
-            pyrepl_bin: Some(nanocode_home::PythonWorker {
-                executable: pyrepl_bin,
-                lease: nanocode_home::PythonLease::Session,
-            }),
-            pre_tool_hook: Some(Arc::new(|_, _| Ok(()))),
-        });
         let context = ToolContext::new("model", &session, "call", &[], CODE_MODE_OUTPUT_TOKENS);
         nanocode_executor::Builder::new_current_thread()
             .enable_all()
             .build()
             .unwrap()
-            .block_on(scope.run(async {
+            .block_on(async {
                 let input = ToolInput::Function(
                     serde_json::value::to_raw_value(&serde_json::json!({"cmd":"ok"})).unwrap(),
                 );
@@ -462,10 +486,11 @@ mod python_tool_tests {
                     .execute_code("print(tools.web__run(query='fixture'))", context)
                     .await
                     .unwrap();
-                nanocode_code_mode::code_mode::pyrepl::retire_lease(&session).unwrap();
+                nanocode_code_mode::code_mode::pyrepl::retire_lease(&session_context, &session)
+                    .unwrap();
                 assert!(run.success, "{:?}", run.output);
                 assert!(matches!(&run.nested_calls[..], [call] if call.name == "web__run" && call.success));
-            }));
+            });
     }
 
     #[cfg(not(target_family = "wasm"))]
@@ -482,7 +507,7 @@ mod python_tool_tests {
                 )
                 .build()
                 .expect("valid tool selection");
-            let runtime = tool_runtime(".", &config, &tools);
+            let runtime = tool_runtime(".", &config, &tools, context());
             let (direct, nested) = crate::__private::try_model_contract(&runtime, "test")
                 .expect("codex model contract");
             let names: Vec<_> = direct.iter().map(|tool| tool.name()).collect();
@@ -505,6 +530,7 @@ mod python_tool_tests {
             std::path::Path::new("."),
             &config,
             &nanocode_tool_host::Tools::default(),
+            context(),
         );
         let (specs, _) = crate::__private::try_model_contract(&runtime, "codex-py-test")
             .expect("codex model contract");

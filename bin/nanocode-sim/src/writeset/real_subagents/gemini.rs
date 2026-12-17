@@ -140,7 +140,7 @@ pub(super) async fn host(
     let slot = Arc::new(nanocode_sync::Slot::default());
     let kept = Arc::clone(&slot);
     let delegated = Arc::clone(registry);
-    let runtime = nanocode::Nanocode::builder()
+    let runtime = nanocode::Nanocode::builder(crate::context())
         .tools_factory(move |handle| {
             if handle.session_id() == LIVE_HOST {
                 kept.put(handle.clone());

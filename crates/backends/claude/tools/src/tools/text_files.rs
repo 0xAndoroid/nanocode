@@ -49,9 +49,10 @@ pub fn read<I: Iterator<Item = Result<String, String>>>(
     size: u64,
     input: &Value,
     read_token_budget: usize,
+    context: &nanocode_home::SessionContext,
     open: impl FnOnce() -> Result<I, String>,
 ) -> Result<String, String> {
-    read_view(file_path, size, input, read_token_budget, open).map(|(text, _)| text)
+    read_view(file_path, size, input, read_token_budget, context, open).map(|(text, _)| text)
 }
 
 pub fn read_view<I: Iterator<Item = Result<String, String>>>(
@@ -59,6 +60,7 @@ pub fn read_view<I: Iterator<Item = Result<String, String>>>(
     size: u64,
     input: &Value,
     read_token_budget: usize,
+    context: &nanocode_home::SessionContext,
     open: impl FnOnce() -> Result<I, String>,
 ) -> Result<(String, bool), String> {
     let offset = input
@@ -217,10 +219,11 @@ pub fn read_view<I: Iterator<Item = Result<String, String>>>(
         )
     };
     #[cfg(not(target_family = "wasm"))]
-    let (mut out, spill) = nanocode_process::SpillOutput::prepare_file(out, 0);
+    let (mut out, spill) = nanocode_process::SpillOutput::prepare_file(context, out, 0);
     #[cfg(target_family = "wasm")]
     let mut out = out;
-    let max_bytes = nanocode_home::session_settings()
+    let max_bytes = context
+        .settings
         .file_read_bytes(usize::try_from(limits.bytes).unwrap_or(usize::MAX));
     if out.len() > max_bytes {
         let page = &out[..out.floor_char_boundary(max_bytes)];

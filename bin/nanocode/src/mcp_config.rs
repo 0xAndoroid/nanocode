@@ -136,7 +136,18 @@ for line in sys.stdin:
                     } else {
                         tools.clone()
                     };
-                    let runtime = ToolRuntime::new_with_tools(".", Vec::new(), &tools);
+                    let runtime = ToolRuntime::new_with_tools(
+                        ".",
+                        Vec::new(),
+                        &tools,
+                        std::sync::Arc::new(nanocode_home::SessionContext::new(
+                            std::env::temp_dir(),
+                            nanocode_home::SessionSettings::default(),
+                            Vec::new(),
+                            nanocode_home::SessionShell::Disabled,
+                            None,
+                        )),
+                    );
                     let name = "mcp__fixture__ping";
                     assert!(runtime.contains(name));
                     let (_, nested) =

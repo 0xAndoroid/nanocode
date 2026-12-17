@@ -11,10 +11,7 @@ use std::{
 
 use nanocode_sys::{AtomicBox, AtomicWaker};
 
-use crate::{
-    context::{Scoped, TaskContext},
-    task::{Abortable, Current, Id, JoinError, JoinHandle, Joinable},
-};
+use crate::task::{Abortable, Current, Id, JoinError, JoinHandle, Joinable};
 
 pub type Boxed = Pin<Box<dyn Future<Output = ()> + Send + 'static>>;
 
@@ -78,7 +75,7 @@ impl<T: Send + 'static> Abortable for Remote<T> {
 
 struct Driven<F: Future> {
     cell: Arc<Remote<F::Output>>,
-    future: Option<Scoped<F>>,
+    future: Option<Pin<Box<F>>>,
 }
 
 impl<F: Future> Future for Driven<F> {
@@ -99,7 +96,7 @@ impl<F: Future> Future for Driven<F> {
         };
         let polled = {
             let _current = Current::enter(Some(id));
-            catch_unwind(AssertUnwindSafe(|| Pin::new(future).poll(context)))
+            catch_unwind(AssertUnwindSafe(|| future.as_mut().poll(context)))
         };
         match polled {
             Ok(Poll::Pending) => Poll::Pending,
@@ -142,7 +139,7 @@ where
     });
     spawn(Box::pin(Driven {
         cell: cell.clone(),
-        future: Some(Scoped::new(TaskContext::current(), future)),
+        future: Some(Box::pin(future)),
     }));
     JoinHandle::new(cell.clone(), cell)
 }

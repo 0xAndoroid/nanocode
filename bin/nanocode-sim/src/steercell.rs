@@ -425,7 +425,7 @@ fn facts() -> Arc<GateFacts> {
 }
 
 async fn open(backend: Backend, wire: &Arc<Wire>, kv: &SimSql) -> Result<nanocode::Agent, String> {
-    let builder = Nanocode::builder()
+    let builder = Nanocode::builder(crate::context())
         .runner_management(false)
         .thinking(Thinking::Low)
         .workspace(std::env::temp_dir());

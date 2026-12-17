@@ -62,7 +62,8 @@ pub type ConfirmRefusal =
     std::sync::Arc<dyn Fn(u16) -> nanocode_sync::future::BoxFuture<'static, bool> + Send + Sync>;
 
 pub struct Hand {
-    scope: Option<std::sync::Arc<nanocode_process::SessionScope>>,
+    context: std::sync::Arc<nanocode_process::SessionContext>,
+    raise_open_files: bool,
     endpoint: HandEndpoint,
     token: String,
     name: Option<String>,
@@ -85,17 +86,38 @@ pub struct Hand {
 }
 
 impl Hand {
-    pub fn connect(url: impl Into<String>, token: impl Into<String>, tools: crate::Tools) -> Self {
-        Self::new(HandEndpoint::Connect(url.into()), token.into(), tools)
+    pub fn connect(
+        url: impl Into<String>,
+        token: impl Into<String>,
+        tools: crate::Tools,
+        context: std::sync::Arc<nanocode_process::SessionContext>,
+    ) -> Self {
+        Self::new(
+            HandEndpoint::Connect(url.into()),
+            token.into(),
+            tools,
+            context,
+        )
     }
 
-    pub fn listen(address: SocketAddr, token: impl Into<String>, tools: crate::Tools) -> Self {
-        Self::new(HandEndpoint::Listen(address), token.into(), tools)
+    pub fn listen(
+        address: SocketAddr,
+        token: impl Into<String>,
+        tools: crate::Tools,
+        context: std::sync::Arc<nanocode_process::SessionContext>,
+    ) -> Self {
+        Self::new(HandEndpoint::Listen(address), token.into(), tools, context)
     }
 
-    fn new(endpoint: HandEndpoint, token: String, tools: crate::Tools) -> Self {
+    fn new(
+        endpoint: HandEndpoint,
+        token: String,
+        tools: crate::Tools,
+        context: std::sync::Arc<nanocode_process::SessionContext>,
+    ) -> Self {
         Self {
-            scope: None,
+            context,
+            raise_open_files: false,
             endpoint,
             token,
             name: None,
@@ -250,24 +272,21 @@ impl Hand {
     }
 
     #[must_use]
-    pub fn session_scope(mut self, scope: std::sync::Arc<nanocode_process::SessionScope>) -> Self {
-        self.scope = Some(scope);
+    pub const fn raise_open_file_limit(mut self) -> Self {
+        self.raise_open_files = true;
         self
     }
 
     pub fn run<F>(
-        mut self,
+        self,
         mut events: F,
     ) -> nanocode_sync::future::BoxFuture<'static, Result<(), CodeModeHostError>>
     where
         F: FnMut(HandEvent) + Send + 'static,
     {
-        if let Some(scope) = self.scope.take() {
-            return Box::pin(async move { scope.run(self.run(events)).await });
-        }
         Box::pin(async move {
             validate_policy(self.policy)?;
-            if nanocode_process::SessionScope::current().is_none() {
+            if self.raise_open_files {
                 let _ = nanocode_process::raise_open_file_limit();
             }
             let directory = match self.directory {
@@ -330,6 +349,7 @@ impl Hand {
                         hand_core(
                             directory.clone(),
                             self.tools.clone(),
+                            std::sync::Arc::clone(&self.context),
                             options.clone(),
                             self.activity.clone(),
                         )
@@ -518,6 +538,7 @@ impl Hand {
                         hand_core(
                             directory.clone(),
                             self.tools.clone(),
+                            std::sync::Arc::clone(&self.context),
                             options.clone(),
                             self.activity.clone(),
                         )
@@ -544,6 +565,7 @@ impl Hand {
                                     let token = self.token.clone();
                                     let directory = directory.clone();
                                     let tools = self.tools.clone();
+                                    let context = std::sync::Arc::clone(&self.context);
                                     let options = options.clone();
                                     let activity = self.activity.clone();
                                     let meter = meter.clone();
@@ -560,8 +582,8 @@ impl Hand {
                                                 (served.result, fenced)
                                             }
                                             None => (serve_tracked_stream(
-                                                stream, &token, &directory, tools, policy, options,
-                                                activity, meter, connected,
+                                                stream, &token, &directory, tools, context, policy,
+                                                options, activity, meter, connected,
                                             ).await, false),
                                         };
                                         let reason = match result {

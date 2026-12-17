@@ -223,7 +223,7 @@ fn runtime(model: &Arc<Model>, facts: Arc<GateFacts>, host: Host) -> Result<Nano
     )
     .map_err(|error| format!("claude client: {error}"))?
     .with_transport(SenderTransport(Wire(Arc::clone(model))));
-    let builder = Nanocode::builder()
+    let builder = Nanocode::builder(crate::context())
         .tools(tools)
         .runner_management(false)
         .thinking(Thinking::Low)

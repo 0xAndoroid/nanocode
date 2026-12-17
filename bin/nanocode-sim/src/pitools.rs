@@ -200,7 +200,7 @@ async fn open(gates: &Arc<MemoryGates>, wire: &Arc<Wire>) -> Result<Opened, Stri
         ))
         .build()
         .map_err(|error| format!("tools: {error}"))?;
-    let runtime = Nanocode::builder()
+    let runtime = Nanocode::builder(crate::context())
         .runner_management(false)
         .workspace(std::env::temp_dir())
         .gates(Arc::clone(&facts))

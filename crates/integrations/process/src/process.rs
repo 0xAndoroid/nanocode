@@ -1,5 +1,4 @@
 use std::{
-    env,
     ffi::{OsStr, OsString},
     io::{self, Write},
     path::Path,
@@ -743,17 +742,16 @@ pub struct WebCommand<'a> {
 }
 
 pub async fn run_web_commands(
+    context: &crate::SessionContext,
     workspace: &Path,
     commands: &[WebCommand<'_>],
 ) -> Result<String, String> {
-    let (environment, secrets) = sanitized_environment(&[], &[]);
-    let limit = nanocode_home::session_settings()
-        .tool_output_max_chars
-        .unwrap_or_else(|| {
-            nanocode_process_contracts::effective_token_limit(Some(
-                nanocode_process_contracts::DEFAULT_MAX_OUTPUT_TOKENS,
-            ))
-        });
+    let (environment, secrets) = sanitized_environment(context, &[], &[]);
+    let limit = context.settings.tool_output_max_chars.unwrap_or_else(|| {
+        nanocode_process_contracts::effective_token_limit(Some(
+            nanocode_process_contracts::DEFAULT_MAX_OUTPUT_TOKENS,
+        ))
+    });
     let mut capture = super::SpillOutput::new(limit, &secrets);
     let run = async {
         for call in commands {
@@ -787,7 +785,7 @@ pub async fn run_web_commands(
         }
         Ok(capture.take())
     };
-    match nanocode_home::bash_timeout_ms() {
+    match context.bash_timeout_ms() {
         Some(ms) => nanocode_platform::timeout(Duration::from_millis(ms), run)
             .await
             .map_err(|_| format!("web command timed out after {ms} ms"))?,
@@ -1047,6 +1045,7 @@ impl Drop for ProcessGroupGuard {
 }
 
 pub(super) fn sanitized_environment(
+    context: &crate::SessionContext,
     overrides: &[(OsString, OsString)],
     secret_overrides: &[(OsString, OsString)],
 ) -> (Vec<(OsString, OsString)>, Redactor) {
@@ -1057,25 +1056,20 @@ pub(super) fn sanitized_environment(
             redactor.add(value, &format!("[secret {}]", name.to_string_lossy()));
         }
     }
-    let scope = crate::SessionScope::current();
-    let inherited = scope.as_ref().map_or_else(
-        || env::vars_os().collect(),
-        |scope| scope.environment.clone(),
-    );
-    for (name, value) in inherited {
-        if crate::SessionEnvironment::controls(&name) {
+    for (name, value) in &context.environment {
+        if crate::SessionEnvironment::controls(name) {
             continue;
         }
-        if is_sensitive_name(&name) {
+        if is_sensitive_name(name) {
             if let Some(value) = value.to_str() {
                 redactor.add(value, REDACTED);
             }
         } else {
-            environment.push((name, value));
+            environment.push((name.clone(), value.clone()));
         }
     }
     normalize_environment(&mut environment);
-    for (name, value) in crate::command_environment().iter().chain(overrides) {
+    for (name, value) in context.pass_env.iter().chain(overrides) {
         environment.retain(|(candidate, _)| candidate != name);
         environment.push((name.clone(), value.clone()));
         if is_sensitive_name(name)
@@ -1084,7 +1078,7 @@ pub(super) fn sanitized_environment(
             redactor.add(value, REDACTED);
         }
     }
-    crate::redact_pass_env(&mut redactor);
+    crate::redact_pass_env(context, &mut redactor);
     for (name, value) in secret_overrides {
         environment.retain(|(candidate, _)| candidate != name);
         environment.push((name.clone(), value.clone()));
@@ -1104,17 +1098,12 @@ fn normalize_environment(environment: &mut Vec<(OsString, OsString)>) {
 }
 
 #[must_use]
-pub fn ambient_sensitive_environment() -> Vec<(OsString, OsString)> {
-    if let Some(scope) = crate::SessionScope::current() {
-        return scope
-            .environment
-            .iter()
-            .filter(|(name, _)| is_sensitive_name(name))
-            .cloned()
-            .collect();
-    }
-    env::vars_os()
+pub fn ambient_sensitive_environment(context: &crate::SessionContext) -> Vec<(OsString, OsString)> {
+    context
+        .environment
+        .iter()
         .filter(|(name, _)| is_sensitive_name(name))
+        .cloned()
         .collect()
 }
 

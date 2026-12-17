@@ -5,7 +5,7 @@ use std::{
     time::Duration,
 };
 
-use nanocode_process::{SessionScope, ShellSessions, run_bash};
+use nanocode_process::{ForegroundCommand, ShellSessions, run_bash};
 use nanocode_process_contracts::ExecCommand;
 
 use crate::memory::Heap;
@@ -15,7 +15,17 @@ const PREVIEW: usize = 30_000;
 
 async fn check(mutation: Option<&str>) -> io::Result<Vec<&'static str>> {
     let dir = std::env::temp_dir();
-    let sessions = ShellSessions::with_environment(Arc::default());
+    let context = Arc::new(nanocode_home::SessionContext::new(
+        dir.clone(),
+        nanocode_home::SessionSettings {
+            disable_background_tasks_tool: Some(true),
+            ..Default::default()
+        },
+        vec![("SHELL".into(), "/bin/bash".into())],
+        nanocode_home::SessionShell::System("/bin/bash".into()),
+        Some(Arc::new(|_, _| Ok(()))),
+    ));
+    let sessions = ShellSessions::with_environment(Arc::clone(&context), Arc::default());
     let command = ExecCommand::new(
         r"printf 'waiting\r\033[32mName: \033[0m'; read -r answer".into(),
         None,
@@ -49,13 +59,16 @@ async fn check(mutation: Option<&str>) -> io::Result<Vec<&'static str>> {
     };
     let start = Heap::reset_peak();
     let output = run_bash(
-        &dir,
-        &format!("printf '%{LINE}s' x"),
-        Duration::from_secs(10),
-        limit,
-        PREVIEW,
-        None,
-        None,
+        &context,
+        ForegroundCommand {
+            workspace: &dir,
+            command: &format!("printf '%{LINE}s' x"),
+            timeout: Duration::from_secs(10),
+            max_stdout: limit,
+            max_stderr: PREVIEW,
+            session: None,
+            output: None,
+        },
     )
     .await
     .map_err(io::Error::other)?;
@@ -71,16 +84,25 @@ async fn check(mutation: Option<&str>) -> io::Result<Vec<&'static str>> {
         "task prompt={:?}, {LINE} bytes without LF: peak growth {peak} bytes",
         prompt.output
     )?;
-    if !foreground_bash(mutation).await? {
+    if !foreground_bash(mutation, Arc::clone(&context)).await? {
         failures.push("background_stripped");
     }
     Ok(failures)
 }
 
-async fn foreground_bash(mutation: Option<&str>) -> io::Result<bool> {
+async fn foreground_bash(
+    mutation: Option<&str>,
+    session_context: Arc<nanocode_home::SessionContext>,
+) -> io::Result<bool> {
     let dir = std::env::temp_dir();
-    let tools = nanocode::claude::hand_tools(dir.clone()).map_err(io::Error::other)?;
-    let runtime = nanocode_tool_host::runtime::ToolRuntime::new_with_tools(dir, Vec::new(), &tools);
+    let tools = nanocode::claude::hand_tools(dir.clone(), Arc::clone(&session_context))
+        .map_err(io::Error::other)?;
+    let runtime = nanocode_tool_host::runtime::ToolRuntime::new_with_tools(
+        dir,
+        Vec::new(),
+        &tools,
+        session_context,
+    );
     let offered = runtime.registered_code_mode_definitions();
     let bash = offered
         .iter()
@@ -109,20 +131,7 @@ pub fn run(args: &[String]) -> ExitCode {
         .find(|pair| pair[0] == "--mutation")
         .map(|pair| pair[1].as_str());
     Heap::start();
-    let scope = Arc::new(SessionScope {
-        settings: Arc::new(nanocode_home::SessionSettings {
-            disable_background_tasks_tool: Some(true),
-            ..Default::default()
-        }),
-        nanocode_home: std::env::temp_dir(),
-        environment: vec![("SHELL".into(), "/bin/bash".into())],
-        pass_env: Vec::new(),
-        pyrepl_bin: None,
-        pre_tool_hook: Some(Arc::new(|_, _| Ok(()))),
-    });
-    match nanocode_executor::Runtime::new()
-        .and_then(|runtime| runtime.block_on(scope.run(check(mutation))))
-    {
+    match nanocode_executor::Runtime::new().and_then(|runtime| runtime.block_on(check(mutation))) {
         Ok(failures) if failures.as_slice() == mutation.as_slice() => {
             if let Some(name) = mutation {
                 let _ = writeln!(io::stdout(), "MUTATION {name} caught by 1 seeds");

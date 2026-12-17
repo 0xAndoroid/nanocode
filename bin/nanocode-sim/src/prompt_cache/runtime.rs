@@ -529,8 +529,12 @@ fn check_tool_host_nested_tools_sorted(
         let built = builder
             .build()
             .map_err(|error| format!("tools build nested: {error}"))?;
-        let runtime =
-            ToolRuntime::new_with_tools(PathBuf::from("/sim-workspace"), Vec::new(), &built);
+        let runtime = ToolRuntime::new_with_tools(
+            PathBuf::from("/sim-workspace"),
+            Vec::new(),
+            &built,
+            crate::context(),
+        );
         Ok(runtime.model_specs("pc-nested-session"))
     };
 
@@ -621,8 +625,12 @@ fn check_tool_host_direct_tools_sorted(
         let built = builder
             .build()
             .map_err(|error| format!("tools build direct: {error}"))?;
-        let runtime =
-            ToolRuntime::new_with_tools(PathBuf::from("/sim-workspace"), Vec::new(), &built);
+        let runtime = ToolRuntime::new_with_tools(
+            PathBuf::from("/sim-workspace"),
+            Vec::new(),
+            &built,
+            crate::context(),
+        );
         Ok(runtime.model_specs("pc-direct-session"))
     };
 
@@ -758,21 +766,20 @@ impl CodeModeHost for StubEmbeddedCodeHost {
     }
 }
 
-pub(super) fn python_scope(python_only: Option<bool>) -> Arc<nanocode_home::SessionScope> {
-    Arc::new(nanocode_home::SessionScope {
-        settings: Arc::new(nanocode_home::SessionSettings {
+pub(super) fn python_context(python_only: Option<bool>) -> Arc<nanocode_home::SessionContext> {
+    Arc::new(nanocode_home::SessionContext::new(
+        PathBuf::from("/sim-home"),
+        nanocode_home::SessionSettings {
             python_only,
             ..Default::default()
-        }),
-        nanocode_home: PathBuf::from("/sim-home"),
-        environment: Vec::new(),
-        pass_env: Vec::new(),
-        pyrepl_bin: None,
-        pre_tool_hook: None,
-    })
+        },
+        Vec::new(),
+        nanocode_home::SessionShell::Disabled,
+        None,
+    ))
 }
 
-fn check_python_only_budget() -> Result<(), String> {
+fn check_python_only_budget(context: Arc<nanocode_home::SessionContext>) -> Result<(), String> {
     use nanocode_backend_codex::client::{Model, ModelConfig};
     let tools = Tools::builder()
         .without_defaults()
@@ -786,6 +793,7 @@ fn check_python_only_budget() -> Result<(), String> {
         "/sim-workspace",
         &ModelConfig::for_sim(Model::Sol62),
         &tools,
+        context,
     );
     let context = ToolContext::new("sim", "pc-python-only", "cell", &[], usize::MAX);
     let source = r#"{"description":"probe","code":"print(1)"}"#;
@@ -848,16 +856,18 @@ fn check_tool_host_python_only(
         })
         .map_err(|error| format!("tools build python only: {error}"))?;
     let specs = |python_only: Option<bool>, tools: &Tools| {
-        python_scope(python_only).enter(|| {
-            let runtime =
-                ToolRuntime::new_with_tools(PathBuf::from("/sim-workspace"), Vec::new(), tools);
-            (
-                runtime.model_specs("pc-python-only"),
-                runtime.can_call_direct(provided),
-                runtime.contains(provided),
-                runtime.contains(dispatcher) && !runtime.can_call_direct(dispatcher),
-            )
-        })
+        let runtime = ToolRuntime::new_with_tools(
+            PathBuf::from("/sim-workspace"),
+            Vec::new(),
+            tools,
+            python_context(python_only),
+        );
+        (
+            runtime.model_specs("pc-python-only"),
+            runtime.can_call_direct(provided),
+            runtime.contains(provided),
+            runtime.contains(dispatcher) && !runtime.can_call_direct(dispatcher),
+        )
     };
     let offered = |specs: &[ToolDefinition]| {
         let mut offered = specs
@@ -921,7 +931,7 @@ fn check_tool_host_python_only(
             offered(&host)
         ));
     }
-    python_scope(Some(true)).enter(check_python_only_budget)?;
+    check_python_only_budget(python_context(Some(true)))?;
     let bytes = serde_json::to_vec(&set)
         .map_err(|error| format!("serialize python-only specs: {error}"))?;
     *digest = fnv(*digest, &bytes);
@@ -961,8 +971,12 @@ fn check_tool_host_code_mode_pins(
             ))
             .build()
             .map_err(|error| format!("tools build pins rt: {error}"))?;
-        let runtime =
-            ToolRuntime::new_with_tools(PathBuf::from("/sim-workspace"), Vec::new(), &built);
+        let runtime = ToolRuntime::new_with_tools(
+            PathBuf::from("/sim-workspace"),
+            Vec::new(),
+            &built,
+            crate::context(),
+        );
         Ok(runtime.model_specs("pc-pins-rt"))
     };
 

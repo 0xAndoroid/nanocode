@@ -141,13 +141,6 @@ impl From<ClaudeClient> for ClaudeHarness {
     }
 }
 
-#[cfg(not(target_family = "wasm"))]
-impl Default for ClaudeHarness {
-    fn default() -> Self {
-        Self::new(ClaudeClient::default())
-    }
-}
-
 impl RuntimeBackend for ClaudeHarness {
     fn is_harness(&self) -> bool {
         true
@@ -183,7 +176,7 @@ impl RuntimeBackend for ClaudeHarness {
             .unwrap_or_else(|| self.client.clone());
         let settings = settings.or(&self.settings.clone().or(&defaults));
         let configure = self.configure.clone();
-        let python_only = nanocode_home::session_settings().python_only == Some(true)
+        let python_only = services.session_context().settings.python_only == Some(true)
             && !crate::sim::mutated(crate::sim::Mutation::PythonOnlyOffersDirect);
         let direct = !python_only
             && self
@@ -223,6 +216,7 @@ impl RuntimeBackend for ClaudeHarness {
             let mut builder = nanocode_agent_core::Agent::builder(crate::Claude::new(
                 client,
                 spec.model.as_str(),
+                services.session_context(),
             ))
             .thinking(spec.thinking)?
             .spawn_factory(Arc::clone(&spec.spawn_factory))
@@ -370,6 +364,7 @@ impl RuntimeBackend for ClaudeHarness {
                         &providers,
                         mode,
                         direct,
+                        services.session_context(),
                     )
                 }
                 #[cfg(target_family = "wasm")]
@@ -381,6 +376,7 @@ impl RuntimeBackend for ClaudeHarness {
                         additive,
                         direct,
                         mode,
+                        services.session_context(),
                     )
                 }
             });
@@ -446,6 +442,7 @@ fn claude_tools(
     additive: Vec<Arc<dyn nanocode_tool_contracts::Tool>>,
     direct: bool,
     mode: crate::claude_tools::InstallMode,
+    context: Arc<nanocode_home::SessionContext>,
 ) -> Result<crate::ClaudeTools> {
     use nanocode_tool_contracts::ToolCollection as _;
     if let Some(selected) = selected {
@@ -458,7 +455,7 @@ fn claude_tools(
                 .map_err(|error| NanocodeError::InvalidRequest(error.to_string()))?,
             false => selected,
         };
-        return crate::claude_tools::install(&selected, workspace, handle, mode);
+        return crate::claude_tools::install(&selected, workspace, handle, mode, context);
     }
     crate::ClaudeTools::new().add_shared_tools(additive)
 }
@@ -467,13 +464,14 @@ impl nanocode_agent_config::configuration::DefaultRuntimeBackend for ClaudeHarne
     fn backend_id() -> BackendId {
         BackendId::new("claude")
     }
-    fn native_default() -> Option<Self> {
+    fn native_default(context: &Arc<nanocode_home::SessionContext>) -> Option<Self> {
         #[cfg(not(target_family = "wasm"))]
         {
-            Some(Self::default())
+            Some(Self::new(ClaudeClient::signed_in(Arc::clone(context))))
         }
         #[cfg(target_family = "wasm")]
         {
+            let _ = context;
             None
         }
     }

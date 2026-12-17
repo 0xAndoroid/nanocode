@@ -596,7 +596,7 @@ fn runtime(
     ));
     let claude = nanocode::ClaudeHarness::new(claude)
         .configure(move |builder| Ok(builder.hedging(Arc::clone(&hedging))));
-    let builder = Nanocode::builder()
+    let builder = Nanocode::builder(crate::context())
         .claude(claude)
         .openai(codex(world)?)
         .tools(tools(world, parts))

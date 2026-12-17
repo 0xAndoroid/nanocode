@@ -174,7 +174,11 @@ pub(super) fn run_rounds<'a>(
                     .is_none_or(|(at, _)| *at != index)
                     || crate::sim::mutated(crate::sim::Mutation::CompactionBeforeReplay))
                 && !conversation.messages.is_empty()
-                && conversation.should_auto_compact(cursor.threshold, 0)
+                && conversation.should_auto_compact(
+                    cursor.threshold,
+                    0,
+                    &state.session_context.settings,
+                )
                 && !crate::sim::mutated(crate::sim::Mutation::StarveImageLoop)
             {
                 state.flush_journal(journal).await?;
@@ -346,7 +350,7 @@ pub(super) fn run_rounds<'a>(
                     Err(failure)
                         if !cursor.context_recovery_attempted
                             && failure.recovery.is_none()
-                            && nanocode_home::session_settings().auto_compact != Some(false)
+                            && state.session_context.settings.auto_compact != Some(false)
                             && request_too_large(&failure.error) =>
                     {
                         compact_request_too_large(
@@ -1309,7 +1313,11 @@ fn prepare_turn_prompt<'a>(
             .filter_map(|block| images::prompt_tokens(&cursor.template.model, block))
             .fold(0u64, u64::saturating_add);
         if (!conversation.messages.is_empty() || !conversation.summary.is_empty())
-            && conversation.should_auto_compact(cursor.threshold, incoming_tokens)
+            && conversation.should_auto_compact(
+                cursor.threshold,
+                incoming_tokens,
+                &state.session_context.settings,
+            )
         {
             state.stage_cursor(cursor, conversation, journal).await?;
             state.flush_journal(journal).await?;
@@ -1375,7 +1383,7 @@ fn prepare_turn_prompt<'a>(
         let is_first_user = !pending.iter().any(|message| message.role() == Role::User);
         let first = state.upstream_context && is_first_user;
         if is_first_user
-            && !nanocode_home::session_settings().exact_instructions
+            && !state.session_context.settings.exact_instructions
             && let Some(message) = prompt.last_mut()
         {
             if first {
@@ -1432,6 +1440,7 @@ fn prepare_turn_prompt<'a>(
                         &state.model(),
                         state.codesign,
                         state.hand(),
+                        &state.session_context,
                     ),
                 )
                 .into(),
@@ -1564,7 +1573,7 @@ fn handle_non_tool_stop<'a>(
             if cancel.is_cancelled() {
                 return Err(NanocodeError::TurnCancelled);
             }
-            if nanocode_home::session_settings().auto_compact == Some(false) {
+            if state.session_context.settings.auto_compact == Some(false) {
                 return Err(provider_error("context window exhausted"));
             }
             if cursor.context_recovery_attempted {
@@ -1616,7 +1625,7 @@ fn handle_non_tool_stop<'a>(
             if assistant_view.content.is_empty() {
                 pending.pop();
             }
-            if nanocode_home::session_settings().persistence_nudge == Some(false) {
+            if state.session_context.settings.persistence_nudge == Some(false) {
                 return Ok(NonToolStop::EndTurn);
             }
             cursor.thinking_only_nudged = true;
@@ -1709,7 +1718,7 @@ fn finish_turn_round<'a>(
             return Ok(TurnEnd::Continue);
         }
         let caller_accepts_empty = text.trim().is_empty()
-            && nanocode_home::session_settings().persistence_nudge == Some(false);
+            && state.session_context.settings.persistence_nudge == Some(false);
         let fresh_attempt_left = state
             .finish_retries
             .is_some_and(|retries| cursor.fresh_attempts < retries.get());

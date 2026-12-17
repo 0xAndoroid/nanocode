@@ -153,7 +153,14 @@ impl Listening {
             .tool(gate.clone())
             .build()
             .unwrap();
-        let listening = Hand::listen("127.0.0.1:0".parse().unwrap(), token, tools)
+        let context = std::sync::Arc::new(nanocode_home::SessionContext::new(
+            directory.clone(),
+            nanocode_home::SessionSettings::default(),
+            Vec::new(),
+            nanocode_home::SessionShell::Disabled,
+            None,
+        ));
+        let listening = Hand::listen("127.0.0.1:0".parse().unwrap(), token, tools, context)
             .name(NAME)
             .directory(&directory);
         let (report, mut events) = mpsc::unbounded_channel();

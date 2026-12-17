@@ -53,37 +53,16 @@ fn base_options(root: &Path) -> OpenOptions {
 }
 
 #[test]
-fn embedded_session_without_cua_driver_fails_loudly_instead_of_running_current_exe() {
-    let dir = TempDir::new("unconfigured");
-    let options = base_options(&dir.0);
-    assert_eq!(options.cua, Cua::Unconfigured);
-    let runtime = nanocode_executor::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
-    let error = runtime
-        .block_on(Session::open(options))
-        .err()
-        .expect("unconfigured local embedded session must fail loudly");
-    let message = error.to_string();
-    assert!(
-        message.contains("OpenOptions::cua"),
-        "expected error naming OpenOptions::cua, got: {message}"
-    );
-}
-
-#[test]
 fn embedded_session_with_missing_cua_driver_marks_unavailable_instead_of_failing_open() {
     let dir = TempDir::new("missing");
     let missing = dir.0.join("no-such-cua-driver");
-    let mut options = base_options(&dir.0);
-    options.cua = Cua::Driver(missing.clone());
+    let options = base_options(&dir.0);
     let runtime = nanocode_executor::Builder::new_multi_thread()
         .enable_all()
         .build()
         .unwrap();
     let reason = runtime.block_on(async {
-        let session = Session::open(options)
+        let session = Session::open(options, Cua::Driver(missing.clone()))
             .await
             .expect("missing cua-driver must not fail Session::open");
         let reason = session.computer_use_unavailable();

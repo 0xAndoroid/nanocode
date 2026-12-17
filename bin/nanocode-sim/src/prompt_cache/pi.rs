@@ -364,7 +364,7 @@ fn check_resume_rebuilds_prefix(
                     content: ctx_v1,
                 }]);
             let facts = open_pi_gatelog(&gates);
-            let runtime = Nanocode::builder()
+            let runtime = Nanocode::builder(crate::context())
                 .instructions(inst_v1)
                 .runner_management(false)
                 .thinking(Thinking::Low)
@@ -444,7 +444,7 @@ fn check_resume_rebuilds_prefix(
                     content: ctx_v2,
                 }]);
             let facts = open_pi_gatelog(&gates);
-            let runtime = Nanocode::builder()
+            let runtime = Nanocode::builder(crate::context())
                 .instructions(inst_v2)
                 .runner_management(false)
                 .thinking(Thinking::Low)
@@ -659,7 +659,7 @@ fn check_google_alias_strips_thought_signature(
                 .workspace(workspace.clone())
                 .tools(tools);
             let facts = open_pi_gatelog(&gates);
-            let runtime = Nanocode::builder()
+            let runtime = Nanocode::builder(crate::context())
                 .runner_management(false)
                 .thinking(Thinking::High)
                 .workspace(workspace)
@@ -713,7 +713,7 @@ fn check_google_alias_strips_thought_signature(
                 .workspace(workspace.clone())
                 .tools(tools);
             let facts = open_pi_gatelog(&gates);
-            let runtime = Nanocode::builder()
+            let runtime = Nanocode::builder(crate::context())
                 .runner_management(false)
                 .thinking(Thinking::High)
                 .workspace(workspace)
@@ -797,7 +797,7 @@ fn check_resume_drops_one_hour_cache(
                 .workspace(workspace.clone())
                 .tools(tools);
             let facts = open_pi_gatelog(&gates);
-            let runtime = Nanocode::builder()
+            let runtime = Nanocode::builder(crate::context())
                 .runner_management(false)
                 .thinking(Thinking::Low)
                 .workspace(workspace)
@@ -871,7 +871,7 @@ fn check_resume_drops_one_hour_cache(
                 .workspace(workspace.clone())
                 .tools(tools);
             let facts = open_pi_gatelog(&gates);
-            let runtime = Nanocode::builder()
+            let runtime = Nanocode::builder(crate::context())
                 .runner_management(false)
                 .thinking(Thinking::Low)
                 .workspace(workspace)
@@ -959,7 +959,7 @@ fn check_compaction_usage(
             .anthropic_sender(Arc::clone(&sender) as Arc<dyn Sender>)
             .workspace(workspace.clone())
             .tools(tools);
-        let runtime = Nanocode::builder()
+        let runtime = Nanocode::builder(crate::context())
             .runner_management(false)
             .thinking(Thinking::Low)
             .workspace(workspace)
@@ -1065,7 +1065,7 @@ fn check_manual_compaction_rejected_usage(
             .anthropic_sender(Arc::clone(&sender) as Arc<dyn Sender>)
             .workspace(workspace.clone())
             .tools(tools);
-        let runtime = Nanocode::builder()
+        let runtime = Nanocode::builder(crate::context())
             .runner_management(false)
             .thinking(Thinking::Low)
             .workspace(workspace)
@@ -1153,7 +1153,7 @@ fn check_subagent_promotes_one_hour_cache(
                 .tools(tools);
             let kv = SimSql::open(seed, &clock);
             let store = nanocode::session_store(kv.store()).map_err(|e| e.to_string())?;
-            let runtime = Nanocode::builder()
+            let runtime = Nanocode::builder(crate::context())
                 .runner_management(false)
                 .thinking(Thinking::Low)
                 .workspace(workspace)
@@ -1263,7 +1263,7 @@ fn check_openai_retention_missing(
             let kv_short = SimSql::open(seed, &clock_inner);
             let store_short =
                 nanocode::session_store(kv_short.store()).map_err(|e| e.to_string())?;
-            let runtime_short = Nanocode::builder()
+            let runtime_short = Nanocode::builder(crate::context())
                 .runner_management(false)
                 .thinking(Thinking::Low)
                 .workspace(workspace.clone())
@@ -1306,7 +1306,7 @@ fn check_openai_retention_missing(
                 .tools(tools_long);
             let kv_long = SimSql::open(seed ^ 1, &clock_inner);
             let store_long = nanocode::session_store(kv_long.store()).map_err(|e| e.to_string())?;
-            let runtime_long = Nanocode::builder()
+            let runtime_long = Nanocode::builder(crate::context())
                 .runner_management(false)
                 .thinking(Thinking::Low)
                 .workspace(workspace)
@@ -1564,7 +1564,7 @@ fn check_tool_order_shuffled(
                 .tools(tools);
             let kv = SimSql::open(seed, &clock_inner);
             let store = nanocode::session_store(kv.store()).map_err(|e| e.to_string())?;
-            let runtime = Nanocode::builder()
+            let runtime = Nanocode::builder(crate::context())
                 .runner_management(false)
                 .thinking(Thinking::Low)
                 .workspace(workspace)
@@ -1672,7 +1672,7 @@ fn check_resume_drops_thinking(
                 .workspace(workspace.clone())
                 .tools(tools);
             let facts = open_pi_gatelog(&gates);
-            let runtime = Nanocode::builder()
+            let runtime = Nanocode::builder(crate::context())
                 .runner_management(false)
                 .thinking(Thinking::Low)
                 .workspace(workspace)
@@ -1738,7 +1738,7 @@ fn check_resume_drops_thinking(
                 .workspace(workspace.clone())
                 .tools(tools);
             let facts = open_pi_gatelog(&gates);
-            let runtime = Nanocode::builder()
+            let runtime = Nanocode::builder(crate::context())
                 .runner_management(false)
                 .thinking(Thinking::Low)
                 .workspace(workspace)
@@ -1825,7 +1825,7 @@ fn check_resume_drops_developer_message(
                 .workspace(workspace.clone())
                 .tools(tools);
             let facts = open_pi_gatelog(&gates);
-            let runtime = Nanocode::builder()
+            let runtime = Nanocode::builder(crate::context())
                 .runner_management(false)
                 .thinking(Thinking::Low)
                 .workspace(workspace)
@@ -1876,7 +1876,7 @@ fn check_resume_drops_developer_message(
                 .workspace(workspace.clone())
                 .tools(tools);
             let facts = open_pi_gatelog(&gates);
-            let runtime = Nanocode::builder()
+            let runtime = Nanocode::builder(crate::context())
                 .runner_management(false)
                 .thinking(Thinking::Low)
                 .workspace(workspace)

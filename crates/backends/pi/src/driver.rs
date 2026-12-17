@@ -445,6 +445,7 @@ fn upstream_trigger(window: u64) -> Option<u64> {
 
 fn turn_recovery_prompt(
     text: &str,
+    settings: &nanocode_process_contracts::SessionSettings,
     empty_recovered: &mut bool,
     incomplete_nudged: &mut bool,
 ) -> Option<&'static str> {
@@ -453,7 +454,7 @@ fn turn_recovery_prompt(
         return Some(EMPTY_TURN_RECOVERY_PROMPT);
     }
     if !*incomplete_nudged
-        && nanocode_process_contracts::session_settings().persistence_nudge != Some(false)
+        && settings.persistence_nudge != Some(false)
         && nanocode_tool_host::deadline::admits_incomplete(text)
     {
         *incomplete_nudged = true;
@@ -527,6 +528,7 @@ pub struct DriverConfig {
     pub initial_last_request_unix_ms: u64,
     pub initial_last_input_tokens: u64,
     pub initial_last_est_tokens: u64,
+    pub session_context: Arc<nanocode_process_contracts::SessionContext>,
 }
 
 #[derive(Clone, Copy)]
@@ -1196,7 +1198,7 @@ impl Inner {
     }
 
     fn compaction_trigger(&self) -> Option<u64> {
-        if nanocode_process_contracts::session_settings().auto_compact == Some(false) {
+        if self.config.session_context.settings.auto_compact == Some(false) {
             return None;
         }
         match *self.trigger.get() {
@@ -1382,7 +1384,7 @@ impl Inner {
     }
 
     fn system_prompt(&self, specs: &[PiToolSpec]) -> String {
-        if nanocode_process_contracts::session_settings().exact_instructions {
+        if self.config.session_context.settings.exact_instructions {
             return self.config.append_system_prompt.clone().unwrap_or_default();
         }
         let selected_tools = specs.iter().map(|spec| spec.name.clone()).collect();
@@ -1851,7 +1853,7 @@ impl Inner {
                 prompt_cache_key: Some(self.config.session_id.clone()),
                 date: Some(today.clone()),
                 settings: nanocode_agent_core::pinned_settings(
-                    &nanocode_process_contracts::session_settings(),
+                    &self.config.session_context.settings,
                 ),
             })
         };
@@ -2147,8 +2149,7 @@ impl Inner {
             }
         }
 
-        let auto_compact =
-            nanocode_process_contracts::session_settings().auto_compact != Some(false);
+        let auto_compact = self.config.session_context.settings.auto_compact != Some(false);
         let trigger = self.compaction_trigger();
 
         let mut last_input_tokens = self.last_input_tokens.load(Ordering::Acquire);
@@ -2225,10 +2226,10 @@ impl Inner {
             let (live_specs, tool_routes) =
                 collect_tool_specs(&self.config.runtime, &self.config.session_id)?;
             let today = utc_date_ymd(nanocode_platform::unix_millis());
-            let settings = nanocode_process_contracts::session_settings();
+            let settings = &self.config.session_context.settings;
             let refresh = crate::sim::mutated(crate::sim::Mutation::PinDropsOnSettings)
                 && settings.overrides_prefix();
-            let live_settings = nanocode_agent_core::pinned_settings(&settings);
+            let live_settings = nanocode_agent_core::pinned_settings(settings);
             let (mut system_prompt, mut specs, mut pinned_cache_key) = if crate::sim::mutated(
                 crate::sim::Mutation::ResumeRebuildsPrefix,
             ) || refresh
@@ -2518,13 +2519,16 @@ impl Inner {
                     continue;
                 }
                 if response.is_empty_answer()
-                    && nanocode_process_contracts::session_settings().persistence_nudge
-                        == Some(false)
+                    && self.config.session_context.settings.persistence_nudge == Some(false)
                 {
                     text.clear();
                 } else if !ending
-                    && let Some(recovery_prompt) =
-                        turn_recovery_prompt(&text, &mut empty_recovered, &mut incomplete_nudged)
+                    && let Some(recovery_prompt) = turn_recovery_prompt(
+                        &text,
+                        &self.config.session_context.settings,
+                        &mut empty_recovered,
+                        &mut incomplete_nudged,
+                    )
                 {
                     let nudge = vec![PiContent::Text {
                         text: recovery_prompt.to_owned(),
@@ -2559,6 +2563,7 @@ impl Inner {
             let mut round_error_sig = String::new();
             let mut extract_block_idx: u32 = 0;
             let mut header = nanocode_tool_host::context_steps::for_session(
+                &self.config.session_context.settings,
                 self.steps.get().context_step,
                 response.usage.total_input_tokens(),
                 self.config
@@ -2610,6 +2615,7 @@ impl Inner {
                 let session_id = &self.config.session_id;
                 let root_session_id = &self.config.lineage.root_session_id;
                 let runtime = &self.config.runtime;
+                let session_settings = &self.config.session_context.settings;
                 let model_call_index = u64::from(self.model_calls.load(Ordering::Acquire));
                 let batch_events = &events;
                 let batch_results = join_in_order(batch.clone().map(|idx| {
@@ -2623,7 +2629,10 @@ impl Inner {
                     async move {
                         let tool_started = nanocode_platform::now();
                         let outcome = if let Some(text) =
-                            nanocode_tool_host::__private::python_only_refusal(&call.name)
+                            nanocode_tool_host::__private::python_only_refusal(
+                                &call.name,
+                                session_settings,
+                            )
                         {
                             Some((vec![PiContent::Text { text }], true))
                         } else if let Some(unparsed) = call
@@ -3510,6 +3519,16 @@ mod turn_tests;
 mod tests {
     use super::*;
 
+    fn session_context() -> Arc<nanocode_process_contracts::SessionContext> {
+        Arc::new(nanocode_home::SessionContext::new(
+            std::env::temp_dir(),
+            nanocode_home::SessionSettings::default(),
+            Vec::new(),
+            nanocode_home::SessionShell::Disabled,
+            None,
+        ))
+    }
+
     #[test]
     fn calibrated_tokens_uses_reported_input_plus_delta_and_falls_back_to_est() {
         assert_eq!(calibrated_tokens(5_000, 0, 0), 5_000);
@@ -3530,21 +3549,28 @@ mod tests {
     fn turn_recovery_handles_empty_and_incomplete_turns_once_each() {
         let mut empty_recovered = false;
         let mut incomplete_nudged = false;
+        let settings = nanocode_process_contracts::SessionSettings::default();
 
         assert_eq!(
-            turn_recovery_prompt("   \n\t ", &mut empty_recovered, &mut incomplete_nudged),
+            turn_recovery_prompt(
+                "   \n\t ",
+                &settings,
+                &mut empty_recovered,
+                &mut incomplete_nudged
+            ),
             Some(EMPTY_TURN_RECOVERY_PROMPT)
         );
         assert!(empty_recovered);
         assert!(!incomplete_nudged);
         assert_eq!(
-            turn_recovery_prompt("", &mut empty_recovered, &mut incomplete_nudged),
+            turn_recovery_prompt("", &settings, &mut empty_recovered, &mut incomplete_nudged),
             None
         );
 
         assert_eq!(
             turn_recovery_prompt(
                 "I updated the parser, but I haven't verified the tests yet.",
+                &settings,
                 &mut empty_recovered,
                 &mut incomplete_nudged
             ),
@@ -3554,6 +3580,7 @@ mod tests {
         assert_eq!(
             turn_recovery_prompt(
                 "I haven't verified the tests yet.",
+                &settings,
                 &mut empty_recovered,
                 &mut incomplete_nudged
             ),
@@ -3565,6 +3592,7 @@ mod tests {
         assert_eq!(
             turn_recovery_prompt(
                 "Updated openai.rs and verified all checks pass.",
+                &settings,
                 &mut fresh_empty,
                 &mut fresh_incomplete
             ),
@@ -3635,8 +3663,12 @@ mod tests {
                 .exposure(ToolExposure::DirectOnly)
                 .build()
                 .expect("build tools");
-        let runtime =
-            ToolRuntime::new_with_tools(std::path::PathBuf::from("/"), Vec::new(), &selected);
+        let runtime = ToolRuntime::new_with_tools(
+            std::path::PathBuf::from("/"),
+            Vec::new(),
+            &selected,
+            session_context(),
+        );
 
         // 1. Disconnected pinned hand must fail immediately instead of returning empty specs.
         let err = collect_tool_specs(&runtime, "sess-pi")
@@ -3800,9 +3832,11 @@ mod tests {
             dir.clone(),
             Arc::new(crate::LocalFiles),
             Arc::new(NoopShell),
+            session_context(),
         )
         .expect("pi host tools");
-        let runtime = ToolRuntime::new_with_tools(dir.clone(), Vec::new(), &tools);
+        let runtime =
+            ToolRuntime::new_with_tools(dir.clone(), Vec::new(), &tools, session_context());
         let (specs, routes) = collect_tool_specs(&runtime, "pi-py-test").expect("pi specs");
         let names: Vec<&str> = specs.iter().map(|spec| spec.name.as_str()).collect();
         assert!(names.contains(&"python"), "missing python tool: {names:?}");

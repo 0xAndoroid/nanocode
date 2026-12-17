@@ -118,7 +118,7 @@ pub(super) fn build_inner(mut builder: ClaudeBuilder) -> Result<(Arc<State>, Age
     let mut abandon = None;
     if let Some(factory) = &builder.tools_factory {
         let native = factory(handle.clone())?;
-        if let Some((catalog, _, _, _)) = &native.shared_catalog
+        if let Some((catalog, _, _, _, _)) = &native.shared_catalog
             && catalog.exposure() == nanocode_tool_host::ToolExposure::CodeModeOnly
             && !catalog.has_direct_code_tools()
             && (cfg!(not(target_family = "wasm")) || catalog.has_code_mode_host())
@@ -479,8 +479,9 @@ pub(super) fn build_inner(mut builder: ClaudeBuilder) -> Result<(Arc<State>, Age
             )
         });
     restored.developer_notices.extend(stopped);
-    let settings = nanocode_home::session_settings();
-    let live_settings = nanocode_agent_core::pinned_settings(&settings);
+    let context = Arc::clone(&builder.claude.context);
+    let settings = &context.settings;
+    let live_settings = nanocode_agent_core::pinned_settings(settings);
     let repin = !crate::sim::mutated(crate::sim::Mutation::SettingsChangeKeepsPin)
         && restored.context.as_ref().is_some_and(|kept| {
             nanocode_agent_core::settings_repin(kept.settings.as_deref(), live_settings.as_deref())
@@ -723,6 +724,7 @@ pub(super) fn build_inner(mut builder: ClaudeBuilder) -> Result<(Arc<State>, Age
         },
         blob_sizes: Atom::default(),
         session_id,
+        session_context: Arc::clone(&context),
         lineage,
         conversation_id,
         workspace: builder.workspace,

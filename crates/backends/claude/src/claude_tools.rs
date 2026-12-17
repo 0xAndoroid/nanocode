@@ -43,8 +43,15 @@ pub fn install_shared_tools(
     workspace: PathBuf,
     handle: &AgentHandle,
     selected: Tools,
+    context: Arc<nanocode_home::SessionContext>,
 ) -> Result<ClaudeTools> {
-    install(&selected, workspace, handle, InstallMode::default())
+    install(
+        &selected,
+        workspace,
+        handle,
+        InstallMode::default(),
+        context,
+    )
 }
 
 pub(super) fn install(
@@ -52,6 +59,7 @@ pub(super) fn install(
     workspace: PathBuf,
     handle: &AgentHandle,
     mode: InstallMode,
+    context: Arc<nanocode_home::SessionContext>,
 ) -> Result<ClaudeTools> {
     let tools = tools
         .clone()
@@ -63,6 +71,7 @@ pub(super) fn install(
         workspace.clone(),
         Vec::new(),
         &tools,
+        Arc::clone(&context),
     ));
 
     let guard = Arc::new(RuntimeGuard {
@@ -153,7 +162,7 @@ pub(super) fn install(
             subagent_hold,
         );
     }
-    native.shared_catalog = Some((tools, workspace, handle.clone(), mode));
+    native.shared_catalog = Some((tools, workspace, handle.clone(), mode, context));
     Ok(native)
 }
 
@@ -1170,8 +1179,21 @@ mod python_tool_tests {
             nanocode_platform::uuid_v4()
         ));
         std::fs::create_dir_all(&dir).expect("temp dir");
-        let tools = crate::defaults::hand_tools(dir.clone()).expect("claude hand tools");
-        let runtime = Arc::new(ToolRuntime::new_with_tools(dir.clone(), Vec::new(), &tools));
+        let context = Arc::new(nanocode_home::SessionContext::new(
+            dir.clone(),
+            nanocode_home::SessionSettings::default(),
+            Vec::new(),
+            nanocode_home::SessionShell::Disabled,
+            None,
+        ));
+        let tools = crate::defaults::hand_tools(dir.clone(), Arc::clone(&context))
+            .expect("claude hand tools");
+        let runtime = Arc::new(ToolRuntime::new_with_tools(
+            dir.clone(),
+            Vec::new(),
+            &tools,
+            context,
+        ));
         let native = catalog(ClaudeTools::new(), &runtime, "claude-py-test", None, None)
             .expect("claude catalog");
         let defs = native.definitions();

@@ -382,7 +382,7 @@ pub(super) fn simulate_case(seed: u64, case: Case) -> (Vec<String>, u64) {
         )
         .map_err(|error| format!("claude client: {error}"))?
         .with_transport(SenderTransport(wire.clone()));
-        Nanocode::builder()
+        Nanocode::builder(crate::context())
             .tools(tools)
             .runner_management(false)
             .thinking(Thinking::Low)

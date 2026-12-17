@@ -49,6 +49,7 @@ pub struct Config {
     pub pinned_template: crate::fold::PinnedTemplate,
     pub live: crate::fold::PinnedTemplate,
     pub pending_system_notice: Option<String>,
+    pub session_context: Arc<nanocode_home::SessionContext>,
 }
 
 pub(crate) struct Pinned {
@@ -332,7 +333,7 @@ impl Inner {
     }
 
     pub(crate) fn compaction_trigger(&self) -> Option<u64> {
-        if nanocode_home::session_settings().auto_compact == Some(false) {
+        if self.config.session_context.settings.auto_compact == Some(false) {
             return None;
         }
         let limit = self.profile.get().compaction_limit;

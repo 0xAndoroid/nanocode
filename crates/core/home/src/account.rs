@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::{env, path::PathBuf};
 
 #[derive(Debug)]
 pub enum AccountError {
@@ -26,21 +26,16 @@ pub struct Account {
 
 impl Account {
     pub fn current() -> Result<Self, AccountError> {
-        let scope = crate::SessionScope::current();
-        let user = if scope.is_some() {
-            None
-        } else {
-            nanocode_platform::unix::user_entry(nanocode_platform::unix::user_id())
-                .ok()
-                .flatten()
-        };
+        let user = nanocode_platform::unix::user_entry(nanocode_platform::unix::user_id())
+            .ok()
+            .flatten();
         let name = user
             .as_ref()
             .map(|user| user.name.clone())
-            .or_else(|| crate::var_os("USER")?.into_string().ok())
+            .or_else(|| env::var("USER").ok())
             .filter(|name| !name.is_empty())
             .ok_or(AccountError::Name)?;
-        let home = crate::var_os("HOME")
+        let home = env::var_os("HOME")
             .filter(|home| !home.is_empty())
             .map(PathBuf::from)
             .or_else(|| user.as_ref().map(|user| user.home.clone()))
@@ -48,7 +43,6 @@ impl Account {
             .ok_or(AccountError::Home)?;
         let shell = user
             .map(|user| user.shell)
-            .or_else(|| scope?.shell())
             .filter(|shell| shell.is_absolute());
         Ok(Self { name, home, shell })
     }
@@ -78,7 +72,7 @@ impl Account {
         if cfg!(target_os = "macos") {
             return self.home.join(library).join(mac);
         }
-        crate::var_os(base)
+        env::var_os(base)
             .map(PathBuf::from)
             .filter(|dir| dir.is_absolute())
             .unwrap_or_else(|| self.home.join(fallback))

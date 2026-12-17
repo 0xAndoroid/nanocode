@@ -50,13 +50,6 @@ impl Tokens {
     }
 }
 
-fn path() -> Result<PathBuf, String> {
-    Ok(nanocode_home::AgentHome::from_env()
-        .map_err(|error| error.to_string())?
-        .nanocode_home()
-        .join(SAVED))
-}
-
 fn read(path: &std::path::Path) -> Result<Option<Tokens>, String> {
     crate::custom_endpoint::saved(path)?
         .map(|text| {
@@ -156,8 +149,8 @@ impl DeviceLogin {
         &self.user_code
     }
 
-    pub(crate) async fn complete(mut self) -> Result<PathBuf, String> {
-        let path = path()?;
+    pub(crate) async fn complete(mut self, home: &std::path::Path) -> Result<PathBuf, String> {
+        let path = home.join(SAVED);
         loop {
             if nanocode_platform::unix_millis() >= self.expires_ms {
                 return Err("the OpenCode sign-in code expired; run nanocode login opencode again".to_owned());
@@ -198,8 +191,8 @@ pub(crate) struct Console {
 }
 
 impl Console {
-    pub(crate) fn saved() -> Result<Option<Arc<Self>>, String> {
-        let path = path()?;
+    pub(crate) fn saved(home: &std::path::Path) -> Result<Option<Arc<Self>>, String> {
+        let path = home.join(SAVED);
         Ok(read(&path)?.map(|tokens| {
             Arc::new(Self {
                 path,

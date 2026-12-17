@@ -176,8 +176,8 @@ fn builtin(
     description: &str,
     parameters: &Value,
     claude_read_file: bool,
+    commands: nanocode_home::ShellCommands,
 ) -> Option<Builtin> {
-    let commands = nanocode_home::session_settings().shell_commands;
     let pinned = nanocode_backend_antigravity_tools::session_declaration(name, commands)?;
     let parsed: Value = serde_json::from_str(pinned).ok()?;
     if parsed["description"].as_str() != Some(description) {
@@ -332,7 +332,13 @@ fn declaration(name: &str, description: &str, schema: Value) -> String {
 }
 
 impl NanoTools {
-    pub fn new(runtime: ToolRuntime, tools: &Tools, session: &str, claude_read_file: bool) -> Self {
+    pub fn new(
+        runtime: ToolRuntime,
+        tools: &Tools,
+        session: &str,
+        claude_read_file: bool,
+        commands: nanocode_home::ShellCommands,
+    ) -> Self {
         let mut routes = BTreeMap::new();
         let mut builtins = BTreeSet::new();
         let mut builtin_declarations = Vec::new();
@@ -362,7 +368,7 @@ impl NanoTools {
                 } => {
                     let schema =
                         serde_json::to_value(&parameters).unwrap_or(json!({"type": "object"}));
-                    let found = builtin(&name, &description, &schema, claude_read_file);
+                    let found = builtin(&name, &description, &schema, claude_read_file, commands);
                     let is_builtin = found.is_some();
                     if is_builtin {
                         builtins.insert(name.to_string());
@@ -830,8 +836,25 @@ mod python_tool_tests {
             .tool(echo)
             .build()
             .expect("tools");
-        let runtime = ToolRuntime::new_with_tools(&dir, Vec::new(), &tools);
-        let nano = NanoTools::new(runtime, &tools, "ag-py-test", false);
+        let runtime = ToolRuntime::new_with_tools(
+            &dir,
+            Vec::new(),
+            &tools,
+            std::sync::Arc::new(nanocode_home::SessionContext::new(
+                dir.clone(),
+                nanocode_home::SessionSettings::default(),
+                Vec::new(),
+                nanocode_home::SessionShell::Disabled,
+                None,
+            )),
+        );
+        let nano = NanoTools::new(
+            runtime,
+            &tools,
+            "ag-py-test",
+            false,
+            nanocode_home::ShellCommands::default(),
+        );
         assert!(nano.handles("python"));
         assert!(nano.is_code_mode("python"));
         assert!(nano.has_code_mode());

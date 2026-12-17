@@ -14,9 +14,8 @@ pub mod release;
 mod scoped;
 #[cfg(unix)]
 pub mod service;
+mod session_context;
 mod session_environment;
-#[cfg(not(target_family = "wasm"))]
-mod session_scope;
 #[cfg(not(target_family = "wasm"))]
 pub mod shell;
 mod skills;
@@ -25,7 +24,6 @@ use std::{
     ffi::OsString,
     fmt,
     path::{Path, PathBuf},
-    time::Duration,
 };
 
 use serde::Serialize;
@@ -40,9 +38,10 @@ pub use instructions::{INSTRUCTION_CACHE_TTL, global_instructions_cached};
 pub use project::project_instructions_cached;
 pub use project::{InstructionFile, ProjectHome, ProjectInstructions};
 pub use scoped::{PROJECT_INSTRUCTION_FILES, instruction_candidates, instruction_scopes};
-pub use session_environment::SessionEnvironment;
+pub use session_context::SessionContext;
 #[cfg(not(target_family = "wasm"))]
-pub use session_scope::{CommandPolicy, PolicyCommand, PythonLease, PythonWorker, SessionScope};
+pub use session_context::{CommandPolicy, PolicyCommand, PythonLease, PythonWorker, SessionShell};
+pub use session_environment::SessionEnvironment;
 pub use skills::{SkillEntry, SkillRoot, SkillSet, resolve_skills};
 
 pub const NANOCODE_HOME_ENV: &str = "NANOCODE_HOME";
@@ -156,80 +155,6 @@ impl SessionSettings {
     }
 }
 
-#[cfg(not(target_family = "wasm"))]
-static SETTINGS: std::sync::LazyLock<nanocode_sync::Atom<SessionSettings>> =
-    std::sync::LazyLock::new(nanocode_sync::Atom::default);
-
-#[cfg(not(target_family = "wasm"))]
-pub fn set_session_settings(settings: SessionSettings) {
-    SETTINGS.set(settings);
-}
-
-#[must_use]
-pub fn session_settings() -> std::sync::Arc<SessionSettings> {
-    #[cfg(not(target_family = "wasm"))]
-    return SessionScope::current().map_or_else(|| SETTINGS.get(), |scope| scope.settings.clone());
-    #[cfg(target_family = "wasm")]
-    std::sync::Arc::default()
-}
-
-#[must_use]
-pub fn var_os(name: &str) -> Option<OsString> {
-    #[cfg(not(target_family = "wasm"))]
-    if let Some(scope) = SessionScope::current() {
-        return scope.var_os(name);
-    }
-    std::env::var_os(name)
-}
-
-#[must_use]
-pub fn bash_timeout_error(timeout: Duration) -> Option<String> {
-    if Duration::from_millis(bash_timeout_ms()?) != timeout {
-        return None;
-    }
-    session_settings().tool_timeout_error.clone()
-}
-
-#[must_use]
-pub fn bash_timeout_ms() -> Option<u64> {
-    if let Some(limit) = session_settings().tool_timeout_max_ms {
-        return Some(limit);
-    }
-    var_os("NANOCODE_TOOL_TIMEOUT_MAX_MS")?
-        .to_str()?
-        .trim()
-        .parse()
-        .ok()
-        .filter(|ms| *ms > 0)
-}
-
-#[cfg(not(target_family = "wasm"))]
-static NANOCODE_HOME_OVERRIDE: std::sync::LazyLock<nanocode_sync::Atom<Option<PathBuf>>> =
-    std::sync::LazyLock::new(|| nanocode_sync::Atom::new(None));
-
-#[cfg(not(target_family = "wasm"))]
-pub fn set_nanocode_home_override(path: Option<PathBuf>) {
-    NANOCODE_HOME_OVERRIDE.set(path);
-}
-
-#[cfg(target_family = "wasm")]
-pub fn set_nanocode_home_override(_path: Option<PathBuf>) {}
-
-#[cfg(not(target_family = "wasm"))]
-#[must_use]
-pub fn nanocode_home_override() -> Option<PathBuf> {
-    match SessionScope::current() {
-        Some(scope) => Some(scope.nanocode_home.clone()),
-        None => NANOCODE_HOME_OVERRIDE.get().as_ref().clone(),
-    }
-}
-
-#[cfg(target_family = "wasm")]
-#[must_use]
-pub const fn nanocode_home_override() -> Option<PathBuf> {
-    None
-}
-
 #[derive(Debug)]
 pub enum HomeError {
     Unavailable(&'static str),
@@ -321,28 +246,7 @@ impl AgentHome {
     }
 
     pub fn from_env() -> Result<Self, HomeError> {
-        let override_home = nanocode_home_override();
-        let home = Self::from_vars(|name| {
-            if name == NANOCODE_HOME_ENV
-                && let Some(path) = &override_home
-            {
-                return Some(path.as_os_str().to_owned());
-            }
-            var_os(name)
-        })?;
-        #[cfg(not(target_family = "wasm"))]
-        if let Some(scope) = SessionScope::current() {
-            if scope.nanocode_home.is_relative() {
-                return Err(HomeError::Unavailable(NANOCODE_HOME_ENV));
-            }
-            if home.user_home().is_some_and(Path::is_relative) {
-                return Err(HomeError::Unavailable("HOME"));
-            }
-            if home.claude_home().is_relative() {
-                return Err(HomeError::Unavailable(CLAUDE_CONFIG_DIR_ENV));
-            }
-        }
-        Ok(home)
+        Self::from_vars(|name| std::env::var_os(name))
     }
 
     pub fn from_vars(var: impl Fn(&str) -> Option<OsString>) -> Result<Self, HomeError> {
@@ -359,9 +263,6 @@ impl AgentHome {
                 .ok_or(HomeError::Unavailable(NANOCODE_HOME_ENV))?
                 .join(".nanocode"),
         };
-        if session_settings().load_user_settings == Some(false) {
-            return Ok(Self::new(&nanocode_home, nanocode_home.join("claude")));
-        }
         let claude_home = match get(CLAUDE_CONFIG_DIR_ENV) {
             Some(path) => path,
             None => user_home
@@ -447,15 +348,6 @@ mod tests {
         fields: impl IntoIterator<Item = (&'a str, FieldValue<'a>)>,
     ) -> Result<ContextStepPolicy, DeError> {
         ContextStepPolicy::deserialize(MapDeserializer::new(fields.into_iter()))
-    }
-
-    #[test]
-    fn nanocode_home_override_wins_in_from_env() {
-        let custom = PathBuf::from("/tmp/nanocode-custom-home-test");
-        set_nanocode_home_override(Some(custom.clone()));
-        let resolved = AgentHome::from_env().expect("AgentHome::from_env should succeed");
-        set_nanocode_home_override(None);
-        assert_eq!(resolved.nanocode_home(), custom.as_path());
     }
 
     #[test]

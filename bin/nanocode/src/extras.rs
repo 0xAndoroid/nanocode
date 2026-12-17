@@ -332,7 +332,7 @@ impl App {
         let skills = match &self.workspace_skills {
             Some(skills) => skills,
             None => {
-                let loaded = nanocode_home::AgentHome::from_env().map(|home| {
+                let loaded = self.host.config.session_context.agent_home().map(|home| {
                     home.skills_for(&home.project(&self.host.config.workspace))
                         .skills
                         .into_iter()
@@ -426,6 +426,7 @@ impl App {
         cell.output_body = ToolBody::Text;
         let index = self.transcript.push(CellKind::Tool(cell));
         self.transcript.scroll_to_bottom();
+        let session_context = std::sync::Arc::clone(&self.host.config.session_context);
         let workspace = self.host.config.workspace.clone();
         let tx = self.tx.clone();
         let span = nanocode_trace::info_span!(target: "nanocode", "nc.shell", command.bytes = command.len(), session.id = self.agent.as_ref().map(|agent| agent.session_id()), exit.code = nanocode_trace::field::Empty, otel.status_code = nanocode_trace::field::Empty);
@@ -437,13 +438,16 @@ impl App {
                     sent: AtomicUsize::new(0),
                 };
                 let outcome = nanocode_process::run_bash(
-                    &workspace,
-                    &command,
-                    SHELL_TIMEOUT,
-                    SHELL_OUTPUT_BYTES,
-                    SHELL_OUTPUT_BYTES,
-                    None,
-                    Some(&sink),
+                    &session_context,
+                    nanocode_process::ForegroundCommand {
+                        workspace: &workspace,
+                        command: &command,
+                        timeout: SHELL_TIMEOUT,
+                        max_stdout: SHELL_OUTPUT_BYTES,
+                        max_stderr: SHELL_OUTPUT_BYTES,
+                        session: None,
+                        output: Some(&sink),
+                    },
                 )
                 .await;
                 match &outcome {
@@ -667,7 +671,7 @@ impl App {
 
     pub(crate) fn open_skills(&mut self) {
         let _span = nanocode_trace::info_span!(target: "nanocode", "nc.action", action.name = "open_skills", session.id = self.agent.as_ref().map(|agent| agent.session_id())).entered();
-        let skills = match nanocode_home::AgentHome::from_env() {
+        let skills = match self.host.config.session_context.agent_home() {
             Ok(home) => home.skills_for(&home.project(&self.host.config.workspace)),
             Err(error) => {
                 self.notice(NoticeLevel::Error, format!("skills: {error}"));

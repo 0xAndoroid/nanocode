@@ -635,7 +635,7 @@ async fn build_claude_agent(
             }
             Ok(b)
         });
-    let runtime = nanocode::Nanocode::builder()
+    let runtime = nanocode::Nanocode::builder(crate::context())
         .runner_management(false)
         .gates(facts)
         .tools_factory(move |_| Ok(direct_tools(seed)))
@@ -1157,7 +1157,7 @@ async fn build_codex_agent(
         .store(stored)
         .build()
         .map_err(|e| format!("openai client: {e}"))?;
-    let runtime = nanocode::Nanocode::builder()
+    let runtime = nanocode::Nanocode::builder(crate::context())
         .runner_management(false)
         .gates(facts)
         .tools_factory(move |_| Ok(direct_tools(seed)))
@@ -1576,7 +1576,7 @@ async fn build_antigravity_agent(
         TOOL_NAME.to_owned(),
     ]));
     let facts = open_gate_facts(gates, extract);
-    let runtime = nanocode::Nanocode::builder()
+    let runtime = nanocode::Nanocode::builder(crate::context())
         .runner_management(false)
         .gates(facts)
         .tools_factory(move |_| Ok(direct_tools(seed)))
@@ -1880,6 +1880,7 @@ async fn build_pi_agent(
         PathBuf::from("/workspace"),
         Arc::new(PiMemFiles::new()),
         Arc::new(PiMockShell),
+        crate::context(),
     )
     .map_err(|e| format!("pi tools: {e}"))?;
     let mut harness = PiHarness::new()
@@ -1906,7 +1907,7 @@ async fn build_pi_agent(
     if let Some(retention) = cache_retention {
         harness = harness.cache_retention(retention);
     }
-    let runtime = nanocode::Nanocode::builder()
+    let runtime = nanocode::Nanocode::builder(crate::context())
         .runner_management(false)
         .gates(facts)
         .pi(harness)

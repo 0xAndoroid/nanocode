@@ -65,7 +65,13 @@ where
         &self,
         request: BackendRequest,
     ) -> nanocode_agent_core::backend::BackendFuture<Result<(Agent, AgentEvents)>> {
-        BackendRegistration::build(&Agent::builder(self.clone()), request)
+        BackendRegistration::build(
+            &CodexBuilder::new(
+                self.clone(),
+                std::sync::Arc::clone(&request.session_context),
+            ),
+            request,
+        )
     }
 }
 

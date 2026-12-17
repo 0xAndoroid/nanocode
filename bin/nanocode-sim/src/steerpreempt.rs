@@ -6,10 +6,7 @@ use std::{
     time::Duration,
 };
 
-use nanocode::{
-    Agent, Nanocode, PromptRequest, SteerPriority, Thinking, Tools,
-    backend::{BuilderBackend as _, Prompt},
-};
+use nanocode::{Agent, Nanocode, PromptRequest, SteerPriority, Thinking, Tools, backend::Prompt};
 use nanocode_code_mode::{
     ToolContext, ToolDefinition,
     embedded::{CodeModeExecution, CodeModeHost, CodeModeHostError, HostFuture},
@@ -167,7 +164,7 @@ async fn open_agent(wire: &Arc<Wire>, kv: Option<SimSql>) -> Result<Agent, Strin
         Some(kv) => {
             let store = nanocode::session_store(kv.store())
                 .map_err(|error| format!("session store: {error}"))?;
-            let runtime = Nanocode::builder()
+            let runtime = Nanocode::builder(crate::context())
                 .tools(tools)
                 .runner_management(false)
                 .thinking(Thinking::Low)
@@ -188,8 +185,7 @@ async fn open_agent(wire: &Arc<Wire>, kv: Option<SimSql>) -> Result<Agent, Strin
             Ok(agent)
         }
         None => {
-            let (agent, events) = openai
-                .into_builder()
+            let (agent, events) = nanocode::CodexBuilder::new(openai, crate::context())
                 .tools(tools)
                 .thinking(Thinking::Low)
                 .workspace(std::env::temp_dir())
@@ -398,7 +394,8 @@ async fn first_hand_cell(embedded: bool, next_turn: bool) -> Result<(), String> 
         tools.with_code_mode_executors(executors.clone())
     };
     let tools = tools.for_session(&SessionEnvironment::root(SESSION));
-    let runtime = ToolRuntime::new_with_tools(std::env::temp_dir(), Vec::new(), &tools);
+    let runtime =
+        ToolRuntime::new_with_tools(std::env::temp_dir(), Vec::new(), &tools, crate::context());
     let control = runtime.control();
     let cell = |call| {
         runtime.execute_code(

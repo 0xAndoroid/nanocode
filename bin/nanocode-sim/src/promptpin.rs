@@ -461,14 +461,25 @@ fn tools(audit: bool) -> Result<Tools, String> {
     .map_err(|error| format!("tools: {error}"))
 }
 
+fn sim_context(settings: nanocode_home::SessionSettings) -> Arc<nanocode_home::SessionContext> {
+    Arc::new(nanocode_home::SessionContext::new(
+        std::env::temp_dir(),
+        settings,
+        Vec::new(),
+        nanocode_home::SessionShell::Disabled,
+        None,
+    ))
+}
+
 fn runtime(
     backend: Backend,
     wire: &Arc<Wire>,
     facts: Arc<GateFacts>,
     instructions: &str,
     audit: bool,
+    settings: nanocode_home::SessionSettings,
 ) -> Result<Nanocode, String> {
-    let builder = Nanocode::builder()
+    let builder = Nanocode::builder(sim_context(settings))
         .runner_management(false)
         .workspace(std::env::temp_dir())
         .instructions(instructions)
@@ -644,87 +655,104 @@ enum Compaction {
     InTurn,
 }
 
-async fn turn(
+struct Harness<'a> {
     backend: Backend,
-    wire: &Arc<Wire>,
-    gates: &Arc<MemoryGates>,
-    instructions: &str,
-    audit: bool,
-    index: usize,
-    compaction: Compaction,
-) -> Result<Sent, String> {
-    let facts = facts(backend, gates);
-    let runtime = runtime(backend, wire, Arc::clone(&facts), instructions, audit)?;
-    let (agent, events) = spawn(&runtime, backend)
-        .await
-        .map_err(|error| format!("open {index}: {error}"))?;
-    drop(events);
-    if index == 0 {
+    wire: &'a Arc<Wire>,
+    gates: &'a Arc<MemoryGates>,
+}
+
+impl Harness<'_> {
+    async fn turn(
+        &self,
+        instructions: &str,
+        audit: bool,
+        index: usize,
+        compaction: Compaction,
+        settings: nanocode_home::SessionSettings,
+    ) -> Result<Sent, String> {
+        let (backend, wire, gates) = (self.backend, self.wire, self.gates);
+        let facts = facts(backend, gates);
+        let runtime = runtime(
+            backend,
+            wire,
+            Arc::clone(&facts),
+            instructions,
+            audit,
+            settings,
+        )?;
+        let (agent, events) = spawn(&runtime, backend)
+            .await
+            .map_err(|error| format!("open {index}: {error}"))?;
+        drop(events);
+        if index == 0 {
+            facts
+                .log(SESSION)
+                .claim()
+                .await
+                .map_err(|error| format!("claim: {error}"))?;
+        }
+        let from = wire.calls();
+        let text = match compaction {
+            Compaction::No => format!("turn {index}"),
+            Compaction::Manual => {
+                agent
+                    .compact_with_result()
+                    .await
+                    .map_err(|error| format!("compact before turn {index}: {error}"))?
+                    .ok_or_else(|| {
+                        format!("compact before turn {index} found nothing to compact")
+                    })?;
+                format!("turn {index}")
+            }
+            Compaction::InTurn => {
+                agent
+                    .set_auto_compact_token_limit(Some(1))
+                    .await
+                    .map_err(|error| format!("trigger for turn {index}: {error}"))?;
+                format!("turn {index} {}", FILLER.repeat(4_000))
+            }
+        };
+        agent
+            .prompt(PromptRequest::new(text).request_id(format!("pin-{index}")))
+            .await
+            .map_err(|error| format!("turn {index}: {error}"))?
+            .result()
+            .await
+            .map_err(|error| format!("turn {index} result: {error}"))?;
+        let calls = wire.calls() - from;
+        match compaction {
+            Compaction::No if calls != 1 => {
+                return Err(format!("turn {index} made {calls} model calls, not 1"));
+            }
+            Compaction::Manual | Compaction::InTurn if calls < 2 => {
+                return Err(format!(
+                    "turn {index} made {calls} model calls, fewer than a compaction and a reply"
+                ));
+            }
+            _ => {}
+        }
+        let body = wire
+            .last()
+            .ok_or_else(|| format!("turn {index} sent nothing"))?;
+        agent
+            .flush()
+            .await
+            .map_err(|error| format!("flush: {error}"))?;
         facts
             .log(SESSION)
-            .claim()
+            .ack()
             .await
-            .map_err(|error| format!("claim: {error}"))?;
+            .map_err(|error| format!("ack: {error}"))?;
+        agent
+            .shutdown()
+            .await
+            .map_err(|error| format!("shutdown agent: {error}"))?;
+        runtime
+            .shutdown()
+            .await
+            .map_err(|error| format!("shutdown runtime: {error}"))?;
+        Ok(split(backend, &body))
     }
-    let from = wire.calls();
-    let text = match compaction {
-        Compaction::No => format!("turn {index}"),
-        Compaction::Manual => {
-            agent
-                .compact_with_result()
-                .await
-                .map_err(|error| format!("compact before turn {index}: {error}"))?
-                .ok_or_else(|| format!("compact before turn {index} found nothing to compact"))?;
-            format!("turn {index}")
-        }
-        Compaction::InTurn => {
-            agent
-                .set_auto_compact_token_limit(Some(1))
-                .await
-                .map_err(|error| format!("trigger for turn {index}: {error}"))?;
-            format!("turn {index} {}", FILLER.repeat(4_000))
-        }
-    };
-    agent
-        .prompt(PromptRequest::new(text).request_id(format!("pin-{index}")))
-        .await
-        .map_err(|error| format!("turn {index}: {error}"))?
-        .result()
-        .await
-        .map_err(|error| format!("turn {index} result: {error}"))?;
-    let calls = wire.calls() - from;
-    match compaction {
-        Compaction::No if calls != 1 => {
-            return Err(format!("turn {index} made {calls} model calls, not 1"));
-        }
-        Compaction::Manual | Compaction::InTurn if calls < 2 => {
-            return Err(format!(
-                "turn {index} made {calls} model calls, fewer than a compaction and a reply"
-            ));
-        }
-        _ => {}
-    }
-    let body = wire
-        .last()
-        .ok_or_else(|| format!("turn {index} sent nothing"))?;
-    agent
-        .flush()
-        .await
-        .map_err(|error| format!("flush: {error}"))?;
-    facts
-        .log(SESSION)
-        .ack()
-        .await
-        .map_err(|error| format!("ack: {error}"))?;
-    agent
-        .shutdown()
-        .await
-        .map_err(|error| format!("shutdown agent: {error}"))?;
-    runtime
-        .shutdown()
-        .await
-        .map_err(|error| format!("shutdown runtime: {error}"))?;
-    Ok(split(backend, &body))
 }
 
 fn settings(user: bool) -> nanocode_home::SessionSettings {
@@ -736,8 +764,12 @@ fn settings(user: bool) -> nanocode_home::SessionSettings {
 }
 
 async fn run(backend: Backend, wire: &Arc<Wire>) -> Result<Ran, String> {
-    nanocode_home::set_session_settings(settings(false));
     let gates = Arc::new(MemoryGates::new());
+    let harness = Harness {
+        backend,
+        wire,
+        gates: &gates,
+    };
     let mut ran = Ran {
         wrong: Vec::new(),
         opens: 0,
@@ -745,14 +777,18 @@ async fn run(backend: Backend, wire: &Arc<Wire>) -> Result<Ran, String> {
         compactions: 0,
         repins: 0,
     };
-    let first = turn(backend, wire, &gates, FIRST, false, 0, Compaction::No).await?;
+    let first = harness
+        .turn(FIRST, false, 0, Compaction::No, settings(false))
+        .await?;
     ran.opens += 1;
     if !first.prefix.contains(FIRST_MARK) {
         ran.wrong
             .push("turn 0 prefix does not carry the instructions".to_owned());
     }
     for index in [1, 2] {
-        let sent = turn(backend, wire, &gates, SECOND, false, index, Compaction::No).await?;
+        let sent = harness
+            .turn(SECOND, false, index, Compaction::No, settings(false))
+            .await?;
         ran.opens += 1;
         if sent.prefix != first.prefix {
             ran.wrong.push(format!(
@@ -782,7 +818,9 @@ async fn run(backend: Backend, wire: &Arc<Wire>) -> Result<Ran, String> {
         }
         ran.notices += notices as u64;
     }
-    let sent = turn(backend, wire, &gates, SECOND, true, 3, Compaction::No).await?;
+    let sent = harness
+        .turn(SECOND, true, 3, Compaction::No, settings(false))
+        .await?;
     ran.opens += 1;
     match backend {
         Backend::Claude => {
@@ -811,7 +849,9 @@ async fn run(backend: Backend, wire: &Arc<Wire>) -> Result<Ran, String> {
         (4, THIRD, THIRD_MARK, SECOND_MARK, Compaction::Manual),
         (6, FOURTH, FOURTH_MARK, THIRD_MARK, Compaction::InTurn),
     ] {
-        let compacted = turn(backend, wire, &gates, instructions, true, index, compaction).await?;
+        let compacted = harness
+            .turn(instructions, true, index, compaction, settings(false))
+            .await?;
         ran.opens += 1;
         let wrong = ran.wrong.len();
         if !compacted.prefix.contains(mark) || compacted.prefix.contains(old) {
@@ -831,16 +871,9 @@ async fn run(backend: Backend, wire: &Arc<Wire>) -> Result<Ran, String> {
             ));
         }
         let index = index + 1;
-        let sent = turn(
-            backend,
-            wire,
-            &gates,
-            instructions,
-            true,
-            index,
-            Compaction::No,
-        )
-        .await?;
+        let sent = harness
+            .turn(instructions, true, index, Compaction::No, settings(false))
+            .await?;
         ran.opens += 1;
         if sent.prefix != compacted.prefix {
             ran.wrong.push(format!(
@@ -859,8 +892,9 @@ async fn run(backend: Backend, wire: &Arc<Wire>) -> Result<Ran, String> {
         last = Some(sent);
     }
     let last = last.ok_or("turn 7 sent nothing")?;
-    nanocode_home::set_session_settings(settings(true));
-    let repinned = turn(backend, wire, &gates, FIFTH, true, 8, Compaction::No).await?;
+    let repinned = harness
+        .turn(FIFTH, true, 8, Compaction::No, settings(true))
+        .await?;
     ran.opens += 1;
     let wrong = ran.wrong.len();
     if !repinned.prefix.contains(FIFTH_MARK) || repinned.prefix.contains(FOURTH_MARK) {
@@ -882,7 +916,9 @@ async fn run(backend: Backend, wire: &Arc<Wire>) -> Result<Ran, String> {
             last.key
         ));
     }
-    let sent = turn(backend, wire, &gates, FIFTH, true, 9, Compaction::No).await?;
+    let sent = harness
+        .turn(FIFTH, true, 9, Compaction::No, settings(true))
+        .await?;
     ran.opens += 1;
     if sent.prefix != repinned.prefix || sent.key != repinned.key {
         ran.wrong.push(format!(
@@ -890,8 +926,15 @@ async fn run(backend: Backend, wire: &Arc<Wire>) -> Result<Ran, String> {
             differ(&repinned.prefix, &sent.prefix)
         ));
     }
-    nanocode_home::set_session_settings(nanocode_home::SessionSettings::default());
-    let kept = turn(backend, wire, &gates, SIXTH, true, 10, Compaction::No).await?;
+    let kept = harness
+        .turn(
+            SIXTH,
+            true,
+            10,
+            Compaction::No,
+            nanocode_home::SessionSettings::default(),
+        )
+        .await?;
     ran.opens += 1;
     if kept.prefix != sent.prefix || kept.key != sent.key {
         ran.wrong.push(format!(
@@ -908,7 +951,6 @@ async fn run(backend: Backend, wire: &Arc<Wire>) -> Result<Ran, String> {
     if ran.wrong.len() == wrong {
         ran.repins += 1;
     }
-    nanocode_home::set_session_settings(settings(false));
     Ok(ran)
 }
 
@@ -925,7 +967,6 @@ fn case(seed: u64, clock: &Arc<Clock>, backend: Backend) -> Result<(Ran, usize),
 
 fn run_checks(seed: u64, mutation: PromptPinMutation) -> Result<(u64, PromptPinStats), String> {
     mutation.apply();
-    nanocode_home::set_session_settings(settings(false));
     let clock = Clock::new();
     crate::host::enter(seed, &clock);
     let mut stats = PromptPinStats::default();
@@ -962,7 +1003,6 @@ fn run_checks(seed: u64, mutation: PromptPinMutation) -> Result<(u64, PromptPinS
             Err(error) => wrong.push(error),
         }
     }
-    nanocode_home::set_session_settings(nanocode_home::SessionSettings::default());
     PromptPinMutation::None.apply();
     if wrong.is_empty() {
         Ok((digest, stats))

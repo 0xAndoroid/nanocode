@@ -554,6 +554,7 @@ impl State {
             .saturating_add(usage.cache_read_input_tokens)
             .saturating_add(usage.cache_creation_input_tokens);
         let Some(header) = nanocode_tool_host::context_steps::for_session(
+            &self.session_context.settings,
             conversation.context_step,
             used,
             self.context_window_tokens,

@@ -758,7 +758,7 @@ impl Log<'_> {
             b"false" => true,
             _ => return None,
         };
-        let limit = crate::agent::tool_result_limit(&target.name, self.tool_result_tokens);
+        let limit = crate::agent::tool_result_limit(&target.name, self.tool_result_tokens, None);
         let raw_output = &bytes[output_range.clone()];
         let fits_raw = limit.is_none_or(|limit| {
             (raw_output.len().saturating_sub(2) as u64) <= limit.saturating_mul(4)

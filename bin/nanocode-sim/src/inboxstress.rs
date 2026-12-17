@@ -421,8 +421,13 @@ async fn open_gatelog(gates: &Arc<MemoryGates>, wire: &Arc<Wire>, host: &Arc<Hos
     let claude = ClaudeClient::messages_api("http://model.sim/v1", "sk-sim", Duration::from_secs(10), Duration::from_secs(120))
         .map_err(|error| format!("claude client: {error}"))?.with_transport(WireTransport(Arc::clone(wire)));
     let tools = Tools::builder().without_defaults().build().map_err(|error| format!("tools: {error}"))?;
-    let builder = Nanocode::builder().claude(nanocode::ClaudeHarness::new(claude)).tools(tools).runner_management(false)
-        .thinking(Thinking::Low).workspace(std::path::PathBuf::from("/nonexistent/nanocode-sim")).durability(store.clone());
+    let builder = Nanocode::builder(crate::context())
+        .claude(nanocode::ClaudeHarness::new(claude))
+        .tools(tools)
+        .runner_management(false)
+        .thinking(Thinking::Low)
+        .workspace(std::path::PathBuf::from("/nonexistent/nanocode-sim"))
+        .durability(store.clone());
     let runtime = if pins { builder.gate_turns(facts) } else { builder }
         .build().map_err(|error| format!("runtime build: {error}"))?;
     let record = SessionRecord::root(SESSION, ModelSelection::new(HarnessFamily::Claude, MODEL), None);

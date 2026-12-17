@@ -238,7 +238,8 @@ fn simulate(seed: u64, mutation: LongThreadMutation) -> Outcome {
             };
         }
     };
-    let runtime = ToolRuntime::new_with_tools(std::env::temp_dir(), Vec::new(), &tools);
+    let runtime =
+        ToolRuntime::new_with_tools(std::env::temp_dir(), Vec::new(), &tools, crate::context());
     let mut measured: Vec<(u64, Work)> = Vec::new();
     let mut wrong = None;
 

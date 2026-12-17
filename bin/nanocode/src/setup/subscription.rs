@@ -14,13 +14,11 @@ const WARNING: &str = "Warning: Google consumer subscription access through thir
 pub(super) async fn login(
     report: &mut Report,
     open_browser: bool,
+    home: &std::path::Path,
     account: Option<&str>,
 ) -> Result<String> {
     report.say(WARNING);
-    let target_path = match account {
-        Some(name) => Some(nanocode::antigravity::antigravity_account_file(Some(name))?),
-        None => None,
-    };
+    let target_path = nanocode::antigravity::antigravity_account_file_in(home, account)?;
     let login = SubscriptionLogin::new(SUBSCRIPTION_REDIRECT_URI.to_owned())?;
     let url = login.authorization_url()?;
     report.say(crate::login::browse_if(
@@ -34,7 +32,7 @@ pub(super) async fn login(
     let sender = Client::native_sender()?;
     let credentials = login.exchange(&callback, Arc::clone(&sender)).await?;
     let project = credentials.project.clone();
-    let store = SubscriptionStore::locate(target_path, &lookup)?;
+    let store = SubscriptionStore::locate(Some(target_path), &lookup)?;
     store.save(&credentials).await?;
     match account {
         Some(name) => report.say(format!(

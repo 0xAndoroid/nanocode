@@ -449,7 +449,7 @@ async fn parent(
     })
     .map_err(|error| format!("session store: {error}"))?;
     if shared.deferred {
-        let runtime = nanocode_agent::Runtime::<Announcing>::builder()
+        let runtime = nanocode_agent::Runtime::<Announcing>::builder(crate::context())
             .tools(catalog(shared).map_err(|error| format!("tools: {error}"))?)
             .workspace(std::env::temp_dir())
             .durability(sessions)
@@ -475,7 +475,7 @@ async fn parent(
     let slot = Arc::new(nanocode_sync::Slot::default());
     let kept = Arc::clone(&slot);
     let tooled = Arc::clone(shared);
-    let runtime = nanocode::Nanocode::builder()
+    let runtime = nanocode::Nanocode::builder(crate::context())
         .tools_factory(move |handle| {
             if handle.session_id() == ROOT {
                 kept.put(handle.clone());

@@ -235,7 +235,10 @@ impl ModelRun {
         let mut prefix_changed = false;
         let mut history_changed = false;
         let mode_changed = !crate::sim::mutated(crate::sim::Mutation::LegacyPythonOnlyStaleTools)
-            && nanocode_home::session_settings()
+            && self
+                .context_source
+                .session_context()
+                .settings
                 .python_only
                 .is_some_and(|only| {
                     only != prefix_tools(&prefix)
@@ -273,6 +276,7 @@ impl ModelRun {
                             &self.config,
                             restored_model,
                             &self.provider_session_id,
+                            &self.context_source.session_context().settings,
                         );
                         request_profile(
                             &self.provider_session_id,

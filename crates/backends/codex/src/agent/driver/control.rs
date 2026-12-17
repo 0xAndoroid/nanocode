@@ -757,6 +757,7 @@ pub(super) fn handle_idle_command(
             drop(result.send(Ok(crate::model::run::context_budget(
                 &spawner.config,
                 defaults.model,
+                &spawner.context_source.session_context().settings,
                 latest.map_or(0, |checkpoint| checkpoint.model().active_context_tokens()),
             ))));
         }

@@ -22,14 +22,13 @@ pub struct CodexBuilder<F = StandardServiceFactory> {
     pub(super) factory: F,
 }
 
-impl<F> BuilderBackend for OpenAi<F>
+impl<F> CodexBuilder<F>
 where
     F: ResponsesServiceFactory,
 {
-    type Builder = CodexBuilder<F>;
-
-    fn into_builder(self) -> Self::Builder {
-        let (config, factory) = into_openai_parts(self);
+    #[must_use]
+    pub fn new(client: OpenAi<F>, session_context: Arc<nanocode_home::SessionContext>) -> Self {
+        let (config, factory) = into_openai_parts(client);
         let prompt_cache_retention_explicit = config.prompt_cache_retention.is_some();
         let prompt_cache_ttl_explicit = config.prompt_cache_ttl.is_some();
         CodexBuilder {
@@ -38,7 +37,7 @@ where
             workspace: None,
             session_id: None,
             prompt_cache: PromptCacheConfig::default(),
-            codex: CodexCompatibility::default(),
+            codex: CodexCompatibility::new(session_context),
             resume: None,
             lineage: None,
             model_explicit: false,
@@ -76,9 +75,9 @@ impl PromptCacheKey {
     }
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub(super) struct CodexCompatibility {
-    pub(super) context: ContextSourceConfig,
+    pub(crate) context: ContextSourceConfig,
     pub(super) execution: ExecutionConfig,
     pub(super) before_compaction: Option<Arc<dyn execution::BeforeCompaction>>,
     pub(super) before_tool_call: Option<Arc<dyn execution::BeforeToolCall>>,
@@ -90,7 +89,27 @@ pub(super) struct CodexCompatibility {
     pub(super) initial_developer_messages: Vec<String>,
 }
 
+impl CodexCompatibility {
+    fn new(session_context: Arc<nanocode_home::SessionContext>) -> Self {
+        Self {
+            context: ContextSourceConfig::new(session_context),
+            execution: ExecutionConfig::default(),
+            before_compaction: None,
+            before_tool_call: None,
+            deadline: None,
+            images: ImageHistory::default(),
+            spawn_factory: None,
+            host_context: None,
+            child_journal: None,
+            initial_developer_messages: Vec::new(),
+        }
+    }
+}
 impl<F> CodexBuilder<F> {
+    pub(crate) const fn session_context(&self) -> &Arc<nanocode_home::SessionContext> {
+        self.codex.context.session_context()
+    }
+
     #[must_use]
     pub const fn stateless_http(mut self) -> Self {
         self.config.responses_transport = ResponsesTransport::Https;

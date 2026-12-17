@@ -35,9 +35,13 @@ mod native {
         embedded::{CodeModeExecution, CodeModeObserver, OwnedToolContext},
     };
 
-    fn timeout_message(message: impl Into<String>, timeout: Option<Duration>) -> String {
+    fn timeout_message(
+        context: &nanocode_home::SessionContext,
+        message: impl Into<String>,
+        timeout: Option<Duration>,
+    ) -> String {
         let mut message = message.into();
-        if let Some(advice) = timeout.and_then(nanocode_home::bash_timeout_error)
+        if let Some(advice) = timeout.and_then(|limit| context.bash_timeout_error(limit))
             && !crate::sim::mutated(crate::sim::Mutation::PythonTimeoutNoAdvice)
         {
             if !message.ends_with('\n') {
@@ -48,16 +52,21 @@ mod native {
         message
     }
 
-    pub(crate) fn interrupted_timeout(reset: Option<String>, timeout: Option<Duration>) -> String {
+    pub(crate) fn interrupted_timeout(
+        context: &nanocode_home::SessionContext,
+        reset: Option<String>,
+        timeout: Option<Duration>,
+    ) -> String {
         let message = reset.unwrap_or_else(|| {
             "Python execution timed out; the session keeps its state".to_owned()
         });
-        timeout_message(message, timeout)
+        timeout_message(context, message, timeout)
     }
 
     pub struct PyReplEngine {
         working_directory: Atom<Option<PathBuf>>,
         process_environment: Atom<Arc<Vec<(OsString, OsString)>>>,
+        context: Arc<nanocode_home::SessionContext>,
         bootstrapped: Atom<HashMap<PathBuf, String>>,
         cancel: watch::Sender<u64>,
         preempted: AtomicBool,
@@ -66,19 +75,14 @@ mod native {
         guard: Atom<Option<CellGuard>>,
     }
 
-    impl Default for PyReplEngine {
-        fn default() -> Self {
-            Self::new()
-        }
-    }
-
     impl PyReplEngine {
         #[must_use]
-        pub fn new() -> Self {
+        pub fn new(context: Arc<nanocode_home::SessionContext>) -> Self {
             let (cancel, _) = watch::channel(0);
             Self {
                 working_directory: Atom::new(None),
                 process_environment: Atom::new(Arc::new(Vec::new())),
+                context,
                 bootstrapped: Atom::new(HashMap::new()),
                 cancel,
                 preempted: AtomicBool::new(false),
@@ -130,13 +134,25 @@ mod native {
             observer: &mut dyn CodeModeObserver,
         ) -> CodeModeExecution {
             let started = nanocode_platform::now();
-            let cap = nanocode_home::bash_timeout_ms().map(Duration::from_millis);
-            let run = self.run(raw_input, tools, context, observer, started, cap);
+            let session_context = Arc::clone(&self.context);
+            let cap = session_context.bash_timeout_ms().map(Duration::from_millis);
+            let run = self.run(
+                raw_input,
+                tools,
+                context,
+                session_context,
+                observer,
+                (started, cap),
+            );
             let mut execution = match cap {
                 Some(limit) => nanocode_platform::timeout_at(started + limit, run)
                     .await
                     .unwrap_or_else(|_| {
-                        failed(timeout_message("Python execution timed out", Some(limit)))
+                        failed(timeout_message(
+                            &self.context,
+                            "Python execution timed out",
+                            Some(limit),
+                        ))
                     }),
                 None => run.await,
             };
@@ -149,25 +165,24 @@ mod native {
             raw_input: &str,
             tools: Arc<dyn CodeModeToolset>,
             context: OwnedToolContext,
+            session_context: Arc<nanocode_home::SessionContext>,
             observer: &mut dyn CodeModeObserver,
-            started: Instant,
-            cap: Option<Duration>,
+            (started, cap): (Instant, Option<Duration>),
         ) -> CodeModeExecution {
             let input = match PythonInput::parse_str(raw_input) {
                 Ok(input) => input,
                 Err(error) => return failed(error),
             };
 
-            if let Err(error) = nanocode_process::active_command_policy() {
-                return failed(error);
+            if session_context.commands.is_none() {
+                return failed("command refused: session has no command policy".to_owned());
             }
-
-            let pyrepl_bin = match resolve_pyrepl_bin() {
+            let pyrepl_bin = match resolve_pyrepl_bin(&session_context) {
                 Ok(bin) => bin,
                 Err(error) => return failed(error),
             };
 
-            let lease_path = match resolve_lease_path(&context.session_id) {
+            let lease_path = match resolve_lease_path(&session_context, &context.session_id) {
                 Ok(path) => path,
                 Err(error) => return failed(error),
             };
@@ -207,7 +222,12 @@ mod native {
                 }
             };
 
-            let env = build_pyrepl_env(&lease_path, &extra_env, Some(listener.env_vars()));
+            let env = build_pyrepl_env(
+                &session_context,
+                &lease_path,
+                &extra_env,
+                Some(listener.env_vars()),
+            );
             let mut cmd = match build_pyrepl_command(
                 &pyrepl_bin,
                 &cwd,
@@ -262,7 +282,7 @@ mod native {
                         Ok(output) => output,
                         Err(error) => return failed(format!("pyrepl startup: {error}")),
                     };
-                    let redactor = nanocode_process::output_redactor(&extra_env);
+                    let redactor = nanocode_process::output_redactor(&session_context, &extra_env);
                     if let Some(guard) = &mut client {
                         guard.disarm();
                     }
@@ -278,8 +298,14 @@ mod native {
             };
             let needs_bootstrap = input.restart || !self.is_bootstrapped(&directory);
             if needs_bootstrap {
-                let bootstrap =
-                    bootstrap_pyrepl(&pyrepl_bin, &lease_path, &cwd, &extra_env, input.restart);
+                let bootstrap = bootstrap_pyrepl(
+                    &session_context,
+                    &pyrepl_bin,
+                    &lease_path,
+                    &cwd,
+                    &extra_env,
+                    input.restart,
+                );
                 match bootstrap.await {
                     Ok(output) if output.exit_code == 0 => {
                         if let Some(fp) = daemon_fingerprint(&directory) {
@@ -289,7 +315,8 @@ mod native {
                         }
                     }
                     Ok(output) => {
-                        let redactor = nanocode_process::output_redactor(&extra_env);
+                        let redactor =
+                            nanocode_process::output_redactor(&session_context, &extra_env);
                         let text = format_output(&output.stdout, &output.stderr, &redactor);
                         return CodeModeExecution {
                             cell: None,
@@ -340,6 +367,7 @@ mod native {
             let deadline = cap.map(|limit| Deadline::at_dispatch(started, limit));
             if deadline.is_some_and(|limit| nanocode_platform::now() >= limit.interrupt) {
                 return failed(timeout_message(
+                    &session_context,
                     "Python execution timed out during initialization",
                     cap,
                 ));
@@ -364,10 +392,11 @@ mod native {
                 }
             });
             let capture = nanocode_process::SpillOutput::new(
-                nanocode_home::session_settings()
+                session_context
+                    .settings
                     .tool_output_max_chars
                     .unwrap_or(16_000),
-                &nanocode_process::output_redactor(&extra_env),
+                &nanocode_process::output_redactor(&session_context, &extra_env),
             );
             let read_output =
                 nanocode_platform::spawn_task(capture.read_with_truncation(stdout, stderr));
@@ -389,6 +418,7 @@ mod native {
                     catalog: &catalog,
                     tools: &tools,
                     context: &context,
+                    session_context: &session_context,
                     parent_started: started_at,
                 },
                 &mut policy,
@@ -434,6 +464,7 @@ mod native {
                     }
                     let message = if result.is_err() {
                         interrupted_timeout(
+                            &session_context,
                             stop.as_ref().map(WorkerStop::timed_out),
                             cap.filter(|_| interrupt == cap_interrupt),
                         )
@@ -459,7 +490,7 @@ mod native {
             {
                 return CodeModeExecution::failed(
                     nanocode_platform::elapsed(started).as_secs_f64(),
-                    &timeout_message(stop.timed_out(), client_timeout),
+                    &timeout_message(&session_context, stop.timed_out(), client_timeout),
                     nested.calls,
                 );
             }
@@ -512,7 +543,7 @@ mod native {
             }
 
             if timed_out {
-                text = timeout_message(text, client_timeout);
+                text = timeout_message(&session_context, text, client_timeout);
             }
             let output = if nested.attachments.is_empty() {
                 ToolOutputBody::Text(text)
@@ -654,13 +685,14 @@ mod native {
     }
 
     async fn bootstrap_pyrepl(
+        session_context: &nanocode_home::SessionContext,
         pyrepl_bin: &Path,
         lease_path: &Path,
         cwd: &Path,
         extra_env: &[(OsString, OsString)],
         restart: bool,
     ) -> io::Result<SimpleOutput> {
-        let env = build_pyrepl_env(lease_path, extra_env, None);
+        let env = build_pyrepl_env(session_context, lease_path, extra_env, None);
         let mut cmd = build_pyrepl_command(pyrepl_bin, cwd, &env, restart, Some(30.0)).await?;
         let mut child: Child = cmd.spawn()?;
         let mut guard = child.id().map(ProcessGroupGuard::new);
@@ -680,14 +712,12 @@ mod native {
     }
 
     fn build_pyrepl_env(
+        session_context: &nanocode_home::SessionContext,
         lease_path: &Path,
         extra_env: &[(OsString, OsString)],
         bridge: Option<(OsString, Option<OsString>)>,
     ) -> Vec<(OsString, OsString)> {
-        let mut env_map = nanocode_process::managed_environment().unwrap_or_else(|| {
-            nanocode_process::child_environment()
-                .map_or_else(|| std::env::vars_os().collect(), <[_]>::to_vec)
-        });
+        let mut env_map = nanocode_process::managed_environment(session_context);
         let set = |env: &mut Vec<(OsString, OsString)>, key: OsString, val: OsString| {
             env.retain(|(existing, _)| !env_key_eq(existing, &key));
             env.push((key, val));
@@ -696,7 +726,7 @@ mod native {
             set(&mut env_map, name.clone(), value.clone());
         }
         env_map.retain(|(key, _)| !env_key_eq(key, OsStr::new("NANOCODE_TOOL_TIMEOUT_MAX_MS")));
-        if let Some(ms) = nanocode_home::bash_timeout_ms() {
+        if let Some(ms) = session_context.bash_timeout_ms() {
             env_map.push(("NANOCODE_TOOL_TIMEOUT_MAX_MS".into(), ms.to_string().into()));
         }
         set(
@@ -954,16 +984,15 @@ mod native {
         }
     }
 
-    pub fn resolve_pyrepl_bin() -> Result<PathBuf, String> {
-        if let Some(scope) = nanocode_process::SessionScope::current() {
-            return scope
-                .pyrepl_bin
-                .as_ref()
-                .map(|worker| worker.executable.clone())
-                .filter(|path| path.is_absolute() && path.is_file())
-                .ok_or_else(|| "session requires an absolute pyrepl executable path".to_owned());
-        }
-        if let Ok(explicit) = std::env::var("NANOCODE_PYREPL_BIN") {
+    pub fn discover_pyrepl_bin(environment: &[(OsString, OsString)]) -> Result<PathBuf, String> {
+        let var = |name: &str| {
+            environment
+                .iter()
+                .rev()
+                .find(|(key, _)| key == name)
+                .map(|(_, value)| value.clone())
+        };
+        if let Some(explicit) = var("NANOCODE_PYREPL_BIN").and_then(|v| v.into_string().ok()) {
             let trimmed = explicit.trim();
             if !trimmed.is_empty() {
                 let path = PathBuf::from(trimmed);
@@ -986,7 +1015,7 @@ mod native {
             "pyrepl.py",
             "pyrepl",
         ];
-        if let Ok(path_var) = std::env::var("PATH") {
+        if let Some(path_var) = var("PATH") {
             for dir in std::env::split_paths(&path_var) {
                 for name in candidates {
                     let candidate = dir.join(name);
@@ -999,31 +1028,45 @@ mod native {
         Err("pyrepl executable not found on PATH".to_owned())
     }
 
-    fn inherited_lease() -> Option<PathBuf> {
-        let scope = nanocode_process::SessionScope::current()?;
-        match &scope.pyrepl_bin.as_ref()?.lease {
+    pub fn resolve_pyrepl_bin(
+        session_context: &nanocode_home::SessionContext,
+    ) -> Result<PathBuf, String> {
+        let worker = session_context.pyrepl.as_ref().map_err(Clone::clone)?;
+        (worker.executable.is_absolute() && worker.executable.is_file())
+            .then(|| worker.executable.clone())
+            .ok_or_else(|| "session requires an absolute pyrepl executable path".to_owned())
+    }
+
+    fn inherited_lease(session_context: &nanocode_home::SessionContext) -> Option<PathBuf> {
+        match &session_context.pyrepl.as_ref().ok()?.lease {
             nanocode_home::PythonLease::Session => None,
             nanocode_home::PythonLease::Inherited(path) => Some(path.clone()),
         }
     }
 
-    pub fn resolve_lease_path(session_id: &str) -> Result<PathBuf, String> {
-        if let Some(path) = inherited_lease() {
+    pub fn resolve_lease_path(
+        session_context: &nanocode_home::SessionContext,
+        session_id: &str,
+    ) -> Result<PathBuf, String> {
+        if let Some(path) = inherited_lease(session_context) {
             if !path.is_absolute() || !path.symlink_metadata().is_ok_and(|meta| meta.is_file()) {
                 return Err("inherited Python lease must be an existing absolute file".into());
             }
             return Ok(path);
         }
-        let path = session_lease(session_id)?;
+        let path = session_lease(session_context, session_id)?;
         ensure_lease_file(&path)?;
         Ok(path)
     }
 
-    pub fn retire_lease(session_id: &str) -> Result<(), String> {
-        if inherited_lease().is_some() {
+    pub fn retire_lease(
+        session_context: &nanocode_home::SessionContext,
+        session_id: &str,
+    ) -> Result<(), String> {
+        if inherited_lease(session_context).is_some() {
             return Ok(());
         }
-        let path = session_lease(session_id)?;
+        let path = session_lease(session_context, session_id)?;
         match fs::remove_file(&path) {
             Ok(()) => Ok(()),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
@@ -1066,11 +1109,11 @@ mod native {
         }
     }
 
-    fn session_lease(session_id: &str) -> Result<PathBuf, String> {
-        let home = nanocode_home::AgentHome::from_env().map_err(|error| {
-            format!("failed to resolve nanocode home for pyrepl lease: {error}")
-        })?;
-        let dir = home.nanocode_home().join("pyrepl");
+    fn session_lease(
+        session_context: &nanocode_home::SessionContext,
+        session_id: &str,
+    ) -> Result<PathBuf, String> {
+        let dir = session_context.nanocode_home.join("pyrepl");
         fs::create_dir_all(&dir).map_err(|error| {
             format!(
                 "failed to create pyrepl lease dir {}: {error}",
@@ -1203,12 +1246,11 @@ mod wasm {
         embedded::{CodeModeExecution, CodeModeObserver, OwnedToolContext},
     };
 
-    #[derive(Default)]
     pub struct PyReplEngine;
 
     impl PyReplEngine {
         #[must_use]
-        pub fn new() -> Self {
+        pub fn new(_context: Arc<nanocode_process_contracts::SessionContext>) -> Self {
             Self
         }
 
@@ -1247,6 +1289,8 @@ mod wasm {
 #[cfg(not(target_family = "wasm"))]
 pub(crate) use native::interrupted_timeout;
 #[cfg(not(target_family = "wasm"))]
-pub use native::{PyReplEngine, resolve_lease_path, resolve_pyrepl_bin, retire_lease};
+pub use native::{
+    PyReplEngine, discover_pyrepl_bin, resolve_lease_path, resolve_pyrepl_bin, retire_lease,
+};
 #[cfg(target_family = "wasm")]
 pub use wasm::PyReplEngine;

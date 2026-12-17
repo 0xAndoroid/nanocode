@@ -22,6 +22,7 @@ pub struct WorkspaceToolRuntime {
     jobs: Vec<Arc<JobHandler>>,
     workspace: PathBuf,
     sessions: Arc<dyn ShellExecutor>,
+    session_context: Arc<nanocode_home::SessionContext>,
 }
 
 #[derive(Clone)]
@@ -40,21 +41,33 @@ impl std::fmt::Debug for WorkspaceTools {
 
 impl WorkspaceTools {
     #[must_use]
-    pub fn new(workspace: impl Into<PathBuf>) -> Self {
+    pub fn new(
+        workspace: impl Into<PathBuf>,
+        session_context: Arc<nanocode_home::SessionContext>,
+    ) -> Self {
         Self {
             source: nanocode_tool_host::WorkspaceTools::with_factory(
                 workspace,
-                CodexWorkspaceFactory { jobs: false },
+                CodexWorkspaceFactory {
+                    jobs: false,
+                    session_context,
+                },
             ),
         }
     }
 
     #[must_use]
-    pub fn with_jobs(workspace: impl Into<PathBuf>) -> Self {
+    pub fn with_jobs(
+        workspace: impl Into<PathBuf>,
+        session_context: Arc<nanocode_home::SessionContext>,
+    ) -> Self {
         Self {
             source: nanocode_tool_host::WorkspaceTools::with_factory(
                 workspace,
-                CodexWorkspaceFactory { jobs: true },
+                CodexWorkspaceFactory {
+                    jobs: true,
+                    session_context,
+                },
             ),
         }
     }
@@ -66,11 +79,15 @@ impl WorkspaceTools {
     pub fn with_process_executors(
         workspace: impl Into<PathBuf>,
         executors: Arc<dyn ProcessExecutors>,
+        session_context: Arc<nanocode_home::SessionContext>,
     ) -> Self {
         Self {
             source: nanocode_tool_host::WorkspaceTools::with_factory(
                 workspace,
-                ConfiguredWorkspaceFactory(executors),
+                ConfiguredWorkspaceFactory {
+                    executors,
+                    session_context,
+                },
             ),
         }
     }
@@ -92,9 +109,13 @@ impl nanocode_tool_host::ToolSource for WorkspaceTools {
 
 struct CodexWorkspaceFactory {
     jobs: bool,
+    session_context: Arc<nanocode_home::SessionContext>,
 }
 
-struct ConfiguredWorkspaceFactory(Arc<dyn ProcessExecutors>);
+struct ConfiguredWorkspaceFactory {
+    executors: Arc<dyn ProcessExecutors>,
+    session_context: Arc<nanocode_home::SessionContext>,
+}
 
 impl WorkspaceToolFactory for ConfiguredWorkspaceFactory {
     fn create(
@@ -104,8 +125,13 @@ impl WorkspaceToolFactory for ConfiguredWorkspaceFactory {
         max_wire_bytes: Option<u64>,
     ) -> Arc<dyn WorkspaceExecutor> {
         Arc::new(
-            WorkspaceToolRuntime::with_executor(root, max_wire_bytes, self.0.shell(environment))
-                .with_job_tools(),
+            WorkspaceToolRuntime::with_executor(
+                root,
+                max_wire_bytes,
+                self.executors.shell(environment),
+                Arc::clone(&self.session_context),
+            )
+            .with_job_tools(),
         )
     }
 
@@ -125,6 +151,7 @@ impl WorkspaceToolFactory for CodexWorkspaceFactory {
             root,
             max_wire_bytes,
             Arc::new(environment),
+            Arc::clone(&self.session_context),
         );
         Arc::new(match self.jobs {
             true => runtime.with_job_tools(),
@@ -171,17 +198,31 @@ impl WorkspaceExecutor for WorkspaceToolRuntime {
 
 impl WorkspaceToolRuntime {
     #[must_use]
-    pub fn new(workspace: PathBuf, session: &SessionEnvironment) -> Self {
-        Self::with_optional_view_image_wire_limit(workspace, None, Arc::new(session.os_variables()))
+    pub fn new(
+        workspace: PathBuf,
+        session: &SessionEnvironment,
+        session_context: Arc<nanocode_home::SessionContext>,
+    ) -> Self {
+        Self::with_optional_view_image_wire_limit(
+            workspace,
+            None,
+            Arc::new(session.os_variables()),
+            session_context,
+        )
     }
 
     #[doc(hidden)]
     #[must_use]
-    pub fn with_view_image_wire_limit(workspace: PathBuf, max_wire_bytes: u64) -> Self {
+    pub fn with_view_image_wire_limit(
+        workspace: PathBuf,
+        max_wire_bytes: u64,
+        session_context: Arc<nanocode_home::SessionContext>,
+    ) -> Self {
         Self::with_optional_view_image_wire_limit(
             workspace,
             Some(max_wire_bytes),
             Arc::<Vec<(OsString, OsString)>>::default(),
+            session_context,
         )
     }
 
@@ -191,11 +232,13 @@ impl WorkspaceToolRuntime {
         workspace: PathBuf,
         max_wire_bytes: u64,
         environment: Vec<(OsString, OsString)>,
+        session_context: Arc<nanocode_home::SessionContext>,
     ) -> Self {
         Self::with_optional_view_image_wire_limit(
             workspace,
             Some(max_wire_bytes),
             Arc::new(environment),
+            session_context,
         )
     }
 
@@ -203,11 +246,16 @@ impl WorkspaceToolRuntime {
         workspace: PathBuf,
         max_wire_bytes: Option<u64>,
         environment: Arc<Vec<(OsString, OsString)>>,
+        session_context: Arc<nanocode_home::SessionContext>,
     ) -> Self {
         Self::with_executor(
             workspace,
             max_wire_bytes,
-            Arc::new(ShellSessions::with_environment(environment)),
+            Arc::new(ShellSessions::with_environment(
+                Arc::clone(&session_context),
+                environment,
+            )),
+            session_context,
         )
     }
 
@@ -215,6 +263,7 @@ impl WorkspaceToolRuntime {
         workspace: PathBuf,
         max_wire_bytes: Option<u64>,
         sessions: Arc<dyn ShellExecutor>,
+        session_context: Arc<nanocode_home::SessionContext>,
     ) -> Self {
         Self {
             apply_patch: Arc::new(ApplyPatchHandler::new(workspace.clone())),
@@ -222,6 +271,7 @@ impl WorkspaceToolRuntime {
                 workspace.clone(),
                 Arc::clone(&sessions),
                 Patches::Local,
+                Arc::clone(&session_context),
             )),
             view_image: Arc::new(max_wire_bytes.map_or_else(
                 || ViewImageHandler::new(workspace.clone()),
@@ -229,16 +279,20 @@ impl WorkspaceToolRuntime {
                     ViewImageHandler::with_wire_limit(workspace.clone(), max_wire_bytes)
                 },
             )),
-            write_stdin: Arc::new(WriteStdinHandler::new(Arc::clone(&sessions))),
+            write_stdin: Arc::new(WriteStdinHandler::new(
+                Arc::clone(&sessions),
+                Arc::clone(&session_context),
+            )),
             jobs: Vec::new(),
             workspace,
             sessions,
+            session_context,
         }
     }
 
     #[must_use]
     pub fn with_job_tools(mut self) -> Self {
-        if nanocode_home::session_settings().disable_background_tasks_tool != Some(true) {
+        if self.session_context.settings.disable_background_tasks_tool != Some(true) {
             self.jobs = JobHandler::all(&self.workspace, &self.sessions);
         }
         self

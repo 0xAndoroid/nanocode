@@ -52,13 +52,10 @@ impl PlanStore {
     ) -> Result<Self, String> {
         let path = match configured {
             Some(path) => path,
-            None => match nanocode_home::nanocode_home_override() {
-                Some(home) => home.join(PLAN_STATE_FILE),
-                None => nanocode_home::AgentHome::from_vars(|name| lookup(name).map(Into::into))
-                    .map_err(|error| error.to_string())?
-                    .nanocode_home()
-                    .join(PLAN_STATE_FILE),
-            },
+            None => nanocode_home::AgentHome::from_vars(|name| lookup(name).map(Into::into))
+                .map_err(|error| error.to_string())?
+                .nanocode_home()
+                .join(PLAN_STATE_FILE),
         };
         Ok(Self::new(path))
     }

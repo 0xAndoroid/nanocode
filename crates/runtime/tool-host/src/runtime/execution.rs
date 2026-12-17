@@ -60,9 +60,13 @@ impl ToolRuntime {
         })
     }
 
-    pub fn new(workspace: impl Into<PathBuf>, builtin_tools: Vec<Arc<dyn Tool>>) -> Self {
+    pub fn new(
+        workspace: impl Into<PathBuf>,
+        builtin_tools: Vec<Arc<dyn Tool>>,
+        context: Arc<nanocode_home::SessionContext>,
+    ) -> Self {
         Self {
-            inner: Runtime::Native(NativeToolRuntime::new(workspace, builtin_tools)),
+            inner: Runtime::Native(NativeToolRuntime::new(workspace, builtin_tools, context)),
             cell_preempted: Arc::default(),
             python_policy: Ok(()),
             recovery: None,
@@ -94,8 +98,9 @@ impl ToolRuntime {
         workspace: impl Into<PathBuf>,
         builtin_tools: Vec<Arc<dyn Tool>>,
         tools: &Tools,
+        context: Arc<nanocode_home::SessionContext>,
     ) -> Self {
-        let scoped = (nanocode_home::session_settings().python_only == Some(true)
+        let scoped = (context.settings.python_only == Some(true)
             && !crate::sim::mutated(crate::sim::Mutation::PythonOnlyIgnored))
         .then(|| tools.clone().python_only());
         let tools = scoped.as_ref().unwrap_or(tools);
@@ -109,6 +114,7 @@ impl ToolRuntime {
                 workspace,
                 builtin_tools,
                 tools,
+                context,
             ))
         };
         Self {
@@ -735,14 +741,19 @@ struct HandTools {
 }
 
 impl NativeToolRuntime {
-    pub fn new(workspace: impl Into<PathBuf>, builtin_tools: Vec<Arc<dyn Tool>>) -> Self {
-        Self::new_inner(workspace.into(), builtin_tools, None)
+    pub fn new(
+        workspace: impl Into<PathBuf>,
+        builtin_tools: Vec<Arc<dyn Tool>>,
+        context: Arc<nanocode_home::SessionContext>,
+    ) -> Self {
+        Self::new_inner(workspace.into(), builtin_tools, None, context)
     }
 
     pub fn new_with_tools(
         workspace: impl Into<PathBuf>,
         builtin_tools: Vec<Arc<dyn Tool>>,
         tools: &Tools,
+        context: Arc<nanocode_home::SessionContext>,
     ) -> Self {
         let source = tools
             .workspace_source()
@@ -750,18 +761,20 @@ impl NativeToolRuntime {
         let root = source.map_or_else(|| workspace.into(), |source| source.root().to_owned());
         let executor =
             source.map(|source| source.create(tools.process_environment().as_ref().clone(), None));
-        Self::new_inner(root, builtin_tools, executor).with_tools(tools)
+        Self::new_inner(root, builtin_tools, executor, context).with_tools(tools)
     }
 
     fn new_inner(
         workspace: PathBuf,
         builtin_tools: Vec<Arc<dyn Tool>>,
         executor: Option<Arc<dyn crate::workspace_runtime::WorkspaceExecutor>>,
+        context: Arc<nanocode_home::SessionContext>,
     ) -> Self {
         let current_turn = Arc::new(AtomicU64::new(0));
         let default_shell_name = Arc::from(nanocode_home::shell::default_shell_name());
         let working_directory = Arc::from(workspace.to_string_lossy().into_owned());
-        let code_mode = code_mode::CodeModeRuntime::new_with_turn(Arc::clone(&current_turn));
+        let code_mode =
+            code_mode::CodeModeRuntime::new_with_turn(Arc::clone(&current_turn), context);
         #[cfg(not(target_family = "wasm"))]
         code_mode.set_working_directory(workspace);
         let mut handlers = executor
@@ -1817,73 +1830,52 @@ mod pyrepl_tests {
         dir
     }
 
-    fn test_pyrepl_scope(
+    fn test_pyrepl_context(
         home: &std::path::Path,
-        policy: Option<nanocode_process::CommandPolicy>,
-    ) -> Arc<nanocode_process::SessionScope> {
-        let pyrepl_bin = code_mode::pyrepl::resolve_pyrepl_bin().expect("pyrepl binary");
-        let mut environment: Vec<_> = std::env::vars_os().collect();
-        if !environment.iter().any(|(key, _)| key == "SHELL") {
-            environment.push((
-                OsString::from("SHELL"),
-                OsString::from(nanocode_home::shell::default_shell_path()),
-            ));
-        }
-        Arc::new(nanocode_process::SessionScope {
-            settings: Arc::default(),
-            nanocode_home: home.to_path_buf(),
-            environment,
-            pass_env: Vec::new(),
-            pyrepl_bin: Some(nanocode_home::PythonWorker {
-                executable: pyrepl_bin,
-                lease: nanocode_home::PythonLease::Session,
-            }),
-            pre_tool_hook: policy,
-        })
+        commands: Option<nanocode_process::CommandPolicy>,
+    ) -> Arc<nanocode_home::SessionContext> {
+        let mut context = nanocode_home::SessionContext::from_process_env(
+            home.to_path_buf(),
+            nanocode_home::SessionSettings::default(),
+            nanocode_home::SessionShell::System(nanocode_home::shell::default_shell_path().into()),
+            commands,
+        );
+        context.pyrepl =
+            code_mode::pyrepl::discover_pyrepl_bin(&context.environment).map(|executable| {
+                nanocode_home::PythonWorker {
+                    executable,
+                    lease: nanocode_home::PythonLease::Session,
+                }
+            });
+        Arc::new(context)
+    }
+
+    fn allow() -> Option<nanocode_process::CommandPolicy> {
+        Some(Arc::new(|_, _| Ok(())))
     }
 
     #[test]
-    fn native_pyrepl_refuses_without_session_context_or_policy() {
+    fn native_pyrepl_refuses_without_command_policy() {
         let home = temp_dir("fail-closed");
         let session_id = format!("pyrepl-fail-closed-{}", nanocode_platform::uuid_v4());
 
         run_async(async {
             let tools = Tools::builder().without_defaults().build().expect("tools");
-            let runtime = ToolRuntime::new_with_tools(&home, Vec::new(), &tools);
-
-            let no_scope = runtime
+            let context = test_pyrepl_context(&home, None);
+            let runtime = ToolRuntime::new_with_tools(&home, Vec::new(), &tools, context);
+            let refused = runtime
                 .execute_code_owned(
                     "print('should not run')",
                     OwnedToolContext::new("test", &session_id, "call-1", Arc::default(), 4096),
                 )
                 .await
                 .expect("refusal outcome");
-            assert!(!no_scope.success, "expected refusal without session scope");
-            assert!(
-                text_of(&no_scope.output).contains("command policy"),
-                "unexpected output: {}",
-                text_of(&no_scope.output)
-            );
-
-            let scope = test_pyrepl_scope(&home, None);
-            let no_policy = scope
-                .run(runtime.execute_code_owned(
-                    "print('should not run')",
-                    OwnedToolContext::new("test", &session_id, "call-2", Arc::default(), 4096),
-                ))
-                .await
-                .expect("refusal outcome");
-            assert!(
-                !no_policy.success,
-                "expected refusal for session without policy"
-            );
-            assert!(
-                text_of(&no_policy.output).contains("command policy"),
-                "unexpected output: {}",
-                text_of(&no_policy.output)
+            assert!(!refused.success);
+            assert_eq!(
+                text_of(&refused.output),
+                "command refused: session has no command policy"
             );
         });
-
         let _ = std::fs::remove_dir_all(&home);
     }
 
@@ -1891,14 +1883,15 @@ mod pyrepl_tests {
     fn only_the_owner_can_create_or_retire_an_inherited_python_lease() {
         let home = temp_dir("inherited");
         let lease = home.join("owner.lease");
-        let mut scope = test_pyrepl_scope(&home, Some(Arc::new(|_, _| Ok(()))));
-        let config = Arc::get_mut(&mut scope).unwrap();
-        config.pyrepl_bin.as_mut().unwrap().lease =
+        let mut context = test_pyrepl_context(&home, allow());
+        let config = Arc::get_mut(&mut context).unwrap();
+        config.pyrepl.as_mut().unwrap().lease =
             nanocode_home::PythonLease::Inherited(lease.clone());
 
-        run_async(scope.run(async {
+        run_async(async {
             let tools = Tools::builder().without_defaults().build().unwrap();
-            let runtime = ToolRuntime::new_with_tools(&home, Vec::new(), &tools);
+            let runtime =
+                ToolRuntime::new_with_tools(&home, Vec::new(), &tools, Arc::clone(&context));
             let session = "borrower";
             let session_lease = home.join("pyrepl").join(format!("{session}.lease"));
             let cell = async |code: &str| {
@@ -1917,7 +1910,7 @@ mod pyrepl_tests {
             let first = cell("x = 41").await;
             assert!(first.success, "{}", text_of(&first.output));
             assert!(!session_lease.exists());
-            code_mode::pyrepl::retire_lease(session).unwrap();
+            code_mode::pyrepl::retire_lease(&context, session).unwrap();
             assert!(lease.is_file());
             let next = cell("print(x + 1)").await;
             assert!(next.success, "{}", text_of(&next.output));
@@ -1926,7 +1919,7 @@ mod pyrepl_tests {
 
             std::fs::remove_file(&lease).unwrap();
             assert_missing().await;
-        }));
+        });
         std::fs::remove_dir_all(home).unwrap();
     }
 
@@ -1934,11 +1927,12 @@ mod pyrepl_tests {
     fn native_pyrepl_persists_state_across_calls_restarts_and_timeout() {
         let home = temp_dir("state");
         let session_id = format!("pyrepl-state-{}", nanocode_platform::uuid_v4());
-        let scope = test_pyrepl_scope(&home, Some(Arc::new(|_, _| Ok(()))));
+        let context = test_pyrepl_context(&home, allow());
 
-        run_async(scope.run(async {
+        run_async(async {
             let tools = Tools::builder().without_defaults().build().expect("tools");
-            let runtime = ToolRuntime::new_with_tools(&home, Vec::new(), &tools);
+            let runtime =
+                ToolRuntime::new_with_tools(&home, Vec::new(), &tools, Arc::clone(&context));
 
             assert!(!runtime.supports_parallel_tool_calls("python"));
             let specs = runtime.model_specs(&session_id);
@@ -1984,7 +1978,8 @@ mod pyrepl_tests {
             assert!(call2.success, "call 2 failed: {}", text_of(&call2.output));
             assert_eq!(text_of(&call2.output).trim(), "42");
 
-            let runtime2 = ToolRuntime::new_with_tools(&home, Vec::new(), &tools);
+            let runtime2 =
+                ToolRuntime::new_with_tools(&home, Vec::new(), &tools, Arc::clone(&context));
             let call3 = runtime2
                 .execute_code_owned_with_updates(
                     &json!({"code": "x * 2"}).to_string(),
@@ -2058,7 +2053,7 @@ mod pyrepl_tests {
                 text_of(&restarted.output)
             );
             assert!(text_of(&restarted.output).contains("False"));
-        }));
+        });
 
         let _ = std::fs::remove_dir_all(&home);
     }
@@ -2099,8 +2094,8 @@ mod pyrepl_tests {
     #[test]
     fn python_nested_policy_stops_refused_calls_before_dispatch() {
         let home = temp_dir("limits");
-        let scope = test_pyrepl_scope(&home, Some(Arc::new(|_, _| Ok(()))));
-        run_async(scope.run(async {
+        let context = test_pyrepl_context(&home, allow());
+        run_async(async {
             let session = nanocode_platform::uuid_v4().to_string();
             for (limit, code, count) in [
                 (0, "tools.echo_text(name='blocked')", 0),
@@ -2127,7 +2122,8 @@ mod pyrepl_tests {
                     })
                     .build()
                     .unwrap();
-                let runtime = ToolRuntime::new_with_tools(&home, Vec::new(), &tools);
+                let runtime =
+                    ToolRuntime::new_with_tools(&home, Vec::new(), &tools, Arc::clone(&context));
                 let mut obs = RecordingObserver::new();
                 let result = runtime
                     .execute_code_owned_with_updates(
@@ -2146,15 +2142,15 @@ mod pyrepl_tests {
                     text_of(&result.output)
                 );
             }
-        }));
+        });
         std::fs::remove_dir_all(home).unwrap();
     }
 
     #[test]
     fn python_dispatch_policy_is_identical_on_native_and_local_cells() {
         let home = temp_dir("dispatch");
-        let scope = test_pyrepl_scope(&home, Some(Arc::new(|_, _| Ok(()))));
-        let calls = run_async(scope.run(async {
+        let context = test_pyrepl_context(&home, allow());
+        let calls = run_async(async {
             let mut calls = Vec::new();
             for embedded in [false, true] {
                 let session = nanocode_platform::uuid_v4().to_string();
@@ -2173,12 +2169,17 @@ mod pyrepl_tests {
                 ] {
                     let handler = Arc::new(EchoHandler::default());
                     let options = if embedded {
-                        options.code_mode_host(code_mode::LocalCells::new())
+                        options.code_mode_host(code_mode::LocalCells::new(Arc::clone(&context)))
                     } else {
                         options
                     };
                     let tools = options.tool(echo_tool(handler.clone())).build().unwrap();
-                    let runtime = ToolRuntime::new_with_tools(&home, Vec::new(), &tools);
+                    let runtime = ToolRuntime::new_with_tools(
+                        &home,
+                        Vec::new(),
+                        &tools,
+                        Arc::clone(&context),
+                    );
                     let result = runtime
                         .execute_code_owned(
                             "tools.echo_text(name='green')",
@@ -2192,7 +2193,7 @@ mod pyrepl_tests {
                 }
             }
             calls
-        }));
+        });
         std::fs::remove_dir_all(home).unwrap();
         let expected = [(1, true), (0, false), (0, false), (0, false), (0, false)];
         assert_eq!(calls, expected.repeat(2));
@@ -2211,7 +2212,9 @@ mod pyrepl_tests {
             plain.clone().with_exec_yield(delay),
             plain.with_cell_journals(code_mode::CellJournals::new()),
         ] {
-            let runtime = ToolRuntime::new_with_tools(std::env::temp_dir(), Vec::new(), &tools);
+            let context = test_pyrepl_context(&std::env::temp_dir(), None);
+            let runtime =
+                ToolRuntime::new_with_tools(std::env::temp_dir(), Vec::new(), &tools, context);
             let result = run_async(runtime.execute_code_owned(
                 "print(1)",
                 OwnedToolContext::new("test", "unsupported", "call", Arc::default(), 4096),
@@ -2223,7 +2226,7 @@ mod pyrepl_tests {
     #[test]
     fn native_pyrepl_tool_bridge_calls_harness_and_mcp_tools_and_emits_nested_events() {
         let home = temp_dir("bridge");
-        let scope = test_pyrepl_scope(&home, Some(Arc::new(|_, _| Ok(()))));
+        let context = test_pyrepl_context(&home, allow());
         let session_id = format!("pyrepl-bridge-{}", nanocode_platform::uuid_v4());
 
         struct McpAddHandler;
@@ -2241,7 +2244,7 @@ mod pyrepl_tests {
             }
         }
 
-        run_async(scope.run(async {
+        run_async(async {
             let mcp_add = FunctionTool::new(
                 "mcp__demo__add",
                 "Add two numbers via MCP",
@@ -2258,7 +2261,8 @@ mod pyrepl_tests {
                 .tool(mcp_add)
                 .build()
                 .expect("tools");
-            let runtime = ToolRuntime::new_with_tools(&home, Vec::new(), &tools);
+            let runtime =
+                ToolRuntime::new_with_tools(&home, Vec::new(), &tools, Arc::clone(&context));
 
             let mut obs = RecordingObserver::new();
             let code = r#"
@@ -2302,7 +2306,7 @@ print(json.dumps({"a": a, "b": b, "c": c, "names": names}))
             assert_eq!(obs.completed[1].1, "echo_text");
             assert_eq!(obs.completed[2].1, "mcp__demo__add");
             assert!(obs.completed.iter().all(|(_, _, ok)| *ok));
-        }));
+        });
 
         let _ = std::fs::remove_dir_all(&home);
     }
@@ -2312,12 +2316,12 @@ print(json.dumps({"a": a, "b": b, "c": c, "names": names}))
         let home = temp_dir("policy");
         let session_id = format!("pyrepl-policy-{}", nanocode_platform::uuid_v4());
         let secret_val = "fixture-super-secret-token-987654";
-        let mut scope = test_pyrepl_scope(&home, Some(Arc::new(|_, _| Ok(()))));
-        Arc::get_mut(&mut scope).expect("sole owner").pass_env = vec![(
+        let mut context = test_pyrepl_context(&home, allow());
+        Arc::get_mut(&mut context).expect("sole owner").pass_env = vec![(
             OsString::from("FIXTURE_TEST_TOKEN"),
             OsString::from(secret_val),
         )];
-        run_async(scope.run(async {
+        run_async(async {
             let tools = Tools::builder()
                 .without_defaults()
                 .process_environment(vec![(
@@ -2326,7 +2330,8 @@ print(json.dumps({"a": a, "b": b, "c": c, "names": names}))
                 )])
                 .build()
                 .expect("tools");
-            let runtime = ToolRuntime::new_with_tools(&home, Vec::new(), &tools);
+            let runtime =
+                ToolRuntime::new_with_tools(&home, Vec::new(), &tools, Arc::clone(&context));
             let mut obs = RecordingObserver::new();
 
             let allowed = runtime
@@ -2357,7 +2362,7 @@ print(json.dumps({"a": a, "b": b, "c": c, "names": names}))
                 allowed_text.contains("[REDACTED]"),
                 "expected [REDACTED] in output: {allowed_text}"
             );
-        }));
+        });
 
         let _ = std::fs::remove_dir_all(&home);
     }
@@ -2441,7 +2446,19 @@ mod mcp_forwarding_tests {
             .code_mode_executors(executors)
             .build()
             .expect("tools");
-        let runtime = NativeToolRuntime::new_with_tools(std::env::temp_dir(), Vec::new(), &tools);
+        let context = nanocode_home::SessionContext::new(
+            std::env::temp_dir(),
+            nanocode_home::SessionSettings::default(),
+            Vec::new(),
+            nanocode_home::SessionShell::Disabled,
+            None,
+        );
+        let runtime = NativeToolRuntime::new_with_tools(
+            std::env::temp_dir(),
+            Vec::new(),
+            &tools,
+            Arc::new(context),
+        );
         let description = runtime
             .model_specs("session")
             .into_iter()

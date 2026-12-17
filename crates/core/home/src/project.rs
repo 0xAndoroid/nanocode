@@ -167,9 +167,6 @@ impl ProjectHome {
 
 #[cfg(not(target_family = "wasm"))]
 pub fn project_instructions_cached(workspace: impl AsRef<Path>) -> Arc<ProjectInstructions> {
-    if crate::session_settings().load_project_instructions == Some(false) {
-        return Arc::default();
-    }
     static CACHE: OnceLock<Kept<PathBuf, Arc<ProjectInstructions>>> = OnceLock::new();
     let cache = CACHE.get_or_init(|| Kept::new(INSTRUCTION_CACHE_TTL, 256));
     let key = workspace.as_ref().to_path_buf();

@@ -5390,7 +5390,7 @@ fn rendered(
     {
         return Ok(None);
     }
-    let content = match crate::agent::tool_result_limit(name, tokens) {
+    let content = match crate::agent::tool_result_limit(name, tokens, None) {
         None => reply.content,
         Some(limit) => crate::agent::bound_tool_result(reply.content, limit).0,
     };

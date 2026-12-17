@@ -826,6 +826,7 @@ mod tests {
         };
         let home = temp_home("strict-host");
         write_claude_home(&home, &["claude/work"], "fixture");
+        crate::prepare::choose_test_shell();
         let rt = nanocode_executor::Builder::new_current_thread()
             .enable_all()
             .build()

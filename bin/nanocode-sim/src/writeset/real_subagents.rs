@@ -2446,7 +2446,7 @@ async fn claude_host(
     let host = Arc::new(nanocode_sync::Slot::default());
     let kept = Arc::clone(&host);
     let delegated = Arc::clone(registry);
-    let (agent, _): (nanocode::Agent, _) = Claude::builder(client, model)
+    let (agent, _): (nanocode::Agent, _) = Claude::builder(client, model, crate::context())
         .session_id(LIVE_HOST)
         .tools_factory(move |handle| {
             if handle.session_id() == LIVE_HOST {
@@ -2492,23 +2492,24 @@ async fn codex_host(
     let host = Arc::new(nanocode_sync::Slot::default());
     let kept = Arc::clone(&host);
     let delegated = Arc::clone(registry);
-    let (agent, _): (nanocode::Agent, _) = nanocode::Agent::builder(openai)
-        .workspace(std::env::temp_dir())
-        .tools_factory(move |handle| {
-            if handle.session_id() == LIVE_HOST {
-                kept.put(handle.clone());
-            }
-            let direct = nanocode::Tools::builder()
-                .without_defaults()
-                .exposure(nanocode_tool_host::ToolExposure::DirectOnly)
-                .build()?;
-            nanocode_subagents::install_tools(direct, handle, Arc::clone(&delegated))
-        })
-        .durability(state)
-        .await
-        .map_err(|error| format!("durability: {error}"))?
-        .build()
-        .map_err(|error| format!("build the Codex host: {error}"))?;
+    let (agent, _): (nanocode::Agent, _) =
+        nanocode_backend_codex::CodexBuilder::new(openai, crate::context())
+            .workspace(std::env::temp_dir())
+            .tools_factory(move |handle| {
+                if handle.session_id() == LIVE_HOST {
+                    kept.put(handle.clone());
+                }
+                let direct = nanocode::Tools::builder()
+                    .without_defaults()
+                    .exposure(nanocode_tool_host::ToolExposure::DirectOnly)
+                    .build()?;
+                nanocode_subagents::install_tools(direct, handle, Arc::clone(&delegated))
+            })
+            .durability(state)
+            .await
+            .map_err(|error| format!("durability: {error}"))?
+            .build()
+            .map_err(|error| format!("build the Codex host: {error}"))?;
     let handle = host
         .take()
         .ok_or("the Codex host built no tools for its own session")?;

@@ -46,7 +46,7 @@ fn bounded(store: SessionStore, wire: &Arc<Wire>, script: Script) -> Result<Nano
         script,
         wire: Arc::clone(wire),
     });
-    Nanocode::builder()
+    Nanocode::builder(crate::context())
         .tools(tools(wire, None))
         .runner_management(false)
         .workspace(std::env::temp_dir())

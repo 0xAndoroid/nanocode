@@ -5,7 +5,7 @@ use crate::schedule::Cron;
 use crate::{Execution, files};
 use nanocode_process_contracts::{
     ExecCommand, ExecCommandResult, FileHost, MAX_EXEC_YIELD_MS, MAX_POLL_YIELD_MS, OutputUnit,
-    SessionEnvironment, ShellCommands, ShellExecutor, WriteStdin,
+    SessionContext, SessionEnvironment, ShellCommands, ShellExecutor, WriteStdin,
 };
 use nanocode_sync::{Atom, Notify};
 use nanocode_sys::base64::STANDARD;
@@ -188,6 +188,7 @@ struct Inner {
     workspace: PathBuf,
     app_data: PathBuf,
     web: Option<Arc<dyn WebSearch>>,
+    context: Arc<SessionContext>,
     sessions: Atom<BTreeMap<String, Arc<Session>>>,
 }
 
@@ -402,6 +403,7 @@ impl Engine {
         workspace: PathBuf,
         app_data: PathBuf,
         web: Option<Arc<dyn WebSearch>>,
+        context: Arc<SessionContext>,
     ) -> Self {
         Self {
             inner: Arc::new(Inner {
@@ -410,6 +412,7 @@ impl Engine {
                 workspace,
                 app_data,
                 web,
+                context,
                 sessions: Atom::default(),
             }),
         }
@@ -503,9 +506,7 @@ impl Engine {
         if tool == "read_file"
             || full.len() <= TRUNCATE_LIMIT
             || (matches!(tool, "run_command" | "search_web")
-                && nanocode_process_contracts::session_settings()
-                    .tool_output_max_chars
-                    .is_some())
+                && self.inner.context.settings.tool_output_max_chars.is_some())
         {
             return (full, None);
         }
@@ -525,7 +526,7 @@ impl Engine {
         args: &Value,
         step: u128,
     ) -> Execution {
-        let commands = nanocode_process_contracts::session_settings().shell_commands;
+        let commands = self.inner.context.settings.shell_commands;
         if let Some(declaration) = crate::session_declaration(name, commands)
             && let Err(error) = crate::validate::validate(declaration, args)
         {
@@ -540,6 +541,7 @@ impl Engine {
         };
         if name == "read_file" {
             return files::read_file(
+                &self.inner.context,
                 self.inner.files.as_ref(),
                 text(args, "Path").unwrap_or_default(),
                 integer(args, "StartLine"),
@@ -580,7 +582,7 @@ impl Engine {
     async fn search_web(&self, args: &Value) -> Result<Outcome, String> {
         let query = text(args, "query").unwrap_or_default();
         #[cfg(not(target_family = "wasm"))]
-        if let Some(argv) = &nanocode_process_contracts::session_settings().web_search_command {
+        if let Some(argv) = &self.inner.context.settings.web_search_command {
             if self.inner.web.is_none()
                 && let Some(key) = args
                     .as_object()
@@ -589,6 +591,7 @@ impl Engine {
                 return Err(format!("unsupported search_web option: {key}"));
             }
             return nanocode_process::run_web_commands(
+                &self.inner.context,
                 &self.inner.workspace,
                 &[nanocode_process::WebCommand {
                     argv,
@@ -621,7 +624,7 @@ impl Engine {
     ) -> Result<Outcome, String> {
         let command = text(args, "CommandLine").unwrap_or_default().to_owned();
         let summary = text(args, "toolSummary").unwrap_or_default().to_owned();
-        let wait = match nanocode_process_contracts::session_settings().shell_commands {
+        let wait = match self.inner.context.settings.shell_commands {
             ShellCommands::Background => Some(
                 u64::try_from(
                     integer(args, "WaitMsBeforeAsync")

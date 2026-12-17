@@ -375,7 +375,7 @@ fn facts(backend: Backend, gates: &Arc<MemoryGates>) -> Arc<GateFacts> {
 }
 
 fn runtime(backend: Backend, wire: &Arc<Wire>, facts: Arc<GateFacts>) -> Result<Nanocode, String> {
-    let builder = Nanocode::builder()
+    let builder = Nanocode::builder(crate::context())
         .runner_management(false)
         .tools_factory(|_| Tools::builder().without_defaults().build())
         .workspace(std::env::temp_dir())

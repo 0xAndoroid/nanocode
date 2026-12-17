@@ -37,13 +37,18 @@ fn peer_ws_config() -> WebSocketConfig {
         .frame_bytes_max(PEER_WS_MAX_FRAME_BYTES)
 }
 
-fn resolve_path(workspace: &Path, raw: &str) -> Result<PathBuf, CodeModeHostError> {
+fn resolve_path(
+    workspace: &Path,
+    context: &nanocode_home::SessionContext,
+    raw: &str,
+) -> Result<PathBuf, CodeModeHostError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err(err("path must be non-empty"));
     }
     if let Some(rest) = trimmed.strip_prefix("~/") {
-        let home = nanocode_home::var_os("HOME")
+        let home = context
+            .var_os("HOME")
             .ok_or_else(|| err("HOME is not set for ~ path expansion"))?;
         return Ok(PathBuf::from(home).join(rest));
     }
@@ -678,6 +683,7 @@ fn verify_staged_sha256(
 
 pub async fn execute_peer(
     workspace: &Path,
+    context: &nanocode_home::SessionContext,
     operation: PeerOperation,
 ) -> Result<Value, CodeModeHostError> {
     match operation {
@@ -686,7 +692,7 @@ pub async fn execute_peer(
             token,
             ttl_ms,
         } => {
-            let src = resolve_path(workspace, &path)?;
+            let src = resolve_path(workspace, context, &path)?;
             let (kind, entries, bytes) = collect_source(&src)?;
             let files = entries.len() as u64;
             let listener = TcpListener::bind("0.0.0.0:0").await.map_err(err)?;
@@ -726,7 +732,7 @@ pub async fn execute_peer(
             dst_path,
         } => {
             let started = nanocode_platform::now();
-            let dst = resolve_path(workspace, &dst_path)?;
+            let dst = resolve_path(workspace, context, &dst_path)?;
             let (mut socket, peer_addr) = dial_peer_ws(&addrs, &token).await?;
             let (kind, files, bytes, sha) =
                 nanocode_platform::timeout(PEER_IO_TIMEOUT, recv_stream(&mut socket, &dst))
@@ -750,7 +756,7 @@ pub async fn execute_peer(
             token,
             ttl_ms,
         } => {
-            let dst = resolve_path(workspace, &dst_path)?;
+            let dst = resolve_path(workspace, context, &dst_path)?;
             let listener = TcpListener::bind("0.0.0.0:0").await.map_err(err)?;
             let port = listener.local_addr().map_err(err)?.port();
             let addrs = discover_peer_addrs(port);
@@ -788,7 +794,7 @@ pub async fn execute_peer(
             src_path,
         } => {
             let started = nanocode_platform::now();
-            let src = resolve_path(workspace, &src_path)?;
+            let src = resolve_path(workspace, context, &src_path)?;
             let (kind, entries, _) = collect_source(&src)?;
             let (mut socket, peer_addr) = dial_peer_ws(&addrs, &token).await?;
             let (files, bytes, sha) = nanocode_platform::timeout(
@@ -844,14 +850,14 @@ pub async fn execute_peer(
         }
 
         PeerOperation::LocalCopy { src_path, dst_path } => {
-            let src = resolve_path(workspace, &src_path)?;
-            let dst = resolve_path(workspace, &dst_path)?;
+            let src = resolve_path(workspace, context, &src_path)?;
+            let dst = resolve_path(workspace, context, &dst_path)?;
             let result = local_copy_sync(&src, &dst)?;
             serde_json::to_value(result).map_err(err)
         }
 
         PeerOperation::Stat { path } => {
-            let src = resolve_path(workspace, &path)?;
+            let src = resolve_path(workspace, context, &path)?;
             let (kind, entries, bytes) = collect_source(&src)?;
             let files = entries.len() as u64;
             let metas = entries
@@ -877,7 +883,7 @@ pub async fn execute_peer(
             offset,
             length,
         } => {
-            let root = resolve_path(workspace, &path)?;
+            let root = resolve_path(workspace, context, &path)?;
             let target = match rel_path {
                 Some(rel) => root.join(validate_rel_path(&rel)?),
                 None => root,
@@ -913,7 +919,7 @@ pub async fn execute_peer(
             mode,
             commit,
         } => {
-            let dst = resolve_path(workspace, &dst_path)?;
+            let dst = resolve_path(workspace, context, &dst_path)?;
             let stage = staging_path(&dst, &stage_id)?;
             if let Some(commit) = commit {
                 if kind == PeerEntryKind::Directory && !stage.exists() {

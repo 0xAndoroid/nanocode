@@ -33,6 +33,7 @@ nanocode-tls.workspace = true
 [target.'cfg(not(target_family = "wasm"))'.dev-dependencies]
 nanocode-agent.workspace = true
 nanocode-executor.workspace = true
+nanocode-home.workspace = true
 
 [lints]
 workspace = true

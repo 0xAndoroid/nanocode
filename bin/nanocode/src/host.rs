@@ -777,6 +777,7 @@ pub enum CacheTtlConfig {
 #[derive(Clone)]
 pub struct HostConfig {
     pub workspace: PathBuf,
+    pub session_context: std::sync::Arc<nanocode_home::SessionContext>,
     pub store: Option<SessionStore>,
     pub gates: Option<nanocode_agent_host::GateLogs>,
     pub subagents: Subagents,
@@ -1131,9 +1132,10 @@ impl Host {
         let hedging = std::sync::Arc::new(nanocode::hedge::Hedging::new(config.hedge));
         let strict = config.auth_mode != crate::cli::AuthModeArg::Auto;
         let family = model.family();
-        let mut builder = Nanocode::builder().without_default_backends();
+        let mut builder = Nanocode::builder(std::sync::Arc::clone(&config.session_context))
+            .without_default_backends();
         let mut cua_unavailable = None;
-        let install = install_id(!config.headless);
+        let install = install_id(!config.headless, &config.session_context.nanocode_home);
         let identified = |client: ClaudeClient| {
             if client.uses_subscription() {
                 client
@@ -1272,7 +1274,12 @@ impl Host {
                     gateway.check(model)?;
                     OpenAi::builder(gateway.auth.clone()).responses_gateway(gateway.route.clone())
                 }
-                (None, None) => OpenAi::builder(nanocode::codex::OpenAiAuth::chatgpt()),
+                (None, None) => OpenAi::builder(nanocode::codex::OpenAiAuth::managed_chatgpt(
+                    std::sync::Arc::new(HomeChatGpt {
+                        home: config.session_context.nanocode_home.clone(),
+                        loaded: nanocode_sync::OnceCell::new(),
+                    }),
+                )),
             }
             .raw_api_events(false)
             .cyber_access_program(config.cyber_access_program)
@@ -1363,11 +1370,10 @@ impl Host {
                 _ => None,
             };
             let claude = ClaudeHarness::new(identified(
-                config
-                    .clients
-                    .claude
-                    .as_ref()
-                    .map_or_else(ClaudeClient::default, |claude| claude()),
+                config.clients.claude.as_ref().map_or_else(
+                    || ClaudeClient::signed_in(std::sync::Arc::clone(&config.session_context)),
+                    |claude| claude(),
+                ),
             ))
             .client_for(move |request| match route(request) {
                 Some(Route::Tempo) => tempo_claude.clone(),
@@ -1431,7 +1437,9 @@ impl Host {
                 .unwrap_or_default()
                 .headless(config.headless);
             if !config.replace {
-                let files = nanocode_home::project_instructions_cached(&config.workspace);
+                let files = config
+                    .session_context
+                    .project_instructions_cached(&config.workspace);
                 pi = pi.context_files(
                     files
                         .sources
@@ -1458,6 +1466,7 @@ impl Host {
         if !strict || family.as_str() == FAMILY {
             let google_args = config.google.clone();
             let google_override = config.google_override.clone();
+            let google_home = config.session_context.nanocode_home.clone();
             let google = config
                 .clients
                 .antigravity
@@ -1466,11 +1475,12 @@ impl Host {
                 .resolve_google(move || {
                     let args = google_args.clone();
                     let pinned = google_override.clone();
+                    let home = google_home.clone();
                     Box::pin(async move {
                         if let Some(config) = pinned {
                             return Ok(config);
                         }
-                        args.resolved_config()
+                        args.resolved_config(&home)
                             .await
                             .map_err(nanocode::NanocodeError::InvalidRequest)
                     })
@@ -1717,33 +1727,92 @@ pub fn parse_tier(value: &str) -> Result<ServiceTier> {
     }
 }
 
-fn install_id(drawn: bool) -> String {
-    let path = home_dir(None).map(|home| home.join("install_id"));
-    if let Ok(path) = &path
-        && let Ok(id) = std::fs::read_to_string(path)
+fn install_id(drawn: bool, home: &Path) -> String {
+    let path = home.join("install_id");
+    if let Ok(id) = std::fs::read_to_string(&path)
         && nanocode_platform::Uuid::parse_str(&id).is_ok()
     {
         return id;
     }
     let id = nanocode_platform::uuid_v4().to_string();
-    if let Ok(path) = path {
-        let saved = id.clone();
-        let save = move || {
-            let _ = path
-                .parent()
-                .map_or(Ok(()), std::fs::create_dir_all)
-                .and_then(|()| std::fs::write(&path, &saved));
-        };
-        if drawn {
-            nanocode_platform::spawn_task(async move {
-                crate::app::FIRST_FRAME.wait().await;
-                drop(nanocode_platform::spawn_blocking(save).await);
-            });
-        } else {
-            save();
-        }
+    let saved = id.clone();
+    let save = move || {
+        let _ = path
+            .parent()
+            .map_or(Ok(()), std::fs::create_dir_all)
+            .and_then(|()| std::fs::write(&path, &saved));
+    };
+    if drawn {
+        nanocode_platform::spawn_task(async move {
+            crate::app::FIRST_FRAME.wait().await;
+            drop(nanocode_platform::spawn_blocking(save).await);
+        });
+    } else {
+        save();
     }
     id
+}
+
+struct HomeChatGpt {
+    home: PathBuf,
+    loaded: nanocode_sync::OnceCell<nanocode::codex::OpenAiAuth>,
+}
+
+impl HomeChatGpt {
+    async fn load(
+        &self,
+    ) -> std::result::Result<&nanocode::codex::OpenAiAuth, nanocode::codex::OpenAiAuthError> {
+        self.loaded
+            .get_or_try_init(|| async {
+                let home = self.home.clone();
+                nanocode_platform::spawn_blocking(move || {
+                    nanocode::codex::auth::load_chatgpt_home_account_from(&home, None)
+                })
+                .await
+                .map_err(|error| {
+                    nanocode::codex::OpenAiAuthError::Unavailable(error.to_string().into())
+                })?
+            })
+            .await
+    }
+}
+
+impl nanocode::codex::auth::OpenAiAuthSource for HomeChatGpt {
+    fn validate(&self) -> std::result::Result<(), nanocode::codex::OpenAiAuthError> {
+        Ok(())
+    }
+
+    fn snapshot(
+        &self,
+    ) -> nanocode::codex::auth::OpenAiAuthFuture<
+        '_,
+        std::result::Result<nanocode::codex::OpenAiAuthSnapshot, nanocode::codex::OpenAiAuthError>,
+    > {
+        Box::pin(async move { self.load().await?.snapshot().await })
+    }
+
+    fn recover_unauthorized(
+        &self,
+        rejected: &nanocode::codex::OpenAiAuthSnapshot,
+    ) -> nanocode::codex::auth::OpenAiAuthFuture<
+        '_,
+        std::result::Result<(), nanocode::codex::OpenAiAuthError>,
+    > {
+        let rejected = rejected.clone();
+        Box::pin(async move { self.load().await?.recover_unauthorized(&rejected).await })
+    }
+
+    fn recover_throttled(
+        &self,
+        rejected: &nanocode::codex::OpenAiAuthSnapshot,
+        wait: Option<std::time::Duration>,
+    ) -> nanocode::codex::auth::OpenAiAuthFuture<
+        '_,
+        std::result::Result<bool, nanocode::codex::OpenAiAuthError>,
+    > {
+        let rejected = rejected.clone();
+        Box::pin(async move { self.load().await?.recover_throttled(&rejected, wait).await })
+    }
 }
 
 pub fn home_dir(explicit: Option<&Path>) -> Result<PathBuf> {

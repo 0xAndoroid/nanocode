@@ -569,7 +569,7 @@ async fn open(
     wire: &Arc<Wire>,
     reopen: bool,
 ) -> Result<Opened, String> {
-    let builder = Nanocode::builder()
+    let builder = Nanocode::builder(crate::context())
         .runner_management(false)
         .workspace(std::env::temp_dir());
     let (builder, facts) = match medium {

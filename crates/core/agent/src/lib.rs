@@ -113,4 +113,6 @@ pub struct BackendRequest {
     pub tools: RuntimeTools,
 
     pub checkpoint: Option<SessionCheckpoint>,
+
+    pub session_context: std::sync::Arc<nanocode_home::SessionContext>,
 }

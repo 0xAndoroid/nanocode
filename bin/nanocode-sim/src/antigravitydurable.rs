@@ -914,6 +914,7 @@ pub(crate) fn agy_tools() -> Tools {
         std::env::temp_dir().join("nanocode-sim-antigravity"),
         Arc::new(NoFiles),
         Arc::new(NoShell),
+        crate::context(),
     )
     .expect("the antigravity host tools build")
 }
@@ -963,7 +964,7 @@ fn runtime(
     } else {
         tools.code_mode_host(crate::simpython::SimPythonHost::code_only())
     };
-    let builder = Nanocode::builder()
+    let builder = Nanocode::builder(crate::context())
         .tools(tools)
         .runner_management(false)
         .thinking(Thinking::Low)
@@ -988,7 +989,7 @@ async fn level_sent(
     let wire = Arc::new(Wire::default());
     let store =
         nanocode::session_store(kv.store()).map_err(|error| format!("session store: {error}"))?;
-    let runtime = Nanocode::builder()
+    let runtime = Nanocode::builder(crate::context())
         .tools(tools(&wire, None))
         .runner_management(false)
         .workspace(std::env::temp_dir())

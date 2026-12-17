@@ -189,12 +189,6 @@ impl ClaudeSubscriptionHost for HomeHost {
 }
 
 impl HomeHost {
-    fn home() -> Result<Arc<Self>, ClaudeSubscriptionError> {
-        let home =
-            nanocode_home::AgentHome::from_env().map_err(|_| ClaudeSubscriptionError::Host)?;
-        Ok(Self::at(home.nanocode_home()))
-    }
-
     pub(crate) fn at(home: &Path) -> Arc<Self> {
         nanocode_tls::install_default_rustls_crypto_provider();
         Arc::new(Self {
@@ -240,12 +234,12 @@ impl HomeHost {
 }
 
 impl ClaudeSubscription {
-    pub fn home() -> Result<Self, ClaudeSubscriptionError> {
-        HomeHost::home()?.subscription(KEY.to_owned())
+    pub fn home(home: &Path) -> Result<Self, ClaudeSubscriptionError> {
+        HomeHost::at(home).subscription(KEY.to_owned())
     }
 
-    pub fn home_account(name: &str) -> Result<Self, ClaudeSubscriptionError> {
-        HomeHost::home()?.subscription(account_key(name)?)
+    pub fn home_account(home: &Path, name: &str) -> Result<Self, ClaudeSubscriptionError> {
+        HomeHost::at(home).subscription(account_key(name)?)
     }
 }
 
@@ -262,18 +256,19 @@ struct LoopbackCallback {
 }
 
 impl ClaudeHomeLogin {
-    pub async fn start() -> Result<Self, ClaudeSubscriptionError> {
-        login::start(ClaudeSubscription::home()?, false).await
+    pub async fn start(home: &Path) -> Result<Self, ClaudeSubscriptionError> {
+        login::start(ClaudeSubscription::home(home)?, false).await
     }
 
-    pub async fn start_with_paste_fallback() -> Result<Self, ClaudeSubscriptionError> {
-        login::start(ClaudeSubscription::home()?, true).await
+    pub async fn start_with_paste_fallback(home: &Path) -> Result<Self, ClaudeSubscriptionError> {
+        login::start(ClaudeSubscription::home(home)?, true).await
     }
 
     pub async fn start_account_with_paste_fallback(
+        home: &Path,
         name: &str,
     ) -> Result<Self, ClaudeSubscriptionError> {
-        login::start(ClaudeSubscription::home_account(name)?, true).await
+        login::start(ClaudeSubscription::home_account(home, name)?, true).await
     }
 
     pub fn requires_paste(&self) -> bool {
@@ -388,15 +383,15 @@ struct HomeAccounts {
 }
 
 pub(crate) struct HomeFirst {
-    home: Option<Arc<HomeHost>>,
+    home: Arc<HomeHost>,
     accounts: Atom<HomeAccounts>,
     fallback: Arc<dyn ClaudeAuthProvider>,
 }
 
 impl HomeFirst {
-    pub(crate) fn new(fallback: Arc<dyn ClaudeAuthProvider>) -> Self {
+    pub(crate) fn new(home: &Path, fallback: Arc<dyn ClaudeAuthProvider>) -> Self {
         Self {
-            home: HomeHost::home().ok(),
+            home: HomeHost::at(home),
             accounts: Atom::default(),
             fallback,
         }
@@ -404,9 +399,7 @@ impl HomeFirst {
 
     async fn members(&self) -> Result<Option<Arc<HomeMembers>>, ClaudeAuthUnavailable> {
         let current = self.accounts.get();
-        let Some(host) = &self.home else {
-            return Ok(None);
-        };
+        let host = &self.home;
         let (path, known) = (host.path.clone(), current.revision);
         let scanned =
             nanocode_platform::spawn_blocking(move || HomeHost::signed_in_keys(&path, known))
@@ -476,22 +469,10 @@ pub(crate) struct HomeOnly {
 }
 
 impl HomeOnly {
-    pub(crate) fn new(account: Option<&str>) -> Result<Self, ClaudeSubscriptionError> {
-        let home = HomeHost::home()?;
-        Self::with_host(home, account)
-    }
-
     pub(crate) fn at(home: &Path, account: Option<&str>) -> Result<Self, ClaudeSubscriptionError> {
-        Self::with_host(HomeHost::at(home), account)
-    }
-
-    fn with_host(
-        home: Arc<HomeHost>,
-        account: Option<&str>,
-    ) -> Result<Self, ClaudeSubscriptionError> {
         let key = account.map(account_key).transpose()?;
         Ok(Self {
-            home,
+            home: HomeHost::at(home),
             key,
             accounts: Atom::default(),
         })
@@ -583,16 +564,6 @@ impl ClaudeAuthProvider for HomeOnly {
 }
 
 impl crate::ClaudeClient {
-    pub fn home_subscription_only(account: Option<&str>) -> Result<Self, ClaudeSubscriptionError> {
-        let http = Self::http_client();
-        let login = Arc::new(HomeOnly::new(account)?);
-        let client = Self::subscription(http, login);
-        Ok(match account {
-            Some(name) => client.with_account(name),
-            None => client,
-        })
-    }
-
     pub fn home_subscription_only_at(
         home: &Path,
         account: Option<&str>,

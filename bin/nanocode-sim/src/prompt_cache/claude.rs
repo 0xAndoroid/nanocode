@@ -586,7 +586,7 @@ fn pinned_requests(seed: u64, delay: Duration) -> Result<Vec<CapturedRequest>, S
             .await
             .map_err(|err| format!("open pinned session: {err}"))?;
         let client = sim_client(Arc::clone(&transport), "http://claude.sim")?;
-        let (agent, _events) = Claude::builder(client, MODEL_SONNET)
+        let (agent, _events) = Claude::builder(client, MODEL_SONNET, crate::context())
             .session_id(id.clone())
             .durability(state)
             .await
@@ -694,6 +694,7 @@ fn check_folded_cache_ttl(
                 let (agent, _events) = Claude::builder(
                     sim_client(Arc::clone(&transport), "http://claude.sim")?,
                     MODEL_SONNET,
+                    crate::context(),
                 )
                 .session_id(session_id.clone())
                 .durability(state)
@@ -725,6 +726,7 @@ fn check_folded_cache_ttl(
                 let (agent, _events) = Claude::builder(
                     sim_client(Arc::clone(&transport), "http://claude.sim")?,
                     MODEL_SONNET,
+                    crate::context(),
                 )
                 .session_id(session_id)
                 .durability(state)
@@ -808,6 +810,7 @@ fn check_folded_requested_at(
                 let (agent, _events) = Claude::builder(
                     sim_client(Arc::clone(&transport), "http://claude.sim")?,
                     MODEL_SONNET,
+                    crate::context(),
                 )
                 .session_id(session_id.clone())
                 .durability(state)
@@ -837,6 +840,7 @@ fn check_folded_requested_at(
                 let (agent, _events) = Claude::builder(
                     sim_client(Arc::clone(&transport), "http://claude.sim")?,
                     MODEL_SONNET,
+                    crate::context(),
                 )
                 .session_id(session_id)
                 .durability(state)
@@ -927,6 +931,7 @@ fn check_folded_prefix(
                 let (agent, _events) = Claude::builder(
                     sim_client(Arc::clone(&transport), "http://claude.sim")?,
                     MODEL_SONNET,
+                    crate::context(),
                 )
                 .session_id(session_id.clone())
                 .model_instructions(MODEL_SONNET, format!("instructions v1 {seed}"))
@@ -961,6 +966,7 @@ fn check_folded_prefix(
                 let (agent, _events) = Claude::builder(
                     sim_client(Arc::clone(&transport), "http://claude.sim")?,
                     MODEL_SONNET,
+                    crate::context(),
                 )
                 .session_id(session_id)
                 .model_instructions(MODEL_SONNET, format!("instructions v2 changed {seed}"))
@@ -1072,6 +1078,7 @@ fn check_folded_date_strict_ttl(
                 let (agent, _events) = Claude::builder(
                     sim_client(Arc::clone(&transport), "http://claude.sim")?,
                     MODEL_SONNET,
+                    crate::context(),
                 )
                 .session_id(session_id.clone())
                 .cache_one_hour()
@@ -1102,6 +1109,7 @@ fn check_folded_date_strict_ttl(
                 let (agent, _events) = Claude::builder(
                     sim_client(Arc::clone(&transport), "http://claude.sim")?,
                     MODEL_SONNET,
+                    crate::context(),
                 )
                 .session_id(session_id)
                 .cache_one_hour()
@@ -1194,6 +1202,7 @@ fn check_build_mismatch_prefix(
                 let (agent, _events) = Claude::builder(
                     sim_client(Arc::clone(&transport), "http://claude.sim")?,
                     MODEL_SONNET,
+                    crate::context(),
                 )
                 .session_id(session_id.clone())
                 .tools_factory(move |_| Ok(simple_tool_catalog(base_only.clone())))
@@ -1292,6 +1301,7 @@ fn check_build_mismatch_prefix(
             let (agent, _events) = Claude::builder(
                 sim_client(Arc::clone(&transport), "http://claude.sim")?,
                 MODEL_SONNET,
+                crate::context(),
             )
             .session_id(session_id)
             .tools_factory(move |_| Ok(simple_tool_catalog(with_added.clone())))
@@ -1390,6 +1400,7 @@ fn check_dynamic_tools_template(
             let (agent, _events) = Claude::builder(
                 sim_client(Arc::clone(&transport), "http://claude.sim")?,
                 MODEL_SONNET,
+                crate::context(),
             )
             .tools_factory(move |_handle| {
                 let phase2 = Arc::clone(&phase2);
@@ -1543,16 +1554,19 @@ fn check_code_only_rebind(
                     .await
                     .map_err(|err| format!("open sql epoch1: {err}"))?;
                 let static_tools = vec![python_v1];
-                let (agent, _events) =
-                    Claude::builder(sim_client(transport1, "http://claude.sim")?, MODEL_SONNET)
-                        .session_id(session_id)
-                        .code_only(true)
-                        .tools_factory(move |_| Ok(simple_tool_catalog(static_tools.clone())))
-                        .durability(state)
-                        .await
-                        .map_err(|err| format!("durability epoch1: {err}"))?
-                        .build()
-                        .map_err(|err| format!("build epoch1: {err}"))?;
+                let (agent, _events) = Claude::builder(
+                    sim_client(transport1, "http://claude.sim")?,
+                    MODEL_SONNET,
+                    crate::context(),
+                )
+                .session_id(session_id)
+                .code_only(true)
+                .tools_factory(move |_| Ok(simple_tool_catalog(static_tools.clone())))
+                .durability(state)
+                .await
+                .map_err(|err| format!("durability epoch1: {err}"))?
+                .build()
+                .map_err(|err| format!("build epoch1: {err}"))?;
 
                 let req = PromptRequest::new(format!("code-task-{seed}")).request_id(request_id);
                 run_prompt(&agent, req).await?;
@@ -1592,6 +1606,7 @@ fn check_code_only_rebind(
             let (agent, _events) = Claude::builder(
                 sim_client(Arc::clone(&transport2), "http://claude.sim")?,
                 MODEL_SONNET,
+                crate::context(),
             )
             .session_id(session_id)
             .code_only(true)
@@ -1670,6 +1685,7 @@ fn check_fork_one_hour_cache(
             let (parent, _events) = Claude::builder(
                 sim_client(Arc::clone(&transport), "http://claude.sim")?,
                 MODEL_SONNET,
+                crate::context(),
             )
             .build()
             .map_err(|err| format!("build parent: {err}"))?;
@@ -1749,6 +1765,7 @@ fn check_message_thread_restore(
                 let (agent, _events) = Claude::builder(
                     sim_client(Arc::clone(&transport), "http://claude.sim")?,
                     MODEL_SONNET,
+                    crate::context(),
                 )
                 .session_id(session_id.clone())
                 .message_threads(true)
@@ -1780,6 +1797,7 @@ fn check_message_thread_restore(
                 let (agent, _events) = Claude::builder(
                     sim_client(Arc::clone(&transport), "http://claude.sim")?,
                     MODEL_SONNET,
+                    crate::context(),
                 )
                 .session_id(session_id)
                 .message_threads(true)
@@ -1925,6 +1943,7 @@ fn check_turn_thinking_mid_turn_user(
             let (agent, _events) = Claude::builder(
                 sim_client(Arc::clone(&transport), "http://claude.sim")?,
                 MODEL_SONNET,
+                crate::context(),
             )
             .thinking(Thinking::High)
             .map_err(|err| format!("thinking: {err}"))?
@@ -2094,6 +2113,7 @@ fn check_openai_fork_cache_key(
             let (parent, _events) = Claude::builder(
                 sim_client(Arc::clone(&transport), "http://openai.sim/v1")?,
                 MODEL_OPENAI,
+                crate::context(),
             )
             .build()
             .map_err(|err| format!("build openai parent: {err}"))?;
@@ -2196,6 +2216,7 @@ fn check_compaction_effort_updates(
             let (agent, _events) = Claude::builder(
                 sim_client(Arc::clone(&transport), "http://claude.sim")?,
                 MODEL_OPUS,
+                crate::context(),
             )
             .thinking(Thinking::High)
             .map_err(|err| format!("thinking high: {err}"))?
@@ -2332,6 +2353,7 @@ fn check_compaction_usage(
             let (agent, _events) = Claude::builder(
                 sim_client(Arc::clone(&transport), "http://claude.sim")?,
                 MODEL_OPUS,
+                crate::context(),
             )
             .context_window_tokens(20_000)
             .auto_compact_window_tokens(10_000)
@@ -2419,6 +2441,7 @@ fn check_manual_compaction_rejected_usage(
             let (agent, _events) = Claude::builder(
                 sim_client(Arc::clone(&transport), "http://claude.sim")?,
                 MODEL_OPUS,
+                crate::context(),
             )
             .build()
             .map_err(|err| format!("build rejected compaction agent: {err}"))?;
@@ -2512,6 +2535,7 @@ fn check_compaction_cached_media(
             let (agent, _events) = Claude::builder(
                 sim_client(Arc::clone(&transport), "http://claude.sim")?,
                 MODEL_SONNET,
+                crate::context(),
             )
             .context_window_tokens(20_000)
             .auto_compact_window_tokens(10_000)
@@ -2666,6 +2690,7 @@ fn check_tool_schema_canonicalization(
             let (agent_a, _ea) = Claude::builder(
                 sim_client(Arc::clone(&ta), "http://claude.sim")?,
                 MODEL_SONNET,
+                crate::context(),
             )
             .tools_factory(move |_| Ok(simple_tool_catalog(vec![def_a.clone()])))
             .build()
@@ -2673,6 +2698,7 @@ fn check_tool_schema_canonicalization(
             let (agent_b, _eb) = Claude::builder(
                 sim_client(Arc::clone(&tb), "http://claude.sim")?,
                 MODEL_SONNET,
+                crate::context(),
             )
             .tools_factory(move |_| Ok(simple_tool_catalog(vec![def_b.clone()])))
             .build()
@@ -2770,6 +2796,7 @@ fn check_blob_image_eviction(
                 let (agent, _events) = Claude::builder(
                     sim_client(Arc::clone(&transport), "http://claude.sim")?,
                     MODEL_SONNET,
+                    crate::context(),
                 )
                 .images(images)
                 .tools_factory(move |_| {
@@ -2904,6 +2931,7 @@ fn media_builder(
     Ok(Claude::builder(
         sim_client(Arc::clone(transport), "http://claude.sim")?,
         MODEL_SONNET,
+        crate::context(),
     )
     .auto_compact_window_tokens(window)
     .tool_blocks(def, move |_| std::future::ready(Ok(blocks.clone()))))
@@ -3155,14 +3183,17 @@ async fn recovery_agent(
     let state = DurableSession::open(sql.store(), session)
         .await
         .map_err(|err| format!("recovery open: {err}"))?;
-    let (agent, _events) =
-        Claude::builder(sim_client(transport, "http://claude.sim")?, MODEL_SONNET)
-            .session_id(session)
-            .durability(state)
-            .await
-            .map_err(|err| format!("recovery durability: {err}"))?
-            .build()
-            .map_err(|err| err.to_string())?;
+    let (agent, _events) = Claude::builder(
+        sim_client(transport, "http://claude.sim")?,
+        MODEL_SONNET,
+        crate::context(),
+    )
+    .session_id(session)
+    .durability(state)
+    .await
+    .map_err(|err| format!("recovery durability: {err}"))?
+    .build()
+    .map_err(|err| err.to_string())?;
     Ok(agent)
 }
 
@@ -3274,26 +3305,29 @@ async fn inspect_twice(
     let def = shuffled_tool_def("inspect", "inspect media", &mut rng);
     let entered = Arc::new(nanocode_sync::Signal::new());
     let release = Arc::new(nanocode_sync::Signal::new());
-    let mut builder = Claude::builder(sim_client(transport, "http://claude.sim")?, MODEL_SONNET)
-        .auto_compact_window_tokens(200_000)
-        .tool_with_context(def, {
+    let mut builder = Claude::builder(
+        sim_client(transport, "http://claude.sim")?,
+        MODEL_SONNET,
+        crate::context(),
+    )
+    .auto_compact_window_tokens(200_000)
+    .tool_with_context(def, {
+        let entered = Arc::clone(&entered);
+        let release = Arc::clone(&release);
+        move |_, invocation| {
             let entered = Arc::clone(&entered);
             let release = Arc::clone(&release);
-            move |_, invocation| {
-                let entered = Arc::clone(&entered);
-                let release = Arc::clone(&release);
-                let result = result.clone();
-                async move {
-                    if matches!(extra, ExtraInput::Steer { .. })
-                        && invocation.call_id == "recent_read"
-                    {
-                        entered.fire();
-                        release.wait().await;
-                    }
-                    Ok(ClaudeToolReply::success(ToolResultContent::Text(result)))
+            let result = result.clone();
+            async move {
+                if matches!(extra, ExtraInput::Steer { .. }) && invocation.call_id == "recent_read"
+                {
+                    entered.fire();
+                    release.wait().await;
                 }
+                Ok(ClaudeToolReply::success(ToolResultContent::Text(result)))
             }
-        });
+        }
+    });
     if extra == ExtraInput::Hook {
         builder = builder.tool_hooks(Arc::new(PromptContext));
     }
@@ -3416,11 +3450,14 @@ fn check_prompt_image(seed: u64) -> Result<(), String> {
     let clock = Clock::new();
     run_sync(seed, "prompt_image", &clock, async {
         let transport = MockTransport::dynamic(&clock, |i, _| media_text(i));
-        let (agent, _events) =
-            Claude::builder(sim_client(transport, "http://claude.sim")?, MODEL_OPUS)
-                .auto_compact_window_tokens(4000)
-                .build()
-                .map_err(|err| err.to_string())?;
+        let (agent, _events) = Claude::builder(
+            sim_client(transport, "http://claude.sim")?,
+            MODEL_OPUS,
+            crate::context(),
+        )
+        .auto_compact_window_tokens(4000)
+        .build()
+        .map_err(|err| err.to_string())?;
         run_prompt(&agent, PromptRequest::new("first")).await?;
         let image = UserInput::Image {
             image_url: TINY_PNG_DATA_URL.to_owned(),
@@ -3619,8 +3656,9 @@ fn check_subscription_default_one_hour_cache(
 ) -> Result<(), String> {
     let clock = Clock::new();
     crate::host::enter(seed ^ 0x636c_0011, &clock);
-    let (explicit_5m_outlived, api_outlived) = nanocode::claude::check_cache_ttl(6 * 60)
-        .map_err(|e| format!("claude_subscription_drops_default_one_hour_cache: {e}"))?;
+    let (explicit_5m_outlived, api_outlived) =
+        nanocode::claude::check_cache_ttl(6 * 60, crate::context())
+            .map_err(|e| format!("claude_subscription_drops_default_one_hour_cache: {e}"))?;
     if explicit_5m_outlived {
         return Err(
             "claude_subscription_drops_default_one_hour_cache: explicit 5m override unexpectedly upgraded"

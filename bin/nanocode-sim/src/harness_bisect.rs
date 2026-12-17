@@ -417,7 +417,7 @@ fn check_append_only_cache_prefix(
     stats: &mut HarnessBisectStats,
     digest: &mut u64,
 ) -> Result<(), String> {
-    let (explicit_5m_outlived, _) = check_cache_ttl(420)?;
+    let (explicit_5m_outlived, _) = check_cache_ttl(420, crate::context())?;
     if explicit_5m_outlived {
         return Err("explicit 5m cache TTL unexpectedly outlived 420s".to_owned());
     }
@@ -739,6 +739,7 @@ fn check_codex_refusal_surface(
         ".",
         &ModelConfig::for_sim(Model::Sol62),
         &tools,
+        crate::context(),
     );
     let (definitions, _) = nanocode_backend_codex::__private::try_model_contract(&runtime, "sim")?;
     let mut names = definitions
@@ -862,7 +863,7 @@ fn check_early_stop_guard(
         ));
     }
 
-    let parity = nanocode::claude::check_claude_parity(120_000.0)?;
+    let parity = nanocode::claude::check_claude_parity(120_000.0, crate::context())?;
     let expected_1m = 1_000_000 - (128_000 + 13_000);
     if parity.compaction_threshold_1m != expected_1m {
         return Err(format!(

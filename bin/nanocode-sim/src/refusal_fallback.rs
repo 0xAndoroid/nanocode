@@ -429,7 +429,7 @@ impl Opened {
         if codesign {
             harness = harness.codesign(true);
         }
-        let runtime = nanocode::Nanocode::builder()
+        let runtime = nanocode::Nanocode::builder(crate::context())
             .runner_management(false)
             .tools(tools)
             .gates(Arc::clone(&facts))

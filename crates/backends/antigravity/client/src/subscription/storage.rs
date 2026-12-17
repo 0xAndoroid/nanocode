@@ -34,17 +34,6 @@ pub fn antigravity_account_file_in(home: &Path, account: Option<&str>) -> Result
     }
 }
 
-pub fn antigravity_account_file(account: Option<&str>) -> Result<PathBuf, String> {
-    let home = match nanocode_home::nanocode_home_override() {
-        Some(home) => home,
-        None => nanocode_home::AgentHome::from_env()
-            .map_err(|error| error.to_string())?
-            .nanocode_home()
-            .to_path_buf(),
-    };
-    antigravity_account_file_in(&home, account)
-}
-
 #[cfg(not(target_family = "wasm"))]
 fn valid_subscription_file(path: &Path) -> bool {
     if !path.is_file() {
@@ -159,13 +148,10 @@ impl SubscriptionStore {
     ) -> Result<Self, String> {
         let path = match configured {
             Some(path) => path,
-            None => match nanocode_home::nanocode_home_override() {
-                Some(home) => home.join(SUBSCRIPTION_STATE_FILE),
-                None => nanocode_home::AgentHome::from_vars(|name| lookup(name).map(Into::into))
-                    .map_err(|error| error.to_string())?
-                    .nanocode_home()
-                    .join(SUBSCRIPTION_STATE_FILE),
-            },
+            None => nanocode_home::AgentHome::from_vars(|name| lookup(name).map(Into::into))
+                .map_err(|error| error.to_string())?
+                .nanocode_home()
+                .join(SUBSCRIPTION_STATE_FILE),
         };
         Ok(Self::new(path))
     }

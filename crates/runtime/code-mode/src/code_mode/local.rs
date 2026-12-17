@@ -22,7 +22,6 @@ use crate::{
     },
 };
 
-#[derive(Default)]
 pub struct LocalCells {
     sessions: Atom<HashMap<Arc<str>, Arc<LocalSession>>>,
     prelude: Option<Arc<str>>,
@@ -30,6 +29,7 @@ pub struct LocalCells {
     hands: Atom<Option<Hands>>,
     journals: Option<CellJournals>,
     default_yield: Option<std::time::Duration>,
+    context: Arc<nanocode_process_contracts::SessionContext>,
 }
 
 type Hands = (Arc<str>, Arc<dyn HandCalls>);
@@ -41,8 +41,16 @@ struct LocalSession {
 
 impl LocalCells {
     #[must_use]
-    pub fn new() -> Self {
-        Self::default()
+    pub fn new(context: Arc<nanocode_process_contracts::SessionContext>) -> Self {
+        Self {
+            sessions: Atom::default(),
+            prelude: None,
+            host_tools: Vec::new(),
+            hands: Atom::default(),
+            journals: None,
+            default_yield: None,
+            context,
+        }
     }
 
     #[must_use]
@@ -84,7 +92,8 @@ impl LocalCells {
         self.sessions.update(|sessions| {
             Arc::clone(sessions.entry(Arc::from(session_id)).or_insert_with(|| {
                 let turn = Arc::new(AtomicU64::new(0));
-                let mut runtime = CodeModeRuntime::new_with_turn(Arc::clone(&turn));
+                let mut runtime =
+                    CodeModeRuntime::new_with_turn(Arc::clone(&turn), Arc::clone(&self.context));
                 if let Some(journals) = &self.journals {
                     runtime.set_journals(journals.clone());
                 }

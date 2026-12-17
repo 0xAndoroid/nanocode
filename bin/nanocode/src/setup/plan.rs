@@ -2,7 +2,8 @@ use std::net::Ipv4Addr;
 use std::time::Duration;
 
 use nanocode::antigravity::{
-    Client, PLAN_CALLBACK_PATH, PLAN_LOGIN_COMMAND, PlanClient, PlanLogin, PlanStore,
+    Client, PLAN_CALLBACK_PATH, PLAN_LOGIN_COMMAND, PLAN_STATE_FILE, PlanClient, PlanLogin,
+    PlanStore,
 };
 use nanocode_executor::{TcpListener, TcpStream};
 use nanocode_io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -20,7 +21,11 @@ enum Received {
     Pasted(String),
 }
 
-pub(super) async fn login(report: &mut Report, open_browser: bool) -> Result<String> {
+pub(super) async fn login(
+    report: &mut Report,
+    open_browser: bool,
+    home: &std::path::Path,
+) -> Result<String> {
     let client = PlanClient::from_env(&lookup)?;
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
         .await
@@ -53,7 +58,9 @@ pub(super) async fn login(report: &mut Report, open_browser: bool) -> Result<Str
         .await;
     }
     let credentials = result?;
-    PlanStore::locate(None, &lookup)?.save(&credentials).await?;
+    PlanStore::locate(Some(home.join(PLAN_STATE_FILE)), &lookup)?
+        .save(&credentials)
+        .await?;
     report.say("Saved the Google AI plan credentials separately from the Antigravity subscription and Google Cloud credentials.");
     Ok(credentials.client.client_id)
 }

@@ -208,6 +208,7 @@ fn engine(shell: &Arc<SharedShell>) -> Engine {
         std::path::PathBuf::from("/sim/workspace"),
         std::path::PathBuf::from("/sim/app_data"),
         None,
+        crate::context(),
     )
 }
 

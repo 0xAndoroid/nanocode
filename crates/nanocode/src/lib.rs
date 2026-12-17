@@ -34,7 +34,7 @@ pub mod antigravity {
         SUBSCRIPTION_ACCOUNTS_DIR, SUBSCRIPTION_BASE_URL, SUBSCRIPTION_LOGIN_COMMAND,
         SUBSCRIPTION_REDIRECT_URI, SUBSCRIPTION_STATE_FILE, Saved, Store, SubscriptionAuth,
         SubscriptionCredentials, SubscriptionLogin, SubscriptionStorage, SubscriptionStore,
-        USER_AGENT_SUBSCRIPTION, VERTEX_GLOBAL_LOCATION, VERTEX_SERVICE, antigravity_account_file,
+        USER_AGENT_SUBSCRIPTION, VERTEX_GLOBAL_LOCATION, VERTEX_SERVICE,
         antigravity_account_file_in, antigravity_signed_in_accounts, host_tools,
         validate_account_name, vertex_base_url,
     };
@@ -175,27 +175,37 @@ pub mod hand {
         SocketPolicy, local_host_info,
     };
 
-    pub fn tools(directory: impl Into<PathBuf>) -> Result<crate::Tools, crate::NanocodeError> {
-        tools_with(directory, HandFiles::Machine)
+    pub fn tools(
+        directory: impl Into<PathBuf>,
+        context: std::sync::Arc<nanocode_home::SessionContext>,
+    ) -> Result<crate::Tools, crate::NanocodeError> {
+        tools_with(directory, HandFiles::Machine, context)
     }
 
     pub fn tools_with(
         directory: impl Into<PathBuf>,
         files: HandFiles,
+        context: std::sync::Arc<nanocode_home::SessionContext>,
     ) -> Result<crate::Tools, crate::NanocodeError> {
         let directory = directory.into();
         let pi_tools = crate::pi::local_tools(
             directory.clone(),
             std::sync::Arc::new(nanocode_process::ShellSessions::with_environment(
+                std::sync::Arc::clone(&context),
                 std::sync::Arc::new(Vec::new()),
             )),
+            std::sync::Arc::clone(&context),
         )
         .map_err(|error| crate::NanocodeError::InvalidRequest(error.to_string()))?;
-        let base = crate::claude::hand_tools_with(directory.clone(), files)?
-            .into_builder()
-            .add(crate::tools::WorkspaceTools::with_jobs(directory))
-            .build()
-            .map_err(|error| crate::NanocodeError::InvalidRequest(error.to_string()))?;
+        let base = crate::claude::hand_tools_with(
+            directory.clone(),
+            files,
+            std::sync::Arc::clone(&context),
+        )?
+        .into_builder()
+        .add(crate::tools::WorkspaceTools::with_jobs(directory, context))
+        .build()
+        .map_err(|error| crate::NanocodeError::InvalidRequest(error.to_string()))?;
         use nanocode_tools::ToolCollection;
         let mut combined = base;
         for tool in pi_tools.registered_tools() {
@@ -210,8 +220,9 @@ pub mod hand {
         url: impl Into<String>,
         token: impl Into<String>,
         directory: impl Into<PathBuf>,
+        context: std::sync::Arc<nanocode_home::SessionContext>,
     ) -> Result<Hand, crate::NanocodeError> {
-        connect_with(url, token, directory, HandFiles::Machine)
+        connect_with(url, token, directory, HandFiles::Machine, context)
     }
 
     pub fn connect_with(
@@ -219,17 +230,22 @@ pub mod hand {
         token: impl Into<String>,
         directory: impl Into<PathBuf>,
         files: HandFiles,
+        context: std::sync::Arc<nanocode_home::SessionContext>,
     ) -> Result<Hand, crate::NanocodeError> {
         let directory = directory.into();
-        Ok(Hand::connect(url, token, tools_with(directory.clone(), files)?).directory(directory))
+        let tools = tools_with(directory.clone(), files, std::sync::Arc::clone(&context))?;
+        Ok(Hand::connect(url, token, tools, context)
+            .raise_open_file_limit()
+            .directory(directory))
     }
 
     pub fn listen(
         address: SocketAddr,
         token: impl Into<String>,
         directory: impl Into<PathBuf>,
+        context: std::sync::Arc<nanocode_home::SessionContext>,
     ) -> Result<Hand, crate::NanocodeError> {
-        listen_with(address, token, directory, HandFiles::Machine)
+        listen_with(address, token, directory, HandFiles::Machine, context)
     }
 
     pub fn listen_with(
@@ -237,12 +253,13 @@ pub mod hand {
         token: impl Into<String>,
         directory: impl Into<PathBuf>,
         files: HandFiles,
+        context: std::sync::Arc<nanocode_home::SessionContext>,
     ) -> Result<Hand, crate::NanocodeError> {
         let directory = directory.into();
-        Ok(
-            Hand::listen(address, token, tools_with(directory.clone(), files)?)
-                .directory(directory),
-        )
+        let tools = tools_with(directory.clone(), files, std::sync::Arc::clone(&context))?;
+        Ok(Hand::listen(address, token, tools, context)
+            .raise_open_file_limit()
+            .directory(directory))
     }
 }
 
@@ -325,17 +342,14 @@ mod gates_defaults {
     use nanocode_agent_core::{Agent, AgentHandle, BackendId, Result, backend::BackendFuture};
     use nanocode_tool_host::{Tool, Tools, ToolsBuildError};
 
-    pub struct Defaults<C, A, F = ()>(PhantomData<fn() -> (C, A, F)>);
+    pub struct Defaults<C, A, F = ()>(
+        Arc<nanocode_process_contracts::SessionContext>,
+        PhantomData<fn() -> (C, A, F)>,
+    );
 
     impl<C, A, F> Clone for Defaults<C, A, F> {
         fn clone(&self) -> Self {
-            Self(PhantomData)
-        }
-    }
-
-    impl<C, A, F> Default for Defaults<C, A, F> {
-        fn default() -> Self {
-            Self(PhantomData)
+            Self(Arc::clone(&self.0), PhantomData)
         }
     }
 
@@ -347,7 +361,7 @@ mod gates_defaults {
         }
     }
 
-    pub struct Services;
+    pub struct Services(Arc<nanocode_process_contracts::SessionContext>);
 
     impl<C: DefaultRuntimeBackend, A: DefaultRuntimeBackend, F: BuiltinFormats + Clone + 'static>
         RuntimeDefaults for Defaults<C, A, F>
@@ -362,39 +376,49 @@ mod gates_defaults {
                 .find(|id| existing.contains(id))
         }
 
-        fn default_backends(existing: &[BackendId]) -> Vec<Arc<dyn RuntimeBackend>> {
+        fn default_backends(&self, existing: &[BackendId]) -> Vec<Arc<dyn RuntimeBackend>> {
             let mut backends: Vec<Arc<dyn RuntimeBackend>> = Vec::new();
             if !existing.contains(&C::backend_id())
-                && let Some(backend) = C::native_default()
+                && let Some(backend) = C::native_default(&self.0)
             {
                 backends.push(Arc::new(backend));
             }
             if !existing.contains(&A::backend_id())
-                && let Some(backend) = A::native_default()
+                && let Some(backend) = A::native_default(&self.0)
             {
                 backends.push(Arc::new(backend));
             }
             backends
         }
 
-        fn default_store() -> crate::durability::Result<crate::durability::SessionStore> {
+        fn default_store(&self) -> crate::durability::Result<crate::durability::SessionStore> {
             Err(crate::durability::Error::InvalidState(
                 "a gates-only build requires an explicit gate store".into(),
             ))
         }
 
-        fn default_gates() -> Option<crate::durability::Result<Arc<nanocode_gates::GateFacts>>> {
+        fn default_gates(
+            &self,
+        ) -> Option<crate::durability::Result<Arc<nanocode_gates::GateFacts>>> {
             None
         }
 
+        fn new(context: Arc<nanocode_process_contracts::SessionContext>) -> Self {
+            Self(context, PhantomData)
+        }
+
         fn build(self) -> Result<Arc<Services>> {
-            Ok(Arc::new(Services))
+            Ok(Arc::new(Services(self.0)))
         }
 
         fn disable_machine_tools(&mut self) {}
     }
 
     impl HostServices for Services {
+        fn session_context(&self) -> Arc<nanocode_process_contracts::SessionContext> {
+            Arc::clone(&self.0)
+        }
+
         fn prepare_tools(
             &self,
             _handle: &AgentHandle,
@@ -499,7 +523,9 @@ impl<F: nanocode_agent_config::configuration::DefaultRuntimeBackend>
     fn backend_id() -> BackendId {
         F::backend_id()
     }
-    fn native_default() -> Option<Self> {
+    fn native_default(
+        _context: &std::sync::Arc<nanocode_process_contracts::SessionContext>,
+    ) -> Option<Self> {
         None
     }
     fn builtin_format() -> std::sync::Arc<dyn durability::CheckpointFormat> {

@@ -3433,3 +3433,13 @@ fn main() -> ExitCode {
         ExitCode::FAILURE
     }
 }
+
+fn context() -> std::sync::Arc<nanocode_home::SessionContext> {
+    let home = nanocode_home::AgentHome::from_env().expect("the simulator needs a home directory");
+    std::sync::Arc::new(nanocode_home::SessionContext::from_process_env(
+        home.nanocode_home().to_path_buf(),
+        nanocode_home::SessionSettings::default(),
+        nanocode_home::SessionShell::Disabled,
+        None,
+    ))
+}

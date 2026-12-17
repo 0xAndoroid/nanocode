@@ -407,7 +407,8 @@ fn shared_registry(seed: u64, mutation: CellCallsMutation) -> Result<(), String>
         }
         builder = builder.tool(registry_tool(&format!("seed{seed}_shared_r{run}"), 1));
         let tools = builder.build().map_err(|error| format!("tools: {error}"))?;
-        let runtime = ToolRuntime::new_with_tools(std::env::temp_dir(), Vec::new(), &tools);
+        let runtime =
+            ToolRuntime::new_with_tools(std::env::temp_dir(), Vec::new(), &tools, crate::context());
         runtimes.push(runtime);
     }
     let held = runtimes
@@ -893,7 +894,8 @@ fn idle_registry(seed: u64, mutation: CellCallsMutation) -> Result<(), String> {
         ));
     }
     let tools = builder.build().map_err(|error| format!("tools: {error}"))?;
-    let runtime = ToolRuntime::new_with_tools(std::env::temp_dir(), Vec::new(), &tools);
+    let runtime =
+        ToolRuntime::new_with_tools(std::env::temp_dir(), Vec::new(), &tools, crate::context());
     drop(runtime.nested_tool_metadata());
     if !runtime.holds_nested_metadata() {
         return Err("idle_registry: the turn's registry built no nested tool metadata".to_owned());

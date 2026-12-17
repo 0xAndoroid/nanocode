@@ -112,8 +112,12 @@ pub(super) struct CompactionContext<'a> {
     pub(super) settings: &'a mut Option<Arc<str>>,
 }
 
-pub(crate) fn compaction_trigger(config: &ModelConfig, model: Model) -> Option<u64> {
-    if nanocode_home::session_settings().auto_compact == Some(false) {
+pub(crate) fn compaction_trigger(
+    config: &ModelConfig,
+    model: Model,
+    settings: &nanocode_home::SessionSettings,
+) -> Option<u64> {
+    if settings.auto_compact == Some(false) {
         return None;
     }
     match config.auto_compact_token_limit {
@@ -141,18 +145,23 @@ pub(crate) fn set_compaction_trigger(
 pub(crate) fn context_budget(
     config: &ModelConfig,
     model: Model,
+    settings: &nanocode_home::SessionSettings,
     estimated_input: u64,
 ) -> ContextBudget {
     ContextBudget {
         window: config.context_window_tokens,
-        trigger: compaction_trigger(config, model),
+        trigger: compaction_trigger(config, model, settings),
         estimated_input,
     }
 }
 
 impl ModelRun {
     pub(super) fn auto_compact_token_limit(&self) -> Option<u64> {
-        compaction_trigger(&self.config, self.model)
+        compaction_trigger(
+            &self.config,
+            self.model,
+            &self.context_source.session_context().settings,
+        )
     }
 
     pub(super) fn compaction_effort(
@@ -209,7 +218,13 @@ impl ModelRun {
         self.repin(factory, tools, settings)?;
         conversation.observe_server_reasoning(server_reasoning_included);
         match phase {
-            CompactionPhase::MidTurn if !nanocode_home::session_settings().exact_instructions => {
+            CompactionPhase::MidTurn
+                if !self
+                    .context_source
+                    .session_context()
+                    .settings
+                    .exact_instructions =>
+            {
                 let snapshot = snapshot.ok_or(NanocodeError::InvalidAttemptState {
                     detail: "mid-turn compaction is missing its context snapshot",
                 })?;
@@ -257,7 +272,13 @@ impl ModelRun {
         let live = request_profile(
             factory.profile().session_id(),
             factory.profile().prompt_cache_key(),
-            try_model_tools(tools, &self.config, self.model, self.events.request_id())?,
+            try_model_tools(
+                tools,
+                &self.config,
+                self.model,
+                self.events.request_id(),
+                &self.context_source.session_context().settings,
+            )?,
             &self.config.base_system_prompt(),
             self.model,
             self.config.lean_custom_tool_arguments,
@@ -265,7 +286,7 @@ impl ModelRun {
         )?
         .shared_prefix();
         *factory = factory.with_prefix(live);
-        *settings = super::live_prefix_settings();
+        *settings = super::live_prefix_settings(&self.context_source.session_context().settings);
         Ok(())
     }
 

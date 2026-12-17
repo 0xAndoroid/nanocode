@@ -345,20 +345,16 @@ impl From<&str> for OpenAiAuth {
 }
 
 #[cfg(not(target_family = "wasm"))]
-pub fn chatgpt_auth_file() -> Result<std::path::PathBuf, nanocode_home::HomeError> {
-    Ok(nanocode_home::AgentHome::from_env()?
-        .nanocode_home()
-        .join("auth.json"))
+#[must_use]
+pub fn chatgpt_auth_file(home: &std::path::Path) -> std::path::PathBuf {
+    home.join("auth.json")
 }
 
 #[cfg(not(target_family = "wasm"))]
-pub fn chatgpt_account_file(name: &str) -> std::io::Result<std::path::PathBuf> {
-    let home = nanocode_home::AgentHome::from_env().map_err(std::io::Error::other)?;
-    chatgpt_account_path(home.nanocode_home(), name)
-}
-
-#[cfg(not(target_family = "wasm"))]
-fn chatgpt_account_path(home: &std::path::Path, name: &str) -> std::io::Result<std::path::PathBuf> {
+pub fn chatgpt_account_file(
+    home: &std::path::Path,
+    name: &str,
+) -> std::io::Result<std::path::PathBuf> {
     if name == "default" {
         return Ok(home.join("auth.json"));
     }
@@ -417,7 +413,7 @@ pub fn load_chatgpt_home_account_from(
     let Some(name) = account else {
         return load_chatgpt_home_from(home);
     };
-    let path = chatgpt_account_path(home, name)
+    let path = chatgpt_account_file(home, name)
         .map_err(|error| OpenAiAuthError::Unavailable(Arc::from(error.to_string())))?;
     load_chatgpt_auth(&path).map_err(|error| {
         OpenAiAuthError::LoginRequired(Arc::from(format!(
@@ -621,14 +617,12 @@ impl OpenAiAuthSource for ApiKeyAuth {
 #[test]
 fn explicit_default_login_uses_the_primary_auth_file() {
     let home = std::env::temp_dir().join(format!("default-{}", nanocode_platform::uuid_v4()));
-    nanocode_home::set_nanocode_home_override(Some(home.clone()));
     assert_eq!(
-        chatgpt_account_file("default").unwrap(),
-        chatgpt_auth_file().unwrap()
+        chatgpt_account_file(&home, "default").unwrap(),
+        chatgpt_auth_file(&home)
     );
     assert_eq!(
-        chatgpt_account_file("work").unwrap(),
+        chatgpt_account_file(&home, "work").unwrap(),
         home.join("chatgpt-accounts/work.json")
     );
-    nanocode_home::set_nanocode_home_override(None);
 }

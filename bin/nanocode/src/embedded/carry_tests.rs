@@ -209,7 +209,6 @@ impl Home {
 
     pub(super) fn options(&self, resume: Option<&str>) -> OpenOptions {
         OpenOptions {
-            cua: Cua::Disabled,
             home: self.root.join("home"),
             cwd: self.workspace.display().to_string(),
             harness: "claude".into(),
@@ -243,7 +242,7 @@ impl Home {
         .map_err(|e| e.to_string())?
         .with_transport(Transport(Arc::clone(&self.script)));
         let clients = ModelClients::default().claude(move || client.clone());
-        Session::open_with_clients(options, clients)
+        Session::open_with_clients(options, Cua::Disabled, clients)
             .await
             .map_err(|e| e.to_string())
     }

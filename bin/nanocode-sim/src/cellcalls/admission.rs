@@ -12,7 +12,7 @@ use nanocode_code_mode::{
     contract::{CellGate, ToolCallFuture},
     embedded::{CodeModeExecution, HostFuture},
 };
-use nanocode_home::{PythonLease, PythonWorker, SessionScope, SessionSettings};
+use nanocode_home::{PythonLease, PythonWorker, SessionContext, SessionSettings, SessionShell};
 use nanocode_sync::{FutureExt as _, Signal};
 use serde_json::{Value, json};
 
@@ -76,8 +76,7 @@ fn refused(execution: &CodeModeExecution, expected: &str) -> Result<(), String> 
     Ok(())
 }
 
-fn terminate(session: &str, tools: &Arc<Probe>) -> Result<(), String> {
-    let runtime = CodeModeRuntime::default();
+fn terminate(session: &str, tools: &Arc<Probe>, runtime: CodeModeRuntime) -> Result<(), String> {
     let gate = Arc::new(Admission::default());
     let context = cell_context(session, "python").with_cell_gate(Some(gate.clone()));
     let mut observer = Counted(0);
@@ -119,8 +118,14 @@ fn terminate(session: &str, tools: &Arc<Probe>) -> Result<(), String> {
     Ok(())
 }
 
-fn timeout(session: &str, tools: &Arc<Probe>, clock: &Clock, suffix: &str) -> Result<(), String> {
-    let runtime = CodeModeRuntime::default();
+fn timeout(
+    session: &str,
+    tools: &Arc<Probe>,
+    clock: &Clock,
+    suffix: &str,
+    session_context: &Arc<SessionContext>,
+) -> Result<(), String> {
+    let runtime = CodeModeRuntime::new_with_turn(Arc::default(), Arc::clone(session_context));
     let gate = Arc::new(Admission::default());
     let context = cell_context(session, "timeout").with_cell_gate(Some(gate.clone()));
     let mut run = std::pin::pin!(runtime.execute("tools.probe()", tools.clone(), context));
@@ -134,8 +139,10 @@ fn timeout(session: &str, tools: &Arc<Probe>, clock: &Clock, suffix: &str) -> Re
         .now_or_never()
         .ok_or_else(|| "timeout: Python outlived the session deadline".to_owned())?;
     refused(&execution, &format!("Python execution timed out{suffix}"))?;
-    let cap = nanocode_home::bash_timeout_ms().map(std::time::Duration::from_millis);
-    let retained = nanocode_code_mode::sim::python_timeout(cap);
+    let cap = session_context
+        .bash_timeout_ms()
+        .map(std::time::Duration::from_millis);
+    let retained = nanocode_code_mode::sim::python_timeout(session_context, cap);
     let expected = format!("Python execution timed out; the session keeps its state{suffix}");
     if retained != expected {
         return Err(format!("timeout: expected {expected:?}, got {retained:?}"));
@@ -143,9 +150,8 @@ fn timeout(session: &str, tools: &Arc<Probe>, clock: &Clock, suffix: &str) -> Re
     Ok(())
 }
 
-fn legacy(session: &str, tools: &Arc<Probe>) -> Result<(), String> {
+fn legacy(session: &str, tools: &Arc<Probe>, mut runtime: CodeModeRuntime) -> Result<(), String> {
     let journals = CellJournals::new();
-    let mut runtime = CodeModeRuntime::default();
     runtime.set_journals(journals.clone());
     let mut observer = Counted(0);
     let context = cell_context(session, "record");
@@ -214,46 +220,56 @@ fn interrupted(session: &str, tools: &Probe) -> nanocode_code_mode::code_mode::C
     journal
 }
 
-fn scope(
+fn context(
+    home: std::path::PathBuf,
     lease: &nanocode_platform::TemporaryFile,
     settings: SessionSettings,
-) -> Result<Arc<SessionScope>, String> {
-    Ok(Arc::new(SessionScope {
-        settings: Arc::new(settings),
-        nanocode_home: std::env::temp_dir(),
-        environment: Vec::new(),
-        pass_env: Vec::new(),
-        pyrepl_bin: Some(PythonWorker {
-            executable: std::env::current_exe()
-                .map_err(|error| format!("admission: executable: {error}"))?,
-            lease: PythonLease::Inherited(lease.path().to_owned()),
-        }),
-        pre_tool_hook: Some(Arc::new(|_, _| {
+) -> Result<Arc<SessionContext>, String> {
+    let mut context = SessionContext::new(
+        home,
+        settings,
+        Vec::new(),
+        SessionShell::Disabled,
+        Some(Arc::new(|_, _| {
             Err("no commands in the simulator".to_owned())
         })),
-    }))
+    );
+    context.pyrepl = Ok(PythonWorker {
+        executable: std::env::current_exe()
+            .map_err(|error| format!("admission: executable: {error}"))?,
+        lease: PythonLease::Inherited(lease.path().to_owned()),
+    });
+    Ok(Arc::new(context))
 }
 
 pub(super) fn check(seed: u64, clock: &Clock) -> Result<(), String> {
     let lease = nanocode_platform::TemporaryFile::new()
         .map_err(|error| format!("admission: lease: {error}"))?;
+    let home = lease.path().with_added_extension("home");
+    let default_context = context(home.clone(), &lease, SessionSettings::default())?;
+    let runtime = || CodeModeRuntime::new_with_turn(Arc::default(), Arc::clone(&default_context));
     let session = format!("cell-admission-{seed}");
     let tools = Arc::new(Probe::default());
-    scope(&lease, SessionSettings::default())?.enter(|| {
-        terminate(&session, &tools)?;
-        legacy(&session, &tools)
-    })?;
-    for (advice, suffix) in [
-        (None, ""),
-        (Some("run in background"), "\nrun in background"),
-    ] {
-        let settings = SessionSettings {
-            tool_timeout_max_ms: Some(120_000),
-            tool_timeout_error: advice.map(str::to_owned),
-            ..Default::default()
-        };
-        scope(&lease, settings)?.enter(|| timeout(&session, &tools, clock, suffix))?;
-    }
+    std::fs::create_dir(&home).map_err(|error| format!("admission: home: {error}"))?;
+    let result = terminate(&session, &tools, runtime())
+        .and_then(|()| legacy(&session, &tools, runtime()))
+        .and_then(|()| {
+            for (advice, suffix) in [
+                (None, ""),
+                (Some("run in background"), "\nrun in background"),
+            ] {
+                let settings = SessionSettings {
+                    tool_timeout_max_ms: Some(120_000),
+                    tool_timeout_error: advice.map(str::to_owned),
+                    ..Default::default()
+                };
+                let ctx = context(home.clone(), &lease, settings)?;
+                timeout(&session, &tools, clock, suffix, &ctx)?;
+            }
+            Ok(())
+        });
+    std::fs::remove_dir_all(&home).map_err(|error| format!("admission: cleanup: {error}"))?;
+    result?;
     if tools.0.load(Ordering::SeqCst) != 0 {
         return Err("admission: a refused or interrupted call dispatched a tool".to_owned());
     }

@@ -146,7 +146,19 @@ async fn run() -> ExampleResult<()> {
     }));
     let log_tools = LogQueryTools::memory(index).with_policy(policy);
     let tools = Tools::builder().without_defaults().add(log_tools).build()?;
-    let runtime = ToolRuntime::new_with_tools(std::env::current_dir()?, Vec::new(), &tools);
+    let runtime = ToolRuntime::new_with_tools(
+        std::env::current_dir()?,
+        Vec::new(),
+        &tools,
+        Arc::new(nanocode_home::SessionContext::from_process_env(
+            nanocode_home::AgentHome::from_env()?
+                .nanocode_home()
+                .to_path_buf(),
+            nanocode_home::SessionSettings::default(),
+            nanocode_home::SessionShell::Disabled,
+            None,
+        )),
+    );
 
     let cell = r#"
 const [sessions, hits, turnHits, grepHits] = await Promise.all([

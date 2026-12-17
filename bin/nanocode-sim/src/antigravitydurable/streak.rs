@@ -140,6 +140,7 @@ fn staged_tools() -> Result<Tools, String> {
         std::env::temp_dir().join("nanocode-sim-antigravity"),
         Arc::new(NoFiles),
         Arc::new(StagedShell::default()),
+        crate::context(),
     )
     .map_err(|error| error.to_string())
 }

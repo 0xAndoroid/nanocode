@@ -236,9 +236,9 @@ async fn exercise(
         cache_control: None,
     };
     let builder = if seed & 4 == 0 {
-        Claude::builder(client, model).system("Keep the transcript intact")
+        Claude::builder(client, model, crate::context()).system("Keep the transcript intact")
     } else {
-        Claude::builder(client.subscription_compatibility(), model).system_blocks(vec![json!({
+        Claude::builder(client.subscription_compatibility(), model, crate::context()).system_blocks(vec![json!({
             "type":"text", "text":subscription_wire::IDENTITY, "cache_control":{"type":"ephemeral"}
         })])
     };

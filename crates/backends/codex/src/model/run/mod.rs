@@ -730,6 +730,7 @@ impl ModelRun {
                 .unwrap_or(&workspace),
             &self.config,
             &self.tools,
+            Arc::clone(self.context_source.session_context()),
         );
         let Ok(factory) = self.attempt_factory(&tools) else {
             return;
@@ -764,6 +765,7 @@ impl ModelRun {
             self.context_source.working_directory().unwrap_or(workspace),
             &self.config,
             &self.tools,
+            Arc::clone(self.context_source.session_context()),
         );
         let factory = self.attempt_factory(&tools)?;
         Ok((tools, factory))
@@ -815,6 +817,7 @@ impl ModelRun {
                 .unwrap_or(&workspace),
             &self.config,
             &self.tools,
+            Arc::clone(self.context_source.session_context()),
         );
         let factory = self.attempt_factory(&tools)?;
         let context = ContextState::new(selected_agents_md, ContextBaseline::Missing);
@@ -829,7 +832,7 @@ impl ModelRun {
             workspace,
             tools,
             factory,
-            prefix_settings: live_prefix_settings(),
+            prefix_settings: live_prefix_settings(&self.context_source.session_context().settings),
             conversation: ConversationState::empty(canonical_context),
             context,
             preserve_inherited_delta: false,
@@ -844,7 +847,10 @@ impl ModelRun {
             &self.prompt_cache,
             self.model,
             tools,
-            &self.config,
+            (
+                &self.config,
+                &self.context_source.session_context().settings,
+            ),
         )
         .map(|factory| factory.with_transport_fallback(&self.transport_fallback))
     }
@@ -857,12 +863,12 @@ impl ModelRun {
     }
 }
 
-pub(super) fn live_prefix_settings() -> Option<Arc<str>> {
-    nanocode_agent_core::pinned_settings(&nanocode_home::session_settings()).map(Arc::from)
+pub(super) fn live_prefix_settings(settings: &nanocode_home::SessionSettings) -> Option<Arc<str>> {
+    nanocode_agent_core::pinned_settings(settings).map(Arc::from)
 }
 
 pub(crate) fn spawned_tool_output_tokens(model: Model) -> usize {
-    history_tool_output_tokens(model, tool_output_tokens(model, None))
+    history_tool_output_tokens(model, tool_output_tokens(model, None), None)
 }
 
 fn code_only_checkpoint(mut checkpoint: ModelCheckpoint, runtime: &ToolRuntime) -> ModelCheckpoint {
@@ -920,6 +926,7 @@ pub(crate) fn prepare_checkpoint(
             .unwrap_or_else(|| checkpoint.workspace()),
         config,
         tools,
+        Arc::clone(context_source.session_context()),
     );
     let selected_agents_md = context_source
         .project_instructions(checkpoint.workspace())
@@ -948,7 +955,7 @@ pub(crate) fn prepare_resumed_checkpoint(
     if replaced && let ContextBaseline::Known(snapshot) = &mut checkpoint.context_baseline {
         snapshot.environment = None;
     }
-    let live_settings = live_prefix_settings();
+    let live_settings = live_prefix_settings(&context_source.session_context().settings);
     let repin = !crate::sim::mutated(crate::sim::Mutation::SettingsChangeKeepsPin)
         && nanocode_agent_core::settings_repin(
             checkpoint.prefix_settings.as_deref(),
@@ -956,7 +963,7 @@ pub(crate) fn prepare_resumed_checkpoint(
         );
     let refresh = repin
         || (crate::sim::mutated(crate::sim::Mutation::PinDropsOnSettings)
-            && (replaced || nanocode_home::session_settings().overrides_prefix()));
+            && (replaced || context_source.session_context().settings.overrides_prefix()));
     if refresh || !config.store_responses {
         checkpoint.conversation.reset_for_full_request();
         checkpoint.preserve_inherited_delta = false;
@@ -983,9 +990,16 @@ pub(crate) fn prepare_resumed_checkpoint(
             .unwrap_or_else(|| checkpoint.workspace()),
         config,
         tools,
+        Arc::clone(context_source.session_context()),
     );
     if refresh || checkpoint.request_prefix.is_empty() {
-        let tool_specs = model_tools(&runtime, config, config.model, session_id);
+        let tool_specs = model_tools(
+            &runtime,
+            config,
+            config.model,
+            session_id,
+            &context_source.session_context().settings,
+        );
         checkpoint.request_prefix = request_profile(
             session_id,
             checkpoint.prompt_cache_key(),
@@ -1049,8 +1063,15 @@ pub(crate) fn prepare_history_checkpoint(
         context_source.working_directory().unwrap_or(&workspace),
         config,
         tools,
+        Arc::clone(context_source.session_context()),
     );
-    let tool_specs = model_tools(&runtime, config, config.model, session_id);
+    let tool_specs = model_tools(
+        &runtime,
+        config,
+        config.model,
+        session_id,
+        &context_source.session_context().settings,
+    );
     let request_prefix = request_profile(
         session_id,
         prompt_cache_key.as_ref(),
@@ -1076,7 +1097,9 @@ pub(crate) fn prepare_history_checkpoint(
         None,
         context_step,
     )?;
-    checkpoint.restore_prefix_settings(live_prefix_settings());
+    checkpoint.restore_prefix_settings(live_prefix_settings(
+        &context_source.session_context().settings,
+    ));
     checkpoint.restore_reasoning(reasoning);
     let checkpoint = code_only_checkpoint(checkpoint, &runtime);
     Ok(PreparedCheckpoint {

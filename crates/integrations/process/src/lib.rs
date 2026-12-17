@@ -1,6 +1,8 @@
 #![cfg(not(target_family = "wasm"))]
 
-pub use nanocode_home::{CommandPolicy, PolicyCommand, SessionEnvironment, SessionScope};
+pub use nanocode_home::{
+    CommandPolicy, PolicyCommand, SessionContext, SessionEnvironment, SessionShell,
+};
 
 #[cfg(unix)]
 mod bounded;
@@ -22,11 +24,10 @@ mod embedded;
 mod output;
 mod spill;
 pub use spill::SpillOutput;
-pub mod pre_tool_hook;
+pub mod command_policy;
 mod process;
 #[cfg(unix)]
 pub use embedded::{Contained, Embedded, Running, Sink, embed};
-pub use pre_tool_hook::{ActiveCommandPolicy, active_command_policy, set_allow_all_commands};
 #[cfg(unix)]
 mod login;
 #[cfg(unix)]
@@ -59,87 +60,50 @@ pub use nanocode_process_contracts::{
     MAX_POLL_YIELD_MS, MIN_POLL_YIELD_MS,
 };
 
-static COMMAND_ENVIRONMENT: std::sync::LazyLock<Atom<Vec<(OsString, OsString)>>> =
-    std::sync::LazyLock::new(|| Atom::new(Vec::new()));
-
-pub fn set_command_environment(environment: Vec<(OsString, OsString)>) {
-    COMMAND_ENVIRONMENT.set(environment);
-}
-
-static CHILD_ENVIRONMENT: std::sync::OnceLock<Vec<(OsString, OsString)>> =
-    std::sync::OnceLock::new();
-
-pub fn restrict_child_environment() {
-    CHILD_ENVIRONMENT.get_or_init(|| process::sanitized_environment(&[], &[]).0);
-}
-
 #[must_use]
-pub fn child_environment() -> Option<&'static [(OsString, OsString)]> {
-    CHILD_ENVIRONMENT.get().map(Vec::as_slice)
+pub fn managed_environment(context: &SessionContext) -> Vec<(OsString, OsString)> {
+    process::sanitized_environment(context, &[], &[]).0
 }
 
-#[must_use]
-pub fn managed_environment() -> Option<Vec<(OsString, OsString)>> {
-    SessionScope::current().map(|_| process::sanitized_environment(&[], &[]).0)
-}
-
-static REDACTED_ENVIRONMENT: std::sync::LazyLock<Atom<Vec<(OsString, OsString)>>> =
-    std::sync::LazyLock::new(|| Atom::new(Vec::new()));
-
-pub fn set_redacted_environment(environment: Vec<(OsString, OsString)>) {
-    REDACTED_ENVIRONMENT.set(environment);
-}
-
-static OUTPUT_SECRETS: std::sync::LazyLock<Atom<Vec<Arc<str>>>> =
-    std::sync::LazyLock::new(Atom::default);
-
-pub fn register_output_secret(value: &str) {
-    OUTPUT_SECRETS.update(|secrets| {
-        if !value.is_empty() && !secrets.iter().any(|known| known.as_ref() == value) {
-            secrets.push(value.into());
-        }
-    });
-}
-
-fn redact_output_secrets(redactor: &mut nanocode_process_contracts::Redactor) {
-    for value in OUTPUT_SECRETS.get().iter() {
+fn redact_output_secrets(
+    context: &SessionContext,
+    redactor: &mut nanocode_process_contracts::Redactor,
+) {
+    for value in context.output_secrets().iter() {
         redactor.add_explicit(value, nanocode_process_contracts::REDACTED);
     }
 }
 
-pub(crate) fn redacted_environment() -> Arc<Vec<(OsString, OsString)>> {
-    SessionScope::current().map_or_else(
-        || REDACTED_ENVIRONMENT.get(),
-        |scope| Arc::new(scope.pass_env.clone()),
-    )
-}
-
 #[must_use]
-pub fn output_redactor(extra: &[(OsString, OsString)]) -> nanocode_process_contracts::Redactor {
+pub fn output_redactor(
+    context: &SessionContext,
+    extra: &[(OsString, OsString)],
+) -> nanocode_process_contracts::Redactor {
     let mut redactor = nanocode_process_contracts::Redactor::raw(
         nanocode_process_contracts::MIN_REDACTED_SECRET_BYTES,
     );
-    for (_, value) in ambient_sensitive_environment() {
+    for (_, value) in ambient_sensitive_environment(context) {
         if let Some(value) = value.to_str() {
             redactor.add(value, nanocode_process_contracts::REDACTED);
         }
     }
-    for (name, value) in command_environment().iter().chain(extra) {
+    for (name, value) in context.pass_env.iter().chain(extra) {
         if process::is_sensitive_name(name)
             && let Some(value) = value.to_str()
         {
             redactor.add(value, nanocode_process_contracts::REDACTED);
         }
     }
-    redact_pass_env(&mut redactor);
+    redact_pass_env(context, &mut redactor);
     redactor
 }
 
-fn redact_pass_env(redactor: &mut nanocode_process_contracts::Redactor) {
-    if SessionScope::current().is_none() {
-        redact_output_secrets(redactor);
-    }
-    for (_, value) in redacted_environment().iter() {
+pub(crate) fn redact_pass_env(
+    context: &SessionContext,
+    redactor: &mut nanocode_process_contracts::Redactor,
+) {
+    redact_output_secrets(context, redactor);
+    for (_, value) in &context.pass_env {
         redactor.add_explicit(
             &value.to_string_lossy(),
             nanocode_process_contracts::REDACTED,
@@ -148,8 +112,8 @@ fn redact_pass_env(redactor: &mut nanocode_process_contracts::Redactor) {
 }
 
 #[must_use]
-pub fn redact_output(mut text: String) -> String {
-    output_redactor(&[]).text(&mut text);
+pub fn redact_output(context: &SessionContext, mut text: String) -> String {
+    output_redactor(context, &[]).text(&mut text);
     text
 }
 
@@ -199,14 +163,12 @@ pub fn prepare_commands(prepare: impl FnOnce() + Send + 'static) {
     drop(PREPARE.set(Prepare::new(Box::new(prepare))));
 }
 
-pub(crate) fn command_environment() -> Arc<Vec<(OsString, OsString)>> {
-    if let Some(scope) = SessionScope::current() {
-        return Arc::new(scope.pass_env.clone());
-    }
-    if let Some(prepare) = PREPARE.get() {
+pub(crate) fn force_prepare(context: &SessionContext) {
+    if matches!(context.shell, SessionShell::Bundled(_))
+        && let Some(prepare) = PREPARE.get()
+    {
         Prepare::force(prepare);
     }
-    COMMAND_ENVIRONMENT.get()
 }
 
 pub(crate) fn redact(bytes: &[u8], redactor: &nanocode_process_contracts::Redactor) -> Vec<u8> {
@@ -239,15 +201,20 @@ pub use nanocode_process_contracts::{
     OutputUnit, ProcessExecutors, RunningProcess, ShellExecutor, WriteStdin,
 };
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct NativeProcessExecutors {
+    context: Arc<SessionContext>,
     environment: Arc<Vec<(OsString, OsString)>>,
 }
 
 impl NativeProcessExecutors {
     #[must_use]
-    pub fn with_environment(environment: Vec<(OsString, OsString)>) -> Self {
+    pub fn with_environment(
+        context: Arc<SessionContext>,
+        environment: Vec<(OsString, OsString)>,
+    ) -> Self {
         Self {
+            context,
             environment: Arc::new(environment),
         }
     }
@@ -261,11 +228,15 @@ impl ProcessExecutors for NativeProcessExecutors {
             .cloned()
             .chain(environment)
             .collect();
-        Arc::new(ShellSessions::with_environment(Arc::new(environment)))
+        Arc::new(ShellSessions::with_environment(
+            Arc::clone(&self.context),
+            Arc::new(environment),
+        ))
     }
 
     fn foreground(&self) -> Arc<dyn ForegroundExecutor> {
         Arc::new(EnvironmentForeground {
+            context: Arc::clone(&self.context),
             environment: Arc::clone(&self.environment),
             descendants: Atom::default(),
         })
@@ -273,6 +244,7 @@ impl ProcessExecutors for NativeProcessExecutors {
 }
 
 struct EnvironmentForeground {
+    context: Arc<SessionContext>,
     environment: Arc<Vec<(OsString, OsString)>>,
     descendants: Atom<Vec<Arc<process::Workload>>>,
 }
@@ -283,6 +255,7 @@ impl ForegroundExecutor for EnvironmentForeground {
         request: ForegroundCommand<'a>,
     ) -> nanocode_process_contracts::ProcessFuture<'a, Result<ForegroundOutput, String>> {
         foreground::run_bash_with_environment(
+            &self.context,
             request.workspace,
             request.command,
             None,
@@ -302,6 +275,7 @@ impl ForegroundExecutor for EnvironmentForeground {
         hook_command: &'a str,
     ) -> nanocode_process_contracts::ProcessFuture<'a, Result<ForegroundOutput, String>> {
         foreground::run_bash_with_environment(
+            &self.context,
             request.workspace,
             request.command,
             Some(hook_command),
@@ -417,6 +391,7 @@ pub fn file_secrets(file: PathBuf) -> SecretEnvironment {
 }
 
 pub struct ShellSessions {
+    context: Arc<SessionContext>,
     terminations: AtomicU64,
     uses: AtomicU64,
     sessions: Arc<Sessions>,
@@ -441,8 +416,12 @@ impl Drop for CallEnds<'_> {
 }
 
 impl ShellSessions {
-    pub fn with_environment(environment: Arc<Vec<(OsString, OsString)>>) -> Self {
+    pub fn with_environment(
+        context: Arc<SessionContext>,
+        environment: Arc<Vec<(OsString, OsString)>>,
+    ) -> Self {
         Self {
+            context,
             terminations: AtomicU64::new(0),
             uses: AtomicU64::new(0),
             sessions: Arc::new(Sessions::new()),
@@ -472,12 +451,13 @@ impl ShellSessions {
     }
 
     pub fn with_secrets(
+        context: Arc<SessionContext>,
         environment: Arc<Vec<(OsString, OsString)>>,
         secrets: SecretEnvironment,
     ) -> Self {
         Self {
             secrets: Some(secrets),
-            ..Self::with_environment(environment)
+            ..Self::with_environment(context, environment)
         }
     }
 
@@ -541,14 +521,16 @@ impl ShellSessions {
             let started_at = Instant::now();
             let session_id = self.next_session_id.fetch_add(1, Ordering::Relaxed);
             let workdir = resolve_workdir(workspace, command.workdir.as_deref());
-            if let Err(reason) = pre_tool_hook::check(&command.script, &workdir).await {
+            if let Err(reason) =
+                command_policy::check(&self.context, &command.script, &workdir).await
+            {
                 return ExecCommandResult::failed(started_at.elapsed(), reason);
             }
-            let Some(shell) = selection::chosen() else {
+            let Some(shell) = self.context.chosen_shell() else {
                 return ExecCommandResult::failed(
                     started_at.elapsed(),
                     format!(
-                        "exec_command failed for `{}`: this host has not made psh its shell",
+                        "exec_command failed for `{}`: session has no absolute SHELL configured",
                         command.script
                     ),
                 );
@@ -576,7 +558,7 @@ impl ShellSessions {
                 .chain(self.environment.iter().cloned())
                 .collect();
             let (mut environment, secrets) =
-                process::sanitized_environment(&overrides, &host_secrets);
+                process::sanitized_environment(&self.context, &overrides, &host_secrets);
             let login = command.login.unwrap_or(true);
             let yield_time = duration_ms(
                 command.yield_time_ms,
@@ -585,13 +567,15 @@ impl ShellSessions {
                 MAX_EXEC_YIELD_MS,
             );
             #[cfg(unix)]
-            if login && let Some(login_shell) = self.login_shell.get_or_init(selection::login_shell)
+            if login
+                && let Some(login_shell) =
+                    self.login_shell.get_or_init(|| self.context.login_shell())
             {
                 let login_timeout = Duration::from_secs(10).max(yield_time);
                 let login_secrets: Vec<_> = host_secrets
                     .iter()
                     .cloned()
-                    .chain(redacted_environment().iter().cloned())
+                    .chain(self.context.pass_env.iter().cloned())
                     .collect();
                 let reported = timeout(
                     login_timeout,
@@ -615,7 +599,7 @@ impl ShellSessions {
             let requested = command
                 .shell
                 .as_deref()
-                .and_then(|requested| selection::requested(requested, search.as_deref()));
+                .and_then(|requested| self.context.requested_shell(requested, search.as_deref()));
             let stands_in = requested.is_none();
             if stands_in {
                 let bash = OsString::from(selection::default_shell_path());
@@ -624,11 +608,15 @@ impl ShellSessions {
                 }
                 environment.push((OsString::from("PSH_NAME"), bash));
             }
+            force_prepare(&self.context);
             let shell = requested.unwrap_or(shell);
             let terminations = self.terminations.load(Ordering::SeqCst);
             let script = command.script.clone();
             #[cfg(unix)]
-            let warm = match command.tty || !stands_in || SessionScope::current().is_some() {
+            let warm = match command.tty
+                || !stands_in
+                || !matches!(self.context.shell, SessionShell::Bundled(_))
+            {
                 true => None,
                 false => match embedded::spawn(
                     &script,
@@ -658,8 +646,9 @@ impl ShellSessions {
                 Ok(spawned) => spawned,
                 Err(error) => return create_process_failed(started_at, &error),
             };
-            let env_limit = nanocode_home::bash_timeout_ms().map(Duration::from_millis);
+            let env_limit = self.context.bash_timeout_ms().map(Duration::from_millis);
             let launch = Launch {
+                context: Arc::clone(&self.context),
                 timeout: limit.into_iter().chain(env_limit).min(),
                 command: command.script.clone(),
                 task_log: command.task.is_some(),
@@ -921,6 +910,7 @@ impl ShellSessions {
 
 struct Launch {
     task_log: bool,
+    context: Arc<SessionContext>,
     preview: Option<spill::Preview>,
     timeout: Option<Duration>,
     command: String,
@@ -992,6 +982,7 @@ fn prune(sessions: &[&Arc<Session>]) -> Option<i64> {
 }
 
 struct SessionState {
+    context: Arc<SessionContext>,
     id: i64,
     timeout_error: Option<String>,
     tty: bool,
@@ -1014,6 +1005,7 @@ impl Session {
         output_limit: usize,
         output_token_budget: Option<usize>,
     ) -> std::io::Result<Arc<Self>> {
+        let context = Arc::clone(&launch.context);
         let workload = Arc::new(process::Workload::new(&spawned.child, launch.timeout));
         let tty = matches!(spawned.stdin.as_ref(), Some(process::ProcessStdin::Pty(_)));
         let output_bound = match secrets.forms().next() {
@@ -1023,7 +1015,7 @@ impl Session {
                 None => output_limit,
             },
         };
-        let preview = match nanocode_home::session_settings().tool_output_max_chars {
+        let preview = match context.settings.tool_output_max_chars {
             Some(limit) => Some(spill::Preview::head(limit)),
             None => launch.preview.take(),
         };
@@ -1083,8 +1075,11 @@ impl Session {
         let process_group = spawned.process_group;
         exited.notify(exits);
         let owner = Actor::spawn(SessionState {
+            context,
             id,
-            timeout_error: launch.timeout.and_then(nanocode_home::bash_timeout_error),
+            timeout_error: launch
+                .timeout
+                .and_then(|timeout| launch.context.bash_timeout_error(timeout)),
             tty,
             child: spawned.child,
             stdin: spawned.stdin,
@@ -1258,7 +1253,7 @@ impl SessionState {
         };
         let limit = output::effective_token_limit(max_output_tokens).min(self.output_bound);
         let original_token_count = captured.total_bytes.saturating_add(3) / 4;
-        redact_output_secrets(&mut self.secrets);
+        redact_output_secrets(&self.context, &mut self.secrets);
         let output = captured.limit(&self.secrets, limit, output_unit, original_token_count);
         Ok((output, Some(original_token_count)))
     }
@@ -1861,21 +1856,13 @@ impl ShellExecutor for ShellSessions {
     }
 }
 
-pub struct NativeForeground;
+pub struct NativeForeground(pub Arc<SessionContext>);
 impl ForegroundExecutor for NativeForeground {
     fn execute<'a>(
         &'a self,
         request: ForegroundCommand<'a>,
     ) -> nanocode_process_contracts::ProcessFuture<'a, Result<ForegroundOutput, String>> {
-        run_bash(
-            request.workspace,
-            request.command,
-            request.timeout,
-            request.max_stdout,
-            request.max_stderr,
-            request.session,
-            request.output,
-        )
+        run_bash(&self.0, request)
     }
 
     fn execute_hooked<'a>(
@@ -1884,6 +1871,7 @@ impl ForegroundExecutor for NativeForeground {
         hook_command: &'a str,
     ) -> nanocode_process_contracts::ProcessFuture<'a, Result<ForegroundOutput, String>> {
         foreground::run_bash_with_environment(
+            &self.0,
             request.workspace,
             request.command,
             Some(hook_command),
@@ -1964,29 +1952,23 @@ mod wait_floor_tests {
     }
 
     #[cfg(unix)]
-    fn allow_scope() -> Arc<SessionScope> {
-        let mut environment: Vec<_> = std::env::vars_os().collect();
-        if !environment.iter().any(|(key, _)| key == "SHELL") {
-            environment.push((
-                OsString::from("SHELL"),
-                OsString::from(selection::default_shell_path()),
-            ));
-        }
-        Arc::new(SessionScope {
-            settings: Arc::default(),
-            nanocode_home: std::env::temp_dir(),
-            environment,
-            pass_env: Vec::new(),
-            pyrepl_bin: None,
-            pre_tool_hook: Some(Arc::new(|_, _| Ok(()))),
-        })
+    fn allow_context() -> Arc<SessionContext> {
+        Arc::new(SessionContext::from_process_env(
+            std::env::temp_dir(),
+            nanocode_home::SessionSettings::default(),
+            SessionShell::System(selection::default_shell_path().into()),
+            Some(Arc::new(|_, _| Ok(()))),
+        ))
     }
 
     #[cfg(unix)]
     #[test]
     fn non_tty_exec_waits_past_micro_yield_for_short_command() {
-        run_async(allow_scope().run(async {
-            let sessions = ShellSessions::with_environment(Arc::new(std::env::vars_os().collect()));
+        run_async(async {
+            let sessions = ShellSessions::with_environment(
+                allow_context(),
+                Arc::new(std::env::vars_os().collect()),
+            );
             let result = sessions
                 .execute(
                     ExecCommand::new(
@@ -2005,14 +1987,17 @@ mod wait_floor_tests {
             assert_eq!(result.exit_code, Some(0));
             assert_eq!(result.session_id, None);
             assert!(result.output.contains("done"), "output={:?}", result.output);
-        }));
+        });
     }
 
     #[cfg(unix)]
     #[test]
     fn tty_and_explicit_min_wait_and_zero_yield_still_yield_promptly() {
-        run_async(allow_scope().run(async {
-            let sessions = ShellSessions::with_environment(Arc::new(std::env::vars_os().collect()));
+        run_async(async {
+            let sessions = ShellSessions::with_environment(
+                allow_context(),
+                Arc::new(std::env::vars_os().collect()),
+            );
 
             let tty_start = Instant::now();
             let tty_res = sessions
@@ -2085,6 +2070,6 @@ mod wait_floor_tests {
             );
 
             sessions.terminate_all().await;
-        }));
+        });
     }
 }

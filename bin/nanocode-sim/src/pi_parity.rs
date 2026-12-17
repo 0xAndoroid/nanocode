@@ -886,8 +886,13 @@ fn run_checks_inner(
         "data: {\"type\":\"response.completed\",\"response\":{\"model\":\"gpt-6.2-astra\",\"status\":\"completed\",\"usage\":{\"input_tokens\":120,\"input_tokens_details\":{\"cached_tokens\":80},\"output_tokens\":8,\"output_tokens_details\":{\"reasoning_tokens\":3}}}}\n\n",
     ).to_owned();
     let sender = Arc::new(ScriptedOpenAiSender::new(vec![sse_turn_1, sse_turn_2]));
-    let tools =
-        host_tools(PathBuf::from("/workspace"), files.clone(), shell).map_err(|e| e.to_string())?;
+    let tools = host_tools(
+        PathBuf::from("/workspace"),
+        files.clone(),
+        shell,
+        crate::context(),
+    )
+    .map_err(|e| e.to_string())?;
     let harness = PiHarness::new()
         .openai(openai_endpoint)
         .sender(sender.clone())
@@ -903,7 +908,7 @@ fn run_checks_inner(
             use nanocode::pi::PiBuilder;
             let kv = SimSql::open(seed, clock);
             let store = nanocode::session_store(kv.store()).map_err(|e| e.to_string())?;
-            let runtime = nanocode::Nanocode::builder()
+            let runtime = nanocode::Nanocode::builder(crate::context())
                 .runner_management(false)
                 .durability(store)
                 .pi(harness)
@@ -935,6 +940,7 @@ fn run_checks_inner(
             )?;
             step.store(4, std::sync::atomic::Ordering::Relaxed);
             let read_back = nanocode_backend_pi_tools::read::run(
+                &crate::context(),
                 files.as_ref(),
                 Path::new("/workspace"),
                 &json!({ "path": "hello.txt" }),
@@ -1150,7 +1156,7 @@ fn run_checks_inner(
                 use nanocode::pi::PiBuilder;
                 let kv = SimSql::open(seed.wrapping_add(17), clock);
                 let store = nanocode::session_store(kv.store()).map_err(|e| e.to_string())?;
-                let runtime = nanocode::Nanocode::builder()
+                let runtime = nanocode::Nanocode::builder(crate::context())
                     .runner_management(false)
                     .durability(store)
                     .pi(anth_harness)
@@ -1387,7 +1393,7 @@ fn run_checks_inner(
                 use nanocode::pi::PiBuilder;
                 let kv = SimSql::open(seed.wrapping_add(31), clock);
                 let store = nanocode::session_store(kv.store()).map_err(|e| e.to_string())?;
-                let runtime = nanocode::Nanocode::builder()
+                let runtime = nanocode::Nanocode::builder(crate::context())
                     .runner_management(false)
                     .durability(store)
                     .pi(g_harness)
@@ -1787,6 +1793,7 @@ fn check_stream_recovery(
         PathBuf::from("/workspace"),
         files.clone(),
         Arc::new(MockShell),
+        crate::context(),
     )
     .map_err(|error| error.to_string())?;
     let harness = PiHarness::new().workspace("/workspace").tools(tools);
@@ -1812,7 +1819,7 @@ fn check_stream_recovery(
     };
     let store = nanocode::session_store(SimSql::open(seed, clock).store())
         .map_err(|error| error.to_string())?;
-    let runtime = nanocode::Nanocode::builder()
+    let runtime = nanocode::Nanocode::builder(crate::context())
         .runner_management(false)
         .durability(store)
         .pi(harness)
@@ -2017,6 +2024,7 @@ fn check_pi_terminal_usage(
                 PathBuf::from("/workspace"),
                 Arc::new(MemFiles::new()),
                 Arc::new(MockShell),
+                crate::context(),
             )
             .map_err(|e| e.to_string())?;
             let harness = PiHarness::new()
@@ -2031,7 +2039,7 @@ fn check_pi_terminal_usage(
                 .tools(tools);
             let kv = SimSql::open(seed, clock);
             let store = nanocode::session_store(kv.store()).map_err(|e| e.to_string())?;
-            let runtime = nanocode::Nanocode::builder()
+            let runtime = nanocode::Nanocode::builder(crate::context())
                 .runner_management(false)
                 .durability(store)
                 .pi(harness)
@@ -2180,7 +2188,7 @@ async fn check_fork_cut(
     use nanocode::pi::PiBuilder;
     use nanocode_gates::{GatesError, sim};
 
-    let runtime = nanocode::Nanocode::builder()
+    let runtime = nanocode::Nanocode::builder(crate::context())
         .runner_management(false)
         .gates(Arc::clone(facts))
         .pi(harness)
@@ -2343,6 +2351,7 @@ fn carry_cases() -> [(&'static str, Vec<String>, bool); 4] {
 fn carry_runtime(
     facts: &Arc<nanocode_gates::GateFacts>,
     sender: Arc<dyn Sender>,
+    context: Arc<nanocode_home::SessionContext>,
 ) -> Result<nanocode::Nanocode, String> {
     use nanocode::pi::PiBuilder;
 
@@ -2350,6 +2359,7 @@ fn carry_runtime(
         PathBuf::from("/workspace"),
         Arc::new(MemFiles::new()),
         Arc::new(MockShell),
+        Arc::clone(&context),
     )
     .map_err(|e| e.to_string())?;
     let harness = PiHarness::new()
@@ -2361,7 +2371,7 @@ fn carry_runtime(
         .anthropic_sender(sender)
         .workspace("/workspace")
         .tools(tools);
-    nanocode::Nanocode::builder()
+    nanocode::Nanocode::builder(context)
         .runner_management(false)
         .gates(Arc::clone(facts))
         .pi(harness)
@@ -2394,7 +2404,11 @@ async fn check_proof(
 
 async fn carried_turns(facts: &Arc<nanocode_gates::GateFacts>) -> Result<(), String> {
     for (id, replies, complete) in carry_cases() {
-        let runtime = carry_runtime(facts, Arc::new(ScriptedOpenAiSender::new(replies)))?;
+        let runtime = carry_runtime(
+            facts,
+            Arc::new(ScriptedOpenAiSender::new(replies)),
+            crate::context(),
+        )?;
         let spawn = || runtime.spawn().session_id(id).build();
         let (agent, _events) = spawn().await.map_err(|e| e.to_string())?;
         for turn in ["first", "second"] {
@@ -2551,8 +2565,16 @@ impl PiClosed {
         }))
     }
 
-    async fn open(&self, id: &str) -> Result<(nanocode::Nanocode, nanocode::Agent), String> {
-        let runtime = carry_runtime(&self.facts(), Arc::clone(&self.sender) as Arc<dyn Sender>)?;
+    async fn open(
+        &self,
+        id: &str,
+        context: Arc<nanocode_home::SessionContext>,
+    ) -> Result<(nanocode::Nanocode, nanocode::Agent), String> {
+        let runtime = carry_runtime(
+            &self.facts(),
+            Arc::clone(&self.sender) as Arc<dyn Sender>,
+            context,
+        )?;
         let (agent, _events) = runtime
             .spawn()
             .session_id(id)
@@ -2574,7 +2596,16 @@ impl PiClosed {
         id: &str,
         turns: &[(&str, Vec<Option<String>>, bool)],
     ) -> Result<(), String> {
-        let (runtime, agent) = self.open(id).await?;
+        self.turns_in(id, turns, crate::context()).await
+    }
+
+    async fn turns_in(
+        &self,
+        id: &str,
+        turns: &[(&str, Vec<Option<String>>, bool)],
+        context: Arc<nanocode_home::SessionContext>,
+    ) -> Result<(), String> {
+        let (runtime, agent) = self.open(id, context).await?;
         let ran = self.run(&agent, turns).await;
         Self::close(runtime, agent).await.and(ran)
     }
@@ -2637,7 +2668,7 @@ impl PiClosed {
     }
 
     async fn fork(&self, id: &str) -> Result<String, String> {
-        let (runtime, agent) = self.open(id).await?;
+        let (runtime, agent) = self.open(id, crate::context()).await?;
         let forked = async {
             let (child, _events) = agent.fork(nanocode::ForkRequest::compactable()).await?;
             let forked = child.session_id().to_owned();
@@ -2660,7 +2691,7 @@ impl PiClosed {
         self.sender
             .replies
             .update(|queued| queued.extend(summaries.take().into_iter().flatten()));
-        let (runtime, agent) = self.open(id).await?;
+        let (runtime, agent) = self.open(id, crate::context()).await?;
         let compacted = async {
             if let Some(focus) = focus {
                 agent.append_developer_message(focus).await?;
@@ -2749,24 +2780,23 @@ async fn check_born<F: nanocode_gates::Continuation>(
 }
 
 async fn caller_owned_empty_answer() -> Result<(), String> {
-    let scope = Arc::new(nanocode_home::SessionScope {
-        settings: Arc::new(nanocode_home::SessionSettings {
+    let context = Arc::new(nanocode_home::SessionContext::new(
+        PathBuf::from("/sim-home"),
+        nanocode_home::SessionSettings {
             persistence_nudge: Some(false),
             ..Default::default()
-        }),
-        nanocode_home: PathBuf::from("/sim-home"),
-        environment: Vec::new(),
-        pass_env: Vec::new(),
-        pyrepl_bin: None,
-        pre_tool_hook: None,
-    });
+        },
+        Vec::new(),
+        nanocode_home::SessionShell::Disabled,
+        None,
+    ));
     let claude = ClaudeCarry::new().await?;
     let source = "claude-empty";
     claude.turn(source, "claude-first", "done").await?;
     let cut = claude.cut(source).await?;
     let forked = claude.fork(source).await?;
-    scope
-        .run(claude.turn(source, "claude-empty-stop", ""))
+    claude
+        .turn_in(source, "claude-empty-stop", "", Arc::clone(&context))
         .await?;
     claude.cut(source).await?;
     if claude.carry(source, cut, &forked).await? != 1 {
@@ -2785,9 +2815,12 @@ async fn caller_owned_empty_answer() -> Result<(), String> {
         "tool_use",
     );
     let empty = anthropic_reply(&[reply_text("")], "end_turn");
-    scope
-        .run(sim.turns(id, &[("read", vec![Some(tool), Some(empty)], true)]))
-        .await?;
+    sim.turns_in(
+        id,
+        &[("read", vec![Some(tool), Some(empty)], true)],
+        context,
+    )
+    .await?;
     sim.recut(id).await?;
     if sim.carry(id, cut, &forked).await? != 1 {
         return Err("expected one carried Pi turn after an empty answer".to_owned());
@@ -3151,7 +3184,11 @@ impl ClaudeCarry {
         }))
     }
 
-    async fn open(&self, id: &str) -> Result<(nanocode::Nanocode, nanocode::Agent), String> {
+    async fn open(
+        &self,
+        id: &str,
+        context: Arc<nanocode_home::SessionContext>,
+    ) -> Result<(nanocode::Nanocode, nanocode::Agent), String> {
         let client = nanocode::ClaudeClient::messages_api(
             "http://model.sim/v1",
             "sk-sim",
@@ -3160,7 +3197,7 @@ impl ClaudeCarry {
         )
         .map_err(|e| format!("claude client: {e}"))?
         .with_transport(ClaudeTransport(Arc::clone(&self.script)));
-        let runtime = nanocode::Nanocode::builder()
+        let runtime = nanocode::Nanocode::builder(context)
             .runner_management(false)
             .tools(
                 nanocode::Tools::builder()
@@ -3190,8 +3227,18 @@ impl ClaudeCarry {
     }
 
     async fn turn(&self, id: &str, prompt: &str, answer: &str) -> Result<(), String> {
+        self.turn_in(id, prompt, answer, crate::context()).await
+    }
+
+    async fn turn_in(
+        &self,
+        id: &str,
+        prompt: &str,
+        answer: &str,
+        context: Arc<nanocode_home::SessionContext>,
+    ) -> Result<(), String> {
         self.script.expect(prompt, answer);
-        let (runtime, agent) = self.open(id).await?;
+        let (runtime, agent) = self.open(id, context).await?;
         let answered = async {
             agent
                 .prompt(nanocode::PromptRequest::new(prompt).request_id(prompt))
@@ -3208,7 +3255,7 @@ impl ClaudeCarry {
 
     async fn compact(&self, id: &str, focus: Option<&str>, summary: &str) -> Result<(), String> {
         self.script.expect(ClaudeScript::SUMMARY_REQUEST, summary);
-        let (runtime, agent) = self.open(id).await?;
+        let (runtime, agent) = self.open(id, crate::context()).await?;
         let compacted = async {
             if let Some(focus) = focus {
                 agent.append_developer_message(focus).await?;
@@ -3223,7 +3270,7 @@ impl ClaudeCarry {
     }
 
     async fn fork(&self, id: &str) -> Result<String, String> {
-        let (runtime, agent) = self.open(id).await?;
+        let (runtime, agent) = self.open(id, crate::context()).await?;
         let forked = async {
             let (child, _events) = agent.fork(nanocode::ForkRequest::compactable()).await?;
             let forked = child.session_id().to_owned();
@@ -3317,7 +3364,7 @@ impl ClaudeCarry {
                 Planned::Refuse
             },
         );
-        let (runtime, agent) = self.open(id).await?;
+        let (runtime, agent) = self.open(id, crate::context()).await?;
         let closed = async {
             let turn = agent
                 .prompt(nanocode::PromptRequest::new(prompt).request_id(prompt))
@@ -3651,14 +3698,14 @@ fn check_pi_cancel_on_admission(
                 .map_err(|e| e.to_string())?;
             let files = Arc::new(MemFiles::new());
             let sender = Arc::new(ScriptedOpenAiSender::new(vec![sse_done.clone()]));
-            let tools = host_tools(PathBuf::from("/workspace"), files, Arc::new(MockShell))
+            let tools = host_tools(PathBuf::from("/workspace"), files, Arc::new(MockShell), crate::context())
                 .map_err(|e| e.to_string())?;
             let harness = PiHarness::new()
                 .openai(openai_endpoint.clone())
                 .sender(sender.clone())
                 .workspace("/workspace")
                 .tools(tools);
-            let runtime = nanocode::Nanocode::builder()
+            let runtime = nanocode::Nanocode::builder(crate::context())
                 .runner_management(false)
                 .durability(store)
                 .pi(harness.clone())
@@ -3797,7 +3844,7 @@ fn check_pi_cancel_on_admission(
             let tools2 = host_tools(
                 PathBuf::from("/workspace"),
                 Arc::new(MemFiles::new()),
-                Arc::new(MockShell),
+                Arc::new(MockShell), crate::context(),
             )
             .map_err(|e| e.to_string())?;
             let harness2 = PiHarness::new()
@@ -3805,7 +3852,7 @@ fn check_pi_cancel_on_admission(
                 .sender(sender2.clone())
                 .workspace("/workspace")
                 .tools(tools2);
-            let runtime2 = nanocode::Nanocode::builder()
+            let runtime2 = nanocode::Nanocode::builder(crate::context())
                 .runner_management(false)
                 .durability(store2)
                 .pi(harness2)
@@ -3877,7 +3924,7 @@ fn check_pi_cancel_on_admission(
             let tools3 = host_tools(
                 PathBuf::from("/workspace"),
                 Arc::new(MemFiles::new()),
-                Arc::new(MockShell),
+                Arc::new(MockShell), crate::context(),
             )
             .map_err(|e| e.to_string())?;
             let harness3 = PiHarness::new()
@@ -3887,7 +3934,7 @@ fn check_pi_cancel_on_admission(
                 .tools(tools3);
             let kv3 = SimSql::open(seed, clock);
             let store3 = nanocode::session_store(kv3.store()).map_err(|e| e.to_string())?;
-            let runtime3 = nanocode::Nanocode::builder()
+            let runtime3 = nanocode::Nanocode::builder(crate::context())
                 .runner_management(false)
                 .durability(store3)
                 .pi(harness3)
@@ -3974,7 +4021,7 @@ fn check_pi_cancel_on_admission(
             let tools4 = host_tools(
                 PathBuf::from("/workspace"),
                 Arc::new(MemFiles::new()),
-                Arc::new(MockShell),
+                Arc::new(MockShell), crate::context(),
             )
             .map_err(|e| e.to_string())?;
             let store4 = nanocode::session_store(GateStateStore::new(Arc::clone(&facts)))
@@ -3984,7 +4031,7 @@ fn check_pi_cancel_on_admission(
                 .sender(sd_sender)
                 .workspace("/workspace")
                 .tools(tools4);
-            let runtime4 = nanocode::Nanocode::builder()
+            let runtime4 = nanocode::Nanocode::builder(crate::context())
                 .runner_management(false)
                 .durability(store4)
                 .pi(harness4)
@@ -4035,7 +4082,7 @@ fn check_pi_cancel_on_admission(
             let tools5 = host_tools(
                 PathBuf::from("/workspace"),
                 Arc::new(MemFiles::new()),
-                Arc::new(MockShell),
+                Arc::new(MockShell), crate::context(),
             )
             .map_err(|e| e.to_string())?;
             let store5 = nanocode::session_store(GateStateStore::new(Arc::clone(&facts)))
@@ -4045,7 +4092,7 @@ fn check_pi_cancel_on_admission(
                 .sender(mc_sender)
                 .workspace("/workspace")
                 .tools(tools5);
-            let runtime5 = nanocode::Nanocode::builder()
+            let runtime5 = nanocode::Nanocode::builder(crate::context())
                 .runner_management(false)
                 .durability(store5)
                 .pi(harness5)

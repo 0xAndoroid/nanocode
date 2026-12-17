@@ -113,6 +113,7 @@ fn hosted(seed: u64, clock: &Clock, (wrapped, routed): (bool, bool)) -> Result<(
                 std::env::temp_dir(),
                 builtin.clone(),
                 &tools,
+                crate::context(),
             );
             let exec = runtime.execute_code_owned(source, context);
             let mut exec = std::pin::pin!(exec);

@@ -30,6 +30,7 @@ fn media_type(bytes: &[u8]) -> Option<&'static str> {
 }
 
 pub(crate) async fn read_file(
+    context: &nanocode_process_contracts::SessionContext,
     files: &dyn FileHost,
     path: &str,
     start: Option<i64>,
@@ -67,11 +68,17 @@ pub(crate) async fn read_file(
         return Ok(Execution::Media { mime, bytes });
     }
     Ok(Execution::Text(Outcome::Output(render_text(
-        &bytes, start, end, offset,
+        context, &bytes, start, end, offset,
     ))))
 }
 
-fn render_text(bytes: &[u8], start: Option<i64>, end: Option<i64>, offset: Option<i64>) -> String {
+fn render_text(
+    context: &nanocode_process_contracts::SessionContext,
+    bytes: &[u8],
+    start: Option<i64>,
+    end: Option<i64>,
+    offset: Option<i64>,
+) -> String {
     if bytes.is_empty() {
         return "File is empty".to_owned();
     }
@@ -86,7 +93,7 @@ fn render_text(bytes: &[u8], start: Option<i64>, end: Option<i64>, offset: Optio
         .unwrap_or(1)
         .clamp(1, total);
     let requested = end.map_or(total, |end| usize::try_from(end).unwrap_or(total));
-    let limit = nanocode_process_contracts::session_settings().file_read_bytes(MAX_BYTES);
+    let limit = context.settings.file_read_bytes(MAX_BYTES);
     let requested = requested.min(total).max(first);
     let last = requested.min(first + MAX_LINES - 1);
     let mut rendered = String::new();
@@ -95,7 +102,8 @@ fn render_text(bytes: &[u8], start: Option<i64>, end: Option<i64>, offset: Optio
     }
     let skip = usize::try_from(offset.unwrap_or(0)).unwrap_or(0);
     #[cfg(not(target_family = "wasm"))]
-    let (mut rendered, spill) = nanocode_process::SpillOutput::prepare_file(rendered, skip);
+    let (mut rendered, spill) =
+        nanocode_process::SpillOutput::prepare_file(context, rendered, skip);
     let size = rendered.len();
     let from = rendered.floor_char_boundary(skip);
     let to = rendered.floor_char_boundary(from + limit);

@@ -15,7 +15,7 @@ use nanocode::{
 };
 use nanocode_agent_host::GateLogs;
 
-use super::{CommandPolicy, SessionScope, SessionSettings};
+use super::{CommandPolicy, SessionContext, SessionSettings};
 use crate::{
     auth_mode,
     cli::{AuthModeArg, CyberAccessProgramArg, GoogleArgs, HarnessArg},
@@ -31,12 +31,8 @@ pub struct Hand {
     pub reconnect_within: Option<Duration>,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Cua {
-    /// Local embedded sessions reject this default instead of assuming `current_exe()`
-    /// is the `nanocode` CLI.
-    #[default]
-    Unconfigured,
     Disabled,
     Driver(PathBuf),
 }
@@ -70,7 +66,6 @@ pub struct OpenOptions {
     pub policy: Option<CommandPolicy>,
     pub hand: Option<Hand>,
     pub mcp: Option<nanocode::tools::mcp::McpDispatch>,
-    pub cua: Cua,
 }
 
 pub(super) struct Plan {
@@ -88,7 +83,10 @@ pub(super) struct Launch {
 }
 
 impl OpenOptions {
-    pub(super) fn take_scope(&mut self) -> Result<(Arc<SessionScope>, host::CuaMode)> {
+    pub(super) fn take_context(
+        &mut self,
+        cua: Cua,
+    ) -> Result<(Arc<SessionContext>, host::CuaMode)> {
         if let Some(policy) = &mut self.settings.context_steps {
             policy.validate_and_normalize()?;
         }
@@ -108,7 +106,7 @@ impl OpenOptions {
         {
             return Err("Python worker and lease paths must be absolute".into());
         }
-        let cua = if let Some(hand) = &self.hand {
+        let (shell, cua) = if let Some(hand) = &self.hand {
             if hand.name.trim().is_empty()
                 || hand.token.trim().is_empty()
                 || hand.endpoint.trim().is_empty()
@@ -117,7 +115,7 @@ impl OpenOptions {
             }
             if self.pyrepl.is_some()
                 || self.policy.is_some()
-                || matches!(self.cua, Cua::Driver(_))
+                || matches!(cua, Cua::Driver(_))
                 || !self.environment.is_empty()
                 || !self.pass_env.is_empty()
             {
@@ -125,18 +123,15 @@ impl OpenOptions {
             }
             self.settings.load_project_instructions = Some(false);
             self.settings.load_user_settings = Some(false);
-            host::CuaMode::Disabled
+            (
+                nanocode_home::SessionShell::Disabled,
+                host::CuaMode::Disabled,
+            )
         } else {
             if self.policy.is_none() {
                 return Err("local session requires a command policy".into());
             }
-            let cua_config = match std::mem::replace(&mut self.cua, Cua::Disabled) {
-                Cua::Unconfigured => {
-                    return Err(
-                        "local session requires an explicit cua configuration: set OpenOptions::cua to Cua::Driver(path) or Cua::Disabled"
-                            .into(),
-                    );
-                }
+            let cua_config = match cua {
                 Cua::Driver(path) if !path.is_absolute() => {
                     return Err("cua-driver path must be absolute".into());
                 }
@@ -150,26 +145,36 @@ impl OpenOptions {
                 ));
             }
             let tool_home = self.check_environment()?;
-            match cua_config {
+            let shell = self
+                .environment
+                .iter()
+                .rev()
+                .find(|(key, _)| key == "SHELL")
+                .map(|(_, value)| PathBuf::from(value))
+                .filter(|path| path.is_absolute())
+                .ok_or("local tools require an absolute SHELL")?;
+            let cua = match cua_config {
                 None => host::CuaMode::Disabled,
                 Some(path) => host::CuaMode::Driver {
                     path,
                     home: tool_home,
                     nanocode_home: self.home.clone(),
                 },
-            }
+            };
+            (nanocode_home::SessionShell::System(shell), cua)
         };
-        Ok((
-            Arc::new(SessionScope {
-                settings: Arc::new(std::mem::take(&mut self.settings)),
-                nanocode_home: self.home.clone(),
-                environment: std::mem::take(&mut self.environment),
-                pass_env: std::mem::take(&mut self.pass_env),
-                pyrepl_bin: self.pyrepl.take(),
-                pre_tool_hook: self.policy.take(),
-            }),
-            cua,
-        ))
+        let mut context = SessionContext::new(
+            self.home.clone(),
+            std::mem::take(&mut self.settings),
+            std::mem::take(&mut self.environment),
+            shell,
+            self.policy.take(),
+        );
+        context.pass_env = std::mem::take(&mut self.pass_env);
+        if let Some(pyrepl) = self.pyrepl.take() {
+            context.pyrepl = Ok(pyrepl);
+        }
+        Ok((Arc::new(context), cua))
     }
 
     fn check_environment(&self) -> Result<PathBuf> {
@@ -235,6 +240,7 @@ impl OpenOptions {
 
     pub(super) fn prepare(
         self,
+        session_context: Arc<SessionContext>,
         model: ModelSelection,
         store: SessionStore,
         gates: GateLogs,
@@ -258,7 +264,8 @@ impl OpenOptions {
         let workspace = match &self.hand {
             Some(_) => self.home.clone(),
             None => {
-                let shell = nanocode_home::shell::chosen()
+                let shell = session_context
+                    .chosen_shell()
                     .ok_or("local tools require an absolute SHELL")?;
                 let file = std::fs::metadata(shell.path())?;
                 if !file.is_file() {
@@ -277,7 +284,7 @@ impl OpenOptions {
         if !workspace.is_dir() {
             return Err("session workspace must be a directory".into());
         }
-        let config = self.config(&model, workspace, store, gates, cua)?;
+        let config = self.config(session_context, &model, workspace, store, gates, cua)?;
         Ok(Plan {
             config,
             model,
@@ -291,7 +298,7 @@ impl OpenOptions {
         })
     }
 
-    fn instructions(&self) -> Result<Option<String>> {
+    fn instructions(&self, settings: &SessionSettings) -> Result<Option<String>> {
         match (&self.instructions, &self.instructions_file) {
             (Some(_), Some(_)) => Err("choose instructions or instructions_file, not both".into()),
             (None, Some(_)) if self.hand.is_some() => {
@@ -301,23 +308,22 @@ impl OpenOptions {
                 Err("instructions_file must be absolute".into())
             }
             (None, Some(path)) => Ok(Some(std::fs::read_to_string(path)?)),
-            (None, None) if nanocode_home::session_settings().exact_instructions => {
-                Ok(Some(String::new()))
-            }
+            (None, None) if settings.exact_instructions => Ok(Some(String::new())),
             (text, None) => Ok(text.clone()),
         }
     }
 
     fn config(
         &self,
+        session_context: Arc<SessionContext>,
         model: &ModelSelection,
         workspace: PathBuf,
         store: SessionStore,
         gates: GateLogs,
         cua: host::CuaMode,
     ) -> Result<HostConfig> {
-        let settings = nanocode_home::session_settings();
-        let system_prompt = self.instructions()?;
+        let settings = &session_context.settings;
+        let system_prompt = self.instructions(settings)?;
         let requested_cache_ttl = self.cache_ttl.as_deref().map(parse_cache_ttl).transpose()?;
         let auth_mode = match self.auth_mode.as_deref() {
             Some("api-key" | "api_key") => AuthModeArg::ApiKey,
@@ -327,15 +333,17 @@ impl OpenOptions {
         let cache_ttl = resolve_cache_ttl(requested_cache_ttl, model, auth_mode)?;
         let google = GoogleArgs::default();
         let (clients, google_override) = self.clients(auth_mode, model, &google)?;
+        let subagents = if settings.no_subagents == Some(true) {
+            Subagents::Off
+        } else {
+            Subagents::NativeModels
+        };
         Ok(HostConfig {
             workspace,
+            session_context,
             store: Some(store),
             gates: Some(gates),
-            subagents: if settings.no_subagents == Some(true) {
-                Subagents::Off
-            } else {
-                Subagents::NativeModels
-            },
+            subagents,
             replace: self.hand.is_some(),
             cua,
             runners: Vec::new(),
@@ -507,7 +515,7 @@ mod tests {
     use nanocode_websocket::{Message, server::Request};
     use serde_json::json;
 
-    use super::{CyberAccessProgramArg, Hand, OpenOptions, Result};
+    use super::{Cua, CyberAccessProgramArg, Hand, OpenOptions, Result};
     use crate::embedded::Session;
 
     const UNIX: &str = "/remote/work space";
@@ -617,9 +625,8 @@ mod tests {
             ..OpenOptions::default()
         };
         let error = options
-            .take_scope()
-            .err()
-            .expect("local session without policy must fail");
+            .take_context(Cua::Disabled)
+            .expect_err("local session without policy must fail");
         assert!(
             error.to_string().contains("command policy"),
             "unexpected error: {error}"
@@ -649,7 +656,7 @@ mod tests {
                     lease: nanocode_home::PythonLease::Session,
                 },
                 settings: nanocode_home::SessionSettings::default(),
-                pre_tool_hook: None,
+                policy: None,
             },
         ));
         let Err(error) = result else {
@@ -686,7 +693,7 @@ mod tests {
                     env: [("ANTHROPIC_API_KEY".into(), "local-fixture".into())].into(),
                     ..OpenOptions::default()
                 };
-                let opened = Session::open(options).await;
+                let opened = Session::open(options, Cua::Disabled).await;
                 let closed = match opened {
                     Ok(session) => session.close(false).await,
                     Err(error) => Err(error),
@@ -720,7 +727,7 @@ mod tests {
                     options.policy = Some(Arc::new(|_, _| Ok(())));
                     options.environment = vec![("HOME".into(), native.clone().into())];
                 }
-                let Err(error) = Session::open(options).await else {
+                let Err(error) = Session::open(options, Cua::Disabled).await else {
                     return Err("accepted an invalid workspace".into());
                 };
                 assert_eq!(
@@ -740,11 +747,10 @@ mod tests {
             cwd: temp.display().to_string(),
             environment: vec![("HOME".into(), temp.clone().into_os_string())],
             policy: Some(std::sync::Arc::new(|_, _| Ok(()))),
-            cua: super::Cua::Driver("relative/cua-driver".into()),
             ..OpenOptions::default()
         };
         let err = relative
-            .take_scope()
+            .take_context(Cua::Driver("relative/cua-driver".into()))
             .err()
             .expect("relative cua-driver must be rejected");
         assert!(err.to_string().contains("absolute"), "unexpected: {err}");
@@ -752,7 +758,7 @@ mod tests {
         let mut hand_driver = OpenOptions {
             home: temp.clone(),
             cwd: temp.display().to_string(),
-            hand: Some(super::Hand {
+            hand: Some(Hand {
                 endpoint: "ws://127.0.0.1:9".into(),
                 name: "hand".into(),
                 token: "tok".into(),
@@ -760,16 +766,189 @@ mod tests {
                 call_timeout: std::time::Duration::from_secs(1),
                 reconnect_within: None,
             }),
-            cua: super::Cua::Driver(temp.join("cua-driver")),
             ..OpenOptions::default()
         };
         let err = hand_driver
-            .take_scope()
+            .take_context(Cua::Driver(temp.join("cua-driver")))
             .err()
             .expect("replacement hand must reject local cua-driver");
         assert!(
             err.to_string().contains("replacement hand"),
             "unexpected: {err}"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn concurrent_embedded_sessions_isolate_homes_and_settings() {
+        use std::{collections::HashMap, sync::Arc};
+
+        let root = std::env::temp_dir().join(format!(
+            "nanocode-embedded-isolation-{}",
+            nanocode_platform::uuid_v4()
+        ));
+        let home_a = root.join("nc-a");
+        let home_b = root.join("nc-b");
+        let user_a = root.join("user-a");
+        let user_b = root.join("user-b");
+        let ws_a = root.join("ws-a");
+        let ws_b = root.join("ws-b");
+        for dir in [&home_a, &home_b, &user_a, &user_b, &ws_a, &ws_b] {
+            std::fs::create_dir_all(dir).expect("create test dir");
+        }
+
+        let make_options = |harness: &str,
+                            model: &str,
+                            api_env_key: &str,
+                            home: &std::path::Path,
+                            user_home: &std::path::Path,
+                            ws: &std::path::Path,
+                            settings: nanocode_home::SessionSettings| {
+            let mut env = HashMap::new();
+            env.insert(api_env_key.to_owned(), "sk-test-fake-key-123456".to_owned());
+            OpenOptions {
+                home: home.to_path_buf(),
+                cwd: ws.to_string_lossy().into_owned(),
+                harness: harness.to_owned(),
+                model: model.to_owned(),
+                auth_mode: Some("api-key".to_owned()),
+                env,
+                environment: vec![
+                    ("HOME".into(), user_home.as_os_str().to_owned()),
+                    ("SHELL".into(), "/bin/bash".into()),
+                    ("PATH".into(), "/usr/bin:/bin".into()),
+                ],
+                settings,
+                policy: Some(Arc::new(|_, _| Ok(()))),
+                ..OpenOptions::default()
+            }
+        };
+
+        let opts_a = make_options(
+            "claude",
+            "claude-sonnet-4-6",
+            "ANTHROPIC_API_KEY",
+            &home_a,
+            &user_a,
+            &ws_a,
+            nanocode_home::SessionSettings {
+                load_user_settings: Some(false),
+                tool_timeout_max_ms: Some(1500),
+                ..nanocode_home::SessionSettings::default()
+            },
+        );
+        let opts_b = make_options(
+            "codex",
+            "gpt-6.3-astra",
+            "OPENAI_API_KEY",
+            &home_b,
+            &user_b,
+            &ws_b,
+            nanocode_home::SessionSettings {
+                load_user_settings: Some(true),
+                tool_timeout_max_ms: Some(9000),
+                ..nanocode_home::SessionSettings::default()
+            },
+        );
+
+        let runtime = nanocode_executor::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        runtime.block_on(async {
+            let (res_a, res_b) = nanocode_sync::future::join(
+                super::super::Session::open(opts_a, Cua::Disabled),
+                super::super::Session::open(opts_b, Cua::Disabled),
+            )
+            .await;
+            let session_a = res_a.expect("open session A");
+            let session_b = res_b.expect("open session B");
+
+            let ctx_a = session_a.session_context();
+            let ctx_b = session_b.session_context();
+            assert_eq!(ctx_a.nanocode_home, home_a);
+            assert_eq!(ctx_b.nanocode_home, home_b);
+            assert_eq!(ctx_a.bash_timeout_ms(), Some(1500));
+            assert_eq!(ctx_b.bash_timeout_ms(), Some(9000));
+            assert_eq!(
+                ctx_a.agent_home().expect("home A").claude_home(),
+                home_a.join("claude")
+            );
+            assert_eq!(
+                ctx_b.agent_home().expect("home B").claude_home(),
+                user_b.join(".claude")
+            );
+
+            session_a.close(false).await.expect("close A");
+            session_b.close(false).await.expect("close B");
+        });
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn antigravity_tools_follow_each_session_context() {
+        use std::sync::Arc;
+
+        let root = std::env::temp_dir().join(format!(
+            "nanocode-per-backend-ctx-{}",
+            nanocode_platform::uuid_v4()
+        ));
+        let ws = root.join("ws");
+        std::fs::create_dir_all(&ws).expect("ws");
+        let context = |home: &str, background: bool, search: Option<Vec<String>>| {
+            Arc::new(nanocode_home::SessionContext::new(
+                root.join(home),
+                nanocode_home::SessionSettings {
+                    disable_background_tasks_tool: Some(!background),
+                    web_search_command: search,
+                    ..nanocode_home::SessionSettings::default()
+                },
+                Vec::new(),
+                nanocode_home::SessionShell::System("/bin/bash".into()),
+                Some(Arc::new(|_, _| Ok(()))),
+            ))
+        };
+        let agy_minimal = context("agy-a", false, None);
+        let agy_full = context("agy-b", true, Some(vec!["/bin/true".to_owned()]));
+
+        let tools_min = nanocode::antigravity::host_tools(
+            ws.clone(),
+            root.join("agy-a/antigravity"),
+            Arc::new(nanocode::antigravity::LocalFiles),
+            Arc::new(nanocode_process::ShellSessions::with_environment(
+                Arc::clone(&agy_minimal),
+                Default::default(),
+            )),
+            Arc::clone(&agy_minimal),
+        )
+        .expect("agy minimal tools");
+        let tools_full = nanocode::antigravity::host_tools(
+            ws,
+            root.join("agy-b/antigravity"),
+            Arc::new(nanocode::antigravity::LocalFiles),
+            Arc::new(nanocode_process::ShellSessions::with_environment(
+                Arc::clone(&agy_full),
+                Default::default(),
+            )),
+            Arc::clone(&agy_full),
+        )
+        .expect("agy full tools");
+
+        let min_names: Vec<_> = tools_min
+            .registered_tools()
+            .map(|tool| tool.definition().name().to_owned())
+            .collect();
+        let full_names: Vec<_> = tools_full
+            .registered_tools()
+            .map(|tool| tool.definition().name().to_owned())
+            .collect();
+        assert!(!min_names.iter().any(|name| name == "manage_task"));
+        assert!(!min_names.iter().any(|name| name == "search_web"));
+        assert!(full_names.iter().any(|name| name == "manage_task"));
+        assert!(full_names.iter().any(|name| name == "search_web"));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

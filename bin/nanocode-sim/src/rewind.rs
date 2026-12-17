@@ -273,7 +273,7 @@ impl Opened {
             .without_defaults()
             .build()
             .map_err(|e| format!("tools: {e}"))?;
-        let runtime = nanocode::Nanocode::builder()
+        let runtime = nanocode::Nanocode::builder(crate::context())
             .runner_management(false)
             .tools(tools)
             .gates(Arc::clone(&facts))

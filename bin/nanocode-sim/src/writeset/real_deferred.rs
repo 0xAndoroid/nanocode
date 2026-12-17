@@ -700,14 +700,6 @@ impl StateStore for Watched {
 #[derive(Clone)]
 struct Announcing(nanocode::Defaults);
 
-impl Default for Announcing {
-    fn default() -> Self {
-        let mut inner = nanocode::Defaults::default();
-        inner.without_runners();
-        Self(inner)
-    }
-}
-
 struct Announced {
     inner: Arc<<nanocode::Defaults as RuntimeDefaults>::Host>,
     shared: Atom<Option<Arc<Shared>>>,
@@ -732,12 +724,18 @@ impl RuntimeDefaults for Announcing {
         nanocode::Defaults::preferred_backend(existing)
     }
 
-    fn default_backends(existing: &[BackendId]) -> Vec<Arc<dyn RuntimeBackend>> {
-        nanocode::Defaults::default_backends(existing)
+    fn default_backends(&self, existing: &[BackendId]) -> Vec<Arc<dyn RuntimeBackend>> {
+        self.0.default_backends(existing)
     }
 
-    fn default_store() -> nanocode_durability::Result<SessionStore> {
-        nanocode::Defaults::default_store()
+    fn default_store(&self) -> nanocode_durability::Result<SessionStore> {
+        self.0.default_store()
+    }
+
+    fn new(context: Arc<nanocode_process_contracts::SessionContext>) -> Self {
+        let mut inner = nanocode::Defaults::new(context);
+        inner.without_runners();
+        Self(inner)
     }
 
     fn build(self) -> nanocode_agent_core::Result<Arc<Announced>> {
@@ -753,6 +751,10 @@ impl RuntimeDefaults for Announcing {
 }
 
 impl HostServices for Announced {
+    fn session_context(&self) -> Arc<nanocode_process_contracts::SessionContext> {
+        self.inner.session_context()
+    }
+
     fn activate(&self) {
         self.inner.activate();
     }
@@ -873,7 +875,7 @@ fn runtime(
     store: SessionStore,
     tools: Tools,
 ) -> Result<nanocode_agent::Runtime<Announcing>, String> {
-    let builder = nanocode_agent::Runtime::<Announcing>::builder()
+    let builder = nanocode_agent::Runtime::<Announcing>::builder(crate::context())
         .tools(tools)
         .thinking(Thinking::Low)
         .workspace(std::env::temp_dir())

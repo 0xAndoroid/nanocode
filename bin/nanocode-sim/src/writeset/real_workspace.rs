@@ -781,7 +781,7 @@ async fn session(
     .map_err(|error| error.to_string())?
     .with_transport(Wire(Arc::clone(&shared)));
     let tools = Arc::clone(&shared);
-    let (agent, _): (Agent, _) = Claude::builder(client, MODEL)
+    let (agent, _): (Agent, _) = Claude::builder(client, MODEL, crate::context())
         .session_id(SESSION)
         .tools_factory(move |_| Ok(catalog(&tools, &gate)))
         .durability(state)

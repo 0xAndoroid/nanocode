@@ -37,6 +37,9 @@ pub fn nested_overlap(calls: &[crate::embedded::NestedToolCall]) -> (u64, u64) {
 }
 
 #[cfg(not(target_family = "wasm"))]
-pub fn python_timeout(timeout: Option<std::time::Duration>) -> String {
-    crate::code_mode::pyrepl::interrupted_timeout(None, timeout)
+pub fn python_timeout(
+    context: &nanocode_home::SessionContext,
+    timeout: Option<std::time::Duration>,
+) -> String {
+    crate::code_mode::pyrepl::interrupted_timeout(context, None, timeout)
 }

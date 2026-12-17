@@ -2391,7 +2391,7 @@ impl nanocode::http::Layer for CodexWire {
 static GATE_FACTS: std::sync::LazyLock<nanocode_sync::Atom<Option<Arc<nanocode_gates::GateFacts>>>> = std::sync::LazyLock::new(|| nanocode_sync::Atom::new(None));
 
 fn builder(store: Option<SessionStore>, tools: Tools) -> nanocode::NanocodeBuilder {
-    let builder = Nanocode::builder()
+    let builder = Nanocode::builder(crate::context())
         .tools(tools)
         .runner_management(false)
         .thinking(Thinking::Low)

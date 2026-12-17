@@ -2254,7 +2254,10 @@ impl State {
             ContentBlock::tool_result_content(
                 id,
                 ToolResultContent::Text(
-                    nanocode_tool_host::__private::python_only_refusal(name)
+                    nanocode_tool_host::__private::python_only_refusal(
+                        name,
+                        &self.session_context.settings,
+                    )
                         .unwrap_or_else(|| unavailable(name, &cursor.template.tools)),
                 ),
                 true,

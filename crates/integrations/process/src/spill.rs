@@ -270,11 +270,15 @@ impl SpillOutput {
     }
 
     #[must_use]
-    pub fn prepare_file(mut text: String, offset: usize) -> (String, Option<String>) {
-        let Some(limit) = nanocode_home::session_settings().tool_output_max_chars else {
+    pub fn prepare_file(
+        context: &crate::SessionContext,
+        mut text: String,
+        offset: usize,
+    ) -> (String, Option<String>) {
+        let Some(limit) = context.settings.tool_output_max_chars else {
             return (text, None);
         };
-        super::output_redactor(&[]).text(&mut text);
+        super::output_redactor(context, &[]).text(&mut text);
         let note = (offset == 0 && text.len() > limit)
             .then(|| Preview::spill_note(&Preview::start_spill(&text)));
         (text, note)

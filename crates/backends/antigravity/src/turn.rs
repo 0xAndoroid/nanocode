@@ -597,7 +597,7 @@ impl Inner {
         };
         assert!(contents.len() == state.contents.len());
         assert!(profile.gemini || Arc::ptr_eq(&contents, &state.contents));
-        if !nanocode_home::session_settings().exact_instructions {
+        if !self.config.session_context.settings.exact_instructions {
             return contents;
         }
         let mut contents = contents;
@@ -1129,9 +1129,13 @@ impl Inner {
         if !nano.handles(name) {
             return Ran {
                 key: "error",
-                body: nanocode_tool_host::__private::python_only_refusal(name).unwrap_or_else(
-                    || format!("Encountered error in tool validation: tool {name:?} not found"),
-                ),
+                body: nanocode_tool_host::__private::python_only_refusal(
+                    name,
+                    &self.config.session_context.settings,
+                )
+                .unwrap_or_else(|| {
+                    format!("Encountered error in tool validation: tool {name:?} not found")
+                }),
                 parts: Vec::new(),
                 agent_outputs: Vec::new(),
                 full: None,
@@ -1375,7 +1379,7 @@ impl Inner {
     }
 
     async fn rounds(&self, state: &mut State, turn: &Turn, mut recovering: bool) -> Result<()> {
-        let auto_compact = nanocode_home::session_settings().auto_compact != Some(false);
+        let auto_compact = self.config.session_context.settings.auto_compact != Some(false);
         let mut resumed = recovering;
         let subagent = self.config.lineage.origin == nanocode_agent_core::Origin::Subagent;
         let releases = self.config.host_reinvokes_root && !subagent;
@@ -1872,6 +1876,7 @@ impl Inner {
             self.remind(state, &calls, &mut responses);
         }
         let header = nanocode_tool_host::context_steps::for_session(
+            &self.config.session_context.settings,
             state.context_step,
             state.prompt_tokens,
             self.profile.get().context_window,
@@ -1889,7 +1894,8 @@ impl Inner {
     }
 
     fn reminds(&self) -> bool {
-        !nanocode_home::session_settings().exact_instructions && !self.config.nano.has_code_mode()
+        !self.config.session_context.settings.exact_instructions
+            && !self.config.nano.has_code_mode()
     }
 
     fn remind(&self, state: &mut State, calls: &[FunctionCall], responses: &mut [Part]) {

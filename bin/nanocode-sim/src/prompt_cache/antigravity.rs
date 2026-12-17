@@ -397,7 +397,7 @@ fn check_resume_rebuilds_prefix(
                 .build()
                 .map_err(|e| format!("agy resume tools v1: {e}"))?;
             let facts = open_gatelog(&gates);
-            let runtime = Nanocode::builder()
+            let runtime = Nanocode::builder(crate::context())
                 .tools(tools)
                 .instructions(inst_v1)
                 .runner_management(false)
@@ -472,7 +472,7 @@ fn check_resume_rebuilds_prefix(
                 .build()
                 .map_err(|e| format!("agy resume tools v2: {e}"))?;
             let facts = open_gatelog(&gates);
-            let runtime = Nanocode::builder()
+            let runtime = Nanocode::builder(crate::context())
                 .tools(tools)
                 .instructions(inst_v2)
                 .runner_management(false)
@@ -600,7 +600,7 @@ fn check_fork_prefix_diverges(
                 vec![json!({"text": DONE})],
             ]));
             let facts = open_gatelog(&gates);
-            let runtime = Nanocode::builder()
+            let runtime = Nanocode::builder(crate::context())
                 .instructions(instructions)
                 .runner_management(false)
                 .thinking(Thinking::Low)
@@ -911,7 +911,7 @@ fn check_tools_order_shuffled(
             let tools = tb.build().map_err(|e| format!("tools build: {e}"))?;
             let kv = SimSql::open(seed, &clock_inner);
             let store = nanocode::session_store(kv.store()).map_err(|e| e.to_string())?;
-            let runtime = Nanocode::builder()
+            let runtime = Nanocode::builder(crate::context())
                 .tools(tools)
                 .runner_management(false)
                 .thinking(Thinking::Low)
@@ -1039,7 +1039,7 @@ fn check_clearing_media_estimate_diverges(
                 .map_err(|e| format!("clearing media tools: {e}"))?;
             let kv = SimSql::open(seed, &clock_inner);
             let store = nanocode::session_store(kv.store()).map_err(|e| e.to_string())?;
-            let mut builder = Nanocode::builder()
+            let mut builder = Nanocode::builder(crate::context())
                 .tools(tools)
                 .runner_management(false)
                 .thinking(Thinking::Low)
@@ -1275,7 +1275,7 @@ fn check_upstream_thought_fuzz_and_append_only(
             ))
             .build()
             .map_err(|e| e.to_string())?;
-        let runtime = Nanocode::builder()
+        let runtime = Nanocode::builder(crate::context())
             .tools(tools)
             .runner_management(false)
             .thinking(Thinking::Low)
@@ -1320,7 +1320,7 @@ fn check_upstream_thought_fuzz_and_append_only(
             ))
             .build()
             .map_err(|e| e.to_string())?;
-        let runtime = Nanocode::builder()
+        let runtime = Nanocode::builder(crate::context())
             .tools(tools)
             .runner_management(false)
             .thinking(Thinking::Low)
@@ -1525,7 +1525,7 @@ fn check_all_routes_upstream_session_and_labels(
                 .without_defaults()
                 .build()
                 .map_err(|e| e.to_string())?;
-            let runtime = Nanocode::builder()
+            let runtime = Nanocode::builder(crate::context())
                 .tools(tools)
                 .runner_management(false)
                 .thinking(Thinking::Low)

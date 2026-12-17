@@ -84,10 +84,12 @@ pub mod host {
 pub mod __private {
     pub use nanocode_tools::__private::*;
 
-    pub fn python_only_refusal(name: &str) -> Option<String> {
-        (name != crate::code_mode::PYTHON_TOOL_NAME
-            && nanocode_home::session_settings().python_only == Some(true))
-        .then(|| python_tool_hint(name))
+    pub fn python_only_refusal(
+        name: &str,
+        settings: &nanocode_home::SessionSettings,
+    ) -> Option<String> {
+        (name != crate::code_mode::PYTHON_TOOL_NAME && settings.python_only == Some(true))
+            .then(|| python_tool_hint(name))
     }
 
     pub fn python_tool_hint(name: &str) -> String {

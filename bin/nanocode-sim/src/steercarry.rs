@@ -1136,7 +1136,7 @@ fn runtime(
     images: Option<nanocode::SharedBlobStore>,
     gated: Option<Arc<nanocode_gates::GateFacts>>,
 ) -> Result<Nanocode, String> {
-    let builder = Nanocode::builder().runner_management(false);
+    let builder = Nanocode::builder(crate::context()).runner_management(false);
     let builder = match &gated {
         Some(_) => {
             let wire = Arc::clone(wire);

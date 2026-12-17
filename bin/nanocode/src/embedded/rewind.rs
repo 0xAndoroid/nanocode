@@ -186,7 +186,6 @@ mod tests {
 
         fn options(&self, resume: Option<&str>) -> OpenOptions {
             OpenOptions {
-                cua: Cua::Disabled,
                 home: self.root.join("home"),
                 cwd: self.workspace.display().to_string(),
                 harness: "pi".into(),
@@ -215,7 +214,7 @@ mod tests {
                     .openai(OpenAiEndpoint::default())
                     .sender(Arc::clone(&self.script) as Arc<dyn Sender>),
             );
-            Session::open_with_clients(self.options(resume), clients)
+            Session::open_with_clients(self.options(resume), Cua::Disabled, clients)
                 .await
                 .map_err(|e| e.to_string())
         }

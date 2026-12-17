@@ -2,7 +2,7 @@ pub(crate) mod storage;
 mod wire;
 
 pub use storage::{
-    SubscriptionStorage, SubscriptionStore, antigravity_account_file, antigravity_account_file_in,
+    SubscriptionStorage, SubscriptionStore, antigravity_account_file_in,
     antigravity_signed_in_accounts, validate_account_name,
 };
 

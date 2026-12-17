@@ -382,9 +382,6 @@ fn process_home() -> Option<PathBuf> {
 }
 
 pub fn default_credentials_path() -> Result<PathBuf, AccountsError> {
-    if let Some(directory) = nanocode_home::nanocode_home_override() {
-        return Ok(directory.join(CREDENTIALS));
-    }
     if let Some(directory) = std::env::var_os(NANOCODE_HOME).filter(|path| !path.is_empty()) {
         return Ok(PathBuf::from(directory).join(CREDENTIALS));
     }

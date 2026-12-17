@@ -141,6 +141,7 @@ async fn run(wire: Arc<NoticeWire>, shell: Arc<TaskShell>, media: &Media) -> Res
         std::env::temp_dir().join("nanocode-sim-antigravity"),
         Arc::new(NoFiles),
         Arc::clone(&shell) as Arc<dyn ShellExecutor>,
+        crate::context(),
     )
     .map_err(|error| error.to_string())?;
     let runtime = runtime(

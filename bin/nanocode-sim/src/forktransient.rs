@@ -438,7 +438,17 @@ fn runtime(backend: Backend, wire: &Arc<Wire>, medium: &Medium) -> Result<Nanoco
         ))
         .build()
         .map_err(|error| format!("tools: {error}"))?;
-    let builder = Nanocode::builder()
+    let context = Arc::new(nanocode_home::SessionContext::new(
+        std::env::temp_dir(),
+        nanocode_home::SessionSettings {
+            load_project_instructions: Some(false),
+            ..nanocode_home::SessionSettings::default()
+        },
+        Vec::new(),
+        nanocode_home::SessionShell::Disabled,
+        None,
+    ));
+    let builder = Nanocode::builder(context)
         .runner_management(false)
         .workspace(std::env::temp_dir())
         .instructions(INSTRUCTIONS)
@@ -873,10 +883,6 @@ fn run_checks(
     mutation: ForkTransientMutation,
 ) -> Result<(u64, ForkTransientStats), String> {
     mutation.apply();
-    nanocode_home::set_session_settings(nanocode_home::SessionSettings {
-        load_project_instructions: Some(false),
-        ..nanocode_home::SessionSettings::default()
-    });
     let clock = Clock::new();
     crate::host::enter(seed, &clock);
     let mut stats = ForkTransientStats::default();
@@ -903,7 +909,6 @@ fn run_checks(
             }
         }
     }
-    nanocode_home::set_session_settings(nanocode_home::SessionSettings::default());
     ForkTransientMutation::None.apply();
     if wrong.is_empty() {
         Ok((digest, stats))

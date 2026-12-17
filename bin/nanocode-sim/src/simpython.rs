@@ -160,7 +160,10 @@ impl SimPythonHost {
             },
             Outcome::Done(Err(error)) => failed(error.message(), nested),
             Outcome::Cancelled => failed("Python execution cancelled".to_owned(), nested),
-            Outcome::TimedOut => failed(nanocode_code_mode::sim::python_timeout(timeout), nested),
+            Outcome::TimedOut => failed(
+                nanocode_code_mode::sim::python_timeout(&crate::context(), timeout),
+                nested,
+            ),
         };
         if execution.success && !execution.truncated && !self.drop_receipts {
             for receipt in state.receipts {

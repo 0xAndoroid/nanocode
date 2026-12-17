@@ -19,32 +19,29 @@ const SURVIVORS_NOTE: &str = "The command exited, and these processes it started
 static COMMANDS: AtomicU64 = AtomicU64::new(0);
 
 pub fn run_bash<'call>(
-    workspace: &'call Path,
-    command: &'call str,
-    timeout: Duration,
-    max_stdout: usize,
-    max_stderr: usize,
-    session: Option<&'call crate::SessionEnvironment>,
-    output: Option<&'call dyn OutputSink>,
+    context: &'call crate::SessionContext,
+    request: crate::ForegroundCommand<'call>,
 ) -> std::pin::Pin<
     Box<dyn std::future::Future<Output = Result<ForegroundOutput, String>> + Send + 'call>,
 > {
     run_bash_with_environment(
-        workspace,
-        command,
+        context,
+        request.workspace,
+        request.command,
         None,
-        timeout,
-        max_stdout,
-        max_stderr,
-        session,
+        request.timeout,
+        request.max_stdout,
+        request.max_stderr,
+        request.session,
         &[],
         None,
-        output,
+        request.output,
     )
 }
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn run_bash_with_environment<'call>(
+    context: &'call crate::SessionContext,
     workspace: &'call Path,
     command: &'call str,
     hook_command: Option<&'call str>,
@@ -59,7 +56,7 @@ pub(crate) fn run_bash_with_environment<'call>(
     Box<dyn std::future::Future<Output = Result<ForegroundOutput, String>> + Send + 'call>,
 > {
     Box::pin(async move {
-        super::pre_tool_hook::check(hook_command.unwrap_or(command), workspace).await?;
+        super::command_policy::check(context, hook_command.unwrap_or(command), workspace).await?;
         let mark = format!(
             "{}-{}",
             std::process::id(),
@@ -75,17 +72,18 @@ pub(crate) fn run_bash_with_environment<'call>(
             )
             .chain([(OsString::from(MARK_VARIABLE), OsString::from(&mark))])
             .collect();
-        let (mut environment, secrets) = process::sanitized_environment(&overrides, &[]);
+        super::force_prepare(context);
+        let (mut environment, secrets) = process::sanitized_environment(context, &overrides, &[]);
         let bash = OsString::from(selection::default_shell_path());
         if !environment.iter().any(|(name, _)| name == "SHELL") {
             environment.push((OsString::from("SHELL"), bash.clone()));
         }
         environment.push((OsString::from("PSH_NAME"), bash));
-        let shell = selection::chosen().ok_or("this host has not made psh its shell")?;
+        let shell = context
+            .chosen_shell()
+            .ok_or("session has no absolute SHELL configured")?;
         #[cfg(unix)]
-        let warm = if crate::SessionScope::current().is_some() {
-            None
-        } else {
+        let warm = if matches!(context.shell, crate::SessionShell::Bundled(_)) {
             match super::embedded::spawn(
                 command,
                 workspace,
@@ -96,6 +94,8 @@ pub(crate) fn run_bash_with_environment<'call>(
                 Some(spawned) => Some(spawned),
                 None => super::warm::spawn(command, workspace, &shell, false, &environment).await,
             }
+        } else {
+            None
         };
         #[cfg(not(unix))]
         let warm = None;
@@ -112,7 +112,8 @@ pub(crate) fn run_bash_with_environment<'call>(
             }
         }
         let cleanup = Cleanup(spawned.process_group);
-        let timeout = nanocode_home::bash_timeout_ms()
+        let timeout = context
+            .bash_timeout_ms()
             .map_or(timeout, |ms| timeout.min(Duration::from_millis(ms)));
         let workload = Arc::new(process::Workload::new(&spawned.child, Some(timeout)));
         let outcome = nanocode_platform::timeout(timeout, async {
@@ -122,7 +123,7 @@ pub(crate) fn run_bash_with_environment<'call>(
                         Capture::new(stdout, max_stdout, &secrets),
                         Capture::new(stderr, max_stderr, &secrets),
                     );
-                    collect(&mut spawned.child, captures, output).await
+                    collect(context, &mut spawned.child, captures, output).await
                 }
                 #[cfg(unix)]
                 process::ProcessOutput::Streams { stdout, stderr } => {
@@ -130,7 +131,7 @@ pub(crate) fn run_bash_with_environment<'call>(
                         Capture::new(Some(stdout), max_stdout, &secrets),
                         Capture::new(Some(stderr), max_stderr, &secrets),
                     );
-                    collect(&mut spawned.child, captures, output).await
+                    collect(context, &mut spawned.child, captures, output).await
                 }
                 _ => Err(std::io::Error::other("foreground execution requires pipes")),
             }
@@ -166,7 +167,8 @@ pub(crate) fn run_bash_with_environment<'call>(
             Ok(Err(error)) => Err(error.to_string()),
             Err(_) | Ok(Ok(_)) => {
                 let _ = spawned.child.wait().await;
-                Err(nanocode_home::bash_timeout_error(timeout)
+                Err(context
+                    .bash_timeout_error(timeout)
                     .unwrap_or_else(|| "Bash command timed out".into()))
             }
         }
@@ -218,13 +220,12 @@ fn noted(
 }
 
 async fn collect<O: Pipe, E: Pipe>(
+    context: &crate::SessionContext,
     child: &mut process::ProcessChild,
     (mut stdout, mut stderr): (Capture<O>, Capture<E>),
     output: Option<&dyn OutputSink>,
 ) -> std::io::Result<ForegroundOutput> {
-    let mut spill = nanocode_home::session_settings()
-        .tool_output_max_chars
-        .map(Preview::head);
+    let mut spill = context.settings.tool_output_max_chars.map(Preview::head);
     let mut out = vec![0; crate::output::READ_BUFFER_LENGTH];
     let mut err = vec![0; crate::output::READ_BUFFER_LENGTH];
     let exit_code = loop {

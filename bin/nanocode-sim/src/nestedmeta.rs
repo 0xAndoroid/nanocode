@@ -300,8 +300,12 @@ fn run_seed(seed: u64, mutation: NestedMetaMutation) -> Outcome {
     let mut esc = Rng::derive(seed, "nested_meta escalation calls");
     let unescalated = Rng::derive(seed, "nested_meta escalation").below(2) == 0;
     let seen = Arc::new(Slot::default());
-    let runtime =
-        ToolRuntime::new_with_tools(std::env::temp_dir(), Vec::new(), &tools(unescalated, &seen));
+    let runtime = ToolRuntime::new_with_tools(
+        std::env::temp_dir(),
+        Vec::new(),
+        &tools(unescalated, &seen),
+        crate::context(),
+    );
     let mut stats = NestedMetaStats {
         seeds: 1,
         calls,

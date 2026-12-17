@@ -195,42 +195,44 @@ pub(super) fn list_sessions(
     })
 }
 
-pub(super) fn configure_hand(args: &HandArgs, session: &SessionArgs) -> Result<()> {
+pub(super) fn configure_hand(
+    args: &HandArgs,
+    session: &SessionArgs,
+    redaction: &nanocode_home::SessionContext,
+) -> Result<nanocode_home::SessionSettings> {
     let token = args
         .token
         .as_deref()
         .or(runner_token())
         .filter(|token| !token.trim().is_empty())
         .ok_or("hand requires --token or NANOCODE_RUNNER_TOKEN")?;
-    nanocode_process::register_output_secret(token);
-    if args.session_settings_stdin {
-        if session.remote.runner_token.is_some() || args.listen.is_none() {
-            return Err(
-                "--session-settings-stdin requires --listen and NANOCODE_RUNNER_TOKEN".into(),
-            );
-        }
-        let value: serde_json::Value = serde_json::from_reader(std::io::stdin().lock())?;
-        if !value.is_object() {
-            return Err("expected a session settings object".into());
-        }
-        nanocode_home::set_session_settings(serde_json::from_value(value)?);
+    redaction.register_output_secret(token);
+    if !args.session_settings_stdin {
+        return Ok(nanocode_home::SessionSettings::default());
     }
-    prepare::tool_environment(session)?;
-    if args.session_settings_stdin {
-        nanocode_process::restrict_child_environment();
+    if session.remote.runner_token.is_some() || args.listen.is_none() {
+        return Err("--session-settings-stdin requires --listen and NANOCODE_RUNNER_TOKEN".into());
     }
-    Ok(())
+    let value: serde_json::Value = serde_json::from_reader(std::io::stdin().lock())?;
+    if !value.is_object() {
+        return Err("expected a session settings object".into());
+    }
+    Ok(serde_json::from_value(value)?)
 }
 
-fn report_hand(endpoint: &str, name: &str, directory: &Path) -> Result<()> {
-    let project_instructions = (nanocode_home::session_settings().load_project_instructions
-        != Some(false))
-    .then(|| {
-        nanocode_home::ProjectHome::discover(directory)
-            .read_instructions()
-            .combined()
-    })
-    .flatten();
+fn report_hand(
+    endpoint: &str,
+    name: &str,
+    directory: &Path,
+    session_context: &nanocode_home::SessionContext,
+) -> Result<()> {
+    let project_instructions = (session_context.settings.load_project_instructions != Some(false))
+        .then(|| {
+            nanocode_home::ProjectHome::discover(directory)
+                .read_instructions()
+                .combined()
+        })
+        .flatten();
     let record = serde_json::json!({
         "endpoint": endpoint,
         "name": name,
@@ -244,7 +246,10 @@ fn report_hand(endpoint: &str, name: &str, directory: &Path) -> Result<()> {
 }
 
 #[inline(never)]
-pub(super) fn hand(args: HandArgs) -> nanocode_sync::future::BoxFuture<'static, Result<()>> {
+pub(super) fn hand(
+    args: HandArgs,
+    session_context: std::sync::Arc<nanocode_home::SessionContext>,
+) -> nanocode_sync::future::BoxFuture<'static, Result<()>> {
     Box::pin(async move {
         use nanocode::hand::{Hand, HandEvent};
         let directory = nanocode_executor::fs::canonicalize(
@@ -252,9 +257,9 @@ pub(super) fn hand(args: HandArgs) -> nanocode_sync::future::BoxFuture<'static, 
         )
         .await?;
         let mut tools = if args.session_settings_stdin {
-            nanocode::hand::configured_tools(&directory)?
+            nanocode::hand::configured_tools(&directory, std::sync::Arc::clone(&session_context))?
         } else {
-            nanocode::hand::tools(&directory)?
+            nanocode::hand::tools(&directory, std::sync::Arc::clone(&session_context))?
         }
         .into_builder();
         if args.cua {
@@ -279,10 +284,18 @@ pub(super) fn hand(args: HandArgs) -> nanocode_sync::future::BoxFuture<'static, 
             .or_else(|| runner_token().map(str::to_owned))
             .ok_or("missing runner credential")?;
         let hand = match (args.url, args.listen) {
-            (Some(url), _) => Hand::connect(url, token, tools),
-            (None, Some(address)) => Hand::listen(address, token, tools),
+            (Some(url), _) => {
+                Hand::connect(url, token, tools, std::sync::Arc::clone(&session_context))
+            }
+            (None, Some(address)) => Hand::listen(
+                address,
+                token,
+                tools,
+                std::sync::Arc::clone(&session_context),
+            ),
             (None, None) => return Err("pass the brain URL or --listen <ADDR>".into()),
         }
+        .raise_open_file_limit()
         .name(&name)
         .directory(directory.clone());
         let hand = match &args.pricing {
@@ -328,8 +341,11 @@ pub(super) fn hand(args: HandArgs) -> nanocode_sync::future::BoxFuture<'static, 
                 result = &mut run => return Ok(result?),
                 endpoint = listening => endpoint?,
             };
-            nanocode_platform::spawn_blocking(move || report_hand(&endpoint, &name, &directory))
-                .await??;
+            let report_context = std::sync::Arc::clone(&session_context);
+            nanocode_platform::spawn_blocking(move || {
+                report_hand(&endpoint, &name, &directory, &report_context)
+            })
+            .await??;
         }
         nanocode_sync::select! {
             result = &mut run => {

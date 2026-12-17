@@ -404,7 +404,7 @@ fn runtime(
             Arc::new(Ledger),
         ));
     }
-    Nanocode::builder()
+    Nanocode::builder(crate::context())
         .runner_management(false)
         .tools(tools.build().map_err(|error| format!("tools: {error}"))?)
         .gates(Arc::clone(&facts))

@@ -12,7 +12,7 @@ use nanocode::{
     Agent, ForkRequest, FunctionTool, OpenAi, PromptRequest, ServiceTier, Thinking, Tools,
 };
 use nanocode_backend_codex::{
-    BuilderBackend, CodexBuilder,
+    CodexBuilder,
     client::{
         ContentItem, FunctionOutputBody, FunctionOutputContent, MessageRole, Model, ModelConfig,
         OpenAiAuth, PromptCacheRetention, PromptCacheTtl, ResponseItem, ResponsesHistory,
@@ -714,8 +714,7 @@ fn check_prompt_cache_retention_dropped(
             .build()
             .map_err(|err| format!("openai1 build: {err}"))?;
         let durable1 = env.open_durable(&state_id).await?;
-        let (agent1, _events1) = openai1
-            .into_builder()
+        let (agent1, _events1) = CodexBuilder::new(openai1, crate::context())
             .workspace(sim_workspace())
             .tools(direct_empty_tools())
             .durability(durable1)
@@ -729,8 +728,7 @@ fn check_prompt_cache_retention_dropped(
         // Cold-resume without re-specifying prompt_cache_retention on builder.
         let openai2 = base_openai_https(&wire_run, Model::Sol62, true)?;
         let durable2 = env.reopen_durable(&state_id).await?;
-        let (agent2, _events2) = openai2
-            .into_builder()
+        let (agent2, _events2) = CodexBuilder::new(openai2, crate::context())
             .workspace(sim_workspace())
             .tools(direct_empty_tools())
             .durability(durable2)
@@ -1013,8 +1011,7 @@ fn check_resumed_delta_cleared(
         let env = SimGateEnv::new(&state_id)?;
         let openai1 = base_openai_https(&wire_run, Model::Sol62, true)?;
         let durable1 = env.open_durable(&state_id).await?;
-        let (agent1, _events1) = openai1
-            .into_builder()
+        let (agent1, _events1) = CodexBuilder::new(openai1, crate::context())
             .workspace(sim_workspace())
             .tools(direct_empty_tools())
             .durability(durable1)
@@ -1049,8 +1046,7 @@ fn check_resumed_delta_cleared(
 
         let openai2 = base_openai_https(&wire_run, Model::Sol62, true)?;
         let durable2 = env.reopen_durable(&state_id).await?;
-        let (agent2, _events2) = openai2
-            .into_builder()
+        let (agent2, _events2) = CodexBuilder::new(openai2, crate::context())
             .workspace(sim_workspace())
             .tools(direct_empty_tools())
             .durability(durable2)
@@ -1125,8 +1121,7 @@ fn check_facts_session_id_unrestored(
         let env = SimGateEnv::new(&state_id)?;
         let openai1 = base_openai_https(&wire_run, Model::Sol62, true)?;
         let durable1 = env.open_durable(&state_id).await?;
-        let (agent1, _events1) = openai1
-            .into_builder()
+        let (agent1, _events1) = CodexBuilder::new(openai1, crate::context())
             .session_id(explicit_session)
             .workspace(sim_workspace())
             .tools(direct_empty_tools())
@@ -1140,8 +1135,7 @@ fn check_facts_session_id_unrestored(
 
         let openai2 = base_openai_https(&wire_run, Model::Sol62, true)?;
         let durable2 = env.reopen_durable(&state_id).await?;
-        let (agent2, _events2) = openai2
-            .into_builder()
+        let (agent2, _events2) = CodexBuilder::new(openai2, crate::context())
             .workspace(sim_workspace())
             .tools(direct_empty_tools())
             .durability(durable2)
@@ -1211,8 +1205,7 @@ fn check_resumed_continuation_policy_unseeded(
         let env = SimGateEnv::new(&state_id)?;
         let openai1 = base_openai_https(&wire_run, Model::Sol62, true)?;
         let durable1 = env.open_durable(&state_id).await?;
-        let (agent1, _events1) = openai1
-            .into_builder()
+        let (agent1, _events1) = CodexBuilder::new(openai1, crate::context())
             .service_tier(ServiceTier::Fast)
             .workspace(sim_workspace())
             .tools(direct_empty_tools())
@@ -1226,8 +1219,7 @@ fn check_resumed_continuation_policy_unseeded(
 
         let openai2 = base_openai_https(&wire_run, Model::Sol62, true)?;
         let durable2 = env.reopen_durable(&state_id).await?;
-        let (agent2, _events2) = openai2
-            .into_builder()
+        let (agent2, _events2) = CodexBuilder::new(openai2, crate::context())
             .workspace(sim_workspace())
             .tools(direct_empty_tools())
             .durability(durable2)
@@ -1296,8 +1288,7 @@ fn check_continuation_restored_after_image_rewrite(
         let env = SimGateEnv::new(&state_id)?;
         let openai1 = base_openai_https(&wire_run, Model::Sol62, true)?;
         let durable1 = env.open_durable(&state_id).await?;
-        let (agent1, _events1) = openai1
-            .into_builder()
+        let (agent1, _events1) = CodexBuilder::new(openai1, crate::context())
             .workspace(sim_workspace())
             .tools(direct_empty_tools())
             .durability(durable1)
@@ -1341,8 +1332,7 @@ fn check_continuation_restored_after_image_rewrite(
 
         let openai2 = base_openai_https(&wire_run, Model::Sol62, true)?;
         let durable2 = env.reopen_durable(&state_id).await?;
-        let (agent2, _events2) = openai2
-            .into_builder()
+        let (agent2, _events2) = CodexBuilder::new(openai2, crate::context())
             .workspace(sim_workspace())
             .tools(direct_empty_tools())
             .durability(durable2)
@@ -1537,8 +1527,7 @@ fn check_tail_splice_discontinues(
         let env = SimGateEnv::new(&state_id)?;
         let openai1 = base_openai_https(&wire_run, Model::Sol62, true)?;
         let durable1 = env.open_durable(&state_id).await?;
-        let (agent1, _events1) = openai1
-            .into_builder()
+        let (agent1, _events1) = CodexBuilder::new(openai1, crate::context())
             .workspace(sim_workspace())
             .tools(direct_empty_tools())
             .durability(durable1)
@@ -1570,8 +1559,7 @@ fn check_tail_splice_discontinues(
 
         let openai2 = base_openai_https(&wire_run, Model::Sol62, true)?;
         let durable2 = env.reopen_durable(&state_id).await?;
-        let (agent2, _events2) = openai2
-            .into_builder()
+        let (agent2, _events2) = CodexBuilder::new(openai2, crate::context())
             .workspace(sim_workspace())
             .tools(direct_empty_tools())
             .durability(durable2)
@@ -1705,8 +1693,8 @@ fn legacy_restore(
     stats: &mut PromptCacheStats,
     python_only: Option<bool>,
 ) -> Result<(), String> {
-    let saved_scope = super::runtime::python_scope(python_only.map(|only| !only));
-    let resumed_scope = super::runtime::python_scope(python_only);
+    let saved_context = super::runtime::python_context(python_only.map(|only| !only));
+    let resumed_context = super::runtime::python_context(python_only);
     let mut rng = Rng::derive(seed, "codex-check-8");
     let clock = Clock::new();
     let sql = SimSql::open(seed ^ 0x8008, &clock);
@@ -1743,15 +1731,14 @@ fn legacy_restore(
         seed ^ 0x8008_0010,
         &clock,
         Some(crash_horizon_ns),
-        saved_scope.run(async move {
+        async move {
             let store1 =
                 SharedStore::new(sql_store1).map_err(|err| format!("sql store1: {err}"))?;
             let openai = base_openai_https(&wire1, Model::Sol62, false)?;
             let durable = DurableSession::open_shared(store1, state1, None)
                 .await
                 .map_err(|err| format!("legacy open1: {err}"))?;
-            let (agent, _events) = openai
-                .into_builder()
+            let (agent, _events) = CodexBuilder::new(openai, saved_context)
                 .workspace(sim_workspace())
                 .tools(legacy_tools(&v1_desc, python_only.is_some()))
                 .before_tool_call(Arc::new(LegacyCrashBeforeTool {
@@ -1766,7 +1753,7 @@ fn legacy_restore(
                 .map_err(|err| format!("legacy agent1 build: {err}"))?;
             let _ = run_turn(&agent, &prompt1, &op1).await?;
             Ok(())
-        }),
+        },
     )
     .map_err(|e| {
         format!(
@@ -1798,8 +1785,7 @@ fn legacy_restore(
         let durable = DurableSession::open_shared(store2, state_id, None)
             .await
             .map_err(|err| format!("legacy open2: {err}"))?;
-        let (agent, _events) = openai
-            .into_builder()
+        let (agent, _events) = CodexBuilder::new(openai, resumed_context)
             .workspace(sim_workspace())
             .tools(legacy_tools(&v2_desc, python_only.is_some()))
             .before_tool_call(Arc::new(LegacyCrashBeforeTool {
@@ -1815,7 +1801,7 @@ fn legacy_restore(
         let _ = run_turn(&agent, &prompt_text, &op_id).await?;
         Ok(())
     };
-    run_to_completion(seed ^ 0x8008_0020, &clock, resumed_scope.run(resume))
+    run_to_completion(seed ^ 0x8008_0020, &clock, resume)
         .map_err(|e| format!("check 8 epoch2: {e}"))?;
 
     let reqs = wire.http_requests();
@@ -2169,7 +2155,7 @@ fn check_child_inherits_parent_session_cache_key(
     let wire_run = Arc::clone(&wire);
     run_to_completion(seed ^ 0xC00C, &clock, async move {
         let openai = base_openai_https(&wire_run, Model::Sol62, true)?;
-        let (root, _events) = CodexBuilder::from(openai.into_builder())
+        let (root, _events) = CodexBuilder::new(openai, crate::context())
             .per_session_prompt_cache_key()
             .workspace(sim_workspace())
             .tools(direct_empty_tools())
@@ -2351,8 +2337,7 @@ fn check_prompt_cache_ttl_dropped(
         let def_env = SimGateEnv::new(&default_id)?;
         let openai_def = base_openai_https(&wire_run, Model::Astra62, false)?;
         let durable_def = def_env.open_durable(&default_id).await?;
-        let (agent_def, _events_def) = openai_def
-            .into_builder()
+        let (agent_def, _events_def) = CodexBuilder::new(openai_def, crate::context())
             .workspace(sim_workspace())
             .tools(direct_empty_tools())
             .durability(durable_def)
@@ -2375,8 +2360,7 @@ fn check_prompt_cache_ttl_dropped(
             .build()
             .map_err(|err| format!("openai ttl1 build: {err}"))?;
         let durable1 = env.open_durable(&ttl_id).await?;
-        let (agent1, _events1) = openai1
-            .into_builder()
+        let (agent1, _events1) = CodexBuilder::new(openai1, crate::context())
             .workspace(sim_workspace())
             .tools(direct_empty_tools())
             .durability(durable1)
@@ -2389,8 +2373,7 @@ fn check_prompt_cache_ttl_dropped(
 
         let openai2 = base_openai_https(&wire_run, Model::Astra62, false)?;
         let durable2 = env.reopen_durable(&ttl_id).await?;
-        let (agent2, _events2) = openai2
-            .into_builder()
+        let (agent2, _events2) = CodexBuilder::new(openai2, crate::context())
             .workspace(sim_workspace())
             .tools(direct_empty_tools())
             .durability(durable2)

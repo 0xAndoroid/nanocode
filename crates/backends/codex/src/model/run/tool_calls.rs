@@ -353,7 +353,11 @@ pub(super) const fn tool_output_tokens(model: Model, custom: Option<usize>) -> u
     }
 }
 
-pub(super) fn history_tool_output_tokens(model: Model, budget: usize) -> usize {
+pub(super) fn history_tool_output_tokens(
+    model: Model,
+    budget: usize,
+    tool_output_max_chars: Option<usize>,
+) -> usize {
     use crate::client::session::{TOOL_OUTPUT_TOKEN_LIMIT, with_serialization_allowance};
     let native = if model.truncates_tool_output_by_bytes() {
         with_serialization_allowance(budget)
@@ -363,11 +367,9 @@ pub(super) fn history_tool_output_tokens(model: Model, budget: usize) -> usize {
     if crate::sim::mutated(crate::sim::Mutation::PythonOnlyShortOutput) {
         return native;
     }
-    nanocode_home::session_settings()
-        .tool_output_max_chars
-        .map_or(native, |chars| {
-            native.max(with_serialization_allowance(chars))
-        })
+    tool_output_max_chars.map_or(native, |chars| {
+        native.max(with_serialization_allowance(chars))
+    })
 }
 
 pub(super) struct DetachedNestedToolEvents {
@@ -707,7 +709,14 @@ impl ModelRun {
         let session_id = events.request_id().to_owned();
         let model = self.model;
         let output_tokens = tool_output_tokens(model, self.config.custom_tool_output_tokens);
-        let history_tokens = history_tool_output_tokens(model, output_tokens);
+        let history_tokens = history_tool_output_tokens(
+            model,
+            output_tokens,
+            self.context_source
+                .session_context()
+                .settings
+                .tool_output_max_chars,
+        );
         conversation
             .managed
             .set_tool_output_token_limit(history_tokens);
@@ -721,6 +730,7 @@ impl ModelRun {
         let instruction_revision = self.instruction_revision;
         let execution_steps = self.execution_steps.clone();
         let images = self.images.clone();
+        let session_settings = &self.context_source.session_context().settings;
         let timing = nanocode_durability::ResultTiming::of_batch(prepared.len());
         let sequential = prepared
             .iter()
@@ -831,6 +841,7 @@ impl ModelRun {
                                         &active.span,
                                         recover,
                                         output_tokens,
+                                        session_settings,
                                     )
                                     .await
                                 };
@@ -1219,11 +1230,14 @@ impl ModelRun {
         tool_span: &nanocode_trace::Span,
         recover: bool,
         output_tokens: usize,
+        session_settings: &nanocode_home::SessionSettings,
     ) -> Result<CompletedToolCall> {
         let qualified_name = qualified_tool_name(&call);
         let refused = match (recover, before_tool_call) {
             (true, _) => None,
-            (false, _) if let Some(message) = unsupported_tool_message(tools, &call) => {
+            (false, _)
+                if let Some(message) = unsupported_tool_message(tools, &call, session_settings) =>
+            {
                 Some(message)
             }
             (false, Some(hook)) if !matches!(call.kind, CodeCallKind::ToolSearch) => {
@@ -1252,7 +1266,7 @@ impl ModelRun {
             record_tool_span_terminal(tool_span, "failed", "ERROR", 0, &output);
             let mut response_items = vec![tool_output(call.kind, call.call_id.clone(), &output)];
             if matches!(call.kind, CodeCallKind::ToolSearch)
-                && nanocode_home::session_settings().python_only == Some(true)
+                && session_settings.python_only == Some(true)
                 && let ToolOutputBody::Text(hint) = &output
             {
                 response_items.push(ResponseItem::message(
@@ -1592,7 +1606,18 @@ mod tests {
         let config = ModelConfig::for_sim(Model::Luna);
         for exposure in [ToolExposure::DirectAndCodeMode, ToolExposure::DirectOnly] {
             let tools = Tools::builder().exposure(exposure).build().expect("tools");
-            let runtime = tool_runtime(".", &config, &tools);
+            let runtime = tool_runtime(
+                ".",
+                &config,
+                &tools,
+                Arc::new(nanocode_home::SessionContext::new(
+                    std::env::temp_dir(),
+                    nanocode_home::SessionSettings::default(),
+                    Vec::new(),
+                    nanocode_home::SessionShell::Disabled,
+                    None,
+                )),
+            );
             for (namespace, name) in [("web", "run"), ("image_gen", "imagegen")] {
                 let call = CodeCall {
                     call_id: "call".into(),
@@ -1601,7 +1626,14 @@ mod tests {
                     kind: CodeCallKind::Function,
                     input: "{}".into(),
                 };
-                assert!(unsupported_tool_message(&runtime, &call).is_some());
+                assert!(
+                    unsupported_tool_message(
+                        &runtime,
+                        &call,
+                        &nanocode_home::SessionSettings::default(),
+                    )
+                    .is_some()
+                );
             }
         }
     }
@@ -1609,16 +1641,19 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn model_can_dispatch_promoted_workspace_tool() {
-        use nanocode_home::shell::{Shell, choose};
-
-        choose(Shell::psh("/bin/sh".into(), Vec::new())).expect("test shell");
+        let session_context = nanocode_home::SessionContext::from_process_env(
+            std::env::temp_dir(),
+            nanocode_home::SessionSettings::default(),
+            nanocode_home::SessionShell::System("/bin/sh".into()),
+            Some(Arc::new(|_, _| Ok(()))),
+        );
         let tools = Tools::builder()
             .exposure(ToolExposure::CodeModeOnly)
             .direct_code_tools(["exec_command".into()])
             .build()
             .expect("tools");
         let config = ModelConfig::for_sim(Model::Luna);
-        let runtime = tool_runtime(".", &config, &tools);
+        let runtime = tool_runtime(".", &config, &tools, Arc::new(session_context));
         let (events, _receiver) = EventSink::channel("session".into());
         let call = CodeCall {
             call_id: "call".into(),
@@ -1629,26 +1664,11 @@ mod tests {
                 serde_json::json!({"cmd": "printf promoted", "login": false, "shell": "/bin/sh"})
                     .to_string(),
         };
-        let mut environment: Vec<_> = std::env::vars_os().collect();
-        if !environment.iter().any(|(key, _)| key == "SHELL") {
-            environment.push((
-                "SHELL".into(),
-                nanocode_home::shell::default_shell_path().into(),
-            ));
-        }
-        let scope = Arc::new(nanocode_home::SessionScope {
-            settings: Arc::default(),
-            nanocode_home: std::env::temp_dir(),
-            environment,
-            pass_env: Vec::new(),
-            pyrepl_bin: None,
-            pre_tool_hook: Some(Arc::new(|_, _| Ok(()))),
-        });
         let result = nanocode_executor::Builder::new_current_thread()
             .enable_all()
             .build()
             .expect("runtime")
-            .block_on(scope.run(ModelRun::execute_model_tool_call(
+            .block_on(ModelRun::execute_model_tool_call(
                 &runtime,
                 &ImageHistory::default(),
                 &events,
@@ -1667,7 +1687,8 @@ mod tests {
                 &nanocode_trace::Span::none(),
                 false,
                 DEFAULT_TOOL_OUTPUT_TOKENS,
-            )))
+                &nanocode_home::SessionSettings::default(),
+            ))
             .expect("tool execution");
         assert!(result.success, "{:?}", result.output);
         assert_eq!(result.structured_result["output"], "promoted");

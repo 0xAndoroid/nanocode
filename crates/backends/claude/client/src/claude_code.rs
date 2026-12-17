@@ -28,6 +28,7 @@ const CLAIM_POLL: Duration = Duration::from_millis(100);
 #[derive(Clone)]
 struct ClaudeCodeLogin {
     http: nanocode_http::Client,
+    session_context: Arc<nanocode_home::SessionContext>,
 }
 
 fn nfc(path: &std::ffi::OsStr) -> String {
@@ -35,10 +36,11 @@ fn nfc(path: &std::ffi::OsStr) -> String {
     path.to_string_lossy().nfc().collect()
 }
 
-fn keychain_service() -> String {
-    let scoped = match std::env::var_os(SECURE_STORAGE_DIR_ENV) {
+fn keychain_service(context: &nanocode_home::SessionContext) -> String {
+    let scoped = match context.var_os(SECURE_STORAGE_DIR_ENV) {
         Some(directory) => Some(directory).filter(|directory| !directory.is_empty()),
-        None => std::env::var_os(nanocode_home::CLAUDE_CONFIG_DIR_ENV)
+        None => context
+            .var_os(nanocode_home::CLAUDE_CONFIG_DIR_ENV)
             .filter(|directory| !directory.is_empty()),
     };
     match scoped {
@@ -51,8 +53,11 @@ fn keychain_service() -> String {
     }
 }
 
-fn keychain_account() -> Option<String> {
-    let user = std::env::var("USER").ok().filter(|user| !user.is_empty())?;
+fn keychain_account(context: &nanocode_home::SessionContext) -> Option<String> {
+    let user = context
+        .var_os("USER")
+        .and_then(|value| value.into_string().ok())
+        .filter(|user| !user.is_empty())?;
     Some(
         if user
             .bytes()
@@ -65,8 +70,11 @@ fn keychain_account() -> Option<String> {
     )
 }
 
-fn credentials_path(home: &nanocode_home::AgentHome) -> PathBuf {
-    let directory = match std::env::var_os(SECURE_STORAGE_DIR_ENV) {
+fn credentials_path(
+    home: &nanocode_home::AgentHome,
+    context: &nanocode_home::SessionContext,
+) -> PathBuf {
+    let directory = match context.var_os(SECURE_STORAGE_DIR_ENV) {
         Some(directory) if !directory.is_empty() => PathBuf::from(nfc(&directory)),
         Some(_) => home.user_home().map_or_else(
             || home.claude_home().to_path_buf(),
@@ -92,20 +100,21 @@ struct Login {
 }
 
 impl Login {
-    async fn load() -> Result<Self, ClaudeAuthUnavailable> {
-        if nanocode_home::session_settings().load_user_settings == Some(false) {
+    async fn load(context: &nanocode_home::SessionContext) -> Result<Self, ClaudeAuthUnavailable> {
+        if context.settings.load_user_settings == Some(false) {
             return Err(unavailable("Claude Code login disabled for this session"));
         }
-        let home = nanocode_home::AgentHome::from_env()
+        let home = context
+            .agent_home()
             .map_err(|error| unavailable(&error.to_string()))?;
-        let path = credentials_path(&home);
+        let path = credentials_path(&home, context);
         let directory = path
             .parent()
             .map_or_else(|| home.claude_home().to_path_buf(), Path::to_path_buf);
         let mut keychain = None;
         if cfg!(target_os = "macos") {
-            let service = keychain_service();
-            let account = keychain_account();
+            let service = keychain_service(context);
+            let account = keychain_account(context);
             let mut command = nanocode_executor::process::Command::new("security");
             command.arg("find-generic-password");
             if let Some(account) = &account {
@@ -184,7 +193,10 @@ impl Login {
         ClaudeAccessToken::new(token, UNIX_EPOCH + Duration::from_millis(expires_at))
     }
 
-    async fn save(&self) -> Result<(), ClaudeAuthUnavailable> {
+    async fn save(
+        &self,
+        context: &nanocode_home::SessionContext,
+    ) -> Result<(), ClaudeAuthUnavailable> {
         let bytes = serde_json::to_vec(&self.document).map_err(|error| {
             unavailable(&format!(
                 "cannot encode the refreshed Claude Code login: {error}"
@@ -200,7 +212,7 @@ impl Login {
                 })?;
                 write_keychain(service, account, &bytes).await?;
                 let (token, _) = self.access()?;
-                let saved = Self::load().await?;
+                let saved = Self::load(context).await?;
                 if saved.access()?.0 != token {
                     return Err(unavailable(
                         "the macOS keychain did not keep the refreshed Claude Code login",
@@ -314,7 +326,7 @@ impl ClaudeCodeLogin {
         &self,
         rejected: Option<&HeaderValue>,
     ) -> Result<ClaudeAccessToken, ClaudeAuthUnavailable> {
-        let login = Login::load().await?;
+        let login = Login::load(&self.session_context).await?;
         if login.usable(rejected)? {
             return login.token();
         }
@@ -370,13 +382,13 @@ impl ClaudeCodeLogin {
         &self,
         rejected: Option<&HeaderValue>,
     ) -> Result<ClaudeAccessToken, ClaudeAuthUnavailable> {
-        let mut login = Login::load().await?;
+        let mut login = Login::load(&self.session_context).await?;
         if login.usable(rejected)? {
             nanocode_trace::info!(target: "nanocode_claude", "reused a Claude Code login refreshed by another process");
             return login.token();
         }
         self.exchange(&mut login).await?;
-        login.save().await?;
+        login.save(&self.session_context).await?;
         nanocode_trace::info!(target: "nanocode_claude", "refreshed the Claude Code login");
         login.token()
     }
@@ -510,28 +522,37 @@ impl ClaudeClient {
 }
 
 impl ClaudeClient {
-    pub fn subscription_or_key(api_key: &str) -> Result<Self, ClaudeAuthUnavailable> {
+    pub fn subscription_or_key(
+        api_key: &str,
+        session_context: Arc<nanocode_home::SessionContext>,
+    ) -> Result<Self, ClaudeAuthUnavailable> {
         let http = Self::http_client();
         let login = Arc::new(crate::ClaudeAuthOrKey::new(
-            signed_in(&http),
+            signed_in(&http, session_context),
             Some(api_key),
         )?);
         Ok(Self::subscription(http, login))
     }
-}
 
-fn signed_in(http: &nanocode_http::Client) -> Arc<crate::home::HomeFirst> {
-    let claude_code = Arc::new(RefreshingClaudeAuth::new(
-        Arc::new(ClaudeCodeLogin { http: http.clone() }),
-        REFRESH_MARGIN,
-    ));
-    Arc::new(crate::home::HomeFirst::new(claude_code))
-}
-
-impl Default for ClaudeClient {
-    fn default() -> Self {
+    #[must_use]
+    pub fn signed_in(session_context: Arc<nanocode_home::SessionContext>) -> Self {
         let http = Self::http_client();
-        let login = signed_in(&http);
+        let login = signed_in(&http, session_context);
         Self::subscription(http, login)
     }
+}
+
+fn signed_in(
+    http: &nanocode_http::Client,
+    session_context: Arc<nanocode_home::SessionContext>,
+) -> Arc<crate::home::HomeFirst> {
+    let home = session_context.nanocode_home.clone();
+    let claude_code = Arc::new(RefreshingClaudeAuth::new(
+        Arc::new(ClaudeCodeLogin {
+            http: http.clone(),
+            session_context,
+        }),
+        REFRESH_MARGIN,
+    ));
+    Arc::new(crate::home::HomeFirst::new(&home, claude_code))
 }

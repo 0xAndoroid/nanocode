@@ -42,16 +42,21 @@ pub fn host_tools(
     workspace: PathBuf,
     files: Arc<dyn FileHost>,
     shell: Arc<dyn ForegroundExecutor>,
+    context: Arc<nanocode_home::SessionContext>,
 ) -> Result<Tools, ToolsBuildError> {
     let workspace: Arc<Path> = workspace.into();
     let jobs = Arc::new(HostJobs::default());
-    let mut tools = file_tools(Arc::clone(&workspace), files);
-    tools = tools.tool(HostBashTool(ClaudeBash::new(HostBash {
-        workspace,
-        shell,
-        jobs: Arc::clone(&jobs),
-    })));
-    if nanocode_process_contracts::session_settings().disable_background_tasks_tool != Some(true) {
+    let mut tools = file_tools(Arc::clone(&workspace), files, Arc::clone(&context));
+    let disabled = context.settings.disable_background_tasks_tool == Some(true);
+    tools = tools.tool(HostBashTool(ClaudeBash::new(
+        HostBash {
+            workspace,
+            shell,
+            jobs: Arc::clone(&jobs),
+        },
+        context,
+    )));
+    if !disabled {
         for tool in [HostTool::TaskOutput, HostTool::TaskStop] {
             tools = tools.tool(HostTaskTool {
                 tool,
@@ -67,13 +72,18 @@ pub fn host_tools(
 pub fn host_file_tools(
     workspace: PathBuf,
     files: Arc<dyn FileHost>,
+    context: Arc<nanocode_home::SessionContext>,
 ) -> Result<Tools, ToolsBuildError> {
-    file_tools(workspace.into(), files)
+    file_tools(workspace.into(), files, context)
         .build()
         .map(|tools| tools.with_code_mode_policy(crate::code_mode_policy::claude_tool_policy()))
 }
 
-fn file_tools(workspace: Arc<Path>, files: Arc<dyn FileHost>) -> nanocode_tool_host::ToolsBuilder {
+fn file_tools(
+    workspace: Arc<Path>,
+    files: Arc<dyn FileHost>,
+    context: Arc<nanocode_home::SessionContext>,
+) -> nanocode_tool_host::ToolsBuilder {
     let mut tools = Tools::builder().without_defaults();
     for name in ["Read", "Edit", "Write"] {
         let upstream = nanocode_backend_claude_tools::upstream::tool(name);
@@ -88,6 +98,7 @@ fn file_tools(workspace: Arc<Path>, files: Arc<dyn FileHost>) -> nanocode_tool_h
             name,
             workspace: Arc::clone(&workspace),
             files: Arc::clone(&files),
+            context: Arc::clone(&context),
         });
     }
     tools
@@ -98,6 +109,7 @@ struct HostFileTool {
     definition: ToolDefinition,
     workspace: Arc<Path>,
     files: Arc<dyn FileHost>,
+    context: Arc<nanocode_home::SessionContext>,
 }
 
 impl HostFileTool {
@@ -118,11 +130,18 @@ impl HostFileTool {
                     return Err("pages is only applicable to PDF files".into());
                 }
                 let content = self.existing(&path).await?;
-                text_files::read(file_path, content.len() as u64, input, budget, || {
-                    Ok(content
-                        .split('\n')
-                        .map(|line| Ok(line.trim_end_matches('\r').to_owned())))
-                })
+                text_files::read(
+                    file_path,
+                    content.len() as u64,
+                    input,
+                    budget,
+                    &self.context,
+                    || {
+                        Ok(content
+                            .split('\n')
+                            .map(|line| Ok(line.trim_end_matches('\r').to_owned())))
+                    },
+                )
             }
             "Write" => {
                 let content = input

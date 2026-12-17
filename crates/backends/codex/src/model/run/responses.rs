@@ -163,6 +163,10 @@ impl ModelRun {
         let history_tokens = history_tool_output_tokens(
             model,
             tool_output_tokens(model, self.config.custom_tool_output_tokens),
+            self.context_source
+                .session_context()
+                .settings
+                .tool_output_max_chars,
         );
         if let Some(facts) = facts.filter(|facts| !facts.replays()) {
             let mut template = serde_json::Map::new();
@@ -305,7 +309,11 @@ impl ModelRun {
                     outcome = self.client.execute(request).instrument(span.clone()).await;
                 }
                 if self.config.headless_tuning()
-                    && !nanocode_home::session_settings().exact_instructions
+                    && !self
+                        .context_source
+                        .session_context()
+                        .settings
+                        .exact_instructions
                     && !*refusal_nudged
                     && outcome.as_ref().is_err_and(|error| {
                         error
@@ -545,12 +553,18 @@ pub(super) fn validate_provider_response_id(response_id: &str) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn unsupported_tool_message(tools: &ToolRuntime, call: &CodeCall) -> Option<String> {
+pub(super) fn unsupported_tool_message(
+    tools: &ToolRuntime,
+    call: &CodeCall,
+    settings: &nanocode_home::SessionSettings,
+) -> Option<String> {
     let qualified_name = qualified_tool_name(call);
     if tools.can_call_direct(&qualified_name) {
         return None;
     }
-    if let Some(message) = nanocode_tool_host::__private::python_only_refusal(&qualified_name) {
+    if let Some(message) =
+        nanocode_tool_host::__private::python_only_refusal(&qualified_name, settings)
+    {
         return Some(message);
     }
     Some(match &call.kind {
@@ -910,9 +924,10 @@ pub(super) fn model_tools(
     config: &ModelConfig,
     model: Model,
     session_id: &str,
+    settings: &nanocode_home::SessionSettings,
 ) -> Vec<ToolDefinition> {
     let (mut tool_specs, _) = model_tool_contract(tools, session_id);
-    append_web_search(tools, config, model, &mut tool_specs);
+    append_web_search(tools, config, model, settings, &mut tool_specs);
     tool_specs
 }
 
@@ -921,10 +936,11 @@ pub(super) fn try_model_tools(
     config: &ModelConfig,
     model: Model,
     session_id: &str,
+    settings: &nanocode_home::SessionSettings,
 ) -> Result<Vec<ToolDefinition>> {
     let (mut tool_specs, _) =
         try_model_tool_contract(tools, session_id).map_err(NanocodeError::InvalidRequest)?;
-    append_web_search(tools, config, model, &mut tool_specs);
+    append_web_search(tools, config, model, settings, &mut tool_specs);
     Ok(tool_specs)
 }
 
@@ -932,9 +948,9 @@ fn append_web_search(
     tools: &ToolRuntime,
     config: &ModelConfig,
     model: Model,
+    settings: &nanocode_home::SessionSettings,
     tool_specs: &mut Vec<ToolDefinition>,
 ) {
-    let settings = nanocode_home::session_settings();
     if tools.web_search_enabled()
         && settings.web_search_command.is_none()
         && settings.web_fetch_command.is_none()
@@ -996,10 +1012,10 @@ pub(super) fn attempt_factory(
     prompt_cache: &ModelPromptCache,
     model: Model,
     tools: &ToolRuntime,
-    config: &ModelConfig,
+    (config, settings): (&ModelConfig, &nanocode_home::SessionSettings),
 ) -> Result<ResponsesAttemptFactory> {
     let system_prompt = config.base_system_prompt();
-    let tool_specs = try_model_tools(tools, config, model, events.request_id())?;
+    let tool_specs = try_model_tools(tools, config, model, events.request_id(), settings)?;
     let (tool_specs, system_prompt) = transformed_prefix(
         tool_specs,
         &system_prompt,

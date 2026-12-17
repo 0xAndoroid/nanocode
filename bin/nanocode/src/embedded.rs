@@ -8,7 +8,7 @@ mod tests;
 #[cfg(test)]
 mod transient_tests;
 
-use std::{fmt, path::PathBuf, sync::Arc};
+use std::{fmt, sync::Arc};
 
 pub use events::{LogPage, LoggedEvent};
 pub use nanocode;
@@ -16,8 +16,10 @@ use nanocode::{
     Agent, ForkRequest, ModelSelection, ModelTransport, PromptRequest, Turn,
     backend::CompactionResult,
 };
-pub use nanocode_home::{ContextStepPolicy, PythonLease, PythonWorker, SessionSettings};
-pub use nanocode_process::{CommandPolicy, PolicyCommand, SessionScope};
+pub use nanocode_home::{
+    CommandPolicy, ContextStepPolicy, PolicyCommand, PythonLease, PythonWorker, SessionContext,
+    SessionSettings,
+};
 use nanocode_sync::FutureExt;
 pub use options::{Cua, Hand, OpenOptions};
 pub use rewind::{PromptTurn, Refusal, Rewind, RewindError, Rewound, Trigger, rewind, turns};
@@ -88,8 +90,7 @@ pub struct Carried {
 }
 
 pub struct Session {
-    scope: Arc<SessionScope>,
-    home: PathBuf,
+    context: Arc<SessionContext>,
     host: Host,
     agent: Agent,
     model: ModelSelection,
@@ -104,37 +105,30 @@ enum Keep {
 }
 
 impl Session {
-    pub async fn open(mut options: OpenOptions) -> Result<Self, Error> {
-        let (scope, cua) = options.take_scope()?;
-        scope
-            .run(Self::open_in(
-                Arc::clone(&scope),
-                options,
-                cua,
-                #[cfg(test)]
-                None,
-            ))
-            .await
+    pub async fn open(mut options: OpenOptions, cua: Cua) -> Result<Self, Error> {
+        let (context, cua) = options.take_context(cua)?;
+        Self::open_in(
+            context,
+            options,
+            cua,
+            #[cfg(test)]
+            None,
+        )
+        .await
     }
 
     #[cfg(test)]
     async fn open_with_clients(
         mut options: OpenOptions,
+        cua: Cua,
         clients: host::ModelClients,
     ) -> Result<Self, Error> {
-        let (scope, cua) = options.take_scope()?;
-        scope
-            .run(Self::open_in(
-                Arc::clone(&scope),
-                options,
-                cua,
-                Some(clients),
-            ))
-            .await
+        let (context, cua) = options.take_context(cua)?;
+        Self::open_in(context, options, cua, Some(clients)).await
     }
 
     async fn open_in(
-        scope: Arc<SessionScope>,
+        context: Arc<SessionContext>,
         options: OpenOptions,
         cua: host::CuaMode,
         #[cfg(test)] clients_override: Option<host::ModelClients>,
@@ -146,11 +140,12 @@ impl Session {
         {
             return Err(Error::SessionNotFound);
         }
-        let home = options.home.clone();
-        let plan =
-            nanocode_platform::spawn_blocking(move || options.prepare(model, store, gates, cua))
-                .await
-                .map_err(host::Error::from)??;
+        let prepare_context = Arc::clone(&context);
+        let plan = nanocode_platform::spawn_blocking(move || {
+            options.prepare(prepare_context, model, store, gates, cua)
+        })
+        .await
+        .map_err(host::Error::from)??;
         #[cfg(test)]
         let plan = {
             let mut plan = plan;
@@ -173,8 +168,7 @@ impl Session {
         let agent = open_agent(&host, &plan.model, plan.launch).boxed().await;
         match agent {
             Ok(agent) => Ok(Self {
-                scope,
-                home,
+                context,
                 host,
                 agent,
                 model: plan.model,
@@ -199,8 +193,8 @@ impl Session {
     }
 
     #[must_use]
-    pub fn scope(&self) -> Arc<SessionScope> {
-        Arc::clone(&self.scope)
+    pub fn session_context(&self) -> Arc<SessionContext> {
+        Arc::clone(&self.context)
     }
 
     #[must_use]
@@ -218,8 +212,7 @@ impl Session {
         thinking: Option<String>,
         instructions: Option<String>,
     ) -> Result<Turn, Error> {
-        self.scope()
-            .run(self.start_turn(prompt, request_id, thinking, instructions))
+        self.start_turn(prompt, request_id, thinking, instructions)
             .await
             .map_err(Error::Host)
     }
@@ -289,17 +282,14 @@ impl Session {
     }
 
     pub async fn context(&self) -> Result<nanocode::backend::ContextBudget, Error> {
-        self.scope()
-            .run(self.agent.context_budget())
+        self.agent
+            .context_budget()
             .await
             .map_err(|error| Error::Host(error.into()))
     }
 
     pub async fn fork(&mut self) -> Result<String, Error> {
-        self.scope
-            .run(self.fork_latest())
-            .await
-            .map_err(Error::Host)
+        self.fork_latest().await.map_err(Error::Host)
     }
 
     async fn fork_latest(&self) -> host::Result<String> {
@@ -310,10 +300,7 @@ impl Session {
     }
 
     pub async fn fork_transient(&mut self) -> Result<Self, Error> {
-        self.scope
-            .run(self.transient_child())
-            .await
-            .map_err(Error::Host)
+        self.transient_child().await.map_err(Error::Host)
     }
 
     async fn transient_child(&self) -> host::Result<Self> {
@@ -334,8 +321,7 @@ impl Session {
             shutdown?;
         }
         Ok(Self {
-            scope: Arc::clone(&self.scope),
-            home: self.home.clone(),
+            context: Arc::clone(&self.context),
             host: self.host.clone(),
             agent,
             model: self.model.clone(),
@@ -374,14 +360,14 @@ impl Session {
 
     fn home(&self) -> Home<'_> {
         Home {
-            path: &self.home,
+            path: &self.context.nanocode_home,
             host: &self.host,
             model: &self.model,
         }
     }
 
     pub async fn fork_with_cut(&mut self) -> Result<ForkCut, Error> {
-        self.scope.run(self.fork_cut()).await.map_err(Error::Host)
+        self.fork_cut().await.map_err(Error::Host)
     }
 
     async fn fork_cut(&self) -> host::Result<ForkCut> {
@@ -398,8 +384,7 @@ impl Session {
     }
 
     pub async fn compact(&mut self, instructions: Option<String>) -> Result<Compaction, Error> {
-        self.scope
-            .run(self.compact_saved(instructions.as_deref()))
+        self.compact_saved(instructions.as_deref())
             .await
             .map_err(Error::Host)
     }
@@ -427,8 +412,7 @@ impl Session {
         source_session_id: &str,
         cut_token: &str,
     ) -> Result<Carried, Error> {
-        self.scope()
-            .run(self.carry(source_session_id, cut_token))
+        self.carry(source_session_id, cut_token)
             .await
             .map_err(Error::Host)
     }
@@ -453,10 +437,7 @@ impl Session {
     }
 
     pub async fn close(self, retire_pyrepl: bool) -> Result<(), Error> {
-        self.scope()
-            .run(self.shutdown(retire_pyrepl))
-            .await
-            .map_err(Error::Host)
+        self.shutdown(retire_pyrepl).await.map_err(Error::Host)
     }
 
     async fn shutdown(self, retire_pyrepl: bool) -> host::Result<()> {
@@ -482,8 +463,9 @@ impl Session {
         servers.map_err(host::Error::from)?;
         if (retire_pyrepl || self.keep == Keep::Transient) && !self.host.config.replace {
             let id = self.id().to_owned();
+            let context = Arc::clone(&self.context);
             nanocode_platform::spawn_blocking(move || {
-                nanocode::code_mode::pyrepl::retire_lease(&id)
+                nanocode::code_mode::pyrepl::retire_lease(&context, &id)
             })
             .await??;
         }

@@ -285,7 +285,11 @@ pub(super) fn call_tool<'a>(
         let code_tokens = state
             .tool_result_tokens
             .map_or(TOOL_RESULT_TOKEN_LIMIT, std::num::NonZeroU64::get);
-        let (content, cut) = match tool_result_limit(name, code_tokens) {
+        let (content, cut) = match tool_result_limit(
+            name,
+            code_tokens,
+            state.session_context.settings.tool_output_max_chars,
+        ) {
             None => (content, None),
             Some(limit) => bound_tool_result(content, limit),
         };

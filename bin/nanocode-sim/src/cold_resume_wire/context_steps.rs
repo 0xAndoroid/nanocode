@@ -1,5 +1,5 @@
 use super::*;
-use nanocode_home::{ContextStepPolicy, SessionScope, SessionSettings};
+use nanocode_home::{ContextStepPolicy, SessionContext, SessionSettings};
 use nanocode_tool_host::context_steps::plan;
 use std::collections::VecDeque;
 
@@ -77,7 +77,7 @@ impl nanocode::FunctionHandler for Script {
 }
 
 #[derive(Clone)]
-struct Wire(Backend, Arc<Script>);
+struct Wire(Backend, Arc<Script>, Arc<SessionContext>);
 
 impl Wire {
     fn reply(&self, bytes: &[u8]) -> (StatusCode, String) {
@@ -341,7 +341,7 @@ impl Wire {
                 .parallel_tool_calls(name != "serial"),
             );
         }
-        let builder = nanocode::Nanocode::builder()
+        let builder = nanocode::Nanocode::builder(Arc::clone(&self.2))
             .runner_management(false)
             .workspace(std::env::temp_dir())
             .tools(tools.build().map_err(|e| e.to_string())?);
@@ -471,20 +471,19 @@ impl Wire {
     }
 }
 
-fn scope(enabled: bool, exact: bool) -> Arc<SessionScope> {
-    Arc::new(SessionScope {
-        settings: Arc::new(SessionSettings {
+fn scope(enabled: bool, exact: bool) -> Arc<SessionContext> {
+    Arc::new(SessionContext::new(
+        "/sim-home".into(),
+        SessionSettings {
             context_steps: enabled.then(policy),
             auto_compact: Some(false),
             exact_instructions: exact,
             ..Default::default()
-        }),
-        nanocode_home: "/sim-home".into(),
-        environment: Vec::new(),
-        pass_env: Vec::new(),
-        pyrepl_bin: None,
-        pre_tool_hook: None,
-    })
+        },
+        Vec::new(),
+        nanocode_home::SessionShell::Disabled,
+        None,
+    ))
 }
 
 fn history(body: &Value) -> Result<&[Value], String> {
@@ -923,14 +922,12 @@ pub(super) async fn check(seed: u64, stats: &mut ColdResumeWireStats) -> Result<
         let session = format!("0190f5a2-7c1e-7000-8040-{seed:012x}");
         let plain_gates = MeteredGates::new();
         let gates = MeteredGates::new();
-        let plain = Wire(backend, Arc::default());
-        let live = Wire(backend, Arc::default());
         let exact = seed.is_multiple_of(2);
+        let plain = Wire(backend, Arc::default(), scope(false, exact));
+        let live = Wire(backend, Arc::default(), scope(true, exact));
         let result: Result<(), String> = async {
-            let plain_events = scope(false, exact)
-                .run(plain.first(&session, &plain_gates))
-                .await?;
-            let live_events = scope(true, exact).run(live.first(&session, &gates)).await?;
+            let plain_events = plain.first(&session, &plain_gates).await?;
+            let live_events = live.first(&session, &gates).await?;
             live.compare(&plain)?;
             if plain_events.is_empty() || live_events != plain_events {
                 let diff = plain_events.iter().zip(&live_events).find(|(a, b)| a != b);
@@ -950,22 +947,16 @@ pub(super) async fn check(seed: u64, stats: &mut ColdResumeWireStats) -> Result<
                     live_logged.len()
                 ));
             }
-            scope(true, exact)
-                .run(live.resume(&session, &gates))
-                .await?;
-            scope(true, exact)
-                .run(async {
-                    let checkpointed = Wire(backend, Arc::default());
-                    let agent = checkpointed.open(None, &session, true).await?;
-                    checkpointed.cancel(&agent).await
-                })
-                .await?;
+            live.resume(&session, &gates).await?;
+            {
+                let checkpointed = Wire(backend, Arc::default(), scope(true, exact));
+                let agent = checkpointed.open(None, &session, true).await?;
+                checkpointed.cancel(&agent).await?;
+            }
             if backend == Backend::Claude {
-                let parallel = Wire(backend, Arc::default());
+                let parallel = Wire(backend, Arc::default(), scope(true, exact));
                 let parallel_session = format!("0190f5a2-7c1e-7000-8041-{seed:012x}");
-                scope(true, exact)
-                    .run(parallel.parallel_cancel(&parallel_session))
-                    .await?;
+                parallel.parallel_cancel(&parallel_session).await?;
             }
             Ok(())
         }

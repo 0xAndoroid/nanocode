@@ -357,7 +357,7 @@ fn process(gates: Arc<CrashGates>) -> Result<Process, String> {
     .with_transport(Wire {
         requests: AtomicU64::new(0),
     });
-    let runtime = Nanocode::builder()
+    let runtime = Nanocode::builder(crate::context())
         .tools(tools())
         .runner_management(false)
         .thinking(Thinking::Low)

@@ -396,7 +396,7 @@ async fn run_model_preempt(wire: Arc<PreemptWire>, kv: SimSql) -> Result<(), Str
         .map_err(|error| format!("tools: {error}"))?;
     let store = nanocode::session_store(kv.store())
         .map_err(|error| format!("session store: {error}"))?;
-    let runtime = Nanocode::builder()
+    let runtime = Nanocode::builder(crate::context())
         .tools(tools)
         .runner_management(false)
         .thinking(Thinking::Low)
@@ -731,7 +731,7 @@ async fn run_preempt_resume(
         .tool_recovery(Arc::new(Unknown))
         .build()
         .map_err(|error| error.to_string())?;
-    let builder = Nanocode::builder()
+    let builder = Nanocode::builder(crate::context())
         .tools(tools)
         .runner_management(false)
         .thinking(Thinking::Low)

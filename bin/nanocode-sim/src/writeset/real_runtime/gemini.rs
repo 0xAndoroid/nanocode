@@ -148,7 +148,7 @@ pub(super) async fn agent(
     gate: Option<Arc<GateEffects>>,
     session: &str,
 ) -> Result<(Agent, Nanocode), String> {
-    let runtime = Nanocode::builder()
+    let runtime = Nanocode::builder(crate::context())
         .tools(tools(shared, gate)?)
         .runner_management(false)
         .thinking(Thinking::Low)

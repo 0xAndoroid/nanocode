@@ -32,7 +32,7 @@ impl UserService {
             .join(format!("Library/LaunchAgents/{}.plist", self.name));
         #[cfg(not(target_os = "macos"))]
         {
-            let config = crate::var_os("XDG_CONFIG_HOME")
+            let config = std::env::var_os("XDG_CONFIG_HOME")
                 .map(PathBuf::from)
                 .filter(|p| p.is_absolute())
                 .unwrap_or_else(|| self.home.join(".config"));

@@ -249,6 +249,7 @@ async fn opened(
     state: &DurableSession,
     log: Arc<dyn FactLog>,
     explicit_prompt_cache_key: Option<String>,
+    pinned_settings: Option<String>,
 ) -> AgentResult<FactsOpened> {
     let state_id = state.state_id().to_owned();
     let facts = CodexFacts::open(log)?.keeping_only_facts(true);
@@ -302,6 +303,7 @@ async fn opened(
         round: SwapOption::from_pointee(steps),
         pending: nanocode_sync::Slot::new(Some(steers)),
         explicit_prompt_cache_key,
+        pinned_settings,
     };
     if let Some(open) = open {
         policy.open.store(Some(Arc::new(open)));
@@ -320,6 +322,7 @@ pub(crate) async fn open_child(
     child: String,
     record: Option<nanocode_durability::SessionRecord>,
     explicit_prompt_cache_key: Option<String>,
+    settings: &nanocode_home::SessionSettings,
 ) -> AgentResult<(FactsOpened, ChildJournal)> {
     let state = DurableSession::open_shared_described(store, child, None, record)
         .await
@@ -328,7 +331,13 @@ pub(crate) async fn open_child(
         .facts()
         .ok_or_else(|| invalid("spawned a child on a store that keeps no facts"))?;
     Ok((
-        opened(&state, log, explicit_prompt_cache_key).await?,
+        opened(
+            &state,
+            log,
+            explicit_prompt_cache_key,
+            nanocode_agent_core::pinned_settings(settings),
+        )
+        .await?,
         state.child_journal(),
     ))
 }
@@ -340,6 +349,7 @@ pub(super) async fn keep_only_facts<F>(
 ) -> AgentResult<CodexBuilder<F>> {
     let state_id = state.state_id().to_owned();
     let explicit_prompt_cache_key = builder.explicit_prompt_cache_key().map(str::to_owned);
+    let pinned_settings = nanocode_agent_core::pinned_settings(&builder.session_context().settings);
     builder = builder
         .child_journal(state.child_journal())
         .inlined_images();
@@ -349,7 +359,7 @@ pub(super) async fn keep_only_facts<F>(
         builder = builder.session_id(session_id);
     }
     builder = builder.default_prompt_cache_key(state_id);
-    let opened = opened(state, log, explicit_prompt_cache_key).await?;
+    let opened = opened(state, log, explicit_prompt_cache_key, pinned_settings).await?;
     if !builder.prompt_cache_retention_explicit
         && let Some(retention) = opened.prompt_cache_retention
     {
@@ -379,6 +389,7 @@ struct FactsExecution {
     journal: DurableExecution,
     pending: nanocode_sync::Slot<Vec<(String, String, u32)>>,
     explicit_prompt_cache_key: Option<String>,
+    pinned_settings: Option<String>,
 }
 
 impl FactsExecution {
@@ -525,7 +536,7 @@ impl ExecutionPolicy for FactsExecution {
                     ))
                 })?,
                 tool_output_tokens: crate::model::run::spawned_tool_output_tokens(settings.model),
-                settings: nanocode_agent_core::pinned_settings(&nanocode_home::session_settings()),
+                settings: self.pinned_settings.clone(),
             };
             let fact = crate::model::run::facts::decided_by(true, &self.state_id, decision)?;
             self.facts.commit(fact).await.map(drop)

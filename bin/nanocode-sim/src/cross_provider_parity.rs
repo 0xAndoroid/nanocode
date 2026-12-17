@@ -1648,7 +1648,7 @@ async fn check_claude_openai_first_party_refused(
     let kv = SimSql::open(seed.wrapping_add(29), clock);
     let store =
         nanocode::session_store(kv.store()).map_err(|error| format!("session store: {error}"))?;
-    let runtime = Nanocode::builder()
+    let runtime = Nanocode::builder(crate::context())
         .tools(build_probe_tools("claude-openai-refused")?)
         .runner_management(false)
         .workspace(std::env::temp_dir())
@@ -1742,7 +1742,7 @@ async fn run_claude_openai_e2e_one(
                 ClaudeClient::with_api_key("https://api.openai.com/v1/responses", "sk-sim-openai")
                     .with_transport(TransportProxy(transport));
             let tools = build_probe_tools("claude-openai-probe")?;
-            let builder = Nanocode::builder()
+            let builder = Nanocode::builder(crate::context())
                 .tools(tools)
                 .runner_management(false)
                 .thinking(Thinking::Max)
@@ -2709,7 +2709,7 @@ async fn check_codex_anthropic_first_party_refused(
         .map_err(|error| format!("openai build: {error}"))?;
     let store = nanocode::session_store(SimSql::open(seed.wrapping_add(41), clock).store())
         .map_err(|error| format!("session store: {error}"))?;
-    let runtime = Nanocode::builder()
+    let runtime = Nanocode::builder(crate::context())
         .tools(build_probe_tools("codex-first-party-probe")?)
         .runner_management(false)
         .workspace(std::env::temp_dir())
@@ -2803,7 +2803,7 @@ async fn check_codex_anthropic_headless_refusal_recovery(
         .map_err(|error| format!("openai client: {error}"))?;
     let store = nanocode::session_store(SimSql::open(seed.wrapping_add(59), clock).store())
         .map_err(|error| format!("session store: {error}"))?;
-    let runtime = Nanocode::builder()
+    let runtime = Nanocode::builder(crate::context())
         .tools(build_probe_tools("codex-refusal-probe")?)
         .runner_management(false)
         .thinking(Thinking::Max)
@@ -2909,7 +2909,7 @@ async fn check_hidden_thinking(
         .with_transport(TransportProxy(transport));
     let store = nanocode::session_store(SimSql::open(seed, clock).store())
         .map_err(|error| error.to_string())?;
-    let runtime = Nanocode::builder()
+    let runtime = Nanocode::builder(crate::context())
         .runner_management(false)
         .workspace(std::env::temp_dir())
         .claude(ClaudeHarness::new(client).headless(true))
@@ -2974,7 +2974,7 @@ async fn check_chat_tool_boundary(seed: u64, clock: &Arc<Clock>) -> Result<(), S
         .map_err(|error| error.to_string())?;
     let store = nanocode::session_store(SimSql::open(seed, clock).store())
         .map_err(|error| error.to_string())?;
-    let runtime = Nanocode::builder()
+    let runtime = Nanocode::builder(crate::context())
         .tools(build_probe_tools("chat-probe")?)
         .runner_management(false)
         .workspace(std::env::temp_dir())
@@ -3052,7 +3052,7 @@ async fn codex_pricing_turn(
         .map_err(|error| error.to_string())?;
     let store = nanocode::session_store(SimSql::open(seed, clock).store())
         .map_err(|error| error.to_string())?;
-    let runtime = Nanocode::builder()
+    let runtime = Nanocode::builder(crate::context())
         .runner_management(false)
         .workspace(std::env::temp_dir())
         .openai(CodexHarness::new(client).headless(true))
@@ -3281,7 +3281,7 @@ async fn check_codex_cache_write_details_wire(seed: u64, clock: &Arc<Clock>) -> 
         .map_err(|error| error.to_string())?;
     let store = nanocode::session_store(SimSql::open(seed, clock).store())
         .map_err(|error| error.to_string())?;
-    let runtime = Nanocode::builder()
+    let runtime = Nanocode::builder(crate::context())
         .tools(build_probe_tools("cache-write")?)
         .runner_management(false)
         .workspace(std::env::temp_dir())
@@ -3512,7 +3512,7 @@ async fn run_codex_anthropic_e2e_one(
                 .build()
                 .map_err(|error| format!("openai client: {error}"))?;
             let tools = build_probe_tools("codex-anth-probe")?;
-            let builder = Nanocode::builder()
+            let builder = Nanocode::builder(crate::context())
                 .tools(tools)
                 .runner_management(false)
                 .thinking(Thinking::Max)
@@ -4117,7 +4117,7 @@ async fn check_pi_pinned_hand_adapter_and_breaker(
         .tools(tools);
     let kv1 = SimSql::open(seed ^ 0x1111, clock);
     let store1 = nanocode::session_store(kv1.store()).map_err(|e| format!("store1: {e}"))?;
-    let nc = nanocode::Nanocode::builder()
+    let nc = nanocode::Nanocode::builder(crate::context())
         .runner_management(false)
         .durability(store1)
         .pi(harness)
@@ -4193,7 +4193,7 @@ async fn check_pi_pinned_hand_adapter_and_breaker(
         .tools(empty_tools);
     let kv2 = SimSql::open(seed ^ 0x2222, clock);
     let store2 = nanocode::session_store(kv2.store()).map_err(|e| format!("store2: {e}"))?;
-    let nc2 = nanocode::Nanocode::builder()
+    let nc2 = nanocode::Nanocode::builder(crate::context())
         .runner_management(false)
         .durability(store2)
         .pi(breaker_harness)

@@ -1328,7 +1328,10 @@ impl GoogleArgs {
         }
     }
 
-    pub async fn resolved_config(&self) -> Result<nanocode::antigravity::GoogleConfig, String> {
+    pub async fn resolved_config(
+        &self,
+        home: &Path,
+    ) -> Result<nanocode::antigravity::GoogleConfig, String> {
         let mut config = self.config();
         let lookup = |name: &str| {
             std::env::var(name)
@@ -1356,9 +1359,7 @@ impl GoogleArgs {
         {
             return Ok(config);
         }
-        let plan = nanocode::antigravity::PlanStore::locate(None, &lookup)?
-            .path()
-            .to_owned();
+        let plan = home.join(nanocode::antigravity::PLAN_STATE_FILE);
         match nanocode_platform::spawn_blocking(move || std::fs::symlink_metadata(plan))
             .await
             .map_err(|error| format!("could not check the saved Google AI plan sign-in: {error}"))?
@@ -1374,9 +1375,7 @@ impl GoogleArgs {
                 ));
             }
         }
-        let path = nanocode::antigravity::SubscriptionStore::locate(None, &lookup)?
-            .path()
-            .to_owned();
+        let path = home.join(nanocode::antigravity::SUBSCRIPTION_STATE_FILE);
         match nanocode_platform::spawn_blocking(move || std::fs::symlink_metadata(path))
             .await
             .map_err(|error| format!("could not check saved Antigravity subscription: {error}"))?

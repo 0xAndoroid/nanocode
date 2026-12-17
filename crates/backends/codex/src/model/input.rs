@@ -17,12 +17,12 @@ pub(in crate::model) fn task_input(
     thinking: Thinking,
     prompt: &Prompt,
     user_content: Vec<ContentItem>,
-    context: &ResponseItem,
+    context: Option<&ResponseItem>,
     has_subagents: bool,
     pending: Vec<ResponseItem>,
 ) -> Vec<ResponseItem> {
     let mut input = Vec::new();
-    if !nanocode_home::session_settings().exact_instructions {
+    if let Some(context) = context {
         input.push(developer_context(config, thinking, has_subagents));
         input.push(context.clone());
     }

@@ -245,7 +245,7 @@ async fn bare(wire: &Wire, backend: Backend) -> Result<Vec<String>, String> {
     let install = Arc::clone(&registry);
     let root = match backend {
         Backend::Codex => {
-            nanocode::Agent::builder(openai(wire)?)
+            nanocode_backend_codex::CodexBuilder::new(openai(wire)?, crate::context())
                 .tools_factory(move |parent| {
                     capture.update(|slot| {
                         slot.get_or_insert_with(|| parent.clone());
@@ -261,21 +261,25 @@ async fn bare(wire: &Wire, backend: Backend) -> Result<Vec<String>, String> {
                 .0
         }
         Backend::Claude => {
-            nanocode::Agent::builder(nanocode::Claude::new(claude_client(wire)?, CLAUDE_MODEL))
-                .tools_factory(move |parent| {
-                    capture.update(|slot| {
-                        slot.get_or_insert_with(|| parent.clone());
-                    });
-                    nanocode_subagents::install_tools(
-                        nanocode::claude::ClaudeTools::default(),
-                        parent,
-                        Arc::clone(&install),
-                    )
-                    .map_err(|error| nanocode::NanocodeError::InvalidRequest(error.to_string()))
-                })
-                .build()
-                .map_err(|error| format!("claude agent: {error}"))?
-                .0
+            nanocode::Agent::builder(nanocode::Claude::new(
+                claude_client(wire)?,
+                CLAUDE_MODEL,
+                crate::context(),
+            ))
+            .tools_factory(move |parent| {
+                capture.update(|slot| {
+                    slot.get_or_insert_with(|| parent.clone());
+                });
+                nanocode_subagents::install_tools(
+                    nanocode::claude::ClaudeTools::default(),
+                    parent,
+                    Arc::clone(&install),
+                )
+                .map_err(|error| nanocode::NanocodeError::InvalidRequest(error.to_string()))
+            })
+            .build()
+            .map_err(|error| format!("claude agent: {error}"))?
+            .0
         }
         Backend::Gemini => {
             return Err("antigravity builds agents only through a runtime".to_owned());
@@ -346,7 +350,7 @@ async fn durable_gatelog(wire: &Wire, backend: Backend) -> Result<Vec<String>, S
         .build()
         .map_err(|error| format!("tools: {error}"))?
         .code_mode_host(crate::simpython::SimPythonHost::code_only());
-    let builder = Nanocode::builder()
+    let builder = Nanocode::builder(crate::context())
         .tools(tools)
         .runner_management(false)
         .thinking(Thinking::Low)

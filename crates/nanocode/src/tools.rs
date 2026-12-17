@@ -26,6 +26,7 @@ pub mod attachment {
 
     pub fn run_runner(
         config: RunnerConfig,
+        context: std::sync::Arc<nanocode_home::SessionContext>,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), AttachmentError>> + Send>>
     {
         Box::pin(async move {
@@ -33,17 +34,22 @@ pub mod attachment {
                 .without_defaults()
                 .build()
                 .map_err(|error| AttachmentError::Catalog(error.to_string().into()))?;
-            run_runner_with_tools(config, tools).await
+            run_runner_with_tools(config, tools, context).await
         })
     }
 
     pub fn run_runner_with_tools(
         config: RunnerConfig,
         tools: Tools,
+        context: std::sync::Arc<nanocode_home::SessionContext>,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), AttachmentError>> + Send>>
     {
-        nanocode_agent_host::run_runner_with_workspace_tools(config, tools, |workspace| {
-            nanocode_backend_codex::tools::WorkspaceTools::with_jobs(workspace).into_source()
+        nanocode_agent_host::run_runner_with_workspace_tools(config, tools, move |workspace| {
+            nanocode_backend_codex::tools::WorkspaceTools::with_jobs(
+                workspace,
+                std::sync::Arc::clone(&context),
+            )
+            .into_source()
         })
     }
 }

@@ -88,7 +88,7 @@ macro_rules! tool_methods {
 #[derive(Clone, Default)]
 pub struct Unselected;
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct RuntimeBuilder<B, D> {
     selection: PhantomData<fn() -> B>,
     defaults: D,
@@ -401,13 +401,16 @@ impl<B, D: RuntimeDefaults> RuntimeBuilder<B, D> {
             .map(|backend| backend.id())
             .collect::<Vec<_>>();
         if !self.data.explicit_backends {
-            self.data.backends.extend(D::default_backends(&existing));
+            let defaults = self.defaults.default_backends(&existing);
+            self.data.backends.extend(defaults);
         }
         if self.data.durability.is_none() {
-            match D::default_gates() {
+            match self.defaults.default_gates() {
                 Some(Ok(facts)) => self = self.gates(facts),
                 Some(Err(error)) => self.data.durability = Some(Err(Arc::new(error))),
-                None => self.data.durability = Some(D::default_store().map_err(Arc::new)),
+                None => {
+                    self.data.durability = Some(self.defaults.default_store().map_err(Arc::new))
+                }
             }
         }
         #[cfg(not(nanocode_gates_only))]
@@ -434,7 +437,7 @@ impl<B, D: RuntimeDefaults> RuntimeBuilder<B, D> {
                 .map_err(|_| NanocodeError::TokioRuntimeUnavailable)?;
             let mut builder = self;
             if builder.data.durability.is_none()
-                && let Some(store) = D::default_store_async()
+                && let Some(store) = builder.defaults.default_store_async()
             {
                 builder.data.durability = Some(store.await.map_err(Arc::new));
             }
@@ -1196,6 +1199,7 @@ impl RuntimeBackend for Registered {
                 spawn_factory: spec.spawn_factory,
                 host_context: spec.host_context,
                 checkpoint: spec.checkpoint,
+                session_context: services.session_context(),
             };
             match spec.durable_state {
                 Some(state) => backend.build_durable(request, state).await,
@@ -2593,6 +2597,10 @@ struct GatedServices {
 }
 
 impl HostServices for GatedServices {
+    fn session_context(&self) -> Arc<nanocode_process_contracts::SessionContext> {
+        self.inner.session_context()
+    }
+
     fn activate(&self) {
         self.inner.activate();
     }
@@ -2711,8 +2719,14 @@ impl<D: RuntimeDefaults> Clone for Runtime<D> {
 
 impl<D: RuntimeDefaults> Runtime<D> {
     #[must_use]
-    pub fn builder() -> RuntimeBuilder<Unselected, D> {
-        RuntimeBuilder::default()
+    pub fn builder(
+        context: Arc<nanocode_process_contracts::SessionContext>,
+    ) -> RuntimeBuilder<Unselected, D> {
+        RuntimeBuilder {
+            selection: PhantomData,
+            defaults: D::new(context),
+            data: Assembly::default(),
+        }
     }
     pub fn host(&self) -> &D::Host {
         &self.host

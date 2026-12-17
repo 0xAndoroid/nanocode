@@ -207,6 +207,7 @@ impl BranchSpawner {
                 session_id.to_string(),
                 record,
                 explicit_prompt_cache_key,
+                &self.context_source.session_context().settings,
             )
             .await?;
             if opened.snapshot.is_some()
@@ -381,6 +382,7 @@ impl BranchSpawner {
             session_id.to_string(),
             record,
             explicit_prompt_cache_key,
+            &self.context_source.session_context().settings,
         )
         .await?;
         self.child_journal = Some(journal);

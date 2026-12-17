@@ -150,7 +150,7 @@ impl State {
         Ok(ContextBudget {
             window: self.context_window_tokens,
             trigger: (!conversation.auto_compaction_suppressed
-                && nanocode_home::session_settings().auto_compact != Some(false))
+                && self.session_context.settings.auto_compact != Some(false))
             .then(|| self.compaction_threshold()),
             estimated_input: conversation.active_context_tokens,
         })

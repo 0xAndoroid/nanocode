@@ -19,8 +19,8 @@ use serde_json::{Value, json};
 
 use super::{COMPUTER, PROBE, payload};
 
-#[derive(Clone, Default)]
-pub(super) struct Defaults;
+#[derive(Clone)]
+pub(super) struct Defaults(nanocode::Defaults);
 
 pub(super) struct Services {
     inner: Arc<<nanocode::Defaults as RuntimeDefaults>::Host>,
@@ -42,24 +42,30 @@ impl RuntimeDefaults for Defaults {
         nanocode::Defaults::preferred_backend(existing)
     }
 
-    fn default_backends(existing: &[BackendId]) -> Vec<Arc<dyn RuntimeBackend>> {
-        nanocode::Defaults::default_backends(existing)
+    fn default_backends(&self, existing: &[BackendId]) -> Vec<Arc<dyn RuntimeBackend>> {
+        self.0.default_backends(existing)
     }
 
-    fn default_store() -> nanocode_durability::Result<SessionStore> {
-        nanocode::Defaults::default_store()
+    fn default_store(&self) -> nanocode_durability::Result<SessionStore> {
+        self.0.default_store()
+    }
+
+    fn new(context: Arc<nanocode_home::SessionContext>) -> Self {
+        let mut defaults = nanocode::Defaults::new(context);
+        defaults.without_runners();
+        Self(defaults)
     }
 
     fn build(self) -> nanocode_agent_core::Result<Arc<Services>> {
-        let mut defaults = nanocode::Defaults::default();
-        defaults.without_runners();
         Ok(Arc::new(Services {
-            inner: defaults.build()?,
+            inner: self.0.build()?,
             calls: Arc::default(),
         }))
     }
 
-    fn disable_machine_tools(&mut self) {}
+    fn disable_machine_tools(&mut self) {
+        self.0.disable_machine_tools();
+    }
 }
 
 struct Handler(Arc<AtomicU64>);
@@ -147,13 +153,17 @@ impl HostServices for Services {
             "Probe direct dispatch",
             Arc::clone(&self.calls),
         ));
-        if nanocode_home::session_settings().python_only != Some(true) {
+        if self.inner.session_context().settings.python_only != Some(true) {
             return builder.build();
         }
         let hands = CodeModeExecutors::new();
         hands.insert("sim", Arc::new(crate::simpython::SimPythonHost::new()));
         hands.set_default(Some(Arc::from("sim")));
         builder.code_mode_executors(hands).build()
+    }
+
+    fn session_context(&self) -> Arc<nanocode_home::SessionContext> {
+        self.inner.session_context()
     }
 
     fn process_executors(&self) -> Arc<dyn nanocode_process_contracts::ProcessExecutors> {

@@ -76,7 +76,11 @@ impl HttpTransport for ClaudeWire {
     }
 }
 
-fn runtime(wire: &Arc<Wire>, kv: SimSql) -> Result<Nanocode, String> {
+fn runtime(
+    wire: &Arc<Wire>,
+    kv: SimSql,
+    context: Arc<nanocode_home::SessionContext>,
+) -> Result<Nanocode, String> {
     let client = ClaudeClient::messages_api(
         BASE_URL,
         "sk-sim",
@@ -94,7 +98,7 @@ fn runtime(wire: &Arc<Wire>, kv: SimSql) -> Result<Nanocode, String> {
         )
         .build_dispatch()
         .map_err(|error| format!("mcp dispatch: {error}"))?;
-    Nanocode::builder()
+    Nanocode::builder(context)
         .runner_management(false)
         .tool_provider(dispatch)
         .workspace(std::env::temp_dir())
@@ -104,10 +108,11 @@ fn runtime(wire: &Arc<Wire>, kv: SimSql) -> Result<Nanocode, String> {
         .map_err(|error| format!("runtime: {error}"))
 }
 
-fn scope(python_only: Option<bool>, native: bool) -> Arc<nanocode_home::SessionScope> {
+fn context(python_only: Option<bool>, native: bool) -> Arc<nanocode_home::SessionContext> {
     let web = |verb: &str| (!native).then(|| vec!["web".to_owned(), verb.to_owned()]);
-    Arc::new(nanocode_home::SessionScope {
-        settings: Arc::new(nanocode_home::SessionSettings {
+    Arc::new(nanocode_home::SessionContext::new(
+        PathBuf::from("/sim-home"),
+        nanocode_home::SessionSettings {
             exact_instructions: true,
             no_subagents: Some(true),
             disable_background_tasks_tool: Some(true),
@@ -118,17 +123,20 @@ fn scope(python_only: Option<bool>, native: bool) -> Arc<nanocode_home::SessionS
             tool_timeout_max_ms: Some(120_000),
             shell_commands: nanocode_home::ShellCommands::Foreground,
             ..Default::default()
-        }),
-        nanocode_home: PathBuf::from("/sim-home"),
-        environment: Vec::new(),
-        pass_env: Vec::new(),
-        pyrepl_bin: None,
-        pre_tool_hook: None,
-    })
+        },
+        Vec::new(),
+        nanocode_home::SessionShell::Disabled,
+        None,
+    ))
 }
 
-async fn run_turn(wire: &Arc<Wire>, kv: SimSql, session: &str) -> Result<String, String> {
-    let nanocode = runtime(wire, kv)?;
+async fn run_turn(
+    wire: &Arc<Wire>,
+    kv: SimSql,
+    session: &str,
+    context: Arc<nanocode_home::SessionContext>,
+) -> Result<String, String> {
+    let nanocode = runtime(wire, kv, context)?;
     let (agent, _events) = nanocode
         .spawn()
         .session_id(session)
@@ -186,7 +194,12 @@ fn session(
         seed,
         clock,
         &label,
-        scope(python_only, false).run(run_turn(&wire, SimSql::open(seed, clock), id)),
+        run_turn(
+            &wire,
+            SimSql::open(seed, clock),
+            id,
+            context(python_only, false),
+        ),
     );
     match (ended, result) {
         (Ended::Finished, Some(Ok(reply))) if reply == "done" => {}
@@ -352,9 +365,10 @@ enum Storage {
 fn build(
     script: &wire::Script,
     store: &Storage,
+    context: Arc<nanocode_home::SessionContext>,
 ) -> Result<nanocode::Runtime<services::Defaults>, String> {
     let builder =
-        nanocode::Runtime::<services::Defaults>::builder().workspace(std::env::temp_dir());
+        nanocode::Runtime::<services::Defaults>::builder(context).workspace(std::env::temp_dir());
     let builder = match store {
         Storage::Checkpoint(kv) => builder
             .durability(nanocode::session_store(kv.store()).map_err(|error| error.to_string())?),
@@ -412,8 +426,13 @@ fn build(
     .map_err(|error| error.to_string())
 }
 
-async fn turn(script: &wire::Script, store: &Storage, mode: Option<bool>) -> Result<(), String> {
-    let runtime = build(script, store)?;
+async fn turn(
+    script: &wire::Script,
+    store: &Storage,
+    mode: Option<bool>,
+    context: Arc<nanocode_home::SessionContext>,
+) -> Result<(), String> {
+    let runtime = build(script, store, context)?;
     let (agent, _events) = if mode.is_none() {
         let spawn = runtime.spawn().session_id(SESSION_SET);
         match script.harness {
@@ -487,7 +506,12 @@ fn roundtrip(
             seed,
             clock,
             &label,
-            scope(mode, harness == Harness::NativeSearch).run(turn(&script, store, mode)),
+            turn(
+                &script,
+                store,
+                mode,
+                context(mode, harness == Harness::NativeSearch),
+            ),
         );
         match (ended, result) {
             (Ended::Finished, Some(Ok(()))) => {}

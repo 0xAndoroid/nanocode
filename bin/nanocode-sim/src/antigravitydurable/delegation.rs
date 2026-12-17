@@ -406,7 +406,7 @@ async fn run_facts_only_cross_family(
         .build()
         .map_err(|error| error.to_string())?
         .code_mode_host(crate::simpython::SimPythonHost::code_only());
-    let runtime = Nanocode::builder()
+    let runtime = Nanocode::builder(crate::context())
         .tools(tools)
         .runner_management(false)
         .thinking(Thinking::Low)

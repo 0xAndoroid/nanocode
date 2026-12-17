@@ -1068,6 +1068,7 @@ impl AgentDriver {
                                             drop(result.send(Ok(crate::model::run::context_budget(
                                                 &self.spawner.config,
                                                 thread_model,
+                                                &self.spawner.context_source.session_context().settings,
                                                 latest_fork_checkpoint.as_ref().map_or(0, |checkpoint| checkpoint.model().active_context_tokens()),
                                             ))));
                                         }
@@ -1958,6 +1959,7 @@ impl AgentDriver {
                                 drop(result.send(Ok(crate::model::run::context_budget(
                                     &self.spawner.config,
                                     thread_model,
+                                    &self.spawner.context_source.session_context().settings,
                                     estimated_input,
                                 ))));
                             }

@@ -14,7 +14,6 @@ description = "The Tempo Machine Payments Protocol client: charges, sessions, ac
 
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
 nanocode-bytes.workspace = true
-nanocode-home.workspace = true
 nanocode-io.workspace = true
 graviola.workspace = true
 nanocode-http.workspace = true

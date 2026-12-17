@@ -14,6 +14,7 @@ pub fn host_tools(
     workspace: PathBuf,
     files: Arc<dyn FileHost>,
     shell: Arc<dyn ShellExecutor>,
+    session_context: Arc<nanocode_home::SessionContext>,
 ) -> Result<Tools, ToolsBuildError> {
     let tools = Tools::builder()
         .without_defaults()
@@ -29,9 +30,10 @@ pub fn host_tools(
             workspace,
             Arc::clone(&shell),
             Patches::Host(files),
+            Arc::clone(&session_context),
         ));
     let tools = match shell.keeps_sessions() {
-        true => tools.tool(WriteStdinHandler::new(shell)),
+        true => tools.tool(WriteStdinHandler::new(shell, Arc::clone(&session_context))),
         false => tools,
     };
     tools

@@ -846,6 +846,7 @@ struct LocalBash {
     cwd: Arc<Atom<PathBuf>>,
     jobs: Arc<Jobs>,
     executor: Arc<dyn ForegroundExecutor>,
+    session_context: Arc<nanocode_home::SessionContext>,
 }
 
 async fn run(
@@ -927,7 +928,7 @@ impl BashExecutor for LocalBash {
                 .as_ref()
                 .is_some_and(|call| call.contains("/code-"));
         let marker = std::env::temp_dir().join(format!("nanocode-{session}-{id}-cwd"));
-        let killed_on_timeout = nanocode_home::bash_timeout_ms().is_some()
+        let killed_on_timeout = self.session_context.bash_timeout_ms().is_some()
             || direct
                 && request
                     .command
@@ -962,7 +963,9 @@ impl BashExecutor for LocalBash {
         };
         let capture_job = background
             || !killed_on_timeout
-            || nanocode_home::session_settings()
+            || self
+                .session_context
+                .settings
                 .tool_output_max_chars
                 .is_none();
         let file = if capture_job {
@@ -1112,9 +1115,12 @@ impl BashExecutor for LocalBash {
                         None => None,
                     };
                     discard(&job);
-                    let message = nanocode_home::bash_timeout_error(timeout).unwrap_or_else(|| {
-                        format!("Command timed out after {}", timed_out_after(timeout))
-                    });
+                    let message = self
+                        .session_context
+                        .bash_timeout_error(timeout)
+                        .unwrap_or_else(|| {
+                            format!("Command timed out after {}", timed_out_after(timeout))
+                        });
                     return Ok(BashExecution::Completed(BashResult {
                         stdout: match output.filter(|output| !output.is_empty()) {
                             Some(output) => format!("{message}\n{output}"),
@@ -1208,19 +1214,22 @@ pub(super) fn install(
     session: Option<SessionEnvironment>,
     jobs: Arc<Jobs>,
     process: Arc<dyn nanocode_process_contracts::ForegroundExecutor>,
+    session_context: Arc<nanocode_home::SessionContext>,
 ) -> ToolsBuilder {
     let executor = LocalBash {
         cwd,
         workspace,
         jobs,
         executor: process,
+        session_context: Arc::clone(&session_context),
     };
     tools = tools.tool(BashTool {
-        bash: ClaudeBash::new(executor.clone()),
+        bash: ClaudeBash::new(executor.clone(), Arc::clone(&session_context)),
         jobs: executor.jobs.clone(),
         session,
+        session_context: Arc::clone(&session_context),
     });
-    if background_disabled() {
+    if background_disabled(&session_context) {
         return tools;
     }
     tools.tool(TaskStopTool {
@@ -1228,19 +1237,20 @@ pub(super) fn install(
     })
 }
 
-fn background_disabled() -> bool {
-    nanocode_home::session_settings().disable_background_tasks_tool == Some(true)
+fn background_disabled(context: &nanocode_home::SessionContext) -> bool {
+    context.settings.disable_background_tasks_tool == Some(true)
 }
 
 struct BashTool {
     bash: ClaudeBash<LocalBash>,
     jobs: Arc<Jobs>,
     session: Option<SessionEnvironment>,
+    session_context: Arc<nanocode_home::SessionContext>,
 }
 impl Tool for BashTool {
     fn definition(&self) -> ToolDefinition {
         let upstream = nanocode_backend_claude_tools::upstream::tool("Bash");
-        if background_disabled() {
+        if background_disabled(&self.session_context) {
             let mut input = upstream.input_schema().as_value().clone();
             if let Some(fields) = input["properties"].as_object_mut() {
                 fields.remove("run_in_background");
@@ -1281,7 +1291,9 @@ impl Tool for BashTool {
         Box::pin(async move {
             let output: ToolResult = {
                 let input = input.decode_json::<Value>()?;
-                if background_disabled() && input.get("run_in_background").is_some() {
+                if background_disabled(&self.session_context)
+                    && input.get("run_in_background").is_some()
+                {
                     return Ok(ToolOutput::error(
                         "run_in_background is disabled for this session",
                     ));
@@ -1313,7 +1325,14 @@ impl Tool for BashTool {
                                 .filter(|_| value["background"] == true)
                             {
                                 Some(message) => ToolOutput::text(message),
-                                None => rendered(&value, !context.call_id().contains("/code-")),
+                                None => rendered(
+                                    &value,
+                                    !context.call_id().contains("/code-"),
+                                    self.session_context
+                                        .settings
+                                        .tool_output_max_chars
+                                        .is_some(),
+                                ),
                             }
                             .with_structured_result(value)
                         }
@@ -1325,7 +1344,7 @@ impl Tool for BashTool {
         })
     }
 }
-fn rendered(value: &Value, direct: bool) -> ToolOutput {
+fn rendered(value: &Value, direct: bool, has_tool_output_cap: bool) -> ToolOutput {
     let code = value["exit_code"].as_i64().unwrap_or(0);
     let parts = [
         (code != 0).then(|| format!("Exit code {code}")),
@@ -1342,13 +1361,7 @@ fn rendered(value: &Value, direct: bool) -> ToolOutput {
     match (code, text.is_empty()) {
         (0, true) => ToolOutput::text("(Bash completed with no output)"),
         (0, false) => ToolOutput::text(text),
-        _ if direct
-            && nanocode_home::session_settings()
-                .tool_output_max_chars
-                .is_some() =>
-        {
-            ToolOutput::error(text)
-        }
+        _ if direct && has_tool_output_cap => ToolOutput::error(text),
         _ if direct => ToolOutput::error(truncated_error(text)),
         _ => ToolOutput::text(text),
     }

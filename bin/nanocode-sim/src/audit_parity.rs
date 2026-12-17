@@ -374,26 +374,26 @@ async fn check_output_limits(mutation: AuditParityMutation) -> Result<(), String
     use nanocode_backend_antigravity_tools::{Engine, Outcome};
     use nanocode_backend_pi_tools::{ReadOutput, read};
 
-    let scope = Arc::new(nanocode_home::SessionScope {
-        settings: Arc::new(nanocode_home::SessionSettings {
+    let context = Arc::new(nanocode_home::SessionContext::new(
+        "/app".into(),
+        nanocode_home::SessionSettings {
             tool_output_max_chars: Some(200_000),
             ..Default::default()
-        }),
-        nanocode_home: "/app".into(),
-        environment: Vec::new(),
-        pass_env: Vec::new(),
-        pyrepl_bin: None,
-        pre_tool_hook: None,
-    });
+        },
+        Vec::new(),
+        nanocode_home::SessionShell::Disabled,
+        None,
+    ));
     let engine = Engine::new(
         Arc::new(BigOutputShell),
         Arc::new(ReadOnlyFiles),
         "/workspace".into(),
         "/app".into(),
         None,
+        Arc::clone(&context),
     );
     let page = async |args: Value| {
-        let Outcome::Output(text) = scope.run(engine.call("sim", "read_file", &args)).await else {
+        let Outcome::Output(text) = engine.call("sim", "read_file", &args).await else {
             return Err("read_file failed".to_owned());
         };
         Ok(text)
@@ -405,22 +405,21 @@ async fn check_output_limits(mutation: AuditParityMutation) -> Result<(), String
     let rest = page(json!({"Path":"/wide", "ByteOffset":46079})).await?;
     let tall = page(json!({"Path":"/tall"})).await?;
     let literal = page(json!({"Path":"/literal"})).await?;
-    let pi = scope
-        .run(read::run(
-            &ReadOnlyFiles,
-            Path::new("/"),
-            &json!({"path":"/tall"}),
-        ))
-        .await?;
-    let claude = scope.enter(|| {
-        nanocode::claude_tools::text_files::read_view(
-            "/large",
-            120_000,
-            &json!({}),
-            usize::MAX,
-            || Ok((0..1200).map(|_| Ok("x".repeat(99)))),
-        )
-    })?;
+    let pi = read::run(
+        &context,
+        &ReadOnlyFiles,
+        Path::new("/"),
+        &json!({"path":"/tall"}),
+    )
+    .await?;
+    let claude = nanocode::claude_tools::text_files::read_view(
+        "/large",
+        120_000,
+        &json!({}),
+        usize::MAX,
+        &context,
+        || Ok((0..1200).map(|_| Ok("x".repeat(99)))),
+    )?;
     let mut failures = Vec::new();
     if wide.matches('é').count() != 23_038 {
         failures.push("read_file byte cap");
@@ -515,6 +514,7 @@ async fn check_read_media() -> Result<(), String> {
         "/app".into(),
         Arc::new(ReadOnlyFiles),
         Arc::new(BigOutputShell),
+        crate::context(),
     )
     .map_err(|error| error.to_string())?;
     let read = tools
@@ -1391,7 +1391,7 @@ fn run_checks_inner(
                 .openai(ep.clone())
                 .sender(crlf_sender)
                 .workspace("/workspace");
-            let runtime = nanocode::Nanocode::builder()
+            let runtime = nanocode::Nanocode::builder(crate::context())
                 .runner_management(false)
                 .durability(store)
                 .pi(pi_harness)
@@ -1431,7 +1431,7 @@ fn run_checks_inner(
             let bad_sender = Arc::new(ScriptedSender::new(vec![bad_json_turn_1, bad_json_turn_2]));
             let kv2 = SimSql::open(seed + 100, clock);
             let store2 = nanocode::session_store(kv2.store()).map_err(|e| e.to_string())?;
-            let runtime2 = nanocode::Nanocode::builder()
+            let runtime2 = nanocode::Nanocode::builder(crate::context())
                 .runner_management(false)
                 .durability(store2)
                 .pi(PiHarness::new()
@@ -1472,7 +1472,7 @@ fn run_checks_inner(
             let ref_sender = Arc::new(ScriptedSender::new(vec![refusal_turn]));
             let kv3 = SimSql::open(seed + 200, clock);
             let store3 = nanocode::session_store(kv3.store()).map_err(|e| e.to_string())?;
-            let runtime3 = nanocode::Nanocode::builder()
+            let runtime3 = nanocode::Nanocode::builder(crate::context())
                 .runner_management(false)
                 .durability(store3)
                 .pi(PiHarness::new()
@@ -1513,7 +1513,7 @@ fn run_checks_inner(
                 ));
             }
 
-            let cells = Arc::new(LocalCells::new());
+            let cells = Arc::new(LocalCells::new(crate::context()));
             let host_arc: Arc<dyn CodeModeHost> = cells;
             let is_quiet = if mutation == AuditParityMutation::ArcQuietAndImageDetail {
                 false

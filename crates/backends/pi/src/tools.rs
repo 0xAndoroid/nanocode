@@ -109,8 +109,9 @@ pub fn host_tools(
     workspace: PathBuf,
     files: Arc<dyn FileHost>,
     shell: Arc<dyn ShellExecutor>,
+    session_context: Arc<nanocode_process_contracts::SessionContext>,
 ) -> Result<Tools, ToolsBuildError> {
-    let engine = Engine::new(shell, files, workspace);
+    let engine = Engine::new(shell, files, workspace, session_context);
     let mut builder = Tools::builder().without_defaults();
     for name in HAND_TOOLS {
         builder = builder.tool(PiTool::new(name, engine.clone())?);
@@ -121,8 +122,9 @@ pub fn host_tools(
 pub fn local_tools(
     workspace: PathBuf,
     shell: Arc<dyn ShellExecutor>,
+    session_context: Arc<nanocode_process_contracts::SessionContext>,
 ) -> Result<Tools, ToolsBuildError> {
-    host_tools(workspace, Arc::new(LocalFiles), shell)
+    host_tools(workspace, Arc::new(LocalFiles), shell, session_context)
 }
 
 #[must_use]

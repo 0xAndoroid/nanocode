@@ -158,7 +158,7 @@ pub(super) fn simulate_case(seed: u64, follow_up: FollowUp) -> (Vec<String>, u64
             .model(nanocode::codex::Model::Luna)
             .build()
             .map_err(|error| format!("openai client: {error}"))?;
-        let runtime = Nanocode::builder()
+        let runtime = Nanocode::builder(crate::context())
             .tools(tools)
             .runner_management(false)
             .thinking(Thinking::Low)

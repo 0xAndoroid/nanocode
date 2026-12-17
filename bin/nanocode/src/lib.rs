@@ -61,7 +61,6 @@ use nanocode::{
     durability::TranscriptItem,
 };
 use nanocode_sync::{FutureExt, StreamExt};
-use prepare::prepare;
 
 use crate::{
     cli::{
@@ -137,8 +136,12 @@ fn cli_home(cli: &Cli) -> Result<PathBuf> {
     host::home_dir(explicit_home(cli))
 }
 
-fn install_telemetry(cli: &Cli, home: &Path) -> Result<nanocode_observability::ObservabilityGuard> {
-    install_local(telemetry(cli, home, true), home, || {
+fn install_telemetry(
+    cli: &Cli,
+    home: &Path,
+    redaction: &nanocode_home::SessionContext,
+) -> Result<nanocode_observability::ObservabilityGuard> {
+    install_local(telemetry(cli, home, true), home, redaction, || {
         telemetry(cli, home, false)
     })
 }
@@ -146,16 +149,20 @@ fn install_telemetry(cli: &Cli, home: &Path) -> Result<nanocode_observability::O
 fn install_local(
     local: nanocode_observability::ObservabilityBuilder,
     home: &Path,
+    redaction: &nanocode_home::SessionContext,
     fallback: impl FnOnce() -> nanocode_observability::ObservabilityBuilder,
 ) -> Result<nanocode_observability::ObservabilityGuard> {
     match local.install() {
         Err(nanocode_observability::ObservabilityError::LocalFile(path, error))
             if path.starts_with(home) =>
         {
-            report_error(format_args!(
-                "running without local logs and telemetry: cannot write {}: {error}; set --home or NANOCODE_HOME to a writable directory to keep them",
-                path.display()
-            ));
+            report_error_in(
+                redaction,
+                format_args!(
+                    "running without local logs and telemetry: cannot write {}: {error}; set --home or NANOCODE_HOME to a writable directory to keep them",
+                    path.display()
+                ),
+            );
             Ok(fallback().install()?)
         }
         installed => Ok(installed?),
@@ -277,22 +284,29 @@ pub fn run_exec() -> ExitCode {
     start::<true>(ModelClients::default())
 }
 
-fn fast_command(cli: &Cli, clients: &ModelClients) -> Option<ExitCode> {
+fn fast_command(
+    cli: &Cli,
+    clients: &ModelClients,
+    redaction: &nanocode_home::SessionContext,
+) -> Option<ExitCode> {
     match &cli.command {
         Some(Command::Default { words })
             if words.is_empty()
-                && session_gateway(cli).is_none_or(|args| args.gateway.is_none())
-                && !custom_endpoint::may_list_models(clients) =>
+                && session_gateway(cli).is_none_or(|args| args.gateway.is_none()) =>
         {
             let home = match host::home_dir(cli.session.home.as_deref()) {
                 Ok(home) => home,
                 Err(error) => {
-                    report_error(format_args!(
-                        "failed to resolve the home directory: {error}"
-                    ));
+                    report_error_in(
+                        redaction,
+                        format_args!("failed to resolve the home directory: {error}"),
+                    );
                     return Some(ExitCode::FAILURE);
                 }
             };
+            if custom_endpoint::may_list_models(clients, &home) {
+                return None;
+            }
             match defaults::show_local(&home, clients) {
                 Ok(Some(report)) => {
                     print!("{report}");
@@ -300,7 +314,7 @@ fn fast_command(cli: &Cli, clients: &ModelClients) -> Option<ExitCode> {
                 }
                 Ok(None) => None,
                 Err(error) => {
-                    report_error(error);
+                    report_error_in(redaction, error);
                     Some(ExitCode::FAILURE)
                 }
             }
@@ -314,14 +328,14 @@ fn fast_command(cli: &Cli, clients: &ModelClients) -> Option<ExitCode> {
             {
                 Ok(runtime) => runtime,
                 Err(error) => {
-                    report_error(format_args!("failed to start runtime: {error}"));
+                    report_error_in(redaction, format_args!("failed to start runtime: {error}"));
                     return Some(ExitCode::FAILURE);
                 }
             };
             Some(match runtime.block_on(interactive::list_sessions(args)) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(error) => {
-                    report_error(error);
+                    report_error_in(redaction, error);
                     ExitCode::FAILURE
                 }
             })
@@ -330,19 +344,29 @@ fn fast_command(cli: &Cli, clients: &ModelClients) -> Option<ExitCode> {
     }
 }
 
-fn report_error(error: impl std::fmt::Display) {
+fn report_error_in(context: &nanocode_home::SessionContext, error: impl std::fmt::Display) {
     eprintln!(
         "nanocode: {}",
-        nanocode_process::redact_output(error.to_string())
+        nanocode_process::redact_output(context, error.to_string())
     );
 }
 
-fn register_pass_env<'a>(names: impl Iterator<Item = &'a String>) {
-    nanocode_process::set_redacted_environment(
-        names
-            .filter_map(|name| std::env::var_os(name).map(|value| (name.into(), value)))
-            .collect(),
+fn cli_redaction_context<'a>(
+    pass_env: impl Iterator<Item = &'a String>,
+) -> nanocode_home::SessionContext {
+    let mut context = nanocode_home::SessionContext::from_process_env(
+        PathBuf::new(),
+        nanocode_home::SessionSettings::default(),
+        nanocode_home::SessionShell::Disabled,
+        None,
     );
+    context.pass_env = pass_env
+        .filter_map(|name| std::env::var_os(name).map(|value| (name.into(), value)))
+        .collect();
+    if let Some(token) = runner_token() {
+        context.register_output_secret(token);
+    }
+    context
 }
 
 fn start<const EXEC: bool>(clients: ModelClients) -> ExitCode {
@@ -361,24 +385,23 @@ fn start<const EXEC: bool>(clients: ModelClients) -> ExitCode {
     }
     let entered = std::time::Instant::now();
     let cli = Cli::parse();
-    if let Some(token) = runner_token() {
-        nanocode_process::register_output_secret(token);
-    }
     let extra = match &cli.command {
         Some(Command::Exec(args)) => args.pass_env.as_slice(),
         _ => &[],
     };
-    register_pass_env(cli.session.pass_env.iter().chain(extra));
-    if let Some(home) = explicit_home(&cli) {
-        nanocode_home::set_nanocode_home_override(Some(home.to_path_buf()));
-    }
-    if let Some(Command::Hand(args)) = &cli.command
-        && let Err(error) = interactive::configure_hand(args, &cli.session)
-    {
-        report_error(error);
-        return ExitCode::FAILURE;
-    }
-    if let Some(code) = fast_command(&cli, &clients) {
+    let redaction = cli_redaction_context(cli.session.pass_env.iter().chain(extra));
+    let hand_settings = if let Some(Command::Hand(args)) = &cli.command {
+        match interactive::configure_hand(args, &cli.session, &redaction) {
+            Ok(settings) => Some(settings),
+            Err(error) => {
+                report_error_in(&redaction, error);
+                return ExitCode::FAILURE;
+            }
+        }
+    } else {
+        None
+    };
+    if let Some(code) = fast_command(&cli, &clients, &redaction) {
         return code;
     }
     let shell = nanocode_psh::shell();
@@ -387,33 +410,47 @@ fn start<const EXEC: bool>(clients: ModelClients) -> ExitCode {
         || matches!(&cli.command, Some(cli::Command::Exec(args)) if args.prompt.is_some()))
         && let Err(error) = arguments::hide()
     {
-        report_error(format_args!(
-            "the prompt stays visible in this process's arguments: {error}"
-        ));
+        report_error_in(
+            &redaction,
+            format_args!("the prompt stays visible in this process's arguments: {error}"),
+        );
     }
     let parsed = entered.elapsed();
     let chosen = shell.map(nanocode_home::shell::choose);
     if !matches!(chosen, Ok(Ok(()))) || !embedded(&cli) {
-        report_error(format_args!("failed to make psh the shell: {chosen:?}"));
+        report_error_in(
+            &redaction,
+            format_args!("failed to make psh the shell: {chosen:?}"),
+        );
         return ExitCode::FAILURE;
     }
     if let Err(error) = cells::apply() {
-        report_error(error);
+        report_error_in(&redaction, error);
         return ExitCode::FAILURE;
     }
+    let home = match cli_home(&cli) {
+        Ok(home) => home,
+        Err(error) => {
+            report_error_in(
+                &redaction,
+                format_args!("failed to resolve the home directory: {error}"),
+            );
+            return ExitCode::FAILURE;
+        }
+    };
     let gateway = session_gateway(&cli);
     let auth_mode = session_auth_mode(&cli);
     let requested = gateway.as_ref().is_some_and(|args| args.gateway.is_some());
     let clients = if auth_mode == AuthModeArg::Auto
         && !matches!(cli.command, Some(Command::Hand(_) | Command::Quota(_)))
     {
-        match custom_endpoint::apply(clients, requested)
-            .and_then(opencode_go::apply)
-            .and_then(openrouter::apply)
+        match custom_endpoint::apply(clients, requested, &home)
+            .and_then(|clients| opencode_go::apply(clients, &home))
+            .and_then(|clients| openrouter::apply(clients, &home))
         {
             Ok(clients) => clients,
             Err(error) => {
-                report_error(error);
+                report_error_in(&redaction, error);
                 return ExitCode::FAILURE;
             }
         }
@@ -431,20 +468,11 @@ fn start<const EXEC: bool>(clients: ModelClients) -> ExitCode {
         ) {
             Ok(applied) => applied,
             Err(error) => {
-                report_error(error);
+                report_error_in(&redaction, error);
                 return ExitCode::FAILURE;
             }
         },
         _ => (clients, None),
-    };
-    let home = match cli_home(&cli) {
-        Ok(home) => home,
-        Err(error) => {
-            report_error(format_args!(
-                "failed to resolve the home directory: {error}"
-            ));
-            return ExitCode::FAILURE;
-        }
     };
     let clients = if matches!(cli.command, Some(Command::Hand(_))) {
         clients
@@ -452,16 +480,19 @@ fn start<const EXEC: bool>(clients: ModelClients) -> ExitCode {
         match mcp_config::apply(clients, &home) {
             Ok(clients) => clients,
             Err(error) => {
-                report_error(error);
+                report_error_in(&redaction, error);
                 return ExitCode::FAILURE;
             }
         }
     };
     let telemetry_started = std::time::Instant::now();
-    let telemetry = match install_telemetry(&cli, &home) {
+    let telemetry = match install_telemetry(&cli, &home, &redaction) {
         Ok(telemetry) => telemetry,
         Err(error) => {
-            report_error(format_args!("failed to start telemetry: {error}"));
+            report_error_in(
+                &redaction,
+                format_args!("failed to start telemetry: {error}"),
+            );
             return ExitCode::FAILURE;
         }
     };
@@ -490,7 +521,10 @@ fn start<const EXEC: bool>(clients: ModelClients) -> ExitCode {
     }) {
         Ok(runtime) => runtime,
         Err(error) => {
-            report_error(format_args!("failed to start the async runtime: {error}"));
+            report_error_in(
+                &redaction,
+                format_args!("failed to start the async runtime: {error}"),
+            );
             return ExitCode::FAILURE;
         }
     };
@@ -541,12 +575,23 @@ fn start<const EXEC: bool>(clients: ModelClients) -> ExitCode {
                 return on_worker(exec(Box::new(args.or(cli.session)), clients)).await;
             }
             _ if EXEC => Err("this executable runs only nanocode exec".into()),
-            Some(Command::Hand(args)) => hand(args).await,
+            Some(Command::Hand(args)) => {
+                let (context, _) = prepare::build_session_context(
+                    home,
+                    &cli.session,
+                    hand_settings.expect("hand settings are read before the runtime starts"),
+                    runner_token(),
+                )?;
+                if let Some(token) = &args.token {
+                    context.register_output_secret(token);
+                }
+                hand(args, context).await
+            }
             #[cfg(unix)]
-            Some(Command::Cua(args)) => cua::cua(args).await,
+            Some(Command::Cua(args)) => cua::cua(args, &home).await,
             #[cfg(unix)]
             Some(Command::Update) => update::update().await,
-            Some(Command::Setup(args)) => setup::setup(args).await,
+            Some(Command::Setup(args)) => setup::setup(args, &home).await,
             Some(Command::Quota(args)) => {
                 quota::run(
                     args.harness,
@@ -560,18 +605,18 @@ fn start<const EXEC: bool>(clients: ModelClients) -> ExitCode {
                 LoginCommand::Claude {
                     account,
                     no_browser,
-                } => login::cli_claude(account, no_browser).await,
+                } => login::cli_claude(&home, account, no_browser).await,
                 LoginCommand::Codex {
                     account,
                     no_browser,
-                } => login::cli_codex(account, no_browser).await,
+                } => login::cli_codex(&home, account, no_browser).await,
                 LoginCommand::Status { json } => login::cli_status(&home, json).await,
-                LoginCommand::OpenCode => opencode_login().await,
+                LoginCommand::OpenCode => opencode_login(&home).await,
                 LoginCommand::Google {
                     google,
                     account,
                     no_browser,
-                } => setup::login(google.or(cli.session.google), account, no_browser).await,
+                } => setup::login(&home, google.or(cli.session.google), account, no_browser).await,
             },
             Some(Command::Sessions(mut args)) => {
                 args.home = args.home.or(cli.session.home);
@@ -604,20 +649,20 @@ fn start<const EXEC: bool>(clients: ModelClients) -> ExitCode {
     match outcome {
         Ok(status) => status,
         Err(error) => {
-            report_error(error);
+            report_error_in(&redaction, error);
             ExitCode::FAILURE
         }
     }
 }
 
-async fn opencode_login() -> Result<()> {
+async fn opencode_login(home: &Path) -> Result<()> {
     let login = opencode_console::DeviceLogin::start().await?;
     eprintln!(
         "{}\nCheck that it shows {}",
         login::browse("OpenCode sign-in", login.url()),
         login.user_code()
     );
-    let path = login.complete().await?;
+    let path = login.complete(home).await?;
     eprintln!(
         "signed in to OpenCode; saved to {}; opencode-go/<model> now runs on your OpenCode Go subscription ('nanocode models' lists them)",
         path.display()
@@ -640,6 +685,22 @@ struct Prepared {
     home: PathBuf,
     runner_events: nanocode_sync::mpsc::UnboundedReceiver<nanocode::RunnerEvent>,
     tab_notice: Option<String>,
+}
+
+async fn prepare(
+    args: &SessionArgs,
+    clients: ModelClients,
+    notify: &mut (dyn FnMut(&str) -> Result<()> + Send),
+    headless: bool,
+) -> Result<Prepared> {
+    let home = host::home_dir(args.home.as_deref())?;
+    let (session_context, passed_env) = prepare::build_session_context(
+        home,
+        args,
+        nanocode_home::SessionSettings::default(),
+        runner_token(),
+    )?;
+    prepare::prepare(args, clients, notify, headless, session_context, passed_env).await
 }
 
 fn working_state_policy(
@@ -1138,8 +1199,11 @@ async fn print_models(clients: &ModelClients) -> Result<()> {
     listed
 }
 
-async fn hand(args: HandArgs) -> Result<()> {
-    interactive::hand(args).await
+async fn hand(
+    args: HandArgs,
+    session_context: std::sync::Arc<nanocode_home::SessionContext>,
+) -> Result<()> {
+    interactive::hand(args, session_context).await
 }
 
 #[cfg(unix)]
@@ -1355,6 +1419,7 @@ mod tests {
 
     #[test]
     fn system_prompt_file_reads_over_32kib_without_truncation() {
+        crate::prepare::choose_test_shell();
         let dir = std::env::temp_dir().join(format!(
             "nanocode-sysprompt-{}",
             nanocode_platform::uuid_v4()
