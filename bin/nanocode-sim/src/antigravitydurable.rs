@@ -588,7 +588,8 @@ fn direct_declarations(body: &str) -> Option<String> {
         QUICK[0],
         QUICK[1],
     ];
-    let direct = expected.iter().all(|name| declared.contains(name)) && !declared.contains(&"exec");
+    let direct =
+        expected.iter().all(|name| declared.contains(name)) && !declared.contains(&"python");
     (!direct).then(|| {
         format!(
             "antigravity_direct_tools_ignored: a direct session declared {declared:?}, not its tools and agy's built-ins"
@@ -914,6 +915,11 @@ fn runtime(
     tools: Tools,
     direct: bool,
 ) -> Result<Nanocode, String> {
+    let tools = if direct {
+        tools
+    } else {
+        tools.code_mode_host(crate::simpython::SimPythonHost::code_only())
+    };
     let builder = Nanocode::builder()
         .tools(tools)
         .runner_management(false)

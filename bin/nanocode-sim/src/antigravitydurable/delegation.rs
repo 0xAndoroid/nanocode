@@ -48,19 +48,19 @@ impl DelegationSender {
                 .as_str()
                 .ok_or("request lacked a cascade ID")?;
             let declared = declared(&body);
-            if declared != ["exec", "wait"] {
+            if declared != ["python"] {
                 return Err(format!(
-                    "Code Mode antigravity declared top-level tools {declared:?}, expected [\"exec\", \"wait\"]"
+                    "Code Mode antigravity declared top-level tools {declared:?}, expected [\"python\"]"
                 ));
             }
             let exec_description = declarations(&body)
-                .find(|decl| decl["name"].as_str() == Some("exec"))
+                .find(|decl| decl["name"].as_str() == Some("python"))
                 .and_then(|decl| decl["description"].as_str())
                 .unwrap_or_default();
-            if !exec_description.contains("### `check_host`")
+            if !exec_description.contains("tools.check_host")
                 || ["read_file", "run_command", "search_web", "schedule"]
                     .iter()
-                    .any(|name| exec_description.contains(&format!("### `{name}`")))
+                    .any(|name| exec_description.contains(&format!("tools.{name}")))
             {
                 return Err(
                     "a session given its tools did not offer exactly those in Code Mode".to_owned(),
@@ -88,9 +88,9 @@ impl DelegationSender {
                 if contents.len() == 1 {
                     wire.child.set(Some(session.to_owned()));
                     vec![call(
-                        "exec",
+                        "python",
                         json!({"code": format!(
-                            "await tools.check_host({{}}); text(JSON.stringify(await tools.submit_result({{output: {OUTPUT:?}}})));"
+                            "tools.check_host()\nprint(json.dumps(tools.submit_result(output={OUTPUT:?})))"
                         )}),
                     )]
                 } else {
@@ -100,14 +100,12 @@ impl DelegationSender {
                 return Err(format!("the parent used session {session:?}"));
             } else if contents.len() == 1 {
                 vec![call(
-                    "exec",
+                    "python",
                     json!({"code": format!(
-                        "const child = await tools.spawn_agent({{role: 'worker', task: {CHILD:?}, harness: null, model: null, thinking: null, reasoning_mode: null, output_contract: {{kind: 'string'}}}}); const waited = await tools.wait_agent({{agent_ids: [child.agent_id], timeout_ms: {}}}); text(JSON.stringify(waited.agents[0].status));",
+                        "child = tools.spawn_agent(role='worker', task={CHILD:?}, harness=None, model=None, thinking=None, reasoning_mode=None, output_contract={{'kind': 'string'}})\nwaited = tools.wait_agent(agent_ids=[child['agent_id']], timeout_ms={})\nprint(json.dumps(waited['agents'][0]['status']))",
                         crate::server::WAIT_AGENT_TIMEOUT_MS,
                     )}),
                 )]
-            } else if let Some(cell) = running_cell(&last) {
-                vec![call("wait", json!({"cell_id": cell}))]
             } else if last.contains(OUTPUT) {
                 vec![json!({"text": OUTPUT})]
             } else {
@@ -116,11 +114,6 @@ impl DelegationSender {
         };
         Ok(model_response(parts, streaming))
     }
-}
-
-fn running_cell(last: &str) -> Option<&str> {
-    let (_, rest) = last.split_once("Script running with cell ID ")?;
-    rest.split(|ch: char| !ch.is_ascii_alphanumeric()).next()
 }
 
 impl DelegationWire {
@@ -314,14 +307,12 @@ impl nanocode_http::layer::Sender for CrossFamilyParent {
                 .to_string();
             let parts = if contents.len() == 1 {
                 vec![call(
-                    "exec",
+                    "python",
                     json!({"code": format!(
-                        "const child = await tools.spawn_agent({{role: 'worker', task: {CODEX_CHILD:?}, harness: 'codex', model: 'gpt-6-luna', thinking: null, reasoning_mode: null, output_contract: {{kind: 'string'}}}}); const waited = await tools.wait_agent({{agent_ids: [child.agent_id], timeout_ms: {}}}); text(JSON.stringify(waited.agents[0].status));",
+                        "child = tools.spawn_agent(role='worker', task={CODEX_CHILD:?}, harness='codex', model='gpt-6-luna', thinking=None, reasoning_mode=None, output_contract={{'kind': 'string'}})\nwaited = tools.wait_agent(agent_ids=[child['agent_id']], timeout_ms={})\nprint(json.dumps(waited['agents'][0]['status']))",
                         crate::server::WAIT_AGENT_TIMEOUT_MS,
                     )}),
                 )]
-            } else if let Some(cell) = running_cell(&last) {
-                vec![call("wait", json!({"cell_id": cell}))]
             } else if last.contains(CODEX_OUTPUT) {
                 vec![json!({"text": CODEX_OUTPUT})]
             } else {
@@ -413,7 +404,8 @@ async fn run_facts_only_cross_family(
     let tools = Tools::builder()
         .without_defaults()
         .build()
-        .map_err(|error| error.to_string())?;
+        .map_err(|error| error.to_string())?
+        .code_mode_host(crate::simpython::SimPythonHost::code_only());
     let runtime = Nanocode::builder()
         .tools(tools)
         .runner_management(false)
