@@ -455,7 +455,11 @@ fn summary_texts(items: Option<&Value>) -> Vec<Part> {
 }
 
 impl Stream {
-    pub(crate) fn event(&mut self, data: &str) -> Result<Vec<Part>, ClientError> {
+    pub(crate) fn event(
+        &mut self,
+        data: &str,
+        on_thought: impl FnOnce(),
+    ) -> Result<Vec<Part>, ClientError> {
         let event: Value =
             serde_json::from_str(data).map_err(|error| decode(format!("{error}: {data}")))?;
         let index = || {
@@ -465,7 +469,13 @@ impl Stream {
                 .ok_or_else(|| decode(format!("an Interactions step event has no index: {data}")))
         };
         match str_of(&event, "event_type") {
-            Some("step.start") => self.start(index()?, event.get("step").unwrap_or(&Value::Null)),
+            Some("step.start") => {
+                let step = &event["step"];
+                if str_of(step, "type") == Some("thought") {
+                    on_thought();
+                }
+                self.start(index()?, step)
+            }
             Some("step.delta") => self.delta(index()?, event.get("delta").unwrap_or(&Value::Null)),
             Some("step.stop") => self.stop(index()?),
             Some("interaction.completed") => {

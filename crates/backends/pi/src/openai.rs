@@ -667,20 +667,20 @@ pub(crate) async fn stream(
             continue;
         };
         let mut decoder = SseDecoder::default();
-        let mut first_event = None;
         let mut state = StreamAccumulator {
             model_call_index,
             ..StreamAccumulator::default()
         };
         let stream_err = read_stream(body_stream, |bytes| {
             for data in decoder.push(bytes) {
-                first_event.get_or_insert_with(|| nanocode_platform::elapsed(started));
+                call.stream_event(started);
                 state.handle_sse(&data, call)?;
             }
             Ok(())
         })
         .await?;
         for data in decoder.finish() {
+            call.stream_event(started);
             state.handle_sse(&data, call)?;
         }
         if state.stop_reason.is_none() && !state.saw_refusal {
@@ -694,7 +694,7 @@ pub(crate) async fn stream(
             body.get("model").and_then(Value::as_str),
             call.attempt(),
             started,
-            first_event,
+            call.first_event,
         );
         return Ok(result);
     }
@@ -794,9 +794,14 @@ impl StreamAccumulator {
                     call.text_delta(delta);
                 }
             }
+            "response.output_item.added" if value["item"]["type"] == "reasoning" => {
+                call.start_reasoning();
+            }
+            "response.reasoning_summary_part.added" => call.start_reasoning(),
             "response.reasoning_summary_text.delta"
             | "response.reasoning_summary.delta"
             | "response.reasoning_text.delta" => {
+                call.start_reasoning();
                 if let Some(delta) = value["delta"].as_str() {
                     let index = value["output_index"]
                         .as_u64()

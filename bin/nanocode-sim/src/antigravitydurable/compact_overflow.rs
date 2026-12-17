@@ -130,6 +130,7 @@ impl layer::Sender for OverflowSender {
             if step < ROUNDS {
                 let note = format!("LONG_CALL_MARKER_{step:02}_{}", "a".repeat(200));
                 let parts = vec![
+                    json!({"thought": true, "text": ""}),
                     json!({"text": note}),
                     json!({"functionCall": {"name": TOOL, "args": {"n": step}}}),
                 ];
@@ -181,7 +182,9 @@ async fn run_reply_overflow(
         if before_tool.last() != Some(&AgentEventKind::ToolCall)
             && matches!(
                 event.kind,
-                AgentEventKind::AssistantDelta
+                AgentEventKind::ModelResponseStarted
+                    | AgentEventKind::ReasoningStarted
+                    | AgentEventKind::AssistantDelta
                     | AgentEventKind::AssistantTextBlockEnd
                     | AgentEventKind::ModelCallCompleted
                     | AgentEventKind::ToolCall
@@ -192,6 +195,8 @@ async fn run_reply_overflow(
     }
     if before_tool
         != [
+            AgentEventKind::ModelResponseStarted,
+            AgentEventKind::ReasoningStarted,
             AgentEventKind::AssistantDelta,
             AgentEventKind::AssistantTextBlockEnd,
             AgentEventKind::ModelCallCompleted,

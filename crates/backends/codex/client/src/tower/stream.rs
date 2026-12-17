@@ -6,7 +6,7 @@ use std::{
 use crate::client::{
     AgentEventKind, ContentItem, EventSink, MessagePhase, MessageRole, ResponseEvent, ResponseItem,
     ResponseItemId,
-    events::{AssistantTextBlockEnd, TextDeltaRef},
+    events::{AssistantTextBlockEnd, StreamStart, TextDeltaRef},
     monotonic_now_ns,
     responses::{ReasoningContent, ReasoningPart, ReasoningSummary, StreamedReasoning, Usage},
 };
@@ -462,6 +462,7 @@ enum StreamEvent<'a> {
         output_index: Option<u32>,
         delta: Cow<'a, str>,
     },
+    ReasoningPartAdded,
     ReasoningDelta {
         output_index: Option<u32>,
         part: ReasoningPart,
@@ -498,7 +499,7 @@ impl StreamEvent<'_> {
             Self::PartDone { output_index }
             | Self::TextDone { output_index, .. }
             | Self::ItemDone { output_index, .. } => output_index.is_none_or(|i| i == index),
-            Self::Failure | Self::Other => false,
+            Self::Failure | Self::Other | Self::ReasoningPartAdded => false,
             Self::ItemAdded { .. }
             | Self::PartAdded { .. }
             | Self::ToolInputDelta { .. }
@@ -733,7 +734,7 @@ fn decode_wire_event(raw: &str, responses: bool) -> Result<DecodedEvent<'_>, ser
             let summary_index = optional(event.summary_index)?.unwrap_or(0);
             let response =
                 responses.then_some(ResponseEvent::ReasoningSummaryPartAdded { summary_index });
-            (StreamEvent::Other, response)
+            (StreamEvent::ReasoningPartAdded, response)
         }
         "response.created" => (
             StreamEvent::Other,
@@ -933,6 +934,7 @@ where
     let mut assistant_items = HashMap::new();
     let mut tool_items = HashMap::new();
     let mut reasoning = StreamedReasoning::default();
+    let mut reasoning_started = false;
     let mut assistant_texts = HashMap::<u32, (Option<MessagePhase>, String)>::new();
     let mut done_texts = HashMap::<u32, String>::new();
     let mut done_message = None::<DoneMessage>;
@@ -982,6 +984,34 @@ where
                 return Err(error.into());
             }
         };
+        let start = StreamStart {
+            model_call_index: call_index,
+        };
+        if timing.pipeline.event_count == 1 {
+            events.emit_with_source_sequence(
+                AgentEventKind::ModelResponseStarted,
+                start,
+                Some(received.received_ns),
+            )?;
+        }
+        if !reasoning_started
+            && let Ok((decoded, _)) = &event.decoded
+            && matches!(
+                decoded,
+                StreamEvent::ItemAdded {
+                    item: ResponseItem::Reasoning { .. },
+                    ..
+                } | StreamEvent::ReasoningPartAdded
+                    | StreamEvent::ReasoningDelta { .. }
+            )
+        {
+            reasoning_started = true;
+            events.emit_with_source_sequence(
+                AgentEventKind::ReasoningStarted,
+                start,
+                Some(received.received_ns),
+            )?;
+        }
         if !matches!(&event.decoded, Ok((decoded, _)) if decoded.is_delta()) {
             flush_display_deltas(events, &mut timing)?;
         }
@@ -989,9 +1019,10 @@ where
             && let Some(message) = done_message.take()
         {
             match decoded {
-                StreamEvent::Failure | StreamEvent::Other | StreamEvent::PartDone { .. } => {
-                    done_message = Some(message)
-                }
+                StreamEvent::Failure
+                | StreamEvent::Other
+                | StreamEvent::ReasoningPartAdded
+                | StreamEvent::PartDone { .. } => done_message = Some(message),
                 StreamEvent::PartAdded { output_index }
                     if output_index.unwrap_or(0) == message.index =>
                 {
@@ -1273,7 +1304,7 @@ where
                     hedge: HedgeOutcome::Unneeded,
                 });
             }
-            StreamEvent::Failure | StreamEvent::Other => {}
+            StreamEvent::Failure | StreamEvent::Other | StreamEvent::ReasoningPartAdded => {}
         }
     }
 }
