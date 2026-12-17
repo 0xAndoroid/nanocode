@@ -11,12 +11,45 @@ use crate::SessionSettings;
 
 pub type CommandPolicy = Arc<dyn Fn(&str, &Path) -> Result<(), String> + Send + Sync>;
 
+/// Ownership of the file that keeps a Python interpreter alive.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PythonLease {
+    /// The engine creates and retires the file under its session home.
+    Session,
+    /// The caller opens a regular file at this absolute path before dispatch,
+    /// may reuse it across sessions, and deletes it to retire the interpreter.
+    /// The engine never creates or removes the file.
+    Inherited(PathBuf),
+}
+
+/// Embedded sessions and configured Hands supply an absolute client executable
+/// and its lease. The standalone CLI finds the client via `NANOCODE_PYREPL_BIN` or `PATH`.
+///
+/// Only the client receives `PYREPL_LEASE`. It maps the file identity to a worker
+/// directory and manages cleanup. With `--report-directory` it writes the absolute
+/// directory as a newline-terminated JSON string on stdout before reading the cell on stdin.
+pub struct PythonWorker {
+    pub executable: PathBuf,
+    pub lease: PythonLease,
+}
+
+impl PythonWorker {
+    #[must_use]
+    pub fn absolute_paths(&self) -> bool {
+        self.executable.is_absolute()
+            && match &self.lease {
+                PythonLease::Session => true,
+                PythonLease::Inherited(path) => path.is_absolute(),
+            }
+    }
+}
+
 pub struct SessionScope {
     pub settings: Arc<SessionSettings>,
     pub nanocode_home: PathBuf,
     pub environment: Vec<(OsString, OsString)>,
     pub pass_env: Vec<(OsString, OsString)>,
-    pub pyrepl_bin: Option<PathBuf>,
+    pub pyrepl_bin: Option<PythonWorker>,
     pub pre_tool_hook: Option<CommandPolicy>,
 }
 

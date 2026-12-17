@@ -368,7 +368,11 @@ fn local_cells_call_mcp_servers_through_the_dispatcher() {
         ],
         pyrepl: std::env::split_paths(&std::env::var_os("PATH").unwrap())
             .map(|directory| directory.join("pyrepl"))
-            .find(|candidate| candidate.is_file()),
+            .find(|candidate| candidate.is_file())
+            .map(|executable| nanocode_home::PythonWorker {
+                executable,
+                lease: nanocode_home::PythonLease::Session,
+            }),
         policy: Some(Arc::new(|_: &str, _: &Path| Ok(()))),
         ..fixture.options(&dispatch)
     };

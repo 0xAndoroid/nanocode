@@ -64,7 +64,7 @@ pub struct OpenOptions {
     pub env: HashMap<String, String>,
     pub environment: Vec<(OsString, OsString)>,
     pub pass_env: Vec<(OsString, OsString)>,
-    pub pyrepl: Option<PathBuf>,
+    pub pyrepl: Option<nanocode_home::PythonWorker>,
     pub policy: Option<CommandPolicy>,
     pub hand: Option<Hand>,
     pub mcp: Option<nanocode::tools::mcp::McpDispatch>,
@@ -96,12 +96,10 @@ impl OpenOptions {
         if !self.home.is_absolute() || !cwd_is_absolute {
             return Err("session home and cwd must be absolute paths".into());
         }
-        if self.pyrepl.as_ref().is_some_and(|path| !path.is_absolute())
-            || self
-                .settings
-                .python_lease
-                .as_deref()
-                .is_some_and(|path| !Path::new(path).is_absolute())
+        if self
+            .pyrepl
+            .as_ref()
+            .is_some_and(|worker| !worker.absolute_paths())
         {
             return Err("Python worker and lease paths must be absolute".into());
         }
@@ -117,7 +115,6 @@ impl OpenOptions {
                 || matches!(self.cua, Cua::Driver(_))
                 || !self.environment.is_empty()
                 || !self.pass_env.is_empty()
-                || self.settings.python_lease.is_some()
             {
                 return Err("configure tool execution on the replacement hand".into());
             }
@@ -588,7 +585,10 @@ mod tests {
                     ("SHELL".into(), "/bin/sh".into()),
                 ],
                 pass_env: Vec::new(),
-                pyrepl_bin: std::path::PathBuf::from("/usr/bin/true"),
+                pyrepl: nanocode_home::PythonWorker {
+                    executable: std::path::PathBuf::from("/usr/bin/true"),
+                    lease: nanocode_home::PythonLease::Session,
+                },
                 settings: nanocode_home::SessionSettings::default(),
                 pre_tool_hook: None,
             },

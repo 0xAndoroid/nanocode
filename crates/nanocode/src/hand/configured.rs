@@ -19,7 +19,7 @@ pub struct HandConfig {
     pub settings: SessionSettings,
     pub environment: Vec<(OsString, OsString)>,
     pub pass_env: Vec<(OsString, OsString)>,
-    pub pyrepl_bin: PathBuf,
+    pub pyrepl: nanocode_home::PythonWorker,
     pub pre_tool_hook: Option<CommandPolicy>,
 }
 
@@ -84,12 +84,7 @@ pub async fn listen_configured(
     }
     if !config.directory.is_absolute()
         || !config.nanocode_home.is_absolute()
-        || !config.pyrepl_bin.is_absolute()
-        || config
-            .settings
-            .python_lease
-            .as_deref()
-            .is_some_and(|path| !Path::new(path).is_absolute())
+        || !config.pyrepl.absolute_paths()
     {
         return Err(invalid("configured hand paths must be absolute"));
     }
@@ -124,7 +119,7 @@ pub async fn listen_configured(
         nanocode_home: config.nanocode_home,
         environment: config.environment,
         pass_env: config.pass_env,
-        pyrepl_bin: Some(config.pyrepl_bin),
+        pyrepl_bin: Some(config.pyrepl),
         pre_tool_hook: config.pre_tool_hook,
     });
     let home = scope

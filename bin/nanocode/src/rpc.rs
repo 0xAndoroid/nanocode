@@ -779,7 +779,7 @@ async fn handle_session_open(
     if rpc_args.no_subagents {
         settings.no_subagents = Some(true);
     }
-    prepare::session_settings(settings)?;
+    nanocode_home::set_session_settings(settings);
     let home = crate::host::home_dir(session_args.home.as_deref())?;
     if let Some(id) = &session_args.resume {
         let home = home.clone();
