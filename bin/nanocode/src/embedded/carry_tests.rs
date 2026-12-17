@@ -198,8 +198,8 @@ impl Home {
         })
     }
 
-    async fn open(&self, resume: Option<&str>) -> Outcome<Session> {
-        let options = OpenOptions {
+    fn options(&self, resume: Option<&str>) -> OpenOptions {
+        OpenOptions {
             cua: Cua::Disabled,
             home: self.root.join("home"),
             cwd: self.workspace.display().to_string(),
@@ -217,7 +217,11 @@ impl Home {
                 ..SessionSettings::default()
             },
             ..OpenOptions::default()
-        };
+        }
+    }
+
+    async fn open(&self, resume: Option<&str>) -> Outcome<Session> {
+        let options = self.options(resume);
         let client = nanocode::ClaudeClient::messages_api(
             "http://model.embedded/v1",
             "sk-ant-embedded",
@@ -438,4 +442,71 @@ fn a_cut_after_the_last_closed_turn_is_refused_at_the_fork() {
         ),
         Ok(_) => panic!("a cut past the cancelled turn carried"),
     }
+}
+
+#[test]
+fn a_claude_fork_refuses_carry_after_a_post_cut_source_rewind() {
+    let _serial = MUTATION.lock().unwrap_or_else(PoisonError::into_inner);
+    let home = Home::new("claude-rewind-then-carry").expect("home");
+    block_on(async {
+        let mut source = home.open(None).await.expect("open source");
+        let source_id = source.id().to_owned();
+        home.answer(&mut source, "embedded-first", "EMBEDDED-ONE")
+            .await
+            .expect("first turn");
+        home.answer(&mut source, "embedded-second", "EMBEDDED-TWO")
+            .await
+            .expect("second turn");
+        let cut = source.fork_with_cut().await.expect("fork_with_cut");
+
+        let mut child = home.open(Some(&cut.session_id)).await.expect("open child");
+        home.script.text(SUMMARY_REQUEST, "EMBEDDED-SUMMARY");
+        let compaction = child
+            .compact(Some("keep the launch code".into()))
+            .await
+            .expect("compact");
+        assert!(
+            matches!(compaction.attestation, Ok(CutAttestation::Attested)),
+            "expected attested compaction, got {:?}",
+            compaction.attestation
+        );
+        home.script.unanswered().expect("compaction script");
+        child.close(false).await.expect("close child");
+
+        home.answer(&mut source, "embedded-after-a", "EMBEDDED-A")
+            .await
+            .expect("after-a");
+        home.answer(&mut source, "embedded-after-b", "EMBEDDED-B")
+            .await
+            .expect("after-b");
+        source.close(false).await.expect("close source");
+
+        let rewound = super::rewind(
+            &home.options(Some(&source_id)),
+            super::Rewind::Before("embedded-after-b".into()),
+        )
+        .await
+        .expect("rewind source");
+        assert_eq!(rewound.dropped, ["embedded-after-b"]);
+
+        let child = home
+            .open(Some(&cut.session_id))
+            .await
+            .expect("reopen child");
+        let carry = child.carry_closed(&source_id, &cut.cut_token).await;
+        match carry {
+            Err(error) => assert!(
+                error
+                    .to_string()
+                    .contains("source rewound Claude history after the fork cut"),
+                "{error}"
+            ),
+            Ok(carried) => panic!("carry succeeded after post-cut source rewind: {carried:?}"),
+        }
+
+        let resumed = home.resumed(&cut.session_id).await.expect("resume child");
+        assert_eq!(count(&resumed, "EMBEDDED-SUMMARY"), 1);
+        assert_eq!(count(&resumed, "EMBEDDED-A"), 0);
+        assert_eq!(count(&resumed, "EMBEDDED-B"), 0);
+    });
 }
