@@ -29,6 +29,7 @@ use crate::{
 
 const SESSION: &str = "0190f5a2-7c1e-7000-8000-0000f0b0da78";
 const CUT_CHILD: &str = "0190f5a2-7c1e-7000-8000-0000f0b0da79";
+const RECUT_CHILD: &str = "0190f5a2-7c1e-7000-8000-0000f0b0da7a";
 const TOOL: &str = "probe";
 const BASE_URL: &str = "http://model.sim/v1";
 const PI_MODEL: &str = "claude-haiku-5-5";
@@ -39,6 +40,8 @@ const ANSWER: &str = "ANSWERMARK the ledger balances";
 const ANSWER_MARK: &str = "ANSWERMARK";
 const CANCEL: &str = "CANCELMARK probe the ledger";
 const CANCEL_MARK: &str = "CANCELMARK";
+const END: &str = "ENDMARK probe the ledger";
+const END_MARK: &str = "ENDMARK";
 const RESULT: &str = "TOOLMARK probed";
 const RESULT_MARK: &str = "TOOLMARK";
 const FORK: &str = "FORKMARK keep the cache warm";
@@ -58,6 +61,7 @@ pub enum ForkBoundaryMutation {
     FactsCancelledTurnUnforkable,
     PiCancelledTurnUnforkable,
     CompactableForkOrdinary,
+    PiToolOnlyEndUnrecorded,
 }
 
 impl ForkBoundaryMutation {
@@ -65,6 +69,7 @@ impl ForkBoundaryMutation {
         Self::FactsCancelledTurnUnforkable,
         Self::PiCancelledTurnUnforkable,
         Self::CompactableForkOrdinary,
+        Self::PiToolOnlyEndUnrecorded,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -73,6 +78,7 @@ impl ForkBoundaryMutation {
             Self::FactsCancelledTurnUnforkable => "facts_cancelled_turn_unforkable",
             Self::PiCancelledTurnUnforkable => "pi_cancelled_turn_unforkable",
             Self::CompactableForkOrdinary => "compactable_fork_ordinary",
+            Self::PiToolOnlyEndUnrecorded => "pi_tool_only_end_unrecorded",
         }
     }
 
@@ -101,6 +107,9 @@ impl ForkBoundaryMutation {
         nanocode_backend_pi::sim::mutate(match self {
             Self::PiCancelledTurnUnforkable => {
                 nanocode_backend_pi::sim::Mutation::CancelledTurnUnforkable
+            }
+            Self::PiToolOnlyEndUnrecorded => {
+                nanocode_backend_pi::sim::Mutation::ToolOnlyEndUnrecorded
             }
             _ => nanocode_backend_pi::sim::Mutation::None,
         });
@@ -148,6 +157,7 @@ enum Shape {
     AnsweredThenCancelled,
     CancelledInTool,
     CancelledThenCompacted,
+    EndedAfterTools,
 }
 
 impl Shape {
@@ -157,11 +167,20 @@ impl Shape {
             Self::AnsweredThenCancelled => &[KEEP_MARK, ANSWER_MARK, CANCEL_MARK, RESULT_MARK],
             Self::CancelledInTool => &[KEEP_MARK, ANSWER_MARK, CANCEL_MARK],
             Self::CancelledThenCompacted => &[SUMMARY_MARK, ANSWER_MARK, CANCEL_MARK, RESULT_MARK],
+            Self::EndedAfterTools => &[END_MARK, RESULT_MARK],
         }
     }
 
     const fn answered(self) -> bool {
-        !matches!(self, Self::Cancelled)
+        !matches!(self, Self::Cancelled | Self::EndedAfterTools)
+    }
+
+    const fn provable(self) -> bool {
+        matches!(self, Self::AnsweredThenCancelled | Self::EndedAfterTools)
+    }
+
+    const fn holds_tool(self) -> bool {
+        matches!(self, Self::CancelledInTool | Self::EndedAfterTools)
     }
 
     const fn of(backend: Backend) -> &'static [Self] {
@@ -171,11 +190,13 @@ impl Shape {
                 Self::AnsweredThenCancelled,
                 Self::CancelledInTool,
                 Self::CancelledThenCompacted,
+                Self::EndedAfterTools,
             ],
             _ => &[
                 Self::Cancelled,
                 Self::AnsweredThenCancelled,
                 Self::CancelledInTool,
+                Self::EndedAfterTools,
             ],
         }
     }
@@ -210,7 +231,7 @@ struct Wire {
 }
 
 fn last_prompt(body: &str) -> Option<&'static str> {
-    [KEEP_MARK, CANCEL_MARK, FORK_MARK, NEXT_MARK]
+    [KEEP_MARK, CANCEL_MARK, END_MARK, FORK_MARK, NEXT_MARK]
         .into_iter()
         .filter_map(|mark| body.rfind(mark).map(|at| (at, mark)))
         .max()
@@ -230,7 +251,7 @@ impl Wire {
         }
         match prompt {
             Some(KEEP_MARK) => Reply::Text(ANSWER),
-            Some(CANCEL_MARK) if !probed => Reply::Tool,
+            Some(CANCEL_MARK | END_MARK) if !probed => Reply::Tool,
             Some(CANCEL_MARK) => {
                 self.held.store(true, Ordering::Release);
                 while !self.released.load(Ordering::Acquire) {
@@ -651,17 +672,22 @@ async fn session(
             wrong.push(format!("the answered turn ended with {answer:?}"));
         }
     }
-    wire.stage.set("cancelled turn");
-    wire.hold_tool
-        .store(shape == Shape::CancelledInTool, Ordering::Release);
+    let ending = shape == Shape::EndedAfterTools;
+    let (prompt, request) = if ending {
+        (END, "fork-end")
+    } else {
+        (CANCEL, "fork-cancel")
+    };
+    wire.stage.set(request);
+    wire.hold_tool.store(shape.holds_tool(), Ordering::Release);
     let turn = first
         .agent
-        .prompt(PromptRequest::new(CANCEL).request_id("fork-cancel"))
+        .prompt(PromptRequest::new(prompt).request_id(request))
         .await
-        .map_err(|error| format!("fork-cancel: {error}"))?;
+        .map_err(|error| format!("{request}: {error}"))?;
     wire.stage.set("tool round");
     let control = turn.control();
-    let held = Box::pin(hold(if shape == Shape::CancelledInTool {
+    let held = Box::pin(hold(if shape.holds_tool() {
         &wire.running
     } else {
         &wire.held
@@ -677,21 +703,40 @@ async fn session(
         }
         nanocode_sync::future::Either::Right(((), result)) => result,
     };
-    wire.stage.set("cancel");
-    control
-        .cancel()
-        .await
-        .map_err(|error| format!("cancel: {error}"))?;
-    wire.stage.set("cancelled result");
-    let ended = result.await;
-    wire.released.store(true, Ordering::Release);
-    if !matches!(ended, Err(NanocodeError::TurnCancelled)) {
-        wrong.push(format!(
-            "the cancelled turn ended {:?}",
-            ended
-                .map(|result| result.final_message().to_owned())
-                .map_err(|error| error.to_string())
-        ));
+    if ending {
+        wire.stage.set("end after tools");
+        control
+            .end_after_tools()
+            .await
+            .map_err(|error| format!("end_after_tools: {error}"))?;
+        wire.released.store(true, Ordering::Release);
+        wire.stage.set("ended result");
+        match result.await {
+            Ok(ended) if ended.final_message().is_empty() => {}
+            ended => wrong.push(format!(
+                "the turn asked to end after its tools ended {:?}",
+                ended
+                    .map(|result| result.final_message().to_owned())
+                    .map_err(|error| error.to_string())
+            )),
+        }
+    } else {
+        wire.stage.set("cancel");
+        control
+            .cancel()
+            .await
+            .map_err(|error| format!("cancel: {error}"))?;
+        wire.stage.set("cancelled result");
+        let ended = result.await;
+        wire.released.store(true, Ordering::Release);
+        if !matches!(ended, Err(NanocodeError::TurnCancelled)) {
+            wrong.push(format!(
+                "the cancelled turn ended {:?}",
+                ended
+                    .map(|result| result.final_message().to_owned())
+                    .map_err(|error| error.to_string())
+            ));
+        }
     }
     let source = match reopen {
         Reopen::Closed => {
@@ -712,7 +757,7 @@ async fn session(
     }
     settle(&source.agent, source.facts.as_ref()).await?;
     wire.stage.set("compactable fork");
-    let cut = match compactable(backend, shape, medium, &source, &mut wrong).await {
+    let cut = match compactable(backend, shape, medium, &source, CUT_CHILD, &mut wrong).await {
         Ok(cut) => cut,
         Err(error) => {
             wrong.push(error);
@@ -748,6 +793,15 @@ async fn session(
     if answer != DONE {
         wrong.push(format!("the parent's next turn ended with {answer:?}"));
     }
+    if shape == Shape::EndedAfterTools {
+        settle(&source.agent, source.facts.as_ref()).await?;
+        wire.stage.set("recut");
+        if let Err(error) =
+            compactable(backend, shape, medium, &source, RECUT_CHILD, &mut wrong).await
+        {
+            wrong.push(error);
+        }
+    }
     wire.stage.set("close source");
     close(source).await?;
     let effects = wire.effects.load(Ordering::Acquire);
@@ -778,6 +832,7 @@ async fn compactable(
     shape: Shape,
     medium: &Medium,
     source: &Opened,
+    child_id: &str,
     wrong: &mut Vec<String>,
 ) -> Result<Option<bool>, String> {
     let (Medium::Gates(gates), Some(facts), Backend::Claude | Backend::Pi) =
@@ -793,7 +848,7 @@ async fn compactable(
     let captured = proof(backend, facts, SESSION).await;
     let forked = source
         .agent
-        .fork(ForkRequest::compactable().session_id(CUT_CHILD))
+        .fork(ForkRequest::compactable().session_id(child_id))
         .await;
     let child = match forked {
         Ok((child, events)) => {
@@ -803,7 +858,7 @@ async fn compactable(
         }
         Err(error) => {
             let exists = gates
-                .tip(&nanocode_gatelog::Session::new(CUT_CHILD))
+                .tip(&nanocode_gatelog::Session::new(child_id))
                 .await
                 .map_err(|error| format!("child tip: {error}"))?
                 .is_some();
@@ -817,6 +872,9 @@ async fn compactable(
                 (Shape::Cancelled, _) => wrong.push(format!(
                     "a compactable fork with no completed turn failed with {error}, not ForkBeforeCompletedTurn"
                 )),
+                (shape, _) if shape.provable() => wrong.push(format!(
+                    "a compactable fork of a {shape:?} source refused: {error}"
+                )),
                 (_, Err(_)) => {}
                 (_, Ok(_)) => wrong.push(format!(
                     "the capture proved the source but the compactable fork refused: {error}"
@@ -825,7 +883,7 @@ async fn compactable(
             return Ok(Some(false));
         }
     };
-    let seed = proof(backend, facts, CUT_CHILD).await;
+    let seed = proof(backend, facts, child_id).await;
     child
         .shutdown()
         .await
@@ -842,8 +900,8 @@ async fn compactable(
         (Shape::Cancelled, _, _) => {
             wrong.push("a compactable fork with no completed turn made a child".to_owned());
         }
-        (Shape::AnsweredThenCancelled, Err(error), _) => {
-            wrong.push(format!("the capture refused an answered source: {error}"));
+        (shape, Err(error), _) if shape.provable() => {
+            wrong.push(format!("the capture refused a {shape:?} source: {error}"));
         }
         (_, Err(_), _) => {}
         (_, Ok(_), Err(error)) => wrong.push(format!("the compactable fork's seed: {error}")),
@@ -864,6 +922,7 @@ fn marks(body: &str, end: &str) -> Vec<&'static str> {
         ANSWER_MARK,
         SUMMARY_MARK,
         CANCEL_MARK,
+        END_MARK,
         RESULT_MARK,
     ]
     .into_iter()
