@@ -37,9 +37,9 @@ pub use nanocode_backend_antigravity_client::{
     SETUP_COMMAND, SUBSCRIPTION_ACCOUNTS_DIR, SUBSCRIPTION_BASE_URL, SUBSCRIPTION_LOGIN_COMMAND,
     SUBSCRIPTION_REDIRECT_URI, SUBSCRIPTION_STATE_FILE, Saved, Store, SubscriptionAuth,
     SubscriptionCredentials, SubscriptionLogin, SubscriptionStorage, SubscriptionStore,
-    SubscriptionToken, USER_AGENT_SUBSCRIPTION, VERTEX_GLOBAL_LOCATION, VERTEX_SERVICE,
-    antigravity_account_file, antigravity_account_file_in, antigravity_signed_in_accounts,
-    validate_account_name, vertex_base_url,
+    USER_AGENT_SUBSCRIPTION, VERTEX_GLOBAL_LOCATION, VERTEX_SERVICE, antigravity_account_file,
+    antigravity_account_file_in, antigravity_signed_in_accounts, validate_account_name,
+    vertex_base_url,
 };
 pub use nanocode_backend_antigravity_tools::LocalFiles;
 pub use profile::Profile;

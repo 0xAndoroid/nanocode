@@ -1,8 +1,6 @@
 use super::{
     SUBSCRIPTION_ACCOUNTS_DIR, SUBSCRIPTION_STATE_FILE, SubscriptionAuth, SubscriptionCredentials,
 };
-#[cfg(not(target_family = "wasm"))]
-use nanocode_home::claim::RefreshLock;
 use nanocode_http::layer::{BoxFuture, Sender};
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -218,56 +216,6 @@ impl SubscriptionStore {
     pub async fn load_auth(&self, sender: Arc<dyn Sender>) -> Result<SubscriptionAuth, String> {
         Ok(SubscriptionAuth::new(self.load().await?, sender).with_store(self.clone()))
     }
-
-    pub async fn access_token(
-        &self,
-        sender: Arc<dyn Sender>,
-        min_ttl_secs: u64,
-    ) -> Result<SubscriptionToken, String> {
-        let credentials = self.load().await?;
-        #[cfg(not(target_family = "wasm"))]
-        let (credentials, min_ttl_secs, lock) = if self.storage.is_none() {
-            let lock = RefreshLock::acquire(self.path.clone())
-                .await
-                .map_err(|error| error.to_string())?;
-            let current = self.load().await?;
-            if current.project != credentials.project {
-                return Err("Antigravity login changed; reload credentials".into());
-            }
-            let minimum = if lock.shared() { 0 } else { min_ttl_secs };
-            (current, minimum, Some(lock))
-        } else {
-            (credentials, min_ttl_secs, None)
-        };
-        let remaining = credentials.remaining();
-        if remaining > 0 && remaining >= min_ttl_secs {
-            return Ok(SubscriptionToken {
-                access_token: credentials.access_token,
-                expires_at: credentials.expires_at,
-                project: credentials.project,
-            });
-        }
-        let auth = SubscriptionAuth::new(credentials.clone(), sender).with_store(self.clone());
-        let result = auth.refresh(credentials).await;
-        #[cfg(not(target_family = "wasm"))]
-        if let Some(lock) = lock {
-            lock.finish(result.is_ok())
-                .await
-                .map_err(|error| error.to_string())?;
-        }
-        let (access_token, expires_at) = result?;
-        Ok(SubscriptionToken {
-            access_token,
-            expires_at,
-            project: auth.project().to_owned(),
-        })
-    }
-}
-
-pub struct SubscriptionToken {
-    pub access_token: String,
-    pub expires_at: u64,
-    pub project: String,
 }
 
 struct FileStorage;

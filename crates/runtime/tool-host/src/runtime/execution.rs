@@ -1715,7 +1715,7 @@ mod pyrepl_tests {
     use crate::{FunctionHandler, FunctionTool, Tools};
     use nanocode_tool_contracts::ToolOutputBody;
     use serde_json::{Value, json};
-    use std::{ffi::OsString, os::unix::fs::PermissionsExt as _, path::PathBuf};
+    use std::{ffi::OsString, path::PathBuf};
 
     fn run_async<F: std::future::Future>(future: F) -> F::Output {
         nanocode_executor::Builder::new_current_thread()
@@ -1813,7 +1813,6 @@ mod pyrepl_tests {
     fn native_pyrepl_refuses_without_session_context_or_policy() {
         let home = temp_dir("fail-closed");
         let session_id = format!("pyrepl-fail-closed-{}", nanocode_platform::uuid_v4());
-        nanocode_process::set_pre_tool_hook(None);
 
         run_async(async {
             let tools = Tools::builder().without_defaults().build().expect("tools");
@@ -2276,28 +2275,16 @@ print(json.dumps({"a": a, "b": b, "c": c, "names": names}))
     }
 
     #[test]
-    fn native_pyrepl_enforces_pre_tool_hook_and_preserves_and_redacts_secrets() {
-        let home = temp_dir("hook");
-        nanocode_home::set_nanocode_home_override(Some(home.clone()));
-        let session_id = format!("pyrepl-hook-{}", nanocode_platform::uuid_v4());
-
-        let hook_script = home.join("deny-pretool.sh");
-        std::fs::write(
-            &hook_script,
-            "#!/bin/sh\nbody=$(cat)\ncase \"$body\" in\n  *CRASH_HOOK*) echo private-diagnostic >&2; exit 17 ;;\n  *EMPTY_HOOK*) exit 0 ;;\n  *FORBIDDEN_PY_CMD*) printf '{\"hookSpecificOutput\":{\"permissionDecision\":\"deny\",\"permissionDecisionReason\":\"blocked by deny-pretool\"}}' ;;\n  *) printf '{\"hookSpecificOutput\":{\"permissionDecision\":\"allow\"}}' ;;\nesac\n",
-        )
-        .expect("write hook");
-        std::fs::set_permissions(&hook_script, std::fs::Permissions::from_mode(0o755))
-            .expect("chmod hook");
-
+    fn native_pyrepl_preserves_and_redacts_scoped_secrets() {
+        let home = temp_dir("policy");
+        let session_id = format!("pyrepl-policy-{}", nanocode_platform::uuid_v4());
         let secret_val = "fixture-super-secret-token-987654";
-        nanocode_process::set_pre_tool_hook(Some(hook_script.to_string_lossy().into_owned()));
-        nanocode_process::set_redacted_environment(vec![(
+        let mut scope = test_pyrepl_scope(&home, Some(Arc::new(|_, _| Ok(()))));
+        Arc::get_mut(&mut scope).expect("sole owner").pass_env = vec![(
             OsString::from("FIXTURE_TEST_TOKEN"),
             OsString::from(secret_val),
-        )]);
-
-        run_async(async {
+        )];
+        run_async(scope.run(async {
             let tools = Tools::builder()
                 .without_defaults()
                 .process_environment(vec![(
@@ -2309,59 +2296,11 @@ print(json.dumps({"a": a, "b": b, "c": c, "names": names}))
             let runtime = ToolRuntime::new_with_tools(&home, Vec::new(), &tools);
             let mut obs = RecordingObserver::new();
 
-            let denied = runtime
-                .execute_code_owned_with_updates(
-                    &json!({"code": "subprocess.run(['echo', 'FORBIDDEN_PY_CMD'], check=True)"})
-                        .to_string(),
-                    OwnedToolContext::new(
-                        "test-model",
-                        &session_id,
-                        "hook-1",
-                        Arc::default(),
-                        4096,
-                    ),
-                    &mut obs,
-                )
-                .await
-                .expect("denied call");
-            assert!(!denied.success, "expected blocked command to fail");
-            let denied_text = text_of(&denied.output);
-            assert!(
-                denied_text.contains("blocked by deny-pretool"),
-                "expected hook reason, got: {denied_text}"
-            );
-
-            let crashed = runtime
-                .execute_code_owned(
-                    "subprocess.run(['echo','CRASH_HOOK'])",
-                    OwnedToolContext::new("test", &session_id, "crash", Arc::default(), 4096),
-                )
-                .await
-                .unwrap();
-            let output = text_of(&crashed.output);
-            assert!(
-                !crashed.success && !output.contains("private-diagnostic"),
-                "{output}"
-            );
-
-            let empty = runtime
-                .execute_code_owned(
-                    "subprocess.run(['echo','EMPTY_HOOK'])",
-                    OwnedToolContext::new("test", &session_id, "empty", Arc::default(), 4096),
-                )
-                .await
-                .unwrap();
-            let empty_text = text_of(&empty.output);
-            assert!(
-                !empty.success && empty_text.contains("invalid pre-tool hook response"),
-                "expected empty hook output refusal reason, got: {empty_text}"
-            );
-
             let allowed = runtime
                 .execute_code_owned_with_updates(
                     &json!({"code": "out = subprocess.check_output(['echo', 'ALLOWED_PY_CMD'], text=True).strip()\ntok = os.environ.get('FIXTURE_TEST_TOKEN', '')\nprint(out, len(tok), tok)"})
                         .to_string(),
-                    OwnedToolContext::new("test-model", &session_id, "hook-2", Arc::default(), 4096),
+                    OwnedToolContext::new("test-model", &session_id, "allowed", Arc::default(), 4096),
                     &mut obs,
                 )
                 .await
@@ -2385,12 +2324,9 @@ print(json.dumps({"a": a, "b": b, "c": c, "names": names}))
                 allowed_text.contains("[REDACTED]"),
                 "expected [REDACTED] in output: {allowed_text}"
             );
-        });
+        }));
 
-        nanocode_process::set_pre_tool_hook(None);
-        nanocode_process::set_redacted_environment(Vec::new());
         let _ = std::fs::remove_dir_all(&home);
-        nanocode_home::set_nanocode_home_override(None);
     }
 }
 

@@ -158,10 +158,9 @@ mod native {
                 Err(error) => return failed(error),
             };
 
-            let policy = match nanocode_process::active_command_policy() {
-                Ok(policy) => policy,
-                Err(error) => return failed(error),
-            };
+            if let Err(error) = nanocode_process::active_command_policy() {
+                return failed(error);
+            }
 
             let pyrepl_bin = match resolve_pyrepl_bin() {
                 Ok(bin) => bin,
@@ -171,16 +170,6 @@ mod native {
             let lease_path = match resolve_lease_path(&context.session_id) {
                 Ok(path) => path,
                 Err(error) => return failed(error),
-            };
-
-            let exec_hook = match policy {
-                nanocode_process::ActiveCommandPolicy::Hook(hook) => match resolve_exec_hook(&hook)
-                {
-                    Ok(path) => Some(path),
-                    Err(error) => return failed(error),
-                },
-                nanocode_process::ActiveCommandPolicy::Scoped
-                | nanocode_process::ActiveCommandPolicy::AllowAll => None,
             };
 
             let cwd = (*self.working_directory.get())
@@ -219,17 +208,11 @@ mod native {
                 }
             };
 
-            let env = build_pyrepl_env(
-                &lease_path,
-                &extra_env,
-                exec_hook.as_deref(),
-                Some(listener.env_vars()),
-            );
+            let env = build_pyrepl_env(&lease_path, &extra_env, Some(listener.env_vars()));
             let mut cmd = match build_pyrepl_command(
                 &pyrepl_bin,
                 &cwd,
                 &env,
-                exec_hook.as_deref(),
                 false,
                 input.timeout.or(cap.map(|_| 0.0)),
             )
@@ -296,14 +279,8 @@ mod native {
             };
             let needs_bootstrap = input.restart || !self.is_bootstrapped(&directory);
             if needs_bootstrap {
-                let bootstrap = bootstrap_pyrepl(
-                    &pyrepl_bin,
-                    &lease_path,
-                    &cwd,
-                    &extra_env,
-                    exec_hook.as_deref(),
-                    input.restart,
-                );
+                let bootstrap =
+                    bootstrap_pyrepl(&pyrepl_bin, &lease_path, &cwd, &extra_env, input.restart);
                 match bootstrap.await {
                     Ok(output) if output.exit_code == 0 => {
                         if let Some(fp) = daemon_fingerprint(&directory) {
@@ -684,12 +661,10 @@ mod native {
         lease_path: &Path,
         cwd: &Path,
         extra_env: &[(OsString, OsString)],
-        exec_hook: Option<&Path>,
         restart: bool,
     ) -> io::Result<SimpleOutput> {
-        let env = build_pyrepl_env(lease_path, extra_env, exec_hook, None);
-        let mut cmd =
-            build_pyrepl_command(pyrepl_bin, cwd, &env, exec_hook, restart, Some(30.0)).await?;
+        let env = build_pyrepl_env(lease_path, extra_env, None);
+        let mut cmd = build_pyrepl_command(pyrepl_bin, cwd, &env, restart, Some(30.0)).await?;
         let mut child: Child = cmd.spawn()?;
         let mut guard = child.id().map(ProcessGroupGuard::new);
         if let Some(mut stdin) = child.stdin.take() {
@@ -710,7 +685,6 @@ mod native {
     fn build_pyrepl_env(
         lease_path: &Path,
         extra_env: &[(OsString, OsString)],
-        exec_hook: Option<&Path>,
         bridge: Option<(OsString, Option<OsString>)>,
     ) -> Vec<(OsString, OsString)> {
         let mut env_map = nanocode_process::managed_environment().unwrap_or_else(|| {
@@ -754,30 +728,6 @@ mod native {
                 !env_key_eq(key, OsStr::new("NANOCODE_TOOL_BRIDGE_SOCK"))
                     && !env_key_eq(key, OsStr::new("NANOCODE_TOOL_BRIDGE_TOKEN"))
             });
-        }
-        if let Some(hook) = exec_hook {
-            let hook_str = hook.to_string_lossy();
-            let existing = env_map
-                .iter()
-                .find(|(k, _)| env_key_eq(k, OsStr::new("PYREPL_EXEC_HOOKS")))
-                .map(|(_, v)| v.to_string_lossy().into_owned())
-                .unwrap_or_default();
-            let sep = if cfg!(windows) { ';' } else { ':' };
-            let already = existing
-                .split(sep)
-                .any(|entry| !entry.is_empty() && entry == hook_str.as_ref());
-            if !already {
-                let merged = if existing.is_empty() {
-                    hook_str.into_owned()
-                } else {
-                    format!("{existing}{sep}{hook_str}")
-                };
-                set(
-                    &mut env_map,
-                    OsString::from("PYREPL_EXEC_HOOKS"),
-                    OsString::from(merged),
-                );
-            }
         }
         env_map
     }
@@ -953,7 +903,6 @@ mod native {
         pyrepl_bin: &Path,
         cwd: &Path,
         env: &[(OsString, OsString)],
-        exec_hook: Option<&Path>,
         restart: bool,
         timeout: Option<f64>,
     ) -> io::Result<Command> {
@@ -975,9 +924,6 @@ mod native {
         }
         if let Some(secs) = timeout {
             cmd.arg("--timeout").arg(format!("{secs}"));
-        }
-        if let Some(hook) = exec_hook {
-            cmd.arg("--exec-hook").arg(hook);
         }
         cmd.current_dir(cwd)
             .env_clear()
@@ -1197,108 +1143,6 @@ mod native {
             let _ = nanocode_platform::windows::restrict_private_file(path);
         }
         Ok(())
-    }
-
-    fn resolve_exec_hook(raw: &str) -> Result<PathBuf, String> {
-        let trimmed = raw.trim();
-        let home = nanocode_home::AgentHome::from_env().map_err(|error| {
-            format!("failed to resolve nanocode home for pyrepl exec hook: {error}")
-        })?;
-        let dir = home.nanocode_home().join("pyrepl").join("hooks");
-        fs::create_dir_all(&dir).map_err(|error| {
-            format!(
-                "failed to create pyrepl hooks dir {}: {error}",
-                dir.display()
-            )
-        })?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
-        }
-        #[cfg(windows)]
-        {
-            let _ = nanocode_platform::windows::restrict_private_dir(&dir);
-        }
-        let command = serde_json::to_string(trimmed).map_err(|error| error.to_string())?;
-        #[cfg(unix)]
-        let run_line = format!(
-            "hook = subprocess.run([\"/bin/sh\", \"-c\", {command}], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)"
-        );
-        #[cfg(windows)]
-        let run_line = format!(
-            "hook = subprocess.run({command}, shell=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)"
-        );
-        let script = format!(
-            r#"#!/usr/bin/env python3
-import json, subprocess, sys
-{run_line}
-if hook.returncode:
-    sys.exit(1)
-try:
-    payload = json.loads(hook.stdout)
-    if not isinstance(payload, dict):
-        raise ValueError
-    decision = payload["hookSpecificOutput"]
-    if not isinstance(decision, dict):
-        raise ValueError
-    verdict = decision["permissionDecision"]
-    if verdict == "allow":
-        sys.exit(0)
-    if verdict != "deny":
-        raise ValueError
-    reason = decision.get("permissionDecisionReason")
-    if not isinstance(reason, str) or not reason.strip():
-        reason = payload.get("systemMessage")
-    if not isinstance(reason, str) or not reason.strip():
-        reason = "denied by pre-tool hook"
-    else:
-        reason = reason.strip()
-except (ValueError, KeyError, TypeError):
-    print("invalid pre-tool hook response", file=sys.stderr)
-    sys.exit(2)
-print(json.dumps({{"hookSpecificOutput": {{"permissionDecision":"deny", "permissionDecisionReason":reason}}}}))
-"#
-        );
-        let digest = nanocode_digest::Sha256::digest(script.as_bytes());
-        let hex: String = digest.iter().take(8).map(|b| format!("{b:02x}")).collect();
-        let wrapper = dir.join(format!("hook-{hex}.py"));
-        if !wrapper.is_file() {
-            let tmp = dir.join(format!(".hook-{hex}.{}.tmp", std::process::id()));
-            fs::write(&tmp, script).map_err(|error| {
-                format!(
-                    "failed to write pyrepl hook wrapper {}: {error}",
-                    tmp.display()
-                )
-            })?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt as _;
-                fs::set_permissions(&tmp, fs::Permissions::from_mode(0o700)).map_err(|error| {
-                    format!(
-                        "failed to chmod pyrepl hook wrapper {}: {error}",
-                        tmp.display()
-                    )
-                })?;
-            }
-            #[cfg(windows)]
-            {
-                nanocode_platform::windows::restrict_private_file(&tmp).map_err(|error| {
-                    format!(
-                        "failed to secure pyrepl hook wrapper {}: {error}",
-                        tmp.display()
-                    )
-                })?;
-            }
-            fs::rename(&tmp, &wrapper).map_err(|error| {
-                let _ = fs::remove_file(&tmp);
-                format!(
-                    "failed to install pyrepl hook wrapper {}: {error}",
-                    wrapper.display()
-                )
-            })?;
-        }
-        Ok(canonical_path(&wrapper))
     }
 
     fn daemon_fingerprint(directory: &Path) -> Option<String> {

@@ -9,7 +9,7 @@ use std::{
 
 use nanocode_credential_pool::{UNHINTED_COOLDOWN, is_account_name};
 use nanocode_executor::{TcpListener, TcpStream};
-use nanocode_home::claim::{RefreshLock, lock_file};
+use nanocode_home::claim::lock_file;
 use nanocode_http::types::header::HeaderMap;
 use nanocode_io::{AsyncReadExt as _, AsyncWriteExt as _};
 use nanocode_platform::Revisioned;
@@ -22,8 +22,7 @@ use crate::{
         ClaudeLoginMode, ClaudeSubscription, ClaudeSubscriptionCommit, ClaudeSubscriptionConfig,
         ClaudeSubscriptionError, ClaudeSubscriptionHost, ClaudeSubscriptionHostError,
         ClaudeSubscriptionHttpRequest, ClaudeSubscriptionHttpResponse, ClaudeSubscriptionLock,
-        ClaudeSubscriptionStatus, ClaudeSubscriptionStoreValue, TokenResolution,
-        WeakClaudeSubscription, now,
+        ClaudeSubscriptionStatus, ClaudeSubscriptionStoreValue, WeakClaudeSubscription, now,
     },
 };
 
@@ -247,31 +246,6 @@ impl ClaudeSubscription {
 
     pub fn home_account(name: &str) -> Result<Self, ClaudeSubscriptionError> {
         HomeHost::home()?.subscription(account_key(name)?)
-    }
-
-    pub async fn home_token_at(
-        home: &Path,
-        account: &str,
-        min_ttl_secs: u64,
-    ) -> Result<(String, u64), ClaudeSubscriptionError> {
-        let host = HomeHost::at(home);
-        let key = account_key(account)?;
-        let margin = min_ttl_secs
-            .checked_mul(1000)
-            .ok_or(ClaudeSubscriptionError::Invalid)?;
-        let subscription = host.subscription(key)?;
-        let lock = RefreshLock::acquire(home.join(format!("claude-{account}")))
-            .await
-            .map_err(|_| ClaudeSubscriptionError::Host)?;
-        let mut resolution = TokenResolution::Export(if lock.shared() { 0 } else { margin });
-        let result = subscription.resolve_token(&mut resolution).await;
-        if matches!(resolution, TokenResolution::Refresh) {
-            lock.finish(result.is_ok())
-                .await
-                .map_err(|_| ClaudeSubscriptionError::Host)?;
-        }
-        let (access, expiry_ms) = result?;
-        Ok((access, expiry_ms / 1000))
     }
 }
 

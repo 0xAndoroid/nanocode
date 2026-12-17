@@ -1,5 +1,5 @@
 use std::{
-    fs::{File, TryLockError},
+    fs::File,
     io,
     path::{Path, PathBuf},
     time::Duration,
@@ -59,64 +59,6 @@ pub fn lock_file(path: &Path, suffix: &str) -> io::Result<File> {
 
 pub async fn refresh_lock(path: PathBuf) -> io::Result<File> {
     blocking(move || lock_file(&path, ".refresh.lock")).await
-}
-
-pub struct RefreshLock {
-    file: File,
-    attempts: Revisioned,
-    shared: bool,
-}
-
-impl RefreshLock {
-    pub async fn acquire(path: PathBuf) -> io::Result<Self> {
-        blocking(move || {
-            let file = open_lock(&path, ".refresh.lock")?;
-            let mut name = path.into_os_string();
-            name.push(".refresh");
-            let attempts = Revisioned::new(name);
-            let before = attempts.current()?;
-            let shared = match file.try_lock() {
-                Ok(()) => false,
-                Err(TryLockError::WouldBlock) => {
-                    file.lock()?;
-                    let latest = attempts.read()?;
-                    match latest.bytes.as_deref() {
-                        _ if latest.number == before => false,
-                        Some(b"refreshed") => true,
-                        Some(b"failed") => {
-                            return Err(io::Error::other("shared token refresh failed"));
-                        }
-                        _ => {
-                            return Err(io::Error::new(
-                                io::ErrorKind::InvalidData,
-                                "invalid refresh outcome",
-                            ));
-                        }
-                    }
-                }
-                Err(TryLockError::Error(error)) => return Err(error),
-            };
-            Ok(Self {
-                file,
-                attempts,
-                shared,
-            })
-        })
-        .await
-    }
-
-    pub const fn shared(&self) -> bool {
-        self.shared
-    }
-
-    pub async fn finish(self, success: bool) -> io::Result<()> {
-        blocking(move || {
-            let _lock = self.file;
-            let outcome: &[u8] = if success { b"refreshed" } else { b"failed" };
-            self.attempts.update(|_| Ok((Some(outcome.to_vec()), ())))
-        })
-        .await
-    }
 }
 
 async fn blocking<T: Send + 'static>(

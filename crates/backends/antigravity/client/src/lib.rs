@@ -30,7 +30,7 @@ pub use sse::SseDecoder;
 pub use subscription::{
     SUBSCRIPTION_ACCOUNTS_DIR, SUBSCRIPTION_REDIRECT_URI, SUBSCRIPTION_STATE_FILE,
     SubscriptionAuth, SubscriptionCredentials, SubscriptionLogin, SubscriptionStorage,
-    SubscriptionStore, SubscriptionToken, antigravity_account_file, antigravity_account_file_in,
+    SubscriptionStore, antigravity_account_file, antigravity_account_file_in,
     antigravity_signed_in_accounts, validate_account_name,
 };
 pub use wire::{
