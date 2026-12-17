@@ -1,21 +1,15 @@
+use crate::retry::{Call, read_stream};
 use crate::types::{PiContent, PiMessage, PiModelResponse, PiToolSpec, PiUsage, ProviderKind};
 use nanocode_agent_core::events::{AgentEventKind, AgentEventPublisher};
 use nanocode_agent_core::{NanocodeError, Result, Thinking};
 use nanocode_http::Method;
 use nanocode_http::header::{HeaderMap, HeaderName, HeaderValue};
-use nanocode_http::layer::retry;
 use nanocode_http::layer::{Request, RequestBody, Sender};
-use nanocode_sync::StreamExt;
 use nanocode_types::events::EventPayload;
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
-use std::time::Duration;
 
 pub const DEFAULT_GOOGLE_BASE_URL: &str = "https://generativelanguage.googleapis.com/v1beta";
-
-const MAX_RETRIES: u32 = 6;
-const RETRY_BASE_MS: u64 = 500;
-const RETRY_CAP_MS: u64 = 30_000;
 
 #[derive(Clone, Debug)]
 pub struct GoogleEndpoint {
@@ -647,6 +641,8 @@ fn same_google_provider_and_model(
     rec == req || rec.starts_with(&format!("{req}-")) || req.starts_with(&format!("{rec}-"))
 }
 
+const CUT_STREAM: &str = "Pi Google stream ended without finishReason";
+
 #[derive(Default)]
 struct StreamAccumulator {
     candidate_index: Option<u64>,
@@ -691,15 +687,37 @@ impl StreamAccumulator {
         }
     }
 
-    fn handle_chunk(&mut self, data: &str, events: Option<&AgentEventPublisher>) -> Result<()> {
+    fn handle_chunk(
+        &mut self,
+        data: &str,
+        events: Option<&AgentEventPublisher>,
+        trailing: bool,
+    ) -> Result<()> {
         let model_call_index = self.model_call_index;
         let trimmed = data.trim();
         if trimmed.is_empty() || trimmed == "[DONE]" {
             return Ok(());
         }
-        let val: Value = serde_json::from_str(trimmed).map_err(|error| {
-            NanocodeError::InvalidRequest(format!("Pi Google SSE parse failed: {error}"))
-        })?;
+        let val: Value = match serde_json::from_str(trimmed) {
+            Ok(value) => value,
+            Err(error) if trailing && self.stop_reason.is_none() && error.is_eof() => return Ok(()),
+            Err(error) => {
+                return Err(NanocodeError::InvalidRequest(format!(
+                    "Pi Google SSE parse failed: {error}"
+                )));
+            }
+        };
+        if let Some(reason) = val
+            .pointer("/promptFeedback/blockReason")
+            .or_else(|| val.pointer("/prompt_feedback/block_reason"))
+            .and_then(Value::as_str)
+            && !reason.is_empty()
+            && !reason.eq_ignore_ascii_case("BLOCK_REASON_UNSPECIFIED")
+        {
+            return Err(NanocodeError::InvalidRequest(format!(
+                "Pi Google prompt blocked: {reason}"
+            )));
+        }
         if let Some(err) = val.get("error") {
             let msg = err
                 .get("message")
@@ -852,9 +870,7 @@ impl StreamAccumulator {
 
     fn finish(mut self) -> Result<PiModelResponse> {
         if self.stop_reason.is_none() {
-            return Err(NanocodeError::InvalidRequest(
-                "Pi Google stream ended without finishReason".into(),
-            ));
+            return Err(NanocodeError::InvalidRequest(CUT_STREAM.into()));
         }
         self.flush_thinking();
         self.flush_text();
@@ -879,23 +895,12 @@ pub fn parse_sse_stream_with_round(sse: &str, round: usize) -> Result<PiModelRes
         ..StreamAccumulator::default()
     };
     for frame in decoder.push(sse.as_bytes()) {
-        state.handle_chunk(&frame, None)?;
+        state.handle_chunk(&frame, None, false)?;
     }
     for frame in decoder.finish() {
-        state.handle_chunk(&frame, None)?;
+        state.handle_chunk(&frame, None, false)?;
     }
     state.finish()
-}
-
-fn is_retryable_response(status: u16, body: &str) -> bool {
-    retry::retryable_status_with_body(status, body)
-}
-
-fn retry_delay(attempt: u32, server_delay: Option<Duration>) -> Duration {
-    let backoff = retry::jittered_backoff(RETRY_BASE_MS, attempt, RETRY_CAP_MS);
-    server_delay.map_or(backoff, |delay| {
-        delay.max(backoff).min(Duration::from_secs(60))
-    })
 }
 
 pub async fn run_stream(
@@ -928,13 +933,33 @@ pub async fn run_stream_round_call(
     model_call_index: u32,
     events: &AgentEventPublisher,
 ) -> Result<PiModelResponse> {
+    stream(
+        sender,
+        endpoint,
+        model,
+        body,
+        round,
+        &mut Call::new(model_call_index, events),
+    )
+    .await
+}
+
+pub(crate) async fn stream(
+    sender: &dyn Sender,
+    endpoint: &GoogleEndpoint,
+    model: &str,
+    body: &Value,
+    round: usize,
+    call: &mut Call<'_>,
+) -> Result<PiModelResponse> {
+    let model_call_index = call.index;
+    let events = call.events;
     let url = endpoint.stream_url(model);
     let payload = serde_json::to_vec(body).map_err(|error| {
         NanocodeError::InvalidRequest(format!("serialize Google body: {error}"))
     })?;
 
     let started = nanocode_platform::now();
-    let mut attempt = 0u32;
     loop {
         let mut headers = HeaderMap::new();
         headers.insert(
@@ -958,74 +983,45 @@ pub async fn run_stream_round_call(
             body: RequestBody::from(payload.clone()),
         };
 
-        let response = match sender.send(request).await {
-            Ok(resp) => resp,
-            Err(error) => {
-                if attempt < MAX_RETRIES {
-                    attempt += 1;
-                    nanocode_platform::sleep(retry_delay(attempt, None)).await;
-                    continue;
-                }
-                return Err(NanocodeError::InvalidRequest(format!(
-                    "Pi Google request failed: {error}"
-                )));
-            }
+        let Some(body_stream) = call
+            .send(
+                sender,
+                request,
+                ProviderKind::Google,
+                endpoint.api_key.as_deref(),
+            )
+            .await?
+        else {
+            continue;
         };
-
-        let status = response.status.as_u16();
-        if status >= 400 {
-            let server_delay = retry::retry_after(&response.headers);
-            let should_retry = retry::should_retry(&response.headers);
-            let mut err_bytes = Vec::new();
-            let mut body_stream = response.body;
-            while let Some(chunk) = body_stream.next().await {
-                if let Ok(bytes) = chunk {
-                    err_bytes.extend_from_slice(&bytes);
-                }
-            }
-            let mut err_text = String::from_utf8_lossy(&err_bytes).into_owned();
-            if let Some(secret) = endpoint.api_key.as_deref().filter(|s| !s.is_empty()) {
-                err_text = err_text.replace(secret, "[REDACTED]");
-            }
-            let retryable =
-                should_retry.unwrap_or_else(|| is_retryable_response(status, &err_text));
-            if retryable && attempt < MAX_RETRIES {
-                attempt += 1;
-                nanocode_platform::sleep(retry_delay(attempt, server_delay)).await;
-                continue;
-            }
-            return Err(NanocodeError::InvalidRequest(format!(
-                "Pi Google generateContent answered {status}: {}",
-                err_text.chars().take(500).collect::<String>()
-            )));
-        }
-
         let mut decoder = SseDecoder::default();
         let mut first_event = None;
-        let mut body_stream = response.body;
         let mut state = StreamAccumulator {
             round,
             model_call_index,
             ..StreamAccumulator::default()
         };
-        while let Some(chunk) = body_stream.next().await {
-            let bytes = chunk.map_err(|error| {
-                NanocodeError::InvalidRequest(format!("Pi Google stream read failed: {error}"))
-            })?;
-            for frame in decoder.push(&bytes) {
+        let stream_err = read_stream(body_stream, |bytes| {
+            for data in decoder.push(bytes) {
                 first_event.get_or_insert_with(|| nanocode_platform::elapsed(started));
-                state.handle_chunk(&frame, Some(events))?;
+                state.handle_chunk(&data, Some(events), false)?;
             }
+            Ok(())
+        })
+        .await?;
+        for data in decoder.finish() {
+            state.handle_chunk(&data, Some(events), true)?;
         }
-        for frame in decoder.finish() {
-            state.handle_chunk(&frame, Some(events))?;
+        if state.stop_reason.is_none() {
+            call.retry_cut(CUT_STREAM, stream_err).await?;
+            continue;
         }
         let result = state.finish()?;
         result.emit_completed(
             events,
             model_call_index,
             Some(model),
-            attempt + 1,
+            call.attempt(),
             started,
             first_event,
         );

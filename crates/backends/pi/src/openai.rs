@@ -1,22 +1,19 @@
-use crate::types::{CacheRetention, PiContent, PiMessage, PiModelResponse, PiToolSpec, PiUsage};
+use crate::retry::{Call, read_stream};
+use crate::types::{
+    CacheRetention, PiContent, PiMessage, PiModelResponse, PiToolSpec, PiUsage, ProviderKind,
+};
 use nanocode_agent_core::events::{AgentEventKind, AgentEventPublisher};
 use nanocode_agent_core::{NanocodeError, Result, Thinking};
 use nanocode_http::Method;
 use nanocode_http::header::{HeaderMap, HeaderName, HeaderValue};
-use nanocode_http::layer::retry;
 use nanocode_http::layer::{Request, RequestBody, Sender};
-use nanocode_sync::StreamExt;
 use nanocode_types::events::EventPayload;
 use nanocode_types::responses::{ReasoningPart, StreamedReasoning};
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
-use std::time::Duration;
 
 pub const DEFAULT_OPENAI_BASE_URL: &str = "https://api.openai.com/v1";
 pub const DEFAULT_CODEX_BASE_URL: &str = "https://chatgpt.com/backend-api/codex";
-const MAX_RETRIES: u32 = 6;
-const RETRY_BASE_MS: u64 = 500;
-const RETRY_CAP_MS: u64 = 30_000;
 
 #[derive(Clone, PartialEq, Eq)]
 pub struct OpenAiEndpoint {
@@ -127,6 +124,8 @@ fn image_detail_for_model(model: &str) -> &'static str {
     }
 }
 
+const CUT_STREAM: &str = "Pi OpenAI stream ended before response.completed";
+const UNFINISHED_ITEM: &str = "Pi OpenAI returned an unfinished output item";
 const OPENAI_PROMPT_CACHE_KEY_MAX_LENGTH: usize = 64;
 const OPENAI_RESPONSES_MIN_OUTPUT_TOKENS: u32 = 16;
 
@@ -570,17 +569,6 @@ impl SseDecoder {
     }
 }
 
-fn is_retryable_response(status: u16, body: &str) -> bool {
-    retry::retryable_status_with_body(status, body)
-}
-
-fn retry_delay(attempt: u32, server_delay: Option<Duration>) -> Duration {
-    let backoff = retry::jittered_backoff(RETRY_BASE_MS, attempt, RETRY_CAP_MS);
-    server_delay.map_or(backoff, |delay| {
-        delay.max(backoff).min(Duration::from_secs(60))
-    })
-}
-
 pub async fn run_stream(
     sender: &dyn Sender,
     endpoint: &OpenAiEndpoint,
@@ -599,13 +587,31 @@ pub async fn run_stream_call(
     model_call_index: u32,
     events: &AgentEventPublisher,
 ) -> Result<PiModelResponse> {
+    stream(
+        sender,
+        endpoint,
+        session_id,
+        body,
+        &mut Call::new(model_call_index, events),
+    )
+    .await
+}
+
+pub(crate) async fn stream(
+    sender: &dyn Sender,
+    endpoint: &OpenAiEndpoint,
+    session_id: &str,
+    body: &Value,
+    call: &mut Call<'_>,
+) -> Result<PiModelResponse> {
+    let model_call_index = call.index;
+    let events = call.events;
     let url = endpoint.responses_url();
     let payload = serde_json::to_vec(body).map_err(|error| {
         NanocodeError::InvalidRequest(format!("serialize OpenAI body: {error}"))
     })?;
 
     let started = nanocode_platform::now();
-    let mut attempt = 0u32;
     loop {
         let mut headers = HeaderMap::new();
         headers.insert(
@@ -649,104 +655,48 @@ pub async fn run_stream_call(
             body: RequestBody::from(payload.clone()),
         };
 
-        let response = match sender.send(request).await {
-            Ok(resp) => resp,
-            Err(error) => {
-                if attempt < MAX_RETRIES {
-                    attempt += 1;
-                    nanocode_platform::sleep(retry_delay(attempt, None)).await;
-                    continue;
-                }
-                return Err(NanocodeError::InvalidRequest(format!(
-                    "Pi OpenAI request failed: {error}"
-                )));
-            }
+        let Some(body_stream) = call
+            .send(
+                sender,
+                request,
+                ProviderKind::OpenAi,
+                endpoint.api_key.as_deref(),
+            )
+            .await?
+        else {
+            continue;
         };
-
-        let status = response.status.as_u16();
-        if status >= 400 {
-            let server_delay = retry::retry_after(&response.headers);
-            let should_retry = retry::should_retry(&response.headers);
-            let mut err_bytes = Vec::new();
-            let mut body_stream = response.body;
-            while let Some(chunk) = body_stream.next().await {
-                if let Ok(bytes) = chunk {
-                    err_bytes.extend_from_slice(&bytes);
-                }
-            }
-            let mut err_text = String::from_utf8_lossy(&err_bytes).into_owned();
-            if let Some(secret) = endpoint.api_key.as_deref().filter(|s| !s.is_empty()) {
-                err_text = err_text.replace(secret, "[REDACTED]");
-            }
-            let retryable =
-                should_retry.unwrap_or_else(|| is_retryable_response(status, &err_text));
-            if retryable && attempt < MAX_RETRIES {
-                attempt += 1;
-                nanocode_platform::sleep(retry_delay(attempt, server_delay)).await;
-                continue;
-            }
-            return Err(NanocodeError::InvalidRequest(format!(
-                "Pi OpenAI responses answered {status}: {}",
-                err_text.chars().take(500).collect::<String>()
-            )));
-        }
-
         let mut decoder = SseDecoder::default();
         let mut first_event = None;
-        let mut body_stream = response.body;
         let mut state = StreamAccumulator {
             model_call_index,
             ..StreamAccumulator::default()
         };
-        let mut stream_err: Option<NanocodeError> = None;
-
-        while let Some(chunk) = body_stream.next().await {
-            match chunk {
-                Ok(bytes) => {
-                    for data in decoder.push(&bytes) {
-                        first_event.get_or_insert_with(|| nanocode_platform::elapsed(started));
-                        state.handle_sse(&data, events)?;
-                    }
-                }
-                Err(error) => {
-                    stream_err = Some(NanocodeError::InvalidRequest(format!(
-                        "Pi OpenAI stream read failed: {error}"
-                    )));
-                    break;
-                }
+        let stream_err = read_stream(body_stream, |bytes| {
+            for data in decoder.push(bytes) {
+                first_event.get_or_insert_with(|| nanocode_platform::elapsed(started));
+                state.handle_sse(&data, events)?;
             }
-        }
-        if let Some(error) = stream_err {
-            if attempt < MAX_RETRIES {
-                attempt += 1;
-                nanocode_platform::sleep(retry_delay(attempt, None)).await;
-                continue;
-            }
-            return Err(error);
-        }
+            Ok(())
+        })
+        .await?;
         for data in decoder.finish() {
             state.handle_sse(&data, events)?;
         }
-
-        match state.finish() {
-            Ok(result) => {
-                result.emit_completed(
-                    events,
-                    model_call_index,
-                    body.get("model").and_then(Value::as_str),
-                    attempt + 1,
-                    started,
-                    first_event,
-                );
-                return Ok(result);
-            }
-            Err(_error) if attempt < MAX_RETRIES => {
-                attempt += 1;
-                nanocode_platform::sleep(retry_delay(attempt, None)).await;
-                continue;
-            }
-            Err(error) => return Err(error),
+        if state.stop_reason.is_none() && !state.saw_refusal {
+            call.retry_cut(CUT_STREAM, stream_err).await?;
+            continue;
         }
+        let result = state.finish()?;
+        result.emit_completed(
+            events,
+            model_call_index,
+            body.get("model").and_then(Value::as_str),
+            call.attempt(),
+            started,
+            first_event,
+        );
+        return Ok(result);
     }
 }
 
@@ -780,6 +730,7 @@ struct StreamAccumulator {
     stop_reason: Option<String>,
     reported_model: Option<String>,
     partial_output: bool,
+    unfinished_item: bool,
     saw_refusal: bool,
 }
 
@@ -852,7 +803,16 @@ impl StreamAccumulator {
             }
             "response.output_item.done" => {
                 if let Some(item) = value.get("item") {
-                    self.push_output_item(item, value["output_index"].as_u64(), events)?;
+                    if item["status"] == "in_progress" {
+                        self.unfinished_item = true;
+                        self.saw_refusal |= item["content"].as_array().is_some_and(|parts| {
+                            parts.iter().any(|part| {
+                                part["type"] == "refusal" || part["refusal"].is_string()
+                            })
+                        });
+                    } else {
+                        self.push_output_item(item, value["output_index"].as_u64(), events)?;
+                    }
                 }
             }
             _ if terminal => self.apply_response_summary(kind, response, events)?,
@@ -896,9 +856,7 @@ impl StreamAccumulator {
             && status != "completed"
         {
             if status != "incomplete" || item_type == "function_call" {
-                return Err(NanocodeError::InvalidRequest(
-                    "Pi OpenAI returned an unfinished output item".into(),
-                ));
+                return Err(NanocodeError::InvalidRequest(UNFINISHED_ITEM.into()));
             }
             self.partial_output = true;
         }
@@ -1062,6 +1020,9 @@ impl StreamAccumulator {
                 )));
             }
         };
+        if self.unfinished_item {
+            return Err(NanocodeError::InvalidRequest(UNFINISHED_ITEM.into()));
+        }
         if let Some(output) = resp.get("output").and_then(Value::as_array) {
             for (index, item) in output.iter().enumerate() {
                 self.push_output_item(item, Some(index as u64), events)?;
@@ -1108,9 +1069,12 @@ impl StreamAccumulator {
 
     fn finish(mut self) -> Result<PiModelResponse> {
         if self.stop_reason.is_none() {
-            return Err(NanocodeError::InvalidRequest(
-                "Pi OpenAI stream ended before response.completed".into(),
-            ));
+            let reason = if self.saw_refusal {
+                "Pi OpenAI refused the request"
+            } else {
+                CUT_STREAM
+            };
+            return Err(NanocodeError::InvalidRequest(reason.into()));
         }
         for (position, item) in self.output.iter_mut().enumerate() {
             item.index.get_or_insert(position as u64);

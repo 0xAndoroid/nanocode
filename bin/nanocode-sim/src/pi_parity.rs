@@ -45,6 +45,7 @@ pub enum PiParityMutation {
     EditFuzzyDrift,
     AnthropicWireDrift,
     OpenAiWireDrift,
+    CutCallCommitted,
     GoogleWireDrift,
     CompactionDrift,
     FoldReasoningDrift,
@@ -59,6 +60,7 @@ impl PiParityMutation {
         Self::EditFuzzyDrift,
         Self::AnthropicWireDrift,
         Self::OpenAiWireDrift,
+        Self::CutCallCommitted,
         Self::GoogleWireDrift,
         Self::CompactionDrift,
         Self::FoldReasoningDrift,
@@ -74,6 +76,7 @@ impl PiParityMutation {
             Self::EditFuzzyDrift => "edit_fuzzy_drift",
             Self::AnthropicWireDrift => "anthropic_wire_drift",
             Self::OpenAiWireDrift => "openai_wire_drift",
+            Self::CutCallCommitted => "cut_call_committed",
             Self::GoogleWireDrift => "google_wire_drift",
             Self::CompactionDrift => "compaction_drift",
             Self::FoldReasoningDrift => "fold_reasoning_drift",
@@ -231,15 +234,27 @@ impl ShellExecutor for MockShell {
     }
 }
 
+#[derive(Clone)]
+enum ScriptedReply {
+    Sse(String),
+    ReadError(String),
+    SendError,
+    Unavailable,
+}
+
 struct ScriptedOpenAiSender {
-    turns: Atom<Vec<String>>,
+    turns: Atom<Vec<ScriptedReply>>,
     captured_bodies: Atom<Vec<Value>>,
 }
 
 impl ScriptedOpenAiSender {
     fn new(sse_replies: Vec<String>) -> Self {
+        Self::scripted(sse_replies.into_iter().map(ScriptedReply::Sse).collect())
+    }
+
+    fn scripted(replies: Vec<ScriptedReply>) -> Self {
         Self {
-            turns: Atom::new(sse_replies),
+            turns: Atom::new(replies),
             captured_bodies: Atom::new(Vec::new()),
         }
     }
@@ -260,17 +275,29 @@ impl Sender for ScriptedOpenAiSender {
                 self.captured_bodies.set(list);
             }
             let mut remaining = (*self.turns.get()).clone();
-            let sse = if remaining.is_empty() {
-                String::new()
-            } else {
-                remaining.remove(0)
-            };
+            if remaining.is_empty() {
+                return Err(HttpError::new("unexpected Pi request"));
+            }
+            let reply = remaining.remove(0);
             self.turns.set(remaining);
-            let stream = nanocode_sync::stream::iter(vec![Ok(sse.into_bytes())]);
+            let (status, chunks) = match reply {
+                ScriptedReply::Sse(data) => (StatusCode::OK, vec![Ok(data.into_bytes())]),
+                ScriptedReply::ReadError(data) => (
+                    StatusCode::OK,
+                    vec![
+                        Ok(data.into_bytes()),
+                        Err(HttpError::new("connection reset")),
+                    ],
+                ),
+                ScriptedReply::SendError => return Err(HttpError::new("send failed")),
+                ScriptedReply::Unavailable => {
+                    (StatusCode::SERVICE_UNAVAILABLE, vec![Ok(b"busy".to_vec())])
+                }
+            };
             Ok(Response::new(
-                StatusCode::OK,
+                status,
                 HeaderMap::new(),
-                Box::pin(stream),
+                Box::pin(nanocode_sync::stream::iter(chunks)),
             ))
         })
     }
@@ -1532,7 +1559,221 @@ src/a.rs",
         digest = fnv(digest, b"pi_cancel_on_admission_ok");
     }
 
+    check_stream_recovery(seed, clock, mutation)?;
+    stats.wire_checks += 1;
     Ok((digest, stats))
+}
+
+fn recovery_streams(
+    case: u64,
+    mutation: PiParityMutation,
+) -> (Vec<ScriptedReply>, Option<&'static str>) {
+    use ScriptedReply::{ReadError, SendError, Sse, Unavailable};
+    let frame = |event: Value| format!("data: {event}\n\n");
+    let empty = frame(json!({"type":"response.completed","response":{"status":"completed"}}));
+    let done = frame(json!({"type":"response.output_text.delta","delta":"done"})) + &empty;
+    let unfinished = frame(json!({"type":"response.output_item.done",
+        "item":{"type":"function_call","status":"in_progress","arguments":"{"}}));
+    let write = frame(json!({"type":"response.output_item.done","item":{
+        "type":"function_call","status":"completed","call_id":"cut","name":"write",
+        "arguments":json!({"path":"cut.txt","content":"unexpected"}).to_string()}}));
+    let cut = frame(json!({"type":"response.output_text.delta","delta":"partial"}))
+        + &write
+        + if mutation == PiParityMutation::CutCallCommitted {
+            &empty
+        } else {
+            &unfinished
+        };
+    let filter = frame(
+        json!({"type":"response.incomplete","response":{"status":"incomplete",
+        "incomplete_details":{"reason":"content_filter"}}}),
+    );
+    match case {
+        0 => (vec![Sse(cut), Sse(done)], None),
+        1 => (vec![Sse(empty.clone()), Sse(empty), Sse(done)], None),
+        2 => (
+            vec![Sse(cut); 7],
+            Some("before response.completed after 7 attempts"),
+        ),
+        3 | 4 => {
+            let mut replies = vec![Sse(empty); 8];
+            if case == 4 {
+                replies[2] = Sse(cut);
+            }
+            (
+                replies,
+                Some("empty response with no tool calls after 7 attempts"),
+            )
+        }
+        5 => (vec![Sse(unfinished + &filter)], Some("content_filter")),
+        6 => (vec![ReadError(done)], None),
+        7 => {
+            let partial = frame(
+                json!({"candidates":[{"content":{"parts":[{"text":"partial"},
+                {"functionCall":{"name":"write","args":{"path":"cut.txt","content":"unexpected"}}}]}}]}),
+            );
+            let answer = frame(json!({"candidates":[{"finishReason":"STOP",
+                "content":{"parts":[{"text":"done"}]}}]}));
+            (vec![Sse(partial), Sse(answer)], None)
+        }
+        8 => {
+            let partial = frame(
+                json!({"type":"content_block_start","index":0,"content_block":{
+                "type":"tool_use","name":"write","id":"cut","input":{"path":"cut.txt","content":"unexpected"}}}),
+            );
+            let answer = frame(json!({"type":"content_block_start","index":0,
+                "content_block":{"type":"text","text":"done"}}))
+                + &frame(json!({"type":"message_delta","delta":{"stop_reason":"end_turn"}}));
+            (vec![Sse(partial), Sse(answer)], None)
+        }
+        9 => (
+            vec![SendError, Unavailable, ReadError(cut), Sse(done)],
+            None,
+        ),
+        10 => (vec![Unavailable; 7], Some("503: busy after 7 attempts")),
+        11 => (vec![SendError; 7], Some("send failed after 7 attempts")),
+        12 => (
+            vec![Sse(unfinished + &empty)],
+            Some("unfinished output item"),
+        ),
+        _ => (
+            vec![Sse(frame(
+                json!({"promptFeedback":{"blockReason":"SAFETY"}}),
+            ))],
+            Some("SAFETY"),
+        ),
+    }
+}
+
+fn check_stream_recovery(
+    seed: u64,
+    clock: &Arc<Clock>,
+    mutation: PiParityMutation,
+) -> Result<(), String> {
+    use nanocode::pi::PiBuilder as _;
+
+    let case = seed % 14;
+    let (replies, failure) = recovery_streams(case, mutation);
+    let expected = replies.len();
+    let sender = Arc::new(ScriptedOpenAiSender::scripted(replies));
+    let files = Arc::new(MemFiles::new());
+    let tools = host_tools(
+        PathBuf::from("/workspace"),
+        files.clone(),
+        Arc::new(MockShell),
+    )
+    .map_err(|error| error.to_string())?;
+    let harness = PiHarness::new().workspace("/workspace").tools(tools);
+    let (harness, model) = match case {
+        7 | 13 => (
+            harness
+                .google(Default::default())
+                .google_sender(sender.clone()),
+            "gemini-4-neon",
+        ),
+        8 => (
+            harness
+                .anthropic(Default::default())
+                .anthropic_sender(sender.clone()),
+            "claude-opus-5-5",
+        ),
+        _ => (
+            harness
+                .openai(OpenAiEndpoint::default())
+                .sender(sender.clone()),
+            "gpt-6.2-astra",
+        ),
+    };
+    let store = nanocode::session_store(SimSql::open(seed, clock).store())
+        .map_err(|error| error.to_string())?;
+    let runtime = nanocode::Nanocode::builder()
+        .runner_management(false)
+        .durability(store)
+        .pi(harness)
+        .for_backend::<nanocode::pi::Pi>()
+        .model(model.to_owned())
+        .workspace("/workspace")
+        .build()
+        .map_err(|error| error.to_string())?;
+    let result = std::cell::RefCell::new(None);
+    let mut retries = Vec::new();
+    let task: Task<'_> = Box::pin(async {
+        let outcome = async {
+            let (agent, mut events) = runtime.spawn().build().await?;
+            let reply = agent.prompt("answer").await?.result().await;
+            while let Some(event) = events.try_recv() {
+                if event.kind == nanocode_agent_core::events::AgentEventKind::ModelAttemptRetrying {
+                    retries.push(event.payload);
+                }
+            }
+            agent.shutdown().await?;
+            reply.map(|turn| turn.final_message)
+        }
+        .await;
+        result.replace(Some(outcome));
+    });
+    let mut executor = Executor::new(Arc::clone(clock), Rng::derive(seed, "pi_stream_recovery"));
+    let ended = executor.run(vec![task], None);
+    let outcome = result
+        .into_inner()
+        .ok_or_else(|| format!("Pi retry task ended {ended:?}"))?;
+    let sent = sender.captured();
+    let correct = match (&outcome, failure) {
+        (Ok(text), None) => text == "done",
+        (Err(error), Some(reason)) => error.to_string().contains(reason),
+        _ => false,
+    };
+    if !files.files.get().is_empty() || !correct || sent.len() != expected {
+        return Err(format!(
+            "Pi stream recovery: {outcome:?}, expected {failure:?}, requests {}/{expected}, writes {}",
+            sent.len(),
+            files.files.get().len()
+        ));
+    }
+    let nudged = matches!(case, 1 | 3 | 4);
+    if retries.len() + 1 + usize::from(nudged) != expected {
+        return Err(format!(
+            "Pi emitted {} retries for {expected} requests",
+            retries.len()
+        ));
+    }
+    for (index, payload) in retries.iter().enumerate() {
+        let event: Value =
+            serde_json::from_str(payload.get()).map_err(|error| error.to_string())?;
+        if event["attempt"] != index + 1
+            || event["next_attempt"] != index + 2
+            || event["max_attempts"] != 7
+            || case == 9
+                && event["error_class"] != ["transport", "http", "incomplete_stream"][index]
+        {
+            return Err(format!("Pi retry event {index}: {event}"));
+        }
+    }
+    check_retried_input(&sent, nudged)
+}
+
+fn check_retried_input(sent: &[Value], nudged: bool) -> Result<(), String> {
+    let retried = if nudged {
+        let [first, next, ..] = sent else {
+            return Err("Pi skipped empty recovery".to_owned());
+        };
+        let Some(original) = first["input"].as_array() else {
+            return Err("Pi request lacks input".to_owned());
+        };
+        let appended = next["input"]
+            .as_array()
+            .and_then(|input| input.strip_prefix(original.as_slice()));
+        if !matches!(appended, Some([item]) if item["role"] == "user") {
+            return Err("Pi did not add exactly one recovery message".to_owned());
+        }
+        &sent[1..]
+    } else {
+        sent
+    };
+    if retried.windows(2).any(|pair| pair[0] != pair[1]) {
+        return Err("Pi changed the request during recovery".to_owned());
+    }
+    Ok(())
 }
 
 struct PiNoTools;

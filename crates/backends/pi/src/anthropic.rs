@@ -1,15 +1,15 @@
-use crate::types::{CacheRetention, PiContent, PiMessage, PiModelResponse, PiToolSpec, PiUsage};
+use crate::retry::{Call, read_stream};
+use crate::types::{
+    CacheRetention, PiContent, PiMessage, PiModelResponse, PiToolSpec, PiUsage, ProviderKind,
+};
 use nanocode_agent_core::events::{AgentEventKind, AgentEventPublisher};
 use nanocode_agent_core::{NanocodeError, Result, Thinking};
 use nanocode_http::Method;
 use nanocode_http::header::{HeaderMap, HeaderName, HeaderValue};
-use nanocode_http::layer::retry;
 use nanocode_http::layer::{Request, RequestBody, Sender};
-use nanocode_sync::StreamExt;
 use nanocode_types::events::EventPayload;
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
-use std::time::Duration;
 
 pub const DEFAULT_ANTHROPIC_BASE_URL: &str = "https://api.anthropic.com";
 pub const DEFAULT_ANTHROPIC_VERSION: &str = "2023-06-01";
@@ -37,9 +37,6 @@ fn cache_control_value(retention: CacheRetention) -> Option<Value> {
         CacheRetention::Long => Some(json!({ "type": "ephemeral", "ttl": "1h" })),
     }
 }
-const MAX_RETRIES: u32 = 6;
-const RETRY_BASE_MS: u64 = 500;
-const RETRY_CAP_MS: u64 = 30_000;
 
 #[derive(Clone, PartialEq, Eq)]
 pub struct AnthropicEndpoint {
@@ -672,6 +669,8 @@ enum InFlightBlock {
     Other,
 }
 
+const CUT_STREAM: &str = "Pi Anthropic stream ended without stop_reason";
+
 #[derive(Default)]
 struct StreamAccumulator {
     model_call_index: u32,
@@ -941,9 +940,7 @@ impl StreamAccumulator {
         }
 
         if self.stop_reason.is_none() {
-            return Err(NanocodeError::InvalidRequest(
-                "Pi Anthropic stream ended without stop_reason".into(),
-            ));
+            return Err(NanocodeError::InvalidRequest(CUT_STREAM.into()));
         }
 
         Ok(PiModelResponse {
@@ -960,17 +957,6 @@ fn publish_json(events: &AgentEventPublisher, kind: AgentEventKind, payload: Val
     if let Ok(encoded) = EventPayload::encode(&payload) {
         let _ = events.publish_next(kind, encoded);
     }
-}
-
-fn is_retryable_response(status: u16, body: &str) -> bool {
-    retry::retryable_status_with_body(status, body)
-}
-
-fn retry_delay(attempt: u32, server_delay: Option<Duration>) -> Duration {
-    let backoff = retry::jittered_backoff(RETRY_BASE_MS, attempt, RETRY_CAP_MS);
-    server_delay.map_or(backoff, |delay| {
-        delay.max(backoff).min(Duration::from_secs(60))
-    })
 }
 
 pub async fn run_stream(
@@ -991,13 +977,31 @@ pub async fn run_stream_call(
     model_call_index: u32,
     events: &AgentEventPublisher,
 ) -> Result<PiModelResponse> {
+    stream(
+        sender,
+        endpoint,
+        body,
+        tools,
+        &mut Call::new(model_call_index, events),
+    )
+    .await
+}
+
+pub(crate) async fn stream(
+    sender: &dyn Sender,
+    endpoint: &AnthropicEndpoint,
+    body: &Value,
+    tools: &[PiToolSpec],
+    call: &mut Call<'_>,
+) -> Result<PiModelResponse> {
+    let model_call_index = call.index;
+    let events = call.events;
     let url = endpoint.messages_url();
     let payload = serde_json::to_vec(body).map_err(|error| {
         NanocodeError::InvalidRequest(format!("serialize Anthropic body: {error}"))
     })?;
 
     let started = nanocode_platform::now();
-    let mut attempt = 0u32;
     loop {
         let mut headers = HeaderMap::new();
         headers.insert(
@@ -1051,75 +1055,44 @@ pub async fn run_stream_call(
             body: RequestBody::from(payload.clone()),
         };
 
-        let response = match sender.send(request).await {
-            Ok(resp) => resp,
-            Err(error) => {
-                if attempt < MAX_RETRIES {
-                    attempt += 1;
-                    nanocode_platform::sleep(retry_delay(attempt, None)).await;
-                    continue;
-                }
-                return Err(NanocodeError::InvalidRequest(format!(
-                    "Pi Anthropic request failed: {error}"
-                )));
-            }
+        let Some(body_stream) = call
+            .send(
+                sender,
+                request,
+                ProviderKind::Anthropic,
+                endpoint.api_key.as_deref(),
+            )
+            .await?
+        else {
+            continue;
         };
-
-        let status = response.status.as_u16();
-        if status >= 400 {
-            let server_delay = retry::retry_after(&response.headers);
-            let should_retry = retry::should_retry(&response.headers);
-            let mut err_bytes = Vec::new();
-            let mut body_stream = response.body;
-            while let Some(chunk) = body_stream.next().await {
-                if let Ok(bytes) = chunk {
-                    err_bytes.extend_from_slice(&bytes);
-                }
-            }
-            let mut err_text = String::from_utf8_lossy(&err_bytes).into_owned();
-            if let Some(secret) = endpoint.api_key.as_deref().filter(|s| !s.is_empty()) {
-                err_text = err_text.replace(secret, "[REDACTED]");
-            }
-            let retryable =
-                should_retry.unwrap_or_else(|| is_retryable_response(status, &err_text));
-            if retryable && attempt < MAX_RETRIES {
-                attempt += 1;
-                nanocode_platform::sleep(retry_delay(attempt, server_delay)).await;
-                continue;
-            }
-            return Err(NanocodeError::InvalidRequest(format!(
-                "Pi Anthropic messages answered {status}: {}",
-                err_text.chars().take(500).collect::<String>()
-            )));
-        }
-
         let mut decoder = SseDecoder::default();
         let mut first_event = None;
-        let mut body_stream = response.body;
         let mut state = StreamAccumulator {
             model_call_index,
             ..StreamAccumulator::default()
         };
-
-        while let Some(chunk) = body_stream.next().await {
-            let bytes = chunk.map_err(|error| {
-                NanocodeError::InvalidRequest(format!("Pi Anthropic stream read failed: {error}"))
-            })?;
-            for data in decoder.push(&bytes) {
+        let stream_err = read_stream(body_stream, |bytes| {
+            for data in decoder.push(bytes) {
                 first_event.get_or_insert_with(|| nanocode_platform::elapsed(started));
                 state.handle_sse(&data, tools, endpoint.subscription, events)?;
             }
-        }
+            Ok(())
+        })
+        .await?;
         for data in decoder.finish() {
             state.handle_sse(&data, tools, endpoint.subscription, events)?;
         }
-
+        if state.stop_reason.is_none() {
+            call.retry_cut(CUT_STREAM, stream_err).await?;
+            continue;
+        }
         let result = state.finish()?;
         result.emit_completed(
             events,
             model_call_index,
             body.get("model").and_then(Value::as_str),
-            attempt + 1,
+            call.attempt(),
             started,
             first_event,
         );
