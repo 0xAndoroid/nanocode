@@ -6144,6 +6144,12 @@ impl MessageAccumulator {
         })
     }
 
+    #[must_use]
+    pub fn has_text(&self, index: usize) -> bool {
+        !sim::mutated(sim::Mutation::MissingTextBlockEnd)
+            && matches!(self.active.get(&index), Some(BlockAccumulator::Text { text, .. }) if !text.is_empty())
+    }
+
     pub fn push(&mut self, event: StreamEvent) -> Result<bool, ClaudeError> {
         match event {
             StreamEvent::ContentBlockStart {

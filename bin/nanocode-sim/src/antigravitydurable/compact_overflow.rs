@@ -173,10 +173,32 @@ async fn run_reply_overflow(
         .await
         .map_err(|error| format!("antigravity_overflow_compaction_skipped: {error}"))?;
     let mut compacted = false;
+    let mut before_tool = Vec::new();
     while let Some(event) = events.try_recv() {
         if event.kind == AgentEventKind::ModelCompactionCompleted {
             compacted = true;
         }
+        if before_tool.last() != Some(&AgentEventKind::ToolCall)
+            && matches!(
+                event.kind,
+                AgentEventKind::AssistantDelta
+                    | AgentEventKind::AssistantTextBlockEnd
+                    | AgentEventKind::ModelCallCompleted
+                    | AgentEventKind::ToolCall
+            )
+        {
+            before_tool.push(event.kind);
+        }
+    }
+    if before_tool
+        != [
+            AgentEventKind::AssistantDelta,
+            AgentEventKind::AssistantTextBlockEnd,
+            AgentEventKind::ModelCallCompleted,
+            AgentEventKind::ToolCall,
+        ]
+    {
+        return Err(format!("unexpected Gemini text boundary: {before_tool:?}"));
     }
     agent
         .shutdown()

@@ -67,6 +67,8 @@ pub struct OpenAiEvent {
 pub enum AssistantEvent {
     Delta(AssistantDelta),
 
+    TextBlockEnd(AssistantTextBlockEnd),
+
     Message(AssistantMessage),
 }
 
@@ -79,6 +81,17 @@ pub struct AssistantDelta {
     pub phase: Option<MessagePhase>,
 
     pub text: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct AssistantTextBlockEnd {
+    pub model_call_index: u32,
+
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub item_id: Option<String>,
+
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub phase: Option<MessagePhase>,
 }
 
 #[derive(Clone, Debug, Deserialize)]

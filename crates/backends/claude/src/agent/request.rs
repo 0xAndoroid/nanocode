@@ -130,6 +130,22 @@ fn process_stream_event(
     {
         tool_blocks.insert(*block, (id.clone(), name.clone()));
     }
+    if let StreamEvent::ContentBlockStop { index: block } = &event
+        && let Some(events) = events
+        && accumulator
+            .as_ref()
+            .is_some_and(|message| message.has_text(*block))
+    {
+        state.emit(
+            events,
+            AgentEventKind::AssistantTextBlockEnd,
+            nanocode_agent_core::events::AssistantTextBlockEnd {
+                model_call_index: index.saturating_add(1),
+                item_id: message_id.clone(),
+                phase: None,
+            },
+        );
+    }
     let delta = match &event {
         StreamEvent::ContentBlockStart {
             index: block,
@@ -137,7 +153,11 @@ fn process_stream_event(
         } if !thinking.is_empty() => {
             Some((AgentEventKind::ReasoningSummaryDelta, *block, thinking))
         }
-        StreamEvent::ContentBlockDelta {
+        StreamEvent::ContentBlockStart {
+            index: block,
+            content_block: ContentBlock::Text { text, .. },
+        }
+        | StreamEvent::ContentBlockDelta {
             index: block,
             delta: ContentDelta::TextDelta { text },
         } if !text.is_empty() => Some((AgentEventKind::AssistantDelta, *block, text)),

@@ -847,6 +847,9 @@ default_table='
 1 canary_scope_chain_in_store_order canary:16 --scenario scope --mutation chain_in_store_order
 1 canary_scope_release_stops_at_drain canary:16 --scenario scope --mutation release_stops_at_drain
 4 wire_parity pass --scenario wire_parity
+8 pi_parity pass --scenario pi_parity
+2 pi_parity_twice pass --scenario pi_parity --twice
+1 canary_pi_parity_replay_text_block canary:17 --scenario pi_parity --mutation replay_text_block
 4 cross_provider_parity pass --scenario cross_provider_parity
 1 cross_provider_parity_twice pass --scenario cross_provider_parity --twice
 1 canary_cross_provider_parity_unpriced_as_zero canary --scenario cross_provider_parity --mutation unpriced_as_zero
@@ -855,6 +858,7 @@ default_table='
 1 canary_cross_provider_parity_claude_openai_effort_drift canary:8 --scenario cross_provider_parity --mutation claude_openai_effort_drift
 1 canary_cross_provider_parity_claude_openai_refusal_drift canary:8 --scenario cross_provider_parity --mutation claude_openai_refusal_drift
 1 canary_cross_provider_parity_claude_openai_sanitize_drift canary:8 --scenario cross_provider_parity --mutation claude_openai_sanitize_drift
+1 canary_cross_provider_parity_missing_text_block_end canary:8 --scenario cross_provider_parity --mutation missing_text_block_end
 1 canary_cross_provider_parity_claude_openai_first_party_retarget canary:8 --scenario cross_provider_parity --mutation claude_openai_first_party_retarget
 1 canary_cross_provider_parity_codex_anthropic_cache_drift canary:8 --scenario cross_provider_parity --mutation codex_anthropic_cache_drift
 1 canary_cross_provider_parity_codex_anthropic_freeform_drift canary:8 --scenario cross_provider_parity --mutation codex_anthropic_freeform_drift

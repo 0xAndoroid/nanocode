@@ -673,8 +673,8 @@ const CUT_STREAM: &str = "Pi Anthropic stream ended without stop_reason";
 
 #[derive(Default)]
 struct StreamAccumulator {
-    model_call_index: u32,
     blocks: BTreeMap<usize, InFlightBlock>,
+    open_text: Option<usize>,
     usage: PiUsage,
     stop_reason: Option<String>,
     reported_model: Option<String>,
@@ -686,9 +686,10 @@ impl StreamAccumulator {
         data: &str,
         tools: &[PiToolSpec],
         is_subscription: bool,
-        events: &AgentEventPublisher,
+        call: &mut Call<'_>,
     ) -> Result<()> {
-        let model_call_index = self.model_call_index;
+        let model_call_index = call.index;
+        let events = call.events;
         let trimmed = data.trim();
         if trimmed.is_empty() || trimmed == "[DONE]" {
             return Ok(());
@@ -699,6 +700,14 @@ impl StreamAccumulator {
         let Some(kind) = value.get("type").and_then(Value::as_str) else {
             return Ok(());
         };
+        if let Some(index) = self.open_text
+            && (matches!(kind, "content_block_start" | "message_stop")
+                || (kind == "message_delta" && value["delta"]["stop_reason"].is_string())
+                || (kind == "content_block_stop" && value["index"].as_u64() == Some(index as u64)))
+        {
+            self.open_text = None;
+            call.end_text();
+        }
         match kind {
             "message_start" => {
                 if let Some(message) = value.get("message") {
@@ -742,11 +751,8 @@ impl StreamAccumulator {
                             .unwrap_or("")
                             .to_owned();
                         if !text.is_empty() {
-                            publish_json(
-                                events,
-                                AgentEventKind::AssistantDelta,
-                                crate::types::delta_payload(model_call_index, &text),
-                            );
+                            self.open_text = Some(index);
+                            call.text_delta(&text);
                         }
                         InFlightBlock::Text(text)
                     }
@@ -820,11 +826,8 @@ impl StreamAccumulator {
                         (InFlightBlock::Text(buf), "text_delta") => {
                             if let Some(text) = delta.get("text").and_then(Value::as_str) {
                                 if !text.is_empty() {
-                                    publish_json(
-                                        events,
-                                        AgentEventKind::AssistantDelta,
-                                        crate::types::delta_payload(model_call_index, &text),
-                                    );
+                                    self.open_text = Some(index);
+                                    call.text_delta(text);
                                 }
                                 buf.push_str(text);
                             }
@@ -1068,20 +1071,17 @@ pub(crate) async fn stream(
         };
         let mut decoder = SseDecoder::default();
         let mut first_event = None;
-        let mut state = StreamAccumulator {
-            model_call_index,
-            ..StreamAccumulator::default()
-        };
+        let mut state = StreamAccumulator::default();
         let stream_err = read_stream(body_stream, |bytes| {
             for data in decoder.push(bytes) {
                 first_event.get_or_insert_with(|| nanocode_platform::elapsed(started));
-                state.handle_sse(&data, tools, endpoint.subscription, events)?;
+                state.handle_sse(&data, tools, endpoint.subscription, call)?;
             }
             Ok(())
         })
         .await?;
         for data in decoder.finish() {
-            state.handle_sse(&data, tools, endpoint.subscription, events)?;
+            state.handle_sse(&data, tools, endpoint.subscription, call)?;
         }
         if state.stop_reason.is_none() {
             call.retry_cut(CUT_STREAM, stream_err).await?;

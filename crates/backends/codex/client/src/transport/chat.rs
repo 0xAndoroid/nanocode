@@ -1695,6 +1695,7 @@ pub(crate) struct ChatStream {
     id: String,
     sequence: u64,
     live: Vec<LiveItem>,
+    text_done: bool,
     calls: BTreeMap<usize, ToolFragment>,
     reasoning_details: Vec<Value>,
     usage: Option<Value>,
@@ -1716,6 +1717,7 @@ impl ChatStream {
             id: new_id("resp"),
             sequence: 0,
             live: Vec::new(),
+            text_done: false,
             calls: BTreeMap::new(),
             reasoning_details: Vec::new(),
             usage: None,
@@ -1799,6 +1801,9 @@ impl ChatStream {
             });
             index
         };
+        if kind == "message" {
+            self.text_done = false;
+        }
         let item = &mut self.live[position];
         item.text.push_str(text);
         let (index, id) = (item.index, item.id.clone());
@@ -1935,6 +1940,23 @@ impl ChatStream {
         {
             return Err(invalid("tool_fragment_type"));
         }
+        if !self.text_done
+            && let Some(text) = self.live.iter().find(|item| item.kind == "message")
+        {
+            self.emit(
+                "response.content_part.done",
+                fields([
+                    ("output_index", json!(text.index)),
+                    ("item_id", json!(text.id)),
+                    ("content_index", json!(0)),
+                    (
+                        "part",
+                        json!({"type":"output_text", "text":text.text, "annotations":[]}),
+                    ),
+                ]),
+            );
+            self.text_done = true;
+        }
         let mut retained = 0;
         let call = self.calls.entry(index).or_default();
         if let Some(id) = fragment.get("id").filter(|id| !id.is_null()) {
@@ -2032,7 +2054,11 @@ impl ChatStream {
         response["output"] = Value::Array(output);
         let live: Vec<usize> = self.live.iter().map(|item| item.index).collect();
         for (kind, event) in response_events(&response) {
-            if kind == "response.created" {
+            if kind == "response.created"
+                || (kind == "response.content_part.done"
+                    && self.text_done
+                    && event["part"]["type"] == "output_text")
+            {
                 continue;
             }
             let index = event

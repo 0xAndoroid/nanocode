@@ -60,6 +60,7 @@ const RUN_LIMIT_NS: u64 = 60_000_000_000;
 pub enum CrossProviderParityMutation {
     #[default]
     None,
+    MissingTextBlockEnd,
     ClaudeOpenAiEffortDrift,
     ClaudeOpenAiRefusalDrift,
     ClaudeOpenAiSanitizeDrift,
@@ -76,6 +77,7 @@ impl CrossProviderParityMutation {
     pub fn parse(name: &str) -> Option<Self> {
         match name {
             "none" => Some(Self::None),
+            "missing_text_block_end" => Some(Self::MissingTextBlockEnd),
             "claude_openai_effort_drift" => Some(Self::ClaudeOpenAiEffortDrift),
             "claude_openai_refusal_drift" => Some(Self::ClaudeOpenAiRefusalDrift),
             "claude_openai_sanitize_drift" => Some(Self::ClaudeOpenAiSanitizeDrift),
@@ -93,6 +95,7 @@ impl CrossProviderParityMutation {
     pub const fn name(self) -> &'static str {
         match self {
             Self::None => "none",
+            Self::MissingTextBlockEnd => "missing_text_block_end",
             Self::ClaudeOpenAiEffortDrift => "claude_openai_effort_drift",
             Self::ClaudeOpenAiRefusalDrift => "claude_openai_refusal_drift",
             Self::ClaudeOpenAiSanitizeDrift => "claude_openai_sanitize_drift",
@@ -108,6 +111,7 @@ impl CrossProviderParityMutation {
 
     pub fn names() -> String {
         [
+            "missing_text_block_end",
             "claude_openai_effort_drift",
             "claude_openai_refusal_drift",
             "claude_openai_sanitize_drift",
@@ -124,6 +128,7 @@ impl CrossProviderParityMutation {
 
     const fn claude_client_rule(self) -> ClaudeClientRule {
         match self {
+            Self::MissingTextBlockEnd => ClaudeClientRule::MissingTextBlockEnd,
             Self::ClaudeOpenAiFirstPartyRetarget => ClaudeClientRule::OpenAiFirstPartyRetarget,
             Self::ClaudeServedSpeedIgnored => ClaudeClientRule::ServedSpeedIgnored,
             _ => ClaudeClientRule::None,
@@ -416,6 +421,47 @@ data: ",
     out
 }
 
+pub(crate) fn check_text_blocks(
+    mut events: nanocode_agent_core::AgentEvents,
+    expected: &[&str],
+) -> Result<(), String> {
+    use nanocode_agent_core::events::{AgentEventData, AgentEventKind, AssistantEvent};
+    let mut blocks = Vec::new();
+    let mut text = String::new();
+    while let Some(event) = events.try_recv() {
+        match event.kind {
+            AgentEventKind::AssistantDelta | AgentEventKind::AssistantTextBlockEnd => {
+                match event.data().map_err(|error| error.to_string())? {
+                    AgentEventData::Assistant(AssistantEvent::Delta(delta)) => {
+                        text.push_str(&delta.text)
+                    }
+                    AgentEventData::Assistant(AssistantEvent::TextBlockEnd(_)) => {
+                        blocks.push(std::mem::take(&mut text))
+                    }
+                    _ => return Err(format!("wrong typed event for {:?}", event.kind)),
+                }
+            }
+            AgentEventKind::AssistantMessage
+            | AgentEventKind::ToolCall
+            | AgentEventKind::ModelCallCompleted
+                if !text.is_empty() =>
+            {
+                return Err(format!(
+                    "missing_text_block_end before {:?}: {text:?}",
+                    event.kind
+                ));
+            }
+            _ => {}
+        }
+    }
+    if blocks != expected || !text.is_empty() {
+        return Err(format!(
+            "expected text blocks {expected:?}, saw {blocks:?}, pending {text:?}"
+        ));
+    }
+    Ok(())
+}
+
 fn make_openai_tool_turn_sse(model: &str, enc_sig: &str, call_id: &str, tag: &str) -> String {
     openai_sse(&[
         json!({ "type": "response.created", "response": { "id": "resp_t1", "model": model } }),
@@ -429,6 +475,8 @@ fn make_openai_tool_turn_sse(model: &str, enc_sig: &str, call_id: &str, tag: &st
                 "encrypted_content": enc_sig
             }
         }),
+        json!({ "type": "response.output_text.delta", "delta": "Checking." }),
+        json!({ "type": "response.output_text.done", "text": "Checking." }),
         json!({
             "type": "response.output_item.added",
             "item": {
@@ -549,9 +597,21 @@ fn make_anthropic_tool_turn_sse(model: &str, sig: &str, call_id: &str, tag: &str
         ),
         (
             "content_block_start",
+            json!({"type":"content_block_start", "index":1, "content_block":{"type":"text", "text":""}}),
+        ),
+        (
+            "content_block_delta",
+            json!({"type":"content_block_delta", "index":1, "delta":{"type":"text_delta", "text":"Checking."}}),
+        ),
+        (
+            "content_block_stop",
+            json!({"type":"content_block_stop", "index":1}),
+        ),
+        (
+            "content_block_start",
             json!({
                 "type": "content_block_start",
-                "index": 1,
+                "index": 2,
                 "content_block": { "type": "tool_use", "id": call_id, "name": TOOL_PROBE, "input": {} }
             }),
         ),
@@ -559,13 +619,13 @@ fn make_anthropic_tool_turn_sse(model: &str, sig: &str, call_id: &str, tag: &str
             "content_block_delta",
             json!({
                 "type": "content_block_delta",
-                "index": 1,
+                "index": 2,
                 "delta": { "type": "input_json_delta", "partial_json": json!({ "tag": tag }).to_string() }
             }),
         ),
         (
             "content_block_stop",
-            json!({ "type": "content_block_stop", "index": 1 }),
+            json!({ "type": "content_block_stop", "index": 2 }),
         ),
         (
             "message_delta",
@@ -1619,7 +1679,6 @@ async fn run_claude_openai_e2e_one(
         .build()
         .await
         .map_err(|error| format!("spawn claude->{model}: {error}"))?;
-    drop(events1);
 
     let turn1 = agent1
         .prompt(PromptRequest::new("Run probe tool and summarize"))
@@ -1628,6 +1687,7 @@ async fn run_claude_openai_e2e_one(
         .result()
         .await
         .map_err(|error| format!("result1 claude->{model}: {error}"))?;
+    check_text_blocks(events1, &["Checking.", &first_reply])?;
     if turn1.final_message != first_reply {
         return Err(format!(
             "claude->{model} turn1 final_message={:?} expected {:?}",
@@ -2684,6 +2744,66 @@ async fn check_codex_anthropic_headless_refusal_recovery(
     Ok(digest)
 }
 
+async fn check_chat_tool_boundary(seed: u64, clock: &Arc<Clock>) -> Result<(), String> {
+    use nanocode_backend_codex::client::transport::ChatGateway;
+
+    let frame = |delta: Value, finish: Option<&str>| {
+        let chunk = json!({"id":"chat","object":"chat.completion.chunk",
+            "choices":[{"index":0,"delta":delta,"finish_reason":finish}]});
+        format!("data: {chunk}\n\n")
+    };
+    let first = frame(json!({"role":"assistant","content":"Checking."}), None)
+        + &frame(
+            json!({"tool_calls":[{"index":0,"id":"call_probe","type":"function",
+            "function":{"name":TOOL_PROBE,"arguments":"{"}}]}),
+            None,
+        )
+        + &frame(
+            json!({"tool_calls":[{"index":0,"function":{"arguments":"\"tag\":\"chat\"}"}}]}),
+            Some("tool_calls"),
+        )
+        + "data: [DONE]\n\n";
+    let last =
+        frame(json!({"role":"assistant","content":"Done."}), Some("stop")) + "data: [DONE]\n\n";
+    let sender = Arc::new(ScriptedCodexSender::new(vec![first, last]));
+    let client = OpenAi::builder(OpenAiAuth::api_key("sk-sim"))
+        .model(Model::Glm53)
+        .chat_gateway(ChatGateway::openrouter())
+        .host_transport(ScriptedCodexHostTransport(sender))
+        .build()
+        .map_err(|error| error.to_string())?;
+    let store = nanocode::session_store(SimSql::open(seed, clock).store())
+        .map_err(|error| error.to_string())?;
+    let runtime = Nanocode::builder()
+        .tools(build_probe_tools("chat-probe")?)
+        .runner_management(false)
+        .workspace(std::env::temp_dir())
+        .openai(
+            CodexHarness::new(client)
+                .headless(true)
+                .direct_tools_for(|_| true),
+        )
+        .durability(store)
+        .build()
+        .map_err(|error| error.to_string())?;
+    let (agent, events) = runtime
+        .spawn()
+        .harness_model(ModelSelection::new(HarnessFamily::Codex, "glm-5.3"))
+        .build()
+        .await
+        .map_err(|error| error.to_string())?;
+    agent
+        .prompt("Run probe tool and confirm")
+        .await
+        .map_err(|error| error.to_string())?
+        .result()
+        .await
+        .map_err(|error| format!("Chat probe: {error}"))?;
+    check_text_blocks(events, &["Checking.", "Done."])?;
+    agent.shutdown().await.map_err(|error| error.to_string())?;
+    runtime.shutdown().await.map_err(|error| error.to_string())
+}
+
 async fn codex_pricing_turn(
     seed: u64,
     clock: &Arc<Clock>,
@@ -2736,7 +2856,6 @@ async fn codex_pricing_turn(
         .build()
         .await
         .map_err(|error| error.to_string())?;
-    drop(events);
     if tier != nanocode::ServiceTier::Standard {
         agent
             .set_service_tier(tier)
@@ -2750,6 +2869,7 @@ async fn codex_pricing_turn(
         .result()
         .await
         .map_err(|error| error.to_string())?;
+    check_text_blocks(events, &["done"])?;
     agent.shutdown().await.map_err(|error| error.to_string())?;
     runtime
         .shutdown()
@@ -2995,7 +3115,6 @@ async fn run_codex_anthropic_e2e_one(
         .build()
         .await
         .map_err(|error| format!("spawn codex->{model}: {error}"))?;
-    drop(events1);
 
     let turn1 = agent1
         .prompt(PromptRequest::new("Run probe tool and confirm"))
@@ -3004,6 +3123,7 @@ async fn run_codex_anthropic_e2e_one(
         .result()
         .await
         .map_err(|error| format!("result1 codex->{model}: {error}"))?;
+    check_text_blocks(events1, &["Checking.", &first_reply])?;
     if turn1.final_message != first_reply {
         return Err(format!(
             "codex->{model} turn1 final_message={:?} expected {:?}",
@@ -3199,6 +3319,7 @@ fn run_checks_mutated(
             let outcome = async {
                 let mut inner_digest = 0xcbf29ce484222325_u64;
                 check_codex_pricing(seed, &clock).await?;
+                check_chat_tool_boundary(seed, &clock).await?;
                 let (d1, c_stream) = check_claude_openai_streams(seed, mutation).await?;
                 inner_digest = fnv(inner_digest, &d1.to_le_bytes());
 
