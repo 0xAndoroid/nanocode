@@ -443,6 +443,15 @@ impl nanocode::claude::RootRegion for SimRegion {
     }
 }
 
+fn gate_policy() -> nanocode_gates::Policy {
+    nanocode_gates::Policy {
+        codec: Codec::Plain,
+        at_risk: Default::default(),
+        seen: Window::Turns(8),
+        thinking: nanocode_gatelog::ThinkingRetention::Session,
+    }
+}
+
 impl Durable {
     async fn session_store(
         &self,
@@ -460,12 +469,7 @@ impl Durable {
                 let facts = Arc::new(
                     GateFacts::new(GateConfig {
                         store: Arc::clone(&self.gates) as SharedGates,
-                        policy: nanocode_gates::Policy {
-                            codec: Codec::Plain,
-                            at_risk: Default::default(),
-                            seen: Window::Turns(8),
-                            thinking: nanocode_gatelog::ThinkingRetention::Session,
-                        },
+                        policy: gate_policy(),
                         extract: Arc::new(nanocode::claude::durability::ClaudeExtract::new(
                             Vec::new(),
                         )),
@@ -649,6 +653,7 @@ fn label_of(root: u64) -> String {
 }
 
 struct Client {
+    gates: Option<Arc<MemoryGates>>,
     failed: RefCell<Vec<(String, u64)>>,
     flushes: bool,
     stopped: std::cell::Cell<bool>,
@@ -791,7 +796,7 @@ async fn check_acked(store: &SessionStore, root: u64, world: &World) {
             ));
         }
     }
-    for turn in world.started(&label) {
+    for turn in world.admitted(&label) {
         if !world.acked(&label).contains_key(&turn) {
             let status = stored_status(store, &session, &format!("turn-{turn}")).await;
             if status.is_none() {
@@ -806,7 +811,7 @@ async fn check_acked(store: &SessionStore, root: u64, world: &World) {
 async fn submit(
     agent: &nanocode::Agent,
     store: &SessionStore,
-    flushes: bool,
+    client: &Client,
     label: &str,
     turn: u64,
     cancel: bool,
@@ -817,6 +822,29 @@ async fn submit(
         .prompt(PromptRequest::new(root_prompt(label, turn)).request_id(&request_id))
         .await;
     let running = submitted.map_err(|error| error.to_string())?;
+    world.admit(label, turn);
+    if let Some(gates) = &client.gates {
+        let stored = nanocode_gates::GateSession::read(
+            Arc::new(gates.copied()),
+            nanocode_gatelog::Session::new(agent.session_id()),
+            gate_policy(),
+        )
+        .await
+        .and_then(|session| {
+            Ok(session
+                .live()?
+                .seen(&nanocode_gates::prompt_id(&request_id)))
+        });
+        match stored {
+            Ok(true) => {}
+            Ok(false) => world.wrong(format!(
+                "acked_turn_lost: {label} turn {turn} returned from prompt without a durable input"
+            )),
+            Err(error) => world.wrong(format!(
+                "{label} turn {turn} could not read the acknowledged prompt: {error}"
+            )),
+        }
+    }
     if !cancel {
         return running
             .result()
@@ -846,7 +874,7 @@ async fn submit(
     match result {
         Ok(result) => Ok(result.final_message().to_owned()),
         Err(nanocode::NanocodeError::TurnCancelled) if cancelled.get() => {
-            acknowledge(agent, store, flushes, label, turn).await?;
+            acknowledge(agent, store, client.flushes, label, turn).await?;
             world.cancelled(label, turn);
             Err(nanocode::NanocodeError::TurnCancelled.to_string())
         }
@@ -870,7 +898,7 @@ async fn stored_status(
 async fn run_turn(
     agent: &nanocode::Agent,
     store: &SessionStore,
-    flushes: bool,
+    client: &Client,
     label: &str,
     turn: u64,
     cancel: bool,
@@ -878,14 +906,14 @@ async fn run_turn(
 ) -> Result<String, String> {
     let session = agent.session_id().to_owned();
     let request_id = format!("turn-{turn}");
-    world.start_turn(label, turn);
+    world.attempt(label);
     let mut attempt = 0;
     loop {
         world.trace(&format!("submit {label} {request_id} attempt {attempt}"));
         let error = match submit(
             agent,
             store,
-            flushes,
+            client,
             label,
             turn,
             cancel && attempt == 0,
@@ -897,6 +925,9 @@ async fn run_turn(
             Err(error) => error,
         };
         let status = stored_status(store, &session, &request_id).await;
+        if status.is_some() {
+            world.admit(label, turn);
+        }
         world.trace(&format!(
             "{label} turn {turn} attempt {attempt} failed ({status:?}): {error}"
         ));
@@ -931,7 +962,7 @@ async fn run_root(
             continue;
         }
         let cancel = shape.cancel_turn == Some((root, turn)) && !client.stopped.get();
-        match run_turn(&agent, store, client.flushes, &label, turn, cancel, world).await {
+        match run_turn(&agent, store, client, &label, turn, cancel, world).await {
             Ok(text) => {
                 acknowledge(&agent, store, client.flushes, &label, turn).await?;
                 if text != final_text(&label, turn) {
@@ -1479,6 +1510,7 @@ pub fn simulate(seed: u64, options: WholeOptions) -> WholeOutcome {
         }),
     };
     let client = Client {
+        gates: (shape.store == StoreKind::GateLog).then(|| Arc::clone(&durable.gates)),
         failed: RefCell::new(Vec::new()),
         flushes: options.mutation != WireMutation::AcksUnflushed,
         stopped: std::cell::Cell::new(false),

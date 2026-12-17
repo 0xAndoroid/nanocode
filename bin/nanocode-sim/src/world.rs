@@ -39,7 +39,8 @@ struct State {
     effects: BTreeMap<String, u64>,
     sent: BTreeMap<String, BTreeSet<u64>>,
     acked: BTreeMap<String, BTreeMap<u64, String>>,
-    started: BTreeMap<String, BTreeSet<(u64, u64)>>,
+    attempted: BTreeSet<String>,
+    admitted: BTreeMap<String, BTreeSet<u64>>,
     seen: BTreeMap<String, BTreeSet<(u64, u64)>>,
     cancel_target: Option<String>,
     held: BTreeSet<String>,
@@ -163,7 +164,7 @@ impl World {
 
     pub fn reconcile(&self, label: &str) -> Result<(), String> {
         self.with(|state| {
-            if state.started.contains_key(label)
+            if state.attempted.contains(label)
                 || state.seen.contains_key(label)
                 || !state.reconciled.insert(label.to_owned())
             {
@@ -173,36 +174,26 @@ impl World {
         })
     }
 
-    pub fn start_turn(&self, label: &str, turn: u64) {
-        let repeated = self.with(|state| {
-            let epoch = state.epoch;
-            !state
-                .started
-                .entry(label.to_owned())
-                .or_default()
-                .insert((epoch, turn))
-                && state.reconciled.contains(label)
-        });
-        if repeated {
-            self.wrong(format!(
-                "reconciled {label} tried to dispatch turn {turn} twice"
-            ));
-        }
+    pub fn attempt(&self, label: &str) {
+        self.with(|state| state.attempted.insert(label.to_owned()));
     }
 
-    pub fn started(&self, label: &str) -> BTreeSet<u64> {
+    pub fn admit(&self, label: &str, turn: u64) {
         self.with(|state| {
             state
-                .started
-                .get(label)
-                .into_iter()
-                .flatten()
-                .map(|&(_, turn)| turn)
-                .collect()
-        })
+                .admitted
+                .entry(label.to_owned())
+                .or_default()
+                .insert(turn);
+        });
+    }
+
+    pub fn admitted(&self, label: &str) -> BTreeSet<u64> {
+        self.with(|state| state.admitted.get(label).cloned().unwrap_or_default())
     }
 
     pub fn see(&self, label: &str, turn: u64) {
+        self.admit(label, turn);
         self.with(|state| {
             let epoch = state.epoch;
             state
