@@ -405,6 +405,45 @@ impl State {
         Ok(())
     }
 
+    pub(super) async fn sync_returned_course(
+        &self,
+        turn: &str,
+        (template, wire_profile): (&MessagesRequest, Option<&crate::FrozenWireProfile>),
+        conversation: &Conversation,
+    ) -> Result<()> {
+        let Some(facts) = self.facts() else {
+            return Ok(());
+        };
+        let tokens = self.tool_result_tokens_bound();
+        let policy = self.render_policy();
+        let folded = folded_template(template);
+        let decision = match facts.facts_only() {
+            true => {
+                let wire_profile = wire_profile.cloned().ok_or_else(|| {
+                    provider_error("a facts-only Claude session renders from a frozen wire profile")
+                })?;
+                ClaudeDecision::Rendering {
+                    request: folded,
+                    tool_result_tokens: tokens,
+                    policy,
+                    wire_profile,
+                }
+            }
+            false => ClaudeDecision::Template {
+                request: folded,
+                tool_result_tokens: tokens,
+            },
+        };
+        drop(self.facts_head.take());
+        facts.decide(turn, decision).await?;
+        if facts.facts_only() {
+            facts
+                .decide(turn, ClaudeDecision::Course(self.course(conversation)))
+                .await?;
+        }
+        Ok(())
+    }
+
     pub(super) async fn pin_facts(&self) -> Result<()> {
         let Some(facts) = self.facts().filter(|facts| facts.facts_only()) else {
             return Ok(());
