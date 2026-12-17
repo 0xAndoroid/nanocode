@@ -747,7 +747,7 @@ async fn open_root(
         Err(error) => {
             let failure = format!("spawn {session}: {error}");
             if let Some(sql) = sql
-                && failure.ends_with("sim: commit_many landed a journal head and reported it lost")
+                && failure.ends_with(crate::sqlstore::LOST_BATCH)
                 && sql.lost_creation(&session)
             {
                 world.trace(&failure);
@@ -969,7 +969,7 @@ async fn settle(
             match runtime.settle(&session).await {
                 Ok(true) => break,
                 Ok(false) => {}
-                Err(error) if lost_before(&mut retries) => {
+                Err(error) if lost_before(&mut retries, &error) => {
                     world.trace(&format!(
                         "settle {session} retried after a lost journal write: {error}"
                     ));
@@ -1001,8 +1001,13 @@ async fn settle(
     Ok(())
 }
 
-fn lost_before(retries: &mut u32) -> bool {
-    if crate::sqlstore::journal_losses() == 0 || *retries >= LOST_JOURNAL_RETRIES {
+fn lost_before(retries: &mut u32, error: &impl std::fmt::Display) -> bool {
+    let message = error.to_string();
+    if crate::sqlstore::journal_losses() == 0
+        || *retries >= LOST_JOURNAL_RETRIES
+        || !(message.ends_with(crate::sqlstore::LOST_BATCH)
+            || message.ends_with(crate::sqlstore::LOST_REPLACE))
+    {
         return false;
     }
     *retries += 1;
@@ -1041,7 +1046,7 @@ async fn stop(
                 loop {
                     match control.close_all(&session).await {
                         Ok(()) => break,
-                        Err(error) if lost_before(&mut retries) => world.trace(&format!(
+                        Err(error) if lost_before(&mut retries, &error) => world.trace(&format!(
                             "close_all {session} retried after a lost journal write: {error}"
                         )),
                         Err(error) => return Err(format!("close_all {session}: {error}")),
@@ -1078,7 +1083,7 @@ async fn settled(runtime: &Nanocode, shape: &Shape, world: &World) -> Result<(),
         let listed = loop {
             match control.agents(&session).await {
                 Ok(listed) => break listed,
-                Err(error) if lost_before(&mut retries) => world.trace(&format!(
+                Err(error) if lost_before(&mut retries, &error) => world.trace(&format!(
                     "the directory of {session} retried after a lost journal write: {error}"
                 )),
                 Err(error) => {
@@ -1128,7 +1133,7 @@ async fn listing(runtime: &Nanocode, shape: &Shape) -> Result<(Listing, BTreeSet
         let entries = loop {
             match control.agents(&session).await {
                 Ok(entries) => break entries,
-                Err(_) if lost_before(&mut retries) => {}
+                Err(error) if lost_before(&mut retries, &error) => {}
                 Err(error) => {
                     return Err(format!(
                         "the directory of {session} did not answer: {error}"
@@ -1566,8 +1571,8 @@ pub fn simulate(seed: u64, options: WholeOptions) -> WholeOutcome {
         Some(outcome) => outcome.map(drop),
         None => Err("the run never ended".to_owned()),
     };
-    let journal = if shape.store == StoreKind::Sql {
-        crate::sqlstore::check_cell_journal(seed, &clock)
+    let journal = if let Some(sql) = &durable.sql {
+        crate::sqlstore::check_journals(sql, seed, &clock, &world)
     } else {
         Ok(())
     };
