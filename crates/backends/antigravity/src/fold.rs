@@ -172,6 +172,14 @@ struct Wrapped {
 }
 
 impl Wrap {
+    pub(crate) fn external(success: bool) -> Self {
+        if success {
+            Self::new(String::new(), true)
+        } else {
+            Self::new("Encountered error in tool execution: ".to_owned(), false)
+        }
+    }
+
     pub(crate) const fn new(prefix: String, cut: bool) -> Self {
         Self { prefix, cut }
     }
