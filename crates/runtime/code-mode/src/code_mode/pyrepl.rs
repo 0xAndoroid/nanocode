@@ -123,6 +123,11 @@ mod native {
             };
             let mut completed_calls = Vec::new();
 
+            let policy = match nanocode_process::active_command_policy() {
+                Ok(policy) => policy,
+                Err(error) => return failed(error),
+            };
+
             let pyrepl_bin = match resolve_pyrepl_bin() {
                 Ok(bin) => bin,
                 Err(error) => return failed(error),
@@ -133,9 +138,14 @@ mod native {
                 Err(error) => return failed(error),
             };
 
-            let exec_hook = match resolve_exec_hook() {
-                Ok(hook) => hook,
-                Err(error) => return failed(error),
+            let exec_hook = match policy {
+                nanocode_process::ActiveCommandPolicy::Hook(hook) => match resolve_exec_hook(&hook)
+                {
+                    Ok(path) => Some(path),
+                    Err(error) => return failed(error),
+                },
+                nanocode_process::ActiveCommandPolicy::Scoped
+                | nanocode_process::ActiveCommandPolicy::AllowAll => None,
             };
 
             let cwd = (*self.working_directory.get())
@@ -1071,14 +1081,8 @@ mod native {
         Ok(())
     }
 
-    fn resolve_exec_hook() -> Result<Option<PathBuf>, String> {
-        let Some(raw) = nanocode_process::pre_tool_hook() else {
-            return Ok(None);
-        };
+    fn resolve_exec_hook(raw: &str) -> Result<PathBuf, String> {
         let trimmed = raw.trim();
-        if trimmed.is_empty() {
-            return Ok(None);
-        }
         let home = nanocode_home::AgentHome::from_env().map_err(|error| {
             format!("failed to resolve nanocode home for pyrepl exec hook: {error}")
         })?;
@@ -1113,15 +1117,25 @@ import json, subprocess, sys
 {run_line}
 if hook.returncode:
     sys.exit(1)
-if not hook.stdout.strip():
-    sys.exit(0)
 try:
-    decision = json.loads(hook.stdout)["hookSpecificOutput"]
-    if decision["permissionDecision"] == "allow":
-        sys.exit(0)
-    reason = decision["permissionDecisionReason"]
-    if decision["permissionDecision"] != "deny" or not isinstance(reason, str):
+    payload = json.loads(hook.stdout)
+    if not isinstance(payload, dict):
         raise ValueError
+    decision = payload["hookSpecificOutput"]
+    if not isinstance(decision, dict):
+        raise ValueError
+    verdict = decision["permissionDecision"]
+    if verdict == "allow":
+        sys.exit(0)
+    if verdict != "deny":
+        raise ValueError
+    reason = decision.get("permissionDecisionReason")
+    if not isinstance(reason, str) or not reason.strip():
+        reason = payload.get("systemMessage")
+    if not isinstance(reason, str) or not reason.strip():
+        reason = "denied by pre-tool hook"
+    else:
+        reason = reason.strip()
 except (ValueError, KeyError, TypeError):
     print("invalid pre-tool hook response", file=sys.stderr)
     sys.exit(2)
@@ -1166,7 +1180,7 @@ print(json.dumps({{"hookSpecificOutput": {{"permissionDecision":"deny", "permiss
                 )
             })?;
         }
-        Ok(Some(canonical_path(&wrapper)))
+        Ok(canonical_path(&wrapper))
     }
 
     fn lease_key(dev: u64, ino: u128, ctime_ns: i128, lease_path: &Path) -> String {

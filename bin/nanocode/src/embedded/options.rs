@@ -104,6 +104,9 @@ impl OpenOptions {
             self.settings.load_project_instructions = Some(false);
             self.settings.load_user_settings = Some(false);
         } else {
+            if self.policy.is_none() {
+                return Err("local session requires a command policy".into());
+            }
             if !self.environment.iter().any(|(key, _)| key == "SHELL") {
                 self.environment.push((
                     "SHELL".into(),
@@ -409,5 +412,56 @@ mod tests {
             Ok(CyberAccessProgram::DaybreakBlue)
         );
         Ok(())
+    }
+
+    #[test]
+    fn local_session_without_policy_is_refused() {
+        let mut options = OpenOptions {
+            home: std::env::temp_dir(),
+            cwd: std::env::temp_dir().to_string_lossy().into_owned(),
+            environment: vec![("HOME".into(), std::env::temp_dir().into_os_string())],
+            policy: None,
+            ..OpenOptions::default()
+        };
+        let error = options
+            .take_scope()
+            .err()
+            .expect("local session without policy must fail");
+        assert!(
+            error.to_string().contains("command policy"),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn listen_configured_refuses_missing_command_policy() {
+        let runtime = nanocode_executor::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let result = runtime.block_on(nanocode::hand::listen_configured(
+            "127.0.0.1:0".parse().expect("socket addr"),
+            "test-token".to_owned(),
+            nanocode::hand::HandConfig {
+                name: "test-hand".to_owned(),
+                directory: std::env::temp_dir(),
+                nanocode_home: std::env::temp_dir(),
+                environment: vec![
+                    ("HOME".into(), std::env::temp_dir().into_os_string()),
+                    ("SHELL".into(), "/bin/sh".into()),
+                ],
+                pass_env: Vec::new(),
+                pyrepl_bin: std::path::PathBuf::from("/usr/bin/true"),
+                settings: nanocode_home::SessionSettings::default(),
+                pre_tool_hook: None,
+            },
+        ));
+        let Err(error) = result else {
+            panic!("expected refusal error");
+        };
+        assert!(
+            error.to_string().contains("command policy"),
+            "unexpected error: {error}"
+        );
     }
 }

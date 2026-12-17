@@ -1921,11 +1921,12 @@ for line in sys.stdin:
 
     def test_python_hook_diagnostics(self):
         for output, reason in [
+            ("", "invalid pre-tool hook response"),
             ("malformed diagnostic", "invalid pre-tool hook response"),
             (json.dumps({"hookSpecificOutput": {"permissionDecision": "deny",
                          "permissionDecisionReason": "blocked violet-indigo"}}), "blocked [REDACTED]"),
         ]:
-            with self.subTest(output=output), self.rpc("--pre-tool-hook", f"echo '{output}'",
+            with self.subTest(output=output), self.rpc("--pre-tool-hook", f"printf '%s' '{output}'",
                     "--pass-env", "COLOR", COLOR="violet-indigo", OPENAI_API_KEY="fixture"):
                 self.open()
                 self.start()

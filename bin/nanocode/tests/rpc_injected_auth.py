@@ -445,7 +445,8 @@ for i in (1, 2):
     assert not any(secret in v for v in os.environ.values())
     print('python-output:', secret)
 print(tools.Bash(command="env > shell.env; printf 'shell-output: fixture-%s-%s' bearer 2"))"""
-        with self.rpc("--auth-mode", "plan", "--pre-tool-hook", 'cat >/dev/null; env > "$HOME/hook.env"',
+        with self.rpc("--auth-mode", "plan", "--pre-tool-hook",
+                      'cat >/dev/null; env > "$HOME/hook.env"; printf \'{"hookSpecificOutput":{"permissionDecision":"allow"}}\'',
                       ANTHROPIC_API_KEY="unused"):
             self.open("claude", injected_auth=injected(1), account="work")
             self.start()

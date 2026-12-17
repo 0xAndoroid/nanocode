@@ -116,6 +116,9 @@ pub async fn listen_configured(
             "pass_env cannot override the Hand's home or shell environment",
         ));
     }
+    if config.pre_tool_hook.is_none() {
+        return Err(invalid("configured hand requires a command policy"));
+    }
     let scope = Arc::new(SessionScope {
         settings: Arc::new(config.settings),
         nanocode_home: config.nanocode_home,
