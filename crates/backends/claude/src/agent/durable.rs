@@ -1367,7 +1367,17 @@ impl State {
                 return Ok(cursor);
             }
         }
-        self.outlived_cache();
+        let resumed_calls = match (&self.policy, operation) {
+            (Some(policy), Some(operation))
+                if !crate::sim::mutated(crate::sim::Mutation::FoldResumeReadmits) =>
+            {
+                policy.resumed(operation)
+            }
+            _ => None,
+        };
+        if resumed_calls.is_none() {
+            self.outlived_cache();
+        }
         let mut template = self.request_template(speed, conversation.effort_pin);
         if self.lineage.depth > 0 {
             conversation.fallback_latch = FallbackLatch::Main;
@@ -1468,10 +1478,7 @@ impl State {
             .resumed_usage
             .take()
             .filter(|resumed| operation == Some(resumed.0.as_str()));
-        if let (Some(policy), Some(operation)) = (&self.policy, operation)
-            && let Some(calls) = policy.resumed(operation)
-            && !crate::sim::mutated(crate::sim::Mutation::FoldResumeReadmits)
-        {
+        if let Some(calls) = resumed_calls {
             cursor.prepared = true;
             if !crate::sim::mutated(crate::sim::Mutation::ResumeDropsRevision) {
                 cursor.instruction_revision = prompt.and_then(Prompt::instruction_revision);
