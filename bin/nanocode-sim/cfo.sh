@@ -895,6 +895,8 @@ default_table='
 1 canary_fork_boundary_pi_cancelled_turn_unforkable canary:8 --scenario fork_boundary --mutation pi_cancelled_turn_unforkable
 1 canary_fork_boundary_compactable_fork_ordinary canary:8 --scenario fork_boundary --mutation compactable_fork_ordinary
 1 canary_fork_boundary_pi_tool_only_end_unrecorded canary:8 --scenario fork_boundary --mutation pi_tool_only_end_unrecorded
+1 canary_fork_boundary_facts_failed_turn_forkable canary:8 --scenario fork_boundary --mutation facts_failed_turn_forkable
+1 canary_fork_boundary_claude_compactable_seed_live canary:8 --scenario fork_boundary --mutation claude_compactable_seed_live
 1 pi_harness_tools pass --scenario pi_harness_tools
 1 canary_pi_harness_tools_harness_tools_unlisted canary:8 --scenario pi_harness_tools --mutation harness_tools_unlisted
 1 prompt_pin pass --scenario prompt_pin
