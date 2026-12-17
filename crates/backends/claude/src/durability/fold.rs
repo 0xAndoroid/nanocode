@@ -121,11 +121,15 @@ pub enum ClaudeDecision {
         request: MessagesRequest,
         tool_result_tokens: u64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        tool_output_max_chars: Option<usize>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         settings: Option<String>,
     },
     Rendering {
         request: MessagesRequest,
         tool_result_tokens: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tool_output_max_chars: Option<usize>,
         policy: RenderPolicy,
         wire_profile: FrozenWireProfile,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2573,6 +2577,8 @@ struct Template {
     request: MessagesRequest,
     tool_result_tokens: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    tool_output_max_chars: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     rendering: Option<Rendering>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     settings: Option<String>,
@@ -3360,6 +3366,7 @@ impl ClaudeFold {
         }
         let request = template.request.clone();
         let tool_result_tokens = template.tool_result_tokens;
+        let tool_output_max_chars = template.tool_output_max_chars;
         let settings = template.settings.clone();
         Some(match template.rendering.clone() {
             Some(Rendering {
@@ -3368,6 +3375,7 @@ impl ClaudeFold {
             }) => ClaudeDecision::Rendering {
                 request,
                 tool_result_tokens,
+                tool_output_max_chars,
                 policy,
                 wire_profile,
                 settings,
@@ -3375,6 +3383,7 @@ impl ClaudeFold {
             None => ClaudeDecision::Template {
                 request,
                 tool_result_tokens,
+                tool_output_max_chars,
                 settings,
             },
         })
@@ -3453,10 +3462,14 @@ impl ClaudeFold {
         );
     }
 
-    pub(crate) fn template(&self) -> Option<(&MessagesRequest, u64)> {
-        self.template
-            .as_ref()
-            .map(|template| (&template.request, template.tool_result_tokens))
+    pub(crate) fn template(&self) -> Option<(&MessagesRequest, u64, Option<usize>)> {
+        self.template.as_ref().map(|template| {
+            (
+                &template.request,
+                template.tool_result_tokens,
+                template.tool_output_max_chars,
+            )
+        })
     }
 
     pub(crate) fn rendering(&self) -> Option<&Rendering> {
@@ -4540,6 +4553,7 @@ impl ClaudeFold {
             Template {
                 request,
                 tool_result_tokens: crate::agent::TOOL_RESULT_TOKEN_LIMIT,
+                tool_output_max_chars: None,
                 rendering: None,
                 settings: None,
             }
@@ -4997,11 +5011,11 @@ impl ClaudeFold {
             return Ok(());
         }
         let wire: ToolOutputWire = decode(seq, "tool output", result.output)?;
-        let tokens = self
+        let limits = self
             .template
             .as_ref()
-            .map_or(crate::agent::TOOL_RESULT_TOKEN_LIMIT, |template| {
-                template.tool_result_tokens
+            .map_or((crate::agent::TOOL_RESULT_TOKEN_LIMIT, None), |template| {
+                (template.tool_result_tokens, template.tool_output_max_chars)
             });
         let (_, call) = self.call(seq, &result.call_id)?;
         if !call.intended {
@@ -5015,7 +5029,7 @@ impl ClaudeFold {
         }
         call.output = true;
         call.result =
-            rendered(&call.id, &call.name, wire, tokens).map_err(|reason| rejected(seq, reason))?;
+            rendered(&call.id, &call.name, wire, limits).map_err(|reason| rejected(seq, reason))?;
         self.settle();
         Ok(())
     }
@@ -5078,6 +5092,7 @@ impl ClaudeFold {
                 ClaudeDecision::Template {
                     request,
                     tool_result_tokens,
+                    tool_output_max_chars,
                     settings,
                 },
                 _,
@@ -5088,6 +5103,7 @@ impl ClaudeFold {
                 self.template = Some(Template {
                     request: request.clone(),
                     tool_result_tokens: *tool_result_tokens,
+                    tool_output_max_chars: *tool_output_max_chars,
                     rendering: None,
                     settings: settings.clone(),
                 });
@@ -5097,6 +5113,7 @@ impl ClaudeFold {
                 ClaudeDecision::Rendering {
                     request,
                     tool_result_tokens,
+                    tool_output_max_chars,
                     policy,
                     wire_profile,
                     settings,
@@ -5119,6 +5136,7 @@ impl ClaudeFold {
                 self.template = Some(Template {
                     request,
                     tool_result_tokens: *tool_result_tokens,
+                    tool_output_max_chars: *tool_output_max_chars,
                     rendering: Some(Rendering {
                         policy: policy.clone(),
                         wire_profile: wire_profile.clone(),
@@ -5381,7 +5399,7 @@ fn rendered(
     id: &str,
     name: &str,
     wire: ToolOutputWire,
-    tokens: u64,
+    (tokens, output_max_chars): (u64, Option<usize>),
 ) -> Result<Option<ContentBlock>, String> {
     let output = ToolOutput::from_wire(wire).map_err(|error| error.to_string())?;
     let reply = crate::claude_tools::tool_reply(output)?;
@@ -5390,7 +5408,7 @@ fn rendered(
     {
         return Ok(None);
     }
-    let content = match crate::agent::tool_result_limit(name, tokens, None) {
+    let content = match crate::agent::tool_result_limit(name, tokens, output_max_chars) {
         None => reply.content,
         Some(limit) => crate::agent::bound_tool_result(reply.content, limit).0,
     };
@@ -5536,7 +5554,7 @@ pub fn check_multimodal_tool_output_for_sim() -> Result<(), String> {
     }
     let wire_for_rendered =
         tool_output(&content, false, None).map_err(|error| error.to_string())?;
-    if rendered("call_mm", "Read", wire_for_rendered, 25_000)?.is_some() {
+    if rendered("call_mm", "Read", wire_for_rendered, (25_000, None))?.is_some() {
         return Err("rendered() must return Ok(None) for multimodal tool results".to_owned());
     }
     Ok(())
@@ -5902,6 +5920,7 @@ pub fn media_fold_for_sim(mut request: MessagesRequest) -> Result<(u64, u64), St
     let decision = ClaudeDecision::Template {
         request,
         tool_result_tokens: crate::agent::TOOL_RESULT_TOKEN_LIMIT,
+        tool_output_max_chars: None,
         settings: None,
     };
     fold.apply(1, Fact::Decision(Decision::Backend(&decision)))
@@ -5956,6 +5975,7 @@ pub fn check_compaction_fold_for_sim(seed: u64) -> std::result::Result<(bool, bo
     let decision = ClaudeDecision::Template {
         request: template,
         tool_result_tokens: 10_000,
+        tool_output_max_chars: None,
         settings: None,
     };
     fold.apply(1, Fact::Decision(Decision::Backend(&decision)))
@@ -6060,5 +6080,114 @@ mod fold_messages_iter_tests {
         assert_eq!(it.nth(7).as_ref().map(tag), expected.get(7).copied());
         assert_eq!(it.nth_back(3).as_ref().map(tag), expected.get(15).copied());
         assert_eq!(it.nth(0).as_ref().map(tag), expected.get(8).copied());
+    }
+}
+
+#[cfg(test)]
+mod output_limit_tests {
+    use super::*;
+
+    fn raw(value: &Value) -> Box<RawValue> {
+        serde_json::value::to_raw_value(value).expect("a raw fact value")
+    }
+
+    #[test]
+    fn a_bash_result_folded_from_facts_keeps_the_recorded_output_limit() {
+        let request = MessagesRequest {
+            model: "claude-opus-5-5".to_owned(),
+            max_tokens: 4096,
+            cache_control: None,
+            output_config: None,
+            speed: None,
+            tool_choice: None,
+            thinking: None,
+            context_management: None,
+            compaction: None,
+            diagnostics: None,
+            system: None,
+            messages: Vec::new(),
+            container: None,
+            tools: Vec::new(),
+            effort_updates: false,
+        };
+        let template: ClaudeDecision = serde_json::from_value(serde_json::json!({"template": {
+            "request": request,
+            "tool_result_tokens": crate::agent::TOOL_RESULT_TOKEN_LIMIT,
+            "tool_output_max_chars": 200_000,
+        }}))
+        .expect("a template decision");
+        let prompt = raw(&serde_json::json!({"instruction": "count"}));
+        let metadata = raw(&serde_json::json!({}));
+        let response = raw(&serde_json::json!({
+            "id": "msg_bash",
+            "role": "assistant",
+            "model": "claude-opus-5-5",
+            "content": [{
+                "type": "tool_use",
+                "id": "toolu_bash",
+                "name": "Bash",
+                "input": {"command": "seq 1 30000"},
+            }],
+            "stop_reason": "tool_use",
+            "usage": {"input_tokens": 1, "output_tokens": 1},
+        }));
+        let text: String = (1..=30_000).map(|n| format!("{n}\n")).collect();
+        let wire = tool_output(&ToolResultContent::Text(text), false, None).expect("a tool output");
+        let output = serde_json::value::to_raw_value(&wire).expect("a raw tool output");
+        let facts: [Seen<'_, ClaudeDecision>; 5] = [
+            Fact::Decision(Decision::Backend(&template)),
+            Fact::Input(Input {
+                turn: "t1".to_owned(),
+                kind: InputKind::Prompt,
+                value: &prompt,
+                metadata: &metadata,
+                hand: None,
+                first: Some(1),
+                session_id: None,
+                item_id: None,
+            }),
+            Fact::ModelOut(ModelOut {
+                turn: "t1".to_owned(),
+                response: &response,
+                content: None,
+                duration_ns: None,
+                attempt: None,
+                time_to_first_event_ns: None,
+                time_to_first_output_ns: None,
+                replayed: false,
+            }),
+            Fact::Intent(Intent {
+                turn: Some("t1".to_owned()),
+                call_id: "toolu_bash".to_owned(),
+                tool: "Bash".to_owned(),
+                target: IntentTarget::ToolUse(BlockRef {
+                    model_out: 3,
+                    block: 0,
+                }),
+                cell: false,
+            }),
+            Fact::EffectResult(EffectResult {
+                call_id: "toolu_bash".to_owned(),
+                output: &output,
+                duration_ns: None,
+                status: None,
+                tool: None,
+                structured_result: None,
+            }),
+        ];
+        let mut fold = ClaudeFold::default();
+        for (seq, fact) in (1..).zip(facts) {
+            fold.apply(seq, fact).expect("the fact folds");
+        }
+        let messages = fold
+            .messages
+            .iter()
+            .filter_map(|kept| kept.owned())
+            .collect::<Vec<_>>();
+        let rendered = serde_json::to_string(&messages).expect("the folded messages");
+        assert!(
+            rendered.contains("\\n15000\\n"),
+            "the fold bounded a Bash result the live turn sent whole"
+        );
     }
 }

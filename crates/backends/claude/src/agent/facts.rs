@@ -60,6 +60,7 @@ pub(super) struct SyncedHead {
     generation: u64,
     template: MessagesRequest,
     tokens: u64,
+    output_max_chars: Option<usize>,
     rendering: Option<crate::durability::Rendering>,
     settings: Option<String>,
 }
@@ -158,6 +159,14 @@ impl State {
         self.facts().is_none_or(|facts| !facts.facts_only())
     }
 
+    fn recorded_output_limit(&self) -> Option<usize> {
+        if crate::sim::mutated(crate::sim::Mutation::OutputLimitUnrecorded) {
+            None
+        } else {
+            self.session_context.settings.tool_output_max_chars
+        }
+    }
+
     fn tool_result_tokens_bound(&self) -> u64 {
         self.tool_result_tokens
             .map_or(TOOL_RESULT_TOKEN_LIMIT, std::num::NonZeroU64::get)
@@ -198,6 +207,7 @@ impl State {
             None
         };
         let tokens = self.tool_result_tokens_bound();
+        let output_max_chars = self.recorded_output_limit();
         let policy = self.render_policy();
         let settings = self.prefix_settings();
         let generation = facts.generation();
@@ -206,6 +216,7 @@ impl State {
             head.generation == generation
                 && head.tokens == tokens
                 && head.settings == settings
+                && head.output_max_chars == output_max_chars
                 && template.messages.is_empty()
                 && template.container.is_none()
                 && template.tool_choice.is_none()
@@ -251,7 +262,7 @@ impl State {
                     let (container, previous_message_id) = carried;
                     let stale = match &check_head {
                         Some((template, rendering)) => {
-                            fold.template() != Some((template, tokens))
+                            fold.template() != Some((template, tokens, output_max_chars))
                                 || fold.rendering() != rendering.as_ref()
                                 || fold.prefix_settings() != held.as_deref()
                         }
@@ -302,6 +313,7 @@ impl State {
                 generation: facts.generation(),
                 template: template.clone(),
                 tokens,
+                output_max_chars,
                 rendering: rendering.clone(),
                 settings: settings.clone(),
             });
@@ -310,6 +322,7 @@ impl State {
                     Some(rendering) => ClaudeDecision::Rendering {
                         request: template,
                         tool_result_tokens: tokens,
+                        tool_output_max_chars: output_max_chars,
                         policy: rendering.policy,
                         wire_profile: rendering.wire_profile,
                         settings,
@@ -317,6 +330,7 @@ impl State {
                     None => ClaudeDecision::Template {
                         request: template,
                         tool_result_tokens: tokens,
+                        tool_output_max_chars: output_max_chars,
                         settings,
                     },
                 };
@@ -470,6 +484,7 @@ impl State {
             return Ok(());
         };
         let tokens = self.tool_result_tokens_bound();
+        let output_max_chars = self.recorded_output_limit();
         let policy = self.render_policy();
         let folded = folded_template(template);
         let decision = match facts.facts_only() {
@@ -480,6 +495,7 @@ impl State {
                 ClaudeDecision::Rendering {
                     request: folded,
                     tool_result_tokens: tokens,
+                    tool_output_max_chars: output_max_chars,
                     policy,
                     wire_profile,
                     settings: self.prefix_settings(),
@@ -488,6 +504,7 @@ impl State {
             false => ClaudeDecision::Template {
                 request: folded,
                 tool_result_tokens: tokens,
+                tool_output_max_chars: output_max_chars,
                 settings: self.prefix_settings(),
             },
         };

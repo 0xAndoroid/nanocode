@@ -185,6 +185,7 @@ struct Template<'a> {
     thinking_updates: bool,
     tool_names: Vec<String>,
     tool_result_tokens: u64,
+    tool_output_max_chars: Option<usize>,
     tools: Option<Vec<u8>>,
     total_tokens_reminder: bool,
 }
@@ -313,6 +314,10 @@ fn template(body: &[u8]) -> Option<Template<'_>> {
         .ok()?
         .parse()
         .ok()?;
+    let tool_output_max_chars = match field(&rendering, "tool_output_max_chars") {
+        None => None,
+        Some(range) => Some(std::str::from_utf8(&body[range]).ok()?.parse().ok()?),
+    };
     Some(Template {
         agent: !tool_names.is_empty() || thinking.is_some(),
         cache_control: automatic,
@@ -342,6 +347,7 @@ fn template(body: &[u8]) -> Option<Template<'_>> {
         }),
         tool_names,
         tool_result_tokens,
+        tool_output_max_chars,
         tools,
         total_tokens_reminder,
     })
@@ -451,6 +457,7 @@ struct Log<'a> {
     summary: Option<Vec<Vec<u8>>>,
     thinking: bool,
     tool_result_tokens: u64,
+    tool_output_max_chars: Option<usize>,
 }
 
 fn prompted(bytes: &[u8]) -> Option<Option<Vec<u8>>> {
@@ -758,7 +765,11 @@ impl Log<'_> {
             b"false" => true,
             _ => return None,
         };
-        let limit = crate::agent::tool_result_limit(&target.name, self.tool_result_tokens, None);
+        let limit = crate::agent::tool_result_limit(
+            &target.name,
+            self.tool_result_tokens,
+            self.tool_output_max_chars,
+        );
         let raw_output = &bytes[output_range.clone()];
         let fits_raw = limit.is_none_or(|limit| {
             (raw_output.len().saturating_sub(2) as u64) <= limit.saturating_mul(4)
@@ -1009,6 +1020,7 @@ async fn spliced_inner(
         summary: None,
         thinking: false,
         tool_result_tokens: template.tool_result_tokens,
+        tool_output_max_chars: template.tool_output_max_chars,
     };
     if walk(&gates, &mut log).await?.is_none()
         || log.open.is_some()

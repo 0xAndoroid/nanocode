@@ -184,18 +184,22 @@ fn sim_client(transport: Arc<MockTransport>, base_url: &str) -> Result<ClaudeCli
     Ok(client.with_transport(TransportHandle(transport)))
 }
 
+fn gate_policy() -> Policy {
+    Policy {
+        codec: Codec::Plain,
+        at_risk: AtRisk::default(),
+        seen: Window::Turns(16),
+        thinking: GateThinkingRetention::Session,
+    }
+}
+
 fn gate_facts(gates: &Arc<MemoryGates>, tool_names: Vec<String>) -> Arc<GateFacts> {
     let cloned = Arc::clone(gates);
     let store: Arc<dyn GateStore> = cloned;
     Arc::new(
         GateFacts::new(GateConfig {
             store,
-            policy: Policy {
-                codec: Codec::Plain,
-                at_risk: AtRisk::default(),
-                seen: Window::Turns(16),
-                thinking: GateThinkingRetention::Session,
-            },
+            policy: gate_policy(),
             extract: Arc::new(ClaudeExtract::new(tool_names)),
             tools: Arc::new(NoEffects),
             workspace: None,
@@ -3619,6 +3623,115 @@ pub(crate) fn check_tool_media(seed: u64, digest: &mut u64) -> Result<(), String
     }
 }
 
+fn check_bash_output_limit(seed: u64) -> Result<(), String> {
+    use nanocode::claude::{durability::pending_wire, upstream::tool_definition};
+    use nanocode_durability_core::{Decision, Fact, InputKind};
+
+    let clock = Clock::new();
+    let session = format!("sim-bash-limit-{seed}");
+    let transport = MockTransport::scripted(
+        &clock,
+        vec![
+            ScriptedReply::Sse {
+                status: 200,
+                body: sse_tool_use(
+                    "bash",
+                    MODEL_SONNET,
+                    None,
+                    "count",
+                    "Bash",
+                    &json!({"command":"seq 1 30000"}),
+                ),
+            },
+            media_text(1),
+        ],
+    );
+    let output: String = (1..=30_000).map(|n| format!("{n}\n")).collect();
+    let limit = 200_000;
+    let mut log = run_sync(seed, "bash_output_limit", &clock, async {
+        let gates = Arc::new(MemoryGates::new());
+        let facts = gate_facts(&gates, vec!["Bash".into()]);
+        let state = DurableSession::open(GateStateStore::new(Arc::clone(&facts)), session.clone())
+            .await
+            .map_err(|err| err.to_string())?;
+        let mut context = crate::context();
+        Arc::get_mut(&mut context)
+            .ok_or("shared context")?
+            .settings
+            .tool_output_max_chars = Some(limit);
+        let text = output.clone();
+        let bash = tool_definition("Bash").ok_or("missing Bash definition")?;
+        let (agent, _events) = Claude::builder(
+            sim_client(Arc::clone(&transport), "http://claude.sim")?,
+            MODEL_SONNET,
+            context,
+        )
+        .session_id(session.clone())
+        .tool(bash.clone(), move |_| std::future::ready(Ok(text.clone())))
+        .durability(state)
+        .await
+        .map_err(|err| err.to_string())?
+        .build()
+        .map_err(|err| err.to_string())?;
+        run_prompt(&agent, PromptRequest::new("count")).await?;
+        let log = facts.log(&session);
+        log.ack().await.map_err(|err| err.to_string())?;
+        let mut reader = nanocode_gates::GateSession::open(
+            gates,
+            nanocode_gatelog::Session::new(session),
+            gate_policy(),
+        )
+        .await
+        .map_err(|err| format!("open Bash log: {err:?}"))?;
+        reader
+            .read_facts(&*facts.extract(), &NoEffects)
+            .await
+            .map_err(|err| format!("read Bash facts: {err:?}"))?
+            .ok_or_else(|| "Bash result is still pending".to_owned())
+    })?;
+    let whole = serde_json::to_string(&output).map_err(|err| err.to_string())?;
+    if !transport
+        .captured()
+        .last()
+        .is_some_and(|request| request.body.contains(&whole))
+    {
+        return Err("live Claude request lost the long Bash result".into());
+    }
+    let result = log
+        .iter()
+        .position(|fact| matches!(fact, Fact::EffectResult(effect) if effect.call_id == "count"))
+        .ok_or("missing durable Bash result")?;
+    let mut spliced = false;
+    let mut recorded = None;
+    for (index, fact) in log.iter().enumerate() {
+        let raw = match fact {
+            Fact::Decision(Decision::Backend(raw)) => raw.get(),
+            Fact::Input(input) if matches!(input.kind, InputKind::Harness) => input.value.get(),
+            _ => continue,
+        };
+        let decision = parse_wire(raw, "Claude decision")?;
+        if index < result
+            && let Some(head) = decision
+                .get("template")
+                .or_else(|| decision.get("rendering"))
+        {
+            recorded = head["tool_output_max_chars"].as_u64();
+        }
+        spliced |= decision.get("splice").is_some();
+    }
+    log.truncate(result + 1);
+    let pending = pending_wire(log)
+        .map_err(|err| err.to_string())?
+        .ok_or("missing pending Bash request")?;
+    let intact = pending.body().contains(&whole);
+    if recorded != Some(limit as u64) || spliced || !intact {
+        return Err(format!(
+            "Bash output limit: recorded={recorded:?} expected={limit} corrective_splice={spliced} pending_whole={intact}"
+        ));
+    }
+    Ok(())
+}
+
 pub fn run(
     seed: u64,
     _mutation: PromptCacheMutation,
@@ -3626,6 +3739,8 @@ pub fn run(
     digest: &mut u64,
 ) -> Result<(), String> {
     check_pinned_start(seed, stats, digest)?;
+    check_bash_output_limit(seed)?;
+    stats.claude_checks += 1;
     check_folded_cache_ttl(seed, stats, digest)?;
     check_folded_date_strict_ttl(seed, stats, digest)?;
     check_folded_requested_at(seed, stats, digest)?;

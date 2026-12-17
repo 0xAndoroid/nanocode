@@ -1101,6 +1101,7 @@ default_table='
 1 canary_prompt_cache_code_mode_exec_desc_platform_drift canary:8 --scenario prompt_cache --mutation code_mode_exec_desc_platform_drift
 1 canary_prompt_cache_subagents_id_before_preamble canary:8 --scenario prompt_cache --mutation subagents_id_before_preamble
 1 canary_prompt_cache_claude_folded_cache_ttl_dropped canary:8 --scenario prompt_cache --mutation claude_folded_cache_ttl_dropped
+1 canary_prompt_cache_claude_output_limit_unrecorded canary:8 --scenario prompt_cache --mutation claude_output_limit_unrecorded
 1 canary_prompt_cache_claude_folded_requested_at_dropped canary:8 --scenario prompt_cache --mutation claude_folded_requested_at_dropped
 1 canary_prompt_cache_claude_folded_prefix_dropped canary:8 --scenario prompt_cache --mutation claude_folded_prefix_dropped
 1 canary_prompt_cache_claude_folded_date_strict_ttl_match canary:8 --scenario prompt_cache --mutation claude_folded_date_strict_ttl_match

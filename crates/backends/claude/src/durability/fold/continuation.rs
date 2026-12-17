@@ -122,6 +122,7 @@ impl ClaudeFold {
         let head = ClaudeDecision::Rendering {
             request: template.request.clone(),
             tool_result_tokens: template.tool_result_tokens,
+            tool_output_max_chars: template.tool_output_max_chars,
             policy: rendering.policy.clone(),
             wire_profile: rendering.wire_profile.clone(),
             settings: template.settings.clone(),
