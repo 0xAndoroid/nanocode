@@ -1,5 +1,31 @@
 use super::*;
+use nanocode_agent_core::events::RefusalFallback;
 use serde_json::json;
+
+fn emit_fallback(
+    state: &State,
+    events: &AgentEventPublisher,
+    latch: &FallbackLatch,
+    details: Option<&Value>,
+) {
+    let category = details
+        .and_then(|value| value.get("category"))
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let course = match latch {
+        FallbackLatch::Main => RefusalFallback::Main,
+        FallbackLatch::Serving { fallback, .. } => RefusalFallback::Serving {
+            model: fallback.clone(),
+            category,
+        },
+        FallbackLatch::Returned => RefusalFallback::Returned,
+        FallbackLatch::Latched(model) => RefusalFallback::Latched {
+            model: model.clone(),
+            category,
+        },
+    };
+    state.emit(events, AgentEventKind::ModelRefusalFallback, course);
+}
 
 pub(super) fn run_rounds<'a>(
     state: &'a State,
@@ -109,6 +135,7 @@ pub(super) fn run_rounds<'a>(
             )
             .await?;
         }
+        emit_fallback(state, &request.events, &conversation.fallback_latch, None);
         let mut previous_message_id = conversation.previous_message_id.clone();
         let mut consecutive_pause_turns: u32 = 0;
         let mut consecutive_empty_pause_turns: u32 = 0;
@@ -467,6 +494,12 @@ pub(super) fn run_rounds<'a>(
                     scope: state.refusal_fallback_scope,
                 });
                 state.retarget_template_model(&mut cursor.template, fallback);
+                emit_fallback(
+                    state,
+                    &request.events,
+                    &conversation.fallback_latch,
+                    response.stop_details.as_ref(),
+                );
                 conversation.messages.clone_from(&pending);
                 cursor.index = index + 1;
                 state.retain_pending(&mut cursor, &pending);
@@ -567,6 +600,9 @@ pub(super) fn run_rounds<'a>(
                             conversation,
                         )
                         .await?;
+                }
+                if !crate::sim::mutated(crate::sim::Mutation::StickyFallbackEvent) {
+                    emit_fallback(state, &request.events, &conversation.fallback_latch, None);
                 }
             }
             let prior_message_id = previous_message_id.clone();

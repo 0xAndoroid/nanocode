@@ -494,6 +494,8 @@ pub enum ModelEvent {
 
     ResponseStarted(StreamStart),
 
+    RefusalFallback(RefusalFallback),
+
     CallCompleted(ModelCallCompleted),
 
     CallFailed(ModelCallFailed),
@@ -524,6 +526,21 @@ pub struct ModelWarmupFailed {
     pub duration_ns: u64,
 
     pub error: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum RefusalFallback {
+    Main,
+    Serving {
+        model: String,
+        category: Option<String>,
+    },
+    Returned,
+    Latched {
+        model: String,
+        category: Option<String>,
+    },
 }
 
 #[derive(Clone, Debug, Deserialize)]

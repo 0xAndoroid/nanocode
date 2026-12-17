@@ -80,6 +80,12 @@ Retries can repeat these markers for the same call. On a hedged Codex attempt th
 
 Neither marker implies visible output. A final reasoning token count alone supplies no reasoning start. The Claude adapter for OpenAI Responses can report reasoning only when it opens a synthetic thinking block, which may be at the end of reasoning.
 
+### Claude refusal fallback
+
+The first `model.refusal_fallback` event of each Claude turn restates the current course, including on reopen. Later events in that turn report transitions. Only a refusal transition can carry a `category`.
+
+`main` and `returned` route requests to the selected model. `serving` routes one request to the fallback `model`; `latched` keeps routing subsequent requests there.
+
 ### Text boundaries
 
 `assistant.text_block_end` closes a nonempty run of `assistant.delta` events. It carries `model_call_index` and, when available, `item_id` and `phase`, but no text. It neither completes a message nor replaces `assistant.message`. Consumers that assemble whole messages can ignore it.
