@@ -467,26 +467,42 @@ async fn check_command_output(
         }
     }
 
-    let input = vec![
-        "progress\x1b[",
-        "2K\r\x1b[32mdone\x1b[0m\r",
-        "\n\x1b]0;title\x07old\r",
-        "final\r",
-    ];
-    let expected = "done\nfinal";
-    let output = if mutation == AuditParityMutation::RawCommandOutput {
-        input.concat()
-    } else {
-        nanocode_process::SpillOutput::new(
-            expected.len(),
-            &nanocode_process_contracts::Redactor::raw(1),
-        )
-        .read(Chunks(input.into_iter()), nanocode_io::empty())
-        .await
-        .map_err(|error| error.to_string())?
-    };
-    if output != expected {
-        failures.push("ANSI/CR redraws counted before cleanup");
+    for (input, expected, failure) in [
+        (
+            vec![
+                "progress\x1b[",
+                "2K\r\x1b[32mdone\x1b[0m\r",
+                "\n\x1b]0;title\x07old\r",
+                "final\r",
+            ],
+            "done\nfinal",
+            "ANSI/CR redraws counted before cleanup",
+        ),
+        (
+            vec![
+                "ok\n\x1b]8;;x\x1b",
+                "[31mERROR\x1b[0m: failed\n",
+                "\x1bPdata\x18CAN\n\x1b]0;t\x1aSUB\n",
+                "\x1b]0;title\nvisible\r",
+            ],
+            "ok\nERROR: failed\nCAN\nSUB\n\nvisible",
+            "aborted control strings hid subsequent output",
+        ),
+    ] {
+        let output = if mutation == AuditParityMutation::RawCommandOutput {
+            input.concat()
+        } else {
+            nanocode_process::SpillOutput::new(
+                expected.len(),
+                &nanocode_process_contracts::Redactor::raw(1),
+            )
+            .read(Chunks(input.into_iter()), nanocode_io::empty())
+            .await
+            .map_err(|error| error.to_string())?
+        };
+        if output != expected {
+            failures.push(failure);
+        }
     }
     Ok(())
 }
