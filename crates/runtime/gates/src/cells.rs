@@ -1,5 +1,5 @@
 #[cfg(not(nanocode_gates_only))]
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 #[cfg(not(nanocode_gates_only))]
 use std::sync::Arc;
 
@@ -21,12 +21,6 @@ use serde::{Deserialize, Serialize};
 #[cfg(not(nanocode_gates_only))]
 mod pages;
 
-pub const CELL_TOOLS: [&str; 2] = ["exec", "wait"];
-
-#[must_use]
-pub fn replayed(tool: &str) -> bool {
-    CELL_TOOLS.contains(&tool) && !crate::sim::mutated(crate::sim::Mutation::CellsRedispatched)
-}
 #[cfg(not(nanocode_gates_only))]
 #[derive(Default)]
 pub struct Cells {
@@ -434,10 +428,6 @@ impl Cells {
             Write::Both,
         )
         .await
-    }
-
-    pub(crate) fn calls(&self) -> HashSet<String> {
-        self.pages.calls()
     }
 
     fn journals(&self) -> Vec<CellJournal> {

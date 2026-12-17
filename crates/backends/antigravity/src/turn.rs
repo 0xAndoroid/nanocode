@@ -1659,10 +1659,7 @@ impl Inner {
                 true => self.settled_result(&call_id).await?,
                 false => None,
             };
-            let replayed = self.config.nano.is_code_mode(&call.name)
-                && nanocode_gates::cells::replayed(&call.name);
-            let unstarted =
-                recover && settled.is_none() && self.undispatched(&call_id, replayed).await?;
+            let unstarted = recover && settled.is_none() && self.undispatched(&call_id).await?;
             let context = self.context(&call_id, turn, state.progress.instruction_revision);
             let started = nanocode_platform::now();
             let mut ran = match settled {

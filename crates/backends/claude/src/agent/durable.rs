@@ -2023,7 +2023,7 @@ impl State {
         let interrupted = match &admitted {
             Step::Interrupted => true,
             Step::Replay(_) => false,
-            Step::Execute => self.unanswered_intent(id, name).await?,
+            Step::Execute => self.unanswered_intent(id).await?,
         };
         if let Step::Replay(value) = admitted {
             #[derive(Deserialize)]

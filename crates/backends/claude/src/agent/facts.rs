@@ -898,11 +898,10 @@ impl State {
         Ok(result)
     }
 
-    pub(super) async fn unanswered_intent(&self, id: &str, tool: &str) -> Result<bool> {
+    pub(super) async fn unanswered_intent(&self, id: &str) -> Result<bool> {
         let Some(facts) = self.facts().filter(|facts| {
             facts.facts_only()
                 && (!facts.reconciles()
-                    || nanocode_gates::cells::replayed(tool)
                     || crate::sim::mutated(crate::sim::Mutation::FactsReconcileIgnored))
         }) else {
             return Ok(false);

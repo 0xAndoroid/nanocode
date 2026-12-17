@@ -441,7 +441,6 @@ fn unfinished_facts(
     })
     .map_err(Error::InvalidPayload)?;
     response["output_tokens"] = progress.usage.output.into();
-    let model_out = unfinished.first + facts.len() as u64;
     facts.push(Fact::ModelOut(ModelOut {
         turn: turn.clone(),
         response: serde_json::value::to_raw_value(&response).map_err(Error::InvalidPayload)?,
@@ -463,28 +462,7 @@ fn unfinished_facts(
         process_trace: None,
     })
     .map_err(Error::InvalidPayload)?;
-    let calls = reply
-        .parts
-        .iter()
-        .enumerate()
-        .filter_map(|(block, part)| Some((block, part.function_call.as_ref()?.name.clone())));
-    for (id, (block, tool)) in ids.into_iter().zip(calls) {
-        if nanocode_gates::cells::replayed(&tool) {
-            facts.push(Fact::Intent(nanocode_durability::facts::Intent {
-                turn: Some(turn.clone()),
-                call_id: id,
-                tool,
-                target: nanocode_durability::facts::IntentTarget::ToolUse(
-                    nanocode_durability::facts::BlockRef {
-                        model_out,
-                        block: u32::try_from(block)
-                            .map_err(|_| invalid("its reply holds more parts than u32 counts"))?,
-                    },
-                ),
-                cell: false,
-            }));
-            continue;
-        }
+    for id in ids {
         facts.push(Fact::EffectResult(EffectResult {
             call_id: id,
             output: moved.clone(),

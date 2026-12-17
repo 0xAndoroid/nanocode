@@ -87,7 +87,6 @@ pub enum CarryMutation {
     CodexSettingsUnrestored,
     CodexContinuationUnrestored,
     CodexResultUntruncated,
-    CodexFactsRedispatches,
     CodexFactsRoundUnreplayed,
     CodexFoldedSettingsOverride,
     CodexFactsSteerReceiptsUnsupported,
@@ -162,7 +161,7 @@ pub enum CarryMutation {
 }
 
 impl CarryMutation {
-    const ALL: [Self; 88] = [
+    const ALL: [Self; 87] = [
         Self::None,
         Self::CarryAsText,
         Self::IgnoresEarlierRead,
@@ -179,7 +178,6 @@ impl CarryMutation {
         Self::CodexSettingsUnrestored,
         Self::CodexContinuationUnrestored,
         Self::CodexResultUntruncated,
-        Self::CodexFactsRedispatches,
         Self::CodexFactsRoundUnreplayed,
         Self::CodexFoldedSettingsOverride,
         Self::CodexFactsSteerReceiptsUnsupported,
@@ -277,7 +275,6 @@ impl CarryMutation {
             Self::CodexSettingsUnrestored => "codex_settings_unrestored",
             Self::CodexContinuationUnrestored => "codex_continuation_unrestored",
             Self::CodexResultUntruncated => "codex_result_untruncated",
-            Self::CodexFactsRedispatches => "codex_facts_redispatches",
             Self::CodexFactsRoundUnreplayed => "codex_facts_round_unreplayed",
             Self::CodexFoldedSettingsOverride => "codex_folded_settings_override",
             Self::CodexFactsSteerReceiptsUnsupported => "codex_facts_steer_receipts_unsupported",
@@ -397,7 +394,6 @@ impl CarryMutation {
             | Self::CodexSettingsUnrestored
             | Self::CodexContinuationUnrestored
             | Self::CodexResultUntruncated
-            | Self::CodexFactsRedispatches
             | Self::CodexFactsRoundUnreplayed
             | Self::CodexFoldedSettingsOverride
             | Self::CodexFactsSteerReceiptsUnsupported
@@ -598,9 +594,6 @@ impl CarryMutation {
             }
             Self::CodexResultUntruncated => {
                 nanocode_backend_codex::sim::Mutation::ResultUntruncated
-            }
-            Self::CodexFactsRedispatches => {
-                nanocode_backend_codex::sim::Mutation::FactsRedispatches
             }
             Self::CodexFactsRoundUnreplayed => {
                 nanocode_backend_codex::sim::Mutation::FactsRoundUnreplayed
@@ -1455,7 +1448,6 @@ async fn carry_turn(
         | CarryMutation::CodexSettingsUnrestored
         | CarryMutation::CodexContinuationUnrestored
         | CarryMutation::CodexResultUntruncated
-        | CarryMutation::CodexFactsRedispatches
         | CarryMutation::CodexFactsRoundUnreplayed
         | CarryMutation::CodexFoldedSettingsOverride
         | CarryMutation::CodexFactsSteerReceiptsUnsupported
