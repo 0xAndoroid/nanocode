@@ -20,6 +20,9 @@ use nanocode_build_opt::{
     plan::{self, Rules, Scope},
 };
 
+#[path = "../../nanocode-sim/src/main/scenarios.rs"]
+mod scenarios;
+
 const USAGE: &str = "usage: nc-build check [--full] [--base REF] [-j N] [--seeds N] [--no-sim] [--plan]
   changed scope: the crates the diff since REF (merge-base with the upstream, or HEAD~1 when nothing differs) and untracked files touch,
   with their dependents (cargo check --locked: --lib --bins --examples native, --lib wasm32), the simulator's --tidy and --machines walks, and the pass jobs and canaries of
@@ -477,17 +480,16 @@ fn scope_of(full: bool, changed: &[String], graph: &Graph) -> Result<Planned, St
     } else {
         plan::affected(graph, &rules, changed)
     };
+    let names = scenarios::names().map(str::to_owned);
     match scope {
         Scope::Everything => Ok(Planned {
             selection: Selection::Workspace,
             simulator: true,
-            scenarios: gate::all_scenarios(&modules(SIM.src)?)
-                .map_err(|error| format!("{error:?}"))?,
+            scenarios: names.collect(),
         }),
         Scope::Crates(reached) => {
             let scenarios = if reached.contains(SIM.package) {
-                gate::scenarios(&SIM, &modules(SIM.src)?, graph, &reached, changed)
-                    .map_err(|error| format!("{error:?}"))?
+                gate::reachable_scenarios(&SIM, &modules(SIM.src)?, graph, &reached, changed, names)
             } else {
                 Vec::new()
             };
