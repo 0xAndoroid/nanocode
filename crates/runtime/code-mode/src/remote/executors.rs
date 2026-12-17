@@ -1555,6 +1555,15 @@ impl CodeModeHost for CodeModeExecutors {
         }
     }
 
+    fn forwards_mcp(&self, session_id: &str) -> bool {
+        match self.placement(session_id) {
+            Placement::Hand(HandRoute {
+                host: Some(host), ..
+            }) => host.forwards_mcp(session_id),
+            Placement::Hand(_) | Placement::Local => false,
+        }
+    }
+
     fn supports_cells(&self) -> bool {
         true
     }

@@ -46,8 +46,32 @@ impl McpBuilder {
         Self(self.0.server(name, server))
     }
 
+    #[must_use]
+    pub fn secrets(self, secrets: Arc<dyn McpSecrets>) -> Self {
+        Self(self.0.secrets(secrets))
+    }
+
+    #[must_use]
+    pub fn stderr_sink(self, sink: Arc<dyn McpStderrSink>) -> Self {
+        Self(self.0.stderr_sink(sink))
+    }
+
+    #[must_use]
+    pub fn withhold(self, name: impl Into<String>, reason: impl Into<String>) -> Self {
+        Self(self.0.withhold(name, reason))
+    }
+
+    #[must_use]
+    pub fn start_wait(self, wait: Duration) -> Self {
+        Self(self.0.start_wait(wait))
+    }
+
     pub fn build(self) -> Result<Mcp, McpBuildError> {
         self.0.build().map(Mcp)
+    }
+
+    pub fn build_dispatch(self) -> Result<McpDispatch, McpBuildError> {
+        self.0.build_dispatch()
     }
 }
 

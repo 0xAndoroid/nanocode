@@ -187,6 +187,18 @@ impl Session {
         Ok(id)
     }
 
+    pub fn stop_mcp(&self, server: Option<&str>) -> Result<Vec<String>, Error> {
+        match (self.host.config.clients.mcp(), server) {
+            (Some(dispatch), _) => dispatch
+                .stop(server)
+                .map_err(|error| Error::Host(error.into())),
+            (None, None) => Ok(Vec::new()),
+            (None, Some(name)) => Err(Error::Host(
+                format!("no MCP server named `{name}` is configured for this session").into(),
+            )),
+        }
+    }
+
     pub async fn close(self, retire_pyrepl: bool) -> Result<(), Error> {
         self.scope()
             .run(self.shutdown(retire_pyrepl))
@@ -205,9 +217,11 @@ impl Session {
         .await;
         let stopped = self.agent.shutdown().await;
         let closed = self.host.runtime.shutdown().await;
+        let servers = self.stop_mcp(None);
         saved?;
         stopped?;
         closed?;
+        servers.map_err(host::Error::from)?;
         if retire_pyrepl && !self.host.config.replace {
             let id = self.id().to_owned();
             nanocode_platform::spawn_blocking(move || {

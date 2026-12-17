@@ -16,6 +16,8 @@ mod catalog;
 mod client;
 mod config;
 #[cfg(not(target_family = "wasm"))]
+mod dispatch;
+#[cfg(not(target_family = "wasm"))]
 mod native;
 mod pagination;
 mod search;
@@ -53,8 +55,11 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 pub use config::{
-    McpPaymentManagement, McpPaymentProvider, McpPendingPayment, McpServer, McpToolExposure,
+    McpPaymentManagement, McpPaymentProvider, McpPendingPayment, McpSecrets, McpServer,
+    McpStderrSink, McpToolExposure,
 };
+#[cfg(not(target_family = "wasm"))]
+pub use dispatch::McpDispatch;
 #[cfg(not(target_family = "wasm"))]
 pub use nanocode_mcp_http::oauth::{McpOAuthCredentials, McpOAuthRefreshGuard, McpOAuthStore};
 pub use nanocode_mcp_http::streamable_http::BearerSource;
@@ -81,8 +86,17 @@ pub struct Mcp {
 
     #[cfg(not(target_family = "wasm"))]
     session: Arc<OnceLock<SessionEnvironment>>,
+    #[cfg(not(target_family = "wasm"))]
+    hooks: Hooks,
     launcher: Arc<Launcher>,
     on_demand: bool,
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[derive(Clone, Default)]
+pub(crate) struct Hooks {
+    secrets: Option<Arc<dyn McpSecrets>>,
+    stderr: Option<Arc<dyn McpStderrSink>>,
 }
 
 pub(crate) struct Launcher {
@@ -96,6 +110,8 @@ pub(crate) struct Launcher {
     http_sender: Option<Arc<dyn nanocode_http::layer::Sender>>,
     #[cfg(not(target_family = "wasm"))]
     session: Arc<OnceLock<SessionEnvironment>>,
+    #[cfg(not(target_family = "wasm"))]
+    hooks: Hooks,
     started: AtomicBool,
     #[cfg(not(target_family = "wasm"))]
     startup_tasks: OnceLock<nanocode_executor::JoinSet<()>>,
@@ -122,6 +138,12 @@ pub struct McpBuilder {
     duplicate: Option<String>,
     discovery_timeout: Option<Duration>,
     on_demand: bool,
+    #[cfg(not(target_family = "wasm"))]
+    hooks: Hooks,
+    #[cfg(not(target_family = "wasm"))]
+    withheld: BTreeMap<String, String>,
+    #[cfg(not(target_family = "wasm"))]
+    start_wait: Option<Duration>,
 }
 
 #[cfg(not(target_family = "wasm"))]
@@ -132,6 +154,7 @@ pub struct McpHandle {
     oauth_store: Option<Arc<dyn McpOAuthStore>>,
     oauth_metadata: Arc<nanocode_mcp_http::oauth::OAuthMetadataCache>,
     session: Arc<OnceLock<SessionEnvironment>>,
+    hooks: Hooks,
 }
 
 #[cfg(not(target_family = "wasm"))]
@@ -304,6 +327,14 @@ pub enum McpBuildError {
 
         option: &'static str,
     },
+
+    InvalidName(String),
+
+    UnsupportedBuildOption {
+        build: &'static str,
+
+        option: &'static str,
+    },
 }
 
 impl std::fmt::Display for McpBuildError {
@@ -324,6 +355,14 @@ impl std::fmt::Display for McpBuildError {
             Self::UnsupportedOption { server, option } => write!(
                 formatter,
                 "MCP server `{server}` does not support option `{option}` for its transport"
+            ),
+            Self::InvalidName(value) => write!(
+                formatter,
+                "MCP server name `{value}` must use only a-z, 0-9 and single inner underscores"
+            ),
+            Self::UnsupportedBuildOption { build, option } => write!(
+                formatter,
+                "McpBuilder::{build} does not use option `{option}`"
             ),
         }
     }
@@ -346,6 +385,7 @@ impl Mcp {
             oauth_store: self.oauth_store.clone(),
             oauth_metadata: Arc::clone(&self.oauth_metadata),
             session: Arc::clone(&self.session),
+            hooks: self.hooks.clone(),
         }
     }
 
@@ -592,6 +632,34 @@ impl McpBuilder {
         self
     }
 
+    #[cfg(not(target_family = "wasm"))]
+    #[must_use]
+    pub fn secrets(mut self, secrets: Arc<dyn McpSecrets>) -> Self {
+        self.hooks.secrets = Some(secrets);
+        self
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[must_use]
+    pub fn stderr_sink(mut self, sink: Arc<dyn McpStderrSink>) -> Self {
+        self.hooks.stderr = Some(sink);
+        self
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[must_use]
+    pub fn withhold(mut self, name: impl Into<String>, reason: impl Into<String>) -> Self {
+        self.withheld.insert(name.into(), reason.into());
+        self
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[must_use]
+    pub const fn start_wait(mut self, wait: Duration) -> Self {
+        self.start_wait = Some(wait);
+        self
+    }
+
     #[must_use]
     pub const fn discovery_timeout(mut self, timeout: Duration) -> Self {
         self.discovery_timeout = Some(timeout);
@@ -618,12 +686,44 @@ impl McpBuilder {
         self
     }
 
+    #[cfg(not(target_family = "wasm"))]
+    pub fn build_dispatch(self) -> Result<McpDispatch, McpBuildError> {
+        if let Some(name) = self.duplicate {
+            return Err(McpBuildError::DuplicateServer(name));
+        }
+        let ignored = [
+            (self.oauth_store.is_some(), "oauth_store"),
+            (self.discovery_timeout.is_some(), "discovery_timeout"),
+            (self.on_demand, "on_demand"),
+        ];
+        if let Some((_, option)) = ignored.into_iter().find(|(set, _)| *set) {
+            return Err(McpBuildError::UnsupportedBuildOption {
+                build: "build_dispatch",
+                option,
+            });
+        }
+        McpDispatch::new(self.servers, self.withheld, self.hooks, self.start_wait)
+    }
+
     pub fn build(self) -> Result<Mcp, McpBuildError> {
         if self.servers.is_empty() {
             return Err(McpBuildError::Empty);
         }
         if let Some(name) = self.duplicate {
             return Err(McpBuildError::DuplicateServer(name));
+        }
+        #[cfg(not(target_family = "wasm"))]
+        {
+            let ignored = [
+                (!self.withheld.is_empty(), "withhold"),
+                (self.start_wait.is_some(), "start_wait"),
+            ];
+            if let Some((_, option)) = ignored.into_iter().find(|(set, _)| *set) {
+                return Err(McpBuildError::UnsupportedBuildOption {
+                    build: "build",
+                    option,
+                });
+            }
         }
         let mut discovery_timeout = Duration::ZERO;
         let mut named = Vec::with_capacity(self.servers.len());
@@ -667,6 +767,8 @@ impl McpBuilder {
             http_sender: self.http_sender.clone(),
             #[cfg(not(target_family = "wasm"))]
             session: Arc::clone(&session),
+            #[cfg(not(target_family = "wasm"))]
+            hooks: self.hooks.clone(),
             started: AtomicBool::new(false),
             #[cfg(not(target_family = "wasm"))]
             startup_tasks: OnceLock::new(),
@@ -684,6 +786,8 @@ impl McpBuilder {
             http_sender: self.http_sender,
             #[cfg(not(target_family = "wasm"))]
             session,
+            #[cfg(not(target_family = "wasm"))]
+            hooks: self.hooks,
             launcher,
             on_demand: self.on_demand,
         })
@@ -742,9 +846,13 @@ impl McpHandle {
         let result = client::connect(
             server_name,
             &server.config,
-            self.session.get(),
-            self.oauth_store.clone(),
-            Arc::clone(&self.oauth_metadata),
+            client::ConnectOptions {
+                session: self.session.get(),
+                oauth_store: self.oauth_store.clone(),
+                oauth_metadata: Arc::clone(&self.oauth_metadata),
+                secrets: self.hooks.secrets.as_ref(),
+                stderr: self.hooks.stderr.clone(),
+            },
             parent,
         )
         .await;
@@ -918,6 +1026,8 @@ impl Launcher {
             let oauth_metadata = Arc::clone(&self.oauth_metadata);
             #[cfg(not(target_family = "wasm"))]
             let session = self.session.get().cloned();
+            #[cfg(not(target_family = "wasm"))]
+            let hooks = self.hooks.clone();
             #[cfg(target_family = "wasm")]
             let sender = self.http_sender.clone();
             let span = info_span!(
@@ -935,9 +1045,13 @@ impl Launcher {
                 let connected = client::connect(
                     &name,
                     &config,
-                    session.as_ref(),
-                    oauth_store,
-                    oauth_metadata,
+                    client::ConnectOptions {
+                        session: session.as_ref(),
+                        oauth_store,
+                        oauth_metadata,
+                        secrets: hooks.secrets.as_ref(),
+                        stderr: hooks.stderr.clone(),
+                    },
                     &span,
                 )
                 .await;
@@ -1659,7 +1773,10 @@ fn validate_server(name: &str, server: &McpServer) -> Result<(), McpBuildError> 
     if name.trim().is_empty() {
         return Err(McpBuildError::EmptyName);
     }
-    if let Some(option) = server.unsupported_option {
+    if let Some(option) = server
+        .unsupported_option
+        .or_else(|| server.conflicting_secret())
+    {
         return Err(McpBuildError::UnsupportedOption {
             server: name.to_owned(),
             option,

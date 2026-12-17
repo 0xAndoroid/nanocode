@@ -455,6 +455,8 @@ pub struct RunningTask {
     pub silent_for: Duration,
 }
 
+pub const MCP_DISPATCH_TOOL: &str = "nanocode_mcp";
+
 pub trait Tool: Send + Sync + 'static {
     fn definition(&self) -> ToolDefinition;
 

@@ -549,6 +549,18 @@ impl AntigravityHarness {
                 durable.as_ref().map(|durable| durable.store.clone()),
             )
             .map_err(|error| invalid(error.to_string()))?;
+        #[cfg(not(target_family = "wasm"))]
+        let selected = match settings.providers.is_empty() {
+            true => selected,
+            false => settings
+                .providers
+                .iter()
+                .fold(selected.into_builder(), |builder, provider| {
+                    builder.shared_provider(Arc::clone(provider))
+                })
+                .build()
+                .map_err(|error| invalid(error.to_string()))?,
+        };
         let mut additive = services.shared_tools(remote).await?;
         if let Some(subagents) = &subagents {
             additive.extend(match direct {

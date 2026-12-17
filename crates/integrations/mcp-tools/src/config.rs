@@ -55,6 +55,34 @@ pub struct McpServer {
     pub(crate) task_inline_wait: Option<Duration>,
     pub(crate) event_sink: Option<Arc<dyn McpEventSink>>,
     pub(crate) state_store: Option<Arc<dyn McpStateStore>>,
+    pub(crate) secrets: Vec<(SecretUse, String)>,
+    pub(crate) environment: StdioEnvironment,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum SecretUse {
+    Env(String),
+    Bearer,
+    Header(String),
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) enum StdioEnvironment {
+    #[default]
+    Inherited,
+    Cleared,
+}
+
+pub trait McpStderrSink: Send + Sync {
+    fn line(&self, server: &str, text: &str);
+}
+
+pub trait McpSecrets: Send + Sync {
+    fn resolve<'a>(
+        &'a self,
+        server: &'a str,
+        name: &'a str,
+    ) -> nanocode_sync::future::BoxFuture<'a, Result<String, String>>;
 }
 
 pub trait McpPaymentProvider: Send + Sync {
@@ -163,6 +191,8 @@ impl McpServer {
             task_inline_wait: None,
             event_sink: None,
             state_store: None,
+            secrets: Vec::new(),
+            environment: StdioEnvironment::Inherited,
         }
     }
 
@@ -189,6 +219,8 @@ impl McpServer {
             task_inline_wait: None,
             event_sink: None,
             state_store: None,
+            secrets: Vec::new(),
+            environment: StdioEnvironment::Inherited,
         }
     }
 
@@ -373,6 +405,136 @@ impl McpServer {
             McpTransport::Stdio { .. } => self.unsupported_option = Some("header_env"),
         }
         self
+    }
+
+    #[must_use]
+    pub fn secret_env(mut self, variable: impl Into<String>, secret: impl Into<String>) -> Self {
+        if cfg!(target_family = "wasm") {
+            self.unsupported_option = Some("secret_env");
+            return self;
+        }
+        match &self.transport {
+            McpTransport::Stdio { .. } => {
+                self.secrets
+                    .push((SecretUse::Env(variable.into()), secret.into()));
+            }
+            McpTransport::StreamableHttp { .. } => self.unsupported_option = Some("secret_env"),
+        }
+        self
+    }
+
+    #[must_use]
+    pub fn bearer_secret(mut self, secret: impl Into<String>) -> Self {
+        if cfg!(target_family = "wasm") {
+            self.unsupported_option = Some("bearer_secret");
+            return self;
+        }
+        match &self.transport {
+            McpTransport::StreamableHttp { .. } => {
+                self.secrets.push((SecretUse::Bearer, secret.into()));
+            }
+            McpTransport::Stdio { .. } => self.unsupported_option = Some("bearer_secret"),
+        }
+        self
+    }
+
+    #[must_use]
+    pub fn header_secret(mut self, name: impl Into<String>, secret: impl Into<String>) -> Self {
+        if cfg!(target_family = "wasm") {
+            self.unsupported_option = Some("header_secret");
+            return self;
+        }
+        match &self.transport {
+            McpTransport::StreamableHttp { .. } => {
+                self.secrets
+                    .push((SecretUse::Header(name.into()), secret.into()));
+            }
+            McpTransport::Stdio { .. } => self.unsupported_option = Some("header_secret"),
+        }
+        self
+    }
+
+    #[must_use]
+    pub const fn clear_env(mut self) -> Self {
+        match &self.transport {
+            McpTransport::Stdio { .. } => self.environment = StdioEnvironment::Cleared,
+            McpTransport::StreamableHttp { .. } => self.unsupported_option = Some("clear_env"),
+        }
+        self
+    }
+
+    pub(crate) async fn with_secrets(
+        &self,
+        server_name: &str,
+        resolver: Option<&Arc<dyn McpSecrets>>,
+    ) -> Result<(Self, Vec<String>), String> {
+        let mut resolved = self.clone();
+        resolved.secrets = Vec::new();
+        let mut values = Vec::with_capacity(self.secrets.len());
+        if self.secrets.is_empty() {
+            return Ok((resolved, values));
+        }
+        let resolver = resolver.ok_or_else(|| {
+            format!("MCP server `{server_name}` names secrets but the host gave no secret resolver")
+        })?;
+        for (usage, name) in &self.secrets {
+            let value = resolver.resolve(server_name, name).await.map_err(|error| {
+                format!("MCP server `{server_name}` could not resolve secret `{name}`: {error}")
+            })?;
+            if value.is_empty() {
+                return Err(format!(
+                    "MCP server `{server_name}` secret `{name}` resolved to an empty value"
+                ));
+            }
+            match (usage, &mut resolved.transport) {
+                (SecretUse::Env(variable), McpTransport::Stdio { env, .. }) => {
+                    env.insert(variable.clone(), value.clone());
+                }
+                (SecretUse::Bearer, McpTransport::StreamableHttp { bearer, .. }) => {
+                    *bearer = Some(SecretSource::Value(value.clone()));
+                }
+                (SecretUse::Header(header), McpTransport::StreamableHttp { headers, .. }) => {
+                    headers.insert(header.clone(), SecretSource::Value(value.clone()));
+                }
+                (SecretUse::Env(_), McpTransport::StreamableHttp { .. })
+                | (SecretUse::Bearer | SecretUse::Header(_), McpTransport::Stdio { .. }) => {
+                    return Err(format!(
+                        "MCP server `{server_name}` uses secret `{name}` where its transport cannot"
+                    ));
+                }
+            }
+            values.push(value);
+        }
+        Ok((resolved, values))
+    }
+
+    pub(crate) fn conflicting_secret(&self) -> Option<&'static str> {
+        let named = |wanted: &dyn Fn(&SecretUse) -> bool| {
+            self.secrets.iter().any(|(usage, _)| wanted(usage))
+        };
+        match &self.transport {
+            McpTransport::StreamableHttp { bearer, source, .. }
+                if (bearer.is_some() || source.is_some())
+                    && named(&|usage| *usage == SecretUse::Bearer) =>
+            {
+                Some("bearer_secret")
+            }
+            McpTransport::StreamableHttp { headers, .. }
+                if named(
+                    &|usage| matches!(usage, SecretUse::Header(name) if headers.contains_key(name)),
+                ) =>
+            {
+                Some("header_secret")
+            }
+            McpTransport::Stdio { env, .. }
+                if named(
+                    &|usage| matches!(usage, SecretUse::Env(name) if env.contains_key(name)),
+                ) =>
+            {
+                Some("secret_env")
+            }
+            _ => None,
+        }
     }
 
     pub(crate) fn includes_tool(&self, name: &str) -> bool {

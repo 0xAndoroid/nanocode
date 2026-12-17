@@ -281,6 +281,14 @@ mod provider {
             self.inner.direct_tools_for_exposure(exposure)
         }
 
+        fn code_mode_tools(&self) -> Vec<Arc<dyn Tool>> {
+            self.inner.code_mode_tools()
+        }
+
+        fn brain_owned(&self) -> bool {
+            self.inner.brain_owned()
+        }
+
         fn available_definitions(&self) -> Vec<ToolDefinition> {
             self.inner.available_definitions()
         }
@@ -364,6 +372,10 @@ mod provider {
 impl Tool for Holding {
     fn definition(&self) -> ToolDefinition {
         self.inner.definition()
+    }
+
+    fn brain_owned(&self) -> bool {
+        self.inner.brain_owned()
     }
 
     fn supports_parallel_tool_calls(&self) -> bool {

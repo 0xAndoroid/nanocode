@@ -22,15 +22,16 @@ pub use toolset::{CodeModeToolObservation, CodeModeToolset, shared_tool_metadata
 
 pub mod contract {
     pub use nanocode_tool_contracts::{
-        CellGate, DEFAULT_TOOL_OUTPUT_TOKENS, HistorySource, SharedHistory, Tool, ToolCallFuture,
-        ToolContext, ToolDefinition, ToolError, ToolInput, ToolInputError, ToolOutput,
-        ToolOutputBody, ToolOutputContent, ToolOutputWire, ToolProcessTraceWire, ToolResult,
+        CellGate, DEFAULT_TOOL_OUTPUT_TOKENS, HistorySource, MCP_DISPATCH_TOOL, SharedHistory,
+        Tool, ToolCallFuture, ToolContext, ToolDefinition, ToolError, ToolInput, ToolInputError,
+        ToolOutput, ToolOutputBody, ToolOutputContent, ToolOutputWire, ToolProcessTraceWire,
+        ToolResult,
     };
 }
 
 pub use contract::{
-    Tool, ToolContext, ToolDefinition, ToolInput, ToolOutput, ToolOutputBody, ToolOutputContent,
-    ToolResult,
+    MCP_DISPATCH_TOOL, Tool, ToolContext, ToolDefinition, ToolInput, ToolOutput, ToolOutputBody,
+    ToolOutputContent, ToolResult,
 };
 
 #[doc(hidden)]

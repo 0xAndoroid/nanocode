@@ -110,7 +110,12 @@ impl WorkspaceRouter for AttachmentRouter {
             }
         }
         let local_names = catalog.names();
-        let providers = catalog.providers().to_vec();
+        let providers = catalog
+            .providers()
+            .iter()
+            .filter(|provider| !provider.brain_owned())
+            .cloned()
+            .collect::<Vec<_>>();
         let policies: Policies = catalog.policies().into();
         for remote in routes.iter().flat_map(|route| route.tools.iter()) {
             let definition = remote.native_definition();
@@ -139,14 +144,15 @@ impl WorkspaceRouter for AttachmentRouter {
         catalog.wrap(|tool, definition| {
             let name = definition.name();
             let routing = classify(&policies, &known, name);
-            let routed = routing.is_some_and(|routing| pool.is_some() || !pool_only(routing))
-                || (pool.is_some() && name.starts_with("mcp__"))
-                || routes.iter().any(|route| {
-                    route
-                        .tools
-                        .iter()
-                        .any(|remote| remote.remote_name() == name)
-                });
+            let routed = !tool.brain_owned()
+                && (routing.is_some_and(|routing| pool.is_some() || !pool_only(routing))
+                    || (pool.is_some() && name.starts_with("mcp__"))
+                    || routes.iter().any(|route| {
+                        route
+                            .tools
+                            .iter()
+                            .any(|remote| remote.remote_name() == name)
+                    }));
             routed.then(|| {
                 Arc::new(RoutedTool {
                     local: Arc::clone(tool),
@@ -165,7 +171,7 @@ impl WorkspaceRouter for AttachmentRouter {
                 pool,
                 routes,
                 sessions,
-                providers: catalog.providers().to_vec(),
+                providers,
                 policies,
                 local_names,
             });
