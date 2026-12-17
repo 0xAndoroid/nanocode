@@ -21,14 +21,53 @@ pub(super) enum Chunk {
 }
 
 enum Buffer {
-    Bounded(super::CapturedOutput),
+    Bounded(super::CapturedOutput, usize),
     Spilling(super::spill::Preview, usize),
 }
 
-#[derive(Clone)]
+impl Buffer {
+    fn push(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        match self {
+            Self::Bounded(captured, limit) => captured.push(text.as_bytes(), *limit),
+            Self::Spilling(output, total) => {
+                *total = total.saturating_add(text.len());
+                output.write(text);
+            }
+        }
+    }
+
+    fn take(&mut self, finished: bool) -> Chunk {
+        match self {
+            Self::Bounded(captured, _) => Chunk::Bounded(captured.take()),
+            Self::Spilling(output, total) => {
+                let bytes = std::mem::take(total);
+                match output.take_spill() {
+                    Some(spill) => Chunk::Spill(spill, bytes),
+                    None => Chunk::Text(output.take(finished), bytes),
+                }
+            }
+        }
+    }
+}
+
+struct State {
+    buffer: Buffer,
+    streams: [CommandOutput; 2],
+}
+
+impl State {
+    fn flush_lines(&mut self) {
+        for stream in &mut self.streams {
+            self.buffer.push(stream.flush_line());
+        }
+    }
+}
+
 pub(super) struct Capture {
-    owner: Actor<Buffer>,
-    limit: usize,
+    owner: Actor<State>,
 }
 
 impl Capture {
@@ -36,40 +75,32 @@ impl Capture {
         limit: usize,
         take_limit: usize,
         spill: Option<super::spill::Preview>,
+        secrets: &nanocode_process_contracts::Redactor,
+        interactive: bool,
     ) -> std::io::Result<Self> {
         let buffer = match spill {
             Some(output) => Buffer::Spilling(output, 0),
-            None => Buffer::Bounded(super::CapturedOutput::new(take_limit)),
+            None => Buffer::Bounded(super::CapturedOutput::new(take_limit), limit),
         };
+        let streams = std::array::from_fn(|_| CommandOutput::new(secrets, interactive));
         Ok(Self {
-            owner: Actor::spawn(buffer)?,
-            limit,
+            owner: Actor::spawn(State { buffer, streams })?,
         })
     }
 
-    pub(super) fn sender(
-        &self,
-        secrets: &nanocode_process_contracts::Redactor,
-        interactive: bool,
-    ) -> Sender {
-        Sender {
-            capture: self.clone(),
-            decoder: CommandOutput::new(secrets, interactive),
-        }
+    pub(super) fn senders(&self) -> [Sender; 2] {
+        std::array::from_fn(|stream| Sender {
+            owner: self.owner.clone(),
+            stream,
+        })
     }
 
     pub(super) async fn push(&self, text: String) -> Result<(), Stopped> {
-        let limit = self.limit;
         self.owner
-            .run(move |buffer| {
+            .run(move |state| {
                 Box::pin(async move {
-                    match buffer {
-                        Buffer::Bounded(captured) => captured.push(text.as_bytes(), limit),
-                        Buffer::Spilling(output, total) => {
-                            *total = total.saturating_add(text.len());
-                            output.write(&text);
-                        }
-                    }
+                    state.flush_lines();
+                    state.buffer.push(&text);
                 })
             })
             .await
@@ -77,18 +108,10 @@ impl Capture {
 
     pub(super) async fn take(&self, finished: bool) -> Result<Chunk, Stopped> {
         self.owner
-            .run(move |buffer| {
+            .run(move |state| {
                 Box::pin(async move {
-                    match buffer {
-                        Buffer::Bounded(captured) => Chunk::Bounded(captured.take()),
-                        Buffer::Spilling(output, total) => {
-                            let bytes = std::mem::take(total);
-                            match output.take_spill() {
-                                Some(spill) => Chunk::Spill(spill, bytes),
-                                None => Chunk::Text(output.take(finished), bytes),
-                            }
-                        }
-                    }
+                    state.flush_lines();
+                    state.buffer.take(finished)
                 })
             })
             .await
@@ -96,17 +119,22 @@ impl Capture {
 }
 
 pub(super) struct Sender {
-    capture: Capture,
-    decoder: CommandOutput,
+    owner: Actor<State>,
+    stream: usize,
 }
 
 impl Sender {
-    async fn send(&mut self, bytes: &[u8]) -> Result<(), ()> {
-        let text = self.decoder.chunk(bytes, None);
-        if text.is_empty() {
-            return Ok(());
-        }
-        self.capture.push(text.to_owned()).await.map_err(|_| ())
+    async fn send(&mut self, bytes: &[u8]) -> Result<(), Stopped> {
+        let stream = self.stream;
+        let bytes = bytes.to_owned();
+        self.owner
+            .run(move |state| {
+                Box::pin(async move {
+                    let text = state.streams[stream].chunk(&bytes, None);
+                    state.buffer.push(text);
+                })
+            })
+            .await
     }
 }
 
