@@ -15,6 +15,7 @@ pub enum Mutation {
     DeadlineCountsOffline,
     SupersedeSkipsHold,
     SupersedeSkipsReset,
+    CompactDropsFlags,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);
@@ -27,6 +28,7 @@ pub fn mutated(mutation: Mutation) -> bool {
     MUTATION.load(Ordering::Relaxed) == mutation as u8
 }
 
+#[cfg(any(not(target_family = "wasm"), feature = "local-cells"))]
 pub fn nested_overlap(calls: &[crate::embedded::NestedToolCall]) -> (u64, u64) {
     crate::code_mode::nested_overlap(calls)
 }
