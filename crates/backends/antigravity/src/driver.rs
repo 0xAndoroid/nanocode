@@ -9,7 +9,7 @@ use nanocode_agent_core::{
         BackendFuture, BackendPrompt, BackendPromptRoute, BackendTurn, BackendTurnKey,
         CompactionResult, LifecycleBackend, ParkedCall, TurnBoundary,
     },
-    events::{AgentEventKind, AgentEventPublisher, AgentEvents},
+    events::{AgentEventKind, AgentEventPublisher, AgentEvents, AgentOutput, EventPayload},
     input::{Prompt, PromptInput},
 };
 use nanocode_backend_antigravity_client::{Client, Content, FunctionCall, Part};
@@ -150,7 +150,16 @@ pub struct Driver {
     pub(crate) inner: Arc<Inner>,
 }
 
-pub(crate) fn emit(events: &AgentEventPublisher, kind: AgentEventKind, mut value: Value) {
+pub(crate) fn emit(events: &AgentEventPublisher, kind: AgentEventKind, value: Value) {
+    emit_with_outputs(events, kind, value, Vec::new());
+}
+
+pub(crate) fn emit_with_outputs(
+    events: &AgentEventPublisher,
+    kind: AgentEventKind,
+    mut value: Value,
+    outputs: Vec<AgentOutput>,
+) {
     if let Some(map) = value.as_object_mut()
         && !map.contains_key("turn_id")
     {
@@ -160,7 +169,7 @@ pub(crate) fn emit(events: &AgentEventPublisher, kind: AgentEventKind, mut value
         );
     }
     if let Ok(raw) = RawValue::from_string(value.to_string()) {
-        drop(events.publish_next(kind, raw.into()));
+        drop(events.publish_next(kind, EventPayload::with_agent_outputs(raw, outputs)));
     }
 }
 

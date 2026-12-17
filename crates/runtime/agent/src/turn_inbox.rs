@@ -46,6 +46,7 @@ pub mod sim {
         RejectedTurnRetries,
         UnloggedCancelIgnored,
         ResumeReplaysActive,
+        AnswerKeepsUnread,
     }
 
     static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);
@@ -305,21 +306,119 @@ struct Request {
     cancelled: bool,
 }
 
+#[derive(Clone)]
+struct HeldRequest {
+    id: String,
+    #[cfg(feature = "full")]
+    reads: Arc<ResultReads>,
+}
+
+#[cfg(feature = "full")]
+#[derive(Clone, Default)]
+struct ResultReads {
+    calls: HashMap<(String, String), Carrier>,
+    observed: std::collections::HashSet<(AgentId, u64)>,
+}
+
+#[cfg(feature = "full")]
+#[derive(Clone)]
+enum Carrier {
+    Started { parent_call_id: Option<String> },
+    Completed(Vec<(AgentId, u64)>),
+}
+
+#[cfg(feature = "full")]
+impl HeldRequest {
+    fn record(&mut self, event: &AgentEvent) {
+        #[derive(Deserialize)]
+        struct Tool {
+            turn_id: String,
+            call_id: String,
+            parent_call_id: Option<String>,
+            status: Option<String>,
+            truncated: Option<bool>,
+        }
+        #[derive(Deserialize)]
+        struct ModelCall {
+            turn_id: String,
+            tool_results: Vec<String>,
+        }
+
+        match event.kind {
+            AgentEventKind::ToolCall | AgentEventKind::ToolResult => {
+                let Ok(tool) = event.decode_payload::<Tool>() else {
+                    return;
+                };
+                if tool.turn_id.starts_with(COMPLETION_REQUEST_PREFIX) {
+                    return;
+                }
+                let calls = &mut Arc::make_mut(&mut self.reads).calls;
+                let key = (tool.turn_id, tool.call_id);
+                if event.kind == AgentEventKind::ToolCall {
+                    calls.insert(
+                        key,
+                        Carrier::Started {
+                            parent_call_id: tool.parent_call_id,
+                        },
+                    );
+                } else if let Some(Carrier::Started { parent_call_id }) = calls.remove(&key)
+                    && parent_call_id.is_none()
+                    && tool.parent_call_id.is_none()
+                    && tool.status.as_deref() == Some("completed")
+                    && tool.truncated != Some(true)
+                    && !event.payload.agent_outputs().is_empty()
+                {
+                    let rows = event
+                        .payload
+                        .agent_outputs()
+                        .iter()
+                        .map(|row| (AgentId::new(row.agent_id), row.completion_revision))
+                        .collect();
+                    calls.insert(key, Carrier::Completed(rows));
+                }
+            }
+            AgentEventKind::ModelCallCompleted if !self.reads.calls.is_empty() => {
+                if let Ok(call) = event.decode_payload::<ModelCall>() {
+                    let reads = Arc::make_mut(&mut self.reads);
+                    for id in call.tool_results {
+                        if let Some(Carrier::Completed(rows)) =
+                            reads.calls.remove(&(call.turn_id.clone(), id))
+                        {
+                            reads.observed.extend(rows);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 #[derive(Clone, Default)]
 struct Requests {
     requests: HashMap<String, Request>,
     turns: HashMap<String, String>,
     usage: HashMap<String, nanocode_agent_core::TurnUsage>,
     cost_usd: HashMap<String, f64>,
-    holder: Option<String>,
+    holder: Option<HeldRequest>,
 }
 
 impl Requests {
     fn owner(&self, id: &str) -> String {
         match &self.holder {
-            Some(holder) if id.starts_with(COMPLETION_REQUEST_PREFIX) => holder.clone(),
+            Some(holder) if id.starts_with(COMPLETION_REQUEST_PREFIX) => holder.id.clone(),
             _ => id.to_owned(),
         }
+    }
+
+    #[cfg(feature = "full")]
+    fn read_all(&self, id: &str, pending: &[(AgentId, u64)]) -> bool {
+        self.holder.as_ref().is_some_and(|holder| {
+            holder.id == id
+                && pending
+                    .iter()
+                    .all(|key| holder.reads.observed.contains(key))
+        })
     }
 
     fn cancelled(&self, id: &str) -> bool {
@@ -1026,9 +1125,19 @@ impl<L: EventLog + ?Sized> LogSink<L> {
         }
         let annotation = self.0.host.annotate();
         let request_ids: Vec<_> = events.iter().map(|event| self.0.attribute(event)).collect();
-        self.0
-            .state
-            .update(|state| state.record_run_costs(&events, &request_ids));
+        self.0.state.update(|state| {
+            state.record_run_costs(&events, &request_ids);
+            #[cfg(feature = "full")]
+            if let Some(holder) = &mut state.holder {
+                for (session, request) in events.iter().zip(&request_ids) {
+                    if let SessionEvent::Agent { event, .. } = session
+                        && request.as_ref() == Some(&holder.id)
+                    {
+                        holder.record(event);
+                    }
+                }
+            }
+        });
         let boundary = self.0.log.tick().is_none()
             || events
                 .iter()
@@ -1158,9 +1267,13 @@ struct Hold<'a, L: ?Sized>(&'a Shared<L>);
 
 impl<'a, L: ?Sized> Hold<'a, L> {
     fn new(shared: &'a Shared<L>, id: &str) -> Self {
-        shared
-            .state
-            .update(|state| state.holder = Some(id.to_owned()));
+        shared.state.update(|state| {
+            state.holder = Some(HeldRequest {
+                id: id.to_owned(),
+                #[cfg(feature = "full")]
+                reads: Arc::default(),
+            });
+        });
         Self(shared)
     }
 }
@@ -1929,6 +2042,12 @@ impl<L: TurnLog + ?Sized> TurnInbox<L> {
                     && activity.resuming.is_empty()
                     && activity.pending_messages.is_empty()
                     && !matches!(activity.restoration, Restoration::Restoring)
+                    && (activity.pending_completions.is_empty()
+                        || self
+                            .shared
+                            .state
+                            .read(|state| state.read_all(id, &activity.pending_completions))
+                        || sim::mutated(sim::Mutation::AnswerKeepsUnread))
             };
             loop {
                 if self.shared.state.read(|state| state.cancelled(id)) {

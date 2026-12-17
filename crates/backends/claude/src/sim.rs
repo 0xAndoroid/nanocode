@@ -287,6 +287,19 @@ pub(crate) fn word_summary_missed() {
 }
 
 std::thread_local! {
+    static HOLDLESS_SUBSCRIPTIONS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[must_use]
+pub fn holdless_subscriptions() -> u64 {
+    HOLDLESS_SUBSCRIPTIONS.get()
+}
+
+pub(crate) fn subscribed_without_holds() {
+    HOLDLESS_SUBSCRIPTIONS.set(holdless_subscriptions() + 1);
+}
+
+std::thread_local! {
     static RECORDS_REPARSED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 

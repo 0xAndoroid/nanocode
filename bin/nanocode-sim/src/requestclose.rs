@@ -56,6 +56,7 @@ pub enum RequestCloseMutation {
     OwnedCancelCloses,
     CancelHoldKept,
     LatePassReplacesAnswer,
+    AnswerKeepsUnread,
     HoldSubscribesFirst,
     AnswersUnread,
     UnloggedCancelIgnored,
@@ -63,11 +64,12 @@ pub enum RequestCloseMutation {
 }
 
 impl RequestCloseMutation {
-    const ALL: [Self; 8] = [
+    const ALL: [Self; 9] = [
         Self::OwnedRequestHeld,
         Self::OwnedCancelCloses,
         Self::CancelHoldKept,
         Self::LatePassReplacesAnswer,
+        Self::AnswerKeepsUnread,
         Self::HoldSubscribesFirst,
         Self::AnswersUnread,
         Self::UnloggedCancelIgnored,
@@ -81,6 +83,7 @@ impl RequestCloseMutation {
             Self::OwnedCancelCloses => "owned_cancel_closes",
             Self::CancelHoldKept => SubagentMutation::CancelHoldKept.name(),
             Self::LatePassReplacesAnswer => "late_pass_replaces_answer",
+            Self::AnswerKeepsUnread => "answer_keeps_unread",
             Self::HoldSubscribesFirst => "hold_subscribes_first",
             Self::AnswersUnread => nanocode_gates::sim::Mutation::AnswersUnread.name(),
             Self::UnloggedCancelIgnored => "unlogged_cancel_ignored",
@@ -99,6 +102,7 @@ impl RequestCloseMutation {
             Self::OwnedRequestHeld => inbox_sim::Mutation::OwnedRequestHeld,
             Self::OwnedCancelCloses => inbox_sim::Mutation::OwnedCancelCloses,
             Self::LatePassReplacesAnswer => inbox_sim::Mutation::LatePassReplacesAnswer,
+            Self::AnswerKeepsUnread => inbox_sim::Mutation::AnswerKeepsUnread,
             Self::UnloggedCancelIgnored => inbox_sim::Mutation::UnloggedCancelIgnored,
             Self::ResumeReplaysActive => inbox_sim::Mutation::ResumeReplaysActive,
             Self::None | Self::CancelHoldKept | Self::HoldSubscribesFirst | Self::AnswersUnread => {
@@ -1062,6 +1066,7 @@ struct Outcome {
 }
 
 fn simulate(seed: u64) -> Outcome {
+    let before = nanocode::claude::sim::holdless_subscriptions();
     let mut stats = RequestCloseStats {
         seeds: 1,
         ..RequestCloseStats::default()
@@ -1087,6 +1092,12 @@ fn simulate(seed: u64) -> Outcome {
         check(case, false);
     }
     check(Case::WaitRead, true);
+    let extra = nanocode::claude::sim::holdless_subscriptions() - before;
+    if extra != 0 {
+        wrong.push(format!(
+            "turns without holds subscribed to preemption {extra} times"
+        ));
+    }
     Outcome {
         digest,
         stats,
