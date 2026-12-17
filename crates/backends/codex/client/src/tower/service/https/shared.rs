@@ -133,6 +133,7 @@ async fn run_once(
         .map_err(|error| (ResponsesServiceError::from(error), None))?;
     let send_started_at = Instant::now();
     let turn_state = connection.turn_state.clone();
+    let starts = stream::Starts::default();
     let (hedge, opened) = match (request.kind, service.config.hedging.as_deref()) {
         (ResponsesAttemptKind::Generation, Some(hedging)) => {
             let mut hedge_credentials = Credentials::new();
@@ -146,7 +147,7 @@ async fn run_once(
                         &encoded,
                         &mut connection.credentials,
                         turn_state.as_deref(),
-                        true,
+                        Some(&starts),
                     )),
                     || {
                         Some(Box::pin(async {
@@ -157,7 +158,7 @@ async fn run_once(
                                 &encoded,
                                 &mut hedge_credentials,
                                 None,
-                                true,
+                                Some(&starts),
                             )
                             .await
                         }))
@@ -178,7 +179,7 @@ async fn run_once(
                 &encoded,
                 &mut connection.credentials,
                 turn_state.as_deref(),
-                false,
+                None,
             ))
             .await
             .map_err(|error| (error, None))?,
@@ -210,6 +211,7 @@ async fn run_once(
                 &request.observer,
                 &connection.credentials,
                 call_index,
+                &starts,
                 started_at,
                 request.model_call_started_at,
             )
@@ -289,17 +291,21 @@ async fn open(
     encoded: &OutgoingRequest,
     credentials: &mut Credentials,
     turn_state: Option<&str>,
-    primed: bool,
+    prime: Option<&stream::Starts>,
 ) -> Result<Opened, ResponsesServiceError> {
     let (mut response, metadata, auth) =
         send_with_auth_recovery(service, request, encoded, credentials, turn_state)
             .await
             .map_err(|error| ResponsesServiceError::responses(error, FailurePhase::Send, 0))?;
     let response_headers_ns = request.model_call_started_at.map(elapsed_ns);
-    let buffered = if primed {
-        stream::first_output(&mut response)
-            .await
-            .map_err(|error| ResponsesServiceError::responses(error, FailurePhase::Receive, 0))?
+    let buffered = if let Some(starts) = prime {
+        stream::first_output(
+            &mut response,
+            &request.observer.events,
+            required_call_index(request)?,
+            starts,
+        )
+        .await?
     } else {
         VecDeque::new()
     };

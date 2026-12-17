@@ -76,7 +76,9 @@
 
 `model.response.started` marks the first provider stream event of a generation attempt, not request dispatch, response headers or a replay. `reasoning.started` marks the first reasoning block or reasoning delta, including empty and redacted blocks. Both carry `model_call_index` but no content.
 
-Retries can repeat these markers for the same call. Neither implies visible output. A provider that reports only a final reasoning token count supplies no reasoning start.
+Retries can repeat these markers for the same call. On a hedged Codex attempt the first observation of each kind wins across both streams, even if the other stream supplies the output. Reading the buffered events again does not repeat the markers.
+
+Neither marker implies visible output. A final reasoning token count alone supplies no reasoning start. The Claude adapter for OpenAI Responses can report reasoning only when it opens a synthetic thinking block, which may be at the end of reasoning.
 
 ### Text boundaries
 
