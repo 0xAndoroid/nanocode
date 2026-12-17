@@ -134,6 +134,23 @@ class ToolCallError(RuntimeError):
         self.output = output
         self.structured_result = structured_result
 
+class _ImageURL(str):
+    def __repr__(self):
+        size = (len(self) - self.index(",") - 1) * 3 // 4 - self.count("=", -2)
+        return f"[{self[5:self.index(';')]}, {size} bytes; str(value) gives the image URL]"
+
+def _wrap_image_urls(reply):
+    import re as _re
+    image = _re.compile(r"data:image/[^;,\s]+(?:;[^,]*)?;base64,[a-z0-9+/]+={0,2}", _re.I)
+    pending = [reply]
+    while pending:
+        obj = pending.pop()
+        for key, value in (obj.items() if isinstance(obj, dict) else enumerate(obj)):
+            if isinstance(value, (dict, list)):
+                pending.append(value)
+            elif isinstance(value, str) and image.fullmatch(value):
+                obj[key] = _ImageURL(value)
+
 class _NanocodeTools:
     def _rpc(self, payload):
         import json as _json, os as _os, socket as _socket
@@ -164,7 +181,10 @@ class _NanocodeTools:
                 chunks.append(chunk)
         if not chunks:
             raise RuntimeError("nanocode tool bridge closed without a response")
-        reply = _json.loads(b"".join(chunks).decode("utf-8"))
+        data = b"".join(chunks)
+        reply = _json.loads(data)
+        if b"data:image/" in data.lower():
+            _wrap_image_urls(reply)
         if not reply.get("ok"):
             raise ToolCallError(payload.get("tool", ""), reply.get("error", "tool bridge error"))
         return reply
@@ -664,7 +684,7 @@ where
         };
 
         output.project_event_fields(&mut structured);
-        let nested_call = NestedToolCall {
+        let mut nested_call = NestedToolCall {
             call_id,
             name: canonical_name,
             input: arguments,
@@ -680,6 +700,8 @@ where
             duration_ns,
             settled_after_script: false,
         };
+
+        crate::image::omit_image_data(&mut nested_call.output);
 
         InFlightOutcome {
             stream,
