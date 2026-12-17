@@ -219,6 +219,22 @@ fn sse_text(
     input_tokens: u64,
     output_tokens: u64,
 ) -> String {
+    sse_text_usage(
+        msg_id,
+        model,
+        text,
+        json!({ "input_tokens": input_tokens, "output_tokens": 0 }),
+        output_tokens,
+    )
+}
+
+fn sse_text_usage(
+    msg_id: &str,
+    model: &str,
+    text: &str,
+    usage: Value,
+    output_tokens: u64,
+) -> String {
     let start = json!({
         "type": "message_start",
         "message": {
@@ -229,10 +245,7 @@ fn sse_text(
             "content": [],
             "stop_reason": null,
             "stop_sequence": null,
-            "usage": {
-                "input_tokens": input_tokens,
-                "output_tokens": 0
-            }
+            "usage": usage
         }
     });
     let block_start = json!({
@@ -2137,6 +2150,101 @@ fn check_compaction_effort_updates(
     Ok(())
 }
 
+// claude_compaction_usage_raw (CompactionUsageRaw)
+fn check_compaction_usage(
+    seed: u64,
+    stats: &mut PromptCacheStats,
+    digest: &mut u64,
+) -> Result<(), String> {
+    let clock = Clock::new();
+    let (wires, events) = run_sync(seed, "claude_compaction_usage", &clock, {
+        let clock = Arc::clone(&clock);
+        async move {
+            let turn_idx = Arc::new(AtomicU64::new(0));
+            let transport = MockTransport::dynamic(&clock, move |idx, req| {
+                let parsed: Value = serde_json::from_str(&req.body).unwrap_or(Value::Null);
+                if parsed.get("compaction").is_some() {
+                    return ScriptedReply::Sse {
+                        status: 400,
+                        body: json!({
+                            "type": "error",
+                            "error": {
+                                "type": "invalid_request_error",
+                                "message": "compaction parameter is not supported"
+                            }
+                        })
+                        .to_string(),
+                    };
+                }
+                match turn_idx.fetch_add(1, Ordering::AcqRel) {
+                    0 => ScriptedReply::Sse {
+                        status: 200,
+                        body: sse_text("msg_cu_1", MODEL_OPUS, "t1_ok", 2_000, 32),
+                    },
+                    1 => ScriptedReply::Sse {
+                        status: 200,
+                        body: sse_text("msg_cu_2", MODEL_OPUS, "t2_ok", 18_500, 32),
+                    },
+                    2 => ScriptedReply::Sse {
+                        status: 200,
+                        body: sse_text_usage(
+                            "msg_cu_compact",
+                            MODEL_OPUS,
+                            "<summary>compacted history</summary>",
+                            json!({
+                                "input_tokens": 1_200,
+                                "cache_read_input_tokens": 16_000,
+                                "cache_creation_input_tokens": 1_400,
+                                "output_tokens": 0
+                            }),
+                            40,
+                        ),
+                    },
+                    _ => ScriptedReply::Sse {
+                        status: 200,
+                        body: sse_text(&format!("msg_cu_{idx}"), MODEL_OPUS, "t3_ok", 600, 20),
+                    },
+                }
+            });
+            let (agent, _events) = Claude::builder(
+                sim_client(Arc::clone(&transport), "http://claude.sim")?,
+                MODEL_OPUS,
+            )
+            .context_window_tokens(20_000)
+            .auto_compact_window_tokens(10_000)
+            .build()
+            .map_err(|err| format!("build compaction usage agent: {err}"))?;
+            run_prompt(&agent, PromptRequest::new(format!("cu1-{seed}"))).await?;
+            run_prompt(&agent, PromptRequest::new(format!("cu2-{seed}"))).await?;
+            let mut turn = agent
+                .prompt(PromptRequest::new(format!("cu3-{seed}")))
+                .await
+                .map_err(|err| format!("prompt submit failed: {err}"))?;
+            let mut events = Vec::new();
+            while let Some(event) = nanocode_sync::StreamExt::next(&mut turn).await {
+                events.push(event);
+            }
+            turn.await
+                .map_err(|err| format!("compaction usage turn failed: {err}"))?;
+            Ok((transport.captured(), events))
+        }
+    })?;
+    super::check_compaction_usage(
+        "claude_compaction_usage_raw",
+        &events,
+        &super::CompactionTokens {
+            input: 18_600,
+            cached: 16_000,
+            cache_write: 1_400,
+            output: 40,
+        },
+    )?;
+    record_wires(digest, &wires);
+    stats.claude_checks += 1;
+    stats.compactions += 1;
+    Ok(())
+}
+
 // 14. claude_compaction_rewrites_cached_media (CompactionRewritesCachedMedia)
 fn check_compaction_cached_media(
     seed: u64,
@@ -2554,6 +2662,7 @@ pub fn run(
     check_openai_fork_cache_key(seed, stats, digest)?;
     check_compaction_effort_updates(seed, stats, digest)?;
     check_compaction_cached_media(seed, stats, digest)?;
+    check_compaction_usage(seed, stats, digest)?;
     check_tool_schema_canonicalization(seed, stats, digest)?;
     check_blob_image_eviction(seed, stats, digest)?;
     check_subscription_default_one_hour_cache(seed, stats, digest)?;

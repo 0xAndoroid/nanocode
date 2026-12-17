@@ -1,9 +1,11 @@
+mod events;
 mod options;
 #[cfg(test)]
 mod tests;
 
 use std::{fmt, sync::Arc};
 
+pub use events::{LogPage, LoggedEvent};
 pub use nanocode;
 use nanocode::{Agent, ForkRequest, ModelSelection, ModelTransport, PromptRequest, Turn};
 pub use nanocode_home::{PythonLease, PythonWorker, SessionSettings};

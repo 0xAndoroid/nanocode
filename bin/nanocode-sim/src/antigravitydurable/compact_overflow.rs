@@ -2,6 +2,7 @@ use super::*;
 use nanocode_agent_core::events::AgentEventKind;
 use nanocode_http::layer::{self, Response};
 use nanocode_http::types::StatusCode;
+use nanocode_types_core::events::{AgentEvent, AgentEventData, ContextEvent, ModelEvent};
 
 const OVERFLOW_TURN: &str = "antigravity-compact-overflow";
 const DIRECT_COMPACT_TURN: &str = "antigravity-direct-compact-overflow";
@@ -124,7 +125,17 @@ impl layer::Sender for OverflowSender {
                 if !has_early_arg {
                     wire.saw_dropped_compact.store(true, Ordering::Release);
                 }
-                return Ok(model_response(vec![json!({"text": SUMMARY})], true));
+                return Ok(model_response_usage(
+                    vec![json!({"text": SUMMARY})],
+                    true,
+                    json!({
+                        "promptTokenCount": 900,
+                        "cachedContentTokenCount": 600,
+                        "candidatesTokenCount": 30,
+                        "thoughtsTokenCount": 10,
+                        "totalTokenCount": 940,
+                    }),
+                ));
             }
             let step = wire.tool_calls.fetch_add(1, Ordering::AcqRel);
             if step < ROUNDS {
@@ -172,12 +183,12 @@ async fn run_reply_overflow(
         .result()
         .await
         .map_err(|error| format!("antigravity_overflow_compaction_skipped: {error}"))?;
-    let mut compacted = false;
-    let mut before_tool = Vec::new();
+    let mut seen = Vec::new();
     while let Some(event) = events.try_recv() {
-        if event.kind == AgentEventKind::ModelCompactionCompleted {
-            compacted = true;
-        }
+        seen.push(event);
+    }
+    let mut before_tool = Vec::new();
+    for event in &seen {
         if before_tool.last() != Some(&AgentEventKind::ToolCall)
             && matches!(
                 event.kind,
@@ -200,6 +211,20 @@ async fn run_reply_overflow(
     {
         return Err(format!("unexpected Gemini text boundary: {before_tool:?}"));
     }
+    let compacted = seen
+        .iter()
+        .any(|event| event.kind == AgentEventKind::ModelCompactionCompleted);
+    check_compaction_counted(&seen, done.usage())?;
+    crate::prompt_cache::check_compaction_usage(
+        "antigravity_compaction_usage_raw",
+        &seen,
+        &crate::prompt_cache::CompactionTokens {
+            input: 900,
+            cached: 600,
+            cache_write: 0,
+            output: 40,
+        },
+    )?;
     agent
         .shutdown()
         .await
@@ -212,6 +237,53 @@ async fn run_reply_overflow(
     }
     if !wire.saw_cleared_compact.load(Ordering::Acquire) {
         return Err("compaction overflow did not clear tool results before retrying".to_owned());
+    }
+    Ok(())
+}
+
+fn check_compaction_counted(
+    events: &[AgentEvent],
+    usage: Option<&nanocode::TurnUsage>,
+) -> Result<(), String> {
+    let mut compacting = false;
+    let (mut input, mut output) = (0, 0);
+    for event in events {
+        match event.kind {
+            AgentEventKind::ModelCompactionStarted => compacting = true,
+            AgentEventKind::ModelCompactionCompleted | AgentEventKind::ModelCompactionFailed => {
+                compacting = false;
+            }
+            AgentEventKind::ModelCallStarted
+            | AgentEventKind::ModelCallCompleted
+            | AgentEventKind::ModelCallFailed
+                if compacting =>
+            {
+                return Err(format!(
+                    "antigravity_compaction_call_published: the compaction's request was also reported as {:?}",
+                    event.kind
+                ));
+            }
+            _ => {}
+        }
+        let called = match event.data() {
+            Ok(AgentEventData::Model(ModelEvent::CallCompleted(call))) => call.usage,
+            Ok(AgentEventData::Context(ContextEvent::CompactionCompleted(compaction))) => {
+                compaction.usage
+            }
+            _ => None,
+        };
+        if let Some(called) = called {
+            input += called.input_tokens;
+            output += called.output_tokens;
+        }
+    }
+    let usage = usage.ok_or("the overflow turn reported no usage")?;
+    let reported = (usage.input_tokens(), usage.output_tokens());
+    if reported != (input, output) {
+        return Err(format!(
+            "antigravity_compaction_usage_uncounted: the turn reported (input, output) = {reported:?}, its model calls and compaction used {:?}",
+            (input, output)
+        ));
     }
     Ok(())
 }
@@ -247,12 +319,24 @@ async fn run_direct_compact_overflow(
         .result()
         .await
         .map_err(|error| format!("antigravity_compaction_overflow_not_recovered: {error}"))?;
-    let mut compacted = false;
+    let mut seen = Vec::new();
     while let Some(event) = events.try_recv() {
-        if event.kind == AgentEventKind::ModelCompactionCompleted {
-            compacted = true;
-        }
+        seen.push(event);
     }
+    let compacted = seen
+        .iter()
+        .any(|event| event.kind == AgentEventKind::ModelCompactionCompleted);
+    check_compaction_counted(&seen, done.usage())?;
+    crate::prompt_cache::check_compaction_usage(
+        "antigravity_compaction_usage_raw",
+        &seen,
+        &crate::prompt_cache::CompactionTokens {
+            input: 900,
+            cached: 600,
+            cache_write: 0,
+            output: 40,
+        },
+    )?;
     agent
         .shutdown()
         .await

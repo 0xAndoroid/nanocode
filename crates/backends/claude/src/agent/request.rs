@@ -33,11 +33,6 @@ fn emit_model_call_completed(
             dispatch_ns: dispatch,
         },
     );
-    let input_tokens = response
-        .usage
-        .input_tokens
-        .saturating_add(response.usage.cache_read_input_tokens)
-        .saturating_add(response.usage.cache_creation_input_tokens);
     state.emit(
         events,
         AgentEventKind::ModelCallCompleted,
@@ -57,20 +52,7 @@ fn emit_model_call_completed(
                 .iter()
                 .filter(|block| matches!(block, ContentBlock::ToolUse { .. }))
                 .count(),
-            usage: event::ModelCallUsage {
-                input_tokens,
-                input_tokens_details: event::InputTokensDetails {
-                    cached_tokens: response.usage.cache_read_input_tokens,
-                    cache_write_tokens: response.usage.cache_creation_input_tokens,
-                },
-                output_tokens: response.usage.output_tokens,
-                output_tokens_details: (response.usage.reasoning_output_tokens > 0).then_some(
-                    event::OutputTokensDetails {
-                        reasoning_tokens: response.usage.reasoning_output_tokens,
-                    },
-                ),
-                total_tokens: input_tokens.saturating_add(response.usage.output_tokens),
-            },
+            usage: event::ModelCallUsage::from(&response.usage),
             speed: match speed {
                 Some(crate::Speed::Fast) => "fast",
                 Some(crate::Speed::Standard) | None => "standard",

@@ -1522,9 +1522,17 @@ impl Inner {
         };
         let mut payload = json!({
             "after_model_call_index": after_model_call_index,
+            "attempt": 1,
+            "connection_generation": 0,
             "status": if matches!(applied, Ok(true)) { "completed" } else { "failed" },
             "duration_ns": u64::try_from(nanocode_platform::elapsed(started).as_nanos()).unwrap_or(u64::MAX),
-            "usage": usage,
+            "time_to_first_event_ns": 0,
+            "time_to_first_output_ns": null,
+            "usage": if crate::sim::mutated(crate::sim::Mutation::CompactionUsageRaw) {
+                json!(usage)
+            } else {
+                usage.event_usage()
+            },
         });
         if let Some(summary) = summary {
             payload["summary"] = Value::String(summary);

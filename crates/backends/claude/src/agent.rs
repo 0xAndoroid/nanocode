@@ -6544,7 +6544,11 @@ impl State {
             "duration_ns": u64::try_from(nanocode_platform::elapsed(started).as_nanos()).unwrap_or(u64::MAX),
             "time_to_first_event_ns": 0,
             "time_to_first_output_ns": null,
-            "usage": usage,
+            "usage": if crate::sim::mutated(crate::sim::Mutation::CompactionUsageRaw) {
+                json!(usage)
+            } else {
+                json!(event::ModelCallUsage::from(usage))
+            },
             "summary": summary,
         })
     }
