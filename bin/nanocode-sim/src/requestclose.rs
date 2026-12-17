@@ -58,6 +58,7 @@ pub enum RequestCloseMutation {
     LatePassReplacesAnswer,
     AnswerKeepsUnread,
     HoldSubscribesFirst,
+    CompletionPreemptsCell,
     AnswersUnread,
     UnloggedCancelIgnored,
     ResumeReplaysActive,
@@ -65,13 +66,14 @@ pub enum RequestCloseMutation {
 }
 
 impl RequestCloseMutation {
-    const ALL: [Self; 10] = [
+    const ALL: [Self; 11] = [
         Self::OwnedRequestHeld,
         Self::OwnedCancelCloses,
         Self::CancelHoldKept,
         Self::LatePassReplacesAnswer,
         Self::AnswerKeepsUnread,
         Self::HoldSubscribesFirst,
+        Self::CompletionPreemptsCell,
         Self::AnswersUnread,
         Self::UnloggedCancelIgnored,
         Self::ResumeReplaysActive,
@@ -87,6 +89,7 @@ impl RequestCloseMutation {
             Self::LatePassReplacesAnswer => "late_pass_replaces_answer",
             Self::AnswerKeepsUnread => "answer_keeps_unread",
             Self::HoldSubscribesFirst => "hold_subscribes_first",
+            Self::CompletionPreemptsCell => "completion_preempts_cell",
             Self::AnswersUnread => nanocode_gates::sim::Mutation::AnswersUnread.name(),
             Self::UnloggedCancelIgnored => "unlogged_cancel_ignored",
             Self::ResumeReplaysActive => "resume_replays_active",
@@ -111,6 +114,7 @@ impl RequestCloseMutation {
             Self::None
             | Self::CancelHoldKept
             | Self::HoldSubscribesFirst
+            | Self::CompletionPreemptsCell
             | Self::AnswersUnread
             | Self::CancelMarkUnread => inbox_sim::Mutation::None,
         });
@@ -119,10 +123,10 @@ impl RequestCloseMutation {
         } else {
             nanocode_agent::backend::sim::Mutation::None
         });
-        nanocode::claude::sim::mutate(if self == Self::HoldSubscribesFirst {
-            nanocode::claude::sim::Mutation::HoldSubscribesFirst
-        } else {
-            nanocode::claude::sim::Mutation::None
+        nanocode::claude::sim::mutate(match self {
+            Self::HoldSubscribesFirst => nanocode::claude::sim::Mutation::HoldSubscribesFirst,
+            Self::CompletionPreemptsCell => nanocode::claude::sim::Mutation::SteerPreemptsCell,
+            _ => nanocode::claude::sim::Mutation::None,
         });
         nanocode_gates::sim::mutate(if self == Self::AnswersUnread {
             nanocode_gates::sim::Mutation::AnswersUnread
@@ -207,6 +211,7 @@ struct Wire {
     held: AtomicBool,
     late: AtomicBool,
     waits: AtomicBool,
+    cell_failure: Atom<Option<String>>,
     answered: AtomicBool,
     hold_completion: AtomicBool,
     completion_held: AtomicBool,
@@ -271,6 +276,15 @@ impl Wire {
             return python(&format!(
                 "result = tools.submit_result(output=\"{result}\")\nprint(json.dumps(result))"
             ));
+        }
+        if self.waits.load(Ordering::Acquire)
+            && let Some(failure) = messages
+                .iter()
+                .filter_map(|message| message.get("content")?.as_array())
+                .flatten()
+                .find(|block| block["type"] == "tool_result" && block["is_error"] == true)
+        {
+            self.cell_failure.set(Some(content(failure)));
         }
         self.root_calls.update(|calls| calls.push(last.clone()));
         if self.answered.load(Ordering::Acquire) {
@@ -1150,6 +1164,10 @@ fn simulate_case(seed: u64, case: Case, drop_receipts: bool) -> (Run, u64) {
             }
         }
         Case::WaitRead => {
+            if let Some(failure) = wire.cell_failure.get().as_ref() {
+                run.wrong
+                    .push(format!("the root Python cell failed: {failure}"));
+            }
             if state != Some(TurnState::Completed)
                 || !message.contains(RESULT_A)
                 || !message.contains(RESULT_B)

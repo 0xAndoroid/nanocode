@@ -182,7 +182,6 @@ mod native {
             self.active_count.fetch_add(1, Ordering::AcqRel);
             let _active_guard = ActiveLeaseGuard(&self.active_count);
             let mut cancel_rx = self.cancel.subscribe();
-            let _ = *cancel_rx.borrow_and_update();
             if self.preempted.load(Ordering::Acquire) {
                 return interrupted(
                     nanocode_platform::elapsed(started).as_secs_f64(),
@@ -590,9 +589,7 @@ mod native {
         nested_calls: Vec<crate::embedded::NestedToolCall>,
     ) -> CodeModeExecution {
         let text = match ran {
-            None => format!(
-                "Script interrupted\nWall time {wall_time:.1} seconds\nThe user interrupted this command before it started, so it did not run."
-            ),
+            None => return CodeModeExecution::interrupted_before_start(wall_time),
             Some((captured, stop)) => {
                 let stopped = match stop {
                     None => String::new(),

@@ -1,16 +1,16 @@
 use std::{
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicU64, Ordering},
     },
     time::Duration,
 };
 
 use nanocode::{
-    Agent, Nanocode, PromptRequest, Thinking, Tools,
+    Agent, Nanocode, PromptRequest, SteerPriority, Thinking, Tools,
     backend::{BuilderBackend as _, Prompt},
 };
-use nanocode_sync::Atom;
+use nanocode_sync::{Atom, Signal};
 use serde_json::{Value, json};
 
 use crate::{
@@ -31,11 +31,11 @@ const STEER_MARK: &str = "PREEMPTMARK";
 const HELD: &str = "HELDMARK";
 const CALL_ID: &str = "call_preempt1";
 const YIELD_AFTER: Duration = Duration::from_secs(10);
-const POLL: Duration = Duration::from_millis(5);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Arrival {
     Sampling,
+    DueBeforeCell,
     Tools,
 }
 
@@ -44,9 +44,9 @@ struct Wire {
     hold: Duration,
     clock: Arc<Clock>,
     calls: AtomicU64,
-    sampling: AtomicBool,
-    steered: AtomicBool,
-    entered: Atom<Option<u64>>,
+    sampling: Signal,
+    steered: Signal,
+    entered: Signal,
     bodies: Atom<Vec<(u64, String)>>,
 }
 
@@ -60,8 +60,7 @@ impl nanocode::FunctionHandler for Hold {
         _context: nanocode::tools::ToolContext<'a>,
     ) -> nanocode::HostFuture<'a, Result<Value, String>> {
         Box::pin(async move {
-            let now = self.0.clock.now_ns();
-            self.0.entered.update(|entered| *entered = Some(now));
+            self.0.entered.fire();
             nanocode_platform::sleep(self.0.hold).await;
             Ok(Value::String(HELD.to_owned()))
         })
@@ -85,11 +84,9 @@ impl nanocode::http::Layer for CodexWire {
             self.0
                 .bodies
                 .update(|bodies| bodies.push((now, body.clone())));
-            if number == 1 && self.0.arrival == Arrival::Sampling {
-                self.0.sampling.store(true, Ordering::Release);
-                while !self.0.steered.load(Ordering::Acquire) {
-                    nanocode_platform::sleep(POLL).await;
-                }
+            if number == 1 && self.0.arrival != Arrival::Tools {
+                self.0.sampling.fire();
+                self.0.steered.wait().await;
             }
             let id = format!("resp_preempt{number}");
             let item = if number == 1 {
@@ -202,22 +199,22 @@ async fn turn(wire: &Arc<Wire>, kv: Option<SimSql>, delay: Duration) -> Result<(
         .await
         .map_err(|error| format!("turn: {error}"))?;
     match wire.arrival {
-        Arrival::Sampling => {
-            while !wire.sampling.load(Ordering::Acquire) {
-                nanocode_platform::sleep(POLL).await;
-            }
-        }
+        Arrival::Sampling | Arrival::DueBeforeCell => wire.sampling.wait().await,
         Arrival::Tools => {
-            while wire.entered.get().is_none() {
-                nanocode_platform::sleep(POLL).await;
-            }
+            wire.entered.wait().await;
             nanocode_platform::sleep(delay).await;
         }
     }
-    turn.steer_with_id(STEER_ID.to_owned(), Prompt::new(STEER_TEXT))
-        .await
-        .map_err(|error| format!("steer: {error}"))?;
-    wire.steered.store(true, Ordering::Release);
+    let prompt = Prompt::new(STEER_TEXT);
+    let id = STEER_ID.to_owned();
+    if wire.arrival == Arrival::DueBeforeCell {
+        turn.steer_with_priority(id, prompt, SteerPriority::NextWithin(Duration::ZERO))
+            .await
+    } else {
+        turn.steer_with_id(id, prompt).await
+    }
+    .map_err(|error| format!("steer: {error}"))?;
+    wire.steered.fire();
     turn.result()
         .await
         .map_err(|error| format!("turn result: {error}"))?;
@@ -246,6 +243,14 @@ fn judged(wire: &Wire) -> Vec<String> {
     }
     let held = body.contains(HELD);
     match wire.arrival {
+        Arrival::DueBeforeCell => {
+            if wire.entered.is_fired() || held {
+                wrong.push("a cell ran after its steer was already due".to_owned());
+            }
+            if !body.contains("interrupted this command before it started") {
+                wrong.push("missing pre-dispatch interruption result".to_owned());
+            }
+        }
         Arrival::Sampling if !held => wrong.push(
             "a steer accepted while the model sampled cut the next cell short before it finished or yielded"
                 .to_owned(),
@@ -269,7 +274,7 @@ fn case(seed: u64, clock: &Arc<Clock>, arrival: Arrival, durable: bool) -> Resul
     let mut rng = Rng::derive(seed, &format!("steer_preempt {arrival:?} {durable}"));
     let yield_ms = u64::try_from(YIELD_AFTER.as_millis()).unwrap_or(u64::MAX);
     let hold = match arrival {
-        Arrival::Sampling => Duration::from_millis(rng.range(1, yield_ms)),
+        Arrival::Sampling | Arrival::DueBeforeCell => Duration::from_millis(rng.range(1, yield_ms)),
         Arrival::Tools => Duration::from_millis(rng.range(yield_ms * 2, yield_ms * 4)),
     };
     let delay = Duration::from_millis(rng.below(yield_ms / 2));
@@ -278,9 +283,9 @@ fn case(seed: u64, clock: &Arc<Clock>, arrival: Arrival, durable: bool) -> Resul
         hold,
         clock: Arc::clone(clock),
         calls: AtomicU64::new(0),
-        sampling: AtomicBool::new(false),
-        steered: AtomicBool::new(false),
-        entered: Atom::new(None),
+        sampling: Signal::new(),
+        steered: Signal::new(),
+        entered: Signal::new(),
         bodies: Atom::new(Vec::new()),
     });
     let kv = durable.then(|| SimSql::open(seed, clock));
@@ -305,6 +310,7 @@ fn case(seed: u64, clock: &Arc<Clock>, arrival: Arrival, durable: bool) -> Resul
 pub fn check(seed: u64, clock: &Arc<Clock>) -> Result<u64, String> {
     let mut calls = 0;
     for (arrival, durable) in [
+        (Arrival::DueBeforeCell, true),
         (Arrival::Sampling, true),
         (Arrival::Sampling, false),
         (Arrival::Tools, true),

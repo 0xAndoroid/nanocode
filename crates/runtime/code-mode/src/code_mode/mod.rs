@@ -244,6 +244,15 @@ const fn failed(error: String) -> CodeModeExecution {
     }
 }
 
+impl CodeModeExecution {
+    #[must_use]
+    pub fn interrupted_before_start(wall_time: f64) -> Self {
+        failed(format!(
+            "Script interrupted\nWall time {wall_time:.1} seconds\nThe user interrupted this command before it started, so it did not run."
+        ))
+    }
+}
+
 impl CodeModeControl {
     #[must_use]
     pub fn quiet(&self) -> bool {

@@ -388,6 +388,9 @@ default_table='
 1 canary_request_close_answer_keeps_unread canary:100 --scenario request_close --mutation answer_keeps_unread
 1 request_close_pinned_wait_read_bravo pass --scenario request_close --seed 3
 1 request_close_pinned_wait_read_alpha pass --scenario request_close --seed 8
+1 request_close_pinned_completion_11 pass --scenario request_close --seed 11
+1 request_close_pinned_completion_15 pass --scenario request_close --seed 15
+1 canary_request_close_completion_preempts_cell canary:16 --scenario request_close --mutation completion_preempts_cell
 1 canary_request_close_hold_subscribes_first canary:100 --scenario request_close --mutation hold_subscribes_first
 1 canary_request_close_answers_unread canary:8 --scenario request_close --mutation gates_answers_unread
 1 canary_request_close_unlogged_cancel_ignored canary:8 --scenario request_close --mutation unlogged_cancel_ignored

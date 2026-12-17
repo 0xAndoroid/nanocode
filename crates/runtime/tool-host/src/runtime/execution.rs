@@ -1,3 +1,5 @@
+use std::sync::atomic::AtomicBool;
+
 use super::registry::Catalog;
 use super::*;
 use crate::embedded::{CodeModeHost, CodeModeHostError};
@@ -8,6 +10,7 @@ use crate::effects::{Deferred, ended};
 
 pub struct ToolRuntime {
     inner: Runtime,
+    cell_preempted: Arc<AtomicBool>,
     python_policy: Result<(), &'static str>,
     recovery: Option<Arc<dyn crate::ToolRecovery>>,
     effect_gate: Option<Arc<dyn crate::effects::EffectGate>>,
@@ -23,6 +26,7 @@ enum Runtime {
 #[derive(Clone)]
 pub struct ToolRuntimeControl {
     inner: RuntimeControl,
+    cell_preempted: Arc<AtomicBool>,
 }
 
 #[derive(Clone)]
@@ -59,6 +63,7 @@ impl ToolRuntime {
     pub fn new(workspace: impl Into<PathBuf>, builtin_tools: Vec<Arc<dyn Tool>>) -> Self {
         Self {
             inner: Runtime::Native(NativeToolRuntime::new(workspace, builtin_tools)),
+            cell_preempted: Arc::default(),
             python_policy: Ok(()),
             recovery: None,
             effect_gate: None,
@@ -108,12 +113,21 @@ impl ToolRuntime {
         };
         Self {
             inner,
+            cell_preempted: Arc::default(),
             python_policy: tools.python_policy(),
             recovery: tools.recovery(),
             effect_gate: tools.effect_gate(),
             tool_settings: tools.tool_settings(),
             web_search: tools.web_search_enabled(),
         }
+    }
+
+    async fn admit_cell(&self) -> Result<Option<CodeModeExecution>, CodeModeHostError> {
+        self.barrier().await?;
+        Ok(self
+            .cell_preempted
+            .load(Ordering::Acquire)
+            .then(|| CodeModeExecution::interrupted_before_start(0.0)))
     }
 
     fn deferred(&self, context: ToolContext<'_>, source: &str) -> Option<Arc<Deferred>> {
@@ -157,6 +171,7 @@ impl ToolRuntime {
     #[must_use]
     pub fn control(&self) -> ToolRuntimeControl {
         ToolRuntimeControl {
+            cell_preempted: Arc::clone(&self.cell_preempted),
             inner: match &self.inner {
                 Runtime::Native(runtime) => RuntimeControl::Native(runtime.control()),
                 Runtime::Host(runtime) => RuntimeControl::Host(runtime.control()),
@@ -295,7 +310,9 @@ impl ToolRuntime {
     > {
         let context = self.stamp(context);
         Box::pin(async move {
-            self.barrier().await?;
+            if let Some(interrupted) = self.admit_cell().await? {
+                return Ok(interrupted);
+            }
             let deferred = self.deferred(context, source);
             let hook = deferred.as_ref().map(Deferred::hook);
             let context = context.with_cell_gate(hook.as_ref());
@@ -319,7 +336,9 @@ impl ToolRuntime {
     > {
         let context = self.stamp(context);
         Box::pin(async move {
-            self.barrier().await?;
+            if let Some(interrupted) = self.admit_cell().await? {
+                return Ok(interrupted);
+            }
             let deferred = self.deferred(context, source);
             let hook = deferred.as_ref().map(Deferred::hook);
             let context = context.with_cell_gate(hook.as_ref());
@@ -350,7 +369,9 @@ impl ToolRuntime {
     > {
         let context = self.stamp_owned(context);
         Box::pin(async move {
-            self.barrier().await?;
+            if let Some(interrupted) = self.admit_cell().await? {
+                return Ok(interrupted);
+            }
             let deferred = self.deferred(context.as_context(), source);
             let context = context.with_cell_gate(deferred.as_ref().map(Deferred::hook));
             let execution = match &self.inner {
@@ -373,7 +394,9 @@ impl ToolRuntime {
     > {
         let context = self.stamp_owned(context);
         Box::pin(async move {
-            self.barrier().await?;
+            if let Some(interrupted) = self.admit_cell().await? {
+                return Ok(interrupted);
+            }
             let deferred = self.deferred(context.as_context(), source);
             let context = context.with_cell_gate(deferred.as_ref().map(Deferred::hook));
             let execution = match &self.inner {
@@ -587,6 +610,7 @@ impl ToolRuntimeControl {
     }
 
     pub fn settle_preempt(&self) {
+        self.cell_preempted.store(false, Ordering::Release);
         match &self.inner {
             RuntimeControl::Native(control) => control.settle_preempt(),
             RuntimeControl::Host(control) => control.settle_preempt(),
@@ -595,6 +619,7 @@ impl ToolRuntimeControl {
 
     pub fn preempt_turn<'call>(&'call self) -> nanocode_sync::future::BoxFuture<'call, ()> {
         Box::pin(async move {
+            self.cell_preempted.store(true, Ordering::Release);
             match &self.inner {
                 RuntimeControl::Native(control) => control.preempt_turn().await,
                 RuntimeControl::Host(control) => control.preempt_turn().await,
@@ -603,6 +628,7 @@ impl ToolRuntimeControl {
     }
 
     pub fn begin_turn(&self) {
+        self.cell_preempted.store(false, Ordering::Release);
         match &self.inner {
             RuntimeControl::Native(control) => control.begin_turn(),
             RuntimeControl::Host(control) => control.begin_turn(),
