@@ -440,8 +440,22 @@ fn checkpoint_passive(connection: &Connection) -> Result<(i64, i64, i64), StoreE
         .map_err(backend)
 }
 
+fn open_for_sync(path: &Path) -> std::io::Result<File> {
+    #[cfg(windows)]
+    {
+        std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path)
+    }
+    #[cfg(not(windows))]
+    {
+        File::open(path)
+    }
+}
+
 fn sync_data(path: &Path) -> Result<(), StoreError> {
-    File::open(path)
+    open_for_sync(path)
         .and_then(|file| file.sync_data())
         .map_err(io)
 }
@@ -471,7 +485,7 @@ fn passive_checkpoint(
 }
 
 fn sync_header(path: &Path) -> Result<(), StoreError> {
-    File::open(path)
+    open_for_sync(path)
         .and_then(|file| file.sync_all())
         .map_err(io)
 }
@@ -980,5 +994,74 @@ impl Sql for Sqlite {
         Box::pin(
             async move { drain(answers?, |statement, columns| sink.row(statement, columns)).await },
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct TempDir(PathBuf);
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn sync_header_and_sync_data_succeed_on_fresh_full_store() {
+        let root = std::env::temp_dir().join(format!(
+            "nanocode-store-sqlite-sync-{}",
+            nanocode_platform::uuid_v4()
+        ));
+        std::fs::create_dir_all(&root).expect("create temp dir");
+        let _guard = TempDir(root.clone());
+
+        let db_path = root.join("store.sqlite");
+        let store =
+            Sqlite::waiting(&db_path, Synchronous::Full, HOME_BUSY).expect("open fresh store");
+        block_on(async {
+            store
+                .transaction(
+                    "sync_test_write",
+                    &[
+                        SqlStatement {
+                            sql: "CREATE TABLE items (value TEXT NOT NULL)",
+                            params: Vec::new(),
+                        },
+                        SqlStatement {
+                            sql: "INSERT INTO items (value) VALUES (?1)",
+                            params: vec!["synced"],
+                        },
+                    ],
+                )
+                .await
+                .expect("write durable transaction");
+            sync_data(&db_path).expect("sync_data while open");
+            store.close().await.expect("close and checkpoint store");
+
+            let reopened =
+                Sqlite::waiting(&db_path, Synchronous::Full, HOME_BUSY).expect("reopen store");
+            let rows = reopened
+                .run(
+                    SqlAccess::Read,
+                    "sync_test_read",
+                    &[SqlStatement {
+                        sql: "SELECT value FROM items",
+                        params: Vec::new(),
+                    }],
+                )
+                .await
+                .expect("read persisted row");
+            assert_eq!(rows, vec![vec![vec![Some("synced".to_owned())]]]);
+            reopened.close().await.expect("close reopened store");
+
+            let gates_home = root.join("home");
+            let _gates = home_gates(&gates_home)
+                .await
+                .expect("open fresh home_gates");
+            assert!(gates_home.join(GATES).is_file());
+        });
     }
 }
