@@ -764,6 +764,24 @@ class Session(RpcCase):
                 self.reply(conn, gemini(dict(text="done")))
                 self.terminal()
 
+    def test_antigravity_cut_stream_is_retried(self):
+        marker = self.home / "cut-marker"
+        call = dict(functionCall=dict(name="run_command", args=dict(
+            CommandLine=f"touch {marker}", toolSummary="Cut command", WaitMsBeforeAsync=5000)))
+        cut = "data: " + json.dumps(dict(candidates=[dict(content=dict(
+            role="model", parts=[dict(text="partial"), call]))])) + "\n\n"
+        with self.rpc(**self.all_providers()["antigravity"]):
+            self.open("antigravity")
+            self.start()
+            self.reply(self.request(), cut)
+            sent = self.body["contents"]
+            self.reply(self.request(), gemini(dict(text="done")))
+            self.assertEqual(self.body["contents"], sent)
+            self.assertIn("done", json.dumps(self.terminal()))
+            self.assertFalse(marker.exists())
+            retries = [e for e in self.events if "incomplete_stream" in json.dumps(e)]
+            self.assertTrue(retries, self.events)
+
     def assert_codex_tool_exposure(self):
         groups = self.body["input"][0]["tools"]
         direct = {t["name"]: t for group in groups for t in group["tools"]}

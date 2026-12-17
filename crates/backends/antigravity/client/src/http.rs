@@ -1434,7 +1434,13 @@ impl Client {
                 Err(Attempt::Retry(error, "stream_timeout")) if stalled => break Err(error),
                 Err(Attempt::Retry(error, error_class)) => {
                     if retries >= self.retry.max_retries {
-                        break Err(error);
+                        break Err(match error {
+                            ClientError::Decode(detail) => ClientError::Decode(format!(
+                                "{detail} after {attempt} attempt{}",
+                                if attempt == 1 { "" } else { "s" }
+                            )),
+                            error => error,
+                        });
                     }
                     let error = self.retrying_error(error, &path, model);
                     stalled |= error_class == "stream_timeout";
@@ -1530,10 +1536,7 @@ impl Client {
                 false => "stream ended without a candidate".to_owned(),
                 true => "stream ended before finishReason".to_owned(),
             });
-            return Err(match delivered {
-                false => Attempt::Retry(error, "incomplete_stream"),
-                true => Attempt::Fatal(error),
-            });
+            return Err(Attempt::Retry(error, "incomplete_stream"));
         }
         Ok(reply)
     }
@@ -1571,10 +1574,7 @@ async fn plan_events(
         let error = ClientError::Decode(
             "the Interactions stream ended before interaction.completed".to_owned(),
         );
-        return Err(match chunks.is_empty() {
-            true => Attempt::Retry(error, "incomplete_stream"),
-            false => Attempt::Fatal(error),
-        });
+        return Err(Attempt::Retry(error, "incomplete_stream"));
     };
     Ok(Reply {
         parts: merge_parts(chunks),
