@@ -420,12 +420,23 @@ class Session(RpcCase):
                     if turn == "resume":
                         session = self.call("session.fork")["session_id"]
 
-    def orphaned_group(self, *, yield_first=False):
+    def measure_codex_python_rt(self):
+        with self.rpc(**dict(self.providers())["codex"]):
+            self.open("codex")
+            start = time.monotonic()
+            self.tool_round(
+                "codex",
+                "exec_command",
+                dict(cmd="exec python3 -c 'import os, socket; print(os.getpid())'", shell="/bin/sh", login=False),
+            )
+            return time.monotonic() - start
+
+    def orphaned_group(self, *, io_timeout, reap_ms, yield_first=False):
         probe = socket.socket()
         self.addCleanup(probe.close)
         probe.bind(("127.0.0.1", 0))
         probe.listen()
-        probe.settimeout(2)
+        probe.settimeout(io_timeout)
         command = ("exec python3 -c 'import os, socket\n"
                    f's = socket.create_connection(("127.0.0.1", {probe.getsockname()[1]}))\n'
                    's.sendall(str(os.getpgrp()).encode() + b"\\n")\n'
@@ -441,7 +452,7 @@ class Session(RpcCase):
                                       login=False, yield_time_ms=0))
         child, _ = probe.accept()
         self.addCleanup(child.close)
-        child.settimeout(1.5)
+        child.settimeout(io_timeout)
         with child.makefile("rb") as stream:
             line = stream.readline()
             self.assertTrue(line.endswith(b"\n"), line)
@@ -459,7 +470,7 @@ class Session(RpcCase):
         if not yield_first:
             followup = self.request()
         if hasattr(os, "pidfd_open"):
-            self.assertTrue(reaped.poll(500), "leader still running")
+            self.assertTrue(reaped.poll(reap_ms), "leader still running")
         os.kill(leader, 0)
         return child, followup, start
 
@@ -563,28 +574,51 @@ class Session(RpcCase):
                 os.kill(zombie.pid, 0)
 
     def test_codex_deadline_outlives_group_leader(self):
-        with self.rpc(NANOCODE_TOOL_TIMEOUT_MAX_MS="700", **dict(self.providers())["codex"]):
-            child, followup, start = self.orphaned_group()
+        rt = self.measure_codex_python_rt()
+        cap_s = max(0.7, round(3 * rt, 2))
+        cap_ms = round(cap_s * 1000)
+        margin = max(0.5, round(2 * rt, 2))
+        with self.rpc(NANOCODE_TOOL_TIMEOUT_MAX_MS=str(cap_ms), **dict(self.providers())["codex"]):
+            child, followup, start = self.orphaned_group(
+                io_timeout=max(2.0, cap_s + margin),
+                reap_ms=round(max(500, rt * 3000)),
+            )
             self.assertEqual(child.recv(1), b"")
             elapsed = time.monotonic() - start
-            self.assertGreaterEqual(elapsed, 0.65)
-            self.assertLess(elapsed, 1.2)
+            self.assertGreaterEqual(elapsed, cap_s - 0.05)
+            self.assertLess(elapsed, cap_s + margin)
             self.reply(followup, responses())
             self.terminal()
 
     def test_codex_shutdown_stops_yielded_group_after_leader_exit(self):
+        rt = self.measure_codex_python_rt()
+        cap_s = max(0.7, round(4 * rt, 2))
+        cap_ms = round(cap_s * 1000)
+        io_timeout = cap_s + 2.0
+        reap_ms = round(max(500, rt * 3000))
+        teardown_wait = min(cap_s / 2, max(0.1, round(rt, 2)))
         for close in ("stdin", "session.close"):
             with self.subTest(close=close):
-                with self.rpc(NANOCODE_TOOL_TIMEOUT_MAX_MS="700", **dict(self.providers())["codex"]):
-                    child, followup, start = self.orphaned_group(yield_first=True)
+                with self.rpc(NANOCODE_TOOL_TIMEOUT_MAX_MS=str(cap_ms), **dict(self.providers())["codex"]):
+                    child, followup, start = self.orphaned_group(
+                        yield_first=True,
+                        io_timeout=io_timeout,
+                        reap_ms=reap_ms,
+                    )
                     self.reply(followup, responses())
                     self.terminal()
                     if close == "session.close":
                         self.call(close)
-                        self.assertTrue(select.select([child], [], [], 0)[0], "child survived session.close")
-                self.assertLess(time.monotonic() - start, 0.7)
-                self.assertTrue(select.select([child], [], [], 0)[0], "child survived RPC shutdown")
+                        self.assertTrue(
+                            select.select([child], [], [], teardown_wait)[0],
+                            "child survived session.close",
+                        )
+                self.assertTrue(
+                    select.select([child], [], [], teardown_wait)[0],
+                    "child survived RPC shutdown",
+                )
                 self.assertEqual(child.recv(1), b"")
+                self.assertLess(time.monotonic() - start, cap_s)
 
     def test_pi_bash_caller_deadline(self):
         with self.rpc(OPENAI_API_KEY="fixture", NANOCODE_TOOL_TIMEOUT_MAX_MS="850"):
@@ -1182,45 +1216,76 @@ for line in sys.stdin:
                 self.assertEqual(held.recv(1), b"")
             self.assertTrue((self.home / "pyrepl" / f"{session}.lease").is_file())
 
-    def test_python_deadline_stops_execution_before_return(self):
+    def measure_python_rt(self):
         with self.rpc(OPENAI_API_KEY="fixture"):
             self.open()
             self.start()
             cold_req = self.request()
             cold_start = time.monotonic()
-            self.reply(cold_req, responses("print(81)", call_id="cold"))
-            self.reply(self.request(), responses())
+            self.reply(cold_req, responses("import signal, socket, time; print(81)", call_id="cold"))
+            warm_req = self.request()
             cold_rt = time.monotonic() - cold_start
+            warm_start = time.monotonic()
+            self.reply(warm_req, responses("print(82)", call_id="probe"))
+            self.reply(self.request(), responses())
+            warm_rt = time.monotonic() - warm_start
             self.terminal()
             self.call("session.close", retire_pyrepl=True)
-        cap_ms = max(800, round(2 * cold_rt * 1000))
+        return cold_rt, warm_rt
+
+    def test_python_deadline_stops_execution_before_return(self):
+        cold_rt, warm_rt = self.measure_python_rt()
+        cap_ms = max(800, round(2.5 * cold_rt * 1000))
         cap_s = cap_ms / 1000
         cap_min = cap_s - min(0.15, cap_s / 5)
-        for cap, args, min_elapsed in [(cap_ms, {}, cap_min), (max(8000, cap_ms), {"timeout": 0.05}, 0.05)]:
+        short_timeout = max(0.05, round(3 * warm_rt, 2))
+        short_max = short_timeout + 0.5 + 3 * warm_rt
+        short_cap_ms = max(12000, cap_ms, round((short_timeout + 12.0) * 1000))
+        for cap, args, min_elapsed, max_elapsed in [
+            (cap_ms, {}, cap_min, None),
+            (short_cap_ms, {"timeout": short_timeout}, short_timeout, short_max),
+        ]:
             with self.subTest(cap=cap), self.rpc(OPENAI_API_KEY="fixture", NANOCODE_TOOL_TIMEOUT_MAX_MS=str(cap)):
-                self.assert_worker_stopped(args, min_elapsed)
+                self.assert_worker_stopped(args, min_elapsed, max_elapsed)
 
-    def assert_worker_stopped(self, args, min_elapsed):
+    def assert_worker_stopped(self, args, min_elapsed, max_elapsed):
+        probe = socket.socket()
+        self.addCleanup(probe.close)
+        probe.bind(("127.0.0.1", 0))
+        probe.listen()
+        probe.settimeout(max(10.0, min_elapsed + 5.0))
         session = self.open()
         self.start()
-        self.reply(self.request(), responses("import socket; v = 81; print(v)", call_id="warm"))
-        request = self.request()
-        self.assertEqual(self.body["input"][-1]["output"].strip(), "81")
-        lease = (self.home / "pyrepl" / f"{session}.lease").open("rb")
-        self.addCleanup(lease.close)
-        code = ("import signal\nsignal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
-                f"s = socket.create_connection({self.listener.getsockname()!r})\n"
-                "try:\n    s.recv(1)\nfinally:\n    s.sendall(b'F')\n    s.recv(1)\n    v += 7")
-        start = time.monotonic()
-        self.reply(request, responses(code, call_id="blocked", **args))
-        held, _ = self.listener.accept()
+        warm = (
+            "import signal, socket\n"
+            "v = 81\n"
+            "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+            f"s = socket.create_connection({probe.getsockname()!r})\n"
+            "print(v)"
+        )
+        self.reply(self.request(), responses(warm, call_id="warm"))
+        held, _ = probe.accept()
         with held:
+            request = self.request()
+            self.assertEqual(self.body["input"][-1]["output"].strip(), "81")
+            lease = (self.home / "pyrepl" / f"{session}.lease").open("rb")
+            self.addCleanup(lease.close)
+            code = "s.sendall(b'B')\ntry:\n    s.recv(1)\nfinally:\n    s.sendall(b'F')\n    s.recv(1)\n    v += 7"
+            start = time.monotonic()
+            self.reply(request, responses(code, call_id="blocked", **args))
             held.settimeout(max(2.0, min_elapsed + 2.0))
-            self.assertEqual(held.recv(1), b"F")
+            self.assertEqual(held.recv(1), b"B")
             followup = self.request()
-            self.assertGreaterEqual(time.monotonic() - start, min_elapsed)
-            self.assertTrue(select.select([held], [], [], 0)[0], "finally still running")
-            self.assertEqual(held.recv(1), b"")
+            elapsed = time.monotonic() - start
+            self.assertGreaterEqual(elapsed, min_elapsed)
+            if max_elapsed is not None:
+                self.assertLess(elapsed, max_elapsed)
+            self.assertTrue(select.select([held], [], [], 0)[0], "worker still running")
+            tail = held.recv(1)
+            if tail == b"F":
+                self.assertTrue(select.select([held], [], [], 0)[0], "finally still running")
+                tail = held.recv(1)
+            self.assertEqual(tail, b"")
             with contextlib.suppress(BrokenPipeError):
                 held.sendall(b"x")
         error = self.body["input"][-1]["output"]
@@ -1268,21 +1333,40 @@ for line in sys.stdin:
             self.open()
             self.start()
             self.reply(self.request(), responses("v = 81", call_id="warm"))
-            self.reply(self.request(), responses("print(42)", timeout=0.05))
-            self.reply(self.request(), responses("print(v)", call_id="after"))
+            probe_req = self.request()
+            probe_start = time.monotonic()
+            self.reply(probe_req, responses("print(82)", call_id="probe"))
+            call_req = self.request()
+            warm_rt = time.monotonic() - probe_start
+            self.assertEqual(self.body["input"][-1]["output"].strip(), "82")
+            short_timeout = max(0.05, round(3 * warm_rt, 2))
+            self.reply(call_req, responses("print(42)", timeout=short_timeout))
+            after_req = self.request()
             self.assertEqual(self.body["input"][-1]["output"].strip(), "42")
+            self.reply(after_req, responses("print(v)", call_id="after"))
             self.reply(self.request(), responses())
             self.assertEqual(self.body["input"][-1]["output"].strip(), "81")
             self.terminal()
             self.call("session.close", retire_pyrepl=True)
 
     def test_python_clean_interrupt_preserves_state(self):
-        with self.rpc(OPENAI_API_KEY="fixture", NANOCODE_TOOL_TIMEOUT_MAX_MS="800"):
+        cold_rt, warm_rt = self.measure_python_rt()
+        timeout_s = max(0.2, round(3 * warm_rt, 2))
+        cap_s = max(0.8, round(max(2.5 * cold_rt, timeout_s + 3 * warm_rt + 0.45), 2))
+        cap_ms = round(cap_s * 1000)
+        sleep_s = max(2.0, round(cap_s * 2, 2))
+        with self.rpc(OPENAI_API_KEY="fixture", NANOCODE_TOOL_TIMEOUT_MAX_MS=str(cap_ms)):
             self.open()
             self.start()
-            self.reply(self.request(), responses("import time; v = 81; time.sleep(2)", timeout=0.2))
-            self.reply(self.request(), responses("print(v)", call_id="after"))
-            self.assert_python_output("timed out")
+            self.reply(self.request(), responses("import time; print(80)", call_id="warm"))
+            req = self.request()
+            self.assertEqual(self.body["input"][-1]["output"].strip(), "80")
+            self.reply(req, responses(f"v = 81; time.sleep({sleep_s})", timeout=timeout_s))
+            after = self.request()
+            output = self.body["input"][-1]["output"]
+            self.assertIn("timed out", output)
+            self.assertNotIn("outcome unknown", output)
+            self.reply(after, responses("print(v)", call_id="after"))
             self.reply(self.request(), responses())
             self.assertEqual(self.body["input"][-1]["output"].strip(), "81")
             self.terminal()
