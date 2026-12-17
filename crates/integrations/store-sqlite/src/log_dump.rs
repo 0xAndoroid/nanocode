@@ -1,5 +1,5 @@
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs,
     io::{self, Read, Write},
     path::{Path, PathBuf},
@@ -270,6 +270,7 @@ async fn dump_session(
 ) -> Result<(u64, u64), StoreError> {
     const DUMP_BATCH: u64 = 64;
     let session = Session::new(session_id);
+    let mut chunk_positions = BTreeMap::new();
     let mut resolved: BTreeMap<(u64, u64), Vec<u8>> = BTreeMap::new();
     let mut tools: Vec<String> = Vec::new();
     let mut total_gates = 0_u64;
@@ -287,7 +288,8 @@ async fn dump_session(
         let Some(first) = collector.gates.first().map(|gate| gate.header.seq) else {
             break;
         };
-        let missing = collect_missing_chunks(&collector.gates, &collector.chunks);
+        let missing =
+            collect_missing_chunks(&collector.gates, &collector.chunks, &mut chunk_positions);
         if !missing.is_empty() {
             let mut fetched = ChunkCollector {
                 chunks: std::mem::take(&mut collector.chunks),
@@ -320,27 +322,38 @@ async fn dump_session(
     Ok((total_gates, total_entries))
 }
 
-fn collect_missing_chunks(gates: &[Decoded], loaded: &BTreeMap<Hash, Vec<u8>>) -> Vec<ChunkKey> {
-    let mut keys = Vec::new();
+fn collect_missing_chunks(
+    gates: &[Decoded],
+    loaded: &BTreeMap<Hash, Vec<u8>>,
+    positions: &mut BTreeMap<Hash, (u64, u32)>,
+) -> Vec<ChunkKey> {
+    let mut keys = BTreeSet::new();
     for gate in gates {
-        let mut ord = 0_u32;
+        if gate.header.kind == Kind::Compaction {
+            positions.clear();
+        }
+        let mut next_ord = 0_u32;
         for entry in &gate.entries {
             let Some(Content::Chunks { chunks, .. }) = entry.content() else {
                 continue;
             };
             for chunk in chunks {
+                let (seq, ord) = *positions.entry(chunk.hash).or_insert_with(|| {
+                    let position = (gate.header.seq, next_ord);
+                    next_ord += 1;
+                    position
+                });
                 if !loaded.contains_key(&chunk.hash) {
-                    keys.push(ChunkKey {
-                        seq: gate.header.seq,
+                    keys.insert(ChunkKey {
+                        seq,
                         ord,
                         hash: chunk.hash,
                     });
                 }
-                ord = ord.saturating_add(1);
             }
         }
     }
-    keys
+    keys.into_iter().collect()
 }
 
 fn write_session_entries(
