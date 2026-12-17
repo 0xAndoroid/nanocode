@@ -309,12 +309,14 @@ pub(super) fn route(
                         _ => false,
                     };
                     if !unfinished
-                        && let Some((_, turn)) = turns
+                        && let Some((key, turn)) = turns
                             .iter_mut()
                             .filter(|(_, turn)| turn.accepting)
                             .min_by_key(|(key, _)| key.0)
                     {
-                        owner.steer_turn(turn, request_id, prompt).await?;
+                        owner
+                            .steer_turn(turn, *key, request_id, prompt, SteerPriority::Next)
+                            .await?;
                         Ok(true)
                     } else {
                         Ok(false)

@@ -69,6 +69,7 @@ pub(super) fn run_rounds<'a>(
                                 after: steer.accepted_after_model_call_index,
                                 boundary: steer.model_call_index,
                                 durable: true,
+                                cuts: false,
                             });
                         }
                         turn::carry_steers(&owner, turn, policy.as_ref(), &operation, &carried)
@@ -180,21 +181,28 @@ pub(super) fn run_rounds<'a>(
             let discovered = state.discovered_tools(&pending);
             state.discovered.set(discovered.clone());
             let model_call_index = index.saturating_add(cursor.model_step_offset).max(1);
-            let watches = state.steer_preempts_model && !replaying_boundary;
-            let mut preempt = state
-                .steering()
-                .call(move |turns| {
-                    let turn = turns.get_mut(&key)?;
-                    turn.model_call_index = model_call_index;
-                    watches.then(|| {
-                        let mut receiver = turn.preempt.subscribe();
-                        if turn.pending.iter().any(|steer| steer.boundary.is_none()) {
-                            receiver.mark_changed();
-                        }
-                        receiver
+            let every_steer = state.steer_preempts_model;
+            let mut preempt =
+                state
+                    .steering()
+                    .call(move |turns| {
+                        let turn = turns.get_mut(&key)?;
+                        turn.model_call_index = model_call_index;
+                        (!replaying_boundary).then(|| {
+                            let mut receiver = if every_steer {
+                                turn.preempt.subscribe()
+                            } else {
+                                turn.cut.subscribe()
+                            };
+                            if turn.pending.iter().any(|steer| {
+                                steer.boundary.is_none() && (every_steer || steer.cuts)
+                            }) {
+                                receiver.mark_changed();
+                            }
+                            receiver
+                        })
                     })
-                })
-                .await?;
+                    .await?;
             state.publish_side_view(&pending, None);
             state.publish_side_request(&cursor.template, cursor.wire_profile.as_ref());
             let step = format!("model-{}", index.saturating_add(cursor.model_step_offset));

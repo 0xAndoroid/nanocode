@@ -47,6 +47,8 @@ pub enum Mutation {
     LegacyRestoreSplicesLiveTools,
     ChildInheritsParentSessionCacheKey,
     EndAfterToolsKeepsSteers,
+    NowWaits,
+    SteerDeadlineIgnored,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);

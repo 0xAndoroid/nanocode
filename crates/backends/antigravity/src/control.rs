@@ -1,7 +1,7 @@
 use crate::driver::{CLOSING, Inner, OPEN, STOPPED, State, Steer, Turn, emit, prompt_text};
 use crate::turn::{INTERRUPTED, effort, is_rate_limited};
 use nanocode_agent_core::{
-    ExecutionPolicyDisposition, NanocodeError, Result, TurnResult, TurnUsage,
+    ExecutionPolicyDisposition, NanocodeError, Result, SteerPriority, TurnResult, TurnUsage,
     backend::{BackendPrompt, BackendPromptRoute, BackendTurn, CompactionResult},
     events::{AgentEventKind, AgentEventPublisher},
     input::Prompt,
@@ -318,6 +318,7 @@ impl Inner {
             steered: AtomicU32::new(0),
             steers: Atom::default(),
             preempt: nanocode_sync::watch::Sender::new(0),
+            cut: nanocode_sync::watch::Sender::new(0),
             carried,
             settled: Signal::new(),
             events: events.clone(),
@@ -735,7 +736,12 @@ impl Inner {
             .map(|turn| turn.key);
         if !unfinished && let Some(key) = running {
             match self
-                .steer(key, request.request_id.clone(), request.prompt.clone())
+                .steer(
+                    key,
+                    request.request_id.clone(),
+                    request.prompt.clone(),
+                    SteerPriority::Next,
+                )
                 .await
             {
                 Ok(()) => return Ok(BackendPromptRoute::Steered),
@@ -767,15 +773,16 @@ impl Inner {
         key: u64,
         id: Option<String>,
         prompt: Prompt,
+        priority: SteerPriority,
     ) -> Result<()> {
         if crate::sim::mutated(crate::sim::Mutation::SteerOrderBroken) {
-            return self.steer_now(key, id, prompt).await;
+            return self.steer_now(key, id, prompt, priority).await;
         }
         let (sender, receiver) = nanocode_sync::oneshot::channel();
         let inner = Arc::clone(self);
         let job: crate::driver::Job = Box::new(move || {
             Box::pin(async move {
-                drop(sender.send(inner.steer_now(key, id, prompt).await));
+                drop(sender.send(inner.steer_now(key, id, prompt, priority).await));
             })
         });
         if self.steer_jobs.send(job).is_err() {
@@ -786,8 +793,33 @@ impl Inner {
             .unwrap_or(Err(NanocodeError::TurnNotSteerable))
     }
 
-    async fn steer_now(&self, key: u64, id: Option<String>, prompt: Prompt) -> Result<()> {
+    async fn steer_now(
+        &self,
+        key: u64,
+        id: Option<String>,
+        prompt: Prompt,
+        priority: SteerPriority,
+    ) -> Result<()> {
         let turn = self.running(key)?;
+        let priority = match priority {
+            SteerPriority::Now if crate::sim::mutated(crate::sim::Mutation::NowWaits) => {
+                SteerPriority::Next
+            }
+            priority => priority,
+        };
+        let accepted = nanocode_platform::now();
+        let (due, cuts) = match priority {
+            SteerPriority::Now => (
+                Some(accepted),
+                !crate::sim::mutated(crate::sim::Mutation::NowKeepsOutput),
+            ),
+            SteerPriority::NextWithin(after)
+                if !crate::sim::mutated(crate::sim::Mutation::SteerDeadlineIgnored) =>
+            {
+                (accepted.checked_add(after), false)
+            }
+            SteerPriority::NextWithin(_) | SteerPriority::Next => (None, false),
+        };
         let (index, after) = match &self.config.durable {
             Some(owner) => {
                 let after = turn.calls.load(Ordering::SeqCst);
@@ -848,6 +880,8 @@ impl Inner {
             bound: None,
             id: id.clone(),
             prompt: prompt.clone(),
+            due,
+            cuts,
         };
         if crate::sim::mutated(crate::sim::Mutation::SteerOrderBroken) && index == Some(1) {
             nanocode_platform::sleep(std::time::Duration::from_millis(20)).await;
@@ -865,6 +899,10 @@ impl Inner {
         }
         turn.preempt
             .send_modify(|generation| *generation = generation.wrapping_add(1));
+        if cuts {
+            turn.cut
+                .send_modify(|generation| *generation = generation.wrapping_add(1));
+        }
         let item = id
             .clone()
             .unwrap_or_else(|| nanocode_platform::uuid_v7().to_string());
@@ -944,6 +982,8 @@ impl Inner {
                         bound: None,
                         id: Some(id.clone()),
                         prompt: prompt.clone(),
+                        due: None,
+                        cuts: false,
                     });
                 });
             }
@@ -969,6 +1009,8 @@ impl Inner {
                     bound: None,
                     id: Some(id.clone()),
                     prompt: prompt.clone(),
+                    due: None,
+                    cuts: false,
                 });
             });
         }
@@ -1034,6 +1076,8 @@ impl Inner {
                     bound: steer.state.model_call_index,
                     id: steer.state.message_id.clone(),
                     prompt: prompt.clone(),
+                    due: None,
+                    cuts: false,
                 });
             });
         }

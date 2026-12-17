@@ -21,7 +21,7 @@ use crate::types::{
 use nanocode_agent_core::{
     Agent, AgentHandle, AgentSessionContext, Capabilities, ForkRequest, HarnessFamily, Lineage,
     ModelSelection, Mutability, NanocodeError, Persistence, Result, SessionCheckpoint, SideAnswer,
-    SpawnOptions, Thinking, TurnResult,
+    SpawnOptions, SteerPriority, Thinking, TurnResult,
     backend::{
         BackendFuture, BackendPrompt, BackendPromptRoute, BackendTurn, BackendTurnKey,
         CompactionResult, LifecycleBackend, SteerReceiptStatus,
@@ -38,7 +38,7 @@ use nanocode_durability::{
 };
 use nanocode_http::layer::Sender;
 use nanocode_sync::future::{Either, select};
-use nanocode_sync::{Atom, Signal, join_in_order};
+use nanocode_sync::{Atom, Signal, join_in_order, watch};
 use nanocode_tool_contracts::{ToolContext, ToolDefinition, ToolInput};
 use nanocode_tool_host::runtime::ToolRuntime;
 use nanocode_types::events::EventPayload;
@@ -539,6 +539,8 @@ struct ModelRequest<'a> {
 struct PendingSteer {
     id: Option<String>,
     prompt: Prompt,
+    due: Option<nanocode_platform::Instant>,
+    cuts: bool,
 }
 
 #[derive(Clone)]
@@ -560,6 +562,7 @@ pub struct Inner {
     folded: Atom<Option<Folded<PiFold>>>,
     active: Atom<Option<ActiveTurn>>,
     withdrawn_steers: Atom<std::collections::HashSet<String>>,
+    steered: watch::Sender<u64>,
     turn_counter: AtomicU64,
     model_calls: AtomicU32,
     last_input_tokens: AtomicU64,
@@ -611,6 +614,7 @@ impl Driver {
                 folded: Atom::new(folded),
                 active: Atom::new(None),
                 withdrawn_steers: Atom::new(std::collections::HashSet::new()),
+                steered: watch::Sender::new(0),
                 turn_counter: AtomicU64::new(0),
                 model_calls: AtomicU32::new(0),
                 last_input_tokens: AtomicU64::new(initial_input_tokens),
@@ -1860,6 +1864,7 @@ impl Inner {
         let turn_num = self.turn_counter.fetch_add(1, Ordering::Relaxed) + 1;
         let turn_id = format!("pi-turn-{turn_num}");
         self.model_calls.store(0, Ordering::Release);
+        self.config.runtime.control().settle_preempt();
         let started = nanocode_platform::now();
         let events = prompt.events.clone();
         let provider = self.provider_kind();
@@ -2105,6 +2110,9 @@ impl Inner {
                 .active
                 .update(|active| active.as_mut().map(|turn| std::mem::take(&mut turn.steers)))
                 .unwrap_or_default();
+            if !pending_steers.is_empty() {
+                self.config.runtime.control().settle_preempt();
+            }
             for steer in pending_steers {
                 if cancel.is_fired() {
                     return Err(NanocodeError::TurnCancelled);
@@ -2188,9 +2196,16 @@ impl Inner {
                     &events,
                     empty_recovered.then_some(&mut total_usage),
                 );
-                match select(pin!(cancel.wait()), Box::pin(model_fut)).await {
+                let cut = self.cut_by_steer();
+                match select(
+                    pin!(cancel.wait()),
+                    select(Box::pin(model_fut), Box::pin(cut)),
+                )
+                .await
+                {
                     Either::Left(_) => Err(NanocodeError::TurnCancelled),
-                    Either::Right((res, _)) => res,
+                    Either::Right((Either::Left((res, _)), _)) => res,
+                    Either::Right((Either::Right(((), _)), _)) => continue,
                 }
             };
             let mut response = match model_result {
@@ -2440,8 +2455,8 @@ impl Inner {
                                 .unwrap_or(u64::MAX);
                         (outcome, tool_duration_ns)
                     }
-                }))
-                .await;
+                }));
+                let batch_results = self.interrupt_due_steers(batch_results).await;
 
                 let mut batch_cancelled = false;
                 let batch_start = messages.len();
@@ -2677,8 +2692,72 @@ impl Inner {
                 })
                 .ok_or(NanocodeError::TurnNotSteerable)?;
             turn.steers.push(steer.clone());
-            Ok(())
-        })
+            Ok::<_, NanocodeError>(())
+        })?;
+        self.steered
+            .send_modify(|generation| *generation = generation.wrapping_add(1));
+        Ok(())
+    }
+
+    async fn cut_by_steer(&self) {
+        let mut steered = self.steered.subscribe();
+        loop {
+            if self.active.read(|active| {
+                active
+                    .as_ref()
+                    .is_some_and(|turn| turn.steers.iter().any(|steer| steer.cuts))
+            }) {
+                return;
+            }
+            if steered.changed().await.is_err() {
+                return std::future::pending().await;
+            }
+        }
+    }
+
+    async fn interrupt_due_steers<T>(&self, work: impl Future<Output = T>) -> T {
+        let mut work = std::pin::pin!(work);
+        let mut steered = self.steered.subscribe();
+        let mut preempted = false;
+        loop {
+            let due = self
+                .active
+                .read(|active| {
+                    active.as_ref().and_then(|turn| {
+                        turn.steers
+                            .iter()
+                            .filter_map(|steer| {
+                                if crate::sim::mutated(crate::sim::Mutation::SteerPreemptsCell) {
+                                    Some(nanocode_platform::now())
+                                } else {
+                                    steer.due
+                                }
+                            })
+                            .min()
+                    })
+                })
+                .filter(|_| !preempted);
+            if due.is_some_and(|at| at <= nanocode_platform::now()) {
+                preempted = true;
+                self.config.runtime.control().preempt_turn().await;
+                continue;
+            }
+            let expired = async {
+                match due {
+                    Some(at) => nanocode_platform::sleep_until(at).await,
+                    None => std::future::pending().await,
+                }
+            };
+            nanocode_sync::select! {
+                done = &mut work => return done,
+                changed = steered.changed() => {
+                    if changed.is_err() {
+                        return work.await;
+                    }
+                }
+                () = expired => {}
+            }
+        }
     }
 
     fn start_turn(self: Arc<Self>, prompt: BackendPrompt) -> Result<BackendTurn> {
@@ -2809,6 +2888,8 @@ impl LifecycleBackend for Driver {
                     PendingSteer {
                         id: prompt.request_id.clone(),
                         prompt: prompt.prompt.clone(),
+                        due: None,
+                        cuts: false,
                     },
                 )
                 .is_ok()
@@ -2826,7 +2907,17 @@ impl LifecycleBackend for Driver {
 
     fn steer(&self, key: BackendTurnKey, prompt: Prompt) -> BackendFuture<Result<()>> {
         let inner = Arc::clone(&self.inner);
-        Box::pin(async move { inner.enqueue(Some(key.0), PendingSteer { id: None, prompt }) })
+        Box::pin(async move {
+            inner.enqueue(
+                Some(key.0),
+                PendingSteer {
+                    id: None,
+                    prompt,
+                    due: None,
+                    cuts: false,
+                },
+            )
+        })
     }
 
     fn steer_with_id(
@@ -2835,13 +2926,40 @@ impl LifecycleBackend for Driver {
         id: String,
         prompt: Prompt,
     ) -> BackendFuture<Result<()>> {
+        self.steer_with_priority(key, id, prompt, SteerPriority::Next)
+    }
+
+    fn steer_with_priority(
+        &self,
+        key: BackendTurnKey,
+        id: String,
+        prompt: Prompt,
+        priority: SteerPriority,
+    ) -> BackendFuture<Result<()>> {
         let inner = Arc::clone(&self.inner);
+        let accepted = nanocode_platform::now();
+        let (due, cuts) = match priority {
+            SteerPriority::Now if !crate::sim::mutated(crate::sim::Mutation::NowWaits) => (
+                Some(accepted),
+                !crate::sim::mutated(crate::sim::Mutation::NowKeepsOutput),
+            ),
+            SteerPriority::NextWithin(after)
+                if !crate::sim::mutated(crate::sim::Mutation::SteerDeadlineIgnored) =>
+            {
+                (accepted.checked_add(after), false)
+            }
+            SteerPriority::Now | SteerPriority::NextWithin(_) | SteerPriority::Next => {
+                (None, false)
+            }
+        };
         Box::pin(async move {
             inner.enqueue(
                 Some(key.0),
                 PendingSteer {
                     id: Some(id),
                     prompt,
+                    due,
+                    cuts,
                 },
             )
         })

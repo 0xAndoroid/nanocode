@@ -22,7 +22,6 @@ use serde_json::{Value, json};
 
 use crate::{
     executor::{Clock, Ended},
-    rng::Rng,
     sqlstore::SimSql,
     steercarry::{epoch, event_stream},
 };
@@ -31,7 +30,9 @@ const SESSION: &str = "0190f5a2-7c1e-7000-8000-00000ce11a7e";
 const PYTHON: &str = "python";
 const CODE: &str = "print(ledger())";
 const HELD: &str = "CELLDONEMARK";
-const CANCELLED: &str = "Python execution cancelled";
+const INTERRUPTED: &str = "CELLINTERRUPTEDMARK";
+const WRITING: &str = "CELLWRITINGMARK";
+const WRITTEN: &str = " written";
 const BASE_URL: &str = "http://model.sim/v1";
 const CLAUDE_MODEL: &str = "claude-haiku-5-5";
 const GEMINI_MODEL: &str = "gemini-4-neon";
@@ -43,6 +44,14 @@ const STEER_MARK: &str = "CELLSTEERMARK";
 const DONE: &str = "done";
 const POLL: Duration = Duration::from_millis(5);
 const SETTLE: Duration = Duration::from_millis(50);
+const WITHIN_SETTLE: Duration = Duration::from_millis(10);
+const BEYOND_SETTLE: Duration = Duration::from_secs(10);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Phase {
+    Cell,
+    Output,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Backend {
@@ -53,20 +62,63 @@ enum Backend {
 }
 
 struct Wire {
+    phase: Phase,
     calls: AtomicU64,
     bodies: Atom<Vec<String>>,
-    running: AtomicBool,
+    started: AtomicBool,
     released: AtomicBool,
     preempts: AtomicU64,
+    before_release: AtomicU64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Reply {
+    Cell,
+    Writing,
+    Done,
 }
 
 impl Wire {
-    fn reply(&self, body: &[u8]) -> bool {
+    fn reply(&self, body: &[u8]) -> Reply {
         let number = self.calls.fetch_add(1, Ordering::AcqRel) + 1;
         self.bodies
             .update(|bodies| bodies.push(String::from_utf8_lossy(body).into_owned()));
-        number == 1
+        match (number, self.phase) {
+            (1, Phase::Cell) => Reply::Cell,
+            (1, Phase::Output) => Reply::Writing,
+            _ => Reply::Done,
+        }
     }
+}
+
+fn chunks<E: Send + 'static>(
+    wire: &Arc<Wire>,
+    (head, held): (String, Option<String>),
+) -> impl nanocode_sync::Stream<Item = Result<Vec<u8>, E>> + Send + 'static {
+    let wire = Arc::clone(wire);
+    nanocode_sync::stream::unfold((Some(head), held), move |(head, held)| {
+        let wire = Arc::clone(&wire);
+        async move {
+            if let Some(head) = head {
+                if held.is_some() {
+                    wire.started.store(true, Ordering::Release);
+                }
+                return Some((Ok(head.into_bytes()), (None, held)));
+            }
+            let held = held?;
+            while !wire.released.load(Ordering::Acquire) {
+                nanocode_platform::sleep(POLL).await;
+            }
+            Some((Ok(held.into_bytes()), (None, None)))
+        }
+    })
+}
+
+fn held_at(sse: &str, at: &str) -> (String, Option<String>) {
+    let index = sse
+        .find(at)
+        .expect("the held Messages stream has the event it is held at");
+    (sse[..index].to_owned(), Some(sse[index..].to_owned()))
 }
 
 struct Cell(Arc<Wire>);
@@ -85,10 +137,10 @@ impl CodeModeHost for Cell {
         _context: ToolContext<'a>,
     ) -> HostFuture<'a, Result<CodeModeExecution, CodeModeHostError>> {
         Box::pin(async move {
-            self.0.running.store(true, Ordering::Release);
+            self.0.started.store(true, Ordering::Release);
             let (text, success) = loop {
                 if self.0.preempts.load(Ordering::Acquire) > 0 {
-                    break (format!("Script failed\nOutput:\n{CANCELLED}"), false);
+                    break (format!("Script interrupted\nOutput:\n{INTERRUPTED}"), false);
                 }
                 if self.0.released.load(Ordering::Acquire) {
                     break (HELD.to_owned(), true);
@@ -125,35 +177,48 @@ impl CodeModeHost for Cell {
     }
 }
 
-fn anthropic_events(cell: bool) -> String {
-    if cell {
-        crate::server::events(
-            CLAUDE_MODEL,
-            "cell1",
-            &json!({"type": "tool_use", "id": "toolu_cell1", "name": PYTHON, "input": {}}),
-            Some(
-                json!({"type": "input_json_delta", "partial_json": json!({"code": CODE}).to_string()}),
+fn anthropic_events(reply: Reply) -> (String, Option<String>) {
+    match reply {
+        Reply::Cell => (
+            crate::server::events(
+                CLAUDE_MODEL,
+                "cell1",
+                &json!({"type": "tool_use", "id": "toolu_cell1", "name": PYTHON, "input": {}}),
+                Some(
+                    json!({"type": "input_json_delta", "partial_json": json!({"code": CODE}).to_string()}),
+                ),
+                "tool_use",
             ),
-            "tool_use",
-        )
-    } else {
-        crate::server::events(
-            CLAUDE_MODEL,
-            "cell-text",
-            &json!({"type": "text", "text": ""}),
-            Some(json!({"type": "text_delta", "text": DONE})),
-            "end_turn",
-        )
+            None,
+        ),
+        Reply::Writing => held_at(
+            &crate::server::events(
+                CLAUDE_MODEL,
+                "cell-writing",
+                &json!({"type": "text", "text": ""}),
+                Some(json!({"type": "text_delta", "text": WRITING})),
+                "end_turn",
+            ),
+            "event: content_block_stop",
+        ),
+        Reply::Done => (
+            crate::server::events(
+                CLAUDE_MODEL,
+                "cell-text",
+                &json!({"type": "text", "text": ""}),
+                Some(json!({"type": "text_delta", "text": DONE})),
+                "end_turn",
+            ),
+            None,
+        ),
     }
 }
 
-fn streamed(sse: String) -> nanocode::http::Response {
+fn streamed(wire: &Arc<Wire>, body: (String, Option<String>)) -> nanocode::http::Response {
     nanocode::http::Response::new(
         nanocode_http::types::StatusCode::OK,
         event_stream(),
-        Box::pin(nanocode_sync::stream::once(
-            async move { Ok(sse.into_bytes()) },
-        )),
+        Box::pin(chunks(wire, body)),
     )
 }
 
@@ -162,15 +227,12 @@ struct ClaudeWire(Arc<Wire>);
 impl HttpTransport for ClaudeWire {
     fn post(&self, request: HttpRequest) -> HttpFuture<'_, Result<HttpResponse, HttpError>> {
         Box::pin(async move {
-            let cell = self.0.reply(request.body.as_bytes());
+            let reply = self.0.reply(request.body.as_bytes());
             drop(request);
-            let sse = anthropic_events(cell);
             Ok(HttpResponse::new(
                 nanocode_http::types::StatusCode::OK,
                 event_stream(),
-                Box::pin(nanocode_sync::stream::once(
-                    async move { Ok(sse.into_bytes()) },
-                )),
+                Box::pin(chunks(&self.0, anthropic_events(reply))),
             ))
         })
     }
@@ -186,7 +248,7 @@ impl nanocode::http::Sender for PiWire {
     {
         Box::pin(async move {
             let body = request.body.collect().await?;
-            Ok(streamed(anthropic_events(self.0.reply(&body))))
+            Ok(streamed(&self.0, anthropic_events(self.0.reply(&body))))
         })
     }
 }
@@ -201,16 +263,32 @@ impl nanocode::http::Sender for GeminiWire {
     {
         Box::pin(async move {
             let body = request.body.collect().await?;
-            let part = match self.0.reply(&body) {
-                true => json!({"functionCall": {"name": PYTHON, "args": {"code": CODE}}}),
-                false => json!({"text": DONE}),
+            let last = |part: Value| {
+                let chunk = json!({
+                    "candidates": [{"content": {"role": "model", "parts": [part]}, "finishReason": "STOP"}],
+                    "usageMetadata": {"promptTokenCount": 1, "candidatesTokenCount": 1, "totalTokenCount": 2},
+                    "modelVersion": GEMINI_MODEL,
+                });
+                format!("data: {chunk}\n\n")
             };
-            let chunk = json!({
-                "candidates": [{"content": {"role": "model", "parts": [part]}, "finishReason": "STOP"}],
-                "usageMetadata": {"promptTokenCount": 1, "candidatesTokenCount": 1, "totalTokenCount": 2},
-                "modelVersion": GEMINI_MODEL,
-            });
-            Ok(streamed(format!("data: {chunk}\n\n")))
+            let body = match self.0.reply(&body) {
+                Reply::Cell => (
+                    last(json!({"functionCall": {"name": PYTHON, "args": {"code": CODE}}})),
+                    None,
+                ),
+                Reply::Writing => {
+                    let chunk = json!({
+                        "candidates": [{"content": {"role": "model", "parts": [{"text": WRITING}]}}],
+                        "modelVersion": GEMINI_MODEL,
+                    });
+                    (
+                        format!("data: {chunk}\n\n"),
+                        Some(last(json!({"text": WRITTEN}))),
+                    )
+                }
+                Reply::Done => (last(json!({"text": DONE})), None),
+            };
+            Ok(streamed(&self.0, body))
         })
     }
 }
@@ -227,43 +305,61 @@ impl nanocode::http::Layer for CodexWire {
         Box::pin(async move {
             let body = request.body.collect().await?;
             drop(request);
-            let cell = self.0.reply(&body);
+            let reply = self.0.reply(&body);
             let number = self.0.calls.load(Ordering::Acquire);
             let id = format!("resp_cell{number}");
-            let item = match cell {
-                true => json!({
+            let message = |text: &str| {
+                json!({
+                    "type": "message",
+                    "id": format!("msg_cell{number}"),
+                    "role": "assistant",
+                    "content": [{"type": "output_text", "text": text}],
+                })
+            };
+            let item = match reply {
+                Reply::Cell => json!({
                     "type": "function_call",
                     "id": "fc_cell1",
                     "call_id": "call_cell1",
                     "name": PYTHON,
                     "arguments": json!({"code": CODE}).to_string(),
                 }),
-                false => json!({
-                    "type": "message",
-                    "id": format!("msg_cell{number}"),
-                    "role": "assistant",
-                    "content": [{"type": "output_text", "text": DONE}],
-                }),
+                Reply::Writing => message(&format!("{WRITING}{WRITTEN}")),
+                Reply::Done => message(DONE),
             };
-            let sse: String = [
-                json!({"type": "response.created", "response": {"id": id}}),
+            let created = codex_sse(&[json!({"type": "response.created", "response": {"id": id}})]);
+            let rest = codex_sse(&[
                 json!({"type": "response.output_item.done", "output_index": 0, "item": item}),
                 json!({"type": "response.completed", "response": {"id": id, "status": "completed", "output": [], "usage": {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2}}}),
-            ]
-            .iter()
-            .map(|event| {
-                format!(
-                    "event: {}\ndata: {event}\n\n",
-                    event
-                        .get("type")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default()
-                )
-            })
-            .collect();
-            Ok(streamed(sse))
+            ]);
+            let body = match reply {
+                Reply::Writing => (
+                    created
+                        + &codex_sse(&[
+                            json!({"type": "response.output_text.delta", "output_index": 0, "delta": WRITING}),
+                        ]),
+                    Some(rest),
+                ),
+                Reply::Cell | Reply::Done => (created + &rest, None),
+            };
+            Ok(streamed(&self.0, body))
         })
     }
+}
+
+fn codex_sse(events: &[Value]) -> String {
+    events
+        .iter()
+        .map(|event| {
+            format!(
+                "event: {}\ndata: {event}\n\n",
+                event
+                    .get("type")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+            )
+        })
+        .collect()
 }
 
 fn tools(wire: &Arc<Wire>) -> Result<Tools, String> {
@@ -382,27 +478,69 @@ async fn turn(
         .prompt(PromptRequest::new(PROMPT).request_id(REQUEST))
         .await
         .map_err(|error| format!("turn: {error}"))?;
-    while !wire.running.load(Ordering::Acquire) {
+    while !wire.started.load(Ordering::Acquire) {
         nanocode_platform::sleep(POLL).await;
     }
     turn.steer_with_priority(STEER_ID.to_owned(), Prompt::new(STEER_TEXT), priority)
         .await
         .map_err(|error| format!("steer: {error}"))?;
     nanocode_platform::sleep(SETTLE).await;
+    wire.before_release
+        .store(wire.calls.load(Ordering::Acquire), Ordering::Release);
     wire.released.store(true, Ordering::Release);
     turn.result()
         .await
         .map_err(|error| format!("turn result: {error}"))
 }
 
-fn judged(wire: &Wire, result: &nanocode::TurnResult) -> Vec<String> {
-    let mut wrong = Vec::new();
-    let preempts = wire.preempts.load(Ordering::Acquire);
-    if preempts > 0 {
-        wrong.push(format!(
-            "a steer preempted the running Python cell {preempts} times"
-        ));
+const fn interrupts(priority: SteerPriority) -> bool {
+    match priority {
+        SteerPriority::Now => true,
+        SteerPriority::Next => false,
+        SteerPriority::NextWithin(after) => after.as_nanos() < SETTLE.as_nanos(),
     }
+}
+
+const fn cuts(backend: Backend, priority: SteerPriority) -> bool {
+    matches!(priority, SteerPriority::Now) && !matches!(backend, Backend::Codex)
+}
+
+fn judged(
+    wire: &Wire,
+    (backend, priority): (Backend, SteerPriority),
+    result: &nanocode::TurnResult,
+) -> Vec<String> {
+    let mut wrong = Vec::new();
+    let cuts = wire.phase == Phase::Output && cuts(backend, priority);
+    let output = match wire.phase {
+        Phase::Cell => {
+            let preempts = wire.preempts.load(Ordering::Acquire);
+            let interrupts = interrupts(priority);
+            if interrupts && preempts == 0 {
+                wrong.push("the steer did not interrupt the running Python cell".to_owned());
+            }
+            if !interrupts && preempts > 0 {
+                wrong.push(format!(
+                    "a steer preempted the running Python cell {preempts} times"
+                ));
+            }
+            if interrupts { INTERRUPTED } else { HELD }
+        }
+        Phase::Output => {
+            let before = wire.before_release.load(Ordering::Acquire);
+            if cuts && before != 2 {
+                wrong.push(format!(
+                    "{before} model requests before the held output was released: the steer did not cut the model output"
+                ));
+            }
+            if !cuts && before != 1 {
+                wrong.push(format!(
+                    "{before} model requests before the held output was released: the steer cut the model output"
+                ));
+            }
+            WRITING
+        }
+    };
     if result.final_message() != DONE {
         wrong.push(format!(
             "the turn's final message was {:?}, not {DONE:?}",
@@ -421,35 +559,38 @@ fn judged(wire: &Wire, result: &nanocode::TurnResult) -> Vec<String> {
     if body.matches(STEER_MARK).count() != 1 {
         wrong.push("the second model request did not hold the steer once".to_owned());
     }
-    match (body.find(HELD), body.find(STEER_MARK)) {
-        (Some(output), Some(steer)) if output < steer => {}
-        (output, steer) => wrong.push(format!(
-            "the steer at {steer:?} does not follow the finished cell's output at {output:?}"
+    match (body.find(output), body.find(STEER_MARK)) {
+        (Some(at), Some(steer)) if at < steer => {}
+        (None, _) if cuts => {}
+        (at, steer) => wrong.push(format!(
+            "the steer at {steer:?} does not follow the {output} output at {at:?}"
         )),
     }
     wrong
 }
 
-fn case(seed: u64, clock: &Arc<Clock>, backend: Backend) -> Result<u64, String> {
-    let priority = match Rng::derive(seed, &format!("steer_cell {backend:?}")).below(2) {
-        0 => SteerPriority::Now,
-        _ => SteerPriority::Next,
-    };
+fn case(
+    seed: u64,
+    clock: &Arc<Clock>,
+    (phase, backend, priority): (Phase, Backend, SteerPriority),
+) -> Result<u64, String> {
     let wire = Arc::new(Wire {
+        phase,
         calls: AtomicU64::new(0),
         bodies: Atom::new(Vec::new()),
-        running: AtomicBool::new(false),
+        started: AtomicBool::new(false),
         released: AtomicBool::new(false),
         preempts: AtomicU64::new(0),
+        before_release: AtomicU64::new(0),
     });
     let kv = SimSql::open(seed, clock);
-    let label = format!("steer_cell {backend:?} {priority:?}");
+    let label = format!("steer_cell {phase:?} {backend:?} {priority:?}");
     let result = match epoch(seed, clock, &label, turn(backend, priority, &wire, &kv)) {
         (Ended::Finished, Some(Ok(result))) => result,
         (Ended::Finished, Some(Err(error))) => return Err(format!("{label}: {error}")),
         (ended, _) => return Err(format!("{label}: ended {ended:?} without a result")),
     };
-    let wrong = judged(&wire, &result);
+    let wrong = judged(&wire, (backend, priority), &result);
     if wrong.is_empty() {
         Ok(wire.calls.load(Ordering::Acquire))
     } else {
@@ -460,15 +601,24 @@ fn case(seed: u64, clock: &Arc<Clock>, backend: Backend) -> Result<u64, String> 
 pub fn check(seed: u64, clock: &Arc<Clock>) -> Result<u64, String> {
     let mut calls = 0;
     let mut wrong = Vec::new();
-    for backend in [
-        Backend::Claude,
-        Backend::Codex,
-        Backend::Gemini,
-        Backend::Pi,
-    ] {
-        match case(seed, clock, backend) {
-            Ok(count) => calls += count,
-            Err(error) => wrong.push(error),
+    for phase in [Phase::Cell, Phase::Output] {
+        for backend in [
+            Backend::Claude,
+            Backend::Codex,
+            Backend::Gemini,
+            Backend::Pi,
+        ] {
+            for priority in [
+                SteerPriority::Now,
+                SteerPriority::Next,
+                SteerPriority::NextWithin(WITHIN_SETTLE),
+                SteerPriority::NextWithin(BEYOND_SETTLE),
+            ] {
+                match case(seed, clock, (phase, backend, priority)) {
+                    Ok(count) => calls += count,
+                    Err(error) => wrong.push(error),
+                }
+            }
         }
     }
     if wrong.is_empty() {

@@ -134,10 +134,22 @@ pub enum CarryMutation {
     ClaudeSteerPreemptsCell,
     CodexSteerPreemptsCell,
     AntigravitySteerPreemptsCell,
+    ClaudeNowWaits,
+    ClaudeSteerDeadlineIgnored,
+    CodexNowWaits,
+    CodexSteerDeadlineIgnored,
+    AntigravityNowWaits,
+    AntigravitySteerDeadlineIgnored,
+    PiNowWaits,
+    PiSteerDeadlineIgnored,
+    PiSteerPreemptsCell,
+    ClaudeNowKeepsOutput,
+    AntigravityNowKeepsOutput,
+    PiNowKeepsOutput,
 }
 
 impl CarryMutation {
-    const ALL: [Self; 69] = [
+    const ALL: [Self; 81] = [
         Self::None,
         Self::CarryAsText,
         Self::IgnoresEarlierRead,
@@ -207,6 +219,18 @@ impl CarryMutation {
         Self::ClaudeSteerPreemptsCell,
         Self::CodexSteerPreemptsCell,
         Self::AntigravitySteerPreemptsCell,
+        Self::ClaudeNowWaits,
+        Self::ClaudeSteerDeadlineIgnored,
+        Self::CodexNowWaits,
+        Self::CodexSteerDeadlineIgnored,
+        Self::AntigravityNowWaits,
+        Self::AntigravitySteerDeadlineIgnored,
+        Self::PiNowWaits,
+        Self::PiSteerDeadlineIgnored,
+        Self::PiSteerPreemptsCell,
+        Self::ClaudeNowKeepsOutput,
+        Self::AntigravityNowKeepsOutput,
+        Self::PiNowKeepsOutput,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -290,6 +314,18 @@ impl CarryMutation {
             Self::ClaudeSteerPreemptsCell => "claude_steer_preempts_cell",
             Self::CodexSteerPreemptsCell => "codex_steer_preempts_cell",
             Self::AntigravitySteerPreemptsCell => "antigravity_steer_preempts_cell",
+            Self::ClaudeNowWaits => "claude_now_waits",
+            Self::ClaudeSteerDeadlineIgnored => "claude_steer_deadline_ignored",
+            Self::CodexNowWaits => "codex_now_waits",
+            Self::CodexSteerDeadlineIgnored => "codex_steer_deadline_ignored",
+            Self::AntigravityNowWaits => "antigravity_now_waits",
+            Self::AntigravitySteerDeadlineIgnored => "antigravity_steer_deadline_ignored",
+            Self::PiNowWaits => "pi_now_waits",
+            Self::PiSteerDeadlineIgnored => "pi_steer_deadline_ignored",
+            Self::PiSteerPreemptsCell => "pi_steer_preempts_cell",
+            Self::ClaudeNowKeepsOutput => "claude_now_keeps_output",
+            Self::AntigravityNowKeepsOutput => "antigravity_now_keeps_output",
+            Self::PiNowKeepsOutput => "pi_now_keeps_output",
         }
     }
 
@@ -307,6 +343,9 @@ impl CarryMutation {
             Self::AntigravityEndAfterToolsIgnored => Mutation::EndAfterToolsIgnored,
             Self::AntigravityEndAfterToolsKeepsSteers => Mutation::EndAfterToolsKeepsSteers,
             Self::AntigravitySteerPreemptsCell => Mutation::SteerPreemptsCell,
+            Self::AntigravityNowWaits => Mutation::NowWaits,
+            Self::AntigravitySteerDeadlineIgnored => Mutation::SteerDeadlineIgnored,
+            Self::AntigravityNowKeepsOutput => Mutation::NowKeepsOutput,
             _ => Mutation::None,
         }
     }
@@ -382,6 +421,18 @@ impl CarryMutation {
             | Self::ClaudeSteerPreemptsCell
             | Self::CodexSteerPreemptsCell
             | Self::AntigravitySteerPreemptsCell
+            | Self::ClaudeNowWaits
+            | Self::ClaudeSteerDeadlineIgnored
+            | Self::CodexNowWaits
+            | Self::CodexSteerDeadlineIgnored
+            | Self::AntigravityNowWaits
+            | Self::AntigravitySteerDeadlineIgnored
+            | Self::PiNowWaits
+            | Self::PiSteerDeadlineIgnored
+            | Self::PiSteerPreemptsCell
+            | Self::ClaudeNowKeepsOutput
+            | Self::AntigravityNowKeepsOutput
+            | Self::PiNowKeepsOutput
             | Self::ClaudeMaxTokensKeepsThinking
             | Self::ClaudePythonOnlyOffersDirect => nanocode_durability::sim::Mutation::None,
         }
@@ -468,6 +519,11 @@ impl CarryMutation {
                 nanocode::claude::sim::Mutation::EndAfterToolsResumesLateResult
             }
             Self::ClaudeSteerPreemptsCell => nanocode::claude::sim::Mutation::SteerPreemptsCell,
+            Self::ClaudeNowWaits => nanocode::claude::sim::Mutation::NowWaits,
+            Self::ClaudeSteerDeadlineIgnored => {
+                nanocode::claude::sim::Mutation::SteerDeadlineIgnored
+            }
+            Self::ClaudeNowKeepsOutput => nanocode::claude::sim::Mutation::NowKeepsOutput,
             _ => nanocode::claude::sim::Mutation::None,
         }
     }
@@ -476,6 +532,10 @@ impl CarryMutation {
         match self {
             Self::CodexSteerPreemptsCell => {
                 nanocode_backend_codex::sim::Mutation::SteerPreemptsCell
+            }
+            Self::CodexNowWaits => nanocode_backend_codex::sim::Mutation::NowWaits,
+            Self::CodexSteerDeadlineIgnored => {
+                nanocode_backend_codex::sim::Mutation::SteerDeadlineIgnored
             }
             Self::CodexExtractUnshifted => nanocode_backend_codex::sim::Mutation::ExtractUnshifted,
             Self::CodexTurnEnvelopeDropped => {
@@ -541,6 +601,12 @@ impl CarryMutation {
             Self::PiEndAfterToolsKeepsSteers => {
                 nanocode_backend_pi::sim::Mutation::EndAfterToolsKeepsSteers
             }
+            Self::PiNowWaits => nanocode_backend_pi::sim::Mutation::NowWaits,
+            Self::PiSteerDeadlineIgnored => {
+                nanocode_backend_pi::sim::Mutation::SteerDeadlineIgnored
+            }
+            Self::PiSteerPreemptsCell => nanocode_backend_pi::sim::Mutation::SteerPreemptsCell,
+            Self::PiNowKeepsOutput => nanocode_backend_pi::sim::Mutation::NowKeepsOutput,
             _ => nanocode_backend_pi::sim::Mutation::None,
         }
     }
@@ -1314,6 +1380,18 @@ async fn carry_turn(
         | CarryMutation::ClaudeSteerPreemptsCell
         | CarryMutation::CodexSteerPreemptsCell
         | CarryMutation::AntigravitySteerPreemptsCell
+        | CarryMutation::ClaudeNowWaits
+        | CarryMutation::ClaudeSteerDeadlineIgnored
+        | CarryMutation::CodexNowWaits
+        | CarryMutation::CodexSteerDeadlineIgnored
+        | CarryMutation::AntigravityNowWaits
+        | CarryMutation::AntigravitySteerDeadlineIgnored
+        | CarryMutation::PiNowWaits
+        | CarryMutation::PiSteerDeadlineIgnored
+        | CarryMutation::PiSteerPreemptsCell
+        | CarryMutation::ClaudeNowKeepsOutput
+        | CarryMutation::AntigravityNowKeepsOutput
+        | CarryMutation::PiNowKeepsOutput
         | CarryMutation::CodexFactsResumeExecutes
         | CarryMutation::CodexFactsTurnUnseeded
         | CarryMutation::CodexCompactionUnclassified

@@ -912,6 +912,7 @@ pub(crate) struct QueuedSteer {
     pub(crate) accepted_after_model_call_index: u32,
     pub(crate) model_call_index: Option<u32>,
     pub(crate) prompt: crate::client::Prompt,
+    pub(crate) due: Option<nanocode_platform::Instant>,
 }
 
 pub(crate) struct SteerReceipt {
@@ -1257,6 +1258,7 @@ impl ExecutionTurn {
                     accepted_after_model_call_index: steer.accepted_after_model_call_index,
                     model_call_index: steer.model_call_index,
                     prompt: decode(&steer.input_json)?,
+                    due: None,
                 })
             })
             .collect()
@@ -1321,6 +1323,7 @@ impl ExecutionTurn {
             accepted_after_model_call_index,
             model_call_index: None,
             prompt,
+            due: None,
         }))
     }
 
