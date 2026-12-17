@@ -1112,7 +1112,9 @@ impl BashExecutor for LocalBash {
                         None => None,
                     };
                     discard(&job);
-                    let message = format!("Command timed out after {}", timed_out_after(timeout));
+                    let message = nanocode_home::bash_timeout_error(timeout).unwrap_or_else(|| {
+                        format!("Command timed out after {}", timed_out_after(timeout))
+                    });
                     return Ok(BashExecution::Completed(BashResult {
                         stdout: match output.filter(|output| !output.is_empty()) {
                             Some(output) => format!("{message}\n{output}"),
