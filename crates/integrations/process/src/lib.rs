@@ -25,7 +25,9 @@ pub mod pre_tool_hook;
 mod process;
 #[cfg(unix)]
 pub use embedded::{Contained, Embedded, Running, Sink, embed};
-pub use pre_tool_hook::{pre_tool_hook, set_pre_tool_hook};
+pub use pre_tool_hook::{
+    ActiveCommandPolicy, active_command_policy, set_allow_all_commands, set_pre_tool_hook,
+};
 #[cfg(unix)]
 mod login;
 #[cfg(unix)]
@@ -1950,9 +1952,28 @@ mod wait_floor_tests {
     }
 
     #[cfg(unix)]
+    fn allow_scope() -> Arc<SessionScope> {
+        let mut environment: Vec<_> = std::env::vars_os().collect();
+        if !environment.iter().any(|(key, _)| key == "SHELL") {
+            environment.push((
+                OsString::from("SHELL"),
+                OsString::from(selection::default_shell_path()),
+            ));
+        }
+        Arc::new(SessionScope {
+            settings: Arc::default(),
+            nanocode_home: std::env::temp_dir(),
+            environment,
+            pass_env: Vec::new(),
+            pyrepl_bin: None,
+            pre_tool_hook: Some(Arc::new(|_, _| Ok(()))),
+        })
+    }
+
+    #[cfg(unix)]
     #[test]
     fn non_tty_exec_waits_past_micro_yield_for_short_command() {
-        run_async(async {
+        run_async(allow_scope().run(async {
             let sessions = ShellSessions::with_environment(Arc::new(std::env::vars_os().collect()));
             let result = sessions
                 .execute(
@@ -1972,13 +1993,13 @@ mod wait_floor_tests {
             assert_eq!(result.exit_code, Some(0));
             assert_eq!(result.session_id, None);
             assert!(result.output.contains("done"), "output={:?}", result.output);
-        });
+        }));
     }
 
     #[cfg(unix)]
     #[test]
     fn tty_and_explicit_min_wait_and_zero_yield_still_yield_promptly() {
-        run_async(async {
+        run_async(allow_scope().run(async {
             let sessions = ShellSessions::with_environment(Arc::new(std::env::vars_os().collect()));
 
             let tty_start = Instant::now();
@@ -2052,6 +2073,6 @@ mod wait_floor_tests {
             );
 
             sessions.terminate_all().await;
-        });
+        }));
     }
 }

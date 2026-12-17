@@ -654,7 +654,7 @@ const SESSION: Group = Group::new(&[
         .help("Forward the named environment variable from nc's environment to tool subprocesses while keeping its value redacted from tool output (repeatable)"),
     Argument::value("pre_tool_hook", "COMMAND", Parser::NonEmptyText)
         .long("pre-tool-hook")
-        .help("Run COMMAND before executing any shell tool command; receives {\"tool_name\":\"Bash\",\"tool_input\":{\"command\":...},\"cwd\":...} on stdin and fails closed on non-zero exit or permissionDecision=deny"),
+        .help("Run COMMAND before executing any shell tool command; receives {\"tool_name\":\"Bash\",\"tool_input\":{\"command\":...},\"cwd\":...} on stdin, requires {\"hookSpecificOutput\":{\"permissionDecision\":\"allow\"}} on stdout to allow, and fails closed on non-zero exit, deny, empty, malformed, or any other output"),
     Argument::value("auth_mode", "MODE", Parser::Choice(&AuthModeArg::CHOICES))
         .long("auth-mode")
         .env("NANOCODE_AUTH_MODE")
@@ -1081,7 +1081,7 @@ const RPC: arguments::Command = arguments::Command::new("rpc")
                 .help("Disable Tempo gateway tools, proxy, and catalog fetches"),
             Argument::value("pre_tool_hook", "COMMAND", Parser::NonEmptyText)
                 .long("pre-tool-hook")
-                .help("Run COMMAND before executing any shell tool command; fails closed on non-zero exit or deny"),
+                .help("Run COMMAND before executing any shell tool command; requires {\"hookSpecificOutput\":{\"permissionDecision\":\"allow\"}} on stdout to allow and fails closed on non-zero exit, deny, empty, malformed, or any other output"),
             Argument::repeated("pass_env", "NAME", Parser::NonEmptyText)
                 .long("pass-env")
                 .help("Forward the named environment variable to tool subprocesses while redacting its value from output"),

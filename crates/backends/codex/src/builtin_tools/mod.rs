@@ -431,12 +431,29 @@ mod python_tool_tests {
             assert_eq!(runtime.can_call_direct(name), allowed);
             assert!(nested.iter().any(|(_, tool)| tool == name));
         }
+        let pyrepl_bin =
+            nanocode_code_mode::code_mode::pyrepl::resolve_pyrepl_bin().expect("pyrepl binary");
+        let mut environment: Vec<_> = std::env::vars_os().collect();
+        if !environment.iter().any(|(key, _)| key == "SHELL") {
+            environment.push((
+                "SHELL".into(),
+                nanocode_home::shell::default_shell_path().into(),
+            ));
+        }
+        let scope = Arc::new(nanocode_home::SessionScope {
+            settings: Arc::default(),
+            nanocode_home: std::env::temp_dir(),
+            environment,
+            pass_env: Vec::new(),
+            pyrepl_bin: Some(pyrepl_bin),
+            pre_tool_hook: Some(Arc::new(|_, _| Ok(()))),
+        });
         let context = ToolContext::new("model", &session, "call", &[], CODE_MODE_OUTPUT_TOKENS);
         nanocode_executor::Builder::new_current_thread()
             .enable_all()
             .build()
             .unwrap()
-            .block_on(async {
+            .block_on(scope.run(async {
                 let input = ToolInput::Function(
                     serde_json::value::to_raw_value(&serde_json::json!({"cmd":"ok"})).unwrap(),
                 );
@@ -454,7 +471,7 @@ mod python_tool_tests {
                 nanocode_code_mode::code_mode::pyrepl::retire_lease(&session).unwrap();
                 assert!(run.success, "{:?}", run.output);
                 assert!(matches!(&run.nested_calls[..], [call] if call.name == "web__run" && call.success));
-            });
+            }));
     }
 
     #[cfg(not(target_family = "wasm"))]
