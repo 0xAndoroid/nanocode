@@ -1724,61 +1724,96 @@ END {
   }
 }'
 
+prepare_upload() {
+  local offset size lines consumed boundary
+  size=$(stat -c %s "$results") || return 1
+  if [ -e "$root/state/uploaded" ]; then
+    offset=$(cat "$root/state/uploaded") || return 1
+    [[ $offset =~ ^(0|[1-9][0-9]*)$ ]] || return 1
+  else
+    offset=$(( size > upload_first_bytes ? size - upload_first_bytes : 0 ))
+  fi
+  [ "$size" -lt "$offset" ] && offset=0
+  dd if="$results" iflag=skip_bytes,count_bytes skip="$offset" count=$(( size - offset )) \
+    status=none >"$root/tmp/upload.raw" || return 1
+  lines=$(wc -l <"$root/tmp/upload.raw") || return 1
+  head -n "$lines" "$root/tmp/upload.raw" >"$root/tmp/upload.jsonl" || return 1
+  consumed=$(wc -c <"$root/tmp/upload.jsonl") || return 1
+  if [ "$offset" -gt 0 ]; then
+    boundary=$(
+      set -o pipefail
+      dd if="$results" bs=1 skip=$(( offset - 1 )) count=1 status=none | wc -l
+    ) || return 1
+    if [ "$boundary" -eq 0 ]; then
+      sed -i 1d "$root/tmp/upload.jsonl" || return 1
+    fi
+  fi
+  rm -f "$root/tmp/upload.raw" || return 1
+  echo $(( offset + consumed )) >"$root/state/uploaded.tmp"
+}
+
 upload() {
-  local db=$root/db offset size lines consumed try name file
-  mkdir -p "$root/state" "$root/tmp"
+  local db=$root/db try name file updated current push
+  mkdir -p "$root/state" "$root/tmp" || return 1
+  prepare_upload || return 1
   if [ ! -d "$db/.git" ]; then
-    rm -rf "$db"
+    rm -rf "$db" || return 1
     git clone -q "$db_remote" "$db" || return 1
   fi
-  size=$(stat -c %s "$results" 2>/dev/null || echo 0)
-  offset=$(cat "$root/state/uploaded" 2>/dev/null || echo $(( size > upload_first_bytes ? size - upload_first_bytes : 0 )))
-  [ "$size" -lt "$offset" ] && offset=0
-  tail -c +$(( offset + 1 )) "$results" | head -c $(( size - offset )) >"$root/tmp/upload.raw"
-  lines=$(wc -l <"$root/tmp/upload.raw")
-  head -n "$lines" "$root/tmp/upload.raw" >"$root/tmp/upload.jsonl"
-  consumed=$(wc -c <"$root/tmp/upload.jsonl")
-  if [ "$offset" -gt 0 ] && [ "$(tail -c +"$offset" "$results" | head -c 1 | wc -l)" -eq 0 ]; then
-    sed -i 1d "$root/tmp/upload.jsonl"
-  fi
-  rm -f "$root/tmp/upload.raw"
   for ((try = 0; try < upload_tries; try++)); do
-    git -C "$db" fetch -q origin 2>/dev/null
+    git -C "$db" fetch -q origin || return 1
     if git -C "$db" rev-parse -q --verify origin/data >/dev/null; then
       git -C "$db" checkout -q -B data origin/data || return 1
       git -C "$db" reset -q --hard origin/data || return 1
+      push=false
     else
-      git -C "$db" checkout -q --orphan data 2>/dev/null
-      git -C "$db" rm -rfq . 2>/dev/null
+      [ "$?" -eq 1 ] || return 1
+      current=$(git -C "$db" branch --show-current) || return 1
+      if [ "$current" != data ]; then
+        git -C "$db" checkout -q --orphan data || return 1
+      fi
+      git -C "$db" rm -rfq --ignore-unmatch . || return 1
+      push=true
     fi
-    git -C "$db" clean -fdxq
-    mkdir -p "$db/fuzzing/logs"
-    touch "$db/fuzzing/data.jsonl"
-    : >"$root/tmp/keep_logs"
-    cat "$db/fuzzing/data.jsonl" "$root/tmp/upload.jsonl" | gawk -v host="$host" -v now="$(now)" \
-      -v commits_kept="$commits_kept" -v failures_kept="$failures_kept" -v keep_logs="$root/tmp/keep_logs" \
-      "$field_awk$merge_awk" >"$root/tmp/data.jsonl" || return 1
+    git -C "$db" clean -fdxq || return 1
+    mkdir -p "$db/fuzzing/logs" || return 1
+    touch "$db/fuzzing/data.jsonl" || return 1
+    : >"$root/tmp/keep_logs" || return 1
+    updated=$(now) || return 1
+    gawk -v host="$host" -v now="$updated" -v commits_kept="$commits_kept" \
+      -v failures_kept="$failures_kept" -v keep_logs="$root/tmp/keep_logs" \
+      "$field_awk$merge_awk" "$db/fuzzing/data.jsonl" "$root/tmp/upload.jsonl" \
+      >"$root/tmp/data.jsonl" || return 1
     mv "$root/tmp/data.jsonl" "$db/fuzzing/data.jsonl" || return 1
-    while read -r name; do
+    printf '\n' >>"$root/tmp/keep_logs" || return 1
+    while :; do
+      IFS= read -r name || return 1
+      [ -n "$name" ] || break
       file=$db/fuzzing/logs/$name
-      [ -f "$file" ] || [ ! -f "$logs/$name" ] || tail -c "$log_bytes_max" "$logs/$name" >"$file"
-    done <"$root/tmp/keep_logs"
+      if [ ! -f "$file" ] && [ -f "$logs/$name" ]; then
+        tail -c "$log_bytes_max" "$logs/$name" >"$file" || return 1
+      fi
+    done <"$root/tmp/keep_logs" || return 1
     for file in "$db"/fuzzing/logs/*; do
       [ -f "$file" ] || continue
-      grep -qxF "$(basename "$file")" "$root/tmp/keep_logs" || rm -f "$file"
+      grep -qxF -- "${file##*/}" "$root/tmp/keep_logs" && continue
+      [ "$?" -eq 1 ] || return 1
+      rm -f "$file" || return 1
     done
-    gawk -v now="$(now)" -v failing_shown="$failing_shown" -v message_chars="$message_chars" \
+    gawk -v now="$updated" -v failing_shown="$failing_shown" -v message_chars="$message_chars" \
       "$field_awk$readme_awk" "$db/fuzzing/data.jsonl" >"$db/README.md" || return 1
     git -C "$db" add -A || return 1
-    if git -C "$db" diff --cached --quiet; then
-      echo $(( offset + consumed )) >"$root/state/uploaded"
-      return 0
+    git -C "$db" diff --cached --quiet || {
+      [ "$?" -eq 1 ] || return 1
+      git -C "$db" -c user.name="cfo-$host" -c user.email="cfo-$host@users.noreply.github.com" \
+        commit -q -m "🌱 $host" || return 1
+      push=true
+    }
+    if [ "$push" = true ]; then
+      git -C "$db" push -q origin data || continue
     fi
-    git -C "$db" -c user.name="cfo-$host" -c user.email="cfo-$host@users.noreply.github.com" commit -q -m "🌱 $host" || return 1
-    if git -C "$db" push -q origin data; then
-      echo $(( offset + consumed )) >"$root/state/uploaded"
-      return 0
-    fi
+    mv "$root/state/uploaded.tmp" "$root/state/uploaded" || return 1
+    return 0
   done
   return 1
 }
