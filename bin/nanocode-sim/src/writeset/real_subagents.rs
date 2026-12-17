@@ -1238,6 +1238,35 @@ struct Durable {
     messages: Vec<Vec<u8>>,
     open: u64,
     empty: u64,
+    seeded: bool,
+}
+
+impl Durable {
+    fn record(&mut self, entry: Entry) {
+        match entry {
+            Entry::Input {
+                class: InputClass::Prompt,
+                ..
+            } => {
+                self.prompts += 1;
+                self.open += 1;
+            }
+            Entry::Input {
+                class: InputClass::AgentMessage,
+                content,
+                ..
+            } => {
+                self.open += 1;
+                self.messages.push(match content {
+                    Content::Inline(bytes) => bytes,
+                    other => format!("{other:?}").into_bytes(),
+                });
+            }
+            Entry::Close(_) if self.open == 0 => self.empty += 1,
+            Entry::Close(_) => self.open = 0,
+            _ => {}
+        }
+    }
 }
 
 async fn durable(memory: &MemoryGates, state: &str) -> Result<Durable, String> {
@@ -1260,32 +1289,127 @@ async fn durable(memory: &MemoryGates, state: &str) -> Result<Durable, String> {
         let decoded = nanocode_gatelog::decode(session.key(), record)
             .map_err(|error| format!("decode a gate of {state}: {error:?}"))?;
         for entry in decoded.entries {
-            match entry {
-                Entry::Input {
-                    class: InputClass::Prompt,
-                    ..
-                } => {
-                    durable.prompts += 1;
-                    durable.open += 1;
-                }
-                Entry::Input {
-                    class: InputClass::AgentMessage,
-                    content,
-                    ..
-                } => {
-                    durable.open += 1;
-                    durable.messages.push(match content {
-                        Content::Inline(bytes) => bytes,
-                        other => format!("{other:?}").into_bytes(),
-                    });
-                }
-                Entry::Close(_) if durable.open == 0 => durable.empty += 1,
-                Entry::Close(_) => durable.open = 0,
-                _ => {}
-            }
+            durable.record(entry);
         }
     }
     Ok(durable)
+}
+
+fn codex_seed(inputs: &[Box<RawValue>]) -> bool {
+    use nanocode_backend_codex::durability::CodexDecision;
+
+    let mut decisions = inputs
+        .iter()
+        .map(|input| serde_json::from_str::<CodexDecision>(input.get()))
+        .peekable();
+    if !matches!(decisions.next(), Some(Ok(CodexDecision::Context { .. }))) {
+        return false;
+    }
+    decisions.next_if(|d| matches!(d, Ok(CodexDecision::Prefix(items)) if !items.is_empty()));
+    decisions.next_if(|d| matches!(d, Ok(CodexDecision::Settings(_))));
+    decisions.next_if(|d| matches!(d, Ok(CodexDecision::Reasoning(_))));
+    let mut at = 0;
+    for decision in decisions {
+        let items = match decision {
+            Ok(CodexDecision::ClientItems(items)) => items,
+            Ok(CodexDecision::Splice { from, to, items })
+                if from == to && u64::from(from) == at =>
+            {
+                items
+            }
+            _ => return false,
+        };
+        if items.is_empty() {
+            return false;
+        }
+        at += items.len() as u64;
+    }
+    at > 0
+}
+
+async fn fork_seed(
+    session: &nanocode_gates::GateSession,
+    family: Family,
+    entries: &[Entry],
+) -> Result<bool, String> {
+    use nanocode::claude::durability::ClaudeDecision;
+    use nanocode_gatelog::Outcome;
+
+    let inputs = match (family, entries) {
+        (Family::Claude, [splice, Entry::Close(Outcome::Completed)]) => {
+            std::slice::from_ref(splice)
+        }
+        (
+            Family::Codex,
+            [
+                Entry::Template(_),
+                inputs @ ..,
+                Entry::Close(Outcome::Completed),
+            ],
+        ) => inputs,
+        _ => return Ok(false),
+    };
+    let mut turn = None;
+    let mut decisions = Vec::new();
+    for entry in inputs {
+        let Entry::Input {
+            class: InputClass::Harness,
+            content,
+            ..
+        } = entry
+        else {
+            return Ok(false);
+        };
+        let bytes = session
+            .bytes(content)
+            .await
+            .map_err(|error| error.to_string())?;
+        let (input, _) = nanocode_gates::unframed(InputClass::Harness, &bytes)?;
+        if input.turn.is_empty() || turn.as_ref().is_some_and(|id| *id != input.turn) {
+            return Ok(false);
+        }
+        turn = Some(input.turn);
+        decisions.push(input.value);
+    }
+    Ok(match (family, decisions.as_slice()) {
+        (Family::Claude, [splice]) => matches!(
+            serde_json::from_str(splice.get()),
+            Ok(ClaudeDecision::Splice { from: 0, to: 0, messages }) if !messages.is_empty()
+        ),
+        (Family::Codex, inputs) => codex_seed(inputs),
+        _ => false,
+    })
+}
+
+async fn fork_log(
+    memory: &Arc<MemoryGates>,
+    state: &str,
+    family: Family,
+) -> Result<Durable, String> {
+    let session =
+        nanocode_gates::GateSession::read(memory.clone(), Session::new(state), live_policy())
+            .await
+            .map_err(|error| format!("read {state}: {error}"))?;
+    let live = session.live().map_err(|error| error.to_string())?;
+    let mut log = Durable::default();
+    if let Some(head) = live.gates().get(0)
+        && head.seq == 1
+        && head.turn == 0
+        && head.kind == nanocode_gatelog::Kind::Reply
+    {
+        let seed: Vec<_> = live
+            .iter()
+            .take_while(|record| record.at.seq == head.seq)
+            .map(|record| record.into_owned().entry)
+            .collect();
+        log.seeded = fork_seed(&session, family, &seed).await?;
+    }
+    for record in live.iter() {
+        if !log.seeded || record.at.seq != 1 {
+            log.record(record.into_owned().entry);
+        }
+    }
+    Ok(log)
 }
 
 async fn everything(memory: &MemoryGates, plan: &Plan) -> Result<Vec<Durable>, String> {
@@ -2210,6 +2334,15 @@ fn ledgers(plan: &Plan) -> Vec<u64> {
         .collect()
 }
 
+const fn live_policy() -> Policy {
+    Policy {
+        codec: Codec::Plain,
+        at_risk: AtRisk { max: None },
+        seen: Window::Turns(SEEN_TURNS),
+        thinking: ThinkingRetention::Session,
+    }
+}
+
 fn live_facts(
     memory: &Arc<MemoryGates>,
     crash: Crash,
@@ -2219,12 +2352,7 @@ fn live_facts(
     let crashing = ledger_store(memory, crash, ledgers(plan));
     let facts = GateFacts::new(GateConfig {
         store: crashing.clone(),
-        policy: Policy {
-            codec: Codec::Plain,
-            at_risk: AtRisk { max: None },
-            seen: Window::Turns(SEEN_TURNS),
-            thinking: ThinkingRetention::Session,
-        },
+        policy: live_policy(),
         extract: family.extract(plan.listed),
         tools: Arc::new(LiveEffects),
         workspace: None,
@@ -3275,7 +3403,7 @@ fn judge_live(run: &mut Run, plan: &Plan, tree: &Tree, ids: &AgentIds, logs: &[D
     }
 }
 
-fn judge_fork(run: &mut Run, plan: &Plan, reopened: &Reopened, log: &Durable) {
+fn judge_fork(run: &mut Run, plan: &Plan, reopened: &Reopened, log: &Durable, family: Family) {
     let Some(fork) = &plan.fork else {
         return;
     };
@@ -3303,6 +3431,16 @@ fn judge_fork(run: &mut Run, plan: &Plan, reopened: &Reopened, log: &Durable) {
         );
         return;
     }
+    run.checked(Invariant::D3);
+    if family != Family::Gemini && !log.seeded {
+        run.fail(
+            Invariant::D3,
+            format!(
+                "subagents live: the {family:?} fork of {} lacks a sealed seed",
+                fork.parent
+            ),
+        );
+    }
     let unrecorded = reopened
         .reopened
         .children
@@ -3310,13 +3448,13 @@ fn judge_fork(run: &mut Run, plan: &Plan, reopened: &Reopened, log: &Durable) {
         .any(|child| child.state == fork.state && !child.started);
     if unrecorded {
         run.cover("subagents_live_fork_unrecorded");
-        run.checked(Invariant::D3);
-        if log.prompts > 0 || !reopened.fork_failed {
+        if log.prompts > 0 || log.empty > 0 || !reopened.fork_failed {
             run.fail(
                 Invariant::D3,
                 format!(
-                    "subagents live: the fork of {} reopened before its first turn was recorded, yet it ran {} prompts and failed: {}",
-                    fork.parent, log.prompts, reopened.fork_failed
+                    "subagents live: the unrecorded fork of {} ran {} prompts, \
+                     {} empty turns and failed: {}",
+                    fork.parent, log.prompts, log.empty, reopened.fork_failed
                 ),
             );
         }
@@ -3337,7 +3475,6 @@ fn judge_fork(run: &mut Run, plan: &Plan, reopened: &Reopened, log: &Durable) {
             format!("subagents live: the fork of {} never started", fork.parent),
         );
     }
-    run.checked(Invariant::D3);
     if log.prompts != 1 || log.open > 0 || log.empty > 0 {
         run.fail(
             Invariant::D3,
@@ -3820,10 +3957,10 @@ fn live_scenario(run: &mut Run, plan: &Plan, family: Family) -> Result<(), Strin
         let log = finished(
             "reading the fork's log",
             crate::host::entered(seed, &clock, || {
-                epoch(seed, &clock, durable(&memory, &fork.state))
+                epoch(seed, &clock, fork_log(&memory, &fork.state, family))
             }),
         )?;
-        judge_fork(run, plan, &reopened, &log);
+        judge_fork(run, plan, &reopened, &log, family);
     }
     judge_bodies(
         run,
