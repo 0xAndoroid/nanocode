@@ -52,7 +52,6 @@ const OPEN: u8 = 0;
 const CLOSING: u8 = 1;
 const STOPPED: u8 = 2;
 
-const MAX_ROUNDS_PER_TURN: usize = 256;
 const MAX_OVERFLOW_COMPACTION_RECOVERIES: u32 = 2;
 const MAX_COMPACTION_TRANSCRIPT_BYTES: usize = 400_000;
 pub const COMPACTION_TOOL_RESULT_MAX_CHARS: usize = 2_000;
@@ -1952,9 +1951,6 @@ impl Inner {
         let mut empty_recovered = false;
         let mut incomplete_nudged = false;
         let mut total_usage = PiUsage::default();
-        let mut outcome: Result<TurnResult> = Err(NanocodeError::InvalidRequest(format!(
-            "Pi turn reached maximum tool rounds ({MAX_ROUNDS_PER_TURN}) without completing"
-        )));
         let (mut output_limits, mut continuation) = self.folded.read(|fold| {
             let Some(fold) = fold.as_ref().filter(|_| resuming_turn) else {
                 return (0, None);
@@ -1967,35 +1963,30 @@ impl Inner {
         let mut last_tool_error: Option<String> = None;
         let mut consecutive_tool_errors: usize = 0;
 
-        if resuming_turn && let Some(text) = resumed_completed_text {
-            let turn_usage = total_usage.to_turn_usage(None);
-            outcome = Ok(TurnResult {
-                request_id: prompt.request_id.clone(),
-                turn_id: Some(turn_id.clone()),
-                final_message: text,
-                usage: Some(turn_usage),
-                boundary: None,
-            });
-            self.commit_pi_fact(Fact::Decision(Decision::Backend(
-                PiDecision::TurnFinished {
-                    request_id: request_id_str.clone(),
-                },
-            )))
-            .await?;
-        }
-
-        let skip_rounds = outcome.is_ok();
-        for _round in 0..if skip_rounds { 0 } else { MAX_ROUNDS_PER_TURN } {
+        let outcome = loop {
+            if resuming_turn && let Some(text) = resumed_completed_text {
+                self.commit_pi_fact(Fact::Decision(Decision::Backend(
+                    PiDecision::TurnFinished {
+                        request_id: request_id_str.clone(),
+                    },
+                )))
+                .await?;
+                break Ok(TurnResult {
+                    request_id: prompt.request_id.clone(),
+                    turn_id: Some(turn_id.clone()),
+                    final_message: text,
+                    usage: Some(total_usage.to_turn_usage(None)),
+                    boundary: None,
+                });
+            }
             if cancel.is_fired() || self.life() != OPEN {
-                outcome = Err(NanocodeError::TurnCancelled);
-                break;
+                break Err(NanocodeError::TurnCancelled);
             }
             if let Some(reason) = continuation.take() {
                 if output_limits > MAX_OUTPUT_CONTINUATIONS {
-                    outcome = Err(NanocodeError::InvalidRequest(format!(
+                    break Err(NanocodeError::InvalidRequest(format!(
                         "Pi model output truncated before completion (stop_reason={reason})"
                     )));
-                    break;
                 }
                 let content = vec![PiContent::Text {
                     text: OUTPUT_CONTINUATION_PROMPT.to_owned(),
@@ -2195,12 +2186,10 @@ impl Inner {
                             continue;
                         }
                         if cancel.is_fired() {
-                            outcome = Err(NanocodeError::TurnCancelled);
-                            break;
+                            break Err(NanocodeError::TurnCancelled);
                         }
                     }
-                    outcome = Err(error);
-                    break;
+                    break Err(error);
                 }
             };
             let model_duration_ns =
@@ -2221,12 +2210,11 @@ impl Inner {
             let has_visible_content = !text.trim().is_empty() || !tool_calls.is_empty();
 
             if matches!(stop_lower.as_deref(), Some("refusal")) {
-                outcome = Err(NanocodeError::InvalidRequest(if text.trim().is_empty() {
+                break Err(NanocodeError::InvalidRequest(if text.trim().is_empty() {
                     "Pi model refused the request".into()
                 } else {
                     format!("Pi model refused the request: {}", text.trim())
                 }));
-                break;
             }
 
             let model_out_seq = match serde_json::value::to_raw_value(&response) {
@@ -2301,20 +2289,18 @@ impl Inner {
                     continue;
                 }
                 if text.trim().is_empty() {
-                    outcome = Err(NanocodeError::InvalidRequest(
+                    break Err(NanocodeError::InvalidRequest(
                         "Pi model returned an empty response with no tool calls".into(),
                     ));
-                    break;
                 }
                 let turn_usage = total_usage.to_turn_usage(None);
-                outcome = Ok(TurnResult {
+                break Ok(TurnResult {
                     request_id: prompt.request_id.clone(),
                     turn_id: Some(turn_id.clone()),
                     final_message: text,
                     usage: Some(turn_usage),
                     boundary: None,
                 });
-                break;
             }
 
             output_limits = 0;
@@ -2326,7 +2312,6 @@ impl Inner {
             let batches = tool_call_batches(&tool_calls, &tool_routes, &self.config.runtime);
             for batch in batches {
                 if cancel.is_fired() || self.life() != OPEN {
-                    outcome = Err(NanocodeError::TurnCancelled);
                     cancelled_at = Some(batch.start);
                     break;
                 }
@@ -2435,7 +2420,6 @@ impl Inner {
                     let (result, tool_duration_ns) = result;
                     let Some((result_content, is_error)) = result else {
                         batch_cancelled = true;
-                        outcome = Err(NanocodeError::TurnCancelled);
                         let cancelled_content = vec![PiContent::Text {
                             text: OpenToolCalls::INTERRUPTED.to_owned(),
                         }];
@@ -2548,11 +2532,10 @@ impl Inner {
                         consecutive_tool_errors = 1;
                     }
                     if consecutive_tool_errors >= MAX_CONSECUTIVE_IDENTICAL_TOOL_ERRORS {
-                        outcome = Err(NanocodeError::InvalidRequest(format!(
+                        break Err(NanocodeError::InvalidRequest(format!(
                             "Pi aborted after {consecutive_tool_errors} consecutive identical tool errors: {}",
                             last_tool_error.as_deref().unwrap_or_default()
                         )));
-                        break;
                     }
                 } else {
                     last_tool_error = None;
@@ -2568,9 +2551,9 @@ impl Inner {
                     "Tool call cancelled before dispatch.",
                 )
                 .await?;
-                break;
+                break Err(NanocodeError::TurnCancelled);
             }
-        }
+        };
 
         if outcome.is_ok()
             || (matches!(outcome, Err(NanocodeError::TurnCancelled))

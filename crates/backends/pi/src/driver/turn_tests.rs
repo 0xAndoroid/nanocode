@@ -442,12 +442,15 @@ impl Tool for HeldTool {
     }
 }
 
-fn tool_calls() -> String {
-    let calls = ["first", "second"].map(|id| {
-        json!({
-            "type":"function_call","call_id":id,"name":"probe","arguments":"{}","status":"completed"
+fn tool_calls(ids: &[&str]) -> String {
+    let calls: Vec<_> = ids
+        .iter()
+        .map(|id| {
+            json!({
+                "type":"function_call","call_id":id,"name":"probe","arguments":"{}","status":"completed"
+            })
         })
-    });
+        .collect();
     let end = json!({
         "type":"response.completed","response":{"status":"completed","output":calls}
     });
@@ -480,7 +483,7 @@ fn compaction_keeps_calls_paired_across_a_developer_edit() {
                 }
                 return Some(answer("done"));
             }
-            Some(tool_calls())
+            Some(tool_calls(&["first", "second"]))
         });
         cfg.runtime = ToolRuntime::new("/workspace", vec![tool.clone()]);
         let agent = BackendRuntime::new("session").0.bind(Driver::new(cfg));
@@ -492,6 +495,56 @@ fn compaction_keeps_calls_paired_across_a_developer_edit() {
             .unwrap();
         tool.release.fire();
         assert_eq!(turn.await.unwrap().final_message, "done");
+    });
+}
+
+#[derive(Default)]
+struct CountedTool(std::sync::atomic::AtomicUsize);
+
+impl Tool for CountedTool {
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition::function("probe", "probe", json!({"type":"object"}))
+    }
+
+    fn execute<'a, 'b, 'c>(
+        &'a self,
+        _: ToolInput,
+        _: ToolContext<'b>,
+    ) -> ToolCallFuture<'c, ToolResult>
+    where
+        'a: 'c,
+        'b: 'c,
+        Self: 'c,
+    {
+        self.0.fetch_add(1, Ordering::Relaxed);
+        Box::pin(async { Ok(ToolOutput::text("ok")) })
+    }
+}
+
+#[test]
+fn a_turn_runs_more_than_256_tool_rounds() {
+    run(async {
+        let rounds = 257;
+        let tool = Arc::new(CountedTool::default());
+        let mut cfg = config(move |body| {
+            let results = body["input"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|item| item["type"] == "function_call_output")
+                .count();
+            Some(if results < rounds {
+                tool_calls(&[&format!("call-{results}")])
+            } else {
+                answer("done")
+            })
+        });
+        cfg.auto_compact_window = None;
+        cfg.runtime = ToolRuntime::new("/workspace", vec![tool.clone()]);
+        let (agent, _) = open(cfg, gates(Arc::new(MemoryGates::new()))).await;
+        let turn = agent.prompt("question").await.unwrap();
+        assert_eq!(turn.await.unwrap().final_message, "done");
+        assert_eq!(tool.0.load(Ordering::Relaxed), rounds);
     });
 }
 
@@ -577,7 +630,7 @@ fn cold_reopen_closes_held_calls_across_an_edit_without_replaying_them() {
     run(async {
         let store = Arc::new(MemoryGates::new());
         let tool = Arc::new(HeldTool::default());
-        let mut cfg = config(|_| Some(tool_calls()));
+        let mut cfg = config(|_| Some(tool_calls(&["first", "second"])));
         cfg.runtime = ToolRuntime::new("/workspace", vec![tool.clone()]);
         let (agent, _) = open(cfg, gates(store.clone())).await;
         let request = || PromptRequest::new("question").request_id("id");
