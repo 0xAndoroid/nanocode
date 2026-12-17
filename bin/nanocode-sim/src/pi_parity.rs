@@ -2539,6 +2539,53 @@ async fn check_born<F: nanocode_gates::Continuation>(
     Ok(())
 }
 
+async fn caller_owned_empty_answer() -> Result<(), String> {
+    let scope = Arc::new(nanocode_home::SessionScope {
+        settings: Arc::new(nanocode_home::SessionSettings {
+            persistence_nudge: Some(false),
+            ..Default::default()
+        }),
+        nanocode_home: PathBuf::from("/sim-home"),
+        environment: Vec::new(),
+        pass_env: Vec::new(),
+        pyrepl_bin: None,
+        pre_tool_hook: None,
+    });
+    let claude = ClaudeCarry::new().await?;
+    let source = "claude-empty";
+    claude.turn(source, "claude-first", "done").await?;
+    let cut = claude.cut(source).await?;
+    let forked = claude.fork(source).await?;
+    scope
+        .run(claude.turn(source, "claude-empty-stop", ""))
+        .await?;
+    claude.cut(source).await?;
+    if claude.carry(source, cut, &forked).await? != 1 {
+        return Err("expected one carried Claude turn".to_owned());
+    }
+    claude.cut(&forked).await?;
+    let sim = PiClosed::new().await?;
+    let id = "pi-empty-after-tool";
+    let first = anthropic_reply(&[reply_text("done")], "end_turn");
+    sim.turns(id, &[("before", vec![Some(first)], true)])
+        .await?;
+    let cut = sim.cut(id).await?;
+    let forked = sim.fork(id).await?;
+    let tool = anthropic_reply(
+        &[reply_tool("call_read", "read", "/workspace/a.txt")],
+        "tool_use",
+    );
+    let empty = anthropic_reply(&[reply_text("")], "end_turn");
+    scope
+        .run(sim.turns(id, &[("read", vec![Some(tool), Some(empty)], true)]))
+        .await?;
+    sim.recut(id).await?;
+    if sim.carry(id, cut, &forked).await? != 1 {
+        return Err("expected one carried Pi turn after an empty answer".to_owned());
+    }
+    sim.recut(&forked).await
+}
+
 async fn pi_recut_after_carry() -> Result<(), String> {
     let answer = |text: &str| Some(anthropic_reply(&[reply_text(text)], "end_turn"));
     let partial = Some(anthropic_reply(
@@ -3250,6 +3297,7 @@ async fn check_carried_turns(
         nanocode_gates::sim::Mutation::None
     });
     let result = async {
+        caller_owned_empty_answer().await?;
         pi_closed_suffix().await?;
         pi_recut_after_carry().await?;
         pi_legacy_record()
