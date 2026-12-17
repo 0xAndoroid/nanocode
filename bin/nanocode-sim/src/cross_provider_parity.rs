@@ -62,6 +62,7 @@ pub enum CrossProviderParityMutation {
     #[default]
     None,
     MissingTextBlockEnd,
+    MissingReasoningStart,
     LateTextBlockEnd,
     ClaudeOpenAiEffortDrift,
     ClaudeOpenAiRefusalDrift,
@@ -80,6 +81,7 @@ impl CrossProviderParityMutation {
         match name {
             "none" => Some(Self::None),
             "missing_text_block_end" => Some(Self::MissingTextBlockEnd),
+            "missing_reasoning_start" => Some(Self::MissingReasoningStart),
             "late_text_block_end" => Some(Self::LateTextBlockEnd),
             "claude_openai_effort_drift" => Some(Self::ClaudeOpenAiEffortDrift),
             "claude_openai_refusal_drift" => Some(Self::ClaudeOpenAiRefusalDrift),
@@ -99,6 +101,7 @@ impl CrossProviderParityMutation {
         match self {
             Self::None => "none",
             Self::MissingTextBlockEnd => "missing_text_block_end",
+            Self::MissingReasoningStart => "missing_reasoning_start",
             Self::LateTextBlockEnd => "late_text_block_end",
             Self::ClaudeOpenAiEffortDrift => "claude_openai_effort_drift",
             Self::ClaudeOpenAiRefusalDrift => "claude_openai_refusal_drift",
@@ -116,6 +119,7 @@ impl CrossProviderParityMutation {
     pub fn names() -> String {
         [
             "missing_text_block_end",
+            "missing_reasoning_start",
             "late_text_block_end",
             "claude_openai_effort_drift",
             "claude_openai_refusal_drift",
@@ -429,6 +433,7 @@ data: ",
 fn check_tool_text_blocks(
     mut events: AgentEvents,
     expected: &[&str],
+    reasoning: &[bool],
     mutation: CrossProviderParityMutation,
 ) -> Result<(), String> {
     let mut stream: Vec<_> = std::iter::from_fn(|| events.try_recv()).collect();
@@ -452,21 +457,78 @@ fn check_tool_text_blocks(
             .ok_or("text end after model completion")?
             .rotate_left(1);
     }
-    check_block_order(stream, expected)
+    check_block_order(stream, expected, reasoning)
 }
 
-pub(crate) fn check_text_blocks(mut events: AgentEvents, expected: &[&str]) -> Result<(), String> {
-    check_block_order(std::iter::from_fn(|| events.try_recv()), expected)
+pub(crate) fn check_text_blocks(
+    mut events: AgentEvents,
+    expected: &[&str],
+    reasoning: &[bool],
+) -> Result<(), String> {
+    check_block_order(
+        std::iter::from_fn(|| events.try_recv()),
+        expected,
+        reasoning,
+    )
 }
 
 fn check_block_order(
     events: impl IntoIterator<Item = AgentEvent>,
     expected: &[&str],
+    reasoning: &[bool],
 ) -> Result<(), String> {
-    use nanocode_agent_core::events::{AgentEventData, AssistantEvent};
+    use nanocode_agent_core::events::{AgentEventData, AssistantEvent, ModelEvent, ReasoningEvent};
+    let mut calls = reasoning.iter().peekable();
+    let mut start = None;
+    let mut thought = false;
     let mut blocks = Vec::new();
     let mut text = String::new();
     for event in events {
+        match event.kind {
+            AgentEventKind::ModelResponseStarted | AgentEventKind::ReasoningStarted => {
+                let fields: BTreeMap<String, Value> =
+                    event.decode_payload().map_err(|e| e.to_string())?;
+                if fields
+                    .keys()
+                    .any(|key| !matches!(key.as_str(), "model_call_index" | "turn_id"))
+                {
+                    return Err(format!("unexpected content in {:?}", event.kind));
+                }
+                match event.data().map_err(|error| error.to_string())? {
+                    AgentEventData::Model(ModelEvent::ResponseStarted(marker))
+                        if start.is_none() =>
+                    {
+                        start = Some(marker.model_call_index);
+                    }
+                    AgentEventData::Reasoning(ReasoningEvent::Started(marker))
+                        if start == Some(marker.model_call_index) && !thought =>
+                    {
+                        thought = true
+                    }
+                    _ => return Err(format!("unexpected stream marker {:?}", event.kind)),
+                }
+            }
+            AgentEventKind::ReasoningSummaryDelta
+            | AgentEventKind::AssistantDelta
+            | AgentEventKind::ToolInputDelta
+            | AgentEventKind::ModelCallCompleted => {
+                if start.is_none() || calls.peek().copied() != Some(&thought) {
+                    return Err(format!(
+                        "wrong stream starts before {:?}: {start:?}, {thought}",
+                        event.kind
+                    ));
+                }
+                if event.kind == AgentEventKind::ModelCallCompleted {
+                    let payload: Value = event.decode_payload().map_err(|e| e.to_string())?;
+                    if payload["call_index"] != json!(start.take()) {
+                        return Err("response did not match model call".to_owned());
+                    }
+                    calls.next();
+                    thought = false;
+                }
+            }
+            _ => {}
+        }
         match event.kind {
             AgentEventKind::AssistantDelta | AgentEventKind::AssistantTextBlockEnd => {
                 match event.data().map_err(|error| error.to_string())? {
@@ -492,6 +554,9 @@ fn check_block_order(
             }
             _ => {}
         }
+    }
+    if start.is_some() || calls.next().is_some() {
+        return Err("incomplete stream starts".to_owned());
     }
     if blocks != expected || !text.is_empty() {
         return Err(format!(
@@ -1731,7 +1796,12 @@ async fn run_claude_openai_e2e_one(
         .result()
         .await
         .map_err(|error| format!("result1 claude->{model}: {error}"))?;
-    check_tool_text_blocks(events1, &["Checking.", &first_reply], mutation)?;
+    check_tool_text_blocks(
+        events1,
+        &["Checking.", &first_reply],
+        &[true, false],
+        mutation,
+    )?;
     if turn1.final_message != first_reply {
         return Err(format!(
             "claude->{model} turn1 final_message={:?} expected {:?}",
@@ -2788,6 +2858,87 @@ async fn check_codex_anthropic_headless_refusal_recovery(
     Ok(digest)
 }
 
+async fn check_hidden_thinking(
+    seed: u64,
+    clock: &Arc<Clock>,
+    mutation: CrossProviderParityMutation,
+) -> Result<(), String> {
+    let model = "claude-opus-5-5";
+    let hidden = if seed.is_multiple_of(2) {
+        json!({"type":"redacted_thinking", "data":"opaque"})
+    } else {
+        json!({"type":"thinking", "thinking":"", "signature":"opaque"})
+    };
+    let reply = anthropic_sse(&[
+        (
+            "message_start",
+            json!({"type":"message_start", "message":{
+            "id":"msg_hidden", "type":"message", "role":"assistant", "model":model,
+            "content":[], "usage":{"input_tokens":12, "output_tokens":0}}}),
+        ),
+        (
+            "content_block_start",
+            json!({"type":"content_block_start", "index":0, "content_block":hidden}),
+        ),
+        (
+            "content_block_stop",
+            json!({"type":"content_block_stop", "index":0}),
+        ),
+        (
+            "content_block_start",
+            json!({"type":"content_block_start", "index":1,
+            "content_block":{"type":"text", "text":"done"}}),
+        ),
+        (
+            "content_block_stop",
+            json!({"type":"content_block_stop", "index":1}),
+        ),
+        (
+            "message_delta",
+            json!({"type":"message_delta", "delta":{"stop_reason":"end_turn"},
+            "usage":{"output_tokens":4}}),
+        ),
+        ("message_stop", json!({"type":"message_stop"})),
+    ]);
+    let transport = Arc::new(ScriptedClaudeTransport::new(vec![reply]));
+    let client = ClaudeClient::with_api_key("https://proxy.sim/v1/messages", "sk-sim")
+        .with_transport(TransportProxy(transport));
+    let store = nanocode::session_store(SimSql::open(seed, clock).store())
+        .map_err(|error| error.to_string())?;
+    let runtime = Nanocode::builder()
+        .runner_management(false)
+        .workspace(std::env::temp_dir())
+        .claude(ClaudeHarness::new(client).headless(true))
+        .durability(store)
+        .build()
+        .map_err(|error| error.to_string())?;
+    let (agent, mut events) = runtime
+        .spawn()
+        .harness_model(ModelSelection::new(HarnessFamily::Claude, model))
+        .thinking(Thinking::Max)
+        .build()
+        .await
+        .map_err(|error| error.to_string())?;
+    agent
+        .prompt("answer")
+        .await
+        .map_err(|error| error.to_string())?
+        .result()
+        .await
+        .map_err(|error| error.to_string())?;
+    agent.shutdown().await.map_err(|error| error.to_string())?;
+    runtime
+        .shutdown()
+        .await
+        .map_err(|error| error.to_string())?;
+    let stream = std::iter::from_fn(|| events.try_recv()).filter(|event| {
+        mutation != CrossProviderParityMutation::MissingReasoningStart
+            || event.kind != AgentEventKind::ReasoningStarted
+    });
+    check_block_order(stream, &["done"], &[true])
+        .map_err(|error| format!("headless Claude: {error}"))
+}
+
 async fn check_chat_tool_boundary(seed: u64, clock: &Arc<Clock>) -> Result<(), String> {
     use nanocode_backend_codex::client::transport::ChatGateway;
 
@@ -2847,6 +2998,7 @@ async fn check_chat_tool_boundary(seed: u64, clock: &Arc<Clock>) -> Result<(), S
     check_tool_text_blocks(
         events,
         &["Checking.", "Done."],
+        &[false, false],
         CrossProviderParityMutation::None,
     )
     .map_err(|error| format!("Chat: {error}"))?;
@@ -2880,12 +3032,15 @@ async fn codex_pricing_turn(
     }
     let sender = Arc::new(ScriptedCodexSender::new(vec![openai_sse(&[
         json!({ "type": "response.created", "response": { "id": "resp_price", "model": model } }),
+        json!({"type": "response.output_item.added", "output_index": 0,
+            "item": {"type": "reasoning", "id": "rs_price", "summary": []}}),
         json!({ "type": "response.output_text.delta", "delta": "done" }),
         json!({ "type": "response.output_item.done", "item": item }),
         completed,
     ])]));
     let client = OpenAi::builder(OpenAiAuth::api_key("sk-sim"))
         .api_base_url("https://pricing.invalid/v1")
+        .raw_api_events(false)
         .host_transport(ScriptedCodexHostTransport(sender))
         .transport(ResponsesTransport::Https)
         .model(model.parse::<Model>().map_err(|error| error.to_string())?)
@@ -2919,7 +3074,7 @@ async fn codex_pricing_turn(
         .result()
         .await
         .map_err(|error| error.to_string())?;
-    check_text_blocks(events, &["done"])?;
+    check_text_blocks(events, &["done"], &[true])?;
     agent.shutdown().await.map_err(|error| error.to_string())?;
     runtime
         .shutdown()
@@ -3177,6 +3332,7 @@ async fn run_codex_anthropic_e2e_one(
     check_tool_text_blocks(
         events1,
         &["Checking.", &first_reply],
+        &[true, false],
         CrossProviderParityMutation::None,
     )
     .map_err(|error| format!("Codex on Messages: {error}"))?;
@@ -3374,6 +3530,7 @@ fn run_checks_mutated(
         let task: Task<'_> = Box::pin(async {
             let outcome = async {
                 let mut inner_digest = 0xcbf29ce484222325_u64;
+                check_hidden_thinking(seed, &clock, mutation).await?;
                 check_codex_pricing(seed, &clock).await?;
                 check_chat_tool_boundary(seed, &clock).await?;
                 let (d1, c_stream) = check_claude_openai_streams(seed, mutation).await?;
@@ -3457,6 +3614,14 @@ pub fn judge(
                 )),
                 Err(error) => Some(format!("cross_provider_parity :: {error}")),
             }
+        }
+        Err(error)
+            if mutation == CrossProviderParityMutation::MissingReasoningStart
+                && !error
+                    .starts_with("headless Claude: wrong stream starts before AssistantDelta:") =>
+        {
+            eprintln!("seed {seed} did not detect missing reasoning: {error}");
+            None
         }
         Err(error)
             if mutation == CrossProviderParityMutation::LateTextBlockEnd

@@ -778,6 +778,9 @@ impl StreamAccumulator {
             {
                 for part in parts {
                     let is_thought = part.get("thought").and_then(Value::as_bool) == Some(true);
+                    if is_thought && let Some(call) = call.as_deref_mut() {
+                        call.start_reasoning();
+                    }
                     let sig = part
                         .get("thoughtSignature")
                         .and_then(Value::as_str)
@@ -992,20 +995,20 @@ pub(crate) async fn stream(
             continue;
         };
         let mut decoder = SseDecoder::default();
-        let mut first_event = None;
         let mut state = StreamAccumulator {
             round,
             ..StreamAccumulator::default()
         };
         let stream_err = read_stream(body_stream, |bytes| {
             for data in decoder.push(bytes) {
-                first_event.get_or_insert_with(|| nanocode_platform::elapsed(started));
+                call.stream_event(started);
                 state.handle_chunk(&data, Some(call), false)?;
             }
             Ok(())
         })
         .await?;
         for data in decoder.finish() {
+            call.stream_event(started);
             state.handle_chunk(&data, Some(call), true)?;
         }
         if state.stop_reason.is_none() {
@@ -1019,7 +1022,7 @@ pub(crate) async fn stream(
             Some(model),
             call.attempt(),
             started,
-            first_event,
+            call.first_event,
         );
         return Ok(result);
     }

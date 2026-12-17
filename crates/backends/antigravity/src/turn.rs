@@ -92,6 +92,7 @@ struct ModelStream<'a> {
     first_event: Option<u64>,
     first_output: Option<u64>,
     text_open: bool,
+    reasoning_started: bool,
 }
 
 fn elapsed_ns(started: nanocode_platform::Instant) -> u64 {
@@ -103,6 +104,7 @@ impl ModelStream<'_> {
         match event {
             StreamEvent::AttemptStarted { .. } => {
                 self.text_open = false;
+                self.reasoning_started = false;
                 self.attempt_started_ns = Some(elapsed_ns(self.started));
                 self.send_ns = None;
                 self.response_headers_ns = None;
@@ -113,6 +115,17 @@ impl ModelStream<'_> {
                 self.send_ns = Some(send_ns);
                 self.response_headers_ns = Some(elapsed_ns(self.started));
             }
+            StreamEvent::ResponseStarted => {
+                self.first_event = Some(elapsed_ns(self.started));
+                if self.output == Output::Published {
+                    emit(
+                        self.events,
+                        AgentEventKind::ModelResponseStarted,
+                        json!({"model_call_index": self.call}),
+                    );
+                }
+            }
+            StreamEvent::ThoughtStarted => self.start_reasoning(),
             StreamEvent::Part(part) => self.part(part),
             StreamEvent::Retrying {
                 attempt,
@@ -155,12 +168,24 @@ impl ModelStream<'_> {
         }
     }
 
+    fn start_reasoning(&mut self) {
+        if !self.reasoning_started && self.output == Output::Published {
+            self.reasoning_started = true;
+            emit(
+                self.events,
+                AgentEventKind::ReasoningStarted,
+                json!({"model_call_index": self.call}),
+            );
+        }
+    }
+
     fn part(&mut self, part: &Part) {
         if part.is_thought() || part.text.is_none() {
             self.end_text();
         }
-        self.first_event
-            .get_or_insert_with(|| elapsed_ns(self.started));
+        if part.is_thought() {
+            self.start_reasoning();
+        }
         let Some(text) = part.text.as_deref().filter(|text| !text.is_empty()) else {
             return;
         };
@@ -640,6 +665,7 @@ impl Inner {
             first_event: None,
             first_output: None,
             text_open: false,
+            reasoning_started: false,
         };
         let mut on_event = |event: StreamEvent<'_>| stream.observe(event);
         let reply = nanocode_sync::select! {

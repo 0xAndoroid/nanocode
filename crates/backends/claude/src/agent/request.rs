@@ -1,4 +1,5 @@
 use super::*;
+use nanocode_agent_core::events::StreamStart;
 use serde_json::json;
 
 #[allow(clippy::too_many_arguments)]
@@ -101,6 +102,7 @@ fn process_stream_event(
     recovery: &mut Option<ServerRecovery>,
     shown: &mut Option<String>,
     message_id: &mut Option<String>,
+    reasoning_started: &mut bool,
     thinking_item: &mut Option<(usize, String)>,
     tool_blocks: &mut HashMap<usize, (String, String)>,
     accumulator: &mut Option<MessageAccumulator>,
@@ -113,8 +115,24 @@ fn process_stream_event(
     let elapsed_ns =
         || u64::try_from(nanocode_platform::elapsed(started).as_nanos()).unwrap_or(u64::MAX);
     pipeline.event_count = pipeline.event_count.saturating_add(1);
+    let start = StreamStart {
+        model_call_index: index.saturating_add(1),
+    };
     if first_event.is_none() {
         *first_event = Some(elapsed_ns());
+        if let Some(events) = events {
+            state.emit(events, AgentEventKind::ModelResponseStarted, start);
+        }
+    }
+    if !*reasoning_started
+        && let StreamEvent::ContentBlockStart {
+            content_block: ContentBlock::Thinking { .. } | ContentBlock::RedactedThinking { .. },
+            ..
+        } = &event
+        && let Some(events) = events
+    {
+        *reasoning_started = true;
+        state.emit(events, AgentEventKind::ReasoningStarted, start);
     }
     if let Some(recovery) = recovery.as_mut() {
         recovery.observe(&event);
@@ -691,6 +709,7 @@ pub(super) fn request_response<'a>(
                     let cancelled = cancel.cancelled();
                     let mut cancelled = std::pin::pin!(cancelled);
                     let mut accumulator: Option<MessageAccumulator> = None;
+                    let mut reasoning_started = false;
                     let mut thinking_item: Option<(usize, String)> = None;
                     let mut tool_blocks: HashMap<usize, (String, String)> = HashMap::new();
                     loop {
@@ -741,6 +760,7 @@ pub(super) fn request_response<'a>(
                                 &mut recovery,
                                 &mut shown,
                                 &mut message_id,
+                                &mut reasoning_started,
                                 &mut thinking_item,
                                 &mut tool_blocks,
                                 &mut accumulator,
