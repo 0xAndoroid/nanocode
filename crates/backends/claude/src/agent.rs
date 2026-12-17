@@ -15,7 +15,7 @@ use nanocode_agent_core::{
         BackendTurn, BackendTurnKey, BuilderBackend, CompactionResult, LifecycleBackend,
         TurnBoundary,
     },
-    events::{AgentEventKind, AgentEventPublisher, TextDeltaRef},
+    events::{AgentEventKind, AgentEventPublisher, AgentOutput, EventPayload, TextDeltaRef},
     hedge::HedgeOutcome,
     input::Prompt,
 };
@@ -545,8 +545,17 @@ impl ClaudeNestedToolUpdate {
 type RoutedUpdate = (ClaudeNestedToolUpdate, NestedToolRoute);
 
 #[derive(Clone)]
-pub struct ClaudeToolProgress(nanocode_sync::mpsc::UnboundedSender<RoutedUpdate>);
+pub struct ClaudeToolProgress(
+    nanocode_sync::mpsc::UnboundedSender<RoutedUpdate>,
+    Option<Arc<Slot<Vec<AgentOutput>>>>,
+);
 impl ClaudeToolProgress {
+    pub(crate) fn settled(&self, execution: &nanocode_tool_host::embedded::CodeModeExecution) {
+        if let Some(slot) = &self.1 {
+            drop(slot.put(execution.agent_outputs()));
+        }
+    }
+
     pub fn update(&self, update: ClaudeNestedToolUpdate) {
         self.update_routed(update, NestedToolRoute::Direct);
     }
@@ -7515,7 +7524,7 @@ impl State {
         let progress = progress.clone();
         Box::pin(async move {
             for cleanup in &cleanups {
-                cleanup(ClaudeToolProgress(progress.clone())).await;
+                cleanup(ClaudeToolProgress(progress.clone(), None)).await;
             }
         })
     }
@@ -7531,7 +7540,7 @@ impl State {
                 completed: HashSet::new(),
                 unknown: Vec::new(),
             };
-            let settled = cleanup(ClaudeToolProgress(sender));
+            let settled = cleanup(ClaudeToolProgress(sender, None));
             let mut settled = std::pin::pin!(settled);
             loop {
                 nanocode_sync::select! {
@@ -8010,9 +8019,8 @@ impl State {
             self.steering()
                 .call(move |turns| turns.get(&key).is_some_and(|turn| turn.pending.is_empty()))
         };
-        if self.turn_hold.is_empty()
-            && !crate::sim::mutated(crate::sim::Mutation::HoldSubscribesFirst)
-        {
+        let no_holds = self.turn_hold.is_empty();
+        if no_holds && !crate::sim::mutated(crate::sim::Mutation::HoldSubscribesFirst) {
             return Ok(!waiting().await?);
         }
         let steered = self
@@ -8021,10 +8029,15 @@ impl State {
                 turns
                     .get(&key)
                     .filter(|turn| turn.pending.is_empty())
-                    .map(|turn| turn.preempt.subscribe())
+                    .map(|turn| {
+                        if no_holds {
+                            crate::sim::subscribed_without_holds();
+                        }
+                        turn.preempt.subscribe()
+                    })
             })
             .await?;
-        let Some(steered) = steered.filter(|_| !self.turn_hold.is_empty()) else {
+        let Some(steered) = steered.filter(|_| !no_holds) else {
             return Ok(!waiting().await?);
         };
         let holds = self
