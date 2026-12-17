@@ -1,5 +1,6 @@
 #[cfg(test)]
 mod carry_tests;
+mod events;
 mod options;
 mod rewind;
 #[cfg(test)]
@@ -7,6 +8,7 @@ mod tests;
 
 use std::{fmt, path::PathBuf, sync::Arc};
 
+pub use events::{LogPage, LoggedEvent};
 pub use nanocode;
 use nanocode::{
     Agent, ForkRequest, ModelSelection, ModelTransport, PromptRequest, Turn,
