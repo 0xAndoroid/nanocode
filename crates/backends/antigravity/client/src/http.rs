@@ -1015,7 +1015,7 @@ impl Client {
                 body,
             })
             .await
-            .map_err(|error| Attempt::transport(&error, true))?;
+            .map_err(|error| Attempt::transport(&error))?;
         let status = response.status;
         if status.is_success() {
             return Ok(response);
@@ -1446,7 +1446,13 @@ impl Client {
                 Err(Attempt::Retry(error, "stream_timeout")) if stalled => break Err(error),
                 Err(Attempt::Retry(error, error_class)) => {
                     if retries >= self.retry.max_retries {
-                        break Err(error);
+                        break Err(match error {
+                            ClientError::Decode(detail) => ClientError::Decode(format!(
+                                "{detail} after {attempt} attempt{}",
+                                if attempt == 1 { "" } else { "s" }
+                            )),
+                            error => error,
+                        });
                     }
                     let error = self.retrying_error(error, &path, model);
                     stalled |= error_class == "stream_timeout";
@@ -1500,19 +1506,15 @@ impl Client {
         loop {
             let (events, done) = match body.next().await {
                 Some(Ok(bytes)) => (decoder.push(&bytes), false),
-                Some(Err(error))
-                    if delivered
-                        && reply.finish_reason.is_none()
-                        && error.is_timeout()
-                        && !error.is_interrupted() =>
-                {
+                Some(Err(_)) if reply.finish_reason.is_some() => break,
+                Some(Err(error)) if delivered && error.is_timeout() && !error.is_interrupted() => {
                     return Err(Attempt::Retry(
                         ClientError::Transport(error.detail().to_owned()),
                         "stream_timeout",
                     ));
                 }
                 Some(Err(error)) => {
-                    return Err(Attempt::transport(&error, !delivered));
+                    return Err(Attempt::transport(&error));
                 }
                 None => (decoder.finish(), true),
             };
@@ -1560,10 +1562,7 @@ impl Client {
                 false => "stream ended without a candidate".to_owned(),
                 true => "stream ended before finishReason".to_owned(),
             });
-            return Err(match delivered {
-                false => Attempt::Retry(error, "incomplete_stream"),
-                true => Attempt::Fatal(error),
-            });
+            return Err(Attempt::Retry(error, "incomplete_stream"));
         }
         Ok((reply, priority))
     }
@@ -1589,9 +1588,8 @@ async fn plan_events(
     loop {
         let (events, done) = match body.next().await {
             Some(Ok(bytes)) => (decoder.push(&bytes), false),
-            Some(Err(error)) => {
-                return Err(Attempt::transport(&error, chunks.is_empty()));
-            }
+            Some(Err(_)) if stream.finish().map_err(Attempt::Fatal)?.is_some() => break,
+            Some(Err(error)) => return Err(Attempt::transport(&error)),
             None => (decoder.finish(), true),
         };
         for event in events {
@@ -1611,10 +1609,7 @@ async fn plan_events(
         let error = ClientError::Decode(
             "the Interactions stream ended before interaction.completed".to_owned(),
         );
-        return Err(match chunks.is_empty() {
-            true => Attempt::Retry(error, "incomplete_stream"),
-            false => Attempt::Fatal(error),
-        });
+        return Err(Attempt::Retry(error, "incomplete_stream"));
     };
     Ok(Reply {
         parts: merge_parts(chunks),
@@ -1637,16 +1632,19 @@ enum Attempt {
 }
 
 impl Attempt {
-    fn transport(error: &nanocode_http::layer::Error, retryable: bool) -> Self {
+    fn transport(error: &nanocode_http::layer::Error) -> Self {
         if error.is_interrupted() {
             return Self::Fatal(ClientError::Interrupted(error.detail().to_owned()));
         }
         let client = ClientError::Transport(error.detail().to_owned());
-        match retryable {
-            true if error.is_timeout() => Self::Retry(client, "transport_timeout"),
-            true => Self::Retry(client, "transport"),
-            false => Self::Fatal(client),
-        }
+        Self::Retry(
+            client,
+            if error.is_timeout() {
+                "transport_timeout"
+            } else {
+                "transport"
+            },
+        )
     }
 }
 
