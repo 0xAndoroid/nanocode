@@ -1,5 +1,5 @@
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -14,6 +14,13 @@ use crate::{
     faults::{LATENCY_MIN_NS_HIGH, LATENCY_MIN_NS_LOW, LATENCY_SPREAD_NS_MAX},
     rng::Rng,
     writeset::Lite,
+};
+
+#[path = "../../../crates/integrations/agent-host/src/cell_journals.rs"]
+mod cell_journals;
+
+use nanocode_code_mode::code_mode::{
+    CELL_JOURNAL_VERSION, CellJournalHeader, CellJournalSink, CellJournalUpdate, JournalEntry,
 };
 
 const JOURNAL_SUFFIXES: [&str; 2] = [":subagents", ":cells"];
@@ -54,6 +61,7 @@ struct Lost {
     rng: Rng,
     ppm: u64,
     heads: BTreeMap<String, (String, String)>,
+    creations: BTreeSet<String>,
 }
 
 impl SimSql {
@@ -69,6 +77,7 @@ impl SimSql {
                 rng: Rng::derive(seed, "sql journal"),
                 ppm,
                 heads: BTreeMap::new(),
+                creations: BTreeSet::new(),
             })),
         )
     }
@@ -91,6 +100,15 @@ impl SimSql {
             latency,
             lost,
         }))
+    }
+
+    pub(crate) fn lost_creation(&self, session: &str) -> bool {
+        self.0.lost.as_ref().is_some_and(|lost| {
+            lost.lock()
+                .expect("the journal fault state is not poisoned")
+                .creations
+                .remove(session)
+        })
     }
 
     pub(crate) fn store(&self) -> SqlStore<Journals> {
@@ -180,15 +198,26 @@ impl Sql for Journals {
             if !self.lost(operation, statements, &results) {
                 return Ok(results);
             }
-            let fenced = self
+            let mut lost = self
                 .lost
                 .as_ref()
-                .is_some_and(|lost| {
-                    lost.lock()
-                        .expect("the journal fault state is not poisoned")
-                        .rng
-                        .chance(FENCED_PPM)
-                });
+                .expect("a loss was injected")
+                .lock()
+                .expect("the journal fault state is not poisoned");
+            let fenced = lost.rng.chance(FENCED_PPM);
+            if !fenced && operation == "commit_many" {
+                for (statement, rows) in statements.iter().zip(&results) {
+                    if statement.sql.starts_with("INSERT INTO states ")
+                        && let [state, revision, _, _, _, "0"] = statement.params[..]
+                        && let [row] = rows.as_slice()
+                        && let [Some(id), Some(committed)] = row.as_slice()
+                        && id == state
+                        && committed == revision
+                    {
+                        lost.creations.insert(id.clone());
+                    }
+                }
+            }
             Err(if fenced {
                 StoreError::Fenced
             } else {
@@ -223,4 +252,74 @@ impl Sql for Journals {
             streamed
         })
     }
+}
+
+const LEGACY: &str = "sim-legacy";
+
+fn update(cell_id: u64, seq: u64) -> CellJournalUpdate {
+    CellJournalUpdate {
+        session_id: LEGACY.into(),
+        cell_id,
+        seq,
+        header: (seq == 0).then(|| CellJournalHeader {
+            version: CELL_JOURNAL_VERSION,
+            origin_call_id: "origin".into(),
+            script: "Date.now()".into(),
+            tools: Arc::from([]),
+            stored: BTreeMap::new(),
+            started_at_ms: None,
+            prelude: false,
+            yield_time_ms: 0,
+            max_output_tokens: None,
+        }),
+        entries_from: 0,
+        entries: if seq == 0 {
+            Vec::new()
+        } else {
+            vec![JournalEntry::Clock { value: 0.0 }]
+        },
+        calls: Vec::new(),
+        observer_call_id: None,
+        observer_yield_ms: None,
+        observer_since_ms: None,
+        content_returned: 0,
+        finished: seq != 0,
+    }
+}
+
+pub(crate) fn check_cell_journal(seed: u64, clock: &Arc<Clock>) -> Result<(), String> {
+    let scenario_losses = JOURNAL_LOSSES.with(|losses| losses.replace(0));
+    let probe = exercise_cell_journal(seed, clock);
+    let (ended, result) = crate::steercarry::epoch(seed, clock, "cell journal", probe);
+    JOURNAL_LOSSES.with(|losses| losses.set(scenario_losses));
+    result.unwrap_or_else(|| Err(format!("cell journal check ended {ended:?}")))
+}
+
+async fn exercise_cell_journal(seed: u64, clock: &Arc<Clock>) -> Result<(), String> {
+    let sql = SimSql::losing(seed, crate::rng::PPM, clock);
+    let open = || {
+        nanocode_durability::SharedStore::new(sql.store())
+            .map(cell_journals::DurableCellJournals::new)
+            .map_err(|error| error.to_string())
+    };
+    let journals = open()?;
+    journals.save(update(seed, 0)).await?;
+    let saved = journals.save(update(seed, 1)).await;
+    if saved.is_ok() || journal_losses() != 1 {
+        return Err(format!(
+            "cell journal: expected one lost reply after commit, saw {saved:?}"
+        ));
+    }
+    let loaded = journals.load_cell(LEGACY, seed).await?;
+    if !loaded.is_some_and(|cell| cell.finished && cell.entries == update(seed, 1).entries) {
+        return Err("cell journal: the update with a lost reply did not land".into());
+    }
+    journals.forget(LEGACY, seed).await;
+    drop(journals);
+    if open()?.load_cell(LEGACY, seed).await?.is_some() {
+        return Err(format!(
+            "cell_journal_stale_head: cell {seed} survived forget after a committed update lost its reply"
+        ));
+    }
+    Ok(())
 }
