@@ -5,7 +5,8 @@ mod worker;
 #[cfg(not(target_family = "wasm"))]
 mod native {
     use super::bridge::{
-        BOOTSTRAP_PY, BridgeCallContext, BridgeCatalog, BridgeListener, Policy, serve_bridge,
+        BOOTSTRAP_PY, BridgeCallContext, BridgeCatalog, BridgeListener, BridgeOutput, Policy,
+        serve_bridge,
     };
     use super::worker::{Deadline, Worker};
     use crate::code_mode::{CellGuard, failed};
@@ -123,7 +124,6 @@ mod native {
                 Ok(input) => input,
                 Err(error) => return failed(error),
             };
-            let mut completed_calls = Vec::new();
 
             let policy = match nanocode_process::active_command_policy() {
                 Ok(policy) => policy,
@@ -352,7 +352,8 @@ mod native {
                     .unwrap_or(16_000),
                 &nanocode_process::output_redactor(&extra_env),
             );
-            let read_output = nanocode_platform::spawn_task(capture.read(stdout, stderr));
+            let read_output =
+                nanocode_platform::spawn_task(capture.read_with_truncation(stdout, stderr));
 
             let started_at = nanocode_platform::now();
             let context = Arc::new(context);
@@ -361,7 +362,7 @@ mod native {
                 settings.nested_call_limit.or(*self.nested_limit.get()),
                 settings.cell_guard.or(*self.guard.get()),
             );
-            let mut collected_attachments: Vec<ToolOutputContent> = Vec::new();
+            let mut nested = BridgeOutput::default();
 
             let serve = serve_bridge(
                 || listener.accept(),
@@ -375,8 +376,7 @@ mod native {
                 },
                 &mut policy,
                 observer,
-                &mut completed_calls,
-                &mut collected_attachments,
+                &mut nested,
             );
             let result = nanocode_sync::select! {
                 result = async {
@@ -411,7 +411,7 @@ mod native {
                     return CodeModeExecution::failed(
                         nanocode_platform::elapsed(started).as_secs_f64(),
                         &message,
-                        completed_calls,
+                        nested.calls,
                     );
                 }
             };
@@ -423,12 +423,12 @@ mod native {
                 return CodeModeExecution::failed(
                     nanocode_platform::elapsed(started).as_secs_f64(),
                     &message,
-                    completed_calls,
+                    nested.calls,
                 );
             }
             worker.active = false;
             let _ = write_stdin.await;
-            let mut text = match read_output.await {
+            let (mut text, truncated) = match read_output.await {
                 Ok(Ok(text)) => text,
                 Ok(Err(error)) => return failed(format!("pyrepl output: {error}")),
                 Err(error) => return failed(format!("pyrepl output task: {error}")),
@@ -447,7 +447,7 @@ mod native {
                         cell: None,
                         output: ToolOutputBody::Text(format!("pyrepl wait failed: {error}")),
                         success: false,
-                        nested_calls: completed_calls,
+                        nested_calls: nested.calls,
                         notifications: Vec::new(),
                         truncated: false,
                     };
@@ -455,6 +455,11 @@ mod native {
             };
 
             let success = exit_code == 0;
+            if success && !truncated {
+                for receipt in nested.receipts {
+                    receipt.carried_by_in_turn(&context.call_id, context.turn_id.as_deref());
+                }
+            }
             if text.is_empty() {
                 if success {
                     text = if input.restart {
@@ -469,12 +474,12 @@ mod native {
                 text = format!("[Python session restarted]\n{text}");
             }
 
-            let output = if collected_attachments.is_empty() {
+            let output = if nested.attachments.is_empty() {
                 ToolOutputBody::Text(text)
             } else {
-                let mut content = Vec::with_capacity(collected_attachments.len() + 1);
+                let mut content = Vec::with_capacity(nested.attachments.len() + 1);
                 content.push(ToolOutputContent::InputText { text });
-                content.extend(collected_attachments);
+                content.extend(nested.attachments);
                 ToolOutputBody::Content(content)
             };
 
@@ -482,9 +487,9 @@ mod native {
                 cell: None,
                 output,
                 success,
-                nested_calls: completed_calls,
+                nested_calls: nested.calls,
                 notifications: Vec::new(),
-                truncated: false,
+                truncated,
             }
         }
 
