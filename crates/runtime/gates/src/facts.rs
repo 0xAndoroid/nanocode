@@ -2155,7 +2155,9 @@ impl GateFactLog {
                         )
                         .await?;
                         session.decoded_chunks = pre.decoded_chunks;
-                        GateTask::from_session(session, workspace)
+                        let task = GateTask::from_session(session, workspace)?;
+                        task.tool_uses(self.extract()).await?;
+                        Ok(task)
                     })
                     .await
                     .map_err(stored)?
