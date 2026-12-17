@@ -274,11 +274,11 @@ impl Session {
     async fn fork_latest(&self) -> host::Result<String> {
         self.require_idle().await?;
         save(&self.host, &self.agent).await?;
-        self.fork_child().await
+        self.fork_child(ForkRequest::latest()).await
     }
 
-    async fn fork_child(&self) -> host::Result<String> {
-        let (child, events) = self.agent.fork(ForkRequest::latest()).await?;
+    async fn fork_child(&self, request: ForkRequest) -> host::Result<String> {
+        let (child, events) = self.agent.fork(request).await?;
         drop(events);
         let id = child.session_id().to_owned();
         let saved = save(&self.host, &child).await;
@@ -315,7 +315,7 @@ impl Session {
     async fn fork_cut(&self) -> host::Result<ForkCut> {
         self.require_idle().await?;
         let cut = continuation::capture(self.home(), &self.agent).await?;
-        let session_id = self.fork_child().await?;
+        let session_id = self.fork_child(ForkRequest::compactable()).await?;
         let cut_token = Receipt::born(self.home(), self.id(), &session_id, cut).await?;
         Ok(ForkCut {
             session_id,

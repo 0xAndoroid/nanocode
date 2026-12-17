@@ -386,6 +386,14 @@ impl PiFold {
                 self.boundary_ends = None;
                 self.completion()
             }
+            Outcome::Cancelled
+                if finished
+                    && !crate::sim::mutated(crate::sim::Mutation::CancelledTurnUnforkable) =>
+            {
+                self.completed = Some(ForkBoundary::Prefix(self.messages.len()));
+                self.boundary_ends = None;
+                Completion::Cancelled
+            }
             Outcome::Cancelled => Completion::Cancelled,
             Outcome::Completed | Outcome::Failed => {
                 if crate::sim::mutated(crate::sim::Mutation::FailedTurnUnrecorded) {
@@ -639,7 +647,7 @@ impl PiFold {
 
 impl DurableFold for PiFold {
     const FAMILY: &'static str = FAMILY;
-    const FORMAT: u32 = 3;
+    const FORMAT: u32 = 4;
     type Decision = PiDecision;
 
     fn apply(&mut self, seq: u64, fact: Seen<'_, Self::Decision>) -> Result<(), FoldError> {

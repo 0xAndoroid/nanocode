@@ -22,7 +22,8 @@ use nanocode_agent_core::{
     events::AgentEvents,
 };
 use nanocode_durability::{
-    CheckpointFormat, DurableSession, SessionRecord, SharedStore, agent_error, facts::fold_facts,
+    CheckpointFormat, DurableSession, SessionRecord, SharedStore, agent_error,
+    facts::{ForkPolicy, fold_facts},
 };
 use nanocode_http::layer::Sender;
 use nanocode_process_contracts::ShellExecutor;
@@ -67,14 +68,20 @@ impl AgentFactory for PiFactory {
         let store = self.store.clone();
         let spawn_factory = Arc::clone(&self.router);
         Box::pin(async move {
-            if !matches!(request.point(), ForkPoint::Latest) || request.origin() != Origin::Fork {
-                return Err(NanocodeError::UnsupportedCapability {
-                    capability: "fork_at",
-                });
-            }
+            let policy = match request.point() {
+                ForkPoint::Latest if request.origin() == Origin::Fork => ForkPolicy::Ordinary,
+                ForkPoint::Compactable if request.origin() == Origin::Fork => {
+                    ForkPolicy::compactable()
+                }
+                _ => {
+                    return Err(NanocodeError::UnsupportedCapability {
+                        capability: "fork_at",
+                    });
+                }
+            };
             let snapshot = owner
                 .ok_or(NanocodeError::AgentStopped)?
-                .fork_point()
+                .fork_point(policy)
                 .await?;
             let session_id = request.requested_session_id().map_or_else(
                 || format!("pi-{}", nanocode_platform::uuid_v7()),
