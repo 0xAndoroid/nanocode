@@ -87,6 +87,10 @@ pub enum WireParityMutation {
     SubagentInheritsFastMode,
     SubagentInheritsOneHourCache,
     SpliceBashDescription,
+    MediaAsText,
+    CompactUnreadToolImage,
+    StarveImageLoop,
+    ReplayRejectedMedia,
     DropSingleTurnCompactionTail,
     PrependRecoveryNotice,
     StripSystemBeforeToolsMarker,
@@ -144,6 +148,10 @@ impl WireParityMutation {
         Self::SubagentInheritsFastMode,
         Self::SubagentInheritsOneHourCache,
         Self::SpliceBashDescription,
+        Self::MediaAsText,
+        Self::CompactUnreadToolImage,
+        Self::StarveImageLoop,
+        Self::ReplayRejectedMedia,
         Self::DropSingleTurnCompactionTail,
         Self::PrependRecoveryNotice,
         Self::StripSystemBeforeToolsMarker,
@@ -202,6 +210,10 @@ impl WireParityMutation {
             "subagent_inherits_fast_mode" => Some(Self::SubagentInheritsFastMode),
             "subagent_inherits_one_hour_cache" => Some(Self::SubagentInheritsOneHourCache),
             "splice_bash_description" => Some(Self::SpliceBashDescription),
+            "claude_media_as_text" => Some(Self::MediaAsText),
+            "claude_compact_unread_tool_image" => Some(Self::CompactUnreadToolImage),
+            "claude_starve_image_loop" => Some(Self::StarveImageLoop),
+            "claude_replay_rejected_media" => Some(Self::ReplayRejectedMedia),
             "drop_single_turn_compaction_tail" => Some(Self::DropSingleTurnCompactionTail),
             "prepend_recovery_notice" => Some(Self::PrependRecoveryNotice),
             "strip_system_before_tools_marker" => Some(Self::StripSystemBeforeToolsMarker),
@@ -264,6 +276,10 @@ impl WireParityMutation {
             Self::SubagentInheritsFastMode => "subagent_inherits_fast_mode",
             Self::SubagentInheritsOneHourCache => "subagent_inherits_one_hour_cache",
             Self::SpliceBashDescription => "splice_bash_description",
+            Self::MediaAsText => "claude_media_as_text",
+            Self::CompactUnreadToolImage => "claude_compact_unread_tool_image",
+            Self::StarveImageLoop => "claude_starve_image_loop",
+            Self::ReplayRejectedMedia => "claude_replay_rejected_media",
             Self::DropSingleTurnCompactionTail => "drop_single_turn_compaction_tail",
             Self::PrependRecoveryNotice => "prepend_recovery_notice",
             Self::StripSystemBeforeToolsMarker => "strip_system_before_tools_marker",
@@ -963,6 +979,23 @@ fn run_seed_inner(seed: u64, mutation: WireParityMutation) -> Outcome {
         .and_then(|()| check_extended_parity(seed, &mut rng, mutation, &mut stats, &mut digest))
         .and_then(|()| check_codex_harness_parity(seed, mutation, &mut stats, &mut digest))
         .and_then(|()| crate::silent_failures::verify(seed, mutation, &mut stats, &mut digest))
+        .and_then(|()| {
+            claude_sim::mutate(match mutation {
+                WireParityMutation::MediaAsText => claude_sim::Mutation::MediaAsText,
+                WireParityMutation::StarveImageLoop => claude_sim::Mutation::StarveImageLoop,
+                WireParityMutation::ReplayRejectedMedia => {
+                    claude_sim::Mutation::ReplayRejectedMedia
+                }
+                WireParityMutation::CompactUnreadToolImage => {
+                    claude_sim::Mutation::CompactUnreadToolImage
+                }
+                _ => claude_sim::Mutation::None,
+            });
+            let result = crate::prompt_cache::check_tool_media(seed, &mut digest);
+            claude_sim::mutate(claude_sim::Mutation::None);
+            stats.compactions += 1;
+            result
+        })
         .err();
 
     let shape = format!(

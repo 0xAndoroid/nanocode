@@ -322,6 +322,7 @@ impl std::io::Write for Utf16Counter {
 }
 
 pub(super) fn packed_tokens(
+    model: &str,
     system: Option<&Arc<Value>>,
     tools: &[ClaudeToolSpec],
     messages: &[HistoryMessage],
@@ -336,13 +337,18 @@ pub(super) fn packed_tokens(
         },
     )
     .expect("a packed context encodes");
-    counter.0.div_ceil(4)
+    messages
+        .iter()
+        .fold(counter.0, |units, message| {
+            adjust_media_units(model, units, message)
+        })
+        .div_ceil(4)
 }
 
 const AUTO_COMPACT_KEEP_RECENT_TOKENS: u64 = 20_000;
 const AUTO_COMPACT_MIN_SUMMARIZED_MESSAGES: usize = 4;
 
-pub(super) fn auto_compact_retain_start(messages: &[HistoryMessage]) -> Option<usize> {
+pub(super) fn auto_compact_retain_start(messages: &[HistoryMessage], model: &str) -> Option<usize> {
     if messages.len() <= AUTO_COMPACT_MIN_SUMMARIZED_MESSAGES {
         return None;
     }
@@ -350,7 +356,9 @@ pub(super) fn auto_compact_retain_start(messages: &[HistoryMessage]) -> Option<u
     let mut assistant_best = None;
     for index in (AUTO_COMPACT_MIN_SUMMARIZED_MESSAGES..messages.len()).rev() {
         let message = &messages[index];
-        kept_tokens = kept_tokens.saturating_add((message.json_len() as u64).div_ceil(4));
+        kept_tokens = kept_tokens.saturating_add(
+            adjust_media_units(model, message.json_len() as u64, message).div_ceil(4),
+        );
         if kept_tokens > AUTO_COMPACT_KEEP_RECENT_TOKENS {
             return assistant_best;
         }
@@ -426,7 +434,7 @@ pub(super) fn summarize_locked<'a>(
             crate::ClaudeLifecycleDecision::Continue => {}
         }
 
-        let mut retained = if context.pending_continuation {
+        let mut retained = if context.pending_continuation || images::unread_tool_image(&messages) {
             let start = unfinished_server_turn_start(&messages)
                 .or_else(|| current_server_turn_start(&messages))
                 .or_else(|| {
@@ -437,7 +445,7 @@ pub(super) fn summarize_locked<'a>(
                 .unwrap_or(messages.len());
             messages.vec_mut().split_off(start)
         } else if matches!(mode, CompactionMode::Automatic) {
-            auto_compact_retain_start(&messages)
+            auto_compact_retain_start(&messages, &cursor.template.model)
                 .map(|start| messages[start..].to_vec())
                 .unwrap_or_default()
         } else {
@@ -718,6 +726,7 @@ pub(super) fn summarize_locked<'a>(
             .await?;
 
         context.active_context_tokens = packed_tokens(
+            &cursor.template.model,
             cursor.template.system.as_ref(),
             &tools,
             &context.packed_messages(),
@@ -936,7 +945,7 @@ mod tests {
             user_msg("u2"),
             asst_msg("a3"),
         ];
-        assert_eq!(auto_compact_retain_start(&short), None);
+        assert_eq!(auto_compact_retain_start(&short, "claude-sonnet-4-6"), None);
 
         let msgs = vec![
             user_msg("u0"),
@@ -948,7 +957,10 @@ mod tests {
             tool_result_msg("t1", "ok"),
             asst_msg("a7"),
         ];
-        assert_eq!(auto_compact_retain_start(&msgs), Some(4));
+        assert_eq!(
+            auto_compact_retain_start(&msgs, "claude-sonnet-4-6"),
+            Some(4)
+        );
     }
 
     #[test]
@@ -961,8 +973,14 @@ mod tests {
             tool_result_msg("t2", "r2"),
             asst_msg("a5"),
         ];
-        assert_eq!(auto_compact_retain_start(&only_tool_results[..5]), None);
-        assert_eq!(auto_compact_retain_start(&only_tool_results), Some(5));
+        assert_eq!(
+            auto_compact_retain_start(&only_tool_results[..5], "claude-sonnet-4-6"),
+            None
+        );
+        assert_eq!(
+            auto_compact_retain_start(&only_tool_results, "claude-sonnet-4-6"),
+            Some(5)
+        );
         let single_turn_mid = vec![
             user_msg("u0"),
             asst_msg("a1"),
@@ -972,7 +990,10 @@ mod tests {
             asst_msg("a5"),
             tool_result_msg("t3", "r3"),
         ];
-        assert_eq!(auto_compact_retain_start(&single_turn_mid), Some(5));
+        assert_eq!(
+            auto_compact_retain_start(&single_turn_mid, "claude-sonnet-4-6"),
+            Some(5)
+        );
 
         let big = "x".repeat(25_000 * 4);
         let over_budget = vec![
@@ -985,6 +1006,9 @@ mod tests {
             user_msg("recent"),
             asst_msg("done"),
         ];
-        assert_eq!(auto_compact_retain_start(&over_budget), Some(6));
+        assert_eq!(
+            auto_compact_retain_start(&over_budget, "claude-sonnet-4-6"),
+            Some(6)
+        );
     }
 }
