@@ -22,7 +22,6 @@ pub enum Mutation {
     IndexHoldsPayload,
     CodeOnlyToolsStayStatic,
     IdentifiedRefused,
-    HoldSubscribesFirst,
     FoldResumeReadmits,
     CodeCallsDropped,
     KeptToolsStayStatic,
