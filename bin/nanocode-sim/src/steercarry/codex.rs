@@ -1,7 +1,10 @@
-use nanocode_durability_core::{Fact, FactLog};
-use serde_json::Value;
+use nanocode_backend_codex::durability::CodexFold;
+use nanocode_durability_core::{Fact, FactLog, FoldError, Folded, Replay, referenced};
+use serde_json::{Value, value::RawValue};
 
 use super::{FIRST_REQUEST, LONG_RESULT, LONG_RESULT_REPEATS, SESSION, Wire};
+
+pub(super) const RESPONSE_PREFIX: &str = "resp_carry";
 
 pub(super) async fn check(facts: &nanocode_gates::GateFacts, wire: &Wire) -> Result<(), String> {
     let replay = facts
@@ -71,4 +74,47 @@ pub(super) async fn check(facts: &nanocode_gates::GateFacts, wire: &Wire) -> Res
         }
     }
     Ok(())
+}
+
+fn request_index(response: &RawValue) -> Option<usize> {
+    let response: Value = serde_json::from_str(response.get()).ok()?;
+    response
+        .get("id")?
+        .as_str()?
+        .strip_prefix(RESPONSE_PREFIX)?
+        .parse::<usize>()
+        .ok()?
+        .checked_sub(1)
+}
+
+pub(super) fn matched(replay: &Replay, wire: &Wire) -> u64 {
+    let bodies = wire.bodies.get();
+    let digests = referenced(replay.facts.iter().map(|(_, fact)| fact));
+    let mut matched = std::collections::BTreeSet::new();
+    for (at, (_, fact)) in replay.facts.iter().enumerate() {
+        let Fact::ModelOut(out) = fact else {
+            continue;
+        };
+        let Some(index) = crate::claudefacts::json(&out.response, &digests, &replay.blobs)
+            .and_then(request_index)
+        else {
+            continue;
+        };
+        let Some((body, true)) = bodies.get(index) else {
+            continue;
+        };
+        let prefix = replay.facts.iter().take(at).cloned();
+        let rendered = Folded::<CodexFold>::open(None, prefix, |digest| {
+            replay
+                .blobs
+                .get(digest)
+                .map(AsRef::as_ref)
+                .ok_or(FoldError::MissingBlob { digest: *digest })
+        })
+        .and_then(|(folded, _)| folded.request());
+        if rendered.is_ok_and(|bytes| bytes == body.as_bytes()) {
+            matched.insert(index);
+        }
+    }
+    matched.len() as u64
 }

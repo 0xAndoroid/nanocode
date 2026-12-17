@@ -20,6 +20,7 @@ use nanocode::{
     claude::transport::{HttpError, HttpFuture, HttpRequest, HttpResponse, HttpTransport},
     durability::SessionStore,
 };
+use nanocode_durability_core::Replay;
 use nanocode_sync::Atom;
 use serde_json::{Value, json};
 
@@ -502,6 +503,31 @@ impl CarryStats {
         self.gates += other.gates;
         self.gates_read += other.gates_read;
     }
+
+    fn count_reopen(
+        &mut self,
+        media: &Media,
+        store: Store,
+        before: u64,
+        replay: &Replay,
+        wire: &Wire,
+    ) {
+        use nanocode_durability_core::{Decision, Fact};
+
+        self.gates += media.gates.meter().appends;
+        self.gates_read += media.gates.reads().gates - before;
+        let extract = media.extract(store);
+        for (_, fact) in &replay.facts {
+            if let Fact::Decision(Decision::Backend(decision)) = fact
+                && extract.decided(decision) == nanocode_gates::Decided::Compaction
+            {
+                self.compactions += 1;
+            }
+        }
+        if media.backend == Backend::Codex {
+            self.fact_requests += codex::matched(replay, wire);
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -773,7 +799,7 @@ impl nanocode::http::Layer for CodexWire {
             };
             drop(request);
             let number = self.0.calls.load(Ordering::Acquire);
-            let id = format!("resp_carry{number}");
+            let id = format!("{}{number}", codex::RESPONSE_PREFIX);
             let compacting = String::from_utf8_lossy(&body).contains(COMPACTION_TRIGGER);
             let item = if compacting {
                 json!({
@@ -1021,7 +1047,7 @@ async fn first_turn(agent: &nanocode::Agent, wire: &Wire, first: First) -> Resul
 async fn settled_from_store(
     store: &dyn nanocode_durability_core::StateStore,
     what: &str,
-) -> Result<(), String> {
+) -> Result<Replay, String> {
     let logs = store
         .facts()
         .ok_or_else(|| format!("{what} serves no fact logs"))?;
@@ -1041,14 +1067,17 @@ async fn settled_from_store(
         }
     }
     if open.is_empty() {
-        return Ok(());
+        return Ok(replay);
     }
     Err(format!(
         "{what} ended with intents {open:?} and no result for them"
     ))
 }
 
-async fn settled_gated(facts: &Arc<nanocode_gates::GateFacts>, what: &str) -> Result<(), String> {
+async fn settled_gated(
+    facts: &Arc<nanocode_gates::GateFacts>,
+    what: &str,
+) -> Result<Replay, String> {
     let store = nanocode_gates::GateStateStore::new(Arc::clone(facts));
     settled_from_store(&store, what).await
 }
@@ -1145,7 +1174,7 @@ async fn lifecycle(case: &Case, wire: &Arc<Wire>, media: &Media) -> Result<(), S
     Ok(())
 }
 
-async fn turns_closed(facts: &Arc<nanocode_gates::GateFacts>) -> Result<(), String> {
+async fn turns_closed(facts: &Arc<nanocode_gates::GateFacts>) -> Result<Replay, String> {
     let store = nanocode_gates::GateStateStore::new(Arc::clone(facts));
     let logs = nanocode_durability_core::StateStore::facts(&store)
         .ok_or("a gate log store serves no fact logs")?;
@@ -1181,7 +1210,7 @@ async fn turns_closed(facts: &Arc<nanocode_gates::GateFacts>) -> Result<(), Stri
             ));
         }
     }
-    Ok(())
+    Ok(replay)
 }
 
 async fn carry_turn(
@@ -1605,10 +1634,6 @@ struct Run {
     wrong: Vec<String>,
     epochs: u64,
     crashes: u64,
-    fact_requests: u64,
-    compactions: u64,
-    gates: u64,
-    gates_read: u64,
 }
 
 struct Seen {
@@ -1792,7 +1817,11 @@ pub(crate) fn epoch<T>(
     (ended, result.into_inner())
 }
 
-async fn manual_gate(media: Media, mutation: CarryMutation) -> Result<u64, String> {
+async fn manual_gate(
+    media: Media,
+    mutation: CarryMutation,
+    stats: &mut CarryStats,
+) -> Result<u64, String> {
     let (store, gated) = media.checked(Store::FactsGated).await?;
     let gate = gated
         .as_ref()
@@ -1831,13 +1860,20 @@ async fn manual_gate(media: Media, mutation: CarryMutation) -> Result<u64, Strin
             "the explicitly gated hold ran {unkeyed} times without its effect key"
         ));
     }
+    let before = media.gates.reads().gates;
     let (_, reopened) = media.checked(Store::FactsGated).await?;
     let reopened = reopened.ok_or("a gated store reopened without its gate facts")?;
-    settled_gated(&reopened, "the explicitly gated first turn").await?;
+    let replay = settled_gated(&reopened, "the explicitly gated first turn").await?;
+    stats.count_reopen(&media, Store::FactsGated, before, &replay, &wire);
     Ok(wire.calls.load(Ordering::Acquire))
 }
 
-fn simulate_case(seed: u64, case: &Case, mutation: CarryMutation) -> (Run, u64) {
+fn simulate_case(
+    seed: u64,
+    case: &Case,
+    mutation: CarryMutation,
+    stats: &mut CarryStats,
+) -> (Run, u64) {
     let clock = Clock::new();
     crate::host::enter(seed, &clock);
     let media = Media::new(seed, &clock, case.backend);
@@ -1900,13 +1936,16 @@ fn simulate_case(seed: u64, case: &Case, mutation: CarryMutation) -> (Run, u64) 
         return (run, calls);
     }
     if case.store.gated() {
+        let before = media.gates.reads().gates;
         let checked = epoch(seed, &clock, &format!("{label} gated turns"), async {
             let (_, gated) = media.checked(case.store).await?;
             let facts = gated.ok_or("a gated store opened without its gate facts")?;
             if case.store == Store::FactsStored {
                 codex::check(&facts, &wire).await?;
             }
-            turns_closed(&facts).await
+            let replay = turns_closed(&facts).await?;
+            stats.count_reopen(&media, case.store, before, &replay, &wire);
+            Ok(())
         });
         let checked = match checked {
             (Ended::Finished, Some(Ok(()))) => epoch(
@@ -1935,11 +1974,15 @@ fn simulate_case(seed: u64, case: &Case, mutation: CarryMutation) -> (Run, u64) 
     {
         let checked = epoch(seed, &clock, &format!("{label} settled facts"), async {
             if case.store == Store::FactsJournal {
-                return settled_from_store(&media.journal_store(), "a journal session").await;
+                return settled_from_store(&media.journal_store(), "a journal session")
+                    .await
+                    .map(drop);
             }
             let (_, gated) = media.checked(case.store).await?;
             let facts = gated.ok_or("a gated store opened without its gate facts")?;
-            settled_gated(&facts, "a gated Antigravity session").await
+            settled_gated(&facts, "a gated Antigravity session")
+                .await
+                .map(drop)
         });
         match checked {
             (Ended::Finished, Some(Ok(()))) => {}
@@ -2298,7 +2341,12 @@ fn simulate(seed: u64, mutation: CarryMutation, gatelog: bool) -> Outcome {
             let label = format!("{backend:?} explicit effect gate");
             stats.cases += 1;
             let media = Media::new(seed, &clock, backend);
-            match epoch(seed, &clock, &label, manual_gate(media, mutation)) {
+            match epoch(
+                seed,
+                &clock,
+                &label,
+                manual_gate(media, mutation, &mut stats),
+            ) {
                 (Ended::Finished, Some(Ok(calls))) => {
                     stats.model_calls += calls;
                     digest = fnv(digest, format!("{label} {calls}").as_bytes());
@@ -2309,15 +2357,11 @@ fn simulate(seed: u64, mutation: CarryMutation, gatelog: bool) -> Outcome {
         }
     }
     for case in &cases {
-        let (run, calls) = simulate_case(seed, case, mutation);
+        let (run, calls) = simulate_case(seed, case, mutation, &mut stats);
         stats.cases += 1;
         stats.epochs += run.epochs;
         stats.crashes += run.crashes;
         stats.model_calls += calls;
-        stats.fact_requests += run.fact_requests;
-        stats.compactions += run.compactions;
-        stats.gates += run.gates;
-        stats.gates_read += run.gates_read;
         let name = format!(
             "{:?} {:?} {:?} {:?}",
             case.backend, case.first, case.crash, case.store
