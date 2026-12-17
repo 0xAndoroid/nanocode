@@ -240,6 +240,48 @@ pub(crate) fn before_trailing_users(messages: &[PiMessage]) -> usize {
 }
 
 impl PiFold {
+    pub fn rewound(
+        rewinding: nanocode_durability::facts::Rewinding<'_, Self>,
+    ) -> Result<
+        Vec<nanocode_durability::facts::OwnedFact<PiDecision>>,
+        nanocode_durability::facts::RewindError,
+    > {
+        use nanocode_durability::facts::{Input, InputKind, RewindError};
+        if rewinding.decides(&["compacting", "compacted"]) {
+            return Err(RewindError::Refused(
+                "a compaction since that turn rewrote the context a rewind would cut".into(),
+            ));
+        }
+        let nanocode_durability::facts::Rewinding {
+            current,
+            boundary,
+            turn,
+            ..
+        } = rewinding;
+        if current.active_turn.is_some() || current.compacting.is_some() {
+            return Err(RewindError::Refused(
+                "the Pi session holds an open turn or compaction".into(),
+            ));
+        }
+        let null = serde_json::value::to_raw_value(&Value::Null)
+            .map_err(|error| RewindError::Fold(FoldError::Encode(error.to_string())))?;
+        Ok(vec![
+            Fact::Input(Input {
+                turn: turn.to_owned(),
+                kind: InputKind::Harness,
+                value: null.clone(),
+                metadata: null,
+                hand: None,
+                first: None,
+                session_id: None,
+                item_id: None,
+            }),
+            Fact::Decision(Decision::Backend(PiDecision::Compacted {
+                messages: boundary.messages.clone(),
+            })),
+        ])
+    }
+
     #[must_use]
     pub const fn has_template(&self) -> bool {
         self.has_template

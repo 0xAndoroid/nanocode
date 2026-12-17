@@ -1,6 +1,7 @@
 #[cfg(test)]
 mod carry_tests;
 mod options;
+mod rewind;
 #[cfg(test)]
 mod tests;
 
@@ -15,6 +16,7 @@ pub use nanocode_home::{PythonLease, PythonWorker, SessionSettings};
 pub use nanocode_process::{CommandPolicy, SessionScope};
 use nanocode_sync::FutureExt;
 pub use options::{Cua, Hand, OpenOptions};
+pub use rewind::{PromptTurn, Refusal, Rewind, RewindError, Rewound, Trigger, rewind, turns};
 
 pub use crate::continuation::CutAttestation;
 use crate::{
@@ -27,6 +29,7 @@ use crate::{
 pub enum Error {
     SessionNotFound,
     Host(host::Error),
+    Rewind(RewindError),
 }
 
 impl fmt::Display for Error {
@@ -34,6 +37,7 @@ impl fmt::Display for Error {
         match self {
             Self::SessionNotFound => f.write_str("session not found"),
             Self::Host(error) => error.fmt(f),
+            Self::Rewind(error) => error.fmt(f),
         }
     }
 }
@@ -43,7 +47,14 @@ impl std::error::Error for Error {
         match self {
             Self::SessionNotFound => None,
             Self::Host(error) => Some(error.as_ref()),
+            Self::Rewind(error) => Some(error),
         }
+    }
+}
+
+impl From<RewindError> for Error {
+    fn from(error: RewindError) -> Self {
+        Self::Rewind(error)
     }
 }
 

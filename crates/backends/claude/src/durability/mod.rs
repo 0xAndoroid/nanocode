@@ -35,6 +35,7 @@ mod prefetch;
 mod prefix;
 mod referenced;
 mod resume;
+mod rewind;
 mod spliced;
 mod steers;
 pub(crate) mod v7;
@@ -50,6 +51,7 @@ pub(crate) use prefix::{Prefix, keep_prefix, prefix};
 pub use prefetch::{Prefetch, Prefetches};
 pub(crate) use referenced::{Referenced, content_ref};
 pub use resume::{Resumed, pending_wire, recovered, recovered_session, resumed, resumed_wire};
+pub use rewind::{Refusal, Trigger, refusal};
 pub use spliced::{spliced, spliced_resumable, spliced_session};
 
 pub use format::ClaudeCheckpointFormat;

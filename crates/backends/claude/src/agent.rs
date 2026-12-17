@@ -2886,7 +2886,7 @@ enum RecoveryThinking {
     BetweenTools,
 }
 
-fn refusal_fallback(model: &str, details: Option<&Value>) -> Option<&'static str> {
+pub(crate) fn refusal_fallback(model: &str, details: Option<&Value>) -> Option<&'static str> {
     if crate::openai_responses::is_openai_model(model) {
         return None;
     }

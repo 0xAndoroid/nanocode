@@ -30,6 +30,7 @@ pub(crate) mod fold;
 mod prefix;
 mod referenced;
 mod resume;
+mod rewind;
 mod spliced;
 pub(crate) mod v7;
 
@@ -44,6 +45,7 @@ pub use prefix::forget_templates;
 pub(crate) use prefix::{Prefix, prefix};
 pub(crate) use referenced::{Referenced, content_ref};
 pub use resume::{Resumed, pending_wire, recovered, recovered_session, resumed, resumed_wire};
+pub use rewind::{Refusal, Trigger, refusal};
 pub use spliced::{spliced, spliced_resumable, spliced_session};
 
 pub struct ClaudeCheckpointFormat;

@@ -591,6 +591,58 @@ impl AntigravityFold {
         Ok(())
     }
 
+    pub fn rewound(
+        rewinding: nanocode_durability::facts::Rewinding<'_, Self>,
+    ) -> Result<
+        Vec<nanocode_durability::facts::OwnedFact<AntigravityDecision>>,
+        nanocode_durability::facts::RewindError,
+    > {
+        use nanocode_durability::facts::RewindError;
+        if rewinding.decides(&["compacting"]) {
+            return Err(RewindError::Refused(
+                "a compaction since that turn rewrote the context a rewind would cut".into(),
+            ));
+        }
+        let nanocode_durability::facts::Rewinding {
+            current,
+            boundary,
+            turn,
+            ..
+        } = rewinding;
+        if current.open.is_some() || current.compacting.is_some() {
+            return Err(RewindError::Refused(
+                "the Antigravity session holds an open turn or compaction".into(),
+            ));
+        }
+        let index = |at: usize| {
+            u32::try_from(at).map_err(|_| {
+                RewindError::Refused("Antigravity contents outgrow u32 entries".into())
+            })
+        };
+        let (from, to) = (boundary.contents.len(), current.contents.len());
+        if from > to {
+            return Err(RewindError::Refused(
+                "the Antigravity contents are shorter than they were before that turn".into(),
+            ));
+        }
+        if from > 0 && current.contents.get(from - 1) != boundary.contents.get(from - 1) {
+            return Err(RewindError::Refused(
+                "the Antigravity contents before that turn changed since, so the cut would not land on its boundary".into(),
+            ));
+        }
+        crate::record::decided_by(
+            true,
+            turn,
+            AntigravityDecision::Splice {
+                from: index(from)?,
+                to: index(to)?,
+                contents: Vec::new(),
+            },
+        )
+        .map(|fact| vec![fact])
+        .map_err(|error| RewindError::Fold(FoldError::Encode(error.to_string())))
+    }
+
     pub(crate) fn seeded(checkpoint: &RawValue) -> Result<Seed, FoldError> {
         let mut fold = Self::default();
         fold.base(
