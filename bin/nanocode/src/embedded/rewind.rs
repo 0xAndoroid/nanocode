@@ -113,3 +113,206 @@ async fn dropped(
         )))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        path::{Path, PathBuf},
+        sync::Arc,
+    };
+
+    use nanocode::pi::{OpenAiEndpoint, PiHarness, ProviderKind};
+    use nanocode_http::{
+        StatusCode,
+        layer::{BoxFuture, Error as HttpError, Request, Response, Sender},
+    };
+    use nanocode_sync::{Atom, stream};
+    use serde_json::{Value, json};
+
+    use super::{Rewind, RewindError, rewind, turns};
+    use crate::{
+        embedded::{Cua, Error, OpenOptions, Session, SessionSettings},
+        host::ModelClients,
+    };
+
+    type Outcome<T = ()> = Result<T, String>;
+
+    struct PiScript {
+        bodies: Atom<Vec<Value>>,
+    }
+
+    impl Sender for PiScript {
+        fn send(&self, request: Request) -> BoxFuture<'_, Result<Response, HttpError>> {
+            Box::pin(async move {
+                let body: Value = request
+                    .body
+                    .as_bytes()
+                    .and_then(|bytes| serde_json::from_slice(bytes).ok())
+                    .unwrap_or_default();
+                let mut sent = Some(body);
+                self.bodies.update(|bodies| bodies.extend(sent.take()));
+                let delta = json!({"type": "response.output_text.delta", "delta": "pi-answer"});
+                let done =
+                    json!({"type": "response.completed", "response": {"status": "completed"}});
+                let payload = format!("data: {delta}\n\ndata: {done}\n\n");
+                Ok(Response::new(
+                    StatusCode::OK,
+                    Default::default(),
+                    Box::pin(stream::once(async move { Ok(payload.into_bytes()) })),
+                ))
+            })
+        }
+    }
+
+    struct PiHome {
+        root: PathBuf,
+        workspace: PathBuf,
+        script: Arc<PiScript>,
+    }
+
+    impl PiHome {
+        fn new(label: &str) -> Outcome<Self> {
+            let root = std::env::temp_dir().join(format!(
+                "nanocode-embedded-{label}-{}",
+                nanocode_platform::uuid_v4()
+            ));
+            let workspace = root.join("workspace");
+            std::fs::create_dir_all(&workspace).map_err(|e| e.to_string())?;
+            Ok(Self {
+                root,
+                workspace,
+                script: Arc::new(PiScript {
+                    bodies: Atom::new(Vec::new()),
+                }),
+            })
+        }
+
+        fn options(&self, resume: Option<&str>) -> OpenOptions {
+            OpenOptions {
+                cua: Cua::Disabled,
+                home: self.root.join("home"),
+                cwd: self.workspace.display().to_string(),
+                harness: "pi".into(),
+                model: "gpt-5.4".into(),
+                provider: Some("openai".into()),
+                auth_mode: Some("api-key".into()),
+                resume_session_id: resume.map(str::to_owned),
+                env: [("OPENAI_API_KEY".to_owned(), "sk-pi-embedded".to_owned())].into(),
+                environment: vec![("HOME".into(), self.root.clone().into())],
+                policy: Some(Arc::new(|_: &str, _: &Path| Ok(()))),
+                settings: SessionSettings {
+                    no_subagents: Some(true),
+                    load_project_instructions: Some(false),
+                    load_user_settings: Some(false),
+                    ..SessionSettings::default()
+                },
+                ..OpenOptions::default()
+            }
+        }
+
+        async fn open(&self, resume: Option<&str>) -> Outcome<Session> {
+            let mut clients = ModelClients::default();
+            clients.pi = Some(
+                PiHarness::new()
+                    .provider_kind(ProviderKind::OpenAi)
+                    .openai(OpenAiEndpoint::default())
+                    .sender(Arc::clone(&self.script) as Arc<dyn Sender>),
+            );
+            Session::open_with_clients(self.options(resume), clients)
+                .await
+                .map_err(|e| e.to_string())
+        }
+
+        async fn turn(&self, session: &mut Session, id: &str, prompt: &str) -> Outcome {
+            let turn = session
+                .start(prompt.into(), id.into(), None, None)
+                .await
+                .map_err(|e| format!("{id}: {e}"))?;
+            turn.result().await.map_err(|e| format!("{id}: {e}"))?;
+            Ok(())
+        }
+
+        fn last_body(&self) -> String {
+            self.script
+                .bodies
+                .read(|bodies| bodies.last().cloned())
+                .map_or_default(|body| body.to_string())
+        }
+    }
+
+    impl Drop for PiHome {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    fn block_on<T>(work: impl std::future::Future<Output = T>) -> T {
+        nanocode_executor::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("test runtime")
+            .block_on(work)
+    }
+
+    #[test]
+    fn pi_rewind_survives_reopen_and_refuses_cyber_refusal() {
+        let home = PiHome::new("pi-rewind").expect("home");
+        block_on(async {
+            let mut session = home.open(None).await.expect("open pi session");
+            let id = session.id().to_owned();
+            home.turn(&mut session, "turn-a", "alpha question")
+                .await
+                .expect("turn-a");
+            home.turn(&mut session, "turn-b", "bravo question")
+                .await
+                .expect("turn-b");
+            home.turn(&mut session, "turn-c", "charlie question")
+                .await
+                .expect("turn-c");
+            session.close(false).await.expect("close initial session");
+
+            let options = home.options(Some(&id));
+            let live: Vec<String> = turns(&options)
+                .await
+                .expect("initial turns")
+                .into_iter()
+                .map(|turn| turn.request_id)
+                .collect();
+            assert_eq!(live, ["turn-a", "turn-b", "turn-c"]);
+
+            let cyber = rewind(&options, Rewind::Refusal).await;
+            assert!(
+                matches!(cyber, Err(Error::Rewind(RewindError::Refused(_)))),
+                "expected refusal fallback to be refused on Pi, got {cyber:?}"
+            );
+
+            let rewound = rewind(&options, Rewind::Before("turn-b".into()))
+                .await
+                .expect("rewind pi session");
+            assert_eq!(rewound.dropped, ["turn-b", "turn-c"]);
+            assert_eq!((rewound.was_latched, rewound.latched), (false, false));
+            assert!(rewound.refusal.is_none());
+
+            for (turn_id, prompt) in [("turn-d", "delta question"), ("turn-e", "echo question")] {
+                let mut reopened = home.open(Some(&id)).await.expect("reopen pi session");
+                home.turn(&mut reopened, turn_id, prompt)
+                    .await
+                    .expect("post-rewind turn");
+                reopened.close(false).await.expect("close reopened session");
+                let body = home.last_body();
+                assert!(body.contains("alpha question"), "missing kept turn: {body}");
+                for cut in ["bravo question", "charlie question"] {
+                    assert!(!body.contains(cut), "{cut} survived Pi rewind: {body}");
+                }
+            }
+
+            let live: Vec<String> = turns(&options)
+                .await
+                .expect("post-rewind turns")
+                .into_iter()
+                .map(|turn| turn.request_id)
+                .collect();
+            assert_eq!(live, ["turn-a", "turn-d", "turn-e"]);
+        });
+    }
+}

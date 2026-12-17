@@ -64,6 +64,9 @@ impl Continuation for ClaudeFold {
                 ClaudeDecision::Compacting { .. }
                 | ClaudeDecision::Compacted { .. }
                 | ClaudeDecision::Indexed => return Err(invalid("source replaced Claude history")),
+                ClaudeDecision::Rewound { .. } => {
+                    return Err(invalid("source rewound Claude history after the fork cut"));
+                }
                 _ => {}
             }
         }
