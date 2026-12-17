@@ -1196,8 +1196,10 @@ for line in sys.stdin:
             self.open("codex")
             code = f"print(tools.exec_command(**{args!r})['output'])"
             preview = self.tool_round("codex", "python", dict(code=code))
-            self.assertIn("truncated", preview)
-            self.assertIn("v" * 120000, self.tool_result("exec_command", args))
+            output = "v" * 120000 + "\n"
+            self.assertEqual(preview.partition("\n\nFull output: ")[0], output[:16000])
+            self.assertEqual(self.spilled(preview), output + "\n")
+            self.assertIn(output, self.tool_result("exec_command", args))
             structured = self.event_payload("tool.result", "exec_command")["structured_result"]
             self.assertEqual(structured["exit_code"], 0)
             self.assertNotIn("output", structured)
