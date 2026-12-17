@@ -229,6 +229,9 @@ impl RuntimeBackend for ClaudeHarness {
             .spawn_factory(Arc::clone(&spec.spawn_factory))
             .host_context(spec.host_context.clone())
             .workspace(workspace.to_string_lossy().into_owned());
+            if spec.parent.is_none() && spec.checkpoint.is_none() {
+                builder = builder.model_requested();
+            }
             if let Some(instructions) = settings.instructions {
                 builder = builder.system(instructions.to_string());
             }

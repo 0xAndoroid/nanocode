@@ -585,6 +585,21 @@ impl RuntimeBackend for PiHarness {
                     "Pi fork destination already holds history".into(),
                 ));
             }
+            let model = match initial_messages
+                .iter()
+                .rev()
+                .find_map(|message| match message {
+                    crate::types::PiMessage::Assistant {
+                        model: Some(recorded),
+                        ..
+                    } => Some(recorded.clone()),
+                    _ => None,
+                })
+                .filter(|_| crate::sim::mutated(crate::sim::Mutation::ReopenKeepsRecordedModel))
+            {
+                Some(recorded) => Self::selection(recorded),
+                None => model,
+            };
             let factory = Arc::new(PiFactory {
                 owner: std::sync::OnceLock::new(),
                 harness: harness.clone(),

@@ -35,6 +35,7 @@ impl ClaudeBuilder {
             previous_message_id,
             container,
             model,
+            main,
             effort,
             summary,
             tokens,
@@ -100,11 +101,11 @@ impl ClaudeBuilder {
             Some((stop, details)) => (stop, details),
             None => (StopReason::ToolUse, None),
         };
-        let unresolved = match replayed {
-            Some(assistant) => Some(Box::new(MessageResponse {
+        let unresolved = replayed.map(|assistant| {
+            Box::new(MessageResponse {
                 id: previous_message_id.clone().unwrap_or_default(),
                 role: Role::Assistant,
-                model: model.clone().unwrap_or_default(),
+                model: model.unwrap_or_default(),
                 content: assistant.message().content,
                 stop_reason: Some(stop_reason),
                 stop_details,
@@ -116,9 +117,8 @@ impl ClaudeBuilder {
                     }),
                 },
                 container: container.as_ref().map(|id| serde_json::json!({ "id": id })),
-            })),
-            None => None,
-        };
+            })
+        });
         if !round.is_empty() {
             let hosted = match this.async_tool_yield {
                 Some(_) => messages
@@ -213,7 +213,7 @@ impl ClaudeBuilder {
                 }
             });
         let snapshot = Snapshot {
-            model,
+            model: main,
             effort: restore_effort,
             context,
             conversation: Conversation {
@@ -4159,8 +4159,12 @@ impl ClaudeBuilder {
         snapshot.tasks = tasks;
         let conversation = &mut snapshot.conversation;
         conversation.effort_pin = effort_pin;
-        conversation.fallback_latch = course.fallback_latch;
-        conversation.escalated = course.escalated;
+        if self.model_choice != super::ModelChoice::Switched
+            || crate::sim::mutated(crate::sim::Mutation::SwitchKeepsLatch)
+        {
+            conversation.fallback_latch = course.fallback_latch;
+            conversation.escalated = course.escalated;
+        }
         conversation.summary_refused = course.summary_refused
             && !crate::sim::mutated(crate::sim::Mutation::SummaryRefusalForgotten);
         if let Some(tokens) = active_context_tokens {
