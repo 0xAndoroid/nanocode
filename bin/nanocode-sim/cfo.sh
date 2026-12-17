@@ -951,6 +951,13 @@ default_table='
 1 canary_audit_parity_run_notice_as_error canary:8 --scenario audit_parity --mutation run_notice_as_error
 1 canary_audit_parity_assistant_text_keeps_stale canary:8 --scenario audit_parity --mutation assistant_text_keeps_stale
 1 canary_audit_parity_assistant_text_ignores_run_start canary:8 --scenario audit_parity --mutation assistant_text_ignores_run_start
+4 compaction_cache pass:16 --scenario compaction_cache
+1 compaction_cache_twice pass:16 --scenario compaction_cache --twice
+1 canary_compaction_cache_lowers_effort canary:8 --scenario compaction_cache --mutation lowers_effort
+1 canary_compaction_cache_drops_effort_updates canary:8 --scenario compaction_cache --mutation drops_effort_updates
+1 canary_compaction_cache_drops_fallback_context canary:8 --scenario compaction_cache --mutation drops_fallback_context
+1 canary_compaction_cache_hedged canary:8 --scenario compaction_cache --mutation hedged
+1 canary_compaction_cache_caches_tail canary:8 --scenario compaction_cache --mutation caches_tail
 4 prompt_cache pass --scenario prompt_cache
 1 prompt_cache_twice pass --scenario prompt_cache --twice
 1 canary_prompt_cache_gates_compaction_context_notice_dropped canary:8 --scenario prompt_cache --mutation gates_compaction_context_notice_dropped

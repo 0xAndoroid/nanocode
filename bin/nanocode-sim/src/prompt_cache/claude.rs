@@ -2119,6 +2119,16 @@ fn check_compaction_effort_updates(
     Ok(())
 }
 
+fn has_cache_marker(value: &Value) -> bool {
+    match value {
+        Value::Object(fields) => {
+            fields.contains_key("cache_control") || fields.values().any(has_cache_marker)
+        }
+        Value::Array(items) => items.iter().any(has_cache_marker),
+        _ => false,
+    }
+}
+
 // 14. claude_compaction_rewrites_cached_media (CompactionRewritesCachedMedia)
 fn check_compaction_cached_media(
     seed: u64,
@@ -2207,15 +2217,20 @@ fn check_compaction_cached_media(
         ));
     }
     let turn1 = parse_wire(&wires[0].body, "cm_turn1")?;
-    let turn1_img = turn1
-        .pointer("/messages/0/content")
-        .and_then(Value::as_array)
-        .and_then(|blocks| {
-            blocks
-                .iter()
-                .find(|b| b.get("type").and_then(Value::as_str) == Some("image"))
-        })
-        .ok_or_else(|| "claude_compaction_media: Turn 1 missing image block".to_owned())?;
+    let mut prefix = turn1["messages"]
+        .as_array()
+        .ok_or("claude_compaction_media: missing live messages")?
+        .clone();
+    let image = prefix
+        .last_mut()
+        .and_then(|message| message["content"].as_array_mut())
+        .and_then(|blocks| blocks.last_mut())
+        .filter(|block| block["type"] == "image")
+        .ok_or("claude_compaction_media: Turn 1 must end in an image")?;
+    if turn1["cache_control"]["type"] != "ephemeral" || image.get("cache_control").is_some() {
+        return Err("claude_compaction_media: expected automatic caching on Turn 1".into());
+    }
+    image["cache_control"] = turn1["cache_control"].clone();
 
     let compact_req = wires
         .iter()
@@ -2230,20 +2245,19 @@ fn check_compaction_cached_media(
             "claude_compaction_media: did not observe prompt-based compaction request".to_owned()
         })?;
 
-    let compact_img = compact_req
-        .pointer("/messages/0/content")
-        .and_then(Value::as_array)
-        .and_then(|blocks| {
-            blocks
-                .iter()
-                .find(|b| b.get("type").and_then(Value::as_str) == Some("image"))
-        });
-
-    if compact_img != Some(turn1_img) {
+    let messages = compact_req["messages"]
+        .as_array()
+        .ok_or("claude_compaction_media: missing compaction messages")?;
+    if !messages.starts_with(&prefix) {
         return Err(
-            "claude_compaction_rewrites_cached_media: compaction request rewrote Turn 1's cached image block"
+            "claude_compaction_rewrites_cached_media: compaction request rewrote Turn 1's cached image or prefix"
                 .into(),
         );
+    }
+    if compact_req.get("cache_control").is_some()
+        || messages[prefix.len()..].iter().any(has_cache_marker)
+    {
+        return Err("claude_compaction_media: compaction cached the discarded tail".into());
     }
 
     record_wires(digest, &wires);

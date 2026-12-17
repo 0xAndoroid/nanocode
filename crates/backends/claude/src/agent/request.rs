@@ -300,7 +300,8 @@ pub(super) fn request_response<'a>(
         if let Some(tools) = tools {
             request.tools = tools;
         }
-        let mut recovery = (!context.disable_tools
+        let compacting = context.compaction.is_some();
+        let mut recovery = (!compacting
             && request
                 .tools
                 .iter()
@@ -330,7 +331,8 @@ pub(super) fn request_response<'a>(
                 .wire_profile
                 .map_or_else(|| client.wire_profile(), crate::FrozenWireProfile::view),
         );
-        let (mut sent, mut wire, mut imaged) = render.wire(&mut request, cleared, true)?;
+        let prefix = context.compaction.map_or(Prefix::Live, Prefix::Compaction);
+        let (mut sent, mut wire, mut imaged) = render.wire(&mut request, cleared, prefix)?;
         state.sync_wire_lineage(&sent);
         telemetry::record_prompt(
             &nanocode_trace::Span::current(),
@@ -415,8 +417,7 @@ pub(super) fn request_response<'a>(
                 });
             }
             Step::Execute if needs_upgrade => {
-                let upgrade =
-                    durable::CodeOnlyUpgrade::new(state.code_only_tools(), context.disable_tools);
+                let upgrade = durable::CodeOnlyUpgrade::new(state.code_only_tools(), compacting);
                 if let Some(effect) = &context.effect {
                     effect
                         .complete(serde_json::to_value(&upgrade).map_err(provider_error)?)
@@ -446,7 +447,7 @@ pub(super) fn request_response<'a>(
                     request.cache_control.as_ref(),
                 )
                 .await?;
-            (sent, wire, imaged) = render.wire(&mut request, cleared, false)?;
+            (sent, wire, imaged) = render.wire(&mut request, cleared, Prefix::Upgrade)?;
             state.sync_wire_lineage(&sent);
 
             recovery = Some(ServerRecovery {
@@ -535,7 +536,7 @@ pub(super) fn request_response<'a>(
                 && !client.uses_subscription()
                 && !crate::openai_responses::is_openai_model(&request.model)
         });
-        let max_attempts = if context.disable_tools { 3 } else { 11 };
+        let max_attempts = if compacting { 3 } else { 11 };
         let mut attempt = 0;
         let mut waited = Duration::ZERO;
         let mut stalled = false;
@@ -625,7 +626,10 @@ pub(super) fn request_response<'a>(
                         )
                     })
                 });
-            let hedging = state.hedging.as_deref().filter(|_| turn.is_none());
+            let hedging = state.hedging.as_deref().filter(|_| {
+                turn.is_none()
+                    && (!compacting || crate::sim::mutated(crate::sim::Mutation::CompactionHedged))
+            });
             let before_rate_limit = client.rate_limit_seq();
             let opening = async {
                 match (&parked, hedging) {
@@ -902,7 +906,7 @@ pub(super) fn request_response<'a>(
             }
 
             let patient = !accepted
-                && !context.disable_tools
+                && !compacting
                 && matches!(&error, ClaudeError::Http { status, body, .. } if retry::patient_status_with_body(*status, body));
             let uncertain = !patient
                 && (accepted
@@ -926,7 +930,7 @@ pub(super) fn request_response<'a>(
                     / 100,
             );
             let delay = retry_after.map_or(backoff, |delay| delay.max(backoff));
-            let throttled = error.is_throttled() && !context.disable_tools;
+            let throttled = error.is_throttled() && !compacting;
             let attempts = if throttled {
                 THROTTLED_ATTEMPTS
             } else {
@@ -1109,7 +1113,7 @@ pub(crate) fn rendered_wire(
     let (_, wire, _) = policy.render(&cache, profile.view()).wire(
         &mut request,
         WireScratch::from_history(cleared),
-        true,
+        Prefix::Live,
     )?;
     Ok(wire)
 }
@@ -1132,12 +1136,32 @@ impl State {
     }
 }
 
+enum Prefix {
+    Live,
+    Compaction(CompactionBoundary),
+    Upgrade,
+}
+
+impl CompactionBoundary {
+    fn breakpoint(self, sent: &[HistoryMessage]) -> Option<(usize, usize)> {
+        let prefix = match self {
+            Self::End => sent,
+            Self::BeforeInstructions => sent.split_last()?.1,
+            Self::BeforeReply => {
+                let reply = sent.iter().rposition(|m| m.role() == Role::Assistant)?;
+                &sent[..reply]
+            }
+        };
+        crate::cache_tail(prefix)
+    }
+}
+
 impl Render<'_> {
-    pub(super) fn wire(
+    fn wire(
         &self,
         request: &mut MessagesRequest,
         mut cleared: WireScratch,
-        prefix: bool,
+        prefix: Prefix,
     ) -> Result<(WireScratch, crate::PreparedWire, bool)> {
         let openai = crate::openai_responses::is_openai_model(&request.model);
         let subscription = self.profile.uses_subscription() && !openai;
@@ -1215,13 +1239,24 @@ impl Render<'_> {
                 );
             }
         }
-        if prefix {
+        if !matches!(prefix, Prefix::Upgrade) {
             let layout = self
                 .cache
                 .layout_stamped(&cleared.sent, Some(cleared.sent.wire_stamp()));
             request
                 .cache_prefix_with(layout, subscription)
                 .map_err(provider_error)?;
+        }
+        if let Prefix::Compaction(boundary) = prefix
+            && !crate::sim::mutated(crate::sim::Mutation::CompactionCachesTail)
+            && let Some(control) = &request.cache_control
+            && let Some((message, block)) = boundary.breakpoint(&cleared)
+        {
+            cleared.sent.vec_mut()[message].make_mut().content[block]
+                .set_cache_control(control)
+                .map_err(provider_error)?;
+            request.cache_control = None;
+            cleared.mark_dirty();
         }
         let wire = self.body(request, &cleared.sent, Some(cleared.sent.wire_stamp()))?;
         Ok((cleared, wire, total > 0))
