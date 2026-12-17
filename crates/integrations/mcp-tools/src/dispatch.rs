@@ -1077,7 +1077,7 @@ server.serve_forever()
             let reported = call(&dispatch, "mcp__alpha__environment", json!({})).await;
             let reported: Value = serde_json::from_str(&text(&reported)).expect("env report");
             assert_eq!(reported["token"], true);
-            let allowed = BTreeSet::from([
+            let mut allowed = BTreeSet::from([
                 "FIXTURE_TOKEN",
                 "HOME",
                 "LANG",
@@ -1086,6 +1086,11 @@ server.serve_forever()
                 "PATH",
                 "TMPDIR",
             ]);
+            // CoreFoundation sets this inside the python3 child on macOS; it is
+            // not inherited (`env -i /bin/sh` does not see it).
+            if cfg!(target_os = "macos") {
+                allowed.insert("__CF_USER_TEXT_ENCODING");
+            }
             for name in reported["names"].as_array().expect("names") {
                 let name = name.as_str().expect("name");
                 assert!(allowed.contains(name), "{name} leaked into the server");
