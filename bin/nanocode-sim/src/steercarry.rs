@@ -961,7 +961,7 @@ impl nanocode::http::Layer for CodexWire {
     }
 }
 
-fn json_headers() -> nanocode_http::types::HeaderMap {
+pub(crate) fn json_headers() -> nanocode_http::types::HeaderMap {
     let mut headers = nanocode_http::types::HeaderMap::new();
     headers.insert(
         nanocode_http::types::header::CONTENT_TYPE,

@@ -519,8 +519,10 @@ impl AgentDriver {
                     continue;
                 }
                 if let Command::SetAutoCompactTokenLimit { limit, result } = command {
-                    Arc::make_mut(&mut self.spawner.config).auto_compact_token_limit = limit;
-                    drop(result.send(Ok(())));
+                    drop(result.send(crate::model::run::set_compaction_trigger(
+                        &mut self.spawner.config,
+                        limit,
+                    )));
                     continue;
                 }
                 if let Command::SetCompactionThinking { thinking, result } = command {
@@ -773,6 +775,7 @@ impl AgentDriver {
                         let (cancel_compaction, mut cancel_compaction_rx) = oneshot::channel();
                         let mut cancel_compaction = Some(cancel_compaction);
                         model.set_compaction_thinking(self.spawner.config.compaction_thinking);
+                        model.set_compaction_trigger(self.spawner.config.auto_compact_token_limit);
                         model.set_defaults(crate::durability::Settings::new(
                             default_thinking,
                             default_service_tier,
@@ -1031,8 +1034,7 @@ impl AgentDriver {
                                             drop(result.send(Ok(())));
                                         }
                                         Some(Command::SetAutoCompactTokenLimit { limit, result }) => {
-                                            Arc::make_mut(&mut self.spawner.config).auto_compact_token_limit = limit;
-                                            drop(result.send(Ok(())));
+                                            drop(result.send(crate::model::run::set_compaction_trigger(&mut self.spawner.config, limit)));
                                         }
                                         Some(Command::SetCompactionThinking { thinking, result }) => {
                                             let outcome = set_compaction_thinking(&mut self.spawner.config, thread_model, thinking);
@@ -1057,6 +1059,13 @@ impl AgentDriver {
                                                 self.workspace.as_deref(),
                                                 &self.spawner.context_source,
                                             )));
+                                        }
+                                        Some(Command::ContextBudget { result }) => {
+                                            drop(result.send(Ok(crate::model::run::context_budget(
+                                                &self.spawner.config,
+                                                thread_model,
+                                                latest_fork_checkpoint.as_ref().map_or(0, |checkpoint| checkpoint.model().active_context_tokens()),
+                                            ))));
                                         }
                                         Some(Command::Shutdown) => {
                                             if let Some(cancel) = cancel_compaction.take() {
@@ -1430,6 +1439,7 @@ impl AgentDriver {
             let input_events = events.clone();
             model.set_events(events);
             model.set_compaction_thinking(self.spawner.config.compaction_thinking);
+            model.set_compaction_trigger(self.spawner.config.auto_compact_token_limit);
             model.set_defaults(crate::durability::Settings::new(
                 default_thinking,
                 default_service_tier,
@@ -1890,8 +1900,7 @@ impl AgentDriver {
                                 drop(result.send(Ok(())));
                             }
                             Some(Command::SetAutoCompactTokenLimit { limit, result }) => {
-                                Arc::make_mut(&mut self.spawner.config).auto_compact_token_limit = limit;
-                                drop(result.send(Ok(())));
+                                drop(result.send(crate::model::run::set_compaction_trigger(&mut self.spawner.config, limit)));
                             }
                             Some(Command::SetCompactionThinking { thinking, result }) => {
                                 let outcome = set_compaction_thinking(&mut self.spawner.config, thread_model, thinking);
@@ -1930,6 +1939,23 @@ impl AgentDriver {
                                     self.workspace.as_deref(),
                                     &self.spawner.context_source,
                                 )));
+                            }
+                            Some(Command::ContextBudget { result }) => {
+                                let estimated_input = fork_snapshot_rx
+                                    .borrow()
+                                    .as_ref()
+                                    .map(|checkpoint| checkpoint.active_context_tokens())
+                                    .or_else(|| {
+                                        latest_fork_checkpoint
+                                            .as_ref()
+                                            .map(|checkpoint| checkpoint.model().active_context_tokens())
+                                    })
+                                    .unwrap_or(0);
+                                drop(result.send(Ok(crate::model::run::context_budget(
+                                    &self.spawner.config,
+                                    thread_model,
+                                    estimated_input,
+                                ))));
                             }
                             Some(Command::Compact { parent, result }) => {
                                 pending_compact = Some((parent, result));

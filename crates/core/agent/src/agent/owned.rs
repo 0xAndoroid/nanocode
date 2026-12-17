@@ -532,6 +532,9 @@ impl LifecycleBackend for Owned {
     fn set_compaction_thinking(&self, thinking: Option<Thinking>) -> BackendFuture<Result<()>> {
         self.0.backend().set_compaction_thinking(thinking)
     }
+    fn context_budget(&self) -> BackendFuture<Result<backend::ContextBudget>> {
+        self.0.backend().context_budget()
+    }
     fn set_service_tier(&self, service_tier: ServiceTier) -> BackendFuture<Result<()>> {
         self.0.backend().set_service_tier(service_tier)
     }

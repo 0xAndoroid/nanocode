@@ -88,6 +88,7 @@ pub enum Mutation {
     NowWaits,
     SteerDeadlineIgnored,
     NowKeepsOutput,
+    TriggerClamped,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);

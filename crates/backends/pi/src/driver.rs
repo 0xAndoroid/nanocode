@@ -24,7 +24,7 @@ use nanocode_agent_core::{
     SpawnOptions, SteerPriority, Thinking, TurnResult,
     backend::{
         BackendFuture, BackendPrompt, BackendPromptRoute, BackendTurn, BackendTurnKey,
-        CompactionResult, LifecycleBackend, SteerReceiptStatus,
+        CompactionResult, ContextBudget, LifecycleBackend, SteerReceiptStatus,
     },
     events::{AgentEventKind, AgentEventPublisher, AgentEvents, OpenToolCalls},
     input::{Prompt, PromptInput, PromptMessage, UserInput},
@@ -436,19 +436,8 @@ const fn calibrated_tokens(est_now: u64, last_input_tokens: u64, last_est_tokens
     }
 }
 
-const fn effective_auto_compact_window(
-    auto_compact_window: Option<u64>,
-    configured_context_window: Option<u64>,
-    default_window: u64,
-    _provider: ProviderKind,
-) -> u64 {
-    if let Some(explicit) = auto_compact_window {
-        return explicit;
-    }
-    match configured_context_window {
-        Some(configured) => configured,
-        None => default_window,
-    }
+fn upstream_trigger(window: u64) -> Option<u64> {
+    (window > DEFAULT_RESERVE_TOKENS).then(|| window - DEFAULT_RESERVE_TOKENS + 1)
 }
 
 fn turn_recovery_prompt(
@@ -566,7 +555,7 @@ pub struct Inner {
     life: AtomicU8,
     busy: AtomicBool,
     thinking: Atom<Thinking>,
-    auto_compact: Atom<Option<u64>>,
+    trigger: Atom<Option<u64>>,
     messages: Atom<Vec<PiMessage>>,
     local_completed: Atom<Option<ForkBoundary>>,
     folded: Atom<Option<Folded<PiFold>>>,
@@ -595,7 +584,6 @@ impl Driver {
     #[must_use]
     pub fn new(mut config: DriverConfig) -> Self {
         let thinking = config.thinking;
-        let auto_compact = config.auto_compact_window;
         let messages = config.initial_messages.clone();
         let initial_round = u64::try_from(messages.len()).unwrap_or(0);
         let folded = config.initial_fold.take();
@@ -618,7 +606,7 @@ impl Driver {
                 life: AtomicU8::new(OPEN),
                 busy: AtomicBool::new(false),
                 thinking: Atom::new(thinking),
-                auto_compact: Atom::new(auto_compact),
+                trigger: Atom::new(None),
                 messages: Atom::new(messages),
                 local_completed: Atom::new(completed),
                 folded: Atom::new(folded),
@@ -1150,6 +1138,29 @@ impl Inner {
         self.config.model.as_str()
     }
 
+    fn window(&self) -> u64 {
+        self.config
+            .context_window
+            .unwrap_or_else(|| default_context_window(self.model_name()))
+    }
+
+    fn compaction_trigger(&self) -> Option<u64> {
+        if nanocode_process_contracts::session_settings().auto_compact == Some(false) {
+            return None;
+        }
+        match *self.trigger.get() {
+            Some(trigger) if !crate::sim::mutated(crate::sim::Mutation::TriggerAsWindow) => {
+                Some(trigger)
+            }
+            Some(window) => upstream_trigger(window),
+            None => upstream_trigger(
+                self.config
+                    .auto_compact_window
+                    .unwrap_or_else(|| self.window()),
+            ),
+        }
+    }
+
     fn provider_kind(&self) -> ProviderKind {
         self.config
             .provider_override
@@ -1521,12 +1532,7 @@ impl Inner {
                     self.last_input_tokens.load(Ordering::Acquire),
                     self.last_est_tokens.load(Ordering::Acquire),
                 ),
-                "auto_compact_token_limit": effective_auto_compact_window(
-                    *self.auto_compact.get(),
-                    self.config.context_window,
-                    default_context_window(self.model_name()),
-                    self.provider_kind(),
-                ),
+                "auto_compact_token_limit": self.compaction_trigger(),
             }),
         );
         let (private, _) = AgentEventPublisher::channel(events.request_id().to_owned());
@@ -2025,12 +2031,7 @@ impl Inner {
 
         let auto_compact =
             nanocode_process_contracts::session_settings().auto_compact != Some(false);
-        let context_window = effective_auto_compact_window(
-            *self.auto_compact.get(),
-            self.config.context_window,
-            default_context_window(self.model_name()),
-            provider,
-        );
+        let trigger = self.compaction_trigger();
 
         let mut last_input_tokens = self.last_input_tokens.load(Ordering::Acquire);
         let mut last_est_tokens = self.last_est_tokens.load(Ordering::Acquire);
@@ -2225,9 +2226,7 @@ impl Inner {
 
             let est_now = estimate_messages_tokens(&messages);
             let est_tokens = calibrated_tokens(est_now, last_input_tokens, last_est_tokens);
-            if auto_compact
-                && context_window > DEFAULT_RESERVE_TOKENS
-                && est_tokens > context_window.saturating_sub(DEFAULT_RESERVE_TOKENS)
+            if trigger.is_some_and(|trigger| est_tokens >= trigger)
                 && self
                     .auto_compact(
                         &mut messages,
@@ -3133,8 +3132,26 @@ impl LifecycleBackend for Driver {
     fn set_auto_compact_token_limit(&self, limit: Option<u64>) -> BackendFuture<Result<()>> {
         let inner = Arc::clone(&self.inner);
         Box::pin(async move {
-            inner.auto_compact.set(limit);
+            if let Some(trigger) = limit {
+                ContextBudget::check_trigger(trigger, inner.window())?;
+            }
+            inner.trigger.set(limit);
             Ok(())
+        })
+    }
+
+    fn context_budget(&self) -> BackendFuture<Result<ContextBudget>> {
+        let inner = Arc::clone(&self.inner);
+        Box::pin(async move {
+            Ok(ContextBudget {
+                window: inner.window(),
+                trigger: inner.compaction_trigger(),
+                estimated_input: calibrated_tokens(
+                    estimate_messages_tokens(&inner.messages.get()),
+                    inner.last_input_tokens.load(Ordering::Acquire),
+                    inner.last_est_tokens.load(Ordering::Acquire),
+                ),
+            })
         })
     }
 
@@ -3309,30 +3326,6 @@ mod tests {
             reasoning_output_tokens: 1_000,
         };
         assert_eq!(usage.total_input_tokens(), 95_000);
-    }
-
-    #[test]
-    fn effective_auto_compact_window_matches_upstream_window() {
-        assert_eq!(
-            effective_auto_compact_window(None, None, 1_000_000, ProviderKind::Anthropic),
-            1_000_000
-        );
-        assert_eq!(
-            effective_auto_compact_window(None, Some(500_000), 1_000_000, ProviderKind::Anthropic),
-            500_000
-        );
-        assert_eq!(
-            effective_auto_compact_window(None, Some(200_000), 1_000_000, ProviderKind::Anthropic),
-            200_000
-        );
-        assert_eq!(
-            effective_auto_compact_window(Some(250_000), None, 1_000_000, ProviderKind::Anthropic),
-            250_000
-        );
-        assert_eq!(
-            effective_auto_compact_window(None, None, 400_000, ProviderKind::OpenAi),
-            400_000
-        );
     }
 
     #[test]

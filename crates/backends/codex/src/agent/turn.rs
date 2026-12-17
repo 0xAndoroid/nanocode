@@ -1,5 +1,5 @@
 use super::*;
-use nanocode_agent_core::backend::CompactionResult;
+use nanocode_agent_core::backend::{CompactionResult, ContextBudget};
 #[derive(Clone, Copy, Eq, PartialEq)]
 
 pub(super) struct TurnKey(pub(super) u64);
@@ -108,6 +108,9 @@ pub(super) enum Command {
     },
     Context {
         result: oneshot::Sender<Result<AgentSessionContext>>,
+    },
+    ContextBudget {
+        result: oneshot::Sender<Result<ContextBudget>>,
     },
     SideQuestion {
         question: String,
