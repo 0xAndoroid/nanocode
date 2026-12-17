@@ -170,6 +170,11 @@ pub fn tool_output_to_pi_content(output: &ToolOutput) -> (Vec<PiContent>, bool) 
             }
         }
     }
+    for block in &mut content {
+        if let PiContent::Text { text } = block {
+            nanocode_tool_host::image::omit_image_data_from_text(text);
+        }
+    }
     if content.is_empty() {
         content.push(PiContent::Text {
             text: String::new(),
