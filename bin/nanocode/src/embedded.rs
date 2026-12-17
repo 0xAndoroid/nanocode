@@ -155,7 +155,10 @@ impl Session {
         let plan = {
             let mut plan = plan;
             if let Some(clients) = clients_override {
-                plan.config.clients = clients;
+                plan.config.clients = match plan.config.clients.mcp() {
+                    Some(dispatch) => clients.mcp_dispatch(dispatch.clone()),
+                    None => clients,
+                };
             }
             plan
         };
@@ -474,7 +477,7 @@ impl Session {
         stopped?;
         closed?;
         servers.map_err(host::Error::from)?;
-        if retire_pyrepl && !self.host.config.replace {
+        if (retire_pyrepl || self.keep == Keep::Transient) && !self.host.config.replace {
             let id = self.id().to_owned();
             nanocode_platform::spawn_blocking(move || {
                 nanocode::code_mode::pyrepl::retire_lease(&id)

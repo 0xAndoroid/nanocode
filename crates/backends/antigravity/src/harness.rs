@@ -243,6 +243,12 @@ impl RuntimeBackend for AntigravityHarness {
     }
 }
 
+pub(crate) struct Transient {
+    pub(crate) cascade: String,
+    pub(crate) live: crate::fold::PinnedTemplate,
+    pub(crate) notice: Option<String>,
+}
+
 impl AntigravityHarness {
     async fn assemble(&self, request: RuntimeRequest) -> AgentResult {
         self.assemble_child(request, None, None, None).await
@@ -253,7 +259,7 @@ impl AntigravityHarness {
         request: RuntimeRequest,
         explicit: Option<Lineage>,
         parent_template: Option<crate::fold::PinnedTemplate>,
-        transient: Option<String>,
+        transient: Option<Transient>,
     ) -> AgentResult {
         use crate::driver::{Config, Driver};
         use crate::nanotools::NanoTools;
@@ -654,11 +660,27 @@ impl AntigravityHarness {
             .filter(|_| !crate::sim::mutated(crate::sim::Mutation::ResumeRebuildsPrefix));
         let fork_pinned = parent_template
             .filter(|_| is_fork && !crate::sim::mutated(crate::sim::Mutation::ForkPrefixDiverges));
-        let live = crate::fold::PinnedTemplate {
-            system,
-            declarations: nano.declarations.clone(),
-            clearing: self.tool_result_clearing,
-            settings: nanocode_agent_core::pinned_settings(&nanocode_home::session_settings()),
+        let (cascade, source) = match transient {
+            Some(transient) => (
+                Some(transient.cascade),
+                (!crate::sim::mutated(crate::sim::Mutation::TransientForkOwnIdentity))
+                    .then_some((transient.live, transient.notice)),
+            ),
+            None => (None, None),
+        };
+        let (live, source_notice) = match source {
+            Some((live, notice)) => (live, Some(notice)),
+            None => (
+                crate::fold::PinnedTemplate {
+                    system,
+                    declarations: nano.declarations.clone(),
+                    clearing: self.tool_result_clearing,
+                    settings: nanocode_agent_core::pinned_settings(
+                        &nanocode_home::session_settings(),
+                    ),
+                },
+                None,
+            ),
         };
         let (pinned_template, pending_system_notice) = if let Some(pinned) =
             resumed_pinned.or(fork_pinned)
@@ -669,15 +691,19 @@ impl AntigravityHarness {
                     pinned.settings.as_deref(),
                     live.settings.as_deref(),
                 )) {
-            let notice = nanocode_agent_core::instructions_changed(&pinned.system, &live.system);
+            let notice = source_notice.unwrap_or_else(|| {
+                nanocode_agent_core::instructions_changed(&pinned.system, &live.system)
+            });
             (pinned, notice)
         } else {
             (live.clone(), None)
         };
-        let logs = (durable.is_none() && transient.is_none())
-            .then(|| brain.join(".system_generated").join("logs"));
+        let logs = (durable.is_none()
+            && (cascade.is_none()
+                || crate::sim::mutated(crate::sim::Mutation::TransientForkWritesLogs)))
+        .then(|| brain.join(".system_generated").join("logs"));
         let ids = Ids {
-            cascade: transient.unwrap_or_else(|| session.clone()),
+            cascade: cascade.unwrap_or_else(|| session.clone()),
             trajectory: new_id(&format!("trajectory{session}")),
         };
         let (runtime, events) = BackendRuntime::new(session.clone());

@@ -41,7 +41,7 @@ struct Child {
     host_context: Option<Arc<str>>,
     minted: bool,
     parent_template: Option<crate::fold::PinnedTemplate>,
-    transient: Option<String>,
+    transient: Option<crate::harness::Transient>,
 }
 
 impl AntigravityFactory {
@@ -291,11 +291,15 @@ impl AgentFactory for AntigravityFactory {
             );
             let parent_template = (!crate::sim::mutated(crate::sim::Mutation::ForkPrefixDiverges))
                 .then(|| inner.pinned.get().template.clone());
-            let transient = transient.then(|| {
-                match crate::sim::mutated(crate::sim::Mutation::TransientForkChangesCacheKey) {
+            let transient = transient.then(|| crate::harness::Transient {
+                cascade: match crate::sim::mutated(
+                    crate::sim::Mutation::TransientForkChangesCacheKey,
+                ) {
                     true => session.clone(),
                     false => inner.config.ids.cascade.clone(),
-                }
+                },
+                live: inner.config.live.clone(),
+                notice: inner.pending_system_notice.get().as_ref().clone(),
             });
             let child = Child {
                 model: inner.config.model.clone(),
