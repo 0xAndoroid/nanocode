@@ -133,9 +133,15 @@ impl super::backend::AgentFactory for OpenAiAgentFactory {
         Box::pin(async move {
             let commands = commands.ok_or(NanocodeError::AgentStopped)?;
             let session_id = super::backend::fork_session_id(&request)?;
+            let transient = request.is_transient()
+                && !crate::sim::mutated(crate::sim::Mutation::TransientForkPersists);
+            let keep = match transient {
+                true => ForkKeep::Transient,
+                false => ForkKeep::Stored(None),
+            };
             let (point, origin) = request.into_parts();
             let point = super::backend::resolve_fork_point(point, &conversation_id)?;
-            created(request_fork(&commands, &shutdown, point, origin, session_id, None).await).await
+            created(request_fork(&commands, &shutdown, point, origin, session_id, keep).await).await
         })
     }
 }
@@ -146,7 +152,7 @@ pub(super) async fn request_fork(
     point: ForkFrom,
     origin: crate::Origin,
     session_id: SessionId,
-    policy: Option<Arc<dyn execution::ExecutionPolicy>>,
+    keep: ForkKeep,
 ) -> Result<(Agent, AgentEvents)> {
     if !matches!(
         origin,
@@ -160,7 +166,7 @@ pub(super) async fn request_fork(
         origin,
         point,
         session_id,
-        policy,
+        keep,
         result,
     })
     .await

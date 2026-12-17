@@ -16,6 +16,7 @@ mod children;
 mod claudefacts;
 mod cold_resume_wire;
 mod compaction_cache;
+mod compactiontrigger;
 mod controlplane;
 mod cost;
 mod credential_pool;
@@ -29,9 +30,12 @@ mod drive;
 mod durable;
 #[cfg(unix)]
 mod egress;
+mod endaftertools;
 mod executor;
 mod external;
 mod faults;
+mod forkboundary;
+mod forktransient;
 mod formats;
 mod gatelog_sim;
 mod gatetable;
@@ -65,11 +69,15 @@ mod network;
 mod partitions;
 mod pgpool;
 mod pi_parity;
+mod pitools;
+mod piunlisted;
 mod plog;
 mod prompt_cache;
+mod promptpin;
 mod pythononly;
 mod refusal_fallback;
 mod refusals;
+mod reopenmodel;
 mod repocache;
 mod requestclose;
 mod rewind;
@@ -93,6 +101,7 @@ mod slog;
 mod socket;
 mod sqlstore;
 mod steercarry;
+mod steercell;
 mod steerorder;
 mod steerpreempt;
 mod steerread;
@@ -133,6 +142,7 @@ use crate::{
     cellcalls::{CellCallsMutation, CellCallsStats},
     children::ChildMutation,
     cold_resume_wire::{ColdResumeWireMutation, ColdResumeWireStats},
+    compactiontrigger::{CompactionTriggerMutation, CompactionTriggerStats},
     controlplane::{ControlplaneMutation, ControlplaneStats},
     cost::{CostMutation, CostStats},
     credential_pool::{CredentialPoolMutation, CredentialPoolStats},
@@ -140,6 +150,8 @@ use crate::{
     dispatcher::{DispatcherMutation, DispatcherStats},
     dlog::{LiveSeqs, Protections},
     durable::{DurableMutation, DurableStats},
+    forkboundary::{ForkBoundaryMutation, ForkBoundaryStats},
+    forktransient::{ForkTransientMutation, ForkTransientStats},
     formats::{FormatsMutation, FormatsStats},
     gcunwind::{GcUnwindMutation, GcUnwindStats},
     gitremote::{GitRemoteMutation, GitRemoteStats},
@@ -163,9 +175,13 @@ use crate::{
     partitions::{PartitionsMutation, PartitionsStats},
     pgpool::{PgPoolMutation, PgPoolStats},
     pi_parity::{PiParityMutation, PiParityStats},
+    pitools::{PiHarnessToolsMutation, PiHarnessToolsStats},
+    piunlisted::{PiUnlistedToolsMutation, PiUnlistedToolsStats},
     plog::{PlogMutation, PlogStats},
     prompt_cache::{PromptCacheMutation, PromptCacheStats},
+    promptpin::{PromptPinMutation, PromptPinStats},
     refusal_fallback::{RefusalFallbackMutation, RefusalFallbackStats},
+    reopenmodel::{ReopenModelMutation, ReopenModelStats},
     repocache::{RepoCacheMutation, RepoCacheStats},
     requestclose::{RequestCloseMutation, RequestCloseStats},
     rewind::{RewindMutation, RewindStats},
@@ -277,6 +293,13 @@ struct Args {
     cross_provider_parity: CrossProviderParityMutation,
     pi_parity: PiParityMutation,
     compaction_cache: compaction_cache::Mutation,
+    compaction_trigger: CompactionTriggerMutation,
+    reopen_model: ReopenModelMutation,
+    fork_boundary: ForkBoundaryMutation,
+    pi_harness_tools: PiHarnessToolsMutation,
+    prompt_pin: PromptPinMutation,
+    pi_unlisted_tools: PiUnlistedToolsMutation,
+    fork_transient: ForkTransientMutation,
     cold_resume_wire: ColdResumeWireMutation,
     refusal_fallback: RefusalFallbackMutation,
     rewind: RewindMutation,
@@ -517,6 +540,13 @@ fn parse_args(args: &[String]) -> Option<Args> {
     let mut cross_provider_parity = CrossProviderParityMutation::None;
     let mut pi_parity = PiParityMutation::None;
     let mut compaction_cache = compaction_cache::Mutation::NONE;
+    let mut compaction_trigger = CompactionTriggerMutation::None;
+    let mut reopen_model = ReopenModelMutation::None;
+    let mut fork_boundary = ForkBoundaryMutation::None;
+    let mut pi_harness_tools = PiHarnessToolsMutation::None;
+    let mut prompt_pin = PromptPinMutation::None;
+    let mut pi_unlisted_tools = PiUnlistedToolsMutation::None;
+    let mut fork_transient = ForkTransientMutation::None;
     let mut cold_resume_wire = ColdResumeWireMutation::None;
     let mut refusal_fallback = RefusalFallbackMutation::None;
     let mut rewind = RewindMutation::None;
@@ -702,6 +732,21 @@ fn parse_args(args: &[String]) -> Option<Args> {
         (Scenario::CompactionCache, Some(name)) => {
             compaction_cache = compaction_cache::Mutation::parse(name)?;
         }
+        (Scenario::CompactionTrigger, Some(name)) => {
+            compaction_trigger = CompactionTriggerMutation::parse(name)?;
+        }
+        (Scenario::ReopenModel, Some(name)) => reopen_model = ReopenModelMutation::parse(name)?,
+        (Scenario::ForkBoundary, Some(name)) => fork_boundary = ForkBoundaryMutation::parse(name)?,
+        (Scenario::PiHarnessTools, Some(name)) => {
+            pi_harness_tools = PiHarnessToolsMutation::parse(name)?;
+        }
+        (Scenario::PromptPin, Some(name)) => prompt_pin = PromptPinMutation::parse(name)?,
+        (Scenario::PiUnlistedTools, Some(name)) => {
+            pi_unlisted_tools = PiUnlistedToolsMutation::parse(name)?;
+        }
+        (Scenario::ForkTransient, Some(name)) => {
+            fork_transient = ForkTransientMutation::parse(name)?;
+        }
         (Scenario::ColdResumeWire, Some(name)) => {
             cold_resume_wire = ColdResumeWireMutation::parse(name)?;
         }
@@ -814,6 +859,13 @@ fn parse_args(args: &[String]) -> Option<Args> {
         cross_provider_parity,
         pi_parity,
         compaction_cache,
+        compaction_trigger,
+        reopen_model,
+        fork_boundary,
+        pi_harness_tools,
+        prompt_pin,
+        pi_unlisted_tools,
+        fork_transient,
         cold_resume_wire,
         refusal_fallback,
         rewind,
@@ -985,6 +1037,27 @@ fn scenario_replay(seed: u64, args: &Args) -> String {
     }
     if args.scenario == Scenario::CompactionCache {
         return args.compaction_cache.replay(seed);
+    }
+    if args.scenario == Scenario::CompactionTrigger {
+        return compactiontrigger::replay(seed, args.compaction_trigger);
+    }
+    if args.scenario == Scenario::ReopenModel {
+        return reopenmodel::replay(seed, args.reopen_model);
+    }
+    if args.scenario == Scenario::ForkBoundary {
+        return forkboundary::replay(seed, args.fork_boundary);
+    }
+    if args.scenario == Scenario::PiHarnessTools {
+        return pitools::replay(seed, args.pi_harness_tools);
+    }
+    if args.scenario == Scenario::PromptPin {
+        return promptpin::replay(seed, args.prompt_pin);
+    }
+    if args.scenario == Scenario::PiUnlistedTools {
+        return piunlisted::replay(seed, args.pi_unlisted_tools);
+    }
+    if args.scenario == Scenario::ForkTransient {
+        return forktransient::replay(seed, args.fork_transient);
     }
     if args.scenario == Scenario::ColdResumeWire {
         return cold_resume_wire::replay(seed, args.cold_resume_wire);
@@ -1389,6 +1462,13 @@ fn mutations() -> ExitCode {
         CrossProviderParityMutation::names(),
     );
     add("pi_parity", PiParityMutation::names());
+    add("compaction_trigger", CompactionTriggerMutation::names());
+    add("reopen_model", ReopenModelMutation::names());
+    add("fork_boundary", ForkBoundaryMutation::names());
+    add("pi_harness_tools", PiHarnessToolsMutation::names());
+    add("prompt_pin", PromptPinMutation::names());
+    add("pi_unlisted_tools", PiUnlistedToolsMutation::names());
+    add("fork_transient", ForkTransientMutation::names());
     add("wire_parity", WireParityMutation::names());
     add("harness_bisect", HarnessBisectMutation::names());
     add("formats", FormatsMutation::names());
@@ -1486,6 +1566,13 @@ struct Totals {
     audit_parity_totals: AuditParityStats,
     cross_provider_parity_totals: CrossProviderParityStats,
     pi_parity_totals: PiParityStats,
+    compaction_trigger_totals: CompactionTriggerStats,
+    reopen_model_totals: ReopenModelStats,
+    fork_boundary_totals: ForkBoundaryStats,
+    pi_harness_tools_totals: PiHarnessToolsStats,
+    prompt_pin_totals: PromptPinStats,
+    pi_unlisted_tools_totals: PiUnlistedToolsStats,
+    fork_transient_totals: ForkTransientStats,
     cold_resume_wire_totals: ColdResumeWireStats,
     refusal_fallback_totals: RefusalFallbackStats,
     rewind_totals: RewindStats,
@@ -1566,6 +1653,16 @@ impl Totals {
         self.cross_provider_parity_totals
             .add(&other.cross_provider_parity_totals);
         self.pi_parity_totals.add(&other.pi_parity_totals);
+        self.compaction_trigger_totals
+            .add(&other.compaction_trigger_totals);
+        self.reopen_model_totals.add(&other.reopen_model_totals);
+        self.fork_boundary_totals.add(&other.fork_boundary_totals);
+        self.pi_harness_tools_totals
+            .add(&other.pi_harness_tools_totals);
+        self.prompt_pin_totals.add(&other.prompt_pin_totals);
+        self.pi_unlisted_tools_totals
+            .add(&other.pi_unlisted_tools_totals);
+        self.fork_transient_totals.add(&other.fork_transient_totals);
         self.cold_resume_wire_totals
             .add(&other.cold_resume_wire_totals);
         self.refusal_fallback_totals
@@ -1958,6 +2055,55 @@ fn judge_one(seed: u64, args: &Args, totals: &mut Totals, caught: &mut Caught) -
             &mut totals.pi_parity_totals,
         ),
         Scenario::CompactionCache => args.compaction_cache.judge(seed, args.twice),
+        Scenario::CompactionTrigger => compactiontrigger::judge(
+            seed,
+            args.compaction_trigger,
+            args.twice,
+            args.options.verbose,
+            &mut totals.compaction_trigger_totals,
+        ),
+        Scenario::ReopenModel => reopenmodel::judge(
+            seed,
+            args.reopen_model,
+            args.twice,
+            args.options.verbose,
+            &mut totals.reopen_model_totals,
+        ),
+        Scenario::ForkBoundary => forkboundary::judge(
+            seed,
+            args.fork_boundary,
+            args.twice,
+            args.options.verbose,
+            &mut totals.fork_boundary_totals,
+        ),
+        Scenario::PiHarnessTools => pitools::judge(
+            seed,
+            args.pi_harness_tools,
+            args.twice,
+            args.options.verbose,
+            &mut totals.pi_harness_tools_totals,
+        ),
+        Scenario::PromptPin => promptpin::judge(
+            seed,
+            args.prompt_pin,
+            args.twice,
+            args.options.verbose,
+            &mut totals.prompt_pin_totals,
+        ),
+        Scenario::PiUnlistedTools => piunlisted::judge(
+            seed,
+            args.pi_unlisted_tools,
+            args.twice,
+            args.options.verbose,
+            &mut totals.pi_unlisted_tools_totals,
+        ),
+        Scenario::ForkTransient => forktransient::judge(
+            seed,
+            args.fork_transient,
+            args.twice,
+            args.options.verbose,
+            &mut totals.fork_transient_totals,
+        ),
         Scenario::ColdResumeWire => cold_resume_wire::judge(
             seed,
             args.cold_resume_wire,
@@ -2294,6 +2440,19 @@ fn main() -> ExitCode {
         || (args.scenario == Scenario::PiParity && args.pi_parity != PiParityMutation::None)
         || (args.scenario == Scenario::CompactionCache
             && args.compaction_cache != compaction_cache::Mutation::NONE)
+        || (args.scenario == Scenario::CompactionTrigger
+            && args.compaction_trigger != CompactionTriggerMutation::None)
+        || (args.scenario == Scenario::ReopenModel
+            && args.reopen_model != ReopenModelMutation::None)
+        || (args.scenario == Scenario::ForkBoundary
+            && args.fork_boundary != ForkBoundaryMutation::None)
+        || (args.scenario == Scenario::PiHarnessTools
+            && args.pi_harness_tools != PiHarnessToolsMutation::None)
+        || (args.scenario == Scenario::PromptPin && args.prompt_pin != PromptPinMutation::None)
+        || (args.scenario == Scenario::PiUnlistedTools
+            && args.pi_unlisted_tools != PiUnlistedToolsMutation::None)
+        || (args.scenario == Scenario::ForkTransient
+            && args.fork_transient != ForkTransientMutation::None)
         || (args.scenario == Scenario::ColdResumeWire
             && args.cold_resume_wire != ColdResumeWireMutation::None)
         || (args.scenario == Scenario::RefusalFallback
@@ -2323,6 +2482,8 @@ fn main() -> ExitCode {
                 | Scenario::GcUnwind
                 | Scenario::InterpDrop
                 | Scenario::Memory
+                | Scenario::PromptPin
+                | Scenario::ForkTransient
         ) {
         // Mutations flip process-wide switches, the executor, alloc and memory scenarios measure
         // the process itself, and runtime drives the whole runtime, whose ID counters are
@@ -2412,6 +2573,13 @@ fn main() -> ExitCode {
         audit_parity_totals,
         cross_provider_parity_totals,
         pi_parity_totals,
+        compaction_trigger_totals,
+        reopen_model_totals,
+        fork_boundary_totals,
+        pi_harness_tools_totals,
+        prompt_pin_totals,
+        pi_unlisted_tools_totals,
+        fork_transient_totals,
         cold_resume_wire_totals,
         refusal_fallback_totals,
         rewind_totals,
@@ -2905,6 +3073,76 @@ fn main() -> ExitCode {
         return args
             .compaction_cache
             .report(&args.seeds, passed, failed, args.twice);
+    }
+    if args.scenario == Scenario::CompactionTrigger {
+        return compactiontrigger::report(
+            &args.seeds,
+            passed,
+            failed,
+            args.twice,
+            args.compaction_trigger,
+            &compaction_trigger_totals,
+        );
+    }
+    if args.scenario == Scenario::ReopenModel {
+        return reopenmodel::report(
+            &args.seeds,
+            passed,
+            failed,
+            args.twice,
+            args.reopen_model,
+            &reopen_model_totals,
+        );
+    }
+    if args.scenario == Scenario::ForkBoundary {
+        return forkboundary::report(
+            &args.seeds,
+            passed,
+            failed,
+            args.twice,
+            args.fork_boundary,
+            &fork_boundary_totals,
+        );
+    }
+    if args.scenario == Scenario::PiHarnessTools {
+        return pitools::report(
+            &args.seeds,
+            passed,
+            failed,
+            args.twice,
+            args.pi_harness_tools,
+            &pi_harness_tools_totals,
+        );
+    }
+    if args.scenario == Scenario::PromptPin {
+        return promptpin::report(
+            &args.seeds,
+            passed,
+            failed,
+            args.twice,
+            args.prompt_pin,
+            &prompt_pin_totals,
+        );
+    }
+    if args.scenario == Scenario::PiUnlistedTools {
+        return piunlisted::report(
+            &args.seeds,
+            passed,
+            failed,
+            args.twice,
+            args.pi_unlisted_tools,
+            &pi_unlisted_tools_totals,
+        );
+    }
+    if args.scenario == Scenario::ForkTransient {
+        return forktransient::report(
+            &args.seeds,
+            passed,
+            failed,
+            args.twice,
+            args.fork_transient,
+            &fork_transient_totals,
+        );
     }
     if args.scenario == Scenario::ColdResumeWire {
         return cold_resume_wire::report(

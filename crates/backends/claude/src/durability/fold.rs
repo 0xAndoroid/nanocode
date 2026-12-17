@@ -120,12 +120,16 @@ pub enum ClaudeDecision {
     Template {
         request: MessagesRequest,
         tool_result_tokens: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        settings: Option<String>,
     },
     Rendering {
         request: MessagesRequest,
         tool_result_tokens: u64,
         policy: RenderPolicy,
         wire_profile: FrozenWireProfile,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        settings: Option<String>,
     },
     Message(Message),
     Admitted {
@@ -2534,6 +2538,7 @@ pub(crate) struct Restored {
     pub(crate) open: Option<(String, u32)>,
     pub(crate) steers: Vec<(String, PendingSteer)>,
     pub(crate) model: Option<String>,
+    pub(crate) main: Option<String>,
     pub(crate) effort: Option<crate::Effort>,
     pub(crate) summary: Option<String>,
     pub(crate) tokens: u64,
@@ -2548,6 +2553,7 @@ pub(crate) struct Restored {
     pub(crate) automatic_cache: bool,
     pub(crate) requested_at: u64,
     pub(crate) prefix: Option<Arc<crate::durability::Prefix>>,
+    pub(crate) settings: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -2564,6 +2570,8 @@ struct Template {
     tool_result_tokens: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     rendering: Option<Rendering>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    settings: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -3346,6 +3354,7 @@ impl ClaudeFold {
         }
         let request = template.request.clone();
         let tool_result_tokens = template.tool_result_tokens;
+        let settings = template.settings.clone();
         Some(match template.rendering.clone() {
             Some(Rendering {
                 policy,
@@ -3355,10 +3364,12 @@ impl ClaudeFold {
                 tool_result_tokens,
                 policy,
                 wire_profile,
+                settings,
             },
             None => ClaudeDecision::Template {
                 request,
                 tool_result_tokens,
+                settings,
             },
         })
     }
@@ -3444,6 +3455,10 @@ impl ClaudeFold {
 
     pub(crate) fn rendering(&self) -> Option<&Rendering> {
         self.template.as_ref()?.rendering.as_ref()
+    }
+
+    pub(crate) fn prefix_settings(&self) -> Option<&str> {
+        self.template.as_ref()?.settings.as_deref()
     }
 
     pub(crate) fn previous_message_id(&self) -> Option<&str> {
@@ -4153,6 +4168,12 @@ impl ClaudeFold {
                 .template
                 .as_ref()
                 .map(|template| template.request.model.clone()),
+            main: self.template.as_ref().map(|template| {
+                template.rendering.as_ref().map_or_else(
+                    || template.request.model.clone(),
+                    |rendering| rendering.policy.model.clone(),
+                )
+            }),
             effort: self
                 .messages
                 .iter()
@@ -4217,6 +4238,10 @@ impl ClaudeFold {
                     })
                 })
             },
+            settings: self
+                .template
+                .as_ref()
+                .and_then(|template| template.settings.clone()),
         }
     }
 
@@ -4505,6 +4530,7 @@ impl ClaudeFold {
                 request,
                 tool_result_tokens: crate::agent::TOOL_RESULT_TOKEN_LIMIT,
                 rendering: None,
+                settings: None,
             }
         });
         Ok(())
@@ -5031,6 +5057,7 @@ impl ClaudeFold {
                 ClaudeDecision::Template {
                     request,
                     tool_result_tokens,
+                    settings,
                 },
                 _,
             ) => {
@@ -5041,6 +5068,7 @@ impl ClaudeFold {
                     request: request.clone(),
                     tool_result_tokens: *tool_result_tokens,
                     rendering: None,
+                    settings: settings.clone(),
                 });
                 Ok(())
             }
@@ -5050,6 +5078,7 @@ impl ClaudeFold {
                     tool_result_tokens,
                     policy,
                     wire_profile,
+                    settings,
                 },
                 _,
             ) => {
@@ -5073,6 +5102,7 @@ impl ClaudeFold {
                         policy: policy.clone(),
                         wire_profile: wire_profile.clone(),
                     }),
+                    settings: settings.clone(),
                 });
                 Ok(())
             }
@@ -5809,6 +5839,7 @@ pub fn media_fold_for_sim(mut request: MessagesRequest) -> Result<(u64, u64), St
     let decision = ClaudeDecision::Template {
         request,
         tool_result_tokens: crate::agent::TOOL_RESULT_TOKEN_LIMIT,
+        settings: None,
     };
     fold.apply(1, Fact::Decision(Decision::Backend(&decision)))
         .map_err(|e| e.to_string())?;
@@ -5862,6 +5893,7 @@ pub fn check_compaction_fold_for_sim(seed: u64) -> std::result::Result<(bool, bo
     let decision = ClaudeDecision::Template {
         request: template,
         tool_result_tokens: 10_000,
+        settings: None,
     };
     fold.apply(1, Fact::Decision(Decision::Backend(&decision)))
         .map_err(|error| error.to_string())?;

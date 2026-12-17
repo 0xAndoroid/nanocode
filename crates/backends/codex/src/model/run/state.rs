@@ -14,6 +14,7 @@ pub(super) struct ModelSessionState {
     pub(super) workspace: String,
     pub(super) tools: ToolRuntime,
     pub(super) factory: ResponsesAttemptFactory,
+    pub(super) prefix_settings: Option<Arc<str>>,
     pub(super) conversation: ConversationState,
     pub(super) context: ContextState,
     pub(super) preserve_inherited_delta: bool,

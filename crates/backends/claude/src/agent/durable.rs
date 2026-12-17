@@ -35,6 +35,7 @@ impl ClaudeBuilder {
             previous_message_id,
             container,
             model,
+            main,
             effort,
             summary,
             tokens,
@@ -49,6 +50,7 @@ impl ClaudeBuilder {
             automatic_cache,
             requested_at,
             prefix,
+            settings,
             ..
         } = restored;
         let mut this = self;
@@ -100,11 +102,11 @@ impl ClaudeBuilder {
             Some((stop, details)) => (stop, details),
             None => (StopReason::ToolUse, None),
         };
-        let unresolved = match replayed {
-            Some(assistant) => Some(Box::new(MessageResponse {
+        let unresolved = replayed.map(|assistant| {
+            Box::new(MessageResponse {
                 id: previous_message_id.clone().unwrap_or_default(),
                 role: Role::Assistant,
-                model: model.clone().unwrap_or_default(),
+                model: model.unwrap_or_default(),
                 content: assistant.message().content,
                 stop_reason: Some(stop_reason),
                 stop_details,
@@ -116,9 +118,8 @@ impl ClaudeBuilder {
                     }),
                 },
                 container: container.as_ref().map(|id| serde_json::json!({ "id": id })),
-            })),
-            None => None,
-        };
+            })
+        });
         if !round.is_empty() {
             let hosted = match this.async_tool_yield {
                 Some(_) => messages
@@ -210,10 +211,11 @@ impl ClaudeBuilder {
                     build: crate::environment::build(),
                     prefix,
                     template: None,
+                    settings,
                 }
             });
         let snapshot = Snapshot {
-            model,
+            model: main,
             effort: restore_effort,
             context,
             conversation: Conversation {
@@ -400,6 +402,8 @@ pub(super) struct SystemContext {
     pub(super) template: Option<String>,
     #[serde(skip)]
     pub(super) prefix: Option<Arc<crate::durability::Prefix>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) settings: Option<String>,
 }
 
 pub(super) fn instructions_key(instructions: Option<&str>) -> Option<String> {
@@ -4166,8 +4170,12 @@ impl ClaudeBuilder {
         snapshot.tasks = tasks;
         let conversation = &mut snapshot.conversation;
         conversation.effort_pin = effort_pin;
-        conversation.fallback_latch = course.fallback_latch;
-        conversation.escalated = course.escalated;
+        if self.model_choice != super::ModelChoice::Switched
+            || crate::sim::mutated(crate::sim::Mutation::SwitchKeepsLatch)
+        {
+            conversation.fallback_latch = course.fallback_latch;
+            conversation.escalated = course.escalated;
+        }
         conversation.summary_refused = course.summary_refused
             && !crate::sim::mutated(crate::sim::Mutation::SummaryRefusalForgotten);
         if let Some(tokens) = active_context_tokens {

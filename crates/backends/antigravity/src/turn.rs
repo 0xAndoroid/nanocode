@@ -410,6 +410,20 @@ fn reply_usage(model: &str, reply: &Reply) -> TurnUsage {
     )
 }
 
+fn event_usage(usage: &nanocode_backend_antigravity_client::Usage) -> Value {
+    let output_tokens = usage.candidates_token_count + usage.thoughts_token_count;
+    json!({
+        "input_tokens": usage.prompt_token_count,
+        "input_tokens_details": {
+            "cached_tokens": usage.cached_content_token_count,
+            "cache_write_tokens": 0,
+        },
+        "output_tokens": output_tokens,
+        "output_tokens_details": {"reasoning_tokens": usage.thoughts_token_count},
+        "total_tokens": usage.total_token_count.max(usage.prompt_token_count + output_tokens),
+    })
+}
+
 pub(crate) fn reported(model: &str, usage: crate::driver::Usage) -> TurnUsage {
     let has_usage = usage.input > 0 || usage.output > 0 || usage.total > 0;
     let estimated_cost = (has_usage && !crate::sim::mutated(crate::sim::Mutation::CostDropped))
@@ -539,9 +553,10 @@ impl Inner {
     fn rendered_contents(&self, state: &State) -> Arc<Vec<Content>> {
         let profile = self.profile.get();
         let contents = match profile.gemini {
-            true => {
-                crate::clearing::clear_contents(&state.contents, self.config.tool_result_clearing)
-            }
+            true => crate::clearing::clear_contents(
+                &state.contents,
+                self.pinned.get().template.clearing,
+            ),
             false => Arc::clone(&state.contents),
         };
         assert!(contents.len() == state.contents.len());
@@ -604,6 +619,7 @@ impl Inner {
     ) -> Result<RequestOutcome> {
         let config = &self.config;
         let profile = self.profile.get();
+        let pinned = self.pinned.get();
         let contents = crate::images::inline_contents(&config.images, contents).await?;
         let extra = match kind {
             RequestKind::Reply { .. } => None,
@@ -617,10 +633,12 @@ impl Inner {
             }
             RequestKind::Extra(_) => Vec::new(),
         };
+        let published = matches!(kind, RequestKind::Reply { .. })
+            || crate::sim::mutated(crate::sim::Mutation::CompactionCallPublished);
         let request = Request {
             contents: &contents,
             extra: extra.as_ref(),
-            prefix: &config.prefix,
+            prefix: &pinned.prefix,
             profile: &profile,
             ids: &config.ids,
             step: state.step,
@@ -631,17 +649,19 @@ impl Inner {
         };
         let body = request.body();
         let facts = request.facts();
-        emit(
-            events,
-            AgentEventKind::ModelCallStarted,
-            json!({
-                "call_index": call,
-                "model_call_index": call,
-                "model": profile.model,
-                "reasoning_mode": "standard",
-                "effort": effort(&profile),
-            }),
-        );
+        if published {
+            emit(
+                events,
+                AgentEventKind::ModelCallStarted,
+                json!({
+                    "call_index": call,
+                    "model_call_index": call,
+                    "model": profile.model,
+                    "reasoning_mode": "standard",
+                    "effort": effort(&profile),
+                }),
+            );
+        }
         let started = nanocode_platform::now();
         let mut stream = ModelStream {
             call,
@@ -660,17 +680,19 @@ impl Inner {
         let mut on_event = |event: StreamEvent<'_>| stream.observe(event);
         let reply = nanocode_sync::select! {
             () = steered(preempt) => {
-                emit(
-                    events,
-                    AgentEventKind::ModelCallFailed,
-                    json!({
-                        "call_index": call,
-                        "model_call_index": call,
-                        "model": profile.model,
-                        "duration_ns": elapsed_ns(started),
-                        "error": "a steer preempted this model call",
-                    }),
-                );
+                if published {
+                    emit(
+                        events,
+                        AgentEventKind::ModelCallFailed,
+                        json!({
+                            "call_index": call,
+                            "model_call_index": call,
+                            "model": profile.model,
+                            "duration_ns": elapsed_ns(started),
+                            "error": "a steer preempted this model call",
+                        }),
+                    );
+                }
                 return Ok(RequestOutcome::Preempted);
             }
             reply = config.client.stream_contents_events(
@@ -684,23 +706,24 @@ impl Inner {
         let (reply, attempt) = match reply {
             Ok(reply) => reply,
             Err(error) => {
-                emit(
-                    events,
-                    AgentEventKind::ModelCallFailed,
-                    json!({
-                        "call_index": call,
-                        "model_call_index": call,
-                        "model": profile.model,
-                        "duration_ns": elapsed_ns(started),
-                        "error": error.to_string(),
-                    }),
-                );
+                if published {
+                    emit(
+                        events,
+                        AgentEventKind::ModelCallFailed,
+                        json!({
+                            "call_index": call,
+                            "model_call_index": call,
+                            "model": profile.model,
+                            "duration_ns": elapsed_ns(started),
+                            "error": error.to_string(),
+                        }),
+                    );
+                }
                 return Err(model_error(&error));
             }
         };
         stream.end_text();
         let usage = reply.usage;
-        let output_tokens = usage.candidates_token_count + usage.thoughts_token_count;
         let duration_ns = elapsed_ns(started);
         let first_event_ns = stream.first_event.unwrap_or(duration_ns);
         let reported_attempt = if crate::sim::mutated(crate::sim::Mutation::RetryAttemptLost) {
@@ -723,16 +746,7 @@ impl Inner {
             "time_to_first_event_ns": first_event_ns,
             "time_to_first_output_ns": stream.first_output,
             "tool_calls": reply.parts.iter().filter(|part| part.function_call.is_some()).count(),
-            "usage": {
-                "input_tokens": usage.prompt_token_count,
-                "input_tokens_details": {
-                    "cached_tokens": usage.cached_content_token_count,
-                    "cache_write_tokens": 0,
-                },
-                "output_tokens": output_tokens,
-                "output_tokens_details": {"reasoning_tokens": usage.thoughts_token_count},
-                "total_tokens": usage.total_token_count.max(usage.prompt_token_count + output_tokens),
-            },
+            "usage": event_usage(&usage),
         });
         if let Some(object) = completed.as_object_mut() {
             if !crate::sim::mutated(crate::sim::Mutation::TimingDropped) {
@@ -745,7 +759,9 @@ impl Inner {
                 object.insert("tool_results".to_owned(), json!(carried_results));
             }
         }
-        emit(events, AgentEventKind::ModelCallCompleted, completed);
+        if published {
+            emit(events, AgentEventKind::ModelCallCompleted, completed);
+        }
         self.log_usage(call, &profile.model, usage);
         Ok(RequestOutcome::Reply(
             reply,
@@ -916,27 +932,40 @@ impl Inner {
         state: &mut State,
         events: &AgentEventPublisher,
     ) -> Result<CompactionResult> {
-        emit(events, AgentEventKind::ModelCompactionStarted, json!({}));
+        let after_model_call_index = state.calls;
+        let started = nanocode_platform::now();
+        let failed = |error: &NanocodeError| {
+            emit(
+                events,
+                AgentEventKind::ModelCompactionFailed,
+                json!({
+                    "after_model_call_index": after_model_call_index,
+                    "duration_ns": elapsed_ns(started),
+                    "error": error.to_string(),
+                }),
+            );
+        };
+        emit(
+            events,
+            AgentEventKind::ModelCompactionStarted,
+            json!({
+                "after_model_call_index": after_model_call_index,
+                "active_context_tokens": state.prompt_tokens,
+                "auto_compact_token_limit": self.compaction_trigger(),
+            }),
+        );
         self.write_transcript(state).await;
         let extra = Content::user(vec![Part::text(prompts::COMPACTION)]);
         let (reply, next_calls) = match self.compact_reply(state, &extra, events).await {
             Ok(outcome) => outcome,
             Err(NanocodeError::TurnCancelled) => return Err(NanocodeError::TurnCancelled),
             Err(error) => {
-                emit(
-                    events,
-                    AgentEventKind::ModelCompactionFailed,
-                    json!({"error": error.to_string()}),
-                );
+                failed(&error);
                 return Err(error);
             }
         };
         if let Some(error) = finish_reason_error(reply.finish_reason.as_deref(), false) {
-            emit(
-                events,
-                AgentEventKind::ModelCompactionFailed,
-                json!({"error": error.to_string()}),
-            );
+            failed(&error);
             return Err(error);
         }
         state.calls = next_calls;
@@ -946,11 +975,7 @@ impl Inner {
             let error = NanocodeError::InvalidRequest(
                 "Antigravity compaction returned an empty or tool-calling reply".into(),
             );
-            emit(
-                events,
-                AgentEventKind::ModelCompactionFailed,
-                json!({"error": error.to_string()}),
-            );
+            failed(&error);
             return Err(error);
         }
         let keep = self.profile.get().max_user_requests;
@@ -968,11 +993,30 @@ impl Inner {
         state.step += 1;
         state.prompt_tokens = 0;
         state.streak = 0;
+        if !crate::sim::mutated(crate::sim::Mutation::CompactionKeepsPin) {
+            self.pinned
+                .set(crate::driver::Pinned::new(self.config.live.clone()));
+            self.pending_system_notice.set(None);
+        }
         let usage = reply_usage(&self.profile.get().model, &reply);
         emit(
             events,
             AgentEventKind::ModelCompactionCompleted,
-            json!({"summary": summary, "usage": usage}),
+            json!({
+                "after_model_call_index": after_model_call_index,
+                "attempt": 1,
+                "connection_generation": 0,
+                "status": "completed",
+                "duration_ns": elapsed_ns(started),
+                "time_to_first_event_ns": 0,
+                "time_to_first_output_ns": null,
+                "summary": summary,
+                "usage": if crate::sim::mutated(crate::sim::Mutation::CompactionUsageRaw) {
+                    json!(usage)
+                } else {
+                    event_usage(&reply.usage)
+                },
+            }),
         );
         Ok(CompactionResult::plaintext(usage, summary))
     }
@@ -1174,8 +1218,16 @@ impl Inner {
             settings.as_deref(),
         ))];
         parts.extend(attachments);
-        if let Some(notice) = self.pending_system_notice.update(Option::take) {
-            parts.push(Part::text(system_message(&notice)));
+        if let Some(notice) = self
+            .pending_system_notice
+            .update(Option::take)
+            .map(|notice| system_message(&notice))
+            .filter(|notice| {
+                crate::sim::mutated(crate::sim::Mutation::DriftNoticeRepeats)
+                    || latest_drift_notice(&state.contents) != Some(notice.as_str())
+            })
+        {
+            parts.push(Part::text(notice));
         }
         state.push(Content::user(parts));
         state.progress = Progress {
@@ -1230,7 +1282,15 @@ impl Inner {
     }
 
     async fn run_compaction(&self, state: &mut State, turn: &Turn, advance: bool) -> Result<()> {
-        self.compact(state, &turn.events).await?;
+        let compacted = self.compact(state, &turn.events).await?;
+        if !crate::sim::mutated(crate::sim::Mutation::CompactionUsageUncounted) {
+            let usage = &mut state.progress.usage;
+            usage.input += compacted.usage.input_tokens();
+            usage.cached += compacted.usage.cached_input_tokens();
+            usage.output += compacted.usage.output_tokens();
+            usage.reasoning += compacted.usage.reasoning_output_tokens();
+            usage.total += compacted.usage.total_tokens();
+        }
         self.fact_compacted(&turn.id, state, true).await?;
         assert!(state.prompt_tokens == 0);
         assert!(state.contents.len() == 1);
@@ -1252,16 +1312,25 @@ impl Inner {
             let answered = recovering
                 && matches!(state.phase(), Phase::Answered)
                 && turn.steers.get().is_empty();
-            match state.phase() {
-                Phase::Calls => self.calls(state, turn, recovering).await?,
+            let batched = match state.phase() {
+                Phase::Calls => {
+                    self.calls(state, turn, recovering).await?;
+                    true
+                }
                 Phase::Answered if answered && !holds => return Ok(()),
-                Phase::Answered | Phase::Request => {}
+                Phase::Answered | Phase::Request => false,
+            };
+            if self.ending_after_tools(state, turn, batched).await? {
+                return Ok(());
             }
             recovering = false;
             let advance = !resumed;
             resumed = false;
             if !answered {
-                if auto_compact && state.prompt_tokens >= self.compaction_limit() {
+                if self
+                    .compaction_trigger()
+                    .is_some_and(|trigger| state.prompt_tokens >= trigger)
+                {
                     self.run_compaction(state, turn, advance).await?;
                 }
                 let outcome = match self.reply(state, turn, advance).await {
@@ -1288,6 +1357,9 @@ impl Inner {
                 {
                     continue;
                 }
+            }
+            if self.ending_after_tools(state, turn, false).await? {
+                return Ok(());
             }
             let waits = |pending: &crate::nanotools::Notices| {
                 !releases && (pending.busy || (holds && pending.unavailable))
@@ -1434,11 +1506,20 @@ impl Inner {
             Replayed::Reply(reply) => (reply, None),
             Replayed::None => {
                 let max_output_tokens = self.profile.get().max_output_tokens;
-                let mut preempt = (self.config.steer_preempts_model
-                    && !crate::sim::mutated(crate::sim::Mutation::ModelSteerWaits))
-                .then(|| {
-                    let mut receiver = turn.preempt.subscribe();
-                    if !turn.steers.get().is_empty() {
+                let every_steer = self.config.steer_preempts_model
+                    && !crate::sim::mutated(crate::sim::Mutation::ModelSteerWaits);
+                let mut preempt = Some({
+                    let mut receiver = if every_steer {
+                        turn.preempt.subscribe()
+                    } else {
+                        turn.cut.subscribe()
+                    };
+                    if turn
+                        .steers
+                        .get()
+                        .iter()
+                        .any(|steer| every_steer || steer.cuts)
+                    {
                         receiver.mark_changed();
                     }
                     receiver
@@ -1599,19 +1680,41 @@ impl Inner {
                     let execution =
                         self.execute(&call.name, &call.args, context, events, call_index);
                     let mut execution = std::pin::pin!(execution);
+                    preempt.mark_changed();
+                    let mut preempted = false;
                     loop {
+                        let due = turn
+                            .steers
+                            .get()
+                            .iter()
+                            .filter_map(|steer| steer.due)
+                            .min()
+                            .filter(|_| !preempted);
+                        let expired = async {
+                            match due {
+                                Some(at) => nanocode_platform::sleep_until(at).await,
+                                None => std::future::pending().await,
+                            }
+                        };
                         nanocode_sync::select! {
                             ran = &mut execution => break ran,
                             changed = preempt.changed() => {
                                 if changed.is_err() {
                                     break execution.await;
                                 }
-                                if !turn.steers.get().is_empty()
-                                    && !crate::sim::mutated(crate::sim::Mutation::ToolSteerWaits)
-                                {
-                                    self.config.nano.preempt_turn().await;
-                                }
                             }
+                            () = expired => {}
+                        }
+                        let now = nanocode_platform::now();
+                        let steers = turn.steers.get();
+                        if !preempted
+                            && steers.iter().any(|steer| {
+                                steer.due.is_some_and(|at| at <= now)
+                                    || crate::sim::mutated(crate::sim::Mutation::SteerPreemptsCell)
+                            })
+                        {
+                            preempted = true;
+                            self.config.nano.preempt_turn().await;
                         }
                     }
                 }
@@ -1802,6 +1905,18 @@ fn intact_tool_results(contents: &[Content], turn_id: &str, prev_call: u64) -> V
         }
     }
     ids
+}
+
+fn latest_drift_notice(contents: &[Content]) -> Option<&str> {
+    let changed = nanocode_agent_core::INSTRUCTIONS_CHANGED;
+    let marked = system_message(changed);
+    let opening = &marked[..marked.find(changed)? + changed.len()];
+    contents
+        .iter()
+        .rev()
+        .flat_map(|content| content.parts.iter().rev())
+        .filter_map(|part| part.text.as_deref())
+        .find(|text| text.starts_with(opening))
 }
 
 #[cfg(test)]

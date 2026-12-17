@@ -206,6 +206,7 @@ impl RuntimeBackend for CodexHarness {
                 .headless(headless)
                 .codesign(codesign)
                 .workspace(workspace.to_path_buf());
+            builder.model_explicit = spec.parent.is_none() && spec.checkpoint.is_none();
             if let Some(deadline) = deadline {
                 builder = builder.deadline(deadline);
             }

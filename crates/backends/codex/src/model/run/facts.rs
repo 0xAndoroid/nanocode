@@ -93,6 +93,8 @@ struct Synced {
     history: Result<Option<CodexDecision>>,
     template: bool,
     prefix: bool,
+    held: bool,
+    pinned: bool,
     render: (bool, bool),
     context: bool,
     settings: bool,
@@ -104,6 +106,7 @@ pub(super) struct FactRequest {
     pub(super) template: serde_json::Map<String, Value>,
     pub(super) tool_output_tokens: usize,
     pub(super) prefix: Arc<[ResponseItem]>,
+    pub(super) prefix_settings: Option<Arc<str>>,
     pub(super) sent: ResponseHistory,
     pub(super) render: Option<(RenderTemplate, u64)>,
     pub(super) context: Option<(String, ResponseItem)>,
@@ -118,6 +121,7 @@ pub(super) async fn sync_facts(facts: &CodexFacts, request: FactRequest) -> Resu
         template,
         tool_output_tokens,
         prefix,
+        prefix_settings,
         sent,
         render,
         context,
@@ -129,46 +133,66 @@ pub(super) async fn sync_facts(facts: &CodexFacts, request: FactRequest) -> Resu
     let render = render
         .map(|(template, turn)| raw(&template).map(|encoded| (template, encoded, turn)))
         .transpose()?;
-    let (synced, template, prefix, sent, render, context, reasoning, continued) = facts
-        .read(move |fold| {
-            let items = sent.iter().collect::<Vec<_>>();
-            let synced = Synced {
-                history: synced_history(fold, &items),
-                template: fold.template() != Some((&template, tool_output_tokens)),
-                prefix: !same_all(fold.prefix(), &prefix),
-                render: render
-                    .as_ref()
-                    .map_or((false, false), |(_, encoded, turn)| {
-                        let held = fold.rendered_template();
-                        (
-                            held.is_none_or(|(held, _)| {
-                                serde_json::to_string(held).ok().as_deref() != Some(encoded.get())
-                            }),
-                            held.is_none_or(|(_, held)| held != *turn),
-                        )
+    let (synced, template, prefix, prefix_settings, sent, render, context, reasoning, continued) =
+        facts
+            .read(move |fold| {
+                let items = sent.iter().collect::<Vec<_>>();
+                let synced = Synced {
+                    history: synced_history(fold, &items),
+                    template: fold.template() != Some((&template, tool_output_tokens)),
+                    prefix: !same_all(fold.prefix(), &prefix),
+                    held: !fold.prefix().is_empty(),
+                    pinned: fold.prefix_settings() != prefix_settings.as_deref(),
+                    render: render
+                        .as_ref()
+                        .map_or((false, false), |(_, encoded, turn)| {
+                            let held = fold.rendered_template();
+                            (
+                                held.is_none_or(|(held, _)| {
+                                    serde_json::to_string(held).ok().as_deref()
+                                        != Some(encoded.get())
+                                }),
+                                held.is_none_or(|(_, held)| held != *turn),
+                            )
+                        }),
+                    context: context.as_ref().is_some_and(|(workspace, item)| {
+                        fold.context()
+                            .is_none_or(|(held, context)| held != workspace || !same(context, item))
                     }),
-                context: context.as_ref().is_some_and(|(workspace, item)| {
-                    fold.context()
-                        .is_none_or(|(held, context)| held != workspace || !same(context, item))
-                }),
-                settings: settings.is_some() && fold.settings() != settings,
-                reasoning: reasoning.is_some() && fold.reasoning() != reasoning.as_ref(),
-                continued: continued.as_ref().is_some_and(|continued| {
-                    fold.continued() != continued.as_ref().map(|(id, sent)| (id.as_str(), *sent))
-                }),
-            };
-            drop(items);
-            (
-                synced, template, prefix, sent, render, context, reasoning, continued,
-            )
-        })
-        .await?;
-    if synced.template {
-        let decision = CodexDecision::Template {
+                    settings: settings.is_some() && fold.settings() != settings,
+                    reasoning: reasoning.is_some() && fold.reasoning() != reasoning.as_ref(),
+                    continued: continued.as_ref().is_some_and(|continued| {
+                        fold.continued()
+                            != continued.as_ref().map(|(id, sent)| (id.as_str(), *sent))
+                    }),
+                };
+                drop(items);
+                (
+                    synced,
+                    template,
+                    prefix,
+                    prefix_settings,
+                    sent,
+                    render,
+                    context,
+                    reasoning,
+                    continued,
+                )
+            })
+            .await?;
+    let pinned_template = |settings: Option<&str>| -> Result<CodexDecision> {
+        Ok(CodexDecision::Template {
             request: raw(&template)?,
             tool_output_tokens,
-        };
-        facts.commit(decided(facts, &turn, decision)?).await?;
+            settings: settings.map(str::to_owned),
+        })
+    };
+    let repinned = synced.pinned && synced.prefix && synced.held;
+    if synced.template {
+        let settings = prefix_settings.as_deref().filter(|_| !repinned);
+        facts
+            .commit(decided(facts, &turn, pinned_template(settings)?)?)
+            .await?;
     }
     if synced.prefix {
         facts
@@ -176,6 +200,15 @@ pub(super) async fn sync_facts(facts: &CodexFacts, request: FactRequest) -> Resu
                 facts,
                 &turn,
                 CodexDecision::Prefix(prefix.to_vec()),
+            )?)
+            .await?;
+    }
+    if synced.pinned && (repinned || !synced.template) {
+        facts
+            .commit(decided(
+                facts,
+                &turn,
+                pinned_template(prefix_settings.as_deref())?,
             )?)
             .await?;
     }

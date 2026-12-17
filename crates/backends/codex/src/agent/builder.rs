@@ -12,6 +12,7 @@ pub struct CodexBuilder<F = StandardServiceFactory> {
     pub(super) resume: Option<SessionSnapshot>,
     pub(super) lineage: Option<Lineage>,
 
+    pub(crate) model_explicit: bool,
     pub(super) service_tier_explicit: bool,
     pub(super) reasoning_mode_explicit: bool,
     pub(crate) prompt_cache_retention_explicit: bool,
@@ -40,6 +41,7 @@ where
             codex: CodexCompatibility::default(),
             resume: None,
             lineage: None,
+            model_explicit: false,
             service_tier_explicit: false,
             reasoning_mode_explicit: false,
             prompt_cache_retention_explicit,
@@ -74,9 +76,8 @@ impl PromptCacheKey {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub(super) struct CodexCompatibility {
-    pub(super) instant_tool_steering: bool,
     pub(super) context: ContextSourceConfig,
     pub(super) execution: ExecutionConfig,
     pub(super) before_compaction: Option<Arc<dyn execution::BeforeCompaction>>,
@@ -89,24 +90,6 @@ pub(super) struct CodexCompatibility {
     pub(super) initial_developer_messages: Vec<String>,
 }
 
-impl Default for CodexCompatibility {
-    fn default() -> Self {
-        Self {
-            instant_tool_steering: true,
-            context: ContextSourceConfig::default(),
-            execution: ExecutionConfig::default(),
-            before_compaction: None,
-            before_tool_call: None,
-            deadline: None,
-            images: ImageHistory::default(),
-            spawn_factory: None,
-            host_context: None,
-            child_journal: None,
-            initial_developer_messages: Vec::new(),
-        }
-    }
-}
-
 impl<F> CodexBuilder<F> {
     #[must_use]
     pub const fn stateless_http(mut self) -> Self {
@@ -114,12 +97,6 @@ impl<F> CodexBuilder<F> {
         self.config.responses_history = ResponsesHistory::FullReplay;
         self.config.store_responses = false;
         self.config.websocket_warmup = false;
-        self
-    }
-
-    #[must_use]
-    pub const fn instant_tool_steering(mut self, enabled: bool) -> Self {
-        self.codex.instant_tool_steering = enabled;
         self
     }
 
@@ -504,7 +481,9 @@ impl<F> CodexBuilder<F> {
         service_tier: ServiceTier,
     ) -> Self {
         let explicit_thinking = self.config.thinking_explicit;
-        self = self.model(model);
+        if !self.model_explicit {
+            self = self.model(model);
+        }
         if !explicit_thinking {
             self.config.thinking = thinking;
         }
@@ -597,6 +576,19 @@ where
     <F::Service as Service<ResponsesAttempt>>::Error: Into<ResponseError> + AgentSend + 'static,
     <F::Service as Service<ResponsesAttempt>>::Future: AgentSend,
 {
+    if builder.model_explicit
+        && let Some(resume) = &builder.resume
+        && !crate::sim::mutated(crate::sim::Mutation::ReopenKeepsRecordedModel)
+    {
+        let recorded = resume.model()?;
+        if recorded != builder.config.model {
+            return Err(NanocodeError::InvalidRequest(format!(
+                "this Codex thread runs {}, and reopening it cannot switch it to {}: the model is fixed for a thread, so start a new thread to use another model",
+                recorded.as_str(),
+                builder.config.model.as_str()
+            )));
+        }
+    }
     if builder.resume.is_none() {
         validate_model_thinking(builder.config.model, builder.config.thinking)?;
         validate_model_reasoning_mode(builder.config.model, builder.config.reasoning_mode)?;

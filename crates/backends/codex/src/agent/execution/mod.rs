@@ -912,6 +912,8 @@ pub(crate) struct QueuedSteer {
     pub(crate) accepted_after_model_call_index: u32,
     pub(crate) model_call_index: Option<u32>,
     pub(crate) prompt: crate::client::Prompt,
+    pub(crate) due: Option<nanocode_platform::Instant>,
+    pub(crate) cuts: bool,
 }
 
 pub(crate) struct SteerReceipt {
@@ -945,6 +947,12 @@ impl Delivery {
             DELIVERY_CONSUMED => SteerDelivery::Consumed,
             DELIVERY_WITHDRAWN => SteerDelivery::Withdrawn,
             _ => SteerDelivery::Pending,
+        }
+    }
+
+    pub(crate) fn withdraw_local(&self) {
+        if self.begin_withdraw() {
+            self.finish_withdraw(true);
         }
     }
 
@@ -1068,6 +1076,22 @@ impl ExecutionSteps {
             .await?
             .map(admitted_step)
             .transpose()
+    }
+
+    pub(crate) async fn withdraw_unread(&self, steer: &QueuedSteer) -> Result<()> {
+        if !steer.delivery.begin_withdraw() {
+            return Ok(());
+        }
+        let withdrawn = match steer.durable_index {
+            Some(index) => {
+                self.policy
+                    .withdraw_steer(self.operation_id.clone(), index)
+                    .await
+            }
+            None => Ok(()),
+        };
+        steer.delivery.finish_withdraw(withdrawn.is_ok());
+        withdrawn
     }
 
     pub(crate) async fn bind_steer(&self, steer_index: u32, model_call_index: u32) -> Result<()> {
@@ -1235,6 +1259,8 @@ impl ExecutionTurn {
                     accepted_after_model_call_index: steer.accepted_after_model_call_index,
                     model_call_index: steer.model_call_index,
                     prompt: decode(&steer.input_json)?,
+                    due: None,
+                    cuts: false,
                 })
             })
             .collect()
@@ -1299,6 +1325,8 @@ impl ExecutionTurn {
             accepted_after_model_call_index,
             model_call_index: None,
             prompt,
+            due: None,
+            cuts: false,
         }))
     }
 

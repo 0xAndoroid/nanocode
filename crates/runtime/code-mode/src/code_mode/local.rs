@@ -378,6 +378,7 @@ impl CodeModeHost for LocalCells {
     fn begin_turn(&self, session_id: &str) {
         if let Some(session) = self.existing(session_id) {
             session.turn.fetch_add(1, Ordering::AcqRel);
+            session.runtime.control().begin_turn();
         }
     }
 

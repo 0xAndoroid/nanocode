@@ -22,7 +22,8 @@ use nanocode_agent_core::{
     events::AgentEvents,
 };
 use nanocode_durability::{
-    CheckpointFormat, DurableSession, SessionRecord, SharedStore, agent_error, facts::fold_facts,
+    CheckpointFormat, DurableSession, SessionRecord, SharedStore, agent_error,
+    facts::{ForkPolicy, fold_facts},
 };
 use nanocode_http::layer::Sender;
 use nanocode_process_contracts::ShellExecutor;
@@ -67,14 +68,21 @@ impl AgentFactory for PiFactory {
         let store = self.store.clone();
         let spawn_factory = Arc::clone(&self.router);
         Box::pin(async move {
-            if !matches!(request.point(), ForkPoint::Latest) || request.origin() != Origin::Fork {
-                return Err(NanocodeError::UnsupportedCapability {
-                    capability: "fork_at",
-                });
-            }
+            let policy = match request.point() {
+                ForkPoint::Latest if request.origin() == Origin::Fork => ForkPolicy::Ordinary,
+                ForkPoint::Compactable if request.origin() == Origin::Fork => {
+                    ForkPolicy::compactable()
+                }
+                _ => {
+                    return Err(NanocodeError::UnsupportedCapability {
+                        capability: "fork_at",
+                    });
+                }
+            };
+            let transient = request.is_transient();
             let snapshot = owner
                 .ok_or(NanocodeError::AgentStopped)?
-                .fork_point()
+                .fork_point(policy, transient)
                 .await?;
             let session_id = request.requested_session_id().map_or_else(
                 || format!("pi-{}", nanocode_platform::uuid_v7()),
@@ -84,7 +92,9 @@ impl AgentFactory for PiFactory {
             let checkpoint = snapshot.with_identity(session_id.clone(), lineage.clone());
             checkpoint.validate()?;
             let model = checkpoint.model();
-            let durable_state = if let Some(store) = store {
+            let stored =
+                !transient || crate::sim::mutated(crate::sim::Mutation::TransientForkPersists);
+            let durable_state = if let Some(store) = store.filter(|_| stored) {
                 let record =
                     SessionRecord::root(&session_id, model.clone(), Some(workspace.to_path_buf()))
                         .with_lineage(lineage);
@@ -438,7 +448,13 @@ impl RuntimeBackend for PiHarness {
     }
 
     fn gate_extract(&self, tools: Vec<String>) -> Option<Arc<dyn nanocode_gates::Extract>> {
-        Some(Arc::new(PiExtract::new(tools)))
+        let harness = self
+            .tools
+            .iter()
+            .filter(|_| !crate::sim::mutated(crate::sim::Mutation::HarnessToolsUnlisted))
+            .flat_map(Tools::registered_tools)
+            .map(|tool| tool.definition().name().to_owned());
+        Some(Arc::new(PiExtract::new(tools).offering(harness)))
     }
 
     fn build(&self, request: RuntimeRequest) -> BackendFuture<AgentResult> {
@@ -585,6 +601,21 @@ impl RuntimeBackend for PiHarness {
                     "Pi fork destination already holds history".into(),
                 ));
             }
+            let model = match initial_messages
+                .iter()
+                .rev()
+                .find_map(|message| match message {
+                    crate::types::PiMessage::Assistant {
+                        model: Some(recorded),
+                        ..
+                    } => Some(recorded.clone()),
+                    _ => None,
+                })
+                .filter(|_| crate::sim::mutated(crate::sim::Mutation::ReopenKeepsRecordedModel))
+            {
+                Some(recorded) => Self::selection(recorded),
+                None => model,
+            };
             let factory = Arc::new(PiFactory {
                 owner: std::sync::OnceLock::new(),
                 harness: harness.clone(),

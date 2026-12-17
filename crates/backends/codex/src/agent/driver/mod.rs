@@ -104,7 +104,11 @@ impl AgentDriver {
         let mut intake = Intake::Open;
         let mut shutdown_failures = Vec::new();
         let mut initial_notices = Ok(());
-        for text in std::mem::take(&mut self.spawner.initial_developer_messages) {
+        let drift = model.instructions_drift();
+        for text in std::mem::take(&mut self.spawner.initial_developer_messages)
+            .into_iter()
+            .chain(drift)
+        {
             match model.append_developer_message(text, None, self.workspace.as_deref()) {
                 Ok(snapshot) => {
                     latest_fork_checkpoint = Some(Arc::new(CommittedSession::new(
@@ -519,8 +523,10 @@ impl AgentDriver {
                     continue;
                 }
                 if let Command::SetAutoCompactTokenLimit { limit, result } = command {
-                    Arc::make_mut(&mut self.spawner.config).auto_compact_token_limit = limit;
-                    drop(result.send(Ok(())));
+                    drop(result.send(crate::model::run::set_compaction_trigger(
+                        &mut self.spawner.config,
+                        limit,
+                    )));
                     continue;
                 }
                 if let Command::SetCompactionThinking { thinking, result } = command {
@@ -773,6 +779,7 @@ impl AgentDriver {
                         let (cancel_compaction, mut cancel_compaction_rx) = oneshot::channel();
                         let mut cancel_compaction = Some(cancel_compaction);
                         model.set_compaction_thinking(self.spawner.config.compaction_thinking);
+                        model.set_compaction_trigger(self.spawner.config.auto_compact_token_limit);
                         model.set_defaults(crate::durability::Settings::new(
                             default_thinking,
                             default_service_tier,
@@ -1031,8 +1038,7 @@ impl AgentDriver {
                                             drop(result.send(Ok(())));
                                         }
                                         Some(Command::SetAutoCompactTokenLimit { limit, result }) => {
-                                            Arc::make_mut(&mut self.spawner.config).auto_compact_token_limit = limit;
-                                            drop(result.send(Ok(())));
+                                            drop(result.send(crate::model::run::set_compaction_trigger(&mut self.spawner.config, limit)));
                                         }
                                         Some(Command::SetCompactionThinking { thinking, result }) => {
                                             let outcome = set_compaction_thinking(&mut self.spawner.config, thread_model, thinking);
@@ -1057,6 +1063,13 @@ impl AgentDriver {
                                                 self.workspace.as_deref(),
                                                 &self.spawner.context_source,
                                             )));
+                                        }
+                                        Some(Command::ContextBudget { result }) => {
+                                            drop(result.send(Ok(crate::model::run::context_budget(
+                                                &self.spawner.config,
+                                                thread_model,
+                                                latest_fork_checkpoint.as_ref().map_or(0, |checkpoint| checkpoint.model().active_context_tokens()),
+                                            ))));
                                         }
                                         Some(Command::Shutdown) => {
                                             if let Some(cancel) = cancel_compaction.take() {
@@ -1430,6 +1443,7 @@ impl AgentDriver {
             let input_events = events.clone();
             model.set_events(events);
             model.set_compaction_thinking(self.spawner.config.compaction_thinking);
+            model.set_compaction_trigger(self.spawner.config.auto_compact_token_limit);
             model.set_defaults(crate::durability::Settings::new(
                 default_thinking,
                 default_service_tier,
@@ -1445,7 +1459,6 @@ impl AgentDriver {
                         logical_turn_index,
                         TurnSteering {
                             preempt: steer_preempt_rx,
-                            instant_tool_steering: self.spawner.instant_tool_steering,
                             receiver: steer_rx,
                             retained: retained_steers,
                             model_call_index: Arc::clone(&model_call_index),
@@ -1548,6 +1561,7 @@ impl AgentDriver {
                                     continue;
                                 }
                                 let outcome = accept_turn_steer(
+                                    self.ending_turn.read(|turn| *turn == Some(key.0)),
                                     &self.execution,
                                     &input_events,
                                     &steers,
@@ -1557,6 +1571,7 @@ impl AgentDriver {
                                     &execution_turn,
                                     &model_call_index,
                                     prompt,
+                                    SteerPriority::Next,
                                 )
                                 .await;
                                 let reopen = outcome_requires_reopen(&outcome);
@@ -1576,7 +1591,7 @@ impl AgentDriver {
                                     break execution.as_mut().await;
                                 }
                             }
-                            Some(Command::SteerWithId { key: target, id, prompt, result }) => {
+                            Some(Command::SteerWithId { key: target, id, prompt, priority, result }) => {
                                 if target != key {
                                     drop(result.send(Err(NanocodeError::TurnNotSteerable)));
                                     continue;
@@ -1598,7 +1613,7 @@ impl AgentDriver {
                                     }));
                                     continue;
                                 }
-                                let outcome = accept_turn_steer(&self.execution, &input_events, &steers, &steer_preempt, &mut accepted_steers, Some(id.clone()), &execution_turn, &model_call_index, prompt).await;
+                                let outcome = accept_turn_steer(self.ending_turn.read(|turn| *turn == Some(key.0)), &self.execution, &input_events, &steers, &steer_preempt, &mut accepted_steers, Some(id.clone()), &execution_turn, &model_call_index, prompt, priority).await;
                                 if let Some(input) = receipt && outcome.is_ok() {
                                     steer_ids.insert(id, (input, false));
                                 }
@@ -1663,6 +1678,7 @@ impl AgentDriver {
                                 let outcome = match unfinished {
                                     Ok(true) => Err(NanocodeError::TurnNotSteerable),
                                     Ok(false) => accept_turn_steer(
+                                        self.ending_turn.read(|turn| *turn == Some(key.0)),
                                         &self.execution,
                                         &input_events,
                                         &steers,
@@ -1672,6 +1688,7 @@ impl AgentDriver {
                                         &execution_turn,
                                         &model_call_index,
                                         prompt.clone(),
+                                        SteerPriority::Next,
                                     )
                                     .await
                                     .map(|()| PromptRouteKind::Steered),
@@ -1887,8 +1904,7 @@ impl AgentDriver {
                                 drop(result.send(Ok(())));
                             }
                             Some(Command::SetAutoCompactTokenLimit { limit, result }) => {
-                                Arc::make_mut(&mut self.spawner.config).auto_compact_token_limit = limit;
-                                drop(result.send(Ok(())));
+                                drop(result.send(crate::model::run::set_compaction_trigger(&mut self.spawner.config, limit)));
                             }
                             Some(Command::SetCompactionThinking { thinking, result }) => {
                                 let outcome = set_compaction_thinking(&mut self.spawner.config, thread_model, thinking);
@@ -1927,6 +1943,23 @@ impl AgentDriver {
                                     self.workspace.as_deref(),
                                     &self.spawner.context_source,
                                 )));
+                            }
+                            Some(Command::ContextBudget { result }) => {
+                                let estimated_input = fork_snapshot_rx
+                                    .borrow()
+                                    .as_ref()
+                                    .map(|checkpoint| checkpoint.active_context_tokens())
+                                    .or_else(|| {
+                                        latest_fork_checkpoint
+                                            .as_ref()
+                                            .map(|checkpoint| checkpoint.model().active_context_tokens())
+                                    })
+                                    .unwrap_or(0);
+                                drop(result.send(Ok(crate::model::run::context_budget(
+                                    &self.spawner.config,
+                                    thread_model,
+                                    estimated_input,
+                                ))));
                             }
                             Some(Command::Compact { parent, result }) => {
                                 pending_compact = Some((parent, result));
@@ -2298,6 +2331,7 @@ fn error_requires_stop(error: &NanocodeError) -> bool {
 
 #[allow(clippy::too_many_arguments)]
 async fn accept_turn_steer(
+    ending: bool,
     execution: &Execution,
     events: &EventSink,
     steers: &SteerSender,
@@ -2307,17 +2341,40 @@ async fn accept_turn_steer(
     execution_turn: &ExecutionTurn,
     model_call_index: &std::sync::atomic::AtomicU32,
     prompt: Prompt,
+    priority: SteerPriority,
 ) -> Result<()> {
+    if ending {
+        return Err(NanocodeError::TurnNotSteerable);
+    }
+    let accepted_at = nanocode_platform::now();
     let steers = steers.upgrade().ok_or(NanocodeError::TurnNotSteerable)?;
     accepted.retain(|receipt| receipt.1.delivery.get() == SteerDelivery::Pending);
 
     let call_index = model_call_index.load(std::sync::atomic::Ordering::Acquire);
-    let Some(steer) = execution_turn
+    let Some(mut steer) = execution_turn
         .accept_steer(prompt.clone(), id.clone(), call_index)
         .await?
     else {
         return Ok(());
     };
+    steer.due = match priority {
+        _ if crate::sim::mutated(crate::sim::Mutation::NowWaits)
+            && priority == SteerPriority::Now =>
+        {
+            None
+        }
+        SteerPriority::Now => Some(accepted_at),
+        SteerPriority::NextWithin(_)
+            if crate::sim::mutated(crate::sim::Mutation::SteerDeadlineIgnored) =>
+        {
+            None
+        }
+        SteerPriority::NextWithin(after) => accepted_at.checked_add(after),
+        SteerPriority::Next => None,
+    };
+    steer.cuts = priority == SteerPriority::Now
+        && !crate::sim::mutated(crate::sim::Mutation::NowWaits)
+        && !crate::sim::mutated(crate::sim::Mutation::NowKeepsOutput);
     execution
         .accepted_input(events, &prompt, "steer", id.as_deref())
         .await?;

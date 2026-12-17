@@ -7,8 +7,7 @@ pub enum Mutation {
     AbandonedCommitPoisons,
     IdentifiedRefused,
     NudgeReplyReplacesFinal,
-    SamplingSteerPreemptsCell,
-    ToolSteerWaits,
+    SteerPreemptsCell,
     ExtractUnshifted,
     FactsResumeExecutes,
     FactsTurnUnseeded,
@@ -47,6 +46,20 @@ pub enum Mutation {
     TailSpliceDiscontinues,
     LegacyRestoreSplicesLiveTools,
     ChildInheritsParentSessionCacheKey,
+    EndAfterToolsKeepsSteers,
+    NowWaits,
+    SteerDeadlineIgnored,
+    TriggerIgnored,
+    ReopenKeepsRecordedModel,
+    PinDropsOnSettings,
+    DriftNoticeRepeats,
+    CompactionKeepsPin,
+    NowKeepsOutput,
+    CutUnsettled,
+    CutUngated,
+    TransientForkPersists,
+    TransientForkChangesCacheKey,
+    SettingsChangeKeepsPin,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);
@@ -101,4 +114,16 @@ pub fn mutate(mutation: Mutation) {
 
 pub fn mutated(mutation: Mutation) -> bool {
     MUTATION.load(Ordering::Relaxed) == mutation as u8
+}
+
+std::thread_local! {
+    static MODEL_CUT_RELEASED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub fn release_model_cut(released: bool) {
+    MODEL_CUT_RELEASED.set(released);
+}
+
+pub(crate) fn model_cut_released() -> bool {
+    MODEL_CUT_RELEASED.get()
 }

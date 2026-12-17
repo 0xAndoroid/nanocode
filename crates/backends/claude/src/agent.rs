@@ -8,12 +8,12 @@ use nanocode_agent_core::{
     Agent, AgentEvents, AgentHandle, AgentSessionContext, Capabilities, CostStatus,
     EstimatedUsdCost, ForkPoint, ForkRequest, HarnessFamily, Lineage, ModelSelection,
     ModelTransport, Mutability, NanocodeError, Origin, Persistence, ReportedCost,
-    ReportedTurnUsage, Result, ServiceTier, SessionCheckpoint, SpawnOptions, SteerReceiptStatus,
-    Thinking, TurnResult, TurnUsage, UsdAmount,
+    ReportedTurnUsage, Result, ServiceTier, SessionCheckpoint, SpawnOptions, SteerPriority,
+    SteerReceiptStatus, Thinking, TurnResult, TurnUsage, UsdAmount,
     backend::{
         AgentFactory, BackendFuture, BackendPrompt, BackendPromptRoute, BackendRuntime,
-        BackendTurn, BackendTurnKey, BuilderBackend, CompactionResult, LifecycleBackend,
-        TurnBoundary,
+        BackendTurn, BackendTurnKey, BuilderBackend, CompactionResult, ContextBudget,
+        LifecycleBackend, TurnBoundary,
     },
     events::{AgentEventKind, AgentEventPublisher, AgentOutput, EventPayload, TextDeltaRef},
     hedge::HedgeOutcome,
@@ -1136,6 +1136,7 @@ pub struct ClaudeBuilder {
     max_tokens: Option<u32>,
     effort: Option<crate::Effort>,
     thinking_explicit: bool,
+    model_choice: ModelChoice,
     thinking_mode: ThinkingMode,
     automatic_cache: bool,
     cache_one_hour: bool,
@@ -1257,6 +1258,7 @@ impl ClaudeBuilder {
             max_tokens: None,
             effort: None,
             thinking_explicit: false,
+            model_choice: ModelChoice::Configured,
             thinking_mode: ThinkingMode::Automatic,
             automatic_cache: true,
             cache_one_hour: false,
@@ -1424,7 +1426,7 @@ impl ClaudeBuilder {
         Ok(this)
     }
 
-    fn apply_restored(mut self, restored: Option<Snapshot>) -> Result<Self> {
+    fn apply_restored(mut self, mut restored: Option<Snapshot>) -> Result<Self> {
         if let (Some(configured), Some(stored)) = (&self.restored, &restored)
             && !configured.same_persisted(stored)
         {
@@ -1441,10 +1443,30 @@ impl ClaudeBuilder {
                     "recorded Claude model must not be empty".into(),
                 ));
             }
-            self.claude.model = model.clone();
+            if self.model_choice == ModelChoice::Configured
+                || crate::sim::mutated(crate::sim::Mutation::ReopenKeepsRecordedModel)
+            {
+                self.claude.model = model.clone();
+            } else if *model != self.claude.model {
+                nanocode_trace::info!(
+                    target: "nanocode_claude",
+                    recorded_model = %model,
+                    requested_model = %self.claude.model,
+                    "the session reopens on the requested model instead of its recorded one; its refusal fallback and escalation start over, and the prompt cache does not carry over"
+                );
+                self.model_choice = ModelChoice::Switched;
+            }
+        }
+        if self.model_choice == ModelChoice::Switched
+            && !crate::sim::mutated(crate::sim::Mutation::SwitchKeepsLatch)
+            && let Some(snapshot) = &mut restored
+        {
+            snapshot.conversation.fallback_latch = FallbackLatch::Main;
+            snapshot.conversation.escalated = false;
         }
 
         if let Some(snapshot) = &restored
+            && self.model_choice != ModelChoice::Switched
             && (snapshot.effort.is_some() || snapshot.thinking_disabled || snapshot.fast_mode)
         {
             if let Ok(model) = self
@@ -1705,6 +1727,11 @@ impl ClaudeBuilder {
 
     pub const fn omit_media_on_empty_cut(mut self, enabled: bool) -> Self {
         self.omit_media_on_empty_cut = enabled;
+        self
+    }
+
+    pub(crate) const fn model_requested(mut self) -> Self {
+        self.model_choice = ModelChoice::Requested;
         self
     }
 
@@ -3396,6 +3423,13 @@ impl EffortPin {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ModelChoice {
+    Configured,
+    Requested,
+    Switched,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum FallbackLatch {
@@ -4223,6 +4257,11 @@ struct SystemText {
     fresh_key: Option<String>,
 }
 
+struct Resolved {
+    text: SystemText,
+    system: std::sync::OnceLock<Option<Arc<Value>>>,
+}
+
 struct StartedToolCall<'a> {
     state: &'a State,
     events: &'a AgentEventPublisher,
@@ -4266,6 +4305,7 @@ struct PendingSteer {
     after: u32,
     boundary: Option<u32>,
     durable: bool,
+    cuts: bool,
 }
 
 struct Steered {
@@ -4283,10 +4323,18 @@ struct TurnSteering {
     next_index: u32,
     revision: Option<u64>,
     accepting: bool,
+    ending: bool,
     preempt: watch::Sender<u64>,
+    cut: watch::Sender<u64>,
 
     images: crate::prompt::ImageResolution,
     events: AgentEventPublisher,
+}
+
+impl TurnSteering {
+    fn ends_after_tools(&self) -> bool {
+        self.ending && !crate::sim::mutated(crate::sim::Mutation::EndAfterToolsIgnored)
+    }
 }
 
 struct AgentLife(AtomicU8);
@@ -4417,7 +4465,6 @@ struct State {
     host_context: Option<Arc<str>>,
     system: String,
     system_blocks: Option<Arc<Vec<Value>>>,
-    system_value: std::sync::OnceLock<Option<Arc<Value>>>,
     tools: Vec<ToolDefinition>,
     dynamic_tools: Vec<DynamicToolsFactory>,
     tools_ready: Vec<Arc<dyn Fn() -> Result<()> + Send + Sync>>,
@@ -4468,11 +4515,12 @@ struct State {
     refreshed: Atom<Option<Usage>>,
     this: std::sync::OnceLock<Weak<Self>>,
 
-    context: std::sync::OnceLock<SystemText>,
+    context: Atom<Option<Arc<Resolved>>>,
     given_context: Option<(String, Option<String>)>,
     environment: Option<crate::ClaudeEnvironment>,
     fixed_date: bool,
     kept_context: Option<durable::SystemContext>,
+    live_settings: Option<String>,
     folded_system: Option<Arc<Value>>,
     kept_prefix: Atom<Option<Arc<crate::durability::Prefix>>>,
     sent_prefix: Atom<SentPrefix>,
@@ -4823,7 +4871,9 @@ async fn start_turn(
         next_index: 0,
         revision: request.prompt.instruction_revision(),
         accepting: true,
+        ending: false,
         preempt: watch::Sender::new(0),
+        cut: watch::Sender::new(0),
         images: resolution,
         events: request.events.clone(),
     };
@@ -5819,12 +5869,12 @@ fn refused_tool_changes(error: &NanocodeError) -> bool {
         .any(|name| text.contains(name))
 }
 
-fn delivered_notice(conversation: &Conversation, prefix: &str) -> Option<String> {
+fn delivered_notice(conversation: &Conversation, by: &str, prefix: &str) -> Option<String> {
     conversation
         .messages
         .iter()
         .rev()
-        .filter(|message| message.role() == Role::User && message.mentions(DEVELOPER_NOTICE_OPEN))
+        .filter(|message| message.role() == Role::User && message.mentions(by))
         .find_map(|message| {
             message
                 .view()
@@ -6012,9 +6062,61 @@ impl State {
         }
         Ok(())
     }
-    fn system_context(&self) -> (&str, Option<&str>) {
-        let context = self.context.get_or_init(|| self.resolve_context());
-        (&context.environment, context.instructions.as_deref())
+    fn resolved(&self) -> Arc<Resolved> {
+        if let Some(resolved) = Option::clone(&self.context.get()) {
+            return resolved;
+        }
+        let resolved = Arc::new(Resolved {
+            text: self.resolve_context(),
+            system: std::sync::OnceLock::new(),
+        });
+        self.context
+            .update(|context| Arc::clone(context.get_or_insert_with(|| Arc::clone(&resolved))))
+    }
+    pub(super) fn repin(&self) -> bool {
+        if crate::sim::mutated(crate::sim::Mutation::CompactionKeepsPin) {
+            return false;
+        }
+        let text = self.fresh_context();
+        let system = self
+            .build_system_from(&text.environment, text.instructions.as_deref())
+            .map(Arc::new);
+        if system == self.current_system() && self.fresh_tools() == self.available_tools() {
+            return false;
+        }
+        self.kept_prefix.set(None);
+        self.sent_prefix.update(SentPrefix::clear);
+        self.context.set(Some(Arc::new(Resolved {
+            text,
+            system: std::sync::OnceLock::from(system),
+        })));
+        true
+    }
+    pub(super) fn repin_cursor(&self, cursor: &mut Cursor) {
+        cursor.template.system = self.current_system();
+        if durable::is_code_only_catalog(&cursor.template.tools) {
+            cursor.template.tools = self.code_only_tools();
+            self.classify_code_only_tools(cursor);
+        } else {
+            self.offer_current_tools(cursor);
+        }
+        cursor.template.apply_cache_ttl();
+    }
+    pub(super) fn offer_current_tools(&self, cursor: &mut Cursor) {
+        cursor.template.tools = self.available_tools();
+        cursor.dynamic_tool_names = cursor
+            .template
+            .tools
+            .iter()
+            .filter_map(|tool| match tool {
+                ClaudeToolSpec::Client(tool)
+                    if !self.tools.iter().any(|fixed| fixed.name == tool.name) =>
+                {
+                    Some(tool.name.clone())
+                }
+                _ => None,
+            })
+            .collect();
     }
     fn hand(&self) -> Option<crate::ClaudeEnvironment> {
         self.hand_environment
@@ -6040,30 +6142,7 @@ impl State {
         crate::environment::git_status(self.workspace()).await
     }
     fn resolve_context(&self) -> SystemText {
-        let (environment, instructions) = match (&self.given_context, &self.environment) {
-            (Some(context), _) => context.clone(),
-            (None, Some(environment)) => environment.clone().on_hand(self.hand()).render(),
-            (None, None) => {
-                let workspace = self.workspace();
-                (
-                    self.hand().map_or_else(
-                        || crate::environment::environment_section(&workspace),
-                        |hand| hand.render().0,
-                    ),
-                    crate::environment::project_instructions(&workspace),
-                )
-            }
-        };
-        let key = durable::instructions_key(instructions.as_deref());
-        let instructions = instructions.map(Arc::<str>::from);
-        let current = SystemText {
-            date: crate::environment::date_of(&environment).to_owned(),
-            environment,
-            fresh: instructions.clone(),
-            fresh_key: key.clone(),
-            instructions,
-            key,
-        };
+        let current = self.fresh_context();
         let Some(kept) = self.kept_context.as_ref().filter(|kept| {
             self.kept_prefix.read(Option::is_some) || self.cache_holds(kept.requested)
         }) else {
@@ -6091,6 +6170,32 @@ impl State {
             key: kept.instructions.clone(),
             fresh: current.fresh,
             fresh_key: current.fresh_key,
+        }
+    }
+    fn fresh_context(&self) -> SystemText {
+        let (environment, instructions) = match (&self.given_context, &self.environment) {
+            (Some(context), _) => context.clone(),
+            (None, Some(environment)) => environment.clone().on_hand(self.hand()).render(),
+            (None, None) => {
+                let workspace = self.workspace();
+                (
+                    self.hand().map_or_else(
+                        || crate::environment::environment_section(&workspace),
+                        |hand| hand.render().0,
+                    ),
+                    crate::environment::project_instructions(&workspace),
+                )
+            }
+        };
+        let key = durable::instructions_key(instructions.as_deref());
+        let instructions = instructions.map(Arc::<str>::from);
+        SystemText {
+            date: crate::environment::date_of(&environment).to_owned(),
+            environment,
+            fresh: instructions.clone(),
+            fresh_key: key.clone(),
+            instructions,
+            key,
         }
     }
     fn folded_date(&self, current: SystemText) -> SystemText {
@@ -6139,15 +6244,31 @@ impl State {
             ..current
         }
     }
+    fn system_drift(&self) -> Option<String> {
+        let kept = self.kept_prefix.get();
+        let Some(Value::String(sent)) = (*kept).as_ref()?.system.as_deref() else {
+            return None;
+        };
+        let Some(Value::String(live)) = self.build_system() else {
+            return None;
+        };
+        if crate::sim::mutated(crate::sim::Mutation::SystemDriftSilent) {
+            return None;
+        }
+        nanocode_agent_core::instructions_changed(sent, &live)
+    }
     fn context_notices(&self, conversation: &Conversation) -> Vec<String> {
-        if nanocode_home::session_settings().exact_instructions {
+        let exact = nanocode_home::session_settings().exact_instructions;
+        let drift = self.system_drift();
+        if exact && drift.is_none() {
             return Vec::new();
         }
-        let context = self.context.get_or_init(|| self.resolve_context());
+        let resolved = self.resolved();
+        let context = &resolved.text;
         let noticed = self.mentions_any(&conversation.messages, &[DEVELOPER_NOTICE_OPEN]);
         let delivered = |prefix: &str| {
             noticed
-                .then(|| delivered_notice(conversation, prefix))
+                .then(|| delivered_notice(conversation, DEVELOPER_NOTICE_OPEN, prefix))
                 .flatten()
         };
         let mut notices = Vec::new();
@@ -6156,7 +6277,7 @@ impl State {
             .then(|| extract_upstream_date(&conversation.messages))
             .flatten();
         let shown = upstream_date.as_deref().unwrap_or(context.date.as_str());
-        if !self.fixed_date && !shown.is_empty() {
+        if !exact && !self.fixed_date && !shown.is_empty() {
             let today = crate::environment::current_date();
             let sent = delivered(DATE_CHANGED);
             let told = sent
@@ -6168,11 +6289,11 @@ impl State {
             }
         }
         let mut sections = Vec::new();
-        if context.fresh_key != context.key {
+        if !exact && context.fresh_key != context.key {
             sections.push(context.fresh.as_deref().unwrap_or_default());
         }
         let kept = self.kept_prefix.get();
-        if let (Some(kept), Some(blocks)) = (kept.as_ref(), &self.system_blocks)
+        if let (false, Some(kept), Some(blocks)) = (exact, kept.as_ref(), &self.system_blocks)
             && let Some(Value::Array(sent)) = kept.system.as_deref()
         {
             sections.extend(
@@ -6182,8 +6303,14 @@ impl State {
                     .filter(|text| !sent.iter().any(|sent| sent["text"].as_str() == Some(*text))),
             );
         }
-        let told = delivered(INSTRUCTIONS_CHANGED);
-        if told.is_some() && sections.is_empty() {
+        let told = match drift {
+            Some(_) if !crate::sim::mutated(crate::sim::Mutation::DriftNoticeRepeats) => {
+                delivered_notice(conversation, INSTRUCTIONS_CHANGED, INSTRUCTIONS_CHANGED)
+            }
+            _ => delivered(INSTRUCTIONS_CHANGED),
+        };
+        sections.extend(drift.as_deref());
+        if !exact && told.is_some() && sections.is_empty() {
             sections.push(context.fresh.as_deref().unwrap_or_default());
         }
         if !sections.is_empty() {
@@ -6199,7 +6326,8 @@ impl State {
         notices
     }
     fn lend_instructions(&self, kept: &mut durable::SystemContext) {
-        let context = self.context.get_or_init(|| self.resolve_context());
+        let resolved = self.resolved();
+        let context = &resolved.text;
         if kept.text.is_none() && kept.instructions.is_some() && kept.instructions == context.key {
             kept.text.clone_from(&context.instructions);
         }
@@ -6215,9 +6343,10 @@ impl State {
     }
     fn kept_context(&self) -> Option<durable::SystemContext> {
         let requested = self.requested_at.load(Ordering::SeqCst);
-        let Some(context) = self.context.get() else {
+        let Some(resolved) = Option::clone(&self.context.get()) else {
             return self.kept_context.clone();
         };
+        let context = &resolved.text;
         if requested == 0 {
             return None;
         }
@@ -6229,7 +6358,17 @@ impl State {
             build: crate::environment::build(),
             template: None,
             prefix: Some(self.sent_prefix()),
+            settings: self.prefix_settings(),
         })
+    }
+    pub(super) fn prefix_settings(&self) -> Option<String> {
+        match self.kept_prefix.read(Option::is_some) {
+            true => self
+                .kept_context
+                .as_ref()
+                .and_then(|kept| kept.settings.clone()),
+            false => self.live_settings.clone(),
+        }
     }
     fn sent_prefix(&self) -> Arc<crate::durability::Prefix> {
         if let Some(kept) = Option::clone(&self.kept_prefix.get()) {
@@ -6313,7 +6452,11 @@ impl State {
             _ => recipe.workspace.clone(),
         };
         if workspace == self.workspace() {
-            let (environment, instructions) = self.system_context();
+            let resolved = self.resolved();
+            let (environment, instructions) = (
+                resolved.text.environment.as_str(),
+                resolved.text.instructions.as_deref(),
+            );
             let forked = recipe.lineage.as_ref().is_some_and(|lineage| {
                 matches!(lineage.origin, Origin::Fork | Origin::SideConversation)
             });
@@ -6326,16 +6469,20 @@ impl State {
     fn current_system(&self) -> Option<Arc<Value>> {
         static LAST: std::sync::LazyLock<Atom<Option<Arc<Value>>>> =
             std::sync::LazyLock::new(Atom::default);
-        self.system_value
+        let resolved = self.resolved();
+        resolved
+            .system
             .get_or_init(|| {
-                self.system_context();
                 if let Some(system) = self
                     .kept_prefix
                     .read(|kept| kept.as_ref().and_then(|kept| kept.system.clone()))
                 {
                     return Some(system);
                 }
-                let system = self.build_system()?;
+                let system = self.build_system_from(
+                    &resolved.text.environment,
+                    resolved.text.instructions.as_deref(),
+                )?;
                 if let Some(last) = LAST.read(Clone::clone).filter(|last| **last == system) {
                     return Some(last);
                 }
@@ -6346,8 +6493,11 @@ impl State {
             .clone()
     }
     fn build_system(&self) -> Option<Value> {
-        let (environment, instructions) = self.system_context();
-        self.build_system_from(environment, instructions)
+        let resolved = self.resolved();
+        self.build_system_from(
+            &resolved.text.environment,
+            resolved.text.instructions.as_deref(),
+        )
     }
     fn build_system_from(&self, environment: &str, instructions: Option<&str>) -> Option<Value> {
         if nanocode_home::session_settings().exact_instructions {
@@ -6609,7 +6759,11 @@ impl State {
             "duration_ns": u64::try_from(nanocode_platform::elapsed(started).as_nanos()).unwrap_or(u64::MAX),
             "time_to_first_event_ns": 0,
             "time_to_first_output_ns": null,
-            "usage": usage,
+            "usage": if crate::sim::mutated(crate::sim::Mutation::CompactionUsageRaw) {
+                json!(usage)
+            } else {
+                json!(event::ModelCallUsage::from(usage))
+            },
             "summary": summary,
         })
     }
@@ -6620,7 +6774,7 @@ impl State {
         events: &'a AgentEventPublisher,
         after_model_call_index: u32,
         compaction: (&'a mut Conversation, &'a Cancellation, CompactionMode),
-        cursor: &'a Cursor,
+        cursor: &'a mut Cursor,
         step: &'a str,
     ) -> AgentFuture<'a, Result<Usage>> {
         Box::pin(self.compact_in_turn_inner(
@@ -6637,7 +6791,7 @@ impl State {
         events: &AgentEventPublisher,
         after_model_call_index: u32,
         compaction: (&mut Conversation, &Cancellation, CompactionMode),
-        cursor: &Cursor,
+        cursor: &mut Cursor,
         step: &str,
     ) -> Result<Usage> {
         let (conversation, cancel, mode) = compaction;
@@ -6652,6 +6806,9 @@ impl State {
             }),
         );
         let result = Box::pin(self.compact_locked(conversation, cancel, mode, cursor, step)).await;
+        if result.is_ok() && self.repin() {
+            self.repin_cursor(cursor);
+        }
         match &result {
             Ok((usage, summary)) => self.emit(
                 events,
@@ -7564,7 +7721,7 @@ impl State {
         drop(self.wire_cache.tools_fingerprint(&self.available_tools()));
     }
     fn available_tools(&self) -> Vec<ClaudeToolSpec> {
-        self.system_context();
+        self.resolved();
         match self.kept_prefix.get().as_ref() {
             Some(kept) => kept.tools.clone(),
             None => self.fresh_tools(),
@@ -8137,7 +8294,7 @@ impl State {
         boundary: u32,
         replaying_boundary: bool,
     ) -> Result<Option<Steered>> {
-        let Some(turn) = turn else {
+        let Some(turn) = turn.filter(|turn| !turn.ends_after_tools()) else {
             return Ok(None);
         };
         let mut steered = Steered {
@@ -8200,16 +8357,109 @@ impl State {
         Ok(Some(steered))
     }
 
+    async fn ending_after_tools(&self, key: BackendTurnKey) -> Result<bool> {
+        let state = self.shared();
+        self.steering()
+            .run(move |turns| {
+                Box::pin(async move {
+                    let Some(turn) = turns.get_mut(&key).filter(|turn| turn.ends_after_tools())
+                    else {
+                        return Ok(false);
+                    };
+                    turn.accepting = false;
+                    if crate::sim::mutated(crate::sim::Mutation::EndAfterToolsKeepsSteers) {
+                        return Ok(true);
+                    }
+                    while let Some(steer) = turn.pending.pop_front() {
+                        if steer.durable
+                            && let (Some(policy), Some(operation)) =
+                                (&state.policy, &turn.operation)
+                        {
+                            policy
+                                .withdraw_steer(operation.clone(), steer.index)
+                                .await?;
+                        }
+                        if let Some(receipt) = steer
+                            .message_id
+                            .as_ref()
+                            .and_then(|id| turn.receipts.get_mut(id))
+                        {
+                            receipt.1 = true;
+                        }
+                    }
+                    Ok(true)
+                })
+            })
+            .await?
+    }
+
     async fn steer_turn(
         &self,
         turn: &mut TurnSteering,
+        key: BackendTurnKey,
         id: Option<String>,
         prompt: Prompt,
+        priority: SteerPriority,
     ) -> Result<()> {
-        if self.accept_steer(turn, id, prompt).await? {
-            Self::finish_code_preempt(self.start_code_preempt().await);
+        if !self.accept_steer(turn, id, prompt).await? {
+            return Ok(());
+        }
+        let priority = match priority {
+            SteerPriority::Now if crate::sim::mutated(crate::sim::Mutation::NowWaits) => {
+                SteerPriority::Next
+            }
+            priority => priority,
+        };
+        match priority {
+            SteerPriority::Now => {
+                if !crate::sim::mutated(crate::sim::Mutation::NowKeepsOutput) {
+                    if let Some(steer) = turn.pending.back_mut() {
+                        steer.cuts = true;
+                    }
+                    turn.cut
+                        .send_modify(|generation| *generation = generation.wrapping_add(1));
+                }
+                Self::finish_code_preempt(self.start_code_preempt().await);
+            }
+            SteerPriority::NextWithin(after) => {
+                if let Some(steer) = turn.pending.back()
+                    && !crate::sim::mutated(crate::sim::Mutation::SteerDeadlineIgnored)
+                {
+                    self.arm_steer_deadline(key, steer.index, after);
+                }
+            }
+            SteerPriority::Next => {
+                if crate::sim::mutated(crate::sim::Mutation::SteerPreemptsCell) {
+                    Self::finish_code_preempt(self.start_code_preempt().await);
+                }
+            }
         }
         Ok(())
+    }
+
+    fn arm_steer_deadline(&self, key: BackendTurnKey, index: u32, after: std::time::Duration) {
+        let state = Arc::downgrade(&self.shared());
+        nanocode_platform::spawn(async move {
+            nanocode_platform::sleep(after).await;
+            let Some(state) = state.upgrade() else {
+                return;
+            };
+            let owner = Arc::clone(&state);
+            drop(
+                state
+                    .steering()
+                    .run(move |turns| {
+                        Box::pin(async move {
+                            if turns.get(&key).is_some_and(|turn| {
+                                turn.pending.iter().any(|steer| steer.index == index)
+                            }) {
+                                Self::finish_code_preempt(owner.start_code_preempt().await);
+                            }
+                        })
+                    })
+                    .await,
+            );
+        });
     }
 
     fn invocation(
@@ -8414,6 +8664,7 @@ impl Driver {
         key: BackendTurnKey,
         id: Option<String>,
         mut prompt: Prompt,
+        priority: SteerPriority,
     ) -> BackendFuture<Result<()>> {
         let state = self.state.clone();
         Box::pin(async move {
@@ -8432,7 +8683,7 @@ impl Driver {
                 .run(move |turns| {
                     Box::pin(async move {
                         let turn = turns.get_mut(&key).ok_or(NanocodeError::TurnNotSteerable)?;
-                        owner.steer_turn(turn, id, prompt).await
+                        owner.steer_turn(turn, key, id, prompt, priority).await
                     })
                 })
                 .await?;
@@ -8553,7 +8804,7 @@ impl LifecycleBackend for Driver {
         driver::route(self, request)
     }
     fn steer(&self, key: BackendTurnKey, prompt: Prompt) -> BackendFuture<Result<()>> {
-        self.steer_input(key, None, prompt)
+        self.steer_input(key, None, prompt, SteerPriority::Next)
     }
     fn steer_with_id(
         &self,
@@ -8561,7 +8812,16 @@ impl LifecycleBackend for Driver {
         id: String,
         prompt: Prompt,
     ) -> BackendFuture<Result<()>> {
-        self.steer_input(key, Some(id), prompt)
+        self.steer_input(key, Some(id), prompt, SteerPriority::Next)
+    }
+    fn steer_with_priority(
+        &self,
+        key: BackendTurnKey,
+        id: String,
+        prompt: Prompt,
+        priority: SteerPriority,
+    ) -> BackendFuture<Result<()>> {
+        self.steer_input(key, Some(id), prompt, priority)
     }
     fn unfinished_request(&self, id: String) -> BackendFuture<Result<bool>> {
         let state = self.state.clone();
@@ -8663,6 +8923,20 @@ impl LifecycleBackend for Driver {
     fn cancel(&self, key: BackendTurnKey) -> BackendFuture<Result<()>> {
         driver::cancel(self, key)
     }
+    fn end_after_tools(&self, key: BackendTurnKey) -> BackendFuture<Result<()>> {
+        let state = self.state.clone();
+        Box::pin(async move {
+            state
+                .steering()
+                .call(move |turns| {
+                    if let Some(turn) = turns.get_mut(&key) {
+                        turn.ending = true;
+                        turn.accepting = false;
+                    }
+                })
+                .await
+        })
+    }
     fn cancel_active(&self) -> BackendFuture<Result<()>> {
         let driver = self.clone();
         Box::pin(async move {
@@ -8703,6 +8977,9 @@ impl LifecycleBackend for Driver {
                 .admitted(move |state| {
                     if state.life.stopped() {
                         return Err(NanocodeError::AgentStopped);
+                    }
+                    if let Some(trigger) = limit {
+                        ContextBudget::check_trigger(trigger, state.context_window_tokens)?;
                     }
                     state.auto_compact_token_limit.set(limit);
                     Ok(())
@@ -8797,6 +9074,10 @@ impl LifecycleBackend for Driver {
     fn transcript(&self) -> BackendFuture<Result<Vec<nanocode_agent_core::input::PromptMessage>>> {
         let state = self.state.clone();
         Box::pin(async move { state.transcript().await })
+    }
+    fn context_budget(&self) -> BackendFuture<Result<ContextBudget>> {
+        let state = self.state.clone();
+        Box::pin(async move { state.context_budget().await })
     }
     fn spawn(&self, options: SpawnOptions) -> BackendFuture<Result<(Agent, AgentEvents)>> {
         let handle = self.handle.clone();
@@ -9034,6 +9315,9 @@ impl ClaudeBuilder {
         }
         builder.validate_model(&request.model.model)?;
         builder.claude.model = request.model.model;
+        if request.checkpoint.is_none() {
+            builder.model_choice = ModelChoice::Requested;
+        }
         builder = builder
             .workspace(request.workspace.to_string_lossy().into_owned())
             .spawn_factory(request.spawn_factory)
@@ -9409,6 +9693,7 @@ pub fn check_claude_parity(timeout_float: f64) -> std::result::Result<ClaudePari
         open: None,
         steers: Vec::new(),
         model: Some("claude-opus-5-5".into()),
+        main: Some("claude-opus-5-5".into()),
         effort: Some(crate::Effort::Max),
         summary: None,
         tokens: 0,
@@ -9423,6 +9708,7 @@ pub fn check_claude_parity(timeout_float: f64) -> std::result::Result<ClaudePari
         automatic_cache: false,
         requested_at: 0,
         prefix: None,
+        settings: None,
     };
     let (restored_builder, _, _) =
         ClaudeBuilder::new(Claude::new(client.clone(), "claude-opus-5-5"))
@@ -9822,8 +10108,10 @@ pub(crate) fn compute_compaction_threshold_for_model(
     auto_compact_window_tokens: Option<u64>,
     output_reserve: u64,
 ) -> u64 {
-    if let Some(limit) = auto_compact_token_limit {
-        return limit.min(context_window_tokens);
+    if let Some(trigger) = auto_compact_token_limit
+        && !crate::sim::mutated(crate::sim::Mutation::TriggerIgnored)
+    {
+        return trigger;
     }
     let _ = model;
     let window = auto_compact_window_tokens
