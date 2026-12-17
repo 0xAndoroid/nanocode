@@ -420,6 +420,20 @@ fn reply_usage(model: &str, reply: &Reply, priority: bool) -> TurnUsage {
     reported(model, usage)
 }
 
+fn event_usage(usage: &nanocode_backend_antigravity_client::Usage) -> Value {
+    let output_tokens = usage.candidates_token_count + usage.thoughts_token_count;
+    json!({
+        "input_tokens": usage.prompt_token_count,
+        "input_tokens_details": {
+            "cached_tokens": usage.cached_content_token_count,
+            "cache_write_tokens": 0,
+        },
+        "output_tokens": output_tokens,
+        "output_tokens_details": {"reasoning_tokens": usage.thoughts_token_count},
+        "total_tokens": usage.total_token_count.max(usage.prompt_token_count + output_tokens),
+    })
+}
+
 pub(crate) fn reported(model: &str, usage: crate::driver::Usage) -> TurnUsage {
     let has_usage = usage.input > 0 || usage.output > 0 || usage.total > 0;
     let estimated_cost = (has_usage && !crate::sim::mutated(crate::sim::Mutation::CostDropped))
@@ -626,6 +640,8 @@ impl Inner {
             }
             RequestKind::Extra(_) => Vec::new(),
         };
+        let published = matches!(kind, RequestKind::Reply { .. })
+            || crate::sim::mutated(crate::sim::Mutation::CompactionCallPublished);
         let request = Request {
             contents: &contents,
             extra: extra.as_ref(),
@@ -641,17 +657,19 @@ impl Inner {
         };
         let body = request.body();
         let facts = request.facts();
-        emit(
-            events,
-            AgentEventKind::ModelCallStarted,
-            json!({
-                "call_index": call,
-                "model_call_index": call,
-                "model": profile.model,
-                "reasoning_mode": "standard",
-                "effort": effort(&profile),
-            }),
-        );
+        if published {
+            emit(
+                events,
+                AgentEventKind::ModelCallStarted,
+                json!({
+                    "call_index": call,
+                    "model_call_index": call,
+                    "model": profile.model,
+                    "reasoning_mode": "standard",
+                    "effort": effort(&profile),
+                }),
+            );
+        }
         let started = nanocode_platform::now();
         let mut stream = ModelStream {
             call,
@@ -670,17 +688,19 @@ impl Inner {
         let mut on_event = |event: StreamEvent<'_>| stream.observe(event);
         let reply = nanocode_sync::select! {
             () = steered(preempt) => {
-                emit(
-                    events,
-                    AgentEventKind::ModelCallFailed,
-                    json!({
-                        "call_index": call,
-                        "model_call_index": call,
-                        "model": profile.model,
-                        "duration_ns": elapsed_ns(started),
-                        "error": "a steer preempted this model call",
-                    }),
-                );
+                if published {
+                    emit(
+                        events,
+                        AgentEventKind::ModelCallFailed,
+                        json!({
+                            "call_index": call,
+                            "model_call_index": call,
+                            "model": profile.model,
+                            "duration_ns": elapsed_ns(started),
+                            "error": "a steer preempted this model call",
+                        }),
+                    );
+                }
                 return Ok(RequestOutcome::Preempted);
             }
             reply = config.client.stream_contents_with_tier(
@@ -694,17 +714,19 @@ impl Inner {
         let (reply, attempt, served_priority) = match reply {
             Ok(reply) => reply,
             Err(error) => {
-                emit(
-                    events,
-                    AgentEventKind::ModelCallFailed,
-                    json!({
-                        "call_index": call,
-                        "model_call_index": call,
-                        "model": profile.model,
-                        "duration_ns": elapsed_ns(started),
-                        "error": error.to_string(),
-                    }),
-                );
+                if published {
+                    emit(
+                        events,
+                        AgentEventKind::ModelCallFailed,
+                        json!({
+                            "call_index": call,
+                            "model_call_index": call,
+                            "model": profile.model,
+                            "duration_ns": elapsed_ns(started),
+                            "error": error.to_string(),
+                        }),
+                    );
+                }
                 return Err(model_error(&error));
             }
         };
@@ -713,7 +735,6 @@ impl Inner {
             != nanocode_agent_core::ServiceTier::Standard;
         stream.end_text();
         let usage = reply.usage;
-        let output_tokens = usage.candidates_token_count + usage.thoughts_token_count;
         let duration_ns = elapsed_ns(started);
         let first_event_ns = stream.first_event.unwrap_or(duration_ns);
         let reported_attempt = if crate::sim::mutated(crate::sim::Mutation::RetryAttemptLost) {
@@ -736,16 +757,7 @@ impl Inner {
             "time_to_first_event_ns": first_event_ns,
             "time_to_first_output_ns": stream.first_output,
             "tool_calls": reply.parts.iter().filter(|part| part.function_call.is_some()).count(),
-            "usage": {
-                "input_tokens": usage.prompt_token_count,
-                "input_tokens_details": {
-                    "cached_tokens": usage.cached_content_token_count,
-                    "cache_write_tokens": 0,
-                },
-                "output_tokens": output_tokens,
-                "output_tokens_details": {"reasoning_tokens": usage.thoughts_token_count},
-                "total_tokens": usage.total_token_count.max(usage.prompt_token_count + output_tokens),
-            },
+            "usage": event_usage(&usage),
         });
         if let Some(object) = completed.as_object_mut() {
             if request.fast_mode || priority {
@@ -764,7 +776,9 @@ impl Inner {
                 object.insert("tool_results".to_owned(), json!(carried_results));
             }
         }
-        emit(events, AgentEventKind::ModelCallCompleted, completed);
+        if published {
+            emit(events, AgentEventKind::ModelCallCompleted, completed);
+        }
         self.log_usage(call, &profile.model, usage);
         Ok(RequestOutcome::Reply(
             reply,
@@ -936,27 +950,40 @@ impl Inner {
         state: &mut State,
         events: &AgentEventPublisher,
     ) -> Result<CompactionResult> {
-        emit(events, AgentEventKind::ModelCompactionStarted, json!({}));
+        let after_model_call_index = state.calls;
+        let started = nanocode_platform::now();
+        let failed = |error: &NanocodeError| {
+            emit(
+                events,
+                AgentEventKind::ModelCompactionFailed,
+                json!({
+                    "after_model_call_index": after_model_call_index,
+                    "duration_ns": elapsed_ns(started),
+                    "error": error.to_string(),
+                }),
+            );
+        };
+        emit(
+            events,
+            AgentEventKind::ModelCompactionStarted,
+            json!({
+                "after_model_call_index": after_model_call_index,
+                "active_context_tokens": state.prompt_tokens,
+                "auto_compact_token_limit": self.compaction_limit(),
+            }),
+        );
         self.write_transcript(state).await;
         let extra = Content::user(vec![Part::text(prompts::COMPACTION)]);
         let (reply, next_calls, priority) = match self.compact_reply(state, &extra, events).await {
             Ok(outcome) => outcome,
             Err(NanocodeError::TurnCancelled) => return Err(NanocodeError::TurnCancelled),
             Err(error) => {
-                emit(
-                    events,
-                    AgentEventKind::ModelCompactionFailed,
-                    json!({"error": error.to_string()}),
-                );
+                failed(&error);
                 return Err(error);
             }
         };
         if let Some(error) = finish_reason_error(reply.finish_reason.as_deref(), false) {
-            emit(
-                events,
-                AgentEventKind::ModelCompactionFailed,
-                json!({"error": error.to_string()}),
-            );
+            failed(&error);
             return Err(error);
         }
         state.calls = next_calls;
@@ -966,11 +993,7 @@ impl Inner {
             let error = NanocodeError::InvalidRequest(
                 "Antigravity compaction returned an empty or tool-calling reply".into(),
             );
-            emit(
-                events,
-                AgentEventKind::ModelCompactionFailed,
-                json!({"error": error.to_string()}),
-            );
+            failed(&error);
             return Err(error);
         }
         let keep = self.profile.get().max_user_requests;
@@ -992,7 +1015,21 @@ impl Inner {
         emit(
             events,
             AgentEventKind::ModelCompactionCompleted,
-            json!({"summary": summary, "usage": usage}),
+            json!({
+                "after_model_call_index": after_model_call_index,
+                "attempt": 1,
+                "connection_generation": 0,
+                "status": "completed",
+                "duration_ns": elapsed_ns(started),
+                "time_to_first_event_ns": 0,
+                "time_to_first_output_ns": null,
+                "summary": summary,
+                "usage": if crate::sim::mutated(crate::sim::Mutation::CompactionUsageRaw) {
+                    json!(usage)
+                } else {
+                    event_usage(&reply.usage)
+                },
+            }),
         );
         Ok(CompactionResult::plaintext(usage, summary))
     }
@@ -1264,7 +1301,15 @@ impl Inner {
     }
 
     async fn run_compaction(&self, state: &mut State, turn: &Turn, advance: bool) -> Result<()> {
-        self.compact(state, &turn.events).await?;
+        let compacted = self.compact(state, &turn.events).await?;
+        if !crate::sim::mutated(crate::sim::Mutation::CompactionUsageUncounted) {
+            let usage = &mut state.progress.usage;
+            usage.input += compacted.usage.input_tokens();
+            usage.cached += compacted.usage.cached_input_tokens();
+            usage.output += compacted.usage.output_tokens();
+            usage.reasoning += compacted.usage.reasoning_output_tokens();
+            usage.total += compacted.usage.total_tokens();
+        }
         self.fact_compacted(&turn.id, state, true).await?;
         assert!(state.prompt_tokens == 0);
         assert!(state.contents.len() == 1);

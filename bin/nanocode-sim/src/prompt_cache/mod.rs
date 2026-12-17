@@ -6,6 +6,8 @@ mod runtime;
 
 use std::{ops::Range, process::ExitCode};
 
+use nanocode_types_core::events::{AgentEvent, AgentEventData, AgentEventKind, ContextEvent};
+
 use crate::rng::FNV_OFFSET;
 pub(crate) use claude::check_tool_media;
 
@@ -39,6 +41,7 @@ pub enum PromptCacheMutation {
     ClaudeToolSchemaKeysUncanonicalized,
     ClaudeBlobImageSizeUsesUrlLen,
     ClaudeSubscriptionDropsDefaultOneHourCache,
+    ClaudeCompactionUsageRaw,
     CodexPromptCacheRetentionDropped,
     CodexPromptCacheTtlDropped,
     CodexUnsortedToolSchemaKeys,
@@ -76,6 +79,7 @@ pub enum PromptCacheMutation {
     PiOpenAiFunctionCallOmitsStatus,
     PiGoogleRawThoughtsEchoed,
     PiGoogleSessionIdOmitted,
+    PiCompactionUsageRaw,
 }
 
 impl PromptCacheMutation {
@@ -106,6 +110,7 @@ impl PromptCacheMutation {
         Self::ClaudeToolSchemaKeysUncanonicalized,
         Self::ClaudeBlobImageSizeUsesUrlLen,
         Self::ClaudeSubscriptionDropsDefaultOneHourCache,
+        Self::ClaudeCompactionUsageRaw,
         Self::CodexPromptCacheRetentionDropped,
         Self::CodexPromptCacheTtlDropped,
         Self::CodexUnsortedToolSchemaKeys,
@@ -143,6 +148,7 @@ impl PromptCacheMutation {
         Self::PiOpenAiFunctionCallOmitsStatus,
         Self::PiGoogleRawThoughtsEchoed,
         Self::PiGoogleSessionIdOmitted,
+        Self::PiCompactionUsageRaw,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -185,6 +191,7 @@ impl PromptCacheMutation {
             Self::ClaudeSubscriptionDropsDefaultOneHourCache => {
                 "claude_subscription_drops_default_one_hour_cache"
             }
+            Self::ClaudeCompactionUsageRaw => "claude_compaction_usage_raw",
             Self::CodexPromptCacheRetentionDropped => "codex_prompt_cache_retention_dropped",
             Self::CodexPromptCacheTtlDropped => "codex_prompt_cache_ttl_dropped",
             Self::CodexUnsortedToolSchemaKeys => "codex_unsorted_tool_schema_keys",
@@ -234,6 +241,7 @@ impl PromptCacheMutation {
             Self::PiOpenAiFunctionCallOmitsStatus => "pi_openai_function_call_omits_status",
             Self::PiGoogleRawThoughtsEchoed => "pi_google_raw_thoughts_echoed",
             Self::PiGoogleSessionIdOmitted => "pi_google_session_id_omitted",
+            Self::PiCompactionUsageRaw => "pi_compaction_usage_raw",
         }
     }
 
@@ -368,6 +376,9 @@ impl PromptCacheMutation {
                 nanocode::claude::sim::mutate(
                     nanocode::claude::sim::Mutation::SubscriptionDropsDefaultOneHourCache,
                 );
+            }
+            Self::ClaudeCompactionUsageRaw => {
+                nanocode::claude::sim::mutate(nanocode::claude::sim::Mutation::CompactionUsageRaw);
             }
             Self::CodexPromptCacheRetentionDropped => {
                 nanocode_backend_codex::client::sim::mutate(
@@ -554,6 +565,11 @@ impl PromptCacheMutation {
                     nanocode_backend_pi::sim::Mutation::GoogleSessionIdOmitted,
                 );
             }
+            Self::PiCompactionUsageRaw => {
+                nanocode_backend_pi::sim::mutate(
+                    nanocode_backend_pi::sim::Mutation::CompactionUsageRaw,
+                );
+            }
         }
     }
 
@@ -606,6 +622,66 @@ impl PromptCacheStats {
         self.midnight_rollovers += other.midnight_rollovers;
         self.compactions += other.compactions;
     }
+}
+
+pub(crate) struct CompactionTokens {
+    pub input: u64,
+    pub cached: u64,
+    pub cache_write: u64,
+    pub output: u64,
+}
+
+pub(crate) fn check_compaction_usage(
+    label: &str,
+    events: &[AgentEvent],
+    expected: &CompactionTokens,
+) -> Result<(), String> {
+    let mut usages = Vec::new();
+    for event in events.iter().filter(|event| {
+        matches!(
+            event.kind,
+            AgentEventKind::ModelCompactionStarted
+                | AgentEventKind::ModelCompactionCompleted
+                | AgentEventKind::ModelCompactionFailed
+        )
+    }) {
+        let data = event.data().map_err(|error| {
+            format!(
+                "{label}: {:?} payload does not decode: {error}: {}",
+                event.kind,
+                event.payload.get()
+            )
+        })?;
+        if let AgentEventData::Context(ContextEvent::CompactionCompleted(completed)) = data {
+            usages.push(completed.usage);
+        }
+    }
+    let [Some(usage)] = usages.as_slice() else {
+        return Err(format!(
+            "{label}: expected one compaction with usage, got {usages:?}"
+        ));
+    };
+    let details = usage.input_tokens_details.clone().unwrap_or_default();
+    let reported = (
+        usage.input_tokens,
+        details.cached_tokens,
+        details.cache_write_tokens,
+        usage.output_tokens,
+        usage.total_tokens,
+    );
+    let wanted = (
+        expected.input,
+        expected.cached,
+        expected.cache_write,
+        expected.output,
+        expected.input + expected.output,
+    );
+    if reported != wanted {
+        return Err(format!(
+            "{label}: compaction usage (input, cached, cache_write, output, total) = {reported:?}, expected {wanted:?} in the model-call shape"
+        ));
+    }
+    Ok(())
 }
 
 pub fn run(seed: u64, mutation: PromptCacheMutation) -> (Result<u64, String>, PromptCacheStats) {
