@@ -2,6 +2,7 @@ use std::path::Path;
 
 pub const SYSTEM: &str = include_str!("../prompts/system.md");
 pub const SKILLS: &str = include_str!("../prompts/skills.md");
+pub const MESSAGING: &str = include_str!("../prompts/messaging.md");
 pub const SEARCH: &str = include_str!("../prompts/search_web.md");
 const LOGS: &str = "<appDataDir>/brain/<conversation-id>/.system_generated/logs";
 pub const COMPACTION: &str = include_str!("../prompts/compaction.md");
@@ -10,6 +11,7 @@ pub struct Environment<'a> {
     pub os: &'a str,
     pub workspace: &'a Path,
     pub skills: &'a [(String, String, String)],
+    pub messaging: bool,
 }
 
 pub fn system(environment: &Environment<'_>) -> String {
@@ -27,7 +29,12 @@ pub fn system(environment: &Environment<'_>) -> String {
                 .join("\n"),
         ),
     };
+    let messaging = match environment.messaging {
+        true => MESSAGING,
+        false => "",
+    };
     SYSTEM
+        .replace("{{messaging}}", messaging)
         .replace("{{skills}}", &skills)
         .replace("{{os}}", environment.os)
         .replace(

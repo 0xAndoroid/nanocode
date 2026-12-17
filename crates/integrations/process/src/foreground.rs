@@ -166,7 +166,8 @@ pub(crate) fn run_bash_with_environment<'call>(
             Ok(Err(error)) => Err(error.to_string()),
             Err(_) | Ok(Ok(_)) => {
                 let _ = spawned.child.wait().await;
-                Err("Bash command timed out".into())
+                Err(nanocode_home::bash_timeout_error(timeout)
+                    .unwrap_or_else(|| "Bash command timed out".into()))
             }
         }
     })

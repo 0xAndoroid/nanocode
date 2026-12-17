@@ -992,6 +992,7 @@ fn prune(sessions: &[&Arc<Session>]) -> Option<i64> {
 
 struct SessionState {
     id: i64,
+    timeout_error: Option<String>,
     tty: bool,
     child: process::ProcessChild,
     stdin: Option<process::ProcessStdin>,
@@ -1078,6 +1079,7 @@ impl Session {
         exited.notify(exits);
         let owner = Actor::spawn(SessionState {
             id,
+            timeout_error: launch.timeout.and_then(nanocode_home::bash_timeout_error),
             tty,
             child: spawned.child,
             stdin: spawned.stdin,
@@ -1163,7 +1165,12 @@ impl SessionState {
         if self.child.timed_out() {
             self.close().await;
             return (
-                ExecCommandResult::failed(started_at.elapsed(), "Shell command timed out".into()),
+                ExecCommandResult::failed(
+                    started_at.elapsed(),
+                    self.timeout_error
+                        .take()
+                        .unwrap_or_else(|| "Shell command timed out".into()),
+                ),
                 None,
             );
         }
