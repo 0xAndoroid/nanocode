@@ -24,6 +24,7 @@ use nanocode::{
     oai::{CustomModel, ImageDetail, PromptInput, UserInput},
 };
 use nanocode_agent::{GateHolds, GateWakes};
+use nanocode_agent_core::events::AgentEventKind;
 use nanocode_agent_core::{ClaudeModel, ModelSelection};
 use nanocode_backend_antigravity::{AntigravityExtract, InlineData, Part};
 use nanocode_backend_codex::client::{Model as CodexModel, transport::translate_for_sim};
@@ -32,7 +33,7 @@ use nanocode_gatelog::{Codec, GateStore, MemoryGates, Session, ThinkingRetention
 use nanocode_gates::{GateConfig, GateFactLog, Policy, SharedGates, Window};
 use nanocode_http::layer::{BoxFuture, Error as HttpError, Request, Response, Sender};
 use nanocode_http::types::StatusCode;
-use nanocode_sync::Atom;
+use nanocode_sync::{Atom, StreamExt as _};
 use nanocode_tool_host::{
     ToolContext, ToolDefinition, ToolInput, ToolOutput,
     contract::{Tool, ToolOutputBody, ToolOutputContent, ToolResult},
@@ -244,13 +245,33 @@ async fn check_antigravity_resume_session_id(kv: SimSql) -> Result<(), String> {
     Ok(())
 }
 
+struct CutStreams(Arc<ScriptedSender>);
+
+impl Sender for CutStreams {
+    fn send(&self, request: Request) -> BoxFuture<'_, Result<Response, HttpError>> {
+        Box::pin(async move {
+            let mut response = self.0.send(request).await?;
+            if self.0.bodies.get().len() == 2 {
+                response.body = Box::pin(response.body.chain(nanocode_sync::stream::once(async {
+                    Err(HttpError::new("connection reset"))
+                })));
+            }
+            Ok(response)
+        })
+    }
+}
+
 async fn check_antigravity_eof_and_blocks(kv: SimSql) -> Result<(), String> {
-    let eof_sender = ScriptedSender::new(vec![finish_chunk(
-        vec![json!({"text": "partial before drop"})],
+    let partial = finish_chunk(
+        vec![
+            json!({"text": "partial before drop"}),
+            json!({"functionCall": {"name": "inspect_media", "args": {}}}),
+        ],
         None,
-    )]);
-    let eof_rt = build_agy_runtime(&kv, Arc::clone(&eof_sender) as Arc<dyn Sender>, false)?;
-    let (agent, _events) = eof_rt
+    );
+    let sender = ScriptedSender::new(vec![partial.clone(), partial, stop_chunk("complete")]);
+    let eof_rt = build_agy_runtime(&kv, Arc::new(CutStreams(Arc::clone(&sender))), true)?;
+    let (agent, mut events) = eof_rt
         .spawn()
         .build()
         .await
@@ -260,12 +281,22 @@ async fn check_antigravity_eof_and_blocks(kv: SimSql) -> Result<(), String> {
         .await
         .map_err(|error| format!("eof admit: {error}"))?
         .result()
-        .await;
-    if outcome.is_ok() {
-        return Err("NC-S2: mid-stream EOF without finishReason succeeded".to_owned());
+        .await
+        .map_err(|error| format!("NC-S2: cut stream retry failed: {error}"))?;
+    let bodies = sender.bodies.get();
+    if !matches!(bodies.as_slice(), [first, second, third] if first == second && second == third) {
+        return Err("NC-S2: EOF and reset must each retry the same request".to_owned());
     }
-    if eof_sender.bodies.get().len() != 1 {
-        return Err("NC-S2: delivered partial stream should not retry".to_owned());
+    if outcome.final_message != "complete" {
+        return Err("NC-S2: accepted text from a cut stream".to_owned());
+    }
+    while let Some(event) = events.try_recv() {
+        if matches!(
+            event.kind,
+            AgentEventKind::ToolCall | AgentEventKind::ToolResult
+        ) {
+            return Err("NC-S2: executed a call from a cut stream".to_owned());
+        }
     }
 
     let blocked_sender = ScriptedSender::new(vec![json!({
