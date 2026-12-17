@@ -36,7 +36,11 @@ struct State {
     seen: BTreeMap<String, BTreeSet<(u64, u64)>>,
     cancel_target: Option<String>,
     held: BTreeSet<String>,
+    stopped: BTreeSet<String>,
+    reconciled: BTreeSet<String>,
     cancelled: BTreeMap<String, BTreeSet<u64>>,
+    children: BTreeSet<String>,
+    waited: BTreeSet<String>,
     receipts: BTreeSet<String>,
     durable_receipts: BTreeMap<String, u64>,
     epoch: u64,
@@ -150,14 +154,33 @@ impl World {
         self.with(|state| state.acked.get(label).cloned().unwrap_or_default())
     }
 
-    pub fn start_turn(&self, label: &str, turn: u64) {
+    pub fn reconcile(&self, label: &str) -> Result<(), String> {
         self.with(|state| {
-            state
+            if state.started.contains_key(label)
+                || state.seen.contains_key(label)
+                || !state.reconciled.insert(label.to_owned())
+            {
+                return Err(format!("{label} already ran before reconciliation"));
+            }
+            Ok(())
+        })
+    }
+
+    pub fn start_turn(&self, label: &str, turn: u64) -> Result<(), String> {
+        let repeated = self.with(|state| {
+            !state
                 .started
                 .entry(label.to_owned())
                 .or_default()
-                .insert(turn);
+                .insert(turn)
+                && state.reconciled.contains(label)
         });
+        if repeated {
+            let error = format!("reconciled {label} tried to dispatch turn {turn} twice");
+            self.wrong(error.clone());
+            return Err(error);
+        }
+        Ok(())
     }
 
     pub fn started(&self, label: &str) -> BTreeSet<u64> {
@@ -220,8 +243,35 @@ impl World {
         self.with(|state| state.cancelled.get(label).cloned().unwrap_or_default())
     }
 
+    pub fn stop(&self, root: &str) {
+        self.with(|state| state.stopped.insert(root.to_owned()));
+    }
+
+    pub fn stopped(&self, label: &str) -> bool {
+        let root = label.split_once('.').map_or(label, |(root, _)| root);
+        self.with(|state| state.stopped.contains(root))
+    }
+
+    pub fn child_call(&self, label: &str) {
+        self.with(|state| {
+            state.counts.child_model_calls += 1;
+            if state.children.insert(label.to_owned()) {
+                state.counts.spawned += 1;
+            }
+        });
+    }
+
+    pub fn waited(&self, call: &str, count: usize) {
+        self.with(|state| {
+            if state.waited.insert(call.to_owned()) {
+                state.counts.waits += u64::try_from(count).expect("a wait count fits in u64");
+            }
+        });
+    }
+
     pub fn receipt(&self, label: &str) {
         if self.with(|state| state.receipts.insert(label.to_owned())) {
+            self.count(|counts| counts.submitted += 1);
             self.trace(&format!("receipt {label}"));
         }
     }

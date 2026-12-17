@@ -391,18 +391,17 @@ fn tools(world: &Arc<World>, parts: Option<&GateLogParts>) -> Tools {
             Arc::new(EffectTool(Arc::clone(world))),
         ));
     let builder = match parts {
-        Some(parts) => builder
-            .effect_gate(Arc::clone(&parts.gate))
-            .cell_journals(parts.journals.clone()),
+        Some(parts) => builder.effect_gate(Arc::clone(&parts.gate)),
         None => builder,
     };
-    builder.build().expect("the simulated tools build")
+    builder
+        .code_mode_host(crate::simpython::SimPythonHost::new())
+        .build()
+        .expect("the simulated tools build")
 }
 
 struct GateLogParts {
     gate: Arc<dyn nanocode_tool_host::effects::EffectGate>,
-    journals: nanocode_tool_host::code_mode::CellJournals,
-    #[allow(dead_code)]
     facts: Arc<GateFacts>,
 }
 
@@ -465,25 +464,28 @@ impl Durable {
             StoreKind::Sql => nanocode::session_store(self.sql.as_ref().expect("a sql seed has a sql store").store())
             .map_err(|error| format!("session store: {error}")),
             StoreKind::GateLog => {
-                let facts = Arc::new(GateFacts::new(GateConfig {
-                    store: Arc::clone(&self.gates) as SharedGates,
-                    policy: nanocode_gates::Policy {
-                        codec: Codec::Plain,
-                        at_risk: Default::default(),
-                        seen: Window::Turns(8),
-                        thinking: nanocode_gatelog::ThinkingRetention::Session,
-                    },
-                    extract: Arc::new(nanocode::claude::durability::ClaudeExtract::new(Vec::new())),
-                    tools: Arc::new(NoEffects),
-                    workspace: None,
-                }).pin_model_boundaries());
-                let gate: Arc<dyn nanocode_tool_host::effects::EffectGate> = Arc::clone(&facts) as _;
-                let journals = facts.cell_journals()
-                    .map(|cells| nanocode_tool_host::code_mode::CellJournals::with_sink(cells))
-                    .unwrap_or_default();
+                let facts = Arc::new(
+                    GateFacts::new(GateConfig {
+                        store: Arc::clone(&self.gates) as SharedGates,
+                        policy: nanocode_gates::Policy {
+                            codec: Codec::Plain,
+                            at_risk: Default::default(),
+                            seen: Window::Turns(8),
+                            thinking: nanocode_gatelog::ThinkingRetention::Session,
+                        },
+                        extract: Arc::new(nanocode::claude::durability::ClaudeExtract::new(
+                            Vec::new(),
+                        )),
+                        tools: Arc::new(NoEffects),
+                        workspace: None,
+                    })
+                    .pin_model_boundaries(),
+                );
+                let gate: Arc<dyn nanocode_tool_host::effects::EffectGate> =
+                    Arc::clone(&facts) as _;
                 let store = nanocode::session_store(GateStateStore::new(Arc::clone(&facts)))
                     .map_err(|error| format!("session store: {error}"))?;
-                return Ok((self.started(store), Some(GateLogParts { gate, journals, facts })));
+                return Ok((self.started(store), Some(GateLogParts { gate, facts })));
             }
         };
         store.map(|store| (self.started(store), None))
@@ -659,14 +661,58 @@ struct Client {
     stopped: std::cell::Cell<bool>,
 }
 
+async fn reconcile_creation(
+    runtime: &Nanocode,
+    sql: &SimSql,
+    root: u64,
+    world: &World,
+) -> Result<nanocode::Agent, String> {
+    let session = session_of(root);
+    let cold = nanocode::session_store(sql.store()).map_err(|error| error.to_string())?;
+    let stored = cold
+        .load(&session)
+        .await
+        .map_err(|error| error.to_string())?;
+    let record = &stored.summary.record;
+    let model = nanocode::ModelSelection::Claude(nanocode::ClaudeModel::Haiku55);
+    if record.session_id != session
+        || record.model != model
+        || record.lineage != nanocode::Lineage::root(&session)
+        || record.workspace.as_deref() != Some(std::path::Path::new(WORKSPACE))
+        || !stored.turns.is_empty()
+        || stored.in_progress.is_some()
+        || !stored
+            .transcript()
+            .map_err(|error| error.to_string())?
+            .is_empty()
+    {
+        return Err(format!(
+            "cold {session} is not the expected unused root: {record:?}"
+        ));
+    }
+    world.reconcile(&label_of(root))?;
+    let (agent, _) = runtime
+        .open_session(&session)
+        .await
+        .map_err(|error| error.to_string())?;
+    if agent.session_id() != session || !agent.interrupted_requests().is_empty() {
+        return Err(format!("reopened the wrong agent for {session}"));
+    }
+    world.trace(&format!(
+        "reconciled lost creation of {session} from an unused cold root"
+    ));
+    Ok(agent)
+}
+
 async fn open_root(
     runtime: &Nanocode,
     store: &SessionStore,
     root: u64,
-    epoch: u64,
+    sql: Option<&SimSql>,
     world: &World,
 ) -> Result<nanocode::Agent, String> {
     let session = session_of(root);
+    let epoch = world.epoch();
     if epoch > 0 {
         let opened = if (root + epoch) % 2 == 1 {
             match store.load(&session).await {
@@ -693,16 +739,33 @@ async fn open_root(
             Err(error) => world.trace(&format!("open {session} failed: {error}")),
         }
     }
-    let (agent, _events) = runtime
+    let spawned = runtime
         .spawn()
         .backend::<nanocode::Claude>()
         .model(nanocode::ClaudeModel::Haiku55)
         .session_id(session.clone())
         .build()
-        .await
-        .map_err(|error| format!("spawn {session}: {error}"))?;
-    world.trace(&format!("spawned {session}"));
-    Ok(agent)
+        .await;
+    match spawned {
+        Ok((agent, _)) => {
+            world.trace(&format!("spawned {session}"));
+            Ok(agent)
+        }
+        Err(error) => {
+            let failure = format!("spawn {session}: {error}");
+            if epoch == 0
+                && let Some(sql) = sql
+                && failure.ends_with("sim: commit_many landed a journal head and reported it lost")
+                && sql.lost_creation(&session)
+            {
+                world.trace(&failure);
+                return reconcile_creation(runtime, sql, root, world)
+                    .await
+                    .map_err(|reason| format!("{failure}; reconciliation: {reason}"));
+            }
+            Err(failure)
+        }
+    }
 }
 
 async fn acknowledge(
@@ -758,7 +821,7 @@ async fn submit(
     world: &World,
 ) -> Result<String, String> {
     let request_id = format!("turn-{turn}");
-    world.start_turn(label, turn);
+    world.start_turn(label, turn)?;
     let submitted = agent
         .prompt(PromptRequest::new(root_prompt(label, turn)).request_id(&request_id))
         .await;
@@ -860,12 +923,12 @@ async fn run_root(
     store: &SessionStore,
     shape: &Shape,
     root: u64,
-    epoch: u64,
+    sql: Option<&SimSql>,
     world: &World,
     client: &Client,
 ) -> Result<nanocode::Agent, String> {
-    let agent = open_root(runtime, store, root, epoch, world).await?;
-    if epoch > 0 {
+    let agent = open_root(runtime, store, root, sql, world).await?;
+    if world.epoch() > 0 {
         check_acked(store, root, world).await;
     }
     let label = label_of(root);
@@ -978,6 +1041,7 @@ async fn stop(
     for root in 0..shape.roots {
         let session = session_of(root);
         world.trace(&format!("{:?} {session}", shape.stop));
+        world.stop(&label_of(root));
         match shape.stop {
             Stop::Cancel => control.cancel_all(&session).await,
             Stop::Close => {
@@ -1141,7 +1205,7 @@ async fn verify(
     )?;
     let mut agents = Vec::new();
     for root in 0..shape.roots {
-        agents.push(open_root(&runtime, &store, root, number, world).await?);
+        agents.push(open_root(&runtime, &store, root, None, world).await?);
         check_acked(&store, root, world).await;
     }
     let (after, completed) = listing(&runtime, shape).await?;
@@ -1244,7 +1308,18 @@ async fn epoch(
     let roots = async {
         let mut agents = Vec::new();
         for root in 0..shape.roots {
-            agents.push(run_root(&runtime, &store, shape, root, epoch, world, client).await?);
+            agents.push(
+                run_root(
+                    &runtime,
+                    &store,
+                    shape,
+                    root,
+                    durable.sql.as_ref(),
+                    world,
+                    client,
+                )
+                .await?,
+            );
         }
         Ok::<_, String>(agents)
     };
@@ -1252,7 +1327,20 @@ async fn epoch(
         nanocode_sync::future::join(roots, stop(&runtime, shape, world, client)).await;
     let agents = agents?;
     stopped?;
-    settle(&runtime, &store, shape, world).await?;
+    if let Err(error) = settle(&runtime, &store, shape, world).await {
+        if shape.child_faults.cancel_unsent_once
+            && let Some(children) = &children
+        {
+            let forced = children.forced_cancel();
+            if forced.unsent > 0 && forced.resent == 0 {
+                return Err(format!(
+                    "child_cancel_unretried: unsent {} resent 0; {error}",
+                    forced.unsent
+                ));
+            }
+        }
+        return Err(error);
+    }
     settled(&runtime, shape, world).await?;
     if shape.stop == Stop::Never && shape.cancel_turn.is_none() && *pending.get() {
         world.wrong("the restored root never made the call its mapped root image made".to_owned());
@@ -1486,10 +1574,15 @@ pub fn simulate(seed: u64, options: WholeOptions) -> WholeOutcome {
         Some(outcome) => outcome.map(drop),
         None => Err("the run never ended".to_owned()),
     };
+    let journal = if shape.store == StoreKind::Sql {
+        crate::sqlstore::check_cell_journal(seed, &clock)
+    } else {
+        Ok(())
+    };
     stats.world = world.counts();
     stats.failed_turns = u64::try_from(client.failed.borrow().len()).expect("a count fits in u64");
     stats.turns = shape.roots * shape.turns;
-    let wrong = world.first_violation().or(verdict.err());
+    let wrong = world.first_violation().or(verdict.err()).or(journal.err());
     WholeOutcome {
         lines: world.lines(),
         digest: world.digest(),
