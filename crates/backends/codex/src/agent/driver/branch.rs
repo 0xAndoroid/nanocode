@@ -195,12 +195,7 @@ impl BranchSpawner {
         latest_from: Option<String>,
     ) -> Result<(Agent, AgentEvents)> {
         if !crate::sim::mutated(crate::sim::Mutation::FactsForkInMemory) {
-            if let Some(parent) = latest_from
-                && let Some(snapshot) = SessionSnapshot::fork_boundary(&store, &parent).await?
-            {
-                self.restored_snapshot = Some(snapshot.clone());
-                initial = InitialResume::from_resume(snapshot.into_resume()?);
-            }
+            initial = self.at_fork_boundary(&store, latest_from, initial).await?;
             let record = self.facts_record(&session_id, Some(&workspace));
             let explicit_prompt_cache_key = (self.prompt_cache_key_mode
                 == PromptCacheKeyMode::Explicit)
@@ -234,6 +229,48 @@ impl BranchSpawner {
             Some(initial),
             crate::session::SessionStart::New(origin),
         )
+    }
+
+    pub(super) async fn spawn_transient_fork(
+        mut self,
+        store: Option<nanocode_durability::SharedStore>,
+        session_id: SessionId,
+        workspace: Arc<str>,
+        mut initial: InitialResume,
+        latest_from: Option<String>,
+    ) -> Result<(Agent, AgentEvents)> {
+        if let Some(store) = &store {
+            initial = self.at_fork_boundary(store, latest_from, initial).await?;
+        }
+        if crate::sim::mutated(crate::sim::Mutation::TransientForkChangesCacheKey) {
+            initial = initial.rekeyed(Arc::from(session_id.to_string()));
+        }
+        let origin = self.lineage.origin;
+        let service = (self.service_factory)(Arc::clone(&self.config));
+        spawn_agent_driver(
+            self,
+            session_id,
+            Some(workspace),
+            service,
+            Some(initial),
+            crate::session::SessionStart::New(origin),
+        )
+    }
+
+    async fn at_fork_boundary(
+        &mut self,
+        store: &nanocode_durability::SharedStore,
+        latest_from: Option<String>,
+        initial: InitialResume,
+    ) -> Result<InitialResume> {
+        let Some(parent) = latest_from else {
+            return Ok(initial);
+        };
+        let Some(snapshot) = SessionSnapshot::fork_boundary(store, &parent).await? else {
+            return Ok(initial);
+        };
+        self.restored_snapshot = Some(snapshot.clone());
+        Ok(InitialResume::from_resume(snapshot.into_resume()?))
     }
 
     #[allow(clippy::too_many_arguments)]

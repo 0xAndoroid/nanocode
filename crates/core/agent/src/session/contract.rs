@@ -449,6 +449,7 @@ pub struct ForkRequest {
     point: ForkPoint,
     origin: Origin,
     session_id: Option<String>,
+    transient: bool,
 }
 
 impl ForkRequest {
@@ -458,6 +459,7 @@ impl ForkRequest {
             point: ForkPoint::Latest,
             origin: Origin::Fork,
             session_id: None,
+            transient: false,
         }
     }
 
@@ -467,6 +469,7 @@ impl ForkRequest {
             point: ForkPoint::Compactable,
             origin: Origin::Fork,
             session_id: None,
+            transient: false,
         }
     }
 
@@ -476,6 +479,7 @@ impl ForkRequest {
             point: ForkPoint::Turn(result.clone()),
             origin: Origin::Fork,
             session_id: None,
+            transient: false,
         }
     }
 
@@ -485,6 +489,7 @@ impl ForkRequest {
             point: ForkPoint::Checkpoint(checkpoint),
             origin: Origin::Fork,
             session_id: None,
+            transient: false,
         }
     }
 
@@ -492,6 +497,17 @@ impl ForkRequest {
     pub const fn side_conversation(mut self) -> Self {
         self.origin = Origin::SideConversation;
         self
+    }
+
+    #[must_use]
+    pub const fn transient(mut self) -> Self {
+        self.transient = true;
+        self
+    }
+
+    #[must_use]
+    pub const fn is_transient(&self) -> bool {
+        self.transient
     }
 
     #[doc(hidden)]

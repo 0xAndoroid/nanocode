@@ -5,6 +5,8 @@ mod options;
 mod rewind;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod transient_tests;
 
 use std::{fmt, path::PathBuf, sync::Arc};
 
@@ -92,6 +94,13 @@ pub struct Session {
     agent: Agent,
     model: ModelSelection,
     settings: host::TurnSettings,
+    keep: Keep,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Keep {
+    Stored,
+    Transient,
 }
 
 impl Session {
@@ -167,6 +176,7 @@ impl Session {
                 agent,
                 model: plan.model,
                 settings,
+                keep: Keep::Stored,
             }),
             Err(error) => {
                 let _ = host.runtime.shutdown().await;
@@ -228,9 +238,18 @@ impl Session {
                 .capabilities(ModelTransport::Native)
                 .check_thinking(level)?;
         }
-        self.settings
-            .prepare(&self.host, &self.agent, &self.model, &request_id, thinking)
-            .await?;
+        match self.keep {
+            Keep::Stored => {
+                self.settings
+                    .prepare(&self.host, &self.agent, &self.model, &request_id, thinking)
+                    .await?;
+            }
+            Keep::Transient => {
+                self.settings
+                    .apply(&self.agent, &self.model, thinking, false)
+                    .await?;
+            }
+        }
         if let Some(text) = instructions
             .as_deref()
             .map(str::trim)
@@ -248,6 +267,15 @@ impl Session {
             return Err(error.into());
         }
         Ok(turn)
+    }
+
+    fn stored(&self) -> host::Result<()> {
+        match self.keep {
+            Keep::Stored => Ok(()),
+            Keep::Transient => Err(
+                "a transient session keeps nothing in the store to fork, compact or carry".into(),
+            ),
+        }
     }
 
     async fn require_idle(&self) -> host::Result<()> {
@@ -272,9 +300,45 @@ impl Session {
     }
 
     async fn fork_latest(&self) -> host::Result<String> {
+        self.stored()?;
         self.require_idle().await?;
         save(&self.host, &self.agent).await?;
         self.fork_child(ForkRequest::latest()).await
+    }
+
+    pub async fn fork_transient(&mut self) -> Result<Self, Error> {
+        self.scope
+            .run(self.transient_child())
+            .await
+            .map_err(Error::Host)
+    }
+
+    async fn transient_child(&self) -> host::Result<Self> {
+        self.require_idle().await?;
+        let (agent, events) = self.agent.fork(ForkRequest::latest().transient()).await?;
+        drop(events);
+        let configured: host::Result<()> = async {
+            app::apply_tier(&agent, &self.model, self.settings.tier).await?;
+            if let Some(trigger) = self.settings.compaction_trigger {
+                agent.set_auto_compact_token_limit(Some(trigger)).await?;
+            }
+            Ok(())
+        }
+        .await;
+        if configured.is_err() {
+            let shutdown = agent.shutdown().await;
+            configured?;
+            shutdown?;
+        }
+        Ok(Self {
+            scope: Arc::clone(&self.scope),
+            home: self.home.clone(),
+            host: self.host.clone(),
+            agent,
+            model: self.model.clone(),
+            settings: self.settings.clone(),
+            keep: Keep::Transient,
+        })
     }
 
     async fn fork_child(&self, request: ForkRequest) -> host::Result<String> {
@@ -289,6 +353,11 @@ impl Session {
     }
 
     pub fn stop_mcp(&self, server: Option<&str>) -> Result<Vec<String>, Error> {
+        if self.keep == Keep::Transient {
+            return Err(Error::Host(
+                "a transient session shares its source's MCP servers".into(),
+            ));
+        }
         match (self.host.config.clients.mcp(), server) {
             (Some(dispatch), _) => dispatch
                 .stop(server)
@@ -313,6 +382,7 @@ impl Session {
     }
 
     async fn fork_cut(&self) -> host::Result<ForkCut> {
+        self.stored()?;
         self.require_idle().await?;
         let cut = continuation::capture(self.home(), &self.agent).await?;
         let session_id = self.fork_child(ForkRequest::compactable()).await?;
@@ -332,6 +402,7 @@ impl Session {
     }
 
     async fn compact_saved(&self, instructions: Option<&str>) -> host::Result<Compaction> {
+        self.stored()?;
         if !self.agent.turn_controls().is_empty() {
             return Err("a session turn is already active".into());
         }
@@ -361,10 +432,12 @@ impl Session {
 
     async fn carry(self, source_session_id: &str, cut_token: &str) -> host::Result<Carried> {
         let session_id = self.id().to_owned();
-        let bound = if self.agent.turn_controls().is_empty() {
-            Bound::new(self.home(), &session_id, source_session_id, cut_token).await
-        } else {
-            Err("cannot carry while a turn is active".into())
+        let bound = match self.stored() {
+            Ok(()) if self.agent.turn_controls().is_empty() => {
+                Bound::new(self.home(), &session_id, source_session_id, cut_token).await
+            }
+            Ok(()) => Err("cannot carry while a turn is active".into()),
+            Err(error) => Err(error),
         };
         let closed = self.shutdown(false).await;
         let bound = bound?;
@@ -384,18 +457,23 @@ impl Session {
     }
 
     async fn shutdown(self, retire_pyrepl: bool) -> host::Result<()> {
-        let saved = async {
+        let settled = async {
             for (request, _) in self.agent.turn_controls() {
                 self.agent.cancel_request(&request).await?;
             }
             self.agent.requests_settled().await;
-            save(&self.host, &self.agent).await
+            match self.keep {
+                Keep::Stored => save(&self.host, &self.agent).await,
+                Keep::Transient => Ok(()),
+            }
         }
         .await;
         let stopped = self.agent.shutdown().await;
-        let closed = self.host.runtime.shutdown().await;
-        let servers = self.stop_mcp(None);
-        saved?;
+        let (closed, servers) = match self.keep {
+            Keep::Stored => (self.host.runtime.shutdown().await, self.stop_mcp(None)),
+            Keep::Transient => (Ok(()), Ok(Vec::new())),
+        };
+        settled?;
         stopped?;
         closed?;
         servers.map_err(host::Error::from)?;

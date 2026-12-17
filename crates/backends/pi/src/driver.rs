@@ -1229,7 +1229,11 @@ impl Inner {
         Ok(payload)
     }
 
-    pub(crate) async fn fork_point(&self, policy: ForkPolicy) -> Result<SessionCheckpoint> {
+    pub(crate) async fn fork_point(
+        &self,
+        policy: ForkPolicy,
+        transient: bool,
+    ) -> Result<SessionCheckpoint> {
         if self.life() != OPEN {
             return Err(NanocodeError::AgentStopped);
         }
@@ -1267,6 +1271,12 @@ impl Inner {
             })?
             .to_vec();
         payload.completed = Some(ForkBoundary::Prefix(payload.messages.len()));
+        if transient
+            && crate::sim::mutated(crate::sim::Mutation::TransientForkChangesCacheKey)
+            && let Some(template) = payload.template.as_mut()
+        {
+            template.prompt_cache_key = None;
+        }
         Ok(self.checkpoint_with(payload))
     }
 

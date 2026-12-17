@@ -15,13 +15,13 @@ use serde_json::{Value, json};
 use super::{Cua, CutAttestation, OpenOptions, Session, SessionSettings};
 use crate::host::ModelClients;
 
-type Outcome<T = ()> = std::result::Result<T, String>;
+pub(super) type Outcome<T = ()> = std::result::Result<T, String>;
 
 const SUMMARY_REQUEST: &str = "CRITICAL: Respond with TEXT ONLY";
 
 /// Gates mutations are process-wide; every test here holds this while it
 /// runs, so a mutated run never overlaps an unmutated one.
-static MUTATION: Mutex<()> = Mutex::new(());
+pub(super) static MUTATION: Mutex<()> = Mutex::new(());
 
 #[derive(Clone)]
 enum Planned {
@@ -31,9 +31,10 @@ enum Planned {
 
 /// A scripted Messages API: each reply answers the first request whose last
 /// user message has a text block starting with, or a tool result for, its key.
-struct Script {
+pub(super) struct Script {
     replies: Atom<Vec<(String, Planned)>>,
     bodies: Atom<Vec<Value>>,
+    raw: Atom<Vec<String>>,
 }
 
 impl Script {
@@ -57,6 +58,10 @@ impl Script {
         }
     }
 
+    pub(super) fn last_body(&self) -> Option<String> {
+        self.raw.read(|raw| raw.last().cloned())
+    }
+
     fn last_messages(&self) -> Vec<Value> {
         self.bodies
             .read(|bodies| bodies.last().cloned())
@@ -70,7 +75,8 @@ struct Transport(Arc<Script>);
 impl HttpTransport for Transport {
     fn post(&self, request: HttpRequest) -> HttpFuture<'_, Result<HttpResponse, HttpError>> {
         Box::pin(async move {
-            let sent: Value = serde_json::from_str(&request.body).unwrap_or_default();
+            let raw = request.body.to_string();
+            let sent: Value = serde_json::from_str(&raw).unwrap_or_default();
             let keys: Vec<String> = sent["messages"]
                 .as_array()
                 .and_then(|messages| messages.last())
@@ -97,6 +103,8 @@ impl HttpTransport for Transport {
             if planned.is_some() {
                 let mut sent = Some(sent);
                 self.0.bodies.update(|bodies| bodies.extend(sent.take()));
+                let mut raw = Some(raw);
+                self.0.raw.update(|bodies| bodies.extend(raw.take()));
             }
             let body = match planned {
                 Some(Planned::Reply(body)) => body,
@@ -172,14 +180,14 @@ fn reply(blocks: &[(Value, Value)], stop: &str) -> String {
 }
 
 /// An isolated home whose Claude sessions reach only the script.
-struct Home {
-    root: PathBuf,
+pub(super) struct Home {
+    pub(super) root: PathBuf,
     workspace: PathBuf,
-    script: Arc<Script>,
+    pub(super) script: Arc<Script>,
 }
 
 impl Home {
-    fn new(label: &str) -> Outcome<Self> {
+    pub(super) fn new(label: &str) -> Outcome<Self> {
         let root = std::env::temp_dir().join(format!(
             "nanocode-embedded-{label}-{}",
             nanocode_platform::uuid_v4()
@@ -194,11 +202,12 @@ impl Home {
             script: Arc::new(Script {
                 replies: Atom::new(Vec::new()),
                 bodies: Atom::new(Vec::new()),
+                raw: Atom::new(Vec::new()),
             }),
         })
     }
 
-    fn options(&self, resume: Option<&str>) -> OpenOptions {
+    pub(super) fn options(&self, resume: Option<&str>) -> OpenOptions {
         OpenOptions {
             cua: Cua::Disabled,
             home: self.root.join("home"),
@@ -221,7 +230,10 @@ impl Home {
     }
 
     async fn open(&self, resume: Option<&str>) -> Outcome<Session> {
-        let options = self.options(resume);
+        self.open_with(self.options(resume)).await
+    }
+
+    pub(super) async fn open_with(&self, options: OpenOptions) -> Outcome<Session> {
         let client = nanocode::ClaudeClient::messages_api(
             "http://model.embedded/v1",
             "sk-ant-embedded",
@@ -245,7 +257,12 @@ impl Home {
         self.script.unanswered()
     }
 
-    async fn answer(&self, session: &mut Session, prompt: &str, answer: &str) -> Outcome {
+    pub(super) async fn answer(
+        &self,
+        session: &mut Session,
+        prompt: &str,
+        answer: &str,
+    ) -> Outcome {
         self.script.text(prompt, answer);
         self.turn(session, prompt).await
     }
@@ -356,7 +373,7 @@ async fn carry_through_the_receipt(home: &Home) -> Outcome<(u64, Vec<Value>, Vec
     ))
 }
 
-fn block_on<T>(work: impl std::future::Future<Output = T>) -> T {
+pub(super) fn block_on<T>(work: impl std::future::Future<Output = T>) -> T {
     nanocode_executor::Builder::new_current_thread()
         .enable_all()
         .build()

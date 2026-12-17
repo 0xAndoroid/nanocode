@@ -103,6 +103,8 @@ pub(super) fn fork(
     Box::pin(async move {
         let state = state?;
         let requested = request.requested_session_id().map(str::to_owned);
+        let stored = !request.is_transient()
+            || crate::sim::mutated(crate::sim::Mutation::TransientForkPersists);
         let (point, origin) = request.into_parts();
         if !matches!(origin, Origin::Fork | Origin::SideConversation) {
             return Err(NanocodeError::InvalidRequest(
@@ -175,14 +177,23 @@ pub(super) fn fork(
         }
         let child_id = requested.unwrap_or_else(|| nanocode_platform::uuid_v7().to_string());
         let lineage = Lineage::child_of(&state.lineage, state.session_id.as_str(), origin);
-        snapshot.lineage = Some(lineage.clone());
-        snapshot.conversation_id = Some(state.conversation_id.clone());
-
-        let (mut recipe, folded) = match state.facts_fork(recipe, &child_id, &lineage).await? {
-            Ok(folded) => (folded, true),
-            Err(unfolded) => (unfolded, false),
+        let conversation_id = match stored
+            || !crate::sim::mutated(crate::sim::Mutation::TransientForkChangesCacheKey)
+        {
+            true => state.conversation_id.clone(),
+            false => child_id.clone(),
         };
-        if let Some(parent) = state.policy.as_ref().filter(|_| !folded) {
+        snapshot.lineage = Some(lineage.clone());
+        snapshot.conversation_id = Some(conversation_id.clone());
+
+        let (mut recipe, folded) = match stored {
+            true => match state.facts_fork(recipe, &child_id, &lineage).await? {
+                Ok(folded) => (folded, true),
+                Err(unfolded) => (unfolded, false),
+            },
+            false => (recipe, false),
+        };
+        if let Some(parent) = state.policy.as_ref().filter(|_| stored && !folded) {
             let child = nanocode_agent_core::SessionInfo::new(
                 child_id.clone(),
                 HarnessFamily::Claude,
@@ -207,7 +218,7 @@ pub(super) fn fork(
         recipe.session_id = Some(child_id);
         recipe.restored = Some(Box::new(snapshot));
         recipe.lineage = Some(lineage);
-        recipe.conversation_id = Some(state.conversation_id.clone());
+        recipe.conversation_id = Some(conversation_id);
         state.initialize_child_workspace(&mut recipe)?;
         state.share_system_context(&mut recipe);
         Agent::persist_created(recipe.build()).await
