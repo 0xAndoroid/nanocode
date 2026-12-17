@@ -1,8 +1,9 @@
 use crate::{LogCatchUp, LogSink, MemoryLogSink, ProjectedStats, SqlLogSink};
 use nanocode_durability_core::{Sql, StoreError, StoreFuture};
 use nanocode_gatelog::{
-    Block, ChunkKey, ChunkRow, ChunkSink, Content, Entry, GateStore, Hash, Head, InputClass,
-    LiveSink, NotifyingGates, Outcome, Session, Status, ValueKind, chunk_body, decode,
+    Block, ChunkKey, ChunkRow, ChunkSink, Content, Decoded, Entry, GateStore, Hash, Head,
+    InputClass, Kind, LiveSink, NotifyingGates, Outcome, Session, Status, ValueKind, decode,
+    into_chunk_body,
 };
 use nanocode_log_query::{
     DefaultClassifier, EventRow, LogQueryError, MemoryLogIndex, ProjectedBatch, ScopeClassifier,
@@ -18,9 +19,59 @@ const DEFAULT_MAX_SEARCH_TEXT_BYTES: usize = 8_192;
 const DEFAULT_READER_PREFIX: &str = "gate:";
 const CARRY_CAP: usize = 256;
 
+#[derive(Clone, Copy, Debug)]
+struct ChunkOwner {
+    seq: u64,
+    ord: u32,
+    compressed: Option<u64>,
+}
+
+#[derive(Clone, Debug, Default)]
+struct ChunkOwners(Arc<HashMap<Hash, ChunkOwner>>);
+
+impl ChunkOwners {
+    fn collect(
+        &mut self,
+        gate: &Decoded,
+        requested: &mut BTreeMap<Hash, ChunkOwner>,
+        prefix_len: impl Fn(&Entry) -> usize,
+    ) {
+        if gate.header.kind == Kind::Compaction {
+            *self = Self::default();
+        }
+        let mut ord = 0;
+        for entry in &gate.entries {
+            let Some(Content::Chunks { chunks, .. }) = entry.content() else {
+                continue;
+            };
+            let mut remaining = prefix_len(entry) as u64;
+            for chunk in chunks {
+                let owner = match self.0.get(&chunk.hash) {
+                    Some(owner) => *owner,
+                    None => {
+                        let owner = ChunkOwner {
+                            seq: gate.header.seq,
+                            ord,
+                            compressed: gate.compressed,
+                        };
+                        Arc::make_mut(&mut self.0).insert(chunk.hash, owner);
+                        ord += 1;
+                        owner
+                    }
+                };
+                if remaining > 0 {
+                    requested.entry(chunk.hash).or_insert(owner);
+                    remaining = remaining.saturating_sub(chunk.len);
+                }
+            }
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 struct CarryState {
     seq: u64,
+    chunks: ChunkOwners,
     tool_names: Vec<String>,
     calls: HashMap<(u64, u64), (String, String)>,
     current_turn: Option<String>,
@@ -142,6 +193,45 @@ where
         format!("{}{session_id}", self.reader_prefix)
     }
 
+    async fn read_chunks(
+        &self,
+        session: &Session,
+        requested: BTreeMap<Hash, ChunkOwner>,
+        raw: &mut HashMap<Hash, Vec<u8>>,
+    ) -> Result<HashMap<Hash, Vec<u8>>, LogQueryError> {
+        let mut missing = Vec::new();
+        for (&hash, owner) in &requested {
+            if !raw.contains_key(&hash) {
+                missing.push(ChunkKey {
+                    seq: owner.seq,
+                    ord: owner.ord,
+                    hash,
+                });
+            }
+        }
+        if !missing.is_empty() {
+            self.store
+                .chunks(session, &missing, &mut PrefixChunkSink { out: raw })
+                .await
+                .map_err(LogQueryError::Store)?;
+        }
+        let mut plain = HashMap::with_capacity(requested.len());
+        for (hash, owner) in requested {
+            let body = raw
+                .remove(&hash)
+                .ok_or_else(|| LogQueryError::Decode("a chunk row is missing".to_owned()))?;
+            let bytes =
+                if crate::gate_sim::mutated(crate::gate_sim::GateMutation::GateChunkUnbounded) {
+                    body
+                } else {
+                    into_chunk_body(ChunkRow { hash, body }, owner.compressed)
+                        .map_err(|err| LogQueryError::Decode(err.to_string()))?
+                };
+            plain.insert(hash, bytes);
+        }
+        Ok(plain)
+    }
+
     async fn load_carry(
         &self,
         session_id: &str,
@@ -189,6 +279,19 @@ where
                 }
                 let gate = decode(session_key, &raw)
                     .map_err(|err| LogQueryError::Decode(err.to_string()))?;
+                let mut requested = BTreeMap::new();
+                carry
+                    .chunks
+                    .collect(&gate, &mut requested, |entry| match entry {
+                        Entry::Input {
+                            class: InputClass::Prompt | InputClass::Steer,
+                            ..
+                        } => self.max_text_bytes,
+                        _ => 0,
+                    });
+                let chunks = self
+                    .read_chunks(session, requested, &mut collector.chunks)
+                    .await?;
                 for entry in &gate.entries {
                     if let Entry::Value {
                         what: ValueKind::Time,
@@ -227,57 +330,7 @@ where
                             content,
                             ..
                         } => {
-                            let bytes = match content {
-                                Content::Inline(bytes) => {
-                                    bytes[..bytes.len().min(self.max_text_bytes)].to_vec()
-                                }
-                                Content::Chunks { chunks: refs, .. } => {
-                                    let mut out = Vec::new();
-                                    let mut missing = Vec::new();
-                                    let mut raw_chunks = collector.chunks.clone();
-                                    let mut budgeted = 0usize;
-                                    for (ord, r) in refs.iter().enumerate() {
-                                        if budgeted < self.max_text_bytes
-                                            && !raw_chunks.contains_key(&r.hash)
-                                        {
-                                            missing.push(ChunkKey {
-                                                seq,
-                                                ord: ord as u32,
-                                                hash: r.hash,
-                                            });
-                                        }
-                                        budgeted = budgeted.saturating_add(r.len as usize);
-                                    }
-                                    if !missing.is_empty() {
-                                        let mut sink = PrefixChunkSink {
-                                            out: &mut raw_chunks,
-                                        };
-                                        self.store
-                                            .chunks(session, &missing, &mut sink)
-                                            .await
-                                            .map_err(LogQueryError::Store)?;
-                                    }
-                                    for r in refs {
-                                        if out.len() >= self.max_text_bytes {
-                                            break;
-                                        }
-                                        if let Some(raw_chunk) = raw_chunks.get(&r.hash) {
-                                            let row = ChunkRow {
-                                                hash: r.hash,
-                                                body: raw_chunk.clone(),
-                                            };
-                                            if let Ok(plain) = chunk_body(&row, gate.compressed) {
-                                                let take = plain
-                                                    .len()
-                                                    .min(self.max_text_bytes - out.len());
-                                                out.extend_from_slice(&plain[..take]);
-                                            }
-                                        }
-                                    }
-                                    out
-                                }
-                                _ => Vec::new(),
-                            };
+                            let bytes = resolve_prefix(content, &chunks, self.max_text_bytes);
                             let (turn_id, _, _) =
                                 parse_input_frame(&bytes, seq, self.max_text_bytes);
                             if carry.current_turn.as_deref() != Some(turn_id.as_str()) {
@@ -381,85 +434,36 @@ where
         } else {
             CarryState::default()
         };
+        let mut owners = carry.chunks;
+        let mut decoded_gates = Vec::with_capacity(ordered_gates.len());
+        let mut requested = BTreeMap::new();
+        let session_key = session.key();
+        let limit = if crate::gate_sim::mutated(crate::gate_sim::GateMutation::GateChunkUnbounded) {
+            usize::MAX
+        } else {
+            self.max_text_bytes
+        };
+        for (seq, raw) in &ordered_gates {
+            let gate =
+                decode(session_key, raw).map_err(|err| LogQueryError::Decode(err.to_string()))?;
+            owners.collect(&gate, &mut requested, |_| limit);
+            decoded_gates.push((*seq, gate));
+        }
         let carried_turn = carry.current_turn.clone();
         let mut state = SessionFoldState {
             scope: session_id,
             meta: self.classifier.classify(session_id),
             max_text: self.max_text_bytes,
             templates: collected.templates,
-            inline_chunks: collected.chunks,
+            inline_chunks: self
+                .read_chunks(&session, requested, &mut collected.chunks)
+                .await?,
             tool_names: carry.tool_names,
             calls: carry.calls,
             current_turn: carry.current_turn,
             carried_turn,
             current_at_ms: carry.current_at_ms,
         };
-        let mut decoded_gates = Vec::with_capacity(ordered_gates.len());
-        let mut missing_chunks: Vec<ChunkKey> = Vec::new();
-        let mut chunk_codec: HashMap<Hash, Option<u64>> = HashMap::new();
-        let session_key = session.key();
-        for (seq, raw) in &ordered_gates {
-            let gate =
-                decode(session_key, raw).map_err(|err| LogQueryError::Decode(err.to_string()))?;
-            let compressed = gate.compressed;
-            let mut gate_ord: u32 = 0;
-            for entry in &gate.entries {
-                let content = match entry {
-                    Entry::Input { content, .. }
-                    | Entry::Result { content, .. }
-                    | Entry::Summary(content) => Some(content),
-                    _ => None,
-                };
-                if let Some(Content::Chunks { chunks: refs, .. }) = content {
-                    let unbounded =
-                        crate::gate_sim::mutated(crate::gate_sim::GateMutation::GateChunkUnbounded);
-                    let mut budgeted = 0usize;
-                    for r in refs {
-                        if unbounded || budgeted < self.max_text_bytes {
-                            chunk_codec.entry(r.hash).or_insert(compressed);
-                            if !state.inline_chunks.contains_key(&r.hash) {
-                                missing_chunks.push(ChunkKey {
-                                    seq: *seq,
-                                    ord: gate_ord,
-                                    hash: r.hash,
-                                });
-                            }
-                        }
-                        budgeted = budgeted.saturating_add(r.len as usize);
-                        gate_ord = gate_ord.saturating_add(1);
-                    }
-                }
-            }
-            decoded_gates.push((*seq, gate));
-        }
-        if !missing_chunks.is_empty() {
-            let mut chunk_sink = PrefixChunkSink {
-                out: &mut state.inline_chunks,
-            };
-            self.store
-                .chunks(&session, &missing_chunks, &mut chunk_sink)
-                .await
-                .map_err(LogQueryError::Store)?;
-        }
-        let skip_decompress =
-            crate::gate_sim::mutated(crate::gate_sim::GateMutation::GateChunkUnbounded);
-        let mut plain_chunks = HashMap::with_capacity(chunk_codec.len());
-        for (digest, compressed) in chunk_codec {
-            if let Some(raw_chunk) = state.inline_chunks.remove(&digest) {
-                let plain = if skip_decompress {
-                    raw_chunk
-                } else {
-                    let row = ChunkRow {
-                        hash: digest,
-                        body: raw_chunk,
-                    };
-                    chunk_body(&row, compressed)
-                        .map_err(|err| LogQueryError::Decode(err.to_string()))?
-                };
-                plain_chunks.insert(digest, plain);
-            }
-        }
-        state.inline_chunks = plain_chunks;
         for (_, gate) in &decoded_gates {
             for entry in &gate.entries {
                 if let Entry::Template(digest) = entry
@@ -485,6 +489,7 @@ where
             .await?;
         let next_carry = CarryState {
             seq: last_seq,
+            chunks: owners,
             tool_names: state.tool_names,
             calls: state.calls,
             current_turn: state.current_turn,
@@ -923,32 +928,36 @@ impl SessionFoldState<'_> {
     }
 
     fn resolve_prefix(&self, content: &Content) -> Vec<u8> {
-        match content {
-            Content::Inline(bytes) => {
-                let take = bytes.len().min(self.max_text);
-                bytes[..take].to_vec()
-            }
-            Content::Chunks { chunks: refs, .. } => {
-                let unbounded =
-                    crate::gate_sim::mutated(crate::gate_sim::GateMutation::GateChunkUnbounded);
-                let mut out = Vec::with_capacity(self.max_text.min(4096));
-                for r in refs {
-                    if !unbounded && out.len() >= self.max_text {
-                        break;
-                    }
-                    if let Some(body) = self.inline_chunks.get(&r.hash) {
-                        let take = if unbounded {
-                            body.len()
-                        } else {
-                            body.len().min(self.max_text - out.len())
-                        };
-                        out.extend_from_slice(&body[..take]);
-                    }
-                }
-                out
-            }
-            Content::Same { .. } | Content::Workspace { .. } => Vec::new(),
+        resolve_prefix(content, &self.inline_chunks, self.max_text)
+    }
+}
+
+fn resolve_prefix(content: &Content, chunks: &HashMap<Hash, Vec<u8>>, max_text: usize) -> Vec<u8> {
+    match content {
+        Content::Inline(bytes) => {
+            let take = bytes.len().min(max_text);
+            bytes[..take].to_vec()
         }
+        Content::Chunks { chunks: refs, .. } => {
+            let unbounded =
+                crate::gate_sim::mutated(crate::gate_sim::GateMutation::GateChunkUnbounded);
+            let mut out = Vec::with_capacity(max_text.min(4096));
+            for r in refs {
+                if !unbounded && out.len() >= max_text {
+                    break;
+                }
+                if let Some(body) = chunks.get(&r.hash) {
+                    let take = if unbounded {
+                        body.len()
+                    } else {
+                        body.len().min(max_text - out.len())
+                    };
+                    out.extend_from_slice(&body[..take]);
+                }
+            }
+            out
+        }
+        Content::Same { .. } | Content::Workspace { .. } => Vec::new(),
     }
 }
 
