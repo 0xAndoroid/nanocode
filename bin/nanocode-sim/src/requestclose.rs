@@ -545,6 +545,7 @@ async fn open(
     gates: &Arc<MemoryGates>,
     wire: &Arc<Wire>,
     inbox_host: &Arc<Inbox>,
+    drop_receipts: bool,
 ) -> Result<Process<GateLog>, String> {
     let facts = Arc::new(
         GateFacts::new(GateConfig {
@@ -579,12 +580,13 @@ async fn open(
     )
     .map_err(|error| format!("claude client: {error}"))?
     .with_transport(WireTransport(Arc::clone(wire)));
+    let python = crate::simpython::SimPythonHost::new().with_receipt_loss(drop_receipts);
     let tools = Tools::builder()
         .without_defaults()
         .effect_gate(Arc::clone(&facts) as Arc<dyn nanocode_tool_host::effects::EffectGate>)
         .build()
         .map_err(|error| format!("tools: {error}"))?
-        .code_mode_host(crate::simpython::SimPythonHost::new());
+        .code_mode_host(python);
     let runtime = Nanocode::builder()
         .claude(nanocode::ClaudeHarness::new(claude))
         .tools(tools)
@@ -793,7 +795,7 @@ async fn inspect<L: TurnLog + ?Sized>(process: &Process<L>) -> Result<Option<Tur
         .map_err(|error| format!("turn: {error}"))
 }
 
-fn simulate_case(seed: u64, case: Case) -> (Run, u64) {
+fn simulate_case(seed: u64, case: Case, drop_receipts: bool) -> (Run, u64) {
     let clock = Clock::new();
     crate::host::enter(seed, &clock);
     let gates = Arc::new(MemoryGates::new());
@@ -872,7 +874,7 @@ fn simulate_case(seed: u64, case: Case) -> (Run, u64) {
                     let mut pump = std::mem::replace(&mut process.pump, Box::pin(async {}));
                     pumped(&mut pump, serve(&process, &wire, number == 0, case)).await
                 } else {
-                    let mut process = open(&gates, &wire, &inbox).await?;
+                    let mut process = open(&gates, &wire, &inbox, drop_receipts).await?;
                     let mut pump = std::mem::replace(&mut process.pump, Box::pin(async {}));
                     pumped(&mut pump, serve(&process, &wire, number == 0, case)).await
                 }
@@ -922,7 +924,7 @@ fn simulate_case(seed: u64, case: Case) -> (Run, u64) {
                 let process = open_session_log(media, &wire, &inbox).await?;
                 inspect(&process).await
             } else {
-                let process = open(&gates, &wire, &inbox).await?;
+                let process = open(&gates, &wire, &inbox, drop_receipts).await?;
                 inspect(&process).await
             }
         },
@@ -1066,8 +1068,8 @@ fn simulate(seed: u64) -> Outcome {
     };
     let mut digest = FNV_OFFSET;
     let mut wrong = Vec::new();
-    for case in CASES {
-        let (run, calls) = simulate_case(seed, case);
+    let mut check = |case, drop_receipts| {
+        let (run, calls) = simulate_case(seed, case, drop_receipts);
         stats.cases += 1;
         stats.epochs += run.epochs;
         stats.crashes += run.crashes;
@@ -1077,9 +1079,14 @@ fn simulate(seed: u64) -> Outcome {
             format!("{case:?} {} {} {calls}", run.epochs, run.crashes).as_bytes(),
         );
         if !run.wrong.is_empty() {
-            wrong.push(format!("{case:?}: {}", run.wrong.join("; ")));
+            let fault = if drop_receipts { " unbound" } else { "" };
+            wrong.push(format!("{case:?}{fault}: {}", run.wrong.join("; ")));
         }
+    };
+    for case in CASES {
+        check(case, false);
     }
+    check(Case::WaitRead, true);
     Outcome {
         digest,
         stats,
