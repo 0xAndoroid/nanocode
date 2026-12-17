@@ -86,53 +86,56 @@ fn render_text(bytes: &[u8], start: Option<i64>, end: Option<i64>, offset: Optio
         .unwrap_or(1)
         .clamp(1, total);
     let requested = end.map_or(total, |end| usize::try_from(end).unwrap_or(total));
-    let cap = nanocode_process_contracts::session_settings().tool_output_max_chars;
-    let last = requested.min(total).max(first);
-    let last = if cap.is_some() {
-        last
-    } else {
-        last.min(first + MAX_LINES - 1)
-    };
+    let limit = nanocode_process_contracts::session_settings().file_read_bytes(MAX_BYTES);
+    let requested = requested.min(total).max(first);
+    let last = requested.min(first + MAX_LINES - 1);
     let mut rendered = String::new();
     for (index, line) in lines.iter().enumerate().take(last).skip(first - 1) {
         rendered.push_str(&format!("{}: {}\n", index + 1, line.trim_end_matches('\r')));
     }
     let skip = usize::try_from(offset.unwrap_or(0)).unwrap_or(0);
     #[cfg(not(target_family = "wasm"))]
-    if let Some(limit) = cap {
-        let from = floor(&rendered, skip.min(rendered.len()));
-        let (text, _) = nanocode_process::SpillOutput::file_read(&rendered[from..], limit);
-        return format!("Showing lines {first}-{last} of {total}\n{text}");
-    }
-    if skip == 0 && rendered.len() <= MAX_BYTES {
+    let (mut rendered, spill) = nanocode_process::SpillOutput::prepare_file(rendered, skip);
+    let size = rendered.len();
+    let from = rendered.floor_char_boundary(skip);
+    let to = rendered.floor_char_boundary(from + limit);
+    let mut out = if from == 0 && to == size {
         rendered.pop();
         let mut out = format!("Showing lines {first}-{last} of {total}\n{rendered}");
         if !trailing && last == total {
             out.push_str("\n(no newline at end of file)");
         }
-        return out;
-    }
-    let size = rendered.len();
-    let from = floor(&rendered, skip.min(size));
-    let to = floor(&rendered, (from + MAX_BYTES).min(size));
-    let mut out = format!(
-        "Partial read (lines {first}-{last} of {total}). Showing bytes {from}-{to} of {size} in this line range"
-    );
-    if to < size {
+        out
+    } else {
+        let mut out = format!(
+            "Partial read (lines {first}-{last} of {total}). Showing bytes {from}-{to} of {size} in this line range"
+        );
+        if to < size {
+            out.push_str(&format!(", truncated at the {limit}-byte limit. "));
+            if to == from {
+                out.push_str("The next character does not fit. Use a larger byte limit");
+            } else {
+                out.push_str(&format!(
+                    "To read the rest of this line range, call this tool again with the same StartLine and EndLine and ByteOffset={to}"
+                ));
+            }
+        }
+        out.push_str(".\n");
+        out.push_str(&rendered[from..to]);
+        out
+    };
+    if last < requested {
         out.push_str(&format!(
-            ", truncated at the {MAX_BYTES}-byte limit. To read the rest of this line range, call this tool again with the same StartLine and EndLine and ByteOffset={to}"
+            "\n[Truncated at the {MAX_LINES}-line limit. After this range, use StartLine={} with ByteOffset=0 to continue.]",
+            last + 1
         ));
     }
-    out.push_str(".\n");
-    out.push_str(&rendered[from..to]);
-    out
-}
-
-const fn floor(text: &str, mut index: usize) -> usize {
-    while index > 0 && !text.is_char_boundary(index) {
-        index -= 1;
+    #[cfg(not(target_family = "wasm"))]
+    if let Some(note) = spill {
+        out.push_str("\n\n");
+        out.push_str(&note);
     }
-    index
+    out
 }
 
 pub async fn write_file(
