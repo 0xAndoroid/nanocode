@@ -1028,41 +1028,45 @@ impl Session {
             Some(limit) => Some(spill::Preview::head(limit)),
             None => launch.preview.take(),
         };
-        let output = output::Capture::new(output_limit, output_bound, preview)?;
-        let chunks = || output.sender(&secrets, tty && !launch.task_log);
+        let output = output::Capture::new(
+            output_limit,
+            output_bound,
+            preview,
+            &secrets,
+            tty && !launch.task_log,
+        )?;
+        let [out, err] = output.senders();
         let activity = Arc::new(LastActivity::new());
         let exited = spawned.child.exited();
         let drains = match spawned.output {
             process::ProcessOutput::Pipes { stdout, stderr } => vec![
                 nanocode_platform::spawn_task(output::drain(
                     stdout,
-                    chunks(),
+                    out,
                     Arc::clone(&activity),
                     Arc::clone(&exited),
                 )),
                 nanocode_platform::spawn_task(output::drain(
                     stderr,
-                    chunks(),
+                    err,
                     Arc::clone(&activity),
                     Arc::clone(&exited),
                 )),
             ],
-            process::ProcessOutput::Pty(reader) => vec![output::drain_blocking(
-                reader,
-                chunks(),
-                Arc::clone(&activity),
-            )],
+            process::ProcessOutput::Pty(reader) => {
+                vec![output::drain_blocking(reader, out, Arc::clone(&activity))]
+            }
             #[cfg(unix)]
             process::ProcessOutput::Streams { stdout, stderr } => vec![
                 nanocode_platform::spawn_task(output::drain(
                     Some(stdout),
-                    chunks(),
+                    out,
                     Arc::clone(&activity),
                     Arc::clone(&exited),
                 )),
                 nanocode_platform::spawn_task(output::drain(
                     Some(stderr),
-                    chunks(),
+                    err,
                     Arc::clone(&activity),
                     Arc::clone(&exited),
                 )),
@@ -1071,7 +1075,7 @@ impl Session {
             process::ProcessOutput::Stream(both) => {
                 vec![nanocode_platform::spawn_task(output::drain(
                     Some(both),
-                    chunks(),
+                    out,
                     Arc::clone(&activity),
                     Arc::clone(&exited),
                 ))]

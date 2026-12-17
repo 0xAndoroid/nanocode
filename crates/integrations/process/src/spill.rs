@@ -1,4 +1,4 @@
-use super::{CaptureText, Redaction, command_output::CommandOutput};
+use super::{CaptureText, command_output::CommandOutput};
 use nanocode_io::{AsyncRead, AsyncReadExt};
 use nanocode_process_contracts::{OutputCut, Redactor, SpilledOutput, format_size};
 use std::{
@@ -267,14 +267,6 @@ impl SpillOutput {
             preview: Preview::head(limit),
             secrets: secrets.clone(),
         }
-    }
-
-    #[must_use]
-    pub fn file_read(text: &str, limit: usize) -> (String, bool) {
-        let mut output = Redaction::new(&super::output_redactor(&[]), Preview::head(limit));
-        output.push(text.as_bytes());
-        output.finish();
-        (output.cut.take(true), output.cut.spill.is_some())
     }
 
     #[must_use]
