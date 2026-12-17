@@ -7,7 +7,7 @@ use nanocode_agent_core::{
     SpawnOptions, SteerPriority, SteerReceiptStatus, Thinking,
     backend::{
         BackendFuture, BackendPrompt, BackendPromptRoute, BackendTurn, BackendTurnKey,
-        CompactionResult, LifecycleBackend, ParkedCall, TurnBoundary,
+        CompactionResult, ContextBudget, LifecycleBackend, ParkedCall, TurnBoundary,
     },
     events::{AgentEventKind, AgentEventPublisher, AgentEvents},
     input::{Prompt, PromptInput},
@@ -303,9 +303,18 @@ impl Inner {
         self.life.store(STOPPED, Ordering::SeqCst);
     }
 
-    pub(crate) fn compaction_limit(&self) -> u64 {
+    pub(crate) fn compaction_trigger(&self) -> Option<u64> {
+        if nanocode_home::session_settings().auto_compact == Some(false) {
+            return None;
+        }
         let limit = self.profile.get().compaction_limit;
-        self.auto_compact.get().map_or(limit, |set| set.min(limit))
+        Some(match *self.auto_compact.get() {
+            Some(trigger) if crate::sim::mutated(crate::sim::Mutation::TriggerClamped) => {
+                trigger.min(limit)
+            }
+            Some(trigger) => trigger,
+            None => limit,
+        })
     }
 
     pub(crate) fn thinking(&self) -> Thinking {
@@ -790,6 +799,9 @@ impl LifecycleBackend for Driver {
             if inner.life() != OPEN {
                 return Err(NanocodeError::AgentStopped);
             }
+            if let Some(trigger) = limit {
+                ContextBudget::check_trigger(trigger, inner.profile.get().context_window)?;
+            }
             inner.auto_compact.set(limit);
             Ok(())
         })
@@ -834,6 +846,20 @@ impl LifecycleBackend for Driver {
     fn side_question(&self, question: String) -> BackendFuture<Result<SideAnswer>> {
         let inner = Arc::clone(&self.inner);
         Box::pin(async move { inner.side_question(question).await })
+    }
+
+    fn context_budget(&self) -> BackendFuture<Result<ContextBudget>> {
+        let inner = Arc::clone(&self.inner);
+        Box::pin(async move {
+            if inner.life() != OPEN {
+                return Err(NanocodeError::AgentStopped);
+            }
+            Ok(ContextBudget {
+                window: inner.profile.get().context_window,
+                trigger: inner.compaction_trigger(),
+                estimated_input: inner.settled.get().prompt_tokens,
+            })
+        })
     }
 
     fn transcript(&self) -> BackendFuture<Result<Vec<nanocode_agent_core::input::PromptMessage>>> {

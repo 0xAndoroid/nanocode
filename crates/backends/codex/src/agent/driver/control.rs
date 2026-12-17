@@ -295,6 +295,9 @@ pub(super) async fn begin_shutdown(
             Command::Context { result } => {
                 drop(result.send(Err(NanocodeError::AgentStopped)));
             }
+            Command::ContextBudget { result } => {
+                drop(result.send(Err(NanocodeError::AgentStopped)));
+            }
             Command::SideQuestion { result, .. } => {
                 drop(result.send(Err(NanocodeError::AgentStopped)));
             }
@@ -700,6 +703,13 @@ pub(super) fn handle_idle_command(
                 workspace.as_deref(),
                 &spawner.context_source,
             )));
+        }
+        Command::ContextBudget { result } => {
+            drop(result.send(Ok(crate::model::run::context_budget(
+                &spawner.config,
+                defaults.model,
+                latest.map_or(0, |checkpoint| checkpoint.model().active_context_tokens()),
+            ))));
         }
         Command::Prompt { .. } => {}
     }
