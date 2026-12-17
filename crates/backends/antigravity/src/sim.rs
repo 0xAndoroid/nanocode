@@ -73,6 +73,7 @@ pub enum Mutation {
     CodeModeReminded,
     CancelAdmissionSkipsAttempt,
     ResumeRebuildsPrefix,
+    PythonOnlyStaleTools,
     ForkPrefixDiverges,
     ToolsOrderShuffled,
     ClearingMediaEstimateDiverges,

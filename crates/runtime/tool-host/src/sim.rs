@@ -17,6 +17,9 @@ pub enum Mutation {
     CodeModePinsSkipped,
     PythonOnlyIgnored,
     PythonOnlyDropsMcp,
+    PythonOnlyNativeSearch,
+    PythonOnlyNoHint,
+    PythonOnlyKeepsBudget,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);

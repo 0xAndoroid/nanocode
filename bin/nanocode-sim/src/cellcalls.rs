@@ -69,6 +69,7 @@ pub enum CellCallsMutation {
     CellDropsReceipts,
     ForceRemote10sYield,
     CellsUngated,
+    PythonTimeoutNoAdvice,
     RedialFailsUnsent,
     RedialForgetsRuntime,
     DeadlineCountsOffline,
@@ -77,7 +78,7 @@ pub enum CellCallsMutation {
 }
 
 impl CellCallsMutation {
-    const ALL: [Self; 17] = [
+    const ALL: [Self; 18] = [
         Self::None,
         Self::CrossResults,
         Self::NestedEndsFirst,
@@ -90,6 +91,7 @@ impl CellCallsMutation {
         Self::CellDropsReceipts,
         Self::ForceRemote10sYield,
         Self::CellsUngated,
+        Self::PythonTimeoutNoAdvice,
         Self::RedialFailsUnsent,
         Self::RedialForgetsRuntime,
         Self::DeadlineCountsOffline,
@@ -117,6 +119,7 @@ impl CellCallsMutation {
             Self::CellDropsReceipts => "cell_drops_receipts",
             Self::ForceRemote10sYield => "force_remote_10s_yield",
             Self::CellsUngated => "cells_ungated",
+            Self::PythonTimeoutNoAdvice => "python_timeout_no_advice",
             Self::RedialFailsUnsent => "redial_fails_unsent",
             Self::RedialForgetsRuntime => "redial_forgets_runtime",
             Self::DeadlineCountsOffline => "deadline_counts_offline",
@@ -243,6 +246,7 @@ const fn code_mode_mutation(mutation: CellCallsMutation) -> CodeModeMutation {
         CellCallsMutation::UnsharedToolMetadata => CodeModeMutation::UnsharedToolMetadata,
         CellCallsMutation::FailureDropsDelivered => CodeModeMutation::FailureDropsDelivered,
         CellCallsMutation::ForceRemote10sYield => CodeModeMutation::ForceRemote10sYield,
+        CellCallsMutation::PythonTimeoutNoAdvice => CodeModeMutation::PythonTimeoutNoAdvice,
         _ => CodeModeMutation::None,
     }
 }
@@ -1172,9 +1176,15 @@ fn simulate(seed: u64, mutation: CellCallsMutation) -> CellCallsOutcome {
         .and_then(|()| drive(&mut host, calls, &pad, mutation, &mut digest))
         .err();
 
-    let wrong = if mutation == CellCallsMutation::None {
+    let wrong = if matches!(
+        mutation,
+        CellCallsMutation::None | CellCallsMutation::PythonTimeoutNoAdvice
+    ) {
         let hand = resume::control(seed);
-        let admission = crate::host::entered(seed, &Clock::new(), || admission::check(seed));
+        let clock = Clock::new();
+        mutate_code_mode(code_mode_mutation(mutation));
+        let admission = crate::host::entered(seed, &clock, || admission::check(seed, &clock));
+        mutate_code_mode(CodeModeMutation::None);
         let errors = [wrong, hand.err(), admission.err()]
             .into_iter()
             .flatten()

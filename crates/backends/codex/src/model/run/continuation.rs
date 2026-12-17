@@ -53,16 +53,20 @@ const fn is_zero(value: &usize) -> bool {
     *value == 0
 }
 
+fn prefix_tools(prefix: &[ResponseItem]) -> impl Iterator<Item = &ToolDefinition> {
+    prefix.iter().flat_map(|item| match item {
+        ResponseItem::AdditionalTools { tools, .. } => tools.as_slice(),
+        _ => &[],
+    })
+}
+
 fn prefix_has_code_mode_tools(prefix: &[ResponseItem]) -> bool {
-    prefix.iter().any(|item| match item {
-        ResponseItem::AdditionalTools { tools, .. } => tools.iter().any(|tool| {
-            matches!(
-                tool,
-                ToolDefinition::Custom { name, .. } | ToolDefinition::Function { name, .. }
-                    if matches!(name.as_ref(), "python" | "exec")
-            )
-        }),
-        _ => false,
+    prefix_tools(prefix).any(|tool| {
+        matches!(
+            tool,
+            ToolDefinition::Custom { name, .. } | ToolDefinition::Function { name, .. }
+                if matches!(name.as_ref(), "python" | "exec")
+        )
     })
 }
 
@@ -225,14 +229,22 @@ impl ModelRun {
             .map_err(NanocodeError::InvalidExecutionPolicy)?;
         let mut prefix_changed = false;
         let mut history_changed = false;
-        let (history, mut prefix) = if session.tools.is_code_only() {
+        let mode_changed = !crate::sim::mutated(crate::sim::Mutation::LegacyPythonOnlyStaleTools)
+            && nanocode_home::session_settings()
+                .python_only
+                .is_some_and(|only| {
+                    only != prefix_tools(&prefix)
+                        .map(ToolDefinition::name)
+                        .eq(["python"])
+                });
+        let (history, mut prefix) = if session.tools.is_code_only() || mode_changed {
             let mut history = history;
-            history_changed = clear_code_only_schemas(&mut history);
+            history_changed = session.tools.is_code_only() && clear_code_only_schemas(&mut history);
 
             let mut prefix = prefix;
-            let preserve_saved_tools =
-                !crate::sim::mutated(crate::sim::Mutation::LegacyRestoreSplicesLiveTools)
-                    && prefix_has_code_mode_tools(&prefix);
+            let preserve_saved_tools = !mode_changed
+                && !crate::sim::mutated(crate::sim::Mutation::LegacyRestoreSplicesLiveTools)
+                && prefix_has_code_mode_tools(&prefix);
             if !preserve_saved_tools {
                 let tools_at = prefix
                     .iter()

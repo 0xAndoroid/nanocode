@@ -82,6 +82,23 @@ pub mod host {
 #[doc(hidden)]
 pub mod __private {
     pub use nanocode_tools::__private::*;
+
+    pub fn python_only_refusal(name: &str) -> Option<String> {
+        (name != crate::code_mode::PYTHON_TOOL_NAME
+            && nanocode_home::session_settings().python_only == Some(true))
+        .then(|| python_tool_hint(name))
+    }
+
+    pub fn python_tool_hint(name: &str) -> String {
+        if crate::sim::mutated(crate::sim::Mutation::PythonOnlyNoHint) {
+            return format!("unsupported direct tool call: {name}");
+        }
+        format!(
+            "{name} is not a top-level tool; no handler was invoked. Use the `python` tool. \
+             Inspect `tools.list()` and call `tools.call({name:?}, ...)` from Python."
+        )
+    }
+
     pub fn model_contract(
         runtime: &crate::runtime::ToolRuntime,
         session_id: &str,
