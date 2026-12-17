@@ -106,7 +106,7 @@ pub(super) struct CompactionEffort {
 pub(super) struct CompactionContext<'a> {
     pub(super) snapshot: Option<&'a ContextSnapshot>,
     pub(super) phase: CompactionPhase,
-    pub(super) has_subagents: bool,
+    pub(super) tools: &'a ToolRuntime,
 }
 
 pub(crate) fn compaction_trigger(config: &ModelConfig, model: Model) -> Option<u64> {
@@ -174,13 +174,13 @@ impl ModelRun {
         &mut self,
         after_model_call_index: u32,
         conversation: &mut ConversationState,
-        factory: &ResponsesAttemptFactory,
+        factory: &mut ResponsesAttemptFactory,
         context: CompactionContext<'_>,
     ) -> Result<bool> {
         let CompactionContext {
             snapshot,
             phase,
-            has_subagents,
+            tools,
         } = context;
         if let Some(policy) = self.config.working_state {
             conversation.managed.apply_working_state(policy);
@@ -202,6 +202,7 @@ impl ModelRun {
                 self.compaction_effort(&conversation.reasoning),
             )
             .await?;
+        self.repin(factory, tools)?;
         conversation.observe_server_reasoning(server_reasoning_included);
         match phase {
             CompactionPhase::MidTurn if !nanocode_home::session_settings().exact_instructions => {
@@ -212,7 +213,7 @@ impl ModelRun {
                 let budget = self.turn_budget(conversation, BudgetPhase::Compact)?;
                 conversation.install_mid_turn_compaction(
                     item,
-                    developer_context(&self.config, self.thinking, has_subagents),
+                    developer_context(&self.config, self.thinking, tools.contains("spawn_agent")),
                     canonical_context,
                     factory.profile().prefix(),
                 );
@@ -238,6 +239,28 @@ impl ModelRun {
         .await?;
         self.force_compaction = false;
         Ok(true)
+    }
+
+    pub(super) fn repin(
+        &self,
+        factory: &mut ResponsesAttemptFactory,
+        tools: &ToolRuntime,
+    ) -> Result<()> {
+        if crate::sim::mutated(crate::sim::Mutation::CompactionKeepsPin) {
+            return Ok(());
+        }
+        let live = request_profile(
+            factory.profile().session_id(),
+            factory.profile().prompt_cache_key(),
+            try_model_tools(tools, &self.config, self.model, self.events.request_id())?,
+            &self.config.base_system_prompt(),
+            self.model,
+            self.config.lean_custom_tool_arguments,
+            self.config.headless_tuning(),
+        )?
+        .shared_prefix();
+        *factory = factory.with_prefix(live);
+        Ok(())
     }
 
     pub(super) fn sends_warmup(&self) -> bool {

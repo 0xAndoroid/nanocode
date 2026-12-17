@@ -122,6 +122,7 @@ pub enum Mutation {
     PinDropsOnSettings,
     SystemDriftSilent,
     DriftNoticeRepeats,
+    CompactionKeepsPin,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);

@@ -27,7 +27,6 @@ pub const USAGE_LOG: &str = "usage.jsonl";
 pub struct Config {
     pub client: Client,
     pub profile: Profile,
-    pub prefix: Prefix,
     pub ids: Ids,
     pub nano: NanoTools,
     pub model: ModelSelection,
@@ -46,10 +45,22 @@ pub struct Config {
     pub facts: Option<crate::facts::AntigravityFacts>,
     pub host_reinvokes_root: bool,
     pub steer_preempts_model: bool,
-    pub tool_result_clearing: Option<(u32, u64)>,
     pub images: nanocode_tool_host::image::ImageHistory,
     pub pinned_template: crate::fold::PinnedTemplate,
+    pub live: crate::fold::PinnedTemplate,
     pub pending_system_notice: Option<String>,
+}
+
+pub(crate) struct Pinned {
+    pub(crate) template: crate::fold::PinnedTemplate,
+    pub(crate) prefix: Prefix,
+}
+
+impl Pinned {
+    pub(crate) fn new(template: crate::fold::PinnedTemplate) -> Self {
+        let prefix = Prefix::new(&template);
+        Self { template, prefix }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
@@ -144,6 +155,7 @@ pub(crate) struct Inner {
     pub(crate) noticed: AtomicBool,
     pub(crate) notices: Atom<Vec<String>>,
     pub(crate) pending_system_notice: Atom<Option<String>>,
+    pub(crate) pinned: Atom<Pinned>,
     pub(crate) initialized: AtomicBool,
     pub(crate) pages: nanocode_sync::Slot<crate::pages::Pages>,
     pub(crate) auto_compact: Atom<Option<u64>>,
@@ -468,6 +480,7 @@ impl Driver {
         let profile = config.profile.clone();
         let thinking = config.thinking;
         let pending_system_notice = config.pending_system_notice.clone();
+        let pinned = Pinned::new(config.pinned_template.clone());
         let fresh = State {
             transcript: config.logs.is_some().then(Vec::new),
             ..State::default()
@@ -484,6 +497,7 @@ impl Driver {
                 steer_jobs,
                 life: AtomicU8::new(OPEN),
                 pending_system_notice: Atom::new(pending_system_notice),
+                pinned: Atom::new(pinned),
                 noticed: AtomicBool::new(false),
                 notices: Atom::default(),
                 initialized: AtomicBool::new(false),

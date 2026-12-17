@@ -34,6 +34,7 @@ pub enum Mutation {
     HarnessToolsUnlisted,
     PinDropsOnSettings,
     DriftNoticeRepeats,
+    CompactionKeepsPin,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);

@@ -529,9 +529,10 @@ impl Inner {
     fn rendered_contents(&self, state: &State) -> Arc<Vec<Content>> {
         let profile = self.profile.get();
         let contents = match profile.gemini {
-            true => {
-                crate::clearing::clear_contents(&state.contents, self.config.tool_result_clearing)
-            }
+            true => crate::clearing::clear_contents(
+                &state.contents,
+                self.pinned.get().template.clearing,
+            ),
             false => Arc::clone(&state.contents),
         };
         assert!(contents.len() == state.contents.len());
@@ -594,6 +595,7 @@ impl Inner {
     ) -> Result<RequestOutcome> {
         let config = &self.config;
         let profile = self.profile.get();
+        let pinned = self.pinned.get();
         let contents = crate::images::inline_contents(&config.images, contents).await?;
         let extra = match kind {
             RequestKind::Reply { .. } => None,
@@ -612,7 +614,7 @@ impl Inner {
         let request = Request {
             contents: &contents,
             extra: extra.as_ref(),
-            prefix: &config.prefix,
+            prefix: &pinned.prefix,
             profile: &profile,
             ids: &config.ids,
             step: state.step,
@@ -966,6 +968,11 @@ impl Inner {
         state.step += 1;
         state.prompt_tokens = 0;
         state.streak = 0;
+        if !crate::sim::mutated(crate::sim::Mutation::CompactionKeepsPin) {
+            self.pinned
+                .set(crate::driver::Pinned::new(self.config.live.clone()));
+            self.pending_system_notice.set(None);
+        }
         let usage = reply_usage(&self.profile.get().model, &reply);
         emit(
             events,
