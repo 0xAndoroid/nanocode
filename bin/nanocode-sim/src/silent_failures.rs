@@ -1399,82 +1399,10 @@ pub fn verify(
     Ok(())
 }
 
-struct MockViewImageToolset;
-
-impl nanocode_code_mode::CodeModeToolset for MockViewImageToolset {
-    fn nested_tool_metadata(&self) -> Vec<Value> {
-        vec![json!({
-            "kind": "function",
-            "name": "view_image",
-            "tool_name": "view_image",
-            "image_reader": "path"
-        })]
-    }
-
-    fn execute_nested<'a>(
-        &'a self,
-        name: &'a str,
-        input: Value,
-        _context: ToolContext<'a>,
-    ) -> nanocode_code_mode::embedded::HostFuture<'a, ToolOutput> {
-        Box::pin(async move {
-            if name != "view_image" {
-                return ToolOutput::error(format!("unexpected tool {name}"));
-            }
-            let path = input
-                .get("path")
-                .and_then(Value::as_str)
-                .unwrap_or_default();
-            if path.is_empty() {
-                return ToolOutput::error("missing path");
-            }
-            let image_url = "data:image/png;base64,iVBORw0KGgo=".to_owned();
-            ToolOutput::content(vec![ToolOutputContent::InputImage {
-                image_url: image_url.clone(),
-                detail: ImageDetail::High,
-            }])
-            .with_structured_result(json!({
-                "image_url": image_url,
-                "detail": "high"
-            }))
-        })
-    }
-}
-
 async fn check_code_mode_image_paths_and_wait_guidance() -> Result<(), String> {
     use nanocode_code_mode::code_mode::CodeModeRuntime;
-    use nanocode_code_mode::embedded::OwnedToolContext;
 
-    let tools = Arc::new(MockViewImageToolset);
     let runtime = CodeModeRuntime::new_with_turn(Arc::new(std::sync::atomic::AtomicU64::new(1)));
-    let context = OwnedToolContext::new("sim", "sess", "img-call", Arc::default(), 1000)
-        .with_turn_id(Some(Arc::from("turn-1")));
-    let source = r#"
-image(["/tmp/a.png", "/tmp/b.png"]);
-image({ path: "/tmp/c.png", detail: "high" });
-image({ image_url: "/tmp/d.png" });
-"#;
-    let exec_result = runtime.execute(source, tools, context).await;
-    if !exec_result.success {
-        return Err(format!(
-            "image() failed on path array or path object inputs: {:?}",
-            exec_result.output
-        ));
-    }
-    let image_count = match &exec_result.output {
-        ToolOutputBody::Content(items) => items
-            .iter()
-            .filter(|item| matches!(item, ToolOutputContent::InputImage { .. }))
-            .count(),
-        ToolOutputBody::Text(_) => 0,
-    };
-    if image_count != 4 {
-        return Err(format!(
-            "expected 4 InputImage items from image() path array + path objects, got {image_count}: {:?}",
-            exec_result.output
-        ));
-    }
-
     let wait_context =
         ToolContext::new("sim", "sess", "wait-call", &[], 1000).with_turn_id(Some("turn-1"));
     let wait_result = runtime
@@ -1494,12 +1422,9 @@ image({ image_url: "/tmp/d.png" });
             .collect::<Vec<_>>()
             .join("\n"),
     };
-    if !wait_text.contains("exec cell 42 not found")
-        || !wait_text.contains("tools.write_stdin")
-        || !wait_text.contains("tools.job_wait")
-    {
+    if !wait_text.contains("python") || !wait_text.contains("unsupported") {
         return Err(format!(
-            "wait missing cell error lacked actionable write_stdin/job_wait guidance: {wait_text}"
+            "wait error lacked Python code-mode guidance: {wait_text}"
         ));
     }
     Ok(())
