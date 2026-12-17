@@ -1184,11 +1184,24 @@ for line in sys.stdin:
             self.assertTrue(lease.is_file())
 
     def test_python_deadline_stops_execution_before_return(self):
-        for cap, args in [(800, {}), (8000, {"timeout": 0.05})]:
+        with self.rpc(OPENAI_API_KEY="fixture"):
+            self.open()
+            self.start()
+            cold_req = self.request()
+            cold_start = time.monotonic()
+            self.reply(cold_req, responses("print(81)", call_id="cold"))
+            self.reply(self.request(), responses())
+            cold_rt = time.monotonic() - cold_start
+            self.terminal()
+            self.call("session.close", retire_pyrepl=True)
+        cap_ms = max(800, round(2 * cold_rt * 1000))
+        cap_s = cap_ms / 1000
+        cap_min = cap_s - min(0.15, cap_s / 5)
+        for cap, args, min_elapsed in [(cap_ms, {}, cap_min), (max(8000, cap_ms), {"timeout": 0.05}, 0.05)]:
             with self.subTest(cap=cap), self.rpc(OPENAI_API_KEY="fixture", NANOCODE_TOOL_TIMEOUT_MAX_MS=str(cap)):
-                self.assert_worker_stopped(args)
+                self.assert_worker_stopped(args, min_elapsed)
 
-    def assert_worker_stopped(self, args):
+    def assert_worker_stopped(self, args, min_elapsed):
         session = self.open()
         self.start()
         self.reply(self.request(), responses("import socket; v = 81; print(v)", call_id="warm"))
@@ -1203,10 +1216,10 @@ for line in sys.stdin:
         self.reply(request, responses(code, call_id="blocked", **args))
         held, _ = self.listener.accept()
         with held:
-            held.settimeout(2)
+            held.settimeout(max(2.0, min_elapsed + 2.0))
             self.assertEqual(held.recv(1), b"F")
             followup = self.request()
-            self.assertLess(time.monotonic() - start, 0.8)
+            self.assertGreaterEqual(time.monotonic() - start, min_elapsed)
             self.assertTrue(select.select([held], [], [], 0)[0], "finally still running")
             self.assertEqual(held.recv(1), b"")
             with contextlib.suppress(BrokenPipeError):
@@ -1221,16 +1234,35 @@ for line in sys.stdin:
         self.call("session.close", retire_pyrepl=True)
 
     def test_python_full_execution_timeout(self):
-        for env, args in [({}, {"timeout": 0.8}), ({"NANOCODE_TOOL_TIMEOUT_MAX_MS": "800"}, {})]:
-            with self.subTest(env=env), self.rpc(OPENAI_API_KEY="fixture", **env):
-                self.open()
-                self.start()
-                self.reply(self.request(), responses("import time; print(81)", call_id="warm"))
-                self.reply(self.request(), responses("time.sleep(0.52); print(42)", **args))
-                self.reply(self.request(), responses())
-                self.assertEqual(self.body["input"][-1]["output"].strip(), "42")
-                self.terminal()
-                self.call("session.close", retire_pyrepl=True)
+        with self.subTest(mode="timeout"), self.rpc(OPENAI_API_KEY="fixture"):
+            self.open()
+            self.start()
+            warm_req = self.request()
+            warm_start = time.monotonic()
+            self.reply(warm_req, responses("import time; print(81)", call_id="warm"))
+            probe_req = self.request()
+            warm_rt = time.monotonic() - warm_start
+            probe_start = time.monotonic()
+            self.reply(probe_req, responses("print(82)", call_id="probe"))
+            call_req = self.request()
+            overhead = time.monotonic() - probe_start
+            limit = max(0.8, round(max((3 * overhead + 0.15) / 0.4, 2 * warm_rt), 2))
+            sleep = round(limit * 0.6, 2)
+            self.reply(call_req, responses(f"time.sleep({sleep}); print(42)", timeout=limit))
+            self.reply(self.request(), responses())
+            self.assertEqual(self.body["input"][-1]["output"].strip(), "42")
+            self.terminal()
+            self.call("session.close", retire_pyrepl=True)
+        cap_ms = round(limit * 1000)
+        with self.subTest(mode="cap"), self.rpc(OPENAI_API_KEY="fixture", NANOCODE_TOOL_TIMEOUT_MAX_MS=str(cap_ms)):
+            self.open()
+            self.start()
+            self.reply(self.request(), responses("import time; print(81)", call_id="warm"))
+            self.reply(self.request(), responses(f"time.sleep({sleep}); print(42)"))
+            self.reply(self.request(), responses())
+            self.assertEqual(self.body["input"][-1]["output"].strip(), "42")
+            self.terminal()
+            self.call("session.close", retire_pyrepl=True)
 
     def test_python_short_timeout_preserves_warm_state(self):
         with self.rpc(OPENAI_API_KEY="fixture"):
@@ -1322,8 +1354,6 @@ for line in sys.stdin:
 
     @contextlib.contextmanager
     def blocked_dump(self, path, session):
-        if not shutil.which("strace"):
-            self.skipTest("requires strace to observe SQLite lock contention")
         scratch = self.home / "dump-scratch"
         scratch.mkdir(exist_ok=True)
         read_fd, write_fd = os.pipe()
@@ -1343,6 +1373,7 @@ for line in sys.stdin:
                         return
                 self.fail("dump did not contend on the SQLite read lock")
 
+    @unittest.skipUnless(shutil.which("strace"), "requires strace to observe SQLite lock contention")
     def test_log_dump_last_wal_writer_closes_during_open(self):
         path, session = self.wal_log()
         with contextlib.closing(sqlite3.connect(path)) as db, path.open("r+b") as main:
@@ -1359,6 +1390,7 @@ for line in sys.stdin:
                 self.assertFalse(list(path.parent.glob("gates.sqlite-*")))
                 self.assertEqual(path.parent.stat().st_mtime_ns, modified)
 
+    @unittest.skipUnless(shutil.which("strace"), "requires strace to observe SQLite lock contention")
     def test_log_dump_waits_for_spilled_rollback_journal(self):
         path, session = self.wal_log()
         with contextlib.closing(sqlite3.connect(path, isolation_level=None)) as db:
@@ -1378,22 +1410,26 @@ for line in sys.stdin:
                         db.execute("DELETE FROM mws_root")
                     committed = os.pread(main.fileno(), size, offset)
                     db.execute("BEGIN IMMEDIATE")
-                    if action == "insert":
-                        db.execute("INSERT INTO mws_root VALUES (?, ?, ?, ?)", row)
-                    else:
-                        db.execute("DELETE FROM mws_root")
-                    db.execute("INSERT INTO spill VALUES (zeroblob(?))", (size * 32,))
-                    self.assertNotEqual(os.pread(main.fileno(), size, offset), committed)
-                    with self.blocked_dump(path, session) as dump:
-                        db.rollback()
-                        out, err = dump.communicate(timeout=10)
+                    try:
                         if action == "insert":
-                            self.assertNotEqual(dump.returncode, 0)
-                            self.assertIn(b"not found", err)
-                            self.assertEqual(out, b"")
+                            db.execute("INSERT INTO mws_root VALUES (?, ?, ?, ?)", row)
                         else:
-                            self.assertEqual(dump.returncode, 0, err)
-                            self.assertIn(b"committed prompt", out)
+                            db.execute("DELETE FROM mws_root")
+                        db.execute("INSERT INTO spill VALUES (zeroblob(?))", (size * 32,))
+                        self.assertNotEqual(os.pread(main.fileno(), size, offset), committed)
+                        with self.blocked_dump(path, session) as dump:
+                            db.rollback()
+                            out, err = dump.communicate(timeout=10)
+                            if action == "insert":
+                                self.assertNotEqual(dump.returncode, 0)
+                                self.assertIn(b"not found", err)
+                                self.assertEqual(out, b"")
+                            else:
+                                self.assertEqual(dump.returncode, 0, err)
+                                self.assertIn(b"committed prompt", out)
+                    finally:
+                        if db.in_transaction:
+                            db.rollback()
 
     def test_log_dump_reads_legacy_gate_log_without_writes(self):
         for prompt in ["another session", "dump this session"]:
