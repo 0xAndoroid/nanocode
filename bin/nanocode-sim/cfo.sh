@@ -305,8 +305,9 @@ default_table='
 1 canary_runtime_dropped_unfinished canary:4 --scenario steer_carry --mutation runtime_dropped_unfinished
 1 canary_steer_waits_round canary:8 --scenario steer_carry --mutation steer_waits_round
 1 canary_steer_carry_pass_end_skips_steer_read canary:8 --scenario steer_carry --mutation pass_end_skips_steer_read
-1 canary_codex_sampling_steer_preempts_cell canary:8 --scenario steer_carry --mutation codex_sampling_steer_preempts_cell
-1 canary_codex_tool_steer_waits canary:8 --scenario steer_carry --mutation codex_tool_steer_waits
+1 canary_claude_steer_preempts_cell canary:8 --scenario steer_carry --mutation claude_steer_preempts_cell
+1 canary_codex_steer_preempts_cell canary:8 --scenario steer_carry --mutation codex_steer_preempts_cell
+1 canary_antigravity_steer_preempts_cell canary:8 --scenario steer_carry --mutation antigravity_steer_preempts_cell
 1 canary_claude_end_after_tools_ignored canary:8 --scenario steer_carry --mutation claude_end_after_tools_ignored
 1 canary_claude_end_after_tools_keeps_steers canary:8 --scenario steer_carry --mutation claude_end_after_tools_keeps_steers
 1 canary_claude_end_after_tools_nudges_silent_answer canary:8 --scenario steer_carry --mutation claude_end_after_tools_nudges_silent_answer
@@ -433,7 +434,7 @@ default_table='
 1 canary_antigravity_environment_dropped canary:8 --scenario antigravity_durable --mutation antigravity_environment_dropped
 1 canary_antigravity_cost_dropped canary:8 --scenario antigravity_durable --mutation antigravity_cost_dropped
 1 canary_antigravity_transcript_rewritten canary:8 --scenario antigravity_durable --mutation antigravity_transcript_rewritten
-1 canary_antigravity_tool_steer_waits canary:8 --scenario antigravity_durable --mutation antigravity_tool_steer_waits
+1 canary_antigravity_steer_preempts_cell canary:8 --scenario antigravity_durable --mutation antigravity_steer_preempts_cell
 1 canary_antigravity_model_steer_waits canary:8 --scenario antigravity_durable --mutation antigravity_model_steer_waits
 1 canary_antigravity_steer_boundary_races canary:8 --scenario antigravity_durable --mutation antigravity_steer_boundary_races
 1 canary_antigravity_steer_retain_duplicates canary:8 --scenario antigravity_durable --mutation antigravity_steer_retain_duplicates

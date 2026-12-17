@@ -108,7 +108,7 @@ pub enum AntigravityMutation {
     CostDropped,
     PriorityOmitted,
     TranscriptRewritten,
-    ToolSteerWaits,
+    SteerPreemptsCell,
     ModelSteerWaits,
     SteerBoundaryRaces,
     SteerRetainDuplicates,
@@ -176,7 +176,7 @@ impl AntigravityMutation {
         Self::CostDropped,
         Self::PriorityOmitted,
         Self::TranscriptRewritten,
-        Self::ToolSteerWaits,
+        Self::SteerPreemptsCell,
         Self::ModelSteerWaits,
         Self::SteerBoundaryRaces,
         Self::SteerRetainDuplicates,
@@ -250,7 +250,7 @@ impl AntigravityMutation {
             Self::CostDropped => "antigravity_cost_dropped",
             Self::PriorityOmitted => "antigravity_priority_omitted",
             Self::TranscriptRewritten => "antigravity_transcript_rewritten",
-            Self::ToolSteerWaits => "antigravity_tool_steer_waits",
+            Self::SteerPreemptsCell => "antigravity_steer_preempts_cell",
             Self::ModelSteerWaits => "antigravity_model_steer_waits",
             Self::SteerBoundaryRaces => "antigravity_steer_boundary_races",
             Self::SteerRetainDuplicates => "antigravity_steer_retain_duplicates",
@@ -310,7 +310,7 @@ impl AntigravityMutation {
             Self::CostDropped => Production::CostDropped,
             Self::PriorityOmitted => Production::PriorityOmitted,
             Self::TranscriptRewritten => Production::TranscriptRewritten,
-            Self::ToolSteerWaits => Production::ToolSteerWaits,
+            Self::SteerPreemptsCell => Production::SteerPreemptsCell,
             Self::ModelSteerWaits => Production::ModelSteerWaits,
             Self::SteerBoundaryRaces => Production::SteerBoundaryRaces,
             Self::SteerRetainDuplicates => Production::SteerRetainDuplicates,
@@ -424,7 +424,7 @@ impl AntigravityMutation {
             | Self::CostDropped
             | Self::PriorityOmitted
             | Self::TranscriptRewritten
-            | Self::ToolSteerWaits
+            | Self::SteerPreemptsCell
             | Self::ModelSteerWaits
             | Self::SteerBoundaryRaces
             | Self::SteerRetainDuplicates
