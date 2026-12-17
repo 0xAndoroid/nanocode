@@ -478,18 +478,11 @@ fn simulate_tool_preempt(seed: u64) -> (u64, Vec<String>) {
                     "antigravity tool preempt: second model request missed the steer".to_owned(),
                 );
             }
-            if body.contains(HELD_MARK) {
-                wrong.push(
-                    "antigravity_tool_steer_waits: tool steer waited for the cell to finish"
-                        .to_owned(),
-                );
-            }
-            let entered = wire.entered.get().unwrap_or_default();
             let bound = u64::try_from(PREEMPT_YIELD.as_nanos()).unwrap_or(u64::MAX);
-            if at.saturating_sub(entered) >= bound {
+            if !body.contains(HELD_MARK) && at.saturating_sub(bodies[0].0) < bound {
                 wrong.push(format!(
-                    "antigravity_tool_steer_waits: steer reached model {} ms after tool start, not before yield",
-                    at.saturating_sub(entered) / 1_000_000
+                    "antigravity_steer_preempts_cell: a steer cut the cell short {} ms after the first model request, before the cell finished or yielded",
+                    at.saturating_sub(bodies[0].0) / 1_000_000
                 ));
             }
         }

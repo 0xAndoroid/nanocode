@@ -12,6 +12,7 @@ use crate::client::{
 };
 use crate::client::{Model, Prompt, Thinking, events::AgentEvents, pricing::ServiceTier};
 
+use nanocode_agent_core::SteerPriority;
 use nanocode_tool_host::Tools;
 use nanocode_tool_host::image::ImageHistory;
 
@@ -87,6 +88,19 @@ impl InitialResume {
             },
             |checkpoint| Self::Exact(Box::new(checkpoint)),
         )
+    }
+
+    fn rekeyed(self, prompt_cache_key: Arc<str>) -> Self {
+        match self {
+            Self::Exact(mut checkpoint) => {
+                checkpoint.rekey(prompt_cache_key);
+                Self::Exact(checkpoint)
+            }
+            Self::History(mut resume) => {
+                resume.prompt_cache_key = prompt_cache_key;
+                Self::History(resume)
+            }
+        }
     }
 
     fn provided_by(self, provider_session_id: Arc<str>) -> Self {
@@ -190,4 +204,4 @@ use handle::request_command;
 
 use spawn::{build_agent, spawn_agent_driver, validate};
 
-use turn::{Command, ExecutionOperation, ForkFrom, PromptRouteKind, QueuedTurn, TurnKey};
+use turn::{Command, ExecutionOperation, ForkFrom, ForkKeep, PromptRouteKind, QueuedTurn, TurnKey};

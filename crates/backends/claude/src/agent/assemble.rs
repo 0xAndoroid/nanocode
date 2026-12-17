@@ -28,6 +28,7 @@ pub(super) fn build_inner(mut builder: ClaudeBuilder) -> Result<(Arc<State>, Age
     recipe.initial_developer_notices = Vec::new();
     recipe.lineage = None;
     recipe.conversation_id = None;
+    recipe.model_choice = super::ModelChoice::Configured;
     recipe.system_context = None;
 
     recipe.policy = None;
@@ -481,7 +482,15 @@ pub(super) fn build_inner(mut builder: ClaudeBuilder) -> Result<(Arc<State>, Age
         });
     restored.developer_notices.extend(stopped);
     let settings = nanocode_home::session_settings();
-    if builder.hand_environment.is_some() || settings.overrides_prefix() {
+    let live_settings = nanocode_agent_core::pinned_settings(&settings);
+    let repin = !crate::sim::mutated(crate::sim::Mutation::SettingsChangeKeepsPin)
+        && restored.context.as_ref().is_some_and(|kept| {
+            nanocode_agent_core::settings_repin(kept.settings.as_deref(), live_settings.as_deref())
+        });
+    if repin
+        || (crate::sim::mutated(crate::sim::Mutation::PinDropsOnSettings)
+            && (builder.hand_environment.is_some() || settings.overrides_prefix()))
+    {
         restored.context = None;
     }
     let kept_prefix = restored
@@ -726,7 +735,6 @@ pub(super) fn build_inner(mut builder: ClaudeBuilder) -> Result<(Arc<State>, Age
         host_context: builder.host_context,
         system: builder.system,
         system_blocks,
-        system_value: std::sync::OnceLock::new(),
         tools: definitions,
         adapter_cleanup,
         adapter_shutdown,
@@ -826,11 +834,12 @@ pub(super) fn build_inner(mut builder: ClaudeBuilder) -> Result<(Arc<State>, Age
         refreshes: AtomicU64::new(0),
         refreshed: Atom::default(),
         this: std::sync::OnceLock::new(),
-        context: std::sync::OnceLock::new(),
+        context: Atom::default(),
         given_context,
         environment: builder.environment,
         fixed_date,
         kept_context,
+        live_settings,
         folded_system: builder.folded_system,
         kept_prefix: Atom::new(kept_prefix),
         sent_prefix: Atom::default(),
@@ -867,11 +876,15 @@ pub(super) fn build_inner(mut builder: ClaudeBuilder) -> Result<(Arc<State>, Age
                 .steering()
                 .run(move |turns| {
                     Box::pin(async move {
-                        let (_, turn) = turns
+                        let (key, turn) = turns
                             .iter_mut()
                             .filter(|(_, turn)| turn.accepting)
                             .min_by_key(|(key, _)| key.0)?;
-                        Some(owner.steer_turn(turn, None, text.into()).await)
+                        Some(
+                            owner
+                                .steer_turn(turn, *key, None, text.into(), SteerPriority::Next)
+                                .await,
+                        )
                     })
                 })
                 .await;

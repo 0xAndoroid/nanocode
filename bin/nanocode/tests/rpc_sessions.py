@@ -1896,7 +1896,7 @@ for line in sys.stdin:
                     self.assertEqual(compact["model"], MODELS["pi"])
                     self.assertEqual(compact["session_id"], session)
                     self.assertIn("summary-101", compact["summary"])
-                    self.assertEqual(compact["usage"], dict(input_tokens=12, output_tokens=9,
+                    self.assertEqual(compact["usage"], dict(input_tokens=17, output_tokens=9,
                                      cache_read_input_tokens=5, cache_creation_input_tokens=0))
                     self.assertIsNone(compact["cost_usd"])
                     if action == "compact":
@@ -2139,7 +2139,18 @@ for line in sys.stdin:
                     self.assertEqual(self.pi_history(), history + [("user", "third")])
                     self.terminal()
 
-    def test_pi_fork_excludes_cancelled_tail(self):
+    def pi_continuations(self, sessions):
+        histories = {}
+        for source, session in sessions.items():
+            with self.subTest(source=source), self.rpc(OPENAI_API_KEY="fixture"):
+                self.open(resume_session_id=session)
+                self.start("follow-up")
+                self.reply(self.request(), responses())
+                histories[source] = self.pi_history()
+                self.terminal()
+        return histories
+
+    def test_pi_fork_after_cancelled_turn_continues_like_its_parent(self):
         with self.rpc(OPENAI_API_KEY="fixture"):
             session = self.open()
             self.start("kept input")
@@ -2150,20 +2161,17 @@ for line in sys.stdin:
             self.call("turn.cancel", mode="immediate", turn_id=turn)
             self.terminal("run.failed")
             held.close()
-            first = self.call("session.fork")["session_id"]
+            live = self.call("session.fork")["session_id"]
         with self.rpc(OPENAI_API_KEY="fixture"):
             self.open(resume_session_id=session)
-            second = self.call("session.fork")["session_id"]
-        for fork in [first, second]:
-            with self.rpc(OPENAI_API_KEY="fixture"):
-                self.open(resume_session_id=fork)
-                self.start("fork follow-up")
-                self.reply(self.request(), responses())
-                self.assertEqual(self.pi_history(), [
-                    ("user", "kept input"), ("assistant", "done"), ("user", "fork follow-up")])
-                self.terminal()
+            reopened = self.call("session.fork")["session_id"]
+        histories = self.pi_continuations(dict(parent=session, live=live, reopened=reopened))
+        self.assertEqual(histories["parent"], [("user", "kept input"), ("assistant", "done"),
+                                               ("user", "cancelled input"), ("user", "follow-up")])
+        self.assertEqual(histories["live"], histories["parent"])
+        self.assertEqual(histories["reopened"], histories["parent"])
 
-    def test_pi_cancelled_tool_round_is_not_a_fork_point(self):
+    def test_pi_fork_after_cancelled_tool_round_continues_like_its_parent(self):
         with self.rpc(OPENAI_API_KEY="fixture"):
             session = self.open()
             self.start()
@@ -2173,11 +2181,16 @@ for line in sys.stdin:
             self.call("turn.cancel", mode="immediate")
             self.terminal("run.failed")
             held.close()
-            self.assertIn("boundary", self.call("session.fork", False))
+            live = self.call("session.fork")["session_id"]
         with self.rpc(OPENAI_API_KEY="fixture"):
             self.open(resume_session_id=session)
-            self.assertIn("boundary", self.call("session.fork", False))
+            reopened = self.call("session.fork")["session_id"]
             self.call("session.close", retire_pyrepl=True)
+        histories = self.pi_continuations(dict(parent=session, live=live, reopened=reopened))
+        self.assertEqual(histories["parent"][0], ("user", "first"))
+        self.assertEqual(histories["parent"][-1], ("user", "follow-up"))
+        self.assertEqual(histories["live"], histories["parent"])
+        self.assertEqual(histories["reopened"], histories["parent"])
 
     def test_no_subagents_process_ban(self):
         for override in [{}, {"no_subagents": False}]:
@@ -2399,8 +2412,9 @@ for line in sys.stdin:
             self.reply(self.request(), responses(tool="bash", command="echo first", usage=first))
             self.reply(self.request(), responses(usage=dict(input_tokens=11, output_tokens=2)))
             usage = self.terminal()["usage"]
-            self.assertEqual(usage, dict(input_tokens=23, cached_input_tokens=5, cache_write_input_tokens=0,
-                                         output_tokens=11, reasoning_output_tokens=3, total_tokens=39))
+            reported = {key: value for key, value in usage.items() if key not in ("estimated_cost", "cost_status")}
+            self.assertEqual(reported, dict(input_tokens=28, cached_input_tokens=5, cache_write_input_tokens=0,
+                                            output_tokens=11, reasoning_output_tokens=3, total_tokens=39))
             calls = [e["payload"] for e in self.events if e.get("type") == "model.call.completed"]
             self.assertEqual([(c["call_index"], c["usage"]["total_tokens"]) for c in calls], [(1, 26), (2, 13)])
             self.assertEqual(calls[0]["usage"]["input_tokens_details"]["cached_tokens"], 5)

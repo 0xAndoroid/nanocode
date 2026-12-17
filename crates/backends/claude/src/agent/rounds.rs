@@ -69,6 +69,7 @@ pub(super) fn run_rounds<'a>(
                                 after: steer.accepted_after_model_call_index,
                                 boundary: steer.model_call_index,
                                 durable: true,
+                                cuts: false,
                             });
                         }
                         turn::carry_steers(&owner, turn, policy.as_ref(), &operation, &carried)
@@ -111,7 +112,17 @@ pub(super) fn run_rounds<'a>(
         let mut previous_message_id = conversation.previous_message_id.clone();
         let mut consecutive_pause_turns: u32 = 0;
         let mut consecutive_empty_pause_turns: u32 = 0;
+        let mut batched = false;
         for index in cursor.index..u32::MAX {
+            if std::mem::take(&mut batched) && state.ending_after_tools(key).await? {
+                conversation.pending_continuation = false;
+                return Ok(TurnResult::from_backend(
+                    request.request_id.clone(),
+                    String::new(),
+                    Some(turn_usage(usage)),
+                    None,
+                ));
+            }
             let replaying_boundary = cursor.recovered_code_index == Some(index);
             if state
                 .consume_steering(request, &mut cursor, &mut pending, replaying_boundary)
@@ -146,7 +157,7 @@ pub(super) fn run_rounds<'a>(
                             &request.events,
                             index,
                             (conversation, cancel, CompactionMode::Automatic),
-                            &cursor,
+                            &mut cursor,
                             &format!("compact-{index}"),
                         )
                         .await?,
@@ -170,21 +181,28 @@ pub(super) fn run_rounds<'a>(
             let discovered = state.discovered_tools(&pending);
             state.discovered.set(discovered.clone());
             let model_call_index = index.saturating_add(cursor.model_step_offset).max(1);
-            let watches = state.steer_preempts_model && !replaying_boundary;
-            let mut preempt = state
-                .steering()
-                .call(move |turns| {
-                    let turn = turns.get_mut(&key)?;
-                    turn.model_call_index = model_call_index;
-                    watches.then(|| {
-                        let mut receiver = turn.preempt.subscribe();
-                        if turn.pending.iter().any(|steer| steer.boundary.is_none()) {
-                            receiver.mark_changed();
-                        }
-                        receiver
+            let every_steer = state.steer_preempts_model;
+            let mut preempt =
+                state
+                    .steering()
+                    .call(move |turns| {
+                        let turn = turns.get_mut(&key)?;
+                        turn.model_call_index = model_call_index;
+                        (!replaying_boundary).then(|| {
+                            let mut receiver = if every_steer {
+                                turn.preempt.subscribe()
+                            } else {
+                                turn.cut.subscribe()
+                            };
+                            if turn.pending.iter().any(|steer| {
+                                steer.boundary.is_none() && (every_steer || steer.cuts)
+                            }) {
+                                receiver.mark_changed();
+                            }
+                            receiver
+                        })
                     })
-                })
-                .await?;
+                    .await?;
             state.publish_side_view(&pending, None);
             state.publish_side_request(&cursor.template, cursor.wire_profile.as_ref());
             let step = format!("model-{}", index.saturating_add(cursor.model_step_offset));
@@ -929,6 +947,7 @@ pub(super) fn run_rounds<'a>(
             }
             pending.push(assistant.clone());
             if has_tool_calls {
+                batched = true;
                 let mut results: Vec<_> = results.into_iter().map(Option::unwrap).collect();
                 super::async_tools::expand(&mut results);
                 if state.escalation.is_some() && !conversation.escalated && !skips {
@@ -1554,6 +1573,8 @@ fn handle_non_tool_stop<'a>(
             && !assistant_view.content.iter().any(
                 |block| matches!(block, ContentBlock::Text { text, .. } if !text.trim().is_empty()),
             )
+            && (!state.ending_after_tools(request.key).await?
+                || crate::sim::mutated(crate::sim::Mutation::EndAfterToolsNudgesSilentAnswer))
         {
             if cancel.is_cancelled() {
                 return Err(NanocodeError::TurnCancelled);
@@ -1616,6 +1637,11 @@ fn finish_turn_round<'a>(
                 pending.push(Message::tool_results(vec![late]).into());
                 resumed = true;
             }
+            if state.ending_after_tools(request.key).await?
+                && !crate::sim::mutated(crate::sim::Mutation::EndAfterToolsResumesLateResult)
+            {
+                continue;
+            }
             let mut steered = Vec::new();
             state
                 .steers_between(
@@ -1634,7 +1660,11 @@ fn finish_turn_round<'a>(
                 break;
             }
         }
-        if resumed {
+        let ending = state.ending_after_tools(request.key).await?;
+        if resumed
+            && (!ending
+                || crate::sim::mutated(crate::sim::Mutation::EndAfterToolsResumesLateResult))
+        {
             conversation.messages.clone_from(pending);
             conversation.summary.clear();
             conversation.advance_boundary();
@@ -1649,7 +1679,8 @@ fn finish_turn_round<'a>(
         let fresh_attempt_left = state
             .finish_retries
             .is_some_and(|retries| cursor.fresh_attempts < retries.get());
-        if state.headless
+        if !ending
+            && state.headless
             && cursor.finish_checked
             && fresh_attempt_left
             && state.lineage.root_session_id == state.session_id
@@ -1715,7 +1746,8 @@ fn finish_turn_round<'a>(
             state.defer_cursor(cursor, conversation, journal).await?;
             return Ok(TurnEnd::Continue);
         }
-        if state.headless
+        if !ending
+            && state.headless
             && !cursor.finish_checked
             && state.lineage.root_session_id == state.session_id
             && ((!state
@@ -1796,7 +1828,8 @@ fn finish_turn_round<'a>(
                 return Ok(TurnEnd::Continue);
             }
         }
-        if state.persistence_nudge
+        if !ending
+            && state.persistence_nudge
             && state.headless
             && !cursor.persistence_nudged
             && state.lineage.root_session_id == state.session_id
@@ -1882,12 +1915,13 @@ fn finish_turn_round<'a>(
             control.ttl = state.cache_ttl();
             cursor.template.apply_cache_ttl();
         }
+        state.ending_after_tools(request.key).await?;
         let key = request.key.clone();
         let more_instructions = state
             .steering()
             .call(move |turns| {
                 turns.get_mut(&key).is_some_and(|turn| {
-                    if turn.pending.is_empty() {
+                    if turn.pending.is_empty() || turn.ends_after_tools() {
                         turn.accepting = false;
                         false
                     } else {
@@ -2034,20 +2068,7 @@ fn try_recover_refusal(
         state.sent_prefix.update(super::SentPrefix::clear);
         strip_tool_changes(pending);
         strip_tool_changes(&mut conversation.messages);
-        cursor.template.tools = state.available_tools();
-        cursor.dynamic_tool_names = cursor
-            .template
-            .tools
-            .iter()
-            .filter_map(|tool| match tool {
-                ClaudeToolSpec::Client(tool)
-                    if !state.tools.iter().any(|fixed| fixed.name == tool.name) =>
-                {
-                    Some(tool.name.clone())
-                }
-                _ => None,
-            })
-            .collect();
+        state.offer_current_tools(cursor);
         *fresh_tools = true;
         return true;
     }

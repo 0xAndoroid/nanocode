@@ -345,11 +345,15 @@ impl Inner {
     }
 
     async fn sync_template(&self, facts: &AntigravityFacts, turn: &str) -> Result<()> {
-        let pinned = facts.read(|fold| fold.template().is_some()).await?;
-        if pinned {
+        let pinned = self.pinned.get();
+        let held = Arc::clone(&pinned);
+        let recorded = facts
+            .read(move |fold| fold.template() == Some(&held.template))
+            .await?;
+        if recorded {
             return Ok(());
         }
-        let decision = AntigravityDecision::Template(self.config.pinned_template.clone());
+        let decision = AntigravityDecision::Template(pinned.template.clone());
         facts
             .commit(decided(facts, turn, decision)?)
             .await

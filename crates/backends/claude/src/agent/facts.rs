@@ -19,6 +19,7 @@ pub(super) struct SyncedHead {
     template: MessagesRequest,
     tokens: u64,
     rendering: Option<crate::durability::Rendering>,
+    settings: Option<String>,
 }
 
 fn folded_template(template: &MessagesRequest) -> MessagesRequest {
@@ -156,11 +157,13 @@ impl State {
         };
         let tokens = self.tool_result_tokens_bound();
         let policy = self.render_policy();
+        let settings = self.prefix_settings();
         let generation = facts.generation();
         let cached = self.facts_head.take();
         let head_matches = cached.as_ref().is_some_and(|head| {
             head.generation == generation
                 && head.tokens == tokens
+                && head.settings == settings
                 && template.messages.is_empty()
                 && template.container.is_none()
                 && template.tool_choice.is_none()
@@ -198,6 +201,7 @@ impl State {
             previous_message_id.map(str::to_owned),
         );
         let stamp = messages.wire_stamp();
+        let held = settings.clone();
         let ((stale, uncarried, checked_head, indexed, unrendered, at, standing_out), stamped) =
             facts
                 .sync_probe(stamp, messages.len(), move |fold| {
@@ -206,6 +210,7 @@ impl State {
                         Some((template, rendering)) => {
                             fold.template() != Some((template, tokens))
                                 || fold.rendering() != rendering.as_ref()
+                                || fold.prefix_settings() != held.as_deref()
                         }
                         None => false,
                     };
@@ -247,6 +252,7 @@ impl State {
                 template: template.clone(),
                 tokens,
                 rendering: rendering.clone(),
+                settings: settings.clone(),
             });
             if stale {
                 let decision = match rendering {
@@ -255,10 +261,12 @@ impl State {
                         tool_result_tokens: tokens,
                         policy: rendering.policy,
                         wire_profile: rendering.wire_profile,
+                        settings,
                     },
                     None => ClaudeDecision::Template {
                         request: template,
                         tool_result_tokens: tokens,
+                        settings,
                     },
                 };
                 facts.decide(turn, decision).await?;
@@ -427,11 +435,13 @@ impl State {
                     tool_result_tokens: tokens,
                     policy,
                     wire_profile,
+                    settings: self.prefix_settings(),
                 }
             }
             false => ClaudeDecision::Template {
                 request: folded,
                 tool_result_tokens: tokens,
+                settings: self.prefix_settings(),
             },
         };
         drop(self.facts_head.take());

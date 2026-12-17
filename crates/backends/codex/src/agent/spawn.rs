@@ -149,7 +149,6 @@ pub(super) fn build_agent(
             before_tool_call: codex.before_tool_call,
             deadline: codex.deadline,
             images: codex.images,
-            instant_tool_steering: codex.instant_tool_steering,
             context_config: codex.context,
             context_source,
             lineage: lineage.unwrap_or_else(|| Lineage::root(session_id_text.as_str())),
@@ -330,6 +329,12 @@ pub(super) fn validate(config: &ModelConfig, prompt_cache_key: Option<&str>) -> 
         return Err(NanocodeError::InvalidRequest(
             "model context window must be greater than zero".to_owned(),
         ));
+    }
+    if let Some(trigger) = config.auto_compact_token_limit {
+        nanocode_agent_core::backend::ContextBudget::check_trigger(
+            trigger,
+            config.context_window_tokens,
+        )?;
     }
     if matches!(config.responses_transport, ResponsesTransport::WebSocket)
         && config.websocket_url.trim().is_empty()

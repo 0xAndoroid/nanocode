@@ -70,7 +70,7 @@ pub struct SessionSettings {
     pub shell_commands: ShellCommands,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ShellCommands {
     #[default]

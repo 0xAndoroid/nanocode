@@ -36,7 +36,9 @@ pub(super) fn resolve_fork_point(
                 .ok_or(NanocodeError::ForkBeforeCompletedTurn)?;
             Ok(ForkFrom::Snapshot(Box::new(conversation)))
         }
-        _ => Err(NanocodeError::ReplayedCheckpointUnavailable),
+        _ => Err(NanocodeError::UnsupportedCapability {
+            capability: "fork_point",
+        }),
     }
 }
 
@@ -262,7 +264,17 @@ impl LifecycleBackend for LocalLifecycle {
         &self,
         key: BackendTurnKey,
         id: String,
+        prompt: Prompt,
+    ) -> BackendFuture<Result<()>> {
+        self.steer_with_priority(key, id, prompt, SteerPriority::Next)
+    }
+
+    fn steer_with_priority(
+        &self,
+        key: BackendTurnKey,
+        id: String,
         mut prompt: Prompt,
+        priority: SteerPriority,
     ) -> BackendFuture<Result<()>> {
         let commands = self.commands.clone();
         let shutdown = self.shutdown.clone();
@@ -273,6 +285,7 @@ impl LifecycleBackend for LocalLifecycle {
                 key: TurnKey(key.0),
                 id,
                 prompt,
+                priority,
                 result,
             })
             .await
@@ -477,6 +490,17 @@ impl LifecycleBackend for LocalLifecycle {
         })
     }
 
+    fn context_budget(&self) -> BackendFuture<Result<ContextBudget>> {
+        let commands = self.commands.clone();
+        let shutdown = self.shutdown.clone();
+        Box::pin(async move {
+            request_command(&commands, &shutdown, |result| Command::ContextBudget {
+                result,
+            })
+            .await
+        })
+    }
+
     fn transcript(&self) -> BackendFuture<Result<Vec<crate::input::PromptMessage>>> {
         let commands = self.commands.clone();
         let shutdown = self.shutdown.clone();
@@ -563,10 +587,17 @@ impl LifecycleBackend for LocalLifecycle {
         let execution = self.execution.clone();
         Box::pin(async move {
             let session_id = fork_session_id(&request)?;
+            let transient = request.is_transient()
+                && !crate::sim::mutated(crate::sim::Mutation::TransientForkPersists);
             let (point, origin) = request.into_parts();
             let point = resolve_fork_point(point, checkpoints.conversation_id())?;
-            let policy = execution.branch_policy(&checkpoints.child_info(&session_id, origin))?;
-            request_fork(&commands, &shutdown, point, origin, session_id, policy).await
+            let keep = match transient {
+                true => ForkKeep::Transient,
+                false => ForkKeep::Stored(
+                    execution.branch_policy(&checkpoints.child_info(&session_id, origin))?,
+                ),
+            };
+            request_fork(&commands, &shutdown, point, origin, session_id, keep).await
         })
     }
 

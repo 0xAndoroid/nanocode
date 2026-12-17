@@ -827,6 +827,7 @@ pub(super) fn carry_steers<'a>(
                 after,
                 boundary: None,
                 durable: true,
+                cuts: false,
             });
         }
         Ok(())
@@ -928,6 +929,7 @@ pub(super) fn accept_steer<'a>(
             after: turn.model_call_index,
             boundary: None,
             durable,
+            cuts: false,
         });
         turn.preempt
             .send_modify(|generation| *generation = generation.wrapping_add(1));

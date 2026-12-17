@@ -128,6 +128,29 @@ pub(super) struct ModelCallUsage {
     pub(super) total_tokens: u64,
 }
 
+impl From<&crate::Usage> for ModelCallUsage {
+    fn from(usage: &crate::Usage) -> Self {
+        let input_tokens = usage
+            .input_tokens
+            .saturating_add(usage.cache_read_input_tokens)
+            .saturating_add(usage.cache_creation_input_tokens);
+        Self {
+            input_tokens,
+            input_tokens_details: InputTokensDetails {
+                cached_tokens: usage.cache_read_input_tokens,
+                cache_write_tokens: usage.cache_creation_input_tokens,
+            },
+            output_tokens: usage.output_tokens,
+            output_tokens_details: (usage.reasoning_output_tokens > 0).then_some(
+                OutputTokensDetails {
+                    reasoning_tokens: usage.reasoning_output_tokens,
+                },
+            ),
+            total_tokens: input_tokens.saturating_add(usage.output_tokens),
+        }
+    }
+}
+
 #[derive(Serialize)]
 pub(super) struct OutputTokensDetails {
     pub(super) reasoning_tokens: u64,
