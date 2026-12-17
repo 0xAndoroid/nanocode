@@ -5,7 +5,7 @@ use super::{
 use crate::{FrozenWireProfile, ToolResultContent};
 use nanocode_agent_core::{
     SideAnswer,
-    backend::{TranscriptBuilder, side_question_prompt},
+    backend::{ContextBudget, TranscriptBuilder, side_question_prompt},
     input::PromptMessage,
 };
 use serde_json::Value;
@@ -140,6 +140,20 @@ impl State {
         }
         let snapshot = self.latest_boundary().await?;
         Ok(claude_transcript(&snapshot.conversation.packed_messages()))
+    }
+
+    pub(super) async fn context_budget(&self) -> Result<ContextBudget> {
+        if self.life.stopped() {
+            return Err(NanocodeError::AgentStopped);
+        }
+        let conversation = self.latest_boundary().await?.conversation;
+        Ok(ContextBudget {
+            window: self.context_window_tokens,
+            trigger: (!conversation.auto_compaction_suppressed
+                && nanocode_home::session_settings().auto_compact != Some(false))
+            .then(|| self.compaction_threshold()),
+            estimated_input: conversation.active_context_tokens,
+        })
     }
 
     pub(super) fn clear_side_view(&self) {

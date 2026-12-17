@@ -12,8 +12,8 @@ use nanocode_agent_core::{
     SteerReceiptStatus, Thinking, TurnResult, TurnUsage, UsdAmount,
     backend::{
         AgentFactory, BackendFuture, BackendPrompt, BackendPromptRoute, BackendRuntime,
-        BackendTurn, BackendTurnKey, BuilderBackend, CompactionResult, LifecycleBackend,
-        TurnBoundary,
+        BackendTurn, BackendTurnKey, BuilderBackend, CompactionResult, ContextBudget,
+        LifecycleBackend, TurnBoundary,
     },
     events::{AgentEventKind, AgentEventPublisher, TextDeltaRef},
     hedge::HedgeOutcome,
@@ -8763,6 +8763,9 @@ impl LifecycleBackend for Driver {
                     if state.life.stopped() {
                         return Err(NanocodeError::AgentStopped);
                     }
+                    if let Some(trigger) = limit {
+                        ContextBudget::check_trigger(trigger, state.context_window_tokens)?;
+                    }
                     state.auto_compact_token_limit.set(limit);
                     Ok(())
                 })
@@ -8856,6 +8859,10 @@ impl LifecycleBackend for Driver {
     fn transcript(&self) -> BackendFuture<Result<Vec<nanocode_agent_core::input::PromptMessage>>> {
         let state = self.state.clone();
         Box::pin(async move { state.transcript().await })
+    }
+    fn context_budget(&self) -> BackendFuture<Result<ContextBudget>> {
+        let state = self.state.clone();
+        Box::pin(async move { state.context_budget().await })
     }
     fn spawn(&self, options: SpawnOptions) -> BackendFuture<Result<(Agent, AgentEvents)>> {
         let handle = self.handle.clone();
@@ -9880,8 +9887,10 @@ pub(crate) fn compute_compaction_threshold_for_model(
     auto_compact_window_tokens: Option<u64>,
     output_reserve: u64,
 ) -> u64 {
-    if let Some(limit) = auto_compact_token_limit {
-        return limit.min(context_window_tokens);
+    if let Some(trigger) = auto_compact_token_limit
+        && !crate::sim::mutated(crate::sim::Mutation::TriggerIgnored)
+    {
+        return trigger;
     }
     let _ = model;
     let window = auto_compact_window_tokens

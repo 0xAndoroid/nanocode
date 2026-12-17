@@ -15,6 +15,7 @@ mod cellcalls;
 mod children;
 mod claudefacts;
 mod cold_resume_wire;
+mod compactiontrigger;
 mod controlplane;
 mod cost;
 mod credential_pool;
@@ -128,6 +129,7 @@ use crate::{
     cellcalls::{CellCallsMutation, CellCallsStats},
     children::ChildMutation,
     cold_resume_wire::{ColdResumeWireMutation, ColdResumeWireStats},
+    compactiontrigger::{CompactionTriggerMutation, CompactionTriggerStats},
     controlplane::{ControlplaneMutation, ControlplaneStats},
     cost::{CostMutation, CostStats},
     credential_pool::{CredentialPoolMutation, CredentialPoolStats},
@@ -251,6 +253,7 @@ enum Scenario {
     AuditParity,
     CrossProviderParity,
     PiParity,
+    CompactionTrigger,
     ColdResumeWire,
     PromptCache,
     WireParity,
@@ -331,6 +334,7 @@ struct Args {
     audit_parity: AuditParityMutation,
     cross_provider_parity: CrossProviderParityMutation,
     pi_parity: PiParityMutation,
+    compaction_trigger: CompactionTriggerMutation,
     cold_resume_wire: ColdResumeWireMutation,
     prompt_cache: PromptCacheMutation,
     wire_parity: WireParityMutation,
@@ -352,7 +356,7 @@ type Caught = BTreeMap<Invariant, (u64, u64, (u64, u64))>;
 
 fn usage() -> ExitCode {
     eprintln!(
-        "usage: nanocode-sim --tidy | --mutations | (--seed S | --seeds A..B) [--scenario agents|turns|runtime|websocket|http_server|alloc|egress|mpp|sync|streams|hands|cell_calls|long_thread|retention|request_close|host_interrupt|steer_carry|antigravity_durable|inbox_stress|capture|shell_stop|shell_memory|executor|dns|board|board_shards|controlplane|cost|plog|secrets|wakes|mcp_events|imports|facts|backend_facts|hand_router|workspace_host|board_sync|dispatcher|board_steer|board_brief|workspace_fs|repo_cache|workspace_sql|git_remote|workspace_stack|workspace_crash|live|partitions|lease|durable|scale|gc_unwind|interp_drop|credential_pool|held_await|holds|slog|append|spawn_burst|migrated|write_set|scope|thread_scope|pg_pool|flips|admission|formats|memory|audit_parity|cross_provider_parity|pi_parity|wire_parity|harness_bisect] [--ops N] [--twice] [--seed-lines] [--jobs N] [--verbose]\n       turns: [--mutation {}] [--without {}]... [--live-seqs temporary|floor|gap|reuse] [--calm] [--policy gatelog|turnlog] [--row-limit BYTES] [--reopen-row-limit BYTES] [--chain-bytes BYTES] [--long TURNS] [--snapshot-ratio K] [--snapshot-rows N] [--takeover] [--retain TURNS] [--state-bytes N] [--event-bytes N] [--owners N]\n       runtime: [--store memory|sql|log] [--deferred-start] [--calm] [--wire transport|http] [--children local|remote] [--child-cancel-unsent-once] [--mutation {}|{}]\n       agents: [--mutation {}]
+        "usage: nanocode-sim --tidy | --mutations | (--seed S | --seeds A..B) [--scenario agents|turns|runtime|websocket|http_server|alloc|egress|mpp|sync|streams|hands|cell_calls|long_thread|retention|request_close|host_interrupt|steer_carry|antigravity_durable|inbox_stress|capture|shell_stop|shell_memory|executor|dns|board|board_shards|controlplane|cost|plog|secrets|wakes|mcp_events|imports|facts|backend_facts|hand_router|workspace_host|board_sync|dispatcher|board_steer|board_brief|workspace_fs|repo_cache|workspace_sql|git_remote|workspace_stack|workspace_crash|live|partitions|lease|durable|scale|gc_unwind|interp_drop|credential_pool|held_await|holds|slog|append|spawn_burst|migrated|write_set|scope|thread_scope|pg_pool|flips|admission|formats|memory|audit_parity|cross_provider_parity|pi_parity|compaction_trigger|wire_parity|harness_bisect] [--ops N] [--twice] [--seed-lines] [--jobs N] [--verbose]\n       turns: [--mutation {}] [--without {}]... [--live-seqs temporary|floor|gap|reuse] [--calm] [--policy gatelog|turnlog] [--row-limit BYTES] [--reopen-row-limit BYTES] [--chain-bytes BYTES] [--long TURNS] [--snapshot-ratio K] [--snapshot-rows N] [--takeover] [--retain TURNS] [--state-bytes N] [--event-bytes N] [--owners N]\n       runtime: [--store memory|sql|log] [--deferred-start] [--calm] [--wire transport|http] [--children local|remote] [--child-cancel-unsent-once] [--mutation {}|{}]\n       agents: [--mutation {}]
        websocket: [--mutation {}]
        http_server: [--mutation {}]
        alloc: [--mutation overstate_size|forget_free|scribble]
@@ -553,6 +557,7 @@ fn parse_args(args: &[String]) -> Option<Args> {
     let mut audit_parity = AuditParityMutation::None;
     let mut cross_provider_parity = CrossProviderParityMutation::None;
     let mut pi_parity = PiParityMutation::None;
+    let mut compaction_trigger = CompactionTriggerMutation::None;
     let mut cold_resume_wire = ColdResumeWireMutation::None;
     let mut prompt_cache = PromptCacheMutation::None;
     let mut wire_parity = WireParityMutation::None;
@@ -695,6 +700,7 @@ fn parse_args(args: &[String]) -> Option<Args> {
                     "audit_parity" => Scenario::AuditParity,
                     "cross_provider_parity" => Scenario::CrossProviderParity,
                     "pi_parity" => Scenario::PiParity,
+                    "compaction_trigger" => Scenario::CompactionTrigger,
                     "cold_resume_wire" => Scenario::ColdResumeWire,
                     "prompt_cache" => Scenario::PromptCache,
                     "wire_parity" => Scenario::WireParity,
@@ -801,6 +807,9 @@ fn parse_args(args: &[String]) -> Option<Args> {
             cross_provider_parity = CrossProviderParityMutation::parse(name)?;
         }
         (Scenario::PiParity, Some(name)) => pi_parity = PiParityMutation::parse(name)?,
+        (Scenario::CompactionTrigger, Some(name)) => {
+            compaction_trigger = CompactionTriggerMutation::parse(name)?;
+        }
         (Scenario::ColdResumeWire, Some(name)) => {
             cold_resume_wire = ColdResumeWireMutation::parse(name)?;
         }
@@ -906,6 +915,7 @@ fn parse_args(args: &[String]) -> Option<Args> {
         audit_parity,
         cross_provider_parity,
         pi_parity,
+        compaction_trigger,
         cold_resume_wire,
         prompt_cache,
         wire_parity,
@@ -1072,6 +1082,9 @@ fn scenario_replay(seed: u64, args: &Args) -> String {
     }
     if args.scenario == Scenario::PiParity {
         return pi_parity::replay(seed, args.pi_parity);
+    }
+    if args.scenario == Scenario::CompactionTrigger {
+        return compactiontrigger::replay(seed, args.compaction_trigger);
     }
     if args.scenario == Scenario::ColdResumeWire {
         return cold_resume_wire::replay(seed, args.cold_resume_wire);
@@ -1469,6 +1482,7 @@ fn mutations() -> ExitCode {
         CrossProviderParityMutation::names(),
     );
     add("pi_parity", PiParityMutation::names());
+    add("compaction_trigger", CompactionTriggerMutation::names());
     add("wire_parity", WireParityMutation::names());
     add("harness_bisect", HarnessBisectMutation::names());
     add("formats", FormatsMutation::names());
@@ -1565,6 +1579,7 @@ struct Totals {
     audit_parity_totals: AuditParityStats,
     cross_provider_parity_totals: CrossProviderParityStats,
     pi_parity_totals: PiParityStats,
+    compaction_trigger_totals: CompactionTriggerStats,
     cold_resume_wire_totals: ColdResumeWireStats,
     prompt_cache_totals: PromptCacheStats,
     wire_parity_totals: WireParityStats,
@@ -1643,6 +1658,8 @@ impl Totals {
         self.cross_provider_parity_totals
             .add(&other.cross_provider_parity_totals);
         self.pi_parity_totals.add(&other.pi_parity_totals);
+        self.compaction_trigger_totals
+            .add(&other.compaction_trigger_totals);
         self.cold_resume_wire_totals
             .add(&other.cold_resume_wire_totals);
         self.prompt_cache_totals.merge(&other.prompt_cache_totals);
@@ -2031,6 +2048,13 @@ fn judge_one(seed: u64, args: &Args, totals: &mut Totals, caught: &mut Caught) -
             args.options.verbose,
             &mut totals.pi_parity_totals,
         ),
+        Scenario::CompactionTrigger => compactiontrigger::judge(
+            seed,
+            args.compaction_trigger,
+            args.twice,
+            args.options.verbose,
+            &mut totals.compaction_trigger_totals,
+        ),
         Scenario::ColdResumeWire => cold_resume_wire::judge(
             seed,
             args.cold_resume_wire,
@@ -2342,6 +2366,8 @@ fn main() -> ExitCode {
         || (args.scenario == Scenario::CrossProviderParity
             && args.cross_provider_parity != CrossProviderParityMutation::None)
         || (args.scenario == Scenario::PiParity && args.pi_parity != PiParityMutation::None)
+        || (args.scenario == Scenario::CompactionTrigger
+            && args.compaction_trigger != CompactionTriggerMutation::None)
         || (args.scenario == Scenario::ColdResumeWire
             && args.cold_resume_wire != ColdResumeWireMutation::None)
         || (args.scenario == Scenario::PromptCache
@@ -2457,6 +2483,7 @@ fn main() -> ExitCode {
         audit_parity_totals,
         cross_provider_parity_totals,
         pi_parity_totals,
+        compaction_trigger_totals,
         cold_resume_wire_totals,
         prompt_cache_totals,
         wire_parity_totals,
@@ -2942,6 +2969,16 @@ fn main() -> ExitCode {
             args.twice,
             args.pi_parity,
             &pi_parity_totals,
+        );
+    }
+    if args.scenario == Scenario::CompactionTrigger {
+        return compactiontrigger::report(
+            &args.seeds,
+            passed,
+            failed,
+            args.twice,
+            args.compaction_trigger,
+            &compaction_trigger_totals,
         );
     }
     if args.scenario == Scenario::ColdResumeWire {

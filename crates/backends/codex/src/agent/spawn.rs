@@ -330,6 +330,12 @@ pub(super) fn validate(config: &ModelConfig, prompt_cache_key: Option<&str>) -> 
             "model context window must be greater than zero".to_owned(),
         ));
     }
+    if let Some(trigger) = config.auto_compact_token_limit {
+        nanocode_agent_core::backend::ContextBudget::check_trigger(
+            trigger,
+            config.context_window_tokens,
+        )?;
+    }
     if matches!(config.responses_transport, ResponsesTransport::WebSocket)
         && config.websocket_url.trim().is_empty()
     {

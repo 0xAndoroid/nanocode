@@ -488,6 +488,17 @@ impl LifecycleBackend for LocalLifecycle {
         })
     }
 
+    fn context_budget(&self) -> BackendFuture<Result<ContextBudget>> {
+        let commands = self.commands.clone();
+        let shutdown = self.shutdown.clone();
+        Box::pin(async move {
+            request_command(&commands, &shutdown, |result| Command::ContextBudget {
+                result,
+            })
+            .await
+        })
+    }
+
     fn transcript(&self) -> BackendFuture<Result<Vec<crate::input::PromptMessage>>> {
         let commands = self.commands.clone();
         let shutdown = self.shutdown.clone();

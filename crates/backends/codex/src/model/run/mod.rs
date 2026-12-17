@@ -13,6 +13,7 @@ mod turn;
 use continuation::ExecutionPhase;
 use images::*;
 use lifecycle::*;
+pub(crate) use lifecycle::{context_budget, set_compaction_trigger};
 use responses::*;
 pub(crate) use state::ContinuationPolicy;
 use state::*;
@@ -70,7 +71,9 @@ use crate::{
     prompt_cache::ModelPromptCache,
     usage::TurnUsage,
 };
-use nanocode_agent_core::backend::{CompactionContent, CompactionResult, EncryptedCompaction};
+use nanocode_agent_core::backend::{
+    CompactionContent, CompactionResult, ContextBudget, EncryptedCompaction,
+};
 use nanocode_code_mode::contract::{HistorySource, SharedHistory};
 use nanocode_tool_host::{
     ToolContext, Tools,
@@ -229,6 +232,10 @@ impl ModelCheckpoint {
 
     pub(crate) fn restore_reasoning(&mut self, reasoning: crate::reasoning::ReasoningState) {
         self.conversation.reasoning = reasoning;
+    }
+
+    pub(crate) fn active_context_tokens(&self) -> u64 {
+        self.conversation.active_context_tokens()
     }
 
     pub(crate) fn context_usage(&self) -> crate::session::ContextUsage {
@@ -519,6 +526,12 @@ impl ModelRun {
 
     pub(crate) const fn set_compaction_thinking(&mut self, thinking: Option<Thinking>) {
         self.compaction_thinking = thinking;
+    }
+
+    pub(crate) fn set_compaction_trigger(&mut self, trigger: Option<u64>) {
+        if self.config.auto_compact_token_limit != trigger {
+            Arc::make_mut(&mut self.config).auto_compact_token_limit = trigger;
+        }
     }
 
     pub(crate) const fn set_defaults(&mut self, defaults: crate::durability::Settings) {

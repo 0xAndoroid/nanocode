@@ -117,7 +117,7 @@ impl Session {
         let settings = host::TurnSettings {
             thinking: plan.launch.thinking,
             tier: plan.launch.tier,
-            auto_compact_token_limit: plan.launch.auto_compact_token_limit,
+            compaction_trigger: plan.launch.compaction_trigger,
         };
         let agent = open_agent(&host, &plan.model, plan.launch).boxed().await;
         match agent {
@@ -212,6 +212,13 @@ impl Session {
             return Err("a session turn is already active".into());
         }
         self.host.replacement_hand().await
+    }
+
+    pub async fn context(&self) -> Result<nanocode::backend::ContextBudget, Error> {
+        self.scope()
+            .run(self.agent.context_budget())
+            .await
+            .map_err(|error| Error::Host(error.into()))
     }
 
     pub async fn fork(&mut self) -> Result<String, Error> {
@@ -331,8 +338,8 @@ async fn open_agent(
             gates.facts().log(agent.session_id()).claim().await?;
         }
         app::apply_tier(&agent, model, launch.tier).await?;
-        if let Some(limit) = launch.auto_compact_token_limit {
-            agent.set_auto_compact_token_limit(Some(limit)).await?;
+        if let Some(trigger) = launch.compaction_trigger {
+            agent.set_auto_compact_token_limit(Some(trigger)).await?;
         }
         Ok(())
     }
