@@ -39,9 +39,6 @@ name = "renewal-scenario"
 path = "../nanocode-sim/embedded/renewal.rs"
 
 [[test]]
-name = "rpc_python"
-
-[[test]]
 name = "mcp_hand"
 
 [[test]]

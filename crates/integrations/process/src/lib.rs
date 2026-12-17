@@ -26,9 +26,7 @@ pub mod pre_tool_hook;
 mod process;
 #[cfg(unix)]
 pub use embedded::{Contained, Embedded, Running, Sink, embed};
-pub use pre_tool_hook::{
-    ActiveCommandPolicy, active_command_policy, set_allow_all_commands, set_pre_tool_hook,
-};
+pub use pre_tool_hook::{ActiveCommandPolicy, active_command_policy, set_allow_all_commands};
 #[cfg(unix)]
 mod login;
 #[cfg(unix)]

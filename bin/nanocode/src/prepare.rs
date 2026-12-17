@@ -6,7 +6,6 @@ pub(super) fn prepare<'a>(
     clients: ModelClients,
     notify: &'a mut (dyn FnMut(&str) -> Result<()> + Send),
     headless: bool,
-    injected: Option<injected_auth::InjectedAuth>,
 ) -> nanocode_sync::future::BoxFuture<'a, Result<Prepared>> {
     Box::pin(async move {
         let workspace = match &args.workspace {
@@ -158,24 +157,16 @@ pub(super) fn prepare<'a>(
             );
         }
         let direct_native = route == host::Route::Native && gateway.is_none();
-        let (clients, google_override) = if let Some(injected) = injected {
-            if auth_mode != AuthModeArg::Plan {
-                return Err("injected_auth requires auth_mode plan".into());
-            }
-            auth_mode::validate_plan_route(&model, direct_native)?;
-            (injected.apply(clients, args.account.as_deref())?, None)
-        } else {
-            let resolved_auth = auth_mode::validate_and_resolve(
-                auth_mode,
-                &model,
-                direct_native,
-                args.account.as_deref(),
-                &args.google,
-                &home,
-                &std::env::vars().collect::<Vec<_>>(),
-            )?;
-            auth_mode::apply(resolved_auth, &home, clients)?
-        };
+        let resolved_auth = auth_mode::validate_and_resolve(
+            auth_mode,
+            &model,
+            direct_native,
+            args.account.as_deref(),
+            &args.google,
+            &home,
+            &std::env::vars().collect::<Vec<_>>(),
+        )?;
+        let (clients, google_override) = auth_mode::apply(resolved_auth, &home, clients)?;
         let defaulted = requested_model.is_none()
             && requested_harness.is_none()
             && clients.codex_models().is_none();
@@ -217,18 +208,7 @@ pub(super) fn prepare<'a>(
         if let Some(time_limit) = args.time_limit {
             nanocode_process::set_time_limit(std::time::Duration::from_secs(time_limit));
         }
-        let mut runner_configs = host::runner_configs(&args.remote)?;
-        let once = if args.remote.connect_once {
-            Some(
-                runner_configs
-                    .runners
-                    .pop()
-                    .ok_or("missing RPC runner")?
-                    .require_advertised_name(),
-            )
-        } else {
-            None
-        };
+        let runner_configs = host::runner_configs(&args.remote)?;
         let tab_notice = runner_configs.tab.as_deref().map(host::tab_notice);
         if let Some(message) = &tab_notice {
             notify(message)?;
@@ -312,18 +292,6 @@ pub(super) fn prepare<'a>(
                 false => failures.join("; ").into(),
             });
         }
-        if let Some(runner) = once {
-            let connect = host.runtime.connect_runner(runner);
-            if let Some(ms) = args.remote.runner_connect_timeout_ms {
-                nanocode_platform::timeout(std::time::Duration::from_millis(ms), connect)
-                    .await
-                    .map_err(|error| {
-                        format!("runner connection timed out after {ms} ms: {error}")
-                    })??;
-            } else {
-                connect.await?;
-            }
-        }
         if headless {
             for server in host.runtime.runner_servers() {
                 notify(&host::listener_notice(&server))?;
@@ -359,9 +327,6 @@ pub(super) fn tool_environment(args: &SessionArgs) -> Result<Vec<(String, String
             .map(|(name, value)| (name.into(), value.into()))
             .collect(),
     );
-    match &args.pre_tool_hook {
-        Some(hook) => nanocode_process::set_pre_tool_hook(Some(hook.clone())),
-        None => nanocode_process::set_allow_all_commands(),
-    }
+    nanocode_process::set_allow_all_commands();
     Ok(passed)
 }

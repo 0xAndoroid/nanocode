@@ -3,8 +3,10 @@ import contextlib
 import gzip
 import http.client
 import json
+import os
 from pathlib import Path
 import select
+import socket
 import ssl
 import subprocess
 import sys
@@ -13,22 +15,16 @@ import time
 import unittest
 from urllib.parse import parse_qs, urlsplit
 
-import os
-import socket
-
 BINARY = Path(sys.argv.pop(1)).resolve()
 RENEWAL = Path(sys.argv.pop(1)).resolve()
 
 
 CLAUDE_BINDING = "VRaMPVzLo8ZuzmpeFENCOPBz_-s6XHPye6-AwLFu2rw"
 PROVIDERS = ("claude", "codex", "antigravity")
-HOSTS = ("platform.claude.com", "api.anthropic.com", "auth.openai.com", "chatgpt.com",
-         "oauth2.googleapis.com", "daily-cloudcode-pa.googleapis.com")
+HOSTS = ("platform.claude.com", "api.anthropic.com", "auth.openai.com", "oauth2.googleapis.com")
 TOKEN_ENDPOINT = dict(claude=("platform.claude.com", "/v1/oauth/token"),
                       codex=("auth.openai.com", "/oauth/token"),
                       antigravity=("oauth2.googleapis.com", "/token"))
-METADATA = dict(claude={}, codex=dict(account_id="account-one"),
-                antigravity=dict(project_id="project-one"))
 
 
 def encode(data):
@@ -52,7 +48,7 @@ def login(home, provider, expiry, account):
     elif provider == "codex":
         path = home / ("auth.json" if account == "default" else f"chatgpt-accounts/{account}.json")
         contents = dict(tokens=dict(id_token="e30.e30.fixture-id", access_token=access,
-                        refresh_token="fixture-refresh", **METADATA[provider]))
+                        refresh_token="fixture-refresh", account_id="account-one"))
     else:
         path = home / ("antigravity-subscription.json" if account == "default" else
                        f"antigravity-accounts/{account}.json")
@@ -88,13 +84,8 @@ class PlanCase(unittest.TestCase):
         self.listener.settimeout(10)
         self.listener.bind(("127.0.0.1", 0))
         self.listener.listen()
-        self.url = f"http://127.0.0.1:{self.listener.getsockname()[1]}/v1"
         self.env = dict(HOME=directory.name, PATH=os.environ["PATH"], TMPDIR=directory.name,
-                        NANOCODE_NO_TEMPO_TOOLS="1", UV_OFFLINE="1",
-                        UV_CACHE_DIR=os.environ.get("UV_CACHE_DIR", str(Path.home() / ".cache/uv")),
-                        UV_PYTHON_INSTALL_DIR=os.environ.get("UV_PYTHON_INSTALL_DIR", str(Path.home() / ".local/share/uv/python")))
-
-        self.env.update(HTTPS_PROXY=self.url.removesuffix("/v1"), SSL_CERT_FILE=str(self.cert))
+                        HTTPS_PROXY=f"http://127.0.0.1:{self.listener.getsockname()[1]}", SSL_CERT_FILE=str(self.cert))
         self.idle = []
 
     def connect(self, host):
@@ -132,19 +123,17 @@ class PlanCase(unittest.TestCase):
                 self.data = data
             return conn
 
-
-    def reply(self, conn, text, status=200, headers=""):
+    def reply(self, conn, text, status=200):
         body = text.encode()
-        mime = "text/event-stream" if status == 200 else "application/json"
         with conn:
-            conn.sendall((f"HTTP/1.1 {status} Response\r\nContent-Type: {mime}\r\n"
-                          f"{headers}Connection: close\r\nContent-Length: {len(body)}\r\n\r\n").encode() + body)
+            conn.sendall((f"HTTP/1.1 {status} Response\r\nContent-Type: application/json\r\n"
+                          f"Connection: close\r\nContent-Length: {len(body)}\r\n\r\n").encode() + body)
 
 
 class Renewal(PlanCase):
     @contextlib.contextmanager
-    def reader(self, provider, account="work", ttl=None):
-        args = [RENEWAL, provider, (account or "default").strip(), str(600 if ttl is None else ttl)]
+    def reader(self, provider, account="work"):
+        args = [RENEWAL, provider, account]
         with subprocess.Popen(args, cwd=self.home, env=self.env, stdin=subprocess.PIPE,
                               stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
             try:
@@ -157,25 +146,16 @@ class Renewal(PlanCase):
         stdout, stderr = proc.communicate(input=expected.encode() if expected else b"", timeout=10)
         for sentinel in [b"fixture-refresh", b"fixture-rotated", b"fixture-id", b"private-body"]:
             self.assertNotIn(sentinel, stdout + stderr)
+        self.assertEqual(stdout, b"")
         if expected is None:
-            self.assertNotEqual(proc.returncode, 0)
-            self.assertEqual(stdout, b"")
+            self.assertEqual(proc.returncode, 1)
             self.assertTrue(stderr)
-            return
-        self.assertEqual(proc.returncode, 0, stderr)
-        self.assertNotIn(expected.encode(), stdout + stderr)
-        return int(stdout)
+            self.assertNotIn(b"fixture", stderr)
+        else:
+            self.assertEqual(proc.returncode, 0, stderr)
+            self.assertNotIn(expected.encode(), stderr)
 
-    def cached_result(self, proc, expected):
-        ready, _, _ = select.select([proc.stdout, self.listener], [], [], 10)
-        if self.listener in ready:
-            conn, _ = self.listener.accept()
-            conn.close()
-            self.fail("unexpected refresh request")
-        self.assertIn(proc.stdout, ready)
-        return self.result(proc, expected)
-
-    def refresh(self, provider, error=None, *, conn=None, lifetime=3600, expected="fixture-refresh"):
+    def refresh(self, provider, error=None, *, conn=None, expected="fixture-refresh"):
         if conn is None:
             conn = self.https(*TOKEN_ENDPOINT[provider])
         self.assertEqual(self.method, "POST")
@@ -186,8 +166,8 @@ class Renewal(PlanCase):
         if error:
             self.reply(conn, json.dumps(dict(error=error, error_description="private-body")), 400)
             return
-        access = jwt(int(time.time()) + lifetime) if provider == "codex" else "fixture-fresh"
-        self.reply(conn, json.dumps(dict(access_token=access, expires_in=lifetime,
+        access = jwt(int(time.time()) + 3600) if provider == "codex" else "fixture-fresh"
+        self.reply(conn, json.dumps(dict(access_token=access, expires_in=3600,
                    scope="user:profile user:inference", refresh_token="fixture-rotated")))
         if provider == "claude":
             self.profile(access)
@@ -199,44 +179,37 @@ class Renewal(PlanCase):
         body = '{"account":{"uuid":"acct"},"organization":{"uuid":"org"}}' if status == 200 else '{}'
         self.reply(conn, body, status)
 
-    def test_default_account(self):
-        expiry = int(time.time()) + 3600
-        for provider in PROVIDERS:
-            access = login(self.home, provider, expiry, "default")
-            for account in (None, "default"):
-                with self.subTest(provider=provider, account=account), self.reader(provider, account) as proc:
-                    self.assertEqual(self.result(proc, access), expiry)
-
     def test_refresh_and_reuse(self):
+        files = dict(claude="claude.json.*", codex="auth.json", antigravity="antigravity-subscription.json")
         for provider in PROVIDERS:
-            start = int(time.time())
-            old = login(self.home, provider, start + 480, "work")
-            with self.subTest(provider=provider), self.reader(provider, " work ", ttl=120) as proc:
-                self.assertEqual(self.result(proc, old), start + 480)
-            with self.reader(provider) as proc:
-                access = self.refresh(provider)
-                result = self.result(proc, access)
-            self.assertLessEqual(start + 3600, result)
-            self.assertLessEqual(result, int(time.time()) + 3600)
-            with self.reader(provider) as proc:
-                self.assertEqual(self.result(proc, access), result)
-            files = dict(claude="claude.json.*", codex="chatgpt-accounts/work.json",
-                         antigravity="antigravity-accounts/work.json")
-            self.assertTrue(any(b"fixture-rotated" in p.read_bytes()
-                                for p in self.home.glob(files[provider])))
+            with self.subTest(provider=provider):
+                login(self.home, provider, int(time.time()) - 1, "default")
+                with self.reader(provider, "default") as proc:
+                    access = self.refresh(provider)
+                    self.result(proc, access)
+                with self.reader(provider, "default") as proc:
+                    self.result(proc, access)
+                self.assertTrue(any(b"fixture-rotated" in p.read_bytes()
+                                    for p in self.home.glob(files[provider])))
+
+    def check_codex_expiry(self, start, lifetime):
+        record = json.loads((self.home / "chatgpt-accounts/work.json").read_text())
+        expiry = record["tokens"]["expires_at"]
+        self.assertLessEqual(start + lifetime, expiry)
+        self.assertLessEqual(expiry, int(time.time()) + lifetime)
 
     def test_opaque_codex_expiry_survives_a_reload(self):
         login(self.home, "codex", int(time.time()) - 1, "work")
         start = int(time.time())
         with self.reader("codex") as proc:
             conn = self.https(*TOKEN_ENDPOINT["codex"])
-            self.reply(conn, '{"access_token":"fixture-opaque","expires_in":3600,'
+            self.reply(conn, '{"access_token":"fixture-opaque","expires_in":60,'
                        '"refresh_token":"fixture-rotated"}')
-            result = self.result(proc, "fixture-opaque")
-        self.assertLessEqual(start + 3600, result)
-        self.assertLessEqual(result, int(time.time()) + 3600)
+            self.result(proc, "fixture-opaque")
+        self.check_codex_expiry(start, 60)
         with self.reader("codex") as proc:
-            self.assertEqual(self.result(proc, "fixture-opaque"), result)
+            access = self.refresh("codex", expected="fixture-rotated")
+            self.result(proc, access)
 
     def test_opaque_codex_expiry_on_login(self):
         args = [BINARY, "login", "codex", "--no-browser", "--home", self.home, "--account", "work"]
@@ -257,9 +230,8 @@ class Renewal(PlanCase):
                 if proc.poll() is None:
                     proc.kill()
         with self.reader("codex") as proc:
-            result = self.cached_result(proc, "fixture-opaque")
-        self.assertLessEqual(start + 3600, result)
-        self.assertLessEqual(result, int(time.time()) + 3600)
+            self.result(proc, "fixture-opaque")
+        self.check_codex_expiry(start, 3600)
 
     def test_missing_and_revoked(self):
         for provider in PROVIDERS:
@@ -270,8 +242,8 @@ class Renewal(PlanCase):
                 self.refresh(provider, "refresh_token_reused" if provider == "codex" else "invalid_grant")
                 self.result(proc, None)
 
-    def test_exact_threshold_reuses_cache(self):
-        now = int(time.time()) - 1
+    def test_refresh_at_client_margin(self):
+        now = int(time.time())
         clock = self.home / "clock.so"
         subprocess.run(["cc", "-shared", "-fPIC", "-x", "c", "-", "-o", clock, "-ldl"],
                        input=f"""
@@ -290,17 +262,15 @@ int clock_gettime(clockid_t id, struct timespec *ts) {{
             self.env.update(DYLD_INSERT_LIBRARIES=str(clock), DYLD_FORCE_FLAT_NAMESPACE="1")
         else:
             self.env["LD_PRELOAD"] = str(clock)
-        for provider in PROVIDERS:
-            cached = login(self.home, provider, now + 600, "work")
-            with self.subTest(provider=provider), self.reader(provider) as proc:
-                self.assertEqual(self.cached_result(proc, cached), now + 600)
-
-    def test_zero_threshold_refreshes_expired_tokens(self):
-        for provider in PROVIDERS:
-            login(self.home, provider, int(time.time()) - 1, "work")
-            with self.subTest(provider=provider), self.reader(provider, ttl=0) as proc:
-                access = self.refresh(provider)
-                self.result(proc, access)
+        for provider, margin in (("claude", 300), ("codex", 300), ("antigravity", 60)):
+            with self.subTest(provider=provider):
+                cached = login(self.home, provider, now + margin + 1, "work")
+                with self.reader(provider) as proc:
+                    self.result(proc, cached)
+                login(self.home, provider, now + margin, "work")
+                with self.reader(provider) as proc:
+                    access = self.refresh(provider)
+                    self.result(proc, access)
 
     def wait_for_refresh_lock(self, first, second):
         deadline = time.monotonic() + 10
@@ -321,40 +291,32 @@ int clock_gettime(clockid_t id, struct timespec *ts) {{
         self.fail("second reader did not enter the account lock")
 
     def test_concurrent_readers_share_one_refresh(self):
-        for provider, seed, ttl in (("claude", 480, None), ("codex", 900, 1200), ("antigravity", 900, 1200)):
-            login(self.home, provider, int(time.time()) + seed, "work")
-            with self.subTest(provider=provider), self.reader(provider, ttl=ttl) as first:
+        for provider in ("codex", "antigravity"):
+            login(self.home, provider, int(time.time()) - 1, "work")
+            with self.subTest(provider=provider), self.reader(provider) as first:
                 conn = self.https(*TOKEN_ENDPOINT[provider])
                 with self.reader(provider) as second:
                     self.wait_for_refresh_lock(first, second)
-                    access = self.refresh(provider, conn=conn, lifetime=599)
-                    result = self.result(first, access)
-                    self.assertEqual(self.cached_result(second, access), result)
+                    access = self.refresh(provider, conn=conn)
+                    self.result(first, access)
+                    self.result(second, access)
                     self.assertFalse(select.select([self.listener], [], [], 0)[0])
 
-    def test_concurrent_readers_share_failure_then_retry(self):
+    def test_transient_failure_then_retry(self):
         for provider in PROVIDERS:
             with self.subTest(provider=provider):
-                login(self.home, provider, int(time.time()) + 480, "work")
+                cached = login(self.home, provider, int(time.time()) + 60, "work")
                 with self.reader(provider) as first:
                     conn = self.https(*TOKEN_ENDPOINT[provider])
                     self.assertEqual(self.method, "POST")
-                    with self.reader(provider) as second:
-                        self.wait_for_refresh_lock(first, second)
-                        failure = '{"error":"temporarily_unavailable","error_description":"private-body"}'
-                        self.reply(conn, failure, 503)
-                        self.result(first, None)
-                        repeated = self.listener in select.select([self.listener, second.stdout], [], [], 10)[0]
-                        if repeated:
-                            self.reply(self.https(*TOKEN_ENDPOINT[provider]), failure, 503)
-                        self.result(second, None)
-                        self.assertFalse(repeated, "waiter repeated the failed refresh")
+                    self.reply(conn, '{"error":"temporarily_unavailable","error_description":"private-body"}', 503)
+                    self.result(first, cached if provider == "codex" else None)
                 with self.reader(provider) as retry:
                     access = self.refresh(provider)
                     self.result(retry, access)
 
-    def test_claude_rechecks_ttl_after_profile_recovery(self):
-        login(self.home, "claude", int(time.time()) + 480, "work")
+    def test_claude_resumes_profile_validation(self):
+        login(self.home, "claude", int(time.time()) - 1, "work")
         with self.reader("claude") as first:
             conn = self.https(*TOKEN_ENDPOINT["claude"])
             self.reply(conn, '{"access_token":"fixture-short","expires_in":480,'
@@ -363,9 +325,7 @@ int clock_gettime(clockid_t id, struct timespec *ts) {{
             self.result(first, None)
         with self.reader("claude") as retry:
             self.profile("fixture-short")
-            self.assertIn(self.listener, select.select([self.listener, retry.stdout], [], [], 10)[0])
-            access = self.refresh("claude", expected="fixture-rotated")
-            self.result(retry, access)
+            self.result(retry, "fixture-short")
 
 
 if __name__ == "__main__":

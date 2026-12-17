@@ -369,8 +369,5 @@ if args.release:
     subprocess.run(["python3", "-B", "bin/nanocode-sim/embedded/renewal.py",
                     str(target / "release" / "nanocode"),
                     str(target / "release" / "examples" / "renewal-scenario")], check=True)
-    for suite in ("rpc_sessions", "rpc_injected_auth"):
-        subprocess.run(["python3", "-B", f"bin/nanocode/tests/{suite}.py",
-                        str(target / "release" / "nanocode")], check=True)
 print("Fork checks passed")
 PY
