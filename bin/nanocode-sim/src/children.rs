@@ -19,7 +19,8 @@ use crate::{
     executor::Clock,
     rng::Rng,
     server::{
-        CHILD_MARK, CHILDREN_MAX, WAIT_AGENT_TIMEOUT_MS, child_task, number_after, word_after,
+        CHILD_MARK, CHILDREN_MAX, MESSAGE_PEERS, WAIT_AGENT_TIMEOUT_MS, child_task, number_after,
+        word_after,
     },
     world::World,
 };
@@ -40,7 +41,6 @@ const QUEUED_SPAWNS_PPM: u64 = 500_000;
 const VOLATILE_PPM: u64 = 250_000;
 const SPAWN_PPM: u64 = 500_000;
 const MESSAGE_PPM: u64 = 500_000;
-const MESSAGE_PEERS: usize = 2;
 const OUTPUT_BUDGET: usize = 16_384;
 const CODEX_CHILD_MODEL: &str = "gpt-6-luna";
 const RESUME_MESSAGE: &str =
@@ -815,7 +815,7 @@ impl SimChildren {
             if self.faults.cancel_unsent_once {
                 self.held(&session, &label).await;
             }
-            self.world.count(|counts| counts.child_model_calls += 1);
+            self.world.child_call(&label);
             self.world.trace(&format!(
                 "child model {label} {request} step {:?}",
                 step.as_ref().map(|(index, ..)| *index)
@@ -976,16 +976,24 @@ impl SimChildren {
                         continue;
                     };
                     let input = json!({"agent_ids": [id], "timeout_ms": WAIT_AGENT_TIMEOUT_MS});
+                    let wait_id = call(&format!("wait{number}"));
                     let waited = self
                         .tool(
                             session,
                             request,
                             revision,
-                            call(&format!("wait{number}")),
+                            wait_id.clone(),
                             "wait_agent",
                             input,
                         )
                         .await;
+                    if let Ok(output) = &waited {
+                        if output["agents"].is_array() {
+                            self.world.waited(&wait_id, 1);
+                        } else {
+                            self.world.wrong(format!("{wait_id} returned {output}"));
+                        }
+                    }
                     self.world.trace(&format!(
                         "child {label} wait_agent -> {}",
                         short(&format!("{waited:?}"))
@@ -1057,6 +1065,12 @@ impl SimChildren {
                         input,
                     )
                     .await;
+                if submitted
+                    .as_ref()
+                    .is_ok_and(|output| output["accepted"] == true)
+                {
+                    self.world.count(|counts| counts.submitted += 1);
+                }
                 self.world.trace(&format!(
                     "child {label} submit_result -> {}",
                     short(&format!("{submitted:?}"))
