@@ -1007,7 +1007,9 @@ impl Inner {
         events: &AgentEventPublisher,
         model_call_index: u64,
     ) -> Ran {
-        let created = (!self.facts_only()).then(Self::now);
+        let created = (!self.facts_only()
+            || crate::sim::mutated(crate::sim::Mutation::FactsResultFormatted))
+        .then(Self::now);
         let nano = &self.config.nano;
         if !nano.handles(name) {
             return Ran {
