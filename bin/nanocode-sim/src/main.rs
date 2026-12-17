@@ -2622,6 +2622,8 @@ fn main() -> ExitCode {
                 | Scenario::GcUnwind
                 | Scenario::InterpDrop
                 | Scenario::Memory
+                | Scenario::PromptPin
+                | Scenario::ForkTransient
         ) {
         // Mutations flip process-wide switches, the executor, alloc and memory scenarios measure
         // the process itself, and runtime drives the whole runtime, whose ID counters are

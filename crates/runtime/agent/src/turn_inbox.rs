@@ -46,6 +46,7 @@ pub mod sim {
         RejectedTurnRetries,
         UnloggedCancelIgnored,
         ResumeReplaysActive,
+        AnswerKeepsUnread,
     }
 
     static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);
@@ -1929,6 +1930,10 @@ impl<L: TurnLog + ?Sized> TurnInbox<L> {
                     && activity.resuming.is_empty()
                     && activity.pending_messages.is_empty()
                     && !matches!(activity.restoration, Restoration::Restoring)
+                    && (delegates
+                        .control()
+                        .observed(root, &activity.pending_completions)
+                        || sim::mutated(sim::Mutation::AnswerKeepsUnread))
             };
             loop {
                 if self.shared.state.read(|state| state.cancelled(id)) {
