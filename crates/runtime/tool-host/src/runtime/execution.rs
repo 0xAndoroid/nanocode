@@ -1807,7 +1807,10 @@ mod pyrepl_tests {
             nanocode_home: home.to_path_buf(),
             environment,
             pass_env: Vec::new(),
-            pyrepl_bin: Some(pyrepl_bin),
+            pyrepl_bin: Some(nanocode_home::PythonWorker {
+                executable: pyrepl_bin,
+                lease: nanocode_home::PythonLease::Session,
+            }),
             pre_tool_hook: policy,
         })
     }
@@ -1856,6 +1859,49 @@ mod pyrepl_tests {
         });
 
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn only_the_owner_can_create_or_retire_an_inherited_python_lease() {
+        let home = temp_dir("inherited");
+        let lease = home.join("owner.lease");
+        let mut scope = test_pyrepl_scope(&home, Some(Arc::new(|_, _| Ok(()))));
+        let config = Arc::get_mut(&mut scope).unwrap();
+        config.pyrepl_bin.as_mut().unwrap().lease =
+            nanocode_home::PythonLease::Inherited(lease.clone());
+
+        run_async(scope.run(async {
+            let tools = Tools::builder().without_defaults().build().unwrap();
+            let runtime = ToolRuntime::new_with_tools(&home, Vec::new(), &tools);
+            let session = "borrower";
+            let session_lease = home.join("pyrepl").join(format!("{session}.lease"));
+            let cell = async |code: &str| {
+                let context = OwnedToolContext::new("test", session, "call", Arc::default(), 4096);
+                runtime.execute_code_owned(code, context).await.unwrap()
+            };
+            let assert_missing = async || {
+                let refused = cell("print(1)").await;
+                assert!(!refused.success);
+                assert!(text_of(&refused.output).contains("inherited Python lease"));
+                assert!(!lease.exists());
+            };
+
+            assert_missing().await;
+            std::fs::File::create_new(&lease).unwrap();
+            let first = cell("x = 41").await;
+            assert!(first.success, "{}", text_of(&first.output));
+            assert!(!session_lease.exists());
+            code_mode::pyrepl::retire_lease(session).unwrap();
+            assert!(lease.is_file());
+            let next = cell("print(x + 1)").await;
+            assert!(next.success, "{}", text_of(&next.output));
+            assert_eq!(text_of(&next.output).trim(), "42");
+            assert!(!session_lease.exists());
+
+            std::fs::remove_file(&lease).unwrap();
+            assert_missing().await;
+        }));
+        std::fs::remove_dir_all(home).unwrap();
     }
 
     #[test]
