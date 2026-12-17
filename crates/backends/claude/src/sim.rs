@@ -104,6 +104,8 @@ pub enum Mutation {
     CompactionRewritesCachedMedia,
     ToolSchemaKeysUncanonicalized,
     BlobImageSizeUsesUrlLen,
+    MediaAsText,
+    CompactUnreadToolImage,
     SubscriptionDropsDefaultOneHourCache,
     PythonOnlyOffersDirect,
     ContinuationHeadRequired,
