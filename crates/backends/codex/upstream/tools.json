@@ -49,7 +49,7 @@
   "local_artifacts": [
     {
       "path": "src/builtin_tools/standard.rs",
-      "sha256": "ee1176c8476f8a139f4d03442df294b2b361c0270e277aa2d9c7a8798a609977"
+      "sha256": "9622d4d282253476e2079203210d654cf9a25f35e3bff749d5bfa5fd74e534a4"
     },
     {
       "path": "src/builtin_tools/apply_patch/apply_patch.lark",
@@ -57,23 +57,35 @@
     },
     {
       "path": "client/src/openai/config.rs",
-      "sha256": "1d8696db9cb9d671c4ef2eba7820d1847143887c37effb4b7d20373eb56146b8"
+      "sha256": "503c577b0872803425795d6688303ceda76fd27b3932368847268422cfd5f224"
     },
     {
       "path": "src/model/input.rs",
-      "sha256": "af36086ebc07df51fc377f8499ae91afd55a4055956f9a7b7fac1d18024dc0d4"
+      "sha256": "67f2c540b2b42e47b817ac09e8393766478479a632ef996a9b97f7ae266ffc30"
     },
     {
       "path": "src/model/run/mod.rs",
-      "sha256": "0c941246efbe12a4379a24909f81841f2f1665012e1e2e4f8bd192741c14a61b"
+      "sha256": "562bf84e1d6b780f3b407ba891dd862ae987057b558972b8ee329444bdad94d2"
     },
     {
       "path": "src/model/run/turn.rs",
-      "sha256": "8f23a68144d70e702c528ba129e1877fbbf4c663f8cd88ffe1e93c27f1bf1ad3"
+      "sha256": "5a17397c3088b690e49c3c27218356223d74fd4397cea3d940a8498ca8d01b8e"
     },
     {
       "path": "src/model/run/lifecycle.rs",
-      "sha256": "136bc787b8fc2383840a37a57a0b73f00c71aae5bbf759b10f9223f9d4e305d9"
+      "sha256": "c017640f37b96b4fa9fbad8637803658138bd1b8a0c68dbf5aee115b6cf56558"
+    },
+    {
+      "path": "src/model/run/responses.rs",
+      "sha256": "ae257e023df2cfd08532c31645572c8bbc1b4a268930107b2a92467b9ad976f1"
+    },
+    {
+      "path": "src/model/run/tool_calls.rs",
+      "sha256": "e2e006ca319609e54827fc8e71477fe1a2fcc26076aa23ded341add07da21f7a"
+    },
+    {
+      "path": "src/model/run/continuation.rs",
+      "sha256": "253e2928e66308114e7bf76168a57628a5fd78ced4269e5889ef36a435b86e42"
     }
   ],
   "scope": "Reviewed StandardTool definitions only, before host routing or Code Mode exposure. Tool source and implementation hashes certify the reviewed artifacts; they are not an automatic Rust semantic equivalence proof. Input names, descriptions, schemas, strict=false and apply_patch grammar match the selected upstream profile. Output schemas remain host metadata and are skipped on the Responses wire, as upstream does. Host handlers, availability, Code Mode, remote routing, permission policy, output budgets and result rendering are SDK behavior.",
