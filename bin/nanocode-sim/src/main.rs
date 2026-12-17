@@ -69,6 +69,7 @@ mod partitions;
 mod pgpool;
 mod pi_parity;
 mod pitools;
+mod piunlisted;
 mod plog;
 mod prompt_cache;
 mod promptpin;
@@ -171,6 +172,7 @@ use crate::{
     pgpool::{PgPoolMutation, PgPoolStats},
     pi_parity::{PiParityMutation, PiParityStats},
     pitools::{PiHarnessToolsMutation, PiHarnessToolsStats},
+    piunlisted::{PiUnlistedToolsMutation, PiUnlistedToolsStats},
     plog::{PlogMutation, PlogStats},
     prompt_cache::{PromptCacheMutation, PromptCacheStats},
     promptpin::{PromptPinMutation, PromptPinStats},
@@ -274,6 +276,7 @@ enum Scenario {
     ReopenModel,
     PiHarnessTools,
     PromptPin,
+    PiUnlistedTools,
     ColdResumeWire,
     RefusalFallback,
     Rewind,
@@ -362,6 +365,7 @@ struct Args {
     reopen_model: ReopenModelMutation,
     pi_harness_tools: PiHarnessToolsMutation,
     prompt_pin: PromptPinMutation,
+    pi_unlisted_tools: PiUnlistedToolsMutation,
     cold_resume_wire: ColdResumeWireMutation,
     refusal_fallback: RefusalFallbackMutation,
     rewind: RewindMutation,
@@ -385,7 +389,7 @@ type Caught = BTreeMap<Invariant, (u64, u64, (u64, u64))>;
 
 fn usage() -> ExitCode {
     eprintln!(
-        "usage: nanocode-sim --tidy | --mutations | (--seed S | --seeds A..B) [--scenario agents|turns|runtime|websocket|http_server|alloc|egress|mpp|sync|streams|hands|cell_calls|long_thread|retention|request_close|host_interrupt|steer_carry|antigravity_durable|inbox_stress|capture|shell_stop|shell_output|shell_memory|executor|dns|board|board_shards|controlplane|cost|compaction_cache|plog|secrets|computer_fast|wakes|mcp_events|imports|facts|backend_facts|hand_router|workspace_host|board_sync|dispatcher|board_steer|board_brief|workspace_fs|repo_cache|workspace_sql|git_remote|workspace_stack|workspace_crash|live|partitions|lease|durable|scale|gc_unwind|interp_drop|credential_pool|held_await|holds|slog|append|spawn_burst|migrated|write_set|scope|thread_scope|pg_pool|flips|admission|formats|memory|audit_parity|cross_provider_parity|pi_parity|compaction_trigger|reopen_model|pi_harness_tools|prompt_pin|wire_parity|harness_bisect] [--ops N] [--twice] [--seed-lines] [--jobs N] [--verbose]\n       turns: [--mutation {}] [--without {}]... [--live-seqs temporary|floor|gap|reuse] [--calm] [--policy gatelog|turnlog] [--row-limit BYTES] [--reopen-row-limit BYTES] [--chain-bytes BYTES] [--long TURNS] [--snapshot-ratio K] [--snapshot-rows N] [--takeover] [--retain TURNS] [--state-bytes N] [--event-bytes N] [--owners N]\n       runtime: [--store memory|sql|log] [--deferred-start] [--calm] [--wire transport|http] [--children local|remote] [--child-cancel-unsent-once] [--mutation {}|{}]\n       agents: [--mutation {}]
+        "usage: nanocode-sim --tidy | --mutations | (--seed S | --seeds A..B) [--scenario agents|turns|runtime|websocket|http_server|alloc|egress|mpp|sync|streams|hands|cell_calls|long_thread|retention|request_close|host_interrupt|steer_carry|antigravity_durable|inbox_stress|capture|shell_stop|shell_output|shell_memory|executor|dns|board|board_shards|controlplane|cost|compaction_cache|plog|secrets|computer_fast|wakes|mcp_events|imports|facts|backend_facts|hand_router|workspace_host|board_sync|dispatcher|board_steer|board_brief|workspace_fs|repo_cache|workspace_sql|git_remote|workspace_stack|workspace_crash|live|partitions|lease|durable|scale|gc_unwind|interp_drop|credential_pool|held_await|holds|slog|append|spawn_burst|migrated|write_set|scope|thread_scope|pg_pool|flips|admission|formats|memory|audit_parity|cross_provider_parity|pi_parity|compaction_trigger|reopen_model|pi_harness_tools|prompt_pin|pi_unlisted_tools|wire_parity|harness_bisect] [--ops N] [--twice] [--seed-lines] [--jobs N] [--verbose]\n       turns: [--mutation {}] [--without {}]... [--live-seqs temporary|floor|gap|reuse] [--calm] [--policy gatelog|turnlog] [--row-limit BYTES] [--reopen-row-limit BYTES] [--chain-bytes BYTES] [--long TURNS] [--snapshot-ratio K] [--snapshot-rows N] [--takeover] [--retain TURNS] [--state-bytes N] [--event-bytes N] [--owners N]\n       runtime: [--store memory|sql|log] [--deferred-start] [--calm] [--wire transport|http] [--children local|remote] [--child-cancel-unsent-once] [--mutation {}|{}]\n       agents: [--mutation {}]
        websocket: [--mutation {}]
        http_server: [--mutation {}]
        alloc: [--mutation overstate_size|forget_free|scribble]
@@ -596,6 +600,7 @@ fn parse_args(args: &[String]) -> Option<Args> {
     let mut reopen_model = ReopenModelMutation::None;
     let mut pi_harness_tools = PiHarnessToolsMutation::None;
     let mut prompt_pin = PromptPinMutation::None;
+    let mut pi_unlisted_tools = PiUnlistedToolsMutation::None;
     let mut cold_resume_wire = ColdResumeWireMutation::None;
     let mut refusal_fallback = RefusalFallbackMutation::None;
     let mut rewind = RewindMutation::None;
@@ -746,6 +751,7 @@ fn parse_args(args: &[String]) -> Option<Args> {
                     "reopen_model" => Scenario::ReopenModel,
                     "pi_harness_tools" => Scenario::PiHarnessTools,
                     "prompt_pin" => Scenario::PromptPin,
+                    "pi_unlisted_tools" => Scenario::PiUnlistedTools,
                     "cold_resume_wire" => Scenario::ColdResumeWire,
                     "refusal_fallback" => Scenario::RefusalFallback,
                     "rewind" => Scenario::Rewind,
@@ -866,6 +872,9 @@ fn parse_args(args: &[String]) -> Option<Args> {
             pi_harness_tools = PiHarnessToolsMutation::parse(name)?;
         }
         (Scenario::PromptPin, Some(name)) => prompt_pin = PromptPinMutation::parse(name)?,
+        (Scenario::PiUnlistedTools, Some(name)) => {
+            pi_unlisted_tools = PiUnlistedToolsMutation::parse(name)?;
+        }
         (Scenario::ColdResumeWire, Some(name)) => {
             cold_resume_wire = ColdResumeWireMutation::parse(name)?;
         }
@@ -983,6 +992,7 @@ fn parse_args(args: &[String]) -> Option<Args> {
         reopen_model,
         pi_harness_tools,
         prompt_pin,
+        pi_unlisted_tools,
         cold_resume_wire,
         refusal_fallback,
         rewind,
@@ -1169,6 +1179,9 @@ fn scenario_replay(seed: u64, args: &Args) -> String {
     }
     if args.scenario == Scenario::PromptPin {
         return promptpin::replay(seed, args.prompt_pin);
+    }
+    if args.scenario == Scenario::PiUnlistedTools {
+        return piunlisted::replay(seed, args.pi_unlisted_tools);
     }
     if args.scenario == Scenario::ColdResumeWire {
         return cold_resume_wire::replay(seed, args.cold_resume_wire);
@@ -1578,6 +1591,7 @@ fn mutations() -> ExitCode {
     add("reopen_model", ReopenModelMutation::names());
     add("pi_harness_tools", PiHarnessToolsMutation::names());
     add("prompt_pin", PromptPinMutation::names());
+    add("pi_unlisted_tools", PiUnlistedToolsMutation::names());
     add("wire_parity", WireParityMutation::names());
     add("harness_bisect", HarnessBisectMutation::names());
     add("formats", FormatsMutation::names());
@@ -1680,6 +1694,7 @@ struct Totals {
     reopen_model_totals: ReopenModelStats,
     pi_harness_tools_totals: PiHarnessToolsStats,
     prompt_pin_totals: PromptPinStats,
+    pi_unlisted_tools_totals: PiUnlistedToolsStats,
     cold_resume_wire_totals: ColdResumeWireStats,
     refusal_fallback_totals: RefusalFallbackStats,
     rewind_totals: RewindStats,
@@ -1767,6 +1782,8 @@ impl Totals {
         self.pi_harness_tools_totals
             .add(&other.pi_harness_tools_totals);
         self.prompt_pin_totals.add(&other.prompt_pin_totals);
+        self.pi_unlisted_tools_totals
+            .add(&other.pi_unlisted_tools_totals);
         self.cold_resume_wire_totals
             .add(&other.cold_resume_wire_totals);
         self.refusal_fallback_totals
@@ -2194,6 +2211,13 @@ fn judge_one(seed: u64, args: &Args, totals: &mut Totals, caught: &mut Caught) -
             args.options.verbose,
             &mut totals.prompt_pin_totals,
         ),
+        Scenario::PiUnlistedTools => piunlisted::judge(
+            seed,
+            args.pi_unlisted_tools,
+            args.twice,
+            args.options.verbose,
+            &mut totals.pi_unlisted_tools_totals,
+        ),
         Scenario::ColdResumeWire => cold_resume_wire::judge(
             seed,
             args.cold_resume_wire,
@@ -2544,6 +2568,8 @@ fn main() -> ExitCode {
         || (args.scenario == Scenario::PiHarnessTools
             && args.pi_harness_tools != PiHarnessToolsMutation::None)
         || (args.scenario == Scenario::PromptPin && args.prompt_pin != PromptPinMutation::None)
+        || (args.scenario == Scenario::PiUnlistedTools
+            && args.pi_unlisted_tools != PiUnlistedToolsMutation::None)
         || (args.scenario == Scenario::ColdResumeWire
             && args.cold_resume_wire != ColdResumeWireMutation::None)
         || (args.scenario == Scenario::RefusalFallback
@@ -2667,6 +2693,7 @@ fn main() -> ExitCode {
         reopen_model_totals,
         pi_harness_tools_totals,
         prompt_pin_totals,
+        pi_unlisted_tools_totals,
         cold_resume_wire_totals,
         refusal_fallback_totals,
         rewind_totals,
@@ -3209,6 +3236,16 @@ fn main() -> ExitCode {
             args.twice,
             args.prompt_pin,
             &prompt_pin_totals,
+        );
+    }
+    if args.scenario == Scenario::PiUnlistedTools {
+        return piunlisted::report(
+            &args.seeds,
+            passed,
+            failed,
+            args.twice,
+            args.pi_unlisted_tools,
+            &pi_unlisted_tools_totals,
         );
     }
     if args.scenario == Scenario::ColdResumeWire {
