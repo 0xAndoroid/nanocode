@@ -32,7 +32,7 @@ use nanocode_tool_host::{
     embedded::HostFuture,
     image::ImageHistory,
 };
-use nanocode_types_core::{Prompt, UserInput};
+use nanocode_types_core::{Prompt, PromptMessage, UserInput};
 use serde_json::{Map, Value, json};
 
 use crate::{
@@ -2847,12 +2847,22 @@ fn first_media_call() -> ScriptedReply {
     }
 }
 
-fn too_large() -> ScriptedReply {
-    let error = json!({"type":"request_too_large", "message":"request_too_large"});
+fn api_error(status: u16, kind: &str, message: &str) -> ScriptedReply {
+    let error = json!({"type":kind, "message":message});
     ScriptedReply::Sse {
-        status: 413,
+        status,
         body: json!({"type":"error", "error":error}).to_string(),
     }
+}
+
+fn too_large() -> ScriptedReply {
+    api_error(413, "request_too_large", "request_too_large")
+}
+
+const PROMPT_TOO_LONG: &str = "prompt is too long: 210000 tokens > 200000 maximum";
+
+fn prompt_too_long() -> ScriptedReply {
+    api_error(400, "invalid_request_error", PROMPT_TOO_LONG)
 }
 
 fn media_text(index: usize) -> ScriptedReply {
@@ -2862,22 +2872,31 @@ fn media_text(index: usize) -> ScriptedReply {
     }
 }
 
+fn media_builder(
+    seed: u64,
+    transport: &Arc<MockTransport>,
+    blocks: Vec<Value>,
+    window: u64,
+) -> Result<nanocode::claude::ClaudeBuilder, String> {
+    let mut rng = Rng::derive(seed, "media_agent");
+    let def = shuffled_tool_def("inspect", "inspect media", &mut rng);
+    Ok(Claude::builder(
+        sim_client(Arc::clone(transport), "http://claude.sim")?,
+        MODEL_SONNET,
+    )
+    .auto_compact_window_tokens(window)
+    .tool_blocks(def, move |_| std::future::ready(Ok(blocks.clone()))))
+}
+
 fn media_agent(
     seed: u64,
     transport: &Arc<MockTransport>,
     blocks: Vec<Value>,
     window: u64,
 ) -> Result<Agent, String> {
-    let mut rng = Rng::derive(seed, "media_agent");
-    let def = shuffled_tool_def("inspect", "inspect media", &mut rng);
-    let (agent, _events) = Claude::builder(
-        sim_client(Arc::clone(transport), "http://claude.sim")?,
-        MODEL_SONNET,
-    )
-    .auto_compact_window_tokens(window)
-    .tool_blocks(def, move |_| std::future::ready(Ok(blocks.clone())))
-    .build()
-    .map_err(|err| err.to_string())?;
+    let (agent, _events) = media_builder(seed, transport, blocks, window)?
+        .build()
+        .map_err(|err| err.to_string())?;
     Ok(agent)
 }
 
@@ -2966,12 +2985,378 @@ fn check_media_loop(seed: u64, png: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn check_repeated_oversize(seed: u64, png: &str) -> Result<(), String> {
+fn check_prompt_overflow(seed: u64) -> Result<(), String> {
+    let second = "prompt is too long: 200001 tokens > 200000 maximum";
+    let quoted = "invalid tool input: prompt is too long: 210000 tokens > 200000 maximum";
+    let summary = || ScriptedReply::Sse {
+        status: 200,
+        body: sse_text("summary", MODEL_SONNET, "saved context", 120, 16),
+    };
+    for (replies, expected) in [
+        (vec![prompt_too_long(), summary(), media_text(2)], Ok("ok")),
+        (
+            vec![
+                prompt_too_long(),
+                api_error(400, "invalid_request_error", second),
+            ],
+            Err(second),
+        ),
+        (
+            vec![
+                prompt_too_long(),
+                summary(),
+                api_error(400, "invalid_request_error", second),
+            ],
+            Err(second),
+        ),
+        (
+            vec![api_error(400, "invalid_request_error", quoted)],
+            Err(quoted),
+        ),
+        (
+            vec![api_error(400, "permission_error", PROMPT_TOO_LONG)],
+            Err(PROMPT_TOO_LONG),
+        ),
+        (
+            vec![api_error(422, "invalid_request_error", PROMPT_TOO_LONG)],
+            Err(PROMPT_TOO_LONG),
+        ),
+    ] {
+        let clock = Clock::new();
+        let count = replies.len();
+        let transport = MockTransport::scripted(&clock, replies);
+        let outcome = run_sync(seed, "prompt_overflow", &clock, async {
+            let agent = media_agent(seed, &transport, Vec::new(), 200_000)?;
+            Ok(run_prompt(&agent, PromptRequest::new("continue")).await)
+        })?;
+        let wires = transport.captured();
+        let matched = match expected {
+            Ok(text) => outcome.as_deref() == Ok(text),
+            Err(text) => outcome.as_ref().is_err_and(|err| err.contains(text)),
+        };
+        if !matched
+            || wires.len() != count
+            || wires
+                .get(2)
+                .is_some_and(|w| !w.body.contains("saved context"))
+        {
+            return Err(format!(
+                "prompt overflow: expected {expected:?} in {count} requests, got {outcome:?} in {}",
+                wires.len()
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn check_size_limited_recovery(seed: u64, durable: bool) -> Result<(), String> {
+    let clock = Clock::new();
+    let chunk = 20_000;
+    let padding = "x".repeat(chunk);
+    let limit = std::sync::OnceLock::new();
+    let transport = MockTransport::dynamic(&clock, move |index, request| {
+        let bytes = request.body.len();
+        if bytes > *limit.get_or_init(|| bytes + 5 * chunk / 2) {
+            return prompt_too_long();
+        }
+        if index == 1 {
+            return first_media_call();
+        }
+        media_text(index)
+    });
+    let before = run_sync(seed, "size_limited_recovery", &clock, async {
+        let blocks = vec![json!({"type":"text", "text":"inspection result"})];
+        let mut builder = media_builder(seed, &transport, blocks, 200_000)?;
+        if durable {
+            let session = format!("durable-size-{seed}");
+            let sql = SimSql::open(seed, &clock);
+            let state = DurableSession::open(sql.store(), session.clone())
+                .await
+                .map_err(|err| err.to_string())?;
+            builder = builder
+                .session_id(session)
+                .durability(state)
+                .await
+                .map_err(|err| err.to_string())?;
+        }
+        let (agent, _events) = builder.build().map_err(|err| err.to_string())?;
+        for label in ["first exchange", "tool exchange", "recent exchange"] {
+            run_prompt(&agent, PromptRequest::new(format!("{label} {padding}"))).await?;
+        }
+        let before = transport.captured().len();
+        let prompt = PromptRequest::new(format!("current request {padding}{padding}"));
+        run_prompt(&agent, prompt)
+            .await
+            .map_err(|err| format!("size-limited recovery (durable={durable}): {err}"))?;
+        Ok(before)
+    })?;
+    let wires = transport.captured();
+    let attempts = &wires[before..];
+    let [rejected, full, trimmed, fits, retry] = attempts else {
+        return Err(format!(
+            "size-limited recovery: {} requests",
+            attempts.len()
+        ));
+    };
+    for (wire, first, tool) in [
+        (rejected, true, true),
+        (full, true, true),
+        (trimmed, false, true),
+        (fits, false, false),
+    ] {
+        let wire = parse_wire(&wire.body, "size-limited recovery")?;
+        for (text, present) in [
+            ("first exchange", first),
+            ("tool exchange", tool),
+            ("read_media", tool),
+            ("inspection result", tool),
+            ("recent exchange", true),
+            ("current request", true),
+        ] {
+            if messages_contain_text(&wire, text) != present {
+                return Err(format!(
+                    "size-limited recovery: expected {text} present={present}"
+                ));
+            }
+        }
+    }
+    if retry.body.contains(&padding) {
+        return Err("size-limited recovery retried with uncompressed history".into());
+    }
+    Ok(())
+}
+
+async fn recovery_agent(
+    sql: &SimSql,
+    transport: Arc<MockTransport>,
+    session: &str,
+) -> Result<Agent, String> {
+    let state = DurableSession::open(sql.store(), session)
+        .await
+        .map_err(|err| format!("recovery open: {err}"))?;
+    let (agent, _events) =
+        Claude::builder(sim_client(transport, "http://claude.sim")?, MODEL_SONNET)
+            .session_id(session)
+            .durability(state)
+            .await
+            .map_err(|err| format!("recovery durability: {err}"))?
+            .build()
+            .map_err(|err| err.to_string())?;
+    Ok(agent)
+}
+
+fn check_replayed_overflow(
+    seed: u64,
+    reject: fn() -> ScriptedReply,
+    trim: bool,
+) -> Result<(), String> {
+    let clock = Clock::new();
+    let sql = SimSql::open(seed, &clock);
+    let session = format!("replay-overflow-{seed}");
+    let prompt = || PromptRequest::new("continue work").request_id("overflow");
+    let first = if trim {
+        vec![media_text(0), reject(), reject(), ScriptedReply::Hang]
+    } else {
+        vec![reject(), ScriptedReply::Hang]
+    };
+    let interrupted = MockTransport::scripted(&clock, first);
+    let (end, result) = run_epoch(
+        seed,
+        "crash_in_summary",
+        &clock,
+        Duration::from_secs(60),
+        async {
+            let agent = recovery_agent(&sql, Arc::clone(&interrupted), &session).await?;
+            if trim {
+                run_prompt(&agent, PromptRequest::new("earlier exchange")).await?;
+            }
+            run_prompt(&agent, prompt()).await
+        },
+    );
+    if end != Ended::Crashed || result.is_some() {
+        return Err(format!("expected crash in summary: {end:?} {result:?}"));
+    }
+    let summary = ScriptedReply::Sse {
+        status: 200,
+        body: sse_text("summary", MODEL_SONNET, "saved context", 120, 16),
+    };
+    let resumed = MockTransport::scripted(&clock, vec![summary, media_text(1)]);
+    run_sync(seed, "resume_in_summary", &clock, async {
+        let agent = recovery_agent(&sql, Arc::clone(&resumed), &session).await?;
+        run_prompt(&agent, prompt()).await
+    })
+    .map_err(|err| format!("resume in summary (trim={trim}): {err}"))?;
+    let wires = resumed.captured();
+    let [summary, retry] = wires.as_slice() else {
+        return Err(format!("resume in summary: {} requests", wires.len()));
+    };
+    if !summary.body.contains("CRITICAL: Respond with TEXT ONLY")
+        || !summary.body.contains("continue work")
+        || summary.body.contains("earlier exchange")
+        || !retry.body.contains("saved context")
+    {
+        return Err("resumed the wrong request after an overflow".into());
+    }
+    Ok(())
+}
+
+struct PromptContext;
+
+impl nanocode::claude::ClaudeToolHooks for PromptContext {
+    fn handles_lifecycle(&self, event: &nanocode::claude::ClaudeLifecycleEvent) -> bool {
+        matches!(
+            event,
+            nanocode::claude::ClaudeLifecycleEvent::UserPromptSubmit { .. }
+        )
+    }
+
+    fn lifecycle<'a>(
+        &'a self,
+        _invocation: &'a nanocode::claude::ClaudeLifecycleInvocation,
+    ) -> nanocode::claude::ClaudeHookFuture<
+        'a,
+        Result<nanocode::claude::ClaudeLifecycleOutcome, String>,
+    > {
+        Box::pin(async {
+            Ok(nanocode::claude::ClaudeLifecycleOutcome {
+                additional_context: vec!["keep this hook context".into()],
+                ..Default::default()
+            })
+        })
+    }
+
+    fn before<'a>(
+        &'a self,
+        _name: &'a str,
+        _input: &'a Value,
+        _invocation: &'a nanocode::claude::ClaudeToolInvocation,
+    ) -> nanocode::claude::ClaudeHookFuture<'a, Result<nanocode::claude::ClaudeToolDecision, String>>
+    {
+        Box::pin(async { Ok(nanocode::claude::ClaudeToolDecision::Allow) })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ExtraInput {
+    None,
+    Hook,
+    Steer { transcript: bool },
+}
+
+async fn inspect_twice(
+    seed: u64,
+    transport: Arc<MockTransport>,
+    result: String,
+    extra: ExtraInput,
+) -> Result<(), String> {
+    let mut rng = Rng::derive(seed, "media_agent");
+    let def = shuffled_tool_def("inspect", "inspect media", &mut rng);
+    let entered = Arc::new(nanocode_sync::Signal::new());
+    let release = Arc::new(nanocode_sync::Signal::new());
+    let mut builder = Claude::builder(sim_client(transport, "http://claude.sim")?, MODEL_SONNET)
+        .auto_compact_window_tokens(200_000)
+        .tool_with_context(def, {
+            let entered = Arc::clone(&entered);
+            let release = Arc::clone(&release);
+            move |_, invocation| {
+                let entered = Arc::clone(&entered);
+                let release = Arc::clone(&release);
+                let result = result.clone();
+                async move {
+                    if matches!(extra, ExtraInput::Steer { .. })
+                        && invocation.call_id == "recent_read"
+                    {
+                        entered.fire();
+                        release.wait().await;
+                    }
+                    Ok(ClaudeToolReply::success(ToolResultContent::Text(result)))
+                }
+            }
+        });
+    if extra == ExtraInput::Hook {
+        builder = builder.tool_hooks(Arc::new(PromptContext));
+    }
+    let (agent, _events) = builder.build().map_err(|err| err.to_string())?;
+    let turn = agent
+        .prompt(PromptRequest::new("inspect twice"))
+        .await
+        .map_err(|err| err.to_string())?;
+    if let ExtraInput::Steer { transcript } = extra {
+        let mut steer = Prompt::new("keep this steer");
+        if transcript {
+            steer = steer.with_transcript([
+                PromptMessage::user("prior question"),
+                PromptMessage::assistant("prior answer"),
+            ]);
+        }
+        entered.wait().await;
+        turn.steer(steer).await.map_err(|err| err.to_string())?;
+        release.fire();
+    }
+    turn.result().await.map_err(|err| err.to_string())?;
+    Ok(())
+}
+
+fn check_tool_round_overflow(seed: u64, extra: ExtraInput) -> Result<(), String> {
+    let clock = Clock::new();
+    let result = "x".repeat(20_000);
+    let chunk = result.len();
+    let limit = std::sync::OnceLock::new();
+    let transport = MockTransport::dynamic(&clock, move |index, request| {
+        let bytes = request.body.len();
+        if bytes > *limit.get_or_init(|| bytes + chunk + chunk / 2) {
+            return prompt_too_long();
+        }
+        let Some(id) = ["old_read", "recent_read"].get(index) else {
+            return media_text(index);
+        };
+        ScriptedReply::Sse {
+            status: 200,
+            body: sse_tool_use(id, MODEL_SONNET, None, id, "inspect", &json!({})),
+        }
+    });
+    run_sync(
+        seed,
+        "tool_round_overflow",
+        &clock,
+        inspect_twice(seed, Arc::clone(&transport), result, extra),
+    )?;
+    let wires = transport.captured();
+    let [_, _, rejected, full, reduced, _] = wires.as_slice() else {
+        return Err(format!(
+            "tool round overflow {extra:?}: {} requests",
+            wires.len()
+        ));
+    };
+    for wire in [rejected, full, reduced] {
+        if !wire.body.contains("inspect twice")
+            || (extra == ExtraInput::Hook && !wire.body.contains("keep this hook context"))
+            || (matches!(extra, ExtraInput::Steer { .. }) && !wire.body.contains("keep this steer"))
+            || (matches!(extra, ExtraInput::Steer { transcript: true })
+                && !wire.body.contains("prior answer"))
+            || wire.body.matches("recent_read").count() != 2
+        {
+            return Err(format!(
+                "tool round overflow {extra:?} lost active prompt or latest round"
+            ));
+        }
+    }
+    if reduced.body.contains("old_read") {
+        return Err("tool round overflow kept an earlier tool round".into());
+    }
+    Ok(())
+}
+
+fn check_repeated_oversize(
+    seed: u64,
+    png: &str,
+    reject: fn() -> ScriptedReply,
+) -> Result<(), String> {
     let clock = Clock::new();
     let needle = png.to_owned();
     let transport = MockTransport::dynamic(&clock, move |index, request| match index {
         0 => first_media_call(),
-        _ if request.body.contains(&needle) => too_large(),
+        _ if request.body.contains(&needle) => reject(),
         _ => media_text(index),
     });
     let outcomes = run_sync(seed, "media_oversize", &clock, async {
@@ -3150,7 +3535,18 @@ pub(crate) fn check_tool_media(seed: u64, digest: &mut u64) -> Result<(), String
     let small = TINY_PNG_DATA_URL.split_once(',').ok_or("missing PNG")?.1;
     let failures = [
         check_media_loop(seed, small),
-        check_repeated_oversize(seed, small),
+        check_prompt_overflow(seed),
+        check_size_limited_recovery(seed, false),
+        check_size_limited_recovery(seed, true),
+        check_tool_round_overflow(seed, ExtraInput::None),
+        check_tool_round_overflow(seed, ExtraInput::Hook),
+        check_tool_round_overflow(seed, ExtraInput::Steer { transcript: false }),
+        check_tool_round_overflow(seed, ExtraInput::Steer { transcript: true }),
+        check_replayed_overflow(seed, prompt_too_long, false),
+        check_replayed_overflow(seed, too_large, false),
+        check_replayed_overflow(seed, prompt_too_long, true),
+        check_repeated_oversize(seed, small, too_large),
+        check_repeated_oversize(seed, small, prompt_too_long),
         check_prompt_image(seed),
         check_media_history(&png, &pdf),
         check_media_recovery(seed, &png, &pdf, digest),

@@ -574,9 +574,18 @@ pub(super) fn summarize_locked<'a>(
                 let mut response = None;
                 let mut stripped_thinking = false;
                 let mut stripped_binding = false;
+                let mut dropped_rounds = 0_u64;
                 for (force_text, step) in [(false, step), (true, forced.as_str())] {
                     let outcome = loop {
-                        let effect = cursor.effect(state, step);
+                        let effect = cursor.effect(state, step).map(|effect| {
+                            if dropped_rounds == 0
+                                || crate::sim::mutated(crate::sim::Mutation::ReuseRecoveryScope)
+                            {
+                                effect
+                            } else {
+                                effect.scoped(&format!("drop-{dropped_rounds}"))
+                            }
+                        });
                         let outcome = state
                             .response(
                                 &messages,
@@ -632,6 +641,23 @@ pub(super) fn summarize_locked<'a>(
                                     && strip_thinking_binding(&mut template.thinking) =>
                             {
                                 stripped_binding = true;
+                            }
+                            Err(failure)
+                                if matches!(mode, CompactionMode::ContextRecovery)
+                                    && failure.recovery.is_none()
+                                    && request_too_large(&failure.error)
+                                    && !crate::sim::mutated(
+                                        crate::sim::Mutation::SkipRecoveryTrim,
+                                    )
+                                    && history::trim_recovery_summary(&mut messages, cursor) =>
+                            {
+                                dropped_rounds += 1;
+                                nanocode_trace::warn!(
+                                    target: "nanocode_claude",
+                                    session_id = %state.session_id,
+                                    dropped_rounds,
+                                    "Recovery summary too large; omitting the oldest exchange"
+                                );
                             }
                             outcome => break outcome.map_err(|failure| failure.error)?,
                         }

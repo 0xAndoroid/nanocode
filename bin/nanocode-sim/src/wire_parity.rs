@@ -92,6 +92,12 @@ pub enum WireParityMutation {
     CompactUnreadToolImage,
     StarveImageLoop,
     ReplayRejectedMedia,
+    IgnorePromptOverflow,
+    SkipRecoveryTrim,
+    SplitRecoveryAtUser,
+    ForgetHttpRefusal,
+    ReuseRecoveryScope,
+    DecodeColdCheckpoint,
     DropSingleTurnCompactionTail,
     PrependRecoveryNotice,
     StripSystemBeforeToolsMarker,
@@ -154,6 +160,12 @@ impl WireParityMutation {
         Self::CompactUnreadToolImage,
         Self::StarveImageLoop,
         Self::ReplayRejectedMedia,
+        Self::IgnorePromptOverflow,
+        Self::SkipRecoveryTrim,
+        Self::SplitRecoveryAtUser,
+        Self::ForgetHttpRefusal,
+        Self::ReuseRecoveryScope,
+        Self::DecodeColdCheckpoint,
         Self::DropSingleTurnCompactionTail,
         Self::PrependRecoveryNotice,
         Self::StripSystemBeforeToolsMarker,
@@ -217,6 +229,12 @@ impl WireParityMutation {
             "claude_compact_unread_tool_image" => Some(Self::CompactUnreadToolImage),
             "claude_starve_image_loop" => Some(Self::StarveImageLoop),
             "claude_replay_rejected_media" => Some(Self::ReplayRejectedMedia),
+            "claude_ignore_prompt_overflow" => Some(Self::IgnorePromptOverflow),
+            "claude_skip_recovery_trim" => Some(Self::SkipRecoveryTrim),
+            "claude_split_recovery_at_user" => Some(Self::SplitRecoveryAtUser),
+            "claude_forget_http_refusal" => Some(Self::ForgetHttpRefusal),
+            "claude_reuse_recovery_scope" => Some(Self::ReuseRecoveryScope),
+            "claude_decode_cold_checkpoint" => Some(Self::DecodeColdCheckpoint),
             "drop_single_turn_compaction_tail" => Some(Self::DropSingleTurnCompactionTail),
             "prepend_recovery_notice" => Some(Self::PrependRecoveryNotice),
             "strip_system_before_tools_marker" => Some(Self::StripSystemBeforeToolsMarker),
@@ -284,6 +302,12 @@ impl WireParityMutation {
             Self::CompactUnreadToolImage => "claude_compact_unread_tool_image",
             Self::StarveImageLoop => "claude_starve_image_loop",
             Self::ReplayRejectedMedia => "claude_replay_rejected_media",
+            Self::IgnorePromptOverflow => "claude_ignore_prompt_overflow",
+            Self::SkipRecoveryTrim => "claude_skip_recovery_trim",
+            Self::SplitRecoveryAtUser => "claude_split_recovery_at_user",
+            Self::ForgetHttpRefusal => "claude_forget_http_refusal",
+            Self::ReuseRecoveryScope => "claude_reuse_recovery_scope",
+            Self::DecodeColdCheckpoint => "claude_decode_cold_checkpoint",
             Self::DropSingleTurnCompactionTail => "drop_single_turn_compaction_tail",
             Self::PrependRecoveryNotice => "prepend_recovery_notice",
             Self::StripSystemBeforeToolsMarker => "strip_system_before_tools_marker",
@@ -989,6 +1013,18 @@ fn run_seed_inner(seed: u64, mutation: WireParityMutation) -> Outcome {
                 WireParityMutation::StarveImageLoop => claude_sim::Mutation::StarveImageLoop,
                 WireParityMutation::ReplayRejectedMedia => {
                     claude_sim::Mutation::ReplayRejectedMedia
+                }
+                WireParityMutation::IgnorePromptOverflow => {
+                    claude_sim::Mutation::IgnorePromptOverflow
+                }
+                WireParityMutation::SkipRecoveryTrim => claude_sim::Mutation::SkipRecoveryTrim,
+                WireParityMutation::SplitRecoveryAtUser => {
+                    claude_sim::Mutation::SplitRecoveryAtUser
+                }
+                WireParityMutation::ForgetHttpRefusal => claude_sim::Mutation::ForgetHttpRefusal,
+                WireParityMutation::ReuseRecoveryScope => claude_sim::Mutation::ReuseRecoveryScope,
+                WireParityMutation::DecodeColdCheckpoint => {
+                    claude_sim::Mutation::DecodeColdCheckpoint
                 }
                 WireParityMutation::CompactUnreadToolImage => {
                     claude_sim::Mutation::CompactUnreadToolImage

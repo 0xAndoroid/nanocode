@@ -3733,6 +3733,78 @@ fn is_mid_turn_synthetic_user(message: &HistoryMessage) -> bool {
         })
 }
 
+fn oldest_recovery_round(
+    history: &[HistoryMessage],
+    cursor: &super::Cursor,
+) -> Option<std::ops::Range<usize>> {
+    let mut replies = history
+        .iter()
+        .enumerate()
+        .filter(|(_, message)| message.role() == Role::Assistant)
+        .peekable();
+    let model_round =
+        |message: &HistoryMessage| cursor.steers == 0 || !tool_use_ids(message).is_empty();
+    let last_prior = replies
+        .clone()
+        .filter(|(_, message)| model_round(message))
+        .nth_back(cursor.index as usize)
+        .map(|(at, _)| at);
+    while let Some((first, call)) = replies.next() {
+        let calls = tool_use_ids(call);
+        if calls.is_empty() {
+            if last_prior.is_some() {
+                return Some(0..first + 1);
+            }
+            continue;
+        }
+        if last_prior == Some(first) {
+            return None;
+        }
+        let &(next, _) = replies.peek()?;
+        let results = &history[first + 1..next];
+        let answered = calls.iter().all(|id| {
+            results.iter().any(|message| {
+                message.any_block(|block| {
+                    matches!(
+                        block,
+                        ContentBlock::ToolResult { tool_use_id, .. } if tool_use_id == id
+                    )
+                })
+            })
+        });
+        if !answered {
+            return None;
+        }
+        if last_prior.is_none() {
+            if !replies.any(|(_, message)| model_round(message)) {
+                return None;
+            }
+            if crate::sim::mutated(crate::sim::Mutation::SplitRecoveryAtUser)
+                && let Some((next_user, _)) = history
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, m)| m.user_turn_start())
+                    .nth(1)
+            {
+                return Some(0..next_user);
+            }
+            return Some(first..next);
+        }
+    }
+    None
+}
+
+pub(super) fn trim_recovery_summary(messages: &mut History, cursor: &super::Cursor) -> bool {
+    let Some((_instructions, history)) = messages.split_last() else {
+        return false;
+    };
+    let Some(round) = oldest_recovery_round(history, cursor) else {
+        return false;
+    };
+    messages.vec_mut().drain(round);
+    true
+}
+
 pub(super) fn strip_closed_thinking(messages: &mut History) {
     let old_heuristic = |message: &HistoryMessage| {
         message.role() == Role::User

@@ -147,6 +147,12 @@ pub enum Mutation {
     TransientForkChangesCacheKey,
     SettingsChangeKeepsPin,
     CodeOnlyAnnouncesDirect,
+    IgnorePromptOverflow,
+    SkipRecoveryTrim,
+    SplitRecoveryAtUser,
+    ForgetHttpRefusal,
+    ReuseRecoveryScope,
+    DecodeColdCheckpoint,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);

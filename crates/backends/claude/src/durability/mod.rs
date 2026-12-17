@@ -90,12 +90,6 @@ impl DurableBackendRegistration for Claude {
 
 impl DurableAgentExt for ClaudeBuilder {
     async fn durability(self, state: DurableSession) -> AgentResult<Self> {
-        #[cfg(nanocode_gates_only)]
-        {
-            return self.folded(state).await;
-        }
-        #[cfg(not(nanocode_gates_only))]
-        {
         if state.facts_only() {
             return self.folded(state).await;
         }
@@ -221,8 +215,13 @@ impl DurableAgentExt for ClaudeBuilder {
                     "claude.open.hydrate",
                     preloaded = false
                 );
-                let decoded: Value = span.in_scope(|| value.decode()).map_err(agent_error)?;
                 let reader = PayloadReader::from(&owner);
+                let value = if crate::sim::mutated(crate::sim::Mutation::DecodeColdCheckpoint) {
+                    value
+                } else {
+                    reader.load_payload(value).await.map_err(agent_error)?
+                };
+                let decoded: Value = span.in_scope(|| value.decode()).map_err(agent_error)?;
                 match format::deferrable(&decoded).map_err(agent_error)? {
                     Some(messages) if defers => {
                         let head = format::hydrate_head(reader, &decoded, &mut read)
@@ -302,7 +301,6 @@ impl DurableAgentExt for ClaudeBuilder {
                 builder.deferred_execution_policy(policy, head, messages)
             }
             (checkpoint, _) => builder.paged_execution_policy(policy, checkpoint, pages),
-        }
         }
     }
 }

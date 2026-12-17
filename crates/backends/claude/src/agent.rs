@@ -5202,8 +5202,23 @@ fn unsupported(message: &str) -> NanocodeError {
     NanocodeError::InvalidRequest(message.into())
 }
 fn request_too_large(error: &NanocodeError) -> bool {
-    if !matches!(error, NanocodeError::Response(_)) {
+    #[derive(Deserialize)]
+    struct Body {
+        error: crate::ApiError,
+    }
+    let NanocodeError::Response(backend) = error else {
         return false;
+    };
+    if let Some(ClaudeError::Http {
+        status: 400, body, ..
+    }) = backend.as_any().downcast_ref::<ClaudeError>()
+        && let Ok(Body { error }) = serde_json::from_str(body)
+        && error.kind == "invalid_request_error"
+        && (error.message == "prompt is too long"
+            || error.message.starts_with("prompt is too long:"))
+        && !crate::sim::mutated(crate::sim::Mutation::IgnorePromptOverflow)
+    {
+        return true;
     }
     let text = error.to_string();
     text.contains("request_too_large") || text.contains("context_length_exceeded")

@@ -372,15 +372,8 @@ pub(super) fn request_response<'a>(
                 )
                 .into());
             }
-            Step::Replay(value) if value.get("refused").is_some() => {
-                return Err(
-                    NanocodeError::Response(nanocode_agent_core::BackendError(Box::new(
-                        crate::ClaudeError::Protocol(
-                            value["refused"].as_str().unwrap_or_default().to_owned(),
-                        ),
-                    )))
-                    .into(),
-                );
+            Step::Replay(mut value) if value.get("refused").is_some() => {
+                return Err(durable::replay_refusal(value["refused"].take())?.into());
             }
             Step::Replay(value) if value.get("code_only_tools").is_some() => Some(
                 serde_json::from_value::<durable::CodeOnlyUpgrade>(value)

@@ -605,6 +605,29 @@ pub(super) struct HeldResponse {
     step: String,
     response: MessageResponse,
 }
+#[derive(Serialize, Deserialize)]
+#[serde(untagged)]
+enum Refusal {
+    Http { status: u16, body: String },
+    Protocol(String),
+}
+
+pub(super) fn replay_refusal(value: Value) -> Result<NanocodeError> {
+    let error = match serde_json::from_value(value).map_err(recovery_error)? {
+        Refusal::Http { status, body } => ClaudeError::Http {
+            status,
+            body,
+            retry_after: None,
+            reset_at: None,
+            should_retry: None,
+        },
+        Refusal::Protocol(message) => ClaudeError::Protocol(message),
+    };
+    Ok(NanocodeError::Response(nanocode_agent_core::BackendError(
+        Box::new(error),
+    )))
+}
+
 impl Effect<'_> {
     pub(super) fn key(&self) -> (&str, &str) {
         (self.operation, &self.step)
@@ -696,7 +719,19 @@ impl Effect<'_> {
             .await
     }
     pub(super) async fn refuse(&self, error: &NanocodeError) -> Result<()> {
-        self.complete(json!({"refused": error.to_string()})).await
+        let refused = if let NanocodeError::Response(backend) = error
+            && let Some(ClaudeError::Http { status, body, .. }) =
+                backend.as_any().downcast_ref::<ClaudeError>()
+            && !crate::sim::mutated(crate::sim::Mutation::ForgetHttpRefusal)
+        {
+            Refusal::Http {
+                status: *status,
+                body: body.clone(),
+            }
+        } else {
+            Refusal::Protocol(error.to_string())
+        };
+        self.complete(json!({"refused": refused})).await
     }
     pub(super) fn completion(&self, output: &impl Serialize) -> Result<JournalWrite> {
         Ok(JournalWrite::Complete {

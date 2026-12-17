@@ -1010,6 +1010,12 @@ default_table='
 1 canary_wire_parity_claude_media_as_text canary:8 --scenario wire_parity --mutation claude_media_as_text
 1 canary_wire_parity_claude_starve_image_loop canary:8 --scenario wire_parity --mutation claude_starve_image_loop
 1 canary_wire_parity_claude_replay_rejected_media canary:8 --scenario wire_parity --mutation claude_replay_rejected_media
+1 canary_wire_parity_claude_ignore_prompt_overflow canary:8 --scenario wire_parity --mutation claude_ignore_prompt_overflow
+1 canary_wire_parity_claude_skip_recovery_trim canary:8 --scenario wire_parity --mutation claude_skip_recovery_trim
+1 canary_wire_parity_claude_split_recovery_at_user canary:8 --scenario wire_parity --mutation claude_split_recovery_at_user
+1 canary_wire_parity_claude_forget_http_refusal canary:8 --scenario wire_parity --mutation claude_forget_http_refusal
+1 canary_wire_parity_claude_reuse_recovery_scope canary:8 --scenario wire_parity --mutation claude_reuse_recovery_scope
+1 canary_wire_parity_claude_decode_cold_checkpoint canary:8 --scenario wire_parity --mutation claude_decode_cold_checkpoint
 1 canary_wire_parity_claude_compact_unread_tool_image canary:8 --scenario wire_parity --mutation claude_compact_unread_tool_image
 1 canary_wire_parity_compaction_forgets_state canary:8 --scenario wire_parity --mutation compaction_forgets_state
 1 canary_wire_parity_sol_default_window_272k canary:8 --scenario wire_parity --mutation sol_default_window_272k
