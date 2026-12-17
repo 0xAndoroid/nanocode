@@ -1122,36 +1122,6 @@ fn sort_tool_parameters(tool: &mut serde_json::Value) {
     }
 }
 
-fn has_direct_mode_tools(canonical: ResponsesInput<'_>) -> bool {
-    let mut saw_tool = false;
-    let mut has_exec = false;
-    for item in canonical.iter() {
-        if let ResponseItem::AdditionalTools { tools, .. } = item {
-            inspect_tool_definitions(tools, &mut saw_tool, &mut has_exec);
-        }
-    }
-    saw_tool && !has_exec
-}
-
-fn inspect_tool_definitions(tools: &[ToolDefinition], saw_tool: &mut bool, has_exec: &mut bool) {
-    for tool in tools {
-        match tool {
-            ToolDefinition::Function { name, .. } | ToolDefinition::Custom { name, .. } => {
-                *saw_tool = true;
-                if &**name == "exec" {
-                    *has_exec = true;
-                }
-            }
-            ToolDefinition::Namespace { tools, .. } => {
-                inspect_tool_definitions(tools, saw_tool, has_exec);
-            }
-            ToolDefinition::ToolSearch { .. } | ToolDefinition::WebSearch { .. } => {
-                *saw_tool = true;
-            }
-        }
-    }
-}
-
 fn sorted(value: serde_json::Value) -> serde_json::Value {
     match value {
         serde_json::Value::Object(map) => {
@@ -1642,7 +1612,7 @@ impl<'a> ResponseCreate<'a> {
             .top_level_tools
             .then(|| top_level_tools(canonical, request_input.custom_tools_as_functions))
             .flatten();
-        let parallel_tool_calls = !template.lite || has_direct_mode_tools(canonical);
+        let parallel_tool_calls = !template.lite;
         Self {
             template,
             previous_response_id,
@@ -1859,7 +1829,7 @@ mod tests {
     }
 
     #[test]
-    fn lite_models_use_parallel_tool_calls_only_in_direct_mode() {
+    fn lite_models_always_disable_parallel_tool_calls() {
         let code_mode_tools = vec![
             ToolDefinition::custom(
                 "exec",
@@ -1895,19 +1865,24 @@ mod tests {
             direct_mode_tools.clone(),
         )];
 
-        for model in [Model::Sol62, Model::Astra62] {
+        for model in [Model::Sol62, Model::Astra62, Model::Astra63] {
             assert!(!render_parallel_tool_calls(model, code_mode_tools.clone()));
             assert!(!render_parallel_tool_calls(
                 model,
                 namespaced_code_mode.clone()
             ));
-            assert!(render_parallel_tool_calls(model, direct_mode_tools.clone()));
-            assert!(render_parallel_tool_calls(
+            assert!(!render_parallel_tool_calls(
+                model,
+                direct_mode_tools.clone()
+            ));
+            assert!(!render_parallel_tool_calls(
                 model,
                 namespaced_direct_mode.clone()
             ));
             assert!(!render_parallel_tool_calls(model, Vec::new()));
         }
+        let custom: Model = "gpt-5.4".parse().expect("custom model");
+        assert!(render_parallel_tool_calls(custom, direct_mode_tools));
     }
 
     #[test]

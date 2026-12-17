@@ -35,6 +35,7 @@ pub enum HarnessBisectMutation {
     EarlyStopWithoutTool,
     ResetPersistentBudget,
     AllowUltraForPersistent,
+    CodexLiteParallelToolCalls,
 }
 
 impl HarnessBisectMutation {
@@ -46,6 +47,7 @@ impl HarnessBisectMutation {
         Self::EarlyStopWithoutTool,
         Self::ResetPersistentBudget,
         Self::AllowUltraForPersistent,
+        Self::CodexLiteParallelToolCalls,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -58,6 +60,7 @@ impl HarnessBisectMutation {
             "early_stop_without_tool" => Some(Self::EarlyStopWithoutTool),
             "reset_persistent_budget" => Some(Self::ResetPersistentBudget),
             "allow_ultra_for_persistent" => Some(Self::AllowUltraForPersistent),
+            "codex_lite_parallel_tool_calls" => Some(Self::CodexLiteParallelToolCalls),
             _ => None,
         }
     }
@@ -72,6 +75,7 @@ impl HarnessBisectMutation {
             Self::EarlyStopWithoutTool => "early_stop_without_tool",
             Self::ResetPersistentBudget => "reset_persistent_budget",
             Self::AllowUltraForPersistent => "allow_ultra_for_persistent",
+            Self::CodexLiteParallelToolCalls => "codex_lite_parallel_tool_calls",
         }
     }
 
@@ -760,6 +764,35 @@ fn check_codex_refusal_surface(
             ));
         }
         *digest = fnv(*digest, full.as_bytes());
+    }
+
+    let direct_tools = vec![CodexToolDef::function(
+        "exec_command",
+        "run command",
+        json!({"type": "object", "properties": {}}),
+    )];
+    let lite_prefix = shared_request_prefix("hb-lite-direct", direct_tools, "sys")
+        .map_err(|error| format!("lite direct prefix failed: {error}"))?;
+    let lite_profile = RequestProfile::new(&session_key, "hb-lite-direct", lite_prefix);
+    let lite_hist = [ResponseItem::message(
+        MessageRole::User,
+        [ContentItem::input_text(format!("ping seed={seed}"))],
+    )];
+    let lite_input = ResponsesInput::new(lite_profile.prefix(), &lite_hist, None);
+    for model in [Model::Astra63, Model::Astra62, Model::Sol62] {
+        let lite_cfg = ModelConfig::for_sim(model);
+        let mut lite_body = render_json_for_sim(&lite_cfg, model, lite_input, None, &lite_profile)
+            .map_err(|error| format!("lite direct render failed: {error}"))?;
+        if mutation == HarnessBisectMutation::CodexLiteParallelToolCalls {
+            lite_body["parallel_tool_calls"] = json!(true);
+        }
+        if lite_body["parallel_tool_calls"] != json!(false) {
+            return Err(format!(
+                "Codex responses-lite request for {} sent parallel_tool_calls={} (must be false)",
+                model.as_str(),
+                lite_body["parallel_tool_calls"]
+            ));
+        }
     }
 
     stats.refusal_surface_checks += 1;
