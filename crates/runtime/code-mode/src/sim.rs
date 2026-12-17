@@ -12,7 +12,6 @@ pub enum Mutation {
     BindsPostCell,
     ForceRemote10sYield,
     ExecDescPlatformDrift,
-    ReplayWallTimeResets,
     DeadlineCountsOffline,
     SupersedeSkipsHold,
     SupersedeSkipsReset,
