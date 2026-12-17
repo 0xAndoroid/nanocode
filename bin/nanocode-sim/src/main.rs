@@ -30,6 +30,7 @@ mod drive;
 mod durable;
 #[cfg(unix)]
 mod egress;
+mod endaftertools;
 mod executor;
 mod external;
 mod faults;

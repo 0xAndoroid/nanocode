@@ -948,6 +948,12 @@ impl Delivery {
         }
     }
 
+    pub(crate) fn withdraw_local(&self) {
+        if self.begin_withdraw() {
+            self.finish_withdraw(true);
+        }
+    }
+
     fn begin_withdraw(&self) -> bool {
         self.settled.store(Arc::default());
         self.state
@@ -1068,6 +1074,22 @@ impl ExecutionSteps {
             .await?
             .map(admitted_step)
             .transpose()
+    }
+
+    pub(crate) async fn withdraw_unread(&self, steer: &QueuedSteer) -> Result<()> {
+        if !steer.delivery.begin_withdraw() {
+            return Ok(());
+        }
+        let withdrawn = match steer.durable_index {
+            Some(index) => {
+                self.policy
+                    .withdraw_steer(self.operation_id.clone(), index)
+                    .await
+            }
+            None => Ok(()),
+        };
+        steer.delivery.finish_withdraw(withdrawn.is_ok());
+        withdrawn
     }
 
     pub(crate) async fn bind_steer(&self, steer_index: u32, model_call_index: u32) -> Result<()> {

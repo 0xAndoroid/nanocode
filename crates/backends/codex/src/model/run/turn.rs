@@ -1203,6 +1203,16 @@ impl ModelRun {
             acted |= !code_calls.is_empty();
 
             if code_calls.is_empty() {
+                if ending.requested()
+                    && !crate::sim::mutated(crate::sim::Mutation::EndAfterToolsKeepsSteers)
+                {
+                    pending_steers.extend(steers.drain());
+                    withdraw_unread(self.execution_steps.as_ref(), &mut pending_steers).await?;
+                    return Ok(nudged_final
+                        .or(final_message.filter(|message| !message.trim().is_empty()))
+                        .or(checked_final)
+                        .unwrap_or_default());
+                }
                 if end_turn == Some(false) {
                     session.conversation.clear_delta();
                     self.maybe_compact(
@@ -1414,11 +1424,15 @@ impl ModelRun {
             }
             self.prompt_cache.publish_live(None);
             if ending.requested()
-                && pending_steers.is_empty()
-                && !steers.any(|steer| {
-                    steer.delivery.get() != crate::agent::execution::SteerDelivery::Withdrawn
-                })
+                && !(crate::sim::mutated(crate::sim::Mutation::EndAfterToolsKeepsSteers)
+                    && (!pending_steers.is_empty()
+                        || steers.any(|steer| {
+                            steer.delivery.get()
+                                != crate::agent::execution::SteerDelivery::Withdrawn
+                        })))
             {
+                pending_steers.extend(steers.drain());
+                withdraw_unread(self.execution_steps.as_ref(), &mut pending_steers).await?;
                 nanocode_trace::info!(
                     target: "nanocode",
                     model_call_index = call_index,
@@ -1554,6 +1568,19 @@ const fn resolve_commentary_end_turn(
     }
     *commentary_only_loops = 0;
     end_turn
+}
+
+async fn withdraw_unread(
+    steps: Option<&ExecutionSteps>,
+    pending: &mut VecDeque<crate::agent::execution::QueuedSteer>,
+) -> Result<()> {
+    for steer in pending.drain(..) {
+        match steps {
+            Some(steps) => steps.withdraw_unread(&steer).await?,
+            None => steer.delivery.withdraw_local(),
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
