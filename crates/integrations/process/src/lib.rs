@@ -6,6 +6,7 @@ pub use nanocode_home::{CommandPolicy, SessionEnvironment, SessionScope};
 mod bounded;
 #[cfg(unix)]
 pub use bounded::{Bounded, Input, bounded};
+mod command_output;
 mod foreground;
 pub use foreground::{ForegroundOutput, OutputSink, run_bash};
 #[cfg(unix)]
@@ -663,6 +664,7 @@ impl ShellSessions {
             let launch = Launch {
                 timeout: limit.into_iter().chain(env_limit).min(),
                 command: command.script.clone(),
+                task_log: command.task.is_some(),
                 workdir,
                 started_at: SystemTime::now(),
                 preview,
@@ -920,6 +922,7 @@ impl ShellSessions {
 }
 
 struct Launch {
+    task_log: bool,
     preview: Option<spill::Preview>,
     timeout: Option<Duration>,
     command: String,
@@ -1026,7 +1029,7 @@ impl Session {
             None => launch.preview.take(),
         };
         let output = output::Capture::new(output_limit, output_bound, preview)?;
-        let chunks = || output.sender(&secrets);
+        let chunks = || output.sender(&secrets, tty && !launch.task_log);
         let activity = Arc::new(LastActivity::new());
         let exited = spawned.child.exited();
         let drains = match spawned.output {
