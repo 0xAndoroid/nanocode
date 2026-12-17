@@ -23,6 +23,9 @@ import uuid
 import zlib
 
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "nanocode-sim"))
+from agy_shell import ShellCommands
+
 BINARY = Path(sys.argv.pop(1)).resolve()
 MODELS = {"pi": "gpt-5.4", "claude": "claude-sonnet-4-6", "codex": "gpt-6-astra",
           "antigravity": "gemini-3-pro-high"}
@@ -180,7 +183,26 @@ class RpcCase(unittest.TestCase):
                           f"{headers}Connection: close\r\nContent-Length: {len(body)}\r\n\r\n").encode() + body)
 
 
-class Session(RpcCase):
+class Session(ShellCommands, RpcCase):
+    gemini = staticmethod(gemini)
+
+    def configured_hand(self, env, settings):
+        token = dict(NANOCODE_RUNNER_TOKEN="loopback-binding")
+        env.update(token)
+        hand = subprocess.Popen([BINARY, "hand", "--listen", "127.0.0.1:0", "--name", "fixture",
+                                 "--session-settings-stdin"], cwd=self.home, stdin=subprocess.PIPE,
+                                stdout=subprocess.PIPE, text=True,
+                                env=self.env | token)
+        self.addCleanup(hand.stdout.close)
+        self.addCleanup(hand.wait, timeout=10)
+        self.addCleanup(hand.kill)
+        with hand.stdin:
+            json.dump(settings, hand.stdin)
+        self.assertTrue(select.select([hand.stdout], [], [], 10)[0])
+        endpoint = json.loads(hand.stdout.readline())["endpoint"]
+        return dict(runner_connect=endpoint, runner_name="fixture", runner_mode="replace",
+                    runner_call_timeout_ms=settings["tool_timeout_max_ms"] + 60000)
+
     def test_root_auth(self):
         for mode in ["api-key", "plan"]:
             for args, env in [(("--auth-mode", mode), {}), ((), {"NANOCODE_AUTH_MODE": mode})]:
