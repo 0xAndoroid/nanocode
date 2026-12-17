@@ -9,6 +9,7 @@ mod auth_mode;
 mod cells;
 mod cli;
 mod commands;
+mod continuation;
 #[cfg(unix)]
 mod cua;
 mod custom_endpoint;
