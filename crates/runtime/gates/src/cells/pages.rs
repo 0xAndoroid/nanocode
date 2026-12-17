@@ -37,13 +37,6 @@ type Updates = BTreeMap<u64, Vec<CellJournalUpdate>>;
 type SlotsByCell = BTreeMap<u64, Refs>;
 
 impl Pages {
-    pub(super) fn calls(&self) -> HashSet<String> {
-        self.heads
-            .values()
-            .flat_map(|h| std::iter::once(h.origin.clone()).chain(h.observer.clone()))
-            .collect()
-    }
-
     pub(super) fn retire(&mut self, id: u64) {
         if let Some(head) = self.heads.remove(&id) {
             self.retired.insert(head.lane);

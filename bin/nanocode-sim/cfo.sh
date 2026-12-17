@@ -367,7 +367,6 @@ default_table='
 1 canary_codex_facts_stale_fold_kept canary:16 --scenario steer_carry --mutation codex_facts_stale_fold_kept
 1 canary_codex_continuation_unrestored canary:16 --scenario steer_carry --mutation codex_continuation_unrestored
 1 canary_codex_result_untruncated canary:16 --scenario steer_carry --mutation codex_result_untruncated
-# codex_facts_redispatches: OneLog/JS-cell-only: on GateFacts (reconciles() == true), facts_only.rs:426 is only reached for legacy JS CELL_TOOLS (exec/wait); python calls are reconciled by GateSession::reconcile before CodexFold runs.
 1 canary_codex_facts_round_unreplayed canary:16 --scenario steer_carry --mutation codex_facts_round_unreplayed
 1 canary_antigravity_facts_resume_executes canary:16 --scenario steer_carry --mutation antigravity_facts_resume_executes
 1 canary_antigravity_facts_turn_unseeded canary:16 --scenario steer_carry --mutation antigravity_facts_turn_unseeded
@@ -991,6 +990,7 @@ default_table='
 1 canary_wire_parity_stale_ttl_ordering canary:8 --scenario wire_parity --mutation stale_ttl_ordering
 1 canary_wire_parity_drop_top_level_tools canary:8 --scenario wire_parity --mutation drop_top_level_tools
 1 canary_wire_parity_empty_incremental_notice canary:8 --scenario wire_parity --mutation empty_incremental_notice
+1 canary_wire_parity_async_wait_loses_result canary:8 --scenario wire_parity --mutation async_wait_loses_result
 1 canary_wire_parity_orphan_tool_output canary:8 --scenario wire_parity --mutation orphan_tool_output
 1 canary_wire_parity_drop_thinking_signature canary:8 --scenario wire_parity --mutation drop_thinking_signature
 1 canary_wire_parity_drop_encrypted_reasoning canary:8 --scenario wire_parity --mutation drop_encrypted_reasoning

@@ -1218,6 +1218,7 @@ async fn check_leading_sleep_gating(mutation: WireParityMutation) -> Result<(), 
 
 struct RecordingClaudeTransport {
     bodies: Arc<Atom<Vec<String>>>,
+    calls: &'static [&'static str],
 }
 
 impl ClaudeHttpTransport for RecordingClaudeTransport {
@@ -1237,13 +1238,24 @@ impl ClaudeHttpTransport for RecordingClaudeTransport {
                 bodies.push(text.clone());
                 index
             });
-            let sse = crate::server::events(
-                &model,
-                &format!("subagent_policy_{index}"),
-                &json!({"type": "text", "text": ""}),
-                Some(json!({"type": "text_delta", "text": "ok"})),
-                "end_turn",
-            );
+            let id = format!("recorded_{index}");
+            let sse = if let Some(name) = self.calls.get(index) {
+                crate::server::events(
+                    &model,
+                    &id,
+                    &json!({"type":"tool_use", "id":name, "name":name, "input":{}}),
+                    Some(json!({"type":"input_json_delta", "partial_json":"{}"})),
+                    "tool_use",
+                )
+            } else {
+                crate::server::events(
+                    &model,
+                    &id,
+                    &json!({"type": "text", "text": ""}),
+                    Some(json!({"type": "text_delta", "text": "ok"})),
+                    "end_turn",
+                )
+            };
             Ok(ClaudeHttpResponse::new(
                 StatusCode::OK,
                 event_stream(),
@@ -1251,6 +1263,86 @@ impl ClaudeHttpTransport for RecordingClaudeTransport {
             ))
         })
     }
+}
+
+async fn check_async_wait() -> Result<(), String> {
+    use crate::memory::{CONNECT_TIMEOUT, IDLE_TIMEOUT};
+    use std::time::Duration;
+
+    let bodies = Arc::new(Atom::new(Vec::new()));
+    let client =
+        ClaudeClient::messages_api("http://wait.sim", "sk-sim", CONNECT_TIMEOUT, IDLE_TIMEOUT)
+            .map_err(|e| e.to_string())?
+            .with_transport(RecordingClaudeTransport {
+                bodies: Arc::clone(&bodies),
+                calls: &["exec", "wait"],
+            });
+    let tool = nanocode::claude::ToolDefinition {
+        name: "exec".into(),
+        description: "Read the probe".into(),
+        input_schema: json!({"type":"object", "properties":{}}).into(),
+        strict: None,
+        defer_loading: false,
+        cache_control: None,
+    };
+    let (agent, _events) = Claude::builder(client, "claude-opus-5-5")
+        .async_tools(true)
+        .async_tool_yield(Duration::from_millis(1))
+        .tool(tool, |_| async {
+            nanocode_platform::sleep(Duration::from_secs(1)).await;
+            Ok("probe complete".to_owned())
+        })
+        .build()
+        .map_err(|e| e.to_string())?;
+    agent
+        .prompt(PromptRequest::new("read the probe and wait"))
+        .await
+        .map_err(|e| e.to_string())?
+        .result()
+        .await
+        .map_err(|e| e.to_string())?;
+    let requests = bodies.get();
+    let [first, running, finished] = requests.as_slice() else {
+        return Err(format!("async wait made {} requests", requests.len()));
+    };
+    let parse = |body: &str| serde_json::from_str::<Value>(body).map_err(|e| e.to_string());
+    let offered = parse(first)?;
+    if !offered["tools"].as_array().is_some_and(|tools| {
+        tools
+            .iter()
+            .any(|tool| tool["name"] == "wait" && tool["type"] == "wait_20261101")
+    }) {
+        return Err("Claude omitted the async wait tool".to_owned());
+    }
+    let running = parse(running)?;
+    let finished = parse(finished)?;
+    let results = |body: &Value| {
+        body["messages"]
+            .as_array()
+            .and_then(|messages| messages.last())
+            .and_then(|message| message["content"].as_array())
+            .cloned()
+            .ok_or("missing tool results")
+    };
+    let open = results(&running)?;
+    let closed = results(&finished)?;
+    if !open
+        .iter()
+        .any(|r| r["tool_use_id"] == "exec" && r["status"] == "running")
+        || !closed
+            .iter()
+            .any(|r| r["tool_use_id"] == "wait" && r["content"] == "A result arrived.")
+        || !closed.iter().any(|r| {
+            r["tool_use_id"] == "exec"
+                && r["status"] == "completed"
+                && r["content"] == "probe complete"
+        })
+    {
+        return Err(format!(
+            "async wait lost a host result: {open:?} -> {closed:?}"
+        ));
+    }
+    Ok(())
 }
 
 async fn check_claude_subagent_policy(mutation: WireParityMutation) -> Result<(), String> {
@@ -1280,6 +1372,7 @@ async fn check_claude_subagent_policy_inner() -> Result<(), String> {
     .map_err(|error| format!("claude client: {error}"))?
     .with_transport(RecordingClaudeTransport {
         bodies: Arc::clone(&bodies),
+        calls: &[],
     });
     let (parent, _events): (Agent, _) = Claude::builder(client, "claude-opus-5-5")
         .fast_mode(true)
@@ -1427,7 +1520,13 @@ pub fn verify(
     run_async(seed, "silent_failures code_mode_image_and_wait", |_| {
         check_code_mode_image_paths_and_wait_guidance()
     })?;
-    stats.prefix_checks += 18;
+    if mutation == WireParityMutation::AsyncWaitLosesResult {
+        claude_sim::mutate(claude_sim::Mutation::AsyncWaitLosesResult);
+    }
+    let waited = run_async(seed, "silent_failures async_wait", |_| check_async_wait());
+    claude_sim::mutate(claude_sim::Mutation::None);
+    waited?;
+    stats.prefix_checks += 19;
     *digest = fnv(*digest, b"silent_failures_v3");
     Ok(())
 }

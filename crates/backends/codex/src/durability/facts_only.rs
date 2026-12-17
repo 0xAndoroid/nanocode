@@ -416,15 +416,8 @@ impl FactsExecution {
                 ExecutionStepAdmission::Interrupted
             }
             Some(RoundStep::Intended)
-                if self.facts.reconciles()
-                    && !(call.namespace.is_none()
-                        && nanocode_gates::cells::replayed(&call.name))
-                    && !crate::sim::mutated(crate::sim::Mutation::UndispatchedUnknown) =>
-            {
-                ExecutionStepAdmission::Execute
-            }
-            Some(RoundStep::Intended)
-                if !crate::sim::mutated(crate::sim::Mutation::FactsRedispatches) =>
+                if !self.facts.reconciles()
+                    || crate::sim::mutated(crate::sim::Mutation::UndispatchedUnknown) =>
             {
                 ExecutionStepAdmission::Interrupted
             }

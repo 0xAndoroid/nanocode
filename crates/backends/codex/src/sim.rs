@@ -16,7 +16,6 @@ pub enum Mutation {
     SettingsUnrestored,
     ContinuationUnrestored,
     ResultUntruncated,
-    FactsRedispatches,
     FactsRoundUnreplayed,
     FoldedSettingsOverride,
     FactsSteerReceiptsUnsupported,

@@ -135,29 +135,6 @@ pub struct GateSession {
 }
 
 impl GateSession {
-    #[cfg(not(nanocode_gates_only))]
-    pub(crate) async fn replayable(&self) -> Result<std::collections::HashSet<String>, GatesError> {
-        if !self.store.keeps_cells() {
-            return Ok(std::collections::HashSet::new());
-        }
-        let Some(body) = self
-            .store
-            .cells(&self.session)
-            .await
-            .map_err(GatesError::Store)?
-        else {
-            return Ok(std::collections::HashSet::new());
-        };
-        Ok(crate::cells::Cells::decode(&body)
-            .map_err(GatesError::Facts)?
-            .calls())
-    }
-
-    #[cfg(nanocode_gates_only)]
-    pub(crate) async fn replayable(&self) -> Result<std::collections::HashSet<String>, GatesError> {
-        Ok(std::collections::HashSet::new())
-    }
-
     pub async fn open(
         store: Arc<dyn GateStore>,
         session: Session,

@@ -53,6 +53,7 @@ pub enum Mutation {
     FactsChildInMemory,
     FactsRedispatches,
     FactsReconcileIgnored,
+    AsyncWaitLosesResult,
     FinalAnswerAsked,
     FactsStaleFoldKept,
     FoldedDateRefreshed,
