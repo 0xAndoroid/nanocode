@@ -619,28 +619,72 @@ impl Inner {
             .await
     }
 
-    pub(crate) async fn abandon_calls(&self, ids: &[String], answer: &str) -> Result<()> {
-        let Some(facts) = &self.config.facts else {
-            return Ok(());
+    pub(crate) async fn abandon_calls(&self, ids: Vec<String>) -> Result<Vec<Option<Part>>> {
+        let Some(facts) = self.config.facts.as_ref().filter(|_| !ids.is_empty()) else {
+            return Ok(Vec::new());
         };
-        for id in ids {
-            let call = id.clone();
-            let open = facts
-                .read(move |fold| {
-                    fold.open_call(&call)
-                        .is_some_and(|call| call.intended && !call.answered)
-                })
-                .await?;
-            if !open {
-                continue;
+        let reconciles = facts.reconciles()
+            && !crate::sim::mutated(crate::sim::Mutation::FactsQueuedAbandonSkipped);
+        let open = facts
+            .read(move |fold| {
+                ids.into_iter()
+                    .map(|id| {
+                        let call = fold
+                            .open_call(&id)
+                            .filter(|call| (call.intended || reconciles) && !call.answered);
+                        (id, call)
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .await?;
+        let mut abandoned = std::collections::BTreeSet::new();
+        for (id, call) in &open {
+            if call.is_some()
+                && self
+                    .config
+                    .nano
+                    .abandon(id)
+                    .await
+                    .map_err(policy)?
+                    .is_some()
+            {
+                abandoned.insert(id.clone());
             }
-            let abandoned = self.config.nano.abandon(id).await.map_err(policy)?;
-            if abandoned.is_some() {
-                facts.refresh().await?;
-            }
-            self.fact_result(id, ("error", answer), &[], None, None, None)
-                .await?;
         }
-        Ok(())
+        if reconciles || !abandoned.is_empty() {
+            facts.refresh().await?;
+        }
+        for (id, call) in &open {
+            if call.as_ref().is_some_and(|call| call.intended) && !abandoned.contains(id) {
+                self.fact_result(
+                    id,
+                    ("error", crate::turn::INTERRUPTED),
+                    &[],
+                    None,
+                    None,
+                    None,
+                )
+                .await?;
+            }
+        }
+        let results = facts
+            .read(move |fold| {
+                open.into_iter()
+                    .map(|(id, _)| {
+                        let result = fold.settled(&id);
+                        if result.is_none() && abandoned.contains(&id) {
+                            return Err(policy(
+                                "an abandoned Gemini call has no result in its fact log",
+                            ));
+                        }
+                        Ok(result.map(|part| (part.clone(), fold.raw(&id))))
+                    })
+                    .collect::<Result<Vec<_>>>()
+            })
+            .await??;
+        Ok(results
+            .into_iter()
+            .map(|result| result.map(|(part, raw)| if raw { self.reformatted(part) } else { part }))
+            .collect())
     }
 }

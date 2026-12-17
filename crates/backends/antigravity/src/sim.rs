@@ -33,6 +33,8 @@ pub enum Mutation {
     FactsResumeExecutes,
     FactsTurnUnseeded,
     FactsRedispatches,
+    FactsQueuedAbandonSkipped,
+    FactsQueuedResultIgnored,
     FactsRoundUnreplayed,
     FactsSteerUnwritten,
     FactsSteerFoldIgnored,

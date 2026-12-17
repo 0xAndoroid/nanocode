@@ -1,5 +1,5 @@
 use crate::driver::{CLOSING, Inner, OPEN, STOPPED, State, Steer, Turn, emit, prompt_text};
-use crate::turn::{INTERRUPTED, effort, is_rate_limited};
+use crate::turn::{effort, is_rate_limited};
 use nanocode_agent_core::{
     ExecutionPolicyDisposition, NanocodeError, Result, SteerPriority, TurnResult, TurnUsage,
     backend::{BackendPrompt, BackendPromptRoute, BackendTurn, CompactionResult},
@@ -566,7 +566,7 @@ impl Inner {
                 })
             }
             Ended::Finished(Err(error)) => {
-                state.close_calls(INTERRUPTED);
+                state.close_calls([]);
                 state.settle();
                 self.save(&state);
                 self.settled.set(state);
@@ -576,7 +576,7 @@ impl Inner {
                 if matches!(ended, Ended::Cancelled) {
                     self.config.nano.cancel_turn().await;
                 }
-                state.close_calls(INTERRUPTED);
+                state.close_calls([]);
                 state.settle();
                 self.save(&state);
                 self.settled.set(state);
@@ -586,6 +586,19 @@ impl Inner {
                 })
             }
         }
+    }
+
+    async fn interrupt_calls(&self, state: &mut State, id: &str) -> Result<()> {
+        let results = self
+            .abandon_calls(state.open_ids(id))
+            .await
+            .map_err(|error| {
+                self.stop();
+                recovery_error(error)
+            })?;
+        state.close_calls(results);
+        state.settle();
+        Ok(())
     }
 
     async fn settle(&self, owner: &DurableOwner, turn: &Turn, ended: Ended) -> Result<TurnResult> {
@@ -630,25 +643,14 @@ impl Inner {
             }
             Ended::Cancelled => {
                 self.config.nano.cancel_turn().await;
-                if let Err(error) = self.abandon_calls(&state.open_ids(&id), INTERRUPTED).await {
-                    self.stop();
-                    return Err(recovery_error(error));
-                }
-                state.close_calls(INTERRUPTED);
-                state.settle();
+                self.interrupt_calls(&mut state, &id).await?;
                 let written = self
                     .write(&state, |payload| owner.cancel(id.clone(), Some(payload)))
                     .await?;
                 (written.map(|()| Err(NanocodeError::TurnCancelled)), true)
             }
             Ended::Finished(Err(error)) => {
-                if let Err(abandoned) = self.abandon_calls(&state.open_ids(&id), INTERRUPTED).await
-                {
-                    self.stop();
-                    return Err(recovery_error(abandoned));
-                }
-                state.close_calls(INTERRUPTED);
-                state.settle();
+                self.interrupt_calls(&mut state, &id).await?;
                 let message = error.to_string();
                 let written = self
                     .write(&state, |payload| owner.fail(id.clone(), payload, message))

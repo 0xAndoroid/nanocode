@@ -34,7 +34,7 @@ fn sent(contents: &[Content]) -> bool {
 }
 
 impl Inner {
-    fn reformatted(&self, part: Part) -> Part {
+    pub(crate) fn reformatted(&self, part: Part) -> Part {
         let (Some(response), Some((key, body))) = (
             part.function_response.as_ref(),
             crate::record::answer(&part),
@@ -89,7 +89,7 @@ impl Inner {
         let Some(turn) = turn else {
             if let Some(round) = round {
                 state.progress.responses = round;
-                state.close_calls(crate::turn::INTERRUPTED);
+                state.close_calls([]);
             }
             state.settle();
             return state;
@@ -97,7 +97,7 @@ impl Inner {
         let round = match round {
             Some(round) if unreplayed => {
                 state.progress.responses = round;
-                state.close_calls(crate::turn::INTERRUPTED);
+                state.close_calls([]);
                 None
             }
             round => round,
@@ -207,6 +207,6 @@ impl Inner {
             return Ok(());
         };
         let ids = facts.read(AntigravityFold::unanswered).await?;
-        self.abandon_calls(&ids, crate::turn::INTERRUPTED).await
+        self.abandon_calls(ids).await.map(drop)
     }
 }

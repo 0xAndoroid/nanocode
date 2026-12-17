@@ -527,7 +527,7 @@ impl State {
         ids
     }
 
-    pub(crate) fn close_calls(&mut self, answer: &str) {
+    pub(crate) fn close_calls(&mut self, settled: impl IntoIterator<Item = Option<Part>>) {
         if !matches!(self.phase(), Phase::Calls) {
             return;
         }
@@ -536,8 +536,17 @@ impl State {
         };
         let calls = last.calls().cloned().collect::<Vec<_>>();
         let mut responses = std::mem::take(&mut self.progress.responses);
+        let mut settled = settled.into_iter();
         for call in calls.iter().skip(responses.len()) {
-            responses.push(response(call, "error", answer.to_owned()));
+            responses.push(
+                settled
+                    .next()
+                    .flatten()
+                    .filter(|_| {
+                        !crate::sim::mutated(crate::sim::Mutation::FactsQueuedResultIgnored)
+                    })
+                    .unwrap_or_else(|| response(call, "error", INTERRUPTED.to_owned())),
+            );
         }
         self.push(Content::user(responses));
     }

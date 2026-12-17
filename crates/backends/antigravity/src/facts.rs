@@ -207,6 +207,10 @@ impl AntigravityFacts {
         self.only
     }
 
+    pub(crate) const fn reconciles(&self) -> bool {
+        self.reconciles
+    }
+
     pub(crate) fn proves_undispatched(&self) -> bool {
         self.only
             && self.reconciles

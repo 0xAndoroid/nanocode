@@ -124,6 +124,8 @@ pub enum CarryMutation {
     AntigravityFactsResumeExecutes,
     AntigravityFactsTurnUnseeded,
     AntigravityFactsRedispatches,
+    AntigravityFactsQueuedAbandonSkipped,
+    AntigravityFactsQueuedResultIgnored,
     AntigravityFactsRoundUnreplayed,
     AntigravityFactsSteerUnwritten,
     AntigravityFactsSteerFoldIgnored,
@@ -163,7 +165,7 @@ pub enum CarryMutation {
 }
 
 impl CarryMutation {
-    const ALL: [Self; 89] = [
+    const ALL: [Self; 91] = [
         Self::None,
         Self::CarryAsText,
         Self::IgnoresEarlierRead,
@@ -217,6 +219,8 @@ impl CarryMutation {
         Self::AntigravityFactsResumeExecutes,
         Self::AntigravityFactsTurnUnseeded,
         Self::AntigravityFactsRedispatches,
+        Self::AntigravityFactsQueuedAbandonSkipped,
+        Self::AntigravityFactsQueuedResultIgnored,
         Self::AntigravityFactsRoundUnreplayed,
         Self::AntigravityFactsSteerUnwritten,
         Self::AntigravityFactsSteerFoldIgnored,
@@ -316,6 +320,10 @@ impl CarryMutation {
             Self::AntigravityFactsResumeExecutes => "antigravity_facts_resume_executes",
             Self::AntigravityFactsTurnUnseeded => "antigravity_facts_turn_unseeded",
             Self::AntigravityFactsRedispatches => "antigravity_facts_redispatches",
+            Self::AntigravityFactsQueuedAbandonSkipped => {
+                "antigravity_facts_queued_abandon_skipped"
+            }
+            Self::AntigravityFactsQueuedResultIgnored => "antigravity_facts_queued_result_ignored",
             Self::AntigravityFactsRoundUnreplayed => "antigravity_facts_round_unreplayed",
             Self::AntigravityFactsSteerUnwritten => "antigravity_facts_steer_unwritten",
             Self::AntigravityFactsSteerFoldIgnored => "antigravity_facts_steer_fold_ignored",
@@ -365,6 +373,8 @@ impl CarryMutation {
             Self::AntigravityFactsResumeExecutes => Mutation::FactsResumeExecutes,
             Self::AntigravityFactsTurnUnseeded => Mutation::FactsTurnUnseeded,
             Self::AntigravityFactsRedispatches => Mutation::FactsRedispatches,
+            Self::AntigravityFactsQueuedAbandonSkipped => Mutation::FactsQueuedAbandonSkipped,
+            Self::AntigravityFactsQueuedResultIgnored => Mutation::FactsQueuedResultIgnored,
             Self::AntigravityFactsRoundUnreplayed => Mutation::FactsRoundUnreplayed,
             Self::AntigravityFactsSteerUnwritten => Mutation::FactsSteerUnwritten,
             Self::AntigravityFactsSteerFoldIgnored => Mutation::FactsSteerFoldIgnored,
@@ -428,6 +438,8 @@ impl CarryMutation {
             | Self::AntigravityFactsResumeExecutes
             | Self::AntigravityFactsTurnUnseeded
             | Self::AntigravityFactsRedispatches
+            | Self::AntigravityFactsQueuedAbandonSkipped
+            | Self::AntigravityFactsQueuedResultIgnored
             | Self::AntigravityFactsRoundUnreplayed
             | Self::AntigravityFactsSteerUnwritten
             | Self::AntigravityFactsSteerFoldIgnored
@@ -973,8 +985,13 @@ impl nanocode::http::Sender for GeminiWire {
             } else {
                 json!({"text": "done"})
             };
+            let parts = if tool && self.0.batch && self.0.calls.load(Ordering::Acquire) == 1 {
+                vec![part.clone(), part]
+            } else {
+                vec![part]
+            };
             let chunk = json!({
-                "candidates": [{"content": {"role": "model", "parts": [part]}, "finishReason": "STOP"}],
+                "candidates": [{"content": {"role": "model", "parts": parts}, "finishReason": "STOP"}],
                 "usageMetadata": {"promptTokenCount": 1, "candidatesTokenCount": 1, "totalTokenCount": 2},
                 "modelVersion": GEMINI_MODEL,
             });
@@ -1633,6 +1650,8 @@ async fn carry_turn(
         | CarryMutation::AntigravityFactsResumeExecutes
         | CarryMutation::AntigravityFactsTurnUnseeded
         | CarryMutation::AntigravityFactsRedispatches
+        | CarryMutation::AntigravityFactsQueuedAbandonSkipped
+        | CarryMutation::AntigravityFactsQueuedResultIgnored
         | CarryMutation::AntigravityFactsRoundUnreplayed
         | CarryMutation::AntigravityFactsSteerUnwritten
         | CarryMutation::AntigravityFactsSteerFoldIgnored
@@ -2445,6 +2464,21 @@ fn simulate_case(
         ));
         return (run, calls);
     }
+    if case.batch && case.backend == Backend::Gemini {
+        let paired = wire.bodies.read(|bodies| {
+            bodies.get(1).is_some_and(|(body, _)| {
+                body.matches("outcome unknown").count() == 1
+                    && body.matches("Tool not run").count() == 1
+                    && body
+                        .split_once("outcome unknown")
+                        .is_some_and(|(_, rest)| rest.contains("Tool not run"))
+            })
+        });
+        if !paired {
+            run.wrong
+                .push("Gemini did not see one interrupted hold and one unstarted hold".to_owned());
+        }
+    }
     if case.store.facts_only() {
         let ends = case.backend.ends_prompt();
         let marks = [
@@ -2708,7 +2742,7 @@ fn simulate(seed: u64, mutation: CarryMutation) -> Outcome {
             }
         }
     }
-    for backend in [Backend::Claude, Backend::Codex] {
+    for backend in [Backend::Claude, Backend::Codex, Backend::Gemini] {
         cases.push(Case {
             batch: true,
             backend,

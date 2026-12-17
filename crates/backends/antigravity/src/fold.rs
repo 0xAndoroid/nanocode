@@ -583,7 +583,7 @@ impl AntigravityFold {
     pub(crate) fn raw(&self, id: &str) -> bool {
         match &self.phase {
             Phase::Tools { calls, .. } => calls.iter().any(|call| call.id == id && call.raw),
-            Phase::Ready => false,
+            Phase::Ready => self.raw.contains(id),
         }
     }
 
