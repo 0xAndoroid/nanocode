@@ -68,6 +68,12 @@ pub struct SessionSettings {
 
 impl SessionSettings {
     #[must_use]
+    pub fn file_read_bytes(&self, native: usize) -> usize {
+        self.tool_output_max_chars
+            .map_or(native, |cap| cap.min(native))
+    }
+
+    #[must_use]
     pub const fn overrides_prefix(&self) -> bool {
         self.exact_instructions
             || self.no_subagents.is_some()
