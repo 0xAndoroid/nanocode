@@ -120,14 +120,11 @@ pub enum CarryMutation {
     GatesNativeResultDropped,
     GatesNativeUsesUnreconciled,
     GatesToolTableDropped,
-    GatesCellsUnreplayed,
-    GatesCellsRedispatched,
-    GatesCellSlotsReadEach,
     GatesSteerReadFromOperations,
 }
 
 impl CarryMutation {
-    const ALL: [Self; 59] = [
+    const ALL: [Self; 56] = [
         Self::None,
         Self::CarryAsText,
         Self::IgnoresEarlierRead,
@@ -183,9 +180,6 @@ impl CarryMutation {
         Self::GatesNativeResultDropped,
         Self::GatesNativeUsesUnreconciled,
         Self::GatesToolTableDropped,
-        Self::GatesCellsUnreplayed,
-        Self::GatesCellsRedispatched,
-        Self::GatesCellSlotsReadEach,
         Self::GatesSteerReadFromOperations,
     ];
 
@@ -252,9 +246,6 @@ impl CarryMutation {
             Self::GatesNativeResultDropped => "gates_native_result_dropped",
             Self::GatesNativeUsesUnreconciled => "gates_native_uses_unreconciled",
             Self::GatesToolTableDropped => "gates_tool_table_dropped",
-            Self::GatesCellsUnreplayed => "gates_cells_unreplayed",
-            Self::GatesCellsRedispatched => "gates_cells_redispatched",
-            Self::GatesCellSlotsReadEach => "gates_cell_slots_read_each",
             Self::GatesSteerReadFromOperations => "gates_steer_read_from_operations",
         }
     }
@@ -331,9 +322,6 @@ impl CarryMutation {
             | Self::GatesNativeResultDropped
             | Self::GatesNativeUsesUnreconciled
             | Self::GatesToolTableDropped
-            | Self::GatesCellsUnreplayed
-            | Self::GatesCellsRedispatched
-            | Self::GatesCellSlotsReadEach
             | Self::GatesSteerReadFromOperations
             | Self::ClaudeMaxTokensKeepsThinking
             | Self::ClaudePythonOnlyOffersDirect => nanocode_durability::sim::Mutation::None,
@@ -350,9 +338,6 @@ impl CarryMutation {
                 nanocode_gates::sim::Mutation::NativeUsesUnreconciled
             }
             Self::GatesToolTableDropped => nanocode_gates::sim::Mutation::ToolTableDropped,
-            Self::GatesCellsUnreplayed => nanocode_gates::sim::Mutation::CellsUnreplayed,
-            Self::GatesCellsRedispatched => nanocode_gates::sim::Mutation::CellsRedispatched,
-            Self::GatesCellSlotsReadEach => nanocode_gates::sim::Mutation::CellSlotsReadEach,
             Self::GatesSteerReadFromOperations => {
                 nanocode_gates::sim::Mutation::SteerReadFromOperations
             }
@@ -1272,9 +1257,6 @@ async fn carry_turn(
         | CarryMutation::GatesNativeResultDropped
         | CarryMutation::GatesNativeUsesUnreconciled
         | CarryMutation::GatesToolTableDropped
-        | CarryMutation::GatesCellsUnreplayed
-        | CarryMutation::GatesCellsRedispatched
-        | CarryMutation::GatesCellSlotsReadEach
         | CarryMutation::GatesSteerReadFromOperations
         | CarryMutation::ClaudeMaxTokensKeepsThinking
         | CarryMutation::ClaudePythonOnlyOffersDirect => {
@@ -1555,7 +1537,7 @@ struct Media {
 
 impl Media {
     fn extract(&self) -> Arc<dyn nanocode_gates::Extract> {
-        let tools = vec!["exec".to_owned(), "wait".to_owned()];
+        let tools = vec!["python".to_owned()];
         match self.backend {
             Backend::Claude => Arc::new(nanocode::claude::durability::ClaudeExtract::new(tools)),
             Backend::Codex => Arc::new(nanocode_backend_codex::durability::CodexExtract::new(
@@ -2316,11 +2298,6 @@ fn simulate(seed: u64, mutation: CarryMutation, gatelog: bool) -> Outcome {
             stats.model_calls += calls;
             digest = fnv(digest, format!("gate_table {calls}").as_bytes());
         }
-        Err(error) => wrong.push(error),
-    }
-    stats.cases += 1;
-    match crate::gatecells::check(seed) {
-        Ok(turns) => digest = fnv(digest, format!("gate_cells {turns}").as_bytes()),
         Err(error) => wrong.push(error),
     }
     Outcome {
