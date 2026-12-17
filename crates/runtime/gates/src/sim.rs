@@ -64,10 +64,12 @@ pub enum Mutation {
     CompactionContextNoticeDropped,
     CutPrefixUnchecked,
     CutAtLastClose,
+    FirstStartUnpinned,
+    MixedStartPinned,
 }
 
 impl Mutation {
-    pub const ALL: [Self; 57] = [
+    pub const ALL: [Self; 59] = [
         Self::None,
         Self::ReplyBeforeGate,
         Self::RedispatchOnResume,
@@ -125,6 +127,8 @@ impl Mutation {
         Self::CompactionContextNoticeDropped,
         Self::CutPrefixUnchecked,
         Self::CutAtLastClose,
+        Self::FirstStartUnpinned,
+        Self::MixedStartPinned,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -186,6 +190,8 @@ impl Mutation {
             Self::CompactionContextNoticeDropped => "gates_compaction_context_notice_dropped",
             Self::CutPrefixUnchecked => "gates_cut_prefix_unchecked",
             Self::CutAtLastClose => "gates_cut_at_last_close",
+            Self::FirstStartUnpinned => "gates_first_start_unpinned",
+            Self::MixedStartPinned => "gates_mixed_start_pinned",
         }
     }
 }

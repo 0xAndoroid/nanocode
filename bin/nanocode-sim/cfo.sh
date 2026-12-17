@@ -365,6 +365,8 @@ default_table='
 # session_reads_last_section: turnlog-only fold logic; gatelog does not use turnlog.
 1 canary_host_interrupt_pending_wire_drops canary:8 --scenario host_interrupt --mutation pending_wire_drops
 1 canary_host_interrupt_boundary_unpinned canary:8 --scenario host_interrupt --mutation boundary_unpinned
+1 canary_host_interrupt_first_start_unpinned canary:8 --scenario host_interrupt --mutation first_start_unpinned
+1 canary_host_interrupt_mixed_start_pinned canary:8 --scenario host_interrupt --mutation mixed_start_pinned
 1 canary_host_interrupt_resumable_reread canary:8 --scenario host_interrupt --mutation resumable_reread
 1 canary_host_interrupt_recovered_turns_dropped canary:8 --scenario host_interrupt --mutation recovered_turns_dropped
 4 host_interrupt pass --scenario host_interrupt

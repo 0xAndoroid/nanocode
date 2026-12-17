@@ -521,6 +521,89 @@ fn record_wires(digest: &mut u64, requests: &[CapturedRequest]) {
     }
 }
 
+fn pinned_requests(seed: u64, delay: Duration) -> Result<Vec<CapturedRequest>, String> {
+    let clock = Clock::new();
+    let gates = Arc::new(MemoryGates::new());
+    let id = format!("sim-pinned-start-{seed}");
+    let transport = MockTransport::scripted(
+        &clock,
+        vec![
+            ScriptedReply::Sse {
+                status: 200,
+                body: sse_text("msg_warm", MODEL_SONNET, "warm", 120, 16),
+            },
+            ScriptedReply::Hang,
+        ],
+    );
+    let life = async |first: bool| {
+        let facts = gate_facts(&gates, Vec::new());
+        let state = DurableSession::open(GateStateStore::new(Arc::clone(&facts)), id.clone())
+            .await
+            .map_err(|err| format!("open pinned session: {err}"))?;
+        let client = sim_client(Arc::clone(&transport), "http://claude.sim")?;
+        let (agent, _events) = Claude::builder(client, MODEL_SONNET)
+            .session_id(id.clone())
+            .durability(state)
+            .await
+            .map_err(|err| format!("pinned durability: {err}"))?
+            .build()
+            .map_err(|err| format!("build pinned agent: {err}"))?;
+        if first {
+            run_prompt(&agent, PromptRequest::new("warm").request_id("warm")).await?;
+            facts
+                .log(&id)
+                .ack()
+                .await
+                .map_err(|err| format!("ack warm: {err}"))?;
+            clock.skip(delay);
+        }
+        run_prompt(&agent, PromptRequest::new("in flight").request_id("held")).await
+    };
+    let limit = crate::steercarry::CRASH_AFTER;
+    let (ended, result) = run_epoch(seed, "pinned_start", &clock, limit, life(true));
+    if ended != Ended::Crashed || transport.captured().len() != 2 {
+        return Err(format!(
+            "expected a crash on the held request: {ended:?} {result:?}"
+        ));
+    }
+    run_sync(seed, "pinned_restart", &clock, life(false))?;
+    Ok(transport.captured())
+}
+
+fn check_pinned_start(
+    seed: u64,
+    stats: &mut PromptCacheStats,
+    digest: &mut u64,
+) -> Result<(), String> {
+    for (delay, expected) in [
+        (Duration::ZERO, json!({"type": "ephemeral"})),
+        (
+            Duration::from_secs(5 * 60 + 1),
+            json!({"type": "ephemeral", "ttl": "1h"}),
+        ),
+    ] {
+        let requests = pinned_requests(seed, delay)?;
+        let [_, held, resent] = requests.as_slice() else {
+            return Err(format!(
+                "expected one resend, got {} requests",
+                requests.len()
+            ));
+        };
+        let wire = parse_wire(&held.body, "pinned start")?;
+        let control = &wire["cache_control"];
+        if control != &expected {
+            return Err(format!("pinned start used {control}, expected {expected}"));
+        }
+        if held.body != resent.body {
+            return Err(format!("pinned start changed after restart: {control}"));
+        }
+        record_wires(digest, &requests);
+        stats.claude_checks += 1;
+        stats.cold_resumes += 1;
+    }
+    Ok(())
+}
+
 // 1. claude_folded_cache_ttl_dropped (FoldedCacheTtlDropped)
 fn check_folded_cache_ttl(
     seed: u64,
@@ -2884,6 +2967,7 @@ pub fn run(
     stats: &mut PromptCacheStats,
     digest: &mut u64,
 ) -> Result<(), String> {
+    check_pinned_start(seed, stats, digest)?;
     check_folded_cache_ttl(seed, stats, digest)?;
     check_folded_date_strict_ttl(seed, stats, digest)?;
     check_folded_requested_at(seed, stats, digest)?;
