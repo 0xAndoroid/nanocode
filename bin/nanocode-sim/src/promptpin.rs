@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 use crate::{
     executor::{Clock, Ended},
     rng::{FNV_OFFSET, fnv},
-    steercarry::{epoch, event_stream},
+    steercarry::{epoch, event_stream, json_headers},
 };
 
 const SESSION: &str = "0190f5a2-7c1e-7000-8000-0000000d1c01";
@@ -23,8 +23,15 @@ const PI_MODEL: &str = "claude-haiku-5-5";
 const GEMINI_MODEL: &str = "gemini-4-neon";
 const FIRST: &str = "You keep the ledger.\nPINLINE_A keep entries short.\nAnswer in one word.";
 const SECOND: &str = "You keep the ledger.\nPINLINE_B keep entries terse.\nAnswer in one word.";
+const THIRD: &str = "You keep the ledger.\nPINLINE_C keep entries dated.\nAnswer in one word.";
+const FOURTH: &str = "You keep the ledger.\nPINLINE_D keep entries signed.\nAnswer in one word.";
 const FIRST_MARK: &str = "PINLINE_A";
 const SECOND_MARK: &str = "PINLINE_B";
+const THIRD_MARK: &str = "PINLINE_C";
+const FOURTH_MARK: &str = "PINLINE_D";
+const REPLY: &str = "<summary>done</summary>";
+const CODEX_COMPACTION: &str = "\"type\":\"compaction_trigger\"";
+const FILLER: &str = "The ledger lists every entry in order. ";
 const PROBE: &str = "ledger_probe";
 const AUDIT: &str = "ledger_audit";
 
@@ -41,6 +48,10 @@ pub enum PromptPinMutation {
     GeminiDriftNoticeRepeats,
     PiPinDropsOnSettings,
     PiDriftNoticeRepeats,
+    ClaudeCompactionKeepsPin,
+    CodexCompactionKeepsPin,
+    GeminiCompactionKeepsPin,
+    PiCompactionKeepsPin,
 }
 
 impl PromptPinMutation {
@@ -54,6 +65,10 @@ impl PromptPinMutation {
         Self::GeminiDriftNoticeRepeats,
         Self::PiPinDropsOnSettings,
         Self::PiDriftNoticeRepeats,
+        Self::ClaudeCompactionKeepsPin,
+        Self::CodexCompactionKeepsPin,
+        Self::GeminiCompactionKeepsPin,
+        Self::PiCompactionKeepsPin,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -68,6 +83,10 @@ impl PromptPinMutation {
             Self::GeminiDriftNoticeRepeats => "gemini_drift_notice_repeats",
             Self::PiPinDropsOnSettings => "pi_pin_drops_on_settings",
             Self::PiDriftNoticeRepeats => "pi_drift_notice_repeats",
+            Self::ClaudeCompactionKeepsPin => "claude_compaction_keeps_pin",
+            Self::CodexCompactionKeepsPin => "codex_compaction_keeps_pin",
+            Self::GeminiCompactionKeepsPin => "gemini_compaction_keeps_pin",
+            Self::PiCompactionKeepsPin => "pi_compaction_keeps_pin",
         }
     }
 
@@ -88,6 +107,7 @@ impl PromptPinMutation {
             Self::ClaudePinDropsOnSettings => nanocode::claude::sim::Mutation::PinDropsOnSettings,
             Self::ClaudeSystemDriftSilent => nanocode::claude::sim::Mutation::SystemDriftSilent,
             Self::ClaudeDriftNoticeRepeats => nanocode::claude::sim::Mutation::DriftNoticeRepeats,
+            Self::ClaudeCompactionKeepsPin => nanocode::claude::sim::Mutation::CompactionKeepsPin,
             _ => nanocode::claude::sim::Mutation::None,
         });
         nanocode_backend_codex::sim::mutate(match self {
@@ -96,6 +116,9 @@ impl PromptPinMutation {
             }
             Self::CodexDriftNoticeRepeats => {
                 nanocode_backend_codex::sim::Mutation::DriftNoticeRepeats
+            }
+            Self::CodexCompactionKeepsPin => {
+                nanocode_backend_codex::sim::Mutation::CompactionKeepsPin
             }
             _ => nanocode_backend_codex::sim::Mutation::None,
         });
@@ -106,11 +129,15 @@ impl PromptPinMutation {
             Self::GeminiDriftNoticeRepeats => {
                 nanocode_backend_antigravity::sim::Mutation::DriftNoticeRepeats
             }
+            Self::GeminiCompactionKeepsPin => {
+                nanocode_backend_antigravity::sim::Mutation::CompactionKeepsPin
+            }
             _ => nanocode_backend_antigravity::sim::Mutation::None,
         });
         nanocode_backend_pi::sim::mutate(match self {
             Self::PiPinDropsOnSettings => nanocode_backend_pi::sim::Mutation::PinDropsOnSettings,
             Self::PiDriftNoticeRepeats => nanocode_backend_pi::sim::Mutation::DriftNoticeRepeats,
+            Self::PiCompactionKeepsPin => nanocode_backend_pi::sim::Mutation::CompactionKeepsPin,
             _ => nanocode_backend_pi::sim::Mutation::None,
         });
     }
@@ -121,6 +148,7 @@ pub struct PromptPinStats {
     pub cases: u64,
     pub opens: u64,
     pub notices: u64,
+    pub compactions: u64,
 }
 
 impl PromptPinStats {
@@ -128,6 +156,7 @@ impl PromptPinStats {
         self.cases += other.cases;
         self.opens += other.opens;
         self.notices += other.notices;
+        self.compactions += other.compactions;
     }
 }
 
@@ -194,7 +223,7 @@ fn anthropic_sse(model: &str) -> String {
         },
     });
     let block_start = json!({"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}});
-    let delta = json!({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "done"}});
+    let delta = json!({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": REPLY}});
     let block_stop = json!({"type": "content_block_stop", "index": 0});
     let message_delta = json!({"type": "message_delta", "delta": {"stop_reason": "end_turn", "stop_sequence": null}, "usage": {"output_tokens": 1}});
     let message_stop = json!({"type": "message_stop"});
@@ -223,6 +252,17 @@ impl HttpTransport for ClaudeWire {
             let body = request.body.as_bytes().to_vec();
             drop(request);
             self.0.record(&body);
+            if serde_json::from_slice::<Value>(&body)
+                .is_ok_and(|body| body.get("compaction").is_some())
+            {
+                return Ok(HttpResponse::new(
+                    nanocode_http::types::StatusCode::BAD_REQUEST,
+                    json_headers(),
+                    Box::pin(nanocode_sync::stream::once(async move {
+                        Ok(json!({"type": "error", "error": {"type": "invalid_request_error", "message": "compaction parameter is not supported"}}).to_string().into_bytes())
+                    })),
+                ));
+            }
             Ok(claude_streamed(anthropic_sse(&body_model(&body))))
         })
     }
@@ -255,7 +295,7 @@ impl nanocode::http::Sender for GeminiWire {
         Box::pin(async move {
             self.0.record(&request.body.collect().await?);
             let chunk = json!({
-                "candidates": [{"content": {"role": "model", "parts": [{"text": "done"}]}, "finishReason": "STOP"}],
+                "candidates": [{"content": {"role": "model", "parts": [{"text": REPLY}]}, "finishReason": "STOP"}],
                 "usageMetadata": {"promptTokenCount": 100, "candidatesTokenCount": 1, "totalTokenCount": 101},
             });
             Ok(streamed(format!("data: {chunk}\n\n")))
@@ -273,16 +313,22 @@ impl nanocode::http::Layer for CodexWire {
     ) -> nanocode::http::BoxFuture<'a, Result<nanocode::http::Response, nanocode::http::Error>>
     {
         Box::pin(async move {
-            self.0.record(&request.body.collect().await?);
+            let body = request.body.collect().await?;
+            self.0.record(&body);
             let id = format!("resp_pin{}", self.0.calls());
-            let events = [
-                json!({"type": "response.created", "response": {"id": id}}),
-                json!({"type": "response.output_item.done", "output_index": 0, "item": {
+            let item = if String::from_utf8_lossy(&body).contains(CODEX_COMPACTION) {
+                json!({"type": "compaction", "id": format!("cmp_{id}"), "encrypted_content": format!("COMPACTED_{id}")})
+            } else {
+                json!({
                     "type": "message",
                     "id": format!("msg_{id}"),
                     "role": "assistant",
-                    "content": [{"type": "output_text", "text": "done"}],
-                }}),
+                    "content": [{"type": "output_text", "text": REPLY}],
+                })
+            };
+            let events = [
+                json!({"type": "response.created", "response": {"id": id}}),
+                json!({"type": "response.output_item.done", "output_index": 0, "item": item}),
                 json!({"type": "response.completed", "response": {"id": id, "status": "completed", "output": [], "usage": {"input_tokens": 100, "output_tokens": 1, "total_tokens": 101}}}),
             ];
             let sse: String = events
@@ -534,6 +580,14 @@ struct Ran {
     wrong: Vec<String>,
     opens: u64,
     notices: u64,
+    compactions: u64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Compaction {
+    No,
+    Manual,
+    InTurn,
 }
 
 async fn turn(
@@ -543,6 +597,7 @@ async fn turn(
     instructions: &str,
     audit: bool,
     index: usize,
+    compaction: Compaction,
 ) -> Result<Sent, String> {
     let facts = facts(backend, gates);
     let runtime = runtime(backend, wire, Arc::clone(&facts), instructions, audit)?;
@@ -558,18 +613,42 @@ async fn turn(
             .map_err(|error| format!("claim: {error}"))?;
     }
     let from = wire.calls();
+    let text = match compaction {
+        Compaction::No => format!("turn {index}"),
+        Compaction::Manual => {
+            agent
+                .compact_with_result()
+                .await
+                .map_err(|error| format!("compact before turn {index}: {error}"))?
+                .ok_or_else(|| format!("compact before turn {index} found nothing to compact"))?;
+            format!("turn {index}")
+        }
+        Compaction::InTurn => {
+            agent
+                .set_auto_compact_token_limit(Some(1))
+                .await
+                .map_err(|error| format!("trigger for turn {index}: {error}"))?;
+            format!("turn {index} {}", FILLER.repeat(4_000))
+        }
+    };
     agent
-        .prompt(PromptRequest::new(format!("turn {index}")).request_id(format!("pin-{index}")))
+        .prompt(PromptRequest::new(text).request_id(format!("pin-{index}")))
         .await
         .map_err(|error| format!("turn {index}: {error}"))?
         .result()
         .await
         .map_err(|error| format!("turn {index} result: {error}"))?;
-    if wire.calls() != from + 1 {
-        return Err(format!(
-            "turn {index} made {} model calls, not 1",
-            wire.calls() - from
-        ));
+    let calls = wire.calls() - from;
+    match compaction {
+        Compaction::No if calls != 1 => {
+            return Err(format!("turn {index} made {calls} model calls, not 1"));
+        }
+        Compaction::Manual | Compaction::InTurn if calls < 2 => {
+            return Err(format!(
+                "turn {index} made {calls} model calls, fewer than a compaction and a reply"
+            ));
+        }
+        _ => {}
     }
     let body = wire
         .last()
@@ -600,15 +679,16 @@ async fn run(backend: Backend, wire: &Arc<Wire>) -> Result<Ran, String> {
         wrong: Vec::new(),
         opens: 0,
         notices: 0,
+        compactions: 0,
     };
-    let first = turn(backend, wire, &gates, FIRST, false, 0).await?;
+    let first = turn(backend, wire, &gates, FIRST, false, 0, Compaction::No).await?;
     ran.opens += 1;
     if !first.prefix.contains(FIRST_MARK) {
         ran.wrong
             .push("turn 0 prefix does not carry the instructions".to_owned());
     }
     for index in [1, 2] {
-        let sent = turn(backend, wire, &gates, SECOND, false, index).await?;
+        let sent = turn(backend, wire, &gates, SECOND, false, index, Compaction::No).await?;
         ran.opens += 1;
         if sent.prefix != first.prefix {
             ran.wrong.push(format!(
@@ -638,7 +718,7 @@ async fn run(backend: Backend, wire: &Arc<Wire>) -> Result<Ran, String> {
         }
         ran.notices += notices as u64;
     }
-    let sent = turn(backend, wire, &gates, SECOND, true, 3).await?;
+    let sent = turn(backend, wire, &gates, SECOND, true, 3, Compaction::No).await?;
     ran.opens += 1;
     match backend {
         Backend::Claude => {
@@ -660,6 +740,56 @@ async fn run(backend: Backend, wire: &Arc<Wire>) -> Result<Ran, String> {
                     "turn 3 carries {notices} notices of the changed line, not the 1 delivered before"
                 ));
             }
+        }
+    }
+    for (index, instructions, mark, old, compaction) in [
+        (4, THIRD, THIRD_MARK, SECOND_MARK, Compaction::Manual),
+        (6, FOURTH, FOURTH_MARK, THIRD_MARK, Compaction::InTurn),
+    ] {
+        let compacted = turn(backend, wire, &gates, instructions, true, index, compaction).await?;
+        ran.opens += 1;
+        let wrong = ran.wrong.len();
+        if !compacted.prefix.contains(mark) || compacted.prefix.contains(old) {
+            ran.wrong.push(format!(
+                "turn {index} compacted under changed instructions and kept the old pinned prefix"
+            ));
+        }
+        if !compacted.prefix.contains(AUDIT) {
+            ran.wrong.push(format!(
+                "turn {index} re-pinned at its compaction without the session's tools"
+            ));
+        }
+        let notices = compacted.conversation.matches(mark).count();
+        if notices > 1 {
+            ran.wrong.push(format!(
+                "turn {index} carries {notices} notices of the changed line after its compaction re-pinned it"
+            ));
+        }
+        let index = index + 1;
+        let sent = turn(
+            backend,
+            wire,
+            &gates,
+            instructions,
+            true,
+            index,
+            Compaction::No,
+        )
+        .await?;
+        ran.opens += 1;
+        if sent.prefix != compacted.prefix {
+            ran.wrong.push(format!(
+                "turn {index} reopened after a compaction and lost the re-pinned prefix: {}",
+                differ(&compacted.prefix, &sent.prefix)
+            ));
+        }
+        if sent.conversation.matches(mark).count() > notices {
+            ran.wrong.push(format!(
+                "turn {index} reopened after a compaction re-pinned the instructions and announced them again"
+            ));
+        }
+        if ran.wrong.len() == wrong {
+            ran.compactions += 1;
         }
     }
     Ok(ran)
@@ -698,9 +828,14 @@ fn run_checks(seed: u64, mutation: PromptPinMutation) -> Result<(u64, PromptPinS
             Ok((ran, calls)) => {
                 stats.opens += ran.opens;
                 stats.notices += ran.notices;
+                stats.compactions += ran.compactions;
                 digest = fnv(
                     digest,
-                    format!("{backend:?} {calls} {} {}", ran.opens, ran.notices).as_bytes(),
+                    format!(
+                        "{backend:?} {calls} {} {} {}",
+                        ran.opens, ran.notices, ran.compactions
+                    )
+                    .as_bytes(),
                 );
             }
             Err(error) => wrong.push(error),

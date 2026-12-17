@@ -677,6 +677,16 @@ impl ResponsesAttemptFactory {
         &self.profile
     }
 
+    #[must_use]
+    pub fn with_prefix(&self, prefix: Arc<[ResponseItem]>) -> Self {
+        Self {
+            profile: Arc::new((*self.profile).clone().with_prefix(prefix)),
+            observer: self.observer.clone(),
+            logical_turn: self.logical_turn,
+            session_transport: Arc::clone(&self.session_transport),
+        }
+    }
+
     #[doc(hidden)]
     pub fn with_request_content(
         &self,

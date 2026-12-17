@@ -4241,6 +4241,11 @@ struct SystemText {
     fresh_key: Option<String>,
 }
 
+struct Resolved {
+    text: SystemText,
+    system: std::sync::OnceLock<Option<Arc<Value>>>,
+}
+
 struct StartedToolCall<'a> {
     state: &'a State,
     events: &'a AgentEventPublisher,
@@ -4444,7 +4449,6 @@ struct State {
     host_context: Option<Arc<str>>,
     system: String,
     system_blocks: Option<Arc<Vec<Value>>>,
-    system_value: std::sync::OnceLock<Option<Arc<Value>>>,
     tools: Vec<ToolDefinition>,
     dynamic_tools: Vec<DynamicToolsFactory>,
     tools_ready: Vec<Arc<dyn Fn() -> Result<()> + Send + Sync>>,
@@ -4495,7 +4499,7 @@ struct State {
     refreshed: Atom<Option<Usage>>,
     this: std::sync::OnceLock<Weak<Self>>,
 
-    context: std::sync::OnceLock<SystemText>,
+    context: Atom<Option<Arc<Resolved>>>,
     given_context: Option<(String, Option<String>)>,
     environment: Option<crate::ClaudeEnvironment>,
     fixed_date: bool,
@@ -6040,9 +6044,61 @@ impl State {
         }
         Ok(())
     }
-    fn system_context(&self) -> (&str, Option<&str>) {
-        let context = self.context.get_or_init(|| self.resolve_context());
-        (&context.environment, context.instructions.as_deref())
+    fn resolved(&self) -> Arc<Resolved> {
+        if let Some(resolved) = Option::clone(&self.context.get()) {
+            return resolved;
+        }
+        let resolved = Arc::new(Resolved {
+            text: self.resolve_context(),
+            system: std::sync::OnceLock::new(),
+        });
+        self.context
+            .update(|context| Arc::clone(context.get_or_insert_with(|| Arc::clone(&resolved))))
+    }
+    pub(super) fn repin(&self) -> bool {
+        if crate::sim::mutated(crate::sim::Mutation::CompactionKeepsPin) {
+            return false;
+        }
+        let text = self.fresh_context();
+        let system = self
+            .build_system_from(&text.environment, text.instructions.as_deref())
+            .map(Arc::new);
+        if system == self.current_system() && self.fresh_tools() == self.available_tools() {
+            return false;
+        }
+        self.kept_prefix.set(None);
+        self.sent_prefix.update(SentPrefix::clear);
+        self.context.set(Some(Arc::new(Resolved {
+            text,
+            system: std::sync::OnceLock::from(system),
+        })));
+        true
+    }
+    pub(super) fn repin_cursor(&self, cursor: &mut Cursor) {
+        cursor.template.system = self.current_system();
+        if durable::is_code_only_catalog(&cursor.template.tools) {
+            cursor.template.tools = self.code_only_tools();
+            self.classify_code_only_tools(cursor);
+        } else {
+            self.offer_current_tools(cursor);
+        }
+        cursor.template.apply_cache_ttl();
+    }
+    pub(super) fn offer_current_tools(&self, cursor: &mut Cursor) {
+        cursor.template.tools = self.available_tools();
+        cursor.dynamic_tool_names = cursor
+            .template
+            .tools
+            .iter()
+            .filter_map(|tool| match tool {
+                ClaudeToolSpec::Client(tool)
+                    if !self.tools.iter().any(|fixed| fixed.name == tool.name) =>
+                {
+                    Some(tool.name.clone())
+                }
+                _ => None,
+            })
+            .collect();
     }
     fn hand(&self) -> Option<crate::ClaudeEnvironment> {
         self.hand_environment
@@ -6068,30 +6124,7 @@ impl State {
         crate::environment::git_status(self.workspace()).await
     }
     fn resolve_context(&self) -> SystemText {
-        let (environment, instructions) = match (&self.given_context, &self.environment) {
-            (Some(context), _) => context.clone(),
-            (None, Some(environment)) => environment.clone().on_hand(self.hand()).render(),
-            (None, None) => {
-                let workspace = self.workspace();
-                (
-                    self.hand().map_or_else(
-                        || crate::environment::environment_section(&workspace),
-                        |hand| hand.render().0,
-                    ),
-                    crate::environment::project_instructions(&workspace),
-                )
-            }
-        };
-        let key = durable::instructions_key(instructions.as_deref());
-        let instructions = instructions.map(Arc::<str>::from);
-        let current = SystemText {
-            date: crate::environment::date_of(&environment).to_owned(),
-            environment,
-            fresh: instructions.clone(),
-            fresh_key: key.clone(),
-            instructions,
-            key,
-        };
+        let current = self.fresh_context();
         let Some(kept) = self.kept_context.as_ref().filter(|kept| {
             self.kept_prefix.read(Option::is_some) || self.cache_holds(kept.requested)
         }) else {
@@ -6119,6 +6152,32 @@ impl State {
             key: kept.instructions.clone(),
             fresh: current.fresh,
             fresh_key: current.fresh_key,
+        }
+    }
+    fn fresh_context(&self) -> SystemText {
+        let (environment, instructions) = match (&self.given_context, &self.environment) {
+            (Some(context), _) => context.clone(),
+            (None, Some(environment)) => environment.clone().on_hand(self.hand()).render(),
+            (None, None) => {
+                let workspace = self.workspace();
+                (
+                    self.hand().map_or_else(
+                        || crate::environment::environment_section(&workspace),
+                        |hand| hand.render().0,
+                    ),
+                    crate::environment::project_instructions(&workspace),
+                )
+            }
+        };
+        let key = durable::instructions_key(instructions.as_deref());
+        let instructions = instructions.map(Arc::<str>::from);
+        SystemText {
+            date: crate::environment::date_of(&environment).to_owned(),
+            environment,
+            fresh: instructions.clone(),
+            fresh_key: key.clone(),
+            instructions,
+            key,
         }
     }
     fn folded_date(&self, current: SystemText) -> SystemText {
@@ -6186,7 +6245,8 @@ impl State {
         if exact && drift.is_none() {
             return Vec::new();
         }
-        let context = self.context.get_or_init(|| self.resolve_context());
+        let resolved = self.resolved();
+        let context = &resolved.text;
         let noticed = self.mentions_any(&conversation.messages, &[DEVELOPER_NOTICE_OPEN]);
         let delivered = |prefix: &str| {
             noticed
@@ -6248,7 +6308,8 @@ impl State {
         notices
     }
     fn lend_instructions(&self, kept: &mut durable::SystemContext) {
-        let context = self.context.get_or_init(|| self.resolve_context());
+        let resolved = self.resolved();
+        let context = &resolved.text;
         if kept.text.is_none() && kept.instructions.is_some() && kept.instructions == context.key {
             kept.text.clone_from(&context.instructions);
         }
@@ -6264,9 +6325,10 @@ impl State {
     }
     fn kept_context(&self) -> Option<durable::SystemContext> {
         let requested = self.requested_at.load(Ordering::SeqCst);
-        let Some(context) = self.context.get() else {
+        let Some(resolved) = Option::clone(&self.context.get()) else {
             return self.kept_context.clone();
         };
+        let context = &resolved.text;
         if requested == 0 {
             return None;
         }
@@ -6362,7 +6424,11 @@ impl State {
             _ => recipe.workspace.clone(),
         };
         if workspace == self.workspace() {
-            let (environment, instructions) = self.system_context();
+            let resolved = self.resolved();
+            let (environment, instructions) = (
+                resolved.text.environment.as_str(),
+                resolved.text.instructions.as_deref(),
+            );
             let forked = recipe.lineage.as_ref().is_some_and(|lineage| {
                 matches!(lineage.origin, Origin::Fork | Origin::SideConversation)
             });
@@ -6375,16 +6441,20 @@ impl State {
     fn current_system(&self) -> Option<Arc<Value>> {
         static LAST: std::sync::LazyLock<Atom<Option<Arc<Value>>>> =
             std::sync::LazyLock::new(Atom::default);
-        self.system_value
+        let resolved = self.resolved();
+        resolved
+            .system
             .get_or_init(|| {
-                self.system_context();
                 if let Some(system) = self
                     .kept_prefix
                     .read(|kept| kept.as_ref().and_then(|kept| kept.system.clone()))
                 {
                     return Some(system);
                 }
-                let system = self.build_system()?;
+                let system = self.build_system_from(
+                    &resolved.text.environment,
+                    resolved.text.instructions.as_deref(),
+                )?;
                 if let Some(last) = LAST.read(Clone::clone).filter(|last| **last == system) {
                     return Some(last);
                 }
@@ -6395,8 +6465,11 @@ impl State {
             .clone()
     }
     fn build_system(&self) -> Option<Value> {
-        let (environment, instructions) = self.system_context();
-        self.build_system_from(environment, instructions)
+        let resolved = self.resolved();
+        self.build_system_from(
+            &resolved.text.environment,
+            resolved.text.instructions.as_deref(),
+        )
     }
     fn build_system_from(&self, environment: &str, instructions: Option<&str>) -> Option<Value> {
         if nanocode_home::session_settings().exact_instructions {
@@ -6666,7 +6739,7 @@ impl State {
         events: &'a AgentEventPublisher,
         after_model_call_index: u32,
         compaction: (&'a mut Conversation, &'a Cancellation, CompactionMode),
-        cursor: &'a Cursor,
+        cursor: &'a mut Cursor,
         step: &'a str,
     ) -> AgentFuture<'a, Result<Usage>> {
         Box::pin(self.compact_in_turn_inner(
@@ -6683,7 +6756,7 @@ impl State {
         events: &AgentEventPublisher,
         after_model_call_index: u32,
         compaction: (&mut Conversation, &Cancellation, CompactionMode),
-        cursor: &Cursor,
+        cursor: &mut Cursor,
         step: &str,
     ) -> Result<Usage> {
         let (conversation, cancel, mode) = compaction;
@@ -6698,6 +6771,9 @@ impl State {
             }),
         );
         let result = Box::pin(self.compact_locked(conversation, cancel, mode, cursor, step)).await;
+        if result.is_ok() && self.repin() {
+            self.repin_cursor(cursor);
+        }
         match &result {
             Ok((usage, summary)) => self.emit(
                 events,
@@ -7610,7 +7686,7 @@ impl State {
         drop(self.wire_cache.tools_fingerprint(&self.available_tools()));
     }
     fn available_tools(&self) -> Vec<ClaudeToolSpec> {
-        self.system_context();
+        self.resolved();
         match self.kept_prefix.get().as_ref() {
             Some(kept) => kept.tools.clone(),
             None => self.fresh_tools(),
