@@ -19,6 +19,8 @@ pub struct PiPinnedTemplate {
     pub prompt_cache_key: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub date: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settings: Option<String>,
 }
 use serde::{Deserialize, Serialize};
 use serde_json::Value;

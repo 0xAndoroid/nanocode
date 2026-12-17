@@ -159,6 +159,7 @@ impl CommittedSession {
             workspace: self.model.workspace().to_owned(),
             base_instructions: None,
             request_prefix: Some(Arc::clone(self.model.shared_request_prefix())),
+            request_prefix_settings: self.model.prefix_settings().map(str::to_owned),
             canonical_context: self.model.canonical_context().clone(),
             history: self.model.history(),
             client_authored: self.model.client_authored().clone(),
@@ -194,6 +195,8 @@ pub struct SessionSnapshot {
     base_instructions: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     request_prefix: Option<Arc<[ResponseItem]>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    request_prefix_settings: Option<String>,
     canonical_context: ResponseItem,
     #[serde(with = "shared_history")]
     history: ResponseHistory,
@@ -377,6 +380,7 @@ impl SessionSnapshot {
         prompt_cache_key: String,
         workspace: String,
         request_prefix: Option<Arc<[ResponseItem]>>,
+        request_prefix_settings: Option<String>,
         canonical_context: ResponseItem,
         history: ResponseHistory,
         client_authored: std::collections::BTreeSet<String>,
@@ -391,6 +395,7 @@ impl SessionSnapshot {
             workspace,
             base_instructions: None,
             request_prefix,
+            request_prefix_settings,
             canonical_context,
             history,
             client_authored,
@@ -436,6 +441,7 @@ impl SessionSnapshot {
                     crate::client::session::TOOL_OUTPUT_TOKEN_LIMIT,
                     crate::model::run::spawned_tool_output_tokens,
                 ),
+                settings: self.request_prefix_settings.clone(),
             },
             CodexDecision::Context {
                 workspace: self.workspace.clone(),
@@ -627,6 +633,9 @@ impl SessionSnapshot {
                     self.continuation_policy,
                 )?;
                 checkpoint.restore_reasoning(self.reasoning.clone());
+                checkpoint.restore_prefix_settings(
+                    self.request_prefix_settings.as_deref().map(Arc::from),
+                );
                 if let Some(usage) = self.context_usage.as_ref() {
                     checkpoint.restore_context_usage(usage);
                 }

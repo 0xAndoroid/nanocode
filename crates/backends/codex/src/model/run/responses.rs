@@ -101,7 +101,12 @@ impl ModelRun {
     pub(super) async fn perform_model_call(
         &mut self,
         call_index: u32,
-        (workspace, conversation, factory): (&str, &ConversationState, &ResponsesAttemptFactory),
+        (workspace, conversation, factory, prefix_settings): (
+            &str,
+            &ConversationState,
+            &ResponsesAttemptFactory,
+            Option<&str>,
+        ),
         admitted: Option<crate::agent::ExecutionStep<RecordedModelStep>>,
         refusal_nudged: &mut bool,
         steered: std::pin::Pin<&mut impl Future<Output = ()>>,
@@ -168,6 +173,7 @@ impl ModelRun {
                     template,
                     tool_output_tokens: history_tokens,
                     prefix: factory.profile().shared_prefix(),
+                    prefix_settings: prefix_settings.map(Arc::from),
                     sent: sent.full().clone(),
                     turn: execution_steps
                         .as_ref()

@@ -482,8 +482,14 @@ pub(super) fn build_inner(mut builder: ClaudeBuilder) -> Result<(Arc<State>, Age
         });
     restored.developer_notices.extend(stopped);
     let settings = nanocode_home::session_settings();
-    if crate::sim::mutated(crate::sim::Mutation::PinDropsOnSettings)
-        && (builder.hand_environment.is_some() || settings.overrides_prefix())
+    let live_settings = nanocode_agent_core::pinned_settings(&settings);
+    let repin = !crate::sim::mutated(crate::sim::Mutation::SettingsChangeKeepsPin)
+        && restored.context.as_ref().is_some_and(|kept| {
+            nanocode_agent_core::settings_repin(kept.settings.as_deref(), live_settings.as_deref())
+        });
+    if repin
+        || (crate::sim::mutated(crate::sim::Mutation::PinDropsOnSettings)
+            && (builder.hand_environment.is_some() || settings.overrides_prefix()))
     {
         restored.context = None;
     }
@@ -833,6 +839,7 @@ pub(super) fn build_inner(mut builder: ClaudeBuilder) -> Result<(Arc<State>, Age
         environment: builder.environment,
         fixed_date,
         kept_context,
+        live_settings,
         folded_system: builder.folded_system,
         kept_prefix: Atom::new(kept_prefix),
         sent_prefix: Atom::default(),

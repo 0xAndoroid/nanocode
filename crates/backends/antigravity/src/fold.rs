@@ -15,6 +15,8 @@ pub struct PinnedTemplate {
     pub declarations: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub clearing: Option<(u32, u64)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settings: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]

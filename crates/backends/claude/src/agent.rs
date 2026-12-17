@@ -4504,6 +4504,7 @@ struct State {
     environment: Option<crate::ClaudeEnvironment>,
     fixed_date: bool,
     kept_context: Option<durable::SystemContext>,
+    live_settings: Option<String>,
     folded_system: Option<Arc<Value>>,
     kept_prefix: Atom<Option<Arc<crate::durability::Prefix>>>,
     sent_prefix: Atom<SentPrefix>,
@@ -6340,7 +6341,17 @@ impl State {
             build: crate::environment::build(),
             template: None,
             prefix: Some(self.sent_prefix()),
+            settings: self.prefix_settings(),
         })
+    }
+    pub(super) fn prefix_settings(&self) -> Option<String> {
+        match self.kept_prefix.read(Option::is_some) {
+            true => self
+                .kept_context
+                .as_ref()
+                .and_then(|kept| kept.settings.clone()),
+            false => self.live_settings.clone(),
+        }
     }
     fn sent_prefix(&self) -> Arc<crate::durability::Prefix> {
         if let Some(kept) = Option::clone(&self.kept_prefix.get()) {
@@ -9669,6 +9680,7 @@ pub fn check_claude_parity(timeout_float: f64) -> std::result::Result<ClaudePari
         automatic_cache: false,
         requested_at: 0,
         prefix: None,
+        settings: None,
     };
     let (restored_builder, _, _) =
         ClaudeBuilder::new(Claude::new(client.clone(), "claude-opus-5-5"))

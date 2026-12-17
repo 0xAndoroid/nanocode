@@ -20,6 +20,8 @@ pub enum CodexDecision {
     Template {
         request: Box<RawValue>,
         tool_output_tokens: usize,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        settings: Option<String>,
     },
     Items(Vec<ResponseItem>),
     ClientItems(Vec<ResponseItem>),
@@ -164,6 +166,8 @@ struct Rendered {
 struct Template {
     request: Map<String, Value>,
     tool_output_tokens: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    settings: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -474,6 +478,12 @@ impl CodexFold {
         self.template
             .as_ref()
             .map(|template| (&template.request, template.tool_output_tokens))
+    }
+
+    pub(crate) fn prefix_settings(&self) -> Option<&str> {
+        self.template
+            .as_ref()
+            .and_then(|template| template.settings.as_deref())
     }
 
     pub(crate) fn previous_response_id(&self) -> Option<&str> {
@@ -968,6 +978,7 @@ impl CodexFold {
             CodexDecision::Template {
                 request,
                 tool_output_tokens,
+                settings,
             } => {
                 let request: Map<String, Value> = decode(seq, "request template", request)?;
                 if request.contains_key("input") {
@@ -976,6 +987,7 @@ impl CodexFold {
                 self.template = Some(Template {
                     request,
                     tool_output_tokens: *tool_output_tokens,
+                    settings: settings.clone(),
                 });
                 Ok(())
             }
