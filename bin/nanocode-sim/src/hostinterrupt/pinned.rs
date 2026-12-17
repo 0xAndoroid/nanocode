@@ -100,7 +100,7 @@ impl Case {
 struct Effects(EffectClass);
 
 fn names() -> Vec<String> {
-    ["exec", "wait", TOOL].map(str::to_owned).to_vec()
+    ["python", TOOL].map(str::to_owned).to_vec()
 }
 
 impl nanocode_gates::Tools for Effects {
