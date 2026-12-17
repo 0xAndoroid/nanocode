@@ -36,6 +36,9 @@ name = "rpc_python"
 [[test]]
 name = "mcp_hand"
 
+[[test]]
+name = "embedded_cua"
+
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
 nanocode-io.workspace = true
 nanocode-agent.workspace = true

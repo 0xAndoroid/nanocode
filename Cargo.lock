@@ -749,8 +749,16 @@ dependencies = [
 name = "nanocode-computer-repl"
 version = "1.0.0"
 dependencies = [
+ "nanocode-executor",
  "nanocode-home",
+ "nanocode-io",
+ "nanocode-platform",
  "nanocode-sync",
+ "nanocode-sys",
+ "nanocode-tool-contracts",
+ "nanocode-tool-provider",
+ "nanocode-types",
+ "serde",
  "serde_json",
 ]
 

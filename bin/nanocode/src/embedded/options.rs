@@ -29,6 +29,16 @@ pub struct Hand {
     pub call_timeout: Duration,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum Cua {
+    /// Local embedded sessions reject this default instead of assuming `current_exe()`
+    /// is the `nanocode` CLI.
+    #[default]
+    Unconfigured,
+    Disabled,
+    Driver(PathBuf),
+}
+
 #[derive(Default)]
 pub struct OpenOptions {
     pub home: PathBuf,
@@ -57,6 +67,7 @@ pub struct OpenOptions {
     pub policy: Option<CommandPolicy>,
     pub hand: Option<Hand>,
     pub mcp: Option<nanocode::tools::mcp::McpDispatch>,
+    pub cua: Cua,
 }
 
 pub(super) struct Plan {
@@ -74,7 +85,7 @@ pub(super) struct Launch {
 }
 
 impl OpenOptions {
-    pub(super) fn take_scope(&mut self) -> Result<Arc<SessionScope>> {
+    pub(super) fn take_scope(&mut self) -> Result<(Arc<SessionScope>, host::CuaMode)> {
         let cwd = Path::new(&self.cwd);
         let cwd_is_absolute = if self.hand.is_some() {
             is_absolute_remote_workspace(cwd)
@@ -93,7 +104,7 @@ impl OpenOptions {
         {
             return Err("Python worker and lease paths must be absolute".into());
         }
-        if let Some(hand) = &self.hand {
+        let cua = if let Some(hand) = &self.hand {
             if hand.name.trim().is_empty()
                 || hand.token.trim().is_empty()
                 || hand.endpoint.trim().is_empty()
@@ -102,6 +113,7 @@ impl OpenOptions {
             }
             if self.pyrepl.is_some()
                 || self.policy.is_some()
+                || matches!(self.cua, Cua::Driver(_))
                 || !self.environment.is_empty()
                 || !self.pass_env.is_empty()
                 || self.settings.python_lease.is_some()
@@ -110,31 +122,59 @@ impl OpenOptions {
             }
             self.settings.load_project_instructions = Some(false);
             self.settings.load_user_settings = Some(false);
+            host::CuaMode::Disabled
         } else {
             if self.policy.is_none() {
                 return Err("local session requires a command policy".into());
             }
+            let cua_config = match std::mem::replace(&mut self.cua, Cua::Disabled) {
+                Cua::Unconfigured => {
+                    return Err(
+                        "local session requires an explicit cua configuration: set OpenOptions::cua to Cua::Driver(path) or Cua::Disabled"
+                            .into(),
+                    );
+                }
+                Cua::Driver(path) if !path.is_absolute() => {
+                    return Err("cua-driver path must be absolute".into());
+                }
+                Cua::Disabled => None,
+                Cua::Driver(path) => Some(path),
+            };
             if !self.environment.iter().any(|(key, _)| key == "SHELL") {
                 self.environment.push((
                     "SHELL".into(),
                     nanocode_home::shell::default_shell_path().into(),
                 ));
             }
-            self.check_environment()?;
-        }
-        Ok(Arc::new(SessionScope {
-            settings: Arc::new(std::mem::take(&mut self.settings)),
-            nanocode_home: self.home.clone(),
-            environment: std::mem::take(&mut self.environment),
-            pass_env: std::mem::take(&mut self.pass_env),
-            pyrepl_bin: self.pyrepl.take(),
-            pre_tool_hook: self.policy.take(),
-        }))
+            let tool_home = self.check_environment()?;
+            match cua_config {
+                None => host::CuaMode::Disabled,
+                Some(path) => host::CuaMode::Driver {
+                    path,
+                    home: tool_home,
+                    nanocode_home: self.home.clone(),
+                },
+            }
+        };
+        Ok((
+            Arc::new(SessionScope {
+                settings: Arc::new(std::mem::take(&mut self.settings)),
+                nanocode_home: self.home.clone(),
+                environment: std::mem::take(&mut self.environment),
+                pass_env: std::mem::take(&mut self.pass_env),
+                pyrepl_bin: self.pyrepl.take(),
+                pre_tool_hook: self.policy.take(),
+            }),
+            cua,
+        ))
     }
 
-    fn check_environment(&self) -> Result<()> {
-        let home = self.environment.iter().rev().find(|(key, _)| key == "HOME");
-        if !home.is_some_and(|(_, value)| Path::new(value).is_absolute()) {
+    fn check_environment(&self) -> Result<PathBuf> {
+        let Some((_, home)) = self.environment.iter().rev().find(|(key, _)| key == "HOME") else {
+            return Err("local tools require an absolute HOME".into());
+        };
+        let home = PathBuf::from(home);
+        if !home.is_absolute() {
             return Err("local tools require an absolute HOME".into());
         }
         if self.pass_env.iter().any(|(key, _)| {
@@ -166,7 +206,7 @@ impl OpenOptions {
                 );
             }
         }
-        Ok(())
+        Ok(home)
     }
 
     pub(super) fn selection(&self) -> Result<ModelSelection> {
@@ -195,6 +235,7 @@ impl OpenOptions {
         model: ModelSelection,
         store: SessionStore,
         gates: GateLogs,
+        cua: host::CuaMode,
     ) -> Result<Plan> {
         let thinking = self
             .thinking
@@ -233,7 +274,7 @@ impl OpenOptions {
         if !workspace.is_dir() {
             return Err("session workspace must be a directory".into());
         }
-        let config = self.config(&model, workspace, store, gates)?;
+        let config = self.config(&model, workspace, store, gates, cua)?;
         Ok(Plan {
             config,
             model,
@@ -270,6 +311,7 @@ impl OpenOptions {
         workspace: PathBuf,
         store: SessionStore,
         gates: GateLogs,
+        cua: host::CuaMode,
     ) -> Result<HostConfig> {
         let settings = nanocode_home::session_settings();
         let system_prompt = self.instructions()?;
@@ -298,6 +340,7 @@ impl OpenOptions {
                 Subagents::NativeModels
             },
             replace: self.hand.is_some(),
+            cua,
             runners: Vec::new(),
             runner_servers: Vec::new(),
             gateway: None,
@@ -506,7 +549,6 @@ mod tests {
         );
         Ok(())
     }
-
     #[test]
     fn local_session_without_policy_is_refused() {
         let mut options = OpenOptions {
@@ -627,5 +669,45 @@ mod tests {
             }
             Ok(())
         })
+    }
+
+    #[test]
+    fn embedded_cua_validation_rejects_relative_driver_and_hand_driver() {
+        let temp = std::env::temp_dir();
+        let mut relative = OpenOptions {
+            home: temp.clone(),
+            cwd: temp.display().to_string(),
+            environment: vec![("HOME".into(), temp.clone().into_os_string())],
+            policy: Some(std::sync::Arc::new(|_: &str, _: &std::path::Path| Ok(()))),
+            cua: super::Cua::Driver("relative/cua-driver".into()),
+            ..OpenOptions::default()
+        };
+        let err = relative
+            .take_scope()
+            .err()
+            .expect("relative cua-driver must be rejected");
+        assert!(err.to_string().contains("absolute"), "unexpected: {err}");
+
+        let mut hand_driver = OpenOptions {
+            home: temp.clone(),
+            cwd: temp.display().to_string(),
+            hand: Some(super::Hand {
+                endpoint: "ws://127.0.0.1:9".into(),
+                name: "hand".into(),
+                token: "tok".into(),
+                connect_timeout: std::time::Duration::from_secs(1),
+                call_timeout: std::time::Duration::from_secs(1),
+            }),
+            cua: super::Cua::Driver(temp.join("cua-driver")),
+            ..OpenOptions::default()
+        };
+        let err = hand_driver
+            .take_scope()
+            .err()
+            .expect("replacement hand must reject local cua-driver");
+        assert!(
+            err.to_string().contains("replacement hand"),
+            "unexpected: {err}"
+        );
     }
 }
