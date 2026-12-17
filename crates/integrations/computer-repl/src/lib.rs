@@ -161,6 +161,39 @@ impl ComputerConfig {
         Ok(config)
     }
 
+    /// Build a `cua-driver` configuration from an explicit executable path without
+    /// consulting `current_exe()`, `CUA_DRIVER_PATH`, or `CUA_DRIVER_ARGS`.
+    /// Reads `CUA_REPL_NODE`, `PATH`, and the default Node.js search paths
+    /// (`/opt/homebrew/bin/node`, `/usr/local/bin/node`) to locate Node.js, and forwards
+    /// `CUA_DRIVER_PERMISSION_MODE` and `CUA_REPL_{SETTLE,LAUNCH_TIMEOUT,BROWSER_WAIT,PAGE_SETTLE}_MS`
+    /// from the process environment.
+    pub fn cua_driver_at(
+        driver: impl Into<PathBuf>,
+        home: impl AsRef<std::path::Path>,
+        nanocode_home: impl AsRef<std::path::Path>,
+    ) -> Result<Self, ToolError> {
+        let driver = driver.into();
+        if !driver.is_absolute() {
+            return Err(format!("cua-driver path must be absolute: {}", driver.display()).into());
+        }
+        if !executable(&driver) {
+            return Err(format!(
+                "configured cua-driver is missing or not executable: {}",
+                driver.display()
+            )
+            .into());
+        }
+        let config = Self::cua_driver_config(driver, None, home.as_ref(), nanocode_home.as_ref())?;
+        if !executable(&config.executable) {
+            return Err(format!(
+                "cua-driver CUA needs executable Node.js: {} is missing or not executable",
+                config.executable.display()
+            )
+            .into());
+        }
+        Ok(config)
+    }
+
     pub fn cua_driver() -> Result<Self, ToolError> {
         let home = std::env::var_os("HOME")
             .map(PathBuf::from)
@@ -189,6 +222,16 @@ impl ComputerConfig {
                 )?;
             (driver, None)
         };
+        let nc_home = nanocode_home(&home);
+        Self::cua_driver_config(driver, driver_args, &home, &nc_home)
+    }
+
+    fn cua_driver_config(
+        driver: PathBuf,
+        driver_args: Option<&str>,
+        home: &std::path::Path,
+        nanocode_home: &std::path::Path,
+    ) -> Result<Self, ToolError> {
         let node = std::env::var_os("CUA_REPL_NODE")
             .map(PathBuf::from)
             .or_else(|| program("node"))
@@ -202,17 +245,18 @@ impl ComputerConfig {
         let source = CUA_DRIVER_PROVIDER
             .replacen("__CATALOG__", CUA_DRIVER_CATALOG.trim(), 1)
             .replacen("__VERSION__", env!("CARGO_PKG_VERSION"), 1);
-        let script = provider_script(&home, &source)?;
+        let script = provider_script_in(nanocode_home, &source)?;
         let mut config = Self::new(node);
         config.args = vec![
             OsString::from("--expose-internals"),
             script.into_os_string(),
         ];
         config.environment = [
+            ("HOME", home.as_os_str().to_os_string()),
             ("CUA_DRIVER_PATH", driver.clone().into_os_string()),
             (
                 "CUA_REPL_BROWSER_SOCKET",
-                browser_socket(&home).into_os_string(),
+                nanocode_home.join("browser/browser.sock").into_os_string(),
             ),
         ]
         .into_iter()
@@ -346,10 +390,10 @@ pub fn browser_socket(home: &std::path::Path) -> PathBuf {
     nanocode_home(home).join("browser/browser.sock")
 }
 
-fn provider_script(home: &std::path::Path, source: &str) -> Result<PathBuf, ToolError> {
+fn provider_script_in(nanocode_home: &std::path::Path, source: &str) -> Result<PathBuf, ToolError> {
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     source.hash(&mut hasher);
-    let directory = nanocode_home(home).join("cua");
+    let directory = nanocode_home.join("cua");
     let path = directory.join(format!("cua-driver-{:016x}.mjs", hasher.finish()));
     if std::fs::read(&path).is_ok_and(|bytes| bytes == source.as_bytes()) {
         return Ok(path);
@@ -460,6 +504,7 @@ impl ProviderTool {
 pub struct ComputerTools {
     executor: Arc<dyn ComputerExecutor>,
     catalog: Arc<Vec<ProviderTool>>,
+    unavailable: Option<String>,
 }
 impl ComputerTools {
     pub async fn connect(mut config: ComputerConfig) -> Result<Self, ToolError> {
@@ -480,13 +525,35 @@ impl ComputerTools {
         Self {
             executor: Arc::new(LocalComputer { dispatch }),
             catalog,
+            unavailable: None,
         }
+    }
+
+    /// Build an unavailable `ComputerTools` handle that always advertises the bundled
+    /// `cua-driver` tool catalog and fails every tool invocation with `reason`.
+    pub fn unavailable(reason: impl Into<String>) -> Self {
+        let reason = reason.into();
+        let catalog: Vec<ProviderTool> = serde_json::from_str(CUA_DRIVER_CATALOG)
+            .expect("bundled cua-driver catalog is valid JSON");
+        Self {
+            executor: Arc::new(UnavailableComputer {
+                reason: reason.clone(),
+            }),
+            catalog: Arc::new(catalog),
+            unavailable: Some(reason),
+        }
+    }
+
+    #[must_use]
+    pub fn unavailable_reason(&self) -> Option<&str> {
+        self.unavailable.as_deref()
     }
 
     pub fn new(executor: impl ComputerExecutor, catalog: Vec<ProviderTool>) -> Self {
         Self {
             executor: Arc::new(executor),
             catalog: Arc::new(catalog),
+            unavailable: None,
         }
     }
 
@@ -606,6 +673,28 @@ impl Tool for ComputerTool {
             };
             output
         })
+    }
+}
+
+struct UnavailableComputer {
+    reason: String,
+}
+
+impl ComputerExecutor for UnavailableComputer {
+    fn invoke_tool<'life0, 'life1, 'life2, 'async_trait>(
+        &'life0 self,
+        _name: &'life1 str,
+        _arguments: Value,
+        _context: ToolContext<'life2>,
+    ) -> std::pin::Pin<Box<dyn Future<Output = ToolResult> + Send + 'async_trait>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        'life2: 'async_trait,
+        Self: 'async_trait,
+    {
+        let reason = self.reason.clone();
+        Box::pin(async move { Err(format!("computer use is unavailable: {reason}").into()) })
     }
 }
 

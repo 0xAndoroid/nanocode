@@ -695,6 +695,17 @@ pub fn configure_pi_harness(
     Ok(pi)
 }
 
+#[derive(Clone, Debug)]
+pub enum CuaMode {
+    Cli,
+    Disabled,
+    Driver {
+        path: PathBuf,
+        home: PathBuf,
+        nanocode_home: PathBuf,
+    },
+}
+
 #[derive(Clone)]
 pub struct HostConfig {
     pub workspace: PathBuf,
@@ -702,6 +713,7 @@ pub struct HostConfig {
     pub gates: Option<nanocode_agent_host::GateLogs>,
     pub subagents: Subagents,
     pub replace: bool,
+    pub cua: CuaMode,
     pub runners: Vec<Runner>,
     pub runner_servers: Vec<RunnerServerConfig>,
     pub gateway: Option<Gateway>,
@@ -1359,20 +1371,51 @@ impl Host {
         }
         if config.replace {
             builder = builder.without_cua().runner_management(false);
-        } else if !config.clients.mcp_servers.is_empty() {
-            let mcp = config
-                .clients
-                .mcp_servers
-                .iter()
-                .fold(
-                    match config.headless {
-                        true => nanocode::tools::mcp::Mcp::builder().on_demand(),
-                        false => nanocode::tools::mcp::Mcp::builder(),
-                    },
-                    |mcp, (name, server)| mcp.server(name, server.clone()),
-                )
-                .build()?;
-            builder = builder.tool_provider(mcp);
+        } else {
+            match &config.cua {
+                CuaMode::Disabled => {
+                    builder = builder.without_cua();
+                }
+                CuaMode::Driver {
+                    path,
+                    home,
+                    nanocode_home,
+                } => {
+                    let result = match nanocode_computer_repl::ComputerConfig::cua_driver_at(
+                        path,
+                        home,
+                        nanocode_home,
+                    ) {
+                        Ok(cua_config) => {
+                            nanocode_computer_repl::ComputerTools::connect(cua_config).await
+                        }
+                        Err(error) => Err(error),
+                    };
+                    let computer = match result {
+                        Ok(computer) => computer,
+                        Err(error) => {
+                            nanocode_computer_repl::ComputerTools::unavailable(error.to_string())
+                        }
+                    };
+                    builder = builder.cua(computer);
+                }
+                CuaMode::Cli => {}
+            }
+            if !config.clients.mcp_servers.is_empty() {
+                let mcp = config
+                    .clients
+                    .mcp_servers
+                    .iter()
+                    .fold(
+                        match config.headless {
+                            true => nanocode::tools::mcp::Mcp::builder().on_demand(),
+                            false => nanocode::tools::mcp::Mcp::builder(),
+                        },
+                        |mcp, (name, server)| mcp.server(name, server.clone()),
+                    )
+                    .build()?;
+                builder = builder.tool_provider(mcp);
+            }
         }
         if let Some(dispatch) = config.clients.mcp() {
             builder = builder.tool_provider(dispatch.clone());

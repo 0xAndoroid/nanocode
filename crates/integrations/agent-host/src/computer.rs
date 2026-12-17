@@ -17,12 +17,17 @@ pub(super) type Computer = crate::ComputerTools;
 
 #[cfg(not(target_family = "wasm"))]
 pub(super) fn cell(explicit: Option<Computer>) -> Arc<Cua> {
+    let unavailable = std::sync::OnceLock::new();
+    #[cfg(feature = "cua")]
+    if let Some(reason) = explicit.as_ref().and_then(Computer::unavailable_reason) {
+        let _ = unavailable.set(reason.to_owned());
+    }
     Arc::new(Cua {
         tools: match explicit {
             Some(computer) => nanocode_sync::OnceCell::new_with(Some(Some(shared(&computer)))),
             None => nanocode_sync::OnceCell::new(),
         },
-        unavailable: std::sync::OnceLock::new(),
+        unavailable,
     })
 }
 
