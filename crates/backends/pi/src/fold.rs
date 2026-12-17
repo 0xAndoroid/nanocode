@@ -456,7 +456,10 @@ impl DurableFold for PiFold {
             }) => {
                 if self.awaiting_outcome.as_ref() == Some(&turn) {
                     self.awaiting_outcome = None;
-                    if outcome == Outcome::Completed {
+                    if outcome == Outcome::Completed
+                        || (outcome == Outcome::Cancelled
+                            && !crate::sim::mutated(crate::sim::Mutation::CancelledTurnUnforkable))
+                    {
                         self.completed = Some(ForkBoundary::Prefix(self.messages.len()));
                     }
                 }

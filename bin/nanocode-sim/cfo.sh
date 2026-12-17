@@ -886,6 +886,9 @@ default_table='
 1 canary_reopen_model_codex_keeps_recorded_model canary:8 --scenario reopen_model --mutation codex_keeps_recorded_model
 1 canary_reopen_model_antigravity_keeps_recorded_model canary:8 --scenario reopen_model --mutation antigravity_keeps_recorded_model
 1 canary_reopen_model_pi_keeps_recorded_model canary:8 --scenario reopen_model --mutation pi_keeps_recorded_model
+1 fork_boundary pass --scenario fork_boundary
+1 canary_fork_boundary_facts_cancelled_turn_unforkable canary:8 --scenario fork_boundary --mutation facts_cancelled_turn_unforkable
+1 canary_fork_boundary_pi_cancelled_turn_unforkable canary:8 --scenario fork_boundary --mutation pi_cancelled_turn_unforkable
 4 wire_parity pass --scenario wire_parity
 8 pi_parity pass --scenario pi_parity
 2 pi_parity_twice pass --scenario pi_parity --twice

@@ -403,13 +403,14 @@ where
                     pending.get_or_insert(index);
                 }
                 Fact::Marker(Marker::Status {
-                    status:
-                        TurnStatus::Finished {
-                            outcome: Outcome::Completed,
-                            ..
-                        },
+                    status: TurnStatus::Finished { outcome, .. },
                     ..
-                }) => pending = None,
+                }) if *outcome == Outcome::Completed
+                    || (*outcome == Outcome::Cancelled
+                        && !crate::sim::mutated(crate::sim::Mutation::CancelledTurnUnforkable)) =>
+                {
+                    pending = None;
+                }
                 _ => {}
             }
         }

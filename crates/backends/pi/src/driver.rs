@@ -2599,11 +2599,11 @@ impl Inner {
             }
         };
 
-        if outcome.is_ok()
+        let finished = outcome.is_ok()
             || (matches!(outcome, Err(NanocodeError::TurnCancelled))
                 && cancel.is_fired()
-                && self.life() == OPEN)
-        {
+                && self.life() == OPEN);
+        if finished {
             self.commit_pi_fact(Fact::Decision(Decision::Backend(
                 PiDecision::TurnFinished {
                     request_id: request_id_str.clone(),
@@ -2611,8 +2611,11 @@ impl Inner {
             )))
             .await?;
         }
-        let completed =
-            (outcome.is_ok() && self.config.fact_log.is_none()).then_some(messages.len());
+        let completed = (finished
+            && (outcome.is_ok()
+                || !crate::sim::mutated(crate::sim::Mutation::CancelledTurnUnforkable))
+            && self.config.fact_log.is_none())
+        .then_some(messages.len());
         self.messages.set(messages);
         self.persist_checkpoint_with(completed).await?;
         if let Some(len) = completed {
