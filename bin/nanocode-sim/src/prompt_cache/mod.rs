@@ -20,7 +20,6 @@ pub enum PromptCacheMutation {
     ToolHostPythonOnlyIgnored,
     ToolHostPythonOnlyDropsMcp,
     CodeModeExecDescPlatformDrift,
-    CodeModeReplayWallTimeResets,
     SubagentsIdBeforePreamble,
     ClaudeFoldedCacheTtlDropped,
     ClaudeFoldedRequestedAtDropped,
@@ -88,7 +87,6 @@ impl PromptCacheMutation {
         Self::ToolHostPythonOnlyIgnored,
         Self::ToolHostPythonOnlyDropsMcp,
         Self::CodeModeExecDescPlatformDrift,
-        Self::CodeModeReplayWallTimeResets,
         Self::SubagentsIdBeforePreamble,
         Self::ClaudeFoldedCacheTtlDropped,
         Self::ClaudeFoldedRequestedAtDropped,
@@ -164,7 +162,6 @@ impl PromptCacheMutation {
             Self::ToolHostPythonOnlyIgnored => "tool_host_python_only_ignored",
             Self::ToolHostPythonOnlyDropsMcp => "tool_host_python_only_drops_mcp",
             Self::CodeModeExecDescPlatformDrift => "code_mode_exec_desc_platform_drift",
-            Self::CodeModeReplayWallTimeResets => "code_mode_replay_wall_time_resets",
             Self::SubagentsIdBeforePreamble => "subagents_id_before_preamble",
             Self::ClaudeFoldedCacheTtlDropped => "claude_folded_cache_ttl_dropped",
             Self::ClaudeFoldedRequestedAtDropped => "claude_folded_requested_at_dropped",
@@ -281,11 +278,6 @@ impl PromptCacheMutation {
             Self::CodeModeExecDescPlatformDrift => {
                 nanocode_code_mode::sim::mutate(
                     nanocode_code_mode::sim::Mutation::ExecDescPlatformDrift,
-                );
-            }
-            Self::CodeModeReplayWallTimeResets => {
-                nanocode_code_mode::sim::mutate(
-                    nanocode_code_mode::sim::Mutation::ReplayWallTimeResets,
                 );
             }
             Self::SubagentsIdBeforePreamble => {
