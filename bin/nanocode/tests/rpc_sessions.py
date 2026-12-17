@@ -864,16 +864,18 @@ class Session(RpcCase):
 
     def test_file_read_caps(self):
         path = self.home / "long.txt"
-        data = "é" * 400000 + "END"
-        path.write_text("omit\n" + data + "\nomit")
-        for harness, tool, args, prefix in [
-                ("pi", "read", dict(path=str(path), offset=2, limit=1), ""),
-                ("claude", "Read", dict(file_path=str(path), offset=2, limit=1), "2\t"),
-                ("antigravity", "read_file", dict(Path=str(path), StartLine=2, EndLine=2), "2: ")]:
+        for harness, tool, args, prefix, cap, count, notice in [
+                ("pi", "read", dict(path=str(path), offset=2, limit=1), "", 200000, 0, "exceeds 50.0KB limit"),
+                ("claude", "Read", dict(file_path=str(path), offset=2, limit=1), "2\t", 30000, 14999, "offset=3"),
+                ("antigravity", "read_file", dict(Path=str(path), StartLine=2, EndLine=2), "2: ", 200000, 23038,
+                 "ByteOffset=46079")]:
             with self.subTest(tool=tool), self.rpc(**self.all_providers()[harness]):
-                self.open(harness, tool_output_max_chars=200000)
+                data = "é" * (40000 if harness == "claude" else 400000) + "END"
+                path.write_text("omit\n" + data + "\nomit")
+                self.open(harness, tool_output_max_chars=cap)
                 output = self.tool_round(harness, tool, args)
-                self.assertEqual(output.count("é"), 200000 - len(prefix), output[-300:])
+                self.assertEqual(output.count("é"), count, output[-300:])
+                self.assertIn(notice, output)
                 self.assertEqual(self.spilled(output).rstrip("\n"), prefix + data)
 
     def event_payload(self, kind, tool=None):
@@ -1088,7 +1090,7 @@ for line in sys.stdin:
                                    ("antigravity", "python", 200000)):
             with self.subTest(harness=harness, tool=tool), self.rpc(**self.all_providers()[harness]):
                 self.open(harness, tool_output_max_chars=cap, tool_timeout_max_ms=5000)
-                code = "print('é' * 600000 + 'END')"
+                code = r"print('\x1b[31mprogress\x1b[0m\r' + 'é' * 600000 + 'END')"
                 command = "python3 -c " + shlex.quote(code)
                 if tool == "run_command":
                     args = dict(CommandLine=command, toolSummary="Print text", WaitMsBeforeAsync=5000)

@@ -105,8 +105,7 @@ pub fn read_view<I: Iterator<Item = Result<String, String>>>(
             TOO_LARGE_FOR_ROOM
         }
     };
-    let cap = nanocode_home::session_settings().tool_output_max_chars;
-    if cap.is_none() && limit.is_none() && size > limits.bytes {
+    if limit.is_none() && size > limits.bytes {
         return Err(format!(
             "File content ({}) exceeds maximum allowed size ({}). Use offset and limit parameters to read specific portions of the file, or search for specific content instead of reading the whole file.{}",
             size_text(size),
@@ -128,7 +127,7 @@ pub fn read_view<I: Iterator<Item = Result<String, String>>>(
         }
         if total >= start && end.is_none_or(|end| total < end) {
             selected += line.len() as u64 + u64::from(!lines.is_empty());
-            if cap.is_none() && limit.is_some() && selected > max_selected {
+            if limit.is_some() && selected > max_selected {
                 return Err(format!(
                     "The requested line range contains over {} of text, more than a read can return. Use a smaller limit \u{2014} or, if a single line is this large, no limit will fit it: search for specific content instead.{}",
                     size_text(max_selected),
@@ -146,7 +145,7 @@ pub fn read_view<I: Iterator<Item = Result<String, String>>>(
     let mut banner = None;
     let mut shown = lines.len();
     let mut text = content;
-    if cap.is_none() && tokens > limits.tokens {
+    if tokens > limits.tokens {
         if offset > 1 || limit.is_some() {
             return Err(format!(
                 "File content ({tokens} tokens) exceeds maximum allowed tokens ({}). Use offset and limit parameters to read specific portions of the file, or search for specific content instead of reading the whole file.{}",
@@ -203,7 +202,7 @@ pub fn read_view<I: Iterator<Item = Result<String, String>>>(
         }
         text = page;
     }
-    let mut out = if !text.is_empty() || (shown >= 1 && total > 1) {
+    let out = if !text.is_empty() || (shown >= 1 && total > 1) {
         text.split('\n')
             .enumerate()
             .map(|(index, line)| format!("{}\t{line}", first + index as u64))
@@ -218,13 +217,42 @@ pub fn read_view<I: Iterator<Item = Result<String, String>>>(
         )
     };
     #[cfg(not(target_family = "wasm"))]
-    if let Some(limit) = cap {
-        let (preview, truncated) = nanocode_process::SpillOutput::file_read(&out, limit);
-        return Ok((preview, whole && !truncated));
+    let (mut out, spill) = nanocode_process::SpillOutput::prepare_file(out, 0);
+    #[cfg(target_family = "wasm")]
+    let mut out = out;
+    let max_bytes = nanocode_home::session_settings()
+        .file_read_bytes(usize::try_from(limits.bytes).unwrap_or(usize::MAX));
+    if out.len() > max_bytes {
+        let page = &out[..out.floor_char_boundary(max_bytes)];
+        let (cut, help) = if let Some(end) = page.rfind('\n') {
+            let count = page[..end].split('\n').count();
+            let next = first + count as u64;
+            (
+                end,
+                format!("Call Read with offset={next} limit={count} for the next page."),
+            )
+        } else {
+            (
+                page.len(),
+                format!(
+                    "Line {first} does not fit. Use Grep to find specific content, or Read with offset={} limit=1 to skip this line.",
+                    first + 1
+                ),
+            )
+        };
+        out.truncate(cut);
+        banner = Some(format!(
+            "{TRUNCATED}{file_path}: {max_bytes}-byte limit. {help}]"
+        ));
     }
     let whole = whole && banner.is_none();
     if let Some(banner) = banner {
         out.push_str(&format!("\n<system-reminder>{banner}</system-reminder>"));
+    }
+    #[cfg(not(target_family = "wasm"))]
+    if let Some(note) = spill {
+        out.push_str("\n\n");
+        out.push_str(&note);
     }
     Ok((out, whole))
 }

@@ -121,29 +121,19 @@ pub async fn run(files: &dyn FileHost, cwd: &Path, args: &Value) -> Result<ReadO
         (all_lines[start_line..].join("\n"), None)
     };
 
+    let max_bytes =
+        nanocode_process_contracts::session_settings().file_read_bytes(DEFAULT_MAX_BYTES);
     #[cfg(not(target_family = "wasm"))]
-    if let Some(cap) = nanocode_process_contracts::session_settings().tool_output_max_chars {
-        let (mut text, truncated) =
-            nanocode_process::SpillOutput::file_read(&selected_content, cap);
-        if !truncated
-            && let Some(lines) = user_limited_lines
-            && start_line + lines < total_file_lines
-        {
-            let remaining = total_file_lines - start_line - lines;
-            let next = start_line_display + lines;
-            text.push_str(&format!(
-                "\n\n[{remaining} more lines in file. Use offset={next} to continue.]"
-            ));
-        }
-        return Ok(ReadOutput::Text(text));
-    }
-    let truncation = truncate_head(&selected_content, DEFAULT_MAX_LINES, DEFAULT_MAX_BYTES);
+    let (selected_content, spill) =
+        nanocode_process::SpillOutput::prepare_file(selected_content, 0);
+    let truncation = truncate_head(&selected_content, DEFAULT_MAX_LINES, max_bytes);
 
     let output_text = if truncation.first_line_exceeds_limit {
         let first_line_size = format_size(all_lines.get(start_line).map_or(0, |line| line.len()));
         format!(
-            "[Line {start_line_display} is {first_line_size}, exceeds {} limit. Use bash: sed -n '{start_line_display}p' {raw_path} | head -c {DEFAULT_MAX_BYTES}]",
-            format_size(DEFAULT_MAX_BYTES)
+            "[Line {start_line_display} is {first_line_size}, exceeds {} limit. Use bash: sed -n '{start_line_display}p' {raw_path} | head -c {max_bytes}. Use offset={} to skip this line.]",
+            format_size(max_bytes),
+            start_line_display + 1
         )
     } else if truncation.truncated {
         let end_line_display = start_line_display + truncation.output_lines - 1;
@@ -157,7 +147,7 @@ pub async fn run(files: &dyn FileHost, cwd: &Path, args: &Value) -> Result<ReadO
             format!(
                 "{}\n\n[Showing lines {start_line_display}-{end_line_display} of {total_file_lines} ({} limit). Use offset={next_offset} to continue.]",
                 truncation.content,
-                format_size(DEFAULT_MAX_BYTES)
+                format_size(max_bytes)
             )
         }
     } else if let Some(limited) = user_limited_lines
@@ -173,5 +163,9 @@ pub async fn run(files: &dyn FileHost, cwd: &Path, args: &Value) -> Result<ReadO
         truncation.content
     };
 
+    #[cfg(not(target_family = "wasm"))]
+    if let Some(note) = spill {
+        return Ok(ReadOutput::Text(output_text + "\n\n" + &note));
+    }
     Ok(ReadOutput::Text(output_text))
 }
