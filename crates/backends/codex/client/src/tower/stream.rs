@@ -390,6 +390,16 @@ pub(crate) async fn first_output<S: ResponseEventSource>(
     call_index: u32,
     starts: &Starts,
 ) -> Result<VecDeque<ReceivedText>, ResponsesServiceError> {
+    first_output_with_progress(source, events, call_index, starts, || {}).await
+}
+
+pub(crate) async fn first_output_with_progress<S: ResponseEventSource>(
+    source: &mut S,
+    events: &EventSink,
+    call_index: u32,
+    starts: &Starts,
+    on_event: impl Fn(),
+) -> Result<VecDeque<ReceivedText>, ResponsesServiceError> {
     #[derive(Deserialize)]
     struct Item<'a> {
         #[serde(rename = "type", borrow)]
@@ -410,6 +420,7 @@ pub(crate) async fn first_output<S: ResponseEventSource>(
             .next_text()
             .await
             .map_err(|error| ResponsesServiceError::responses(error, FailurePhase::Receive, 0))?;
+        on_event();
         let preamble = if let Ok(event) = serde_json::from_str::<Kind<'_>>(received.text.as_str()) {
             let reasoning_item = event.item.is_some_and(|item| item.kind == "reasoning");
             let added = reasoning_item && event.kind == "response.output_item.added";
