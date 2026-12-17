@@ -10,6 +10,7 @@ use nanocode::{
     ModelSelection, ModelTransport, ServiceTier, Thinking,
     durability::SessionStore,
     pi::{PiHarness, ProviderKind},
+    tools::attachment::is_absolute_remote_workspace,
 };
 use nanocode_agent_host::GateLogs;
 
@@ -74,7 +75,13 @@ pub(super) struct Launch {
 
 impl OpenOptions {
     pub(super) fn take_scope(&mut self) -> Result<Arc<SessionScope>> {
-        if !self.home.is_absolute() || !Path::new(&self.cwd).is_absolute() {
+        let cwd = Path::new(&self.cwd);
+        let cwd_is_absolute = if self.hand.is_some() {
+            is_absolute_remote_workspace(cwd)
+        } else {
+            cwd.is_absolute()
+        };
+        if !self.home.is_absolute() || !cwd_is_absolute {
             return Err("session home and cwd must be absolute paths".into());
         }
         if self.pyrepl.as_ref().is_some_and(|path| !path.is_absolute())
@@ -387,9 +394,95 @@ impl OpenOptions {
 
 #[cfg(test)]
 mod tests {
-    use nanocode::{Model, codex::CyberAccessProgram};
+    use std::{
+        future::Future,
+        path::{Path, PathBuf},
+        sync::Arc,
+        time::Duration,
+    };
 
-    use super::{CyberAccessProgramArg, OpenOptions, Result};
+    use nanocode::{Model, codex::CyberAccessProgram};
+    use nanocode_executor::{Builder, JoinHandle, TcpListener};
+    use nanocode_sync::{SinkExt, StreamExt};
+    use nanocode_websocket::{Message, server::Request};
+    use serde_json::json;
+
+    use super::{CyberAccessProgramArg, Hand, OpenOptions, Result};
+    use crate::embedded::Session;
+
+    const UNIX: &str = "/remote/work space";
+    const WINDOWS: &str = r"C:\Users\user\work space";
+    const VERBATIM: &str = r"\\?\C:\Users\user\work space";
+    const FOREIGN: &str = if cfg!(windows) { UNIX } else { VERBATIM };
+    const TOKEN: &str = "fixture-only";
+    const NAME: &str = "loopback";
+    const DEADLINE: Duration = Duration::from_secs(30);
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(label: &str) -> Result<Self> {
+            let path = std::env::temp_dir().join(format!(
+                "nanocode-{label}-{}-{}",
+                std::process::id(),
+                nanocode_platform::uuid_v4()
+            ));
+            std::fs::create_dir(&path)?;
+            Ok(Self(path))
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn run(future: impl Future<Output = Result<()>>) -> Result<()> {
+        let runtime = Builder::new_current_thread().enable_all().build()?;
+        runtime.block_on(async { nanocode_executor::timeout(DEADLINE, future).await? })
+    }
+
+    async fn advertise(name: &str, workspace: &str) -> Result<(String, JoinHandle<Result<()>>)> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let url = format!("ws://{}", listener.local_addr()?);
+        let catalog =
+            json!({"type": "catalog", "name": name, "workspace": workspace, "definitions": []})
+                .to_string();
+        let served = nanocode_executor::spawn(async move {
+            let (stream, _) = listener.accept().await?;
+            let mut ws =
+                nanocode_websocket::accept_hdr_async(stream, |request: &Request, response| {
+                    assert_eq!(
+                        request
+                            .headers()
+                            .get("authorization")
+                            .and_then(|value| value.to_str().ok()),
+                        Some("Bearer fixture-only")
+                    );
+                    Ok(response)
+                })
+                .await?;
+            ws.send(Message::text(catalog)).await?;
+            while let Some(Ok(message)) = ws.next().await {
+                if matches!(message, Message::Close(_)) {
+                    break;
+                }
+            }
+            Ok(())
+        });
+        Ok((url, served))
+    }
+
+    fn hand(endpoint: String) -> Hand {
+        Hand {
+            endpoint,
+            name: NAME.into(),
+            token: TOKEN.into(),
+            connect_timeout: DEADLINE,
+            call_timeout: DEADLINE,
+        }
+    }
 
     #[test]
     fn codex_app_server_daybreak_profile_selects_gpt_6_sol_with_daybreak_blue() -> Result<()> {
@@ -463,5 +556,76 @@ mod tests {
             error.to_string().contains("command policy"),
             "unexpected error: {error}"
         );
+    }
+
+    #[test]
+    fn embedded_open_binds_exact_cwd_across_platforms() -> Result<()> {
+        run(async {
+            for cwd in [
+                UNIX,
+                WINDOWS,
+                VERBATIM,
+                r"\\?\UNC\server\share\work space",
+                "C:/work",
+                "//remote/./space/../work space/",
+            ] {
+                let (endpoint, served) = advertise(NAME, cwd).await?;
+                let home = TempDir::new("cross-os-hand")?;
+                let options = OpenOptions {
+                    home: home.0.clone(),
+                    cwd: cwd.into(),
+                    hand: Some(hand(endpoint)),
+                    harness: "pi".into(),
+                    model: "claude-sonnet-4-6".into(),
+                    provider: Some("anthropic".into()),
+                    base_url: Some("http://127.0.0.1:0".into()),
+                    auth_mode: Some("api-key".into()),
+                    env: [("ANTHROPIC_API_KEY".into(), "local-fixture".into())].into(),
+                    ..OpenOptions::default()
+                };
+                let opened = Session::open(options).await;
+                let closed = match opened {
+                    Ok(session) => session.close(false).await,
+                    Err(error) => Err(error),
+                };
+                drop(home);
+                closed?;
+                served.await??;
+            }
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn embedded_local_cwd_and_session_home_are_host_native() -> Result<()> {
+        run(async {
+            let native = std::env::temp_dir();
+            let foreign = if cfg!(windows) { UNIX } else { WINDOWS };
+            for (home, cwd, replaced) in [
+                (native.clone(), foreign, false),
+                (foreign.into(), FOREIGN, true),
+                (native.clone(), "C:work", true),
+            ] {
+                let mut options = OpenOptions {
+                    home,
+                    cwd: cwd.into(),
+                    ..OpenOptions::default()
+                };
+                if replaced {
+                    options.hand = Some(hand("ws://127.0.0.1:0".into()));
+                } else {
+                    options.policy = Some(Arc::new(|_: &str, _: &Path| Ok(())));
+                    options.environment = vec![("HOME".into(), native.clone().into())];
+                }
+                let Err(error) = Session::open(options).await else {
+                    return Err("accepted an invalid workspace".into());
+                };
+                assert_eq!(
+                    error.to_string(),
+                    "session home and cwd must be absolute paths"
+                );
+            }
+            Ok(())
+        })
     }
 }
