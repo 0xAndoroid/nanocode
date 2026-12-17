@@ -7047,6 +7047,10 @@ impl Registry {
                         session.follow_up_output = None;
                     } else if let AgentStatus::Completed { output } = &session.status {
                         session.follow_up_output = Some(output.clone());
+                    } else if recovered.is_none()
+                        && crate::sim::mutated(crate::sim::Mutation::MessageResumeDropsResult)
+                    {
+                        session.follow_up_output = None;
                     }
                     if !matches!(session.status, AgentStatus::Interrupted) {
                         session.in_flight_calls = Vec::new();
@@ -9837,7 +9841,9 @@ impl ChildSession {
     fn fail_to_start(&mut self, revision: u64, error: String) -> Option<u64> {
         let follow_up = self.follow_up_output.take();
         if !matches!(self.status, AgentStatus::Closing | AgentStatus::Closed) {
-            if let Some(output) = follow_up {
+            if let Some(output) = follow_up
+                && !crate::sim::mutated(crate::sim::Mutation::FailedStartDropsResult)
+            {
                 self.status = AgentStatus::Completed { output };
                 return self.completion.revision();
             }

@@ -31,7 +31,9 @@ use crate::{
     board::identity,
     executor::{Clock, Ended, Executor, Task},
     rng::Rng,
-    scripted::{Counts, Ledger, Script, ScriptedFactory, ScriptedStore, simulated_model},
+    scripted::{
+        Counts, Ledger, Script, ScriptedFactory, ScriptedStore, TurnFailure, simulated_model,
+    },
 };
 
 pub const CHILDREN_MIN: u64 = 1;
@@ -88,6 +90,8 @@ pub enum AgentsMutation {
     CapacityUntyped,
     KeptRedelivered,
     FailedFollowUpDropsResult,
+    MessageResumeDropsResult,
+    FailedStartDropsResult,
     FactsJournaled,
     DirectoryIgnoresIds,
     DirectoryIncludesOutput,
@@ -106,7 +110,7 @@ pub enum AgentsMutation {
 }
 
 impl AgentsMutation {
-    const ALL: [Self; 38] = [
+    const ALL: [Self; 40] = [
         Self::None,
         Self::CancelIgnored,
         Self::ShutdownHangs,
@@ -130,6 +134,8 @@ impl AgentsMutation {
         Self::CapacityUntyped,
         Self::KeptRedelivered,
         Self::FailedFollowUpDropsResult,
+        Self::MessageResumeDropsResult,
+        Self::FailedStartDropsResult,
         Self::FactsJournaled,
         Self::DirectoryIgnoresIds,
         Self::DirectoryIncludesOutput,
@@ -178,6 +184,8 @@ impl AgentsMutation {
             Self::CapacityUntyped => "capacity_untyped",
             Self::KeptRedelivered => "kept_redelivered",
             Self::FailedFollowUpDropsResult => "failed_follow_up_drops_result",
+            Self::MessageResumeDropsResult => "message_resume_drops_result",
+            Self::FailedStartDropsResult => "failed_start_drops_result",
             Self::FactsJournaled => "facts_journaled",
             Self::DirectoryIgnoresIds => "directory_ignores_ids",
             Self::DirectoryIncludesOutput => "directory_includes_output",
@@ -1967,6 +1975,26 @@ async fn routed_once(shape: &Shape, ledger: &Arc<Ledger>) -> Result<(), String> 
 
 const KEPT_SESSION: &str = "kept-once";
 
+async fn submit_kept(tools: &WaitTools, ledger: &Ledger, child: &str) -> Result<(), String> {
+    let (_, input) = ledger
+        .pending_turn(child)
+        .ok_or_else(|| format!("{child} has no running turn to submit from"))?;
+    let context = ToolContext::new("sim", child, "submit", &[], DEFAULT_TOOL_OUTPUT_TOKENS)
+        .with_instruction_revision(input["instruction_revision"].as_u64());
+    let receipt = call_subagent_tool(
+        tools,
+        "submit_result",
+        serde_json::json!({"output": "kept"}),
+        context,
+    )
+    .await?
+    .structured_result();
+    if receipt["accepted"] != true {
+        return Err(format!("{child}'s submit_result was rejected: {receipt}"));
+    }
+    Ok(())
+}
+
 async fn kept_once(shape: &Shape, ledger: &Arc<Ledger>) -> Result<(), String> {
     let (registry, control, updates) = nanocode_subagents::channel(DEFAULT_MAX_SUBAGENTS);
     let root = AgentHandle::new(
@@ -1996,27 +2024,7 @@ async fn kept_once(shape: &Shape, ledger: &Arc<Ledger>) -> Result<(), String> {
         .child_session_id(KEPT_SESSION, id)
         .await
         .map_err(shown)?;
-    let (_, input) = ledger
-        .pending_turn(&child)
-        .ok_or_else(|| format!("agent {id} has no running turn to submit from"))?;
-    let revision = input["instruction_revision"].as_u64();
-    let submit = tools
-        .inner
-        .iter()
-        .find(|tool| tool.definition().name() == "submit_result")
-        .ok_or("the subagent tools have no submit_result")?;
-    let context =
-        ToolContext::new("sim", &child, "submit", &[], 1000).with_instruction_revision(revision);
-    submit
-        .execute(
-            ToolInput::Function(
-                serde_json::value::to_raw_value(&serde_json::json!({"output": "kept"}))
-                    .map_err(shown)?,
-            ),
-            context,
-        )
-        .await
-        .map_err(|error| format!("agent {id}'s submit_result failed: {error:?}"))?;
+    submit_kept(&tools, ledger, &child).await?;
     let poll = Duration::from_millis(shape.script.step_latency_ms_min);
     let settled = async || -> Result<AgentStatus, String> {
         loop {
@@ -2090,9 +2098,8 @@ async fn kept_once(shape: &Shape, ledger: &Arc<Ledger>) -> Result<(), String> {
         .child_session_id(KEPT_SESSION, peer.agent_id)
         .await
         .map_err(shown)?;
-    ledger.fail_next_turn(&child);
-    registry
-        .send_message(
+    let follow_up = || {
+        registry.send_message(
             &sender,
             None,
             id,
@@ -2101,8 +2108,27 @@ async fn kept_once(shape: &Shape, ledger: &Arc<Ledger>) -> Result<(), String> {
             None,
             "peer follow-up".to_owned(),
         )
-        .await
-        .map_err(shown)?;
+    };
+    ledger.fail_next_turn(&child, TurnFailure::Start);
+    if let Ok(receipt) = follow_up().await {
+        return Err(format!(
+            "agent {id}'s rejected start was admitted: {receipt:?}"
+        ));
+    }
+    let status = settled().await?;
+    if status != accepted {
+        return Err(format!(
+            "receipted_child_lost: agent {id} ended {status:?} after a rejected peer start"
+        ));
+    }
+    let pending = registry.activity(KEPT_SESSION).await.pending_completions;
+    if pending.iter().any(|(agent, _)| *agent == id) {
+        return Err(format!(
+            "agent {id}'s rejected start repeated its completion"
+        ));
+    }
+    ledger.fail_next_turn(&child, TurnFailure::Stream);
+    follow_up().await.map_err(shown)?;
     let status = settled().await?;
     if ledger.pending_turn(&child).is_none() {
         return Err(format!("agent {id}'s peer turn did not hit the stream cut"));
@@ -2124,6 +2150,128 @@ async fn kept_once(shape: &Shape, ledger: &Arc<Ledger>) -> Result<(), String> {
         .await
         .map_err(|error| format!("close_all after the kept result check failed: {error}"))?;
     drop((registry, updates, parent, events, root));
+    Ok(())
+}
+
+const KEPT_RESTART: &str = "kept-restart";
+
+async fn unread_kept(registry: &Registry, id: AgentId, poll: Duration) -> Result<u64, String> {
+    let pending = loop {
+        let activity = registry.activity(KEPT_RESTART).await;
+        if activity.active.is_empty() {
+            break activity.pending_completions;
+        }
+        nanocode_platform::sleep(poll).await;
+    };
+    let entry = registry
+        .directory(KEPT_RESTART, true, false)
+        .await
+        .map_err(shown)?
+        .into_iter()
+        .find(|entry| entry.agent_id == id)
+        .ok_or_else(|| format!("agent {id} disappeared from the directory"))?;
+    if !matches!(&entry.status, AgentStatus::Completed { output } if output == "kept") {
+        return Err(format!(
+            "receipted_child_lost: agent {id} published {:?} instead of its accepted result",
+            entry.status
+        ));
+    }
+    let revision = entry.completion_revision.ok_or("no completion revision")?;
+    if !pending.contains(&(id, revision)) {
+        return Err(format!(
+            "agent {id}'s completion {revision} not pending: {pending:?}"
+        ));
+    }
+    Ok(revision)
+}
+
+async fn kept_on_restart(shape: &Shape, ledger: &Arc<Ledger>) -> Result<(), String> {
+    let poll = Duration::from_millis(shape.script.step_latency_ms_min);
+    let store = Arc::new(nanocode_subagents::MemorySubagentStore::new());
+    let root = AgentHandle::new(
+        KEPT_RESTART,
+        simulated_model(),
+        Arc::new(ScriptedFactory::with_final_message(
+            Arc::clone(ledger),
+            "finished",
+        )),
+    );
+    let (registry, control, updates) = nanocode_subagents::channel(DEFAULT_MAX_SUBAGENTS);
+    registry.set_store(store.clone());
+    let tools = nanocode_subagents::install_tools(
+        WaitTools::default(),
+        root.clone(),
+        Arc::clone(&registry),
+    )
+    .map_err(shown)?;
+    let started = nanocode_subagents::start_agents(&root, &registry, KEPT_RESTART, tasks(2))
+        .await
+        .map_err(shown)?;
+    let [target, peer] = started.as_slice() else {
+        return Err("the restart needs a child and a peer".to_owned());
+    };
+    let id = target.agent_id;
+    let child = registry
+        .child_session_id(KEPT_RESTART, id)
+        .await
+        .map_err(shown)?;
+    let sender = registry
+        .child_session_id(KEPT_RESTART, peer.agent_id)
+        .await
+        .map_err(shown)?;
+    submit_kept(&tools, ledger, &child).await?;
+    let unread = unread_kept(&registry, id, poll).await?;
+    ledger.redraw(&child);
+    registry
+        .send_message(
+            &sender,
+            None,
+            id,
+            MessagePriority::Deferred,
+            MessagePurpose::Coordinate,
+            None,
+            "peer follow-up".to_owned(),
+        )
+        .await
+        .map_err(shown)?;
+    control.close_all(KEPT_RESTART).await.map_err(shown)?;
+    drop((registry, control, updates, tools));
+    resume_kept(root, store, id, unread, poll).await
+}
+
+async fn resume_kept(
+    root: AgentHandle,
+    store: Arc<nanocode_subagents::MemorySubagentStore>,
+    id: AgentId,
+    unread: u64,
+    poll: Duration,
+) -> Result<(), String> {
+    let (registry, control, updates) = nanocode_subagents::channel(DEFAULT_MAX_SUBAGENTS);
+    registry.set_store(store);
+    nanocode_subagents::install_tools(WaitTools::default(), root, Arc::clone(&registry))
+        .map_err(shown)?;
+    let report = registry.restore(KEPT_RESTART).await.map_err(shown)?;
+    if report.interrupted != [id] {
+        return Err(format!(
+            "expected the peer turn to be interrupted: {report:?}"
+        ));
+    }
+    let resumed = registry.resume_interrupted(KEPT_RESTART).await;
+    if !matches!(resumed.as_slice(), [(agent, Ok(receipt))] if *agent == id
+        && receipt.disposition == nanocode_subagents::MessageDisposition::Started)
+    {
+        return Err(format!(
+            "agent {id} did not resume through a message: {resumed:?}"
+        ));
+    }
+    let after = unread_kept(&registry, id, poll).await?;
+    if after != unread {
+        return Err(format!(
+            "agent {id}'s unread completion changed from {unread} to {after}"
+        ));
+    }
+    control.close_all(KEPT_RESTART).await.map_err(shown)?;
+    drop((registry, updates));
     Ok(())
 }
 
@@ -2943,6 +3091,8 @@ async fn drive(shape: &Shape, ledger: &Arc<Ledger>, clock: &Arc<Clock>) -> Resul
     ledger.trace("routed once");
     kept_once(shape, ledger).await?;
     ledger.trace("kept once");
+    kept_on_restart(shape, ledger).await?;
+    ledger.trace("kept on restart");
     plain_final_message_accepted(shape, ledger).await?;
     ledger.trace("plain final accepted");
     list_selection(shape, ledger).await?;
@@ -3014,6 +3164,14 @@ pub fn simulate(seed: u64, mutation: AgentsMutation) -> AgentOutcome {
     }
     if mutation == AgentsMutation::KeptRedelivered {
         nanocode_subagents::sim::mutate(nanocode_subagents::sim::Mutation::KeptRedelivered);
+    }
+    if mutation == AgentsMutation::MessageResumeDropsResult {
+        nanocode_subagents::sim::mutate(
+            nanocode_subagents::sim::Mutation::MessageResumeDropsResult,
+        );
+    }
+    if mutation == AgentsMutation::FailedStartDropsResult {
+        nanocode_subagents::sim::mutate(nanocode_subagents::sim::Mutation::FailedStartDropsResult);
     }
     if mutation == AgentsMutation::FailedFollowUpDropsResult {
         nanocode_subagents::sim::mutate(
