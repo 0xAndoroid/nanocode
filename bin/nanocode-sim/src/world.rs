@@ -27,16 +27,23 @@ pub struct WorldCounts {
     pub hedges: u64,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Stop {
+    Never,
+    Cancel,
+    Close,
+}
+
 #[derive(Default)]
 struct State {
     effects: BTreeMap<String, u64>,
     sent: BTreeMap<String, BTreeSet<u64>>,
     acked: BTreeMap<String, BTreeMap<u64, String>>,
-    started: BTreeMap<String, BTreeSet<u64>>,
+    started: BTreeMap<String, BTreeSet<(u64, u64)>>,
     seen: BTreeMap<String, BTreeSet<(u64, u64)>>,
     cancel_target: Option<String>,
     held: BTreeSet<String>,
-    stopped: BTreeSet<String>,
+    stopped: BTreeMap<String, Stop>,
     reconciled: BTreeSet<String>,
     cancelled: BTreeMap<String, BTreeSet<u64>>,
     children: BTreeSet<String>,
@@ -166,25 +173,33 @@ impl World {
         })
     }
 
-    pub fn start_turn(&self, label: &str, turn: u64) -> Result<(), String> {
+    pub fn start_turn(&self, label: &str, turn: u64) {
         let repeated = self.with(|state| {
+            let epoch = state.epoch;
             !state
                 .started
                 .entry(label.to_owned())
                 .or_default()
-                .insert(turn)
+                .insert((epoch, turn))
                 && state.reconciled.contains(label)
         });
         if repeated {
-            let error = format!("reconciled {label} tried to dispatch turn {turn} twice");
-            self.wrong(error.clone());
-            return Err(error);
+            self.wrong(format!(
+                "reconciled {label} tried to dispatch turn {turn} twice"
+            ));
         }
-        Ok(())
     }
 
     pub fn started(&self, label: &str) -> BTreeSet<u64> {
-        self.with(|state| state.started.get(label).cloned().unwrap_or_default())
+        self.with(|state| {
+            state
+                .started
+                .get(label)
+                .into_iter()
+                .flatten()
+                .map(|&(_, turn)| turn)
+                .collect()
+        })
     }
 
     pub fn see(&self, label: &str, turn: u64) {
@@ -243,13 +258,13 @@ impl World {
         self.with(|state| state.cancelled.get(label).cloned().unwrap_or_default())
     }
 
-    pub fn stop(&self, root: &str) {
-        self.with(|state| state.stopped.insert(root.to_owned()));
+    pub(crate) fn stop(&self, root: &str, stop: Stop) {
+        self.with(|state| state.stopped.insert(root.to_owned(), stop));
     }
 
-    pub fn stopped(&self, label: &str) -> bool {
+    pub(crate) fn stop_of(&self, label: &str) -> Stop {
         let root = label.split_once('.').map_or(label, |(root, _)| root);
-        self.with(|state| state.stopped.contains(root))
+        self.with(|state| state.stopped.get(root).copied().unwrap_or(Stop::Never))
     }
 
     pub fn child_call(&self, label: &str) {
