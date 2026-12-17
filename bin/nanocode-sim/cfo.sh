@@ -858,6 +858,8 @@ default_table='
 1 canary_scope_routes_past_expiry canary:16 --scenario scope --mutation routes_past_expiry
 1 canary_scope_chain_in_store_order canary:16 --scenario scope --mutation chain_in_store_order
 1 canary_scope_release_stops_at_drain canary:16 --scenario scope --mutation release_stops_at_drain
+1 pi_parity pass --scenario pi_parity
+1 canary_pi_parity_turn_usage_exclusive canary:8 --scenario pi_parity --mutation turn_usage_exclusive
 4 wire_parity pass --scenario wire_parity
 8 pi_parity pass --scenario pi_parity
 2 pi_parity_twice pass --scenario pi_parity --twice
