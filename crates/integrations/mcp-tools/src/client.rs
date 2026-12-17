@@ -28,6 +28,8 @@ use nanocode_mcp_http::{
 };
 
 use super::config::{McpPaymentManagement, McpPaymentProvider, McpServer, McpTransport};
+#[cfg(not(target_family = "wasm"))]
+use super::config::{McpSecrets, McpStderrSink, StdioEnvironment};
 use super::pagination::collect_paginated;
 #[cfg(not(target_family = "wasm"))]
 use super::stdio;
@@ -37,6 +39,22 @@ const MCP_CLIENT_NAME: &str = "nanocode-mcp-client";
 const MCP_USER_AGENT: &str = concat!("nanocode-mcp-client/", env!("CARGO_PKG_VERSION"));
 #[cfg(not(target_family = "wasm"))]
 const MCP_STDERR_CHUNK_BYTES: usize = 8 * 1024;
+#[cfg(all(not(target_family = "wasm"), not(windows)))]
+const CLEARED_ENVIRONMENT_KEPT: &[&str] = &["PATH", "HOME", "LANG", "TMPDIR"];
+#[cfg(windows)]
+const CLEARED_ENVIRONMENT_KEPT: &[&str] = &[
+    "PATH",
+    "PATHEXT",
+    "SystemRoot",
+    "SystemDrive",
+    "windir",
+    "ComSpec",
+    "TEMP",
+    "TMP",
+    "USERPROFILE",
+    "APPDATA",
+    "LOCALAPPDATA",
+];
 
 #[cfg(target_family = "wasm")]
 pub(crate) enum OAuthRuntime {}
@@ -372,14 +390,30 @@ pub(crate) async fn connect(
 }
 
 #[cfg(not(target_family = "wasm"))]
+pub(crate) struct ConnectOptions<'a> {
+    pub session: Option<&'a crate::SessionEnvironment>,
+    pub oauth_store: Option<Arc<dyn McpOAuthStore>>,
+    pub oauth_metadata: Arc<OAuthMetadataCache>,
+    pub secrets: Option<&'a Arc<dyn McpSecrets>>,
+    pub stderr: Option<Arc<dyn McpStderrSink>>,
+}
+
+#[cfg(not(target_family = "wasm"))]
 pub(crate) async fn connect(
     server_name: &str,
     server: &McpServer,
-    session: Option<&crate::SessionEnvironment>,
-    oauth_store: Option<Arc<dyn McpOAuthStore>>,
-    oauth_metadata: Arc<OAuthMetadataCache>,
+    options: ConnectOptions<'_>,
     parent: &Span,
 ) -> Result<ConnectedServer, McpServerError> {
+    let ConnectOptions {
+        session,
+        oauth_store,
+        oauth_metadata,
+        secrets,
+        stderr: stderr_sink,
+    } = options;
+    let (resolved, secret_values) = server.with_secrets(server_name, secrets).await?;
+    let server = &resolved;
     let (transport_name, auth_mode) = match &server.transport {
         McpTransport::Stdio { .. } => ("stdio", "none"),
         McpTransport::StreamableHttp { bearer, .. } if bearer.is_some() => {
@@ -416,11 +450,21 @@ pub(crate) async fn connect(
                 return Err("stdio command must not be empty".to_owned().into());
             }
             let mut command = nanocode_executor::process::Command::new(command);
-            command.args(args).envs(env);
-
-            match session {
-                Some(session) => session.apply(command.as_std_mut()),
-                None => crate::SessionEnvironment::clear(command.as_std_mut()),
+            command.args(args);
+            match server.environment {
+                StdioEnvironment::Inherited => {
+                    command.envs(env);
+                    crate::SessionEnvironment::apply_or_clear(session, command.as_std_mut());
+                }
+                StdioEnvironment::Cleared => {
+                    command.env_clear();
+                    for name in CLEARED_ENVIRONMENT_KEPT {
+                        if let Some(value) = std::env::var_os(name) {
+                            command.env(name, value);
+                        }
+                    }
+                    command.envs(env);
+                }
             }
             if let Some(cwd) = cwd {
                 command.current_dir(cwd);
@@ -429,7 +473,12 @@ pub(crate) async fn connect(
             let stderr = stdio::spawn(command, outgoing, inbound)
                 .map_err(|error| format!("failed to launch stdio transport: {error}"))?;
             if let Some(stderr) = stderr {
-                drain_server_stderr(server_name.to_owned(), stderr);
+                drain_server_stderr(
+                    server_name.to_owned(),
+                    stderr,
+                    secret_redactor(&secret_values),
+                    stderr_sink,
+                );
             }
             let session = connect_session(server, session, &span).await?;
             finish_startup(server, session, None, &span).await
@@ -699,36 +748,73 @@ async fn connect_session(
 }
 
 #[cfg(not(target_family = "wasm"))]
-fn drain_server_stderr(server_name: String, stderr: nanocode_executor::process::ChildStderr) {
+fn secret_redactor(values: &[String]) -> nanocode_process_contracts::Redactor {
+    let mut redactor = nanocode_process_contracts::Redactor::new(0);
+    for value in values {
+        redactor.add_explicit(value, nanocode_process_contracts::REDACTED);
+    }
+    redactor
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn drain_server_stderr(
+    server_name: String,
+    stderr: nanocode_executor::process::ChildStderr,
+    redactor: nanocode_process_contracts::Redactor,
+    sink: Option<Arc<dyn McpStderrSink>>,
+) {
     drop(nanocode_platform::spawn_task(async move {
         let mut stderr = stderr;
         let mut chunk = [0_u8; MCP_STDERR_CHUNK_BYTES];
         let mut chunk_index = 0_u64;
+        let held = redactor
+            .forms()
+            .map(|(form, _)| form.len().saturating_sub(1))
+            .max()
+            .unwrap_or_default();
+        let multiline = redactor.forms().any(|(form, _)| form.contains('\n'));
+        let mut undecoded = Vec::new();
+        let mut text = String::new();
+        let mut log = |message: &str| {
+            for line in message.split_terminator('\n') {
+                let line = line.strip_suffix('\r').unwrap_or(line);
+                if let Some(sink) = &sink {
+                    sink.line(&server_name, line);
+                    continue;
+                }
+                nanocode_trace::info!(
+                    target: "nanocode_code_mode",
+                    server = %server_name,
+                    chunk.index = chunk_index,
+                    chunk.bytes = line.len(),
+                    message = line,
+                    "MCP server stderr"
+                );
+                chunk_index = chunk_index.saturating_add(1);
+            }
+        };
         loop {
             match stderr.read(&mut chunk).await {
                 Ok(0) => break,
                 Ok(size) => {
-                    let content = &chunk[..size];
-                    if let Ok(message) = std::str::from_utf8(content) {
-                        nanocode_trace::info!(
-                            target: "nanocode_code_mode",
-                            server = %server_name,
-                            chunk.index = chunk_index,
-                            chunk.bytes = size,
-                            message,
-                            "MCP server stderr"
-                        );
-                    } else {
-                        nanocode_trace::info!(
-                            target: "nanocode_code_mode",
-                            server = %server_name,
-                            chunk.index = chunk_index,
-                            chunk.bytes = size,
-                            message.bytes = ?content,
-                            "MCP server stderr"
-                        );
+                    undecoded.extend_from_slice(&chunk[..size]);
+                    let decoded = match std::str::from_utf8(&undecoded) {
+                        Err(error) if error.error_len().is_none() => error.valid_up_to(),
+                        Ok(_) | Err(_) => undecoded.len(),
+                    };
+                    text.push_str(&String::from_utf8_lossy(&undecoded[..decoded]));
+                    undecoded.drain(..decoded);
+                    redactor.text(&mut text);
+                    let settled = text.floor_char_boundary(text.len().saturating_sub(held));
+                    let cut = text
+                        .rfind('\n')
+                        .filter(|newline| !multiline || *newline < settled)
+                        .map(|newline| newline + 1)
+                        .or_else(|| (settled >= MCP_STDERR_CHUNK_BYTES).then_some(settled));
+                    if let Some(cut) = cut {
+                        let message = text.drain(..cut).collect::<String>();
+                        log(&message);
                     }
-                    chunk_index = chunk_index.saturating_add(1);
                 }
                 Err(error) => {
                     nanocode_trace::warn!(
@@ -740,6 +826,11 @@ fn drain_server_stderr(server_name: String, stderr: nanocode_executor::process::
                     break;
                 }
             }
+        }
+        text.push_str(&String::from_utf8_lossy(&undecoded));
+        redactor.text(&mut text);
+        if !text.is_empty() {
+            log(&text);
         }
     }));
 }

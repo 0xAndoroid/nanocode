@@ -2,7 +2,7 @@ use std::{
     collections::HashMap,
     fmt,
     sync::{
-        Arc, Weak,
+        Arc, OnceLock, Weak,
         atomic::{AtomicBool, AtomicU32, Ordering},
     },
     time::Duration,
@@ -211,6 +211,7 @@ struct Shared {
     streams: Swap<Streams>,
     listeners: Swap<Listeners>,
     closed: AtomicBool,
+    cause: OnceLock<String>,
     server: SwapOption<InitializeResult>,
 }
 
@@ -312,6 +313,7 @@ impl Session {
             streams: Swap::default(),
             listeners: Swap::default(),
             closed: AtomicBool::new(false),
+            cause: OnceLock::new(),
             server: SwapOption::empty(),
         });
         let inbound = Inbound {
@@ -334,6 +336,11 @@ impl Session {
 
     pub fn close(&self) {
         self.shared.close();
+    }
+
+    #[must_use]
+    pub fn close_cause(&self) -> Option<&str> {
+        self.shared.cause.get().map(String::as_str)
     }
 
     #[must_use]
@@ -715,6 +722,13 @@ impl Inbound {
 
     pub fn close(&self) {
         if let Some(shared) = self.shared.upgrade() {
+            shared.close();
+        }
+    }
+
+    pub fn close_because(&self, cause: impl Into<String>) {
+        if let Some(shared) = self.shared.upgrade() {
+            let _ = shared.cause.set(cause.into());
             shared.close();
         }
     }

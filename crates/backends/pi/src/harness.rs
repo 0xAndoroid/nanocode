@@ -616,6 +616,18 @@ impl RuntimeBackend for PiHarness {
             let selected_tools = services
                 .prepare_tools(&handle, selected_tools, durable_store)
                 .map_err(|error| NanocodeError::InvalidRequest(error.to_string()))?;
+            #[cfg(not(target_family = "wasm"))]
+            let selected_tools = match settings.providers.is_empty() {
+                true => selected_tools,
+                false => settings
+                    .providers
+                    .iter()
+                    .fold(selected_tools.into_builder(), |builder, provider| {
+                        builder.shared_provider(Arc::clone(provider))
+                    })
+                    .build()
+                    .map_err(|error| NanocodeError::InvalidRequest(error.to_string()))?,
+            };
 
             let selected_tools = selected_tools
                 .for_session(&handle.session_environment())

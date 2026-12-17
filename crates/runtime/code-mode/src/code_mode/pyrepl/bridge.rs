@@ -1,5 +1,5 @@
 use crate::{
-    CodeModeToolset, ToolContext, ToolOutputBody, ToolOutputContent,
+    CodeModeToolset, MCP_DISPATCH_TOOL, ToolContext, ToolOutputBody, ToolOutputContent,
     code_mode::CellGuard,
     code_mode_description::{normalize_python_identifier, python_tool_alias},
     embedded::{CodeModeObserver, CodeModeUpdate, NestedToolCall, OwnedToolContext},
@@ -169,8 +169,26 @@ class _NanocodeTools:
             raise ToolCallError(payload.get("tool", ""), reply.get("error", "tool bridge error"))
         return reply
 
-    def list(self, /):
-        return self._rpc({"op": "list"}).get("tools", [])
+    def _answer(self, label, reply):
+        if not reply.get("success", False):
+            msg = reply.get("error") or reply.get("output") or f"tool {label} failed"
+            raise ToolCallError(label, msg, reply.get("output"), reply.get("structured_result"))
+        structured = reply.get("structured_result")
+        if structured is not None:
+            return structured
+        return reply.get("output", "")
+
+    def list(self, /, server=None):
+        if server is None:
+            return self._rpc({"op": "list"}).get("tools", [])
+        return self._answer(f"list({server!r})", self._rpc({"op": "list", "server": server}))
+
+    def search(self, query, /, server=None, limit=None):
+        payload = {"op": "search", "query": query, "server": server, "limit": limit}
+        return self._answer("search", self._rpc(payload))
+
+    def describe(self, name, /):
+        return self._answer(name, self._rpc({"op": "describe", "tool": name}))
 
     def call(self, name, /, *args, **kwargs):
         if args:
@@ -180,25 +198,20 @@ class _NanocodeTools:
                 raise TypeError(f"tools.{name}() expects keyword arguments or a single dict/str argument")
         else:
             arguments = kwargs
-        reply = self._rpc({"op": "call", "tool": name, "arguments": arguments})
-        if not reply.get("success", False):
-            msg = reply.get("error") or reply.get("output") or f"tool {name} failed"
-            raise ToolCallError(name, msg, reply.get("output"), reply.get("structured_result"))
-        structured = reply.get("structured_result")
-        if structured is not None:
-            return structured
-        return reply.get("output", "")
+        return self._answer(name, self._rpc({"op": "call", "tool": name, "arguments": arguments}))
 
     def __getattr__(self, name, /):
         if name.startswith("_"):
             raise AttributeError(name)
+        if name.startswith("mcp__"):
+            return _McpTool(self, name)
         def _invoke(*args, **kwargs):
             return self.call(name, *args, **kwargs)
         _invoke.__name__ = name
         return _invoke
 
     def __dir__(self):
-        base = ["call", "list"]
+        base = ["call", "describe", "list", "search"]
         try:
             names = [entry.get("python_name") or entry.get("name") for entry in self.list()]
             return sorted({*base, *(n for n in names if n)})
@@ -211,6 +224,30 @@ class _NanocodeTools:
             return f"<NanocodeTools [{', '.join(n for n in names if n)}]>"
         except Exception:
             return "<NanocodeTools>"
+
+class _McpTool:
+    def __init__(self, tools, name):
+        self._tools = tools
+        self.__name__ = name
+
+    def __call__(self, *args, **kwargs):
+        return self._tools.call(self.__name__, *args, **kwargs)
+
+    @property
+    def __doc__(self):
+        import json as _json
+        try:
+            described = self._tools.describe(self.__name__)
+        except ToolCallError as error:
+            return str(error)
+        parts = [described.get("description") or ""]
+        for key, label in (("inputSchema", "Input schema"), ("outputSchema", "Output schema")):
+            if described.get(key) is not None:
+                parts.append(f"{label}:\n{_json.dumps(described[key], indent=2)}")
+        return "\n\n".join(part for part in parts if part)
+
+    def __repr__(self):
+        return f"<MCP tool {self.__name__}>"
 
 tools = _NanocodeTools()
 "#;
@@ -283,12 +320,14 @@ impl Policy {
 pub(super) struct BridgeCatalog {
     entries: Vec<Value>,
     lookup: HashMap<String, String>,
+    mcp: bool,
 }
 
 impl BridgeCatalog {
     pub(super) fn from_toolset(toolset: &dyn CodeModeToolset) -> Self {
         let mut entries = Vec::new();
         let mut lookup = HashMap::new();
+        let mut mcp = false;
         for meta in toolset.nested_tool_metadata() {
             let Some(canonical) = meta
                 .get("tool_name")
@@ -298,6 +337,10 @@ impl BridgeCatalog {
                 continue;
             };
             if crate::embedded::host_owned_name(canonical) {
+                continue;
+            }
+            if canonical == MCP_DISPATCH_TOOL {
+                mcp = true;
                 continue;
             }
             let py_name = normalize_python_identifier(canonical);
@@ -322,7 +365,15 @@ impl BridgeCatalog {
             }
             entries.push(entry);
         }
-        Self { entries, lookup }
+        Self {
+            entries,
+            lookup,
+            mcp,
+        }
+    }
+
+    fn routes_to_mcp(&self, canonical: &str) -> bool {
+        self.mcp && canonical.starts_with("mcp__") && !self.lookup.contains_key(canonical)
     }
 
     fn resolve(&self, requested: &str) -> String {
@@ -488,7 +539,15 @@ where
         return None;
     }
 
-    if op == "list" {
+    let mcp_op = match op {
+        "list" => request
+            .get("server")
+            .is_some_and(|server| !server.is_null()),
+        "search" | "describe" => true,
+        _ => false,
+    };
+
+    if op == "list" && !mcp_op {
         let reply = json!({
             "ok": true,
             "tools": catalog.entries,
@@ -498,25 +557,45 @@ where
         return None;
     }
 
-    if op != "call" {
+    if op != "call" && !mcp_op {
         let reply = json!({"ok": false, "error": format!("unsupported bridge op: {op}")});
         let _ = stream.write_all(format!("{reply}\n").as_bytes()).await;
         let _ = stream.shutdown().await;
         return None;
     }
 
-    let Some(requested_name) = request.get("tool").and_then(Value::as_str) else {
-        let reply = json!({"ok": false, "error": "bridge request missing string `tool`"});
+    let (canonical_name, arguments, target) = if mcp_op {
+        (MCP_DISPATCH_TOOL.to_owned(), request.clone(), None)
+    } else {
+        let Some(requested_name) = request.get("tool").and_then(Value::as_str) else {
+            let reply = json!({"ok": false, "error": "bridge request missing string `tool`"});
+            let _ = stream.write_all(format!("{reply}\n").as_bytes()).await;
+            let _ = stream.shutdown().await;
+            return None;
+        };
+        let canonical_name = catalog.resolve(requested_name);
+        let arguments = request
+            .get("arguments")
+            .cloned()
+            .unwrap_or_else(|| json!({}));
+        let target = catalog
+            .routes_to_mcp(&canonical_name)
+            .then(|| json!({"op": "call", "tool": canonical_name, "arguments": arguments}));
+        (canonical_name, arguments, target)
+    };
+
+    if mcp_op && !catalog.mcp {
+        let error = match catalog.lookup.get(op) {
+            Some(native) => format!(
+                "tools.{op} is the MCP {op} helper and no MCP servers are reachable from this python cell; call the native tool as tools.call({native:?}, ...)"
+            ),
+            None => "no MCP servers are reachable from this python cell".to_owned(),
+        };
+        let reply = json!({"ok": false, "error": error});
         let _ = stream.write_all(format!("{reply}\n").as_bytes()).await;
         let _ = stream.shutdown().await;
         return None;
-    };
-
-    let canonical_name = catalog.resolve(requested_name);
-    let arguments = request
-        .get("arguments")
-        .cloned()
-        .unwrap_or_else(|| json!({}));
+    }
 
     if let Err(error) = policy.admit(&canonical_name) {
         let reply = json!({"ok":false,"error":error});
@@ -551,9 +630,11 @@ where
         .with_tool_settings(context.tool_settings)
         .with_cell_gate(context.cell_gate.as_ref());
 
-        let mut output = tools
-            .execute_nested(&canonical_name, arguments.clone(), nested_ctx)
-            .await;
+        let mut output = match target {
+            Some(input) => tools.execute_nested(MCP_DISPATCH_TOOL, input, nested_ctx),
+            None => tools.execute_nested(&canonical_name, arguments.clone(), nested_ctx),
+        }
+        .await;
         let duration_ns =
             u64::try_from(nanocode_platform::elapsed(call_started).as_nanos()).unwrap_or(u64::MAX);
 
@@ -653,15 +734,32 @@ mod tests {
 
     struct MockToolset {
         calls: AtomicUsize,
+        mcp: bool,
+        search: bool,
     }
 
     impl CodeModeToolset for MockToolset {
         fn nested_tool_metadata(&self) -> Vec<Value> {
-            vec![json!({
+            let mut tools = vec![json!({
                 "name": "echo_text",
                 "description": "Echo input",
                 "input_schema": {"type": "object"}
-            })]
+            })];
+            if self.search {
+                tools.push(json!({
+                    "name": "search",
+                    "description": "A native tool named search",
+                    "input_schema": {"type": "object"}
+                }));
+            }
+            if self.mcp {
+                tools.push(json!({
+                    "name": MCP_DISPATCH_TOOL,
+                    "description": "- `alpha`: alpha fixture server",
+                    "input_schema": {"type": "object"}
+                }));
+            }
+            tools
         }
 
         fn execute_nested<'a>(
@@ -672,6 +770,16 @@ mod tests {
         ) -> ToolCallFuture<'a, ToolOutput> {
             self.calls.fetch_add(1, Ordering::SeqCst);
             Box::pin(async move {
+                if name == MCP_DISPATCH_TOOL {
+                    let reply = match input["op"].as_str() {
+                        Some("describe") => json!({
+                            "description": "Echo the given text back",
+                            "inputSchema": {"type": "object", "properties": {"text": {"type": "string"}}}
+                        }),
+                        _ => json!({"dispatched": input}),
+                    };
+                    return ToolOutput::json(&reply).with_structured_result(reply);
+                }
                 let text = input["text"].as_str().unwrap_or("");
                 ToolOutput::text(format!("{name}:{text}"))
             })
@@ -707,9 +815,15 @@ mod tests {
 
     impl Bridge {
         fn new() -> Self {
+            Self::serving(false, false)
+        }
+
+        fn serving(mcp: bool, search: bool) -> Self {
             Self {
                 tools: Arc::new(MockToolset {
                     calls: AtomicUsize::new(0),
+                    mcp,
+                    search,
                 }),
                 context: Arc::new(OwnedToolContext::new(
                     "test-model",
@@ -910,6 +1024,138 @@ print(json.dumps({'kept': len(kept), 'result': tools.echo_text(text='after-type-
                 json!({"kept": 1, "result": "echo_text:after-type-error"})
             );
             assert_eq!(bridge.accepted.get(), 1);
+        });
+    }
+
+    #[test]
+    fn mcp_names_route_through_the_dispatcher_and_stay_out_of_the_listing() {
+        runtime().block_on(async {
+            let listener = BridgeListener::bind().expect("bind platform bridge");
+            let mut bridge = Bridge::serving(true, false);
+            let script = "
+import json, pydoc
+doc = pydoc.render_doc(tools.mcp__alpha__echo, renderer=pydoc.plaintext)
+print(json.dumps({
+    'listed': [entry['name'] for entry in tools.list()],
+    'called': tools.mcp__alpha__echo(text='hi'),
+    'searched': tools.search('echo', server='alpha', limit=3),
+    'per_server': tools.list(server='alpha'),
+    'doc': 'Echo the given text back' in doc and '\"text\"' in doc,
+    'native': tools.echo_text(text='still-native'),
+}))
+";
+            let parsed = bridge
+                .serve(
+                    || listener.accept(),
+                    listener.auth_token(),
+                    python(script, listener.env_vars()),
+                )
+                .await;
+            assert_eq!(
+                parsed,
+                json!({
+                    "listed": ["echo_text"],
+                    "called": {"dispatched": {"op": "call", "tool": "mcp__alpha__echo", "arguments": {"text": "hi"}}},
+                    "searched": {"dispatched": {"op": "search", "query": "echo", "server": "alpha", "limit": 3}},
+                    "per_server": {"dispatched": {"op": "list", "server": "alpha"}},
+                    "doc": true,
+                    "native": "echo_text:still-native",
+                })
+            );
+            let started = &bridge.observer.started;
+            let tail = &started[started.len() - 4..];
+            assert_eq!(
+                tail,
+                ["mcp__alpha__echo", MCP_DISPATCH_TOOL, MCP_DISPATCH_TOOL, "echo_text"]
+            );
+            assert!(
+                started[..started.len() - 4]
+                    .iter()
+                    .all(|name| name == MCP_DISPATCH_TOOL)
+            );
+        });
+    }
+
+    #[test]
+    fn mcp_helpers_fail_plainly_where_no_dispatcher_is_reachable() {
+        runtime().block_on(async {
+            let listener = BridgeListener::bind().expect("bind platform bridge");
+            let mut bridge = Bridge::new();
+            let script = "
+import json
+try:
+    tools.search('echo')
+    outcome = 'searched'
+except RuntimeError as error:
+    outcome = str(error)
+print(json.dumps({'outcome': outcome}))
+";
+            let parsed = bridge
+                .serve(
+                    || listener.accept(),
+                    listener.auth_token(),
+                    python(script, listener.env_vars()),
+                )
+                .await;
+            assert_eq!(
+                parsed,
+                json!({"outcome": "no MCP servers are reachable from this python cell"})
+            );
+            assert_eq!(bridge.calls(), 0);
+        });
+    }
+
+    #[test]
+    fn helper_methods_win_over_native_tools_of_the_same_name() {
+        runtime().block_on(async {
+            let listener = BridgeListener::bind().expect("bind platform bridge");
+            let mut bridge = Bridge::serving(true, true);
+            let script = "
+import json
+print(json.dumps({
+    'helper': tools.search('echo'),
+    'native': tools.call('search', text='n'),
+}))
+";
+            let parsed = bridge
+                .serve(
+                    || listener.accept(),
+                    listener.auth_token(),
+                    python(script, listener.env_vars()),
+                )
+                .await;
+            assert_eq!(
+                parsed,
+                json!({
+                    "helper": {"dispatched": {"op": "search", "query": "echo", "server": null, "limit": null}},
+                    "native": "search:n",
+                })
+            );
+        });
+        runtime().block_on(async {
+            let listener = BridgeListener::bind().expect("bind platform bridge");
+            let mut bridge = Bridge::serving(false, true);
+            let script = "
+import json
+try:
+    tools.search('echo')
+    outcome = 'searched'
+except RuntimeError as error:
+    outcome = str(error)
+print(json.dumps({'outcome': outcome}))
+";
+            let parsed = bridge
+                .serve(
+                    || listener.accept(),
+                    listener.auth_token(),
+                    python(script, listener.env_vars()),
+                )
+                .await;
+            assert_eq!(
+                parsed,
+                json!({"outcome": "tools.search is the MCP search helper and no MCP servers are reachable from this python cell; call the native tool as tools.call(\"search\", ...)"})
+            );
+            assert_eq!(bridge.calls(), 0);
         });
     }
 }

@@ -376,6 +376,17 @@ pub struct HandCapability {
 }
 
 pub const MOVE_CAPABILITY: &str = "move";
+pub const MCP_FORWARDING_CAPABILITY: &str = "mcp_forwarding";
+
+#[must_use]
+pub fn mcp_forwarding_capability() -> HandCapability {
+    HandCapability {
+        name: MCP_FORWARDING_CAPABILITY.to_owned(),
+        description: "Forwards MCP calls from its python cells to its brain".to_owned(),
+        tools: Vec::new(),
+        permission: HandPermission::Granted,
+    }
+}
 
 #[must_use]
 pub fn move_capability() -> HandCapability {
@@ -556,6 +567,7 @@ pub struct RemoteCodeModeHost {
     backends: Atom<HashMap<String, String>>,
     description: Option<HandDescription>,
     job_notices: bool,
+    forwards_mcp: bool,
     barrier: Option<Arc<dyn RemoteBarrier>>,
 }
 
@@ -569,6 +581,7 @@ impl RemoteCodeModeHost {
             backends: Atom::default(),
             description: None,
             job_notices: false,
+            forwards_mcp: false,
             barrier: None,
         }
     }
@@ -588,6 +601,10 @@ impl RemoteCodeModeHost {
     #[must_use]
     pub fn described(mut self, catalog: &RemoteCatalog) -> Self {
         self.job_notices = catalog.job_notices;
+        self.forwards_mcp = catalog
+            .capabilities
+            .iter()
+            .any(|capability| capability.name == MCP_FORWARDING_CAPABILITY);
         self.description = Some(HandDescription {
             workspace: catalog.workspace.clone(),
             environment: catalog.environment.clone(),
@@ -599,7 +616,10 @@ impl RemoteCodeModeHost {
             capabilities: catalog
                 .capabilities
                 .iter()
-                .filter(|capability| capability.name != MOVE_CAPABILITY)
+                .filter(|capability| {
+                    capability.name != MOVE_CAPABILITY
+                        && capability.name != MCP_FORWARDING_CAPABILITY
+                })
                 .cloned()
                 .collect(),
             tools_only: catalog.tools_only,
@@ -687,6 +707,10 @@ impl RemoteCodeModeHost {
 impl CodeModeHost for RemoteCodeModeHost {
     fn supports_local_tools(&self, _session_id: &str) -> bool {
         true
+    }
+
+    fn forwards_mcp(&self, _session_id: &str) -> bool {
+        self.forwards_mcp
     }
 
     fn tool_mode(&self) -> EmbeddedToolMode {

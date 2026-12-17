@@ -50,6 +50,14 @@ impl DynamicToolProvider for Gated {
         self.inner.direct_tools_for_exposure(exposure)
     }
 
+    fn code_mode_tools(&self) -> Vec<Arc<dyn Tool>> {
+        self.inner.code_mode_tools()
+    }
+
+    fn brain_owned(&self) -> bool {
+        self.inner.brain_owned()
+    }
+
     fn available_definitions(&self) -> Vec<ToolDefinition> {
         self.inner.available_definitions()
     }
@@ -214,6 +222,8 @@ pub struct Tools {
     #[cfg(not(target_family = "wasm"))]
     pub(super) provider_direct: Vec<Arc<dyn Tool>>,
     #[cfg(not(target_family = "wasm"))]
+    pub(super) provider_code: Vec<Arc<dyn Tool>>,
+    #[cfg(not(target_family = "wasm"))]
     pub(super) providers: Vec<Arc<dyn DynamicToolProvider>>,
     #[cfg(not(target_family = "wasm"))]
     attachable_providers: Vec<Arc<dyn Any + Send + Sync>>,
@@ -293,6 +303,8 @@ impl Default for Tools {
             registered: Vec::new(),
             #[cfg(not(target_family = "wasm"))]
             provider_direct: Vec::new(),
+            #[cfg(not(target_family = "wasm"))]
+            provider_code: Vec::new(),
             #[cfg(not(target_family = "wasm"))]
             providers: Vec::new(),
             #[cfg(not(target_family = "wasm"))]
@@ -1375,6 +1387,7 @@ impl ToolsBuilder {
             .tools
             .provider_direct
             .iter()
+            .chain(&self.tools.provider_code)
             .map(|tool| tool.definition())
             .collect::<Vec<_>>();
         #[cfg(not(target_family = "wasm"))]
@@ -1501,6 +1514,12 @@ impl ToolsBuilder {
             .providers
             .iter()
             .flat_map(|provider| provider.direct_tools_for_exposure(self.tools.exposure))
+            .collect();
+        self.tools.provider_code = self
+            .tools
+            .providers
+            .iter()
+            .flat_map(|provider| provider.code_mode_tools())
             .collect();
     }
 }

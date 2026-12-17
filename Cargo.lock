@@ -1166,6 +1166,7 @@ dependencies = [
  "nanocode-mcp-http",
  "nanocode-platform",
  "nanocode-process",
+ "nanocode-process-contracts",
  "nanocode-sync",
  "nanocode-tls",
  "nanocode-tool-provider",

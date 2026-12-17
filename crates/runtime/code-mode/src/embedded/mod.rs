@@ -196,6 +196,10 @@ pub trait CodeModeHost: Send + Sync + 'static {
         false
     }
 
+    fn forwards_mcp(&self, _session_id: &str) -> bool {
+        false
+    }
+
     fn supports_cells(&self) -> bool {
         false
     }
@@ -456,6 +460,9 @@ impl<T: CodeModeHost + ?Sized> CodeModeHost for std::sync::Arc<T> {
     }
     fn supports_local_tools(&self, session_id: &str) -> bool {
         (**self).supports_local_tools(session_id)
+    }
+    fn forwards_mcp(&self, session_id: &str) -> bool {
+        (**self).forwards_mcp(session_id)
     }
     fn supports_cells(&self) -> bool {
         (**self).supports_cells()
