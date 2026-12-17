@@ -76,6 +76,8 @@ mod requestclose;
 mod rewind;
 mod rng;
 mod scale;
+#[path = "main/scenarios.rs"]
+mod scenarios;
 mod scope;
 mod scripted;
 mod secrets;
@@ -170,6 +172,7 @@ use crate::{
     requestclose::{RequestCloseMutation, RequestCloseStats},
     rewind::{RewindMutation, RewindStats},
     scale::{ScaleConfig, ScaleLoad, ScaleMutation, ScaleStats},
+    scenarios::{Entry, Scenario},
     scope::{ScopeMutation, ScopeStats},
     secrets::{SecretsMutation, SecretsStats},
     shard_pack::{ShardPackMutation, ShardPackStats},
@@ -199,77 +202,10 @@ struct Options {
 }
 const CAUGHT_SHOWN_MAX: usize = 3;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Scenario {
-    Agents,
-    Turns,
-    Runtime,
-    Websocket,
-    HttpServer,
-    Alloc,
-    Egress,
-    Mpp,
-    Sync,
-    Streams,
-    CellCalls,
-    Live,
-    LogQuery,
-    LongThread,
-    RequestClose,
-    HostInterrupt,
-    SteerCarry,
-    AntigravityDurable,
-    InboxStress,
-    Capture,
-    Executor,
-    Dns,
-    Board,
-    Controlplane,
-    Cost,
-    Plog,
-    Secrets,
-    ComputerFast,
-    BoardShards,
-    HandRouter,
-    WorkspaceHost,
-    BoardSync,
-    Dispatcher,
-    BoardSteer,
-    BoardBrief,
-    WorkspaceFs,
-    RepoCache,
-    WorkspaceSql,
-    GitRemote,
-    WorkspaceStack,
-    WorkspaceCrash,
-    Partitions,
-    Lease,
-    Durable,
-    Scale,
-    HandAuto,
-    NestedMeta,
-    GcUnwind,
-    InterpDrop,
-    CredentialPool,
-    HeldAwait,
-    Slog,
-    WriteSet,
-    Scope,
-    PgPool,
-    AuditParity,
-    CrossProviderParity,
-    PiParity,
-    CompactionCache,
-    ColdResumeWire,
-    RefusalFallback,
-    Rewind,
-    PromptCache,
-    WireParity,
-    HarnessBisect,
-    Formats,
-    Memory,
-    McpEvents,
-    ShardPack,
+fn entry(name: &str) -> Option<Entry> {
+    scenarios::ALL
+        .iter()
+        .find_map(|&(key, entry)| (key == name).then_some(entry))
 }
 
 struct Args {
@@ -366,12 +302,26 @@ struct Args {
 type Caught = BTreeMap<Invariant, (u64, u64, (u64, u64))>;
 
 fn usage() -> ExitCode {
+    let alloc_help = if cfg!(unix) {
+        "\n       alloc: [--mutation overstate_size|forget_free|scribble]
+       egress: [--mutation widen_allowlist|corrupt_tunnel_byte|rebind_on_connect|trust_private]"
+    } else {
+        ""
+    };
+    let capture_help = if cfg!(unix) {
+        "\n       capture: [--mutation skip_trim|drop_chunk|skip_redact|redact_then_trim]"
+    } else {
+        ""
+    };
+    let dns_help = if cfg!(target_os = "linux") {
+        "\n       dns: [--mutation cut_answer|drop_search]"
+    } else {
+        ""
+    };
     eprintln!(
-        "usage: nanocode-sim --tidy | --mutations | (--seed S | --seeds A..B) [--scenario agents|turns|runtime|websocket|http_server|alloc|egress|mpp|sync|streams|hands|cell_calls|long_thread|retention|request_close|host_interrupt|steer_carry|antigravity_durable|inbox_stress|capture|shell_stop|shell_output|shell_memory|executor|dns|board|board_shards|controlplane|cost|compaction_cache|plog|secrets|computer_fast|wakes|mcp_events|imports|facts|backend_facts|hand_router|workspace_host|board_sync|dispatcher|board_steer|board_brief|workspace_fs|repo_cache|workspace_sql|git_remote|workspace_stack|workspace_crash|live|partitions|lease|durable|scale|gc_unwind|interp_drop|credential_pool|held_await|holds|slog|append|spawn_burst|migrated|write_set|scope|thread_scope|pg_pool|flips|admission|formats|memory|audit_parity|cross_provider_parity|pi_parity|wire_parity|harness_bisect] [--ops N] [--twice] [--seed-lines] [--jobs N] [--verbose]\n       turns: [--mutation {}] [--without {}]... [--live-seqs temporary|floor|gap|reuse] [--calm] [--policy gatelog|turnlog] [--row-limit BYTES] [--reopen-row-limit BYTES] [--chain-bytes BYTES] [--long TURNS] [--snapshot-ratio K] [--snapshot-rows N] [--takeover] [--retain TURNS] [--state-bytes N] [--event-bytes N] [--owners N]\n       runtime: [--store memory|sql|log] [--deferred-start] [--calm] [--wire transport|http] [--children local|remote] [--child-cancel-unsent-once] [--mutation {}|{}]\n       agents: [--mutation {}]
+        "usage: nanocode-sim --tidy | --mutations | (--seed S | --seeds A..B) [--scenario {}] [--ops N] [--twice] [--seed-lines] [--jobs N] [--verbose]\n       turns: [--mutation {}] [--without {}]... [--live-seqs temporary|floor|gap|reuse] [--calm] [--policy gatelog|turnlog] [--row-limit BYTES] [--reopen-row-limit BYTES] [--chain-bytes BYTES] [--long TURNS] [--snapshot-ratio K] [--snapshot-rows N] [--takeover] [--retain TURNS] [--state-bytes N] [--event-bytes N] [--owners N]\n       runtime: [--store memory|sql|log] [--deferred-start] [--calm] [--wire transport|http] [--children local|remote] [--child-cancel-unsent-once] [--mutation {}|{}]\n       agents: [--mutation {}]
        websocket: [--mutation {}]
-       http_server: [--mutation {}]
-       alloc: [--mutation overstate_size|forget_free|scribble]
-       egress: [--mutation widen_allowlist|corrupt_tunnel_byte|rebind_on_connect|trust_private]
+       http_server: [--mutation {}]{alloc_help}
        mpp: [--mutation {}]
        sync: [--mutation {}]
        streams: [--mutation {}]
@@ -379,10 +329,8 @@ fn usage() -> ExitCode {
        live: [--mutation {}] [--trace-dir DIR]
        long_thread: [--mutation {}]
        request_close: [--mutation {}]
-       host_interrupt: [--mutation {}]
-       capture: [--mutation skip_trim|drop_chunk|skip_redact|redact_then_trim]
-       executor: [--mutation {}]
-       dns: [--mutation cut_answer|drop_search]
+       host_interrupt: [--mutation {}]{capture_help}
+       executor: [--mutation {}]{dns_help}
        board: [--mutation {}]
        cost: [--mutation {}]
        compaction_cache: [--mutation {}]
@@ -420,6 +368,7 @@ fn usage() -> ExitCode {
        memory: [--mutation {}]
        shard_pack: [--mutation {}]
        --formats-corpus: write the format corpus and formats.txt",
+        scenarios::names().collect::<Vec<_>>().join("|"),
         TurnMutation::names(),
         dlog::PROTECTIONS.join("|"),
         WireMutation::NAMES,
@@ -666,82 +615,10 @@ fn parse_args(args: &[String]) -> Option<Args> {
             "--seed" | "--seeds" => seeds = Some(parse_seeds(rest.next()?)?),
             "--ops" => options.ops = rest.next()?.parse().ok()?,
             "--scenario" => {
-                scenario = match rest.next()?.as_str() {
-                    "agents" => Scenario::Agents,
-                    "turns" => Scenario::Turns,
-                    "runtime" => Scenario::Runtime,
-                    "websocket" => Scenario::Websocket,
-                    "http_server" => Scenario::HttpServer,
-                    "mpp" => Scenario::Mpp,
-                    "sync" => Scenario::Sync,
-                    "streams" => Scenario::Streams,
-                    "cell_calls" => Scenario::CellCalls,
-                    "live" => Scenario::Live,
-                    "log_query" => Scenario::LogQuery,
-                    "long_thread" => Scenario::LongThread,
-                    "request_close" => Scenario::RequestClose,
-                    "host_interrupt" => Scenario::HostInterrupt,
-                    "steer_carry" => Scenario::SteerCarry,
-                    "antigravity_durable" => Scenario::AntigravityDurable,
-                    "inbox_stress" => Scenario::InboxStress,
-                    "executor" => Scenario::Executor,
-                    "board" => Scenario::Board,
-                    "controlplane" => Scenario::Controlplane,
-                    "cost" => Scenario::Cost,
-                    "plog" => Scenario::Plog,
-                    "secrets" => Scenario::Secrets,
-                    "computer_fast" => Scenario::ComputerFast,
-                    "mcp_events" => Scenario::McpEvents,
-                    "board_shards" => Scenario::BoardShards,
-                    "hand_router" => Scenario::HandRouter,
-                    "workspace_host" => Scenario::WorkspaceHost,
-                    "board_sync" => Scenario::BoardSync,
-                    "dispatcher" => Scenario::Dispatcher,
-                    "board_steer" => Scenario::BoardSteer,
-                    "board_brief" => Scenario::BoardBrief,
-                    "workspace_fs" => Scenario::WorkspaceFs,
-                    "repo_cache" => Scenario::RepoCache,
-                    "workspace_sql" => Scenario::WorkspaceSql,
-                    "git_remote" => Scenario::GitRemote,
-                    "workspace_stack" => Scenario::WorkspaceStack,
-                    "workspace_crash" => Scenario::WorkspaceCrash,
-                    "partitions" => Scenario::Partitions,
-                    "lease" => Scenario::Lease,
-                    "durable" => Scenario::Durable,
-                    "scale" => Scenario::Scale,
-                    "hand_auto" => Scenario::HandAuto,
-                    "nested_meta" => Scenario::NestedMeta,
-                    "gc_unwind" => Scenario::GcUnwind,
-                    "interp_drop" => Scenario::InterpDrop,
-                    "credential_pool" => Scenario::CredentialPool,
-                    "held_await" => Scenario::HeldAwait,
-                    "pg_pool" => Scenario::PgPool,
-                    "audit_parity" => Scenario::AuditParity,
-                    "cross_provider_parity" => Scenario::CrossProviderParity,
-                    "pi_parity" => Scenario::PiParity,
-                    "compaction_cache" => Scenario::CompactionCache,
-                    "cold_resume_wire" => Scenario::ColdResumeWire,
-                    "refusal_fallback" => Scenario::RefusalFallback,
-                    "rewind" => Scenario::Rewind,
-                    "prompt_cache" => Scenario::PromptCache,
-                    "wire_parity" => Scenario::WireParity,
-                    "harness_bisect" => Scenario::HarnessBisect,
-                    "formats" => Scenario::Formats,
-                    "memory" => Scenario::Memory,
-                    "shard_pack" => Scenario::ShardPack,
-                    "slog" => Scenario::Slog,
-                    "write_set" => Scenario::WriteSet,
-                    "scope" => Scenario::Scope,
-                    #[cfg(unix)]
-                    "capture" => Scenario::Capture,
-                    #[cfg(target_os = "linux")]
-                    "dns" => Scenario::Dns,
-                    #[cfg(unix)]
-                    "alloc" => Scenario::Alloc,
-                    #[cfg(unix)]
-                    "egress" => Scenario::Egress,
-                    _ => return None,
+                let Entry::Seed(selected) = entry(rest.next()?)? else {
+                    return None;
                 };
+                scenario = selected;
             }
             "--mutation" => mutation = Some(rest.next()?.as_str()),
             _ => return None,
@@ -2302,24 +2179,19 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
     let args: Vec<String> = std::env::args().skip(1).collect();
+    let selected = |scenario| {
+        args.windows(2)
+            .any(|pair| pair[0] == "--scenario" && entry(&pair[1]) == Some(scenario))
+    };
     #[cfg(unix)]
-    if args
-        .windows(2)
-        .any(|pair| pair == ["--scenario", "shell_stop"])
-    {
+    if selected(Entry::ShellStop) {
         return shellstop::run(&args);
     }
     #[cfg(unix)]
-    if args
-        .windows(2)
-        .any(|pair| pair == ["--scenario", "shell_output"])
-    {
+    if selected(Entry::ShellOutput) {
         return shelloutput::run(&args);
     }
-    if args
-        .windows(2)
-        .any(|pair| pair == ["--scenario", "shell_memory"])
-    {
+    if selected(Entry::ShellMemory) {
         return shellmemory::run_scenario(&args);
     }
     if args == ["--tidy"] {
