@@ -12,7 +12,7 @@ use std::{
 };
 
 use nanocode_cli::embedded::{
-    Hand, OpenOptions, Session,
+    Cua, Hand, OpenOptions, Session,
     nanocode::tools::mcp::{Mcp, McpDispatch, McpSecrets, McpServer},
 };
 use serde_json::{Value, json};
@@ -235,6 +235,7 @@ impl Fixture {
             auth_mode: Some("api-key".into()),
             env: HashMap::from([("ANTHROPIC_API_KEY".to_owned(), "local-fixture".to_owned())]),
             mcp: Some(dispatch.clone()),
+            cua: Cua::Disabled,
             ..OpenOptions::default()
         }
     }

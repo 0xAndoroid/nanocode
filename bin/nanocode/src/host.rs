@@ -757,6 +757,17 @@ pub fn configure_pi_harness(
     Ok(pi)
 }
 
+#[derive(Clone, Debug)]
+pub enum CuaMode {
+    Cli,
+    Disabled,
+    Driver {
+        path: PathBuf,
+        home: PathBuf,
+        nanocode_home: PathBuf,
+    },
+}
+
 #[derive(Clone)]
 pub struct HostConfig {
     pub workspace: PathBuf,
@@ -764,6 +775,7 @@ pub struct HostConfig {
     pub gates: Option<nanocode_agent_host::GateLogs>,
     pub subagents: Subagents,
     pub replace: bool,
+    pub cua: CuaMode,
     pub runners: Vec<Runner>,
     pub runner_servers: Vec<RunnerServerConfig>,
     pub gateway: Option<Gateway>,
@@ -1009,6 +1021,7 @@ const fn kind_name(kind: GatewayArg) -> &'static str {
 pub struct Host {
     pub config: HostConfig,
     pub runtime: Nanocode,
+    pub cua_unavailable: Option<String>,
     hand: std::sync::Arc<nanocode_sync::Atom<Option<nanocode::HandDescription>>>,
 }
 
@@ -1102,6 +1115,7 @@ impl Host {
         let strict = config.auth_mode != crate::cli::AuthModeArg::Auto;
         let family = model.family();
         let mut builder = Nanocode::builder().without_default_backends();
+        let mut cua_unavailable = None;
         let install = install_id(!config.headless);
         let identified = |client: ClaudeClient| {
             if client.uses_subscription() {
@@ -1449,20 +1463,52 @@ impl Host {
         }
         if config.replace {
             builder = builder.without_cua().runner_management(false);
-        } else if !config.clients.mcp_servers.is_empty() {
-            let mcp = config
-                .clients
-                .mcp_servers
-                .iter()
-                .fold(
-                    match config.headless {
-                        true => nanocode::tools::mcp::Mcp::builder().on_demand(),
-                        false => nanocode::tools::mcp::Mcp::builder(),
-                    },
-                    |mcp, (name, server)| mcp.server(name, server.clone()),
-                )
-                .build()?;
-            builder = builder.tool_provider(mcp);
+        } else {
+            match &config.cua {
+                CuaMode::Disabled => {
+                    builder = builder.without_cua();
+                }
+                CuaMode::Driver {
+                    path,
+                    home,
+                    nanocode_home,
+                } => {
+                    let result = match nanocode_computer_repl::driver::ComputerConfig::cua_driver_at(
+                        path,
+                        home,
+                        nanocode_home,
+                    ) {
+                        Ok(cua_config) => {
+                            nanocode_computer_repl::driver::ComputerTools::connect(cua_config).await
+                        }
+                        Err(error) => Err(error),
+                    };
+                    let computer = match result {
+                        Ok(computer) => computer,
+                        Err(error) => nanocode_computer_repl::driver::ComputerTools::unavailable(
+                            error.to_string(),
+                        ),
+                    };
+                    cua_unavailable = computer.unavailable_reason().map(str::to_owned);
+                    builder = builder.without_cua().tool_provider(computer);
+                }
+                CuaMode::Cli => {}
+            }
+            if !config.clients.mcp_servers.is_empty() {
+                let mcp = config
+                    .clients
+                    .mcp_servers
+                    .iter()
+                    .fold(
+                        match config.headless {
+                            true => nanocode::tools::mcp::Mcp::builder().on_demand(),
+                            false => nanocode::tools::mcp::Mcp::builder(),
+                        },
+                        |mcp, (name, server)| mcp.server(name, server.clone()),
+                    )
+                    .build()?;
+                builder = builder.tool_provider(mcp);
+            }
         }
         if let Some(dispatch) = config.clients.mcp() {
             builder = builder.tool_provider(dispatch.clone());
@@ -1498,6 +1544,7 @@ impl Host {
         Ok(Self {
             config,
             runtime,
+            cua_unavailable,
             hand,
         })
     }

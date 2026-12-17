@@ -2,6 +2,7 @@
 
 #[cfg(unix)]
 pub mod browser;
+pub mod driver;
 
 use std::path::{Path, PathBuf};
 

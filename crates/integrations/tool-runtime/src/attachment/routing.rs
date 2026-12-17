@@ -412,7 +412,11 @@ impl Tool for RemoteOnlyTool {
 fn cua(name: &str) -> bool {
     matches!(
         name,
-        "desktop" | "desktop_interrupt"
+        "desktop"
+            | "desktop_interrupt"
+            | "mcp__cua_repl__js"
+            | "mcp__cua_repl__reset"
+            | "mcp__cua_repl__js_reset"
     )
 }
 
@@ -1112,5 +1116,248 @@ impl crate::DynamicToolProvider for RunnerProvider {
             };
             output
         })
+    }
+}
+
+#[cfg(all(test, not(target_family = "wasm")))]
+mod tests {
+    use std::{
+        pin::Pin,
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        },
+        time::Duration,
+    };
+
+    use nanocode_code_mode::embedded::OwnedToolContext;
+    use nanocode_tool_host::runtime::ToolRuntime;
+    use nanocode_tool_provider::DynamicToolProvider;
+    use serde_json::{Value, json};
+
+    use super::super::{AttachmentTarget, RemoteMode, RunnerHost, RunnerPool};
+    use crate::{Tool, ToolContext, ToolDefinition, ToolInput, ToolOutput, ToolResult, Tools};
+
+    #[derive(Clone)]
+    struct MockCuaTool {
+        name: &'static str,
+        label: &'static str,
+        hits: Arc<AtomicUsize>,
+    }
+
+    impl Tool for MockCuaTool {
+        fn definition(&self) -> ToolDefinition {
+            let schema = match self.name {
+                "mcp__cua_repl__js" => json!({
+                    "type": "object",
+                    "properties": { "code": { "type": "string" } },
+                    "required": ["code"]
+                }),
+                _ => json!({
+                    "type": "object",
+                    "properties": {}
+                }),
+            };
+            ToolDefinition::function(self.name, "mock cua tool", schema)
+        }
+
+        fn execute<'life0, 'life1, 'async_trait>(
+            &'life0 self,
+            _input: ToolInput,
+            _context: ToolContext<'life1>,
+        ) -> Pin<Box<dyn Future<Output = ToolResult> + Send + 'async_trait>>
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async move {
+                self.hits.fetch_add(1, Ordering::SeqCst);
+                Ok(ToolOutput::text(format!("{}:{}", self.label, self.name)))
+            })
+        }
+    }
+
+    struct MockCuaProvider {
+        tools: Vec<Arc<dyn Tool>>,
+    }
+
+    impl DynamicToolProvider for MockCuaProvider {
+        fn direct_tools(&self) -> Vec<Arc<dyn Tool>> {
+            self.tools.clone()
+        }
+    }
+
+    fn fn_input(value: Value) -> ToolInput {
+        ToolInput::Function(serde_json::value::to_raw_value(&value).unwrap())
+    }
+
+    #[test]
+    fn cua_repl_tools_route_by_workdir_between_local_and_attached_runner() {
+        let runtime = nanocode_executor::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let dir = std::env::temp_dir().join(format!(
+                "nanocode-cua-route-{}",
+                nanocode_platform::uuid_v4()
+            ));
+            let local_dir = dir.join("local");
+            let remote_dir = dir.join("remote");
+            std::fs::create_dir_all(&local_dir).unwrap();
+            std::fs::create_dir_all(&remote_dir).unwrap();
+
+            let local_js = Arc::new(AtomicUsize::new(0));
+            let local_reset = Arc::new(AtomicUsize::new(0));
+            let remote_js = Arc::new(AtomicUsize::new(0));
+            let remote_reset = Arc::new(AtomicUsize::new(0));
+
+            let remote_tools = Tools::builder()
+                .without_defaults()
+                .tool(MockCuaTool {
+                    name: "mcp__cua_repl__js",
+                    label: "remote",
+                    hits: Arc::clone(&remote_js),
+                })
+                .tool(MockCuaTool {
+                    name: "mcp__cua_repl__js_reset",
+                    label: "remote",
+                    hits: Arc::clone(&remote_reset),
+                })
+                .build()
+                .unwrap();
+
+            let host = RunnerHost::bind("127.0.0.1:0").await.unwrap();
+            let runner = host.runner("desktop", "cua-route-tok").unwrap();
+            let (attachment, _events) = remote_tools
+                .attach(AttachmentTarget::new(host.endpoint(), "cua-route-tok").unwrap())
+                .start()
+                .unwrap();
+            let attached_tools =
+                nanocode_platform::timeout(Duration::from_secs(15), runner.tools())
+                    .await
+                    .unwrap()
+                    .unwrap();
+
+            let local_provider = MockCuaProvider {
+                tools: vec![
+                    Arc::new(MockCuaTool {
+                        name: "mcp__cua_repl__js",
+                        label: "local",
+                        hits: Arc::clone(&local_js),
+                    }),
+                    Arc::new(MockCuaTool {
+                        name: "mcp__cua_repl__js_reset",
+                        label: "local",
+                        hits: Arc::clone(&local_reset),
+                    }),
+                ],
+            };
+            let tools = Tools::builder()
+                .workspace(false)
+                .provider(local_provider)
+                .remote_runner(attached_tools, &remote_dir, RemoteMode::Alongside)
+                .unwrap()
+                .build()
+                .unwrap()
+                .with_runner_pool(RunnerPool::new());
+            let tool_runtime = ToolRuntime::new_with_tools(&local_dir, Vec::new(), &tools);
+
+            let defs = tool_runtime.registered_code_mode_definitions();
+            for tool_name in ["mcp__cua_repl__js", "mcp__cua_repl__js_reset"] {
+                let def = defs
+                    .iter()
+                    .find(|def| def.name() == tool_name)
+                    .unwrap_or_else(|| panic!("missing definition for {tool_name}"));
+                let ToolDefinition::Function { parameters, .. } = def else {
+                    panic!("expected function tool for {tool_name}");
+                };
+                let schema = parameters.as_value();
+                assert!(
+                    schema["properties"].get("workdir").is_some(),
+                    "{tool_name} must advertise workdir property: {schema}"
+                );
+                let required = schema["required"].as_array().unwrap_or_else(|| {
+                    panic!("{tool_name} must require workdir: {schema}");
+                });
+                assert!(
+                    required.iter().any(|field| field == "workdir"),
+                    "{tool_name} must require workdir: {schema}"
+                );
+                if tool_name == "mcp__cua_repl__js" {
+                    assert_eq!(schema["required"], json!(["workdir"]));
+                }
+            }
+
+            let ctx = OwnedToolContext {
+                instruction_revision: None,
+                model: String::new(),
+                session_id: "cua-route-session".to_owned(),
+                root_session_id: None,
+                call_id: "cua-route-call".to_owned(),
+                turn_id: None,
+                history: Arc::default(),
+                output_token_budget: crate::contract::DEFAULT_TOOL_OUTPUT_TOKENS,
+                host_context: None,
+                tool_settings: Default::default(),
+                cell_gate: None,
+                deferred_output: false,
+            };
+
+            let missing = tool_runtime
+                .execute_tool(
+                    "mcp__cua_repl__js",
+                    fn_input(json!({"code": "1"})),
+                    ctx.as_context(),
+                )
+                .await;
+            assert!(
+                missing.is_err() || !missing.as_ref().unwrap().success,
+                "missing workdir must be rejected"
+            );
+
+            let remote_js_out = tool_runtime
+                .execute_tool(
+                    "mcp__cua_repl__js",
+                    fn_input(json!({"workdir": "/desktop", "code": "1"})),
+                    ctx.as_context(),
+                )
+                .await
+                .unwrap();
+            assert!(remote_js_out.success, "remote js failed");
+            assert_eq!(remote_js.load(Ordering::SeqCst), 1);
+            assert_eq!(local_js.load(Ordering::SeqCst), 0);
+
+            let remote_reset_out = tool_runtime
+                .execute_tool(
+                    "mcp__cua_repl__js_reset",
+                    fn_input(json!({"workdir": "/desktop"})),
+                    ctx.as_context(),
+                )
+                .await
+                .unwrap();
+            assert!(remote_reset_out.success, "remote reset failed");
+            assert_eq!(remote_reset.load(Ordering::SeqCst), 1);
+            assert_eq!(local_reset.load(Ordering::SeqCst), 0);
+
+            let local_js_out = tool_runtime
+                .execute_tool(
+                    "mcp__cua_repl__js",
+                    fn_input(json!({
+                        "workdir": local_dir.display().to_string(),
+                        "code": "1"
+                    })),
+                    ctx.as_context(),
+                )
+                .await
+                .unwrap();
+            assert!(local_js_out.success, "local js failed");
+            assert_eq!(local_js.load(Ordering::SeqCst), 1);
+            assert_eq!(remote_js.load(Ordering::SeqCst), 1);
+
+            let _ = attachment.detach().await;
+            let _ = std::fs::remove_dir_all(dir);
+        });
     }
 }

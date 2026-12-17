@@ -1,4 +1,6 @@
 mod options;
+#[cfg(test)]
+mod tests;
 
 use std::{fmt, sync::Arc};
 
@@ -7,7 +9,7 @@ use nanocode::{Agent, ForkRequest, ModelSelection, ModelTransport, PromptRequest
 pub use nanocode_home::SessionSettings;
 pub use nanocode_process::{CommandPolicy, SessionScope};
 use nanocode_sync::FutureExt;
-pub use options::{Hand, OpenOptions};
+pub use options::{Cua, Hand, OpenOptions};
 
 use crate::{
     app,
@@ -54,11 +56,40 @@ pub struct Session {
 
 impl Session {
     pub async fn open(mut options: OpenOptions) -> Result<Self, Error> {
-        let scope = options.take_scope()?;
-        scope.run(Self::open_in(Arc::clone(&scope), options)).await
+        let (scope, cua) = options.take_scope()?;
+        scope
+            .run(Self::open_in(
+                Arc::clone(&scope),
+                options,
+                cua,
+                #[cfg(test)]
+                None,
+            ))
+            .await
     }
 
-    async fn open_in(scope: Arc<SessionScope>, options: OpenOptions) -> Result<Self, Error> {
+    #[cfg(test)]
+    async fn open_with_clients(
+        mut options: OpenOptions,
+        clients: host::ModelClients,
+    ) -> Result<Self, Error> {
+        let (scope, cua) = options.take_scope()?;
+        scope
+            .run(Self::open_in(
+                Arc::clone(&scope),
+                options,
+                cua,
+                Some(clients),
+            ))
+            .await
+    }
+
+    async fn open_in(
+        scope: Arc<SessionScope>,
+        options: OpenOptions,
+        cua: host::CuaMode,
+        #[cfg(test)] clients_override: Option<host::ModelClients>,
+    ) -> Result<Self, Error> {
         let model = options.selection()?;
         let (store, gates) = host::open_gate_store(&options.home, &model, true).await?;
         if let Some(id) = &options.resume_session_id
@@ -66,9 +97,18 @@ impl Session {
         {
             return Err(Error::SessionNotFound);
         }
-        let plan = nanocode_platform::spawn_blocking(move || options.prepare(model, store, gates))
-            .await
-            .map_err(host::Error::from)??;
+        let plan =
+            nanocode_platform::spawn_blocking(move || options.prepare(model, store, gates, cua))
+                .await
+                .map_err(host::Error::from)??;
+        #[cfg(test)]
+        let plan = {
+            let mut plan = plan;
+            if let Some(clients) = clients_override {
+                plan.config.clients = clients;
+            }
+            plan
+        };
         let host = Host::build(plan.config, &plan.model, plan.launch.thinking)
             .boxed()
             .await?;
@@ -106,6 +146,14 @@ impl Session {
     #[must_use]
     pub fn scope(&self) -> Arc<SessionScope> {
         Arc::clone(&self.scope)
+    }
+
+    #[must_use]
+    pub fn computer_use_unavailable(&self) -> Option<String> {
+        self.host
+            .cua_unavailable
+            .clone()
+            .or_else(|| self.host.runtime.computer_use_unavailable())
     }
 
     pub async fn start(

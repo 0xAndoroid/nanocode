@@ -234,6 +234,7 @@ pub(super) fn prepare<'a>(
                 (false, true) => host::Subagents::AllModels,
             },
             replace: args.remote.replaces_workspace(),
+            cua: host::CuaMode::Cli,
             runners: runner_configs.runners,
             runner_servers: runner_configs.servers,
             gateway,
