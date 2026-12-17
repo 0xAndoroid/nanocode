@@ -182,6 +182,8 @@ pub struct PiFold {
     pub active_turn: Option<String>,
     #[serde(default)]
     pub(crate) tail_stop: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    empty_answer: bool,
     #[serde(default)]
     pub(crate) output_limits: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -360,7 +362,7 @@ impl PiFold {
     }
 
     fn completion(&self) -> Completion {
-        if self.completed_tail_text().is_some() {
+        if self.empty_answer || self.completed_tail_text().is_some() {
             return Completion::Answered;
         }
         match self.messages.last() {
@@ -394,6 +396,7 @@ impl PiFold {
                 }
             }
         };
+        self.empty_answer = false;
         self.ends.push(TurnEnd {
             at: self.messages.len(),
             completion,
@@ -650,6 +653,7 @@ impl DurableFold for PiFold {
                         }
                     })?;
                 self.messages = decode_messages(&value);
+                self.empty_answer = false;
                 self.tail_stop = None;
                 self.active_turn = None;
                 self.answered_calls.clear();
@@ -686,6 +690,7 @@ impl DurableFold for PiFold {
                     steers,
                 } => {
                     self.active_turn = Some(request_id.clone());
+                    self.empty_answer = false;
                     self.tail_stop = None;
                     self.output_limits = 0;
                     self.answered_calls.clear();
@@ -700,6 +705,7 @@ impl DurableFold for PiFold {
                     }
                 }
                 PiDecision::UserMessage { content } => {
+                    self.empty_answer = false;
                     if let [PiContent::Text { text }] = content.as_slice()
                         && text == OUTPUT_CONTINUATION_PROMPT
                         && self.output_limits <= MAX_OUTPUT_CONTINUATIONS
@@ -711,6 +717,7 @@ impl DurableFold for PiFold {
                     });
                 }
                 PiDecision::Compacted { messages } => {
+                    self.empty_answer = false;
                     self.tail_stop = None;
                     self.ends = TurnEnd::recorded(None, messages.len());
                     self.boundary_ends = None;
@@ -763,6 +770,7 @@ impl DurableFold for PiFold {
                     self.messages = compacted.messages;
                     self.completed = compacted.completed;
                     self.active_turn = active_turn;
+                    self.empty_answer = false;
                     self.tail_stop = None;
                     self.output_limits = compacted.output_limits.unwrap_or_default();
                     self.answered_calls.clear();
@@ -797,6 +805,7 @@ impl DurableFold for PiFold {
                     .iter()
                     .any(|item| matches!(item, PiContent::ToolCall { .. }));
                 let has_visible = !response.text().trim().is_empty() || has_tools;
+                self.empty_answer = !has_visible && response.is_empty_answer();
                 self.tail_stop = response.stop_reason.as_deref().map(str::to_ascii_lowercase);
                 if has_tools {
                     self.tail_stop = None;
@@ -834,9 +843,11 @@ impl DurableFold for PiFold {
                 }
             }
             Fact::Intent(intent) => {
+                self.empty_answer = false;
                 self.intended_calls.insert(intent.call_id);
             }
             Fact::EffectResult(result) => {
+                self.empty_answer = false;
                 self.intended_calls.remove(&result.call_id);
                 let value: Value = serde_json::from_str(result.output.get())
                     .unwrap_or_else(|_| Value::String(result.output.get().to_owned()));
