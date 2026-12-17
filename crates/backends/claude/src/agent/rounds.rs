@@ -121,6 +121,7 @@ pub(super) fn run_rounds<'a>(
         *usage = cursor.usage.clone();
         let mut pending = cursor.pending.clone();
         super::async_tools::revive(state, &pending, &request.events, &cursor);
+        let mut next_notice = (!cursor.prepared).then_some(RoundNotice::Prompt);
         if !cursor.prepared {
             prepare_turn_prompt(
                 state,
@@ -200,6 +201,16 @@ pub(super) fn run_rounds<'a>(
                     .await?;
             }
 
+            if let Some(notice) = next_notice.take()
+                && !cancel.is_cancelled()
+                && let Some(message) = round_notice(state, request, index, notice, conversation)
+            {
+                pending.push(message);
+                state.retain_pending(&mut cursor, &pending);
+                state
+                    .defer_cursor(&mut cursor, conversation, journal)
+                    .await?;
+            }
             if (state.low_effort_rounds || state.result_effort.is_some())
                 && cursor.template.effort_updates
             {
@@ -1024,47 +1035,23 @@ pub(super) fn run_rounds<'a>(
                 for steered in read_between {
                     State::read_steers(&mut cursor, &mut pending, steered);
                 }
-                let mut parts = Vec::new();
-                if state.upstream_context {
-                    parts.extend(state.round_notices.iter().flat_map(|notices| notices()));
-                    parts.extend(
-                        state
-                            .working_directory
-                            .as_ref()
-                            .and_then(crate::environment::WorkingDirectory::update),
-                    );
-                    if crate::environment::total_tokens_reminder(&state.model(), state.codesign) {
-                        let used = response
-                            .usage
-                            .input_tokens
-                            .saturating_add(response.usage.cache_read_input_tokens)
-                            .saturating_add(response.usage.cache_creation_input_tokens)
-                            .saturating_add(response.usage.output_tokens);
-                        parts.push(format!(
-                            "<total_tokens>{} tokens left</total_tokens>",
-                            TOKEN_BUDGET
-                                .saturating_sub(used.saturating_sub(conversation.tokens_anchor))
-                        ));
-                    }
-                }
-                parts.extend(
-                    state
-                        .deadline
-                        .as_ref()
-                        .and_then(crate::deadline::Reminders::notice),
-                );
-                if !parts.is_empty() {
-                    let text = parts.join("\n\n");
-                    state.emit(
-                        &request.events,
-                        AgentEventKind::ContextNotice,
-                        json!({
-                            "after_model_call_index": index.saturating_add(1),
-                            "role": Role::System,
-                            "text": &text,
-                        }),
-                    );
-                    pending.push(Message::text(Role::System, text).into());
+                let used = response
+                    .usage
+                    .input_tokens
+                    .saturating_add(response.usage.cache_read_input_tokens)
+                    .saturating_add(response.usage.cache_creation_input_tokens)
+                    .saturating_add(response.usage.output_tokens);
+                let notice = RoundNotice::AfterTools { used };
+                if crate::sim::mutated(crate::sim::Mutation::EarlyRoundNotice) {
+                    pending.extend(round_notice(
+                        state,
+                        request,
+                        index + 1,
+                        notice,
+                        conversation,
+                    ));
+                } else {
+                    next_notice = Some(notice);
                 }
 
                 conversation.messages.clone_from(&pending);
@@ -1091,13 +1078,7 @@ pub(super) fn run_rounds<'a>(
                     .iter()
                     .map(|message| message_tokens(&cursor.template.model, message))
                     .fold(0u64, u64::saturating_add);
-                conversation.active_context_tokens = response
-                    .usage
-                    .input_tokens
-                    .saturating_add(response.usage.cache_read_input_tokens)
-                    .saturating_add(response.usage.cache_creation_input_tokens)
-                    .saturating_add(response.usage.output_tokens)
-                    .saturating_add(appended_tokens);
+                conversation.active_context_tokens = used.saturating_add(appended_tokens);
 
                 if let Some(escalation) = &state.escalation
                     && !conversation.escalated
@@ -2304,6 +2285,58 @@ fn handle_model_failure<'a>(
         }
         Err(failure.error)
     })
+}
+
+enum RoundNotice {
+    Prompt,
+    AfterTools { used: u64 },
+}
+
+fn round_notice(
+    state: &State,
+    request: &BackendPrompt,
+    index: u32,
+    notice: RoundNotice,
+    conversation: &Conversation,
+) -> Option<HistoryMessage> {
+    let mut parts = Vec::new();
+    if state.upstream_context {
+        parts.extend(state.round_notices.iter().flat_map(|notices| notices()));
+        parts.extend(
+            state
+                .working_directory
+                .as_ref()
+                .and_then(crate::environment::WorkingDirectory::update),
+        );
+        if let RoundNotice::AfterTools { used } = notice
+            && crate::environment::total_tokens_reminder(&state.model(), state.codesign)
+        {
+            parts.push(format!(
+                "<total_tokens>{} tokens left</total_tokens>",
+                TOKEN_BUDGET.saturating_sub(used.saturating_sub(conversation.tokens_anchor))
+            ));
+        }
+    }
+    parts.extend(
+        state
+            .deadline
+            .as_ref()
+            .and_then(crate::deadline::Reminders::notice),
+    );
+    if parts.is_empty() {
+        return None;
+    }
+    let text = parts.join("\n\n");
+    state.emit(
+        &request.events,
+        AgentEventKind::ContextNotice,
+        json!({
+            "after_model_call_index": index,
+            "role": Role::System,
+            "text": &text,
+        }),
+    );
+    Some(Message::text(Role::System, text).into())
 }
 
 fn round_effort(state: &State, pending: &mut history::History, template: &MessagesRequest) {

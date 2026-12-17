@@ -100,6 +100,7 @@ pub enum Mutation {
     DynamicToolsMutateTemplate,
     CodeOnlyRebindMutatesTemplate,
     ForkDropsOneHourCache,
+    EarlyRoundNotice,
     MessageThreadNotRestored,
     TurnThinkingStrippedByMidTurnUser,
     OpenAiForkChangesCacheKey,
@@ -177,6 +178,15 @@ pub use crate::durability::fold::fold_cold_fixture_for_sim;
 
 #[doc(hidden)]
 pub use crate::durability::fold::fold_cold_reading_for_sim;
+
+#[must_use]
+#[cfg(not(target_family = "wasm"))]
+pub fn with_working_directory(
+    tools: crate::ClaudeTools,
+    directory: std::sync::Arc<nanocode_sync::Atom<std::path::PathBuf>>,
+) -> crate::ClaudeTools {
+    tools.working_directory(directory)
+}
 
 #[doc(hidden)]
 pub fn claude_compacted_decision_for_sim(

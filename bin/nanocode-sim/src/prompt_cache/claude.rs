@@ -1,3 +1,5 @@
+mod round_notice;
+
 use std::{
     cell::RefCell,
     collections::VecDeque,
@@ -3576,6 +3578,7 @@ pub fn run(
     check_dynamic_tools_template(seed, stats, digest)?;
     check_code_only_rebind(seed, stats, digest)?;
     check_fork_one_hour_cache(seed, stats, digest)?;
+    round_notice::check(seed, stats, digest)?;
     check_message_thread_restore(seed, stats, digest)?;
     check_turn_thinking_mid_turn_user(seed, stats, digest)?;
     check_openai_message_id_stability(seed, stats, digest)?;
