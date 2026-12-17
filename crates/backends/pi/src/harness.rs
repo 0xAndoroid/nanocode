@@ -438,7 +438,13 @@ impl RuntimeBackend for PiHarness {
     }
 
     fn gate_extract(&self, tools: Vec<String>) -> Option<Arc<dyn nanocode_gates::Extract>> {
-        Some(Arc::new(PiExtract::new(tools)))
+        let harness = self
+            .tools
+            .iter()
+            .filter(|_| !crate::sim::mutated(crate::sim::Mutation::HarnessToolsUnlisted))
+            .flat_map(Tools::registered_tools)
+            .map(|tool| tool.definition().name().to_owned());
+        Some(Arc::new(PiExtract::new(tools).offering(harness)))
     }
 
     fn build(&self, request: RuntimeRequest) -> BackendFuture<AgentResult> {
