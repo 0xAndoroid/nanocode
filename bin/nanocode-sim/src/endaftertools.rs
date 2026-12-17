@@ -43,6 +43,7 @@ const ANSWER_MARK: &str = "ANSWERMARK";
 const NEXT_MARK: &str = "NEXTTURN";
 const DONE: &str = "done";
 const POLL: Duration = Duration::from_millis(5);
+const DETACH_AFTER: Duration = Duration::from_millis(50);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Backend {
@@ -56,6 +57,8 @@ enum Backend {
 enum Arrival {
     Tools,
     Answer,
+    Silent,
+    Late,
 }
 
 enum Reply {
@@ -76,18 +79,24 @@ impl Wire {
         let number = self.calls.fetch_add(1, Ordering::AcqRel) + 1;
         self.bodies
             .update(|bodies| bodies.push(String::from_utf8_lossy(body).into_owned()));
-        if number > 1 {
-            return Reply::Text(DONE);
-        }
-        match self.arrival {
-            Arrival::Tools => Reply::Tool(number),
-            Arrival::Answer => {
+        match (self.arrival, number) {
+            (Arrival::Tools | Arrival::Late, 1) => Reply::Tool(number),
+            (Arrival::Late, 2) => {
+                self.held.store(true, Ordering::Release);
+                Reply::Text(ANSWER)
+            }
+            (Arrival::Answer | Arrival::Silent, 1) => {
                 self.held.store(true, Ordering::Release);
                 while !self.released.load(Ordering::Acquire) {
                     nanocode_platform::sleep(POLL).await;
                 }
-                Reply::Text(ANSWER)
+                Reply::Text(if self.arrival == Arrival::Silent {
+                    ""
+                } else {
+                    ANSWER
+                })
             }
+            _ => Reply::Text(DONE),
         }
     }
 }
@@ -102,7 +111,9 @@ impl nanocode::FunctionHandler for Hold {
         _context: nanocode::tools::ToolContext<'a>,
     ) -> nanocode::HostFuture<'a, Result<Value, String>> {
         Box::pin(async move {
-            self.0.held.store(true, Ordering::Release);
+            if self.0.arrival != Arrival::Late {
+                self.0.held.store(true, Ordering::Release);
+            }
             while !self.0.released.load(Ordering::Acquire) {
                 nanocode_platform::sleep(POLL).await;
             }
@@ -281,9 +292,19 @@ async fn open(backend: Backend, wire: &Arc<Wire>, kv: &SimSql) -> Result<nanocod
             )
             .map_err(|error| format!("claude client: {error}"))?
             .with_transport(ClaudeWire(Arc::clone(wire)));
+            let detaching = wire.arrival == Arrival::Late;
             builder
                 .tools(tools(wire)?)
-                .claude(nanocode::ClaudeHarness::new(client).direct_tools_for(|_| true))
+                .claude(
+                    nanocode::ClaudeHarness::new(client)
+                        .direct_tools_for(|_| true)
+                        .configure(move |claude| {
+                            Ok(match detaching {
+                                true => claude.async_tools(true).async_tool_yield(DETACH_AFTER),
+                                false => claude,
+                            })
+                        }),
+                )
                 .build()
         }
         Backend::Codex => {
@@ -415,15 +436,19 @@ async fn turns(backend: Backend, wire: &Arc<Wire>, kv: &SimSql) -> Result<Seen, 
 
 fn judged(wire: &Wire, arrival: Arrival, seen: &Seen) -> Vec<String> {
     let mut wrong = Vec::new();
-    if seen.requests != 1 {
+    let requests = match arrival {
+        Arrival::Late => 2,
+        Arrival::Tools | Arrival::Answer | Arrival::Silent => 1,
+    };
+    if seen.requests != requests {
         wrong.push(format!(
-            "the turn asked to end after its tools made {} model requests, not 1",
+            "the turn asked to end after its tools made {} model requests, not {requests}",
             seen.requests
         ));
     }
     let expected = match arrival {
-        Arrival::Tools => "",
-        Arrival::Answer => ANSWER,
+        Arrival::Tools | Arrival::Silent => "",
+        Arrival::Answer | Arrival::Late => ANSWER,
     };
     if seen.first.final_message() != expected {
         wrong.push(format!(
@@ -460,11 +485,11 @@ fn judged(wire: &Wire, arrival: Arrival, seen: &Seen) -> Vec<String> {
     }
     match bodies.last() {
         Some(body) if bodies.len() > seen.requests && body.contains(NEXT_MARK) => {
-            if arrival == Arrival::Tools && !body.contains(HELD) {
+            if matches!(arrival, Arrival::Tools | Arrival::Late) && !body.contains(HELD) {
                 wrong
                     .push("the next turn's request lacks the ended batch's tool result".to_owned());
             }
-            if arrival == Arrival::Answer && !body.contains(ANSWER_MARK) {
+            if matches!(arrival, Arrival::Answer | Arrival::Late) && !body.contains(ANSWER_MARK) {
                 wrong.push("the next turn's request lacks the ended turn's answer".to_owned());
             }
         }
@@ -505,7 +530,16 @@ pub fn check(seed: u64, clock: &Arc<Clock>) -> Result<u64, String> {
         Backend::Gemini,
         Backend::Pi,
     ] {
-        for arrival in [Arrival::Tools, Arrival::Answer] {
+        let arrivals: &[Arrival] = match backend {
+            Backend::Claude => &[
+                Arrival::Tools,
+                Arrival::Answer,
+                Arrival::Silent,
+                Arrival::Late,
+            ],
+            Backend::Codex | Backend::Gemini | Backend::Pi => &[Arrival::Tools, Arrival::Answer],
+        };
+        for &arrival in arrivals {
             match case(seed, clock, backend, arrival) {
                 Ok(count) => calls += count,
                 Err(error) => wrong.push(error),

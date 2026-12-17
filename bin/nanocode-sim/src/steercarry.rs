@@ -123,6 +123,8 @@ pub enum CarryMutation {
     GatesSteerReadFromOperations,
     ClaudeEndAfterToolsIgnored,
     ClaudeEndAfterToolsKeepsSteers,
+    ClaudeEndAfterToolsNudgesSilentAnswer,
+    ClaudeEndAfterToolsResumesLateResult,
     CodexEndAfterToolsKeepsSteers,
     AntigravityEndAfterToolsIgnored,
     AntigravityEndAfterToolsKeepsSteers,
@@ -131,7 +133,7 @@ pub enum CarryMutation {
 }
 
 impl CarryMutation {
-    const ALL: [Self; 63] = [
+    const ALL: [Self; 65] = [
         Self::None,
         Self::CarryAsText,
         Self::IgnoresEarlierRead,
@@ -190,6 +192,8 @@ impl CarryMutation {
         Self::GatesSteerReadFromOperations,
         Self::ClaudeEndAfterToolsIgnored,
         Self::ClaudeEndAfterToolsKeepsSteers,
+        Self::ClaudeEndAfterToolsNudgesSilentAnswer,
+        Self::ClaudeEndAfterToolsResumesLateResult,
         Self::CodexEndAfterToolsKeepsSteers,
         Self::AntigravityEndAfterToolsIgnored,
         Self::AntigravityEndAfterToolsKeepsSteers,
@@ -263,6 +267,12 @@ impl CarryMutation {
             Self::GatesSteerReadFromOperations => "gates_steer_read_from_operations",
             Self::ClaudeEndAfterToolsIgnored => "claude_end_after_tools_ignored",
             Self::ClaudeEndAfterToolsKeepsSteers => "claude_end_after_tools_keeps_steers",
+            Self::ClaudeEndAfterToolsNudgesSilentAnswer => {
+                "claude_end_after_tools_nudges_silent_answer"
+            }
+            Self::ClaudeEndAfterToolsResumesLateResult => {
+                "claude_end_after_tools_resumes_late_result"
+            }
             Self::CodexEndAfterToolsKeepsSteers => "codex_end_after_tools_keeps_steers",
             Self::AntigravityEndAfterToolsIgnored => "antigravity_end_after_tools_ignored",
             Self::AntigravityEndAfterToolsKeepsSteers => "antigravity_end_after_tools_keeps_steers",
@@ -348,6 +358,8 @@ impl CarryMutation {
             | Self::GatesSteerReadFromOperations
             | Self::ClaudeEndAfterToolsIgnored
             | Self::ClaudeEndAfterToolsKeepsSteers
+            | Self::ClaudeEndAfterToolsNudgesSilentAnswer
+            | Self::ClaudeEndAfterToolsResumesLateResult
             | Self::CodexEndAfterToolsKeepsSteers
             | Self::AntigravityEndAfterToolsIgnored
             | Self::AntigravityEndAfterToolsKeepsSteers
@@ -428,6 +440,12 @@ impl CarryMutation {
             }
             Self::ClaudeEndAfterToolsKeepsSteers => {
                 nanocode::claude::sim::Mutation::EndAfterToolsKeepsSteers
+            }
+            Self::ClaudeEndAfterToolsNudgesSilentAnswer => {
+                nanocode::claude::sim::Mutation::EndAfterToolsNudgesSilentAnswer
+            }
+            Self::ClaudeEndAfterToolsResumesLateResult => {
+                nanocode::claude::sim::Mutation::EndAfterToolsResumesLateResult
             }
             _ => nanocode::claude::sim::Mutation::None,
         }
@@ -1261,6 +1279,8 @@ async fn carry_turn(
         CarryMutation::None
         | CarryMutation::ClaudeEndAfterToolsIgnored
         | CarryMutation::ClaudeEndAfterToolsKeepsSteers
+        | CarryMutation::ClaudeEndAfterToolsNudgesSilentAnswer
+        | CarryMutation::ClaudeEndAfterToolsResumesLateResult
         | CarryMutation::CodexEndAfterToolsKeepsSteers
         | CarryMutation::AntigravityEndAfterToolsIgnored
         | CarryMutation::AntigravityEndAfterToolsKeepsSteers
