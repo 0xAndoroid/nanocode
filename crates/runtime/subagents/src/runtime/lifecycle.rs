@@ -190,41 +190,42 @@ fn settle_turn<'a>(
                 session.in_flight_calls = Vec::new();
                 session.in_flight_omitted = 0;
                 session.in_flight_progress = durable::OmittedProgress::default();
-                let follow_up_output = session.follow_up_output.take();
-                let kept =
-                    result.is_ok() && submitted_output.is_none() && follow_up_output.is_some();
-
-                if let Some(output) = &submitted_output {
-                    session.last_output = Some(output.clone());
-                }
+                let follow_up_output = session.follow_up_output.take().filter(|_| {
+                    !matches!(result, Err(NanocodeError::TurnCancelled))
+                        && (result.is_ok()
+                            || !crate::sim::mutated(
+                                crate::sim::Mutation::FailedFollowUpDropsResult,
+                            ))
+                });
+                let kept = submitted_output.is_none() && follow_up_output.is_some();
+                let output = submitted_output.or(follow_up_output);
                 if matches!(session.status, AgentStatus::Closing | AgentStatus::Closed) {
-                    session.status.clone()
+                    if output.is_some() {
+                        session.last_output = output;
+                    }
+                } else if let Some(output) = output {
+                    if kept && let Err(error) = result {
+                        nanocode_trace::warn!(%id, %error, "subagent follow-up failed");
+                    }
+                    session.status = complete_session(session, Some(output));
                 } else {
-                    match result {
+                    session.status = match result {
                         Ok(turn_result) => {
-                            let output = submitted_output.or(follow_up_output).or_else(|| {
-                                super::accept_final_message(
-                                    &session.output_validator,
-                                    &session.output_schema,
-                                    &turn_result.final_message,
-                                )
-                            });
+                            let output = super::accept_final_message(
+                                &session.output_validator,
+                                &session.output_schema,
+                                &turn_result.final_message,
+                            );
                             complete_session(session, output)
                         }
-                        Err(NanocodeError::TurnCancelled | NanocodeError::TurnStopped)
-                            if submitted_output.is_none() =>
-                        {
+                        Err(NanocodeError::TurnCancelled | NanocodeError::TurnStopped) => {
                             AgentStatus::Interrupted
                         }
-                        Err(error) => match submitted_output {
-                            Some(output) => complete_session(session, Some(output)),
-                            None => AgentStatus::Failed {
-                                error: error.to_string(),
-                            },
+                        Err(error) => AgentStatus::Failed {
+                            error: error.to_string(),
                         },
-                    }
+                    };
                 }
-                .clone_into(&mut session.status);
 
                 let harness = session
                     .harness()

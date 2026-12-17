@@ -63,6 +63,7 @@ pub struct Ledger {
     running_turns: AtomicUsize,
     steps_left: Atom<BTreeMap<String, u64>>,
     pending: Atom<BTreeMap<String, (String, Value)>>,
+    fail_next: Atom<Option<String>>,
     begun: Atom<BTreeMap<(String, String), u64>>,
     counts: Atom<Counts>,
 }
@@ -79,6 +80,7 @@ impl Ledger {
             running_turns: AtomicUsize::new(0),
             steps_left: Atom::default(),
             pending: Atom::default(),
+            fail_next: Atom::default(),
             begun: Atom::default(),
             counts: Atom::default(),
         })
@@ -176,6 +178,10 @@ impl Ledger {
                 .find(|((session, _), times)| session == session_id && **times > 1)
                 .map(|((_, request), times)| (request.clone(), *times))
         })
+    }
+
+    pub fn fail_next_turn(&self, session_id: &str) {
+        self.fail_next.set(Some(session_id.to_owned()));
     }
 
     pub fn redraw(&self, session_id: &str) {
@@ -388,6 +394,16 @@ impl Inner {
                     return Err(NanocodeError::TurnCancelled);
                 }
             }
+        }
+        if self
+            .ledger
+            .fail_next
+            .try_update(|next| next.take_if(|id| id.as_str() == self.session_id.as_ref()))
+            .is_some()
+        {
+            return Err(NanocodeError::MalformedResponse {
+                detail: "scripted stream truncated",
+            });
         }
         self.ledger.finish_turn(&self.session_id);
         drop(running);
