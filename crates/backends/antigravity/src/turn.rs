@@ -13,9 +13,7 @@ use nanocode_agent_core::{
 use nanocode_backend_antigravity_client::{
     ClientError, Content, Failure, FunctionCall, Part, Reply, StreamEvent,
 };
-use nanocode_backend_antigravity_tools::{
-    REMINDER, local_timestamp, system_message, truncate, with_header,
-};
+use nanocode_backend_antigravity_tools::{REMINDER, local_timestamp, system_message, with_header};
 use nanocode_durability::{BeginStep, EncodedPayload, OwnerWrite, StepRecovery, agent_error};
 use nanocode_http::layer::origin::Origin;
 use nanocode_tool_host::ToolContext;
@@ -1028,7 +1026,7 @@ impl Inner {
         events: &AgentEventPublisher,
         model_call_index: u64,
     ) -> Ran {
-        let created = Self::now();
+        let created = (!self.facts_only()).then(Self::now);
         let nano = &self.config.nano;
         if !nano.handles(name) {
             return Ran {
@@ -1068,13 +1066,12 @@ impl Inner {
             Ok(output) => (
                 "output",
                 output,
-                Wrap::new(with_header(created, Self::now(), ""), true),
+                match created {
+                    Some(start) => Wrap::new(with_header(start, Self::now(), ""), true),
+                    None => Wrap::external(true),
+                },
             ),
-            Err(output) => (
-                "error",
-                output,
-                Wrap::new("Encountered error in tool execution: ".to_owned(), false),
-            ),
+            Err(output) => ("error", output, Wrap::external(false)),
         };
         let (rendered, cut_by_wrap) = wrap.render_checked(&output.text);
         Ran {
@@ -1091,23 +1088,15 @@ impl Inner {
         &self,
         name: &str,
         key: &'static str,
-        body: String,
+        mut body: String,
     ) -> (&'static str, String, bool) {
         let nano = &self.config.nano;
         if nano.is_code_mode(name) || nano.is_builtin(name) {
             return (key, body, false);
         }
-        match key {
-            "error" => (
-                "error",
-                format!("Encountered error in tool execution: {body}"),
-                false,
-            ),
-            _ => {
-                let truncated = body.len() > nanocode_backend_antigravity_tools::TRUNCATE_LIMIT;
-                ("output", truncate(&body, None), truncated)
-            }
-        }
+        nanocode_tool_host::image::omit_image_data_from_text(&mut body);
+        let (rendered, truncated) = Wrap::external(key == "output").render_checked(&body);
+        (key, rendered, truncated)
     }
 
     async fn recover(&self, name: &str, context: ToolContext<'_>) -> Ran {
@@ -1115,31 +1104,18 @@ impl Inner {
         if nano.handles(name)
             && let Some(recovered) = nano.recover(name, context).await
         {
-            return match recovered {
-                Ok(output) => Ran {
-                    key: "output",
-                    body: output.text,
-                    parts: output.parts,
-                    full: output.full,
-                    wrapped: None,
-                    truncated: output.truncated,
-                },
-                Err(output) if nano.is_code_mode(name) || nano.is_builtin(name) => Ran {
-                    key: "error",
-                    body: output.text,
-                    parts: output.parts,
-                    full: output.full,
-                    wrapped: None,
-                    truncated: false,
-                },
-                Err(output) => Ran {
-                    key: "error",
-                    body: format!("Encountered error in tool execution: {}", output.text),
-                    parts: output.parts,
-                    full: output.full,
-                    wrapped: None,
-                    truncated: false,
-                },
+            let (key, output) = match recovered {
+                Ok(output) => ("output", output),
+                Err(output) => ("error", output),
+            };
+            let (key, body, truncated) = self.formatted(name, key, output.text);
+            return Ran {
+                key,
+                body,
+                parts: output.parts,
+                full: output.full,
+                wrapped: None,
+                truncated: output.truncated || truncated,
             };
         }
         Ran {
