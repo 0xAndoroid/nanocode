@@ -454,13 +454,13 @@ impl Wire {
             Step::Call => Reply::Tool(TOOL, json!({})),
             Step::Answer => Reply::Text(ANSWER),
             Step::Spawn => Reply::Tool(
-                "exec",
-                json!({"code": format!("const spawned = await tools.spawn_agent({{ role: \"worker\", task: \"{CHILD_TASK}\", harness: null, model: null, thinking: null, reasoning_mode: null, output_contract: {{ kind: \"string\" }} }});\ntext(\"spawned \" + spawned.agent_id);")}),
+                "python",
+                json!({"code": format!("spawned = tools.spawn_agent(role=\"worker\", task=\"{CHILD_TASK}\", harness=None, model=None, thinking=None, reasoning_mode=None, output_contract={{\"kind\": \"string\"}})\nprint(\"spawned\", spawned[\"agent_id\"])")}),
             ),
             Step::Wait => Reply::Text(WAITING),
             Step::Submit => Reply::Tool(
-                "exec",
-                json!({"code": format!("const result = await tools.submit_result({{ output: \"{FOUND}\" }});\ntext(JSON.stringify(result));")}),
+                "python",
+                json!({"code": format!("result = tools.submit_result(output=\"{FOUND}\")\nprint(json.dumps(result))")}),
             ),
             Step::Finish => Reply::Text(CHILD_DONE),
         };
@@ -674,7 +674,7 @@ fn assembled_gatelog<M>(
 where
     M: Sender + HostTransport + Clone + 'static,
 {
-    let tools = Tools::builder()
+    let mut tools = Tools::builder()
         .without_defaults()
         .tool(nanocode::FunctionTool::new(
             TOOL,
@@ -685,6 +685,9 @@ where
         .effect_gate(Arc::clone(&facts) as Arc<dyn nanocode_tool_host::effects::EffectGate>)
         .build()
         .map_err(|error| format!("tools: {error}"))?;
+    if delegated {
+        tools = tools.code_mode_host(crate::simpython::SimPythonHost::code_only());
+    }
     let builder = Nanocode::builder()
         .tools(tools)
         .runner_management(false)
