@@ -679,6 +679,17 @@ pub fn report(
         twice,
         totals,
     );
+    if mutation != PromptCacheMutation::None {
+        use std::io::{self, Write};
+
+        let name = mutation.name();
+        if failed > 0 {
+            let _ = writeln!(io::stdout(), "MUTATION {name} caught by {failed} seeds");
+            return ExitCode::SUCCESS;
+        }
+        let _ = writeln!(io::stdout(), "MUTATION {name} NOT caught");
+        return ExitCode::FAILURE;
+    }
     if failed == 0 {
         ExitCode::SUCCESS
     } else {
