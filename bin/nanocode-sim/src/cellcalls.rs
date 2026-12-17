@@ -1,8 +1,10 @@
+mod admission;
 mod lazy;
 mod resume;
 
 use std::{
     collections::{HashMap, HashSet},
+    io::Write as _,
     ops::Range,
     process::ExitCode,
     sync::{
@@ -295,7 +297,7 @@ fn catalog(rng: &mut Rng, seed: u64, session: u64) -> Arc<[Value]> {
         .collect()
 }
 
-fn held_journal(rng: &mut Rng, seed: u64, index: u64, session: &str) -> CellJournal {
+fn held_journal(tools: Arc<[Value]>, index: u64, session: &str) -> CellJournal {
     CellJournal {
         version: CELL_JOURNAL_VERSION,
         cell_id: index,
@@ -305,7 +307,7 @@ fn held_journal(rng: &mut Rng, seed: u64, index: u64, session: &str) -> CellJour
         observer_yield_ms: None,
         observer_since_ms: None,
         script: "print('held')".to_owned(),
-        tools: catalog(rng, seed, index),
+        tools,
         stored: std::collections::BTreeMap::new(),
         started_at_ms: None,
         prelude: false,
@@ -335,7 +337,7 @@ fn held_journals(seed: u64, mutation: CellCallsMutation) -> Result<(), String> {
     let mut tools = 0;
     for index in 0..sessions {
         let session = format!("cell-held-{seed}-{index}");
-        let journal = held_journal(&mut rng, seed, index, &session);
+        let journal = held_journal(catalog(&mut rng, seed, index), index, &session);
         let whole = serde_json::to_vec(&journal)
             .map_err(|error| format!("held_journals: a journal does not serialize: {error}"))?;
         let catalog = serde_json::to_vec(&journal.tools)
@@ -1134,10 +1136,6 @@ fn simulate(seed: u64, mutation: CellCallsMutation) -> CellCallsOutcome {
             remote_default_yield(seed, mutation, &clock)
         })
     };
-    let resumed = {
-        let clock = Clock::new();
-        crate::host::entered(seed, &clock, || resume::hand_resume(seed, mutation, &clock))
-    };
     crate::host::enter(seed, &Clock::new());
     let mut host = EmbeddedHost::spawn().expect("the embedded host starts");
     let mut digest = fnv(FNV_OFFSET, shape.as_bytes());
@@ -1148,7 +1146,6 @@ fn simulate(seed: u64, mutation: CellCallsMutation) -> CellCallsOutcome {
         .and(shared)
         .and(remote_yield)
         .and(lazy)
-        .and(resumed)
         .and_then(|()| held_journals(seed, mutation))
         .and_then(|()| severed_cell(seed, mutation))
         .and_then(|()| {
@@ -1166,6 +1163,17 @@ fn simulate(seed: u64, mutation: CellCallsMutation) -> CellCallsOutcome {
         .and_then(|()| drive(&mut host, calls, &pad, mutation, &mut digest))
         .err();
 
+    let wrong = if mutation == CellCallsMutation::None {
+        let hand = resume::control(seed);
+        let admission = crate::host::entered(seed, &Clock::new(), || admission::check(seed));
+        let errors = [wrong, hand.err(), admission.err()]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>();
+        (!errors.is_empty()).then(|| errors.join(" | "))
+    } else {
+        wrong
+    };
     CellCallsOutcome {
         digest,
         shape,
@@ -1185,6 +1193,24 @@ pub fn judge(
     verbose: bool,
     totals: &mut CellCallsStats,
 ) -> Option<String> {
+    if let Some(target) = resume::target(mutation) {
+        totals.seeds += 1;
+        for _ in 0..=u8::from(twice) {
+            match resume::canary(seed, mutation, target) {
+                Ok(None) => {}
+                Ok(Some(message)) => return Some(message),
+                Err(issue) => {
+                    let _ = writeln!(
+                        std::io::stderr(),
+                        "FAIL seed={seed} {} not credited: {issue}",
+                        mutation.name()
+                    );
+                    return None;
+                }
+            }
+        }
+        return None;
+    }
     let first = simulate(seed, mutation);
     totals.add(&first.stats);
     if verbose {
