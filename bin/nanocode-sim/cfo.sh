@@ -889,6 +889,8 @@ default_table='
 1 fork_boundary pass --scenario fork_boundary
 1 canary_fork_boundary_facts_cancelled_turn_unforkable canary:8 --scenario fork_boundary --mutation facts_cancelled_turn_unforkable
 1 canary_fork_boundary_pi_cancelled_turn_unforkable canary:8 --scenario fork_boundary --mutation pi_cancelled_turn_unforkable
+1 fallback_latch pass --scenario fallback_latch
+1 canary_fallback_latch_returned_latch_unsaved canary:8 --scenario fallback_latch --mutation returned_latch_unsaved
 4 wire_parity pass --scenario wire_parity
 8 pi_parity pass --scenario pi_parity
 2 pi_parity_twice pass --scenario pi_parity --twice

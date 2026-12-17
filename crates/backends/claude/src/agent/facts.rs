@@ -120,6 +120,23 @@ impl State {
             .map_or(TOOL_RESULT_TOKEN_LIMIT, std::num::NonZeroU64::get)
     }
 
+    pub(super) async fn keep_course(&self, turn: &str, conversation: &Conversation) -> Result<()> {
+        let Some(facts) = self.facts().filter(|facts| facts.facts_only()) else {
+            return Ok(());
+        };
+        if crate::sim::mutated(crate::sim::Mutation::ReturnedLatchUnsaved) {
+            return Ok(());
+        }
+        let course = self.course(conversation);
+        facts
+            .decide_with(turn, move |fold| {
+                let changed = *fold.course() != course;
+                Ok(changed.then_some(ClaudeDecision::Course(course)))
+            })
+            .await?;
+        Ok(())
+    }
+
     #[inline(never)]
     pub(super) fn sync_facts<'a>(
         &'a self,

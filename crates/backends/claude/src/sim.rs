@@ -118,6 +118,7 @@ pub enum Mutation {
     TriggerIgnored,
     ReopenKeepsRecordedModel,
     SwitchKeepsLatch,
+    ReturnedLatchUnsaved,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);

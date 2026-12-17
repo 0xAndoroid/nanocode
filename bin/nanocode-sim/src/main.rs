@@ -32,6 +32,7 @@ mod egress;
 mod endaftertools;
 mod executor;
 mod external;
+mod fallbacklatch;
 mod faults;
 mod forkboundary;
 mod formats;
@@ -139,6 +140,7 @@ use crate::{
     dispatcher::{DispatcherMutation, DispatcherStats},
     dlog::{LiveSeqs, Protections},
     durable::{DurableMutation, DurableStats},
+    fallbacklatch::{FallbackLatchMutation, FallbackLatchStats},
     forkboundary::{ForkBoundaryMutation, ForkBoundaryStats},
     formats::{FormatsMutation, FormatsStats},
     gcunwind::{GcUnwindMutation, GcUnwindStats},
@@ -260,6 +262,7 @@ enum Scenario {
     CompactionTrigger,
     ReopenModel,
     ForkBoundary,
+    FallbackLatch,
     ColdResumeWire,
     PromptCache,
     WireParity,
@@ -343,6 +346,7 @@ struct Args {
     compaction_trigger: CompactionTriggerMutation,
     reopen_model: ReopenModelMutation,
     fork_boundary: ForkBoundaryMutation,
+    fallback_latch: FallbackLatchMutation,
     cold_resume_wire: ColdResumeWireMutation,
     prompt_cache: PromptCacheMutation,
     wire_parity: WireParityMutation,
@@ -364,7 +368,7 @@ type Caught = BTreeMap<Invariant, (u64, u64, (u64, u64))>;
 
 fn usage() -> ExitCode {
     eprintln!(
-        "usage: nanocode-sim --tidy | --mutations | (--seed S | --seeds A..B) [--scenario agents|turns|runtime|websocket|http_server|alloc|egress|mpp|sync|streams|hands|cell_calls|long_thread|retention|request_close|host_interrupt|steer_carry|antigravity_durable|inbox_stress|capture|shell_stop|shell_memory|executor|dns|board|board_shards|controlplane|cost|plog|secrets|wakes|mcp_events|imports|facts|backend_facts|hand_router|workspace_host|board_sync|dispatcher|board_steer|board_brief|workspace_fs|repo_cache|workspace_sql|git_remote|workspace_stack|workspace_crash|live|partitions|lease|durable|scale|gc_unwind|interp_drop|credential_pool|held_await|holds|slog|append|spawn_burst|migrated|write_set|scope|thread_scope|pg_pool|flips|admission|formats|memory|audit_parity|cross_provider_parity|pi_parity|compaction_trigger|reopen_model|fork_boundary|wire_parity|harness_bisect] [--ops N] [--twice] [--seed-lines] [--jobs N] [--verbose]\n       turns: [--mutation {}] [--without {}]... [--live-seqs temporary|floor|gap|reuse] [--calm] [--policy gatelog|turnlog] [--row-limit BYTES] [--reopen-row-limit BYTES] [--chain-bytes BYTES] [--long TURNS] [--snapshot-ratio K] [--snapshot-rows N] [--takeover] [--retain TURNS] [--state-bytes N] [--event-bytes N] [--owners N]\n       runtime: [--store memory|sql|log] [--deferred-start] [--calm] [--wire transport|http] [--children local|remote] [--child-cancel-unsent-once] [--mutation {}|{}]\n       agents: [--mutation {}]
+        "usage: nanocode-sim --tidy | --mutations | (--seed S | --seeds A..B) [--scenario agents|turns|runtime|websocket|http_server|alloc|egress|mpp|sync|streams|hands|cell_calls|long_thread|retention|request_close|host_interrupt|steer_carry|antigravity_durable|inbox_stress|capture|shell_stop|shell_memory|executor|dns|board|board_shards|controlplane|cost|plog|secrets|wakes|mcp_events|imports|facts|backend_facts|hand_router|workspace_host|board_sync|dispatcher|board_steer|board_brief|workspace_fs|repo_cache|workspace_sql|git_remote|workspace_stack|workspace_crash|live|partitions|lease|durable|scale|gc_unwind|interp_drop|credential_pool|held_await|holds|slog|append|spawn_burst|migrated|write_set|scope|thread_scope|pg_pool|flips|admission|formats|memory|audit_parity|cross_provider_parity|pi_parity|compaction_trigger|reopen_model|fork_boundary|fallback_latch|wire_parity|harness_bisect] [--ops N] [--twice] [--seed-lines] [--jobs N] [--verbose]\n       turns: [--mutation {}] [--without {}]... [--live-seqs temporary|floor|gap|reuse] [--calm] [--policy gatelog|turnlog] [--row-limit BYTES] [--reopen-row-limit BYTES] [--chain-bytes BYTES] [--long TURNS] [--snapshot-ratio K] [--snapshot-rows N] [--takeover] [--retain TURNS] [--state-bytes N] [--event-bytes N] [--owners N]\n       runtime: [--store memory|sql|log] [--deferred-start] [--calm] [--wire transport|http] [--children local|remote] [--child-cancel-unsent-once] [--mutation {}|{}]\n       agents: [--mutation {}]
        websocket: [--mutation {}]
        http_server: [--mutation {}]
        alloc: [--mutation overstate_size|forget_free|scribble]
@@ -568,6 +572,7 @@ fn parse_args(args: &[String]) -> Option<Args> {
     let mut compaction_trigger = CompactionTriggerMutation::None;
     let mut reopen_model = ReopenModelMutation::None;
     let mut fork_boundary = ForkBoundaryMutation::None;
+    let mut fallback_latch = FallbackLatchMutation::None;
     let mut cold_resume_wire = ColdResumeWireMutation::None;
     let mut prompt_cache = PromptCacheMutation::None;
     let mut wire_parity = WireParityMutation::None;
@@ -713,6 +718,7 @@ fn parse_args(args: &[String]) -> Option<Args> {
                     "compaction_trigger" => Scenario::CompactionTrigger,
                     "reopen_model" => Scenario::ReopenModel,
                     "fork_boundary" => Scenario::ForkBoundary,
+                    "fallback_latch" => Scenario::FallbackLatch,
                     "cold_resume_wire" => Scenario::ColdResumeWire,
                     "prompt_cache" => Scenario::PromptCache,
                     "wire_parity" => Scenario::WireParity,
@@ -824,6 +830,9 @@ fn parse_args(args: &[String]) -> Option<Args> {
         }
         (Scenario::ReopenModel, Some(name)) => reopen_model = ReopenModelMutation::parse(name)?,
         (Scenario::ForkBoundary, Some(name)) => fork_boundary = ForkBoundaryMutation::parse(name)?,
+        (Scenario::FallbackLatch, Some(name)) => {
+            fallback_latch = FallbackLatchMutation::parse(name)?;
+        }
         (Scenario::ColdResumeWire, Some(name)) => {
             cold_resume_wire = ColdResumeWireMutation::parse(name)?;
         }
@@ -932,6 +941,7 @@ fn parse_args(args: &[String]) -> Option<Args> {
         compaction_trigger,
         reopen_model,
         fork_boundary,
+        fallback_latch,
         cold_resume_wire,
         prompt_cache,
         wire_parity,
@@ -1107,6 +1117,9 @@ fn scenario_replay(seed: u64, args: &Args) -> String {
     }
     if args.scenario == Scenario::ForkBoundary {
         return forkboundary::replay(seed, args.fork_boundary);
+    }
+    if args.scenario == Scenario::FallbackLatch {
+        return fallbacklatch::replay(seed, args.fallback_latch);
     }
     if args.scenario == Scenario::ColdResumeWire {
         return cold_resume_wire::replay(seed, args.cold_resume_wire);
@@ -1507,6 +1520,7 @@ fn mutations() -> ExitCode {
     add("compaction_trigger", CompactionTriggerMutation::names());
     add("reopen_model", ReopenModelMutation::names());
     add("fork_boundary", ForkBoundaryMutation::names());
+    add("fallback_latch", FallbackLatchMutation::names());
     add("wire_parity", WireParityMutation::names());
     add("harness_bisect", HarnessBisectMutation::names());
     add("formats", FormatsMutation::names());
@@ -1606,6 +1620,7 @@ struct Totals {
     compaction_trigger_totals: CompactionTriggerStats,
     reopen_model_totals: ReopenModelStats,
     fork_boundary_totals: ForkBoundaryStats,
+    fallback_latch_totals: FallbackLatchStats,
     cold_resume_wire_totals: ColdResumeWireStats,
     prompt_cache_totals: PromptCacheStats,
     wire_parity_totals: WireParityStats,
@@ -1688,6 +1703,7 @@ impl Totals {
             .add(&other.compaction_trigger_totals);
         self.reopen_model_totals.add(&other.reopen_model_totals);
         self.fork_boundary_totals.add(&other.fork_boundary_totals);
+        self.fallback_latch_totals.add(&other.fallback_latch_totals);
         self.cold_resume_wire_totals
             .add(&other.cold_resume_wire_totals);
         self.prompt_cache_totals.merge(&other.prompt_cache_totals);
@@ -2097,6 +2113,13 @@ fn judge_one(seed: u64, args: &Args, totals: &mut Totals, caught: &mut Caught) -
             args.options.verbose,
             &mut totals.fork_boundary_totals,
         ),
+        Scenario::FallbackLatch => fallbacklatch::judge(
+            seed,
+            args.fallback_latch,
+            args.twice,
+            args.options.verbose,
+            &mut totals.fallback_latch_totals,
+        ),
         Scenario::ColdResumeWire => cold_resume_wire::judge(
             seed,
             args.cold_resume_wire,
@@ -2414,6 +2437,8 @@ fn main() -> ExitCode {
             && args.reopen_model != ReopenModelMutation::None)
         || (args.scenario == Scenario::ForkBoundary
             && args.fork_boundary != ForkBoundaryMutation::None)
+        || (args.scenario == Scenario::FallbackLatch
+            && args.fallback_latch != FallbackLatchMutation::None)
         || (args.scenario == Scenario::ColdResumeWire
             && args.cold_resume_wire != ColdResumeWireMutation::None)
         || (args.scenario == Scenario::PromptCache
@@ -2532,6 +2557,7 @@ fn main() -> ExitCode {
         compaction_trigger_totals,
         reopen_model_totals,
         fork_boundary_totals,
+        fallback_latch_totals,
         cold_resume_wire_totals,
         prompt_cache_totals,
         wire_parity_totals,
@@ -3047,6 +3073,16 @@ fn main() -> ExitCode {
             args.twice,
             args.fork_boundary,
             &fork_boundary_totals,
+        );
+    }
+    if args.scenario == Scenario::FallbackLatch {
+        return fallbacklatch::report(
+            &args.seeds,
+            passed,
+            failed,
+            args.twice,
+            args.fallback_latch,
+            &fallback_latch_totals,
         );
     }
     if args.scenario == Scenario::ColdResumeWire {

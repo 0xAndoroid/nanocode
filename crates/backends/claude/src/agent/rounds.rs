@@ -116,6 +116,12 @@ pub(super) fn run_rounds<'a>(
         for index in cursor.index..u32::MAX {
             if std::mem::take(&mut batched) && state.ending_after_tools(key).await? {
                 conversation.pending_continuation = false;
+                state
+                    .keep_course(
+                        cursor.operation.as_deref().unwrap_or_default(),
+                        conversation,
+                    )
+                    .await?;
                 return Ok(TurnResult::from_backend(
                     request.request_id.clone(),
                     String::new(),
@@ -1136,7 +1142,15 @@ pub(super) fn run_rounds<'a>(
             .await?
             {
                 TurnEnd::Continue => continue,
-                TurnEnd::Done(result) => return Ok(result),
+                TurnEnd::Done(result) => {
+                    state
+                        .keep_course(
+                            cursor.operation.as_deref().unwrap_or_default(),
+                            conversation,
+                        )
+                        .await?;
+                    return Ok(result);
+                }
             }
         }
         Err(provider_error("Claude model-call ordinal exhausted"))
