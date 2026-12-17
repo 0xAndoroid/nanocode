@@ -118,6 +118,7 @@ pub(crate) struct Turn {
     pub(crate) stop: Signal,
     pub(crate) started: AtomicBool,
     pub(crate) accepting: AtomicBool,
+    pub(crate) ending: AtomicBool,
     pub(crate) calls: AtomicU32,
     pub(crate) steered: AtomicU32,
     pub(crate) steers: Atom<Vec<Steer>>,
@@ -677,6 +678,14 @@ impl LifecycleBackend for Driver {
     fn cancel(&self, key: BackendTurnKey) -> BackendFuture<Result<()>> {
         let inner = Arc::clone(&self.inner);
         Box::pin(async move { inner.cancel(key.0).await })
+    }
+
+    fn end_after_tools(&self, key: BackendTurnKey) -> BackendFuture<Result<()>> {
+        let inner = Arc::clone(&self.inner);
+        Box::pin(async move {
+            inner.end_after_tools(key.0);
+            Ok(())
+        })
     }
 
     fn cancel_active(&self) -> BackendFuture<Result<()>> {

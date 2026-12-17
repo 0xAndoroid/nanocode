@@ -1548,6 +1548,7 @@ impl AgentDriver {
                                     continue;
                                 }
                                 let outcome = accept_turn_steer(
+                                    self.ending_turn.read(|turn| *turn == Some(key.0)),
                                     &self.execution,
                                     &input_events,
                                     &steers,
@@ -1598,7 +1599,7 @@ impl AgentDriver {
                                     }));
                                     continue;
                                 }
-                                let outcome = accept_turn_steer(&self.execution, &input_events, &steers, &steer_preempt, &mut accepted_steers, Some(id.clone()), &execution_turn, &model_call_index, prompt).await;
+                                let outcome = accept_turn_steer(self.ending_turn.read(|turn| *turn == Some(key.0)), &self.execution, &input_events, &steers, &steer_preempt, &mut accepted_steers, Some(id.clone()), &execution_turn, &model_call_index, prompt).await;
                                 if let Some(input) = receipt && outcome.is_ok() {
                                     steer_ids.insert(id, (input, false));
                                 }
@@ -1663,6 +1664,7 @@ impl AgentDriver {
                                 let outcome = match unfinished {
                                     Ok(true) => Err(NanocodeError::TurnNotSteerable),
                                     Ok(false) => accept_turn_steer(
+                                        self.ending_turn.read(|turn| *turn == Some(key.0)),
                                         &self.execution,
                                         &input_events,
                                         &steers,
@@ -2298,6 +2300,7 @@ fn error_requires_stop(error: &NanocodeError) -> bool {
 
 #[allow(clippy::too_many_arguments)]
 async fn accept_turn_steer(
+    ending: bool,
     execution: &Execution,
     events: &EventSink,
     steers: &SteerSender,
@@ -2308,6 +2311,9 @@ async fn accept_turn_steer(
     model_call_index: &std::sync::atomic::AtomicU32,
     prompt: Prompt,
 ) -> Result<()> {
+    if ending {
+        return Err(NanocodeError::TurnNotSteerable);
+    }
     let steers = steers.upgrade().ok_or(NanocodeError::TurnNotSteerable)?;
     accepted.retain(|receipt| receipt.1.delivery.get() == SteerDelivery::Pending);
 

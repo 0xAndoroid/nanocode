@@ -111,7 +111,17 @@ pub(super) fn run_rounds<'a>(
         let mut previous_message_id = conversation.previous_message_id.clone();
         let mut consecutive_pause_turns: u32 = 0;
         let mut consecutive_empty_pause_turns: u32 = 0;
+        let mut batched = false;
         for index in cursor.index..u32::MAX {
+            if std::mem::take(&mut batched) && state.ending_after_tools(key).await? {
+                conversation.pending_continuation = false;
+                return Ok(TurnResult::from_backend(
+                    request.request_id.clone(),
+                    String::new(),
+                    Some(turn_usage(usage)),
+                    None,
+                ));
+            }
             let replaying_boundary = cursor.recovered_code_index == Some(index);
             if state
                 .consume_steering(request, &mut cursor, &mut pending, replaying_boundary)
@@ -901,6 +911,7 @@ pub(super) fn run_rounds<'a>(
             }
             pending.push(assistant.clone());
             if has_tool_calls {
+                batched = true;
                 let mut results: Vec<_> = results.into_iter().map(Option::unwrap).collect();
                 super::async_tools::expand(&mut results);
                 if state.escalation.is_some() && !conversation.escalated && !skips {
@@ -1854,12 +1865,13 @@ fn finish_turn_round<'a>(
             control.ttl = state.cache_ttl();
             cursor.template.apply_cache_ttl();
         }
+        state.ending_after_tools(request.key).await?;
         let key = request.key.clone();
         let more_instructions = state
             .steering()
             .call(move |turns| {
                 turns.get_mut(&key).is_some_and(|turn| {
-                    if turn.pending.is_empty() {
+                    if turn.pending.is_empty() || turn.ends_after_tools() {
                         turn.accepting = false;
                         false
                     } else {

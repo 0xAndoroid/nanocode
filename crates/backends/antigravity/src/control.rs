@@ -313,6 +313,7 @@ impl Inner {
             stop: Signal::new(),
             started: AtomicBool::new(false),
             accepting: AtomicBool::new(!request.cancel_on_admission),
+            ending: AtomicBool::new(false),
             calls: AtomicU32::new(0),
             steered: AtomicU32::new(0),
             steers: Atom::default(),
@@ -1225,6 +1226,41 @@ impl Inner {
             }
         }
         Ok(())
+    }
+
+    pub(crate) fn end_after_tools(&self, key: u64) {
+        if let Some(turn) = self.turns.get().get(&key) {
+            turn.accepting.store(false, Ordering::SeqCst);
+            turn.ending.store(true, Ordering::SeqCst);
+        }
+    }
+
+    pub(crate) async fn ending_after_tools(
+        &self,
+        state: &mut State,
+        turn: &Turn,
+        batched: bool,
+    ) -> Result<bool> {
+        if state.progress.calls == 0
+            || !turn.ending.load(Ordering::SeqCst)
+            || crate::sim::mutated(crate::sim::Mutation::EndAfterToolsIgnored)
+            || (crate::sim::mutated(crate::sim::Mutation::EndAfterToolsKeepsSteers)
+                && !turn.steers.get().is_empty())
+        {
+            return Ok(false);
+        }
+        for steer in turn.steers.update(std::mem::take) {
+            if let (Some(owner), Some(index)) = (&self.config.durable, steer.index) {
+                owner
+                    .withdraw_steer(turn.id.clone(), index)
+                    .await
+                    .map_err(agent_error)?;
+            }
+        }
+        if batched {
+            state.progress.message.clear();
+        }
+        Ok(true)
     }
 
     pub(crate) async fn cancel_active(&self) -> Result<()> {
