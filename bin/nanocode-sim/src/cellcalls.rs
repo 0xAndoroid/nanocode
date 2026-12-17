@@ -1,5 +1,6 @@
 mod admission;
 mod lazy;
+mod receipts;
 mod resume;
 
 use std::{
@@ -65,6 +66,7 @@ pub enum CellCallsMutation {
     HeldSkipsTools,
     UnsharedToolMetadata,
     FailureDropsDelivered,
+    CellDropsReceipts,
     ForceRemote10sYield,
     CellsUngated,
     RedialFailsUnsent,
@@ -75,7 +77,7 @@ pub enum CellCallsMutation {
 }
 
 impl CellCallsMutation {
-    const ALL: [Self; 16] = [
+    const ALL: [Self; 17] = [
         Self::None,
         Self::CrossResults,
         Self::NestedEndsFirst,
@@ -85,6 +87,7 @@ impl CellCallsMutation {
         Self::HeldSkipsTools,
         Self::UnsharedToolMetadata,
         Self::FailureDropsDelivered,
+        Self::CellDropsReceipts,
         Self::ForceRemote10sYield,
         Self::CellsUngated,
         Self::RedialFailsUnsent,
@@ -111,6 +114,7 @@ impl CellCallsMutation {
             Self::HeldSkipsTools => "held_skips_tools",
             Self::UnsharedToolMetadata => "unshared_tool_metadata",
             Self::FailureDropsDelivered => "failure_drops_delivered",
+            Self::CellDropsReceipts => "cell_drops_receipts",
             Self::ForceRemote10sYield => "force_remote_10s_yield",
             Self::CellsUngated => "cells_ungated",
             Self::RedialFailsUnsent => "redial_fails_unsent",
@@ -1147,6 +1151,11 @@ fn simulate(seed: u64, mutation: CellCallsMutation) -> CellCallsOutcome {
         .and(remote_yield)
         .and(lazy)
         .and_then(|()| held_journals(seed, mutation))
+        .and_then(|()| {
+            let python = crate::simpython::SimPythonHost::new()
+                .with_receipt_loss(mutation == CellCallsMutation::CellDropsReceipts);
+            receipts::check(seed, &python)
+        })
         .and_then(|()| severed_cell(seed, mutation))
         .and_then(|()| {
             host.start_cell(
