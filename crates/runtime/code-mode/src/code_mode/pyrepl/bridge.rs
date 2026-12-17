@@ -8,6 +8,7 @@ use nanocode_io::{
     AsyncBufReadExt as _, AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, BufReader,
 };
 use nanocode_sync::{InOrder, StreamExt as _};
+use nanocode_tool_contracts::ToolReceipt;
 use serde_json::{Value, json};
 use std::{collections::HashMap, ffi::OsString, io, sync::Arc, time::Duration};
 
@@ -413,6 +414,14 @@ struct InFlightOutcome<S> {
     response_line: Vec<u8>,
     call: NestedToolCall,
     attachments: Vec<ToolOutputContent>,
+    receipts: Vec<Arc<dyn ToolReceipt>>,
+}
+
+#[derive(Default)]
+pub(super) struct BridgeOutput {
+    pub(super) calls: Vec<NestedToolCall>,
+    pub(super) attachments: Vec<ToolOutputContent>,
+    pub(super) receipts: Vec<Arc<dyn ToolReceipt>>,
 }
 
 pub(super) struct BridgeCallContext<'a> {
@@ -429,8 +438,7 @@ pub(super) async fn serve_bridge<S, A, T>(
     call_ctx: BridgeCallContext<'_>,
     policy: &mut Policy,
     observer: &mut dyn CodeModeObserver,
-    completed_calls: &mut Vec<NestedToolCall>,
-    attachments: &mut Vec<ToolOutputContent>,
+    output: &mut BridgeOutput,
 ) -> Option<T>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -475,10 +483,12 @@ where
             Some(outcome) = in_flight.next(), if !in_flight.is_empty() => {
                 observer.update(CodeModeUpdate::NestedCallCompleted(&outcome.call));
                 policy.completed(&outcome.call);
-                completed_calls.push(outcome.call);
-                attachments.extend(outcome.attachments);
+                output.calls.push(outcome.call);
+                output.attachments.extend(outcome.attachments);
                 let mut stream = outcome.stream;
-                let _ = stream.write_all(&outcome.response_line).await;
+                if stream.write_all(&outcome.response_line).await.is_ok() {
+                    output.receipts.extend(outcome.receipts);
+                }
                 let _ = stream.shutdown().await;
             }
         }
@@ -655,7 +665,8 @@ where
         .with_host_context(context.host_context.as_deref())
         .with_turn_id(context.turn_id.as_deref())
         .with_tool_settings(context.tool_settings)
-        .with_cell_gate(context.cell_gate.as_ref());
+        .with_cell_gate(context.cell_gate.as_ref())
+        .with_deferred_output();
 
         let mut output = match target {
             Some(input) => tools.execute_nested(MCP_DISPATCH_TOOL, input, nested_ctx),
@@ -665,6 +676,7 @@ where
         let duration_ns =
             u64::try_from(nanocode_platform::elapsed(call_started).as_nanos()).unwrap_or(u64::MAX);
 
+        let receipts = output.take_receipts();
         let mut structured = output.take_structured_result();
         let forward_files = matches!(output.output, ToolOutputBody::Content(_))
             && output
@@ -717,6 +729,7 @@ where
             response_line: format!("{reply}\n").into_bytes(),
             call: nested_call,
             attachments,
+            receipts,
         }
     };
 
@@ -798,8 +811,9 @@ mod tests {
             &'a self,
             name: &'a str,
             input: Value,
-            _context: ToolContext<'a>,
+            context: ToolContext<'a>,
         ) -> ToolCallFuture<'a, ToolOutput> {
+            assert!(context.deferred_output());
             self.calls.fetch_add(1, Ordering::SeqCst);
             Box::pin(async move {
                 if name == MCP_DISPATCH_TOOL {
@@ -915,8 +929,7 @@ mod tests {
                 },
                 &mut Policy::new(None, None),
                 &mut self.observer,
-                &mut Vec::new(),
-                &mut Vec::new(),
+                &mut BridgeOutput::default(),
             )
             .await
             .expect("the bridge serves until its exit future resolves")
