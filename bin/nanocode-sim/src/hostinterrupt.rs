@@ -87,6 +87,8 @@ pub enum HostInterruptMutation {
     BlindRestart,
     PendingWireDrops,
     BoundaryUnpinned,
+    FirstStartUnpinned,
+    MixedStartPinned,
     ResumableReread,
     RecoveredTurnsDropped,
     GateTurnsUnread,
@@ -95,7 +97,7 @@ pub enum HostInterruptMutation {
 }
 
 impl HostInterruptMutation {
-    const ALL: [Self; 17] = [
+    const ALL: [Self; 19] = [
         Self::InterruptIgnored,
         Self::CodexIdentifiedRefused,
         Self::ClaudeIdentifiedRefused,
@@ -108,6 +110,8 @@ impl HostInterruptMutation {
         Self::BlindRestart,
         Self::PendingWireDrops,
         Self::BoundaryUnpinned,
+        Self::FirstStartUnpinned,
+        Self::MixedStartPinned,
         Self::ResumableReread,
         Self::RecoveredTurnsDropped,
         Self::GateTurnsUnread,
@@ -130,6 +134,8 @@ impl HostInterruptMutation {
             Self::BlindRestart => "blind_restart",
             Self::PendingWireDrops => "pending_wire_drops",
             Self::BoundaryUnpinned => "boundary_unpinned",
+            Self::FirstStartUnpinned => "first_start_unpinned",
+            Self::MixedStartPinned => "mixed_start_pinned",
             Self::ResumableReread => "resumable_reread",
             Self::RecoveredTurnsDropped => "recovered_turns_dropped",
             Self::GateTurnsUnread => "gate_turns_unread",
@@ -178,6 +184,8 @@ impl HostInterruptMutation {
         });
         nanocode_gates::sim::mutate(match self {
             Self::BoundaryUnpinned => nanocode_gates::sim::Mutation::BoundaryUnpinned,
+            Self::FirstStartUnpinned => nanocode_gates::sim::Mutation::FirstStartUnpinned,
+            Self::MixedStartPinned => nanocode_gates::sim::Mutation::MixedStartPinned,
             Self::ResumableReread => nanocode_gates::sim::Mutation::ResumableReread,
             Self::TakeoverUnclaimed => nanocode_gates::sim::Mutation::TakeoverUnclaimed,
             _ => nanocode_gates::sim::Mutation::None,
@@ -1019,6 +1027,9 @@ fn simulate(seed: u64) -> Outcome {
     let mut digest = FNV_OFFSET;
     let mut wrong = Vec::new();
     if let Err(error) = retry::verify(seed) {
+        wrong.push(error);
+    }
+    if let Err(error) = pinned::verify_boundaries(seed) {
         wrong.push(error);
     }
     let cases = BACKENDS

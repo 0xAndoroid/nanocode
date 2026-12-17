@@ -152,6 +152,27 @@ impl FactState {
             && self.compacted.is_none()
     }
 
+    fn first_start(&self, buffered: &[&StoredFact], running: &HashSet<String>) -> bool {
+        let Some(turn) = buffered.iter().find_map(|fact| match fact {
+            Fact::Input(input) if input.kind == InputKind::Harness => Some(input.turn.as_str()),
+            _ => None,
+        }) else {
+            return false;
+        };
+        !turn.starts_with(COMPLETION_REQUEST_PREFIX)
+            && (self.calls == 0 || self.turn != turn)
+            && running.iter().all(|id| id == turn)
+            && buffered.iter().all(|fact| match fact {
+                Fact::Input(input) => {
+                    input.turn == turn
+                        || crate::sim::mutated(crate::sim::Mutation::MixedStartPinned)
+                }
+                Fact::ModelOut(_) => false,
+                _ => true,
+            })
+            && !crate::sim::mutated(crate::sim::Mutation::FirstStartUnpinned)
+    }
+
     pub(crate) fn clear_latest_round(&mut self) {
         let Some(latest) = self.calls.checked_sub(1) else {
             return;
@@ -912,7 +933,7 @@ impl GateSession {
                             .iter()
                             .all(|fact| !matches!(fact, Fact::Input(input) if input.turn != wake))
                 });
-        if !buffered.is_empty() && (round || woken) {
+        if !buffered.is_empty() && (round || woken || self.facts.first_start(&buffered, running)) {
             self.drain(extract, tools, keys).await?;
             let committed = self.ack().await?;
             assert!(

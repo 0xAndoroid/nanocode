@@ -14,11 +14,14 @@ use nanocode::{
     session_host::{Submission, Submitted, TurnLog, TurnState},
 };
 use nanocode_agent::GateLog;
+use nanocode_durability_core::{
+    COMPLETION_REQUEST_PREFIX, Fact, FactLog, Input, InputKind, ModelOut, StoredFact, Value,
+};
 use nanocode_gatelog::{AtRisk, Codec, GateStore, MemoryGates, Reads, Session, ThinkingRetention};
 use nanocode_gates::{GateConfig, GateFacts, GateStateStore, Policy, Resumable, SharedGates, Window};
 use nanocode_sync::Atom;
 use nanocode_turnlog::EffectClass;
-use serde_json::json;
+use serde_json::{json, value::RawValue};
 
 use super::{
     BASE_URL, TOOL,
@@ -109,17 +112,96 @@ impl nanocode_gates::Tools for Effects {
     }
 }
 
-fn facts(gates: &Arc<MemoryGates>, case: Case) -> Arc<GateFacts> {
-    Arc::new(
-        GateFacts::new(GateConfig {
-            store: Arc::clone(gates) as SharedGates,
-            policy: case.policy(),
-            extract: Arc::new(ClaudeExtract::new(names())),
-            tools: Arc::new(Effects(case.effect)),
-            workspace: None,
-        })
-        .pin_model_boundaries(),
-    )
+fn facts(gates: &Arc<MemoryGates>, case: Case) -> GateFacts {
+    GateFacts::new(GateConfig {
+        store: Arc::clone(gates) as SharedGates,
+        policy: case.policy(),
+        extract: Arc::new(ClaudeExtract::new(names())),
+        tools: Arc::new(Effects(case.effect)),
+        workspace: None,
+    })
+}
+
+fn input(turn: &str, kind: InputKind) -> StoredFact {
+    Fact::Input(Input {
+        turn: turn.to_owned(),
+        kind,
+        value: Value::Inline(RawValue::NULL.to_owned()),
+        metadata: Value::Inline(RawValue::NULL.to_owned()),
+        hand: None,
+        first: None,
+        session_id: None,
+        item_id: None,
+    })
+}
+
+fn output(turn: &str) -> Result<StoredFact, String> {
+    let response = json!({"content": [{"type": "text", "text": "done"}]});
+    let raw = serde_json::value::to_raw_value(&response).map_err(|error| error.to_string())?;
+    Ok(Fact::ModelOut(ModelOut {
+        turn: turn.to_owned(),
+        response: Value::Inline(raw),
+        content: None,
+        duration_ns: None,
+        attempt: None,
+        time_to_first_event_ns: None,
+        time_to_first_output_ns: None,
+        replayed: false,
+    }))
+}
+
+pub(super) fn verify_boundaries(seed: u64) -> Result<(), String> {
+    let clock = Clock::new();
+    crate::host::enter(seed, &clock);
+    let (ended, result) = epoch(seed, &clock, "host_interrupt pin boundaries", async {
+        let gates = Arc::new(MemoryGates::new());
+        let case = Case::of(seed, Pinning::Pinned, Host::Runtime);
+        let pinned = facts(&gates, case).pin_model_boundaries();
+        let unpinned = facts(&gates, case);
+        let wake = format!("{COMPLETION_REQUEST_PREFIX}child");
+        let start = || input(MAIN_ID, InputKind::Harness);
+        let check = async |name: &str,
+                           logs: &GateFacts,
+                           running: &str,
+                           batch: Vec<StoredFact>,
+                           expected: u64| {
+            let log = logs.log(name);
+            log.note_running(running);
+            for fact in batch {
+                log.append_at_tip(Box::new(move |_, sink| sink.append(fact)))
+                    .await
+                    .map_err(|error| format!("{name} append: {error}"))?;
+            }
+            let before = gates.meter().appends;
+            log.pin()
+                .await
+                .map_err(|error| format!("{name} pin: {error}"))?;
+            let writes = gates.meter().appends - before;
+            if writes != expected {
+                return Err(format!(
+                    "{name}: pin wrote {writes} gates instead of {expected}"
+                ));
+            }
+            Ok::<_, String>(())
+        };
+        let woken = vec![input(&wake, InputKind::Prompt), output(&wake)?];
+        check("wake", &pinned, &wake, woken, 1).await?;
+        let alone = vec![input(&wake, InputKind::Harness)];
+        check("wake without prompt", &pinned, &wake, alone, 0).await?;
+        let mixed = vec![input(NEXT_ID, InputKind::Prompt), start()];
+        check("mixed inputs", &pinned, MAIN_ID, mixed, 0).await?;
+        check("mixed running", &pinned, NEXT_ID, vec![start()], 0).await?;
+        let answered = vec![start(), output(MAIN_ID)?];
+        check("same turn", &pinned, MAIN_ID, answered, 0).await?;
+        pinned
+            .log("same turn")
+            .ack()
+            .await
+            .map_err(|error| format!("ack prior call: {error}"))?;
+        check("same turn", &pinned, MAIN_ID, vec![start()], 0).await?;
+        check("unpinned start", &unpinned, MAIN_ID, vec![start()], 0).await
+    });
+    result.ok_or_else(|| format!("pin boundaries ended {ended:?}"))?
 }
 
 fn runtime(model: &Arc<Model>, facts: Arc<GateFacts>, host: Host) -> Result<Nanocode, String> {
@@ -267,7 +349,7 @@ async fn life(
         0 => None,
         _ => rendered(gates, case, model, meters).await?,
     };
-    let facts = facts(gates, case);
+    let facts = Arc::new(facts(gates, case).pin_model_boundaries());
     let runtime = runtime(model, Arc::clone(&facts), case.host)?;
     let before = gates.reads();
     let recovered = resumable.is_some();
