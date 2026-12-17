@@ -100,6 +100,7 @@ pub enum Mutation {
     DynamicToolsMutateTemplate,
     CodeOnlyRebindMutatesTemplate,
     ForkDropsOneHourCache,
+    InterruptedResultDropped,
     EarlyRoundNotice,
     MessageThreadNotRestored,
     TurnThinkingStrippedByMidTurnUser,

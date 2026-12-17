@@ -11,6 +11,10 @@ const CHANGED: &str = "/workspace/subdir";
 const CALL: &str = "cd";
 const NEXT: &str = "next prompt";
 const KEEP: &str = "keepalive prompt";
+const INTERRUPTED: &str = concat!(
+    "Tool execution interrupted; outcome unknown. ",
+    "Do not assume it did not run or automatically repeat it."
+);
 
 struct Fixture {
     gates: Arc<MemoryGates>,
@@ -77,7 +81,8 @@ impl Fixture {
 
 enum Stop {
     EndAfterTools,
-    Cancel,
+    CancelPending,
+    CancelCommitted,
     Continue,
 }
 
@@ -143,7 +148,9 @@ async fn session(
         fixture.finish.fire();
         turn.result().await.map_err(|e| e.to_string())?;
     } else {
-        commit_host_result(&facts).await?;
+        if matches!(stop, Stop::CancelCommitted) {
+            commit_host_result(&facts).await?;
+        }
         turn.cancel().await.map_err(|e| e.to_string())?;
         if !matches!(
             turn.result().await,
@@ -191,12 +198,15 @@ pub(super) fn check(
     };
     let ended = run(false, Stop::EndAfterTools)?;
     let closed = run(true, Stop::EndAfterTools)?;
-    check_prefix(&ended, &closed)?;
+    check_prefix(&ended, &closed, "moved")?;
     record_wires(digest, &ended);
     record_wires(digest, &closed);
-    let live = run(false, Stop::Cancel)?;
-    let reopened = run(true, Stop::Cancel)?;
-    check_prefix(&live, &reopened)?;
+    let live = run(false, Stop::CancelCommitted)?;
+    let reopened = run(true, Stop::CancelCommitted)?;
+    check_prefix(&live, &reopened, "moved")?;
+    let pending = run(false, Stop::CancelPending)?;
+    let restored = run(true, Stop::CancelPending)?;
+    check_prefix(&pending, &restored, INTERRUPTED)?;
     let continued = run(false, Stop::Continue)?;
     let [_, sent] = continued.as_slice() else {
         return Err("round notice: expected a second model call after tools".into());
@@ -213,13 +223,19 @@ pub(super) fn check(
     }
     record_wires(digest, &live);
     record_wires(digest, &reopened);
+    record_wires(digest, &pending);
+    record_wires(digest, &restored);
     record_wires(digest, &continued);
-    stats.claude_checks += 2;
-    stats.cache_hits += 2;
+    stats.claude_checks += 3;
+    stats.cache_hits += 3;
     Ok(())
 }
 
-fn check_prefix(live: &[CapturedRequest], reopened: &[CapturedRequest]) -> Result<(), String> {
+fn check_prefix(
+    live: &[CapturedRequest],
+    reopened: &[CapturedRequest],
+    expected: &str,
+) -> Result<(), String> {
     let ([_, child, parent], [_, restored]) = (live, reopened) else {
         return Err(format!(
             "round notice: unexpected call counts {}, {}",
@@ -240,8 +256,17 @@ fn check_prefix(live: &[CapturedRequest], reopened: &[CapturedRequest]) -> Resul
     let (prefix, notices) = history
         .split_once(NEXT)
         .ok_or("round notice: missing next prompt")?;
-    if !prefix.contains("tool_result")
-        || !prefix.contains("moved")
+    let result = restored["messages"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|message| message["content"].as_array())
+        .flatten()
+        .find(|block| block["type"] == "tool_result" && block["tool_use_id"] == CALL)
+        .ok_or("round notice: missing tool result")?;
+    if result["content"] != expected
+        || (expected == INTERRUPTED && result["is_error"] != true)
+        || !prefix.contains("tool_result")
         || prefix.matches("<total_tokens>").count() != 1
         || notices.matches("<total_tokens>").count() != 1
         || !notices.contains("<total_tokens>15000000 tokens left</total_tokens>")

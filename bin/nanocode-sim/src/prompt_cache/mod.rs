@@ -33,6 +33,7 @@ pub enum PromptCacheMutation {
     ClaudeDynamicToolsMutateTemplate,
     ClaudeCodeOnlyRebindMutatesTemplate,
     ClaudeForkDropsOneHourCache,
+    ClaudeInterruptedResultDropped,
     ClaudeEarlyRoundNotice,
     ClaudeMessageThreadNotRestored,
     ClaudeTurnThinkingStrippedByMidTurnUser,
@@ -107,6 +108,7 @@ impl PromptCacheMutation {
         Self::ClaudeDynamicToolsMutateTemplate,
         Self::ClaudeCodeOnlyRebindMutatesTemplate,
         Self::ClaudeForkDropsOneHourCache,
+        Self::ClaudeInterruptedResultDropped,
         Self::ClaudeEarlyRoundNotice,
         Self::ClaudeMessageThreadNotRestored,
         Self::ClaudeTurnThinkingStrippedByMidTurnUser,
@@ -189,6 +191,7 @@ impl PromptCacheMutation {
             Self::ClaudeDynamicToolsMutateTemplate => "claude_dynamic_tools_mutate_template",
             Self::ClaudeCodeOnlyRebindMutatesTemplate => "claude_code_only_rebind_mutates_template",
             Self::ClaudeForkDropsOneHourCache => "claude_fork_drops_one_hour_cache",
+            Self::ClaudeInterruptedResultDropped => "claude_interrupted_result_dropped",
             Self::ClaudeEarlyRoundNotice => "claude_early_round_notice",
             Self::ClaudeMessageThreadNotRestored => "claude_message_thread_not_restored",
             Self::ClaudeTurnThinkingStrippedByMidTurnUser => {
@@ -352,6 +355,11 @@ impl PromptCacheMutation {
             Self::ClaudeForkDropsOneHourCache => {
                 nanocode::claude::sim::mutate(
                     nanocode::claude::sim::Mutation::ForkDropsOneHourCache,
+                );
+            }
+            Self::ClaudeInterruptedResultDropped => {
+                nanocode::claude::sim::mutate(
+                    nanocode::claude::sim::Mutation::InterruptedResultDropped,
                 );
             }
             Self::ClaudeEarlyRoundNotice => {

@@ -2093,9 +2093,6 @@ impl State {
                 .update(|discovered| discovered.extend(receipt.discovered.iter().cloned()));
             return Ok((receipt.result, None));
         }
-        let unknown = || {
-            ContentBlock::tool_result_content(id, ToolResultContent::Text("Tool execution interrupted; outcome unknown. Do not assume it did not run or automatically repeat it.".into()), true)
-        };
         let recovered = match handler {
             Some(_) if interrupted => {
                 self.recover_tool(id, name, events, (cursor, cancel))
@@ -2168,7 +2165,10 @@ impl State {
             }
             ContentBlock::tool_result_content(id, content, true)
         } else if cancel.is_cancelled() {
-            self.abandoned(id).await?.unwrap_or_else(unknown)
+            match self.abandoned(id).await? {
+                Some(settled) => settled,
+                None => self.interrupted_result(cursor, id).await?,
+            }
         } else if handler.is_some()
             && let Some((Some(raw), Some(len))) = &unparsed
         {
@@ -2221,7 +2221,7 @@ impl State {
                 result = self.call_tool(id, name, called, handler, events, (cursor, cancel, None, cell)) => result?,
                 () = cancel.cancelled() => match self.abandoned(id).await? {
                     Some(settled) => settled,
-                    None => unknown(),
+                    None => self.interrupted_result(cursor, id).await?,
                 },
             }
         } else if self.code_only

@@ -987,12 +987,7 @@ pub(super) fn run_rounds<'a>(
                             results[position] = Some(result);
                             continue;
                         }
-                        let reason = StartedToolCall::REASON;
-                        results[position] = Some(ContentBlock::tool_result_content(
-                            id.as_str(),
-                            ToolResultContent::Text(reason.into()),
-                            true,
-                        ));
+                        results[position] = Some(state.interrupted_result(&cursor, id).await?);
                     }
                 }
             }

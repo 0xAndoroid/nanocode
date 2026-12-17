@@ -976,6 +976,33 @@ impl State {
             .await
     }
 
+    pub(super) async fn interrupted_result(
+        &self,
+        cursor: &Cursor,
+        id: &str,
+    ) -> Result<ContentBlock> {
+        let result = ContentBlock::tool_result(id, StartedToolCall::REASON, true);
+        let Some(facts) = self.facts() else {
+            return Ok(result);
+        };
+        if crate::sim::mutated(crate::sim::Mutation::InterruptedResultDropped) {
+            return Ok(result);
+        }
+        let turn = cursor.operation.as_deref().unwrap_or_default();
+        let call = id.to_owned();
+        facts
+            .decide_with(turn, move |fold| {
+                Ok(fold
+                    .result(&call)
+                    .is_none()
+                    .then_some(ClaudeDecision::Rendered(result)))
+            })
+            .await?;
+        facts.read(result_of(id)).await?.ok_or_else(|| {
+            durable::recovery_error("an interrupted Claude tool has no result in its fact log")
+        })
+    }
+
     pub(super) async fn abandoned(&self, id: &str) -> Result<Option<ContentBlock>> {
         let Some(facts) = self.facts() else {
             return Ok(None);
