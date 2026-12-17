@@ -69,6 +69,7 @@ mod network;
 mod partitions;
 mod pgpool;
 mod pi_parity;
+mod pitools;
 mod plog;
 mod prompt_cache;
 mod pythononly;
@@ -165,6 +166,7 @@ use crate::{
     partitions::{PartitionsMutation, PartitionsStats},
     pgpool::{PgPoolMutation, PgPoolStats},
     pi_parity::{PiParityMutation, PiParityStats},
+    pitools::{PiHarnessToolsMutation, PiHarnessToolsStats},
     plog::{PlogMutation, PlogStats},
     prompt_cache::{PromptCacheMutation, PromptCacheStats},
     reopenmodel::{ReopenModelMutation, ReopenModelStats},
@@ -263,6 +265,7 @@ enum Scenario {
     ReopenModel,
     ForkBoundary,
     FallbackLatch,
+    PiHarnessTools,
     ColdResumeWire,
     PromptCache,
     WireParity,
@@ -347,6 +350,7 @@ struct Args {
     reopen_model: ReopenModelMutation,
     fork_boundary: ForkBoundaryMutation,
     fallback_latch: FallbackLatchMutation,
+    pi_harness_tools: PiHarnessToolsMutation,
     cold_resume_wire: ColdResumeWireMutation,
     prompt_cache: PromptCacheMutation,
     wire_parity: WireParityMutation,
@@ -368,7 +372,7 @@ type Caught = BTreeMap<Invariant, (u64, u64, (u64, u64))>;
 
 fn usage() -> ExitCode {
     eprintln!(
-        "usage: nanocode-sim --tidy | --mutations | (--seed S | --seeds A..B) [--scenario agents|turns|runtime|websocket|http_server|alloc|egress|mpp|sync|streams|hands|cell_calls|long_thread|retention|request_close|host_interrupt|steer_carry|antigravity_durable|inbox_stress|capture|shell_stop|shell_memory|executor|dns|board|board_shards|controlplane|cost|plog|secrets|wakes|mcp_events|imports|facts|backend_facts|hand_router|workspace_host|board_sync|dispatcher|board_steer|board_brief|workspace_fs|repo_cache|workspace_sql|git_remote|workspace_stack|workspace_crash|live|partitions|lease|durable|scale|gc_unwind|interp_drop|credential_pool|held_await|holds|slog|append|spawn_burst|migrated|write_set|scope|thread_scope|pg_pool|flips|admission|formats|memory|audit_parity|cross_provider_parity|pi_parity|compaction_trigger|reopen_model|fork_boundary|fallback_latch|wire_parity|harness_bisect] [--ops N] [--twice] [--seed-lines] [--jobs N] [--verbose]\n       turns: [--mutation {}] [--without {}]... [--live-seqs temporary|floor|gap|reuse] [--calm] [--policy gatelog|turnlog] [--row-limit BYTES] [--reopen-row-limit BYTES] [--chain-bytes BYTES] [--long TURNS] [--snapshot-ratio K] [--snapshot-rows N] [--takeover] [--retain TURNS] [--state-bytes N] [--event-bytes N] [--owners N]\n       runtime: [--store memory|sql|log] [--deferred-start] [--calm] [--wire transport|http] [--children local|remote] [--child-cancel-unsent-once] [--mutation {}|{}]\n       agents: [--mutation {}]
+        "usage: nanocode-sim --tidy | --mutations | (--seed S | --seeds A..B) [--scenario agents|turns|runtime|websocket|http_server|alloc|egress|mpp|sync|streams|hands|cell_calls|long_thread|retention|request_close|host_interrupt|steer_carry|antigravity_durable|inbox_stress|capture|shell_stop|shell_memory|executor|dns|board|board_shards|controlplane|cost|plog|secrets|wakes|mcp_events|imports|facts|backend_facts|hand_router|workspace_host|board_sync|dispatcher|board_steer|board_brief|workspace_fs|repo_cache|workspace_sql|git_remote|workspace_stack|workspace_crash|live|partitions|lease|durable|scale|gc_unwind|interp_drop|credential_pool|held_await|holds|slog|append|spawn_burst|migrated|write_set|scope|thread_scope|pg_pool|flips|admission|formats|memory|audit_parity|cross_provider_parity|pi_parity|compaction_trigger|reopen_model|fork_boundary|fallback_latch|pi_harness_tools|wire_parity|harness_bisect] [--ops N] [--twice] [--seed-lines] [--jobs N] [--verbose]\n       turns: [--mutation {}] [--without {}]... [--live-seqs temporary|floor|gap|reuse] [--calm] [--policy gatelog|turnlog] [--row-limit BYTES] [--reopen-row-limit BYTES] [--chain-bytes BYTES] [--long TURNS] [--snapshot-ratio K] [--snapshot-rows N] [--takeover] [--retain TURNS] [--state-bytes N] [--event-bytes N] [--owners N]\n       runtime: [--store memory|sql|log] [--deferred-start] [--calm] [--wire transport|http] [--children local|remote] [--child-cancel-unsent-once] [--mutation {}|{}]\n       agents: [--mutation {}]
        websocket: [--mutation {}]
        http_server: [--mutation {}]
        alloc: [--mutation overstate_size|forget_free|scribble]
@@ -573,6 +577,7 @@ fn parse_args(args: &[String]) -> Option<Args> {
     let mut reopen_model = ReopenModelMutation::None;
     let mut fork_boundary = ForkBoundaryMutation::None;
     let mut fallback_latch = FallbackLatchMutation::None;
+    let mut pi_harness_tools = PiHarnessToolsMutation::None;
     let mut cold_resume_wire = ColdResumeWireMutation::None;
     let mut prompt_cache = PromptCacheMutation::None;
     let mut wire_parity = WireParityMutation::None;
@@ -719,6 +724,7 @@ fn parse_args(args: &[String]) -> Option<Args> {
                     "reopen_model" => Scenario::ReopenModel,
                     "fork_boundary" => Scenario::ForkBoundary,
                     "fallback_latch" => Scenario::FallbackLatch,
+                    "pi_harness_tools" => Scenario::PiHarnessTools,
                     "cold_resume_wire" => Scenario::ColdResumeWire,
                     "prompt_cache" => Scenario::PromptCache,
                     "wire_parity" => Scenario::WireParity,
@@ -833,6 +839,9 @@ fn parse_args(args: &[String]) -> Option<Args> {
         (Scenario::FallbackLatch, Some(name)) => {
             fallback_latch = FallbackLatchMutation::parse(name)?;
         }
+        (Scenario::PiHarnessTools, Some(name)) => {
+            pi_harness_tools = PiHarnessToolsMutation::parse(name)?;
+        }
         (Scenario::ColdResumeWire, Some(name)) => {
             cold_resume_wire = ColdResumeWireMutation::parse(name)?;
         }
@@ -942,6 +951,7 @@ fn parse_args(args: &[String]) -> Option<Args> {
         reopen_model,
         fork_boundary,
         fallback_latch,
+        pi_harness_tools,
         cold_resume_wire,
         prompt_cache,
         wire_parity,
@@ -1120,6 +1130,9 @@ fn scenario_replay(seed: u64, args: &Args) -> String {
     }
     if args.scenario == Scenario::FallbackLatch {
         return fallbacklatch::replay(seed, args.fallback_latch);
+    }
+    if args.scenario == Scenario::PiHarnessTools {
+        return pitools::replay(seed, args.pi_harness_tools);
     }
     if args.scenario == Scenario::ColdResumeWire {
         return cold_resume_wire::replay(seed, args.cold_resume_wire);
@@ -1521,6 +1534,7 @@ fn mutations() -> ExitCode {
     add("reopen_model", ReopenModelMutation::names());
     add("fork_boundary", ForkBoundaryMutation::names());
     add("fallback_latch", FallbackLatchMutation::names());
+    add("pi_harness_tools", PiHarnessToolsMutation::names());
     add("wire_parity", WireParityMutation::names());
     add("harness_bisect", HarnessBisectMutation::names());
     add("formats", FormatsMutation::names());
@@ -1621,6 +1635,7 @@ struct Totals {
     reopen_model_totals: ReopenModelStats,
     fork_boundary_totals: ForkBoundaryStats,
     fallback_latch_totals: FallbackLatchStats,
+    pi_harness_tools_totals: PiHarnessToolsStats,
     cold_resume_wire_totals: ColdResumeWireStats,
     prompt_cache_totals: PromptCacheStats,
     wire_parity_totals: WireParityStats,
@@ -1704,6 +1719,8 @@ impl Totals {
         self.reopen_model_totals.add(&other.reopen_model_totals);
         self.fork_boundary_totals.add(&other.fork_boundary_totals);
         self.fallback_latch_totals.add(&other.fallback_latch_totals);
+        self.pi_harness_tools_totals
+            .add(&other.pi_harness_tools_totals);
         self.cold_resume_wire_totals
             .add(&other.cold_resume_wire_totals);
         self.prompt_cache_totals.merge(&other.prompt_cache_totals);
@@ -2120,6 +2137,13 @@ fn judge_one(seed: u64, args: &Args, totals: &mut Totals, caught: &mut Caught) -
             args.options.verbose,
             &mut totals.fallback_latch_totals,
         ),
+        Scenario::PiHarnessTools => pitools::judge(
+            seed,
+            args.pi_harness_tools,
+            args.twice,
+            args.options.verbose,
+            &mut totals.pi_harness_tools_totals,
+        ),
         Scenario::ColdResumeWire => cold_resume_wire::judge(
             seed,
             args.cold_resume_wire,
@@ -2439,6 +2463,8 @@ fn main() -> ExitCode {
             && args.fork_boundary != ForkBoundaryMutation::None)
         || (args.scenario == Scenario::FallbackLatch
             && args.fallback_latch != FallbackLatchMutation::None)
+        || (args.scenario == Scenario::PiHarnessTools
+            && args.pi_harness_tools != PiHarnessToolsMutation::None)
         || (args.scenario == Scenario::ColdResumeWire
             && args.cold_resume_wire != ColdResumeWireMutation::None)
         || (args.scenario == Scenario::PromptCache
@@ -2558,6 +2584,7 @@ fn main() -> ExitCode {
         reopen_model_totals,
         fork_boundary_totals,
         fallback_latch_totals,
+        pi_harness_tools_totals,
         cold_resume_wire_totals,
         prompt_cache_totals,
         wire_parity_totals,
@@ -3083,6 +3110,16 @@ fn main() -> ExitCode {
             args.twice,
             args.fallback_latch,
             &fallback_latch_totals,
+        );
+    }
+    if args.scenario == Scenario::PiHarnessTools {
+        return pitools::report(
+            &args.seeds,
+            passed,
+            failed,
+            args.twice,
+            args.pi_harness_tools,
+            &pi_harness_tools_totals,
         );
     }
     if args.scenario == Scenario::ColdResumeWire {

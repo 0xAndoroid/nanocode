@@ -31,6 +31,7 @@ pub enum Mutation {
     TriggerAsWindow,
     ReopenKeepsRecordedModel,
     CancelledTurnUnforkable,
+    HarnessToolsUnlisted,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);

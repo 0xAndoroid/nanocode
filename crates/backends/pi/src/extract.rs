@@ -23,6 +23,15 @@ impl PiExtract {
         Self { tools }
     }
 
+    pub(crate) fn offering(mut self, names: impl IntoIterator<Item = String>) -> Self {
+        for name in names {
+            if !self.tools.contains(&name) {
+                self.tools.push(name);
+            }
+        }
+        self
+    }
+
     fn tool_index(&self, name: &str) -> Option<u16> {
         self.tools
             .iter()
