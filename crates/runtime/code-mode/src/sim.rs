@@ -17,6 +17,8 @@ pub enum Mutation {
     SupersedeSkipsReset,
     CompactDropsFlags,
     PythonTimeoutNoAdvice,
+    PreemptSkipsFirstHand,
+    PreemptForgetsHand,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);

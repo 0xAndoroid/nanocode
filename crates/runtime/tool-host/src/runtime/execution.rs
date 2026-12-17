@@ -610,7 +610,9 @@ impl ToolRuntimeControl {
     }
 
     pub fn settle_preempt(&self) {
-        self.cell_preempted.store(false, Ordering::Release);
+        if !crate::sim::mutated(crate::sim::Mutation::PreemptLatchKept) {
+            self.cell_preempted.store(false, Ordering::Release);
+        }
         match &self.inner {
             RuntimeControl::Native(control) => control.settle_preempt(),
             RuntimeControl::Host(control) => control.settle_preempt(),
@@ -628,7 +630,9 @@ impl ToolRuntimeControl {
     }
 
     pub fn begin_turn(&self) {
-        self.cell_preempted.store(false, Ordering::Release);
+        if !crate::sim::mutated(crate::sim::Mutation::BeginTurnKeepsPreempt) {
+            self.cell_preempted.store(false, Ordering::Release);
+        }
         match &self.inner {
             RuntimeControl::Native(control) => control.begin_turn(),
             RuntimeControl::Host(control) => control.begin_turn(),
@@ -1481,8 +1485,11 @@ impl NativeToolRuntimeControl {
     pub fn preempt_turn<'call>(&'call self) -> nanocode_sync::future::BoxFuture<'call, ()> {
         Box::pin(async move {
             self.code_mode.preempt_turn();
-            for (session, host) in self.remote() {
-                if let Err(error) = host.preempt_turn(&session).await {
+            let Some(executors) = &self.executors else {
+                return;
+            };
+            for session in self.sessions() {
+                if let Err(error) = executors.preempt_turn(&session).await {
                     nanocode_trace::warn!(target: "nanocode_code_mode", %error, "remote Code Mode preemption failed");
                 }
             }

@@ -1,7 +1,7 @@
 use std::{
     sync::{
         Arc,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -10,7 +10,13 @@ use nanocode::{
     Agent, Nanocode, PromptRequest, SteerPriority, Thinking, Tools,
     backend::{BuilderBackend as _, Prompt},
 };
+use nanocode_code_mode::{
+    ToolContext, ToolDefinition,
+    embedded::{CodeModeExecution, CodeModeHost, CodeModeHostError, HostFuture},
+    remote::{CodeModeExecutors, ExecutorSelection},
+};
 use nanocode_sync::{Atom, Signal};
+use nanocode_tool_host::{SessionEnvironment, runtime::ToolRuntime};
 use serde_json::{Value, json};
 
 use crate::{
@@ -60,9 +66,12 @@ impl nanocode::FunctionHandler for Hold {
         _context: nanocode::tools::ToolContext<'a>,
     ) -> nanocode::HostFuture<'a, Result<Value, String>> {
         Box::pin(async move {
-            self.0.entered.fire();
+            let number = self.0.calls.load(Ordering::Acquire);
+            if number == 1 {
+                self.0.entered.fire();
+            }
             nanocode_platform::sleep(self.0.hold).await;
-            Ok(Value::String(HELD.to_owned()))
+            Ok(Value::String(format!("{HELD}{number}")))
         })
     }
 }
@@ -89,11 +98,12 @@ impl nanocode::http::Layer for CodexWire {
                 self.0.steered.wait().await;
             }
             let id = format!("resp_preempt{number}");
-            let item = if number == 1 {
+            let follow_up = self.0.arrival == Arrival::DueBeforeCell && matches!(number, 2 | 4);
+            let item = if number == 1 || follow_up {
                 json!({
                     "type": "function_call",
                     "id": format!("fc_preempt{number}"),
-                    "call_id": CALL_ID,
+                    "call_id": format!("call_preempt{number}"),
                     "name": EXEC,
                     "arguments": json!({
                         "code": format!("held = tools.{TOOL}()\nprint(json.dumps(held))")
@@ -218,14 +228,28 @@ async fn turn(wire: &Arc<Wire>, kv: Option<SimSql>, delay: Duration) -> Result<(
     turn.result()
         .await
         .map_err(|error| format!("turn result: {error}"))?;
+    if wire.arrival == Arrival::DueBeforeCell {
+        agent
+            .prompt(PromptRequest::new("Check again").request_id("turn-after-preempt"))
+            .await
+            .map_err(|error| format!("next turn: {error}"))?
+            .result()
+            .await
+            .map_err(|error| format!("next turn result: {error}"))?;
+    }
     Ok(())
 }
 
 fn judged(wire: &Wire) -> Vec<String> {
     let bodies = wire.bodies.get();
     let mut wrong = Vec::new();
-    if bodies.len() != 2 {
-        wrong.push(format!("{} model requests, not 2", bodies.len()));
+    let expected = if wire.arrival == Arrival::DueBeforeCell {
+        5
+    } else {
+        2
+    };
+    if bodies.len() != expected {
+        wrong.push(format!("{} model requests, not {expected}", bodies.len()));
         return wrong;
     }
     if bodies[0].1.contains(STEER_MARK) {
@@ -249,6 +273,11 @@ fn judged(wire: &Wire) -> Vec<String> {
             }
             if !body.contains("interrupted this command before it started") {
                 wrong.push("missing pre-dispatch interruption result".to_owned());
+            }
+            for (call, when) in [(2, "after steer delivery"), (4, "in the next turn")] {
+                if !bodies[call].1.contains(&format!("{HELD}{call}")) {
+                    wrong.push(format!("the Python cell {when} did not run"));
+                }
             }
         }
         Arrival::Sampling if !held => wrong.push(
@@ -307,15 +336,126 @@ fn case(seed: u64, clock: &Arc<Clock>, arrival: Arrival, durable: bool) -> Resul
     }
 }
 
+#[derive(Default)]
+struct Hand {
+    entered: Signal,
+    interrupted: Signal,
+    latched: AtomicBool,
+}
+
+impl CodeModeHost for Hand {
+    fn tool_definitions(&self, _: &str) -> Result<Vec<ToolDefinition>, CodeModeHostError> {
+        Ok(Vec::new())
+    }
+
+    fn execute<'a>(
+        &'a self,
+        source: &'a str,
+        context: ToolContext<'a>,
+    ) -> HostFuture<'a, Result<CodeModeExecution, CodeModeHostError>> {
+        Box::pin(async move {
+            if !self.entered.is_fired() {
+                self.entered.fire();
+                self.interrupted.wait().await;
+                return Err(CodeModeHostError::new("running cell interrupted"));
+            }
+            if self.latched.load(Ordering::Acquire) {
+                return Ok(CodeModeExecution::interrupted_before_start(0.0));
+            }
+            crate::simpython::SimPythonHost::code_only()
+                .execute(source, context)
+                .await
+        })
+    }
+
+    fn preempt_turn<'a>(&'a self, _: &'a str) -> HostFuture<'a, Result<(), CodeModeHostError>> {
+        self.latched.store(true, Ordering::Release);
+        self.interrupted.fire();
+        Box::pin(async { Ok(()) })
+    }
+
+    fn settle_preempt(&self, _: &str) {
+        self.latched.store(false, Ordering::Release);
+    }
+
+    fn begin_turn(&self, _: &str) {
+        self.latched.store(false, Ordering::Release);
+    }
+}
+
+async fn first_hand_cell(embedded: bool, next_turn: bool) -> Result<(), String> {
+    let hand = Arc::new(Hand::default());
+    let executors = CodeModeExecutors::new();
+    executors.insert("hand", hand.clone());
+    executors.select_prompt_hand(SESSION, Some("hand"));
+    let tools = Tools::builder()
+        .without_defaults()
+        .build()
+        .map_err(|error| format!("tools: {error}"))?;
+    let tools = if embedded {
+        tools.code_mode_host(executors.clone())
+    } else {
+        tools.with_code_mode_executors(executors.clone())
+    };
+    let tools = tools.for_session(&SessionEnvironment::root(SESSION));
+    let runtime = ToolRuntime::new_with_tools(std::env::temp_dir(), Vec::new(), &tools);
+    let control = runtime.control();
+    let cell = |call| {
+        runtime.execute_code(
+            "print(1)",
+            ToolContext::new("", SESSION, call, &[], usize::MAX),
+        )
+    };
+    let mut first = cell("first");
+    nanocode_sync::select! {
+        () = hand.entered.wait() => {}
+        _ = &mut first => return Err("the first Hand cell finished before preempt".to_owned()),
+    }
+    control.preempt_turn().await;
+    if !hand.interrupted.is_fired() {
+        return Err("preempt missed the running first Hand cell".to_owned());
+    }
+    executors.select(SESSION, Some(ExecutorSelection::Local));
+    if next_turn {
+        control.begin_turn();
+    } else {
+        control.settle_preempt();
+    }
+    if first.await.map_err(|error| error.to_string())?.success {
+        return Err("the first Hand cell completed despite preemption".to_owned());
+    }
+    executors.select_prompt_hand(SESSION, Some("hand"));
+    if !cell("later")
+        .await
+        .map_err(|error| error.to_string())?
+        .success
+    {
+        return Err("the preempted Hand refused a later cell".to_owned());
+    }
+    Ok(())
+}
+
 pub fn check(seed: u64, clock: &Arc<Clock>) -> Result<u64, String> {
     let mut calls = 0;
     for (arrival, durable) in [
         (Arrival::DueBeforeCell, true),
+        (Arrival::DueBeforeCell, false),
         (Arrival::Sampling, true),
         (Arrival::Sampling, false),
         (Arrival::Tools, true),
     ] {
         calls += case(seed, clock, arrival, durable)?;
+    }
+    for embedded in [false, true] {
+        for next_turn in [false, true] {
+            let label =
+                format!("steer_preempt first Hand cell embedded={embedded} next_turn={next_turn}");
+            match epoch(seed, clock, &label, first_hand_cell(embedded, next_turn)) {
+                (Ended::Finished, Some(Ok(()))) => {}
+                (Ended::Finished, Some(Err(error))) => return Err(format!("{label}: {error}")),
+                (ended, _) => return Err(format!("{label}: ended {ended:?} without a result")),
+            }
+        }
     }
     Ok(calls)
 }

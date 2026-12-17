@@ -306,6 +306,10 @@ default_table='
 1 canary_runtime_dropped_unfinished canary:4 --scenario steer_carry --mutation runtime_dropped_unfinished
 1 canary_steer_waits_round canary:8 --scenario steer_carry --mutation steer_waits_round
 1 canary_steer_carry_pass_end_skips_steer_read canary:8 --scenario steer_carry --mutation pass_end_skips_steer_read
+1 canary_preempt_latch_kept canary:8 --scenario steer_carry --mutation preempt_latch_kept
+1 canary_begin_turn_keeps_preempt canary:8 --scenario steer_carry --mutation begin_turn_keeps_preempt
+1 canary_preempt_skips_first_hand canary:8 --scenario steer_carry --mutation preempt_skips_first_hand
+1 canary_preempt_forgets_hand canary:8 --scenario steer_carry --mutation preempt_forgets_hand
 1 canary_claude_steer_preempts_cell canary:8 --scenario steer_carry --mutation claude_steer_preempts_cell
 1 canary_codex_steer_preempts_cell canary:8 --scenario steer_carry --mutation codex_steer_preempts_cell
 1 canary_antigravity_steer_preempts_cell canary:8 --scenario steer_carry --mutation antigravity_steer_preempts_cell

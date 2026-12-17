@@ -144,6 +144,10 @@ pub enum CarryMutation {
     AntigravityEndAfterToolsKeepsSteers,
     PiEndAfterToolsIgnored,
     PiEndAfterToolsKeepsSteers,
+    PreemptLatchKept,
+    BeginTurnKeepsPreempt,
+    PreemptSkipsFirstHand,
+    PreemptForgetsHand,
     ClaudeSteerPreemptsCell,
     CodexSteerPreemptsCell,
     AntigravitySteerPreemptsCell,
@@ -165,7 +169,7 @@ pub enum CarryMutation {
 }
 
 impl CarryMutation {
-    const ALL: [Self; 91] = [
+    const ALL: [Self; 95] = [
         Self::None,
         Self::CarryAsText,
         Self::IgnoresEarlierRead,
@@ -239,6 +243,10 @@ impl CarryMutation {
         Self::AntigravityEndAfterToolsKeepsSteers,
         Self::PiEndAfterToolsIgnored,
         Self::PiEndAfterToolsKeepsSteers,
+        Self::PreemptLatchKept,
+        Self::BeginTurnKeepsPreempt,
+        Self::PreemptSkipsFirstHand,
+        Self::PreemptForgetsHand,
         Self::ClaudeSteerPreemptsCell,
         Self::CodexSteerPreemptsCell,
         Self::AntigravitySteerPreemptsCell,
@@ -346,6 +354,10 @@ impl CarryMutation {
             Self::AntigravityEndAfterToolsKeepsSteers => "antigravity_end_after_tools_keeps_steers",
             Self::PiEndAfterToolsIgnored => "pi_end_after_tools_ignored",
             Self::PiEndAfterToolsKeepsSteers => "pi_end_after_tools_keeps_steers",
+            Self::PreemptLatchKept => "preempt_latch_kept",
+            Self::BeginTurnKeepsPreempt => "begin_turn_keeps_preempt",
+            Self::PreemptSkipsFirstHand => "preempt_skips_first_hand",
+            Self::PreemptForgetsHand => "preempt_forgets_hand",
             Self::ClaudeSteerPreemptsCell => "claude_steer_preempts_cell",
             Self::CodexSteerPreemptsCell => "codex_steer_preempts_cell",
             Self::AntigravitySteerPreemptsCell => "antigravity_steer_preempts_cell",
@@ -458,6 +470,10 @@ impl CarryMutation {
             | Self::AntigravityEndAfterToolsKeepsSteers
             | Self::PiEndAfterToolsIgnored
             | Self::PiEndAfterToolsKeepsSteers
+            | Self::PreemptLatchKept
+            | Self::BeginTurnKeepsPreempt
+            | Self::PreemptSkipsFirstHand
+            | Self::PreemptForgetsHand
             | Self::ClaudeSteerPreemptsCell
             | Self::CodexSteerPreemptsCell
             | Self::AntigravitySteerPreemptsCell
@@ -1597,6 +1613,10 @@ async fn carry_turn(
         | CarryMutation::GateDropped
         | CarryMutation::SteerWaitsRound
         | CarryMutation::PassEndSkipsSteerRead
+        | CarryMutation::PreemptLatchKept
+        | CarryMutation::BeginTurnKeepsPreempt
+        | CarryMutation::PreemptSkipsFirstHand
+        | CarryMutation::PreemptForgetsHand
         | CarryMutation::ClaudeSteerPreemptsCell
         | CarryMutation::CodexSteerPreemptsCell
         | CarryMutation::AntigravitySteerPreemptsCell
@@ -2833,7 +2853,24 @@ fn simulate(seed: u64, mutation: CarryMutation) -> Outcome {
         Err(error) => wrong.push(error),
     }
     stats.cases += 1;
-    match crate::steerpreempt::check(seed, &clock) {
+    nanocode_tool_host::sim::mutate(match mutation {
+        CarryMutation::PreemptLatchKept => nanocode_tool_host::sim::Mutation::PreemptLatchKept,
+        CarryMutation::BeginTurnKeepsPreempt => {
+            nanocode_tool_host::sim::Mutation::BeginTurnKeepsPreempt
+        }
+        _ => nanocode_tool_host::sim::Mutation::None,
+    });
+    nanocode_code_mode::sim::mutate(match mutation {
+        CarryMutation::PreemptSkipsFirstHand => {
+            nanocode_code_mode::sim::Mutation::PreemptSkipsFirstHand
+        }
+        CarryMutation::PreemptForgetsHand => nanocode_code_mode::sim::Mutation::PreemptForgetsHand,
+        _ => nanocode_code_mode::sim::Mutation::None,
+    });
+    let preempt = crate::steerpreempt::check(seed, &clock);
+    nanocode_tool_host::sim::mutate(nanocode_tool_host::sim::Mutation::None);
+    nanocode_code_mode::sim::mutate(nanocode_code_mode::sim::Mutation::None);
+    match preempt {
         Ok(calls) => {
             stats.model_calls += calls;
             digest = fnv(digest, format!("steer_preempt {calls}").as_bytes());

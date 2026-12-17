@@ -145,6 +145,12 @@ pub struct CodeModeExecutors {
     session: Option<Arc<Entered>>,
 }
 
+#[derive(Clone, Copy)]
+enum Stop {
+    Cancel,
+    Preempt,
+}
+
 struct Entered {
     session_id: Box<str>,
     root: Option<Box<str>>,
@@ -1384,15 +1390,38 @@ impl CodeModeExecutors {
         })
     }
 
-    fn stoppable(&self, session_id: &str) -> Vec<Arc<dyn CodeModeHost>> {
+    fn stoppable(&self, session_id: &str, stop: Stop) -> Vec<Arc<dyn CodeModeHost>> {
         let mut hosts = self.touched(session_id);
-        if let Placement::Hand(HandRoute {
-            host: Some(host), ..
-        }) = self.placement(session_id)
-            && !hosts.iter().any(|touched| Arc::ptr_eq(touched, &host))
+        if let Stop::Preempt = stop
+            && crate::sim::mutated(crate::sim::Mutation::PreemptSkipsFirstHand)
         {
-            hosts.push(host);
+            return hosts;
         }
+        let Placement::Hand(HandRoute {
+            name,
+            host: Some(host),
+        }) = self.placement(session_id)
+        else {
+            return hosts;
+        };
+        if hosts.iter().any(|touched| Arc::ptr_eq(touched, &host)) {
+            return hosts;
+        }
+        if let Stop::Preempt = stop
+            && !crate::sim::mutated(crate::sim::Mutation::PreemptForgetsHand)
+        {
+            self.state.try_update(|state| {
+                if !Arc::ptr_eq(state.executors.get(&name)?, &host) {
+                    return None;
+                }
+                let session = state.sessions.entry(session_id.into()).or_default();
+                if !session.touched.contains(&name) {
+                    session.touched.push(Arc::clone(&name));
+                }
+                Some(())
+            });
+        }
+        hosts.push(host);
         hosts
     }
 
@@ -1739,7 +1768,7 @@ impl CodeModeHost for CodeModeExecutors {
     ) -> HostFuture<'a, Result<(), CodeModeHostError>> {
         Box::pin(async move {
             let mut outcome = Ok(());
-            for host in self.touched(session_id) {
+            for host in self.stoppable(session_id, Stop::Preempt) {
                 let result = host.preempt_turn(session_id).await;
                 outcome = outcome.and(result);
             }
@@ -1759,7 +1788,7 @@ impl CodeModeHost for CodeModeExecutors {
     ) -> HostFuture<'a, Result<(), CodeModeHostError>> {
         Box::pin(async move {
             let mut outcome = Ok(());
-            for host in self.stoppable(session_id) {
+            for host in self.stoppable(session_id, Stop::Cancel) {
                 let result = host.cancel_turn(session_id).await;
                 outcome = outcome.and(result);
             }
@@ -1775,7 +1804,7 @@ impl CodeModeHost for CodeModeExecutors {
     ) -> HostFuture<'a, Result<(), CodeModeHostError>> {
         Box::pin(async move {
             let mut outcome = Ok(());
-            for host in self.stoppable(session_id) {
+            for host in self.stoppable(session_id, Stop::Cancel) {
                 let result = host.cancel_turn_with_updates(session_id, observer).await;
                 outcome = outcome.and(result);
             }
@@ -1791,7 +1820,7 @@ impl CodeModeHost for CodeModeExecutors {
     ) -> HostFuture<'a, Result<(), CodeModeHostError>> {
         Box::pin(async move {
             let mut outcome = Ok(());
-            for host in self.stoppable(session_id) {
+            for host in self.stoppable(session_id, Stop::Cancel) {
                 let result = host.cancel_with_updates(session_id, observer).await;
                 outcome = outcome.and(result);
             }
@@ -1803,7 +1832,7 @@ impl CodeModeHost for CodeModeExecutors {
     fn cancel<'a>(&'a self, session_id: &'a str) -> HostFuture<'a, Result<(), CodeModeHostError>> {
         Box::pin(async move {
             let mut outcome = Ok(());
-            for host in self.stoppable(session_id) {
+            for host in self.stoppable(session_id, Stop::Cancel) {
                 let result = host.cancel(session_id).await;
                 outcome = outcome.and(result);
             }
