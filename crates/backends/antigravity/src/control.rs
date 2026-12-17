@@ -1279,20 +1279,20 @@ impl Inner {
         }
     }
 
-    pub(crate) async fn ending_after_tools(
+    pub(crate) fn ends_after_tools(state: &State, turn: &Turn) -> bool {
+        state.progress.calls != 0
+            && turn.ending.load(Ordering::SeqCst)
+            && !crate::sim::mutated(crate::sim::Mutation::EndAfterToolsIgnored)
+            && !(crate::sim::mutated(crate::sim::Mutation::EndAfterToolsKeepsSteers)
+                && !turn.steers.get().is_empty())
+    }
+
+    pub(crate) async fn close_after_tools(
         &self,
         state: &mut State,
         turn: &Turn,
         batched: bool,
-    ) -> Result<bool> {
-        if state.progress.calls == 0
-            || !turn.ending.load(Ordering::SeqCst)
-            || crate::sim::mutated(crate::sim::Mutation::EndAfterToolsIgnored)
-            || (crate::sim::mutated(crate::sim::Mutation::EndAfterToolsKeepsSteers)
-                && !turn.steers.get().is_empty())
-        {
-            return Ok(false);
-        }
+    ) -> Result<()> {
         for steer in turn.steers.update(std::mem::take) {
             if let (Some(owner), Some(index)) = (&self.config.durable, steer.index) {
                 owner
@@ -1304,7 +1304,7 @@ impl Inner {
         if batched {
             state.progress.message.clear();
         }
-        Ok(true)
+        Ok(())
     }
 
     pub(crate) async fn cancel_active(&self) -> Result<()> {
