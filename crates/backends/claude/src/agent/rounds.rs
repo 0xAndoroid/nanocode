@@ -523,6 +523,15 @@ pub(super) fn run_rounds<'a>(
                     "the refusal fallback model served the refused request; the next request returns to the main model"
                 );
                 state.retarget_template_model(&mut cursor.template, &main);
+                if !crate::sim::mutated(crate::sim::Mutation::ServedFallbackCourseUnsynced) {
+                    state
+                        .sync_returned_course(
+                            cursor.operation.as_deref().unwrap_or_default(),
+                            (&cursor.template, cursor.wire_profile.as_ref()),
+                            conversation,
+                        )
+                        .await?;
+                }
             }
             let prior_message_id = previous_message_id.clone();
             previous_message_id = Some(response.id.clone());
