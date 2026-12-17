@@ -5090,7 +5090,19 @@ impl ClaudeFold {
                 "a rendered Claude tool result arrived outside a tool round",
             )),
             (ClaudeDecision::Course(course), _) => {
-                if let Some(answered) = &mut self.answered {
+                let returned =
+                    !crate::sim::mutated(crate::sim::Mutation::ServedFallbackCourseMarksAnswered)
+                        && matches!(
+                            (&self.course.fallback_latch, &course.fallback_latch),
+                            (
+                                crate::agent::FallbackLatch::Serving { .. },
+                                crate::agent::FallbackLatch::Returned
+                            )
+                        )
+                        && self.course.escalated == course.escalated
+                        && self.course.tool_error_streak == course.tool_error_streak
+                        && self.course.summary_refused == course.summary_refused;
+                if !returned && let Some(answered) = &mut self.answered {
                     answered.coursed = true;
                 }
                 self.course = course.clone();

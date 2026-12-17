@@ -108,6 +108,8 @@ pub enum Mutation {
     PythonOnlyOffersDirect,
     ContinuationHeadRequired,
     ContinuationRenderUnchecked,
+    ServedFallbackCourseUnsynced,
+    ServedFallbackCourseMarksAnswered,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);
