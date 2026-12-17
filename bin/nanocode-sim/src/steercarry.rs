@@ -74,8 +74,6 @@ pub enum CarryMutation {
     GateDropped,
     SteerWaitsRound,
     PassEndSkipsSteerRead,
-    CodexSamplingSteerPreemptsCell,
-    CodexToolSteerWaits,
     CodexFactsResumeExecutes,
     CodexFactsTurnUnseeded,
     CodexCompactionUnclassified,
@@ -133,10 +131,13 @@ pub enum CarryMutation {
     AntigravityEndAfterToolsKeepsSteers,
     PiEndAfterToolsIgnored,
     PiEndAfterToolsKeepsSteers,
+    ClaudeSteerPreemptsCell,
+    CodexSteerPreemptsCell,
+    AntigravitySteerPreemptsCell,
 }
 
 impl CarryMutation {
-    const ALL: [Self; 68] = [
+    const ALL: [Self; 69] = [
         Self::None,
         Self::CarryAsText,
         Self::IgnoresEarlierRead,
@@ -146,8 +147,6 @@ impl CarryMutation {
         Self::GateDropped,
         Self::SteerWaitsRound,
         Self::PassEndSkipsSteerRead,
-        Self::CodexSamplingSteerPreemptsCell,
-        Self::CodexToolSteerWaits,
         Self::CodexFactsResumeExecutes,
         Self::CodexFactsTurnUnseeded,
         Self::CodexCompactionUnclassified,
@@ -205,6 +204,9 @@ impl CarryMutation {
         Self::AntigravityEndAfterToolsKeepsSteers,
         Self::PiEndAfterToolsIgnored,
         Self::PiEndAfterToolsKeepsSteers,
+        Self::ClaudeSteerPreemptsCell,
+        Self::CodexSteerPreemptsCell,
+        Self::AntigravitySteerPreemptsCell,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -224,8 +226,6 @@ impl CarryMutation {
             Self::GateDropped => "carry_gate_dropped",
             Self::SteerWaitsRound => "steer_waits_round",
             Self::PassEndSkipsSteerRead => "pass_end_skips_steer_read",
-            Self::CodexSamplingSteerPreemptsCell => "codex_sampling_steer_preempts_cell",
-            Self::CodexToolSteerWaits => "codex_tool_steer_waits",
             Self::CodexFactsResumeExecutes => "codex_facts_resume_executes",
             Self::CodexFactsTurnUnseeded => "codex_facts_turn_unseeded",
             Self::CodexCompactionUnclassified => "codex_compaction_unclassified",
@@ -287,6 +287,9 @@ impl CarryMutation {
             Self::AntigravityEndAfterToolsKeepsSteers => "antigravity_end_after_tools_keeps_steers",
             Self::PiEndAfterToolsIgnored => "pi_end_after_tools_ignored",
             Self::PiEndAfterToolsKeepsSteers => "pi_end_after_tools_keeps_steers",
+            Self::ClaudeSteerPreemptsCell => "claude_steer_preempts_cell",
+            Self::CodexSteerPreemptsCell => "codex_steer_preempts_cell",
+            Self::AntigravitySteerPreemptsCell => "antigravity_steer_preempts_cell",
         }
     }
 
@@ -303,6 +306,7 @@ impl CarryMutation {
             Self::AntigravityFactsStaleFoldKept => Mutation::FactsStaleFoldKept,
             Self::AntigravityEndAfterToolsIgnored => Mutation::EndAfterToolsIgnored,
             Self::AntigravityEndAfterToolsKeepsSteers => Mutation::EndAfterToolsKeepsSteers,
+            Self::AntigravitySteerPreemptsCell => Mutation::SteerPreemptsCell,
             _ => Mutation::None,
         }
     }
@@ -320,8 +324,6 @@ impl CarryMutation {
             | Self::GateDropped
             | Self::SteerWaitsRound
             | Self::PassEndSkipsSteerRead
-            | Self::CodexSamplingSteerPreemptsCell
-            | Self::CodexToolSteerWaits
             | Self::CodexFactsResumeExecutes
             | Self::CodexFactsTurnUnseeded
             | Self::CodexCompactionUnclassified
@@ -377,6 +379,9 @@ impl CarryMutation {
             | Self::AntigravityEndAfterToolsKeepsSteers
             | Self::PiEndAfterToolsIgnored
             | Self::PiEndAfterToolsKeepsSteers
+            | Self::ClaudeSteerPreemptsCell
+            | Self::CodexSteerPreemptsCell
+            | Self::AntigravitySteerPreemptsCell
             | Self::ClaudeMaxTokensKeepsThinking
             | Self::ClaudePythonOnlyOffersDirect => nanocode_durability::sim::Mutation::None,
         }
@@ -462,16 +467,16 @@ impl CarryMutation {
             Self::ClaudeEndAfterToolsResumesLateResult => {
                 nanocode::claude::sim::Mutation::EndAfterToolsResumesLateResult
             }
+            Self::ClaudeSteerPreemptsCell => nanocode::claude::sim::Mutation::SteerPreemptsCell,
             _ => nanocode::claude::sim::Mutation::None,
         }
     }
 
     const fn codex(self) -> nanocode_backend_codex::sim::Mutation {
         match self {
-            Self::CodexSamplingSteerPreemptsCell => {
-                nanocode_backend_codex::sim::Mutation::SamplingSteerPreemptsCell
+            Self::CodexSteerPreemptsCell => {
+                nanocode_backend_codex::sim::Mutation::SteerPreemptsCell
             }
-            Self::CodexToolSteerWaits => nanocode_backend_codex::sim::Mutation::ToolSteerWaits,
             Self::CodexExtractUnshifted => nanocode_backend_codex::sim::Mutation::ExtractUnshifted,
             Self::CodexTurnEnvelopeDropped => {
                 nanocode_backend_codex::sim::Mutation::TurnEnvelopeDropped
@@ -1306,8 +1311,9 @@ async fn carry_turn(
         | CarryMutation::GateDropped
         | CarryMutation::SteerWaitsRound
         | CarryMutation::PassEndSkipsSteerRead
-        | CarryMutation::CodexSamplingSteerPreemptsCell
-        | CarryMutation::CodexToolSteerWaits
+        | CarryMutation::ClaudeSteerPreemptsCell
+        | CarryMutation::CodexSteerPreemptsCell
+        | CarryMutation::AntigravitySteerPreemptsCell
         | CarryMutation::CodexFactsResumeExecutes
         | CarryMutation::CodexFactsTurnUnseeded
         | CarryMutation::CodexCompactionUnclassified
@@ -2351,6 +2357,14 @@ fn simulate(seed: u64, mutation: CarryMutation, gatelog: bool) -> Outcome {
         Ok(calls) => {
             stats.model_calls += calls;
             digest = fnv(digest, format!("end_after_tools {calls}").as_bytes());
+        }
+        Err(error) => wrong.push(error),
+    }
+    stats.cases += 1;
+    match crate::steercell::check(seed, &clock) {
+        Ok(calls) => {
+            stats.model_calls += calls;
+            digest = fnv(digest, format!("steer_cell {calls}").as_bytes());
         }
         Err(error) => wrong.push(error),
     }

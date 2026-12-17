@@ -8181,7 +8181,9 @@ impl State {
         id: Option<String>,
         prompt: Prompt,
     ) -> Result<()> {
-        if self.accept_steer(turn, id, prompt).await? {
+        if self.accept_steer(turn, id, prompt).await?
+            && crate::sim::mutated(crate::sim::Mutation::SteerPreemptsCell)
+        {
             Self::finish_code_preempt(self.start_code_preempt().await);
         }
         Ok(())

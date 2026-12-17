@@ -1011,7 +1011,6 @@ impl ModelRun {
             receiver: steers,
             retained: retained_steers,
             mut preempt,
-            instant_tool_steering,
             model_call_index,
             ending,
         } = steering;
@@ -1388,10 +1387,6 @@ impl ModelRun {
                 .any(|call| call.name == nanocode_tool_host::code_mode::PYTHON_TOOL_NAME)
                 .then(|| session.exec_history());
             {
-                let tool_control = session.tools.control();
-                if !crate::sim::mutated(crate::sim::Mutation::SamplingSteerPreemptsCell) {
-                    preempt.mark_unchanged();
-                }
                 let tools = self.execute_model_tools(
                     &session.tools,
                     &mut session.conversation,
@@ -1400,21 +1395,27 @@ impl ModelRun {
                     history,
                     session.factory.profile().turn_id(),
                 );
-                let mut tools = std::pin::pin!(tools);
-                loop {
-                    nanocode_sync::select! {
-                        outcome = &mut tools => { outcome?; break; }
-                        changed = preempt.changed(), if instant_tool_steering => {
-                            if changed.is_err() { break tools.await?; }
+                if crate::sim::mutated(crate::sim::Mutation::SteerPreemptsCell) {
+                    let tool_control = session.tools.control();
+                    preempt.mark_unchanged();
+                    let mut tools = std::pin::pin!(tools);
+                    loop {
+                        nanocode_sync::select! {
+                            outcome = &mut tools => { outcome?; break; }
+                            changed = preempt.changed() => {
+                                if changed.is_err() { break tools.await?; }
 
-                            let pending = steers.any(|steer| {
-                                steer.delivery.get() == crate::agent::execution::SteerDelivery::Pending
-                            });
-                            if pending && !crate::sim::mutated(crate::sim::Mutation::ToolSteerWaits) {
-                                tool_control.preempt_turn().await;
+                                let pending = steers.any(|steer| {
+                                    steer.delivery.get() == crate::agent::execution::SteerDelivery::Pending
+                                });
+                                if pending {
+                                    tool_control.preempt_turn().await;
+                                }
                             }
                         }
                     }
+                } else {
+                    tools.await?;
                 }
             }
             self.prompt_cache.publish_live(None);
