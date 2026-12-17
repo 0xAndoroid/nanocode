@@ -5,7 +5,7 @@ use nanocode_code_mode::{
     code_mode::PythonInput,
     embedded::{
         CodeModeExecution, CodeModeHost, CodeModeHostError, CodeModeObserver, CodeModeUpdate,
-        EmbeddedToolMode, HostFuture, NestedToolCall,
+        EmbeddedToolMode, HostFuture, NestedToolCall, NestedToolRoute,
     },
 };
 use nanocode_sync::{Atom, watch};
@@ -101,6 +101,7 @@ impl SimPythonHost {
         let mut state = EvalState {
             vars: HashMap::new(),
             stdout: Vec::new(),
+            attachments: Vec::new(),
             nested: Vec::new(),
             receipts: Vec::new(),
             seq: 0,
@@ -137,14 +138,21 @@ impl SimPythonHost {
 
         let nested = state.nested;
         let stdout = state.stdout.join("\n");
+        let text = if stdout.is_empty() {
+            "(no output)".to_owned()
+        } else {
+            stdout
+        };
         let execution = match outcome {
             Outcome::Done(Ok(())) => CodeModeExecution {
                 cell: None,
-                output: ToolOutputBody::Text(if stdout.is_empty() {
-                    "(no output)".to_owned()
+                output: if state.attachments.is_empty() {
+                    ToolOutputBody::Text(text)
                 } else {
-                    stdout
-                }),
+                    let mut items = vec![ToolOutputContent::InputText { text }];
+                    items.extend(state.attachments);
+                    ToolOutputBody::Content(items)
+                },
                 success: true,
                 nested_calls: nested,
                 notifications: Vec::new(),
@@ -152,10 +160,7 @@ impl SimPythonHost {
             },
             Outcome::Done(Err(error)) => failed(error.message(), nested),
             Outcome::Cancelled => failed("Python execution cancelled".to_owned(), nested),
-            Outcome::TimedOut => failed(
-                "Python execution timed out; the session keeps its state".to_owned(),
-                nested,
-            ),
+            Outcome::TimedOut => failed(nanocode_code_mode::sim::python_timeout(timeout), nested),
         };
         if execution.success && !execution.truncated && !self.drop_receipts {
             for receipt in state.receipts {
@@ -172,6 +177,10 @@ impl CodeModeHost for SimPythonHost {
     }
 
     fn supports_local_tools(&self, _session_id: &str) -> bool {
+        true
+    }
+
+    fn forwards_mcp(&self, _session_id: &str) -> bool {
         true
     }
 
@@ -295,6 +304,7 @@ enum Expr {
 struct EvalState<'t, 'c, 'o> {
     vars: HashMap<String, Value>,
     stdout: Vec<String>,
+    attachments: Vec<ToolOutputContent>,
     nested: Vec<NestedToolCall>,
     receipts: Vec<Arc<dyn ToolReceipt>>,
     seq: u64,
@@ -439,7 +449,7 @@ impl EvalState<'_, '_, '_> {
     }
 
     async fn call_tool(&mut self, name: &str, input: Value) -> Result<Value, EvalError> {
-        let Some(tool) = self
+        let tool = self
             .tools
             .iter()
             .find(|tool| {
@@ -449,23 +459,39 @@ impl EvalState<'_, '_, '_> {
                         &def_name,
                     ) == name
             })
-            .cloned()
-        else {
+            .cloned();
+        let (tool, route, canonical) = if let Some(tool) = tool {
+            let canonical = tool.definition().name().to_owned();
+            (tool, NestedToolRoute::Direct, canonical)
+        } else if name.starts_with("mcp__")
+            && let Some(dispatch) = self
+                .tools
+                .iter()
+                .find(|tool| tool.definition().name() == nanocode_code_mode::MCP_DISPATCH_TOOL)
+        {
+            (
+                Arc::clone(dispatch),
+                NestedToolRoute::McpDispatch,
+                name.to_owned(),
+            )
+        } else {
             return Err(EvalError::ToolCall(format!(
                 "TOOL_NOT_AVAILABLE: Tool \"{name}\" is not available"
             )));
         };
-        let canonical = tool.definition().name().to_owned();
         self.seq += 1;
         let call_id = format!("{}/code-{}", self.context.call_id(), self.seq);
         let started_after_ns =
             u64::try_from(nanocode_platform::elapsed(self.started).as_nanos()).unwrap_or(u64::MAX);
         if let Some(observer) = self.observer.as_deref_mut() {
-            observer.update(CodeModeUpdate::NestedCallStarted {
-                call_id: &call_id,
-                name: &canonical,
-                input: &input,
-            });
+            observer.update_routed(
+                CodeModeUpdate::NestedCallStarted {
+                    call_id: &call_id,
+                    name: &canonical,
+                    input: &input,
+                },
+                route,
+            );
         }
 
         let call_started = nanocode_platform::now();
@@ -484,8 +510,13 @@ impl EvalState<'_, '_, '_> {
         .with_cell_gate(self.context.cell_gate())
         .with_deferred_output();
 
-        let raw = serde_json::value::to_raw_value(&input)
-            .map_err(|error| EvalError::Runtime(error.to_string()))?;
+        let raw = match route {
+            NestedToolRoute::Direct => serde_json::value::to_raw_value(&input),
+            NestedToolRoute::McpDispatch => serde_json::value::to_raw_value(&serde_json::json!({
+                "op": "call", "tool": name, "arguments": input,
+            })),
+        }
+        .map_err(|error| EvalError::Runtime(error.to_string()))?;
         let mut output: ToolOutput = tool
             .execute(ToolInput::Function(raw), nested_ctx)
             .await
@@ -496,6 +527,20 @@ impl EvalState<'_, '_, '_> {
         self.receipts.extend(output.take_receipts());
         let mut structured = output.take_structured_result();
         let text = body_text(&output.output);
+        if let ToolOutputBody::Content(items) = &output.output {
+            self.attachments.extend(
+                items
+                    .iter()
+                    .filter(|item| {
+                        matches!(
+                            item,
+                            ToolOutputContent::InputImage { .. }
+                                | ToolOutputContent::InputImageFile { .. }
+                        )
+                    })
+                    .cloned(),
+            );
+        }
         let return_val = if !structured.is_null() {
             structured.clone()
         } else {
@@ -519,7 +564,7 @@ impl EvalState<'_, '_, '_> {
             settled_after_script: false,
         };
         if let Some(observer) = self.observer.as_deref_mut() {
-            observer.update(CodeModeUpdate::NestedCallCompleted(&nested_call));
+            observer.update_routed(CodeModeUpdate::NestedCallCompleted(&nested_call), route);
         }
         self.nested.push(nested_call);
         if ok {

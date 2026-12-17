@@ -35,6 +35,26 @@ mod native {
         embedded::{CodeModeExecution, CodeModeObserver, OwnedToolContext},
     };
 
+    fn timeout_message(message: impl Into<String>, timeout: Option<Duration>) -> String {
+        let mut message = message.into();
+        if let Some(advice) = timeout.and_then(nanocode_home::bash_timeout_error)
+            && !crate::sim::mutated(crate::sim::Mutation::PythonTimeoutNoAdvice)
+        {
+            if !message.ends_with('\n') {
+                message.push('\n');
+            }
+            message.push_str(&advice);
+        }
+        message
+    }
+
+    pub(crate) fn interrupted_timeout(reset: Option<String>, timeout: Option<Duration>) -> String {
+        let message = reset.unwrap_or_else(|| {
+            "Python execution timed out; the session keeps its state".to_owned()
+        });
+        timeout_message(message, timeout)
+    }
+
     pub struct PyReplEngine {
         working_directory: Atom<Option<PathBuf>>,
         process_environment: Atom<Arc<Vec<(OsString, OsString)>>>,
@@ -115,7 +135,9 @@ mod native {
             let mut execution = match cap {
                 Some(limit) => nanocode_platform::timeout_at(started + limit, run)
                     .await
-                    .unwrap_or_else(|_| failed("Python execution timed out".into())),
+                    .unwrap_or_else(|_| {
+                        failed(timeout_message("Python execution timed out", Some(limit)))
+                    }),
                 None => run.await,
             };
             crate::image::omit_image_data(&mut execution.output);
@@ -341,18 +363,19 @@ mod native {
             };
             let deadline = cap.map(|limit| Deadline::at_dispatch(started, limit));
             if deadline.is_some_and(|limit| nanocode_platform::now() >= limit.interrupt) {
-                return failed("Python execution timed out during initialization".into());
+                return failed(timeout_message(
+                    "Python execution timed out during initialization",
+                    cap,
+                ));
             }
-            let client_deadline = input
+            let client_timeout = input
                 .timeout
                 .filter(|secs| *secs > 0.0)
-                .and_then(|secs| Duration::try_from_secs_f64(secs).ok())
+                .and_then(|secs| Duration::try_from_secs_f64(secs).ok());
+            let client_deadline = client_timeout
                 .and_then(|timeout| Deadline::stopping(None).end.checked_add(timeout));
-            let interrupt = deadline
-                .map(|limit| limit.interrupt)
-                .into_iter()
-                .chain(client_deadline)
-                .min();
+            let cap_interrupt = deadline.map(|limit| limit.interrupt);
+            let interrupt = cap_interrupt.into_iter().chain(client_deadline).min();
             let mut stdin = child.stdin.take();
             let stderr = child.stderr.take().expect("piped pyrepl stderr");
 
@@ -434,9 +457,9 @@ mod native {
                         );
                     }
                     let message = if result.is_err() {
-                        stop.map_or_else(
-                            || "Python execution timed out; the session keeps its state".into(),
-                            |stop| stop.timed_out(),
+                        interrupted_timeout(
+                            stop.as_ref().map(WorkerStop::timed_out),
+                            cap.filter(|_| interrupt == cap_interrupt),
                         )
                     } else {
                         policy
@@ -452,14 +475,15 @@ mod native {
                     );
                 }
             };
-            if exit_status
+            let timed_out = exit_status
                 .as_ref()
-                .is_ok_and(|status| status.code() == Some(124))
+                .is_ok_and(|status| status.code() == Some(124));
+            if timed_out
                 && let Some(stop) = self.stop_worker(&directory, &mut worker, deadline).await
             {
                 return CodeModeExecution::failed(
                     nanocode_platform::elapsed(started).as_secs_f64(),
-                    &stop.timed_out(),
+                    &timeout_message(stop.timed_out(), client_timeout),
                     nested.calls,
                 );
             }
@@ -511,6 +535,9 @@ mod native {
                 text = format!("[Python session restarted]\n{text}");
             }
 
+            if timed_out {
+                text = timeout_message(text, client_timeout);
+            }
             let output = if nested.attachments.is_empty() {
                 ToolOutputBody::Text(text)
             } else {
@@ -1376,6 +1403,8 @@ mod wasm {
     }
 }
 
+#[cfg(not(target_family = "wasm"))]
+pub(crate) use native::interrupted_timeout;
 #[cfg(not(target_family = "wasm"))]
 pub use native::{PyReplEngine, resolve_lease_path, resolve_pyrepl_bin, retire_lease};
 #[cfg(target_family = "wasm")]

@@ -22,6 +22,7 @@ pub enum PromptCacheMutation {
     ToolHostCodeModePinsSkipped,
     ToolHostPythonOnlyIgnored,
     ToolHostPythonOnlyDropsMcp,
+    ToolHostPythonOnlyKeepsBudget,
     CodeModeExecDescPlatformDrift,
     SubagentsIdBeforePreamble,
     ClaudeFoldedCacheTtlDropped,
@@ -51,6 +52,7 @@ pub enum PromptCacheMutation {
     CodexContinuationRestoredAfterImageRewrite,
     CodexTailSpliceDiscontinues,
     CodexLegacyRestoreSplicesLiveTools,
+    CodexLegacyPythonOnlyStaleTools,
     CodexChatCompactionRewritesSystem,
     CodexChatDropsPromptCacheKey,
     CodexAnthropicSingleMessageBreakpoint,
@@ -91,6 +93,7 @@ impl PromptCacheMutation {
         Self::ToolHostCodeModePinsSkipped,
         Self::ToolHostPythonOnlyIgnored,
         Self::ToolHostPythonOnlyDropsMcp,
+        Self::ToolHostPythonOnlyKeepsBudget,
         Self::CodeModeExecDescPlatformDrift,
         Self::SubagentsIdBeforePreamble,
         Self::ClaudeFoldedCacheTtlDropped,
@@ -120,6 +123,7 @@ impl PromptCacheMutation {
         Self::CodexContinuationRestoredAfterImageRewrite,
         Self::CodexTailSpliceDiscontinues,
         Self::CodexLegacyRestoreSplicesLiveTools,
+        Self::CodexLegacyPythonOnlyStaleTools,
         Self::CodexChatCompactionRewritesSystem,
         Self::CodexChatDropsPromptCacheKey,
         Self::CodexAnthropicSingleMessageBreakpoint,
@@ -168,6 +172,7 @@ impl PromptCacheMutation {
             Self::ToolHostCodeModePinsSkipped => "tool_host_code_mode_pins_skipped",
             Self::ToolHostPythonOnlyIgnored => "tool_host_python_only_ignored",
             Self::ToolHostPythonOnlyDropsMcp => "tool_host_python_only_drops_mcp",
+            Self::ToolHostPythonOnlyKeepsBudget => "tool_host_python_only_keeps_budget",
             Self::CodeModeExecDescPlatformDrift => "code_mode_exec_desc_platform_drift",
             Self::SubagentsIdBeforePreamble => "subagents_id_before_preamble",
             Self::ClaudeFoldedCacheTtlDropped => "claude_folded_cache_ttl_dropped",
@@ -205,6 +210,7 @@ impl PromptCacheMutation {
             }
             Self::CodexTailSpliceDiscontinues => "codex_tail_splice_discontinues",
             Self::CodexLegacyRestoreSplicesLiveTools => "codex_legacy_restore_splices_live_tools",
+            Self::CodexLegacyPythonOnlyStaleTools => "codex_legacy_python_only_stale_tools",
             Self::CodexChatCompactionRewritesSystem => "codex_chat_compaction_rewrites_system",
             Self::CodexChatDropsPromptCacheKey => "codex_chat_drops_prompt_cache_key",
             Self::CodexAnthropicSingleMessageBreakpoint => {
@@ -282,6 +288,11 @@ impl PromptCacheMutation {
             Self::ToolHostPythonOnlyDropsMcp => {
                 nanocode_tool_host::sim::mutate(
                     nanocode_tool_host::sim::Mutation::PythonOnlyDropsMcp,
+                );
+            }
+            Self::ToolHostPythonOnlyKeepsBudget => {
+                nanocode_tool_host::sim::mutate(
+                    nanocode_tool_host::sim::Mutation::PythonOnlyKeepsBudget,
                 );
             }
             Self::CodeModeExecDescPlatformDrift => {
@@ -423,6 +434,11 @@ impl PromptCacheMutation {
             Self::CodexLegacyRestoreSplicesLiveTools => {
                 nanocode_backend_codex::sim::mutate(
                     nanocode_backend_codex::sim::Mutation::LegacyRestoreSplicesLiveTools,
+                );
+            }
+            Self::CodexLegacyPythonOnlyStaleTools => {
+                nanocode_backend_codex::sim::mutate(
+                    nanocode_backend_codex::sim::Mutation::LegacyPythonOnlyStaleTools,
                 );
             }
             Self::CodexChatCompactionRewritesSystem => {

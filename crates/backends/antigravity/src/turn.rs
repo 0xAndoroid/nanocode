@@ -1078,7 +1078,9 @@ impl Inner {
         if !nano.handles(name) {
             return Ran {
                 key: "error",
-                body: format!("Encountered error in tool validation: tool {name:?} not found"),
+                body: nanocode_tool_host::__private::python_only_refusal(name).unwrap_or_else(
+                    || format!("Encountered error in tool validation: tool {name:?} not found"),
+                ),
                 parts: Vec::new(),
                 agent_outputs: Vec::new(),
                 full: None,

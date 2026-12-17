@@ -156,7 +156,8 @@ pub fn tool_output_to_pi_content(output: &ToolOutput) -> (Vec<PiContent>, bool) 
                         }
                     }
                     ToolOutputContent::InputImage { image_url, .. } => {
-                        if let Some(rest) = image_url.strip_prefix("data:")
+                        if !crate::sim::mutated(crate::sim::Mutation::PythonOnlyNoImage)
+                            && let Some(rest) = image_url.strip_prefix("data:")
                             && let Some((mime_part, data)) = rest.split_once(";base64,")
                         {
                             content.push(PiContent::Image {

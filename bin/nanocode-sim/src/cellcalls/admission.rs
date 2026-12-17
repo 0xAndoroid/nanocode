@@ -12,11 +12,11 @@ use nanocode_code_mode::{
     contract::{CellGate, ToolCallFuture},
     embedded::{CodeModeExecution, HostFuture},
 };
-use nanocode_home::{PythonLease, PythonWorker, SessionScope};
+use nanocode_home::{PythonLease, PythonWorker, SessionScope, SessionSettings};
 use nanocode_sync::{FutureExt as _, Signal};
 use serde_json::{Value, json};
 
-use super::{Counted, cell_context, held_journal};
+use super::{Clock, Counted, cell_context, held_journal};
 
 #[derive(Default)]
 struct Admission {
@@ -119,6 +119,30 @@ fn terminate(session: &str, tools: &Arc<Probe>) -> Result<(), String> {
     Ok(())
 }
 
+fn timeout(session: &str, tools: &Arc<Probe>, clock: &Clock, suffix: &str) -> Result<(), String> {
+    let runtime = CodeModeRuntime::default();
+    let gate = Arc::new(Admission::default());
+    let context = cell_context(session, "timeout").with_cell_gate(Some(gate.clone()));
+    let mut run = std::pin::pin!(runtime.execute("tools.probe()", tools.clone(), context));
+    if run.as_mut().now_or_never().is_some() || gate.attempts.load(Ordering::SeqCst) != 1 {
+        return Err("timeout: Python did not wait at the gate".to_owned());
+    }
+    if !clock.advance_to_next() {
+        return Err("timeout: Python did not arm the session deadline".to_owned());
+    }
+    let execution = run
+        .now_or_never()
+        .ok_or_else(|| "timeout: Python outlived the session deadline".to_owned())?;
+    refused(&execution, &format!("Python execution timed out{suffix}"))?;
+    let cap = nanocode_home::bash_timeout_ms().map(std::time::Duration::from_millis);
+    let retained = nanocode_code_mode::sim::python_timeout(cap);
+    let expected = format!("Python execution timed out; the session keeps its state{suffix}");
+    if retained != expected {
+        return Err(format!("timeout: expected {expected:?}, got {retained:?}"));
+    }
+    Ok(())
+}
+
 fn legacy(session: &str, tools: &Arc<Probe>) -> Result<(), String> {
     let journals = CellJournals::new();
     let mut runtime = CodeModeRuntime::default();
@@ -190,11 +214,12 @@ fn interrupted(session: &str, tools: &Probe) -> nanocode_code_mode::code_mode::C
     journal
 }
 
-pub(super) fn check(seed: u64) -> Result<(), String> {
-    let lease = nanocode_platform::TemporaryFile::new()
-        .map_err(|error| format!("admission: lease: {error}"))?;
-    let scope = Arc::new(SessionScope {
-        settings: Arc::default(),
+fn scope(
+    lease: &nanocode_platform::TemporaryFile,
+    settings: SessionSettings,
+) -> Result<Arc<SessionScope>, String> {
+    Ok(Arc::new(SessionScope {
+        settings: Arc::new(settings),
         nanocode_home: std::env::temp_dir(),
         environment: Vec::new(),
         pass_env: Vec::new(),
@@ -206,13 +231,29 @@ pub(super) fn check(seed: u64) -> Result<(), String> {
         pre_tool_hook: Some(Arc::new(|_, _| {
             Err("no commands in the simulator".to_owned())
         })),
-    });
+    }))
+}
+
+pub(super) fn check(seed: u64, clock: &Clock) -> Result<(), String> {
+    let lease = nanocode_platform::TemporaryFile::new()
+        .map_err(|error| format!("admission: lease: {error}"))?;
     let session = format!("cell-admission-{seed}");
     let tools = Arc::new(Probe::default());
-    scope.enter(|| {
+    scope(&lease, SessionSettings::default())?.enter(|| {
         terminate(&session, &tools)?;
         legacy(&session, &tools)
     })?;
+    for (advice, suffix) in [
+        (None, ""),
+        (Some("run in background"), "\nrun in background"),
+    ] {
+        let settings = SessionSettings {
+            tool_timeout_max_ms: Some(120_000),
+            tool_timeout_error: advice.map(str::to_owned),
+            ..Default::default()
+        };
+        scope(&lease, settings)?.enter(|| timeout(&session, &tools, clock, suffix))?;
+    }
     if tools.0.load(Ordering::SeqCst) != 0 {
         return Err("admission: a refused or interrupted call dispatched a tool".to_owned());
     }

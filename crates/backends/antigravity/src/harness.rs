@@ -701,6 +701,7 @@ impl AntigravityHarness {
             && !(crate::sim::mutated(crate::sim::Mutation::PinDropsOnSettings)
                 && nanocode_home::session_settings().overrides_prefix())
             && (crate::sim::mutated(crate::sim::Mutation::SettingsChangeKeepsPin)
+                || crate::sim::mutated(crate::sim::Mutation::PythonOnlyStaleTools)
                 || !nanocode_agent_core::settings_repin(
                     pinned.settings.as_deref(),
                     live.settings.as_deref(),

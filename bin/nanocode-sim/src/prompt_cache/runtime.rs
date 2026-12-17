@@ -11,7 +11,7 @@ use std::{
 
 use nanocode_agent_core::AgentHandle;
 use nanocode_code_mode::{
-    ToolContext, ToolOutput,
+    ToolContext, ToolOutput, ToolOutputBody,
     code_mode_description::{ExecLayout, exec_description_with},
     code_mode_spec::exec_spec_with,
     embedded::{CodeModeExecution, CodeModeHost, CodeModeHostError, EmbeddedToolMode, HostFuture},
@@ -31,7 +31,7 @@ use nanocode_gates::{
     Extract, GateConfig, GateFacts, Messages, Policy, SharedGates, Tools as GateTools, Window,
 };
 use nanocode_subagents::{AgentId, AgentTask, DEFAULT_MAX_SUBAGENTS, start_agents_observed};
-use nanocode_sync::Atom;
+use nanocode_sync::{Atom, FutureExt as _};
 use nanocode_tool_host::{
     TextPins, Tool, ToolDefinition, ToolExposure, ToolInput, ToolResult, Tools,
     effects::EffectClass, embedded::EmbeddedToolRuntime, runtime::ToolRuntime,
@@ -712,12 +712,21 @@ impl TextPins for RecordingCodeModePins {
 }
 
 struct StubEmbeddedCodeHost {
+    mode: EmbeddedToolMode,
     definitions: Vec<ToolDefinition>,
 }
 
 impl CodeModeHost for StubEmbeddedCodeHost {
     fn tool_mode(&self) -> EmbeddedToolMode {
-        EmbeddedToolMode::CodeOnly
+        self.mode
+    }
+
+    fn supports_local_tools(&self, _: &str) -> bool {
+        true
+    }
+
+    fn forwards_mcp(&self, _: &str) -> bool {
+        true
     }
 
     fn supports_cells(&self) -> bool {
@@ -733,11 +742,65 @@ impl CodeModeHost for StubEmbeddedCodeHost {
 
     fn execute<'a>(
         &'a self,
-        _source: &'a str,
+        source: &'a str,
         _context: ToolContext<'a>,
     ) -> HostFuture<'a, Result<CodeModeExecution, CodeModeHostError>> {
-        Box::pin(async { Err(CodeModeHostError::new("unused in pin test")) })
+        Box::pin(async move {
+            Ok(CodeModeExecution {
+                cell: None,
+                output: ToolOutputBody::Text(source.to_owned()),
+                success: true,
+                nested_calls: Vec::new(),
+                notifications: Vec::new(),
+                truncated: false,
+            })
+        })
     }
+}
+
+pub(super) fn python_scope(python_only: Option<bool>) -> Arc<nanocode_home::SessionScope> {
+    Arc::new(nanocode_home::SessionScope {
+        settings: Arc::new(nanocode_home::SessionSettings {
+            python_only,
+            ..Default::default()
+        }),
+        nanocode_home: PathBuf::from("/sim-home"),
+        environment: Vec::new(),
+        pass_env: Vec::new(),
+        pyrepl_bin: None,
+        pre_tool_hook: None,
+    })
+}
+
+fn check_python_only_budget() -> Result<(), String> {
+    use nanocode_backend_codex::client::{Model, ModelConfig};
+    let tools = Tools::builder()
+        .without_defaults()
+        .code_mode_host(StubEmbeddedCodeHost {
+            mode: EmbeddedToolMode::Code,
+            definitions: Vec::new(),
+        })
+        .build()
+        .map_err(|error| format!("embedded Python budget: {error}"))?;
+    let runtime = nanocode_backend_codex::builtin_tools::tool_runtime(
+        "/sim-workspace",
+        &ModelConfig::for_sim(Model::Sol62),
+        &tools,
+    );
+    let context = ToolContext::new("sim", "pc-python-only", "cell", &[], usize::MAX);
+    let source = r#"{"description":"probe","code":"print(1)"}"#;
+    let result = runtime
+        .execute_code(source, context)
+        .now_or_never()
+        .ok_or("embedded Python budget: host did not answer")?
+        .map_err(|error| format!("embedded Python budget: {error}"))?;
+    if !result.success || !matches!(&result.output, ToolOutputBody::Text(text) if text == source) {
+        return Err(format!(
+            "tool_host_python_only_keeps_budget: expected {source:?}, host received {:?}",
+            result.output
+        ));
+    }
+    Ok(())
 }
 
 fn check_tool_host_python_only(
@@ -784,21 +847,10 @@ fn check_tool_host_python_only(
             )) as Arc<dyn Tool>])
         })
         .map_err(|error| format!("tools build python only: {error}"))?;
-    let specs = |python_only: Option<bool>| {
-        let scope = Arc::new(nanocode_home::SessionScope {
-            settings: Arc::new(nanocode_home::SessionSettings {
-                python_only,
-                ..Default::default()
-            }),
-            nanocode_home: PathBuf::from("/sim-home"),
-            environment: Vec::new(),
-            pass_env: Vec::new(),
-            pyrepl_bin: None,
-            pre_tool_hook: None,
-        });
-        scope.enter(|| {
+    let specs = |python_only: Option<bool>, tools: &Tools| {
+        python_scope(python_only).enter(|| {
             let runtime =
-                ToolRuntime::new_with_tools(PathBuf::from("/sim-workspace"), Vec::new(), &built);
+                ToolRuntime::new_with_tools(PathBuf::from("/sim-workspace"), Vec::new(), tools);
             (
                 runtime.model_specs("pc-python-only"),
                 runtime.can_call_direct(provided),
@@ -816,7 +868,7 @@ fn check_tool_host_python_only(
         offered.sort();
         offered
     };
-    let (unset, unset_direct, _, unset_dispatch) = specs(None);
+    let (unset, unset_direct, _, unset_dispatch) = specs(None, &built);
     if offered(&unset) != ["Bash", "Edit", "Read", "Write", "mcp__cua_stub", "python"]
         || !unset_direct
     {
@@ -825,7 +877,7 @@ fn check_tool_host_python_only(
             offered(&unset)
         ));
     }
-    let (set, set_direct, set_nested, set_dispatch) = specs(Some(true));
+    let (set, set_direct, set_nested, set_dispatch) = specs(Some(true), &built);
     if offered(&set) != ["python"] || set_direct || !set_nested {
         return Err(format!(
             "tool_host_python_only_ignored: python-only session offered {:?}, provider tool direct: {set_direct}, nested: {set_nested}",
@@ -853,6 +905,23 @@ fn check_tool_host_python_only(
                 .to_owned(),
         );
     }
+    let embedded = built.code_mode_host(StubEmbeddedCodeHost {
+        mode: EmbeddedToolMode::Direct,
+        definitions: vec![StubTool::new("hand_read", "Read on the hand", "path").definition()],
+    });
+    let (host, _, _, dispatcher_nested) = specs(Some(true), &embedded);
+    if offered(&host) != ["python"]
+        || !dispatcher_nested
+        || !host.iter().any(|tool| {
+            tool.description().contains("tools.hand_read(") && tool.description().contains(servers)
+        })
+    {
+        return Err(format!(
+            "python-only embedded host lost Python, Hand or MCP: {:?}",
+            offered(&host)
+        ));
+    }
+    python_scope(Some(true)).enter(check_python_only_budget)?;
     let bytes = serde_json::to_vec(&set)
         .map_err(|error| format!("serialize python-only specs: {error}"))?;
     *digest = fnv(*digest, &bytes);
@@ -934,6 +1003,7 @@ fn check_tool_host_code_mode_pins(
             .without_defaults()
             .text_pins(Arc::clone(&emb_pins) as Arc<dyn TextPins>)
             .code_mode_host(StubEmbeddedCodeHost {
+                mode: EmbeddedToolMode::CodeOnly,
                 definitions: host_defs,
             })
             .build()

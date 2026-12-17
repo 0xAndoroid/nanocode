@@ -28,7 +28,7 @@ pub struct EmbeddedToolRuntime {
     python_policy: Result<(), &'static str>,
     output_budget: Option<usize>,
     full_exec_description: bool,
-    direct: bool,
+    mode: Option<EmbeddedToolMode>,
     tool_settings: nanocode_tool_contracts::ToolSettings,
     web_search: bool,
 }
@@ -96,7 +96,7 @@ impl EmbeddedToolRuntime {
             python_policy: Ok(()),
             output_budget: None,
             full_exec_description: true,
-            direct: false,
+            mode: None,
             tool_settings: nanocode_tool_contracts::ToolSettings::DEFAULT,
             web_search: false,
         }
@@ -121,10 +121,10 @@ impl EmbeddedToolRuntime {
         builtin_tools: Vec<Arc<dyn Tool>>,
         tools: &Tools,
     ) -> Self {
-        Self::new(workspace, builtin_tools).with_tools(tools)
+        Self::new(workspace, builtin_tools).with_tools(tools, false)
     }
 
-    fn with_tools(mut self, tools: &Tools) -> Self {
+    pub(crate) fn with_tools(mut self, tools: &Tools, python_only: bool) -> Self {
         self.host.clone_from(&tools.embedded_host);
         self.session_id.clone_from(&tools.embedded_session_id);
         self.policies = tools.code_mode_policies();
@@ -139,7 +139,11 @@ impl EmbeddedToolRuntime {
         self.python_policy = tools.python_policy();
         self.output_budget = tools.output_budget();
         self.full_exec_description = tools.full_exec_description;
-        self.direct = tools.exposure() == ToolExposure::DirectOnly;
+        self.mode = if python_only {
+            Some(EmbeddedToolMode::CodeOnly)
+        } else {
+            (tools.exposure() == ToolExposure::DirectOnly).then_some(EmbeddedToolMode::Direct)
+        };
         self.tool_settings = tools.tool_settings();
         self.web_search = tools.web_search_enabled();
         for tool in &mut self.local {
@@ -151,6 +155,15 @@ impl EmbeddedToolRuntime {
                 handler: Arc::clone(&registered.handler),
                 exposure: registered.exposure.unwrap_or_else(|| tools.exposure()),
             }));
+        #[cfg(not(target_family = "wasm"))]
+        if python_only {
+            self.local
+                .extend(tools.provider_code.iter().map(|handler| LocalTool {
+                    name: Arc::from(handler.definition().name()),
+                    handler: Arc::clone(handler),
+                    exposure: ToolExposure::CodeModeOnly,
+                }));
+        }
         for tool in &mut self.local {
             tool.exposure = crate::policy::effective_exposure(
                 &self.policies,
@@ -464,8 +477,8 @@ impl EmbeddedToolRuntime {
 
     fn tool_mode(&self) -> EmbeddedToolMode {
         match self.host() {
-            Some(host) if !self.direct => host.tool_mode(),
-            _ => EmbeddedToolMode::Direct,
+            Some(host) => self.mode.unwrap_or_else(|| host.tool_mode()),
+            None => EmbeddedToolMode::Direct,
         }
     }
 
@@ -599,7 +612,9 @@ impl EmbeddedToolRuntime {
                 "tool `{name}` is unavailable because no embedded tool adapter is configured; no handler was invoked"
             )));
         };
-        if !self.direct || host.tool_mode() == EmbeddedToolMode::Direct {
+        if self.mode != Some(EmbeddedToolMode::Direct)
+            || host.tool_mode() == EmbeddedToolMode::Direct
+        {
             return host.execute_tool(name, input, context).await;
         }
         match hand_input(name, input) {
@@ -721,9 +736,15 @@ impl EmbeddedToolRuntime {
             && self
                 .host()
                 .is_some_and(|host| host.supports_local_tools(session_id));
-        self.local
-            .iter()
-            .filter(move |tool| supported && tool.exposure.is_available_in_code_mode())
+        self.local.iter().filter(move |tool| {
+            supported
+                && tool.exposure.is_available_in_code_mode()
+                && (self.mode != Some(EmbeddedToolMode::CodeOnly)
+                    || tool.name.as_ref() != nanocode_tools::MCP_DISPATCH_TOOL
+                    || self
+                        .host()
+                        .is_some_and(|host| host.forwards_mcp(session_id)))
+        })
     }
 
     fn cell_tools(&self, session_id: &str) -> Option<Vec<Arc<dyn Tool>>> {

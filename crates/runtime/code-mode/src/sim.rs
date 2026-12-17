@@ -16,6 +16,7 @@ pub enum Mutation {
     SupersedeSkipsHold,
     SupersedeSkipsReset,
     CompactDropsFlags,
+    PythonTimeoutNoAdvice,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);
@@ -31,4 +32,9 @@ pub fn mutated(mutation: Mutation) -> bool {
 #[cfg(any(not(target_family = "wasm"), feature = "local-cells"))]
 pub fn nested_overlap(calls: &[crate::embedded::NestedToolCall]) -> (u64, u64) {
     crate::code_mode::nested_overlap(calls)
+}
+
+#[cfg(not(target_family = "wasm"))]
+pub fn python_timeout(timeout: Option<std::time::Duration>) -> String {
+    crate::code_mode::pyrepl::interrupted_timeout(None, timeout)
 }

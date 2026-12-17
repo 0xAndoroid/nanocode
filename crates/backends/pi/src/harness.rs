@@ -660,6 +660,20 @@ impl RuntimeBackend for PiHarness {
                     .map_err(|error| NanocodeError::InvalidRequest(error.to_string()))?,
             };
 
+            let selected_tools = if nanocode_process_contracts::session_settings().python_only
+                == Some(true)
+                && !crate::sim::mutated(crate::sim::Mutation::PythonOnlyNoShared)
+            {
+                use nanocode_tool_contracts::ToolCollection as _;
+                let shared = services
+                    .shared_tools(selected_tools.has_code_mode_host())
+                    .await?;
+                selected_tools
+                    .add_shared_tools(shared)
+                    .map_err(|error| NanocodeError::InvalidRequest(error.to_string()))?
+            } else {
+                selected_tools
+            };
             let selected_tools = selected_tools
                 .for_session(&handle.session_environment())
                 .for_backend(handle.session_id(), FAMILY);
