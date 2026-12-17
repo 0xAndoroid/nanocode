@@ -8152,9 +8152,7 @@ impl State {
             self.steering()
                 .call(move |turns| turns.get(&key).is_some_and(|turn| turn.pending.is_empty()))
         };
-        if self.turn_hold.is_empty()
-            && !crate::sim::mutated(crate::sim::Mutation::HoldSubscribesFirst)
-        {
+        if self.turn_hold.is_empty() {
             return Ok(!waiting().await?);
         }
         let steered = self
@@ -8166,7 +8164,7 @@ impl State {
                     .map(|turn| turn.preempt.subscribe())
             })
             .await?;
-        let Some(steered) = steered.filter(|_| !self.turn_hold.is_empty()) else {
+        let Some(steered) = steered else {
             return Ok(!waiting().await?);
         };
         let holds = self

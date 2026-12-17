@@ -804,6 +804,7 @@ pub struct Registry {
     completion_routes: Atom<AgentMap<u64>>,
     completion_wakes: Atom<HashMap<String, (Instant, Instant)>>,
     result_readers: Atom<AgentMap<Readers>>,
+    observed: Atom<AgentMap<u64>>,
     root_watches: Atom<HashSet<String>>,
     running_roots: Atom<HashSet<String>>,
 
@@ -3632,6 +3633,7 @@ impl Registry {
             completion_routes: Atom::default(),
             completion_wakes: Atom::default(),
             result_readers: Atom::default(),
+            observed: Atom::default(),
             root_watches: Atom::default(),
             running_roots: Atom::default(),
             parent_resolver: Atom::default(),

@@ -98,6 +98,11 @@ pub(super) fn observe_completions<'a>(
                 )
             })
             .await?;
+        reg.observed.update(|observed| {
+            for &(id, revision) in &pending {
+                observed.insert((root_session_id.to_owned(), id), revision);
+            }
+        });
         let (claimed, routed) = reg.completion_routes.update(|routes| {
             let mut claimed = Vec::new();
             let mut routed = Vec::new();

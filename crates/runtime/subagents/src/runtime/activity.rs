@@ -211,6 +211,15 @@ impl SubagentControl {
         self.registry.activity(root_session_id).await
     }
 
+    #[must_use]
+    pub fn observed(&self, root_session_id: &str, completions: &[(AgentId, u64)]) -> bool {
+        self.registry.observed.read(|observed| {
+            completions.iter().all(|&(id, revision)| {
+                observed.get(&(root_session_id.to_owned(), id)) == Some(&revision)
+            })
+        })
+    }
+
     pub async fn activity_after(&self, root_session_id: &str, revision: u64) -> SubagentActivity {
         let mut changes = self.registry.revision.subscribe();
         drop(changes.wait_for(|current| *current != revision).await);
