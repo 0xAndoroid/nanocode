@@ -1529,11 +1529,20 @@ impl Inner {
             Replayed::Reply(reply, priority) => (reply, priority, None),
             Replayed::None => {
                 let max_output_tokens = self.profile.get().max_output_tokens;
-                let mut preempt = (self.config.steer_preempts_model
-                    && !crate::sim::mutated(crate::sim::Mutation::ModelSteerWaits))
-                .then(|| {
-                    let mut receiver = turn.preempt.subscribe();
-                    if !turn.steers.get().is_empty() {
+                let every_steer = self.config.steer_preempts_model
+                    && !crate::sim::mutated(crate::sim::Mutation::ModelSteerWaits);
+                let mut preempt = Some({
+                    let mut receiver = if every_steer {
+                        turn.preempt.subscribe()
+                    } else {
+                        turn.cut.subscribe()
+                    };
+                    if turn
+                        .steers
+                        .get()
+                        .iter()
+                        .any(|steer| every_steer || steer.cuts)
+                    {
                         receiver.mark_changed();
                     }
                     receiver
@@ -1705,23 +1714,43 @@ impl Inner {
                     self.pin_facts().await?;
                     let execution =
                         self.execute(&call.name, &call.args, context, events, call_index);
-                    if crate::sim::mutated(crate::sim::Mutation::SteerPreemptsCell) {
-                        let mut execution = std::pin::pin!(execution);
-                        loop {
-                            nanocode_sync::select! {
-                                ran = &mut execution => break ran,
-                                changed = preempt.changed() => {
-                                    if changed.is_err() {
-                                        break execution.await;
-                                    }
-                                    if !turn.steers.get().is_empty() {
-                                        self.config.nano.preempt_turn().await;
-                                    }
+                    let mut execution = std::pin::pin!(execution);
+                    preempt.mark_changed();
+                    let mut preempted = false;
+                    loop {
+                        let due = turn
+                            .steers
+                            .get()
+                            .iter()
+                            .filter_map(|steer| steer.due)
+                            .min()
+                            .filter(|_| !preempted);
+                        let expired = async {
+                            match due {
+                                Some(at) => nanocode_platform::sleep_until(at).await,
+                                None => std::future::pending().await,
+                            }
+                        };
+                        nanocode_sync::select! {
+                            ran = &mut execution => break ran,
+                            changed = preempt.changed() => {
+                                if changed.is_err() {
+                                    break execution.await;
                                 }
                             }
+                            () = expired => {}
                         }
-                    } else {
-                        execution.await
+                        let now = nanocode_platform::now();
+                        let steers = turn.steers.get();
+                        if !preempted
+                            && steers.iter().any(|steer| {
+                                steer.due.is_some_and(|at| at <= now)
+                                    || crate::sim::mutated(crate::sim::Mutation::SteerPreemptsCell)
+                            })
+                        {
+                            preempted = true;
+                            self.config.nano.preempt_turn().await;
+                        }
                     }
                 }
             };

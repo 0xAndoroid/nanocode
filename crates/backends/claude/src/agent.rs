@@ -8,8 +8,8 @@ use nanocode_agent_core::{
     Agent, AgentEvents, AgentHandle, AgentSessionContext, Capabilities, CostStatus,
     EstimatedUsdCost, ForkPoint, ForkRequest, HarnessFamily, Lineage, ModelSelection,
     ModelTransport, Mutability, NanocodeError, Origin, Persistence, ReportedCost,
-    ReportedTurnUsage, Result, ServiceTier, SessionCheckpoint, SpawnOptions, SteerReceiptStatus,
-    Thinking, TurnResult, TurnUsage, UsdAmount,
+    ReportedTurnUsage, Result, ServiceTier, SessionCheckpoint, SpawnOptions, SteerPriority,
+    SteerReceiptStatus, Thinking, TurnResult, TurnUsage, UsdAmount,
     backend::{
         AgentFactory, BackendFuture, BackendPrompt, BackendPromptRoute, BackendRuntime,
         BackendTurn, BackendTurnKey, BuilderBackend, CompactionResult, LifecycleBackend,
@@ -4250,6 +4250,7 @@ struct PendingSteer {
     after: u32,
     boundary: Option<u32>,
     durable: bool,
+    cuts: bool,
 }
 
 struct Steered {
@@ -4269,6 +4270,7 @@ struct TurnSteering {
     accepting: bool,
     ending: bool,
     preempt: watch::Sender<u64>,
+    cut: watch::Sender<u64>,
 
     images: crate::prompt::ImageResolution,
     events: AgentEventPublisher,
@@ -4815,6 +4817,7 @@ async fn start_turn(
         accepting: true,
         ending: false,
         preempt: watch::Sender::new(0),
+        cut: watch::Sender::new(0),
         images: resolution,
         events: request.events.clone(),
     };
@@ -8223,15 +8226,70 @@ impl State {
     async fn steer_turn(
         &self,
         turn: &mut TurnSteering,
+        key: BackendTurnKey,
         id: Option<String>,
         prompt: Prompt,
+        priority: SteerPriority,
     ) -> Result<()> {
-        if self.accept_steer(turn, id, prompt).await?
-            && crate::sim::mutated(crate::sim::Mutation::SteerPreemptsCell)
-        {
-            Self::finish_code_preempt(self.start_code_preempt().await);
+        if !self.accept_steer(turn, id, prompt).await? {
+            return Ok(());
+        }
+        let priority = match priority {
+            SteerPriority::Now if crate::sim::mutated(crate::sim::Mutation::NowWaits) => {
+                SteerPriority::Next
+            }
+            priority => priority,
+        };
+        match priority {
+            SteerPriority::Now => {
+                if !crate::sim::mutated(crate::sim::Mutation::NowKeepsOutput) {
+                    if let Some(steer) = turn.pending.back_mut() {
+                        steer.cuts = true;
+                    }
+                    turn.cut
+                        .send_modify(|generation| *generation = generation.wrapping_add(1));
+                }
+                Self::finish_code_preempt(self.start_code_preempt().await);
+            }
+            SteerPriority::NextWithin(after) => {
+                if let Some(steer) = turn.pending.back()
+                    && !crate::sim::mutated(crate::sim::Mutation::SteerDeadlineIgnored)
+                {
+                    self.arm_steer_deadline(key, steer.index, after);
+                }
+            }
+            SteerPriority::Next => {
+                if crate::sim::mutated(crate::sim::Mutation::SteerPreemptsCell) {
+                    Self::finish_code_preempt(self.start_code_preempt().await);
+                }
+            }
         }
         Ok(())
+    }
+
+    fn arm_steer_deadline(&self, key: BackendTurnKey, index: u32, after: std::time::Duration) {
+        let state = Arc::downgrade(&self.shared());
+        nanocode_platform::spawn(async move {
+            nanocode_platform::sleep(after).await;
+            let Some(state) = state.upgrade() else {
+                return;
+            };
+            let owner = Arc::clone(&state);
+            drop(
+                state
+                    .steering()
+                    .run(move |turns| {
+                        Box::pin(async move {
+                            if turns.get(&key).is_some_and(|turn| {
+                                turn.pending.iter().any(|steer| steer.index == index)
+                            }) {
+                                Self::finish_code_preempt(owner.start_code_preempt().await);
+                            }
+                        })
+                    })
+                    .await,
+            );
+        });
     }
 
     fn invocation(
@@ -8436,6 +8494,7 @@ impl Driver {
         key: BackendTurnKey,
         id: Option<String>,
         mut prompt: Prompt,
+        priority: SteerPriority,
     ) -> BackendFuture<Result<()>> {
         let state = self.state.clone();
         Box::pin(async move {
@@ -8454,7 +8513,7 @@ impl Driver {
                 .run(move |turns| {
                     Box::pin(async move {
                         let turn = turns.get_mut(&key).ok_or(NanocodeError::TurnNotSteerable)?;
-                        owner.steer_turn(turn, id, prompt).await
+                        owner.steer_turn(turn, key, id, prompt, priority).await
                     })
                 })
                 .await?;
@@ -8575,7 +8634,7 @@ impl LifecycleBackend for Driver {
         driver::route(self, request)
     }
     fn steer(&self, key: BackendTurnKey, prompt: Prompt) -> BackendFuture<Result<()>> {
-        self.steer_input(key, None, prompt)
+        self.steer_input(key, None, prompt, SteerPriority::Next)
     }
     fn steer_with_id(
         &self,
@@ -8583,7 +8642,16 @@ impl LifecycleBackend for Driver {
         id: String,
         prompt: Prompt,
     ) -> BackendFuture<Result<()>> {
-        self.steer_input(key, Some(id), prompt)
+        self.steer_input(key, Some(id), prompt, SteerPriority::Next)
+    }
+    fn steer_with_priority(
+        &self,
+        key: BackendTurnKey,
+        id: String,
+        prompt: Prompt,
+        priority: SteerPriority,
+    ) -> BackendFuture<Result<()>> {
+        self.steer_input(key, Some(id), prompt, priority)
     }
     fn unfinished_request(&self, id: String) -> BackendFuture<Result<bool>> {
         let state = self.state.clone();

@@ -4,7 +4,7 @@ use crate::request::{Ids, Prefix};
 use nanocode_agent_core::{
     Agent, AgentSessionContext, Capabilities, ForkRequest, HarnessFamily, Lineage, ModelSelection,
     ModelTransport, NanocodeError, Persistence, Result, ServiceTier, SessionCheckpoint, SideAnswer,
-    SpawnOptions, SteerReceiptStatus, Thinking,
+    SpawnOptions, SteerPriority, SteerReceiptStatus, Thinking,
     backend::{
         BackendFuture, BackendPrompt, BackendPromptRoute, BackendTurn, BackendTurnKey,
         CompactionResult, LifecycleBackend, ParkedCall, TurnBoundary,
@@ -108,6 +108,8 @@ pub(crate) struct Steer {
     pub(crate) bound: Option<u32>,
     pub(crate) id: Option<String>,
     pub(crate) prompt: Prompt,
+    pub(crate) due: Option<nanocode_platform::Instant>,
+    pub(crate) cuts: bool,
 }
 
 pub(crate) struct Turn {
@@ -125,6 +127,7 @@ pub(crate) struct Turn {
     pub(crate) steered: AtomicU32,
     pub(crate) steers: Atom<Vec<Steer>>,
     pub(crate) preempt: watch::Sender<u64>,
+    pub(crate) cut: watch::Sender<u64>,
     pub(crate) carried: Vec<(String, Prompt)>,
     pub(crate) settled: Signal,
     pub(crate) events: AgentEventPublisher,
@@ -651,7 +654,7 @@ impl LifecycleBackend for Driver {
         let inner = Arc::clone(&self.inner);
         Box::pin(async move {
             crate::images::store_prompt_images(&inner.config.images, &mut prompt).await?;
-            inner.steer(key.0, None, prompt).await
+            inner.steer(key.0, None, prompt, SteerPriority::Next).await
         })
     }
 
@@ -664,7 +667,23 @@ impl LifecycleBackend for Driver {
         let inner = Arc::clone(&self.inner);
         Box::pin(async move {
             crate::images::store_prompt_images(&inner.config.images, &mut prompt).await?;
-            inner.steer(key.0, Some(id), prompt).await
+            inner
+                .steer(key.0, Some(id), prompt, SteerPriority::Next)
+                .await
+        })
+    }
+
+    fn steer_with_priority(
+        &self,
+        key: BackendTurnKey,
+        id: String,
+        mut prompt: Prompt,
+        priority: SteerPriority,
+    ) -> BackendFuture<Result<()>> {
+        let inner = Arc::clone(&self.inner);
+        Box::pin(async move {
+            crate::images::store_prompt_images(&inner.config.images, &mut prompt).await?;
+            inner.steer(key.0, Some(id), prompt, priority).await
         })
     }
 

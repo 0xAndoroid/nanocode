@@ -94,6 +94,7 @@ impl Future for Turn {
 pub enum SteerPriority {
     Now,
     Next,
+    NextWithin(std::time::Duration),
 }
 
 #[derive(Clone)]
@@ -128,9 +129,16 @@ impl TurnControl {
         prompt: impl Into<Prompt>,
         priority: SteerPriority,
     ) -> Result<()> {
-        match priority {
-            SteerPriority::Now | SteerPriority::Next => self.steer_with_id(id, prompt).await,
+        if id.is_empty() {
+            return Err(NanocodeError::InvalidRequest(
+                "steer identity must not be empty".into(),
+            ));
         }
+        let prompt = prompt.into();
+        prompt.validate().map_err(steer_validation_error)?;
+        self.backend
+            .steer_with_priority(self.key, id, prompt, priority)
+            .await
     }
 
     pub async fn withdraw_steer(&self, id: String) -> Result<bool> {

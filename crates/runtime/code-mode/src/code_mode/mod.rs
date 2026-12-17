@@ -250,13 +250,17 @@ impl CodeModeControl {
         self.engine.quiet()
     }
 
-    pub const fn begin_turn(&self) {}
-
-    pub fn preempt_turn(&self) {
-        self.engine.signal_cancel();
+    pub fn begin_turn(&self) {
+        self.engine.settle();
     }
 
-    pub const fn settle_preempt(&self) {}
+    pub fn preempt_turn(&self) {
+        self.engine.preempt();
+    }
+
+    pub fn settle_preempt(&self) {
+        self.engine.settle();
+    }
 
     pub async fn detach_turn(
         &self,
