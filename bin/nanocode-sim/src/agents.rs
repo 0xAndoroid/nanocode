@@ -92,6 +92,7 @@ pub enum AgentsMutation {
     FailedFollowUpDropsResult,
     MessageResumeDropsResult,
     FailedStartDropsResult,
+    LostCheckpointDropsResult,
     FactsJournaled,
     DirectoryIgnoresIds,
     DirectoryIncludesOutput,
@@ -110,7 +111,7 @@ pub enum AgentsMutation {
 }
 
 impl AgentsMutation {
-    const ALL: [Self; 40] = [
+    const ALL: [Self; 41] = [
         Self::None,
         Self::CancelIgnored,
         Self::ShutdownHangs,
@@ -136,6 +137,7 @@ impl AgentsMutation {
         Self::FailedFollowUpDropsResult,
         Self::MessageResumeDropsResult,
         Self::FailedStartDropsResult,
+        Self::LostCheckpointDropsResult,
         Self::FactsJournaled,
         Self::DirectoryIgnoresIds,
         Self::DirectoryIncludesOutput,
@@ -186,6 +188,7 @@ impl AgentsMutation {
             Self::FailedFollowUpDropsResult => "failed_follow_up_drops_result",
             Self::MessageResumeDropsResult => "message_resume_drops_result",
             Self::FailedStartDropsResult => "failed_start_drops_result",
+            Self::LostCheckpointDropsResult => "lost_checkpoint_drops_result",
             Self::FactsJournaled => "facts_journaled",
             Self::DirectoryIgnoresIds => "directory_ignores_ids",
             Self::DirectoryIncludesOutput => "directory_includes_output",
@@ -2185,7 +2188,16 @@ async fn unread_kept(registry: &Registry, id: AgentId, poll: Duration) -> Result
     Ok(revision)
 }
 
-async fn kept_on_restart(shape: &Shape, ledger: &Arc<Ledger>) -> Result<(), String> {
+enum JournalStart {
+    Spawn,
+    MidFollowUp,
+}
+
+async fn kept_on_restart(
+    shape: &Shape,
+    ledger: &Arc<Ledger>,
+    start: JournalStart,
+) -> Result<(), String> {
     let poll = Duration::from_millis(shape.script.step_latency_ms_min);
     let store = Arc::new(nanocode_subagents::MemorySubagentStore::new());
     let root = AgentHandle::new(
@@ -2197,7 +2209,9 @@ async fn kept_on_restart(shape: &Shape, ledger: &Arc<Ledger>) -> Result<(), Stri
         )),
     );
     let (registry, control, updates) = nanocode_subagents::channel(DEFAULT_MAX_SUBAGENTS);
-    registry.set_store(store.clone());
+    if matches!(start, JournalStart::Spawn) {
+        registry.set_store(store.clone());
+    }
     let tools = nanocode_subagents::install_tools(
         WaitTools::default(),
         root.clone(),
@@ -2234,35 +2248,54 @@ async fn kept_on_restart(shape: &Shape, ledger: &Arc<Ledger>) -> Result<(), Stri
         )
         .await
         .map_err(shown)?;
+    if matches!(start, JournalStart::MidFollowUp) {
+        nanocode_platform::sleep(poll / 2).await;
+        if registry.activity(KEPT_RESTART).await.active != [id] {
+            return Err(format!(
+                "agent {id}'s peer turn was not running at journal startup"
+            ));
+        }
+        registry.set_store(store.clone());
+    }
     control.close_all(KEPT_RESTART).await.map_err(shown)?;
     drop((registry, control, updates, tools));
-    resume_kept(root, store, id, unread, poll).await
+    restore_kept(root, store, id, unread, poll, start).await
 }
 
-async fn resume_kept(
+async fn restore_kept(
     root: AgentHandle,
     store: Arc<nanocode_subagents::MemorySubagentStore>,
     id: AgentId,
     unread: u64,
     poll: Duration,
+    start: JournalStart,
 ) -> Result<(), String> {
     let (registry, control, updates) = nanocode_subagents::channel(DEFAULT_MAX_SUBAGENTS);
     registry.set_store(store);
     nanocode_subagents::install_tools(WaitTools::default(), root, Arc::clone(&registry))
         .map_err(shown)?;
     let report = registry.restore(KEPT_RESTART).await.map_err(shown)?;
-    if report.interrupted != [id] {
-        return Err(format!(
-            "expected the peer turn to be interrupted: {report:?}"
-        ));
-    }
-    let resumed = registry.resume_interrupted(KEPT_RESTART).await;
-    if !matches!(resumed.as_slice(), [(agent, Ok(receipt))] if *agent == id
-        && receipt.disposition == nanocode_subagents::MessageDisposition::Started)
-    {
-        return Err(format!(
-            "agent {id} did not resume through a message: {resumed:?}"
-        ));
+    match start {
+        JournalStart::Spawn => {
+            if report.interrupted != [id] {
+                return Err(format!(
+                    "expected the peer turn to be interrupted: {report:?}"
+                ));
+            }
+            let resumed = registry.resume_interrupted(KEPT_RESTART).await;
+            if !matches!(resumed.as_slice(), [(agent, Ok(receipt))] if *agent == id
+                && receipt.disposition == nanocode_subagents::MessageDisposition::Started)
+            {
+                return Err(format!(
+                    "agent {id} did not resume through a message: {resumed:?}"
+                ));
+            }
+        }
+        JournalStart::MidFollowUp => {
+            if !report.unrecoverable.contains(&id) || !report.interrupted.is_empty() {
+                return Err(format!("expected no checkpoint for agent {id}: {report:?}"));
+            }
+        }
     }
     let after = unread_kept(&registry, id, poll).await?;
     if after != unread {
@@ -3091,7 +3124,8 @@ async fn drive(shape: &Shape, ledger: &Arc<Ledger>, clock: &Arc<Clock>) -> Resul
     ledger.trace("routed once");
     kept_once(shape, ledger).await?;
     ledger.trace("kept once");
-    kept_on_restart(shape, ledger).await?;
+    kept_on_restart(shape, ledger, JournalStart::Spawn).await?;
+    kept_on_restart(shape, ledger, JournalStart::MidFollowUp).await?;
     ledger.trace("kept on restart");
     plain_final_message_accepted(shape, ledger).await?;
     ledger.trace("plain final accepted");
@@ -3172,6 +3206,11 @@ pub fn simulate(seed: u64, mutation: AgentsMutation) -> AgentOutcome {
     }
     if mutation == AgentsMutation::FailedStartDropsResult {
         nanocode_subagents::sim::mutate(nanocode_subagents::sim::Mutation::FailedStartDropsResult);
+    }
+    if mutation == AgentsMutation::LostCheckpointDropsResult {
+        nanocode_subagents::sim::mutate(
+            nanocode_subagents::sim::Mutation::LostCheckpointDropsResult,
+        );
     }
     if mutation == AgentsMutation::FailedFollowUpDropsResult {
         nanocode_subagents::sim::mutate(
