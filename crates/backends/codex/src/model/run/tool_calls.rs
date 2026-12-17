@@ -359,6 +359,9 @@ pub(super) fn history_tool_output_tokens(model: Model, budget: usize) -> usize {
     } else {
         TOOL_OUTPUT_TOKEN_LIMIT
     };
+    if crate::sim::mutated(crate::sim::Mutation::PythonOnlyShortOutput) {
+        return native;
+    }
     nanocode_home::session_settings()
         .tool_output_max_chars
         .map_or(native, |chars| {
@@ -1162,13 +1165,16 @@ impl ModelRun {
             let output = ToolOutputBody::Text(message);
             let structured_result = output.structured_result();
             record_tool_span_terminal(tool_span, "failed", "ERROR", 0, &output);
-            let response_item = match call.kind {
-                CodeCallKind::Custom => custom_tool_output(call.call_id.clone(), output.clone()),
-                CodeCallKind::Function => {
-                    function_tool_output(call.call_id.clone(), output.clone())
-                }
-                CodeCallKind::ToolSearch => tool_search_output(call.call_id.clone(), Vec::new()),
-            };
+            let mut response_items = vec![tool_output(call.kind, call.call_id.clone(), &output)];
+            if matches!(call.kind, CodeCallKind::ToolSearch)
+                && nanocode_home::session_settings().python_only == Some(true)
+                && let ToolOutputBody::Text(hint) = &output
+            {
+                response_items.push(ResponseItem::message(
+                    MessageRole::Developer,
+                    [ContentItem::input_text(hint.clone())],
+                ));
+            }
             return Ok(CompletedToolCall {
                 event_text: None,
                 agent_outputs: Vec::new(),
@@ -1181,7 +1187,7 @@ impl ModelRun {
                 output,
                 structured_result,
                 metadata: None,
-                response_items: vec![response_item],
+                response_items,
                 truncated: false,
             });
         }

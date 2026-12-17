@@ -357,6 +357,12 @@ default_table='
 1 canary_claude_facts_stale_fold_kept canary:16 --scenario steer_carry --mutation claude_facts_stale_fold_kept
 1 canary_claude_max_tokens_keeps_thinking canary:8 --scenario steer_carry --mutation claude_max_tokens_keeps_thinking
 1 canary_claude_python_only_offers_direct canary:8 --scenario steer_carry --mutation claude_python_only_offers_direct
+1 canary_python_only_native_search canary:8 --scenario steer_carry --mutation python_only_native_search
+1 canary_python_only_no_hint canary:8 --scenario steer_carry --mutation python_only_no_hint
+1 canary_pi_python_only_no_shared canary:8 --scenario steer_carry --mutation pi_python_only_no_shared
+1 canary_codex_python_only_short_output canary:8 --scenario steer_carry --mutation codex_python_only_short_output
+1 canary_pi_python_only_no_image canary:8 --scenario steer_carry --mutation pi_python_only_no_image
+1 canary_antigravity_python_only_stale_tools canary:8 --scenario steer_carry --mutation antigravity_python_only_stale_tools
 1 canary_codex_facts_stale_fold_kept canary:16 --scenario steer_carry --mutation codex_facts_stale_fold_kept
 1 canary_codex_continuation_unrestored canary:16 --scenario steer_carry --mutation codex_continuation_unrestored
 1 canary_codex_result_untruncated canary:16 --scenario steer_carry --mutation codex_result_untruncated
@@ -602,6 +608,7 @@ default_table='
 1 canary_cell_calls_supersede_skips_hold canary:8 --scenario cell_calls --mutation supersede_skips_hold
 1 canary_cell_calls_supersede_skips_reset canary:8 --scenario cell_calls --mutation supersede_skips_reset
 1 canary_cell_calls_cells_ungated canary:8 --scenario cell_calls --mutation cells_ungated
+1 canary_cell_calls_python_timeout_no_advice canary:8 --scenario cell_calls --mutation python_timeout_no_advice
 4 nested_meta pass --scenario nested_meta
 1 nested_meta_twice pass --scenario nested_meta --twice
 1 canary_nested_meta_forgets_written canary:8 --scenario nested_meta --mutation forgets_written
@@ -1069,6 +1076,7 @@ default_table='
 1 canary_prompt_cache_tool_host_code_mode_pins_skipped canary:8 --scenario prompt_cache --mutation tool_host_code_mode_pins_skipped
 1 canary_prompt_cache_tool_host_python_only_ignored canary:8 --scenario prompt_cache --mutation tool_host_python_only_ignored
 1 canary_prompt_cache_tool_host_python_only_drops_mcp canary:8 --scenario prompt_cache --mutation tool_host_python_only_drops_mcp
+1 canary_prompt_cache_tool_host_python_only_keeps_budget canary:8 --scenario prompt_cache --mutation tool_host_python_only_keeps_budget
 1 canary_prompt_cache_code_mode_exec_desc_platform_drift canary:8 --scenario prompt_cache --mutation code_mode_exec_desc_platform_drift
 1 canary_prompt_cache_subagents_id_before_preamble canary:8 --scenario prompt_cache --mutation subagents_id_before_preamble
 1 canary_prompt_cache_claude_folded_cache_ttl_dropped canary:8 --scenario prompt_cache --mutation claude_folded_cache_ttl_dropped
@@ -1097,6 +1105,7 @@ default_table='
 1 canary_prompt_cache_codex_continuation_restored_after_image_rewrite canary:8 --scenario prompt_cache --mutation codex_continuation_restored_after_image_rewrite
 1 canary_prompt_cache_codex_tail_splice_discontinues canary:8 --scenario prompt_cache --mutation codex_tail_splice_discontinues
 1 canary_prompt_cache_codex_legacy_restore_splices_live_tools canary:8 --scenario prompt_cache --mutation codex_legacy_restore_splices_live_tools
+1 canary_prompt_cache_codex_legacy_python_only_stale_tools canary:8 --scenario prompt_cache --mutation codex_legacy_python_only_stale_tools
 1 canary_prompt_cache_codex_chat_compaction_rewrites_system canary:8 --scenario prompt_cache --mutation codex_chat_compaction_rewrites_system
 1 canary_prompt_cache_codex_chat_drops_prompt_cache_key canary:8 --scenario prompt_cache --mutation codex_chat_drops_prompt_cache_key
 1 canary_prompt_cache_codex_anthropic_single_message_breakpoint canary:8 --scenario prompt_cache --mutation codex_anthropic_single_message_breakpoint

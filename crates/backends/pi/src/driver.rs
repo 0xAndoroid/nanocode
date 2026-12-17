@@ -2565,7 +2565,11 @@ impl Inner {
                     let turn_id = turn_id.as_str();
                     async move {
                         let tool_started = nanocode_platform::now();
-                        let outcome = if let Some(unparsed) = call
+                        let outcome = if let Some(text) =
+                            nanocode_tool_host::__private::python_only_refusal(&call.name)
+                        {
+                            Some((vec![PiContent::Text { text }], true))
+                        } else if let Some(unparsed) = call
                             .arguments
                             .get(crate::types::UNPARSED_TOOL_ARGUMENTS_KEY)
                         {

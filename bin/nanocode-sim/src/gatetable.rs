@@ -225,7 +225,7 @@ impl nanocode::http::Sender for GeminiWire {
     }
 }
 
-fn facts(store: &Store, effect: EffectClass) -> Arc<nanocode_gates::GateFacts> {
+pub(crate) fn facts(store: &Store, effect: EffectClass) -> Arc<nanocode_gates::GateFacts> {
     Arc::new(nanocode_gates::GateFacts::new(nanocode_gates::GateConfig {
         store: Arc::clone(store),
         policy: nanocode_gates::Policy {

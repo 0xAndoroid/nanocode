@@ -2212,15 +2212,16 @@ impl State {
         {
             ContentBlock::tool_result_content(
                 id,
-                ToolResultContent::Text(format!(
-                    "{name} is not a top-level tool; no handler was invoked. Use the `python` tool. Inspect `tools.list()` and call `tools.call({name:?}, ...)` from Python."
-                )),
+                ToolResultContent::Text(nanocode_tool_host::__private::python_tool_hint(name)),
                 true,
             )
         } else {
             ContentBlock::tool_result_content(
                 id,
-                ToolResultContent::Text(unavailable(name, &cursor.template.tools)),
+                ToolResultContent::Text(
+                    nanocode_tool_host::__private::python_only_refusal(name)
+                        .unwrap_or_else(|| unavailable(name, &cursor.template.tools)),
+                ),
                 true,
             )
         };

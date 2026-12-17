@@ -1663,23 +1663,29 @@ impl BeforeToolCall for LegacyCrashBeforeTool {
     }
 }
 
-fn code_mode_tools_with_desc(
-    desc: &str,
-    clock: Option<Arc<Clock>>,
-    entered: Option<Arc<AtomicUsize>>,
-) -> Tools {
+fn legacy_tools(desc: &str, switching: bool) -> Tools {
+    use crate::simpython::SimPythonHost;
+    use nanocode_tool_host::ToolExposure;
+    let (exposure, host) = if switching {
+        (ToolExposure::DirectAndCodeMode, SimPythonHost::new())
+    } else {
+        (ToolExposure::CodeModeOnly, SimPythonHost::code_only())
+    };
     Tools::builder()
         .without_defaults()
-        .exposure(nanocode_tool_host::ToolExposure::CodeModeOnly)
+        .exposure(exposure)
         .tool(FunctionTool::new(
             "sim_nested_op",
             desc,
             json!({ "type": "object", "properties": { "x": { "type": "string" } } }),
-            Arc::new(DummyHandler { clock, entered }),
+            Arc::new(DummyHandler {
+                clock: None,
+                entered: None,
+            }),
         ))
         .build()
         .expect("code-mode tools build")
-        .code_mode_host(crate::simpython::SimPythonHost::code_only())
+        .code_mode_host(host)
 }
 
 fn check_legacy_restore_splices_live_tools(
@@ -1687,6 +1693,20 @@ fn check_legacy_restore_splices_live_tools(
     digest: &mut u64,
     stats: &mut PromptCacheStats,
 ) -> Result<(), String> {
+    for python_only in [None, Some(true), Some(false)] {
+        legacy_restore(seed, digest, stats, python_only)?;
+    }
+    Ok(())
+}
+
+fn legacy_restore(
+    seed: u64,
+    digest: &mut u64,
+    stats: &mut PromptCacheStats,
+    python_only: Option<bool>,
+) -> Result<(), String> {
+    let saved_scope = super::runtime::python_scope(python_only.map(|only| !only));
+    let resumed_scope = super::runtime::python_scope(python_only);
     let mut rng = Rng::derive(seed, "codex-check-8");
     let clock = Clock::new();
     let sql = SimSql::open(seed ^ 0x8008, &clock);
@@ -1723,7 +1743,7 @@ fn check_legacy_restore_splices_live_tools(
         seed ^ 0x8008_0010,
         &clock,
         Some(crash_horizon_ns),
-        async move {
+        saved_scope.run(async move {
             let store1 =
                 SharedStore::new(sql_store1).map_err(|err| format!("sql store1: {err}"))?;
             let openai = base_openai_https(&wire1, Model::Sol62, false)?;
@@ -1733,7 +1753,7 @@ fn check_legacy_restore_splices_live_tools(
             let (agent, _events) = openai
                 .into_builder()
                 .workspace(sim_workspace())
-                .tools(code_mode_tools_with_desc(&v1_desc, None, None))
+                .tools(legacy_tools(&v1_desc, python_only.is_some()))
                 .before_tool_call(Arc::new(LegacyCrashBeforeTool {
                     clock: clock1,
                     park_before_crash: true,
@@ -1746,7 +1766,7 @@ fn check_legacy_restore_splices_live_tools(
                 .map_err(|err| format!("legacy agent1 build: {err}"))?;
             let _ = run_turn(&agent, &prompt1, &op1).await?;
             Ok(())
-        },
+        }),
     )
     .map_err(|e| {
         format!(
@@ -1772,7 +1792,7 @@ fn check_legacy_restore_splices_live_tools(
     let clock2 = Arc::clone(&clock);
     let entered2 = Arc::new(AtomicUsize::new(0));
     let v2_desc = v2_marker.clone();
-    run_to_completion(seed ^ 0x8008_0020, &clock, async move {
+    let resume = async move {
         let store2 = SharedStore::new(sql.store()).map_err(|err| format!("sql store2: {err}"))?;
         let openai = base_openai_https(&wire2, Model::Sol62, false)?;
         let durable = DurableSession::open_shared(store2, state_id, None)
@@ -1781,7 +1801,7 @@ fn check_legacy_restore_splices_live_tools(
         let (agent, _events) = openai
             .into_builder()
             .workspace(sim_workspace())
-            .tools(code_mode_tools_with_desc(&v2_desc, None, None))
+            .tools(legacy_tools(&v2_desc, python_only.is_some()))
             .before_tool_call(Arc::new(LegacyCrashBeforeTool {
                 clock: Arc::clone(&clock2),
                 park_before_crash: false,
@@ -1794,8 +1814,9 @@ fn check_legacy_restore_splices_live_tools(
             .map_err(|err| format!("legacy agent2 build: {err}"))?;
         let _ = run_turn(&agent, &prompt_text, &op_id).await?;
         Ok(())
-    })
-    .map_err(|e| format!("check 8 epoch2: {e}"))?;
+    };
+    run_to_completion(seed ^ 0x8008_0020, &clock, resumed_scope.run(resume))
+        .map_err(|e| format!("check 8 epoch2: {e}"))?;
 
     let reqs = wire.http_requests();
     if reqs.len() < 2 {
@@ -1812,7 +1833,23 @@ fn check_legacy_restore_splices_live_tools(
                 .to_owned(),
         );
     }
-    if !req2.body.contains(&v1_marker) || req2.body.contains(&v2_marker) {
+    if let Some(only) = python_only {
+        for (request, expected_only) in [(req1, !only), (req2, only)] {
+            let tools = crate::pythononly::definitions(&request.body)?;
+            let mut names = crate::pythononly::names(&tools);
+            names.sort_unstable();
+            let expected: &[&str] = if expected_only {
+                &["python"]
+            } else {
+                &["python", "sim_nested_op"]
+            };
+            if tools.len() != expected.len() || names != expected {
+                return Err(format!(
+                    "codex_legacy_python_only_stale_tools: switching to {only}, expected {expected:?}, got {names:?}"
+                ));
+            }
+        }
+    } else if !req2.body.contains(&v1_marker) || req2.body.contains(&v2_marker) {
         return Err(format!(
             "check 8 (legacy_restore_splices_live_tools): resumed request spliced V2 live tools instead of preserving V1 AdditionalTools (has_v1={}, has_v2={})",
             req2.body.contains(&v1_marker),
@@ -1823,7 +1860,7 @@ fn check_legacy_restore_splices_live_tools(
     feed_bytes(digest, req2.body.as_bytes());
     stats.codex_checks += 1;
     stats.cold_resumes += 1;
-    stats.cache_hits += 1;
+    stats.cache_hits += u64::from(python_only.is_none());
     Ok(())
 }
 

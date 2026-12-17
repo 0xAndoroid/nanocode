@@ -42,7 +42,10 @@ const CUSTOM_MODEL: &str = "sim-custom";
 const LONG_RESULT: &str = "held ledger line ";
 const LONG_RESULT_REPEATS: usize = nanocode_backend_codex::client::session::TOOL_OUTPUT_TOKEN_LIMIT;
 const CONTINUED: &str = "\"previous_response_id\"";
-const HELD_IMAGE: &str = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+pub(crate) const HELD_IMAGE: &str = concat!(
+    "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJ",
+    "AAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
+);
 const CLAUDE_MODEL: &str = "claude-haiku-5-5";
 const BASE_URL: &str = "http://model.sim/v1";
 const STEER_ID: &str = "steer-carried";
@@ -110,6 +113,12 @@ pub enum CarryMutation {
     CodexFactsStaleFoldKept,
     ClaudeMaxTokensKeepsThinking,
     ClaudePythonOnlyOffersDirect,
+    PythonOnlyNativeSearch,
+    PythonOnlyNoHint,
+    PiPythonOnlyNoShared,
+    CodexPythonOnlyShortOutput,
+    PiPythonOnlyNoImage,
+    AntigravityPythonOnlyStaleTools,
     AntigravityFactsResumeExecutes,
     AntigravityFactsTurnUnseeded,
     AntigravityFactsRedispatches,
@@ -152,7 +161,7 @@ pub enum CarryMutation {
 }
 
 impl CarryMutation {
-    const ALL: [Self; 81] = [
+    const ALL: [Self; 87] = [
         Self::None,
         Self::CarryAsText,
         Self::IgnoresEarlierRead,
@@ -195,6 +204,12 @@ impl CarryMutation {
         Self::CodexFactsStaleFoldKept,
         Self::ClaudeMaxTokensKeepsThinking,
         Self::ClaudePythonOnlyOffersDirect,
+        Self::PythonOnlyNativeSearch,
+        Self::PythonOnlyNoHint,
+        Self::PiPythonOnlyNoShared,
+        Self::CodexPythonOnlyShortOutput,
+        Self::PiPythonOnlyNoImage,
+        Self::AntigravityPythonOnlyStaleTools,
         Self::AntigravityFactsResumeExecutes,
         Self::AntigravityFactsTurnUnseeded,
         Self::AntigravityFactsRedispatches,
@@ -286,6 +301,12 @@ impl CarryMutation {
             Self::CodexFactsStaleFoldKept => "codex_facts_stale_fold_kept",
             Self::ClaudeMaxTokensKeepsThinking => "claude_max_tokens_keeps_thinking",
             Self::ClaudePythonOnlyOffersDirect => "claude_python_only_offers_direct",
+            Self::PythonOnlyNativeSearch => "python_only_native_search",
+            Self::PythonOnlyNoHint => "python_only_no_hint",
+            Self::PiPythonOnlyNoShared => "pi_python_only_no_shared",
+            Self::CodexPythonOnlyShortOutput => "codex_python_only_short_output",
+            Self::PiPythonOnlyNoImage => "pi_python_only_no_image",
+            Self::AntigravityPythonOnlyStaleTools => "antigravity_python_only_stale_tools",
             Self::AntigravityFactsResumeExecutes => "antigravity_facts_resume_executes",
             Self::AntigravityFactsTurnUnseeded => "antigravity_facts_turn_unseeded",
             Self::AntigravityFactsRedispatches => "antigravity_facts_redispatches",
@@ -437,6 +458,12 @@ impl CarryMutation {
             | Self::CodexCutUnsettled
             | Self::CodexCutUngated
             | Self::ClaudeMaxTokensKeepsThinking
+            | Self::PythonOnlyNativeSearch
+            | Self::PythonOnlyNoHint
+            | Self::PiPythonOnlyNoShared
+            | Self::CodexPythonOnlyShortOutput
+            | Self::PiPythonOnlyNoImage
+            | Self::AntigravityPythonOnlyStaleTools
             | Self::ClaudePythonOnlyOffersDirect => nanocode_durability::sim::Mutation::None,
         }
     }
@@ -1458,6 +1485,12 @@ async fn carry_turn(
         | CarryMutation::GatesToolTableDropped
         | CarryMutation::GatesSteerReadFromOperations
         | CarryMutation::ClaudeMaxTokensKeepsThinking
+        | CarryMutation::PythonOnlyNativeSearch
+        | CarryMutation::PythonOnlyNoHint
+        | CarryMutation::PiPythonOnlyNoShared
+        | CarryMutation::CodexPythonOnlyShortOutput
+        | CarryMutation::PiPythonOnlyNoImage
+        | CarryMutation::AntigravityPythonOnlyStaleTools
         | CarryMutation::ClaudePythonOnlyOffersDirect => {
             PromptRequest::new("NEXTTURN continue").carry_steer(STEER_ID, Prompt::new(STEER_TEXT))
         }
@@ -2610,7 +2643,7 @@ fn simulate(seed: u64, mutation: CarryMutation, gatelog: bool) -> Outcome {
     }
     stats.cases += 1;
     nanocode::claude::sim::mutate(mutation.claude());
-    let python_only = crate::pythononly::check(seed, &clock);
+    let python_only = crate::pythononly::check(seed, &clock, mutation);
     nanocode::claude::sim::mutate(nanocode::claude::sim::Mutation::None);
     match python_only {
         Ok(calls) => {

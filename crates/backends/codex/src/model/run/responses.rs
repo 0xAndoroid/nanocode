@@ -548,6 +548,9 @@ pub(super) fn unsupported_tool_message(tools: &ToolRuntime, call: &CodeCall) -> 
     if tools.can_call_direct(&qualified_name) {
         return None;
     }
+    if let Some(message) = nanocode_tool_host::__private::python_only_refusal(&qualified_name) {
+        return Some(message);
+    }
     Some(match &call.kind {
         CodeCallKind::Custom => format!("unsupported custom tool call: {qualified_name}"),
         CodeCallKind::Function => format!("unsupported call: {qualified_name}"),
