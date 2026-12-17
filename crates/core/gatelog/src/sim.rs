@@ -241,3 +241,14 @@ pub fn release_codex_turns(released: bool) {
 pub(crate) fn codex_turns_released() -> bool {
     CODEX_TURNS_RELEASED.load(std::sync::atomic::Ordering::Relaxed)
 }
+
+static PI_UNLISTED_RELEASED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+pub fn release_pi_unlisted(released: bool) {
+    PI_UNLISTED_RELEASED.store(released, std::sync::atomic::Ordering::SeqCst);
+}
+
+pub(crate) fn pi_unlisted_released() -> bool {
+    PI_UNLISTED_RELEASED.load(std::sync::atomic::Ordering::Relaxed)
+}

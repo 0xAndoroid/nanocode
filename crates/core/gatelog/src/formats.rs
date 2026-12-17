@@ -82,6 +82,29 @@ pub fn codex_turns_written() -> bool {
     codex_turn_default().is_some() || crate::sim::codex_turns_released()
 }
 
+pub const PI_UNLISTED_FAMILY: &str = "gatelog_pi_unlisted";
+
+pub const PI_UNLISTED_VERSION: u8 = 1;
+
+const PI_UNLISTED_RELEASES: [(u8, Option<&str>); 1] = [(PI_UNLISTED_VERSION, None)];
+
+pub const DEFAULT_PI_UNLISTED: Option<u8> = None;
+
+#[must_use]
+pub fn pi_unlisted_releases() -> Vec<(u8, Option<&'static str>)> {
+    PI_UNLISTED_RELEASES.to_vec()
+}
+
+#[must_use]
+pub const fn pi_unlisted_default() -> Option<u8> {
+    DEFAULT_PI_UNLISTED
+}
+
+#[must_use]
+pub fn pi_unlisted_written() -> bool {
+    pi_unlisted_default().is_some() || crate::sim::pi_unlisted_released()
+}
+
 /// A compressed gate keeps its new chunks as one row: their hashes and plain lengths, then one
 /// zstd frame of the chunks end to end, so each compresses against the ones before it. The gate's
 /// flags mark it framed and its chunks read back plain; gates written before keep one zstd frame
