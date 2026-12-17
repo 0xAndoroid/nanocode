@@ -1028,11 +1028,6 @@ impl Client {
                 true
             }
             (Auth::Subscription(auth), Some(token)) if status.as_u16() == 401 => {
-                if auth.is_injected() {
-                    return Err(Attempt::Fatal(ClientError::SubscriptionAuth(
-                        "Antigravity rejected the injected access token (HTTP 401); call session.update_auth_token".into(),
-                    )));
-                }
                 auth.invalidate(token);
                 true
             }

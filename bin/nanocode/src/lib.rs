@@ -22,7 +22,6 @@ mod focus;
 mod help;
 mod history;
 mod host;
-mod injected_auth;
 mod interactive;
 pub mod login;
 mod mcp_config;
@@ -39,7 +38,6 @@ pub mod quota;
 mod rewind;
 mod rex;
 mod rex_mentions;
-mod rpc;
 mod sessions;
 mod setup;
 mod side;
@@ -48,7 +46,6 @@ mod split;
 mod stream;
 mod telemetry;
 mod tempo;
-mod token;
 mod update;
 mod vertex_claude;
 mod view;
@@ -64,6 +61,7 @@ use nanocode::{
     durability::TranscriptItem,
 };
 use nanocode_sync::{FutureExt, StreamExt};
+use prepare::prepare;
 
 use crate::{
     cli::{
@@ -129,8 +127,7 @@ fn explicit_home(cli: &Cli) -> Option<&Path> {
             LogCommand::Import { home, .. } | LogCommand::Export { home, .. } => home.as_deref(),
         },
         Some(Command::Login(args)) => args.home.as_deref(),
-        Some(Command::Rpc(args)) => args.home.as_deref(),
-        Some(Command::Quota(args) | Command::Token { args, .. }) => args.home.as_deref(),
+        Some(Command::Quota(args)) => args.home.as_deref(),
         _ => None,
     }
     .or(cli.session.home.as_deref())
@@ -140,17 +137,10 @@ fn cli_home(cli: &Cli) -> Result<PathBuf> {
     host::home_dir(explicit_home(cli))
 }
 
-fn install_telemetry(
-    cli: &Cli,
-    home: &Path,
-) -> Result<Option<nanocode_observability::ObservabilityGuard>> {
-    if matches!(cli.command, Some(Command::Token { .. } | Command::Rpc(_))) {
-        return Ok(None);
-    }
+fn install_telemetry(cli: &Cli, home: &Path) -> Result<nanocode_observability::ObservabilityGuard> {
     install_local(telemetry(cli, home, true), home, || {
         telemetry(cli, home, false)
     })
-    .map(Some)
 }
 
 fn install_local(
@@ -188,7 +178,6 @@ fn telemetry(
                 | Command::Models
                 | Command::Default { .. }
                 | Command::Login(_)
-                | Command::Rpc(_)
                 | Command::Quota(_)
         )
     ) && !is_cua(cli);
@@ -371,12 +360,11 @@ fn start<const EXEC: bool>(clients: ModelClients) -> ExitCode {
         return code;
     }
     let entered = std::time::Instant::now();
-    let mut cli = Cli::parse();
+    let cli = Cli::parse();
     if let Some(token) = runner_token() {
         nanocode_process::register_output_secret(token);
     }
     let extra = match &cli.command {
-        Some(Command::Rpc(args)) => args.pass_env.as_slice(),
         Some(Command::Exec(args)) => args.pass_env.as_slice(),
         _ => &[],
     };
@@ -417,10 +405,8 @@ fn start<const EXEC: bool>(clients: ModelClients) -> ExitCode {
     let auth_mode = session_auth_mode(&cli);
     let requested = gateway.as_ref().is_some_and(|args| args.gateway.is_some());
     let clients = if auth_mode == AuthModeArg::Auto
-        && !matches!(
-            cli.command,
-            Some(Command::Rpc(_) | Command::Hand(_) | Command::Quota(_) | Command::Token { .. })
-        ) {
+        && !matches!(cli.command, Some(Command::Hand(_) | Command::Quota(_)))
+    {
         match custom_endpoint::apply(clients, requested)
             .and_then(opencode_go::apply)
             .and_then(openrouter::apply)
@@ -460,7 +446,7 @@ fn start<const EXEC: bool>(clients: ModelClients) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let clients = if matches!(cli.command, Some(Command::Rpc(_) | Command::Hand(_))) {
+    let clients = if matches!(cli.command, Some(Command::Hand(_))) {
         clients
     } else {
         match mcp_config::apply(clients, &home) {
@@ -472,8 +458,6 @@ fn start<const EXEC: bool>(clients: ModelClients) -> ExitCode {
         }
     };
     let telemetry_started = std::time::Instant::now();
-    let rpc_telemetry =
-        matches!(cli.command, Some(Command::Rpc(_))).then(|| telemetry(&cli, &home, false));
     let telemetry = match install_telemetry(&cli, &home) {
         Ok(telemetry) => telemetry,
         Err(error) => {
@@ -533,18 +517,14 @@ fn start<const EXEC: bool>(clients: ModelClients) -> ExitCode {
         paying => paying,
     };
     let drawn = matches!(cli.command, None | Some(Command::Resume { .. }));
-    let threads = telemetry
-        .as_ref()
-        .map(nanocode_observability::ObservabilityGuard::exporter_threads);
-    if !drawn && let Some(threads) = &threads {
+    let threads = telemetry.exporter_threads();
+    if !drawn {
         threads.start();
     }
-    if warming.is_some() || paying.is_some() || (drawn && threads.is_some()) {
+    if warming.is_some() || paying.is_some() || drawn {
         nanocode_platform::spawn_on(runtime.handle(), async move {
             if drawn {
                 app::FIRST_FRAME.wait().await;
-            }
-            if let Some(threads) = threads {
                 threads.start();
             }
             if let Some(start) = paying {
@@ -567,21 +547,6 @@ fn start<const EXEC: bool>(clients: ModelClients) -> ExitCode {
             #[cfg(unix)]
             Some(Command::Update) => update::update().await,
             Some(Command::Setup(args)) => setup::setup(args).await,
-            Some(Command::Rpc(args)) => {
-                nanocode_home::set_nanocode_home_override(Some(home));
-                let remote = std::mem::take(&mut cli.session.remote);
-                let args = rpc::inherit_root(args, cli.session)?;
-                return on_worker(rpc::rpc(args, remote, clients, rpc_telemetry)).await;
-            }
-            Some(Command::Token { args, min_ttl_secs }) => {
-                token::run(
-                    args.harness,
-                    args.account.as_deref().or(cli.session.account.as_deref()),
-                    &home,
-                    min_ttl_secs,
-                )
-                .await
-            }
             Some(Command::Quota(args)) => {
                 quota::run(
                     args.harness,
@@ -675,15 +640,6 @@ struct Prepared {
     home: PathBuf,
     runner_events: nanocode_sync::mpsc::UnboundedReceiver<nanocode::RunnerEvent>,
     tab_notice: Option<String>,
-}
-
-async fn prepare(
-    args: &SessionArgs,
-    clients: ModelClients,
-    notify: &mut (dyn FnMut(&str) -> Result<()> + Send),
-    headless: bool,
-) -> Result<Prepared> {
-    prepare::prepare(args, clients, notify, headless, None).await
 }
 
 fn working_state_policy(
@@ -1258,8 +1214,6 @@ mod tests {
             "FIXTURE_CLI_TOKEN",
             "--pass-env",
             "CUSTOM_SECRET",
-            "--pre-tool-hook",
-            "/path/to/deny-pretool.py",
             "--auth-mode",
             "api-key",
             "--account",
@@ -1281,10 +1235,6 @@ mod tests {
             Some(Path::new("/tmp/sys.md"))
         );
         assert_eq!(args.pass_env, vec!["FIXTURE_CLI_TOKEN", "CUSTOM_SECRET"]);
-        assert_eq!(
-            args.pre_tool_hook.as_deref(),
-            Some("/path/to/deny-pretool.py")
-        );
         assert_eq!(args.auth_mode, Some(AuthModeArg::ApiKey));
         assert_eq!(args.account.as_deref(), Some("work"));
         assert!(args.gateway.no_tempo_tools);
@@ -1464,28 +1414,7 @@ mod tests {
     }
 
     #[test]
-    fn cli_parses_rpc_quota_cache_ttl_cyber_access_and_antigravity_account() {
-        let rpc = parse(&[
-            "nc",
-            "rpc",
-            "--home",
-            "/tmp/rpc-home",
-            "--no-tempo-tools",
-            "--pre-tool-hook",
-            "/tmp/hook.py",
-            "--pass-env",
-            "SECRET_A",
-            "--pass-env",
-            "SECRET_B",
-        ]);
-        assert_eq!(explicit_home(&rpc), Some(Path::new("/tmp/rpc-home")));
-        let Some(Command::Rpc(rpc_args)) = rpc.command else {
-            panic!("expected rpc command");
-        };
-        assert!(rpc_args.no_tempo_tools);
-        assert_eq!(rpc_args.pre_tool_hook.as_deref(), Some("/tmp/hook.py"));
-        assert_eq!(rpc_args.pass_env, vec!["SECRET_A", "SECRET_B"]);
-
+    fn cli_parses_quota_cache_ttl_cyber_access_and_antigravity_account() {
         let quota = parse(&[
             "nc",
             "quota",

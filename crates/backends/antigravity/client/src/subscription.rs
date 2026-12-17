@@ -2,8 +2,8 @@ pub(crate) mod storage;
 mod wire;
 
 pub use storage::{
-    SubscriptionStorage, SubscriptionStore, SubscriptionToken, antigravity_account_file,
-    antigravity_account_file_in, antigravity_signed_in_accounts, validate_account_name,
+    SubscriptionStorage, SubscriptionStore, antigravity_account_file, antigravity_account_file_in,
+    antigravity_signed_in_accounts, validate_account_name,
 };
 
 use nanocode_digest::Sha256;
@@ -211,12 +211,10 @@ impl SubscriptionLogin {
     }
 }
 
-type Injected = Arc<dyn Fn() -> Result<(String, String), String> + Send + Sync>;
 type Pending = Shared<oneshot::Receiver<Result<(String, u64), String>>>;
 
 #[derive(Clone)]
 enum TokenState {
-    Injected(Injected),
     Ready(SubscriptionCredentials),
     Rejected(SubscriptionCredentials),
     Refreshing(Pending),
@@ -258,29 +256,10 @@ impl fmt::Debug for SubscriptionAuth {
 
 impl SubscriptionAuth {
     pub fn new(credentials: SubscriptionCredentials, sender: Arc<dyn Sender>) -> Self {
-        Self::from_state(
-            credentials.project.clone(),
-            TokenState::Ready(credentials),
-            sender,
-        )
-    }
-
-    pub fn injected(
-        sender: Arc<dyn Sender>,
-        snapshot: impl Fn() -> Result<(String, String), String> + Send + Sync + 'static,
-    ) -> Self {
-        Self::from_state(
-            String::new(),
-            TokenState::Injected(Arc::new(snapshot)),
-            sender,
-        )
-    }
-
-    fn from_state(project: String, state: TokenState, sender: Arc<dyn Sender>) -> Self {
         Self {
             inner: Arc::new(Inner {
-                project,
-                state: Atom::new(state),
+                project: credentials.project.clone(),
+                state: Atom::new(TokenState::Ready(credentials)),
                 sender,
                 flight: SingleFlight::default(),
                 store: Atom::new(None),
@@ -313,16 +292,7 @@ impl SubscriptionAuth {
         wire::available_models(self.inner.sender.as_ref(), &token, &project).await
     }
 
-    pub(crate) fn is_injected(&self) -> bool {
-        self.inner
-            .state
-            .read(|state| matches!(state, TokenState::Injected(_)))
-    }
-
     pub(crate) async fn snapshot(&self) -> Result<(String, String), String> {
-        if let TokenState::Injected(snapshot) = &*self.inner.state.get() {
-            return snapshot();
-        }
         let (token, _) = self.inner.flight.run(|| self.resolve()).await?;
         Ok((token, self.project().to_owned()))
     }
@@ -333,7 +303,6 @@ impl SubscriptionAuth {
 
     async fn resolve(&self) -> Result<(String, u64), String> {
         let credentials = match self.inner.state.read(Clone::clone) {
-            TokenState::Injected(_) => return Err("cannot refresh an injected token".into()),
             TokenState::Ready(credentials) => {
                 credentials.validate()?;
                 if credentials.remaining() > REFRESH_MARGIN_SECONDS {

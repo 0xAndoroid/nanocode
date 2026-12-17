@@ -793,7 +793,6 @@ mod tests {
         use crate::{
             cli::{HarnessArg, SessionArgs},
             host::Host,
-            injected_auth::InjectedAuth,
         };
         let home = temp_home("strict-host");
         write_claude_home(&home, &["claude/work"], "fixture");
@@ -816,25 +815,8 @@ mod tests {
                 crate::prepare(&args, ModelClients::default(), &mut |_| Ok(()), true)
                     .await
                     .unwrap();
-            let injected = InjectedAuth::new(HarnessArg::Claude, serde_json::from_value(
-                serde_json::json!({"access_token":"child-fixture", "expires_at":9_999_999_999u64})
-            ).unwrap()).unwrap();
-            for (mode, auth) in [
-                (AuthModeArg::Plan, None),
-                (AuthModeArg::ApiKey, None),
-                (AuthModeArg::Plan, Some(injected)),
-            ] {
-                if let Some(auth) = auth {
-                    prepared = crate::prepare::prepare(
-                        &args,
-                        ModelClients::default(),
-                        &mut |_| Ok(()),
-                        true,
-                        Some(auth),
-                    )
-                    .await
-                    .unwrap();
-                } else if mode == AuthModeArg::ApiKey {
+            for mode in [AuthModeArg::Plan, AuthModeArg::ApiKey] {
+                if mode == AuthModeArg::ApiKey {
                     let mut config = prepared.host.config.clone();
                     config.auth_mode = mode;
                     (config.clients, config.google_override) = apply(

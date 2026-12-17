@@ -14,7 +14,6 @@ use super::{
 };
 use nanocode_digest::Sha256;
 use nanocode_executor::TcpListener;
-use nanocode_home::claim::RefreshLock;
 use nanocode_io::{AsyncReadExt, AsyncWriteExt};
 use nanocode_platform::{Duration, timeout};
 use nanocode_sync::{SingleFlight, Swap};
@@ -270,18 +269,6 @@ pub fn load_chatgpt_auth(auth_file: impl Into<PathBuf>) -> Result<OpenAiAuth, Ch
         return chatgpt_access_token(access_token);
     }
     let credentials = StoredCredentials::from_document(&document, &auth_file)?;
-    Ok(OpenAiAuth::managed_chatgpt(Arc::new(managed_login(
-        auth_file,
-        credentials,
-        document,
-    )?)))
-}
-
-fn managed_login(
-    auth_file: PathBuf,
-    credentials: StoredCredentials,
-    document: CodexAuthDocument,
-) -> Result<ManagedChatGptAuth, ChatGptAuthError> {
     let manager = ManagedAuthInner {
         auth_file,
         issuer: Arc::from(AUTH_ISSUER),
@@ -289,35 +276,9 @@ fn managed_login(
         state: Swap::from_pointee(ManagedState::new(credentials, document, 0)),
         refreshing: SingleFlight::default(),
     };
-    Ok(ManagedChatGptAuth {
+    Ok(OpenAiAuth::managed_chatgpt(Arc::new(ManagedChatGptAuth {
         inner: Arc::new(manager),
-    })
-}
-
-pub async fn chatgpt_home_token_at(
-    home: &Path,
-    account: &str,
-    min_ttl_secs: u64,
-) -> Result<(OpenAiAuthSnapshot, u64), OpenAiAuthError> {
-    let path = super::chatgpt_account_path(home, account)
-        .map_err(|error| OpenAiAuthError::Unavailable(error.to_string().into()))?;
-    let (credentials, document) = run_blocking(path.clone(), read_stored_auth)
-        .await
-        .map_err(|error| auth_store_error(&error))?;
-    let login =
-        managed_login(path, credentials, document).map_err(|error| auth_store_error(&error))?;
-    let revision = login.inner.state().snapshot.revision();
-    login
-        .refresh_if_current(revision, Some(min_ttl_secs))
-        .await?;
-    let state = login.inner.state();
-    let expiry = state
-        .credentials
-        .expires_at
-        .filter(|expiry| *expiry > unix_now())
-        .and_then(|expiry| u64::try_from(expiry).ok())
-        .ok_or_else(|| OpenAiAuthError::Refresh("no valid access token expiry".into()))?;
-    Ok((state.checked_snapshot()?, expiry))
+    })))
 }
 
 pub fn chatgpt_access_token(
@@ -745,11 +706,7 @@ fn auth_api_base_url() -> String {
 }
 
 impl ManagedChatGptAuth {
-    async fn refresh_if_current(
-        &self,
-        rejected_revision: u64,
-        min_ttl_secs: Option<u64>,
-    ) -> Result<(), OpenAiAuthError> {
+    async fn refresh_if_current(&self, rejected_revision: u64) -> Result<(), OpenAiAuthError> {
         if self.inner.state().snapshot.revision() != rejected_revision {
             return Ok(());
         }
@@ -759,7 +716,7 @@ impl ManagedChatGptAuth {
             .run(|| async move {
                 nanocode_platform::spawn_task(
                     inner
-                        .refresh_if_current(rejected_revision, min_ttl_secs)
+                        .refresh_if_current(rejected_revision)
                         .in_current_span(),
                 )
                 .await
@@ -796,7 +753,6 @@ impl ManagedAuthInner {
     async fn refresh_if_current(
         self: Arc<Self>,
         rejected_revision: u64,
-        min_ttl_secs: Option<u64>,
     ) -> Result<(), OpenAiAuthError> {
         let storage_error = |source| {
             auth_store_error(&ChatGptAuthError::Storage {
@@ -804,33 +760,6 @@ impl ManagedAuthInner {
                 source,
             })
         };
-        if let Some(minimum) = min_ttl_secs {
-            let lock = RefreshLock::acquire(self.auth_file.clone())
-                .await
-                .map_err(storage_error)?;
-            self.reload_if_changed(self.read_stored().await?)?;
-            let attempted = self.state();
-            let now = unix_now();
-            if lock.shared()
-                || attempted
-                    .credentials
-                    .expires_at
-                    .is_some_and(|expiry| expiry > now && expiry.abs_diff(now) >= minimum)
-            {
-                return Ok(());
-            }
-            let result = self.refresh(&attempted).await.and_then(|committed| {
-                if committed {
-                    Ok(())
-                } else {
-                    Err(OpenAiAuthError::Refresh(
-                        "login changed during refresh".into(),
-                    ))
-                }
-            });
-            lock.finish(result.is_ok()).await.map_err(storage_error)?;
-            return result;
-        }
         let _lock = nanocode_home::claim::refresh_lock(self.auth_file.clone())
             .await
             .map_err(storage_error)?;
@@ -995,7 +924,7 @@ impl OpenAiAuthSource for ManagedChatGptAuth {
                 CurrentSnapshot::Fresh(snapshot) => return Ok(snapshot),
                 CurrentSnapshot::Stale(revision) => revision,
             };
-            if let Err(error) = self.refresh_if_current(revision, None).await {
+            if let Err(error) = self.refresh_if_current(revision).await {
                 nanocode_trace::warn!(error = %error, "proactive ChatGPT token refresh failed");
             }
             self.inner.state().checked_snapshot()
@@ -1014,7 +943,7 @@ impl OpenAiAuthSource for ManagedChatGptAuth {
                     "authorization mode changed",
                 )));
             }
-            self.refresh_if_current(revision, None).await
+            self.refresh_if_current(revision).await
         })
     }
 }

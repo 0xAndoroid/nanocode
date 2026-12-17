@@ -31,40 +31,10 @@ pub enum Command {
     Update,
     Setup(SetupArgs),
     Login(LoginArgs),
-    Rpc(RpcArgs),
     Quota(QuotaArgs),
-    Token {
-        args: QuotaArgs,
-        min_ttl_secs: u64,
-    },
     Default {
         words: Vec<String>,
     },
-}
-
-#[derive(Clone, Debug, Default)]
-pub struct RpcArgs {
-    pub no_subagents: bool,
-    pub auth_mode: Option<AuthModeArg>,
-    pub account: Option<String>,
-    pub home: Option<PathBuf>,
-    pub no_tempo_tools: bool,
-    pub pre_tool_hook: Option<String>,
-    pub pass_env: Vec<String>,
-}
-
-impl RpcArgs {
-    fn from_matches(matches: &Matches) -> Self {
-        Self {
-            auth_mode: None,
-            account: None,
-            no_subagents: false,
-            home: matches.path("home"),
-            no_tempo_tools: matches.flag("no_tempo_tools"),
-            pre_tool_hook: matches.text("pre_tool_hook"),
-            pass_env: matches.texts("pass_env"),
-        }
-    }
 }
 
 #[derive(Clone, Debug)]
@@ -652,9 +622,6 @@ const SESSION: Group = Group::new(&[
     Argument::repeated("pass_env", "NAME", Parser::NonEmptyText)
         .long("pass-env")
         .help("Forward the named environment variable from nc's environment to tool subprocesses while keeping its value redacted from tool output (repeatable)"),
-    Argument::value("pre_tool_hook", "COMMAND", Parser::NonEmptyText)
-        .long("pre-tool-hook")
-        .help("Run COMMAND before executing any shell tool command; receives {\"tool_name\":\"Bash\",\"tool_input\":{\"command\":...},\"cwd\":...} on stdin, requires {\"hookSpecificOutput\":{\"permissionDecision\":\"allow\"}} on stdout to allow, and fails closed on non-zero exit, deny, empty, malformed, or any other output"),
     Argument::value("auth_mode", "MODE", Parser::Choice(&AuthModeArg::CHOICES))
         .long("auth-mode")
         .env("NANOCODE_AUTH_MODE")
@@ -1066,28 +1033,6 @@ const LOGIN_GOOGLE: Group = Group::named(
     ],
 );
 
-const RPC: arguments::Command = arguments::Command::new("rpc")
-    .about("Run bidirectional JSONL stdio RPC server for programmatic session and turn control")
-    .groups(&[Group::named(
-        "RpcArgs",
-        &[
-            Argument::value("home", "HOME", Parser::Path)
-                .long("home")
-                .env("NANOCODE_HOME")
-                .help("Directory for saved sessions and credentials (defaults to ~/.nanocode)"),
-            Argument::flag("no_tempo_tools")
-                .long("no-tempo-tools")
-                .env("NANOCODE_NO_TEMPO_TOOLS")
-                .help("Disable Tempo gateway tools, proxy, and catalog fetches"),
-            Argument::value("pre_tool_hook", "COMMAND", Parser::NonEmptyText)
-                .long("pre-tool-hook")
-                .help("Run COMMAND before executing any shell tool command; requires {\"hookSpecificOutput\":{\"permissionDecision\":\"allow\"}} on stdout to allow and fails closed on non-zero exit, deny, empty, malformed, or any other output"),
-            Argument::repeated("pass_env", "NAME", Parser::NonEmptyText)
-                .long("pass-env")
-                .help("Forward the named environment variable to tool subprocesses while redacting its value from output"),
-        ],
-    )]);
-
 const PLAN_ACCOUNT: Group = Group::new(&[
     Argument::value(
         "quota_harness",
@@ -1113,21 +1058,6 @@ const QUOTA: arguments::Command = arguments::Command::new("quota")
         Group::new(&[Argument::flag("json")
             .long("json")
             .help("Print quota buckets as JSON")]),
-    ]);
-
-const TOKEN: arguments::Command = arguments::Command::new("token")
-    .about("Print a short-lived plan access token as JSON, refreshing the local login if needed")
-    .groups(&[
-        PLAN_ACCOUNT,
-        Group::new(&[
-            Argument::value("min_ttl_secs", "SECONDS", Parser::U64)
-                .long("min-ttl-secs")
-                .help("Refresh when the token expires within this many seconds (default: 600)"),
-            Argument::flag("json")
-                .long("json")
-                .required()
-                .help("Write the access token and its Unix expiry to stdout"),
-        ]),
     ]);
 
 const LOGIN: arguments::Command = arguments::Command::new("login")
@@ -1237,9 +1167,7 @@ pub static COMMAND: arguments::Command = arguments::Command::new("nanocode")
             .about("Install the latest nanocode release over this one, if it is newer"),
         SETUP,
         LOGIN,
-        RPC,
         QUOTA,
-        TOKEN,
         DEFAULT,
     ]);
 
@@ -1291,12 +1219,7 @@ impl Command {
             "update" => Self::Update,
             "setup" => Self::Setup(SetupArgs::from_matches(matches)),
             "login" => Self::Login(LoginArgs::from_matches(matches)),
-            "rpc" => Self::Rpc(RpcArgs::from_matches(matches)),
             "quota" => Self::Quota(QuotaArgs::from_matches(matches)),
-            "token" => Self::Token {
-                args: QuotaArgs::from_matches(matches),
-                min_ttl_secs: matches.u64("min_ttl_secs").unwrap_or(600),
-            },
             "default" => Self::Default {
                 words: matches.texts("words"),
             },
@@ -1380,7 +1303,6 @@ pub struct SessionArgs {
     pub system_prompt: Option<String>,
     pub system_prompt_file: Option<PathBuf>,
     pub pass_env: Vec<String>,
-    pub pre_tool_hook: Option<String>,
     pub auth_mode: Option<AuthModeArg>,
     pub account: Option<String>,
     pub gateway: GatewayArgs,
@@ -1569,7 +1491,6 @@ impl SessionArgs {
             system_prompt: matches.text("system_prompt"),
             system_prompt_file: matches.path("system_prompt_file"),
             pass_env: matches.texts("pass_env"),
-            pre_tool_hook: matches.text("pre_tool_hook"),
             auth_mode: matches
                 .choice("auth_mode")
                 .map(|index| AuthModeArg::ALL[index]),
@@ -1639,7 +1560,6 @@ impl SessionArgs {
                 combined.extend(self.pass_env);
                 combined
             },
-            pre_tool_hook: self.pre_tool_hook.or(root.pre_tool_hook),
             auth_mode: self.auth_mode.or(root.auth_mode),
             account: self.account.or(root.account),
             gateway: GatewayArgs {
@@ -1702,7 +1622,6 @@ impl SessionArgs {
                     .or(root.remote.runner_connect_timeout_ms),
                 tab: self.remote.tab || root.remote.tab,
                 runner_mode: self.remote.runner_mode.or(root.remote.runner_mode),
-                ..self.remote
             },
         }
     }
@@ -1765,7 +1684,6 @@ pub struct RemoteArgs {
     pub runner_name: Option<String>,
     pub runner_workspace: Option<PathBuf>,
     pub runner_mode: Option<RunnerModeArg>,
-    pub connect_once: bool,
     pub runner_call_timeout_ms: Option<u64>,
     pub runner_connect_timeout_ms: Option<u64>,
     pub tab: bool,
@@ -1786,7 +1704,6 @@ impl RemoteArgs {
             runner_mode: matches
                 .choice("runner_mode")
                 .map(|index| RunnerModeArg::ALL[index]),
-            connect_once: false,
             runner_call_timeout_ms: matches.u64("runner_call_timeout_ms"),
             runner_connect_timeout_ms: matches.u64("runner_connect_timeout_ms"),
             tab: matches.flag("tab"),

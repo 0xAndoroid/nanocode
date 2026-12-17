@@ -282,10 +282,8 @@ enum Settled {
     Unguarded,
 }
 
-pub(crate) enum TokenResolution {
+enum TokenResolution {
     Client,
-    #[cfg(not(target_family = "wasm"))]
-    Export(u64),
     Refresh,
 }
 
@@ -1032,10 +1030,7 @@ impl ClaudeSubscription {
             .await
     }
 
-    pub(crate) async fn resolve_token(
-        &self,
-        resolution: &mut TokenResolution,
-    ) -> Result<(String, u64)> {
+    async fn resolve_token(&self, resolution: &mut TokenResolution) -> Result<(String, u64)> {
         for _ in 0..RETRIES {
             let (revision, state) = self.load_for_use().await?;
             let abandoned = match state {
@@ -1055,8 +1050,6 @@ impl ClaudeSubscription {
                         TokenResolution::Client => {
                             remaining > self.inner.config.refresh_margin_millis
                         }
-                        #[cfg(not(target_family = "wasm"))]
-                        TokenResolution::Export(minimum) => remaining >= minimum,
                         TokenResolution::Refresh => true,
                     };
                     if remaining > 0 && fresh {
