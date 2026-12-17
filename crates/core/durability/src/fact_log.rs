@@ -74,6 +74,221 @@ pub struct FactHistory {
 
 pub type Append = Box<dyn FnOnce(Replay, &mut dyn FactSink) -> Result<u64, FoldError> + Send>;
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PromptTurn {
+    pub request_id: String,
+    pub finished: bool,
+}
+
+pub type Resolved<'a> = Fact<&'a RawValue, &'a RawValue>;
+
+pub struct Rewinding<'a, F> {
+    pub current: &'a F,
+    pub boundary: &'a F,
+    pub requested: &'a F,
+    pub dropped: &'a [(u64, StoredFact)],
+    pub turn: &'a str,
+}
+
+impl<F> Rewinding<'_, F> {
+    #[must_use]
+    pub fn decides(&self, tags: &[&str]) -> bool {
+        let tagged = |json: &str| {
+            serde_json::from_str::<BTreeMap<String, serde::de::IgnoredAny>>(json)
+                .is_ok_and(|tagged| tags.iter().any(|tag| tagged.contains_key(*tag)))
+        };
+        let mut rewinding: Option<&str> = None;
+        self.dropped.iter().any(|(_, fact)| match fact {
+            Fact::Input(input) if rewound(&input.turn).is_some() => {
+                rewinding = Some(&input.turn);
+                false
+            }
+            Fact::Marker(Marker::Status { turn, .. }) => {
+                if rewinding == Some(turn.as_str()) {
+                    rewinding = None;
+                }
+                false
+            }
+            _ if rewinding.is_some() => false,
+            Fact::Input(input) if input.kind == InputKind::Harness => match &input.value {
+                crate::Value::Inline(json) => tagged(json.get()),
+                crate::Value::Blob(_) => false,
+            },
+            Fact::Decision(crate::Decision::Backend(decision)) => tagged(decision.get()),
+            _ => false,
+        })
+    }
+}
+
+const REWIND: &str = "rewind/";
+
+fn rewind_turn(before: &str) -> String {
+    format!("{REWIND}{}/{before}", nanocode_platform::uuid_v7())
+}
+
+fn rewound(turn: &str) -> Option<&str> {
+    turn.strip_prefix(REWIND)?
+        .split_once('/')
+        .map(|(_, before)| before)
+}
+
+struct Prompted {
+    request_id: String,
+    prompt: usize,
+    finished: Option<usize>,
+}
+
+struct Live {
+    turns: Vec<Prompted>,
+    dead: Vec<std::ops::Range<usize>>,
+}
+
+impl Replay {
+    #[must_use]
+    pub fn prompt_turns(&self) -> Vec<PromptTurn> {
+        self.live()
+            .turns
+            .into_iter()
+            .map(|prompted| PromptTurn {
+                request_id: prompted.request_id,
+                finished: prompted.finished.is_some(),
+            })
+            .collect()
+    }
+
+    fn live(&self) -> Live {
+        let mut live = Live {
+            turns: Vec::new(),
+            dead: Vec::new(),
+        };
+        for (index, (_, fact)) in self.facts.iter().enumerate() {
+            let turn = match fact {
+                Fact::Input(input) => Some(&input.turn),
+                Fact::Marker(Marker::Status { turn, .. }) => Some(turn),
+                _ => None,
+            };
+            if let Some(before) = turn.and_then(|turn| rewound(turn)) {
+                if let Some(at) = live.turns.iter().position(|held| held.request_id == before) {
+                    if !crate::sim::mutated(crate::sim::Mutation::RewindLiveKeepsDead) {
+                        live.dead.push(live.turns[at].prompt..index);
+                    }
+                    live.turns.truncate(at);
+                }
+                continue;
+            }
+            match fact {
+                Fact::Input(input)
+                    if input.kind == InputKind::Prompt
+                        && !live.turns.iter().any(|held| held.request_id == input.turn) =>
+                {
+                    live.turns.push(Prompted {
+                        request_id: input.turn.clone(),
+                        prompt: index,
+                        finished: None,
+                    });
+                }
+                Fact::Marker(Marker::Status {
+                    turn,
+                    status: TurnStatus::Finished { .. },
+                }) => {
+                    if let Some(held) = live.turns.iter_mut().find(|held| held.request_id == *turn)
+                    {
+                        held.finished.get_or_insert(index);
+                    }
+                }
+                _ => {}
+            }
+        }
+        live
+    }
+
+    pub fn visit(&self, mut visit: impl FnMut(u64, Resolved<'_>)) -> Result<(), FoldError> {
+        if self.snapshot.is_some() {
+            return Err(FoldError::Decode {
+                seq: 0,
+                reason: "a visit resolves blobs from a replay's facts, and this replay starts at a snapshot".to_owned(),
+            });
+        }
+        let dead = self.live().dead;
+        let mut values = Values::default();
+        for (index, (seq, fact)) in self.facts.iter().enumerate() {
+            values.observe(*seq, fact)?;
+            if matches!(fact, Fact::Marker(Marker::Blob { .. }))
+                || dead.iter().any(|range| range.contains(&index))
+            {
+                continue;
+            }
+            let resolved = fact.try_map(
+                |value| match value {
+                    crate::Value::Inline(json) => Ok(&**json),
+                    crate::Value::Blob(reference) => {
+                        let digest = values.digest(*reference).ok_or(FoldError::UnknownBlob {
+                            seq: *seq,
+                            blob: *reference,
+                        })?;
+                        self.blobs
+                            .get(digest)
+                            .map(|json| &**json)
+                            .ok_or(FoldError::MissingBlob { digest: *digest })
+                    }
+                },
+                |decision| Ok::<_, FoldError>(&**decision),
+            )?;
+            visit(*seq, resolved);
+        }
+        Ok(())
+    }
+
+    fn before(&self, index: usize) -> Self {
+        Self {
+            snapshot: None,
+            facts: self.facts[..index].to_vec(),
+            blobs: self.blobs.clone(),
+        }
+    }
+}
+
+#[derive(Debug)]
+pub enum RewindError {
+    Store(StoreError),
+    Fold(FoldError),
+    UnknownTurn(String),
+    Unfinished(String),
+    Refused(String),
+}
+
+impl std::fmt::Display for RewindError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Store(error) => error.fmt(formatter),
+            Self::Fold(error) => error.fmt(formatter),
+            Self::UnknownTurn(turn) => write!(
+                formatter,
+                "turn {turn} is not in the session's live context: it never ran, a rewind removed it, or a compaction replaced it"
+            ),
+            Self::Unfinished(turn) => write!(
+                formatter,
+                "turn {turn} had not finished where the rewind would cut, so that point is no turn boundary"
+            ),
+            Self::Refused(reason) => formatter.write_str(reason),
+        }
+    }
+}
+
+impl std::error::Error for RewindError {}
+
+impl From<StoreError> for RewindError {
+    fn from(error: StoreError) -> Self {
+        Self::Store(error)
+    }
+}
+
+impl From<FoldError> for RewindError {
+    fn from(error: FoldError) -> Self {
+        Self::Fold(error)
+    }
+}
+
 pub trait FactLogs: Send + Sync {
     fn scoped(&self, state: &str, turns: bool) -> std::sync::Arc<dyn FactLog>;
 
@@ -424,6 +639,55 @@ where
         };
         replay.facts.truncate(index);
         Ok(Some(folded(replay)?))
+    }
+
+    pub async fn rewind<R>(
+        log: &dyn FactLog,
+        before: &str,
+        rewound: R,
+    ) -> Result<(Self, Vec<String>), RewindError>
+    where
+        R: FnOnce(Rewinding<'_, F>) -> Result<Vec<OwnedFact<F::Decision>>, RewindError>,
+    {
+        let replay = log.replay().await?;
+        if replay.snapshot.is_some() {
+            return Err(RewindError::Store(StoreError::NotCommitted(
+                "a rewind folds the log's facts, and this log replays from a snapshot".to_owned(),
+            )));
+        }
+        let turns = replay.live().turns;
+        let Some(start) = turns.iter().position(|turn| turn.request_id == before) else {
+            return Err(RewindError::UnknownTurn(before.to_owned()));
+        };
+        let cut = turns[start].prompt;
+        if let Some(open) = turns[..start]
+            .iter()
+            .find(|turn| turn.finished.is_none_or(|finished| finished > cut))
+        {
+            return Err(RewindError::Unfinished(open.request_id.clone()));
+        }
+        let dropped = turns[start..]
+            .iter()
+            .map(|turn| turn.request_id.clone())
+            .collect();
+        let boundary = folded::<F>(replay.before(cut))?;
+        let tail = replay.facts[cut..].to_vec();
+        let answered = tail
+            .iter()
+            .position(|(_, fact)| matches!(fact, Fact::ModelOut(_)))
+            .map_or(replay.facts.len(), |at| cut + at);
+        let requested = folded::<F>(replay.before(answered))?;
+        let current = folded::<F>(replay)?;
+        let turn = rewind_turn(before);
+        let facts = rewound(Rewinding {
+            current: current.state(),
+            boundary: boundary.state(),
+            requested: requested.state(),
+            dropped: &tail,
+            turn: &turn,
+        })?;
+        let folded = current.commit_batch(log, facts, Some(turn)).await?;
+        Ok((folded, dropped))
     }
 
     pub async fn commit_batch(

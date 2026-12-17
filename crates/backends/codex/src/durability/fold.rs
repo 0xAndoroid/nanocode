@@ -1072,6 +1072,73 @@ impl CodexFold {
             && matches!(self.phase, Phase::Ready)
     }
 
+    pub fn rewound(
+        rewinding: nanocode_durability_core::Rewinding<'_, Self>,
+    ) -> Result<
+        Vec<nanocode_durability_core::OwnedFact<CodexDecision>>,
+        nanocode_durability_core::RewindError,
+    > {
+        use nanocode_durability_core::RewindError;
+        if rewinding.decides(&["compacting", "compacted"]) {
+            return Err(RewindError::Refused(
+                "a compaction since that turn rewrote the context a rewind would cut".into(),
+            ));
+        }
+        let nanocode_durability_core::Rewinding {
+            current,
+            boundary,
+            turn,
+            ..
+        } = rewinding;
+        if current.open.is_some() || current.compacting.is_some() {
+            return Err(RewindError::Refused(
+                "the Codex session holds an open turn or compaction".into(),
+            ));
+        }
+        let index = |at: usize| {
+            u32::try_from(at)
+                .map_err(|_| RewindError::Refused("a Codex history outgrows u32 items".into()))
+        };
+        let (from, to) = (boundary.history.len(), current.history.len());
+        if from > to {
+            return Err(RewindError::Refused(
+                "the Codex history is shorter than it was before that turn".into(),
+            ));
+        }
+        let encoded = |items: &[ResponseItem]| {
+            from.checked_sub(1)
+                .and_then(|at| items.get(at))
+                .map(serde_json::to_value)
+                .transpose()
+                .map_err(|error| RewindError::Fold(FoldError::Encode(error.to_string())))
+        };
+        if encoded(&current.history)? != encoded(&boundary.history)? {
+            return Err(RewindError::Refused(
+                "the Codex history before that turn changed since, so the cut would not land on its boundary".into(),
+            ));
+        }
+        let mut decisions = vec![CodexDecision::Splice {
+            from: index(from)?,
+            to: index(to)?,
+            items: Vec::new(),
+        }];
+        if current.render.is_some() && current.previous_response_id.is_some() {
+            decisions.push(CodexDecision::Continued(None));
+        }
+        if current.reasoning != boundary.reasoning
+            && let Some(reasoning) = &boundary.reasoning
+        {
+            decisions.push(CodexDecision::Reasoning(reasoning.clone()));
+        }
+        decisions
+            .into_iter()
+            .map(|decision| {
+                crate::model::run::facts::decided_by(true, turn, decision)
+                    .map_err(|error| RewindError::Fold(FoldError::Encode(error.to_string())))
+            })
+            .collect()
+    }
+
     pub(crate) fn continued(&self) -> Option<(&str, usize)> {
         self.previous_response_id
             .as_deref()

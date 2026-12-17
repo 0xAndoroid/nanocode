@@ -73,6 +73,7 @@ mod refusal_fallback;
 mod refusals;
 mod repocache;
 mod requestclose;
+mod rewind;
 mod rng;
 mod scale;
 mod scope;
@@ -164,6 +165,7 @@ use crate::{
     refusal_fallback::{RefusalFallbackMutation, RefusalFallbackStats},
     repocache::{RepoCacheMutation, RepoCacheStats},
     requestclose::{RequestCloseMutation, RequestCloseStats},
+    rewind::{RewindMutation, RewindStats},
     scale::{ScaleConfig, ScaleLoad, ScaleMutation, ScaleStats},
     scope::{ScopeMutation, ScopeStats},
     secrets::{SecretsMutation, SecretsStats},
@@ -256,6 +258,7 @@ enum Scenario {
     PiParity,
     ColdResumeWire,
     RefusalFallback,
+    Rewind,
     PromptCache,
     WireParity,
     HarnessBisect,
@@ -338,6 +341,7 @@ struct Args {
     pi_parity: PiParityMutation,
     cold_resume_wire: ColdResumeWireMutation,
     refusal_fallback: RefusalFallbackMutation,
+    rewind: RewindMutation,
     prompt_cache: PromptCacheMutation,
     wire_parity: WireParityMutation,
     harness_bisect: HarnessBisectMutation,
@@ -564,6 +568,7 @@ fn parse_args(args: &[String]) -> Option<Args> {
     let mut pi_parity = PiParityMutation::None;
     let mut cold_resume_wire = ColdResumeWireMutation::None;
     let mut refusal_fallback = RefusalFallbackMutation::None;
+    let mut rewind = RewindMutation::None;
     let mut prompt_cache = PromptCacheMutation::None;
     let mut wire_parity = WireParityMutation::None;
     let mut harness_bisect = HarnessBisectMutation::None;
@@ -708,6 +713,7 @@ fn parse_args(args: &[String]) -> Option<Args> {
                     "pi_parity" => Scenario::PiParity,
                     "cold_resume_wire" => Scenario::ColdResumeWire,
                     "refusal_fallback" => Scenario::RefusalFallback,
+                    "rewind" => Scenario::Rewind,
                     "prompt_cache" => Scenario::PromptCache,
                     "wire_parity" => Scenario::WireParity,
                     "harness_bisect" => Scenario::HarnessBisect,
@@ -820,6 +826,9 @@ fn parse_args(args: &[String]) -> Option<Args> {
         (Scenario::RefusalFallback, Some(name)) => {
             refusal_fallback = RefusalFallbackMutation::parse(name)?;
         }
+        (Scenario::Rewind, Some(name)) => {
+            rewind = RewindMutation::parse(name)?;
+        }
         (Scenario::PromptCache, Some(name)) => prompt_cache = PromptCacheMutation::parse(name)?,
         (Scenario::WireParity, Some(name)) => wire_parity = WireParityMutation::parse(name)?,
         (Scenario::HarnessBisect, Some(name)) => {
@@ -925,6 +934,7 @@ fn parse_args(args: &[String]) -> Option<Args> {
         pi_parity,
         cold_resume_wire,
         refusal_fallback,
+        rewind,
         prompt_cache,
         wire_parity,
         harness_bisect,
@@ -1099,6 +1109,9 @@ fn scenario_replay(seed: u64, args: &Args) -> String {
     }
     if args.scenario == Scenario::RefusalFallback {
         return refusal_fallback::replay(seed, args.refusal_fallback);
+    }
+    if args.scenario == Scenario::Rewind {
+        return rewind::replay(seed, args.rewind);
     }
     if args.scenario == Scenario::PromptCache {
         return prompt_cache::replay(seed, args.prompt_cache);
@@ -1593,6 +1606,7 @@ struct Totals {
     pi_parity_totals: PiParityStats,
     cold_resume_wire_totals: ColdResumeWireStats,
     refusal_fallback_totals: RefusalFallbackStats,
+    rewind_totals: RewindStats,
     prompt_cache_totals: PromptCacheStats,
     wire_parity_totals: WireParityStats,
     harness_bisect_totals: HarnessBisectStats,
@@ -1675,6 +1689,7 @@ impl Totals {
             .add(&other.cold_resume_wire_totals);
         self.refusal_fallback_totals
             .add(&other.refusal_fallback_totals);
+        self.rewind_totals.add(&other.rewind_totals);
         self.prompt_cache_totals.merge(&other.prompt_cache_totals);
         self.wire_parity_totals.add(&other.wire_parity_totals);
         self.harness_bisect_totals.add(&other.harness_bisect_totals);
@@ -2082,6 +2097,13 @@ fn judge_one(seed: u64, args: &Args, totals: &mut Totals, caught: &mut Caught) -
             args.options.verbose,
             &mut totals.refusal_fallback_totals,
         ),
+        Scenario::Rewind => rewind::judge(
+            seed,
+            args.rewind,
+            args.twice,
+            args.options.verbose,
+            &mut totals.rewind_totals,
+        ),
         Scenario::PromptCache => prompt_cache::judge(
             seed,
             args.prompt_cache,
@@ -2399,6 +2421,7 @@ fn main() -> ExitCode {
             && args.cold_resume_wire != ColdResumeWireMutation::None)
         || (args.scenario == Scenario::RefusalFallback
             && args.refusal_fallback != RefusalFallbackMutation::None)
+        || (args.scenario == Scenario::Rewind && args.rewind != RewindMutation::None)
         || (args.scenario == Scenario::PromptCache
             && args.prompt_cache != PromptCacheMutation::None)
         || (args.scenario == Scenario::WireParity && args.wire_parity != WireParityMutation::None)
@@ -2515,6 +2538,7 @@ fn main() -> ExitCode {
         pi_parity_totals,
         cold_resume_wire_totals,
         refusal_fallback_totals,
+        rewind_totals,
         prompt_cache_totals,
         wire_parity_totals,
         harness_bisect_totals,
@@ -3029,6 +3053,16 @@ fn main() -> ExitCode {
             args.twice,
             args.refusal_fallback,
             &refusal_fallback_totals,
+        );
+    }
+    if args.scenario == Scenario::Rewind {
+        return rewind::report(
+            &args.seeds,
+            passed,
+            failed,
+            args.twice,
+            args.rewind,
+            &rewind_totals,
         );
     }
     if args.scenario == Scenario::PromptCache {

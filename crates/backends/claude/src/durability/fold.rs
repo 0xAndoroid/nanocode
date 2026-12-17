@@ -164,6 +164,14 @@ pub enum ClaudeDecision {
         omitted: u64,
         rounds: Vec<Value>,
     },
+    Rewound {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        answered: Option<Answered>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        continuing: bool,
+        #[serde(default, skip_serializing_if = "is_zero")]
+        rounds: u8,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -2444,8 +2452,8 @@ const fn usage_is_empty(usage: &Usage) -> bool {
         && usage.hedge_input_tokens == 0
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
-struct Answered {
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct Answered {
     at: usize,
     tools: bool,
     tokens: u64,
@@ -2534,7 +2542,7 @@ struct Queued {
     steer: Option<String>,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 struct Template {
     request: MessagesRequest,
     tool_result_tokens: u64,
@@ -3306,6 +3314,61 @@ impl ClaudeFold {
 
     pub(crate) fn idle(&self) -> bool {
         self.open.is_none() && matches!(self.phase, Phase::Ready)
+    }
+
+    pub(crate) fn message_at(&self, index: usize) -> Option<Message> {
+        self.messages
+            .iter()
+            .nth(index)
+            .and_then(|kept| kept.owned())
+    }
+
+    pub(crate) fn template_since(&self, other: &Self) -> Option<ClaudeDecision> {
+        let template = self.template.as_ref()?;
+        if other.template.as_ref() == Some(template) {
+            return None;
+        }
+        let request = template.request.clone();
+        let tool_result_tokens = template.tool_result_tokens;
+        Some(match template.rendering.clone() {
+            Some(Rendering {
+                policy,
+                wire_profile,
+            }) => ClaudeDecision::Rendering {
+                request,
+                tool_result_tokens,
+                policy,
+                wire_profile,
+            },
+            None => ClaudeDecision::Template {
+                request,
+                tool_result_tokens,
+            },
+        })
+    }
+
+    pub(crate) fn rewound_since(&self, other: &Self) -> Option<ClaudeDecision> {
+        if self.answered == other.answered
+            && self.continuing == other.continuing
+            && self.rounds == other.rounds
+        {
+            return None;
+        }
+        Some(ClaudeDecision::Rewound {
+            answered: self.answered.clone(),
+            continuing: self.continuing,
+            rounds: self.rounds,
+        })
+    }
+
+    pub(crate) fn rests_after_cut(&self, from: usize) -> bool {
+        self.open.is_none()
+            && self.inputs.is_empty()
+            && match &self.phase {
+                Phase::Ready => true,
+                Phase::Tools { assistant, .. } => from <= *assistant,
+                Phase::Compacting { .. } | Phase::Replacing { .. } => false,
+            }
     }
 
     pub(crate) fn index(&mut self) {
@@ -5129,6 +5192,28 @@ impl ClaudeFold {
                 },
                 _,
             ) => self.code_calls.extend(seq, *total, *omitted, rounds),
+            (
+                ClaudeDecision::Rewound {
+                    answered,
+                    continuing,
+                    rounds,
+                },
+                _,
+            ) => {
+                if let Some(answered) = answered
+                    && answered.at >= self.messages.len()
+                {
+                    return Err(rejected(
+                        seq,
+                        "a rewound Claude answer falls outside the conversation",
+                    ));
+                }
+                self.answered.clone_from(answered);
+                self.continuing = *continuing;
+                self.rounds = *rounds;
+                self.settled.clear();
+                Ok(())
+            }
         }
     }
 
