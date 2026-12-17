@@ -40,10 +40,11 @@ pub(crate) struct ToolCallOutput {
 
 impl ToolCallOutput {
     fn direct(output: ToolOutput) -> std::result::Result<Self, Self> {
-        let (text, parts) = match output.output {
+        let (mut text, parts) = match output.output {
             ToolOutputBody::Text(text) => (text, Vec::new()),
             body => body_parts(&body),
         };
+        nanocode_tool_host::image::omit_image_data_from_text(&mut text);
         let result = Self {
             text,
             full: output.event_text,
@@ -501,7 +502,7 @@ fn rendered(
 ) -> std::result::Result<ToolCallOutput, ToolCallOutput> {
     let truncated = execution.truncated;
     let (body, parts) = body_parts(&execution.output);
-    let text = std::iter::once(body)
+    let mut text = std::iter::once(body)
         .chain(
             execution
                 .notifications
@@ -510,6 +511,7 @@ fn rendered(
         )
         .collect::<Vec<_>>()
         .join("\n\n");
+    nanocode_tool_host::image::omit_image_data_from_text(&mut text);
     let result = ToolCallOutput {
         text,
         full: None,

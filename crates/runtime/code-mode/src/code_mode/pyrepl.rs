@@ -100,12 +100,14 @@ mod native {
             let started = nanocode_platform::now();
             let cap = nanocode_home::bash_timeout_ms().map(Duration::from_millis);
             let run = self.run(raw_input, tools, context, observer, started, cap);
-            match cap {
+            let mut execution = match cap {
                 Some(limit) => nanocode_platform::timeout_at(started + limit, run)
                     .await
                     .unwrap_or_else(|_| failed("Python execution timed out".into())),
                 None => run.await,
-            }
+            };
+            crate::image::omit_image_data(&mut execution.output);
+            execution
         }
 
         async fn run(

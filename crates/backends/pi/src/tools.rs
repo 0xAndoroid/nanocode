@@ -163,11 +163,25 @@ pub fn tool_output_to_pi_content(output: &ToolOutput) -> (Vec<PiContent>, bool) 
                                 mime_type: mime_part.to_owned(),
                                 data: data.to_owned(),
                             });
+                        } else {
+                            content.push(PiContent::Text {
+                                text: "[image omitted: Pi requires a base64 data URL]".to_owned(),
+                            });
                         }
+                    }
+                    ToolOutputContent::InputImageFile { file_id, .. } => {
+                        content.push(PiContent::Text {
+                            text: format!("[image file {file_id} omitted: unsupported by Pi]"),
+                        });
                     }
                     _ => {}
                 }
             }
+        }
+    }
+    for block in &mut content {
+        if let PiContent::Text { text } = block {
+            nanocode_tool_host::image::omit_image_data_from_text(text);
         }
     }
     if content.is_empty() {

@@ -15,6 +15,7 @@ mod pixels;
 mod pnm;
 mod resample;
 mod thumbnail;
+mod tool_text;
 mod window;
 
 pub use codec::{Builtin, Codec, Encoding, Filter, encode, install};
@@ -25,6 +26,7 @@ pub use decode::{
 pub use pixels::{Image, Pixels, RgbLayout};
 pub use resample::lanczos3;
 pub use thumbnail::thumbnail;
+pub use tool_text::{omit_image_data, omit_image_data_from_text};
 pub use window::ImageWindow;
 
 use nanocode_digest::Sha1;
@@ -247,6 +249,7 @@ impl ImagePreparationError {
     reason = "WASM prepares images inline without a blocking pool"
 )]
 pub async fn prepare_output_images(output: &mut ToolOutputBody) {
+    omit_image_data(output);
     let ToolOutputBody::Content(content) = output else {
         return;
     };
@@ -391,6 +394,7 @@ pub async fn prepare_user_input(input: &PromptInput) -> Vec<ContentItem> {
 }
 
 pub fn prepare_embedded_output_images(output: &mut ToolOutputBody) {
+    omit_image_data(output);
     if let ToolOutputBody::Content(content) = output {
         *content = prepare_content(std::mem::take(content));
     }

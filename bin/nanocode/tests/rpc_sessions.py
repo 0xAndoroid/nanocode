@@ -1,3 +1,4 @@
+import base64
 import contextlib
 import fcntl
 import gzip
@@ -12,12 +13,14 @@ import shlex
 import shutil
 import socket
 import sqlite3
+import struct
 import subprocess
 import sys
 import tempfile
 import time
 import unittest
 import uuid
+import zlib
 
 
 BINARY = Path(sys.argv.pop(1)).resolve()
@@ -874,6 +877,105 @@ class Session(RpcCase):
                     self.assertIn("a" * 120000 + "END", self.tool_result(name, inputs))
                     self.assertEqual(json.dumps(self.event_payload("tool.result", name)).count("a" * 120000), 1)
 
+    def test_python_image_display(self):
+        def chunk(kind, data):
+            return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+
+        rng = random.Random(42)
+        rows = b"".join(b"\0" + rng.randbytes(256 * 3) for _ in range(256))
+        png = (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", 256, 256, 8, 2, 0, 0, 0))
+               + chunk(b"IDAT", zlib.compress(rows)) + chunk(b"IEND", b""))
+        path = self.home / "image.png"
+        path.write_bytes(png)
+        with self.rpc(**self.all_providers()["claude"]):
+            self.open("claude", tool_output_max_chars=200000, python_only=True)
+            self.tool_round("claude", "python", dict(code=f"tools.Read(file_path={str(path)!r})"))
+            blocks = self.body["messages"][-1]["content"][0]["content"]
+            image, = [b["source"] for b in blocks if b["type"] == "image"]
+            self.assertEqual(image["media_type"], "image/png")
+            self.assertEqual(base64.b64decode(image["data"]), png)
+            text = "".join(b["text"] for b in blocks if b["type"] == "text")
+            self.assertLess(len(text), 1000)
+            self.assertIn("image/png", text)
+            self.assertNotIn("base64,", text)
+            self.assertNotIn(image["data"][:16], text)
+            self.assertNotIn("Full output:", text)
+            for code in ("_", "r = _; url = r['content'][0]['image_url']; url",
+                         "print({'nested': [r, url]})"):
+                text = self.tool_round("claude", "python", dict(code=code))
+                self.assertLess(len(text), 1000)
+                self.assertIn("image/png", text)
+                self.assertNotIn("base64,", text)
+                self.assertNotIn("Full output:", text)
+            text = self.tool_round("claude", "python", dict(code="print(url)"))
+            self.assertLess(len(text), 1000)
+            self.assertNotIn(image["data"][:16], text)
+            self.assertEqual(self.spilled(text), "data:image/png;base64," + image["data"] + "\n")
+            code = ("import json, base64, pathlib\n"
+                    "raw = json.loads(json.dumps(r))['content'][0]['image_url']\n"
+                    f"print(base64.b64decode(raw.split(',')[1]) == pathlib.Path({str(path)!r}).read_bytes())\n"
+                    "print(json.dumps({'nested': [r]}))")
+            text = self.tool_round("claude", "python", dict(code=code))
+            self.assertIn("True", text)
+            self.assertIn("nested", text)
+            self.assertLess(len(text), 1000)
+            self.assertNotIn("base64,", text)
+            self.assertNotIn(image["data"][:16], text)
+            self.call("session.close", retire_pyrepl=True)
+
+    def test_python_image_attachments(self):
+        png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNo4poGAAI0ASMIn8PeAAAAAElFTkSuQmCC"
+        path = self.home / "image.png"
+        path.write_bytes(base64.b64decode(png))
+        for harness, tool, arg in [("pi", "read", "path"), ("codex", "view_image", "path"),
+                                   ("antigravity", "read_file", "Path")]:
+            with self.subTest(harness=harness), self.rpc(**self.all_providers()[harness]):
+                self.open(harness)
+                code = f"print({{'read': tools.{tool}({arg}={str(path)!r})}})"
+                self.tool_round(harness, "python", dict(code=code))
+                if harness == "antigravity":
+                    response = self.body["contents"][-1]["parts"][0]["functionResponse"]
+                    self.assertEqual([part["inlineData"]["data"] for part in response["parts"]], [png])
+                    text = response["response"]["output"]
+                else:
+                    blocks = self.body["input"][-1]["output"]
+                    self.assertEqual([b["image_url"] for b in blocks if b["type"] == "input_image"],
+                                     ["data:image/png;base64," + png])
+                    text = "".join(b["text"] for b in blocks if b["type"] == "input_text")
+                self.assertIn("image/png", text)
+                self.assertNotIn(png, text)
+                self.call("session.close", retire_pyrepl=True)
+
+    def test_image_data_in_tool_text(self):
+        png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNo4poGAAI0ASMIn8PeAAAAAElFTkSuQmCC"
+        payload = (f"before data:image/png;base64,{png} mid {png} after data:text/plain;base64,YWJj "
+                   f"{png[:76]}\n{png[76:]} end")
+        command = "printf %s " + shlex.quote(payload)
+        for harness, tool, args in [
+                ("claude", "Bash", dict(command=command)),
+                ("pi", "bash", dict(command=command)),
+                ("codex", "exec_command", dict(cmd=command, login=False, shell="/bin/sh")),
+                ("antigravity", "run_command", dict(CommandLine=command, toolSummary="Print text",
+                                                     WaitMsBeforeAsync=5000))]:
+            for nested in (False, True):
+                with self.subTest(harness=harness, nested=nested), self.rpc(**self.all_providers()[harness]):
+                    self.open(harness, tool_output_max_chars=30000)
+                    if nested:
+                        code = f"print({{'nested': tools.{tool}(**{args!r})}})"
+                        model = self.tool_round(harness, "python", dict(code=code))
+                        self.assertIn("nested", model)
+                    else:
+                        model = self.tool_round(harness, tool, args)
+                    self.assertIn("before", model)
+                    self.assertIn("mid", model)
+                    self.assertIn("after data:text/plain;base64,YWJj", model)
+                    self.assertNotIn(png[:16], model)
+                    self.assertNotIn(png[-12:], model)
+                    self.assertIn("end", model)
+                    self.assertNotIn("image/png;base64,", model)
+                    self.assertNotIn(png, str(self.event_payload("tool.result", tool)["result"]))
+                    self.call("session.close", retire_pyrepl=True)
+
     def test_mcp_event_opaque_blocks(self):
         png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNo4poGAAI0ASMIn8PeAAAAAElFTkSuQmCC"
         server = """
@@ -1048,9 +1150,9 @@ for line in sys.stdin:
             self.assertIn("missing.txt", self.tool_result("read", args, "failed"))
 
     def test_whole_output_spill(self):
-        for harness, tool, cap in (("claude", "Bash", 200000), ("pi", "bash", 1025), ("pi", "python", 1025),
+        for harness, tool, cap in (("claude", "Bash", 30000), ("claude", "Bash", 200000), ("pi", "bash", 1025), ("pi", "python", 1025),
                                    ("codex", "exec_command", 200000), ("antigravity", "run_command", 200000),
-                                   ("codex", "python", 200000), ("claude", "python", 200000),
+                                   ("codex", "python", 200000), ("claude", "python", 30000), ("claude", "python", 200000),
                                    ("antigravity", "python", 200000)):
             with self.subTest(harness=harness, tool=tool), self.rpc(**self.all_providers()[harness]):
                 self.open(harness, tool_output_max_chars=cap, tool_timeout_max_ms=5000)
