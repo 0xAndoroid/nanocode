@@ -1471,11 +1471,14 @@ pub fn deliver_update(
         let name = value["name"]
             .as_str()
             .ok_or_else(|| CodeModeHostError::new("missing update name"))?;
-        observer.update(CodeModeUpdate::NestedCallStarted {
-            call_id,
-            name,
-            input: &value["input"],
-        });
+        observer.update_routed(
+            CodeModeUpdate::NestedCallStarted {
+                call_id,
+                name,
+                input: &value["input"],
+            },
+            crate::embedded::NestedToolRoute::from_update(&value),
+        );
     }
     Ok(())
 }

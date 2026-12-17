@@ -20,6 +20,7 @@ use nanocode_agent_core::{
     input::Prompt,
 };
 use nanocode_sync::{FutureExt as _, StreamExt};
+use nanocode_tool_host::embedded::NestedToolRoute;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 mod assemble;
@@ -541,11 +542,17 @@ impl ClaudeNestedToolUpdate {
     }
 }
 
+type RoutedUpdate = (ClaudeNestedToolUpdate, NestedToolRoute);
+
 #[derive(Clone)]
-pub struct ClaudeToolProgress(nanocode_sync::mpsc::UnboundedSender<ClaudeNestedToolUpdate>);
+pub struct ClaudeToolProgress(nanocode_sync::mpsc::UnboundedSender<RoutedUpdate>);
 impl ClaudeToolProgress {
     pub fn update(&self, update: ClaudeNestedToolUpdate) {
-        let _ = self.0.send(update);
+        self.update_routed(update, NestedToolRoute::Direct);
+    }
+
+    pub(crate) fn update_routed(&self, update: ClaudeNestedToolUpdate, route: NestedToolRoute) {
+        let _ = self.0.send((update, route));
     }
 }
 impl std::fmt::Debug for ClaudeToolProgress {
@@ -4537,7 +4544,7 @@ impl LiveNestedCalls<'_> {
             .map_or(self.fallback_parent, |(parent, _)| parent)
             .to_owned()
     }
-    fn publish(&mut self, update: ClaudeNestedToolUpdate) {
+    fn publish(&mut self, (update, route): RoutedUpdate) {
         match update {
             ClaudeNestedToolUpdate::Started {
                 call_id,
@@ -4562,6 +4569,7 @@ impl LiveNestedCalls<'_> {
                         Some(&input),
                         self.model_call_index,
                         &parent,
+                        route,
                     ),
                 );
                 self.open.push((call_id, name, nanocode_platform::now()));
@@ -6422,7 +6430,14 @@ impl State {
             self.emit(
                 events,
                 AgentEventKind::ToolCall,
-                event::ToolCall::nested(call_id, tool, call.get("input"), model_call_index, parent),
+                event::ToolCall::nested(
+                    call_id,
+                    tool,
+                    call.get("input"),
+                    model_call_index,
+                    parent,
+                    NestedToolRoute::from_metadata(call.get("metadata")),
+                ),
             );
         }
         self.emit(
@@ -7494,7 +7509,7 @@ impl State {
     }
     fn stop_code_cells(
         &self,
-        progress: &nanocode_sync::mpsc::UnboundedSender<ClaudeNestedToolUpdate>,
+        progress: &nanocode_sync::mpsc::UnboundedSender<RoutedUpdate>,
     ) -> BackendFuture<()> {
         let cleanups = self.code_turn_cleanup.clone();
         let progress = progress.clone();

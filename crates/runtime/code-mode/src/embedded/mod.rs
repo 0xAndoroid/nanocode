@@ -11,7 +11,7 @@ pub use input::{prepare_output_images, prepare_user_input};
 pub(crate) use types::shared_history;
 pub use types::{
     CodeModeCell, CodeModeExecution, CodeModeNotification, CodeModeObserver, CodeModeUpdate,
-    JobNotices, NestedToolCall, OwnedToolContext,
+    JobNotices, NestedToolCall, NestedToolRoute, OwnedToolContext,
 };
 
 #[cfg(not(target_family = "wasm"))]
@@ -242,11 +242,14 @@ pub trait CodeModeHost: Send + Sync + 'static {
         Box::pin(async move {
             let execution = self.execute(source, context).await?;
             for call in &execution.nested_calls {
-                observer.update(CodeModeUpdate::NestedCallStarted {
-                    call_id: &call.call_id,
-                    name: &call.name,
-                    input: &call.input,
-                });
+                observer.update_routed(
+                    CodeModeUpdate::NestedCallStarted {
+                        call_id: &call.call_id,
+                        name: &call.name,
+                        input: &call.input,
+                    },
+                    call.route(),
+                );
                 observer.update(CodeModeUpdate::NestedCallCompleted(call));
             }
             Ok(execution)

@@ -230,8 +230,68 @@ pub enum CodeModeUpdate<'a> {
     Notification(&'a CodeModeNotification),
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum NestedToolRoute {
+    Direct,
+    McpDispatch,
+}
+
+impl NestedToolRoute {
+    #[must_use]
+    pub fn mark(self, mut payload: Value) -> Value {
+        if self == Self::McpDispatch {
+            payload["mcp_dispatch"] = Value::Bool(true);
+        }
+        payload
+    }
+
+    const RECEIPT_KEY: &'static str = "_nanocode_mcp_dispatch";
+
+    #[must_use]
+    pub fn from_metadata(metadata: Option<&Value>) -> Self {
+        if metadata.and_then(|value| value.get(Self::RECEIPT_KEY)) == Some(&Value::Bool(true)) {
+            Self::McpDispatch
+        } else {
+            Self::Direct
+        }
+    }
+
+    pub(crate) fn receipt(self, mut metadata: Value) -> Value {
+        if self == Self::McpDispatch {
+            if !metadata.is_object() && !metadata.is_null() {
+                metadata = serde_json::json!({"_nanocode_tool_metadata": metadata});
+            }
+            metadata[Self::RECEIPT_KEY] = Value::Bool(true);
+        } else if let Some(fields) = metadata.as_object_mut() {
+            fields.remove(Self::RECEIPT_KEY);
+        }
+        metadata
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) fn record(self, output: crate::ToolOutput) -> crate::ToolOutput {
+        let metadata = serde_json::json!(output.metadata);
+        if Self::from_metadata(Some(&metadata)) == self {
+            return output;
+        }
+        output.with_metadata(self.receipt(metadata))
+    }
+
+    pub(crate) fn from_update(update: &Value) -> Self {
+        if update.get("mcp_dispatch") == Some(&Value::Bool(true)) {
+            Self::McpDispatch
+        } else {
+            Self::Direct
+        }
+    }
+}
+
 pub trait CodeModeObserver: Send {
     fn update(&mut self, update: CodeModeUpdate<'_>);
+
+    fn update_routed(&mut self, update: CodeModeUpdate<'_>, _route: NestedToolRoute) {
+        self.update(update);
+    }
 
     fn completed(&mut self) {}
 
@@ -264,4 +324,11 @@ pub struct NestedToolCall {
 
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub settled_after_script: bool,
+}
+
+impl NestedToolCall {
+    #[must_use]
+    pub fn route(&self) -> NestedToolRoute {
+        NestedToolRoute::from_metadata(Some(&serde_json::json!(self.metadata)))
+    }
 }

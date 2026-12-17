@@ -25,7 +25,7 @@ use crate::{
     Tool, ToolContext, ToolDefinition, ToolInput, ToolOutput,
     embedded::{
         CodeModeExecution, CodeModeHostError, CodeModeObserver, CodeModeUpdate, HandCalls,
-        HostFuture, JobNotices, OwnedToolContext,
+        HostFuture, JobNotices, NestedToolRoute, OwnedToolContext,
     },
 };
 
@@ -701,7 +701,7 @@ fn unsent_update(update: &CodeModeUpdate<'_>, issue: &CodeModeHostError) -> Valu
             "success":call.success,
             "started_after_ns":call.started_after_ns,
             "duration_ns":call.duration_ns,
-            "metadata":Value::Null,
+            "metadata":call.route().receipt(Value::Null),
         }}),
         CodeModeUpdate::Notification(notification) => {
             json!({"notification":{"call_id":notification.call_id,"text":format!("{issue}; the notification was not sent")}})
@@ -946,17 +946,21 @@ struct Observer {
 
 impl CodeModeObserver for Observer {
     fn update(&mut self, update: CodeModeUpdate<'_>) {
+        self.update_routed(update, NestedToolRoute::Direct);
+    }
+
+    fn update_routed(&mut self, update: CodeModeUpdate<'_>, route: NestedToolRoute) {
         self.catalog.touch(update_call_id(&update));
         self.calls.rebase(self.outgoing.epoch());
         let id = self.id;
         let sent = self.outgoing.send_or(
             &Frame::Update {
                 id,
-                update: self.calls.update(&update),
+                update: route.mark(self.calls.update(&update)),
             },
             |issue| Frame::Update {
                 id,
-                update: unsent_update(&update, issue),
+                update: route.mark(unsent_update(&update, issue)),
             },
         );
         if matches!(sent, Ok(true)) {
@@ -986,6 +990,10 @@ struct DetachedObserver {
 
 impl CodeModeObserver for DetachedObserver {
     fn update(&mut self, update: CodeModeUpdate<'_>) {
+        self.update_routed(update, NestedToolRoute::Direct);
+    }
+
+    fn update_routed(&mut self, update: CodeModeUpdate<'_>, route: NestedToolRoute) {
         self.catalog.touch(&self.origin_call_id);
         self.calls.rebase(self.outgoing.epoch());
         let frame = |update| Frame::DetachedUpdate {
@@ -995,8 +1003,11 @@ impl CodeModeObserver for DetachedObserver {
         };
         let text = self
             .outgoing
-            .encode(&frame(self.calls.update(&update)))
-            .or_else(|issue| self.outgoing.encode(&frame(unsent_update(&update, &issue))));
+            .encode(&frame(route.mark(self.calls.update(&update))))
+            .or_else(|issue| {
+                self.outgoing
+                    .encode(&frame(route.mark(unsent_update(&update, &issue))))
+            });
         if let Ok(text) = text {
             self.outgoing.queue(text);
         }
