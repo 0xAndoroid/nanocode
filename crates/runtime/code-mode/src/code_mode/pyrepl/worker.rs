@@ -14,13 +14,13 @@ impl Deadline {
         let grace = ESCALATION.min(limit / 5);
         let execution = limit - grace;
         Self {
-            interrupt: (Instant::now() + execution).min(end - grace / 3),
+            interrupt: (nanocode_platform::now() + execution).min(end - grace / 3),
             end,
         }
     }
 
     pub(super) fn stopping(limit: Option<Self>) -> Self {
-        let interrupt = Instant::now();
+        let interrupt = nanocode_platform::now();
         Self {
             interrupt,
             end: limit
@@ -35,8 +35,9 @@ impl Deadline {
 #[cfg(unix)]
 mod platform {
     use super::Deadline;
-    use nanocode_executor::{UnixStream, timeout_at};
+    use nanocode_executor::UnixStream;
     use nanocode_io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+    use nanocode_platform::timeout_at;
     use nanocode_sys::{libc, unix::signal};
     use std::{io, path::PathBuf};
 
@@ -59,7 +60,7 @@ mod platform {
 
     impl Worker {
         pub(in crate::code_mode::pyrepl) async fn connect(directory: PathBuf) -> io::Result<Self> {
-            nanocode_executor::spawn_blocking(move || {
+            nanocode_platform::spawn_blocking(move || {
                 let socket = std::os::unix::net::UnixStream::connect(directory.join("sock"))?;
                 let pid = signal::peer_pid(&socket)?;
                 #[cfg(target_os = "linux")]
@@ -272,9 +273,9 @@ fn verify_worker_fingerprint(
 #[cfg(windows)]
 mod platform {
     use super::{Deadline, parse_worker_endpoint, verify_worker_fingerprint};
-    use nanocode_executor::{TcpStream, timeout_at};
+    use nanocode_executor::TcpStream;
     use nanocode_io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
-    use nanocode_platform::windows::ProcessHandle;
+    use nanocode_platform::{timeout_at, windows::ProcessHandle};
     use std::{io, net::SocketAddr, path::PathBuf, time::Instant};
 
     pub(in crate::code_mode::pyrepl) struct Worker {
@@ -294,7 +295,7 @@ mod platform {
 
     impl Worker {
         pub(in crate::code_mode::pyrepl) async fn connect(directory: PathBuf) -> io::Result<Self> {
-            nanocode_executor::spawn_blocking(move || {
+            nanocode_platform::spawn_blocking(move || {
                 let raw_endpoint = std::fs::read_to_string(directory.join("sock"))?;
                 let endpoint = parse_worker_endpoint(&raw_endpoint)?;
                 // Pin the Windows process object before verifying exec-hooks to prevent PID reuse.
@@ -351,8 +352,8 @@ mod platform {
 
         async fn wait_exited(&self, until: Instant) -> io::Result<()> {
             let handle = self.process.try_clone()?;
-            let exited = nanocode_executor::spawn_blocking(move || {
-                handle.wait_timeout(until.saturating_duration_since(Instant::now()))
+            let exited = nanocode_platform::spawn_blocking(move || {
+                handle.wait_timeout(until.saturating_duration_since(nanocode_platform::now()))
             })
             .await
             .map_err(io::Error::other)??;

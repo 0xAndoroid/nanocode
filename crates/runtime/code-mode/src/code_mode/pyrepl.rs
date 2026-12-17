@@ -97,11 +97,11 @@ mod native {
             context: OwnedToolContext,
             observer: &mut dyn CodeModeObserver,
         ) -> CodeModeExecution {
-            let started = Instant::now();
+            let started = nanocode_platform::now();
             let cap = nanocode_home::bash_timeout_ms().map(Duration::from_millis);
             let run = self.run(raw_input, tools, context, observer, started, cap);
             match cap {
-                Some(limit) => nanocode_executor::timeout_at(started + limit, run)
+                Some(limit) => nanocode_platform::timeout_at(started + limit, run)
                     .await
                     .unwrap_or_else(|_| failed("Python execution timed out".into())),
                 None => run.await,
@@ -299,7 +299,7 @@ mod native {
                 Err(error) => return failed(format!("cannot connect to pyrepl worker: {error}")),
             };
             let deadline = cap.map(|limit| Deadline::at_dispatch(started, limit));
-            if deadline.is_some_and(|limit| Instant::now() >= limit.interrupt) {
+            if deadline.is_some_and(|limit| nanocode_platform::now() >= limit.interrupt) {
                 return failed("Python execution timed out during initialization".into());
             }
             let client_deadline = input
@@ -318,7 +318,7 @@ mod native {
 
             worker.active = true;
             let code_bytes = input.code.into_bytes();
-            let write_stdin = nanocode_executor::spawn(async move {
+            let write_stdin = nanocode_platform::spawn_task(async move {
                 if let Some(mut pipe) = stdin.take() {
                     let _ = pipe.write_all(&code_bytes).await;
                     let _ = pipe.shutdown().await;
@@ -330,7 +330,7 @@ mod native {
                     .unwrap_or(16_000),
                 &nanocode_process::output_redactor(&extra_env),
             );
-            let read_output = nanocode_executor::spawn(capture.read(stdout, stderr));
+            let read_output = nanocode_platform::spawn_task(capture.read(stdout, stderr));
 
             let started_at = nanocode_platform::now();
             let context = Arc::new(context);
@@ -359,7 +359,7 @@ mod native {
             let result = nanocode_sync::select! {
                 result = async {
                     match interrupt {
-                        Some(at) => nanocode_executor::timeout_at(at, serve).await,
+                        Some(at) => nanocode_platform::timeout_at(at, serve).await,
                         None => Ok(serve.await),
                     }
                 } => result,
@@ -387,7 +387,7 @@ mod native {
                     };
                     let _ = child.wait().await;
                     return CodeModeExecution::failed(
-                        started.elapsed().as_secs_f64(),
+                        nanocode_platform::elapsed(started).as_secs_f64(),
                         &message,
                         completed_calls,
                     );
@@ -399,7 +399,7 @@ mod native {
                 && let Some(message) = self.stop_worker(&lease_path, &mut worker, deadline).await
             {
                 return CodeModeExecution::failed(
-                    started.elapsed().as_secs_f64(),
+                    nanocode_platform::elapsed(started).as_secs_f64(),
                     &message,
                     completed_calls,
                 );

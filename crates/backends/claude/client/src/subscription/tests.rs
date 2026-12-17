@@ -11,7 +11,7 @@ use crate::{
 };
 use nanocode_executor::Builder;
 use nanocode_http::types::header::AUTHORIZATION;
-use nanocode_sync::{Atom, FutureExt as _, Semaphore, Signal, Slot, oneshot};
+use nanocode_sync::{Atom, FutureExt as _, Signal, Slot, oneshot};
 use std::{path::PathBuf, pin::pin, sync::Arc};
 
 #[derive(Default)]
@@ -21,7 +21,7 @@ struct RenewalHost {
     requested: Signal,
     persisted: Signal,
     response: Slot<oneshot::Receiver<()>>,
-    exchange: Option<Arc<Semaphore>>,
+    exchange_home: Option<PathBuf>,
     expires_in: Option<u64>,
 }
 
@@ -95,18 +95,21 @@ impl ClaudeSubscriptionHost for RenewalHost {
 
     fn exchange_lock<'a>(
         &'a self,
-        _: &'a str,
+        key: &'a str,
     ) -> ClaudeAuthFuture<'a, Result<Option<ClaudeSubscriptionLock>, ClaudeSubscriptionHostError>>
     {
-        Box::pin(async {
-            let Some(exchange) = &self.exchange else {
-                return Ok(None);
-            };
-            let held = Arc::clone(exchange)
-                .acquire_owned_within(std::future::pending())
-                .await
-                .unwrap();
-            Ok(Some(ClaudeSubscriptionLock::new(held)))
+        let Some(home) = &self.exchange_home else {
+            return Box::pin(async { Ok(None) });
+        };
+        let path = home.join(key);
+        Box::pin(async move {
+            nanocode_platform::spawn_blocking(move || {
+                nanocode_home::claim::lock_file(&path, ".exchange.lock")
+            })
+            .await
+            .map_err(|_| ClaudeSubscriptionHostError)?
+            .map(|held| Some(ClaudeSubscriptionLock::new(held)))
+            .map_err(|_| ClaudeSubscriptionHostError)
         })
     }
 }
@@ -137,12 +140,12 @@ fn scratch_home() -> PathBuf {
 }
 
 async fn expired_subscription(
-    exchange: Option<Arc<Semaphore>>,
+    exchange_home: Option<PathBuf>,
 ) -> (ClaudeSubscription, Arc<RenewalHost>, oneshot::Sender<()>) {
     let (reply, response) = oneshot::channel();
     let host = Arc::new(RenewalHost {
         response: Slot::new(Some(response)),
-        exchange,
+        exchange_home,
         ..RenewalHost::default()
     });
     let subscription =
@@ -220,8 +223,8 @@ fn a_second_subscription_waits_for_another_holders_renewal() {
         .build()
         .unwrap()
         .block_on(async {
-            let exchange = Some(Arc::new(Semaphore::new(1)));
-            let (refresher, host, reply) = expired_subscription(exchange).await;
+            let home = scratch_home();
+            let (refresher, host, reply) = expired_subscription(Some(home.clone())).await;
             let other =
                 ClaudeSubscription::new(host.clone(), "test", ClaudeSubscriptionConfig::default())
                     .unwrap();
@@ -236,6 +239,7 @@ fn a_second_subscription_waits_for_another_holders_renewal() {
             let renewed = renewing.await.unwrap();
             assert_eq!(renewed[AUTHORIZATION], "Bearer renewed");
             assert_eq!(waiting.await.unwrap(), renewed);
+            std::fs::remove_dir_all(&home).unwrap();
         });
 }
 
@@ -318,10 +322,11 @@ fn a_refresh_token_the_provider_answered_is_never_sent_again() {
         .build()
         .unwrap()
         .block_on(async {
+            let home = scratch_home();
             let (reply, response) = oneshot::channel();
             let host = Arc::new(RenewalHost {
                 response: Slot::new(Some(response)),
-                exchange: Some(Arc::new(Semaphore::new(1))),
+                exchange_home: Some(home.clone()),
                 expires_in: Some(60),
                 ..RenewalHost::default()
             });
@@ -344,6 +349,7 @@ fn a_refresh_token_the_provider_answered_is_never_sent_again() {
                 error.reason(),
                 ClaudeSubscriptionError::ExchangeUncertain.to_string()
             );
+            std::fs::remove_dir_all(&home).unwrap();
         });
 }
 

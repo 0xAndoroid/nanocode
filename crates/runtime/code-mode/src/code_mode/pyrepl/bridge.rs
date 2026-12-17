@@ -7,7 +7,7 @@ use crate::{
 use nanocode_io::{
     AsyncBufReadExt as _, AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, BufReader,
 };
-use nanocode_sync::{StreamExt as _, stream::FuturesUnordered};
+use nanocode_sync::{InOrder, StreamExt as _};
 use serde_json::{Value, json};
 use std::{collections::HashMap, ffi::OsString, io, sync::Arc, time::Duration};
 
@@ -418,10 +418,9 @@ where
 {
     let token: Option<Arc<str>> = call_ctx.token.map(Arc::from);
     let mut exit = std::pin::pin!(exit);
-    let mut requests = FuturesUnordered::new();
-    let mut in_flight: FuturesUnordered<
-        nanocode_sync::future::BoxFuture<'static, InFlightOutcome<S>>,
-    > = FuturesUnordered::new();
+    let mut requests = InOrder::new();
+    let mut in_flight: InOrder<nanocode_sync::future::BoxFuture<'static, InFlightOutcome<S>>> =
+        InOrder::new();
     loop {
         let remaining = policy.remaining();
         if remaining == Some(Duration::ZERO) {
