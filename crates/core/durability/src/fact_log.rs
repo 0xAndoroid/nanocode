@@ -628,7 +628,10 @@ impl ForkPolicy {
                 self == Self::Ordinary
                     && !crate::sim::mutated(crate::sim::Mutation::CancelledTurnUnforkable)
             }
-            Outcome::Failed => false,
+            Outcome::Failed => {
+                self == Self::Ordinary
+                    && crate::sim::mutated(crate::sim::Mutation::FailedTurnForkable)
+            }
         }
     }
 }

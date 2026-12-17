@@ -24,7 +24,7 @@ use crate::{
     executor::{Clock, Ended},
     rng::{FNV_OFFSET, fnv},
     sqlstore::SimSql,
-    steercarry::{epoch, event_stream},
+    steercarry::{epoch, event_stream, json_headers},
 };
 
 const SESSION: &str = "0190f5a2-7c1e-7000-8000-0000f0b0da78";
@@ -42,6 +42,8 @@ const CANCEL: &str = "CANCELMARK probe the ledger";
 const CANCEL_MARK: &str = "CANCELMARK";
 const END: &str = "ENDMARK probe the ledger";
 const END_MARK: &str = "ENDMARK";
+const FAIL: &str = "FAILMARK probe the ledger";
+const FAIL_MARK: &str = "FAILMARK";
 const RESULT: &str = "TOOLMARK probed";
 const RESULT_MARK: &str = "TOOLMARK";
 const FORK: &str = "FORKMARK keep the cache warm";
@@ -62,6 +64,8 @@ pub enum ForkBoundaryMutation {
     PiCancelledTurnUnforkable,
     CompactableForkOrdinary,
     PiToolOnlyEndUnrecorded,
+    FactsFailedTurnForkable,
+    ClaudeCompactableSeedLive,
 }
 
 impl ForkBoundaryMutation {
@@ -70,6 +74,8 @@ impl ForkBoundaryMutation {
         Self::PiCancelledTurnUnforkable,
         Self::CompactableForkOrdinary,
         Self::PiToolOnlyEndUnrecorded,
+        Self::FactsFailedTurnForkable,
+        Self::ClaudeCompactableSeedLive,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -79,6 +85,8 @@ impl ForkBoundaryMutation {
             Self::PiCancelledTurnUnforkable => "pi_cancelled_turn_unforkable",
             Self::CompactableForkOrdinary => "compactable_fork_ordinary",
             Self::PiToolOnlyEndUnrecorded => "pi_tool_only_end_unrecorded",
+            Self::FactsFailedTurnForkable => "facts_failed_turn_forkable",
+            Self::ClaudeCompactableSeedLive => "claude_compactable_seed_live",
         }
     }
 
@@ -102,6 +110,9 @@ impl ForkBoundaryMutation {
             Self::CompactableForkOrdinary => {
                 nanocode_durability_core::sim::Mutation::CompactableForkOrdinary
             }
+            Self::FactsFailedTurnForkable => {
+                nanocode_durability_core::sim::Mutation::FailedTurnForkable
+            }
             _ => nanocode_durability_core::sim::Mutation::None,
         });
         nanocode_backend_pi::sim::mutate(match self {
@@ -112,6 +123,10 @@ impl ForkBoundaryMutation {
                 nanocode_backend_pi::sim::Mutation::ToolOnlyEndUnrecorded
             }
             _ => nanocode_backend_pi::sim::Mutation::None,
+        });
+        nanocode::claude::sim::mutate(match self {
+            Self::ClaudeCompactableSeedLive => nanocode::claude::sim::Mutation::CompactableSeedLive,
+            _ => nanocode::claude::sim::Mutation::None,
         });
     }
 }
@@ -148,7 +163,17 @@ enum Backend {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Store {
     Gates,
+    Snapshotless,
     Sql,
+}
+
+impl Store {
+    const fn of(backend: Backend) -> &'static [Self] {
+        match backend {
+            Backend::Claude => &[Self::Gates, Self::Snapshotless, Self::Sql],
+            _ => &[Self::Gates, Self::Sql],
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -158,6 +183,7 @@ enum Shape {
     CancelledInTool,
     CancelledThenCompacted,
     EndedAfterTools,
+    FailedLast,
 }
 
 impl Shape {
@@ -168,6 +194,7 @@ impl Shape {
             Self::CancelledInTool => &[KEEP_MARK, ANSWER_MARK, CANCEL_MARK],
             Self::CancelledThenCompacted => &[SUMMARY_MARK, ANSWER_MARK, CANCEL_MARK, RESULT_MARK],
             Self::EndedAfterTools => &[END_MARK, RESULT_MARK],
+            Self::FailedLast => &[KEEP_MARK, ANSWER_MARK, FAIL_MARK, RESULT_MARK],
         }
     }
 
@@ -176,7 +203,10 @@ impl Shape {
     }
 
     const fn provable(self) -> bool {
-        matches!(self, Self::AnsweredThenCancelled | Self::EndedAfterTools)
+        matches!(
+            self,
+            Self::AnsweredThenCancelled | Self::EndedAfterTools | Self::FailedLast
+        )
     }
 
     const fn holds_tool(self) -> bool {
@@ -191,12 +221,14 @@ impl Shape {
                 Self::CancelledInTool,
                 Self::CancelledThenCompacted,
                 Self::EndedAfterTools,
+                Self::FailedLast,
             ],
             _ => &[
                 Self::Cancelled,
                 Self::AnsweredThenCancelled,
                 Self::CancelledInTool,
                 Self::EndedAfterTools,
+                Self::FailedLast,
             ],
         }
     }
@@ -216,6 +248,7 @@ enum Medium {
 enum Reply {
     Tool,
     Text(&'static str),
+    Rejected,
 }
 
 #[derive(Default)]
@@ -231,11 +264,18 @@ struct Wire {
 }
 
 fn last_prompt(body: &str) -> Option<&'static str> {
-    [KEEP_MARK, CANCEL_MARK, END_MARK, FORK_MARK, NEXT_MARK]
-        .into_iter()
-        .filter_map(|mark| body.rfind(mark).map(|at| (at, mark)))
-        .max()
-        .map(|(_, mark)| mark)
+    [
+        KEEP_MARK,
+        CANCEL_MARK,
+        END_MARK,
+        FAIL_MARK,
+        FORK_MARK,
+        NEXT_MARK,
+    ]
+    .into_iter()
+    .filter_map(|mark| body.rfind(mark).map(|at| (at, mark)))
+    .max()
+    .map(|(_, mark)| mark)
 }
 
 impl Wire {
@@ -251,7 +291,8 @@ impl Wire {
         }
         match prompt {
             Some(KEEP_MARK) => Reply::Text(ANSWER),
-            Some(CANCEL_MARK | END_MARK) if !probed => Reply::Tool,
+            Some(CANCEL_MARK | END_MARK | FAIL_MARK) if !probed => Reply::Tool,
+            Some(FAIL_MARK) => Reply::Rejected,
             Some(CANCEL_MARK) => {
                 self.held.store(true, Ordering::Release);
                 while !self.released.load(Ordering::Acquire) {
@@ -295,8 +336,23 @@ impl nanocode::FunctionHandler for Probe {
     }
 }
 
-fn anthropic_events(reply: &Reply) -> String {
-    match reply {
+fn rejected(error: Value) -> nanocode::http::Response {
+    nanocode::http::Response::new(
+        nanocode_http::types::StatusCode::BAD_REQUEST,
+        json_headers(),
+        Box::pin(nanocode_sync::stream::once(async move {
+            Ok(error.to_string().into_bytes())
+        })),
+    )
+}
+
+fn anthropic_rejection() -> Value {
+    json!({"type": "error", "error": {"type": "invalid_request_error", "message": "simulated rejection"}})
+}
+
+fn anthropic_events(reply: &Reply) -> Option<String> {
+    Some(match reply {
+        Reply::Rejected => return None,
         Reply::Tool => crate::server::events(
             PI_MODEL,
             "fork-tool",
@@ -311,7 +367,7 @@ fn anthropic_events(reply: &Reply) -> String {
             Some(json!({"type": "text_delta", "text": text})),
             "end_turn",
         ),
-    }
+    })
 }
 
 fn streamed(sse: String) -> nanocode::http::Response {
@@ -331,12 +387,19 @@ impl HttpTransport for ClaudeWire {
         Box::pin(async move {
             let reply = self.0.reply(request.body.as_bytes()).await;
             drop(request);
-            let sse = anthropic_events(&reply);
+            let (status, headers, body) = match anthropic_events(&reply) {
+                Some(sse) => (nanocode_http::types::StatusCode::OK, event_stream(), sse),
+                None => (
+                    nanocode_http::types::StatusCode::BAD_REQUEST,
+                    json_headers(),
+                    anthropic_rejection().to_string(),
+                ),
+            };
             Ok(HttpResponse::new(
-                nanocode_http::types::StatusCode::OK,
-                event_stream(),
+                status,
+                headers,
                 Box::pin(nanocode_sync::stream::once(
-                    async move { Ok(sse.into_bytes()) },
+                    async move { Ok(body.into_bytes()) },
                 )),
             ))
         })
@@ -354,7 +417,7 @@ impl nanocode::http::Sender for PiWire {
         Box::pin(async move {
             let body = request.body.collect().await?;
             let reply = self.0.reply(&body).await;
-            Ok(streamed(anthropic_events(&reply)))
+            Ok(anthropic_events(&reply).map_or_else(|| rejected(anthropic_rejection()), streamed))
         })
     }
 }
@@ -372,6 +435,11 @@ impl nanocode::http::Sender for GeminiWire {
             let part = match self.0.reply(&body).await {
                 Reply::Tool => json!({"functionCall": {"name": TOOL, "args": {}}}),
                 Reply::Text(text) => json!({"text": text}),
+                Reply::Rejected => {
+                    return Ok(rejected(
+                        json!({"error": {"code": 400, "status": "INVALID_ARGUMENT", "message": "simulated rejection"}}),
+                    ));
+                }
             };
             let chunk = json!({
                 "candidates": [{"content": {"role": "model", "parts": [part]}, "finishReason": "STOP"}],
@@ -412,6 +480,11 @@ impl nanocode::http::Layer for CodexWire {
                     "role": "assistant",
                     "content": [{"type": "output_text", "text": text}],
                 }),
+                Reply::Rejected => {
+                    return Ok(rejected(
+                        json!({"error": {"type": "invalid_request_error", "message": "simulated rejection"}}),
+                    ));
+                }
             };
             let sse: String = [
                 json!({"type": "response.created", "response": {"id": id}}),
@@ -648,13 +721,19 @@ async fn hold(flag: &AtomicBool) {
     }
 }
 
+enum Sessioned {
+    Ran(Vec<String>, bool, Option<bool>),
+    Known,
+}
+
 async fn session(
     backend: Backend,
     shape: Shape,
     reopen: Reopen,
     medium: &Medium,
     wire: &Arc<Wire>,
-) -> Result<(Vec<String>, bool, Option<bool>), String> {
+    known: Option<KnownDefect>,
+) -> Result<Sessioned, String> {
     let mut wrong = Vec::new();
     wire.stage.set("open");
     let first = open(backend, medium, wire, false).await?;
@@ -672,6 +751,45 @@ async fn session(
             wrong.push(format!("the answered turn ended with {answer:?}"));
         }
     }
+    if shape == Shape::FailedLast {
+        wire.stage.set("fork-fail");
+        let failed = first
+            .agent
+            .prompt(PromptRequest::new(FAIL).request_id("fork-fail"))
+            .await
+            .map_err(|error| format!("fork-fail: {error}"))?
+            .result()
+            .await;
+        if matches!(failed, Ok(_) | Err(NanocodeError::TurnCancelled)) {
+            wrong.push(format!(
+                "the rejected turn ended {:?}, not failed",
+                failed
+                    .map(|result| result.final_message().to_owned())
+                    .map_err(|error| error.to_string())
+            ));
+        }
+    } else if held_turn(shape, &first, wire, known, &mut wrong).await? {
+        return Ok(Sessioned::Known);
+    }
+    let source = match reopen {
+        Reopen::Closed => {
+            wire.stage.set("close");
+            close(first).await?;
+            wire.stage.set("reopen");
+            open(backend, medium, wire, true).await?
+        }
+        Reopen::Live => first,
+    };
+    source_checks(backend, shape, medium, wire, source, wrong).await
+}
+
+async fn held_turn(
+    shape: Shape,
+    first: &Opened,
+    wire: &Wire,
+    known: Option<KnownDefect>,
+    wrong: &mut Vec<String>,
+) -> Result<bool, String> {
     let ending = shape == Shape::EndedAfterTools;
     let (prompt, request) = if ending {
         (END, "fork-end")
@@ -729,6 +847,12 @@ async fn session(
         wire.stage.set("cancelled result");
         let ended = result.await;
         wire.released.store(true, Ordering::Release);
+        if let (Some(defect), Err(error)) = (known, &ended)
+            && wrong.is_empty()
+            && error.to_string().contains(defect.symptom)
+        {
+            return Ok(true);
+        }
         if !matches!(ended, Err(NanocodeError::TurnCancelled)) {
             wrong.push(format!(
                 "the cancelled turn ended {:?}",
@@ -738,15 +862,17 @@ async fn session(
             ));
         }
     }
-    let source = match reopen {
-        Reopen::Closed => {
-            wire.stage.set("close");
-            close(first).await?;
-            wire.stage.set("reopen");
-            open(backend, medium, wire, true).await?
-        }
-        Reopen::Live => first,
-    };
+    Ok(false)
+}
+
+async fn source_checks(
+    backend: Backend,
+    shape: Shape,
+    medium: &Medium,
+    wire: &Wire,
+    source: Opened,
+    mut wrong: Vec<String>,
+) -> Result<Sessioned, String> {
     if shape == Shape::CancelledThenCompacted {
         wire.stage.set("compact");
         source
@@ -808,7 +934,7 @@ async fn session(
     if effects != 1 {
         wrong.push(format!("the probe ran {effects} times, not once"));
     }
-    Ok((wrong, forked, cut))
+    Ok(Sessioned::Ran(wrong, forked, cut))
 }
 
 async fn proof(
@@ -923,6 +1049,7 @@ fn marks(body: &str, end: &str) -> Vec<&'static str> {
         SUMMARY_MARK,
         CANCEL_MARK,
         END_MARK,
+        FAIL_MARK,
         RESULT_MARK,
     ]
     .into_iter()
@@ -940,13 +1067,34 @@ fn paired(backend: Backend, body: &str) -> bool {
     }
 }
 
-fn judged(wire: &Wire, backend: Backend, shape: Shape, forked: bool, wrong: &mut Vec<String>) {
-    let expected = shape.expected();
+const fn cuts_at_turns(backend: Backend, store: Store) -> bool {
+    matches!(
+        (backend, store),
+        (
+            Backend::Claude | Backend::Codex,
+            Store::Gates | Store::Snapshotless
+        ) | (Backend::Pi, _)
+    )
+}
+
+fn judged(
+    wire: &Wire,
+    backend: Backend,
+    store: Store,
+    shape: Shape,
+    forked: bool,
+    wrong: &mut Vec<String>,
+) {
+    let failed_outside = shape == Shape::FailedLast && cuts_at_turns(backend, store);
     let mut prefixes = Vec::new();
     for (who, mark, present) in [("fork", FORK_MARK, forked), ("parent", NEXT_MARK, true)] {
         if !present {
             continue;
         }
+        let expected = match who {
+            "fork" if failed_outside => &[KEEP_MARK, ANSWER_MARK][..],
+            _ => shape.expected(),
+        };
         let Some(body) = wire.body(mark) else {
             wrong.push(format!("the {who} sent no model request with its prompt"));
             continue;
@@ -965,6 +1113,7 @@ fn judged(wire: &Wire, backend: Backend, shape: Shape, forked: bool, wrong: &mut
         prefixes.push(seen);
     }
     if let [fork, parent] = prefixes.as_slice()
+        && !failed_outside
         && fork != parent
     {
         wrong.push(format!(
@@ -980,6 +1129,7 @@ struct Ran {
     known: bool,
 }
 
+#[derive(Clone, Copy)]
 struct KnownDefect {
     bug: &'static str,
     symptom: &'static str,
@@ -992,9 +1142,11 @@ const CANCEL_EXECUTING_REPLIED: KnownDefect = KnownDefect {
 
 const fn known_defect(backend: Backend, store: Store, shape: Shape) -> Option<KnownDefect> {
     match (backend, store, shape) {
-        (Backend::Claude | Backend::Codex, Store::Gates, Shape::CancelledInTool) => {
-            Some(CANCEL_EXECUTING_REPLIED)
-        }
+        (
+            Backend::Claude | Backend::Codex,
+            Store::Gates | Store::Snapshotless,
+            Shape::CancelledInTool,
+        ) => Some(CANCEL_EXECUTING_REPLIED),
         _ => None,
     }
 }
@@ -1006,21 +1158,12 @@ fn excluded(
     reopen: Reopen,
     ran: Result<Ran, String>,
 ) -> Result<Ran, String> {
-    let Some(defect) = known_defect(backend, store, shape) else {
-        return ran;
-    };
-    match ran {
-        Err(error) if error.contains(defect.symptom) => Ok(Ran {
-            calls: 0,
-            forked: false,
-            cut: None,
-            known: true,
-        }),
-        Err(error) => Err(error),
-        Ok(_) => Err(format!(
+    match (known_defect(backend, store, shape), ran) {
+        (Some(defect), Ok(ran)) if !ran.known => Err(format!(
             "fork_boundary {backend:?} {store:?} {shape:?} {reopen:?}: the known defect {} no longer reproduces; remove its exclusion",
             defect.bug
         )),
+        (_, ran) => ran,
     }
 }
 
@@ -1035,16 +1178,26 @@ fn case(
     let wire = Arc::new(Wire::default());
     let medium = match store {
         Store::Gates => Medium::Gates(Arc::new(MemoryGates::new())),
+        Store::Snapshotless => Medium::Gates(Arc::new(MemoryGates::without_snapshots())),
         Store::Sql => Medium::Sql(SimSql::open(seed, clock)),
     };
     let label = format!("fork_boundary {backend:?} {store:?} {shape:?} {reopen:?}");
+    let known = known_defect(backend, store, shape);
     let (mut wrong, forked, cut) = match epoch(
         seed,
         clock,
         &label,
-        session(backend, shape, reopen, &medium, &wire),
+        session(backend, shape, reopen, &medium, &wire, known),
     ) {
-        (Ended::Finished, Some(Ok(ran))) => ran,
+        (Ended::Finished, Some(Ok(Sessioned::Ran(wrong, forked, cut)))) => (wrong, forked, cut),
+        (Ended::Finished, Some(Ok(Sessioned::Known))) => {
+            return Ok(Ran {
+                calls: 0,
+                forked: false,
+                cut: None,
+                known: true,
+            });
+        }
         (Ended::Finished, Some(Err(error))) => return Err(format!("{label}: {error}")),
         (ended, _) => {
             return Err(format!(
@@ -1054,7 +1207,7 @@ fn case(
             ));
         }
     };
-    judged(&wire, backend, shape, forked, &mut wrong);
+    judged(&wire, backend, store, shape, forked, &mut wrong);
     if wrong.is_empty() {
         Ok(Ran {
             calls: wire.calls.load(Ordering::Acquire),
@@ -1083,7 +1236,7 @@ fn run_checks(
         Backend::Gemini,
         Backend::Pi,
     ] {
-        for store in [Store::Gates, Store::Sql] {
+        for &store in Store::of(backend) {
             for &shape in Shape::of(backend) {
                 for reopen in [Reopen::Closed, Reopen::Live] {
                     stats.cases += 1;
