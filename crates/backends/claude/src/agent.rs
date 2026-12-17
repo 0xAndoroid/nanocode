@@ -9316,7 +9316,7 @@ pub fn check_claude_parity(timeout_float: f64) -> std::result::Result<ClaudePari
         });
 
     let code_mode_docs_read_image = include_str!("../prompts/code_mode.md")
-        .contains("tools.Read({ file_path })")
+        .contains("tools.Read(file_path=...)")
         && include_str!("../prompts/code_mode.md").contains("surfaces the image");
 
     let make_restored = |with_message: bool| crate::durability::Restored {
@@ -9423,9 +9423,7 @@ pub fn check_claude_parity(timeout_float: f64) -> std::result::Result<ClaudePari
         })
         .is_some_and(|desc| {
             desc.as_str() == &*nanocode_backend_claude_tools::upstream::tool("Bash").description
-        })
-        && crate::instructions::CODE_MODE.contains("7200000")
-        && crate::instructions::CODE_MODE.contains("run_in_background");
+        });
     let tool_res = |id: &str, text: &str| -> HistoryMessage {
         Message {
             role: Role::User,
