@@ -606,9 +606,9 @@ impl ModelServer {
         if self.world.epoch() > 0 && text == nanocode_gates::UNKNOWN_OUTCOME {
             return true;
         }
-        if matches!(action, Some(Action::Spawn(_))) && crate::sqlstore::journal_losses() > 0
-            && (text.ends_with("sim: commit_many landed a journal head and reported it lost")
-                || text.ends_with("state update failed after acquiring its owner: durability state owner was fenced"))
+        if matches!(action, Some(Action::Spawn(_)))
+            && crate::sqlstore::journal_losses() > 0
+            && text.ends_with(crate::sqlstore::LOST_BATCH)
         {
             return true;
         }
