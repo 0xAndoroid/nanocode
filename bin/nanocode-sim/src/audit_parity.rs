@@ -63,6 +63,8 @@ pub enum AuditParityMutation {
     CodeModeWaitNulls,
     ArcQuietAndImageDetail,
     AgyReadMediaAsText,
+    RawCommandOutput,
+    UncappedRead,
     AgyGemini2ThinkingBudget,
     AgyPlanMultimodalAndSchema,
     AgyPlanDocumentAsImage,
@@ -90,6 +92,8 @@ impl AuditParityMutation {
         Self::CodeModeWaitNulls,
         Self::ArcQuietAndImageDetail,
         Self::AgyReadMediaAsText,
+        Self::RawCommandOutput,
+        Self::UncappedRead,
         Self::AgyGemini2ThinkingBudget,
         Self::AgyPlanMultimodalAndSchema,
         Self::AgyPlanDocumentAsImage,
@@ -118,6 +122,8 @@ impl AuditParityMutation {
             "code_mode_wait_nulls" => Some(Self::CodeModeWaitNulls),
             "arc_quiet_and_image_detail" => Some(Self::ArcQuietAndImageDetail),
             "agy_read_media_as_text" => Some(Self::AgyReadMediaAsText),
+            "raw_command_output" => Some(Self::RawCommandOutput),
+            "uncapped_read" => Some(Self::UncappedRead),
             "agy_gemini2_thinking_budget" => Some(Self::AgyGemini2ThinkingBudget),
             "agy_plan_document_as_image" => Some(Self::AgyPlanDocumentAsImage),
             "agy_plan_multimodal_and_schema" => Some(Self::AgyPlanMultimodalAndSchema),
@@ -150,6 +156,8 @@ impl AuditParityMutation {
             Self::CodeModeWaitNulls => "code_mode_wait_nulls",
             Self::ArcQuietAndImageDetail => "arc_quiet_and_image_detail",
             Self::AgyReadMediaAsText => "agy_read_media_as_text",
+            Self::RawCommandOutput => "raw_command_output",
+            Self::UncappedRead => "uncapped_read",
             Self::AgyGemini2ThinkingBudget => "agy_gemini2_thinking_budget",
             Self::AgyPlanDocumentAsImage => "agy_plan_document_as_image",
             Self::AgyPlanMultimodalAndSchema => "agy_plan_multimodal_and_schema",
@@ -301,6 +309,12 @@ impl FileHost for ReadOnlyFiles {
         path: &'a Path,
     ) -> ProcessFuture<'a, Result<Option<Vec<u8>>, String>> {
         Box::pin(async move {
+            match path.to_str() {
+                Some("/wide") => return Ok(Some("é".repeat(30_000).into_bytes())),
+                Some("/tall") => return Ok(Some("x\n".repeat(2001).into_bytes())),
+                Some("/literal") => return Ok(Some(b"a\rb\x1b[0m".to_vec())),
+                _ => {}
+            }
             let (_, _, encoded) = MEDIA
                 .iter()
                 .find(|(name, _, _)| path == Path::new(name))
@@ -354,6 +368,127 @@ impl ShellExecutor for BigOutputShell {
     fn terminate_all(&self) -> ProcessFuture<'_, ()> {
         Box::pin(async {})
     }
+}
+
+async fn check_output_limits(mutation: AuditParityMutation) -> Result<(), String> {
+    use nanocode_backend_antigravity_tools::{Engine, Outcome};
+    use nanocode_backend_pi_tools::{ReadOutput, read};
+
+    let scope = Arc::new(nanocode_home::SessionScope {
+        settings: Arc::new(nanocode_home::SessionSettings {
+            tool_output_max_chars: Some(200_000),
+            ..Default::default()
+        }),
+        nanocode_home: "/app".into(),
+        environment: Vec::new(),
+        pass_env: Vec::new(),
+        pyrepl_bin: None,
+        pre_tool_hook: None,
+    });
+    let engine = Engine::new(
+        Arc::new(BigOutputShell),
+        Arc::new(ReadOnlyFiles),
+        "/workspace".into(),
+        "/app".into(),
+        None,
+    );
+    let page = async |args: Value| {
+        let Outcome::Output(text) = scope.run(engine.call("sim", "read_file", &args)).await else {
+            return Err("read_file failed".to_owned());
+        };
+        Ok(text)
+    };
+    let mut wide = page(json!({"Path":"/wide"})).await?;
+    if mutation == AuditParityMutation::UncappedRead {
+        wide = "é".repeat(30_000);
+    }
+    let rest = page(json!({"Path":"/wide", "ByteOffset":46079})).await?;
+    let tall = page(json!({"Path":"/tall"})).await?;
+    let literal = page(json!({"Path":"/literal"})).await?;
+    let pi = scope
+        .run(read::run(
+            &ReadOnlyFiles,
+            Path::new("/"),
+            &json!({"path":"/tall"}),
+        ))
+        .await?;
+    let claude = scope.enter(|| {
+        nanocode::claude_tools::text_files::read_view(
+            "/large",
+            120_000,
+            &json!({}),
+            usize::MAX,
+            || Ok((0..1200).map(|_| Ok("x".repeat(99)))),
+        )
+    })?;
+    let mut failures = Vec::new();
+    if wide.matches('é').count() != 23_038 {
+        failures.push("read_file byte cap");
+    }
+    if !wide.contains("ByteOffset=46079") || rest.matches('é').count() != 6962 {
+        failures.push("read_file UTF-8 continuation notice");
+    }
+    if !tall.contains("800: x") || tall.contains("801: x") || !tall.contains("StartLine=801") {
+        failures.push("read_file line cap and continuation");
+    }
+    if !literal.contains("a\rb\x1b[0m") {
+        failures.push("literal file controls");
+    }
+    if !matches!(pi, ReadOutput::Text(text) if text.contains("offset=2001")) {
+        failures.push("Pi read page");
+    }
+    if claude.1 || !claude.0.contains("[Truncated:") || !claude.0.contains("offset=") {
+        failures.push("Claude Read token cap and partial flag");
+    }
+    check_command_output(mutation, &mut failures).await?;
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(failures.join(", "))
+    }
+}
+
+async fn check_command_output(
+    mutation: AuditParityMutation,
+    failures: &mut Vec<&'static str>,
+) -> Result<(), String> {
+    struct Chunks(std::vec::IntoIter<&'static str>);
+
+    impl nanocode_io::AsyncRead for Chunks {
+        fn poll_read(
+            mut self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+            buf: &mut nanocode_io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            if let Some(chunk) = self.0.next() {
+                buf.put_slice(chunk.as_bytes());
+            }
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    let input = vec![
+        "progress\x1b[",
+        "2K\r\x1b[32mdone\x1b[0m\r",
+        "\n\x1b]0;title\x07old\r",
+        "final\r",
+    ];
+    let expected = "done\nfinal";
+    let output = if mutation == AuditParityMutation::RawCommandOutput {
+        input.concat()
+    } else {
+        nanocode_process::SpillOutput::new(
+            expected.len(),
+            &nanocode_process_contracts::Redactor::raw(1),
+        )
+        .read(Chunks(input.into_iter()), nanocode_io::empty())
+        .await
+        .map_err(|error| error.to_string())?
+    };
+    if output != expected {
+        failures.push("ANSI/CR redraws counted before cleanup");
+    }
+    Ok(())
 }
 
 async fn check_read_media() -> Result<(), String> {
@@ -1416,6 +1551,7 @@ fn run_checks_inner(
 
 
             check_read_media().await?;
+            check_output_limits(mutation).await?;
             let g2_profile = AgyProfile::for_model("gemini-2.5-pro");
             let g2_debug = if mutation == AuditParityMutation::AgyGemini2ThinkingBudget {
                 "Level(\"HIGH\")".to_owned()
