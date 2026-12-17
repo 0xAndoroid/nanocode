@@ -41,7 +41,7 @@ pub use project::{InstructionFile, ProjectHome, ProjectInstructions};
 pub use scoped::{PROJECT_INSTRUCTION_FILES, instruction_candidates, instruction_scopes};
 pub use session_environment::SessionEnvironment;
 #[cfg(not(target_family = "wasm"))]
-pub use session_scope::{CommandPolicy, SessionScope};
+pub use session_scope::{CommandPolicy, PythonLease, PythonWorker, SessionScope};
 pub use skills::{SkillEntry, SkillRoot, SkillSet, resolve_skills};
 
 pub const NANOCODE_HOME_ENV: &str = "NANOCODE_HOME";
@@ -57,7 +57,6 @@ pub struct SessionSettings {
     pub no_subagents: Option<bool>,
     pub tool_timeout_max_ms: Option<u64>,
     pub tool_output_max_chars: Option<usize>,
-    pub python_lease: Option<String>,
     pub disable_todo_tool: Option<bool>,
     pub disable_background_tasks_tool: Option<bool>,
     pub web_fetch_command: Option<Vec<String>>,

@@ -439,7 +439,10 @@ mod python_tool_tests {
             nanocode_home: std::env::temp_dir(),
             environment,
             pass_env: Vec::new(),
-            pyrepl_bin: Some(pyrepl_bin),
+            pyrepl_bin: Some(nanocode_home::PythonWorker {
+                executable: pyrepl_bin,
+                lease: nanocode_home::PythonLease::Session,
+            }),
             pre_tool_hook: Some(Arc::new(|_, _| Ok(()))),
         });
         let context = ToolContext::new("model", &session, "call", &[], CODE_MODE_OUTPUT_TOKENS);

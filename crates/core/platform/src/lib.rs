@@ -19,8 +19,7 @@ pub mod unix {
 #[cfg(windows)]
 pub mod windows {
     pub use nanocode_sys::windows::{
-        FileIdentity, ProcessHandle, file_identity, probe_process, restrict_private_dir,
-        restrict_private_file,
+        ProcessHandle, probe_process, restrict_private_dir, restrict_private_file,
     };
 }
 

@@ -212,7 +212,7 @@ pub(super) fn configure_hand(args: &HandArgs, session: &SessionArgs) -> Result<(
         if !value.is_object() {
             return Err("expected a session settings object".into());
         }
-        prepare::session_settings(serde_json::from_value(value)?)?;
+        nanocode_home::set_session_settings(serde_json::from_value(value)?);
     }
     prepare::tool_environment(session)?;
     if args.session_settings_stdin {

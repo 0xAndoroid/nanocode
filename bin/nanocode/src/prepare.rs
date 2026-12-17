@@ -365,13 +365,3 @@ pub(super) fn tool_environment(args: &SessionArgs) -> Result<Vec<(String, String
     }
     Ok(passed)
 }
-
-pub(super) fn session_settings(settings: nanocode_home::SessionSettings) -> Result<()> {
-    if let Some(lease) = &settings.python_lease
-        && !Path::new(lease).is_absolute()
-    {
-        return Err("python_lease must be an absolute path".into());
-    }
-    nanocode_home::set_session_settings(settings);
-    Ok(())
-}

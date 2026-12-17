@@ -2,7 +2,7 @@ use crate::windows_sys::Win32::{
     Foundation::{
         DUPLICATE_SAME_ACCESS, DuplicateHandle, ERROR_ACCESS_DENIED, ERROR_INSUFFICIENT_BUFFER,
         ERROR_INVALID_PARAMETER, ERROR_SUCCESS, FALSE, FILETIME, GetLastError, HANDLE, HLOCAL,
-        INVALID_HANDLE_VALUE, LocalFree, STILL_ACTIVE, WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT,
+        LocalFree, STILL_ACTIVE, WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT,
     },
     Security::{
         ACL,
@@ -14,14 +14,7 @@ use crate::windows_sys::Win32::{
         PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, TOKEN_QUERY, TOKEN_USER,
         TokenUser,
     },
-    Storage::FileSystem::{
-        BY_HANDLE_FILE_INFORMATION, CreateFileW, FILE_ATTRIBUTE_DIRECTORY,
-        FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_TAG_INFO, FILE_BASIC_INFO,
-        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_INFO,
-        FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-        FileAttributeTagInfo, FileBasicInfo, FileIdInfo, GetFileInformationByHandle,
-        GetFileInformationByHandleEx, OPEN_EXISTING, SYNCHRONIZE,
-    },
+    Storage::FileSystem::SYNCHRONIZE,
     System::Threading::{
         GetCurrentProcess, GetExitCodeProcess, GetProcessTimes, INFINITE, OpenProcess,
         OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE, TerminateProcess,
@@ -39,16 +32,6 @@ use std::{
     ptr,
     time::Duration,
 };
-
-const WINDOWS_TO_UNIX_EPOCH_100NS: i128 = 116_444_736_000_000_000;
-const REPARSE_TAG_NAME_SURROGATE_BIT: u32 = 0x2000_0000;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct FileIdentity {
-    pub volume_serial: u64,
-    pub file_id: u128,
-    pub creation_time_ns: i128,
-}
 
 struct LocalAlloc<T>(*mut T);
 
@@ -225,109 +208,6 @@ pub fn restrict_private_dir(path: &Path) -> io::Result<()> {
 
 const fn filetime_to_u64(ft: FILETIME) -> u64 {
     ((ft.dwHighDateTime as u64) << 32) | (ft.dwLowDateTime as u64)
-}
-
-// For a regular file, the only kind pyrepl keys a lease on, this matches CPython 3.13
-// `os.lstat(path)` on Windows (`st_dev`, `st_ino`, `st_ctime_ns`). Directories and
-// name-surrogate reparse points return `Ok(None)`.
-pub fn file_identity(path: &Path) -> io::Result<Option<FileIdentity>> {
-    let wide = encode_wide_null(path)?;
-    // SAFETY: `wide` is NUL-terminated UTF-16; `OPEN_EXISTING` opens without modifying the file.
-    let raw = unsafe {
-        CreateFileW(
-            wide.as_ptr(),
-            FILE_READ_ATTRIBUTES,
-            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-            ptr::null(),
-            OPEN_EXISTING,
-            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
-            ptr::null_mut(),
-        )
-    };
-    if raw == INVALID_HANDLE_VALUE {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: `CreateFileW` returned a valid owned handle.
-    let handle = unsafe { OwnedHandle::from_raw_handle(raw) };
-
-    let mut info = BY_HANDLE_FILE_INFORMATION::default();
-    // SAFETY: `handle` is open and `info` is a valid writable `BY_HANDLE_FILE_INFORMATION`.
-    if unsafe { GetFileInformationByHandle(handle.as_raw_handle(), &raw mut info) } == FALSE {
-        return Err(io::Error::last_os_error());
-    }
-    if info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0 {
-        return Ok(None);
-    }
-    if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-        let mut tag = FILE_ATTRIBUTE_TAG_INFO::default();
-        let tag_size = u32::try_from(mem::size_of::<FILE_ATTRIBUTE_TAG_INFO>())
-            .expect("FILE_ATTRIBUTE_TAG_INFO fits u32");
-        // SAFETY: `handle` is open and `tag` has exact size `tag_size`.
-        if unsafe {
-            GetFileInformationByHandleEx(
-                handle.as_raw_handle(),
-                FileAttributeTagInfo,
-                (&raw mut tag).cast::<c_void>(),
-                tag_size,
-            )
-        } != FALSE
-            && tag.ReparseTag & REPARSE_TAG_NAME_SURROGATE_BIT != 0
-        {
-            return Ok(None);
-        }
-    }
-
-    let mut basic = FILE_BASIC_INFO::default();
-    let basic_size =
-        u32::try_from(mem::size_of::<FILE_BASIC_INFO>()).expect("FILE_BASIC_INFO fits u32");
-    // SAFETY: `handle` is open and `basic` has exact size `basic_size`.
-    let creation_100ns = if unsafe {
-        GetFileInformationByHandleEx(
-            handle.as_raw_handle(),
-            FileBasicInfo,
-            (&raw mut basic).cast::<c_void>(),
-            basic_size,
-        )
-    } != FALSE
-    {
-        i128::from(basic.CreationTime)
-    } else {
-        i128::from(filetime_to_u64(info.ftCreationTime))
-    };
-    let creation_time_ns = (creation_100ns - WINDOWS_TO_UNIX_EPOCH_100NS) * 100;
-
-    let mut id_info = FILE_ID_INFO::default();
-    let id_size = u32::try_from(mem::size_of::<FILE_ID_INFO>()).expect("FILE_ID_INFO fits u32");
-    // SAFETY: `handle` is open and `id_info` has exact size `id_size`.
-    let has_id_info = unsafe {
-        GetFileInformationByHandleEx(
-            handle.as_raw_handle(),
-            FileIdInfo,
-            (&raw mut id_info).cast::<c_void>(),
-            id_size,
-        )
-    } != FALSE;
-
-    let volume_serial = if has_id_info {
-        id_info.VolumeSerialNumber
-    } else {
-        u64::from(info.dwVolumeSerialNumber)
-    };
-    let mut file_id = if has_id_info {
-        u128::from_le_bytes(id_info.FileId.Identifier)
-    } else {
-        0
-    };
-    if file_id == 0 {
-        file_id =
-            u128::from((u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow));
-    }
-
-    Ok(Some(FileIdentity {
-        volume_serial,
-        file_id,
-        creation_time_ns,
-    }))
 }
 
 pub struct ProcessHandle(OwnedHandle);

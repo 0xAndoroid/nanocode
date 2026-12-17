@@ -24,7 +24,7 @@ mod native {
     };
 
     use nanocode_executor::process::{Child, Command};
-    use nanocode_io::AsyncWriteExt as _;
+    use nanocode_io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
     use nanocode_process::ProcessGroupGuard;
     use nanocode_sync::{Atom, watch};
 
@@ -201,7 +201,9 @@ mod native {
                     ));
                 }
             };
-            cmd.arg("--max-output").arg(usize::MAX.to_string());
+            cmd.arg("--report-directory")
+                .arg("--max-output")
+                .arg(usize::MAX.to_string());
             if let Some(gate) = &context.cell_gate
                 && let Err(error) = gate.gate().await
             {
@@ -228,7 +230,29 @@ mod native {
 
             let mut client = child.id().map(ProcessGroupGuard::new);
 
-            let needs_bootstrap = input.restart || !self.is_bootstrapped(&lease_path);
+            let mut stdout = BufReader::new(child.stdout.take().expect("piped pyrepl stdout"));
+            let mut header = String::new();
+            match stdout.read_line(&mut header).await {
+                Ok(0) => {
+                    let output = match child.wait_with_output().await {
+                        Ok(output) => output,
+                        Err(error) => return failed(format!("pyrepl startup: {error}")),
+                    };
+                    let redactor = nanocode_process::output_redactor(&extra_env);
+                    if let Some(guard) = &mut client {
+                        guard.disarm();
+                    }
+                    let error = format_output(&[], &output.stderr, &redactor);
+                    return failed(format!("pyrepl did not report its directory: {error}"));
+                }
+                Err(error) => return failed(format!("pyrepl startup: {error}")),
+                Ok(_) => {}
+            }
+            let directory = match serde_json::from_str::<PathBuf>(&header) {
+                Ok(path) if path.is_absolute() => path,
+                _ => return failed("pyrepl reported an invalid directory".into()),
+            };
+            let needs_bootstrap = input.restart || !self.is_bootstrapped(&directory);
             if needs_bootstrap {
                 let bootstrap = bootstrap_pyrepl(
                     &pyrepl_bin,
@@ -240,9 +264,9 @@ mod native {
                 );
                 match bootstrap.await {
                     Ok(output) if output.exit_code == 0 => {
-                        if let Some(fp) = daemon_fingerprint(&lease_path) {
+                        if let Some(fp) = daemon_fingerprint(&directory) {
                             self.bootstrapped.update(|map| {
-                                map.insert(lease_path.clone(), fp.clone());
+                                map.insert(directory.clone(), fp.clone());
                             });
                         }
                     }
@@ -291,10 +315,7 @@ mod native {
                 }
             }
 
-            let Some(directory) = daemon_directory(&lease_path) else {
-                return failed("cannot locate pyrepl worker".into());
-            };
-            let mut worker = match Worker::connect(directory).await {
+            let mut worker = match Worker::connect(directory.clone()).await {
                 Ok(worker) => worker,
                 Err(error) => return failed(format!("cannot connect to pyrepl worker: {error}")),
             };
@@ -313,7 +334,6 @@ mod native {
                 .chain(client_deadline)
                 .min();
             let mut stdin = child.stdin.take();
-            let stdout = child.stdout.take().expect("piped pyrepl stdout");
             let stderr = child.stderr.take().expect("piped pyrepl stderr");
 
             worker.active = true;
@@ -374,7 +394,7 @@ mod native {
                 }
                 Ok(None) | Err(_) => {
                     drop(client);
-                    let reset = self.stop_worker(&lease_path, &mut worker, deadline).await;
+                    let reset = self.stop_worker(&directory, &mut worker, deadline).await;
                     let message = if result.is_err() {
                         reset.unwrap_or_else(|| {
                             "Python execution timed out; the session keeps its state".into()
@@ -396,7 +416,7 @@ mod native {
             if exit_status
                 .as_ref()
                 .is_ok_and(|status| status.code() == Some(124))
-                && let Some(message) = self.stop_worker(&lease_path, &mut worker, deadline).await
+                && let Some(message) = self.stop_worker(&directory, &mut worker, deadline).await
             {
                 return CodeModeExecution::failed(
                     nanocode_platform::elapsed(started).as_secs_f64(),
@@ -412,9 +432,9 @@ mod native {
                 Err(error) => return failed(format!("pyrepl output task: {error}")),
             };
 
-            if let Some(fp) = daemon_fingerprint(&lease_path) {
+            if let Some(fp) = daemon_fingerprint(&directory) {
                 self.bootstrapped.update(|map| {
-                    map.insert(lease_path.clone(), fp.clone());
+                    map.insert(directory.clone(), fp.clone());
                 });
             }
 
@@ -468,7 +488,7 @@ mod native {
 
         async fn stop_worker(
             &self,
-            lease: &Path,
+            directory: &Path,
             worker: &mut Worker,
             deadline: Option<Deadline>,
         ) -> Option<String> {
@@ -478,7 +498,7 @@ mod native {
                 return None;
             }
             self.bootstrapped.update(|map| {
-                map.remove(lease);
+                map.remove(directory);
             });
             Some(match worker.terminate(deadline).await {
                 Ok(()) => {
@@ -491,12 +511,12 @@ mod native {
             })
         }
 
-        fn is_bootstrapped(&self, lease_path: &Path) -> bool {
-            let Some(current) = daemon_fingerprint(lease_path) else {
+        fn is_bootstrapped(&self, directory: &Path) -> bool {
+            let Some(current) = daemon_fingerprint(directory) else {
                 return false;
             };
             self.bootstrapped
-                .read(|map| map.get(lease_path).is_some_and(|known| known == &current))
+                .read(|map| map.get(directory).is_some_and(|known| known == &current))
         }
     }
 
@@ -874,7 +894,8 @@ mod native {
         if let Some(scope) = nanocode_process::SessionScope::current() {
             return scope
                 .pyrepl_bin
-                .clone()
+                .as_ref()
+                .map(|worker| worker.executable.clone())
                 .filter(|path| path.is_absolute() && path.is_file())
                 .ok_or_else(|| "session requires an absolute pyrepl executable path".to_owned());
         }
@@ -911,58 +932,34 @@ mod native {
                 }
             }
         }
-        #[cfg(unix)]
-        let home = std::env::var_os("HOME").map(PathBuf::from);
-        #[cfg(windows)]
-        let home = windows_home_from_vars(|name| std::env::var_os(name));
-        if let Some(home) = home {
-            for dir in [".local/bin", ".dotfiles/bin"] {
-                for name in candidates {
-                    let candidate = home.join(dir).join(name);
-                    if candidate.is_file() {
-                        return Ok(candidate);
-                    }
-                }
-            }
-        }
-        Err(
-            "pyrepl executable not found on PATH, ~/.local/bin/pyrepl, or ~/.dotfiles/bin/pyrepl"
-                .to_owned(),
-        )
+        Err("pyrepl executable not found on PATH".to_owned())
     }
 
     fn inherited_lease() -> Option<PathBuf> {
-        if let Some(path) = &nanocode_home::session_settings().python_lease {
-            return Some(PathBuf::from(path));
+        let scope = nanocode_process::SessionScope::current()?;
+        match &scope.pyrepl_bin.as_ref()?.lease {
+            nanocode_home::PythonLease::Session => None,
+            nanocode_home::PythonLease::Inherited(path) => Some(path.clone()),
         }
-        if nanocode_process::SessionScope::current().is_some() {
-            return None;
-        }
-        let lease = std::env::var("NANOCODE_PYTHON_LEASE").ok()?;
-        let lease = lease.trim();
-        (!lease.is_empty()).then(|| PathBuf::from(lease))
     }
 
     pub fn resolve_lease_path(session_id: &str) -> Result<PathBuf, String> {
-        let path = match inherited_lease() {
-            Some(path) if !path.is_absolute() => {
-                return Err("NANOCODE_PYTHON_LEASE must be an absolute path".to_owned());
+        if let Some(path) = inherited_lease() {
+            if !path.is_absolute() || !path.symlink_metadata().is_ok_and(|meta| meta.is_file()) {
+                return Err("inherited Python lease must be an existing absolute file".into());
             }
-            Some(path) => path,
-            None => session_lease(session_id)?,
-        };
+            return Ok(path);
+        }
+        let path = session_lease(session_id)?;
         ensure_lease_file(&path)?;
         Ok(path)
     }
 
     pub fn retire_lease(session_id: &str) -> Result<(), String> {
-        let path = match nanocode_process::SessionScope::current()
-            .and_then(|scope| scope.settings.python_lease.clone())
-        {
-            Some(path) if Path::new(&path).is_absolute() => PathBuf::from(path),
-            Some(_) => return Err("python_lease must be absolute".to_owned()),
-            None => session_lease(session_id)?,
-        };
+        if inherited_lease().is_some() {
+            return Ok(());
+        }
+        let path = session_lease(session_id)?;
         match fs::remove_file(&path) {
             Ok(()) => Ok(()),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
@@ -1183,73 +1180,13 @@ print(json.dumps({{"hookSpecificOutput": {{"permissionDecision":"deny", "permiss
         Ok(canonical_path(&wrapper))
     }
 
-    fn lease_key(dev: u64, ino: u128, ctime_ns: i128, lease_path: &Path) -> String {
-        let token = format!("{dev}:{ino}:{ctime_ns}:{}", lease_path.display());
-        let digest = nanocode_digest::Sha256::digest(token.as_bytes());
-        digest.iter().take(12).map(|b| format!("{b:02x}")).collect()
-    }
-
-    #[cfg(any(windows, test))]
-    fn windows_home_from_vars(var: impl Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
-        // pyrepl's `Path.home()` is CPython 3.13 `ntpath.expanduser("~")`: `USERPROFILE` whenever
-        // it is set, even empty, else `HOMEDRIVE` + `HOMEPATH`. It ignores `HOME`.
-        if let Some(profile) = var("USERPROFILE") {
-            return Some(PathBuf::from(profile));
-        }
-        let homepath = var("HOMEPATH")?;
-        let mut combined = var("HOMEDRIVE").unwrap_or_default();
-        combined.push(homepath);
-        Some(PathBuf::from(combined))
-    }
-
-    #[cfg(unix)]
-    fn daemon_directory(lease_path: &Path) -> Option<PathBuf> {
-        use std::os::unix::fs::MetadataExt as _;
-        let home = nanocode_home::var_os("HOME").map(PathBuf::from)?;
-        let meta = fs::symlink_metadata(lease_path).ok()?;
-        if !meta.is_file() {
-            return None;
-        }
-        let ctime_ns = i128::from(meta.ctime()) * 1_000_000_000 + i128::from(meta.ctime_nsec());
-        let key = lease_key(meta.dev(), u128::from(meta.ino()), ctime_ns, lease_path);
-        Some(home.join(".cache").join("pyrepl").join(format!("p-{key}")))
-    }
-
-    #[cfg(windows)]
-    fn daemon_directory(lease_path: &Path) -> Option<PathBuf> {
-        let home = windows_home_from_vars(nanocode_home::var_os)?;
-        let id = nanocode_platform::windows::file_identity(lease_path).ok()??;
-        let key = lease_key(
-            id.volume_serial,
-            id.file_id,
-            id.creation_time_ns,
-            lease_path,
-        );
-        Some(home.join(".cache").join("pyrepl").join(format!("p-{key}")))
-    }
-
-    fn daemon_fingerprint(lease_path: &Path) -> Option<String> {
-        fs::read_to_string(daemon_directory(lease_path)?.join("exec-hooks")).ok()
+    fn daemon_fingerprint(directory: &Path) -> Option<String> {
+        fs::read_to_string(directory.join("exec-hooks")).ok()
     }
 
     #[cfg(test)]
     mod tests {
         use super::*;
-
-        #[test]
-        fn lease_key_matches_pyrepl_golden_vector_with_128bit_file_id() {
-            // pyrepl's own `lease_key` under CPython 3.13 gives this key for a regular file with
-            // these `st_dev`, `st_ino` (above 2^64, as `FILE_ID_INFO` allows) and `st_ctime_ns`.
-            assert_eq!(
-                lease_key(
-                    0x1234_5678_9abc_def0,
-                    (1 << 80) | 0xdead_beef,
-                    1_765_432_109_123_456_700,
-                    Path::new(r"C:\Users\pika\.nanocode\pyrepl\session.lease"),
-                ),
-                "13503c272a6e6c49cef4817d"
-            );
-        }
 
         #[test]
         fn pyrepl_python_choice_follows_pep723_requires_python() {
@@ -1282,40 +1219,7 @@ print(json.dumps({{"hookSpecificOutput": {{"permissionDecision":"deny", "permiss
         }
 
         #[test]
-        fn windows_home_and_verbatim_path_normalization_follow_platform_rules() {
-            let home = |vars: &[(&str, &str)]| {
-                windows_home_from_vars(|name| {
-                    vars.iter()
-                        .find(|(key, _)| *key == name)
-                        .map(|(_, value)| OsString::from(value))
-                })
-            };
-            assert_eq!(
-                home(&[
-                    ("USERPROFILE", r"C:\Users\alice"),
-                    ("HOMEDRIVE", "D:"),
-                    ("HOMEPATH", r"\Users\bob"),
-                ]),
-                Some(PathBuf::from(r"C:\Users\alice"))
-            );
-            assert_eq!(
-                home(&[
-                    ("USERPROFILE", ""),
-                    ("HOMEDRIVE", "D:"),
-                    ("HOMEPATH", r"\Users\bob"),
-                ]),
-                Some(PathBuf::new())
-            );
-            assert_eq!(
-                home(&[
-                    ("HOME", r"C:\fallback"),
-                    ("HOMEDRIVE", "D:"),
-                    ("HOMEPATH", r"\Users\bob"),
-                ]),
-                Some(PathBuf::from(r"D:\Users\bob"))
-            );
-            assert_eq!(home(&[("HOME", r"C:\fallback")]), None);
-
+        fn windows_verbatim_path_normalization_follows_platform_rules() {
             assert_eq!(
                 normalize_windows_verbatim_path(PathBuf::from(r"\\?\C:\Users\pika\a.lease")),
                 PathBuf::from(r"C:\Users\pika\a.lease")

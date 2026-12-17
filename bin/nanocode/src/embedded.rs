@@ -6,7 +6,7 @@ use std::{fmt, sync::Arc};
 
 pub use nanocode;
 use nanocode::{Agent, ForkRequest, ModelSelection, ModelTransport, PromptRequest, Turn};
-pub use nanocode_home::SessionSettings;
+pub use nanocode_home::{PythonLease, PythonWorker, SessionSettings};
 pub use nanocode_process::{CommandPolicy, SessionScope};
 use nanocode_sync::FutureExt;
 pub use options::{Cua, Hand, OpenOptions};

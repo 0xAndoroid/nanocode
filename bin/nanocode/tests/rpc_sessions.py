@@ -1167,8 +1167,7 @@ for line in sys.stdin:
 
     def test_python_cancel_stops_worker(self):
         with self.rpc(OPENAI_API_KEY="fixture"):
-            lease = self.home / "shared.lease"
-            self.open(python_lease=str(lease))
+            session = self.open()
             self.start()
             code = ("import socket,signal\nsignal.signal(signal.SIGTERM,signal.SIG_IGN)\n"
                     f"s = socket.create_connection({self.listener.getsockname()!r})\n"
@@ -1181,7 +1180,7 @@ for line in sys.stdin:
                 self.assertIn("outcome is unknown", self.tool_result("python", dict(code=code), "cancelled"))
                 self.assertTrue(select.select([held], [], [], 1)[0], "cancelled worker still running")
                 self.assertEqual(held.recv(1), b"")
-            self.assertTrue(lease.is_file())
+            self.assertTrue((self.home / "pyrepl" / f"{session}.lease").is_file())
 
     def test_python_deadline_stops_execution_before_return(self):
         with self.rpc(OPENAI_API_KEY="fixture"):
