@@ -1,0 +1,150 @@
+use crate::types::ProviderKind;
+use nanocode_agent_core::events::{AgentEventKind, AgentEventPublisher};
+use nanocode_agent_core::{NanocodeError, Result};
+use nanocode_http::layer::{Body, Error as HttpError, Request, Sender, retry};
+use nanocode_sync::StreamExt;
+use nanocode_types::events::EventPayload;
+use std::time::Duration;
+
+const MAX_RETRIES: u32 = 6;
+const RETRY_BASE_MS: u64 = 500;
+const RETRY_CAP_MS: u64 = 30_000;
+
+pub(crate) struct Call<'a> {
+    pub(crate) index: u32,
+    pub(crate) events: &'a AgentEventPublisher,
+    retries: u32,
+}
+
+impl<'a> Call<'a> {
+    pub(crate) const fn new(index: u32, events: &'a AgentEventPublisher) -> Self {
+        Self {
+            index,
+            events,
+            retries: 0,
+        }
+    }
+
+    pub(crate) const fn attempt(&self) -> u32 {
+        self.retries + 1
+    }
+
+    fn next_delay(&mut self, server_delay: Option<Duration>) -> Option<Duration> {
+        if self.retries == MAX_RETRIES {
+            return None;
+        }
+        self.retries += 1;
+        let backoff = retry::jittered_backoff(RETRY_BASE_MS, self.retries, RETRY_CAP_MS);
+        Some(server_delay.map_or(backoff, |delay| {
+            delay.max(backoff).min(Duration::from_secs(60))
+        }))
+    }
+
+    pub(crate) async fn send(
+        &mut self,
+        sender: &dyn Sender,
+        request: Request,
+        provider: ProviderKind,
+        api_key: Option<&str>,
+    ) -> Result<Option<Body>> {
+        let (name, operation) = match provider {
+            ProviderKind::OpenAi => ("OpenAI", "responses"),
+            ProviderKind::Anthropic => ("Anthropic", "messages"),
+            ProviderKind::Google => ("Google", "generateContent"),
+        };
+        let response = match sender.send(request).await {
+            Ok(response) => response,
+            Err(error) => {
+                let summary = format!("Pi {name} request failed");
+                self.retry("transport", &summary, Some(error.detail()), None)
+                    .await?;
+                return Ok(None);
+            }
+        };
+        let status = response.status.as_u16();
+        if status < 400 {
+            return Ok(Some(response.body));
+        }
+        let server_delay = retry::retry_after(&response.headers);
+        let should_retry = retry::should_retry(&response.headers);
+        let mut bytes = Vec::new();
+        let mut body = response.body;
+        while let Some(chunk) = body.next().await {
+            if let Ok(chunk) = chunk {
+                bytes.extend_from_slice(&chunk);
+            }
+        }
+        let mut text = String::from_utf8_lossy(&bytes).into_owned();
+        if let Some(secret) = api_key.filter(|s| !s.is_empty()) {
+            text = text.replace(secret, "[REDACTED]");
+        }
+        let summary = format!("Pi {name} {operation} answered {status}");
+        let detail = text.chars().take(500).collect::<String>();
+        if !should_retry.unwrap_or_else(|| retry::retryable_status_with_body(status, &text)) {
+            return Err(NanocodeError::InvalidRequest(format!(
+                "{summary}: {detail}"
+            )));
+        }
+        self.retry("http", &summary, Some(&detail), server_delay)
+            .await?;
+        Ok(None)
+    }
+
+    pub(crate) async fn retry_cut(&mut self, reason: &str, error: Option<HttpError>) -> Result<()> {
+        self.retry(
+            "incomplete_stream",
+            reason,
+            error.as_ref().map(HttpError::detail),
+            None,
+        )
+        .await
+    }
+
+    pub(crate) async fn retry_empty(&mut self, reason: &str) -> Result<()> {
+        self.retry("empty_response", reason, None, None).await
+    }
+
+    async fn retry(
+        &mut self,
+        class: &str,
+        summary: &str,
+        detail: Option<&str>,
+        server_delay: Option<Duration>,
+    ) -> Result<()> {
+        let attempt = self.attempt();
+        let Some(delay) = self.next_delay(server_delay) else {
+            let detail = detail.map(|text| format!(": {text}")).unwrap_or_default();
+            return Err(NanocodeError::InvalidRequest(format!(
+                "{summary}{detail} after {attempt} attempts"
+            )));
+        };
+        if let Ok(payload) = EventPayload::encode(&serde_json::json!({
+            "model_call_index": self.index,
+            "error_class": class,
+            "attempt": attempt,
+            "next_attempt": self.attempt(),
+            "max_attempts": MAX_RETRIES + 1,
+            "delay_ns": delay.as_nanos(),
+            "error": summary,
+        })) {
+            let _ = self
+                .events
+                .publish_next(AgentEventKind::ModelAttemptRetrying, payload);
+        }
+        nanocode_platform::sleep(delay).await;
+        Ok(())
+    }
+}
+
+pub(crate) async fn read_stream(
+    mut body: Body,
+    mut consume: impl FnMut(&[u8]) -> Result<()>,
+) -> Result<Option<HttpError>> {
+    while let Some(chunk) = body.next().await {
+        match chunk {
+            Ok(bytes) => consume(&bytes)?,
+            Err(error) => return Ok(Some(error)),
+        }
+    }
+    Ok(None)
+}
