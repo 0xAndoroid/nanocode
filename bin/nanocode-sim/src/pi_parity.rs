@@ -46,6 +46,7 @@ pub enum PiParityMutation {
     AnthropicWireDrift,
     OpenAiWireDrift,
     CutCallCommitted,
+    ReplayTextBlock,
     GoogleWireDrift,
     CompactionDrift,
     FoldReasoningDrift,
@@ -61,6 +62,7 @@ impl PiParityMutation {
         Self::AnthropicWireDrift,
         Self::OpenAiWireDrift,
         Self::CutCallCommitted,
+        Self::ReplayTextBlock,
         Self::GoogleWireDrift,
         Self::CompactionDrift,
         Self::FoldReasoningDrift,
@@ -77,6 +79,7 @@ impl PiParityMutation {
             Self::AnthropicWireDrift => "anthropic_wire_drift",
             Self::OpenAiWireDrift => "openai_wire_drift",
             Self::CutCallCommitted => "cut_call_committed",
+            Self::ReplayTextBlock => "replay_text_block",
             Self::GoogleWireDrift => "google_wire_drift",
             Self::CompactionDrift => "compaction_drift",
             Self::FoldReasoningDrift => "fold_reasoning_drift",
@@ -875,13 +878,14 @@ fn run_checks_inner(
                 .await
                 .map_err(|e| e.to_string())?;
             step.store(2, std::sync::atomic::Ordering::Relaxed);
-            drop(events);
+
             let turn = agent
                 .prompt("Write hello.txt")
                 .await
                 .map_err(|e| e.to_string())?;
             step.store(3, std::sync::atomic::Ordering::Relaxed);
             let result = turn.result().await.map_err(|e| e.to_string())?;
+            crate::cross_provider_parity::check_text_blocks(events, &["All done!"])?;
             step.store(4, std::sync::atomic::Ordering::Relaxed);
             let read_back = nanocode_backend_pi_tools::read::run(
                 files.as_ref(),
@@ -1112,12 +1116,16 @@ fn run_checks_inner(
                     .build()
                     .await
                     .map_err(|e| e.to_string())?;
-                drop(events);
+
                 let turn = agent
                     .prompt("Solve task")
                     .await
                     .map_err(|e| e.to_string())?;
                 let result = turn.result().await.map_err(|e| e.to_string())?;
+                crate::cross_provider_parity::check_text_blocks(
+                    events,
+                    &["part 1 ", "part 2 done"],
+                )?;
                 let _ = agent.shutdown().await;
                 Ok::<_, String>(result.final_message)
             }
@@ -1344,12 +1352,13 @@ fn run_checks_inner(
                     .build()
                     .await
                     .map_err(|e| e.to_string())?;
-                drop(events);
+
                 let turn = agent
                     .prompt("Hello Gemini")
                     .await
                     .map_err(|e| e.to_string())?;
                 let result = turn.result().await.map_err(|e| e.to_string())?;
+                crate::cross_provider_parity::check_text_blocks(events, &["Done!"])?;
                 let _ = agent.shutdown().await;
                 Ok::<_, String>(result.final_message)
             }
@@ -1636,6 +1645,44 @@ fn recovery_streams(
             vec![Sse(unfinished + &empty)],
             Some("unfinished output item"),
         ),
+        14 => {
+            let text =
+                |delta: &str| frame(json!({"type":"response.output_text.delta","delta":delta}));
+            let end = frame(json!({"type":"response.output_text.done"}));
+            (
+                vec![
+                    Sse(text("do") + &end),
+                    Sse(text("d") + &text("o") + &end + &text("n")),
+                    Sse(text("do") + &end + &text("ne") + &empty),
+                ],
+                None,
+            )
+        }
+        15 => {
+            let cut = frame(
+                json!({"candidates":[{"content":{"parts":[{"text":"done"},{"thought":true,"text":"thinking"}]}}]}),
+            );
+            let answer = frame(
+                json!({"candidates":[{"finishReason":"STOP","content":{"parts":[{"text":"do"},{"text":"ne"}]}}]}),
+            );
+            (vec![Sse(cut), Sse(answer)], None)
+        }
+        16 => {
+            let text = |index: u64| {
+                frame(
+                    json!({"type":"content_block_start","index":index,"content_block":{"type":"text","text":"do"}}),
+                )
+            };
+            let stop = frame(json!({"type":"content_block_stop","index":0}));
+            let verdict = frame(json!({"type":"message_delta","delta":{"stop_reason":"end_turn"}}));
+            (
+                vec![
+                    Sse(text(0) + &stop),
+                    Sse(text(0) + &stop + &text(1) + &verdict),
+                ],
+                None,
+            )
+        }
         _ => (
             vec![Sse(frame(
                 json!({"promptFeedback":{"blockReason":"SAFETY"}}),
@@ -1651,8 +1698,9 @@ fn check_stream_recovery(
     mutation: PiParityMutation,
 ) -> Result<(), String> {
     use nanocode::pi::PiBuilder as _;
+    use nanocode_agent_core::events::{AgentEventData, AgentEventKind, AssistantEvent};
 
-    let case = seed % 14;
+    let case = seed % 17;
     let (replies, failure) = recovery_streams(case, mutation);
     let expected = replies.len();
     let sender = Arc::new(ScriptedOpenAiSender::scripted(replies));
@@ -1665,13 +1713,13 @@ fn check_stream_recovery(
     .map_err(|error| error.to_string())?;
     let harness = PiHarness::new().workspace("/workspace").tools(tools);
     let (harness, model) = match case {
-        7 | 13 => (
+        7 | 13 | 15 => (
             harness
                 .google(Default::default())
                 .google_sender(sender.clone()),
             "gemini-4-neon",
         ),
-        8 => (
+        8 | 16 => (
             harness
                 .anthropic(Default::default())
                 .anthropic_sender(sender.clone()),
@@ -1697,13 +1745,18 @@ fn check_stream_recovery(
         .map_err(|error| error.to_string())?;
     let result = std::cell::RefCell::new(None);
     let mut retries = Vec::new();
+    let mut display = Vec::new();
     let task: Task<'_> = Box::pin(async {
         let outcome = async {
             let (agent, mut events) = runtime.spawn().build().await?;
             let reply = agent.prompt("answer").await?.result().await;
             while let Some(event) = events.try_recv() {
-                if event.kind == nanocode_agent_core::events::AgentEventKind::ModelAttemptRetrying {
-                    retries.push(event.payload);
+                match event.kind {
+                    AgentEventKind::ModelAttemptRetrying => retries.push(event.payload),
+                    AgentEventKind::AssistantDelta | AgentEventKind::AssistantTextBlockEnd => {
+                        display.push((retries.len(), event))
+                    }
+                    _ => {}
                 }
             }
             agent.shutdown().await?;
@@ -1713,13 +1766,17 @@ fn check_stream_recovery(
         result.replace(Some(outcome));
     });
     let mut executor = Executor::new(Arc::clone(clock), Rng::derive(seed, "pi_stream_recovery"));
+    if mutation == PiParityMutation::ReplayTextBlock {
+        nanocode_backend_pi::sim::mutate(nanocode_backend_pi::sim::Mutation::ReplayTextBlock);
+    }
     let ended = executor.run(vec![task], None);
+    nanocode_backend_pi::sim::mutate(nanocode_backend_pi::sim::Mutation::None);
     let outcome = result
         .into_inner()
         .ok_or_else(|| format!("Pi retry task ended {ended:?}"))?;
     let sent = sender.captured();
     let correct = match (&outcome, failure) {
-        (Ok(text), None) => text == "done",
+        (Ok(text), None) => text == if case == 16 { "dodo" } else { "done" },
         (Err(error), Some(reason)) => error.to_string().contains(reason),
         _ => false,
     };
@@ -1748,6 +1805,40 @@ fn check_stream_recovery(
         {
             return Err(format!("Pi retry event {index}: {event}"));
         }
+    }
+    let expected_blocks: &[(usize, &str)] = match case {
+        0 | 7 => &[(0, "partial"), (1, "done")],
+        1 | 8 => &[(1, "done")],
+        2 => &[(0, "partial")],
+        4 => &[(1, "partial")],
+        6 | 15 => &[(0, "done")],
+        9 => &[(2, "partial"), (3, "done")],
+        14 => &[(0, "do"), (2, "ne")],
+        16 => &[(0, "do"), (1, "do")],
+        _ => &[],
+    };
+    let mut blocks = Vec::new();
+    let mut pending = String::new();
+    for (attempt, event) in display {
+        match event.data().map_err(|error| error.to_string())? {
+            AgentEventData::Assistant(AssistantEvent::Delta(delta)) => {
+                pending.push_str(&delta.text)
+            }
+            AgentEventData::Assistant(AssistantEvent::TextBlockEnd(_)) => {
+                blocks.push((attempt, std::mem::take(&mut pending)))
+            }
+            _ => return Err(format!("wrong Pi display event: {:?}", event.kind)),
+        }
+    }
+    if !pending.is_empty()
+        || !blocks
+            .iter()
+            .map(|(i, text)| (*i, text.as_str()))
+            .eq(expected_blocks.iter().copied())
+    {
+        return Err(format!(
+            "Pi retry text blocks {blocks:?}, pending {pending:?}, expected {expected_blocks:?}"
+        ));
     }
     check_retried_input(&sent, nudged)
 }

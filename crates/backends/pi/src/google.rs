@@ -656,15 +656,17 @@ struct StreamAccumulator {
     reported_model: Option<String>,
     round: usize,
     tool_call_seq: u64,
-    model_call_index: u32,
 }
 
 impl StreamAccumulator {
-    fn flush_text(&mut self) {
+    fn flush_text(&mut self, call: Option<&mut Call<'_>>) {
         if !self.current_text.is_empty() || self.current_text_sig.is_some() {
             let text = std::mem::take(&mut self.current_text);
             let sig = self.current_text_sig.take();
             if !text.is_empty() {
+                if let Some(call) = call {
+                    call.end_text();
+                }
                 self.content.push(PiContent::Text { text });
             }
             if let Some(signature) = sig {
@@ -690,10 +692,9 @@ impl StreamAccumulator {
     fn handle_chunk(
         &mut self,
         data: &str,
-        events: Option<&AgentEventPublisher>,
+        mut call: Option<&mut Call<'_>>,
         trailing: bool,
     ) -> Result<()> {
-        let model_call_index = self.model_call_index;
         let trimmed = data.trim();
         if trimmed.is_empty() || trimmed == "[DONE]" {
             return Ok(());
@@ -785,18 +786,18 @@ impl StreamAccumulator {
 
                     if let Some(text) = part.get("text").and_then(Value::as_str) {
                         if is_thought {
-                            self.flush_text();
+                            self.flush_text(call.as_deref_mut());
                             self.current_thinking.push_str(text);
                             if sig.is_some() {
                                 self.current_thinking_sig = sig;
                             }
                             if !text.is_empty()
-                                && let Some(pub_events) = events
+                                && let Some(call) = call.as_deref()
                             {
                                 publish_json(
-                                    pub_events,
+                                    call.events,
                                     AgentEventKind::ReasoningSummaryDelta,
-                                    crate::types::delta_payload(model_call_index, &text),
+                                    crate::types::delta_payload(call.index, text),
                                 );
                             }
                         } else {
@@ -806,18 +807,14 @@ impl StreamAccumulator {
                                 self.current_text_sig = sig;
                             }
                             if !text.is_empty()
-                                && let Some(pub_events) = events
+                                && let Some(call) = call.as_deref_mut()
                             {
-                                publish_json(
-                                    pub_events,
-                                    AgentEventKind::AssistantDelta,
-                                    crate::types::delta_payload(model_call_index, &text),
-                                );
+                                call.text_delta(text);
                             }
                         }
                     } else if let Some(fc) = part.get("functionCall") {
                         self.flush_thinking();
-                        self.flush_text();
+                        self.flush_text(call.as_deref_mut());
                         let name = fc
                             .get("name")
                             .and_then(Value::as_str)
@@ -862,18 +859,18 @@ impl StreamAccumulator {
                         )));
                     }
                 };
+                self.flush_thinking();
+                self.flush_text(call);
                 self.stop_reason = Some(stop.to_owned());
             }
         }
         Ok(())
     }
 
-    fn finish(mut self) -> Result<PiModelResponse> {
+    fn finish(self) -> Result<PiModelResponse> {
         if self.stop_reason.is_none() {
             return Err(NanocodeError::InvalidRequest(CUT_STREAM.into()));
         }
-        self.flush_thinking();
-        self.flush_text();
         Ok(PiModelResponse {
             content: self.content,
             usage: self.usage,
@@ -998,19 +995,18 @@ pub(crate) async fn stream(
         let mut first_event = None;
         let mut state = StreamAccumulator {
             round,
-            model_call_index,
             ..StreamAccumulator::default()
         };
         let stream_err = read_stream(body_stream, |bytes| {
             for data in decoder.push(bytes) {
                 first_event.get_or_insert_with(|| nanocode_platform::elapsed(started));
-                state.handle_chunk(&data, Some(events), false)?;
+                state.handle_chunk(&data, Some(call), false)?;
             }
             Ok(())
         })
         .await?;
         for data in decoder.finish() {
-            state.handle_chunk(&data, Some(events), true)?;
+            state.handle_chunk(&data, Some(call), true)?;
         }
         if state.stop_reason.is_none() {
             call.retry_cut(CUT_STREAM, stream_err).await?;

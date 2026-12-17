@@ -29,6 +29,9 @@ pub enum AgentEventKind {
     #[serde(rename = "assistant.delta")]
     AssistantDelta,
 
+    #[serde(rename = "assistant.text_block_end")]
+    AssistantTextBlockEnd,
+
     #[serde(rename = "assistant.message")]
     AssistantMessage,
 
@@ -164,6 +167,9 @@ impl AgentEvent {
             AgentEventKind::ApiEvent => AgentEventData::OpenAi(self.decode_payload()?),
             AgentEventKind::AssistantDelta => {
                 AgentEventData::Assistant(AssistantEvent::Delta(self.decode_payload()?))
+            }
+            AgentEventKind::AssistantTextBlockEnd => {
+                AgentEventData::Assistant(AssistantEvent::TextBlockEnd(self.decode_payload()?))
             }
             AgentEventKind::AssistantMessage => {
                 AgentEventData::Assistant(AssistantEvent::Message(self.decode_payload()?))

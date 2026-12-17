@@ -262,6 +262,50 @@ fn build_session_args_wires_claude_1h_default_and_codex_daybreak_and_pi_endpoint
     );
 }
 
+const TOOL_ANSWER: &str = "The answer is nine. I checked twice. Both prices match.";
+
+fn tool_round(second: bool) -> Vec<u8> {
+    let id = if second { "second" } else { "first" };
+    let mut events = vec![
+        json!({"type":"message_start","message":{
+            "id":id,"type":"message","role":"assistant","model":"claude-sonnet-4-6",
+            "content":[],"usage":{"input_tokens":10,"output_tokens":0}
+        }}),
+        json!({"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"","signature":""}}),
+        json!({"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"sig"}}),
+        json!({"type":"content_block_stop","index":0}),
+    ];
+    if second {
+        events.extend([
+            json!({"type":"content_block_start","index":1,"content_block":{"type":"text","text":"The answer"}}),
+            json!({"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":" is nine. I checked twice. Both prices match."}}),
+            json!({"type":"content_block_stop","index":1}),
+        ]);
+    }
+    let index = if second { 2 } else { 1 };
+    events.push(json!({"type":"content_block_start","index":index,"content_block":{"type":"tool_use","id":format!("toolu_{id}"),"name":"python","input":{}}}));
+    let tail = [
+        json!({"type":"content_block_stop","index":index}),
+        json!({"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":if second {744} else {393}}}),
+        json!({"type":"message_stop"}),
+    ];
+    let input = |part| json!({"type":"content_block_delta","index":index,"delta":{"type":"input_json_delta","partial_json":part}});
+    events.push(input(r#"{"unused":""#));
+    events.push(input("fragment"));
+    events.push(input(r#""}"#));
+    events.extend(tail);
+    events
+        .into_iter()
+        .map(|event| {
+            format!(
+                "event: {}\ndata: {event}\n\n",
+                event["type"].as_str().unwrap()
+            )
+        })
+        .collect::<String>()
+        .into_bytes()
+}
+
 #[derive(Clone)]
 struct MockClaudeLayer {
     held: mpsc::UnboundedSender<oneshot::Sender<()>>,
@@ -271,16 +315,41 @@ struct MockClaudeLayer {
 impl nanocode::http::Layer for MockClaudeLayer {
     fn send<'a>(
         &'a self,
-        _request: nanocode::http::Request,
+        request: nanocode::http::Request,
         _next: nanocode::http::Next<'a>,
     ) -> nanocode::http::BoxFuture<
         'a,
         std::result::Result<nanocode::http::Response, nanocode::http::Error>,
     > {
         let mode = self.mode.swap(0, std::sync::atomic::Ordering::AcqRel);
+        if matches!(mode, 3 | 4) {
+            self.mode
+                .store(mode + 1, std::sync::atomic::Ordering::Release);
+        }
         let held = self.held.clone();
         Box::pin(async move {
             use nanocode_http::header::{HeaderMap, HeaderName, HeaderValue};
+            if mode == 5 {
+                let body: Value = serde_json::from_slice(&request.body.collect().await?).unwrap();
+                let messages = body["messages"].as_array().unwrap();
+                let blocks = messages
+                    .iter()
+                    .rev()
+                    .find(|m| m["role"] == "assistant")
+                    .unwrap()["content"]
+                    .as_array()
+                    .unwrap();
+                assert!(
+                    blocks
+                        .iter()
+                        .any(|b| b["type"] == "text" && b["text"] == TOOL_ANSWER)
+                );
+                assert!(
+                    blocks
+                        .iter()
+                        .any(|b| b["type"] == "tool_use" && b["id"] == "toolu_second")
+                );
+            }
             let mut headers = HeaderMap::new();
             headers.insert(
                 HeaderName::from_static("content-type"),
@@ -317,6 +386,16 @@ impl nanocode::http::Layer for MockClaudeLayer {
                 ));
             }
 
+            if matches!(mode, 3 | 4) {
+                let body = Box::pin(nanocode_sync::stream::once(async move {
+                    Ok(tool_round(mode == 4))
+                }));
+                return Ok(nanocode::http::Response::new(
+                    nanocode_http::StatusCode::OK,
+                    headers,
+                    body,
+                ));
+            }
             let sse = concat!(
                 "event: message_start\n",
                 "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_rpc_1\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-sonnet-4-6\",\"content\":[],\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{\"input_tokens\":10,\"output_tokens\":0}}}\n\n",
@@ -465,6 +544,43 @@ fn rpc_streams_events_rate_limits_steer_unconsumed_and_cancel() {
                 .any(|m| m.get("type").and_then(Value::as_str) == Some("context.notice")),
             "RPC turn must not trigger headless finish-check context.notice by default"
         );
+
+        mode.store(3, std::sync::atomic::Ordering::Release);
+        in_tx
+            .send(
+                json!({"id":"tools","method":"turn.start","params":{"prompt":"[batch input 1 of 2] Background task finished.\n[batch input 2 of 2] User: Check twice.\n[batch end]"}})
+                    .to_string(),
+            )
+            .unwrap();
+        let mut order = Vec::new();
+        let mut streamed = String::new();
+        let mut messages = Vec::new();
+        loop {
+            let msg: Value = serde_json::from_str(&out_rx.recv().await.unwrap()).unwrap();
+            let payload = &msg["payload"];
+            match msg["type"].as_str() {
+                Some("run.completed") => break,
+                Some("run.failed") => panic!("{msg}"),
+                Some("tool.result") if payload["call_id"] == "toolu_first" => order.push("result"),
+                Some("assistant.delta") if payload["model_call_index"] == 2 => {
+                    streamed.push_str(payload["text"].as_str().unwrap());
+                }
+                Some("assistant.text_block_end") if payload["model_call_index"] == 2 => {
+                    assert_eq!(streamed, TOOL_ANSWER);
+                    assert_eq!(payload["item_id"], "second");
+                    order.push("end");
+                }
+                Some("assistant.message") if payload["model_call_index"] == 2 => {
+                    messages.push(payload["text"].clone());
+                }
+                Some("model.call.completed") if payload["call_index"] == 2 => {
+                    order.push("complete");
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(order, ["result", "end", "complete"]);
+        assert_eq!(messages, [TOOL_ANSWER]);
 
         mode.store(2, std::sync::atomic::Ordering::Release);
         in_tx

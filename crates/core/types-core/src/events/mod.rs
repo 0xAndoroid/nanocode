@@ -12,12 +12,13 @@ pub use data::OpenAiEvent;
 #[doc(inline)]
 pub use data::{
     AcceptedInput, AgentEventData, AssistantDelta, AssistantEvent, AssistantMessage,
-    CompactionCompleted, CompactionFailed, CompactionStarted, ContextEvent, ContextNotice,
-    EventUsage, ModelCallCompleted, ModelCallFailed, ModelCallPipeline, ModelCallStarted,
-    ModelCallTiming, ModelEvent, ModelWarmupCompleted, ModelWarmupFailed, ModelWarmupStarted,
-    RateLimitBucket, RateLimitObserved, ReasoningEvent, ReasoningSummaryDelta, RunError, RunEvent,
-    RunMetrics, RunNotice, RunStarted, RunStatus, RunSteered, RunTerminal, TextDeltaRef, ToolCall,
-    ToolEvent, ToolInputDelta, ToolNotification, ToolResultEvent, ToolStatus, TransportEvent,
+    AssistantTextBlockEnd, CompactionCompleted, CompactionFailed, CompactionStarted, ContextEvent,
+    ContextNotice, EventUsage, ModelCallCompleted, ModelCallFailed, ModelCallPipeline,
+    ModelCallStarted, ModelCallTiming, ModelEvent, ModelWarmupCompleted, ModelWarmupFailed,
+    ModelWarmupStarted, RateLimitBucket, RateLimitObserved, ReasoningEvent, ReasoningSummaryDelta,
+    RunError, RunEvent, RunMetrics, RunNotice, RunStarted, RunStatus, RunSteered, RunTerminal,
+    TextDeltaRef, ToolCall, ToolEvent, ToolInputDelta, ToolNotification, ToolResultEvent,
+    ToolStatus, TransportEvent,
 };
 pub use observed::{MessagePhases, ModelRetries, Retry, Shown, Streaming};
 pub use payload::{EventPayload, exact_json, exact_raw_value};
