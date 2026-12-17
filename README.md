@@ -142,6 +142,31 @@ NANOCODE_RUNNER_TOKEN='<printed-token>' nanocode hand '<printed-url>' --name dev
 
 Use `/hands` to check the connection, `/hands select dev` to run the session's exec cells on that hand, and `/hands select` to switch back to local execution. For a hand on another machine, use a `wss://` endpoint through a TLS proxy. To pair a browser tab, start with `nanocode --tab` and open the printed link.
 
+### Resume in Rex
+
+In [Rex](https://www.superlogical.com/rex), nanocode reports `nanocode --resume <session>` with the [Program Resume Protocol](https://www.superlogical.com/rex/docs/build/program-resume). Rex reruns it after a server restart once a trust rule names it, so add one to `~/.config/rex/init.lua`:
+
+```lua
+rex.set("resume.trust.nanocode", {
+  command = { { "nanocode", "nc" }, "--resume", rex.match.uuid },
+  flags = {
+    ["-m"] = { "keep", values = 1 }, ["--model"] = { "keep", values = 1 },
+    ["--harness"] = { "keep", values = 1 },
+    ["-t"] = { "keep", values = 1 }, ["--thinking"] = { "keep", values = 1 },
+    ["--tier"] = { "keep", values = 1 },
+    ["-C"] = { "keep", values = 1 }, ["--cd"] = { "keep", values = 1 },
+    ["--home"] = { "keep", values = 1 },
+    ["--notify"] = { "keep", values = 1 },
+    ["--direct-tools"] = { "keep", values = 1 },
+    ["--no-mouse"] = "keep", ["--no-alt-screen"] = "keep",
+    ["--subagents"] = "keep", ["--no-subagents"] = "keep",
+  },
+  env = { NANOCODE_HOME = "keep" },
+})
+```
+
+`rex config check` lists the rule. A session started with a flag the rule doesn't list, such as `--runner-connect` or `--gateway-base-url`, is not resumed.
+
 ## Bindings and ecosystem
 
 ```toml
