@@ -198,6 +198,135 @@ pub(super) async fn hydrate_blob_sizes(
     Ok(())
 }
 
+const fn tool_blocks(block: &ContentBlock) -> &[Value] {
+    match block {
+        ContentBlock::ToolResult {
+            content: ToolResultContent::Blocks(blocks),
+            ..
+        } => blocks.as_slice(),
+        _ => &[],
+    }
+}
+
+pub(super) fn unread_tool_image(messages: &[HistoryMessage]) -> bool {
+    if crate::sim::mutated(crate::sim::Mutation::CompactUnreadToolImage) {
+        return false;
+    }
+    messages
+        .iter()
+        .rev()
+        .take_while(|msg| msg.role() != crate::Role::Assistant)
+        .any(|msg| {
+            if msg.role() != crate::Role::User || !msg.mentions("image") {
+                return false;
+            }
+            msg.any_block(|block| {
+                tool_blocks(block)
+                    .iter()
+                    .any(|item| item["type"] == "image")
+            })
+        })
+}
+
+pub(crate) fn may_have_media(words: u32) -> bool {
+    words & super::history::word_bits(&["image", "document"]) != 0
+}
+
+const PDF_TEXT_TOKENS_PER_PAGE: u64 = 3000;
+const PDF_MAX_PAGES: u64 = 600;
+const READ_WHOLE_PDF_PAGES: u64 = 10;
+
+fn pdf_pages(data: &[u8]) -> Option<u64> {
+    use memchr::memmem;
+    data.split(|byte| *byte == b'>')
+        .filter_map(|part| {
+            let dict = &part[memmem::rfind(part, b"<<")? + 2..];
+            let page_type = &dict[memmem::find(dict, b"/Type")? + b"/Type".len()..];
+            if !page_type.trim_ascii_start().starts_with(b"/Pages") {
+                return None;
+            }
+            let field = &dict[memmem::find(dict, b"/Count")? + b"/Count".len()..];
+            let digits = field
+                .trim_ascii_start()
+                .split(|b| !b.is_ascii_digit())
+                .next()?;
+            let pages = std::str::from_utf8(digits).ok()?.parse::<u64>().ok()?;
+            (1..=PDF_MAX_PAGES).contains(&pages).then_some(pages)
+        })
+        .max()
+}
+
+fn visual_payload<'a>(model: &str, source: &'a Value, document: bool) -> Option<(&'a str, u64)> {
+    let payload = match source["type"].as_str()? {
+        "base64" => source["data"].as_str()?,
+        "url" => source["url"].as_str()?,
+        "file" => source["file_id"].as_str()?,
+        _ => return None,
+    };
+    let tokens = if document {
+        let pages = (source["type"] == "base64")
+            .then(|| nanocode_sys::base64::STANDARD.decode(payload).ok())
+            .flatten()
+            .as_deref()
+            .and_then(pdf_pages)
+            .unwrap_or(READ_WHOLE_PDF_PAGES);
+        pages * (PDF_TEXT_TOKENS_PER_PAGE + u64::from(ImageResolution::STANDARD_TOKENS))
+    } else {
+        u64::from(ImageResolution::of(model).max_tokens)
+    };
+    Some((payload, tokens))
+}
+
+pub(super) fn prompt_tokens(model: &str, block: &ContentBlock) -> Option<u64> {
+    match block {
+        ContentBlock::Text { text, .. } => Some(super::estimate_text_tokens(text)),
+        ContentBlock::Document { source, .. } if source["type"] == "text" => {
+            source["data"].as_str().map(super::estimate_text_tokens)
+        }
+        ContentBlock::Image { source, .. } | ContentBlock::Document { source, .. } => {
+            let (data, tokens) = visual_payload(
+                model,
+                source,
+                matches!(block, ContentBlock::Document { .. }),
+            )?;
+            Some(if crate::sim::mutated(crate::sim::Mutation::MediaAsText) {
+                super::estimate_text_tokens(data)
+            } else {
+                tokens
+            })
+        }
+        _ => None,
+    }
+}
+
+pub(crate) fn media_units(model: &str, message: &crate::Message, mut units: u64) -> u64 {
+    if crate::sim::mutated(crate::sim::Mutation::MediaAsText) {
+        return units;
+    }
+    for block in &message.content {
+        let direct = match block {
+            ContentBlock::Image { source, .. } => Some((source, false)),
+            ContentBlock::Document { source, .. } => Some((source, true)),
+            _ => None,
+        };
+        let nested = tool_blocks(block)
+            .iter()
+            .filter_map(|item| match item["type"].as_str()? {
+                "image" => Some((&item["source"], false)),
+                "document" => Some((&item["source"], true)),
+                _ => None,
+            });
+        for (source, document) in direct.into_iter().chain(nested) {
+            if let Some((payload, tokens)) = visual_payload(model, source, document) {
+                units = units
+                    .saturating_sub(super::utf16_units(payload.as_bytes()) as u64)
+                    .saturating_add(4 * tokens);
+            }
+        }
+    }
+    units
+}
+
 fn image_sources(message: &crate::Message) -> impl Iterator<Item = &Value> {
     message.content.iter().flat_map(|block| match block {
         ContentBlock::Image { source, .. } => vec![source],
