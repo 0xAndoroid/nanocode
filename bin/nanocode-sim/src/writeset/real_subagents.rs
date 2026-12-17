@@ -1239,6 +1239,7 @@ struct Durable {
     open: u64,
     empty: u64,
     seeded: bool,
+    gates: u64,
 }
 
 impl Durable {
@@ -1285,6 +1286,7 @@ async fn durable(memory: &MemoryGates, state: &str) -> Result<Durable, String> {
         .live(&session, &mut gated)
         .await
         .map_err(|error| format!("read {state}: {error}"))?;
+    durable.gates = gated.gates.len() as u64;
     for record in &gated.gates {
         let decoded = nanocode_gatelog::decode(session.key(), record)
             .map_err(|error| format!("decode a gate of {state}: {error:?}"))?;
@@ -1391,7 +1393,10 @@ async fn fork_log(
             .await
             .map_err(|error| format!("read {state}: {error}"))?;
     let live = session.live().map_err(|error| error.to_string())?;
-    let mut log = Durable::default();
+    let mut log = Durable {
+        gates: live.gates().len() as u64,
+        ..Durable::default()
+    };
     if let Some(head) = live.gates().get(0)
         && head.seq == 1
         && head.turn == 0
@@ -3432,8 +3437,13 @@ fn judge_fork(run: &mut Run, plan: &Plan, reopened: &Reopened, log: &Durable, fa
         );
         return;
     }
+    let unrecorded = reopened
+        .reopened
+        .children
+        .iter()
+        .any(|child| child.state == fork.state && !child.started);
     run.checked(Invariant::D3);
-    if family != Family::Gemini && !log.seeded {
+    if family != Family::Gemini && (!unrecorded || log.gates > 0) && !log.seeded {
         run.fail(
             Invariant::D3,
             format!(
@@ -3442,20 +3452,15 @@ fn judge_fork(run: &mut Run, plan: &Plan, reopened: &Reopened, log: &Durable, fa
             ),
         );
     }
-    let unrecorded = reopened
-        .reopened
-        .children
-        .iter()
-        .any(|child| child.state == fork.state && !child.started);
     if unrecorded {
         run.cover("subagents_live_fork_unrecorded");
-        if log.prompts > 0 || log.empty > 0 || !reopened.fork_failed {
+        if log.prompts > 0 || log.open > 0 || log.empty > 0 || !reopened.fork_failed {
             run.fail(
                 Invariant::D3,
                 format!(
                     "subagents live: the unrecorded fork of {} ran {} prompts, \
-                     {} empty turns and failed: {}",
-                    fork.parent, log.prompts, log.empty, reopened.fork_failed
+                     {} unclosed inputs, {} empty turns and failed: {}",
+                    fork.parent, log.prompts, log.open, log.empty, reopened.fork_failed
                 ),
             );
         }
