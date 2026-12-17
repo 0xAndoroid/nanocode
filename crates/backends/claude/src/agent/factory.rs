@@ -1,4 +1,5 @@
 use super::*;
+use crate::durability_rt::facts::ForkPolicy;
 
 pub(super) fn spawn(
     this: &ClaudeNativeFactory,
@@ -109,15 +110,25 @@ pub(super) fn fork(
                 "a fork must be a fork or a side conversation".into(),
             ));
         }
-        let mut snapshot = if matches!(point, ForkPoint::Latest)
-            && let Some(facts) = state.policy.as_ref().and_then(|policy| policy.facts())
-            && facts.facts_only()
-            && let Some(restored) = facts.fork_boundary().await?
-        {
+        let facts = state
+            .policy
+            .as_ref()
+            .and_then(|policy| policy.facts())
+            .filter(|facts| facts.facts_only());
+        let boundary = match (&point, facts) {
+            (ForkPoint::Latest, Some(facts)) => facts.fork_boundary(ForkPolicy::Ordinary).await?,
+            (ForkPoint::Compactable, Some(facts)) => {
+                facts.fork_boundary(ForkPolicy::compactable()).await?
+            }
+            _ => None,
+        };
+        let mut snapshot = if let Some(restored) = boundary {
             let (committed, _, _) = recipe.clone().apply_folded_restored(restored)?;
             *committed
                 .restored
                 .ok_or(NanocodeError::ForkBeforeCompletedTurn)?
+        } else if matches!(point, ForkPoint::Compactable) && facts.is_some() {
+            state.fork_point(ForkPoint::Latest).await?
         } else {
             state.fork_point(point).await?
         };

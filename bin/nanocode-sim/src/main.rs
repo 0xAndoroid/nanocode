@@ -35,6 +35,7 @@ mod endaftertools;
 mod executor;
 mod external;
 mod faults;
+mod forkboundary;
 mod formats;
 mod gatelog_sim;
 mod gatetable;
@@ -148,6 +149,7 @@ use crate::{
     dispatcher::{DispatcherMutation, DispatcherStats},
     dlog::{LiveSeqs, Protections},
     durable::{DurableMutation, DurableStats},
+    forkboundary::{ForkBoundaryMutation, ForkBoundaryStats},
     formats::{FormatsMutation, FormatsStats},
     gcunwind::{GcUnwindMutation, GcUnwindStats},
     gitremote::{GitRemoteMutation, GitRemoteStats},
@@ -274,6 +276,7 @@ enum Scenario {
     CompactionCache,
     CompactionTrigger,
     ReopenModel,
+    ForkBoundary,
     PiHarnessTools,
     PromptPin,
     PiUnlistedTools,
@@ -363,6 +366,7 @@ struct Args {
     compaction_cache: compaction_cache::Mutation,
     compaction_trigger: CompactionTriggerMutation,
     reopen_model: ReopenModelMutation,
+    fork_boundary: ForkBoundaryMutation,
     pi_harness_tools: PiHarnessToolsMutation,
     prompt_pin: PromptPinMutation,
     pi_unlisted_tools: PiUnlistedToolsMutation,
@@ -389,7 +393,7 @@ type Caught = BTreeMap<Invariant, (u64, u64, (u64, u64))>;
 
 fn usage() -> ExitCode {
     eprintln!(
-        "usage: nanocode-sim --tidy | --mutations | (--seed S | --seeds A..B) [--scenario agents|turns|runtime|websocket|http_server|alloc|egress|mpp|sync|streams|hands|cell_calls|long_thread|retention|request_close|host_interrupt|steer_carry|antigravity_durable|inbox_stress|capture|shell_stop|shell_output|shell_memory|executor|dns|board|board_shards|controlplane|cost|compaction_cache|plog|secrets|computer_fast|wakes|mcp_events|imports|facts|backend_facts|hand_router|workspace_host|board_sync|dispatcher|board_steer|board_brief|workspace_fs|repo_cache|workspace_sql|git_remote|workspace_stack|workspace_crash|live|partitions|lease|durable|scale|gc_unwind|interp_drop|credential_pool|held_await|holds|slog|append|spawn_burst|migrated|write_set|scope|thread_scope|pg_pool|flips|admission|formats|memory|audit_parity|cross_provider_parity|pi_parity|compaction_trigger|reopen_model|pi_harness_tools|prompt_pin|pi_unlisted_tools|wire_parity|harness_bisect] [--ops N] [--twice] [--seed-lines] [--jobs N] [--verbose]\n       turns: [--mutation {}] [--without {}]... [--live-seqs temporary|floor|gap|reuse] [--calm] [--policy gatelog|turnlog] [--row-limit BYTES] [--reopen-row-limit BYTES] [--chain-bytes BYTES] [--long TURNS] [--snapshot-ratio K] [--snapshot-rows N] [--takeover] [--retain TURNS] [--state-bytes N] [--event-bytes N] [--owners N]\n       runtime: [--store memory|sql|log] [--deferred-start] [--calm] [--wire transport|http] [--children local|remote] [--child-cancel-unsent-once] [--mutation {}|{}]\n       agents: [--mutation {}]
+        "usage: nanocode-sim --tidy | --mutations | (--seed S | --seeds A..B) [--scenario agents|turns|runtime|websocket|http_server|alloc|egress|mpp|sync|streams|hands|cell_calls|long_thread|retention|request_close|host_interrupt|steer_carry|antigravity_durable|inbox_stress|capture|shell_stop|shell_output|shell_memory|executor|dns|board|board_shards|controlplane|cost|compaction_cache|plog|secrets|computer_fast|wakes|mcp_events|imports|facts|backend_facts|hand_router|workspace_host|board_sync|dispatcher|board_steer|board_brief|workspace_fs|repo_cache|workspace_sql|git_remote|workspace_stack|workspace_crash|live|partitions|lease|durable|scale|gc_unwind|interp_drop|credential_pool|held_await|holds|slog|append|spawn_burst|migrated|write_set|scope|thread_scope|pg_pool|flips|admission|formats|memory|audit_parity|cross_provider_parity|pi_parity|compaction_trigger|reopen_model|fork_boundary|pi_harness_tools|prompt_pin|pi_unlisted_tools|wire_parity|harness_bisect] [--ops N] [--twice] [--seed-lines] [--jobs N] [--verbose]\n       turns: [--mutation {}] [--without {}]... [--live-seqs temporary|floor|gap|reuse] [--calm] [--policy gatelog|turnlog] [--row-limit BYTES] [--reopen-row-limit BYTES] [--chain-bytes BYTES] [--long TURNS] [--snapshot-ratio K] [--snapshot-rows N] [--takeover] [--retain TURNS] [--state-bytes N] [--event-bytes N] [--owners N]\n       runtime: [--store memory|sql|log] [--deferred-start] [--calm] [--wire transport|http] [--children local|remote] [--child-cancel-unsent-once] [--mutation {}|{}]\n       agents: [--mutation {}]
        websocket: [--mutation {}]
        http_server: [--mutation {}]
        alloc: [--mutation overstate_size|forget_free|scribble]
@@ -598,6 +602,7 @@ fn parse_args(args: &[String]) -> Option<Args> {
     let mut compaction_cache = compaction_cache::Mutation::NONE;
     let mut compaction_trigger = CompactionTriggerMutation::None;
     let mut reopen_model = ReopenModelMutation::None;
+    let mut fork_boundary = ForkBoundaryMutation::None;
     let mut pi_harness_tools = PiHarnessToolsMutation::None;
     let mut prompt_pin = PromptPinMutation::None;
     let mut pi_unlisted_tools = PiUnlistedToolsMutation::None;
@@ -749,6 +754,7 @@ fn parse_args(args: &[String]) -> Option<Args> {
                     "compaction_cache" => Scenario::CompactionCache,
                     "compaction_trigger" => Scenario::CompactionTrigger,
                     "reopen_model" => Scenario::ReopenModel,
+                    "fork_boundary" => Scenario::ForkBoundary,
                     "pi_harness_tools" => Scenario::PiHarnessTools,
                     "prompt_pin" => Scenario::PromptPin,
                     "pi_unlisted_tools" => Scenario::PiUnlistedTools,
@@ -868,6 +874,7 @@ fn parse_args(args: &[String]) -> Option<Args> {
             compaction_trigger = CompactionTriggerMutation::parse(name)?;
         }
         (Scenario::ReopenModel, Some(name)) => reopen_model = ReopenModelMutation::parse(name)?,
+        (Scenario::ForkBoundary, Some(name)) => fork_boundary = ForkBoundaryMutation::parse(name)?,
         (Scenario::PiHarnessTools, Some(name)) => {
             pi_harness_tools = PiHarnessToolsMutation::parse(name)?;
         }
@@ -990,6 +997,7 @@ fn parse_args(args: &[String]) -> Option<Args> {
         compaction_cache,
         compaction_trigger,
         reopen_model,
+        fork_boundary,
         pi_harness_tools,
         prompt_pin,
         pi_unlisted_tools,
@@ -1173,6 +1181,9 @@ fn scenario_replay(seed: u64, args: &Args) -> String {
     }
     if args.scenario == Scenario::ReopenModel {
         return reopenmodel::replay(seed, args.reopen_model);
+    }
+    if args.scenario == Scenario::ForkBoundary {
+        return forkboundary::replay(seed, args.fork_boundary);
     }
     if args.scenario == Scenario::PiHarnessTools {
         return pitools::replay(seed, args.pi_harness_tools);
@@ -1589,6 +1600,7 @@ fn mutations() -> ExitCode {
     add("pi_parity", PiParityMutation::names());
     add("compaction_trigger", CompactionTriggerMutation::names());
     add("reopen_model", ReopenModelMutation::names());
+    add("fork_boundary", ForkBoundaryMutation::names());
     add("pi_harness_tools", PiHarnessToolsMutation::names());
     add("prompt_pin", PromptPinMutation::names());
     add("pi_unlisted_tools", PiUnlistedToolsMutation::names());
@@ -1692,6 +1704,7 @@ struct Totals {
     pi_parity_totals: PiParityStats,
     compaction_trigger_totals: CompactionTriggerStats,
     reopen_model_totals: ReopenModelStats,
+    fork_boundary_totals: ForkBoundaryStats,
     pi_harness_tools_totals: PiHarnessToolsStats,
     prompt_pin_totals: PromptPinStats,
     pi_unlisted_tools_totals: PiUnlistedToolsStats,
@@ -1779,6 +1792,7 @@ impl Totals {
         self.compaction_trigger_totals
             .add(&other.compaction_trigger_totals);
         self.reopen_model_totals.add(&other.reopen_model_totals);
+        self.fork_boundary_totals.add(&other.fork_boundary_totals);
         self.pi_harness_tools_totals
             .add(&other.pi_harness_tools_totals);
         self.prompt_pin_totals.add(&other.prompt_pin_totals);
@@ -2197,6 +2211,13 @@ fn judge_one(seed: u64, args: &Args, totals: &mut Totals, caught: &mut Caught) -
             args.options.verbose,
             &mut totals.reopen_model_totals,
         ),
+        Scenario::ForkBoundary => forkboundary::judge(
+            seed,
+            args.fork_boundary,
+            args.twice,
+            args.options.verbose,
+            &mut totals.fork_boundary_totals,
+        ),
         Scenario::PiHarnessTools => pitools::judge(
             seed,
             args.pi_harness_tools,
@@ -2565,6 +2586,8 @@ fn main() -> ExitCode {
             && args.compaction_trigger != CompactionTriggerMutation::None)
         || (args.scenario == Scenario::ReopenModel
             && args.reopen_model != ReopenModelMutation::None)
+        || (args.scenario == Scenario::ForkBoundary
+            && args.fork_boundary != ForkBoundaryMutation::None)
         || (args.scenario == Scenario::PiHarnessTools
             && args.pi_harness_tools != PiHarnessToolsMutation::None)
         || (args.scenario == Scenario::PromptPin && args.prompt_pin != PromptPinMutation::None)
@@ -2691,6 +2714,7 @@ fn main() -> ExitCode {
         pi_parity_totals,
         compaction_trigger_totals,
         reopen_model_totals,
+        fork_boundary_totals,
         pi_harness_tools_totals,
         prompt_pin_totals,
         pi_unlisted_tools_totals,
@@ -3216,6 +3240,16 @@ fn main() -> ExitCode {
             args.twice,
             args.reopen_model,
             &reopen_model_totals,
+        );
+    }
+    if args.scenario == Scenario::ForkBoundary {
+        return forkboundary::report(
+            &args.seeds,
+            passed,
+            failed,
+            args.twice,
+            args.fork_boundary,
+            &fork_boundary_totals,
         );
     }
     if args.scenario == Scenario::PiHarnessTools {

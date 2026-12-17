@@ -64,6 +64,7 @@ pub enum PiParityMutation {
     FoldReasoningDrift,
     CancelAdmissionCorruptsState,
     TurnUsageExclusive,
+    CompactableForkOrdinary,
 }
 
 impl PiParityMutation {
@@ -93,6 +94,7 @@ impl PiParityMutation {
         Self::FoldReasoningDrift,
         Self::CancelAdmissionCorruptsState,
         Self::TurnUsageExclusive,
+        Self::CompactableForkOrdinary,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -123,6 +125,7 @@ impl PiParityMutation {
             Self::FoldReasoningDrift => "fold_reasoning_drift",
             Self::CancelAdmissionCorruptsState => "cancel_admission_corrupts_state",
             Self::TurnUsageExclusive => "turn_usage_exclusive",
+            Self::CompactableForkOrdinary => "compactable_fork_ordinary",
         }
     }
 
@@ -2636,7 +2639,7 @@ impl PiClosed {
     async fn fork(&self, id: &str) -> Result<String, String> {
         let (runtime, agent) = self.open(id).await?;
         let forked = async {
-            let (child, _events) = agent.fork(nanocode::ForkRequest::latest()).await?;
+            let (child, _events) = agent.fork(nanocode::ForkRequest::compactable()).await?;
             let forked = child.session_id().to_owned();
             child.shutdown().await.map(|()| forked)
         }
@@ -3222,7 +3225,7 @@ impl ClaudeCarry {
     async fn fork(&self, id: &str) -> Result<String, String> {
         let (runtime, agent) = self.open(id).await?;
         let forked = async {
-            let (child, _events) = agent.fork(nanocode::ForkRequest::latest()).await?;
+            let (child, _events) = agent.fork(nanocode::ForkRequest::compactable()).await?;
             let forked = child.session_id().to_owned();
             child.shutdown().await.map(|()| forked)
         }
@@ -3497,6 +3500,13 @@ async fn check_carried_turns(
         _ => Mutation::None,
     };
     mutate(mutated);
+    nanocode_durability_core::sim::mutate(
+        if mutation == PiParityMutation::CompactableForkOrdinary {
+            nanocode_durability_core::sim::Mutation::CompactableForkOrdinary
+        } else {
+            nanocode_durability_core::sim::Mutation::None
+        },
+    );
     nanocode_gates::sim::mutate(if mutation == PiParityMutation::CutAtLastClose {
         nanocode_gates::sim::Mutation::CutAtLastClose
     } else {
@@ -3515,6 +3525,7 @@ async fn check_carried_turns(
     mutate(Mutation::None);
     if let Err(error) = result {
         nanocode_gates::sim::mutate(nanocode_gates::sim::Mutation::None);
+        nanocode_durability_core::sim::mutate(nanocode_durability_core::sim::Mutation::None);
         return Err(error);
     }
     nanocode::claude::sim::mutate(match mutation {
@@ -3533,6 +3544,7 @@ async fn check_carried_turns(
     };
     nanocode::claude::sim::mutate(nanocode::claude::sim::Mutation::None);
     nanocode_gates::sim::mutate(nanocode_gates::sim::Mutation::None);
+    nanocode_durability_core::sim::mutate(nanocode_durability_core::sim::Mutation::None);
     result
 }
 
