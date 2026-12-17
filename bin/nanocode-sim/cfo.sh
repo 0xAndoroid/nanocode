@@ -1030,6 +1030,13 @@ default_table='
 1 refusal_fallback_twice pass --scenario refusal_fallback --twice
 1 canary_refusal_fallback_course_unsynced canary:4 --scenario refusal_fallback --mutation served_fallback_course_unsynced
 1 canary_refusal_fallback_course_marks_answered canary:4 --scenario refusal_fallback --mutation served_fallback_course_marks_answered
+2 rewind pass --scenario rewind
+1 rewind_twice pass --scenario rewind --twice
+1 canary_rewind_skips_splice canary:4 --scenario rewind --mutation rewind_skips_splice
+1 canary_rewind_keeps_fallback_course canary:4 --scenario rewind --mutation rewind_keeps_fallback_course
+1 canary_rewind_allows_compaction canary:4 --scenario rewind --mutation rewind_allows_compaction
+1 canary_rewind_live_keeps_dead canary:4 --scenario rewind --mutation rewind_live_keeps_dead
+1 canary_rewind_keeps_answered canary:4 --scenario rewind --mutation rewind_keeps_answered
 1 canary_prompt_cache_pi_google_raw_thoughts_echoed canary:8 --scenario prompt_cache --mutation pi_google_raw_thoughts_echoed
 1 canary_prompt_cache_pi_google_session_id_omitted canary:8 --scenario prompt_cache --mutation pi_google_session_id_omitted
 # catalogs_decoded_per_load: OneLog-only: log_common::shared::shared_catalog, reached from OneLog and the OneLog thread scope's ThreadJournals; GateCells keeps no shared catalog.
