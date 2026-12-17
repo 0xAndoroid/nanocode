@@ -71,7 +71,36 @@ async fn check(mutation: Option<&str>) -> io::Result<Vec<&'static str>> {
         "task prompt={:?}, {LINE} bytes without LF: peak growth {peak} bytes",
         prompt.output
     )?;
+    if !foreground_bash(mutation).await? {
+        failures.push("background_stripped");
+    }
     Ok(failures)
+}
+
+async fn foreground_bash(mutation: Option<&str>) -> io::Result<bool> {
+    let dir = std::env::temp_dir();
+    let tools = nanocode::claude::hand_tools(dir.clone()).map_err(io::Error::other)?;
+    let runtime = nanocode_tool_host::runtime::ToolRuntime::new_with_tools(dir, Vec::new(), &tools);
+    let offered = runtime.registered_code_mode_definitions();
+    let bash = offered
+        .iter()
+        .find(|spec| spec.name() == "Bash")
+        .ok_or_else(|| io::Error::other("no Bash on the hand"))?;
+    let mut input = serde_json::json!({"command": "true"});
+    if mutation != Some("background_stripped") {
+        input["run_in_background"] = true.into();
+    }
+    let context = nanocode_tool_host::ToolContext::new("", "session", "cell/code-1", &[], PREVIEW);
+    let output = runtime.execute_nested_tool("Bash", input, context).await;
+    runtime.control().cancel().await;
+    Ok(!output.success
+        && output.structured_result().to_string().contains("disabled")
+        && !bash.description().contains("run_in_background")
+        && bash.parameters().is_some_and(|schema| {
+            schema.as_value()["properties"]
+                .get("run_in_background")
+                .is_none()
+        }))
 }
 
 pub fn run(args: &[String]) -> ExitCode {
@@ -81,7 +110,10 @@ pub fn run(args: &[String]) -> ExitCode {
         .map(|pair| pair[1].as_str());
     Heap::start();
     let scope = Arc::new(SessionScope {
-        settings: Arc::default(),
+        settings: Arc::new(nanocode_home::SessionSettings {
+            disable_background_tasks_tool: Some(true),
+            ..Default::default()
+        }),
         nanocode_home: std::env::temp_dir(),
         environment: vec![("SHELL".into(), "/bin/bash".into())],
         pass_env: Vec::new(),
