@@ -289,12 +289,22 @@ impl SpillOutput {
     }
 
     pub async fn read(
-        mut self,
+        self,
         stdout: impl AsyncRead + Unpin,
         stderr: impl AsyncRead + Unpin,
     ) -> io::Result<String> {
+        self.read_with_truncation(stdout, stderr)
+            .await
+            .map(|(text, _)| text)
+    }
+
+    pub async fn read_with_truncation(
+        mut self,
+        stdout: impl AsyncRead + Unpin,
+        stderr: impl AsyncRead + Unpin,
+    ) -> io::Result<(String, bool)> {
         self.drain(stdout, stderr).await?;
-        Ok(self.take())
+        Ok((self.take(), self.preview.spill.is_some()))
     }
 
     pub(super) async fn drain(
