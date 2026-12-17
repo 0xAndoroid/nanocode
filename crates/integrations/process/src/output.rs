@@ -6,7 +6,8 @@ use nanocode_sync::{Actor, Stopped};
 use nanocode_io::{AsyncRead, AsyncReadExt};
 
 use super::{
-    CaptureText, Redaction,
+    CaptureText,
+    command_output::CommandOutput,
     process::{Exit, Ready},
 };
 
@@ -46,10 +47,14 @@ impl Capture {
         })
     }
 
-    pub(super) fn sender(&self, secrets: &nanocode_process_contracts::Redactor) -> Sender {
+    pub(super) fn sender(
+        &self,
+        secrets: &nanocode_process_contracts::Redactor,
+        interactive: bool,
+    ) -> Sender {
         Sender {
             capture: self.clone(),
-            decoder: Redaction::new(secrets, String::new()),
+            decoder: CommandOutput::new(secrets, interactive),
         }
     }
 
@@ -92,12 +97,12 @@ impl Capture {
 
 pub(super) struct Sender {
     capture: Capture,
-    decoder: Redaction<String>,
+    decoder: CommandOutput,
 }
 
 impl Sender {
     async fn send(&mut self, bytes: &[u8]) -> Result<(), ()> {
-        let text = self.decoder.chunk(bytes);
+        let text = self.decoder.chunk(bytes, None);
         if text.is_empty() {
             return Ok(());
         }
