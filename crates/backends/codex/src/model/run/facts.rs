@@ -93,6 +93,7 @@ struct Synced {
     history: Result<Option<CodexDecision>>,
     template: bool,
     prefix: bool,
+    held: bool,
     pinned: bool,
     render: (bool, bool),
     context: bool,
@@ -140,6 +141,7 @@ pub(super) async fn sync_facts(facts: &CodexFacts, request: FactRequest) -> Resu
                     history: synced_history(fold, &items),
                     template: fold.template() != Some((&template, tool_output_tokens)),
                     prefix: !same_all(fold.prefix(), &prefix),
+                    held: !fold.prefix().is_empty(),
                     pinned: fold.prefix_settings() != prefix_settings.as_deref(),
                     render: render
                         .as_ref()
@@ -185,7 +187,7 @@ pub(super) async fn sync_facts(facts: &CodexFacts, request: FactRequest) -> Resu
             settings: settings.map(str::to_owned),
         })
     };
-    let repinned = synced.pinned && synced.prefix;
+    let repinned = synced.pinned && synced.prefix && synced.held;
     if synced.template {
         let settings = prefix_settings.as_deref().filter(|_| !repinned);
         facts

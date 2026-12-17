@@ -782,7 +782,7 @@ fn next_request(backend: Backend, body: &str) -> Result<String, String> {
         Backend::Codex => without_thread(body)?,
         _ => body.to_owned(),
     };
-    let [body] = renamed([body.as_str()]);
+    let [body] = renamed([body.replace(SESSION, "session").as_str()]);
     Ok(body)
 }
 
