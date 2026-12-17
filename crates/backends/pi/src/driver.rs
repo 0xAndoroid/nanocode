@@ -2675,8 +2675,6 @@ impl Inner {
             u64::try_from(nanocode_platform::elapsed(started).as_nanos()).unwrap_or(u64::MAX);
         match &outcome {
             Ok(result) => {
-                let mut usage = json!(total_usage);
-                usage["total_tokens"] = total_usage.context_tokens().into();
                 emit_event(
                     &events,
                     AgentEventKind::RunCompleted,
@@ -2687,7 +2685,7 @@ impl Inner {
                         "orchestration": FAMILY,
                         "duration_ns": elapsed_ns,
                         "final_message": result.final_message,
-                        "usage": usage,
+                        "usage": result.usage,
                     }),
                 );
             }

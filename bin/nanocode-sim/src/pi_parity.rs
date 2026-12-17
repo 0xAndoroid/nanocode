@@ -63,6 +63,7 @@ pub enum PiParityMutation {
     UnrecordedRefused,
     FoldReasoningDrift,
     CancelAdmissionCorruptsState,
+    TurnUsageExclusive,
 }
 
 impl PiParityMutation {
@@ -91,6 +92,7 @@ impl PiParityMutation {
         Self::UnrecordedRefused,
         Self::FoldReasoningDrift,
         Self::CancelAdmissionCorruptsState,
+        Self::TurnUsageExclusive,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -120,6 +122,7 @@ impl PiParityMutation {
             Self::UnrecordedRefused => "unrecorded_refused",
             Self::FoldReasoningDrift => "fold_reasoning_drift",
             Self::CancelAdmissionCorruptsState => "cancel_admission_corrupts_state",
+            Self::TurnUsageExclusive => "turn_usage_exclusive",
         }
     }
 
@@ -1635,6 +1638,13 @@ src/a.rs",
 
     check_stream_recovery(seed, clock, mutation)?;
     stats.wire_checks += 1;
+
+    {
+        check_pi_terminal_usage(seed, clock, mutation)?;
+        stats.wire_checks += 3;
+        digest = fnv(digest, b"pi_terminal_usage_inclusive_ok");
+    }
+
     Ok((digest, stats))
 }
 
@@ -1930,6 +1940,194 @@ fn check_retried_input(sent: &[Value], nudged: bool) -> Result<(), String> {
         return Err("Pi changed the request during recovery".to_owned());
     }
     Ok(())
+}
+
+fn openai_usage_reply(text: String, input: u64, cached: u64, output: u64) -> String {
+    let item = json!({
+        "type": "response.output_item.done",
+        "item": {
+            "type": "message",
+            "role": "assistant",
+            "content": [{"type": "output_text", "text": text}],
+        },
+    });
+    let completed = json!({
+        "type": "response.completed",
+        "response": {
+            "model": "gpt-6.2-astra",
+            "status": "completed",
+            "usage": {
+                "input_tokens": input,
+                "input_tokens_details": {"cached_tokens": cached},
+                "output_tokens": output,
+                "output_tokens_details": {"reasoning_tokens": 0},
+            },
+        },
+    });
+    format!("data: {item}\n\ndata: {completed}\n\n")
+}
+
+fn inclusive_usage(
+    label: &str,
+    usage: (u64, u64, u64, u64, u64),
+    expected: (u64, u64, u64),
+) -> Result<(), String> {
+    let (input, cached, output) = expected;
+    let wanted = (input, cached, 0, output, input + output);
+    if usage != wanted {
+        return Err(format!(
+            "Pi {label} usage (input, cached, cache_write, output, total) = {usage:?}, expected {wanted:?} with input including cache reads and writes"
+        ));
+    }
+    Ok(())
+}
+
+fn check_pi_terminal_usage(
+    seed: u64,
+    clock: &Arc<Clock>,
+    mutation: PiParityMutation,
+) -> Result<(), String> {
+    use nanocode::pi::PiBuilder;
+    use nanocode_agent_core::PromptRequest;
+    use nanocode_agent_core::events::AgentEventKind;
+
+    nanocode_backend_pi::sim::mutate(if mutation == PiParityMutation::TurnUsageExclusive {
+        nanocode_backend_pi::sim::Mutation::TurnUsageExclusive
+    } else {
+        nanocode_backend_pi::sim::Mutation::None
+    });
+    let filler = "x".repeat(
+        usize::try_from(nanocode_backend_pi::DEFAULT_KEEP_RECENT_TOKENS)
+            .map_err(|e| e.to_string())?
+            * 5,
+    );
+    let result_cell = std::cell::RefCell::new(None);
+    let mut executor = Executor::new(Arc::clone(clock), Rng::derive(seed, "pi_terminal_usage"));
+    let task: Task<'_> = Box::pin(async {
+        let res: Result<(), String> = async {
+            let sender = Arc::new(ScriptedOpenAiSender::new(vec![
+                openai_usage_reply(format!("first answer {filler}"), 400, 300, 7),
+                openai_usage_reply("second answer".to_owned(), 50, 0, 3),
+                openai_usage_reply("summary of the first turn".to_owned(), 900, 600, 11),
+            ]));
+            let tools = host_tools(
+                PathBuf::from("/workspace"),
+                Arc::new(MemFiles::new()),
+                Arc::new(MockShell),
+            )
+            .map_err(|e| e.to_string())?;
+            let harness = PiHarness::new()
+                .openai(OpenAiEndpoint {
+                    base_url: "https://api.openai.com/v1".to_owned(),
+                    api_key: Some("test-key".to_owned()),
+                    subscription: false,
+                    model_prefix: None,
+                })
+                .sender(sender.clone())
+                .workspace("/workspace")
+                .tools(tools);
+            let kv = SimSql::open(seed, clock);
+            let store = nanocode::session_store(kv.store()).map_err(|e| e.to_string())?;
+            let runtime = nanocode::Nanocode::builder()
+                .runner_management(false)
+                .durability(store)
+                .pi(harness)
+                .for_backend::<nanocode::pi::Pi>()
+                .model("gpt-6.2-astra".to_owned())
+                .workspace("/workspace")
+                .build()
+                .map_err(|e| e.to_string())?;
+            let (agent, mut events) = runtime
+                .spawn()
+                .session_id("pi-terminal-usage")
+                .build()
+                .await
+                .map_err(|e| e.to_string())?;
+            let first = agent
+                .prompt(PromptRequest::new("first").request_id("pi-usage-t1"))
+                .await
+                .map_err(|e| e.to_string())?
+                .result()
+                .await
+                .map_err(|e| e.to_string())?;
+            let usage = first
+                .usage
+                .ok_or_else(|| "Pi turn result carried no usage".to_owned())?;
+            inclusive_usage(
+                "turn result",
+                (
+                    usage.input_tokens(),
+                    usage.cached_input_tokens(),
+                    usage.cache_write_input_tokens(),
+                    usage.output_tokens(),
+                    usage.total_tokens(),
+                ),
+                (400, 300, 7),
+            )?;
+            let mut terminal = None;
+            while let Some(event) = events.try_recv() {
+                if event.kind == AgentEventKind::RunCompleted {
+                    terminal = Some(
+                        serde_json::from_str::<Value>(event.payload.get())
+                            .map_err(|e| e.to_string())?,
+                    );
+                }
+            }
+            let terminal =
+                terminal.ok_or_else(|| "Pi turn published no run.completed".to_owned())?;
+            let field = |name: &str| terminal["usage"][name].as_u64().unwrap_or(u64::MAX);
+            inclusive_usage(
+                "run.completed",
+                (
+                    field("input_tokens"),
+                    field("cached_input_tokens"),
+                    field("cache_write_input_tokens"),
+                    field("output_tokens"),
+                    field("total_tokens"),
+                ),
+                (400, 300, 7),
+            )?;
+            agent
+                .prompt(PromptRequest::new("second").request_id("pi-usage-t2"))
+                .await
+                .map_err(|e| e.to_string())?
+                .result()
+                .await
+                .map_err(|e| e.to_string())?;
+            let compacted = agent
+                .compact_with_usage()
+                .await
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| "Pi manual compaction found nothing to compact".to_owned())?;
+            inclusive_usage(
+                "manual compaction",
+                (
+                    compacted.input_tokens(),
+                    compacted.cached_input_tokens(),
+                    compacted.cache_write_input_tokens(),
+                    compacted.output_tokens(),
+                    compacted.total_tokens(),
+                ),
+                (900, 600, 11),
+            )?;
+            if sender.captured().len() != 3 {
+                return Err(format!(
+                    "Pi terminal usage check made {} model calls, expected 3",
+                    sender.captured().len()
+                ));
+            }
+            let _ = agent.shutdown().await;
+            Ok(())
+        }
+        .await;
+        result_cell.replace(Some(res));
+    });
+    let ended = executor.run(vec![task], Some(clock.now_ns() + 30_000_000_000));
+    while !host::spawned().is_empty() {}
+    nanocode_backend_pi::sim::mutate(nanocode_backend_pi::sim::Mutation::None);
+    result_cell
+        .into_inner()
+        .ok_or_else(|| format!("Pi terminal usage task did not complete (ended={ended:?})"))?
 }
 
 struct PiNoTools;
