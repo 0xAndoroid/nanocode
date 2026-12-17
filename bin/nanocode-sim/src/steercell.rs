@@ -17,6 +17,8 @@ use nanocode_code_mode::{
     ToolContext, ToolDefinition, ToolOutputBody,
     embedded::{CodeModeExecution, CodeModeHost, CodeModeHostError, HostFuture},
 };
+use nanocode_gatelog::{Codec, MemoryGates, ThinkingRetention};
+use nanocode_gates::{GateConfig, GateFacts, Policy, SharedGates, Window};
 use nanocode_sync::Atom;
 use serde_json::{Value, json};
 
@@ -51,12 +53,15 @@ const BEYOND_SETTLE: Duration = Duration::from_secs(10);
 enum Phase {
     Cell,
     Output,
+    Silent,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Backend {
     Claude,
     Codex,
+    CodexGated,
+    CodexFacts,
     Gemini,
     Pi,
 }
@@ -75,6 +80,7 @@ struct Wire {
 enum Reply {
     Cell,
     Writing,
+    Silent,
     Done,
 }
 
@@ -86,9 +92,24 @@ impl Wire {
         match (number, self.phase) {
             (1, Phase::Cell) => Reply::Cell,
             (1, Phase::Output) => Reply::Writing,
+            (1, Phase::Silent) => Reply::Silent,
             _ => Reply::Done,
         }
     }
+
+    async fn hold(&self, reply: Reply) {
+        if reply != Reply::Silent {
+            return;
+        }
+        self.started.store(true, Ordering::Release);
+        while !self.released.load(Ordering::Acquire) {
+            nanocode_platform::sleep(POLL).await;
+        }
+    }
+}
+
+fn whole((head, held): (String, Option<String>)) -> (String, Option<String>) {
+    (head + held.as_deref().unwrap_or_default(), None)
 }
 
 fn chunks<E: Send + 'static>(
@@ -201,6 +222,7 @@ fn anthropic_events(reply: Reply) -> (String, Option<String>) {
             ),
             "event: content_block_stop",
         ),
+        Reply::Silent => whole(anthropic_events(Reply::Writing)),
         Reply::Done => (
             crate::server::events(
                 CLAUDE_MODEL,
@@ -229,6 +251,7 @@ impl HttpTransport for ClaudeWire {
         Box::pin(async move {
             let reply = self.0.reply(request.body.as_bytes());
             drop(request);
+            self.0.hold(reply).await;
             Ok(HttpResponse::new(
                 nanocode_http::types::StatusCode::OK,
                 event_stream(),
@@ -248,7 +271,9 @@ impl nanocode::http::Sender for PiWire {
     {
         Box::pin(async move {
             let body = request.body.collect().await?;
-            Ok(streamed(&self.0, anthropic_events(self.0.reply(&body))))
+            let reply = self.0.reply(&body);
+            self.0.hold(reply).await;
+            Ok(streamed(&self.0, anthropic_events(reply)))
         })
     }
 }
@@ -271,21 +296,25 @@ impl nanocode::http::Sender for GeminiWire {
                 });
                 format!("data: {chunk}\n\n")
             };
-            let body = match self.0.reply(&body) {
+            let reply = self.0.reply(&body);
+            self.0.hold(reply).await;
+            let writing = || {
+                let chunk = json!({
+                    "candidates": [{"content": {"role": "model", "parts": [{"text": WRITING}]}}],
+                    "modelVersion": GEMINI_MODEL,
+                });
+                (
+                    format!("data: {chunk}\n\n"),
+                    Some(last(json!({"text": WRITTEN}))),
+                )
+            };
+            let body = match reply {
                 Reply::Cell => (
                     last(json!({"functionCall": {"name": PYTHON, "args": {"code": CODE}}})),
                     None,
                 ),
-                Reply::Writing => {
-                    let chunk = json!({
-                        "candidates": [{"content": {"role": "model", "parts": [{"text": WRITING}]}}],
-                        "modelVersion": GEMINI_MODEL,
-                    });
-                    (
-                        format!("data: {chunk}\n\n"),
-                        Some(last(json!({"text": WRITTEN}))),
-                    )
-                }
+                Reply::Writing => writing(),
+                Reply::Silent => whole(writing()),
                 Reply::Done => (last(json!({"text": DONE})), None),
             };
             Ok(streamed(&self.0, body))
@@ -307,6 +336,7 @@ impl nanocode::http::Layer for CodexWire {
             drop(request);
             let reply = self.0.reply(&body);
             let number = self.0.calls.load(Ordering::Acquire);
+            self.0.hold(reply).await;
             let id = format!("resp_cell{number}");
             let message = |text: &str| {
                 json!({
@@ -324,7 +354,7 @@ impl nanocode::http::Layer for CodexWire {
                     "name": PYTHON,
                     "arguments": json!({"code": CODE}).to_string(),
                 }),
-                Reply::Writing => message(&format!("{WRITING}{WRITTEN}")),
+                Reply::Writing | Reply::Silent => message(&format!("{WRITING}{WRITTEN}")),
                 Reply::Done => message(DONE),
             };
             let created = codex_sse(&[json!({"type": "response.created", "response": {"id": id}})]);
@@ -332,14 +362,12 @@ impl nanocode::http::Layer for CodexWire {
                 json!({"type": "response.output_item.done", "output_index": 0, "item": item}),
                 json!({"type": "response.completed", "response": {"id": id, "status": "completed", "output": [], "usage": {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2}}}),
             ]);
+            let delta = codex_sse(&[
+                json!({"type": "response.output_text.delta", "output_index": 0, "delta": WRITING}),
+            ]);
             let body = match reply {
-                Reply::Writing => (
-                    created
-                        + &codex_sse(&[
-                            json!({"type": "response.output_text.delta", "output_index": 0, "delta": WRITING}),
-                        ]),
-                    Some(rest),
-                ),
+                Reply::Writing => (created + &delta, Some(rest)),
+                Reply::Silent => (created + &delta + &rest, None),
                 Reply::Cell | Reply::Done => (created + &rest, None),
             };
             Ok(streamed(&self.0, body))
@@ -370,14 +398,46 @@ fn tools(wire: &Arc<Wire>) -> Result<Tools, String> {
         .map_err(|error| format!("tools: {error}"))
 }
 
+struct ExternalEffects;
+
+impl nanocode_gates::Tools for ExternalEffects {
+    fn effect(&self, _tool: &str) -> nanocode_tool_host::effects::EffectClass {
+        nanocode_tool_host::effects::EffectClass::External
+    }
+}
+
+fn facts() -> Arc<GateFacts> {
+    Arc::new(GateFacts::new(GateConfig {
+        store: Arc::new(MemoryGates::new()) as SharedGates,
+        policy: Policy {
+            codec: Codec::Plain,
+            at_risk: Default::default(),
+            seen: Window::Turns(16),
+            thinking: ThinkingRetention::Session,
+        },
+        extract: Arc::new(nanocode_backend_codex::durability::CodexExtract::new(
+            false,
+            Vec::new(),
+        )),
+        tools: Arc::new(ExternalEffects),
+        workspace: None,
+    }))
+}
+
 async fn open(backend: Backend, wire: &Arc<Wire>, kv: &SimSql) -> Result<nanocode::Agent, String> {
-    let store =
-        nanocode::session_store(kv.store()).map_err(|error| format!("session store: {error}"))?;
     let builder = Nanocode::builder()
         .runner_management(false)
         .thinking(Thinking::Low)
-        .workspace(std::env::temp_dir())
-        .durability(store);
+        .workspace(std::env::temp_dir());
+    let builder = match backend {
+        Backend::CodexFacts => builder.gates(facts()),
+        Backend::Claude | Backend::Codex | Backend::CodexGated | Backend::Gemini | Backend::Pi => {
+            builder.durability(
+                nanocode::session_store(kv.store())
+                    .map_err(|error| format!("session store: {error}"))?,
+            )
+        }
+    };
     let runtime = match backend {
         Backend::Claude => {
             let client = ClaudeClient::messages_api(
@@ -393,7 +453,7 @@ async fn open(backend: Backend, wire: &Arc<Wire>, kv: &SimSql) -> Result<nanocod
                 .claude(nanocode::ClaudeHarness::new(client).direct_tools_for(|_| false))
                 .build()
         }
-        Backend::Codex => {
+        Backend::Codex | Backend::CodexGated | Backend::CodexFacts => {
             let openai = nanocode::OpenAi::builder(nanocode::codex::OpenAiAuth::api_key("sk-sim"))
                 .api_base_url(BASE_URL)
                 .transport(nanocode::codex::transport::ResponsesTransport::Https)
@@ -446,7 +506,7 @@ async fn open(backend: Backend, wire: &Arc<Wire>, kv: &SimSql) -> Result<nanocod
                 .build()
                 .await
         }
-        Backend::Codex => {
+        Backend::Codex | Backend::CodexGated | Backend::CodexFacts => {
             spawn
                 .backend::<nanocode::Codex>()
                 .model(nanocode::codex::Model::Luna)
@@ -502,7 +562,7 @@ const fn interrupts(priority: SteerPriority) -> bool {
 }
 
 const fn cuts(backend: Backend, priority: SteerPriority) -> bool {
-    matches!(priority, SteerPriority::Now) && !matches!(backend, Backend::Codex)
+    matches!(priority, SteerPriority::Now) && !matches!(backend, Backend::CodexGated)
 }
 
 fn judged(
@@ -511,7 +571,7 @@ fn judged(
     result: &nanocode::TurnResult,
 ) -> Vec<String> {
     let mut wrong = Vec::new();
-    let cuts = wire.phase == Phase::Output && cuts(backend, priority);
+    let cuts = wire.phase != Phase::Cell && cuts(backend, priority);
     let output = match wire.phase {
         Phase::Cell => {
             let preempts = wire.preempts.load(Ordering::Acquire);
@@ -526,7 +586,7 @@ fn judged(
             }
             if interrupts { INTERRUPTED } else { HELD }
         }
-        Phase::Output => {
+        Phase::Output | Phase::Silent => {
             let before = wire.before_release.load(Ordering::Acquire);
             if cuts && before != 2 {
                 wrong.push(format!(
@@ -585,7 +645,10 @@ fn case(
     });
     let kv = SimSql::open(seed, clock);
     let label = format!("steer_cell {phase:?} {backend:?} {priority:?}");
-    let result = match epoch(seed, clock, &label, turn(backend, priority, &wire, &kv)) {
+    nanocode_backend_codex::sim::release_model_cut(backend == Backend::Codex);
+    let ended = epoch(seed, clock, &label, turn(backend, priority, &wire, &kv));
+    nanocode_backend_codex::sim::release_model_cut(false);
+    let result = match ended {
         (Ended::Finished, Some(Ok(result))) => result,
         (Ended::Finished, Some(Err(error))) => return Err(format!("{label}: {error}")),
         (ended, _) => return Err(format!("{label}: ended {ended:?} without a result")),
@@ -601,10 +664,12 @@ fn case(
 pub fn check(seed: u64, clock: &Arc<Clock>) -> Result<u64, String> {
     let mut calls = 0;
     let mut wrong = Vec::new();
-    for phase in [Phase::Cell, Phase::Output] {
+    for phase in [Phase::Cell, Phase::Output, Phase::Silent] {
         for backend in [
             Backend::Claude,
             Backend::Codex,
+            Backend::CodexGated,
+            Backend::CodexFacts,
             Backend::Gemini,
             Backend::Pi,
         ] {

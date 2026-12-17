@@ -2372,6 +2372,9 @@ async fn accept_turn_steer(
         SteerPriority::NextWithin(after) => accepted_at.checked_add(after),
         SteerPriority::Next => None,
     };
+    steer.cuts = priority == SteerPriority::Now
+        && !crate::sim::mutated(crate::sim::Mutation::NowWaits)
+        && !crate::sim::mutated(crate::sim::Mutation::NowKeepsOutput);
     execution
         .accepted_input(events, &prompt, "steer", id.as_deref())
         .await?;

@@ -54,6 +54,9 @@ pub enum Mutation {
     PinDropsOnSettings,
     DriftNoticeRepeats,
     CompactionKeepsPin,
+    NowKeepsOutput,
+    CutUnsettled,
+    CutUngated,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);
@@ -108,4 +111,16 @@ pub fn mutate(mutation: Mutation) {
 
 pub fn mutated(mutation: Mutation) -> bool {
     MUTATION.load(Ordering::Relaxed) == mutation as u8
+}
+
+std::thread_local! {
+    static MODEL_CUT_RELEASED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub fn release_model_cut(released: bool) {
+    MODEL_CUT_RELEASED.set(released);
+}
+
+pub(crate) fn model_cut_released() -> bool {
+    MODEL_CUT_RELEASED.get()
 }
