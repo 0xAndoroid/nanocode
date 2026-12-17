@@ -651,7 +651,6 @@ impl AntigravityHarness {
             .filter(|_| is_fork && !crate::sim::mutated(crate::sim::Mutation::ForkPrefixDiverges));
         let (pinned_template, tool_result_clearing, pending_system_notice) = if let Some(pinned) =
             resumed_pinned.or(fork_pinned)
-            && pinned.declarations == nano.declarations
             && selected.replacement_workspace().is_none()
             && !nanocode_home::session_settings().overrides_prefix()
         {
