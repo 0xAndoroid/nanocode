@@ -512,6 +512,7 @@ default_table='
 1 canary_agents_restore_failure_cached canary:40 --scenario agents --mutation restore_failure_cached
 1 canary_agents_capacity_untyped canary:40 --scenario agents --mutation capacity_untyped
 1 canary_agents_kept_redelivered canary:40 --scenario agents --mutation kept_redelivered
+1 canary_agents_failed_follow_up_drops_result canary:40 --scenario agents --mutation failed_follow_up_drops_result
 1 canary_agents_facts_journaled canary:40 --scenario agents --mutation facts_journaled
 1 canary_agents_directory_ignores_ids canary:8 --scenario agents --mutation directory_ignores_ids
 1 canary_agents_directory_includes_output canary:8 --scenario agents --mutation directory_includes_output

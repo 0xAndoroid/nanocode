@@ -5696,17 +5696,11 @@ impl Registry {
                 error.push_str("\n\n");
                 error.push_str(&evidence);
             }
-            session.status = AgentStatus::Failed { error };
             session.resume_attempts = 0;
             session.in_flight_calls = Vec::new();
             session.in_flight_omitted = 0;
             session.in_flight_progress = durable::OmittedProgress::default();
-            let settled = session.next_instruction_revision;
-            session.settled_revision = Some(settled);
-            let completion = session.descriptor.parent.is_none().then_some(settled);
-            if let Some(revision) = completion {
-                session.settle_completion(revision);
-            }
+            let completion = session.fail_to_start(session.next_instruction_revision, error);
             Some((
                 session.status.clone(),
                 completion,
@@ -7023,7 +7017,6 @@ impl Registry {
         recovered: Option<u64>,
         context: Option<&AgentContext>,
     ) -> Option<StartedTurn> {
-        let recovering = recovered.is_some();
         let root = root_session_id.to_owned();
         let context = context.cloned();
         let (started, descriptor) = self
@@ -7050,12 +7043,10 @@ impl Registry {
                         next
                     };
 
-                    let delegated = std::mem::take(&mut session.delegated_turn);
-                    let completed =
-                        !delegated && matches!(session.status, AgentStatus::Completed { .. });
-                    if completed || !recovering {
-                        session.follow_up_output =
-                            completed.then(|| session.last_output.clone()).flatten();
+                    if std::mem::take(&mut session.delegated_turn) {
+                        session.follow_up_output = None;
+                    } else if let AgentStatus::Completed { output } = &session.status {
+                        session.follow_up_output = Some(output.clone());
                     }
                     if !matches!(session.status, AgentStatus::Interrupted) {
                         session.in_flight_calls = Vec::new();
@@ -7122,22 +7113,17 @@ impl Registry {
                     .get_mut(&root)
                     .and_then(|scope| scope.sessions.get_mut(&id))?;
                 let turn_revision = session.turn.take().map(|turn| turn.revision);
-                if !matches!(session.status, AgentStatus::Closing | AgentStatus::Closed) {
-                    session.status = AgentStatus::Failed { error };
-                }
                 let settled = turn_revision.unwrap_or_else(|| {
                     let next = session.next_instruction_revision.saturating_add(1);
                     session.next_instruction_revision = next;
                     next
                 });
-                session.settled_revision = Some(settled);
-                let completion = (session.status.wakes_parent()
-                    && session.descriptor.parent.is_none())
-                .then_some(settled);
-                if let Some(revision) = completion {
-                    session.settle_completion(revision);
-                }
-                Some((session.status.clone(), completion, Arc::clone(&session.marks)))
+                let completion = session.fail_to_start(settled, error);
+                Some((
+                    session.status.clone(),
+                    completion,
+                    Arc::clone(&session.marks),
+                ))
             })
             .await;
         let Some((status, completion, lane)) = settled else {
@@ -9846,6 +9832,24 @@ impl ChildSession {
             Residency::Resident(harness) => Some(harness),
             Residency::Detached | Residency::Evicted => None,
         }
+    }
+
+    fn fail_to_start(&mut self, revision: u64, error: String) -> Option<u64> {
+        let follow_up = self.follow_up_output.take();
+        if !matches!(self.status, AgentStatus::Closing | AgentStatus::Closed) {
+            if let Some(output) = follow_up {
+                self.status = AgentStatus::Completed { output };
+                return self.completion.revision();
+            }
+            self.status = AgentStatus::Failed { error };
+        }
+        self.settled_revision = Some(revision);
+        let completion =
+            (self.status.wakes_parent() && self.descriptor.parent.is_none()).then_some(revision);
+        if let Some(revision) = completion {
+            self.settle_completion(revision);
+        }
+        completion
     }
 
     pub(super) fn settle_completion(&mut self, revision: u64) {
