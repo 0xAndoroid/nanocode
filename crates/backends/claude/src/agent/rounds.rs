@@ -1544,6 +1544,8 @@ fn handle_non_tool_stop<'a>(
             && !assistant_view.content.iter().any(
                 |block| matches!(block, ContentBlock::Text { text, .. } if !text.trim().is_empty()),
             )
+            && (!state.ending_after_tools(request.key).await?
+                || crate::sim::mutated(crate::sim::Mutation::EndAfterToolsNudgesSilentAnswer))
         {
             if cancel.is_cancelled() {
                 return Err(NanocodeError::TurnCancelled);
@@ -1603,6 +1605,11 @@ fn finish_turn_round<'a>(
                 pending.push(Message::tool_results(vec![late]).into());
                 resumed = true;
             }
+            if state.ending_after_tools(request.key).await?
+                && !crate::sim::mutated(crate::sim::Mutation::EndAfterToolsResumesLateResult)
+            {
+                continue;
+            }
             let mut steered = Vec::new();
             state
                 .steers_between(
@@ -1621,7 +1628,11 @@ fn finish_turn_round<'a>(
                 break;
             }
         }
-        if resumed {
+        let ending = state.ending_after_tools(request.key).await?;
+        if resumed
+            && (!ending
+                || crate::sim::mutated(crate::sim::Mutation::EndAfterToolsResumesLateResult))
+        {
             conversation.messages.clone_from(pending);
             conversation.summary.clear();
             conversation.advance_boundary();
@@ -1631,7 +1642,6 @@ fn finish_turn_round<'a>(
             state.defer_cursor(cursor, conversation, journal).await?;
             return Ok(TurnEnd::Continue);
         }
-        let ending = state.ending_after_tools(request.key).await?;
         let fresh_attempt_left = state
             .finish_retries
             .is_some_and(|retries| cursor.fresh_attempts < retries.get());
