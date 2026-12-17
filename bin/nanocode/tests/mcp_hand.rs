@@ -367,6 +367,7 @@ fn local_cells_call_mcp_servers_through_the_dispatcher() {
         pyrepl: std::env::split_paths(&std::env::var_os("PATH").unwrap())
             .map(|directory| directory.join("pyrepl"))
             .find(|candidate| candidate.is_file()),
+        policy: Some(Arc::new(|_: &str, _: &Path| Ok(()))),
         ..fixture.options(&dispatch)
     };
     fixture.run(options, &dispatch);

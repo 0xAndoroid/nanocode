@@ -1509,11 +1509,26 @@ mod tests {
                 serde_json::json!({"cmd": "printf promoted", "login": false, "shell": "/bin/sh"})
                     .to_string(),
         };
+        let mut environment: Vec<_> = std::env::vars_os().collect();
+        if !environment.iter().any(|(key, _)| key == "SHELL") {
+            environment.push((
+                "SHELL".into(),
+                nanocode_home::shell::default_shell_path().into(),
+            ));
+        }
+        let scope = Arc::new(nanocode_home::SessionScope {
+            settings: Arc::default(),
+            nanocode_home: std::env::temp_dir(),
+            environment,
+            pass_env: Vec::new(),
+            pyrepl_bin: None,
+            pre_tool_hook: Some(Arc::new(|_, _| Ok(()))),
+        });
         let result = nanocode_executor::Builder::new_current_thread()
             .enable_all()
             .build()
             .expect("runtime")
-            .block_on(ModelRun::execute_model_tool_call(
+            .block_on(scope.run(ModelRun::execute_model_tool_call(
                 &runtime,
                 &ImageHistory::default(),
                 &events,
@@ -1532,7 +1547,7 @@ mod tests {
                 &nanocode_trace::Span::none(),
                 false,
                 DEFAULT_TOOL_OUTPUT_TOKENS,
-            ))
+            )))
             .expect("tool execution");
         assert!(result.success, "{:?}", result.output);
         assert_eq!(result.structured_result["output"], "promoted");

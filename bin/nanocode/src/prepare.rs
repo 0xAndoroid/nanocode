@@ -358,7 +358,10 @@ pub(super) fn tool_environment(args: &SessionArgs) -> Result<Vec<(String, String
             .map(|(name, value)| (name.into(), value.into()))
             .collect(),
     );
-    nanocode_process::set_pre_tool_hook(args.pre_tool_hook.clone());
+    match &args.pre_tool_hook {
+        Some(hook) => nanocode_process::set_pre_tool_hook(Some(hook.clone())),
+        None => nanocode_process::set_allow_all_commands(),
+    }
     Ok(passed)
 }
 

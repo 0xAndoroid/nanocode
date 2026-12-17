@@ -6,7 +6,6 @@ use std::{
     time::Duration,
 };
 
-use nanocode_home::shell::{self, Shell};
 use nanocode_platform::TemporaryFile;
 use nanocode_process::ShellSessions;
 use nanocode_process_contracts::ExecCommand;
@@ -91,13 +90,22 @@ pub fn run(args: &[String]) -> ExitCode {
         .windows(2)
         .any(|pair| pair == ["--mutation", "credit_attempt"]);
     let result = (|| {
-        shell::choose(Shell::psh("/bin/bash".into(), Vec::new()))
-            .map_err(|_| io::Error::other("the command shell is already set"))?;
         let runtime = nanocode_executor::Runtime::new()?;
+        let mut environment: Vec<_> = std::env::vars_os().collect();
+        environment.retain(|(key, _)| key != "SHELL");
+        environment.push(("SHELL".into(), "/bin/bash".into()));
+        let scope = Arc::new(nanocode_process::SessionScope {
+            settings: Arc::default(),
+            nanocode_home: std::env::temp_dir(),
+            environment,
+            pass_env: Vec::new(),
+            pyrepl_bin: None,
+            pre_tool_hook: Some(Arc::new(|_, _| Ok(()))),
+        });
         runtime
-            .block_on(async {
+            .block_on(scope.run(async {
                 nanocode_platform::timeout(Duration::from_secs(10), check(legacy)).await
-            })
+            }))
             .map_err(io::Error::other)?
     })();
     match result {

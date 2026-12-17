@@ -103,6 +103,7 @@ fn run_rpc(home: &Path, endpoint: &str) -> Vec<Value> {
     fs::write(&hook, r#"#!/bin/sh
 case "$(cat)" in
     *blocked*) echo '{"hookSpecificOutput":{"permissionDecision":"deny","permissionDecisionReason":"RPC refused"}}' ;;
+    *) echo '{"hookSpecificOutput":{"permissionDecision":"allow"}}' ;;
 esac
 "#).unwrap();
     fs::set_permissions(&hook, fs::Permissions::from_mode(0o700)).unwrap();

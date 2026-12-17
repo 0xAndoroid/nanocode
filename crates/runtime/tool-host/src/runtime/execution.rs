@@ -1781,13 +1781,81 @@ mod pyrepl_tests {
         dir
     }
 
+    fn test_pyrepl_scope(
+        home: &std::path::Path,
+        policy: Option<nanocode_process::CommandPolicy>,
+    ) -> Arc<nanocode_process::SessionScope> {
+        let pyrepl_bin = code_mode::pyrepl::resolve_pyrepl_bin().expect("pyrepl binary");
+        let mut environment: Vec<_> = std::env::vars_os().collect();
+        if !environment.iter().any(|(key, _)| key == "SHELL") {
+            environment.push((
+                OsString::from("SHELL"),
+                OsString::from(nanocode_home::shell::default_shell_path()),
+            ));
+        }
+        Arc::new(nanocode_process::SessionScope {
+            settings: Arc::default(),
+            nanocode_home: home.to_path_buf(),
+            environment,
+            pass_env: Vec::new(),
+            pyrepl_bin: Some(pyrepl_bin),
+            pre_tool_hook: policy,
+        })
+    }
+
+    #[test]
+    fn native_pyrepl_refuses_without_session_context_or_policy() {
+        let home = temp_dir("fail-closed");
+        let session_id = format!("pyrepl-fail-closed-{}", nanocode_platform::uuid_v4());
+        nanocode_process::set_pre_tool_hook(None);
+
+        run_async(async {
+            let tools = Tools::builder().without_defaults().build().expect("tools");
+            let runtime = ToolRuntime::new_with_tools(&home, Vec::new(), &tools);
+
+            let no_scope = runtime
+                .execute_code_owned(
+                    "print('should not run')",
+                    OwnedToolContext::new("test", &session_id, "call-1", Arc::default(), 4096),
+                )
+                .await
+                .expect("refusal outcome");
+            assert!(!no_scope.success, "expected refusal without session scope");
+            assert!(
+                text_of(&no_scope.output).contains("command policy"),
+                "unexpected output: {}",
+                text_of(&no_scope.output)
+            );
+
+            let scope = test_pyrepl_scope(&home, None);
+            let no_policy = scope
+                .run(runtime.execute_code_owned(
+                    "print('should not run')",
+                    OwnedToolContext::new("test", &session_id, "call-2", Arc::default(), 4096),
+                ))
+                .await
+                .expect("refusal outcome");
+            assert!(
+                !no_policy.success,
+                "expected refusal for session without policy"
+            );
+            assert!(
+                text_of(&no_policy.output).contains("command policy"),
+                "unexpected output: {}",
+                text_of(&no_policy.output)
+            );
+        });
+
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
     #[test]
     fn native_pyrepl_persists_state_across_calls_restarts_and_timeout() {
         let home = temp_dir("state");
-        nanocode_home::set_nanocode_home_override(Some(home.clone()));
         let session_id = format!("pyrepl-state-{}", nanocode_platform::uuid_v4());
+        let scope = test_pyrepl_scope(&home, Some(Arc::new(|_, _| Ok(()))));
 
-        run_async(async {
+        run_async(scope.run(async {
             let tools = Tools::builder().without_defaults().build().expect("tools");
             let runtime = ToolRuntime::new_with_tools(&home, Vec::new(), &tools);
 
@@ -1909,10 +1977,9 @@ mod pyrepl_tests {
                 text_of(&restarted.output)
             );
             assert!(text_of(&restarted.output).contains("False"));
-        });
+        }));
 
         let _ = std::fs::remove_dir_all(&home);
-        nanocode_home::set_nanocode_home_override(None);
     }
 
     #[derive(Default)]
@@ -1951,8 +2018,8 @@ mod pyrepl_tests {
     #[test]
     fn python_nested_policy_stops_refused_calls_before_dispatch() {
         let home = temp_dir("limits");
-        nanocode_home::set_nanocode_home_override(Some(home.clone()));
-        run_async(async {
+        let scope = test_pyrepl_scope(&home, Some(Arc::new(|_, _| Ok(()))));
+        run_async(scope.run(async {
             let session = nanocode_platform::uuid_v4().to_string();
             for (limit, code, count) in [
                 (0, "tools.echo_text(name='blocked')", 0),
@@ -1998,16 +2065,15 @@ mod pyrepl_tests {
                     text_of(&result.output)
                 );
             }
-        });
-        nanocode_home::set_nanocode_home_override(None);
+        }));
         std::fs::remove_dir_all(home).unwrap();
     }
 
     #[test]
     fn python_dispatch_policy_is_identical_on_native_and_local_cells() {
         let home = temp_dir("dispatch");
-        nanocode_home::set_nanocode_home_override(Some(home.clone()));
-        let calls = run_async(async {
+        let scope = test_pyrepl_scope(&home, Some(Arc::new(|_, _| Ok(()))));
+        let calls = run_async(scope.run(async {
             let mut calls = Vec::new();
             for embedded in [false, true] {
                 let session = nanocode_platform::uuid_v4().to_string();
@@ -2045,8 +2111,7 @@ mod pyrepl_tests {
                 }
             }
             calls
-        });
-        nanocode_home::set_nanocode_home_override(None);
+        }));
         std::fs::remove_dir_all(home).unwrap();
         let expected = [(1, true), (0, false), (0, false), (0, false), (0, false)];
         assert_eq!(calls, expected.repeat(2));
@@ -2077,7 +2142,7 @@ mod pyrepl_tests {
     #[test]
     fn native_pyrepl_tool_bridge_calls_harness_and_mcp_tools_and_emits_nested_events() {
         let home = temp_dir("bridge");
-        nanocode_home::set_nanocode_home_override(Some(home.clone()));
+        let scope = test_pyrepl_scope(&home, Some(Arc::new(|_, _| Ok(()))));
         let session_id = format!("pyrepl-bridge-{}", nanocode_platform::uuid_v4());
 
         struct McpAddHandler;
@@ -2095,7 +2160,7 @@ mod pyrepl_tests {
             }
         }
 
-        run_async(async {
+        run_async(scope.run(async {
             let mcp_add = FunctionTool::new(
                 "mcp__demo__add",
                 "Add two numbers via MCP",
@@ -2156,10 +2221,9 @@ print(json.dumps({"a": a, "b": b, "c": c, "names": names}))
             assert_eq!(obs.completed[1].1, "echo_text");
             assert_eq!(obs.completed[2].1, "mcp__demo__add");
             assert!(obs.completed.iter().all(|(_, _, ok)| *ok));
-        });
+        }));
 
         let _ = std::fs::remove_dir_all(&home);
-        nanocode_home::set_nanocode_home_override(None);
     }
 
     #[test]
@@ -2171,7 +2235,7 @@ print(json.dumps({"a": a, "b": b, "c": c, "names": names}))
         let hook_script = home.join("deny-pretool.sh");
         std::fs::write(
             &hook_script,
-            "#!/bin/sh\nbody=$(cat)\ncase \"$body\" in\n  *CRASH_HOOK*) echo private-diagnostic >&2; exit 17 ;;\n  *FORBIDDEN_PY_CMD*) printf '{\"hookSpecificOutput\":{\"permissionDecision\":\"deny\",\"permissionDecisionReason\":\"blocked by deny-pretool\"}}' ;;\n  *) exit 0 ;;\nesac\n",
+            "#!/bin/sh\nbody=$(cat)\ncase \"$body\" in\n  *CRASH_HOOK*) echo private-diagnostic >&2; exit 17 ;;\n  *EMPTY_HOOK*) exit 0 ;;\n  *FORBIDDEN_PY_CMD*) printf '{\"hookSpecificOutput\":{\"permissionDecision\":\"deny\",\"permissionDecisionReason\":\"blocked by deny-pretool\"}}' ;;\n  *) printf '{\"hookSpecificOutput\":{\"permissionDecision\":\"allow\"}}' ;;\nesac\n",
         )
         .expect("write hook");
         std::fs::set_permissions(&hook_script, std::fs::Permissions::from_mode(0o755))
@@ -2229,6 +2293,19 @@ print(json.dumps({"a": a, "b": b, "c": c, "names": names}))
             assert!(
                 !crashed.success && !output.contains("private-diagnostic"),
                 "{output}"
+            );
+
+            let empty = runtime
+                .execute_code_owned(
+                    "subprocess.run(['echo','EMPTY_HOOK'])",
+                    OwnedToolContext::new("test", &session_id, "empty", Arc::default(), 4096),
+                )
+                .await
+                .unwrap();
+            let empty_text = text_of(&empty.output);
+            assert!(
+                !empty.success && empty_text.contains("invalid pre-tool hook response"),
+                "expected empty hook output refusal reason, got: {empty_text}"
             );
 
             let allowed = runtime
