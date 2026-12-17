@@ -128,6 +128,7 @@ impl ModelRun {
                 return Ok(ModelCompactOutcome::Failed { error, checkpoint });
             }
         };
+        self.repin(&mut session.factory, &session.tools)?;
         session
             .conversation
             .observe_server_reasoning(server_reasoning_included);
@@ -488,11 +489,11 @@ impl ModelRun {
             let compaction = self.maybe_compact(
                 self.stats.model_calls,
                 &mut session.conversation,
-                &session.factory,
+                &mut session.factory,
                 CompactionContext {
                     snapshot: session.context.snapshot(),
                     phase: CompactionPhase::PreTurn,
-                    has_subagents: session.tools.contains("spawn_agent"),
+                    tools: &session.tools,
                 },
             );
             let mut compaction = std::pin::pin!(compaction);
@@ -1115,11 +1116,11 @@ impl ModelRun {
                     self.maybe_compact(
                         call_index,
                         &mut session.conversation,
-                        &session.factory,
+                        &mut session.factory,
                         CompactionContext {
                             snapshot: session.context.snapshot(),
                             phase: CompactionPhase::MidTurn,
-                            has_subagents: session.tools.contains("spawn_agent"),
+                            tools: &session.tools,
                         },
                     )
                     .await?;
@@ -1217,11 +1218,11 @@ impl ModelRun {
                     self.maybe_compact(
                         call_index,
                         &mut session.conversation,
-                        &session.factory,
+                        &mut session.factory,
                         CompactionContext {
                             snapshot: session.context.snapshot(),
                             phase: CompactionPhase::MidTurn,
-                            has_subagents: session.tools.contains("spawn_agent"),
+                            tools: &session.tools,
                         },
                     )
                     .await?;
@@ -1248,11 +1249,11 @@ impl ModelRun {
                     self.maybe_compact(
                         call_index,
                         &mut session.conversation,
-                        &session.factory,
+                        &mut session.factory,
                         CompactionContext {
                             snapshot: session.context.snapshot(),
                             phase: CompactionPhase::MidTurn,
-                            has_subagents: session.tools.contains("spawn_agent"),
+                            tools: &session.tools,
                         },
                     )
                     .await?;
@@ -1471,11 +1472,11 @@ impl ModelRun {
             self.maybe_compact(
                 call_index,
                 &mut session.conversation,
-                &session.factory,
+                &mut session.factory,
                 CompactionContext {
                     snapshot: session.context.snapshot(),
                     phase: CompactionPhase::MidTurn,
-                    has_subagents: session.tools.contains("spawn_agent"),
+                    tools: &session.tools,
                 },
             )
             .await?;

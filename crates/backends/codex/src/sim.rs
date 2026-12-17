@@ -54,6 +54,7 @@ pub enum Mutation {
     ReopenKeepsRecordedModel,
     PinDropsOnSettings,
     DriftNoticeRepeats,
+    CompactionKeepsPin,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);

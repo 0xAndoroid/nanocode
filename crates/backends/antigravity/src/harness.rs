@@ -258,7 +258,7 @@ impl AntigravityHarness {
         use crate::driver::{Config, Driver};
         use crate::nanotools::NanoTools;
         use crate::profile::Profile;
-        use crate::request::{Ids, Prefix};
+        use crate::request::Ids;
         use nanocode_agent_config::configuration::{AgentTools, DelegationAuthority};
         use nanocode_agent_core::{AgentHandle, backend::BackendRuntime};
         use nanocode_backend_antigravity_client::Client;
@@ -667,23 +667,21 @@ impl AntigravityHarness {
             .filter(|_| !crate::sim::mutated(crate::sim::Mutation::ResumeRebuildsPrefix));
         let fork_pinned = parent_template
             .filter(|_| is_fork && !crate::sim::mutated(crate::sim::Mutation::ForkPrefixDiverges));
-        let (pinned_template, tool_result_clearing, pending_system_notice) = if let Some(pinned) =
+        let live = crate::fold::PinnedTemplate {
+            system,
+            declarations: nano.declarations.clone(),
+            clearing: self.tool_result_clearing,
+        };
+        let (pinned_template, pending_system_notice) = if let Some(pinned) =
             resumed_pinned.or(fork_pinned)
             && !(crate::sim::mutated(crate::sim::Mutation::PinDropsOnSettings)
                 && nanocode_home::session_settings().overrides_prefix())
         {
-            let notice = nanocode_agent_core::instructions_changed(&pinned.system, &system);
-            let clearing = pinned.clearing;
-            (pinned, clearing, notice)
+            let notice = nanocode_agent_core::instructions_changed(&pinned.system, &live.system);
+            (pinned, notice)
         } else {
-            let pinned = crate::fold::PinnedTemplate {
-                system,
-                declarations: nano.declarations.clone(),
-                clearing: self.tool_result_clearing,
-            };
-            (pinned, self.tool_result_clearing, None)
+            (live.clone(), None)
         };
-        let prefix = Prefix::new(&pinned_template);
         let ids = Ids {
             cascade: session.clone(),
             trajectory: new_id(&format!("trajectory{session}")),
@@ -707,7 +705,6 @@ impl AntigravityHarness {
         let driver = Driver::new(Config {
             client,
             profile,
-            prefix,
             ids,
             nano,
             model,
@@ -726,9 +723,9 @@ impl AntigravityHarness {
             facts,
             host_reinvokes_root: self.host_reinvokes_root,
             steer_preempts_model: self.steer_preempts_model,
-            tool_result_clearing,
             images,
             pinned_template,
+            live,
             pending_system_notice,
         });
         driver.inner.set_fast_mode(fast_mode)?;

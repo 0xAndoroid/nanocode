@@ -899,6 +899,10 @@ default_table='
 1 canary_prompt_pin_gemini_drift_notice_repeats canary:8 --scenario prompt_pin --mutation gemini_drift_notice_repeats
 1 canary_prompt_pin_pi_pin_drops_on_settings canary:8 --scenario prompt_pin --mutation pi_pin_drops_on_settings
 1 canary_prompt_pin_pi_drift_notice_repeats canary:8 --scenario prompt_pin --mutation pi_drift_notice_repeats
+1 canary_prompt_pin_claude_compaction_keeps_pin canary:8 --scenario prompt_pin --mutation claude_compaction_keeps_pin
+1 canary_prompt_pin_codex_compaction_keeps_pin canary:8 --scenario prompt_pin --mutation codex_compaction_keeps_pin
+1 canary_prompt_pin_gemini_compaction_keeps_pin canary:8 --scenario prompt_pin --mutation gemini_compaction_keeps_pin
+1 canary_prompt_pin_pi_compaction_keeps_pin canary:8 --scenario prompt_pin --mutation pi_compaction_keeps_pin
 4 wire_parity pass --scenario wire_parity
 8 pi_parity pass --scenario pi_parity
 2 pi_parity_twice pass --scenario pi_parity --twice

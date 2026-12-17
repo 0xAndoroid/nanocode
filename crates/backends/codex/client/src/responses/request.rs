@@ -171,6 +171,13 @@ impl RequestProfile {
             .as_deref()
     }
 
+    pub(crate) fn with_prefix(mut self, prefix: Arc<[ResponseItem]>) -> Self {
+        self.shared = shared_prefix(&prefix);
+        self.prefix = prefix;
+        self.wire = Arc::default();
+        self
+    }
+
     pub(crate) fn with_request_content(
         mut self,
         prompt_cache_key: String,
