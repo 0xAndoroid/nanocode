@@ -578,6 +578,17 @@ impl ModelRun {
         }
     }
 
+    pub(crate) fn instructions_drift(&self) -> Option<String> {
+        let session = self.session.as_ref()?;
+        let changed = nanocode_agent_core::instructions_changed(
+            prefix_instructions(session.factory.profile().prefix())?,
+            &self.config.base_system_prompt(),
+        )?;
+        (crate::sim::mutated(crate::sim::Mutation::DriftNoticeRepeats)
+            || !self.developer_notice_current(nanocode_agent_core::INSTRUCTIONS_CHANGED, &changed))
+        .then_some(changed)
+    }
+
     pub(crate) fn developer_notice_current(&self, prefix: &str, text: &str) -> bool {
         self.session
             .as_ref()
@@ -905,7 +916,27 @@ pub(crate) fn prepare_resumed_checkpoint(
     if replaced && let ContextBaseline::Known(snapshot) = &mut checkpoint.context_baseline {
         snapshot.environment = None;
     }
-    let refresh = replaced || nanocode_home::session_settings().overrides_prefix();
+    let runtime = tool_runtime(
+        context_source
+            .working_directory()
+            .unwrap_or_else(|| checkpoint.workspace()),
+        config,
+        tools,
+    );
+    let live = request_profile(
+        session_id,
+        checkpoint.prompt_cache_key(),
+        model_tools(&runtime, config, config.model, session_id),
+        &config.base_system_prompt(),
+        config.model,
+        config.lean_custom_tool_arguments,
+        config.headless_tuning(),
+    )?
+    .shared_prefix();
+    let refresh = !checkpoint.request_prefix.is_empty()
+        && (prefix_tools(&checkpoint.request_prefix) != prefix_tools(&live)
+            || (crate::sim::mutated(crate::sim::Mutation::PinDropsOnSettings)
+                && (replaced || nanocode_home::session_settings().overrides_prefix())));
     if refresh || !config.store_responses {
         checkpoint.conversation.reset_for_full_request();
         checkpoint.preserve_inherited_delta = false;
@@ -926,25 +957,8 @@ pub(crate) fn prepare_resumed_checkpoint(
             checkpoint.global_instructions
         }
     });
-    let runtime = tool_runtime(
-        context_source
-            .working_directory()
-            .unwrap_or_else(|| checkpoint.workspace()),
-        config,
-        tools,
-    );
     if refresh || checkpoint.request_prefix.is_empty() {
-        let tool_specs = model_tools(&runtime, config, config.model, session_id);
-        checkpoint.request_prefix = request_profile(
-            session_id,
-            checkpoint.prompt_cache_key(),
-            tool_specs,
-            &config.base_system_prompt(),
-            config.model,
-            config.lean_custom_tool_arguments,
-            config.headless_tuning(),
-        )?
-        .shared_prefix();
+        checkpoint.request_prefix = live;
     }
     let selected_agents_md = context_source
         .project_instructions(checkpoint.workspace())
@@ -955,6 +969,27 @@ pub(crate) fn prepare_resumed_checkpoint(
         runtime,
         context_source,
         selected_agents_md,
+    })
+}
+
+fn prefix_tools(prefix: &[ResponseItem]) -> Option<&[ToolDefinition]> {
+    prefix.iter().find_map(|item| match item {
+        ResponseItem::AdditionalTools { tools, .. } => Some(tools.as_slice()),
+        _ => None,
+    })
+}
+
+fn prefix_instructions(prefix: &[ResponseItem]) -> Option<&str> {
+    prefix.iter().find_map(|item| match item {
+        ResponseItem::Message {
+            role: MessageRole::Developer,
+            content,
+            ..
+        } => match content.as_slice() {
+            [ContentItem::InputText { text }] => Some(&**text),
+            _ => None,
+        },
+        _ => None,
     })
 }
 

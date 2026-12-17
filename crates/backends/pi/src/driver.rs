@@ -2039,22 +2039,27 @@ impl Inner {
             let (live_specs, tool_routes) =
                 collect_tool_specs(&self.config.runtime, &self.config.session_id)?;
             let today = utc_date_ymd(nanocode_platform::unix_millis());
-            let refresh = nanocode_process_contracts::session_settings().overrides_prefix();
-            #[cfg(not(target_family = "wasm"))]
-            let refresh = refresh || self.config.runtime.has_replacement();
+            let refresh = crate::sim::mutated(crate::sim::Mutation::PinDropsOnSettings)
+                && nanocode_process_contracts::session_settings().overrides_prefix();
             let (system_prompt, specs, pinned_cache_key) = if crate::sim::mutated(
                 crate::sim::Mutation::ResumeRebuildsPrefix,
             ) || refresh
             {
                 (self.system_prompt(&live_specs), live_specs, None)
-            } else if let Some(pinned) = (*self.pinned_template.get()).clone() {
-                if !self.template_drift_checked.swap(true, Ordering::AcqRel) {
-                    let live_prompt = self.system_prompt(&live_specs);
-                    if live_prompt != pinned.system_prompt {
-                        let notice = format!(
-                            "<system-reminder>\n{}\n</system-reminder>",
-                            template_drift_notice(&pinned.system_prompt, &live_prompt)
-                        );
+            } else if let Some(pinned) = (*self.pinned_template.get())
+                .clone()
+                .filter(|pinned| pinned.tools == live_specs)
+            {
+                if !self.template_drift_checked.swap(true, Ordering::AcqRel)
+                    && let Some(changed) = nanocode_agent_core::instructions_changed(
+                        &pinned.system_prompt,
+                        &self.system_prompt(&live_specs),
+                    )
+                {
+                    let notice = format!("<system-reminder>\n{changed}\n</system-reminder>");
+                    if crate::sim::mutated(crate::sim::Mutation::DriftNoticeRepeats)
+                        || latest_drift_notice(&messages) != Some(notice.as_str())
+                    {
                         let content = vec![PiContent::Text { text: notice }];
                         messages.push(PiMessage::User {
                             content: content.clone(),
@@ -3223,21 +3228,18 @@ fn utc_date_ymd(unix_ms: u64) -> String {
     format!("{year:04}-{m:02}-{d:02}")
 }
 
-fn template_drift_notice(pinned: &str, live: &str) -> String {
-    let pinned_lines: Vec<&str> = pinned.lines().collect();
-    let live_lines: Vec<&str> = live.lines().collect();
-    let common = pinned_lines
-        .iter()
-        .zip(live_lines.iter())
-        .take_while(|(left, right)| left == right)
-        .count();
-    let delta = live_lines[common..].join("\n");
-    let trimmed = delta.trim();
-    if trimmed.is_empty() {
-        "Session context updated; preserving original cached system prefix.".to_owned()
-    } else {
-        format!("Updated session context (preserving cached system prefix):\n{trimmed}")
-    }
+fn latest_drift_notice(messages: &[PiMessage]) -> Option<&str> {
+    let opening = format!(
+        "<system-reminder>\n{}",
+        nanocode_agent_core::INSTRUCTIONS_CHANGED
+    );
+    messages.iter().rev().find_map(|message| match message {
+        PiMessage::User { content } => match content.as_slice() {
+            [PiContent::Text { text }] if text.starts_with(&opening) => Some(text.as_str()),
+            _ => None,
+        },
+        _ => None,
+    })
 }
 
 #[cfg(all(test, not(target_family = "wasm")))]

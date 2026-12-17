@@ -5806,12 +5806,12 @@ fn refused_tool_changes(error: &NanocodeError) -> bool {
         .any(|name| text.contains(name))
 }
 
-fn delivered_notice(conversation: &Conversation, prefix: &str) -> Option<String> {
+fn delivered_notice(conversation: &Conversation, by: &str, prefix: &str) -> Option<String> {
     conversation
         .messages
         .iter()
         .rev()
-        .filter(|message| message.role() == Role::User && message.mentions(DEVELOPER_NOTICE_OPEN))
+        .filter(|message| message.role() == Role::User && message.mentions(by))
         .find_map(|message| {
             message
                 .view()
@@ -6126,15 +6126,30 @@ impl State {
             ..current
         }
     }
+    fn system_drift(&self) -> Option<String> {
+        let kept = self.kept_prefix.get();
+        let Some(Value::String(sent)) = (*kept).as_ref()?.system.as_deref() else {
+            return None;
+        };
+        let Some(Value::String(live)) = self.build_system() else {
+            return None;
+        };
+        if crate::sim::mutated(crate::sim::Mutation::SystemDriftSilent) {
+            return None;
+        }
+        nanocode_agent_core::instructions_changed(sent, &live)
+    }
     fn context_notices(&self, conversation: &Conversation) -> Vec<String> {
-        if nanocode_home::session_settings().exact_instructions {
+        let exact = nanocode_home::session_settings().exact_instructions;
+        let drift = self.system_drift();
+        if exact && drift.is_none() {
             return Vec::new();
         }
         let context = self.context.get_or_init(|| self.resolve_context());
         let noticed = self.mentions_any(&conversation.messages, &[DEVELOPER_NOTICE_OPEN]);
         let delivered = |prefix: &str| {
             noticed
-                .then(|| delivered_notice(conversation, prefix))
+                .then(|| delivered_notice(conversation, DEVELOPER_NOTICE_OPEN, prefix))
                 .flatten()
         };
         let mut notices = Vec::new();
@@ -6143,7 +6158,7 @@ impl State {
             .then(|| extract_upstream_date(&conversation.messages))
             .flatten();
         let shown = upstream_date.as_deref().unwrap_or(context.date.as_str());
-        if !self.fixed_date && !shown.is_empty() {
+        if !exact && !self.fixed_date && !shown.is_empty() {
             let today = crate::environment::current_date();
             let sent = delivered(DATE_CHANGED);
             let told = sent
@@ -6155,11 +6170,11 @@ impl State {
             }
         }
         let mut sections = Vec::new();
-        if context.fresh_key != context.key {
+        if !exact && context.fresh_key != context.key {
             sections.push(context.fresh.as_deref().unwrap_or_default());
         }
         let kept = self.kept_prefix.get();
-        if let (Some(kept), Some(blocks)) = (kept.as_ref(), &self.system_blocks)
+        if let (false, Some(kept), Some(blocks)) = (exact, kept.as_ref(), &self.system_blocks)
             && let Some(Value::Array(sent)) = kept.system.as_deref()
         {
             sections.extend(
@@ -6169,8 +6184,14 @@ impl State {
                     .filter(|text| !sent.iter().any(|sent| sent["text"].as_str() == Some(*text))),
             );
         }
-        let told = delivered(INSTRUCTIONS_CHANGED);
-        if told.is_some() && sections.is_empty() {
+        let told = match drift {
+            Some(_) if !crate::sim::mutated(crate::sim::Mutation::DriftNoticeRepeats) => {
+                delivered_notice(conversation, INSTRUCTIONS_CHANGED, INSTRUCTIONS_CHANGED)
+            }
+            _ => delivered(INSTRUCTIONS_CHANGED),
+        };
+        sections.extend(drift.as_deref());
+        if !exact && told.is_some() && sections.is_empty() {
             sections.push(context.fresh.as_deref().unwrap_or_default());
         }
         if !sections.is_empty() {

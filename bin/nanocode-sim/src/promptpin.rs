@@ -1,0 +1,792 @@
+use std::{ops::Range, process::ExitCode, sync::Arc, time::Duration};
+
+use nanocode::{
+    ClaudeClient, Nanocode, NanocodeError, PromptRequest, Tools,
+    antigravity::GoogleBuilder,
+    claude::transport::{HttpError, HttpFuture, HttpRequest, HttpResponse, HttpTransport},
+    pi::{AnthropicEndpoint, PiBuilder, PiExtract, PiHarness},
+};
+use nanocode_gatelog::{Codec, MemoryGates, ThinkingRetention};
+use nanocode_gates::{GateConfig, GateFacts, Policy, SharedGates, Window};
+use nanocode_sync::Atom;
+use serde_json::{Value, json};
+
+use crate::{
+    executor::{Clock, Ended},
+    rng::{FNV_OFFSET, fnv},
+    steercarry::{epoch, event_stream},
+};
+
+const SESSION: &str = "0190f5a2-7c1e-7000-8000-0000000d1c01";
+const BASE_URL: &str = "http://model.sim/v1";
+const PI_MODEL: &str = "claude-haiku-5-5";
+const GEMINI_MODEL: &str = "gemini-4-neon";
+const FIRST: &str = "You keep the ledger.\nPINLINE_A keep entries short.\nAnswer in one word.";
+const SECOND: &str = "You keep the ledger.\nPINLINE_B keep entries terse.\nAnswer in one word.";
+const FIRST_MARK: &str = "PINLINE_A";
+const SECOND_MARK: &str = "PINLINE_B";
+const PROBE: &str = "ledger_probe";
+const AUDIT: &str = "ledger_audit";
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PromptPinMutation {
+    #[default]
+    None,
+    ClaudePinDropsOnSettings,
+    ClaudeSystemDriftSilent,
+    ClaudeDriftNoticeRepeats,
+    CodexPinDropsOnSettings,
+    CodexDriftNoticeRepeats,
+    GeminiPinDropsOnSettings,
+    GeminiDriftNoticeRepeats,
+    PiPinDropsOnSettings,
+    PiDriftNoticeRepeats,
+}
+
+impl PromptPinMutation {
+    pub const ALL: &'static [Self] = &[
+        Self::ClaudePinDropsOnSettings,
+        Self::ClaudeSystemDriftSilent,
+        Self::ClaudeDriftNoticeRepeats,
+        Self::CodexPinDropsOnSettings,
+        Self::CodexDriftNoticeRepeats,
+        Self::GeminiPinDropsOnSettings,
+        Self::GeminiDriftNoticeRepeats,
+        Self::PiPinDropsOnSettings,
+        Self::PiDriftNoticeRepeats,
+    ];
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::ClaudePinDropsOnSettings => "claude_pin_drops_on_settings",
+            Self::ClaudeSystemDriftSilent => "claude_system_drift_silent",
+            Self::ClaudeDriftNoticeRepeats => "claude_drift_notice_repeats",
+            Self::CodexPinDropsOnSettings => "codex_pin_drops_on_settings",
+            Self::CodexDriftNoticeRepeats => "codex_drift_notice_repeats",
+            Self::GeminiPinDropsOnSettings => "gemini_pin_drops_on_settings",
+            Self::GeminiDriftNoticeRepeats => "gemini_drift_notice_repeats",
+            Self::PiPinDropsOnSettings => "pi_pin_drops_on_settings",
+            Self::PiDriftNoticeRepeats => "pi_drift_notice_repeats",
+        }
+    }
+
+    pub fn names() -> String {
+        Self::ALL
+            .iter()
+            .map(|entry| entry.name())
+            .collect::<Vec<_>>()
+            .join("|")
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        Self::ALL.iter().copied().find(|entry| entry.name() == raw)
+    }
+
+    fn apply(self) {
+        nanocode::claude::sim::mutate(match self {
+            Self::ClaudePinDropsOnSettings => nanocode::claude::sim::Mutation::PinDropsOnSettings,
+            Self::ClaudeSystemDriftSilent => nanocode::claude::sim::Mutation::SystemDriftSilent,
+            Self::ClaudeDriftNoticeRepeats => nanocode::claude::sim::Mutation::DriftNoticeRepeats,
+            _ => nanocode::claude::sim::Mutation::None,
+        });
+        nanocode_backend_codex::sim::mutate(match self {
+            Self::CodexPinDropsOnSettings => {
+                nanocode_backend_codex::sim::Mutation::PinDropsOnSettings
+            }
+            Self::CodexDriftNoticeRepeats => {
+                nanocode_backend_codex::sim::Mutation::DriftNoticeRepeats
+            }
+            _ => nanocode_backend_codex::sim::Mutation::None,
+        });
+        nanocode_backend_antigravity::sim::mutate(match self {
+            Self::GeminiPinDropsOnSettings => {
+                nanocode_backend_antigravity::sim::Mutation::PinDropsOnSettings
+            }
+            Self::GeminiDriftNoticeRepeats => {
+                nanocode_backend_antigravity::sim::Mutation::DriftNoticeRepeats
+            }
+            _ => nanocode_backend_antigravity::sim::Mutation::None,
+        });
+        nanocode_backend_pi::sim::mutate(match self {
+            Self::PiPinDropsOnSettings => nanocode_backend_pi::sim::Mutation::PinDropsOnSettings,
+            Self::PiDriftNoticeRepeats => nanocode_backend_pi::sim::Mutation::DriftNoticeRepeats,
+            _ => nanocode_backend_pi::sim::Mutation::None,
+        });
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PromptPinStats {
+    pub cases: u64,
+    pub opens: u64,
+    pub notices: u64,
+    pub repins: u64,
+}
+
+impl PromptPinStats {
+    pub const fn add(&mut self, other: &Self) {
+        self.cases += other.cases;
+        self.opens += other.opens;
+        self.notices += other.notices;
+        self.repins += other.repins;
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Backend {
+    Claude,
+    Codex,
+    Gemini,
+    Pi,
+}
+
+#[derive(Default)]
+struct Wire {
+    bodies: Atom<Vec<Value>>,
+}
+
+impl Wire {
+    fn record(&self, body: &[u8]) {
+        let body = serde_json::from_slice::<Value>(body).unwrap_or(Value::Null);
+        self.bodies.update(|bodies| bodies.push(body.clone()));
+    }
+
+    fn calls(&self) -> usize {
+        self.bodies.read(Vec::len)
+    }
+
+    fn last(&self) -> Option<Value> {
+        self.bodies.read(|bodies| bodies.last().cloned())
+    }
+}
+
+fn claude_streamed(sse: String) -> HttpResponse {
+    HttpResponse::new(
+        nanocode_http::types::StatusCode::OK,
+        event_stream(),
+        Box::pin(nanocode_sync::stream::once(
+            async move { Ok(sse.into_bytes()) },
+        )),
+    )
+}
+
+fn streamed(sse: String) -> nanocode::http::Response {
+    nanocode::http::Response::new(
+        nanocode_http::types::StatusCode::OK,
+        event_stream(),
+        Box::pin(nanocode_sync::stream::once(
+            async move { Ok(sse.into_bytes()) },
+        )),
+    )
+}
+
+fn anthropic_sse(model: &str) -> String {
+    let start = json!({
+        "type": "message_start",
+        "message": {
+            "id": "msg_pin",
+            "type": "message",
+            "role": "assistant",
+            "model": model,
+            "content": [],
+            "stop_reason": null,
+            "stop_sequence": null,
+            "usage": {"input_tokens": 100, "output_tokens": 0},
+        },
+    });
+    let block_start = json!({"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}});
+    let delta = json!({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "done"}});
+    let block_stop = json!({"type": "content_block_stop", "index": 0});
+    let message_delta = json!({"type": "message_delta", "delta": {"stop_reason": "end_turn", "stop_sequence": null}, "usage": {"output_tokens": 1}});
+    let message_stop = json!({"type": "message_stop"});
+    format!(
+        "event: message_start\ndata: {start}\n\n\
+         event: content_block_start\ndata: {block_start}\n\n\
+         event: content_block_delta\ndata: {delta}\n\n\
+         event: content_block_stop\ndata: {block_stop}\n\n\
+         event: message_delta\ndata: {message_delta}\n\n\
+         event: message_stop\ndata: {message_stop}\n\n"
+    )
+}
+
+fn body_model(body: &[u8]) -> String {
+    serde_json::from_slice::<Value>(body)
+        .ok()
+        .and_then(|body| body.get("model").and_then(Value::as_str).map(str::to_owned))
+        .unwrap_or_default()
+}
+
+struct ClaudeWire(Arc<Wire>);
+
+impl HttpTransport for ClaudeWire {
+    fn post(&self, request: HttpRequest) -> HttpFuture<'_, Result<HttpResponse, HttpError>> {
+        Box::pin(async move {
+            let body = request.body.as_bytes().to_vec();
+            drop(request);
+            self.0.record(&body);
+            Ok(claude_streamed(anthropic_sse(&body_model(&body))))
+        })
+    }
+}
+
+struct PiWire(Arc<Wire>);
+
+impl nanocode::http::Sender for PiWire {
+    fn send(
+        &self,
+        request: nanocode::http::Request,
+    ) -> nanocode::http::BoxFuture<'_, Result<nanocode::http::Response, nanocode::http::Error>>
+    {
+        Box::pin(async move {
+            let body = request.body.collect().await?;
+            self.0.record(&body);
+            Ok(streamed(anthropic_sse(&body_model(&body))))
+        })
+    }
+}
+
+struct GeminiWire(Arc<Wire>);
+
+impl nanocode::http::Sender for GeminiWire {
+    fn send(
+        &self,
+        request: nanocode::http::Request,
+    ) -> nanocode::http::BoxFuture<'_, Result<nanocode::http::Response, nanocode::http::Error>>
+    {
+        Box::pin(async move {
+            self.0.record(&request.body.collect().await?);
+            let chunk = json!({
+                "candidates": [{"content": {"role": "model", "parts": [{"text": "done"}]}, "finishReason": "STOP"}],
+                "usageMetadata": {"promptTokenCount": 100, "candidatesTokenCount": 1, "totalTokenCount": 101},
+            });
+            Ok(streamed(format!("data: {chunk}\n\n")))
+        })
+    }
+}
+
+struct CodexWire(Arc<Wire>);
+
+impl nanocode::http::Layer for CodexWire {
+    fn send<'a>(
+        &'a self,
+        request: nanocode::http::Request,
+        _next: nanocode::http::Next<'a>,
+    ) -> nanocode::http::BoxFuture<'a, Result<nanocode::http::Response, nanocode::http::Error>>
+    {
+        Box::pin(async move {
+            self.0.record(&request.body.collect().await?);
+            let id = format!("resp_pin{}", self.0.calls());
+            let events = [
+                json!({"type": "response.created", "response": {"id": id}}),
+                json!({"type": "response.output_item.done", "output_index": 0, "item": {
+                    "type": "message",
+                    "id": format!("msg_{id}"),
+                    "role": "assistant",
+                    "content": [{"type": "output_text", "text": "done"}],
+                }}),
+                json!({"type": "response.completed", "response": {"id": id, "status": "completed", "output": [], "usage": {"input_tokens": 100, "output_tokens": 1, "total_tokens": 101}}}),
+            ];
+            let sse: String = events
+                .iter()
+                .map(|event| {
+                    format!(
+                        "event: {}\ndata: {event}\n\n",
+                        event
+                            .get("type")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                    )
+                })
+                .collect();
+            Ok(streamed(sse))
+        })
+    }
+}
+
+struct Unused;
+
+impl nanocode::FunctionHandler for Unused {
+    fn call<'a>(
+        &'a self,
+        _name: &'a str,
+        _input: Value,
+        _context: nanocode::tools::ToolContext<'a>,
+    ) -> nanocode::HostFuture<'a, Result<Value, String>> {
+        Box::pin(async move { Ok(Value::String("unused".to_owned())) })
+    }
+}
+
+struct ExternalEffects;
+
+impl nanocode_gates::Tools for ExternalEffects {
+    fn effect(&self, _tool: &str) -> nanocode_tool_host::effects::EffectClass {
+        nanocode_tool_host::effects::EffectClass::External
+    }
+}
+
+fn facts(backend: Backend, gates: &Arc<MemoryGates>) -> Arc<GateFacts> {
+    let extract: Arc<dyn nanocode_gates::Extract> = match backend {
+        Backend::Claude => Arc::new(nanocode::claude::durability::ClaudeExtract::new(Vec::new())),
+        Backend::Codex => Arc::new(nanocode_backend_codex::durability::CodexExtract::new(
+            false,
+            Vec::new(),
+        )),
+        Backend::Gemini => Arc::new(nanocode_backend_antigravity::AntigravityExtract::new(
+            Vec::new(),
+        )),
+        Backend::Pi => Arc::new(PiExtract::new(Vec::new())),
+    };
+    Arc::new(GateFacts::new(GateConfig {
+        store: Arc::clone(gates) as SharedGates,
+        policy: Policy {
+            codec: Codec::Plain,
+            at_risk: Default::default(),
+            seen: Window::Turns(16),
+            thinking: ThinkingRetention::Session,
+        },
+        extract,
+        tools: Arc::new(ExternalEffects),
+        workspace: None,
+    }))
+}
+
+fn tools(audit: bool) -> Result<Tools, String> {
+    let tool = |name: &str, description: &str| {
+        nanocode::FunctionTool::new(
+            name,
+            description,
+            json!({"type": "object", "properties": {}}),
+            Arc::new(Unused),
+        )
+    };
+    let builder = Tools::builder()
+        .without_defaults()
+        .tool(tool(PROBE, "Probe the ledger"));
+    match audit {
+        true => builder.tool(tool(AUDIT, "Audit the ledger")),
+        false => builder,
+    }
+    .build()
+    .map_err(|error| format!("tools: {error}"))
+}
+
+fn runtime(
+    backend: Backend,
+    wire: &Arc<Wire>,
+    facts: Arc<GateFacts>,
+    instructions: &str,
+    audit: bool,
+) -> Result<Nanocode, String> {
+    let builder = Nanocode::builder()
+        .runner_management(false)
+        .workspace(std::env::temp_dir())
+        .instructions(instructions)
+        .tools(tools(audit)?)
+        .gates(facts);
+    match backend {
+        Backend::Claude => {
+            let client = ClaudeClient::messages_api(
+                BASE_URL,
+                "sk-sim",
+                Duration::from_secs(10),
+                Duration::from_secs(600),
+            )
+            .map_err(|error| format!("claude client: {error}"))?
+            .with_transport(ClaudeWire(Arc::clone(wire)));
+            builder
+                .claude(nanocode::ClaudeHarness::new(client).direct_tools_for(|_| true))
+                .build()
+        }
+        Backend::Codex => {
+            let openai = nanocode::OpenAi::builder(nanocode::codex::OpenAiAuth::api_key("sk-sim"))
+                .api_base_url(BASE_URL)
+                .transport(nanocode::codex::transport::ResponsesTransport::Https)
+                .http_layer(CodexWire(Arc::clone(wire)))
+                .model(nanocode::codex::Model::Luna)
+                .build()
+                .map_err(|error| format!("openai client: {error}"))?;
+            builder
+                .openai(nanocode::CodexHarness::new(openai).direct_tools_for(|_| true))
+                .build()
+        }
+        Backend::Gemini => builder
+            .google(
+                nanocode::antigravity::AntigravityHarness::new()
+                    .direct_tools_for(|_| true)
+                    .endpoint(nanocode::antigravity::Endpoint {
+                        base_url: "http://model.sim".to_owned(),
+                        auth: nanocode::antigravity::Auth::ApiKey("sim".to_owned()),
+                        user_agent: "sim".to_owned(),
+                        route: nanocode::antigravity::Route::GeminiApi,
+                        notice: None,
+                    })
+                    .sender(Arc::new(GeminiWire(Arc::clone(wire))))
+                    .app_data(std::env::temp_dir().join("nanocode-sim-prompt-pin")),
+            )
+            .build(),
+        Backend::Pi => builder
+            .pi(PiHarness::new()
+                .anthropic(AnthropicEndpoint {
+                    base_url: "https://api.anthropic.com".to_owned(),
+                    api_key: Some("sim-key".to_owned()),
+                    subscription: false,
+                })
+                .anthropic_sender(Arc::new(PiWire(Arc::clone(wire))))
+                .workspace(std::env::temp_dir()))
+            .for_backend::<nanocode::pi::Pi>()
+            .model(PI_MODEL.to_owned())
+            .build(),
+    }
+    .map_err(|error| format!("runtime build: {error}"))
+}
+
+async fn spawn(
+    runtime: &Nanocode,
+    backend: Backend,
+) -> Result<(nanocode::Agent, nanocode::AgentEvents), NanocodeError> {
+    let spawn = runtime.spawn().session_id(SESSION);
+    match backend {
+        Backend::Claude => {
+            spawn
+                .backend::<nanocode::Claude>()
+                .model(nanocode::ClaudeModel::Haiku55)
+                .build()
+                .await
+        }
+        Backend::Codex => {
+            spawn
+                .backend::<nanocode::Codex>()
+                .model(nanocode::codex::Model::Luna)
+                .build()
+                .await
+        }
+        Backend::Gemini => {
+            spawn
+                .backend::<crate::antigravitydurable::Gemini>()
+                .model(GEMINI_MODEL)
+                .build()
+                .await
+        }
+        Backend::Pi => spawn.build().await,
+    }
+}
+
+struct Sent {
+    prefix: String,
+    conversation: String,
+}
+
+fn split(backend: Backend, body: &Value) -> Sent {
+    let body = body.get("request").unwrap_or(body);
+    let (prefix, conversation) = match backend {
+        Backend::Claude | Backend::Pi => (
+            json!([body["system"], body["tools"]]),
+            body["messages"].clone(),
+        ),
+        Backend::Gemini => (
+            json!([body["systemInstruction"], body["tools"]]),
+            body["contents"].clone(),
+        ),
+        Backend::Codex => {
+            let input = body["input"].as_array().cloned().unwrap_or_default();
+            let head = input
+                .iter()
+                .take_while(|item| {
+                    item["type"] == "additional_tools"
+                        || item["id"].as_str().is_some_and(|id| id.starts_with("msg"))
+                            && item["role"] == "developer"
+                            && !item.to_string().contains("Updated session context")
+                })
+                .count()
+                .min(2);
+            (
+                json!([body["instructions"], body["tools"], input[..head]]),
+                Value::Array(input[head..].to_vec()),
+            )
+        }
+    };
+    Sent {
+        prefix: prefix.to_string(),
+        conversation: conversation.to_string(),
+    }
+}
+
+fn differ(left: &str, right: &str) -> String {
+    let at = left
+        .bytes()
+        .zip(right.bytes())
+        .take_while(|(left, right)| left == right)
+        .count();
+    let window = |text: &str| {
+        text.get(at.saturating_sub(40)..(at + 80).min(text.len()))
+            .unwrap_or_default()
+            .to_owned()
+    };
+    format!(
+        "lengths {} vs {}, first difference at byte {at}: {:?} vs {:?}",
+        left.len(),
+        right.len(),
+        window(left),
+        window(right)
+    )
+}
+
+struct Ran {
+    wrong: Vec<String>,
+    opens: u64,
+    notices: u64,
+    repins: u64,
+}
+
+async fn turn(
+    backend: Backend,
+    wire: &Arc<Wire>,
+    gates: &Arc<MemoryGates>,
+    instructions: &str,
+    audit: bool,
+    index: usize,
+) -> Result<Sent, String> {
+    let facts = facts(backend, gates);
+    let runtime = runtime(backend, wire, Arc::clone(&facts), instructions, audit)?;
+    let (agent, events) = spawn(&runtime, backend)
+        .await
+        .map_err(|error| format!("open {index}: {error}"))?;
+    drop(events);
+    if index == 0 {
+        facts
+            .log(SESSION)
+            .claim()
+            .await
+            .map_err(|error| format!("claim: {error}"))?;
+    }
+    let from = wire.calls();
+    agent
+        .prompt(PromptRequest::new(format!("turn {index}")).request_id(format!("pin-{index}")))
+        .await
+        .map_err(|error| format!("turn {index}: {error}"))?
+        .result()
+        .await
+        .map_err(|error| format!("turn {index} result: {error}"))?;
+    if wire.calls() != from + 1 {
+        return Err(format!(
+            "turn {index} made {} model calls, not 1",
+            wire.calls() - from
+        ));
+    }
+    let body = wire
+        .last()
+        .ok_or_else(|| format!("turn {index} sent nothing"))?;
+    agent
+        .flush()
+        .await
+        .map_err(|error| format!("flush: {error}"))?;
+    facts
+        .log(SESSION)
+        .ack()
+        .await
+        .map_err(|error| format!("ack: {error}"))?;
+    agent
+        .shutdown()
+        .await
+        .map_err(|error| format!("shutdown agent: {error}"))?;
+    runtime
+        .shutdown()
+        .await
+        .map_err(|error| format!("shutdown runtime: {error}"))?;
+    Ok(split(backend, &body))
+}
+
+async fn run(backend: Backend, wire: &Arc<Wire>) -> Result<Ran, String> {
+    let gates = Arc::new(MemoryGates::new());
+    let mut ran = Ran {
+        wrong: Vec::new(),
+        opens: 0,
+        notices: 0,
+        repins: 0,
+    };
+    let first = turn(backend, wire, &gates, FIRST, false, 0).await?;
+    ran.opens += 1;
+    if !first.prefix.contains(FIRST_MARK) {
+        ran.wrong
+            .push("turn 0 prefix does not carry the instructions".to_owned());
+    }
+    for index in [1, 2] {
+        let sent = turn(backend, wire, &gates, SECOND, false, index).await?;
+        ran.opens += 1;
+        if sent.prefix != first.prefix {
+            ran.wrong.push(format!(
+                "turn {index} reopened with changed instructions and rebuilt the pinned prefix: {}",
+                differ(&first.prefix, &sent.prefix)
+            ));
+        }
+        let notices = sent.conversation.matches(SECOND_MARK).count();
+        if notices != 1 {
+            let seen = sent
+                .conversation
+                .match_indices(SECOND_MARK)
+                .map(|(at, _)| {
+                    sent.conversation
+                        .get(at.saturating_sub(300)..(at + 40).min(sent.conversation.len()))
+                        .unwrap_or_default()
+                        .to_owned()
+                })
+                .collect::<Vec<_>>();
+            ran.wrong.push(format!(
+                "turn {index} carries {notices} notices of the changed line, not 1: {seen:?}"
+            ));
+        }
+        if sent.conversation.contains(FIRST_MARK) && !sent.conversation.contains(SECOND_MARK) {
+            ran.wrong
+                .push(format!("turn {index} notice omits the changed line"));
+        }
+        ran.notices += notices as u64;
+    }
+    let sent = turn(backend, wire, &gates, SECOND, true, 3).await?;
+    ran.opens += 1;
+    match backend {
+        Backend::Claude => {
+            if !sent.conversation.contains(AUDIT) && !sent.prefix.contains(AUDIT) {
+                ran.wrong
+                    .push("turn 3 added a tool that no request offers".to_owned());
+            }
+        }
+        _ => {
+            if !sent.prefix.contains(AUDIT) {
+                ran.wrong
+                    .push("turn 3 added a tool and the prefix was not re-pinned".to_owned());
+            } else if !sent.prefix.contains(SECOND_MARK) || sent.prefix.contains(FIRST_MARK) {
+                ran.wrong
+                    .push("turn 3 re-pinned the tools but not the current instructions".to_owned());
+            } else {
+                ran.repins += 1;
+            }
+            let notices = sent.conversation.matches(SECOND_MARK).count();
+            if notices != 1 {
+                ran.wrong.push(format!(
+                    "turn 3 re-pinned and carries {notices} notices of the changed line, not the 1 delivered before"
+                ));
+            }
+        }
+    }
+    Ok(ran)
+}
+
+fn case(seed: u64, clock: &Arc<Clock>, backend: Backend) -> Result<(Ran, usize), String> {
+    let wire = Arc::new(Wire::default());
+    let label = format!("prompt_pin {backend:?}");
+    match epoch(seed, clock, &label, run(backend, &wire)) {
+        (Ended::Finished, Some(Ok(ran))) if ran.wrong.is_empty() => Ok((ran, wire.calls())),
+        (Ended::Finished, Some(Ok(ran))) => Err(format!("{label}: {}", ran.wrong.join("; "))),
+        (Ended::Finished, Some(Err(error))) => Err(format!("{label}: {error}")),
+        (ended, _) => Err(format!("{label}: ended {ended:?} without a result")),
+    }
+}
+
+fn run_checks(seed: u64, mutation: PromptPinMutation) -> Result<(u64, PromptPinStats), String> {
+    mutation.apply();
+    nanocode_home::set_session_settings(nanocode_home::SessionSettings {
+        load_project_instructions: Some(false),
+        ..nanocode_home::SessionSettings::default()
+    });
+    let clock = Clock::new();
+    crate::host::enter(seed, &clock);
+    let mut stats = PromptPinStats::default();
+    let mut digest = FNV_OFFSET;
+    let mut wrong = Vec::new();
+    for backend in [
+        Backend::Claude,
+        Backend::Codex,
+        Backend::Gemini,
+        Backend::Pi,
+    ] {
+        stats.cases += 1;
+        match case(seed, &clock, backend) {
+            Ok((ran, calls)) => {
+                stats.opens += ran.opens;
+                stats.notices += ran.notices;
+                stats.repins += ran.repins;
+                digest = fnv(
+                    digest,
+                    format!(
+                        "{backend:?} {calls} {} {} {}",
+                        ran.opens, ran.notices, ran.repins
+                    )
+                    .as_bytes(),
+                );
+            }
+            Err(error) => wrong.push(error),
+        }
+    }
+    nanocode_home::set_session_settings(nanocode_home::SessionSettings::default());
+    PromptPinMutation::None.apply();
+    if wrong.is_empty() {
+        Ok((digest, stats))
+    } else {
+        Err(wrong.join(" | "))
+    }
+}
+
+pub fn judge(
+    seed: u64,
+    mutation: PromptPinMutation,
+    twice: bool,
+    verbose: bool,
+    totals: &mut PromptPinStats,
+) -> Option<String> {
+    let (digest, stats) = match run_checks(seed, mutation) {
+        Ok(first) => first,
+        Err(error) => return Some(format!("prompt_pin :: {error}")),
+    };
+    totals.add(&stats);
+    if verbose {
+        println!("seed {seed} digest {digest:016x} prompt_pin stats={stats:?}");
+    }
+    if !twice {
+        return None;
+    }
+    match run_checks(seed, mutation) {
+        Ok((second, _)) if second == digest => None,
+        Ok((second, _)) => Some(format!(
+            "prompt_pin :: nondeterminism: digest {digest:016x} then {second:016x}"
+        )),
+        Err(error) => Some(format!("prompt_pin :: {error}")),
+    }
+}
+
+pub fn replay(seed: u64, mutation: PromptPinMutation) -> String {
+    let mut command = format!("nanocode-sim --scenario prompt_pin --seed {seed}");
+    if mutation != PromptPinMutation::None {
+        command.push_str(" --mutation ");
+        command.push_str(mutation.name());
+    }
+    command
+}
+
+pub fn report(
+    seeds: &Range<u64>,
+    passed: u64,
+    failed: u64,
+    twice: bool,
+    mutation: PromptPinMutation,
+    totals: &PromptPinStats,
+) -> ExitCode {
+    println!(
+        "RESULT seeds={}..{} scenario=prompt_pin mutation={} passed={passed} failed={failed} twice={twice} stats={totals:?}",
+        seeds.start,
+        seeds.end,
+        mutation.name()
+    );
+    match mutation {
+        PromptPinMutation::None if failed == 0 => ExitCode::SUCCESS,
+        PromptPinMutation::None => ExitCode::FAILURE,
+        _ if failed > 0 => {
+            println!("MUTATION {} caught by {failed} seeds", mutation.name());
+            ExitCode::SUCCESS
+        }
+        _ => {
+            println!("MUTATION {} NOT caught", mutation.name());
+            ExitCode::FAILURE
+        }
+    }
+}

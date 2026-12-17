@@ -475,7 +475,9 @@ pub(super) fn build_inner(mut builder: ClaudeBuilder) -> Result<(Arc<State>, Age
         });
     restored.developer_notices.extend(stopped);
     let settings = nanocode_home::session_settings();
-    if builder.hand_environment.is_some() || settings.overrides_prefix() {
+    if crate::sim::mutated(crate::sim::Mutation::PinDropsOnSettings)
+        && (builder.hand_environment.is_some() || settings.overrides_prefix())
+    {
         restored.context = None;
     }
     let kept_prefix = restored

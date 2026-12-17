@@ -119,6 +119,9 @@ pub enum Mutation {
     ReopenKeepsRecordedModel,
     SwitchKeepsLatch,
     ReturnedLatchUnsaved,
+    PinDropsOnSettings,
+    SystemDriftSilent,
+    DriftNoticeRepeats,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);
