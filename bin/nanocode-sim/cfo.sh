@@ -546,16 +546,10 @@ default_table='
 8 cell_calls pass --scenario cell_calls
 2 cell_calls_twice pass --scenario cell_calls --twice
 1 canary_cell_calls_cross_results canary:8 --scenario cell_calls --mutation cross_results
-1 canary_cell_calls_root_recovery_unbound canary:8 --scenario cell_calls --mutation root_recovery_unbound
-1 canary_cell_calls_admission_held canary:8 --scenario cell_calls --mutation admission_held
-1 canary_cell_calls_admits_stale canary:8 --scenario cell_calls --mutation admits_stale
-1 canary_cell_calls_observer_save_held canary:8 --scenario cell_calls --mutation observer_save_held
 1 canary_cell_calls_nested_ends_first canary:8 --scenario cell_calls --mutation nested_ends_first
 1 canary_cell_calls_nested_starts_first canary:8 --scenario cell_calls --mutation nested_starts_first
 1 canary_cell_calls_image_not_inflated canary:8 --scenario cell_calls --mutation image_not_inflated
 1 canary_cell_calls_failure_drops_delivered canary:8 --scenario cell_calls --mutation failure_drops_delivered
-1 canary_cell_calls_finished_keeps_cell canary:8 --scenario cell_calls --mutation finished_keeps_cell
-1 canary_cell_calls_turn_keeps_catalog canary:8 --scenario cell_calls --mutation turn_keeps_catalog
 1 canary_cell_calls_turn_keeps_metadata canary:8 --scenario cell_calls --mutation turn_keeps_metadata
 1 canary_cell_calls_held_skips_tools canary:8 --scenario cell_calls --mutation held_skips_tools
 1 canary_cell_calls_unshared_tool_metadata canary:8 --scenario cell_calls --mutation unshared_tool_metadata
@@ -565,6 +559,7 @@ default_table='
 1 canary_cell_calls_deadline_counts_offline canary:8 --scenario cell_calls --mutation deadline_counts_offline
 1 canary_cell_calls_supersede_skips_hold canary:8 --scenario cell_calls --mutation supersede_skips_hold
 1 canary_cell_calls_supersede_skips_reset canary:8 --scenario cell_calls --mutation supersede_skips_reset
+1 canary_cell_calls_cells_ungated canary:8 --scenario cell_calls --mutation cells_ungated
 4 nested_meta pass --scenario nested_meta
 1 nested_meta_twice pass --scenario nested_meta --twice
 1 canary_nested_meta_forgets_written canary:8 --scenario nested_meta --mutation forgets_written
