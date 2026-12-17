@@ -1492,7 +1492,10 @@ fn mutations() -> ExitCode {
         add("egress", egress::EgressMutation::names());
         add("capture", capture::CaptureMutation::names());
         add("shell_stop", "credit_attempt".to_owned());
-        add("shell_output", "hide_prompt|hold_line".to_owned());
+        add(
+            "shell_output",
+            "hide_prompt|hold_line|background_stripped".to_owned(),
+        );
     }
     add("shell_memory", "own_budget".to_owned());
     #[cfg(target_os = "linux")]
