@@ -1345,12 +1345,11 @@ fn check_code_only_rebind(
     let clock = Clock::new();
     let session_id = format!("sim-code-rebind-{seed}");
     let request_id = format!("req-code-rebind-{seed}");
-    let exec_v1_desc = format!("Run JS code V1 catalog alpha_{seed}");
-    let exec_v2_desc = format!("Run JS code V2 catalog alpha_{seed} + beta_added_{seed}");
-    let wait_desc = format!("Wait on exec cell {seed}");
+    let python_v1_desc = format!("Run Python code V1 catalog alpha_{seed}");
+    let python_v2_desc = format!("Run Python code V2 catalog alpha_{seed} + beta_added_{seed}");
 
-    let make_exec_def = |desc: String| ToolDefinition {
-        name: "exec".into(),
+    let make_python_def = |desc: String| ToolDefinition {
+        name: "python".into(),
         description: desc.into(),
         input_schema: json!({
             "type": "object",
@@ -1362,24 +1361,11 @@ fn check_code_only_rebind(
         defer_loading: false,
         cache_control: None,
     };
-    let make_wait_def = |desc: String| ToolDefinition {
-        name: "wait".into(),
-        description: desc.into(),
-        input_schema: json!({
-            "type": "object",
-            "properties": { "cell_id": { "type": "string" } },
-            "required": ["cell_id"]
-        })
-        .into(),
-        strict: None,
-        defer_loading: false,
-        cache_control: None,
-    };
 
     let sql = SimSql::open(seed ^ 0xC0DE, &clock);
 
-    // Epoch 1: Static exec(V1)+wait so persisted cursor has empty dynamic_tool_names.
-    // Round 1 invokes exec, commits mid-turn cursor, then Round 2 hangs until simulated crash.
+    // Epoch 1: Static python(V1) so persisted cursor has empty dynamic_tool_names.
+    // Round 1 invokes python, commits mid-turn cursor, then Round 2 hangs until simulated crash.
     let transport1 = MockTransport::scripted(
         &clock,
         vec![
@@ -1389,8 +1375,8 @@ fn check_code_only_rebind(
                     "msg_code_1",
                     MODEL_SONNET,
                     None,
-                    "tu_exec_1",
-                    "exec",
+                    "tu_python_1",
+                    "python",
                     &json!({ "code": "1 + 1" }),
                 ),
             },
@@ -1407,13 +1393,12 @@ fn check_code_only_rebind(
             let transport1 = Arc::clone(&transport1);
             let session_id = session_id.clone();
             let request_id = request_id.clone();
-            let exec_v1 = make_exec_def(exec_v1_desc.clone());
-            let wait_v1 = make_wait_def(wait_desc.clone());
+            let python_v1 = make_python_def(python_v1_desc);
             async move {
                 let state = DurableSession::open(sql.store(), session_id.clone())
                     .await
                     .map_err(|err| format!("open sql epoch1: {err}"))?;
-                let static_tools = vec![exec_v1, wait_v1];
+                let static_tools = vec![python_v1];
                 let (agent, _events) =
                     Claude::builder(sim_client(transport1, "http://claude.sim")?, MODEL_SONNET)
                         .session_id(session_id)
@@ -1444,7 +1429,7 @@ fn check_code_only_rebind(
         return Err("claude_code_rebind epoch1 captured no Round 1 request".into());
     }
 
-    // Epoch 2: Cold-reopen mid-turn cursor with dynamic_tools providing exec(V2)+wait.
+    // Epoch 2: Cold-reopen mid-turn cursor with dynamic_tools providing python(V2).
     let transport2 = MockTransport::scripted(
         &clock,
         vec![ScriptedReply::Sse {
@@ -1455,8 +1440,7 @@ fn check_code_only_rebind(
     let epoch2_wires = run_sync(seed, "claude_code_rebind_epoch2", &clock, {
         let sql = sql.clone();
         let transport2 = Arc::clone(&transport2);
-        let exec_v2 = make_exec_def(exec_v2_desc.clone());
-        let wait_v2 = make_wait_def(wait_desc);
+        let python_v2 = make_python_def(python_v2_desc);
         async move {
             let state = DurableSession::open(sql.store(), session_id.clone())
                 .await
@@ -1468,11 +1452,9 @@ fn check_code_only_rebind(
             .session_id(session_id)
             .code_only(true)
             .tools_factory(move |_handle| {
-                let exec_v2 = exec_v2.clone();
-                let wait_v2 = wait_v2.clone();
-                Ok(ClaudeTools::new().dynamic_tools(move || {
-                    simple_tool_catalog(vec![exec_v2.clone(), wait_v2.clone()])
-                }))
+                let python_v2 = python_v2.clone();
+                Ok(ClaudeTools::new()
+                    .dynamic_tools(move || simple_tool_catalog(vec![python_v2.clone()])))
             })
             .durability(state)
             .await

@@ -201,11 +201,11 @@ enum HttpPlan {
         response_id: String,
         text: String,
     },
-    ResponsesCustomToolCall {
+    ResponsesFunctionCall {
         response_id: String,
         call_id: String,
         tool_name: String,
-        input: String,
+        arguments: String,
     },
     ChatText {
         id: String,
@@ -499,18 +499,18 @@ impl HostTransport for ArcSimWire {
                     });
                     responses_sse(&response_id, item)
                 }
-                Some(HttpPlan::ResponsesCustomToolCall {
+                Some(HttpPlan::ResponsesFunctionCall {
                     response_id,
                     call_id,
                     tool_name,
-                    input,
+                    arguments,
                 }) => {
                     let item = json!({
-                        "type": "custom_tool_call",
-                        "id": format!("ctc_{call_id}"),
+                        "type": "function_call",
+                        "id": format!("fc_{call_id}"),
                         "call_id": call_id,
                         "name": tool_name,
-                        "input": input
+                        "arguments": arguments
                     });
                     responses_sse(&response_id, item)
                 }
@@ -1679,6 +1679,7 @@ fn code_mode_tools_with_desc(
         ))
         .build()
         .expect("code-mode tools build")
+        .code_mode_host(crate::simpython::SimPythonHost::code_only())
 }
 
 fn check_legacy_restore_splices_live_tools(
@@ -1696,11 +1697,11 @@ fn check_legacy_restore_splices_live_tools(
     let prompt_text = format!("legacy crash turn {:x}", rng.draw());
 
     let wire = SimWire::new(Arc::clone(&clock));
-    wire.push_http(HttpPlan::ResponsesCustomToolCall {
+    wire.push_http(HttpPlan::ResponsesFunctionCall {
         response_id: format!("resp_leg1_{seed}"),
         call_id: format!("call_leg_{seed}"),
-        tool_name: "exec".to_owned(),
-        input: "await tools.sim_nested_op({ x: \"1\" }); text(1)".to_owned(),
+        tool_name: "python".to_owned(),
+        arguments: json!({ "code": "tools.sim_nested_op(x=\"1\")\nprint(1)" }).to_string(),
     });
     wire.push_http(HttpPlan::ResponsesText {
         response_id: format!("resp_leg2_{seed}"),
@@ -1754,7 +1755,7 @@ fn check_legacy_restore_splices_live_tools(
             entered_epoch1.load(Ordering::Acquire),
             wire.http_requests()
                 .first()
-                .map(|r| r.body.contains("exec"))
+                .map(|r| r.body.contains("python"))
         )
     })?;
 
