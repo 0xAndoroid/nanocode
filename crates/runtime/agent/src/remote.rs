@@ -489,13 +489,15 @@ impl RemoteBackend {
         let session_id = Arc::clone(&self.session_id);
         let conversation = Arc::clone(&self.conversation);
         Box::pin(async move {
-            if children.host.reruns_resent_turns()
+            let volatile = children.host.reruns_resent_turns();
+            if volatile
                 && let Some(registry) = children.registry.upgrade()
                 && let Err(error) = registry
                     .facts_remote_dispatching(&session_id, &request_id)
                     .await
             {
-                nanocode_trace::warn!(%error, session_id = &*session_id, request_id, "could not record that a remote child may take its turn");
+                requests.remove_if(&key, |_| true);
+                return Err(NanocodeError::backend("remote child dispatch", error));
             }
             let mut attempt = 0_u32;
             let turn: ChildTurn = loop {
@@ -521,7 +523,8 @@ impl RemoteBackend {
                 }
             };
             conversation.store(true, Ordering::Release);
-            if let Some(registry) = children.registry.upgrade()
+            if !volatile
+                && let Some(registry) = children.registry.upgrade()
                 && let Err(error) = registry
                     .facts_remote_dispatched(&session_id, &request_id)
                     .await

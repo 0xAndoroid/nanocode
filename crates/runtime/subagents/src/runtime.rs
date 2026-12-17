@@ -3992,13 +3992,24 @@ impl Registry {
         self.facts_remote(session_id);
         if crate::sim::mutated(crate::sim::Mutation::FactsCutUnlogged)
             || request_id.starts_with("subagent-steer:")
-            || !crate::harness::delivers(request_id, session_id).is_empty()
         {
             return Ok(());
         }
         let root = self.root_of(session_id);
         if !self.keeps_only_facts(&root) {
-            return Ok(());
+            let messages = harness::Delivery::carried(request_id, session_id);
+            if messages.is_empty() || self.store_for(&root).is_none() {
+                return Ok(());
+            }
+            let scope = root.clone();
+            self.state
+                .call(move |state| {
+                    for id in messages {
+                        state.mark_message_terminal(&scope, id);
+                    }
+                })
+                .await;
+            return self.persist_durably(&root).await;
         }
         let Some(host) = self.claims.read(|claims| claims.hosts.get(&root).cloned()) else {
             return Ok(());

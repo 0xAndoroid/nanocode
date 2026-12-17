@@ -173,6 +173,7 @@ default_table='
 1 runtime_sql_remote_pinned_close_message pass --scenario runtime --store sql --children remote --seed 559288643416904524
 1 runtime_sql_remote_pinned_close_cancel pass --scenario runtime --store sql --children remote --seed 557886671430719270
 1 runtime_sql_remote_pinned_close_start pass --scenario runtime --store sql --children remote --seed 7300000000000016081
+1 runtime_sql_remote_pinned_message_cut pass --scenario runtime --store sql --children remote --seed 1690
 4 agents_board pass --scenario agents --subagents-board
 1 canary_coordinator_forgets_spawns canary:200 --scenario runtime --children remote --mutation coordinator-forgets-spawns
 1 canary_reopen_forgets_agents canary:100 --scenario runtime --store log --subagents-board --mutation reopen-forgets-agents
@@ -195,6 +196,7 @@ default_table='
 1 canary_child_drop_unlogged canary:400 --scenario runtime --store log --children remote --mutation child-drop-unlogged
 1 canary_child_cut_rerun canary:400 --scenario runtime --store log --children remote --mutation child-cut-rerun
 1 canary_child_cut_unlogged canary:400 --scenario runtime --store log --children remote --mutation child-cut-unlogged
+1 canary_child_message_cut_unlogged canary:1 --scenario runtime --store sql --children remote --seed 1690 --mutation child-cut-unlogged
 1 canary_child_last_output_dropped canary:1024 --scenario runtime --store log --children remote --mutation child-last-output-dropped
 # child-settles-lazily: OneLog-only: turned off settle_durably, which only the OneLog and OneLog thread-scope stores have; remote children run on the gate log since a25c776b1.
 4 workspace_host pass --scenario workspace_host
