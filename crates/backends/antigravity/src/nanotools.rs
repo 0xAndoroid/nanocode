@@ -163,7 +163,8 @@ fn builtin(
     parameters: &Value,
     claude_read_file: bool,
 ) -> Option<Builtin> {
-    let pinned = nanocode_backend_antigravity_tools::declaration(name)?;
+    let commands = nanocode_home::session_settings().shell_commands;
+    let pinned = nanocode_backend_antigravity_tools::session_declaration(name, commands)?;
     let parsed: Value = serde_json::from_str(pinned).ok()?;
     if parsed["description"].as_str() != Some(description) {
         return description
