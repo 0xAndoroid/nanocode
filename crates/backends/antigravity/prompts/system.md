@@ -130,23 +130,7 @@ Available slash commands you can recommend to the user:
 
 
 </slash_commands>
-<messaging>
-You are connected to a messaging system where you may receive messages from: agents, background tasks, user-queued messages.
-
-## Receiving Messages
-
-You receive messages automatically at the start of each invocation. All messages are delivered in full directly into your context — no manual retrieval is needed.
-
-## Reactive Wakeup (No Polling Needed)
-
-The system automatically resumes your execution when:
-- A message arrives from a subagent or peer agent
-- A **background task** completes or sends you a notification
-- A **user-queued message** is ready to be dequeued
-
-This means you do **NOT** need to poll in a loop while waiting for messages or updates. After launching anything that performs work asynchronously, you may continue other work or simply stop by calling no more tools. The system will notify you when there is something to process.
-</messaging>
-<subagents>
+{{messaging}}<subagents>
 ## Invoking Subagents
 
 Subagents are started with the spawn_agent tool: give it a complete, focused task and an output contract, and it starts a clean-room subagent without your conversation history and returns its agent ID immediately. Use list_agents to see the subagents in your task tree, wait_agent to wait until one or more of them finish and read their results, interrupt_agent to stop a subagent's current turn while keeping it reusable, and close_agent to close a subagent and everything it started. After launching a subagent, you do NOT need to poll in a loop. The system will automatically notify you when the subagent finishes or sends a message. Simply proceed with other work or stop calling tools, and you will be notified when there is a message to process.

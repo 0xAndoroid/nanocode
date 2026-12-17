@@ -4,8 +4,8 @@ use crate::format::{
 use crate::schedule::Cron;
 use crate::{Execution, files};
 use nanocode_process_contracts::{
-    ExecCommand, ExecCommandResult, FileHost, OutputUnit, SessionEnvironment, ShellExecutor,
-    WriteStdin,
+    ExecCommand, ExecCommandResult, FileHost, MAX_EXEC_YIELD_MS, MAX_POLL_YIELD_MS, OutputUnit,
+    SessionEnvironment, ShellCommands, ShellExecutor, WriteStdin,
 };
 use nanocode_sync::{Atom, Notify};
 use nanocode_sys::base64::STANDARD;
@@ -525,7 +525,8 @@ impl Engine {
         args: &Value,
         step: u128,
     ) -> Execution {
-        if let Some(declaration) = crate::declaration(name)
+        let commands = nanocode_process_contracts::session_settings().shell_commands;
+        if let Some(declaration) = crate::session_declaration(name, commands)
             && let Err(error) = crate::validate::validate(declaration, args)
         {
             return Execution::Text(Outcome::Error(format!(
@@ -620,12 +621,17 @@ impl Engine {
     ) -> Result<Outcome, String> {
         let command = text(args, "CommandLine").unwrap_or_default().to_owned();
         let summary = text(args, "toolSummary").unwrap_or_default().to_owned();
-        let wait = u64::try_from(
-            integer(args, "WaitMsBeforeAsync")
-                .unwrap_or(500)
-                .clamp(500, 10_000),
-        )
-        .unwrap_or(500);
+        let wait = match nanocode_process_contracts::session_settings().shell_commands {
+            ShellCommands::Background => Some(
+                u64::try_from(
+                    integer(args, "WaitMsBeforeAsync")
+                        .unwrap_or(500)
+                        .clamp(500, 10_000),
+                )
+                .unwrap_or(500),
+            ),
+            ShellCommands::Foreground => None,
+        };
         let daemon = flag(args, "IsDaemon");
         let workspace = self.inner.workspace.clone();
         let started = nanocode_platform::now();
@@ -636,7 +642,7 @@ impl Engine {
             None,
             Some(false),
             true,
-            Some(wait),
+            Some(wait.unwrap_or(MAX_EXEC_YIELD_MS)),
             Some(UNLIMITED),
         )
         .with_output_unit(OutputUnit::Chars)
@@ -659,16 +665,19 @@ impl Engine {
                 .await;
             return Err("the agent closed while the command started".to_owned());
         }
-        let mut output = result.output.clone();
-        loop {
-            let elapsed =
-                u64::try_from(nanocode_platform::elapsed(started).as_millis()).unwrap_or(u64::MAX);
-            let (None, Some(shell_session)) = (result.exit_code, result.session_id) else {
-                break;
+        let mut output = String::new();
+        while let (None, Some(shell_session)) = (result.exit_code, result.session_id) {
+            let poll = if let Some(wait) = wait {
+                let elapsed = u64::try_from(nanocode_platform::elapsed(started).as_millis())
+                    .unwrap_or(u64::MAX);
+                if elapsed >= wait {
+                    break;
+                }
+                wait - elapsed
+            } else {
+                MAX_POLL_YIELD_MS
             };
-            if elapsed >= wait {
-                break;
-            }
+            output.push_str(&result.output);
             result = self
                 .inner
                 .shell
@@ -676,20 +685,34 @@ impl Engine {
                     WriteStdin::new(
                         i32::try_from(shell_session).unwrap_or_default(),
                         String::new(),
-                        Some(wait - elapsed),
+                        Some(poll),
                         Some(UNLIMITED),
                     )
                     .with_output_unit(OutputUnit::Chars)
                     .from_caller(session.owner.clone()),
                 )
                 .await;
-            output.push_str(&result.output);
         }
         if let Some(shell_session) = owned
             && ended(&result)
         {
             session.release(shell_session);
         }
+        if wait.is_none()
+            && let Some(error) = result.error.take()
+        {
+            if result.output != error {
+                output.push_str(&result.output);
+            }
+            if output.is_empty() {
+                return Err(error);
+            }
+            let (preview, _) = self
+                .finish_output(session, "run_command", step, output)
+                .await;
+            return Err(format!("{error}\n{preview}"));
+        }
+        output.push_str(&result.output);
         match (result.exit_code, result.session_id) {
             (Some(code), _) => {
                 if let Some(error) = result.error.filter(|_| output.is_empty()) {
