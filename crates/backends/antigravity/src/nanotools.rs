@@ -9,7 +9,7 @@ use nanocode_tool_host::runtime::ToolRuntime;
 use nanocode_tool_host::{
     CodeModeToolPolicy, ToolContext, ToolDefinition, ToolInput, ToolOutput, Tools,
 };
-use nanocode_types::preview;
+use nanocode_types::{events::AgentOutput, preview};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -35,13 +35,19 @@ pub struct Notices {
 
 pub(crate) struct ToolCallOutput {
     pub(crate) text: String,
+    pub(crate) agent_outputs: Vec<AgentOutput>,
     pub(crate) full: Option<String>,
     pub(crate) parts: Vec<Part>,
     pub(crate) truncated: bool,
 }
 
 impl ToolCallOutput {
-    fn direct(output: ToolOutput) -> std::result::Result<Self, Self> {
+    fn direct(name: &str, mut output: ToolOutput) -> std::result::Result<Self, Self> {
+        let agent_outputs = if matches!(name, "wait_agent" | "list_agents") {
+            AgentOutput::reported(name, &output.take_structured_result()).collect()
+        } else {
+            Vec::new()
+        };
         let (mut text, parts) = match output.output {
             ToolOutputBody::Text(text) => (text, Vec::new()),
             body => body_parts(&body),
@@ -49,6 +55,7 @@ impl ToolCallOutput {
         nanocode_tool_host::image::omit_image_data_from_text(&mut text);
         let result = Self {
             text,
+            agent_outputs,
             full: output.event_text,
             parts,
             truncated: false,
@@ -63,6 +70,7 @@ impl ToolCallOutput {
     const fn error(text: String) -> Self {
         Self {
             text,
+            agent_outputs: Vec::new(),
             full: None,
             parts: Vec::new(),
             truncated: false,
@@ -483,7 +491,7 @@ impl NanoTools {
                     .execute_tool(&target, ToolInput::Freeform(input.to_owned()), context)
                     .await
                     .map_err(|error| ToolCallOutput::error(error.to_string()))?;
-                ToolCallOutput::direct(output)
+                ToolCallOutput::direct(&target, output)
             }
             Route::Function(target) => {
                 let raw = serde_json::value::to_raw_value(args)
@@ -493,7 +501,7 @@ impl NanoTools {
                     .execute_tool(&target, ToolInput::Function(raw), context)
                     .await
                     .map_err(|error| ToolCallOutput::error(error.to_string()))?;
-                ToolCallOutput::direct(output)
+                ToolCallOutput::direct(&target, output)
             }
         }
     }
@@ -597,7 +605,7 @@ impl NanoTools {
             }
             Route::Function(target) | Route::Freeform(target) => {
                 let output = self.runtime.recover_tool(target, context).await?;
-                Some(ToolCallOutput::direct(output))
+                Some(ToolCallOutput::direct(target, output))
             }
         }
     }
@@ -632,6 +640,7 @@ fn flatten(definitions: Vec<ToolDefinition>) -> Vec<ToolDefinition> {
 fn rendered(
     execution: nanocode_tool_host::embedded::CodeModeExecution,
 ) -> std::result::Result<ToolCallOutput, ToolCallOutput> {
+    let agent_outputs = execution.agent_outputs();
     let truncated = execution.truncated;
     let (body, parts) = body_parts(&execution.output);
     let mut text = std::iter::once(body)
@@ -646,6 +655,7 @@ fn rendered(
     nanocode_tool_host::image::omit_image_data_from_text(&mut text);
     let result = ToolCallOutput {
         text,
+        agent_outputs,
         full: None,
         parts,
         truncated,
