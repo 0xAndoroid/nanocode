@@ -79,6 +79,7 @@ fn config(reply: impl Fn(&Value) -> Option<String> + Send + Sync + 'static) -> D
         initial_template: None,
         cache_retention: CacheRetention::None,
         initial_last_request_unix_ms: 0,
+        initial_steps: Default::default(),
         initial_last_input_tokens: 0,
         initial_last_est_tokens: 0,
     }
@@ -668,5 +669,136 @@ fn cold_reopen_closes_held_calls_across_an_edit_without_replaying_them() {
         let resumed = agent.prompt(request()).await.unwrap();
         assert_eq!(resumed.await.unwrap().final_message, "done");
         assert!(!replay.started.is_fired());
+    });
+}
+
+#[test]
+fn context_prefix_keeps_effect_result_and_gate_log_tool_result_raw() {
+    run(async {
+        let store = Arc::new(MemoryGates::new());
+        let log = gates(store.clone());
+        let turns = GateTurns::open(log.clone(), "session")
+            .await
+            .unwrap()
+            .acknowledging(true);
+        turns.begin("t1".into(), "go".into()).await.unwrap();
+        let response = json!({
+            "content": [{"type": "tool_call", "id": "call_1", "name": "probe", "arguments": {}}],
+            "usage": PiUsage::default(),
+            "stop_reason": "tool_use",
+            "provider": "anthropic"
+        });
+        let raw_output = serde_json::value::to_raw_value(&json!({
+            "tool_name": "probe",
+            "content": [{"type": "text", "text": "ok"}],
+            "is_error": false,
+            "success": true,
+        }))
+        .unwrap();
+        let header = nanocode_tool_host::context_steps::ContextStepHeader {
+            step: 25,
+            line: "[Context: 25% of window used (25,000 / 100,000 tokens)]".into(),
+        };
+        let live = fold_facts::<PiFold>(&*log)
+            .await
+            .unwrap()
+            .commit_batch(
+                &*log,
+                vec![
+                    Fact::Decision(Decision::Backend(PiDecision::TurnStarted {
+                        request_id: "t1".into(),
+                        prompt: vec![PiContent::Text { text: "go".into() }],
+                        steers: Vec::new(),
+                    })),
+                    Fact::ModelOut(ModelOut {
+                        turn: "t1".into(),
+                        response: serde_json::value::to_raw_value(&response).unwrap(),
+                        content: None,
+                        duration_ns: None,
+                        attempt: None,
+                        time_to_first_event_ns: None,
+                        time_to_first_output_ns: None,
+                        replayed: false,
+                    }),
+                ],
+                None,
+            )
+            .await
+            .unwrap();
+        let model_out = live.seq();
+        live.commit_batch(
+            &*log,
+            vec![
+                Fact::Intent(Intent {
+                    turn: Some("t1".into()),
+                    call_id: "call_1".into(),
+                    tool: "probe".into(),
+                    target: IntentTarget::ToolUse(BlockRef {
+                        model_out,
+                        block: 0,
+                    }),
+                    cell: false,
+                }),
+                Fact::EffectResult(EffectResult {
+                    call_id: "call_1".into(),
+                    output: raw_output,
+                    duration_ns: Some(1),
+                    status: Some("completed".into()),
+                    tool: Some("probe".into()),
+                    structured_result: None,
+                }),
+                Fact::Decision(Decision::Backend(PiDecision::ContextPrefix {
+                    call_id: "call_1".into(),
+                    header: header.clone(),
+                })),
+            ],
+            None,
+        )
+        .await
+        .unwrap();
+        log.ack().await.unwrap();
+
+        let gate_log = nanocode_agent::gate_log::GateLog::open(log.clone(), "session")
+            .await
+            .unwrap();
+        let page = gate_log.page(0, 128).await.unwrap();
+        let logged_results: Vec<Value> = page
+            .events
+            .into_iter()
+            .filter_map(|event| {
+                let parsed: Value = serde_json::from_str(event.event.get()).unwrap();
+                (parsed["event"]["type"] == "tool.result")
+                    .then(|| parsed["event"]["payload"].clone())
+            })
+            .collect();
+        assert_eq!(logged_results.len(), 1);
+        let result_obj = &logged_results[0]["result"];
+        assert!(result_obj.get("context_step").is_none());
+        assert_eq!(
+            result_obj["content"],
+            json!([{"type": "text", "text": "ok"}])
+        );
+
+        let cold = fold_facts::<PiFold>(&*log).await.unwrap();
+        assert_eq!(cold.state().steps.context_step, 25);
+        assert!(matches!(
+            &cold.state().messages[2],
+            PiMessage::ToolResult { content, .. }
+                if content == &[PiContent::Text {
+                    text: "[Context: 25% of window used (25,000 / 100,000 tokens)]\nok".into()
+                }]
+        ));
+        let mut folded = cold.state().clone();
+        assert!(
+            nanocode_durability::facts::DurableFold::apply(
+                &mut folded,
+                99,
+                Fact::Decision(Decision::Backend(&PiDecision::ContextPrefix {
+                    call_id: "call_1".into(),
+                    header,
+                })),
+            )
+            .is_err()
+        );
     });
 }

@@ -2,6 +2,7 @@ use super::*;
 use crate::client::responses::FunctionOutputContent;
 use nanocode_code_mode::contract::ToolOutputContent;
 use nanocode_sync::{Slot, Swap, SwapOption};
+use nanocode_tool_host::context_steps::ContextStepHeader;
 use nanocode_tool_host::deadline::{Cap, Deadline};
 use nanocode_tool_host::embedded::NestedToolRoute;
 use nanocode_types::events::AgentOutput;
@@ -621,16 +622,79 @@ fn interrupted_tool_host(error: nanocode_code_mode::embedded::CodeModeHostError)
     )
 }
 
+pub(super) enum ResultContext {
+    Fresh(ContextStepHeader),
+    Replay,
+}
+
+impl ResultContext {
+    async fn apply(
+        self,
+        steps: Option<&ExecutionSteps>,
+        call_id: String,
+        output: &mut FunctionOutputBody,
+        previous: &mut u8,
+    ) -> Result<bool> {
+        match self {
+            Self::Fresh(header) => {
+                let step = header.step;
+                super::facts::prepend(output, &header);
+                if let Some(steps) = steps {
+                    super::facts::fact_context_prefix(steps, call_id, header).await?;
+                }
+                *previous = step;
+                Ok(true)
+            }
+            Self::Replay => {
+                let Some(facts) = steps.and_then(ExecutionSteps::facts) else {
+                    return Ok(false);
+                };
+                let mark = *previous;
+                let restored = facts
+                    .read(move |fold| {
+                        if fold.context_step <= mark {
+                            return None;
+                        }
+                        let item = fold.settled_output(&call_id)?;
+                        Some((
+                            fold.context_step,
+                            primary_output(std::slice::from_ref(item))?.clone(),
+                        ))
+                    })
+                    .await?;
+                if let Some((step, body)) = restored {
+                    *output = body;
+                    *previous = step;
+                    Ok(true)
+                } else {
+                    Ok(false)
+                }
+            }
+        }
+    }
+}
+
+pub(super) struct ToolBatch {
+    pub(super) calls: Vec<CodeCall>,
+    pub(super) history: Option<Arc<SharedHistory>>,
+    pub(super) turn_id: String,
+    pub(super) context: Option<ResultContext>,
+}
+
 impl ModelRun {
     pub(super) async fn execute_model_tools(
         &mut self,
         tools: &ToolRuntime,
         conversation: &mut ConversationState,
         call_index: u32,
-        calls: Vec<CodeCall>,
-        history: Option<Arc<SharedHistory>>,
-        turn_id: String,
+        batch: ToolBatch,
     ) -> Result<()> {
+        let ToolBatch {
+            calls,
+            history,
+            turn_id,
+            mut context,
+        } = batch;
         self.active_tool_batch_started_at = Some(Instant::now());
         let mut prepared = Vec::with_capacity(calls.len());
         for call in calls {
@@ -853,7 +917,28 @@ impl ModelRun {
             self.active_tool_calls.remove(active_index);
             let call_id = completed.call_id.clone();
             let items = self.finish_completed_tool_call(completed, &active.progress)?;
-            conversation.append(super::facts::named_outputs(&call_id, history_tokens, items));
+            let mut items = super::facts::named_outputs(&call_id, history_tokens, items);
+            let applied = if context.is_some()
+                && !matches!(active.kind, CodeCallKind::ToolSearch)
+                && let Some(output) = super::facts::primary_output_mut(&mut items, &call_id)
+                && let Some(render) = context.take()
+            {
+                render
+                    .apply(
+                        execution_steps.as_ref(),
+                        call_id,
+                        output,
+                        &mut conversation.context_step,
+                    )
+                    .await?
+            } else {
+                false
+            };
+            if applied {
+                conversation.managed.append_rendered(items);
+            } else {
+                conversation.append(items);
+            }
         }
         self.finish_active_tool_batch_wall();
         Ok(())

@@ -90,6 +90,7 @@ impl<'de> Deserialize<'de> for RecordedModelStep {
 }
 
 pub(super) struct ModelCallOutcome {
+    pub(super) replayed: bool,
     pub(super) request: RequestHistory,
     pub(super) response: TurnResult,
     pub(super) transport_continuation_valid: bool,
@@ -471,6 +472,7 @@ impl ModelRun {
         Ok(Some(ModelCallOutcome {
             request: request_history,
             response,
+            replayed,
             transport_continuation_valid,
             server_reasoning_included,
             images_omitted,

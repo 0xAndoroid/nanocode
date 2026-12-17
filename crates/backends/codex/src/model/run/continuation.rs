@@ -14,6 +14,11 @@ struct CurrentExecution {
     context_baseline: ContextBaseline,
     #[serde(default)]
     reasoning: crate::reasoning::ReasoningState,
+    #[serde(
+        default,
+        skip_serializing_if = "nanocode_tool_host::context_steps::is_initial"
+    )]
+    context_step: u8,
     #[serde(default)]
     context_usage: Option<Usage>,
     #[serde(default)]
@@ -322,6 +327,7 @@ impl ModelRun {
                 None,
                 restored_continuation,
                 Some(self.continuation_policy()),
+                saved.context_step,
             )?
         };
         session.conversation.restore_tool_prefix(&mut prefix);
@@ -467,6 +473,7 @@ impl ModelRun {
             client_authored: session.conversation.managed.client_authored().clone(),
             context_baseline: session.context.baseline(),
             reasoning: session.conversation.reasoning.clone(),
+            context_step: session.conversation.context_step,
             context_usage: session.conversation.managed.context_usage().0.cloned(),
             server_reasoning_included: session.conversation.managed.context_usage().1,
             context_usage_is_estimate: session.conversation.managed.context_usage_is_estimate(),
@@ -534,6 +541,7 @@ mod tests {
                 None,
                 Some(("resp_saved", 1)),
                 None,
+                0,
             )
             .expect("execution history");
             conversation.restore_tool_prefix(&mut prefix);
@@ -568,6 +576,7 @@ mod tests {
             None,
             Some(("resp_old", 1)),
             None,
+            0,
         )
         .expect("resume");
         let managed = &checkpoint.conversation.managed;

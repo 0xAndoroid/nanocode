@@ -437,6 +437,7 @@ pub(super) fn run_rounds<'a>(
                 conversation.recovery_notices.push(upgrade.notice);
             }
             let record = response.record;
+            let replayed = response.replayed;
             let skips = response.replayed
                 && crate::sim::mutated(crate::sim::Mutation::EscalationReplaySkipped);
             let mut response = response.message;
@@ -847,6 +848,7 @@ pub(super) fn run_rounds<'a>(
 
             state.publish_boundary(fork_snapshot);
             let mut results = vec![None; tool_calls.len()];
+            let mut delivered = vec![false; tool_calls.len()];
             let mut interrupted = false;
             let steer_boundary = index
                 .saturating_add(1)
@@ -894,6 +896,9 @@ pub(super) fn run_rounds<'a>(
                         let (result, completion) = result?;
                         if let Some(completion) = completion {
                             journal.complete(completion);
+                        }
+                        if !cancel.is_cancelled() {
+                            delivered[position] = true;
                         }
                         results[position] = Some(result);
                     }
@@ -943,6 +948,9 @@ pub(super) fn run_rounds<'a>(
                             break;
                         };
                         interrupted |= result.is_none();
+                        if result.is_some() && !cancel.is_cancelled() {
+                            delivered[position] = true;
+                        }
                         results[position] = result.transpose()?;
                         remaining -= 1;
                     }
@@ -1002,6 +1010,16 @@ pub(super) fn run_rounds<'a>(
                     }
                 }
                 let appended_start = pending.len();
+                state
+                    .render_context_step(
+                        &cursor,
+                        conversation,
+                        &mut results,
+                        &delivered,
+                        &response.usage,
+                        replayed,
+                    )
+                    .await?;
                 pending.push(Message::tool_results(results).into());
                 for steered in read_between {
                     State::read_steers(&mut cursor, &mut pending, steered);
@@ -1777,6 +1795,7 @@ fn finish_turn_round<'a>(
                 &state.available_tools(),
                 pending,
             );
+            conversation.context_step = 0;
             cursor.fresh_attempts = cursor.fresh_attempts.saturating_add(1);
             cursor.finish_checked = false;
             cursor.output_continuations = 0;

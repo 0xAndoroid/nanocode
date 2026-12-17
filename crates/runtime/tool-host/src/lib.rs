@@ -9,6 +9,7 @@ pub mod contract {
     pub use nanocode_tools::*;
 }
 
+pub mod context_steps;
 pub mod deadline;
 pub mod effects;
 pub mod embedded;

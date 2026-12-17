@@ -748,6 +748,7 @@ pub(super) fn summarize_locked<'a>(
         }
         context.previous_message_id = Some(response.id.clone());
         context.summary = continued;
+        context.context_step = 0;
         context.recovery_notices.drain(..summarized_notices);
         context.rapid_compactions = match mode {
             CompactionMode::Automatic if context.rounds_since_compaction < 3 => {

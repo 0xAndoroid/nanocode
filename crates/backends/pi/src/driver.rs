@@ -1,5 +1,6 @@
 use crate::anthropic::{self, AnthropicEndpoint};
 use crate::durability::{FAMILY, PiCheckpointPayload, decode_messages, prompt_messages};
+use crate::fold::ContextSteps;
 use crate::fold::{
     ENDED_AFTER_TOOLS, ForkBoundary, MAX_OUTPUT_CONTINUATIONS, OUTPUT_CONTINUATION_PROMPT,
     PiCompacted, PiDecision, PiFold, PiPinnedTemplate, TurnEnd, before_trailing_users,
@@ -519,6 +520,7 @@ pub struct DriverConfig {
     pub fact_log: Option<Arc<dyn FactLog>>,
     pub initial_fold: Option<Folded<PiFold>>,
     pub initial_messages: Vec<PiMessage>,
+    pub(crate) initial_steps: ContextSteps,
     pub(crate) initial_completed: Option<ForkBoundary>,
     pub initial_template: Option<PiPinnedTemplate>,
     pub cache_retention: CacheRetention,
@@ -561,6 +563,7 @@ pub struct Inner {
     trigger: Atom<Option<u64>>,
     messages: Atom<Vec<PiMessage>>,
     local_completed: Atom<Option<ForkBoundary>>,
+    steps: Atom<ContextSteps>,
     folded: Atom<Option<Folded<PiFold>>>,
     active: Atom<Option<ActiveTurn>>,
     withdrawn_steers: Atom<std::collections::HashSet<String>>,
@@ -605,6 +608,7 @@ impl Driver {
             .map(nanocode_tool_host::deadline::Reminders::new);
         Self {
             inner: Arc::new(Inner {
+                steps: Atom::new(config.initial_steps),
                 config,
                 life: AtomicU8::new(OPEN),
                 busy: AtomicBool::new(false),
@@ -703,6 +707,14 @@ fn tool_supports_parallel(
         | ToolRoute::ClaudeEdit
         | ToolRoute::CodexExecCommand => false,
     }
+}
+
+fn compacted_steps(completed: &Option<ForkBoundary>, previous: ContextSteps) -> ContextSteps {
+    let mut steps = ContextSteps::default();
+    if matches!(completed, Some(ForkBoundary::BeforeCompaction(_))) {
+        steps.completed_context_step = previous.completed_context_step;
+    }
+    steps
 }
 
 fn tool_call_batches(
@@ -1248,6 +1260,7 @@ impl Inner {
             let state = folded.state_mut();
             payload.messages = std::mem::take(&mut state.messages);
             payload.completed = state.completed.take();
+            payload.steps = state.steps;
             payload.ends = Some(std::mem::take(&mut state.ends));
             payload.boundary_ends = state.boundary_ends.take();
             payload.template = state.template.take();
@@ -1257,6 +1270,7 @@ impl Inner {
         } else {
             payload.messages = (*self.messages.get()).clone();
             payload.completed = (*self.local_completed.get()).clone();
+            payload.steps = *self.steps.get();
             payload.template = (*self.pinned_template.get()).clone();
             payload.last_request_unix_ms = self.last_request_unix_ms.load(Ordering::Acquire);
             payload.last_input_tokens = self.last_input_tokens.load(Ordering::Acquire);
@@ -1293,6 +1307,7 @@ impl Inner {
                 let state = prefix.state_mut();
                 payload.messages = std::mem::take(&mut state.messages);
                 payload.completed = state.completed.take();
+                payload.steps = state.steps;
                 payload.ends = Some(std::mem::take(&mut state.ends));
                 payload.boundary_ends = state.boundary_ends.take();
             }
@@ -1308,6 +1323,7 @@ impl Inner {
                 NanocodeError::InvalidCheckpoint("Pi fork boundary exceeds history".into())
             })?
             .to_vec();
+        payload.steps.context_step = payload.steps.completed_context_step;
         payload.completed = Some(ForkBoundary::Prefix(payload.messages.len()));
         if transient
             && crate::sim::mutated(crate::sim::Mutation::TransientForkChangesCacheKey)
@@ -1330,6 +1346,7 @@ impl Inner {
             .await?;
             let messages = (*self.messages.get()).clone();
             let seed = PiCompacted {
+                steps: *self.steps.get(),
                 completed: Some(ForkBoundary::Prefix(messages.len())),
                 output_limits: None,
                 ends: if crate::sim::mutated(crate::sim::Mutation::ForkCompletionDropped) {
@@ -1715,6 +1732,7 @@ impl Inner {
         let mut payload = self.checkpoint_payload().await?;
         if let Some(len) = completed {
             payload.completed = Some(ForkBoundary::Prefix(len));
+            payload.steps.completed_context_step = payload.steps.context_step;
         }
         let encoded = EncodedPayload::encode(&payload.to_value()).map_err(agent_error)?;
         durable
@@ -1861,6 +1879,7 @@ impl Inner {
             };
             let legacy = crate::sim::legacy_records(&self.config.session_id);
             let compacted = PiCompacted {
+                steps: compacted_steps(&completed, state.steps),
                 completed,
                 output_limits: active_turn.as_ref().map(|_| state.output_limits),
                 ends: (!legacy).then_some(ends),
@@ -1873,9 +1892,13 @@ impl Inner {
                 .commit_batch(log.as_ref(), facts, None)
                 .await
                 .map_err(|error| agent_error(error.into()))?;
+            self.steps.set(updated.state().steps);
             self.folded.set(Some(updated));
         } else {
-            self.local_completed.set(self.local_completed.read(before));
+            let completed = self.local_completed.read(before);
+            self.steps
+                .set(compacted_steps(&completed, *self.steps.get()));
+            self.local_completed.set(completed);
         }
         self.messages.set(messages.to_vec());
         self.last_input_tokens.store(0, Ordering::Release);
@@ -1935,6 +1958,7 @@ impl Inner {
         let folded = fold_facts::<PiFold>(log.as_ref())
             .await
             .map_err(|error| agent_error(error.into()))?;
+        self.steps.set(folded.state().steps);
         self.messages.set(folded.state().messages.clone());
         self.pinned_template.set(folded.state().template.clone());
         self.folded.set(Some(folded));
@@ -2534,6 +2558,13 @@ impl Inner {
             let mut round_all_errors = true;
             let mut round_error_sig = String::new();
             let mut extract_block_idx: u32 = 0;
+            let mut header = nanocode_tool_host::context_steps::for_session(
+                self.steps.get().context_step,
+                response.usage.total_input_tokens(),
+                self.config
+                    .context_window
+                    .unwrap_or_else(|| default_context_window(self.model_name())),
+            );
             let batches = tool_call_batches(&tool_calls, &tool_routes, &self.config.runtime);
             for batch in batches {
                 if cancel.is_fired() || self.life() != OPEN {
@@ -2647,7 +2678,7 @@ impl Inner {
                 for (idx, result) in batch.clone().zip(batch_results) {
                     let call = &tool_calls[idx];
                     let (result, tool_duration_ns) = result;
-                    let Some((result_content, is_error)) = result else {
+                    let Some((mut result_content, is_error)) = result else {
                         batch_cancelled = true;
                         let cancelled_content = vec![PiContent::Text {
                             text: OpenToolCalls::INTERRUPTED.to_owned(),
@@ -2714,12 +2745,15 @@ impl Inner {
                     } else {
                         round_all_errors = false;
                     }
-                    if let Ok(output_raw) = serde_json::value::to_raw_value(&json!({
-                        "tool_name": call.name,
-                        "content": result_content,
-                        "is_error": is_error,
-                        "success": !is_error,
-                    })) {
+                    if self.config.fact_log.is_some() {
+                        let output = json!({
+                            "tool_name": call.name,
+                            "content": result_content,
+                            "is_error": is_error,
+                            "success": !is_error,
+                        });
+                        let output_raw = serde_json::value::to_raw_value(&output)
+                            .map_err(|error| NanocodeError::InvalidRequest(error.to_string()))?;
                         self.commit_pi_fact(Fact::EffectResult(EffectResult {
                             call_id: call.id.clone(),
                             output: output_raw,
@@ -2729,6 +2763,19 @@ impl Inner {
                             structured_result: None,
                         }))
                         .await?;
+                    }
+                    if let Some(header) = header.take() {
+                        if self.config.fact_log.is_some() {
+                            self.commit_pi_fact(Fact::Decision(Decision::Backend(
+                                PiDecision::ContextPrefix {
+                                    call_id: call.id.clone(),
+                                    header: header.clone(),
+                                },
+                            )))
+                            .await?;
+                        }
+                        crate::fold::prepend_context(&mut result_content, &header);
+                        self.steps.update(|steps| steps.context_step = header.step);
                     }
                     messages.push(PiMessage::ToolResult {
                         tool_call_id: call.id.clone(),
@@ -2804,6 +2851,8 @@ impl Inner {
         self.messages.set(messages);
         self.persist_checkpoint_with(completed).await?;
         if let Some(len) = completed {
+            self.steps
+                .update(|steps| steps.completed_context_step = steps.context_step);
             self.local_completed.set(Some(ForkBoundary::Prefix(len)));
         }
 

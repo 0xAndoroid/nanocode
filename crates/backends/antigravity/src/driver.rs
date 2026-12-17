@@ -99,6 +99,7 @@ pub struct State {
     pub(crate) requests: Vec<String>,
     pub(crate) settings_sent: bool,
     pub(crate) prompt_tokens: u64,
+    pub(crate) context_step: u8,
     pub(crate) last_execution: Option<String>,
     pub(crate) executions: u64,
     pub(crate) operation: Option<String>,
@@ -285,6 +286,12 @@ impl State {
             streak,
             requests,
             prompt_tokens: number("prompt_tokens"),
+            context_step: payload
+                .get("context_step")
+                .map(u8::deserialize)
+                .transpose()
+                .map_err(invalid)?
+                .unwrap_or_default(),
             last_execution: text("last_execution"),
             executions: number("executions"),
             operation: text("operation"),
@@ -406,6 +413,9 @@ impl Inner {
         };
         if self.fast_mode() {
             head.insert("fast_mode".to_owned(), Value::Bool(true));
+        }
+        if state.context_step != 0 {
+            head.insert("context_step".into(), state.context_step.into());
         }
         head
     }

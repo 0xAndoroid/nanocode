@@ -324,6 +324,7 @@ impl CheckpointFormat for AntigravityCheckpointFormat {
         }
         if !seed.contents.is_empty() || counted.is_some() {
             facts.push(decided(AntigravityDecision::Splice {
+                context_step: None,
                 from: 0,
                 to: u32::from(counted.is_some()),
                 contents: seed.contents,
@@ -521,6 +522,7 @@ fn resumed(turn: &str, counters: crate::fold::Counters, held: usize) -> Result<V
         decided(
             turn,
             AntigravityDecision::Splice {
+                context_step: None,
                 from: at,
                 to: at + 1,
                 contents: Vec::new(),

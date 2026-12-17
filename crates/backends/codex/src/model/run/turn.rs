@@ -1102,6 +1102,7 @@ impl ModelRun {
                 .await
             };
             let ModelCallOutcome {
+                replayed,
                 request,
                 response,
                 transport_continuation_valid,
@@ -1406,6 +1407,23 @@ impl ModelRun {
                 session,
                 self.global_instructions.as_ref(),
             )));
+            let context = if replayed {
+                nanocode_home::session_settings()
+                    .context_steps
+                    .is_some()
+                    .then_some(ResultContext::Replay)
+            } else {
+                usage
+                    .as_ref()
+                    .and_then(|usage| {
+                        nanocode_tool_host::context_steps::for_session(
+                            session.conversation.context_step,
+                            usage.input_tokens,
+                            self.config.context_window_tokens,
+                        )
+                    })
+                    .map(ResultContext::Fresh)
+            };
             let history = code_calls
                 .iter()
                 .any(|call| call.name == nanocode_tool_host::code_mode::PYTHON_TOOL_NAME)
@@ -1415,9 +1433,12 @@ impl ModelRun {
                     &session.tools,
                     &mut session.conversation,
                     call_index,
-                    code_calls,
-                    history,
-                    session.factory.profile().turn_id(),
+                    ToolBatch {
+                        calls: code_calls,
+                        history,
+                        turn_id: session.factory.profile().turn_id(),
+                        context,
+                    },
                 );
                 let tool_control = session.tools.control();
                 let mut preempted = false;

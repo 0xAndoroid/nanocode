@@ -166,6 +166,7 @@ impl CommittedSession {
             context_snapshot: Some(self.model.context_baseline().clone()),
             context_usage: Some(self.model.context_usage()),
             reasoning: self.model.reasoning().clone(),
+            context_step: self.model.context_step(),
             thinking: Some(self.thinking),
             service_tier: Some(self.service_tier),
             reasoning_mode: Some(self.reasoning_mode),
@@ -208,6 +209,11 @@ pub struct SessionSnapshot {
     context_usage: Option<ContextUsage>,
     #[serde(default)]
     reasoning: crate::reasoning::ReasoningState,
+    #[serde(
+        default,
+        skip_serializing_if = "nanocode_tool_host::context_steps::is_initial"
+    )]
+    context_step: u8,
 
     #[serde(default, skip_serializing_if = "Option::is_none")]
     thinking: Option<crate::Thinking>,
@@ -386,6 +392,7 @@ impl SessionSnapshot {
         client_authored: std::collections::BTreeSet<String>,
         settings: Option<crate::durability::Settings>,
         reasoning: crate::reasoning::ReasoningState,
+        context_step: u8,
     ) -> Self {
         Self {
             version: SESSION_SNAPSHOT_VERSION,
@@ -402,6 +409,7 @@ impl SessionSnapshot {
             context_snapshot: None,
             context_usage: None,
             reasoning,
+            context_step,
             thinking: settings.map(|settings| settings.thinking),
             service_tier: settings.map(|settings| settings.service_tier),
             reasoning_mode: settings.map(|settings| settings.reasoning_mode),
@@ -461,6 +469,9 @@ impl SessionSnapshot {
                 self.service_tier.unwrap_or_default(),
                 self.reasoning_mode.unwrap_or_default(),
             )));
+        }
+        if self.context_step != 0 {
+            seeded.push(CodexDecision::ContextStep(self.context_step));
         }
         if self.reasoning != crate::reasoning::ReasoningState::default() {
             seeded.push(CodexDecision::Reasoning(self.reasoning.clone()));
@@ -631,6 +642,7 @@ impl SessionSnapshot {
                             (previous_response_id.as_str(), *delta_start)
                         }),
                     self.continuation_policy,
+                    self.context_step,
                 )?;
                 checkpoint.restore_reasoning(self.reasoning.clone());
                 checkpoint.restore_prefix_settings(
@@ -653,6 +665,7 @@ impl SessionSnapshot {
             client_authored: self.client_authored,
             context_baseline: self.context_snapshot,
             reasoning: self.reasoning,
+            context_step: self.context_step,
             checkpoint,
         })
     }
@@ -668,5 +681,6 @@ pub(crate) struct SessionResume {
     pub(crate) client_authored: std::collections::BTreeSet<String>,
     pub(crate) context_baseline: Option<ContextBaseline>,
     pub(crate) reasoning: crate::reasoning::ReasoningState,
+    pub(crate) context_step: u8,
     pub(crate) checkpoint: Option<ModelCheckpoint>,
 }

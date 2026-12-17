@@ -51,7 +51,8 @@ impl Extract for PiExtract {
                 | PiDecision::Compacted { .. }
                 | PiDecision::TurnFinished { .. }
                 | PiDecision::CacheState { .. }
-                | PiDecision::Settings { .. },
+                | PiDecision::Settings { .. }
+                | PiDecision::ContextPrefix { .. },
             ) => Decided::Turn,
             Err(_) => Decided::Template,
         }

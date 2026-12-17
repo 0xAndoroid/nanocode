@@ -768,6 +768,12 @@ impl RuntimeBackend for PiHarness {
                 } else {
                     (0, 0)
                 };
+            let initial_steps = initial_fold
+                .as_ref()
+                .filter(|fold| fold.seq() != 0)
+                .map(|fold| fold.state().steps)
+                .or_else(|| checkpoint_payload.as_ref().map(|payload| payload.steps))
+                .unwrap_or_default();
             let fork_ends = checkpoint_payload
                 .as_ref()
                 .and_then(|payload| payload.ends.clone());
@@ -776,6 +782,7 @@ impl RuntimeBackend for PiHarness {
                 .and_then(|payload| payload.completed);
             let driver = Driver::new(DriverConfig {
                 initial_completed,
+                initial_steps,
                 session_id,
                 lineage,
                 events: backend_runtime.events(),

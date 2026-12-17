@@ -112,8 +112,10 @@ impl ClaudeFold {
         }
         if !crate::sim::mutated(crate::sim::Mutation::RewindKeepsFallbackCourse) {
             decisions.extend(requested.template_since(current));
-            if requested.course() != current.course() {
-                decisions.push(ClaudeDecision::Course(requested.course().clone()));
+            let mut course = requested.course().clone();
+            course.context_step = boundary.course().context_step;
+            if &course != current.course() {
+                decisions.push(ClaudeDecision::Course(course));
             }
         }
         if !crate::sim::mutated(crate::sim::Mutation::RewindKeepsAnswered) {

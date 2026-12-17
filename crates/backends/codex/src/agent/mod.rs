@@ -70,6 +70,7 @@ impl InitialResume {
             client_authored,
             context_baseline,
             reasoning,
+            context_step,
             checkpoint,
             ..
         } = resume;
@@ -84,6 +85,7 @@ impl InitialResume {
                     prompt_cache_key,
                     context_baseline,
                     reasoning,
+                    context_step,
                 }))
             },
             |checkpoint| Self::Exact(Box::new(checkpoint)),

@@ -197,6 +197,7 @@ pub(crate) struct HistoryCheckpoint {
     pub(crate) prompt_cache_key: Arc<str>,
     pub(crate) context_baseline: Option<ContextBaseline>,
     pub(crate) reasoning: crate::reasoning::ReasoningState,
+    pub(crate) context_step: u8,
 }
 
 impl ModelCheckpoint {
@@ -237,6 +238,10 @@ impl ModelCheckpoint {
 
     pub(crate) const fn client_authored(&self) -> &std::collections::BTreeSet<String> {
         self.conversation.managed.client_authored()
+    }
+
+    pub(crate) const fn context_step(&self) -> u8 {
+        self.conversation.context_step
     }
 
     pub(crate) const fn reasoning(&self) -> &crate::reasoning::ReasoningState {
@@ -293,6 +298,7 @@ impl ModelCheckpoint {
         context_baseline: Option<ContextBaseline>,
         continuation: Option<(&str, usize)>,
         continuation_policy: Option<ContinuationPolicy>,
+        context_step: u8,
     ) -> Result<Self> {
         let context_baseline =
             context_baseline.unwrap_or_else(|| ContextBaseline::reconstruct(&history));
@@ -302,6 +308,7 @@ impl ModelCheckpoint {
             loaded,
             continuation,
             continuation_policy,
+            context_step,
         )?;
         conversation
             .managed
@@ -335,6 +342,7 @@ impl ModelCheckpoint {
         context_baseline: Option<ContextBaseline>,
         continuation: Option<(&str, usize)>,
         continuation_policy: Option<ContinuationPolicy>,
+        context_step: u8,
     ) -> Result<Self> {
         let context_baseline =
             context_baseline.unwrap_or_else(|| ContextBaseline::reconstruct_iter(&loaded));
@@ -343,6 +351,7 @@ impl ModelCheckpoint {
             loaded,
             continuation,
             continuation_policy,
+            context_step,
         )?;
         conversation.restore_tool_prefix(Arc::make_mut(&mut request_prefix));
         conversation
@@ -1031,6 +1040,7 @@ pub(crate) fn prepare_history_checkpoint(
         prompt_cache_key,
         context_baseline,
         reasoning,
+        context_step,
     } = resume;
     let selected_agents_md = context_source
         .project_instructions(&workspace)
@@ -1064,6 +1074,7 @@ pub(crate) fn prepare_history_checkpoint(
         context_baseline,
         None,
         None,
+        context_step,
     )?;
     checkpoint.restore_prefix_settings(live_prefix_settings());
     checkpoint.restore_reasoning(reasoning);

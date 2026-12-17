@@ -34,6 +34,7 @@ mod factory;
 mod facts;
 mod history;
 pub(crate) use async_tools::detached;
+pub(crate) use facts::prepend_context;
 pub(crate) use history::{json_words, packed_index, scan};
 pub(crate) mod images;
 mod keep;
@@ -3539,6 +3540,11 @@ struct Conversation {
     active_context_tokens: u64,
     #[serde(default, skip_serializing_if = "is_zero")]
     tokens_anchor: u64,
+    #[serde(
+        default,
+        skip_serializing_if = "nanocode_tool_host::context_steps::is_initial"
+    )]
+    context_step: u8,
 
     pending_continuation: bool,
 

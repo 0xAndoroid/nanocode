@@ -40,6 +40,11 @@ pub enum PiDecision {
         content: Vec<PiContent>,
     },
     Compacted {
+        #[serde(
+            default,
+            skip_serializing_if = "nanocode_tool_host::context_steps::is_initial"
+        )]
+        context_step: u8,
         messages: Vec<PiMessage>,
     },
     Compacting {
@@ -60,6 +65,26 @@ pub enum PiDecision {
     Settings {
         thinking: Thinking,
     },
+    ContextPrefix {
+        call_id: String,
+        header: nanocode_tool_host::context_steps::ContextStepHeader,
+    },
+}
+
+pub(crate) fn prepend_context(
+    content: &mut Vec<PiContent>,
+    header: &nanocode_tool_host::context_steps::ContextStepHeader,
+) {
+    if let Some(PiContent::Text { text }) = content.first_mut() {
+        *text = header.prefixed(text);
+    } else {
+        content.insert(
+            0,
+            PiContent::Text {
+                text: header.line.clone(),
+            },
+        );
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
@@ -158,9 +183,25 @@ impl TurnEnd {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+pub(crate) struct ContextSteps {
+    #[serde(
+        default,
+        skip_serializing_if = "nanocode_tool_host::context_steps::is_initial"
+    )]
+    pub(crate) context_step: u8,
+    #[serde(
+        default,
+        skip_serializing_if = "nanocode_tool_host::context_steps::is_initial"
+    )]
+    pub(crate) completed_context_step: u8,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct PiCompacted {
     pub messages: Vec<PiMessage>,
+    #[serde(flatten)]
+    pub(crate) steps: ContextSteps,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) completed: Option<ForkBoundary>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -174,6 +215,8 @@ pub struct PiCompacted {
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct PiFold {
     pub messages: Vec<PiMessage>,
+    #[serde(flatten)]
+    pub(crate) steps: ContextSteps,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) completed: Option<ForkBoundary>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -284,6 +327,7 @@ impl PiFold {
                 item_id: None,
             }),
             Fact::Decision(Decision::Backend(PiDecision::Compacted {
+                context_step: boundary.steps.context_step,
                 messages: boundary.messages.clone(),
             })),
         ])
@@ -388,6 +432,7 @@ impl PiFold {
         let completion = match outcome {
             Outcome::Completed if finished => {
                 self.completed = Some(ForkBoundary::Prefix(self.messages.len()));
+                self.steps.completed_context_step = self.steps.context_step;
                 self.boundary_ends = None;
                 self.completion()
             }
@@ -396,6 +441,7 @@ impl PiFold {
                     && !crate::sim::mutated(crate::sim::Mutation::CancelledTurnUnforkable) =>
             {
                 self.completed = Some(ForkBoundary::Prefix(self.messages.len()));
+                self.steps.completed_context_step = self.steps.context_step;
                 self.boundary_ends = None;
                 Completion::Cancelled
             }
@@ -493,7 +539,8 @@ impl nanocode_gates::Continuation for PiFold {
                         PiDecision::UserMessage { .. }
                         | PiDecision::Template(_)
                         | PiDecision::CacheState { .. }
-                        | PiDecision::Settings { .. } => {}
+                        | PiDecision::Settings { .. }
+                        | PiDecision::ContextPrefix { .. } => {}
                         _ => {
                             return Err(GatesError::Facts(
                                 "unsupported Pi source transition".into(),
@@ -680,6 +727,7 @@ impl DurableFold for PiFold {
                 );
                 if let Some(payload) = payload {
                     self.completed = payload.completed;
+                    self.steps = payload.steps;
                     self.boundary_ends = payload.boundary_ends;
                     self.template = payload.template;
                     self.cache_one_hour = payload.cache_one_hour;
@@ -733,7 +781,14 @@ impl DurableFold for PiFold {
                         content: content.clone(),
                     });
                 }
-                PiDecision::Compacted { messages } => {
+                PiDecision::Compacted {
+                    messages,
+                    context_step,
+                } => {
+                    self.steps = ContextSteps {
+                        context_step: *context_step,
+                        completed_context_step: *context_step,
+                    };
                     self.empty_answer = false;
                     self.ended_after_tools = false;
                     self.tail_stop = None;
@@ -773,6 +828,32 @@ impl DurableFold for PiFold {
                 PiDecision::Settings { thinking } => {
                     self.thinking = Some(*thinking);
                 }
+                PiDecision::ContextPrefix { call_id, header } => {
+                    if header.step <= self.steps.context_step || header.step > 100 {
+                        return Err(FoldError::Rejected {
+                            seq,
+                            reason: "a Pi context step must advance".to_owned(),
+                        });
+                    }
+                    let content = self
+                        .messages
+                        .iter_mut()
+                        .rev()
+                        .find_map(|message| match message {
+                            PiMessage::ToolResult {
+                                tool_call_id,
+                                content,
+                                ..
+                            } if tool_call_id == call_id => Some(content),
+                            _ => None,
+                        })
+                        .ok_or_else(|| FoldError::Rejected {
+                            seq,
+                            reason: "a Pi context prefix names no tool result".to_owned(),
+                        })?;
+                    prepend_context(content, header);
+                    self.steps.context_step = header.step;
+                }
             },
             Fact::ModelOut(out) => {
                 if let Some(active_turn) = self.compacting.take() {
@@ -787,6 +868,7 @@ impl DurableFold for PiFold {
                     self.boundary_ends = compacted.boundary_ends;
                     self.messages = compacted.messages;
                     self.completed = compacted.completed;
+                    self.steps = compacted.steps;
                     self.active_turn = active_turn;
                     self.empty_answer = false;
                     self.ended_after_tools = false;
@@ -924,6 +1006,7 @@ impl DurableFold for PiFold {
             }
             Fact::Decision(Decision::Id { id }) if id == COMPACTED_FORK_POINT => {
                 self.completed = Some(ForkBoundary::Prefix(self.messages.len()));
+                self.steps.completed_context_step = self.steps.context_step;
                 self.boundary_ends = None;
             }
             Fact::Decision(Decision::Id { id })

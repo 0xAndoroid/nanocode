@@ -89,6 +89,9 @@ pub(super) struct Launch {
 
 impl OpenOptions {
     pub(super) fn take_scope(&mut self) -> Result<(Arc<SessionScope>, host::CuaMode)> {
+        if let Some(policy) = &mut self.settings.context_steps {
+            policy.validate_and_normalize()?;
+        }
         let cwd = Path::new(&self.cwd);
         let cwd_is_absolute = if self.hand.is_some() {
             is_absolute_remote_workspace(cwd)

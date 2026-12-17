@@ -374,6 +374,22 @@ pub(crate) enum RequestKind<'a> {
     Extra(&'a Content),
 }
 
+pub(crate) fn prepend(
+    parts: &mut [Part],
+    header: &nanocode_tool_host::context_steps::ContextStepHeader,
+) -> bool {
+    for part in parts {
+        if let Some(response) = part.function_response.as_mut()
+            && let Some(map) = response.response.as_object_mut()
+            && let Some(Value::String(body)) = map.values_mut().next()
+        {
+            *body = header.prefixed(body);
+            return true;
+        }
+    }
+    false
+}
+
 pub(crate) fn append(part: &mut Part, text: &str) {
     if let Some(response) = part.function_response.as_mut()
         && let Some(map) = response.response.as_object_mut()
@@ -1045,6 +1061,7 @@ impl Inner {
         }
         state.step += 1;
         state.prompt_tokens = 0;
+        state.context_step = 0;
         state.streak = 0;
         if !crate::sim::mutated(crate::sim::Mutation::CompactionKeepsPin) {
             self.pinned
@@ -1657,6 +1674,7 @@ impl Inner {
                 executions: state.executions,
                 streak: state.streak,
                 prompt_tokens: state.prompt_tokens,
+                context_step: state.context_step,
                 settings_sent: state.settings_sent,
                 usage: state.progress.usage,
                 instruction_revision: state.progress.instruction_revision,
@@ -1853,7 +1871,19 @@ impl Inner {
             }
             self.remind(state, &calls, &mut responses);
         }
-        state.push(Content::user(responses));
+        let header = nanocode_tool_host::context_steps::for_session(
+            state.context_step,
+            state.prompt_tokens,
+            self.profile.get().context_window,
+        )
+        .filter(|header| prepend(&mut responses, header));
+        let content = Content::user(responses);
+        if let Some(header) = header {
+            let step = header.step;
+            self.fact_context_result(id, &content, header).await?;
+            state.context_step = step;
+        }
+        state.push(content);
         self.persist(state).await?;
         Ok(ends)
     }

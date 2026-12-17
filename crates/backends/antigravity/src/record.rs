@@ -9,6 +9,7 @@ use nanocode_durability::facts::{
 };
 use nanocode_tool_host::{
     ToolOutput,
+    context_steps::ContextStepHeader,
     contract::{ToolOutputBody, ToolOutputContent},
 };
 use nanocode_types::ImageDetail;
@@ -95,14 +96,25 @@ fn body(part: &Part) -> Option<&str> {
         .as_str()
 }
 
-fn appended(held: &Content, sent: &Content, after: &[Content]) -> Option<AntigravityDecision> {
+fn appended(
+    held: &Content,
+    sent: &Content,
+    after: &[Content],
+    prefix: Option<&ContextStepHeader>,
+) -> Option<AntigravityDecision> {
     if crate::sim::mutated(crate::sim::Mutation::FactsRoundSpliced)
         || held.role != sent.role
         || held.parts.len() != sent.parts.len()
     {
         return None;
     }
-    let (last, earlier) = held.parts.split_last()?;
+    let mut rebuilt = held.clone();
+    if let Some(header) = prefix
+        && !crate::turn::prepend(Arc::make_mut(&mut rebuilt.parts).as_mut_slice(), header)
+    {
+        return None;
+    }
+    let (last, earlier) = rebuilt.parts.split_last()?;
     let (now, before) = sent.parts.split_last()?;
     if earlier != before {
         return None;
@@ -120,9 +132,9 @@ fn appended(held: &Content, sent: &Content, after: &[Content]) -> Option<Antigra
         Some(text) => (text, true),
         None => (suffix, false),
     };
-    let mut rebuilt = held.clone();
     let same = crate::fold::appended_to(&mut rebuilt, text, reminder) && rebuilt == *sent;
     same.then(|| AntigravityDecision::Appended {
+        prefix: prefix.cloned(),
         text: text.to_owned(),
         reminder,
         after: after.to_vec(),
@@ -142,7 +154,7 @@ pub(crate) fn decision(
     if ready
         && from + 1 == contents.len()
         && let (Some(held), Some(now)) = (contents.get(from), sent.get(from))
-        && let Some(decision) = appended(held, now, &sent[from + 1..])
+        && let Some(decision) = appended(held, now, &sent[from + 1..], None)
     {
         return Ok(Some(decision));
     }
@@ -164,6 +176,7 @@ pub(crate) fn decision(
         .take_while(|(left, right)| left == right)
         .count();
     Ok(Some(AntigravityDecision::Splice {
+        context_step: None,
         from: index(from)?,
         to: index(contents.len() - kept)?,
         contents: sent[from..sent.len() - kept].to_vec(),
@@ -260,6 +273,48 @@ impl Inner {
         };
         let turn = turn.to_owned();
         facts.read(move |fold| fold.answered(&turn, call)).await
+    }
+
+    pub(crate) async fn fact_context_result(
+        &self,
+        turn: &str,
+        content: &Content,
+        header: ContextStepHeader,
+    ) -> Result<()> {
+        let Some(facts) = &self.config.facts else {
+            return Ok(());
+        };
+        let sent = content.clone();
+        let only = facts.keeps_only_facts();
+        let turn = turn.to_owned();
+        facts
+            .commit_with(Arc::new(move |fold| {
+                let Some((last, earlier)) = fold.contents().split_last().filter(|_| fold.ready())
+                else {
+                    return Err(FoldError::Encode(
+                        "antigravity context prefix needs a settled result".into(),
+                    ));
+                };
+                if last == &sent && fold.context_step() == header.step {
+                    return Ok(None);
+                }
+                let decision = match appended(last, &sent, &[], Some(&header)) {
+                    Some(decision) => decision,
+                    _ => AntigravityDecision::Splice {
+                        context_step: Some(header.step),
+                        from: index(earlier.len())
+                            .map_err(|error| FoldError::Encode(error.to_string()))?,
+                        to: index(fold.contents().len())
+                            .map_err(|error| FoldError::Encode(error.to_string()))?,
+                        contents: vec![sent.clone()],
+                    },
+                };
+                decided_by(only, &turn, decision)
+                    .map(Some)
+                    .map_err(|error| FoldError::Encode(error.to_string()))
+            }))
+            .await
+            .map(drop)
     }
 
     pub(crate) async fn sync_facts(&self, turn: &str, contents: &Arc<Vec<Content>>) -> Result<()> {
@@ -396,13 +451,30 @@ impl Inner {
         let inherited = crate::fold::inherited(&state.requests, &state.contents);
         let keep = self.profile.get().max_user_requests;
         let kept = &inherited[inherited.len().saturating_sub(keep)..];
-        let Some(facts) = self.config.facts.as_ref().filter(|_| !kept.is_empty()) else {
+        let Some(facts) = self
+            .config
+            .facts
+            .as_ref()
+            .filter(|_| !kept.is_empty() || state.context_step != 0)
+        else {
             return Ok(());
         };
         if !facts.read(crate::fold::AntigravityFold::inherits).await? {
             return Ok(());
         }
-        self.fact_requests(turn, kept).await
+        if state.context_step != 0 {
+            let seed = AntigravityDecision::Splice {
+                context_step: Some(state.context_step),
+                from: 0,
+                to: 0,
+                contents: state.contents.as_ref().clone(),
+            };
+            facts.commit(decided(facts, turn, seed)?).await?;
+        }
+        if !kept.is_empty() {
+            self.fact_requests(turn, kept).await?;
+        }
+        Ok(())
     }
 
     pub(crate) async fn fact_requests(&self, turn: &str, requests: &[String]) -> Result<()> {

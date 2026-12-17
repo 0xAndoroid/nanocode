@@ -141,6 +141,10 @@ pub enum ClaudeDecision {
         after: Vec<ContentBlock>,
     },
     Rendered(ContentBlock),
+    ContextPrefix {
+        call_id: String,
+        header: nanocode_tool_host::context_steps::ContextStepHeader,
+    },
     Compacting {
         retained: u32,
     },
@@ -2636,6 +2640,8 @@ struct LegacySnapshot {
 
 #[derive(Deserialize)]
 struct LegacyConversation {
+    #[serde(default)]
+    context_step: u8,
     #[serde(default, deserialize_with = "crate::agent::stored_messages")]
     messages: Vec<Message>,
     #[serde(default)]
@@ -3529,6 +3535,9 @@ impl ClaudeFold {
             "a based fold keeps whole messages"
         );
         let mut seeded = Vec::new();
+        if !fold.course.is_initial() {
+            seeded.push(ClaudeDecision::Course(fold.course));
+        }
         if !messages.is_empty() {
             seeded.push(ClaudeDecision::Splice {
                 from: 0,
@@ -4345,6 +4354,7 @@ impl ClaudeFold {
         self.open = open;
         self.prepared_usage = prepared_usage;
         self.course = course;
+        self.course.context_step = 0;
         self.tasks = tasks;
         self.code_calls = code_calls;
         self.continuing = true;
@@ -4524,6 +4534,7 @@ impl ClaudeFold {
         self.reset_cold();
         self.previous_message_id = conversation.previous_message_id;
         self.container = conversation.container;
+        self.course.context_step = conversation.context_step;
         self.template = legacy.template.map(|mut request| {
             request.messages.clear();
             Template {
@@ -4898,6 +4909,7 @@ impl ClaudeFold {
         self.continuing = true;
         self.answered = None;
         self.rounds = 0;
+        self.course.context_step = 0;
         if !self.indexed {
             self.messages = FoldMessages::from_vec(
                 summarized(
@@ -5192,9 +5204,13 @@ impl ClaudeFold {
                 };
                 Ok(())
             }
+            (ClaudeDecision::ContextPrefix { call_id, header }, Phase::Ready) => {
+                self.context_prefix(seq, call_id, header)
+            }
             (ClaudeDecision::Rendered(block), Phase::Tools { .. }) => self.rendered(seq, block),
             (
                 ClaudeDecision::Message(_)
+                | ClaudeDecision::ContextPrefix { .. }
                 | ClaudeDecision::Admitted { .. }
                 | ClaudeDecision::Admit { .. }
                 | ClaudeDecision::Compacting { .. }
@@ -5220,6 +5236,7 @@ impl ClaudeFold {
                         )
                         && self.course.escalated == course.escalated
                         && self.course.tool_error_streak == course.tool_error_streak
+                        && self.course.context_step == course.context_step
                         && self.course.summary_refused == course.summary_refused;
                 if !returned && let Some(answered) = &mut self.answered {
                     answered.coursed = true;
@@ -5298,6 +5315,41 @@ impl ClaudeFold {
             .collect::<Vec<_>>();
         self.messages.splice(from..to, kept);
         self.reset_cold();
+        Ok(())
+    }
+
+    fn context_prefix(
+        &mut self,
+        seq: u64,
+        id: &str,
+        header: &nanocode_tool_host::context_steps::ContextStepHeader,
+    ) -> Result<(), FoldError> {
+        if header.step <= self.course.context_step || header.step > 100 {
+            return Err(rejected(seq, "a Claude context step must advance"));
+        }
+        let mut message = if self.indexed {
+            Message::tool_results(self.settled.clone())
+        } else {
+            self.messages
+                .last()
+                .and_then(Kept::into_message)
+                .ok_or_else(|| rejected(seq, "a Claude context prefix needs a settled round"))?
+        };
+        let block = message
+            .content
+            .iter_mut()
+            .find(|block| match block {
+                ContentBlock::ToolResult { tool_use_id, .. } => tool_use_id == id,
+                _ => false,
+            })
+            .ok_or_else(|| rejected(seq, "a Claude context prefix names no result"))?;
+        crate::agent::prepend_context(block, header);
+        if self.indexed {
+            self.settled.clone_from(&message.content);
+        }
+        self.messages.pop();
+        self.push_kept(self.kept(message));
+        self.course.context_step = header.step;
         Ok(())
     }
 
@@ -5520,6 +5572,8 @@ pub(crate) fn tool_output_raw(
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
 pub struct ClaudeCourse {
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub(crate) context_step: u8,
     #[serde(default, skip_serializing_if = "crate::agent::FallbackLatch::is_main")]
     pub(crate) fallback_latch: crate::agent::FallbackLatch,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]

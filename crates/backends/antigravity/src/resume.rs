@@ -63,6 +63,7 @@ impl Inner {
             requests: resumed.requests,
             settings_sent,
             prompt_tokens: counters.prompt_tokens,
+            context_step: counters.context_step,
             last_execution: (counters.executions > 0).then(|| {
                 crate::harness::new_id(&format!(
                     "{}-execution-{}-folded",
@@ -188,6 +189,7 @@ impl Inner {
             executions: state.executions,
             streak: state.streak,
             prompt_tokens: state.prompt_tokens,
+            context_step: state.context_step,
             settings_sent: state.settings_sent,
             usage: state.progress.usage,
             call_cost: None,

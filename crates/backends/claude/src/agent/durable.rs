@@ -4225,6 +4225,7 @@ impl ClaudeBuilder {
         if !crate::sim::mutated(crate::sim::Mutation::TokensAnchorUnrestored) {
             conversation.tokens_anchor = tokens_anchor;
         }
+        conversation.context_step = course.context_step;
         conversation.tool_error_streak = course.tool_error_streak;
         conversation.code_calls = code_rounds
             .into_iter()
@@ -4252,6 +4253,7 @@ impl State {
         crate::durability::ClaudeCourse {
             fallback_latch: conversation.fallback_latch.clone(),
             escalated: conversation.escalated,
+            context_step: conversation.context_step,
             tool_error_streak: conversation.tool_error_streak,
             summary_refused: self.summary_refused.load(Ordering::SeqCst),
         }

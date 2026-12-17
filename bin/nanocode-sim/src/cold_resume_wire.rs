@@ -1,3 +1,5 @@
+mod context_steps;
+
 use nanocode_backend_pi::CacheRetention;
 use std::collections::BTreeMap;
 use std::ops::Range;
@@ -60,12 +62,14 @@ pub enum ColdResumeWireMutation {
     CodexCompactionKeepsReasoning,
     CodexCheckpointMissingNoFallback,
     PiCacheStateUnrestored,
+    ContextStepRepeated,
 }
 
 impl ColdResumeWireMutation {
     pub fn parse(name: &str) -> Option<Self> {
         match name {
             "none" => Some(Self::None),
+            "context_step_repeated" => Some(Self::ContextStepRepeated),
             "claude_folded_cache_one_hour_dropped" => Some(Self::ClaudeFoldedCacheOneHourDropped),
             "claude_folded_date_refreshed" => Some(Self::ClaudeFoldedDateRefreshed),
             "codex_store_false_keeps_continuation" => Some(Self::CodexStoreFalseKeepsContinuation),
@@ -81,6 +85,7 @@ impl ColdResumeWireMutation {
     pub const fn name(self) -> &'static str {
         match self {
             Self::None => "none",
+            Self::ContextStepRepeated => "context_step_repeated",
             Self::ClaudeFoldedCacheOneHourDropped => "claude_folded_cache_one_hour_dropped",
             Self::ClaudeFoldedDateRefreshed => "claude_folded_date_refreshed",
             Self::CodexStoreFalseKeepsContinuation => "codex_store_false_keeps_continuation",
@@ -93,7 +98,7 @@ impl ColdResumeWireMutation {
     }
 
     pub fn names() -> String {
-        "none|claude_folded_cache_one_hour_dropped|claude_folded_date_refreshed|codex_store_false_keeps_continuation|codex_continuation_unrestored|codex_facts_cache_key_unrestored|codex_compaction_keeps_reasoning|codex_checkpoint_missing_no_fallback|pi_cache_state_unrestored".to_owned()
+        "none|claude_folded_cache_one_hour_dropped|claude_folded_date_refreshed|codex_store_false_keeps_continuation|codex_continuation_unrestored|codex_facts_cache_key_unrestored|codex_compaction_keeps_reasoning|codex_checkpoint_missing_no_fallback|pi_cache_state_unrestored|context_step_repeated".to_owned()
     }
 }
 
@@ -121,6 +126,12 @@ impl ColdResumeWireStats {
 }
 
 fn apply_mutation(mutation: ColdResumeWireMutation) {
+    nanocode_tool_host::sim::mutate(match mutation {
+        ColdResumeWireMutation::ContextStepRepeated => {
+            nanocode_tool_host::sim::Mutation::ContextStepRepeated
+        }
+        _ => nanocode_tool_host::sim::Mutation::None,
+    });
     nanocode::claude::sim::mutate(match mutation {
         ColdResumeWireMutation::ClaudeFoldedCacheOneHourDropped => {
             nanocode::claude::sim::Mutation::FoldedCacheTtlDropped
@@ -2157,6 +2168,7 @@ fn run_seed(
             let mut digest = fnv(FNV_OFFSET, &seed.to_le_bytes());
             let run: Result<(), String> = async {
                 nanocode_platform::sleep(Duration::from_secs(seed % 86_400)).await;
+                context_steps::check(seed, &mut stats).await?;
                 let d1 = check_claude(seed, &mut stats).await?;
                 digest = fnv(digest, &d1.to_le_bytes());
                 let d2 = check_codex_stateless(seed, &mut stats).await?;

@@ -59,7 +59,7 @@ impl ContextManager {
     pub(super) fn resume(items: Vec<ResponseItem>, loaded: Option<ResponseHistory>) -> Self {
         let mut context = Self::new(Vec::new());
         let len = items.len();
-        let truncated = context.record(items);
+        let truncated = context.record(items, Some(context.tool_output_token_limit));
         if let Some(loaded) = loaded
             && !truncated
             && context.items.len() == len
@@ -70,11 +70,11 @@ impl ContextManager {
         context
     }
 
-    pub(super) fn try_resume_history(loaded: &ResponseHistory) -> Option<Self> {
+    pub(super) fn try_resume_history(loaded: &ResponseHistory, rendered: bool) -> Option<Self> {
         let token_limit = TOOL_OUTPUT_TOKEN_LIMIT;
         let mut calls = CallIds::default();
         for item in loaded {
-            if !is_api_item(item) || item_needs_truncation(item, token_limit) {
+            if !is_api_item(item) || (!rendered && item_needs_truncation(item, token_limit)) {
                 return None;
             }
             if let ResponseItem::CustomToolCallOutput {
@@ -122,14 +122,21 @@ impl ContextManager {
     }
 
     pub fn record_items(&mut self, items: impl IntoIterator<Item = ResponseItem>) {
-        self.record(items);
+        self.record(items, Some(self.tool_output_token_limit));
     }
 
-    fn record(&mut self, items: impl IntoIterator<Item = ResponseItem>) -> bool {
-        let token_limit = self.tool_output_token_limit;
+    pub(super) fn record_rendered(&mut self, items: impl IntoIterator<Item = ResponseItem>) {
+        self.record(items, None);
+    }
+
+    fn record(
+        &mut self,
+        items: impl IntoIterator<Item = ResponseItem>,
+        token_limit: Option<usize>,
+    ) -> bool {
         let mut truncated = false;
         for mut item in items.into_iter().filter(is_api_item) {
-            truncated |= truncate_tool_output(&mut item, token_limit);
+            truncated |= token_limit.is_some_and(|limit| truncate_tool_output(&mut item, limit));
             if let ResponseItem::CustomToolCallOutput {
                 call_id,
                 name: Some(_),

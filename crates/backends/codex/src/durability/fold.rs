@@ -48,6 +48,11 @@ pub enum CodexDecision {
     },
     Compacting(Box<Compacting>),
     Settings(Settings),
+    ContextPrefix {
+        call_id: String,
+        header: nanocode_tool_host::context_steps::ContextStepHeader,
+    },
+    ContextStep(u8),
     Reasoning(crate::reasoning::ReasoningState),
     Continued(Option<(String, usize)>),
 }
@@ -96,6 +101,11 @@ pub struct Compacting {
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct CodexFold {
+    #[serde(
+        default,
+        skip_serializing_if = "nanocode_tool_host::context_steps::is_initial"
+    )]
+    pub(crate) context_step: u8,
     template: Option<Template>,
     prefix: Vec<ResponseItem>,
     history: Vec<ResponseItem>,
@@ -222,6 +232,8 @@ struct Call {
 
 #[derive(Deserialize)]
 struct BaseSnapshot {
+    #[serde(default)]
+    context_step: u8,
     history: Vec<ResponseItem>,
     #[serde(default)]
     request_prefix: Option<Vec<ResponseItem>>,
@@ -724,6 +736,7 @@ impl CodexFold {
         }
         let snapshot: BaseSnapshot = decode(seq, "checkpoint", base.checkpoint)?;
         self.history = snapshot.history;
+        self.context_step = snapshot.context_step;
         self.prefix = snapshot.request_prefix.unwrap_or_default();
         self.client_authored = snapshot.client_authored;
         Ok(())
@@ -1059,6 +1072,23 @@ impl CodexFold {
                 self.previous_response_id = continued.as_ref().map(|(id, _)| id.clone());
                 Ok(())
             }
+            CodexDecision::ContextPrefix { call_id, header } => {
+                if !self.ready() || header.step <= self.context_step || header.step > 100 {
+                    return Err(rejected(
+                        seq,
+                        "invalid Codex context step at result boundary",
+                    ));
+                }
+                let item = crate::model::run::facts::primary_output_mut(&mut self.history, call_id)
+                    .ok_or_else(|| rejected(seq, "a Codex context prefix names no tool output"))?;
+                crate::model::run::facts::prepend(item, header);
+                self.context_step = header.step;
+                Ok(())
+            }
+            CodexDecision::ContextStep(step) => {
+                self.context_step = *step;
+                Ok(())
+            }
             CodexDecision::Reasoning(reasoning) => {
                 self.reasoning = Some(reasoning.clone());
                 Ok(())
@@ -1136,6 +1166,9 @@ impl CodexFold {
         }];
         if current.render.is_some() && current.previous_response_id.is_some() {
             decisions.push(CodexDecision::Continued(None));
+        }
+        if current.context_step != boundary.context_step {
+            decisions.push(CodexDecision::ContextStep(boundary.context_step));
         }
         if current.reasoning != boundary.reasoning
             && let Some(reasoning) = &boundary.reasoning
@@ -1251,6 +1284,7 @@ impl CodexFold {
             }
         }
         self.place(&response.output);
+        self.context_step = 0;
         self.history = response.output;
         self.previous_response_id = None;
         self.queued.clear();
@@ -1408,6 +1442,7 @@ impl CodexFold {
         if !matches!(self.phase, Phase::Ready) {
             return Err(rejected(seq, "a Codex compaction arrived inside a round"));
         }
+        self.context_step = 0;
         self.history = install_history_with_provenance(
             &self.history,
             initial_context,

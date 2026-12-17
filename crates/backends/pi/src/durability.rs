@@ -37,6 +37,8 @@ pub struct PiCheckpointPayload {
     pub last_input_tokens: u64,
     #[serde(default)]
     pub last_est_tokens: u64,
+    #[serde(flatten)]
+    pub(crate) steps: crate::fold::ContextSteps,
 }
 
 impl PiCheckpointPayload {
@@ -56,6 +58,7 @@ impl PiCheckpointPayload {
             last_request_unix_ms: 0,
             last_input_tokens: 0,
             last_est_tokens: 0,
+            steps: Default::default(),
         }
     }
 

@@ -4,6 +4,7 @@ use nanocode_durability::facts::{
     Decision, EffectResult, Fact, FoldError, Input, InputKind, Intent, IntentTarget, ModelOut,
     OwnedFact,
 };
+use nanocode_tool_host::context_steps::ContextStepHeader;
 use nanocode_tool_host::contract::ToolOutputWire;
 
 fn raw(value: &impl Serialize) -> Result<Box<RawValue>> {
@@ -298,9 +299,21 @@ pub(super) async fn fact_compaction(
     let Some(steps) = steps else {
         return Ok(());
     };
-    let Some(facts) = steps.facts().filter(|facts| facts.keeps_only_facts()) else {
+    let Some(facts) = steps.facts() else {
         return Ok(());
     };
+    if !facts.keeps_only_facts() {
+        if facts.read(|fold| fold.context_step != 0).await? {
+            facts
+                .commit(decided(
+                    facts,
+                    steps.operation_id(),
+                    CodexDecision::ContextStep(0),
+                )?)
+                .await?;
+        }
+        return Ok(());
+    }
     let turn = steps.operation_id().to_owned();
     let compacting = facts
         .read({
@@ -502,6 +515,51 @@ pub(super) async fn fact_result(
         structured_result: structured_raw,
     });
     facts.commit(fact).await.map(drop)
+}
+
+pub(crate) fn primary_output_mut<'a>(
+    items: &'a mut [ResponseItem],
+    id: &str,
+) -> Option<&'a mut FunctionOutputBody> {
+    items.iter_mut().rev().find_map(|item| match item {
+        ResponseItem::FunctionCallOutput {
+            call_id, output, ..
+        }
+        | ResponseItem::CustomToolCallOutput {
+            call_id,
+            name: None,
+            output,
+            ..
+        } if call_id.as_ref() == id => Some(output),
+        _ => None,
+    })
+}
+
+pub(crate) fn prepend(body: &mut FunctionOutputBody, header: &ContextStepHeader) {
+    match body {
+        FunctionOutputBody::Text(text) => *text = header.prefixed(text).into(),
+        FunctionOutputBody::Content(parts) => parts.insert(
+            0,
+            crate::client::responses::FunctionOutputContent::InputText {
+                text: header.line.clone().into(),
+            },
+        ),
+    }
+}
+
+pub(super) async fn fact_context_prefix(
+    steps: &ExecutionSteps,
+    call_id: String,
+    header: ContextStepHeader,
+) -> Result<()> {
+    let Some(facts) = steps.facts() else {
+        return Ok(());
+    };
+    let decision = CodexDecision::ContextPrefix { call_id, header };
+    facts
+        .commit(decided(facts, steps.operation_id(), decision)?)
+        .await
+        .map(drop)
 }
 
 pub(super) async fn fact_rendered(

@@ -16,7 +16,7 @@ use nanocode::{
     Agent, ForkRequest, ModelSelection, ModelTransport, PromptRequest, Turn,
     backend::CompactionResult,
 };
-pub use nanocode_home::{PythonLease, PythonWorker, SessionSettings};
+pub use nanocode_home::{ContextStepPolicy, PythonLease, PythonWorker, SessionSettings};
 pub use nanocode_process::{CommandPolicy, PolicyCommand, SessionScope};
 use nanocode_sync::FutureExt;
 pub use options::{Cua, Hand, OpenOptions};
