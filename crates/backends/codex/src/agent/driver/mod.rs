@@ -1445,7 +1445,6 @@ impl AgentDriver {
                         logical_turn_index,
                         TurnSteering {
                             preempt: steer_preempt_rx,
-                            instant_tool_steering: self.spawner.instant_tool_steering,
                             receiver: steer_rx,
                             retained: retained_steers,
                             model_call_index: Arc::clone(&model_call_index),

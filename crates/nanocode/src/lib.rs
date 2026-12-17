@@ -8,8 +8,8 @@ pub use nanocode_agent::{
     ExecutionPolicyDisposition, ForkPoint, ForkRequest, GeminiTokens, HarnessFamily, Lineage,
     ModelCapabilities, ModelTransport, Mutability, NanocodeError, Origin, Persistence,
     PromptRequest, PromptRoute, ReportedTurnUsage, ServiceTier, SessionCheckpoint, SessionInfo,
-    SessionTitle, SideAnswer, SteerReceiptStatus, Turn, TurnControl, TurnResult, TurnUsage,
-    UsageRecord, UsdAmount, WeakAgent, estimate_gemini_cost,
+    SessionTitle, SideAnswer, SteerPriority, SteerReceiptStatus, Turn, TurnControl, TurnResult,
+    TurnUsage, UsageRecord, UsdAmount, WeakAgent, estimate_gemini_cost,
 };
 pub use nanocode_agent::{
     BackendId, BackendKind, BackendRegistration as Backend, BackendRequest, ModelSelection,
@@ -570,8 +570,8 @@ pub mod agent {
     pub use nanocode_agent::{
         AgentEvents, AgentSessionContext, BuilderBackend, CostStatus, EstimatedUsdCost,
         ExecutionPolicyDisposition, NanocodeError, PromptRequest, PromptRoute, ReportedTurnUsage,
-        Result, ServiceTier, SpawnOptions, Turn, TurnControl, TurnResult, TurnUsage, UsdAmount,
-        WeakAgent, events, input, session, usage,
+        Result, ServiceTier, SpawnOptions, SteerPriority, Turn, TurnControl, TurnResult, TurnUsage,
+        UsdAmount, WeakAgent, events, input, session, usage,
     };
     pub use nanocode_agent::{
         AgentHandle, Capabilities, ForkPoint, ForkRequest, Lineage, Mutability, Origin,

@@ -74,9 +74,8 @@ impl PromptCacheKey {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub(super) struct CodexCompatibility {
-    pub(super) instant_tool_steering: bool,
     pub(super) context: ContextSourceConfig,
     pub(super) execution: ExecutionConfig,
     pub(super) before_compaction: Option<Arc<dyn execution::BeforeCompaction>>,
@@ -89,24 +88,6 @@ pub(super) struct CodexCompatibility {
     pub(super) initial_developer_messages: Vec<String>,
 }
 
-impl Default for CodexCompatibility {
-    fn default() -> Self {
-        Self {
-            instant_tool_steering: true,
-            context: ContextSourceConfig::default(),
-            execution: ExecutionConfig::default(),
-            before_compaction: None,
-            before_tool_call: None,
-            deadline: None,
-            images: ImageHistory::default(),
-            spawn_factory: None,
-            host_context: None,
-            child_journal: None,
-            initial_developer_messages: Vec::new(),
-        }
-    }
-}
-
 impl<F> CodexBuilder<F> {
     #[must_use]
     pub const fn stateless_http(mut self) -> Self {
@@ -114,12 +95,6 @@ impl<F> CodexBuilder<F> {
         self.config.responses_history = ResponsesHistory::FullReplay;
         self.config.store_responses = false;
         self.config.websocket_warmup = false;
-        self
-    }
-
-    #[must_use]
-    pub const fn instant_tool_steering(mut self, enabled: bool) -> Self {
-        self.codex.instant_tool_steering = enabled;
         self
     }
 

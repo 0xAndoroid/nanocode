@@ -8,7 +8,6 @@ pub(in crate::agent) enum PromptCacheKeyMode {
 }
 
 pub(in crate::agent) struct BranchSpawner {
-    pub(in crate::agent) instant_tool_steering: bool,
     pub(in crate::agent) config: Arc<ModelConfig>,
     pub(in crate::agent) tools: ToolsConfiguration,
     pub(in crate::agent) spawn_factory: Option<Arc<dyn backend::AgentFactory>>,
@@ -75,7 +74,6 @@ impl BranchSpawner {
 
     fn with_execution(&self, execution: ExecutionConfig) -> Self {
         Self {
-            instant_tool_steering: self.instant_tool_steering,
             config: Arc::clone(&self.config),
             tools: self.tools.clone(),
             spawn_factory: self.spawn_factory.clone(),
@@ -487,7 +485,6 @@ impl BranchSpawner {
             };
         let spawner = Self {
             config: Arc::new(config),
-            instant_tool_steering: self.instant_tool_steering,
             tools: self.tools.clone(),
             spawn_factory: self.spawn_factory.clone(),
 

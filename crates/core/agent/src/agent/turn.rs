@@ -46,6 +46,15 @@ impl Turn {
         self.control.steer_with_id(id, prompt).await
     }
 
+    pub async fn steer_with_priority(
+        &self,
+        id: String,
+        prompt: impl Into<Prompt>,
+        priority: SteerPriority,
+    ) -> Result<()> {
+        self.control.steer_with_priority(id, prompt, priority).await
+    }
+
     pub async fn withdraw_steer(&self, id: String) -> Result<bool> {
         self.control.withdraw_steer(id).await
     }
@@ -81,6 +90,12 @@ impl Future for Turn {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SteerPriority {
+    Now,
+    Next,
+}
+
 #[derive(Clone)]
 pub struct TurnControl {
     #[doc(hidden)]
@@ -105,6 +120,17 @@ impl TurnControl {
         let prompt = prompt.into();
         prompt.validate().map_err(steer_validation_error)?;
         self.backend.steer_with_id(self.key, id, prompt).await
+    }
+
+    pub async fn steer_with_priority(
+        &self,
+        id: String,
+        prompt: impl Into<Prompt>,
+        priority: SteerPriority,
+    ) -> Result<()> {
+        match priority {
+            SteerPriority::Now | SteerPriority::Next => self.steer_with_id(id, prompt).await,
+        }
     }
 
     pub async fn withdraw_steer(&self, id: String) -> Result<bool> {
