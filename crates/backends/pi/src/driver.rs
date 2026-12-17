@@ -11,6 +11,7 @@ use crate::prompts::{
     SUMMARIZATION_SYSTEM_PROMPT, SystemPromptOptions, TURN_PREFIX_SUMMARIZATION_PROMPT,
     UPDATE_SUMMARIZATION_PROMPT, build_system_prompt,
 };
+use crate::retry::Call;
 use crate::tools::tool_output_to_pi_content;
 use crate::types::{
     CacheRetention, PiContent, PiMessage, PiModelResponse, PiToolSpec, PiUsage, ProviderKind,
@@ -413,6 +414,7 @@ pub fn validate_compaction_response(response: &PiModelResponse, label: &str) -> 
     }
     Ok(text)
 }
+const EMPTY_RESPONSE: &str = "Pi model returned an empty response with no tool calls";
 const EMPTY_TURN_RECOVERY_PROMPT: &str = "Your previous response contained no output or tool calls. Continue working on the task or provide your final verified summary.";
 const INCOMPLETE_TURN_NUDGE_PROMPT: &str = "You indicated work is still unfinished or unverified. Diagnose the blocker and complete and verify the remaining work before finishing.";
 
@@ -521,6 +523,16 @@ pub struct DriverConfig {
     pub initial_last_request_unix_ms: u64,
     pub initial_last_input_tokens: u64,
     pub initial_last_est_tokens: u64,
+}
+
+#[derive(Clone, Copy)]
+struct ModelRequest<'a> {
+    system_prompt: &'a str,
+    messages: &'a [PiMessage],
+    specs: &'a [PiToolSpec],
+    thinking: Thinking,
+    session_id_override: Option<&'a str>,
+    cache_retention: CacheRetention,
 }
 
 #[derive(Clone)]
@@ -1275,21 +1287,63 @@ impl Inner {
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn call_model(
         &self,
-        system_prompt: &str,
-        messages: &[PiMessage],
-        specs: &[PiToolSpec],
-        thinking: Thinking,
-        session_id_override: Option<&str>,
-        cache_retention: CacheRetention,
+        request: ModelRequest<'_>,
         events: &AgentEventPublisher,
+        mut retry_empty: Option<&mut PiUsage>,
     ) -> Result<PiModelResponse> {
         let model_call_index = self
             .model_calls
             .fetch_add(1, Ordering::AcqRel)
             .saturating_add(1);
+        let mut call = Call::new(model_call_index, events);
+        let result = loop {
+            let result = self.request_model(request, &mut call).await;
+            let (Ok(response), Some(usage)) = (&result, retry_empty.as_deref_mut()) else {
+                break result;
+            };
+            if !response.is_empty_answer() || self.has_pending_steers() {
+                break result;
+            }
+            usage.accumulate(&response.usage);
+            if let Err(error) = call.retry_empty(EMPTY_RESPONSE).await {
+                break Err(error);
+            }
+        };
+        let cache_retention = request.cache_retention;
+        if cache_retention != CacheRetention::None && self.provider_kind() != ProviderKind::Google {
+            let now_ms = nanocode_platform::unix_millis();
+            self.last_request_unix_ms.store(now_ms, Ordering::Release);
+            let _ = self
+                .commit_pi_fact(Fact::Decision(Decision::Backend(PiDecision::CacheState {
+                    cache_one_hour: cache_retention == CacheRetention::Long,
+                    cache_retention: Some(cache_retention),
+                    last_request_unix_ms: now_ms,
+                })))
+                .await;
+        }
+        result
+    }
+
+    fn has_pending_steers(&self) -> bool {
+        self.active
+            .read(|active| active.as_ref().is_some_and(|turn| !turn.steers.is_empty()))
+    }
+
+    async fn request_model(
+        &self,
+        request: ModelRequest<'_>,
+        call: &mut Call<'_>,
+    ) -> Result<PiModelResponse> {
+        let ModelRequest {
+            system_prompt,
+            messages,
+            specs,
+            thinking,
+            session_id_override,
+            cache_retention,
+        } = request;
         let model = self.model_name();
         let max_tokens = self
             .config
@@ -1339,27 +1393,7 @@ impl Inner {
                         opts,
                     )
                 };
-                let res = anthropic::run_stream_call(
-                    sender.as_ref(),
-                    endpoint,
-                    &request,
-                    specs,
-                    model_call_index,
-                    events,
-                )
-                .await;
-                if cache_retention != CacheRetention::None {
-                    let now_ms = nanocode_platform::unix_millis();
-                    self.last_request_unix_ms.store(now_ms, Ordering::Release);
-                    let _ = self
-                        .commit_pi_fact(Fact::Decision(Decision::Backend(PiDecision::CacheState {
-                            cache_one_hour: cache_retention == CacheRetention::Long,
-                            cache_retention: Some(cache_retention),
-                            last_request_unix_ms: now_ms,
-                        })))
-                        .await;
-                }
-                res
+                anthropic::stream(sender.as_ref(), endpoint, &request, specs, call).await
             }
             ProviderKind::OpenAi => {
                 let sender = self.config.sender.as_ref().ok_or_else(|| {
@@ -1390,27 +1424,7 @@ impl Inner {
                     specs,
                     cache_retention,
                 );
-                let res = openai::run_stream_call(
-                    sender.as_ref(),
-                    endpoint,
-                    wire_session_id,
-                    &body,
-                    model_call_index,
-                    events,
-                )
-                .await;
-                if cache_retention != CacheRetention::None {
-                    let now_ms = nanocode_platform::unix_millis();
-                    self.last_request_unix_ms.store(now_ms, Ordering::Release);
-                    let _ = self
-                        .commit_pi_fact(Fact::Decision(Decision::Backend(PiDecision::CacheState {
-                            cache_one_hour: cache_retention == CacheRetention::Long,
-                            cache_retention: Some(cache_retention),
-                            last_request_unix_ms: now_ms,
-                        })))
-                        .await;
-                }
-                res
+                openai::stream(sender.as_ref(), endpoint, wire_session_id, &body, call).await
             }
             ProviderKind::Google => {
                 let sender = self
@@ -1443,16 +1457,7 @@ impl Inner {
                     .unwrap_or(0)
                     .max(messages.len())
                     + 1;
-                google::run_stream_round_call(
-                    sender.as_ref(),
-                    endpoint,
-                    model,
-                    &body,
-                    round,
-                    model_call_index,
-                    events,
-                )
-                .await
+                google::stream(sender.as_ref(), endpoint, model, &body, round, call).await
             }
         }
     }
@@ -1538,13 +1543,16 @@ impl Inner {
         let mut generate = async |prompt: String, label: &str| {
             let response = self
                 .call_model(
-                    SUMMARIZATION_SYSTEM_PROMPT,
-                    &[PiMessage::user_text(prompt)],
-                    &[],
-                    Thinking::Low,
-                    None,
-                    CacheRetention::None,
+                    ModelRequest {
+                        system_prompt: SUMMARIZATION_SYSTEM_PROMPT,
+                        messages: &[PiMessage::user_text(prompt)],
+                        specs: &[],
+                        thinking: Thinking::Low,
+                        session_id_override: None,
+                        cache_retention: CacheRetention::None,
+                    },
                     private,
+                    None,
                 )
                 .await?;
             usage.accumulate(&response.usage);
@@ -2148,13 +2156,16 @@ impl Inner {
             let model_started = nanocode_platform::now();
             let model_result = {
                 let model_fut = self.call_model(
-                    &system_prompt,
-                    &messages,
-                    &specs,
-                    thinking,
-                    pinned_cache_key.as_deref(),
-                    self.cache_retention,
+                    ModelRequest {
+                        system_prompt: &system_prompt,
+                        messages: &messages,
+                        specs: &specs,
+                        thinking,
+                        session_id_override: pinned_cache_key.as_deref(),
+                        cache_retention: self.cache_retention,
+                    },
                     &events,
+                    empty_recovered.then_some(&mut total_usage),
                 );
                 match select(pin!(cancel.wait()), Box::pin(model_fut)).await {
                     Either::Left(_) => Err(NanocodeError::TurnCancelled),
@@ -2266,10 +2277,7 @@ impl Inner {
                     continuation = response.stop_reason;
                     continue;
                 }
-                if self
-                    .active
-                    .read(|active| active.as_ref().is_some_and(|turn| !turn.steers.is_empty()))
-                {
+                if self.has_pending_steers() {
                     continue;
                 }
                 if let Some(recovery_prompt) =
@@ -2289,9 +2297,7 @@ impl Inner {
                     continue;
                 }
                 if text.trim().is_empty() {
-                    break Err(NanocodeError::InvalidRequest(
-                        "Pi model returned an empty response with no tool calls".into(),
-                    ));
+                    break Err(NanocodeError::InvalidRequest(EMPTY_RESPONSE.into()));
                 }
                 let turn_usage = total_usage.to_turn_usage(None);
                 break Ok(TurnResult {

@@ -238,6 +238,17 @@ pub struct PiModelResponse {
 }
 
 impl PiModelResponse {
+    pub(crate) fn is_empty_answer(&self) -> bool {
+        matches!(
+            self.stop_reason.as_deref(),
+            Some("completed" | "stop" | "end_turn" | "stop_sequence")
+        ) && !self.content.iter().any(|item| match item {
+            PiContent::Text { text } => !text.trim().is_empty(),
+            PiContent::ToolCall { .. } => true,
+            _ => false,
+        })
+    }
+
     pub(crate) fn emit_completed(
         &self,
         events: &AgentEventPublisher,
