@@ -141,6 +141,8 @@ pub enum Mutation {
     DriftNoticeRepeats,
     CompactionKeepsPin,
     CompactableSeedLive,
+    TransientForkPersists,
+    TransientForkChangesCacheKey,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);

@@ -587,10 +587,17 @@ impl LifecycleBackend for LocalLifecycle {
         let execution = self.execution.clone();
         Box::pin(async move {
             let session_id = fork_session_id(&request)?;
+            let transient = request.is_transient()
+                && !crate::sim::mutated(crate::sim::Mutation::TransientForkPersists);
             let (point, origin) = request.into_parts();
             let point = resolve_fork_point(point, checkpoints.conversation_id())?;
-            let policy = execution.branch_policy(&checkpoints.child_info(&session_id, origin))?;
-            request_fork(&commands, &shutdown, point, origin, session_id, policy).await
+            let keep = match transient {
+                true => ForkKeep::Transient,
+                false => ForkKeep::Stored(
+                    execution.branch_policy(&checkpoints.child_info(&session_id, origin))?,
+                ),
+            };
+            request_fork(&commands, &shutdown, point, origin, session_id, keep).await
         })
     }
 

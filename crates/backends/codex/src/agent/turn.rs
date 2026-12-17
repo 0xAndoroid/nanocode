@@ -59,7 +59,7 @@ pub(super) enum Command {
         origin: crate::Origin,
         point: ForkFrom,
         session_id: SessionId,
-        policy: Option<Arc<dyn execution::ExecutionPolicy>>,
+        keep: ForkKeep,
         result: oneshot::Sender<Result<(Agent, AgentEvents)>>,
     },
 
@@ -147,6 +147,12 @@ impl DeveloperMessageResult {
             drop(result.send(Ok(false)));
         }
     }
+}
+
+pub(super) enum ForkKeep {
+    Stored(Option<Arc<dyn execution::ExecutionPolicy>>),
+
+    Transient,
 }
 
 pub(super) enum ForkFrom {
