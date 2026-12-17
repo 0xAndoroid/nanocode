@@ -426,7 +426,7 @@ impl ModelRun {
         &mut self,
         session: &mut ModelSessionState,
         call_index: u32,
-    ) -> Result<Option<crate::agent::ExecutionStep<RecordedModelResult>>> {
+    ) -> Result<Option<crate::agent::ExecutionStep<RecordedModelStep>>> {
         self.retain_then_begin(
             session,
             ExecutionPhase::Generate,

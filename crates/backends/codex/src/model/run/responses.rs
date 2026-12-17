@@ -63,6 +63,32 @@ impl Serialize for RecordedModelResult {
     }
 }
 
+pub(super) const STEER_CUT: &str = "a steer preempted this model call";
+
+pub(super) enum RecordedModelStep {
+    Result(RecordedModelResult),
+    Refused,
+}
+
+impl<'de> Deserialize<'de> for RecordedModelStep {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct Refusal {
+            refused: Option<String>,
+        }
+        let raw = Box::<RawValue>::deserialize(deserializer)?;
+        let refusal: Refusal = serde_json::from_str(raw.get()).map_err(serde::de::Error::custom)?;
+        match refusal.refused {
+            Some(_) => Ok(Self::Refused),
+            None => serde_json::from_str(raw.get())
+                .map(Self::Result)
+                .map_err(serde::de::Error::custom),
+        }
+    }
+}
+
 pub(super) struct ModelCallOutcome {
     pub(super) request: RequestHistory,
     pub(super) response: TurnResult,
@@ -75,12 +101,11 @@ impl ModelRun {
     pub(super) async fn perform_model_call(
         &mut self,
         call_index: u32,
-        workspace: &str,
-        conversation: &ConversationState,
-        factory: &ResponsesAttemptFactory,
-        admitted: Option<crate::agent::ExecutionStep<RecordedModelResult>>,
+        (workspace, conversation, factory): (&str, &ConversationState, &ResponsesAttemptFactory),
+        admitted: Option<crate::agent::ExecutionStep<RecordedModelStep>>,
         refusal_nudged: &mut bool,
-    ) -> Result<ModelCallOutcome> {
+        steered: std::pin::Pin<&mut impl Future<Output = ()>>,
+    ) -> Result<Option<ModelCallOutcome>> {
         let step_id = model_step_id(call_index);
         let model = self.model;
         let thinking = self.thinking;
@@ -196,7 +221,7 @@ impl ModelRun {
                 Some(admitted) => admitted,
                 None => {
                     steps
-                        .begin::<_, RecordedModelResult>(&step_id, "model_call", &())
+                        .begin::<_, RecordedModelStep>(&step_id, "model_call", &())
                         .await?
                 }
             };
@@ -207,7 +232,12 @@ impl ModelRun {
                     ));
                 }
                 crate::agent::ExecutionStep::Execute => None,
-                crate::agent::ExecutionStep::Replay(mut output) => {
+                crate::agent::ExecutionStep::Replay(RecordedModelStep::Refused) => {
+                    return self
+                        .model_call_cut(call_index, (&step_id, false), started_at, &span)
+                        .await;
+                }
+                crate::agent::ExecutionStep::Replay(RecordedModelStep::Result(mut output)) => {
                     output.response.restore_derived_fields();
                     Some(output)
                 }
@@ -215,6 +245,13 @@ impl ModelRun {
         } else {
             None
         };
+        let cuttable = execution_steps.as_ref().is_none_or(|steps| {
+            steps
+                .facts()
+                .is_some_and(crate::durability::CodexFacts::keeps_only_facts)
+                || crate::formats::model_cut_written()
+                || crate::sim::mutated(crate::sim::Mutation::CutUngated)
+        });
         let replayed = recovered.is_some();
         let mut images_omitted = false;
         let (recorded_result, transport_continuation_valid, carried_results) = if let Some(output) =
@@ -224,78 +261,94 @@ impl ModelRun {
                 && facts.is_some_and(crate::durability::CodexFacts::keeps_only_facts);
             (output, continues, intact_tool_results(&sent))
         } else {
-            let mut current = sent.clone();
-            let request = build(&inline_images(&self.images, current.clone()).await?)
-                .with_input_trace(trace.clone());
-            let preparation_ns = elapsed_ns(started_at);
-            let mut outcome = self.client.execute(request).instrument(span.clone()).await;
-            let mut empty_retries = 0_u32;
-            let max_empty_retries = STREAM_MAX_RETRIES.min(2);
-            while let Err(error) = &outcome
-                && error
-                    .responses_error()
-                    .is_some_and(ResponsesError::is_empty_incomplete)
-                && advance_empty_incomplete_retry(
-                    &mut current,
-                    &mut empty_retries,
-                    max_empty_retries,
-                    &mut images_omitted,
-                )
-            {
+            let network = async {
+                let mut current = sent.clone();
                 let request = build(&inline_images(&self.images, current.clone()).await?)
                     .with_input_trace(trace.clone());
-                outcome = self.client.execute(request).instrument(span.clone()).await;
-            }
-            let mut cut = Vec::new();
-            let mut cuts = 0;
-            while cuts < STREAM_MAX_RETRIES
-                && let Err(error) = &outcome
-                && let Some(items) = error.responses_error().and_then(ResponsesError::cut_output)
-            {
-                cuts += 1;
-                append_cut_output(&mut current, &mut cut, items);
-                let request = build(&inline_images(&self.images, current.clone()).await?)
-                    .with_input_trace(trace.clone());
-                outcome = self.client.execute(request).instrument(span.clone()).await;
-            }
-            if self.config.headless_tuning()
-                && !nanocode_home::session_settings().exact_instructions
-                && !*refusal_nudged
-                && outcome.as_ref().is_err_and(|error| {
-                    error
+                let preparation_ns = elapsed_ns(started_at);
+                let mut outcome = self.client.execute(request).instrument(span.clone()).await;
+                let mut empty_retries = 0_u32;
+                let max_empty_retries = STREAM_MAX_RETRIES.min(2);
+                while let Err(error) = &outcome
+                    && error
                         .responses_error()
-                        .is_some_and(ResponsesError::is_content_filter)
-                })
-            {
-                *refusal_nudged = true;
-                nanocode_trace::info!(
-                    target: "nanocode",
-                    model_call_index = call_index,
-                    "headless model call ended with content_filter in an authorized sandbox; continuing once"
-                );
-                current.clear_continuation();
-                current.push(ResponseItem::message(
-                    crate::client::responses::MessageRole::User,
-                    [crate::client::responses::ContentItem::input_text(
-                        nanocode_tool_host::deadline::REFUSAL_RECOVERY_NUDGE,
-                    )],
-                ));
-                let request = build(&inline_images(&self.images, current.clone()).await?)
-                    .with_input_trace(trace.clone());
-                outcome = self.client.execute(request).instrument(span.clone()).await;
-            }
-            images_omitted &= outcome.is_ok();
+                        .is_some_and(ResponsesError::is_empty_incomplete)
+                    && advance_empty_incomplete_retry(
+                        &mut current,
+                        &mut empty_retries,
+                        max_empty_retries,
+                        &mut images_omitted,
+                    )
+                {
+                    let request = build(&inline_images(&self.images, current.clone()).await?)
+                        .with_input_trace(trace.clone());
+                    outcome = self.client.execute(request).instrument(span.clone()).await;
+                }
+                let mut cut = Vec::new();
+                let mut cuts = 0;
+                while cuts < STREAM_MAX_RETRIES
+                    && let Err(error) = &outcome
+                    && let Some(items) =
+                        error.responses_error().and_then(ResponsesError::cut_output)
+                {
+                    cuts += 1;
+                    append_cut_output(&mut current, &mut cut, items);
+                    let request = build(&inline_images(&self.images, current.clone()).await?)
+                        .with_input_trace(trace.clone());
+                    outcome = self.client.execute(request).instrument(span.clone()).await;
+                }
+                if self.config.headless_tuning()
+                    && !nanocode_home::session_settings().exact_instructions
+                    && !*refusal_nudged
+                    && outcome.as_ref().is_err_and(|error| {
+                        error
+                            .responses_error()
+                            .is_some_and(ResponsesError::is_content_filter)
+                    })
+                {
+                    *refusal_nudged = true;
+                    nanocode_trace::info!(
+                        target: "nanocode",
+                        model_call_index = call_index,
+                        "headless model call ended with content_filter in an authorized sandbox; continuing once"
+                    );
+                    current.clear_continuation();
+                    current.push(ResponseItem::message(
+                        crate::client::responses::MessageRole::User,
+                        [crate::client::responses::ContentItem::input_text(
+                            nanocode_tool_host::deadline::REFUSAL_RECOVERY_NUDGE,
+                        )],
+                    ));
+                    let request = build(&inline_images(&self.images, current.clone()).await?)
+                        .with_input_trace(trace.clone());
+                    outcome = self.client.execute(request).instrument(span.clone()).await;
+                }
+                images_omitted &= outcome.is_ok();
+                Ok::<_, NanocodeError>((current, cut, preparation_ns, outcome))
+            };
+            let raced = if cuttable {
+                nanocode_sync::select! {
+                    raced = network => Some(raced),
+                    () = steered => None,
+                }
+            } else {
+                Some(network.await)
+            };
+            let Some(raced) = raced else {
+                return self
+                    .model_call_cut(call_index, (&step_id, true), started_at, &span)
+                    .await;
+            };
+            let (current, cut, preparation_ns, outcome) = raced?;
             let success = match outcome {
                 Ok(success) => success,
                 Err(error) => {
                     span.record("status", "failed");
                     span.record("otel.status_code", "ERROR");
                     span.record("duration_ns", elapsed_ns(started_at));
-                    return self.model_call_failed(
-                        call_index,
-                        started_at,
-                        NanocodeError::from(error),
-                    );
+                    return self
+                        .model_call_failed(call_index, started_at, NanocodeError::from(error))
+                        .map(Some);
                 }
             };
             let attempt = success.attempt();
@@ -409,13 +462,44 @@ impl ModelRun {
                 tool_results: &carried_results,
             },
         )?;
-        Ok(ModelCallOutcome {
+        Ok(Some(ModelCallOutcome {
             request: request_history,
             response,
             transport_continuation_valid,
             server_reasoning_included,
             images_omitted,
-        })
+        }))
+    }
+
+    async fn model_call_cut(
+        &mut self,
+        call_index: u32,
+        (step_id, settle): (&str, bool),
+        started_at: Instant,
+        span: &nanocode_trace::Span,
+    ) -> Result<Option<ModelCallOutcome>> {
+        let duration_ns = elapsed_ns(started_at);
+        span.record("status", "preempted");
+        span.record("duration_ns", duration_ns);
+        self.stats.model_duration_ns += duration_ns;
+        if settle
+            && !crate::sim::mutated(crate::sim::Mutation::CutUnsettled)
+            && let Some(steps) = &self.execution_steps
+        {
+            steps
+                .complete_model(step_id, &serde_json::json!({ "refused": STEER_CUT }))
+                .await?;
+        }
+        self.events.emit(
+            AgentEventKind::ModelCallFailed,
+            ModelCallFailed {
+                call_index,
+                model: self.model.as_str(),
+                duration_ns,
+                error: STEER_CUT,
+            },
+        )?;
+        Ok(None)
     }
 
     pub(super) fn model_call_failed<T>(

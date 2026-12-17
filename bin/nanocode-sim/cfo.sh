@@ -320,6 +320,9 @@ default_table='
 1 canary_claude_now_keeps_output canary:8 --scenario steer_carry --mutation claude_now_keeps_output
 1 canary_antigravity_now_keeps_output canary:8 --scenario steer_carry --mutation antigravity_now_keeps_output
 1 canary_pi_now_keeps_output canary:8 --scenario steer_carry --mutation pi_now_keeps_output
+1 canary_codex_now_keeps_output canary:8 --scenario steer_carry --mutation codex_now_keeps_output
+1 canary_codex_cut_unsettled canary:8 --scenario steer_carry --mutation codex_cut_unsettled
+1 canary_codex_cut_ungated canary:8 --scenario steer_carry --mutation codex_cut_ungated
 1 canary_claude_end_after_tools_ignored canary:8 --scenario steer_carry --mutation claude_end_after_tools_ignored
 1 canary_claude_end_after_tools_keeps_steers canary:8 --scenario steer_carry --mutation claude_end_after_tools_keeps_steers
 1 canary_claude_end_after_tools_nudges_silent_answer canary:8 --scenario steer_carry --mutation claude_end_after_tools_nudges_silent_answer

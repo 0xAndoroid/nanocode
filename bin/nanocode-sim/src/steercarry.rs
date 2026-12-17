@@ -143,10 +143,13 @@ pub enum CarryMutation {
     ClaudeNowKeepsOutput,
     AntigravityNowKeepsOutput,
     PiNowKeepsOutput,
+    CodexNowKeepsOutput,
+    CodexCutUnsettled,
+    CodexCutUngated,
 }
 
 impl CarryMutation {
-    const ALL: [Self; 78] = [
+    const ALL: [Self; 81] = [
         Self::None,
         Self::CarryAsText,
         Self::IgnoresEarlierRead,
@@ -225,6 +228,9 @@ impl CarryMutation {
         Self::ClaudeNowKeepsOutput,
         Self::AntigravityNowKeepsOutput,
         Self::PiNowKeepsOutput,
+        Self::CodexNowKeepsOutput,
+        Self::CodexCutUnsettled,
+        Self::CodexCutUngated,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -317,6 +323,9 @@ impl CarryMutation {
             Self::ClaudeNowKeepsOutput => "claude_now_keeps_output",
             Self::AntigravityNowKeepsOutput => "antigravity_now_keeps_output",
             Self::PiNowKeepsOutput => "pi_now_keeps_output",
+            Self::CodexNowKeepsOutput => "codex_now_keeps_output",
+            Self::CodexCutUnsettled => "codex_cut_unsettled",
+            Self::CodexCutUngated => "codex_cut_ungated",
         }
     }
 
@@ -421,6 +430,9 @@ impl CarryMutation {
             | Self::ClaudeNowKeepsOutput
             | Self::AntigravityNowKeepsOutput
             | Self::PiNowKeepsOutput
+            | Self::CodexNowKeepsOutput
+            | Self::CodexCutUnsettled
+            | Self::CodexCutUngated
             | Self::ClaudeMaxTokensKeepsThinking
             | Self::ClaudePythonOnlyOffersDirect => nanocode_durability::sim::Mutation::None,
         }
@@ -519,6 +531,9 @@ impl CarryMutation {
                 nanocode_backend_codex::sim::Mutation::SteerPreemptsCell
             }
             Self::CodexNowWaits => nanocode_backend_codex::sim::Mutation::NowWaits,
+            Self::CodexNowKeepsOutput => nanocode_backend_codex::sim::Mutation::NowKeepsOutput,
+            Self::CodexCutUnsettled => nanocode_backend_codex::sim::Mutation::CutUnsettled,
+            Self::CodexCutUngated => nanocode_backend_codex::sim::Mutation::CutUngated,
             Self::CodexSteerDeadlineIgnored => {
                 nanocode_backend_codex::sim::Mutation::SteerDeadlineIgnored
             }
@@ -1377,6 +1392,9 @@ async fn carry_turn(
         | CarryMutation::ClaudeNowKeepsOutput
         | CarryMutation::AntigravityNowKeepsOutput
         | CarryMutation::PiNowKeepsOutput
+        | CarryMutation::CodexNowKeepsOutput
+        | CarryMutation::CodexCutUnsettled
+        | CarryMutation::CodexCutUngated
         | CarryMutation::CodexFactsResumeExecutes
         | CarryMutation::CodexFactsTurnUnseeded
         | CarryMutation::CodexCompactionUnclassified
