@@ -1331,15 +1331,13 @@ impl Inner {
             let answered = recovering
                 && matches!(state.phase(), Phase::Answered)
                 && turn.steers.get().is_empty();
-            let batched = match state.phase() {
-                Phase::Calls => {
-                    self.calls(state, turn, recovering).await?;
-                    true
-                }
+            let (batched, ends) = match state.phase() {
+                Phase::Calls => (true, self.calls(state, turn, recovering).await?),
                 Phase::Answered if answered && !holds => return Ok(()),
-                Phase::Answered | Phase::Request => false,
+                Phase::Answered | Phase::Request => (false, Self::ends_after_tools(state, turn)),
             };
-            if self.ending_after_tools(state, turn, batched).await? {
+            if ends {
+                self.close_after_tools(state, turn, batched).await?;
                 return Ok(());
             }
             recovering = false;
@@ -1377,7 +1375,8 @@ impl Inner {
                     continue;
                 }
             }
-            if self.ending_after_tools(state, turn, false).await? {
+            if Self::ends_after_tools(state, turn) {
+                self.close_after_tools(state, turn, false).await?;
                 return Ok(());
             }
             let waits = |pending: &crate::nanotools::Notices| {
@@ -1652,7 +1651,7 @@ impl Inner {
         })
     }
 
-    async fn calls(&self, state: &mut State, turn: &Turn, recovering: bool) -> Result<()> {
+    async fn calls(&self, state: &mut State, turn: &Turn, recovering: bool) -> Result<bool> {
         let events = &turn.events;
         let id = &turn.id;
         let calls = state
@@ -1810,16 +1809,20 @@ impl Inner {
                 self.persist(state).await?;
             }
         }
+        let ends = Self::ends_after_tools(state, turn);
         let mut responses = std::mem::take(&mut state.progress.responses);
-        for notice in self.config.nano.notices(false).await.notices {
-            state.step += 1;
-            if let Some(last) = responses.last_mut() {
-                append(last, &notice);
+        if !ends || crate::sim::mutated(crate::sim::Mutation::EndAfterToolsReminds) {
+            for notice in self.config.nano.notices(false).await.notices {
+                state.step += 1;
+                if let Some(last) = responses.last_mut() {
+                    append(last, &notice);
+                }
             }
+            self.remind(state, &calls, &mut responses);
         }
-        self.remind(state, &calls, &mut responses);
         state.push(Content::user(responses));
-        self.persist(state).await
+        self.persist(state).await?;
+        Ok(ends)
     }
 
     fn reminds(&self) -> bool {
