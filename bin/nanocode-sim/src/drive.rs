@@ -645,6 +645,8 @@ async fn receive(
     progress: Arc<AtomicU64>,
     sender: Arc<Slot<Thread>>,
 ) {
+    let first = Arc::clone(&inbox);
+    sim::compete_on_next_pause(move || first.ring());
     for _ in 0..messages {
         inbox.wait().await;
         if stop.load(Ordering::SeqCst) {
@@ -741,7 +743,9 @@ pub fn threads(plan: Threads) -> Threaded {
                     if stop.load(Ordering::SeqCst) {
                         break;
                     }
-                    inbox.ring();
+                    if sent > 1 {
+                        inbox.ring();
+                    }
                     while progress.load(Ordering::SeqCst) < sent && !stop.load(Ordering::SeqCst) {
                         std::thread::park_timeout(ACK_WAIT);
                     }
