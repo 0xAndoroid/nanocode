@@ -1,0 +1,520 @@
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
+    time::Duration,
+};
+
+use nanocode::{
+    ClaudeClient, Nanocode, NanocodeError, PromptRequest, SteerReceiptStatus, Thinking, Tools,
+    antigravity::GoogleBuilder,
+    backend::Prompt,
+    claude::transport::{HttpError, HttpFuture, HttpRequest, HttpResponse, HttpTransport},
+    pi::{AnthropicEndpoint, Pi, PiBuilder, PiHarness},
+};
+use nanocode_sync::Atom;
+use serde_json::{Value, json};
+
+use crate::{
+    executor::{Clock, Ended},
+    sqlstore::SimSql,
+    steercarry::{epoch, event_stream},
+};
+
+const SESSION: &str = "0190f5a2-7c1e-7000-8000-00000e0daf7e";
+const TOOL: &str = "hold";
+const HELD: &str = "HELDMARK";
+const BASE_URL: &str = "http://model.sim/v1";
+const CLAUDE_MODEL: &str = "claude-haiku-5-5";
+const GEMINI_MODEL: &str = "gemini-4-neon";
+const PROMPT: &str = "ENDTURN check the ledger";
+const REQUEST: &str = "turn-end";
+const NEXT_PROMPT: &str = "NEXTTURN what changed";
+const NEXT_REQUEST: &str = "turn-after-end";
+const STEER_ID: &str = "steer-unread";
+const STEER_TEXT: &str = "UNREADMARK use the second ledger";
+const STEER_MARK: &str = "UNREADMARK";
+const LATE_ID: &str = "steer-late";
+const LATE_TEXT: &str = "LATEMARK use the third ledger";
+const LATE_MARK: &str = "LATEMARK";
+const ANSWER: &str = "ANSWERMARK the ledger balances";
+const ANSWER_MARK: &str = "ANSWERMARK";
+const NEXT_MARK: &str = "NEXTTURN";
+const DONE: &str = "done";
+const POLL: Duration = Duration::from_millis(5);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Backend {
+    Claude,
+    Codex,
+    Gemini,
+    Pi,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Arrival {
+    Tools,
+    Answer,
+}
+
+enum Reply {
+    Tool(u64),
+    Text(&'static str),
+}
+
+struct Wire {
+    arrival: Arrival,
+    calls: AtomicU64,
+    bodies: Atom<Vec<String>>,
+    held: AtomicBool,
+    released: AtomicBool,
+}
+
+impl Wire {
+    async fn reply(&self, body: &[u8]) -> Reply {
+        let number = self.calls.fetch_add(1, Ordering::AcqRel) + 1;
+        self.bodies
+            .update(|bodies| bodies.push(String::from_utf8_lossy(body).into_owned()));
+        if number > 1 {
+            return Reply::Text(DONE);
+        }
+        match self.arrival {
+            Arrival::Tools => Reply::Tool(number),
+            Arrival::Answer => {
+                self.held.store(true, Ordering::Release);
+                while !self.released.load(Ordering::Acquire) {
+                    nanocode_platform::sleep(POLL).await;
+                }
+                Reply::Text(ANSWER)
+            }
+        }
+    }
+}
+
+struct Hold(Arc<Wire>);
+
+impl nanocode::FunctionHandler for Hold {
+    fn call<'a>(
+        &'a self,
+        _name: &'a str,
+        _input: Value,
+        _context: nanocode::tools::ToolContext<'a>,
+    ) -> nanocode::HostFuture<'a, Result<Value, String>> {
+        Box::pin(async move {
+            self.0.held.store(true, Ordering::Release);
+            while !self.0.released.load(Ordering::Acquire) {
+                nanocode_platform::sleep(POLL).await;
+            }
+            Ok(Value::String(HELD.to_owned()))
+        })
+    }
+}
+
+fn anthropic_events(reply: &Reply) -> String {
+    match reply {
+        Reply::Tool(number) => crate::server::events(
+            CLAUDE_MODEL,
+            &format!("end{number}"),
+            &json!({"type": "tool_use", "id": format!("toolu_end{number}"), "name": TOOL, "input": {}}),
+            Some(json!({"type": "input_json_delta", "partial_json": "{}"})),
+            "tool_use",
+        ),
+        Reply::Text(text) => crate::server::events(
+            CLAUDE_MODEL,
+            "end-text",
+            &json!({"type": "text", "text": ""}),
+            Some(json!({"type": "text_delta", "text": text})),
+            "end_turn",
+        ),
+    }
+}
+
+fn streamed(sse: String) -> nanocode::http::Response {
+    nanocode::http::Response::new(
+        nanocode_http::types::StatusCode::OK,
+        event_stream(),
+        Box::pin(nanocode_sync::stream::once(
+            async move { Ok(sse.into_bytes()) },
+        )),
+    )
+}
+
+struct ClaudeWire(Arc<Wire>);
+
+impl HttpTransport for ClaudeWire {
+    fn post(&self, request: HttpRequest) -> HttpFuture<'_, Result<HttpResponse, HttpError>> {
+        Box::pin(async move {
+            let reply = self.0.reply(request.body.as_bytes()).await;
+            drop(request);
+            let sse = anthropic_events(&reply);
+            Ok(HttpResponse::new(
+                nanocode_http::types::StatusCode::OK,
+                event_stream(),
+                Box::pin(nanocode_sync::stream::once(
+                    async move { Ok(sse.into_bytes()) },
+                )),
+            ))
+        })
+    }
+}
+
+struct PiWire(Arc<Wire>);
+
+impl nanocode::http::Sender for PiWire {
+    fn send(
+        &self,
+        request: nanocode::http::Request,
+    ) -> nanocode::http::BoxFuture<'_, Result<nanocode::http::Response, nanocode::http::Error>>
+    {
+        Box::pin(async move {
+            let body = request.body.collect().await?;
+            let reply = self.0.reply(&body).await;
+            Ok(streamed(anthropic_events(&reply)))
+        })
+    }
+}
+
+struct GeminiWire(Arc<Wire>);
+
+impl nanocode::http::Sender for GeminiWire {
+    fn send(
+        &self,
+        request: nanocode::http::Request,
+    ) -> nanocode::http::BoxFuture<'_, Result<nanocode::http::Response, nanocode::http::Error>>
+    {
+        Box::pin(async move {
+            let body = request.body.collect().await?;
+            let part = match self.0.reply(&body).await {
+                Reply::Tool(_) => json!({"functionCall": {"name": TOOL, "args": {}}}),
+                Reply::Text(text) => json!({"text": text}),
+            };
+            let chunk = json!({
+                "candidates": [{"content": {"role": "model", "parts": [part]}, "finishReason": "STOP"}],
+                "usageMetadata": {"promptTokenCount": 1, "candidatesTokenCount": 1, "totalTokenCount": 2},
+                "modelVersion": GEMINI_MODEL,
+            });
+            Ok(streamed(format!("data: {chunk}\n\n")))
+        })
+    }
+}
+
+struct CodexWire(Arc<Wire>);
+
+impl nanocode::http::Layer for CodexWire {
+    fn send<'a>(
+        &'a self,
+        request: nanocode::http::Request,
+        _next: nanocode::http::Next<'a>,
+    ) -> nanocode::http::BoxFuture<'a, Result<nanocode::http::Response, nanocode::http::Error>>
+    {
+        Box::pin(async move {
+            let body = request.body.collect().await?;
+            drop(request);
+            let reply = self.0.reply(&body).await;
+            let number = self.0.calls.load(Ordering::Acquire);
+            let id = format!("resp_end{number}");
+            let item = match reply {
+                Reply::Tool(number) => json!({
+                    "type": "function_call",
+                    "id": format!("fc_end{number}"),
+                    "call_id": format!("call_end{number}"),
+                    "name": TOOL,
+                    "arguments": "{}",
+                }),
+                Reply::Text(text) => json!({
+                    "type": "message",
+                    "id": format!("msg_end{number}"),
+                    "role": "assistant",
+                    "content": [{"type": "output_text", "text": text}],
+                }),
+            };
+            let sse: String = [
+                json!({"type": "response.created", "response": {"id": id}}),
+                json!({"type": "response.output_item.done", "output_index": 0, "item": item}),
+                json!({"type": "response.completed", "response": {"id": id, "status": "completed", "output": [], "usage": {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2}}}),
+            ]
+            .iter()
+            .map(|event| {
+                format!(
+                    "event: {}\ndata: {event}\n\n",
+                    event
+                        .get("type")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                )
+            })
+            .collect();
+            Ok(streamed(sse))
+        })
+    }
+}
+
+fn tools(wire: &Arc<Wire>) -> Result<Tools, String> {
+    Tools::builder()
+        .without_defaults()
+        .tool(nanocode::FunctionTool::new(
+            TOOL,
+            "Wait until the operator releases the hold",
+            json!({"type": "object", "properties": {}}),
+            Arc::new(Hold(Arc::clone(wire))),
+        ))
+        .build()
+        .map_err(|error| format!("tools: {error}"))
+}
+
+async fn open(backend: Backend, wire: &Arc<Wire>, kv: &SimSql) -> Result<nanocode::Agent, String> {
+    let store =
+        nanocode::session_store(kv.store()).map_err(|error| format!("session store: {error}"))?;
+    let builder = Nanocode::builder()
+        .runner_management(false)
+        .thinking(Thinking::Low)
+        .workspace(std::env::temp_dir())
+        .durability(store);
+    let runtime = match backend {
+        Backend::Claude => {
+            let client = ClaudeClient::messages_api(
+                BASE_URL,
+                "sk-sim",
+                Duration::from_secs(10),
+                Duration::from_secs(600),
+            )
+            .map_err(|error| format!("claude client: {error}"))?
+            .with_transport(ClaudeWire(Arc::clone(wire)));
+            builder
+                .tools(tools(wire)?)
+                .claude(nanocode::ClaudeHarness::new(client).direct_tools_for(|_| true))
+                .build()
+        }
+        Backend::Codex => {
+            let openai = nanocode::OpenAi::builder(nanocode::codex::OpenAiAuth::api_key("sk-sim"))
+                .api_base_url(BASE_URL)
+                .transport(nanocode::codex::transport::ResponsesTransport::Https)
+                .http_layer(CodexWire(Arc::clone(wire)))
+                .model(nanocode::codex::Model::Luna)
+                .build()
+                .map_err(|error| format!("openai client: {error}"))?;
+            builder
+                .tools(tools(wire)?)
+                .openai(nanocode::CodexHarness::new(openai).direct_tools_for(|_| true))
+                .build()
+        }
+        Backend::Gemini => builder
+            .tools(tools(wire)?)
+            .google(
+                nanocode::antigravity::AntigravityHarness::new()
+                    .direct_tools_for(|_| true)
+                    .endpoint(nanocode::antigravity::Endpoint {
+                        base_url: "http://model.sim".to_owned(),
+                        auth: nanocode::antigravity::Auth::ApiKey("sim".to_owned()),
+                        user_agent: "sim".to_owned(),
+                        route: nanocode::antigravity::Route::GeminiApi,
+                        notice: None,
+                    })
+                    .sender(Arc::new(GeminiWire(Arc::clone(wire))))
+                    .app_data(std::env::temp_dir().join("nanocode-sim-end-after-tools")),
+            )
+            .build(),
+        Backend::Pi => builder
+            .pi(PiHarness::new()
+                .anthropic(AnthropicEndpoint {
+                    base_url: "https://api.anthropic.com".to_owned(),
+                    api_key: Some("sim-key".to_owned()),
+                    subscription: false,
+                })
+                .anthropic_sender(Arc::new(PiWire(Arc::clone(wire))))
+                .workspace(std::env::temp_dir())
+                .tools(tools(wire)?))
+            .for_backend::<Pi>()
+            .model(CLAUDE_MODEL.to_owned())
+            .build(),
+    }
+    .map_err(|error| format!("runtime build: {error}"))?;
+    let spawn = runtime.spawn().session_id(SESSION);
+    let opened = match backend {
+        Backend::Claude => {
+            spawn
+                .backend::<nanocode::Claude>()
+                .model(nanocode::ClaudeModel::Haiku55)
+                .build()
+                .await
+        }
+        Backend::Codex => {
+            spawn
+                .backend::<nanocode::Codex>()
+                .model(nanocode::codex::Model::Luna)
+                .build()
+                .await
+        }
+        Backend::Gemini => {
+            spawn
+                .backend::<crate::antigravitydurable::Gemini>()
+                .model(GEMINI_MODEL)
+                .build()
+                .await
+        }
+        Backend::Pi => spawn.build().await,
+    };
+    let (agent, events) = opened.map_err(|error| format!("open: {error}"))?;
+    drop(events);
+    Ok(agent)
+}
+
+struct Seen {
+    first: nanocode::TurnResult,
+    late: Result<(), NanocodeError>,
+    requests: usize,
+    receipt: SteerReceiptStatus,
+    next: nanocode::TurnResult,
+}
+
+async fn turns(backend: Backend, wire: &Arc<Wire>, kv: &SimSql) -> Result<Seen, String> {
+    let agent = open(backend, wire, kv).await?;
+    let turn = agent
+        .prompt(PromptRequest::new(PROMPT).request_id(REQUEST))
+        .await
+        .map_err(|error| format!("turn: {error}"))?;
+    while !wire.held.load(Ordering::Acquire) {
+        nanocode_platform::sleep(POLL).await;
+    }
+    turn.steer_with_id(STEER_ID.to_owned(), Prompt::new(STEER_TEXT))
+        .await
+        .map_err(|error| format!("steer: {error}"))?;
+    turn.control()
+        .end_after_tools()
+        .await
+        .map_err(|error| format!("end_after_tools: {error}"))?;
+    let late = turn
+        .steer_with_id(LATE_ID.to_owned(), Prompt::new(LATE_TEXT))
+        .await;
+    wire.released.store(true, Ordering::Release);
+    let first = turn
+        .result()
+        .await
+        .map_err(|error| format!("ended turn: {error}"))?;
+    let requests = wire.bodies.get().len();
+    let receipt = agent
+        .steer_receipt(STEER_ID.to_owned(), Prompt::new(STEER_TEXT))
+        .await
+        .map_err(|error| format!("steer receipt: {error}"))?;
+    let next = agent
+        .prompt(PromptRequest::new(NEXT_PROMPT).request_id(NEXT_REQUEST))
+        .await
+        .map_err(|error| format!("next turn: {error}"))?
+        .result()
+        .await
+        .map_err(|error| format!("next turn result: {error}"))?;
+    Ok(Seen {
+        first,
+        late,
+        requests,
+        receipt,
+        next,
+    })
+}
+
+fn judged(wire: &Wire, arrival: Arrival, seen: &Seen) -> Vec<String> {
+    let mut wrong = Vec::new();
+    if seen.requests != 1 {
+        wrong.push(format!(
+            "the turn asked to end after its tools made {} model requests, not 1",
+            seen.requests
+        ));
+    }
+    let expected = match arrival {
+        Arrival::Tools => "",
+        Arrival::Answer => ANSWER,
+    };
+    if seen.first.final_message() != expected {
+        wrong.push(format!(
+            "the ended turn's final message was {:?}, not {expected:?}",
+            seen.first.final_message()
+        ));
+    }
+    if seen.first.usage().is_none() {
+        wrong.push("the ended turn reported no usage".to_owned());
+    }
+    if !matches!(seen.late, Err(NanocodeError::TurnNotSteerable)) {
+        wrong.push(format!(
+            "a steer after the end request answered {:?}, not TurnNotSteerable",
+            seen.late.as_ref().map_err(ToString::to_string)
+        ));
+    }
+    if seen.receipt != SteerReceiptStatus::Withdrawn {
+        wrong.push(format!(
+            "the unread steer's receipt was {:?}, not Withdrawn",
+            seen.receipt
+        ));
+    }
+    if seen.next.final_message() != DONE {
+        wrong.push(format!(
+            "the next turn's final message was {:?}",
+            seen.next.final_message()
+        ));
+    }
+    let bodies = wire.bodies.get();
+    for (index, body) in bodies.iter().enumerate() {
+        if body.contains(STEER_MARK) || body.contains(LATE_MARK) {
+            wrong.push(format!("model request {} held a steer", index + 1));
+        }
+    }
+    match bodies.last() {
+        Some(body) if bodies.len() > seen.requests && body.contains(NEXT_MARK) => {
+            if arrival == Arrival::Tools && !body.contains(HELD) {
+                wrong
+                    .push("the next turn's request lacks the ended batch's tool result".to_owned());
+            }
+            if arrival == Arrival::Answer && !body.contains(ANSWER_MARK) {
+                wrong.push("the next turn's request lacks the ended turn's answer".to_owned());
+            }
+        }
+        _ => wrong.push("the next turn made no model request with its prompt".to_owned()),
+    }
+    wrong
+}
+
+fn case(seed: u64, clock: &Arc<Clock>, backend: Backend, arrival: Arrival) -> Result<u64, String> {
+    let wire = Arc::new(Wire {
+        arrival,
+        calls: AtomicU64::new(0),
+        bodies: Atom::new(Vec::new()),
+        held: AtomicBool::new(false),
+        released: AtomicBool::new(false),
+    });
+    let kv = SimSql::open(seed, clock);
+    let label = format!("end_after_tools {backend:?} {arrival:?}");
+    let seen = match epoch(seed, clock, &label, turns(backend, &wire, &kv)) {
+        (Ended::Finished, Some(Ok(seen))) => seen,
+        (Ended::Finished, Some(Err(error))) => return Err(format!("{label}: {error}")),
+        (ended, _) => return Err(format!("{label}: ended {ended:?} without a result")),
+    };
+    let wrong = judged(&wire, arrival, &seen);
+    if wrong.is_empty() {
+        Ok(wire.calls.load(Ordering::Acquire))
+    } else {
+        Err(format!("{label}: {}", wrong.join("; ")))
+    }
+}
+
+pub fn check(seed: u64, clock: &Arc<Clock>) -> Result<u64, String> {
+    let mut calls = 0;
+    let mut wrong = Vec::new();
+    for backend in [
+        Backend::Claude,
+        Backend::Codex,
+        Backend::Gemini,
+        Backend::Pi,
+    ] {
+        for arrival in [Arrival::Tools, Arrival::Answer] {
+            match case(seed, clock, backend, arrival) {
+                Ok(count) => calls += count,
+                Err(error) => wrong.push(error),
+            }
+        }
+    }
+    if wrong.is_empty() {
+        Ok(calls)
+    } else {
+        Err(wrong.join(" | "))
+    }
+}

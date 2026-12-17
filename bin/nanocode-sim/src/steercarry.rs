@@ -121,10 +121,17 @@ pub enum CarryMutation {
     GatesNativeUsesUnreconciled,
     GatesToolTableDropped,
     GatesSteerReadFromOperations,
+    ClaudeEndAfterToolsIgnored,
+    ClaudeEndAfterToolsKeepsSteers,
+    CodexEndAfterToolsKeepsSteers,
+    AntigravityEndAfterToolsIgnored,
+    AntigravityEndAfterToolsKeepsSteers,
+    PiEndAfterToolsIgnored,
+    PiEndAfterToolsKeepsSteers,
 }
 
 impl CarryMutation {
-    const ALL: [Self; 56] = [
+    const ALL: [Self; 63] = [
         Self::None,
         Self::CarryAsText,
         Self::IgnoresEarlierRead,
@@ -181,6 +188,13 @@ impl CarryMutation {
         Self::GatesNativeUsesUnreconciled,
         Self::GatesToolTableDropped,
         Self::GatesSteerReadFromOperations,
+        Self::ClaudeEndAfterToolsIgnored,
+        Self::ClaudeEndAfterToolsKeepsSteers,
+        Self::CodexEndAfterToolsKeepsSteers,
+        Self::AntigravityEndAfterToolsIgnored,
+        Self::AntigravityEndAfterToolsKeepsSteers,
+        Self::PiEndAfterToolsIgnored,
+        Self::PiEndAfterToolsKeepsSteers,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -247,6 +261,13 @@ impl CarryMutation {
             Self::GatesNativeUsesUnreconciled => "gates_native_uses_unreconciled",
             Self::GatesToolTableDropped => "gates_tool_table_dropped",
             Self::GatesSteerReadFromOperations => "gates_steer_read_from_operations",
+            Self::ClaudeEndAfterToolsIgnored => "claude_end_after_tools_ignored",
+            Self::ClaudeEndAfterToolsKeepsSteers => "claude_end_after_tools_keeps_steers",
+            Self::CodexEndAfterToolsKeepsSteers => "codex_end_after_tools_keeps_steers",
+            Self::AntigravityEndAfterToolsIgnored => "antigravity_end_after_tools_ignored",
+            Self::AntigravityEndAfterToolsKeepsSteers => "antigravity_end_after_tools_keeps_steers",
+            Self::PiEndAfterToolsIgnored => "pi_end_after_tools_ignored",
+            Self::PiEndAfterToolsKeepsSteers => "pi_end_after_tools_keeps_steers",
         }
     }
 
@@ -261,6 +282,8 @@ impl CarryMutation {
             Self::AntigravityFactsSteerFoldIgnored => Mutation::FactsSteerFoldIgnored,
             Self::AntigravityFoldedSettingsOverride => Mutation::FoldedSettingsOverride,
             Self::AntigravityFactsStaleFoldKept => Mutation::FactsStaleFoldKept,
+            Self::AntigravityEndAfterToolsIgnored => Mutation::EndAfterToolsIgnored,
+            Self::AntigravityEndAfterToolsKeepsSteers => Mutation::EndAfterToolsKeepsSteers,
             _ => Mutation::None,
         }
     }
@@ -323,6 +346,13 @@ impl CarryMutation {
             | Self::GatesNativeUsesUnreconciled
             | Self::GatesToolTableDropped
             | Self::GatesSteerReadFromOperations
+            | Self::ClaudeEndAfterToolsIgnored
+            | Self::ClaudeEndAfterToolsKeepsSteers
+            | Self::CodexEndAfterToolsKeepsSteers
+            | Self::AntigravityEndAfterToolsIgnored
+            | Self::AntigravityEndAfterToolsKeepsSteers
+            | Self::PiEndAfterToolsIgnored
+            | Self::PiEndAfterToolsKeepsSteers
             | Self::ClaudeMaxTokensKeepsThinking
             | Self::ClaudePythonOnlyOffersDirect => nanocode_durability::sim::Mutation::None,
         }
@@ -393,6 +423,12 @@ impl CarryMutation {
             Self::ClaudePythonOnlyOffersDirect => {
                 nanocode::claude::sim::Mutation::PythonOnlyOffersDirect
             }
+            Self::ClaudeEndAfterToolsIgnored => {
+                nanocode::claude::sim::Mutation::EndAfterToolsIgnored
+            }
+            Self::ClaudeEndAfterToolsKeepsSteers => {
+                nanocode::claude::sim::Mutation::EndAfterToolsKeepsSteers
+            }
             _ => nanocode::claude::sim::Mutation::None,
         }
     }
@@ -452,7 +488,22 @@ impl CarryMutation {
             Self::CodexFactsStaleFoldKept => {
                 nanocode_backend_codex::sim::Mutation::FactsStaleFoldKept
             }
+            Self::CodexEndAfterToolsKeepsSteers => {
+                nanocode_backend_codex::sim::Mutation::EndAfterToolsKeepsSteers
+            }
             _ => nanocode_backend_codex::sim::Mutation::None,
+        }
+    }
+
+    const fn pi(self) -> nanocode_backend_pi::sim::Mutation {
+        match self {
+            Self::PiEndAfterToolsIgnored => {
+                nanocode_backend_pi::sim::Mutation::EndAfterToolsIgnored
+            }
+            Self::PiEndAfterToolsKeepsSteers => {
+                nanocode_backend_pi::sim::Mutation::EndAfterToolsKeepsSteers
+            }
+            _ => nanocode_backend_pi::sim::Mutation::None,
         }
     }
 
@@ -1208,6 +1259,13 @@ async fn carry_turn(
         _ if facts => PromptRequest::new(format!("{FACTS_TURN} {request_id}"))
             .carry_steer(STEER_ID, Prompt::new(STEER_TEXT)),
         CarryMutation::None
+        | CarryMutation::ClaudeEndAfterToolsIgnored
+        | CarryMutation::ClaudeEndAfterToolsKeepsSteers
+        | CarryMutation::CodexEndAfterToolsKeepsSteers
+        | CarryMutation::AntigravityEndAfterToolsIgnored
+        | CarryMutation::AntigravityEndAfterToolsKeepsSteers
+        | CarryMutation::PiEndAfterToolsIgnored
+        | CarryMutation::PiEndAfterToolsKeepsSteers
         | CarryMutation::CodexExtractUnshifted
         | CarryMutation::CodexTurnEnvelopeDropped
         | CarryMutation::GateDropped
@@ -2157,6 +2215,7 @@ fn simulate(seed: u64, mutation: CarryMutation, gatelog: bool) -> Outcome {
     nanocode::claude::sim::mutate(mutation.claude());
     nanocode_backend_codex::sim::mutate(mutation.codex());
     nanocode_backend_antigravity::sim::mutate(mutation.antigravity());
+    nanocode_backend_pi::sim::mutate(mutation.pi());
     nanocode::session_host::inbox_sim::mutate(mutation.inbox());
     nanocode_gates::sim::mutate(mutation.gates());
     nanocode_gatelog::sim::mutate(mutation.gatelog());
@@ -2246,6 +2305,14 @@ fn simulate(seed: u64, mutation: CarryMutation, gatelog: bool) -> Outcome {
         Ok(calls) => {
             stats.model_calls += calls;
             digest = fnv(digest, format!("steer_preempt {calls}").as_bytes());
+        }
+        Err(error) => wrong.push(error),
+    }
+    stats.cases += 1;
+    match crate::endaftertools::check(seed, &clock) {
+        Ok(calls) => {
+            stats.model_calls += calls;
+            digest = fnv(digest, format!("end_after_tools {calls}").as_bytes());
         }
         Err(error) => wrong.push(error),
     }
