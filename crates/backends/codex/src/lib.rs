@@ -79,8 +79,8 @@ pub mod events {
         ContextEvent, EventUsage, ModelCallCompleted, ModelCallFailed, ModelCallPipeline,
         ModelCallStarted, ModelCallTiming, ModelEvent, ModelWarmupCompleted, ModelWarmupFailed,
         ModelWarmupStarted, ReasoningEvent, ReasoningSummaryDelta, RunError, RunEvent, RunMetrics,
-        RunNotice, RunStarted, RunStatus, RunSteered, RunTerminal, ToolCall, ToolEvent,
-        ToolInputDelta, ToolNotification, ToolResultEvent, ToolStatus, TransportEvent,
+        RunNotice, RunStarted, RunStatus, RunSteered, RunTerminal, StreamStart, ToolCall,
+        ToolEvent, ToolInputDelta, ToolNotification, ToolResultEvent, ToolStatus, TransportEvent,
     };
     pub use crate::client::events::{
         AgentEvent, AgentEventKind, AgentEventPublisher, AgentEventTiming, AgentEvents, EventError,

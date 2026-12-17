@@ -743,6 +743,9 @@ impl StreamAccumulator {
                     });
                 let block = value.get("content_block").unwrap_or(&Value::Null);
                 let block_type = block.get("type").and_then(Value::as_str).unwrap_or("");
+                if matches!(block_type, "thinking" | "redacted_thinking") {
+                    call.start_reasoning();
+                }
                 let slot = match block_type {
                     "text" => {
                         let text = block
@@ -1070,17 +1073,17 @@ pub(crate) async fn stream(
             continue;
         };
         let mut decoder = SseDecoder::default();
-        let mut first_event = None;
         let mut state = StreamAccumulator::default();
         let stream_err = read_stream(body_stream, |bytes| {
             for data in decoder.push(bytes) {
-                first_event.get_or_insert_with(|| nanocode_platform::elapsed(started));
+                call.stream_event(started);
                 state.handle_sse(&data, tools, endpoint.subscription, call)?;
             }
             Ok(())
         })
         .await?;
         for data in decoder.finish() {
+            call.stream_event(started);
             state.handle_sse(&data, tools, endpoint.subscription, call)?;
         }
         if state.stop_reason.is_none() {
@@ -1094,7 +1097,7 @@ pub(crate) async fn stream(
             body.get("model").and_then(Value::as_str),
             call.attempt(),
             started,
-            first_event,
+            call.first_event,
         );
         return Ok(result);
     }
