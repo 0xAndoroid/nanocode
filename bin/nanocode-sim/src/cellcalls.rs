@@ -1,4 +1,5 @@
 mod lazy;
+mod resume;
 
 use std::{
     collections::{HashMap, HashSet},
@@ -74,10 +75,15 @@ pub enum CellCallsMutation {
     FailureDropsDelivered,
     ForceRemote10sYield,
     CellsUngated,
+    RedialFailsUnsent,
+    RedialForgetsRuntime,
+    DeadlineCountsOffline,
+    SupersedeSkipsHold,
+    SupersedeSkipsReset,
 }
 
 impl CellCallsMutation {
-    const ALL: [Self; 17] = [
+    const ALL: [Self; 22] = [
         Self::None,
         Self::CrossResults,
         Self::RootRecoveryUnbound,
@@ -95,6 +101,11 @@ impl CellCallsMutation {
         Self::FailureDropsDelivered,
         Self::ForceRemote10sYield,
         Self::CellsUngated,
+        Self::RedialFailsUnsent,
+        Self::RedialForgetsRuntime,
+        Self::DeadlineCountsOffline,
+        Self::SupersedeSkipsHold,
+        Self::SupersedeSkipsReset,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -122,6 +133,11 @@ impl CellCallsMutation {
             Self::FailureDropsDelivered => "failure_drops_delivered",
             Self::ForceRemote10sYield => "force_remote_10s_yield",
             Self::CellsUngated => "cells_ungated",
+            Self::RedialFailsUnsent => "redial_fails_unsent",
+            Self::RedialForgetsRuntime => "redial_forgets_runtime",
+            Self::DeadlineCountsOffline => "deadline_counts_offline",
+            Self::SupersedeSkipsHold => "supersede_skips_hold",
+            Self::SupersedeSkipsReset => "supersede_skips_reset",
         }
     }
 
@@ -1724,6 +1740,10 @@ fn simulate(seed: u64, mutation: CellCallsMutation) -> CellCallsOutcome {
             remote_default_yield(seed, mutation, &clock)
         })
     };
+    let resumed = {
+        let clock = Clock::new();
+        crate::host::entered(seed, &clock, || resume::hand_resume(seed, mutation, &clock))
+    };
     crate::host::enter(seed, &Clock::new());
     let mut host = EmbeddedHost::spawn().expect("the embedded host starts");
     let mut digest = fnv(FNV_OFFSET, shape.as_bytes());
@@ -1738,6 +1758,7 @@ fn simulate(seed: u64, mutation: CellCallsMutation) -> CellCallsOutcome {
         .and_then(|()| shared)
         .and_then(|()| remote_yield)
         .and_then(|()| lazy)
+        .and(resumed)
         .and_then(|()| root_recovery(seed, mutation))
         .and_then(|()| held_journals(seed, mutation))
         .and_then(|()| severed_cell(seed, mutation))

@@ -15,14 +15,22 @@ pub mod peer;
 mod pricing;
 mod read;
 #[cfg(not(target_family = "wasm"))]
-pub use hand::{ConfirmRefusal, Hand, HandEndpoint, HandEvent};
+mod redial;
 #[cfg(not(target_family = "wasm"))]
-pub(crate) use native::SocketShutdown;
+pub mod sim;
+#[cfg(not(target_family = "wasm"))]
+pub use hand::{ConfirmRefusal, Hand, HandEndpoint, HandEvent};
 #[cfg(not(target_family = "wasm"))]
 pub use native::{
     DialStages, SocketPolicy, SocketTransport, local_host_info, serve_accept, serve_connect,
     serve_connect_with, serve_stream,
 };
 #[cfg(not(target_family = "wasm"))]
+pub(crate) use native::{SocketDialer, SocketShutdown};
+#[cfg(not(target_family = "wasm"))]
 pub use pricing::{HandPricing, PricedOperation};
 pub use read::{ReadError, read_whole};
+#[cfg(not(target_family = "wasm"))]
+pub use redial::{
+    IDENTITY_CHANGED, RUNTIME_NOT_KEPT, RedialLeg, RedialLink, Redialed, Redialer, Sent,
+};

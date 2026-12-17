@@ -8,7 +8,7 @@ use nanocode_executor::TcpListener;
 
 use super::native::{
     Dial, DialStages, Role, Served, SocketPolicy, dial_staged, error, hand_core, request_headers,
-    serve, serve_tracked_stream, serving, validate_policy,
+    serve, serve_held_stream, serve_tracked_stream, serving, validate_policy,
 };
 use super::pricing::{HandPricing, Meter, Priced};
 use super::{ExecutorOptions, HandActivity};
@@ -72,6 +72,7 @@ pub struct Hand {
     policy: SocketPolicy,
     activity: HandActivity,
     callback_hold: Option<Duration>,
+    keep_runtime: bool,
     device: Option<std::sync::Arc<dyn super::HandCapabilities>>,
     tools_only: bool,
     environment: Option<nanocode_code_mode::remote::HandEnvironment>,
@@ -104,6 +105,7 @@ impl Hand {
             tools,
             policy: SocketPolicy::runner(),
             callback_hold: None,
+            keep_runtime: false,
             device: None,
             tools_only: false,
             environment: None,
@@ -199,6 +201,12 @@ impl Hand {
     #[must_use]
     pub const fn callback_hold(mut self, hold: Duration) -> Self {
         self.callback_hold = Some(hold);
+        self
+    }
+
+    #[must_use]
+    pub const fn keep_runtime(mut self) -> Self {
+        self.keep_runtime = true;
         self
     }
 
@@ -299,6 +307,7 @@ impl Hand {
                 tools_only: self.tools_only,
                 environment: self.environment.clone(),
                 moves: false,
+                keeps_runtime: false,
                 version: self.version.clone(),
                 host_info: self.host_info.clone().map(|source| {
                     let limits = self.host_info_limits;
@@ -495,20 +504,39 @@ impl Hand {
                             "plaintext hand listeners require a loopback address; use a TLS proxy for remote access",
                         ));
                     }
+                    if self.keep_runtime && resumed {
+                        return Err(error(
+                            "a hand that keeps its runtime starts a new one; resume_runtime applies to hands that dial their brain",
+                        ));
+                    }
                     let listener = TcpListener::bind(address).await.map_err(error)?;
                     events(HandEvent::Listening {
                         endpoint: format!("ws://{}/", listener.local_addr().map_err(error)?),
                     });
+                    options.keeps_runtime = self.keep_runtime;
+                    let renew = |options: &ExecutorOptions| {
+                        hand_core(
+                            directory.clone(),
+                            self.tools.clone(),
+                            options.clone(),
+                            self.activity.clone(),
+                        )
+                    };
+                    let mut held = self.keep_runtime.then(|| renew(&options));
                     let mut connections = nanocode_executor::JoinSet::new();
                     let (report, mut reports) = mpsc::unbounded_channel();
                     loop {
                         nanocode_sync::select! {
                             Some(event) = reports.recv() => events(event),
-                            Some(finished) = connections.join_next(), if !connections.is_empty() => {
-                                if let Err(issue) = finished {
-                                    events(HandEvent::Disconnected { reason: issue.to_string() });
-                                }
-                            }
+                            Some(finished) = connections.join_next(), if !connections.is_empty() => match finished {
+                                Err(issue) => events(HandEvent::Disconnected { reason: issue.to_string() }),
+                                Ok(true) => if let Some(core) = &mut held {
+                                    core.reset().await;
+                                    options.runtime_id = Some(nanocode_platform::uuid_v4().to_string());
+                                    *core = renew(&options);
+                                },
+                                Ok(false) => {}
+                            },
                             accepted = listener.accept() => match accepted {
                                 Ok((stream, peer)) => {
                                     nanocode_trace::debug!(target: "nanocode_code_mode::attachment",
@@ -520,17 +548,28 @@ impl Hand {
                                     let activity = self.activity.clone();
                                     let meter = meter.clone();
                                     let report = report.clone();
+                                    let core = held.clone();
                                     nanocode_platform::spawn_joined(&mut connections, async move {
                                         let connected = || { let _ = report.send(HandEvent::BrainConnected { peer }); };
-                                        let result = serve_tracked_stream(
-                                            stream, &token, &directory, tools, policy, options,
-                                            activity, meter, connected,
-                                        ).await;
+                                        let (result, fenced) = match core {
+                                            Some(core) => {
+                                                let served = serve_held_stream(
+                                                    stream, &token, &core, policy, meter, connected,
+                                                ).await;
+                                                let fenced = fences(&served);
+                                                (served.result, fenced)
+                                            }
+                                            None => (serve_tracked_stream(
+                                                stream, &token, &directory, tools, policy, options,
+                                                activity, meter, connected,
+                                            ).await, false),
+                                        };
                                         let reason = match result {
                                             Ok(()) => format!("the brain at {peer} closed the connection"),
                                             Err(issue) => format!("{peer}: {issue}"),
                                         };
                                         let _ = report.send(HandEvent::Disconnected { reason });
+                                        fenced
                                     });
                                 }
                                 Err(issue) => events(HandEvent::Disconnected { reason: issue.to_string() }),
@@ -620,6 +659,14 @@ enum Settled {
 enum Next {
     Stop,
     Redial { fenced: bool },
+}
+
+fn fences(served: &Served) -> bool {
+    served.close_code == Some(POLICY_CLOSE)
+        || served.result.as_ref().is_err_and(|issue| {
+            issue.message() == nanocode_tool_host::attachment::ATTACHMENT_REVOKED_REASON
+                || issue.message() == super::HAND_REPLACED
+        })
 }
 
 async fn settle<F: FnMut(HandEvent)>(

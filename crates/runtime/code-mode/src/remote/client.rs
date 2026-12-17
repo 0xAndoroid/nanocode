@@ -26,7 +26,7 @@ use serde_json::{Value, value::RawValue};
 use super::{
     Answers, HAND_RESTARTED, LOCAL_TOOLS_UNKNOWN, NOT_RECEIVED, REQUEST_IN_USE, ReceivedCalls,
     RemoteCodeModeHost, RemoteContext, RemoteFrame as Frame, RemoteOperation, RemoteTransport,
-    answer_key, asked_key, compact::output_from_raw, encode_output, hand::fit_images,
+    Uptime, answer_key, asked_key, compact::output_from_raw, encode_output, hand::fit_images,
     local_tools_key, output_from_wire, oversized,
 };
 use crate::{
@@ -131,6 +131,9 @@ pub trait RemoteLink: Send + Sync + 'static {
         None
     }
     fn resumes(&self) -> Option<String> {
+        None
+    }
+    fn uptime(&self) -> Option<Uptime> {
         None
     }
 }
@@ -443,6 +446,7 @@ struct Client {
     next: AtomicU64,
     turns: Atom<nanocode_sync::Map<String, u64>>,
     operation_timeout: Option<Duration>,
+    uptime: Option<Uptime>,
     failure: Atom<Option<String>>,
     hands: Atom<Option<Arc<dyn HandCalls>>>,
     max_frame_bytes: Option<usize>,
@@ -749,12 +753,10 @@ fn fallback_bash_extend_ms(update: &Value) -> Option<u64> {
 
 fn extend_deadline(
     deadline_at: &mut Option<nanocode_platform::Instant>,
-    timeout: Option<Duration>,
+    client: &Client,
     extra: Duration,
 ) {
-    if let Some(timeout) = timeout
-        && let Some(candidate) = nanocode_platform::now().checked_add(timeout.saturating_add(extra))
-    {
+    if let Some(candidate) = client.deadline(extra) {
         *deadline_at = Some(match *deadline_at {
             Some(current) => current.max(candidate),
             None => candidate,
@@ -765,23 +767,31 @@ fn extend_deadline(
 async fn recv_within(
     replies: &mut mpsc::UnboundedReceiver<(Inbound, bool)>,
     deadline_at: Option<nanocode_platform::Instant>,
+    client: &Client,
     elapsed: &str,
 ) -> Result<Option<(Inbound, bool)>, CodeModeHostError> {
     let Some(until) = deadline_at else {
         return Ok(replies.recv().await);
     };
-    let Some(remaining) = until.checked_duration_since(nanocode_platform::now()) else {
+    let Some(remaining) = until.checked_duration_since(client.now()) else {
         return Err(error(elapsed));
     };
-    match select(
-        pin!(replies.recv()),
-        pin!(nanocode_platform::sleep(remaining)),
-    )
-    .await
-    {
-        Either::Left((frame, _)) => Ok(frame),
-        Either::Right(_) => Err(error(elapsed)),
-    }
+    let received = match &client.uptime {
+        Some(uptime) => match select(pin!(replies.recv()), pin!(uptime.sleep_until(until))).await {
+            Either::Left((frame, _)) => Some(frame),
+            Either::Right(_) => None,
+        },
+        None => match select(
+            pin!(replies.recv()),
+            pin!(nanocode_platform::sleep(remaining)),
+        )
+        .await
+        {
+            Either::Left((frame, _)) => Some(frame),
+            Either::Right(_) => None,
+        },
+    };
+    received.ok_or_else(|| error(elapsed))
 }
 
 impl RemoteActivity {
@@ -840,6 +850,7 @@ impl RemoteClient {
         let (stop, stopped) = oneshot::channel();
         let max_frame_bytes = link.max_frame_bytes();
         let resumes = link.resumes();
+        let uptime = link.uptime();
         let tool_selection = link.supports_tool_selection();
         let caches_local_tools = link.caches_local_tools();
         let mut waiters = HashMap::new();
@@ -887,6 +898,7 @@ impl RemoteClient {
             next: AtomicU64::new(nanocode_platform::uuid_v4().as_u64_pair().0 >> 12),
             turns: Atom::default(),
             operation_timeout,
+            uptime,
             failure: Atom::default(),
             hands: Atom::default(),
             max_frame_bytes,
@@ -1022,13 +1034,12 @@ fn prepare_call(
         complete: false,
     };
     let reply = Box::pin(async move {
-        let mut deadline_at = guard.client.operation_timeout.and_then(|timeout| {
-            nanocode_platform::now().checked_add(timeout.saturating_add(requested.0))
-        });
+        let mut deadline_at = guard.client.deadline(requested.0);
         loop {
             let Some((frame, from_hand)) = recv_within(
                 &mut replies,
                 deadline_at,
+                &guard.client,
                 "remote operation deadline elapsed; outcome unknown; no retry",
             )
             .await?
@@ -1063,7 +1074,7 @@ fn prepare_call(
                     if let Some(ms) = update.get("await_ms").and_then(Value::as_u64) {
                         extend_deadline(
                             &mut deadline_at,
-                            guard.client.operation_timeout,
+                            &guard.client,
                             Duration::from_millis(ms.min(MAX_AWAIT_EXTEND_MS)),
                         );
                     }
@@ -1089,6 +1100,17 @@ fn recorded(operation: &RemoteOperation) -> Option<(String, String, Option<Strin
 }
 
 impl Client {
+    fn now(&self) -> nanocode_platform::Instant {
+        self.uptime
+            .as_ref()
+            .map_or_else(nanocode_platform::now, Uptime::now)
+    }
+
+    fn deadline(&self, extra: Duration) -> Option<nanocode_platform::Instant> {
+        self.operation_timeout
+            .and_then(|timeout| self.now().checked_add(timeout.saturating_add(extra)))
+    }
+
     async fn record(
         &self,
         id: u64,
@@ -2223,9 +2245,7 @@ impl RemoteClient {
             .map_err(|_| error("remote connection closed; the operation was not dispatched"))?;
         let elapsed =
             "remote operation deadline elapsed; outcome unknown; cancellation requested; no retry";
-        let mut deadline_at = client.operation_timeout.and_then(|timeout| {
-            nanocode_platform::now().checked_add(timeout.saturating_add(requested))
-        });
+        let mut deadline_at = client.deadline(requested);
         let result: Result<Option<CodeModeExecution>, CodeModeHostError> = async {
             let mut received = match &session_id {
                 Some(session_id) => {
@@ -2235,7 +2255,7 @@ impl RemoteClient {
             };
             let mut undelivered = None;
             while let Some((inbound, from_hand)) =
-                recv_within(&mut replies, deadline_at, elapsed).await?
+                recv_within(&mut replies, deadline_at, client, elapsed).await?
             {
                 let frame = match inbound {
                     Inbound::Frame(frame) => frame,
@@ -2300,17 +2320,13 @@ impl RemoteClient {
                         if let Some(ms) = update.get("await_ms").and_then(Value::as_u64) {
                             extend_deadline(
                                 &mut deadline_at,
-                                client.operation_timeout,
+                                client,
                                 Duration::from_millis(ms.min(MAX_AWAIT_EXTEND_MS)),
                             );
                             continue;
                         }
                         if default_yield && let Some(ms) = fallback_bash_extend_ms(&update) {
-                            extend_deadline(
-                                &mut deadline_at,
-                                client.operation_timeout,
-                                Duration::from_millis(ms),
-                            );
+                            extend_deadline(&mut deadline_at, client, Duration::from_millis(ms));
                         }
                         if undelivered.is_none()
                             && let Err(issue) = received.deliver(observer.as_deref_mut(), update)
@@ -2490,13 +2506,12 @@ impl RemoteTransport for RemoteClient {
                     Some((id, registered)),
                 )
                 .map_err(|_| error("remote connection closed; the operation was not dispatched"))?;
-            let mut deadline_at = guard.client.operation_timeout.and_then(|timeout| {
-                nanocode_platform::now().checked_add(timeout.saturating_add(requested.0))
-            });
+            let mut deadline_at = guard.client.deadline(requested.0);
             loop {
                 let Some((inbound, from_hand)) = recv_within(
                     &mut replies,
                     deadline_at,
+                    &guard.client,
                     "remote operation deadline elapsed; outcome unknown; no retry",
                 )
                 .await?
@@ -2542,7 +2557,7 @@ impl RemoteTransport for RemoteClient {
                         if let Some(ms) = update.get("await_ms").and_then(Value::as_u64) {
                             extend_deadline(
                                 &mut deadline_at,
-                                guard.client.operation_timeout,
+                                &guard.client,
                                 Duration::from_millis(ms.min(MAX_AWAIT_EXTEND_MS)),
                             );
                         }

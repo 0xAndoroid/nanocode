@@ -340,6 +340,7 @@ fn hand_cells_call_brain_side_mcp_servers_without_seeing_their_secrets() {
             token: TOKEN.into(),
             connect_timeout: Duration::from_secs(30),
             call_timeout: Duration::from_secs(60),
+            reconnect_within: None,
         }),
         ..fixture.options(&dispatch)
     };
