@@ -868,6 +868,8 @@ pub enum StreamEvent<'a> {
         attempt: u32,
         send_ns: u64,
     },
+    ResponseStarted,
+    ThoughtStarted,
     Part(&'a Part),
     Retrying {
         attempt: u32,
@@ -1484,6 +1486,7 @@ impl Client {
         let mut reply = Reply::default();
         let mut chunks = Vec::new();
         let mut delivered = false;
+        let mut first = true;
         loop {
             let (events, done) = match body.next().await {
                 Some(Ok(bytes)) => (decoder.push(&bytes), false),
@@ -1502,6 +1505,9 @@ impl Client {
             for event in events {
                 if event.trim().is_empty() || event.trim() == "[DONE]" {
                     continue;
+                }
+                if std::mem::take(&mut first) {
+                    on_event(StreamEvent::ResponseStarted);
                 }
                 let response = match self.endpoint.route {
                     Route::Antigravity { .. } => {
@@ -1544,6 +1550,7 @@ async fn plan_events(
 ) -> Result<Reply, Attempt> {
     let mut decoder = SseDecoder::default();
     let mut stream = plan::Stream::default();
+    let mut first = true;
     let mut chunks = Vec::new();
     loop {
         let (events, done) = match body.next().await {
@@ -1556,7 +1563,13 @@ async fn plan_events(
             if event.trim().is_empty() || event.trim() == "[DONE]" {
                 continue;
             }
-            for part in stream.event(&event).map_err(Attempt::Fatal)? {
+            if std::mem::take(&mut first) {
+                on_event(StreamEvent::ResponseStarted);
+            }
+            let parts = stream
+                .event(&event, || on_event(StreamEvent::ThoughtStarted))
+                .map_err(Attempt::Fatal)?;
+            for part in parts {
                 on_event(StreamEvent::Part(&part));
                 chunks.push(part);
             }

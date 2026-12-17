@@ -108,7 +108,14 @@ pub struct AssistantMessage {
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub enum ReasoningEvent {
+    Started(StreamStart),
+
     SummaryDelta(ReasoningSummaryDelta),
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+pub struct StreamStart {
+    pub model_call_index: u32,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -484,6 +491,8 @@ pub enum ModelEvent {
     WarmupFailed(ModelWarmupFailed),
 
     CallStarted(ModelCallStarted),
+
+    ResponseStarted(StreamStart),
 
     CallCompleted(ModelCallCompleted),
 

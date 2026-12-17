@@ -870,6 +870,7 @@ fn run_checks_inner(
     let files = Arc::new(MemFiles::new());
     let shell = Arc::new(MockShell);
     let sse_turn_1 = concat!(
+        "data: {\"type\":\"response.output_item.added\",\"item\":{\"type\":\"reasoning\",\"summary\":[]}}\n\n",
         "data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"function_call\",\"id\":\"fc_1\",\"call_id\":\"call_w1\",\"name\":\"write\",\"arguments\":\"{\\\"path\\\":\\\"hello.txt\\\",\\\"content\\\":\\\"hi pi\\\"}\"}}\n\n",
         "data: {\"type\":\"response.completed\",\"response\":{\"model\":\"gpt-6.2-astra\",\"status\":\"completed\",\"usage\":{\"input_tokens\":100,\"input_tokens_details\":{\"cached_tokens\":20},\"output_tokens\":15,\"output_tokens_details\":{\"reasoning_tokens\":5}}}}\n\n",
     ).to_owned();
@@ -921,7 +922,11 @@ fn run_checks_inner(
                 .map_err(|e| e.to_string())?;
             step.store(3, std::sync::atomic::Ordering::Relaxed);
             let result = turn.result().await.map_err(|e| e.to_string())?;
-            crate::cross_provider_parity::check_text_blocks(events, &["All done!"])?;
+            crate::cross_provider_parity::check_text_blocks(
+                events,
+                &["All done!"],
+                &[true, false],
+            )?;
             step.store(4, std::sync::atomic::Ordering::Relaxed);
             let read_back = nanocode_backend_pi_tools::read::run(
                 files.as_ref(),
@@ -1095,9 +1100,11 @@ fn run_checks_inner(
     {
         let sse_max_tokens = concat!(
             "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-opus-5-5\",\"content\":[],\"stop_reason\":null,\"usage\":{\"input_tokens\":120,\"cache_read_input_tokens\":80,\"output_tokens\":1}}}\n\n",
-            "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
-            "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"part 1 \"}}\n\n",
+            "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"redacted_thinking\",\"data\":\"opaque\"}}\n\n",
             "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+            "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+            "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"text_delta\",\"text\":\"part 1 \"}}\n\n",
+            "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":1}\n\n",
             "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"max_tokens\"},\"usage\":{\"output_tokens\":64000}}\n\n",
             "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
         );
@@ -1161,6 +1168,7 @@ fn run_checks_inner(
                 crate::cross_provider_parity::check_text_blocks(
                     events,
                     &["part 1 ", "part 2 done"],
+                    &[true, false],
                 )?;
                 let _ = agent.shutdown().await;
                 Ok::<_, String>(result.final_message)
@@ -1394,7 +1402,7 @@ fn run_checks_inner(
                     .await
                     .map_err(|e| e.to_string())?;
                 let result = turn.result().await.map_err(|e| e.to_string())?;
-                crate::cross_provider_parity::check_text_blocks(events, &["Done!"])?;
+                crate::cross_provider_parity::check_text_blocks(events, &["Done!"], &[true])?;
                 let _ = agent.shutdown().await;
                 Ok::<_, String>(result.final_message)
             }
