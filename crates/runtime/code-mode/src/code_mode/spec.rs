@@ -86,7 +86,7 @@ pub fn python_parameters() -> Value {
         "properties": {
             "code": {
                 "type": "string",
-                "description": "Python 3.13 code to execute in the persistent session. The value of a final expression is printed automatically."
+                "description": "Python 3.14 code to execute in the persistent session. The value of a final expression is printed automatically."
             },
             "description": {
                 "type": "string",
