@@ -669,11 +669,10 @@ impl AntigravityHarness {
             .filter(|_| is_fork && !crate::sim::mutated(crate::sim::Mutation::ForkPrefixDiverges));
         let (pinned_template, tool_result_clearing, pending_system_notice) = if let Some(pinned) =
             resumed_pinned.or(fork_pinned)
-            && selected.replacement_workspace().is_none()
-            && !nanocode_home::session_settings().overrides_prefix()
+            && !(crate::sim::mutated(crate::sim::Mutation::PinDropsOnSettings)
+                && nanocode_home::session_settings().overrides_prefix())
         {
-            let notice =
-                (system != pinned.system).then(|| template_drift_notice(&pinned.system, &system));
+            let notice = nanocode_agent_core::instructions_changed(&pinned.system, &system);
             let clearing = pinned.clearing;
             (pinned, clearing, notice)
         } else {
@@ -808,23 +807,6 @@ impl Folded {
             resumed: fold.resumed(),
             template: fold.template().cloned(),
         }
-    }
-}
-
-fn template_drift_notice(pinned: &str, live: &str) -> String {
-    let pinned_lines: Vec<&str> = pinned.lines().collect();
-    let live_lines: Vec<&str> = live.lines().collect();
-    let common = pinned_lines
-        .iter()
-        .zip(live_lines.iter())
-        .take_while(|(left, right)| left == right)
-        .count();
-    let delta = live_lines[common..].join("\n");
-    let trimmed = delta.trim();
-    if trimmed.is_empty() {
-        "Session context updated; preserving original cached system prefix.".to_owned()
-    } else {
-        format!("Updated session context (preserving cached system prefix):\n{trimmed}")
     }
 }
 

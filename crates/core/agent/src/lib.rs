@@ -2,6 +2,7 @@ mod agent;
 mod error;
 mod harness;
 pub use nanocode_hedge as hedge;
+mod prompt;
 mod runtime_tools;
 pub mod session;
 pub mod usage;
@@ -21,6 +22,7 @@ pub use harness::{
 pub use nanocode_agent_types::{ClaudeTokens, GeminiTokens, estimate_gemini_cost};
 pub use nanocode_types::pricing::estimate_tokens;
 pub use nanocode_types::{CustomModel, Model, ReasoningMode, Thinking, events::AgentEvents};
+pub use prompt::{INSTRUCTIONS_CHANGED, instructions_changed};
 pub use session::{
     Capabilities, ForkPoint, ForkRequest, Lineage, Mutability, Origin, Persistence,
     SessionCheckpoint, SessionInfo,
