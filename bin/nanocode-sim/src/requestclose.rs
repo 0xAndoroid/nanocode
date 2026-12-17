@@ -45,7 +45,6 @@ const RESULT_A: &str = "found-alpha";
 const RESULT_B: &str = "found-bravo";
 const ADDENDUM: &str = "one more detail";
 const COMPLETION_MARK: &str = "<subagent_completion";
-const RUNNING_MARK: &str = "Script running with cell ID ";
 const EPOCHS_MAX: u64 = 6;
 const CRASH_AFTER: Duration = Duration::from_secs(600);
 const DRIVES_MAX: u64 = 400;
@@ -222,8 +221,8 @@ fn content(message: &Value) -> String {
     text_of(message.get("content").unwrap_or(&Value::Null))
 }
 
-fn exec(code: &str) -> (Value, Option<Value>, &'static str) {
-    tool("exec", &json!({ "code": code }))
+fn python(code: &str) -> (Value, Option<Value>, &'static str) {
+    tool("python", &json!({ "code": code }))
 }
 
 fn tool(name: &str, input: &Value) -> (Value, Option<Value>, &'static str) {
@@ -242,14 +241,6 @@ fn say(text: &str) -> (Value, Option<Value>, &'static str) {
     )
 }
 
-fn running_cell(last: &str) -> Option<String> {
-    let at = last.find(RUNNING_MARK)? + RUNNING_MARK.len();
-    last[at..]
-        .split(|character: char| !character.is_ascii_alphanumeric())
-        .next()
-        .map(str::to_owned)
-}
-
 impl Wire {
     async fn reply(&self, body: &str) -> (Value, Option<Value>, &'static str) {
         let messages = messages(body);
@@ -258,9 +249,6 @@ impl Wire {
         if self.late.load(Ordering::Acquire) && last.contains(NEXT_PROMPT) {
             self.released.store(true, Ordering::Release);
             nanocode_platform::sleep(Duration::from_secs(5)).await;
-        }
-        if let Some(cell) = running_cell(&last) {
-            return tool("wait", &json!({"cell_id": cell, "yield_time_ms": 30_000}));
         }
         let child = [(CHILD_A, RESULT_A), (CHILD_B, RESULT_B)]
             .into_iter()
@@ -274,8 +262,8 @@ impl Wire {
                     nanocode_platform::sleep(Duration::from_millis(5)).await;
                 }
             }
-            return exec(&format!(
-                "const result = await tools.submit_result({{ output: \"{result}\" }});\ntext(JSON.stringify(result));"
+            return python(&format!(
+                "result = tools.submit_result(output=\"{result}\")\nprint(json.dumps(result))"
             ));
         }
         self.root_calls.update(|calls| calls.push(last.clone()));
@@ -284,14 +272,14 @@ impl Wire {
         }
         if self.waits.load(Ordering::Acquire) && last.contains("spawned 2") {
             self.released.store(true, Ordering::Release);
-            return exec(
-                "const first = await tools.wait_agent({ agent_ids: [1], timeout_ms: 600000 });\nconst second = await tools.wait_agent({ agent_ids: [2], timeout_ms: 600000 });\ntext(JSON.stringify([first, second]));",
+            return python(
+                "first = tools.wait_agent(agent_ids=[1], timeout_ms=600000)\nsecond = tools.wait_agent(agent_ids=[2], timeout_ms=600000)\nprint(json.dumps([first, second]))",
             );
         }
         let fresh = messages.len() == 1 || last.contains(PROMPT) && !last.contains("spawned");
         if fresh && !last.contains(COMPLETION_MARK) {
-            return exec(&format!(
-                "const ids = [];\nfor (const task of [\"{CHILD_A} lookup\", \"{CHILD_B} lookup\"]) {{ const spawned = await tools.spawn_agent({{ role: \"worker\", task, harness: null, model: null, thinking: null, reasoning_mode: null, output_contract: {{ kind: \"string\" }} }}); ids.push(spawned.agent_id); }}\ntext(\"spawned \" + ids.length);"
+            return python(&format!(
+                "a = tools.spawn_agent(role=\"worker\", task=\"{CHILD_A} lookup\", harness=None, model=None, thinking=None, reasoning_mode=None, output_contract={{\"kind\": \"string\"}})\nb = tools.spawn_agent(role=\"worker\", task=\"{CHILD_B} lookup\", harness=None, model=None, thinking=None, reasoning_mode=None, output_contract={{\"kind\": \"string\"}})\nprint(\"spawned 2\")"
             ));
         }
         let history: String = messages.iter().map(content).collect();
@@ -532,7 +520,8 @@ async fn open_session_log(
     let tools = Tools::builder()
         .without_defaults()
         .build()
-        .map_err(|error| format!("tools: {error}"))?;
+        .map_err(|error| format!("tools: {error}"))?
+        .code_mode_host(crate::simpython::SimPythonHost::new());
     let runtime = Nanocode::builder()
         .claude(nanocode::ClaudeHarness::new(claude))
         .tools(tools)
@@ -581,8 +570,7 @@ async fn open(
                 thinking: nanocode_gatelog::ThinkingRetention::Session,
             },
             extract: Arc::new(nanocode::claude::durability::ClaudeExtract::new(vec![
-                "exec".to_owned(),
-                "wait".to_owned(),
+                "python".to_owned(),
                 "spawn_agent".to_owned(),
                 "wait_agent".to_owned(),
                 "submit_result".to_owned(),
@@ -609,7 +597,8 @@ async fn open(
         .without_defaults()
         .effect_gate(Arc::clone(&facts) as Arc<dyn nanocode_tool_host::effects::EffectGate>)
         .build()
-        .map_err(|error| format!("tools: {error}"))?;
+        .map_err(|error| format!("tools: {error}"))?
+        .code_mode_host(crate::simpython::SimPythonHost::new());
     let runtime = Nanocode::builder()
         .claude(nanocode::ClaudeHarness::new(claude))
         .tools(tools)
