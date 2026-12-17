@@ -1148,7 +1148,20 @@ async fn check_gate_log_projector_dst(
             let call_id = format!("call-{s_idx}-{turn_round}");
             let prompt_text = format!("gate prompt {s_idx}-{turn_round}");
             let reply_text = format!("reply {s_idx}-{turn_round}");
-            let prompt_frame = encode_gate_input_frame(&turn_id, "user", &prompt_text);
+            let mut prompt_frame = encode_gate_input_frame(&turn_id, "user", &prompt_text);
+            let result_bytes = if turn_round == 1 {
+                let marker = format!("CHUNK_MARKER_{seed}_{s_idx}_{turn_round}:");
+                expected_chunk_tokens.push((sess_name.clone(), marker.clone()));
+                let mut big = marker.into_bytes();
+                big.resize(3 * nanocode_gatelog::CHUNK_MAX, b'Z');
+                writer
+                    .input(InputClass::Harness, [0; 16], &big)
+                    .map_err(|e| format!("chunk owner: {e:?}"))?;
+                prompt_frame.resize(nanocode_gatelog::WHOLE_MAX, b' ');
+                big
+            } else {
+                format!("small result {s_idx}-{turn_round}").into_bytes()
+            };
 
             expected_sessions[s_idx].turns += 1;
             expected_sessions[s_idx].events += 2; // tool_call + tool_result (prompt/reply live in turns)
@@ -1239,16 +1252,6 @@ async fn check_gate_log_projector_dst(
                     now_ms.to_le_bytes().to_vec(),
                 )
                 .map_err(|e| format!("value B: {e:?}"))?;
-            let is_large = turn_round == 1;
-            let result_bytes = if is_large {
-                let marker = format!("CHUNK_MARKER_{seed}_{s_idx}_{turn_round}:");
-                expected_chunk_tokens.push((sess_name.clone(), marker.clone()));
-                let mut big = marker.into_bytes();
-                big.resize(96 * 1024, b'Z');
-                big
-            } else {
-                format!("small result {s_idx}-{turn_round}").into_bytes()
-            };
             writer
                 .result(call_a, 0, nanocode_gatelog::Status::Ok, &result_bytes)
                 .map_err(|e| format!("result B: {e:?}"))?;
