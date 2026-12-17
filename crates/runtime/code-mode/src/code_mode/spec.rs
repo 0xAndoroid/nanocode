@@ -72,7 +72,7 @@ impl PythonInput {
         let limit = Duration::try_from_secs_f64(seconds)
             .map_err(|error| format!("invalid python `timeout`: {error}"))?;
         #[cfg(not(target_family = "wasm"))]
-        if std::time::Instant::now().checked_add(limit).is_none() {
+        if nanocode_platform::now().checked_add(limit).is_none() {
             return Err("python timeout exceeds watchdog deadline".into());
         }
         Ok(Some(limit))
