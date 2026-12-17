@@ -3678,6 +3678,7 @@ async fn check_pi_pinned_hand_adapter_and_breaker(
 
     let empty_tools = nanocode::Tools::builder()
         .without_defaults()
+        .exposure(nanocode_tool_host::ToolExposure::DirectOnly)
         .build()
         .map_err(|e| format!("empty tools: {e}"))?;
     let breaker_seen = Arc::new(nanocode_sync::Atom::new(Vec::<Vec<String>>::new()));
