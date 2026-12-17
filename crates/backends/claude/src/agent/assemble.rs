@@ -117,6 +117,13 @@ pub(super) fn build_inner(mut builder: ClaudeBuilder) -> Result<(Arc<State>, Age
     let mut abandon = None;
     if let Some(factory) = &builder.tools_factory {
         let native = factory(handle.clone())?;
+        if let Some((catalog, _, _, _)) = &native.shared_catalog
+            && catalog.exposure() == nanocode_tool_host::ToolExposure::CodeModeOnly
+            && !catalog.has_direct_code_tools()
+            && (cfg!(not(target_family = "wasm")) || catalog.has_code_mode_host())
+        {
+            builder.code_only = true;
+        }
         nested_tools = native.nested_tools;
         recovery = native.recovery;
         abandon = native.abandon;

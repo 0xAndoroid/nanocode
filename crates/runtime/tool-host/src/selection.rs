@@ -695,6 +695,11 @@ impl Tools {
         self.exposure
     }
 
+    #[must_use]
+    pub fn has_direct_code_tools(&self) -> bool {
+        !self.direct_code_tools.is_empty()
+    }
+
     pub(crate) fn recovery(&self) -> Option<Arc<dyn crate::ToolRecovery>> {
         self.recovery.clone()
     }
