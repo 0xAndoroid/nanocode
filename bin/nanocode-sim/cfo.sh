@@ -928,6 +928,8 @@ default_table='
 1 canary_fork_transient_codex_transient_fork_changes_cache_key canary:8 --scenario fork_transient --mutation codex_transient_fork_changes_cache_key
 1 canary_fork_transient_gemini_transient_fork_persists canary:8 --scenario fork_transient --mutation gemini_transient_fork_persists
 1 canary_fork_transient_gemini_transient_fork_changes_cache_key canary:8 --scenario fork_transient --mutation gemini_transient_fork_changes_cache_key
+1 canary_fork_transient_gemini_transient_fork_own_identity canary:8 --scenario fork_transient --mutation gemini_transient_fork_own_identity
+1 canary_fork_transient_gemini_transient_fork_writes_logs canary:8 --scenario fork_transient --mutation gemini_transient_fork_writes_logs
 1 canary_fork_transient_pi_transient_fork_persists canary:8 --scenario fork_transient --mutation pi_transient_fork_persists
 1 canary_fork_transient_pi_transient_fork_changes_cache_key canary:8 --scenario fork_transient --mutation pi_transient_fork_changes_cache_key
 4 wire_parity pass --scenario wire_parity

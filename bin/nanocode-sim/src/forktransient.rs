@@ -40,6 +40,8 @@ pub enum ForkTransientMutation {
     CodexChangesCacheKey,
     GeminiPersists,
     GeminiChangesCacheKey,
+    GeminiOwnIdentity,
+    GeminiWritesLogs,
     PiPersists,
     PiChangesCacheKey,
 }
@@ -52,6 +54,8 @@ impl ForkTransientMutation {
         Self::CodexChangesCacheKey,
         Self::GeminiPersists,
         Self::GeminiChangesCacheKey,
+        Self::GeminiOwnIdentity,
+        Self::GeminiWritesLogs,
         Self::PiPersists,
         Self::PiChangesCacheKey,
     ];
@@ -65,6 +69,8 @@ impl ForkTransientMutation {
             Self::CodexChangesCacheKey => "codex_transient_fork_changes_cache_key",
             Self::GeminiPersists => "gemini_transient_fork_persists",
             Self::GeminiChangesCacheKey => "gemini_transient_fork_changes_cache_key",
+            Self::GeminiOwnIdentity => "gemini_transient_fork_own_identity",
+            Self::GeminiWritesLogs => "gemini_transient_fork_writes_logs",
             Self::PiPersists => "pi_transient_fork_persists",
             Self::PiChangesCacheKey => "pi_transient_fork_changes_cache_key",
         }
@@ -103,6 +109,12 @@ impl ForkTransientMutation {
             }
             Self::GeminiChangesCacheKey => {
                 nanocode_backend_antigravity::sim::Mutation::TransientForkChangesCacheKey
+            }
+            Self::GeminiOwnIdentity => {
+                nanocode_backend_antigravity::sim::Mutation::TransientForkOwnIdentity
+            }
+            Self::GeminiWritesLogs => {
+                nanocode_backend_antigravity::sim::Mutation::TransientForkWritesLogs
             }
             _ => nanocode_backend_antigravity::sim::Mutation::None,
         });
@@ -408,6 +420,13 @@ impl Medium {
     }
 }
 
+fn app_data() -> std::path::PathBuf {
+    std::env::temp_dir().join(format!(
+        "nanocode-sim-fork-transient-{}",
+        std::process::id()
+    ))
+}
+
 fn runtime(backend: Backend, wire: &Arc<Wire>, medium: &Medium) -> Result<Nanocode, String> {
     let tools = Tools::builder()
         .without_defaults()
@@ -466,7 +485,7 @@ fn runtime(backend: Backend, wire: &Arc<Wire>, medium: &Medium) -> Result<Nanoco
                         notice: None,
                     })
                     .sender(Arc::new(GeminiWire(Arc::clone(wire))))
-                    .app_data(std::env::temp_dir().join("nanocode-sim-fork-transient")),
+                    .app_data(app_data()),
             )
             .build(),
         Backend::Pi => builder
@@ -614,16 +633,25 @@ async fn run(
             .await
             .map_err(|error| format!("transient fork: {error}"))?;
         drop(child_events);
+        let child_id = child.session_id().to_owned();
         ran.bodies.push(turn(&child, &wire, SIDE, "side").await?);
         child
             .flush()
             .await
             .map_err(|error| format!("flush transient fork: {error}"))?;
-        medium.ack(child.session_id()).await?;
+        medium.ack(&child_id).await?;
         child
             .shutdown()
             .await
             .map_err(|error| format!("shutdown transient fork: {error}"))?;
+        let brain = app_data().join("brain").join(&child_id);
+        if brain.exists() {
+            ran.wrong.push(format!(
+                "the transient fork wrote brain logs under {}",
+                brain.display()
+            ));
+            drop(std::fs::remove_dir_all(app_data()));
+        }
         let after = medium.kept().await?;
         if after != before {
             ran.wrong.push(format!(
@@ -704,7 +732,7 @@ fn next_uuid(text: &str) -> Option<(usize, &str)> {
     })
 }
 
-fn renamed(bodies: [&str; 2]) -> [String; 2] {
+fn renamed<const N: usize>(bodies: [&str; N]) -> [String; N] {
     let mut names: Vec<String> = Vec::new();
     bodies.map(|body| {
         let mut out = String::with_capacity(body.len());
@@ -724,6 +752,38 @@ fn renamed(bodies: [&str; 2]) -> [String; 2] {
         out.push_str(rest);
         out
     })
+}
+
+fn without_thread(body: &str) -> Result<String, String> {
+    let mut value = serde_json::from_str::<Value>(body)
+        .map_err(|error| format!("the request is not JSON: {error}"))?;
+    if let Some(metadata) = value
+        .get_mut("client_metadata")
+        .and_then(Value::as_object_mut)
+    {
+        metadata.remove("thread_id");
+        if let Some(turn) = metadata.get_mut("x-codex-turn-metadata")
+            && let Some(raw) = turn.as_str()
+        {
+            let mut parsed = serde_json::from_str::<Value>(raw)
+                .map_err(|error| format!("x-codex-turn-metadata is not JSON: {error}"))?;
+            if let Some(fields) = parsed.as_object_mut() {
+                fields.remove("thread_id");
+                fields.remove("turn_id");
+            }
+            *turn = Value::String(parsed.to_string());
+        }
+    }
+    Ok(value.to_string())
+}
+
+fn next_request(backend: Backend, body: &str) -> Result<String, String> {
+    let body = match backend {
+        Backend::Codex => without_thread(body)?,
+        _ => body.to_owned(),
+    };
+    let [body] = renamed([body.as_str()]);
+    Ok(body)
 }
 
 async fn compare(
@@ -775,6 +835,14 @@ async fn compare(
     }
     if second.contains(SIDE) {
         wrong.push("the session's next request carries the transient fork's question".to_owned());
+    }
+    let next = next_request(backend, second)?;
+    let side_next = next_request(backend, &side.replace(SIDE, SECOND))?;
+    if side_next != next {
+        wrong.push(format!(
+            "the transient fork's request is not the session's next request with the side question: {}",
+            differ(&next, &side_next)
+        ));
     }
     if same_second != control_second {
         wrong.push(format!(
