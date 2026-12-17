@@ -84,6 +84,7 @@ pub enum Mutation {
     CompactionUsageUncounted,
     EndAfterToolsIgnored,
     EndAfterToolsKeepsSteers,
+    EndAfterToolsReminds,
     NowWaits,
     SteerDeadlineIgnored,
     NowKeepsOutput,

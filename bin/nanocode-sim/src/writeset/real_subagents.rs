@@ -65,13 +65,14 @@ pub enum Mutation {
     SpawnsUnread,
     GeminiForkIdMinted,
     GeminiResultFormatted,
+    GeminiEndReminded,
     ListingResumes,
     ReopenByNumber,
     UnlistedUsesDropped,
     CompactionReadAsModelOut,
 }
 
-pub const ALL: [Mutation; 25] = [
+pub const ALL: [Mutation; 26] = [
     Mutation::MessageUnkeyed,
     Mutation::SpawnUnprobed,
     Mutation::TreeFromResults,
@@ -93,6 +94,7 @@ pub const ALL: [Mutation; 25] = [
     Mutation::SpawnsUnread,
     Mutation::GeminiForkIdMinted,
     Mutation::GeminiResultFormatted,
+    Mutation::GeminiEndReminded,
     Mutation::ListingResumes,
     Mutation::ReopenByNumber,
     Mutation::UnlistedUsesDropped,
@@ -123,6 +125,7 @@ impl Mutation {
             Self::SpawnsUnread => "subagents_spawns_unread",
             Self::GeminiForkIdMinted => "subagents_gemini_fork_id_minted",
             Self::GeminiResultFormatted => "subagents_gemini_result_formatted",
+            Self::GeminiEndReminded => "subagents_gemini_end_reminded",
             Self::ListingResumes => "subagents_listing_resumes",
             Self::ReopenByNumber => "subagents_reopen_by_number",
             Self::UnlistedUsesDropped => "subagents_unlisted_uses_dropped",
@@ -153,7 +156,8 @@ impl Mutation {
             Self::ReopenPending
             | Self::MessageIdsReused
             | Self::ModelUnrestored
-            | Self::RedeliveryRenumbered => Invariant::D5,
+            | Self::RedeliveryRenumbered
+            | Self::GeminiEndReminded => Invariant::D5,
         }
     }
 
@@ -183,7 +187,8 @@ impl Mutation {
             | Self::UnlistedUsesDropped
             | Self::ModelUnrestored
             | Self::GeminiForkIdMinted
-            | Self::GeminiResultFormatted => Crate::None,
+            | Self::GeminiResultFormatted
+            | Self::GeminiEndReminded => Crate::None,
         }
     }
 
@@ -192,6 +197,9 @@ impl Mutation {
             Self::GeminiForkIdMinted => nanocode_backend_antigravity::sim::Mutation::ForkIdMinted,
             Self::GeminiResultFormatted => {
                 nanocode_backend_antigravity::sim::Mutation::FactsResultFormatted
+            }
+            Self::GeminiEndReminded => {
+                nanocode_backend_antigravity::sim::Mutation::EndAfterToolsReminds
             }
             _ => nanocode_backend_antigravity::sim::Mutation::None,
         }
