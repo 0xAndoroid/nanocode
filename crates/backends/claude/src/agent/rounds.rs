@@ -1631,10 +1631,12 @@ fn finish_turn_round<'a>(
             state.defer_cursor(cursor, conversation, journal).await?;
             return Ok(TurnEnd::Continue);
         }
+        let ending = state.ending_after_tools(request.key).await?;
         let fresh_attempt_left = state
             .finish_retries
             .is_some_and(|retries| cursor.fresh_attempts < retries.get());
-        if state.headless
+        if !ending
+            && state.headless
             && cursor.finish_checked
             && fresh_attempt_left
             && state.lineage.root_session_id == state.session_id
@@ -1699,7 +1701,8 @@ fn finish_turn_round<'a>(
             state.defer_cursor(cursor, conversation, journal).await?;
             return Ok(TurnEnd::Continue);
         }
-        if state.headless
+        if !ending
+            && state.headless
             && !cursor.finish_checked
             && state.lineage.root_session_id == state.session_id
             && ((!state
@@ -1779,7 +1782,8 @@ fn finish_turn_round<'a>(
                 return Ok(TurnEnd::Continue);
             }
         }
-        if state.persistence_nudge
+        if !ending
+            && state.persistence_nudge
             && state.headless
             && !cursor.persistence_nudged
             && state.lineage.root_session_id == state.session_id
