@@ -62,6 +62,12 @@ const ALLOWED: &[Allowed] = &[
         why: "a native unit test builds the current_thread runtime that build_inner's session owner is spawned on; unit tests install no host",
     },
     Allowed {
+        path: "crates/backends/claude/src/durability/extract.rs",
+        call: "nanocode_executor::Builder",
+        uses: 1,
+        why: "a native unit test builds the current_thread runtime that GateFacts spawns its driver on; unit tests install no host",
+    },
+    Allowed {
         path: "crates/core/sync/src/backoff.rs",
         call: "Instant::now",
         uses: 2,
@@ -104,6 +110,12 @@ const ALLOWED: &[Allowed] = &[
         why: "nanocode-sync's own FuturesUnordered, which keeps futures-util's order: futures polled in the order they were woken; simulated crates still use InOrder",
     },
     Allowed {
+        path: "crates/runtime/code-mode/src/code_mode/pyrepl/bridge.rs",
+        call: "nanocode_executor::Builder",
+        uses: 1,
+        why: "native bridge unit tests bind loopback listeners and spawn python subprocesses on a current_thread runtime; unit tests install no host",
+    },
+    Allowed {
         path: "crates/runtime/durability/src/shared_store.rs",
         call: "nanocode_executor::Handle",
         uses: 3,
@@ -120,6 +132,12 @@ const ALLOWED: &[Allowed] = &[
         call: "thread::Builder",
         uses: 1,
         why: "without a host, SharedStore drivers run on one current_thread runtime on their own thread; spawn_driver gives them to an installed host first",
+    },
+    Allowed {
+        path: "crates/runtime/tool-host/src/runtime/execution.rs",
+        call: "nanocode_executor::Builder",
+        uses: 2,
+        why: "native pyrepl and mcp-forwarding unit tests run on a current_thread runtime; unit tests install no host",
     },
 ];
 

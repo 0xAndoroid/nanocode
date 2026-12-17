@@ -18,15 +18,18 @@ use nanocode_durability_core::{
     StoreFuture, StoredFact, TurnStatus,
 };
 use nanocode_platform::{Duration, HostFuture, Instant, SystemTime, UNIX_EPOCH};
-use nanocode_sync::{StreamExt as _, block_on, stream::FuturesUnordered};
+use nanocode_sync::{InOrder, StreamExt as _, block_on};
 use serde_json::{json, value::RawValue};
 use std::sync::OnceLock;
 
-struct TestHost(mpsc::UnboundedSender<HostFuture>);
+struct TestHost {
+    now: Instant,
+    tasks: mpsc::UnboundedSender<HostFuture>,
+}
 
 impl nanocode_platform::Host for TestHost {
     fn now(&self) -> Instant {
-        Instant::now()
+        self.now
     }
 
     fn system_time(&self) -> SystemTime {
@@ -43,7 +46,7 @@ impl nanocode_platform::Host for TestHost {
     }
 
     fn spawn(&self, future: HostFuture) {
-        self.0.send(future).unwrap();
+        self.tasks.send(future).unwrap();
     }
 }
 
@@ -296,11 +299,12 @@ async fn completion(submit: bool, fail_close: bool) -> AgentStatus {
 #[test]
 fn failed_terminal_write_fails_parent_completion_even_after_submission() {
     static HOST: OnceLock<TestHost> = OnceLock::new();
+    let now = nanocode_platform::now();
     let (send, mut incoming) = mpsc::unbounded_channel();
-    nanocode_platform::install(HOST.get_or_init(|| TestHost(send))).unwrap();
+    nanocode_platform::install(HOST.get_or_init(|| TestHost { now, tasks: send })).unwrap();
     block_on(async {
         let drive = async {
-            let mut tasks = FuturesUnordered::new();
+            let mut tasks = InOrder::new();
             loop {
                 nanocode_sync::select! {
                     task = incoming.recv() => tasks.push(task.unwrap()),
