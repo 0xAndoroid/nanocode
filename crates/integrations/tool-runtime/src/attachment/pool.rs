@@ -38,6 +38,7 @@ pub struct Runner {
     mode: RemoteMode,
     timeout: Option<Duration>,
     connect_within: Option<Duration>,
+    reconnect_within: Option<Duration>,
     workspace: Option<PathBuf>,
 }
 
@@ -96,6 +97,7 @@ impl Runner {
             mode: RemoteMode::Alongside,
             timeout: None,
             connect_within: None,
+            reconnect_within: None,
             workspace: None,
         }
     }
@@ -126,6 +128,10 @@ impl Runner {
     }
     pub const fn connect_within(mut self, limit: Duration) -> Self {
         self.connect_within = Some(limit);
+        self
+    }
+    pub const fn reconnect_within(mut self, limit: Duration) -> Self {
+        self.reconnect_within = Some(limit);
         self
     }
 }
@@ -631,14 +637,36 @@ impl RunnerPool {
         let target = AttachmentTarget::new(&config.endpoint, config.token.clone())?;
         let (socket, first, decoder) = dial(&target, &config.name).await?;
         if code_mode_catalog(&first) {
-            let transport = SocketTransport::established(
-                socket,
-                first,
-                decoder,
-                SocketPolicy::runner(),
-                config.timeout,
-            )
-            .await
+            let transport = match config.reconnect_within {
+                Some(within) => {
+                    let name = config.name.clone();
+                    let redial: crate::remote::SocketDialer = Arc::new(move || {
+                        let target = target.clone();
+                        let name = name.clone();
+                        Box::pin(async move { dial(&target, &name).await })
+                    });
+                    SocketTransport::redialing(
+                        socket,
+                        first,
+                        decoder,
+                        SocketPolicy::runner(),
+                        config.timeout,
+                        redial,
+                        within,
+                    )
+                    .await
+                }
+                None => {
+                    SocketTransport::established(
+                        socket,
+                        first,
+                        decoder,
+                        SocketPolicy::runner(),
+                        config.timeout,
+                    )
+                    .await
+                }
+            }
             .map_err(|failure| AttachmentError::Catalog(failure.to_string().into()))?;
             if let Some((name, cwd)) = expected
                 && (transport.name() != Some(name) || transport.workspace() != cwd.to_str())

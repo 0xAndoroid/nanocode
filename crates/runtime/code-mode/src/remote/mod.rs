@@ -9,6 +9,7 @@ mod message;
 mod peer;
 #[cfg(not(target_family = "wasm"))]
 mod queue;
+mod uptime;
 pub mod wire;
 
 use std::{collections::HashMap, sync::Arc};
@@ -47,6 +48,7 @@ pub use peer::{
     PeerStatReply, PeerTransport, base64_decode, base64_encode, constant_time_eq, copy_between,
     hex_encode, parse_copy_request, random_token,
 };
+pub use uptime::Uptime;
 pub use wire::{
     WIRE_CHUNK_BYTES_MAX, WIRE_HEADER, WIRE_ZSTD_STREAM, WireDecoder, WireEncoder, negotiate_wire,
 };
@@ -377,12 +379,25 @@ pub struct HandCapability {
 
 pub const MOVE_CAPABILITY: &str = "move";
 pub const MCP_FORWARDING_CAPABILITY: &str = "mcp_forwarding";
+pub const KEEPS_RUNTIME_CAPABILITY: &str = "keeps_runtime";
 
 #[must_use]
 pub fn mcp_forwarding_capability() -> HandCapability {
     HandCapability {
         name: MCP_FORWARDING_CAPABILITY.to_owned(),
         description: "Forwards MCP calls from its python cells to its brain".to_owned(),
+        tools: Vec::new(),
+        permission: HandPermission::Granted,
+    }
+}
+
+#[must_use]
+pub fn keeps_runtime_capability() -> HandCapability {
+    HandCapability {
+        name: KEEPS_RUNTIME_CAPABILITY.to_owned(),
+        description:
+            "Keeps its runtime across brain connections, so a brain that redials resumes its calls"
+                .to_owned(),
         tools: Vec::new(),
         permission: HandPermission::Granted,
     }
@@ -619,6 +634,7 @@ impl RemoteCodeModeHost {
                 .filter(|capability| {
                     capability.name != MOVE_CAPABILITY
                         && capability.name != MCP_FORWARDING_CAPABILITY
+                        && capability.name != KEEPS_RUNTIME_CAPABILITY
                 })
                 .cloned()
                 .collect(),
@@ -1350,6 +1366,13 @@ impl RemoteCatalog {
     #[must_use]
     pub fn resumes(&self) -> Option<&str> {
         self.runtime_id.as_deref().filter(|_| self.resumable)
+    }
+
+    #[must_use]
+    pub fn keeps_runtime(&self) -> bool {
+        self.capabilities
+            .iter()
+            .any(|capability| capability.name == KEEPS_RUNTIME_CAPABILITY)
     }
 
     #[must_use]

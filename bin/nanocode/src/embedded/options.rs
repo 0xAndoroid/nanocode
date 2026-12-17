@@ -27,6 +27,7 @@ pub struct Hand {
     pub token: String,
     pub connect_timeout: Duration,
     pub call_timeout: Duration,
+    pub reconnect_within: Option<Duration>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -524,6 +525,7 @@ mod tests {
             token: TOKEN.into(),
             connect_timeout: DEADLINE,
             call_timeout: DEADLINE,
+            reconnect_within: None,
         }
     }
 
@@ -697,6 +699,7 @@ mod tests {
                 token: "tok".into(),
                 connect_timeout: std::time::Duration::from_secs(1),
                 call_timeout: std::time::Duration::from_secs(1),
+                reconnect_within: None,
             }),
             cua: super::Cua::Driver(temp.join("cua-driver")),
             ..OpenOptions::default()

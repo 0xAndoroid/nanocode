@@ -21,6 +21,9 @@ pub enum Mutation {
     ForceRemote10sYield,
     ExecDescPlatformDrift,
     ReplayWallTimeResets,
+    DeadlineCountsOffline,
+    SupersedeSkipsHold,
+    SupersedeSkipsReset,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);
