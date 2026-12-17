@@ -49,6 +49,7 @@ pub struct ModelClients {
     panel: Option<PanelSource>,
     tool_environment: Vec<(String, String)>,
     mcp_servers: Vec<(String, nanocode::tools::mcp::McpServer)>,
+    mcp_dispatch: Option<nanocode::tools::mcp::McpDispatch>,
     models: Option<Served>,
     unlisted: Option<nanocode::HarnessFamily>,
     tempo: Option<Tempo>,
@@ -318,6 +319,16 @@ impl ModelClients {
     ) -> Self {
         self.mcp_servers.push((name.into(), server));
         self
+    }
+
+    #[must_use]
+    pub fn mcp_dispatch(mut self, dispatch: nanocode::tools::mcp::McpDispatch) -> Self {
+        self.mcp_dispatch = Some(dispatch);
+        self
+    }
+
+    pub(crate) const fn mcp(&self) -> Option<&nanocode::tools::mcp::McpDispatch> {
+        self.mcp_dispatch.as_ref()
     }
 
     #[must_use]
@@ -1362,6 +1373,9 @@ impl Host {
                 )
                 .build()?;
             builder = builder.tool_provider(mcp);
+        }
+        if let Some(dispatch) = config.clients.mcp() {
+            builder = builder.tool_provider(dispatch.clone());
         }
         for runner in &config.runners {
             builder = builder.runner(runner.clone());

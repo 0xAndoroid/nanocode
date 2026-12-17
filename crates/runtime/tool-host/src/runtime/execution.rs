@@ -794,6 +794,13 @@ impl NativeToolRuntime {
                 .cloned()
                 .map(|tool| (tool, tools.exposure())),
         );
+        registry.extend(
+            tools
+                .provider_code
+                .iter()
+                .cloned()
+                .map(|tool| (tool, ToolExposure::CodeModeOnly)),
+        );
         registry.providers.extend(tools.providers.iter().cloned());
         registry.route_workspaces(
             &tools.remote_runners,
@@ -893,6 +900,10 @@ impl NativeToolRuntime {
                 .map(|tool| tool.name().to_owned())
                 .collect();
             let mut callbacks = self.registry.callback_tools(&names);
+            if !host.forwards_mcp(session_id) {
+                callbacks
+                    .retain(|tool| tool.definition().name() != nanocode_tools::MCP_DISPATCH_TOOL);
+            }
             if self
                 .executors
                 .as_ref()
@@ -2254,5 +2265,137 @@ print(json.dumps({"a": a, "b": b, "c": c, "names": names}))
         nanocode_process::set_redacted_environment(Vec::new());
         let _ = std::fs::remove_dir_all(&home);
         nanocode_home::set_nanocode_home_override(None);
+    }
+}
+
+#[cfg(test)]
+mod mcp_forwarding_tests {
+    use super::*;
+    use crate::embedded::{CodeModeExecution, HostFuture};
+    use crate::{FunctionHandler, FunctionTool, Tools};
+    use serde_json::{Value, json};
+
+    struct Unused;
+
+    impl FunctionHandler for Unused {
+        fn call<'a>(
+            &'a self,
+            _name: &'a str,
+            _input: Value,
+            _context: ToolContext<'a>,
+        ) -> HostFuture<'a, Result<Value, String>> {
+            Box::pin(async { Err("unused".to_owned()) })
+        }
+    }
+
+    struct Dispatcher;
+
+    impl DynamicToolProvider for Dispatcher {
+        fn code_mode_tools(&self) -> Vec<Arc<dyn Tool>> {
+            vec![Arc::new(FunctionTool::new(
+                nanocode_tools::MCP_DISPATCH_TOOL,
+                "- `alpha`: alpha server",
+                json!({"type": "object", "properties": {"op": {"type": "string"}}}),
+                Arc::new(Unused),
+            ))]
+        }
+
+        fn brain_owned(&self) -> bool {
+            true
+        }
+    }
+
+    struct Hand(bool);
+
+    impl CodeModeHost for Hand {
+        fn supports_local_tools(&self, _session_id: &str) -> bool {
+            true
+        }
+
+        fn forwards_mcp(&self, _session_id: &str) -> bool {
+            self.0
+        }
+
+        fn tool_definitions(
+            &self,
+            _session_id: &str,
+        ) -> Result<Vec<ToolDefinition>, CodeModeHostError> {
+            Ok(vec![ToolDefinition::function(
+                "bash",
+                "Run a shell command",
+                json!({"type": "object", "properties": {"command": {"type": "string"}}}),
+            )])
+        }
+
+        fn execute<'a>(
+            &'a self,
+            _source: &'a str,
+            _context: ToolContext<'a>,
+        ) -> HostFuture<'a, Result<CodeModeExecution, CodeModeHostError>> {
+            Box::pin(async { Err(CodeModeHostError::new("unused")) })
+        }
+    }
+
+    fn on_hand(forwards: bool) -> (String, Vec<String>) {
+        let executors = CodeModeExecutors::new();
+        executors.select_prompt_hand("session", Some("hand"));
+        executors.insert("hand", Arc::new(Hand(forwards)));
+        let tools = Tools::builder()
+            .without_defaults()
+            .shared_provider(Arc::new(Dispatcher))
+            .code_mode_executors(executors)
+            .build()
+            .expect("tools");
+        let runtime = NativeToolRuntime::new_with_tools(std::env::temp_dir(), Vec::new(), &tools);
+        let description = runtime
+            .model_specs("session")
+            .into_iter()
+            .find(|spec| spec.name() == "python")
+            .expect("python spec")
+            .description()
+            .to_owned();
+        let Placement::Hand(hand) = runtime.placement("session") else {
+            panic!("the session runs on the hand");
+        };
+        let callbacks = runtime
+            .hand_tools(&hand, "session")
+            .callbacks
+            .iter()
+            .map(|tool| tool.definition().name().to_owned())
+            .collect();
+        (description, callbacks)
+    }
+
+    #[test]
+    fn only_a_hand_that_forwards_mcp_gets_server_lines_and_the_dispatcher() {
+        nanocode_executor::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("executor runtime")
+            .block_on(async {
+                let (description, callbacks) = on_hand(false);
+                assert!(!description.contains("MCP servers"), "{description}");
+                assert!(!description.contains("`alpha`"), "{description}");
+                assert!(
+                    !callbacks
+                        .iter()
+                        .any(|name| name == nanocode_tools::MCP_DISPATCH_TOOL),
+                    "{callbacks:?}"
+                );
+
+                let (description, callbacks) = on_hand(true);
+                assert!(
+                    description.contains(
+                        "MCP servers (each starts on its first use):\n- `alpha`: alpha server\n"
+                    ),
+                    "{description}"
+                );
+                assert!(
+                    callbacks
+                        .iter()
+                        .any(|name| name == nanocode_tools::MCP_DISPATCH_TOOL),
+                    "{callbacks:?}"
+                );
+            });
     }
 }

@@ -1178,6 +1178,10 @@ impl HandHost for NativeHost {
         !self.tools.has_dynamic_providers()
     }
 
+    fn forwards_mcp(&self) -> bool {
+        true
+    }
+
     fn open(
         &self,
         session_id: &str,

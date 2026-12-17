@@ -106,6 +106,10 @@ impl Tool for Unescalated {
         without_escalation(self.inner.definition())
     }
 
+    fn brain_owned(&self) -> bool {
+        self.inner.brain_owned()
+    }
+
     fn supports_parallel_tool_calls(&self) -> bool {
         self.inner.supports_parallel_tool_calls()
     }

@@ -106,6 +106,10 @@ pub trait HandHost: Send + Sync + 'static {
         true
     }
 
+    fn forwards_mcp(&self) -> bool {
+        false
+    }
+
     fn capabilities(&self) -> HostFuture<'_, Vec<HandCapability>> {
         Box::pin(async { Vec::new() })
     }
@@ -2076,6 +2080,9 @@ impl State {
         let mut capabilities = self.capability_list().await;
         if self.options.moves {
             capabilities.push(super::move_capability());
+        }
+        if self.host.forwards_mcp() && !self.tools_only() {
+            capabilities.push(super::mcp_forwarding_capability());
         }
         let frame = Frame::Catalog {
             definitions: if held.is_some() {

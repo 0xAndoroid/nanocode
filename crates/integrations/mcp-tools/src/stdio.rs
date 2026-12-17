@@ -102,11 +102,15 @@ async fn read_messages(stdout: impl AsyncRead + Unpin, inbound: Inbound) {
     loop {
         line.clear();
         match read_line(&mut reader, &mut line).await {
-            Ok(false) => break,
+            Ok(false) => {
+                inbound.close_because("MCP server closed its output");
+                return;
+            }
             Ok(true) => {}
             Err(error) => {
                 nanocode_trace::error!("error reading MCP stdio message: {error}");
-                break;
+                inbound.close_because(error.to_string());
+                return;
             }
         }
         let content = line.strip_suffix(b"\n").unwrap_or(&line);
@@ -133,7 +137,6 @@ async fn read_messages(stdout: impl AsyncRead + Unpin, inbound: Inbound) {
             }
         }
     }
-    inbound.close();
 }
 
 fn ignorable_notification(content: &[u8]) -> bool {
@@ -147,7 +150,12 @@ async fn read_line(
     line: &mut Vec<u8>,
 ) -> io::Result<bool> {
     loop {
-        let available = reader.fill_buf().await?;
+        let available = reader.fill_buf().await.map_err(|error| {
+            io::Error::new(
+                error.kind(),
+                format!("failed to read MCP server output: {error}"),
+            )
+        })?;
         if available.is_empty() {
             return Ok(!line.is_empty());
         }
@@ -158,7 +166,10 @@ async fn read_line(
         if line.len().saturating_add(taken) > MAX_MCP_STDIO_MESSAGE_BYTES.saturating_add(1) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                "max line length exceeded",
+                format!(
+                    "MCP server sent a message over {} MiB",
+                    MAX_MCP_STDIO_MESSAGE_BYTES / (1024 * 1024)
+                ),
             ));
         }
         line.extend_from_slice(&available[..taken]);

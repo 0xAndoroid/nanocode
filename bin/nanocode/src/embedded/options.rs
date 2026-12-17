@@ -55,6 +55,7 @@ pub struct OpenOptions {
     pub pyrepl: Option<PathBuf>,
     pub policy: Option<CommandPolicy>,
     pub hand: Option<Hand>,
+    pub mcp: Option<nanocode::tools::mcp::McpDispatch>,
 }
 
 pub(super) struct Plan {
@@ -373,6 +374,9 @@ impl OpenOptions {
                 nanocode::antigravity::AntigravityHarness::new()
                     .app_data(self.home.join("antigravity")),
             );
+        }
+        if let Some(dispatch) = &self.mcp {
+            clients = clients.mcp_dispatch(dispatch.clone());
         }
         auth_mode::apply(resolved, &self.home, clients)
     }

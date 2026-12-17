@@ -33,6 +33,9 @@ bench = false
 [[test]]
 name = "rpc_python"
 
+[[test]]
+name = "mcp_hand"
+
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
 nanocode-io.workspace = true
 nanocode-sys.workspace = true

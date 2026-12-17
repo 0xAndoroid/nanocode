@@ -44,6 +44,14 @@ pub trait DynamicToolProvider: Send + Sync {
         self.direct_tools()
     }
 
+    fn code_mode_tools(&self) -> Vec<Arc<dyn Tool>> {
+        Vec::new()
+    }
+
+    fn brain_owned(&self) -> bool {
+        false
+    }
+
     fn available_definitions(&self) -> Vec<ToolDefinition> {
         Vec::new()
     }
