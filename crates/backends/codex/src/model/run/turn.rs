@@ -1077,27 +1077,29 @@ impl ModelRun {
             try_model_tool_contract(&session.tools, self.events.request_id())
                 .map_err(NanocodeError::InvalidRequest)?;
             Self::publish_fork_snapshot(session, fork_snapshots, self.global_instructions.as_ref());
+            let called = {
+                let steered = std::pin::pin!(steered(&pending_steers, &steers, &mut preempt));
+                self.perform_model_call(
+                    call_index,
+                    (&session.workspace, &session.conversation, &session.factory),
+                    admitted,
+                    &mut refusal_nudged,
+                    steered,
+                )
+                .await
+            };
             let ModelCallOutcome {
                 request,
                 response,
                 transport_continuation_valid,
                 server_reasoning_included,
                 images_omitted,
-            } = match self
-                .perform_model_call(
-                    call_index,
-                    &session.workspace,
-                    &session.conversation,
-                    &session.factory,
-                    admitted,
-                    &mut refusal_nudged,
-                )
-                .await
-            {
-                Ok(outcome) => {
+            } = match called {
+                Ok(Some(outcome)) => {
                     mid_turn_overflow_recoveries = 0;
                     outcome
                 }
+                Ok(None) => continue,
                 Err(error)
                     if error
                         .responses_error()
@@ -1590,6 +1592,24 @@ const fn resolve_commentary_end_turn(
     }
     *commentary_only_loops = 0;
     end_turn
+}
+
+async fn steered(
+    pending: &VecDeque<crate::agent::execution::QueuedSteer>,
+    steers: &nanocode_sync::Inbox<crate::agent::execution::QueuedSteer>,
+    preempt: &mut watch::Receiver<u64>,
+) {
+    let cuts = |steer: &crate::agent::execution::QueuedSteer| {
+        steer.cuts && steer.delivery.get() == crate::agent::execution::SteerDelivery::Pending
+    };
+    loop {
+        if pending.iter().any(cuts) || steers.any(cuts) {
+            return;
+        }
+        if preempt.changed().await.is_err() {
+            return std::future::pending().await;
+        }
+    }
 }
 
 async fn withdraw_unread(

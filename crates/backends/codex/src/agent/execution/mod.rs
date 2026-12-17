@@ -913,6 +913,7 @@ pub(crate) struct QueuedSteer {
     pub(crate) model_call_index: Option<u32>,
     pub(crate) prompt: crate::client::Prompt,
     pub(crate) due: Option<nanocode_platform::Instant>,
+    pub(crate) cuts: bool,
 }
 
 pub(crate) struct SteerReceipt {
@@ -1259,6 +1260,7 @@ impl ExecutionTurn {
                     model_call_index: steer.model_call_index,
                     prompt: decode(&steer.input_json)?,
                     due: None,
+                    cuts: false,
                 })
             })
             .collect()
@@ -1324,6 +1326,7 @@ impl ExecutionTurn {
             model_call_index: None,
             prompt,
             due: None,
+            cuts: false,
         }))
     }
 
