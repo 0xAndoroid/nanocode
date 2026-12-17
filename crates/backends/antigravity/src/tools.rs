@@ -69,7 +69,9 @@ fn build(
         {
             continue;
         }
-        builder = builder.tool(AgyTool::new(name, engine.clone())?);
+        let declaration =
+            nanocode_backend_antigravity_tools::session_declaration(name, &settings.shell_commands);
+        builder = builder.tool(AgyTool::new(name, declaration, engine.clone())?);
     }
     Ok(builder
         .build()?
@@ -83,14 +85,17 @@ struct AgyTool {
 }
 
 impl AgyTool {
-    fn new(name: &'static str, engine: Engine) -> Result<Self, ToolsBuildError> {
+    fn new(
+        name: &'static str,
+        declaration: Option<&'static str>,
+        engine: Engine,
+    ) -> Result<Self, ToolsBuildError> {
         let unreadable = |reason: String| {
             ToolsBuildError::HostInitialization(format!(
                 "the pinned declaration of {name:?} {reason}"
             ))
         };
-        let raw = nanocode_backend_antigravity_tools::declaration(name)
-            .ok_or_else(|| unreadable("is missing".to_owned()))?;
+        let raw = declaration.ok_or_else(|| unreadable("is missing".to_owned()))?;
         let parsed: Value = serde_json::from_str(raw)
             .map_err(|error| unreadable(format!("is invalid: {error}")))?;
         let description = parsed["description"].as_str().unwrap_or_default();

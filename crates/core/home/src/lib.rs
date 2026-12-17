@@ -64,6 +64,18 @@ pub struct SessionSettings {
     pub web_search_command: Option<Vec<String>>,
     pub load_project_instructions: Option<bool>,
     pub load_user_settings: Option<bool>,
+    #[serde(default)]
+    pub shell_commands: ShellCommands,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ShellCommands {
+    #[default]
+    Background,
+    Foreground {
+        limit_error: String,
+    },
 }
 
 impl SessionSettings {

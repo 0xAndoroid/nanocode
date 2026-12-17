@@ -4,8 +4,8 @@ use crate::format::{
 use crate::schedule::Cron;
 use crate::{Execution, files};
 use nanocode_process_contracts::{
-    ExecCommand, ExecCommandResult, FileHost, OutputUnit, SessionEnvironment, ShellExecutor,
-    WriteStdin,
+    ExecCommand, ExecCommandResult, FileHost, OutputUnit, SessionEnvironment, ShellCommands,
+    ShellExecutor, WriteStdin,
 };
 use nanocode_sync::{Atom, Notify};
 use nanocode_sys::base64::STANDARD;
@@ -525,7 +525,8 @@ impl Engine {
         args: &Value,
         step: u128,
     ) -> Execution {
-        if let Some(declaration) = crate::declaration(name)
+        let commands = &nanocode_process_contracts::session_settings().shell_commands;
+        if let Some(declaration) = crate::session_declaration(name, commands)
             && let Err(error) = crate::validate::validate(declaration, args)
         {
             return Execution::Text(Outcome::Error(format!(
@@ -620,12 +621,20 @@ impl Engine {
     ) -> Result<Outcome, String> {
         let command = text(args, "CommandLine").unwrap_or_default().to_owned();
         let summary = text(args, "toolSummary").unwrap_or_default().to_owned();
-        let wait = u64::try_from(
-            integer(args, "WaitMsBeforeAsync")
-                .unwrap_or(500)
-                .clamp(500, 10_000),
-        )
-        .unwrap_or(500);
+        let settings = nanocode_process_contracts::session_settings();
+        let foreground = match &settings.shell_commands {
+            ShellCommands::Background => None,
+            ShellCommands::Foreground { limit_error } => Some(limit_error),
+        };
+        let wait = match foreground {
+            None => u64::try_from(
+                integer(args, "WaitMsBeforeAsync")
+                    .unwrap_or(500)
+                    .clamp(500, 10_000),
+            )
+            .unwrap_or(500),
+            Some(_) => nanocode_process_contracts::bash_timeout_ms().unwrap_or(u64::MAX),
+        };
         let daemon = flag(args, "IsDaemon");
         let workspace = self.inner.workspace.clone();
         let started = nanocode_platform::now();
@@ -684,6 +693,16 @@ impl Engine {
                 )
                 .await;
             output.push_str(&result.output);
+        }
+        if let (Some(limit_error), None, Some(shell_session)) =
+            (foreground, result.exit_code, result.session_id)
+        {
+            self.inner
+                .shell
+                .terminate(shell_session, Some(session.owner.clone()))
+                .await;
+            session.release(shell_session);
+            return Err(limit_error.clone());
         }
         if let Some(shell_session) = owned
             && ended(&result)

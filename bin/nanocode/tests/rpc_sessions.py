@@ -724,6 +724,46 @@ class Session(RpcCase):
                     tools = self.body["input"][0]["tools"] if harness == "codex" else self.body["tools"]
                     self.assertEqual("spawn_agent" in str(tools), not disabled)
 
+    def test_antigravity_foreground_commands(self):
+        limit = "command exceeded the 3 s tool limit; run it elsewhere"
+        stray = "sleep 7.31415"
+        for foreground in (False, True):
+            with self.subTest(foreground=foreground), self.rpc(**self.all_providers()["antigravity"]):
+                mode = dict(shell_commands=dict(foreground=dict(limit_error=limit)))
+                self.open("antigravity", tool_timeout_max_ms=3000, **(mode if foreground else {}))
+                self.start()
+                conn = self.request()
+                body = json.dumps(self.body)
+                tools = [d for t in self.body["tools"] for d in t["functionDeclarations"]]
+                run = json.dumps(next(d for d in tools if d["name"] == "run_command"))
+                for text, where in [("<messaging>", body), ("WaitMsBeforeAsync", body),
+                                    ("notify you when they finish", body), ("IsDaemon", run),
+                                    ("background", run)]:
+                    self.assertEqual(text in where, not foreground, text)
+                if foreground:
+                    results = []
+                    for name, args in [("run_command", dict(CommandLine="sleep 1.2 && echo slow-done",
+                                                            toolSummary="Slow command")),
+                                       ("run_command", dict(CommandLine=stray + " && echo late",
+                                                            toolSummary="Stray command")),
+                                       ("manage_task", dict(Action="list"))]:
+                        started = time.monotonic()
+                        self.reply(conn, gemini(dict(functionCall=dict(name=name, args=args))))
+                        conn = self.request()
+                        results.append((time.monotonic() - started,
+                                        str(self.body["contents"][-1]["parts"][0]["functionResponse"])))
+                    (slow, done), (stopped, error), (_, tasks) = results
+                    self.assertIn("exited with code 0", done)
+                    self.assertIn("slow-done", done)
+                    self.assertGreater(slow, 1.2)
+                    self.assertIn(limit, error)
+                    self.assertNotIn("background", error)
+                    self.assertLess(stopped, 7)
+                    self.assertIn("No background tasks are currently running.", tasks)
+                    self.assertEqual(subprocess.run(["pgrep", "-f", stray]).returncode, 1)
+                self.reply(conn, gemini(dict(text="done")))
+                self.terminal()
+
     def assert_codex_tool_exposure(self):
         groups = self.body["input"][0]["tools"]
         direct = {t["name"]: t for group in groups for t in group["tools"]}
