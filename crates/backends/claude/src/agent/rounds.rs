@@ -1537,10 +1537,13 @@ fn handle_non_tool_stop<'a>(
             if cancel.is_cancelled() {
                 return Err(NanocodeError::TurnCancelled);
             }
-            cursor.thinking_only_nudged = true;
             if assistant_view.content.is_empty() {
                 pending.pop();
             }
+            if nanocode_home::session_settings().persistence_nudge == Some(false) {
+                return Ok(NonToolStop::EndTurn);
+            }
+            cursor.thinking_only_nudged = true;
             pending.push(Message::text(Role::User, NO_VISIBLE_OUTPUT).into());
             conversation.messages.clone_from(pending);
             cursor.index = index + 1;
@@ -1620,6 +1623,8 @@ fn finish_turn_round<'a>(
             state.defer_cursor(cursor, conversation, journal).await?;
             return Ok(TurnEnd::Continue);
         }
+        let caller_accepts_empty = text.trim().is_empty()
+            && nanocode_home::session_settings().persistence_nudge == Some(false);
         let fresh_attempt_left = state
             .finish_retries
             .is_some_and(|retries| cursor.fresh_attempts < retries.get());
@@ -1731,6 +1736,7 @@ fn finish_turn_round<'a>(
                 return Ok(TurnEnd::Continue);
             }
             if state.finish_check
+                && !caller_accepts_empty
                 && state
                     .finish_check_min_requests
                     .is_none_or(|min| index.saturating_add(1) >= min.get())
@@ -1904,12 +1910,16 @@ fn finish_turn_round<'a>(
             .saturating_add(response.usage.cache_read_input_tokens)
             .saturating_add(response.usage.cache_creation_input_tokens)
             .saturating_add(response.usage.output_tokens);
-        return Ok(TurnEnd::Done(TurnResult::from_backend(
+        Ok(TurnEnd::Done(TurnResult::from_backend(
             request.request_id.clone(),
-            text,
+            if caller_accepts_empty {
+                String::new()
+            } else {
+                text
+            },
             Some(turn_usage(usage)),
             None,
-        )));
+        )))
     })
 }
 
