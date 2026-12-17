@@ -1220,13 +1220,18 @@ pub(super) fn install(
         jobs: executor.jobs.clone(),
         session,
     });
-    if nanocode_home::session_settings().disable_background_tasks_tool == Some(true) {
+    if background_disabled() {
         return tools;
     }
     tools.tool(TaskStopTool {
         jobs: executor.jobs,
     })
 }
+
+fn background_disabled() -> bool {
+    nanocode_home::session_settings().disable_background_tasks_tool == Some(true)
+}
+
 struct BashTool {
     bash: ClaudeBash<LocalBash>,
     jobs: Arc<Jobs>,
@@ -1235,6 +1240,20 @@ struct BashTool {
 impl Tool for BashTool {
     fn definition(&self) -> ToolDefinition {
         let upstream = nanocode_backend_claude_tools::upstream::tool("Bash");
+        if background_disabled() {
+            let mut input = upstream.input_schema().as_value().clone();
+            if let Some(fields) = input["properties"].as_object_mut() {
+                fields.remove("run_in_background");
+            }
+            let description = upstream
+                .description
+                .lines()
+                .filter(|line| !line.starts_with("- `run_in_background`"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            return ToolDefinition::function("Bash", description, input)
+                .with_output_schema(super::claude_output::schema("Bash"));
+        }
         ToolDefinition::function(
             "Bash",
             upstream.description.clone(),
@@ -1262,6 +1281,11 @@ impl Tool for BashTool {
         Box::pin(async move {
             let output: ToolResult = {
                 let input = input.decode_json::<Value>()?;
+                if background_disabled() && input.get("run_in_background").is_some() {
+                    return Ok(ToolOutput::error(
+                        "run_in_background is disabled for this session",
+                    ));
+                }
                 let owned = Owned {
                     jobs: &self.jobs,
                     call_id: context.call_id(),
