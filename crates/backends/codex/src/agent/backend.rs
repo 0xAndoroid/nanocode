@@ -36,7 +36,9 @@ pub(super) fn resolve_fork_point(
                 .ok_or(NanocodeError::ForkBeforeCompletedTurn)?;
             Ok(ForkFrom::Snapshot(Box::new(conversation)))
         }
-        _ => Err(NanocodeError::ReplayedCheckpointUnavailable),
+        _ => Err(NanocodeError::UnsupportedCapability {
+            capability: "fork_point",
+        }),
     }
 }
 

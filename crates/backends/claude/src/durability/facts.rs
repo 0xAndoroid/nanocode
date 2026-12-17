@@ -604,22 +604,40 @@ impl ClaudeFacts {
         self.commit(decided(self.facts_only, turn, decision)?).await
     }
 
-    pub(crate) async fn fork_boundary(
-        &self,
-        policy: ForkPolicy,
-    ) -> Result<Option<super::Restored>> {
+    pub(crate) async fn fork_boundary(&self) -> Result<Option<super::Restored>> {
         self.run(move |owner| {
             Box::pin(async move {
-                let boundary = Folded::<ClaudeFold>::before_incomplete_turn_by(&*owner.log, policy)
-                    .await
-                    .map_err(store_error)?;
-                match (boundary, policy) {
-                    (Some(fold), _) => Ok(Some(fold.state().restored())),
-                    (None, ForkPolicy::Compactable) => {
-                        owner.read(ClaudeFold::restored).await.map(Some)
+                let boundary = Folded::<ClaudeFold>::before_incomplete_turn_by(
+                    &*owner.log,
+                    ForkPolicy::Ordinary,
+                )
+                .await
+                .map_err(store_error)?;
+                Ok(boundary.map(|fold| fold.state().restored()))
+            })
+        })
+        .await?
+    }
+
+    pub(crate) async fn compactable_seed(&self) -> Result<Option<super::Restored>> {
+        self.run(move |owner| {
+            Box::pin(async move {
+                let folded = match Folded::<ClaudeFold>::before_incomplete_turn_by(
+                    &*owner.log,
+                    ForkPolicy::compactable(),
+                )
+                .await
+                .map_err(store_error)?
+                {
+                    Some(fold) => fold,
+                    None if crate::sim::mutated(crate::sim::Mutation::CompactableSeedLive) => {
+                        return Ok(None);
                     }
-                    (None, ForkPolicy::Ordinary) => Ok(None),
-                }
+                    None => fold_facts::<ClaudeFold>(&*owner.log)
+                        .await
+                        .map_err(store_error)?,
+                };
+                Ok(Some(folded.state().restored()))
             })
         })
         .await?
