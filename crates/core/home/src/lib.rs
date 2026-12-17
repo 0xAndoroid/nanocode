@@ -25,6 +25,7 @@ use std::{
     ffi::OsString,
     fmt,
     path::{Path, PathBuf},
+    time::Duration,
 };
 
 use serde::Serialize;
@@ -56,6 +57,7 @@ pub struct SessionSettings {
     pub persistence_nudge: Option<bool>,
     pub no_subagents: Option<bool>,
     pub tool_timeout_max_ms: Option<u64>,
+    pub tool_timeout_error: Option<String>,
     pub tool_output_max_chars: Option<usize>,
     pub disable_todo_tool: Option<bool>,
     pub disable_background_tasks_tool: Option<bool>,
@@ -64,6 +66,16 @@ pub struct SessionSettings {
     pub load_project_instructions: Option<bool>,
     pub load_user_settings: Option<bool>,
     pub python_only: Option<bool>,
+    #[serde(default)]
+    pub shell_commands: ShellCommands,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ShellCommands {
+    #[default]
+    Background,
+    Foreground,
 }
 
 impl SessionSettings {
@@ -105,6 +117,14 @@ pub fn var_os(name: &str) -> Option<OsString> {
         return scope.var_os(name);
     }
     std::env::var_os(name)
+}
+
+#[must_use]
+pub fn bash_timeout_error(timeout: Duration) -> Option<String> {
+    if Duration::from_millis(bash_timeout_ms()?) != timeout {
+        return None;
+    }
+    session_settings().tool_timeout_error.clone()
 }
 
 #[must_use]
