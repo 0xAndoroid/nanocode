@@ -30,27 +30,18 @@ impl DefaultSender {
                 .map_err(|error| error.to_string())?;
         let parts = match wire.calls.fetch_add(1, Ordering::AcqRel) {
             0 => {
-                if declared(&body) != ["exec", "wait"] {
-                    return Err(format!(
-                        "a session given no tools declared {:?}, not exec and wait",
-                        declared(&body)
-                    ));
-                }
-                let description = declarations(&body)
-                    .find(|declaration| declaration["name"].as_str() == Some("exec"))
-                    .and_then(|declaration| declaration["description"].as_str())
-                    .unwrap_or_default();
+                let declared = declared(&body);
                 let missing = nanocode_backend_antigravity_tools::NAMES
                     .iter()
-                    .filter(|name| !description.contains(&format!("### `{name}`")))
+                    .filter(|name| !declared.contains(name))
                     .collect::<Vec<_>>();
                 if !missing.is_empty() {
                     return Err(format!(
                         "antigravity_default_tools_missing: a session given no tools lacks {missing:?}"
                     ));
                 }
-                vec![json!({"functionCall": {"name": "exec", "args": {
-                    "code": "await tools.search_web({query: 'Find a simulated result'}); text('searched');"
+                vec![json!({"functionCall": {"name": "search_web", "args": {
+                    "query": "Find a simulated result"
                 }}})]
             }
             _ => vec![json!({"text": DONE})],
@@ -81,7 +72,7 @@ async fn run(wire: Arc<DefaultWire>, media: &Media) -> Result<(), String> {
         .thinking(Thinking::Low)
         .workspace(std::env::temp_dir())
         .durability(store)
-        .google(harness(Arc::new(DefaultSender(Arc::clone(&wire))), false))
+        .google(harness(Arc::new(DefaultSender(Arc::clone(&wire))), true))
         .for_backend::<Gemini>()
         .model(MODEL)
         .build()
