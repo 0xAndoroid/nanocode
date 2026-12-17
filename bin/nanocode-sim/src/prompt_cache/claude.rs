@@ -296,6 +296,17 @@ fn sse_tool_use(
     tool_name: &str,
     input: &Value,
 ) -> String {
+    sse_tool_uses(msg_id, model, thinking, &[call_id], tool_name, input)
+}
+
+fn sse_tool_uses(
+    msg_id: &str,
+    model: &str,
+    thinking: Option<(&str, &str)>,
+    call_ids: &[&str],
+    tool_name: &str,
+    input: &Value,
+) -> String {
     let start = json!({
         "type": "message_start",
         "message": {
@@ -336,23 +347,10 @@ fn sse_tool_use(
         ));
         next_index += 1;
     }
-    let tool_start = json!({
-        "type": "content_block_start",
-        "index": next_index,
-        "content_block": {
-            "type": "tool_use",
-            "id": call_id,
-            "name": tool_name,
-            "input": {}
-        }
-    });
-    let input_json = serde_json::to_string(input).expect("tool input json");
-    let tool_delta = json!({
-        "type": "content_block_delta",
-        "index": next_index,
-        "delta": { "type": "input_json_delta", "partial_json": input_json }
-    });
-    let tool_stop = json!({ "type": "content_block_stop", "index": next_index });
+    let input_json = input.to_string();
+    for (index, call_id) in (next_index..).zip(call_ids) {
+        out.push_str(&sse_tool_block(index, call_id, tool_name, &input_json));
+    }
     let msg_delta = json!({
         "type": "message_delta",
         "delta": { "stop_reason": "tool_use", "stop_sequence": null },
@@ -360,13 +358,34 @@ fn sse_tool_use(
     });
     let msg_stop = json!({ "type": "message_stop" });
     out.push_str(&format!(
-        "event: content_block_start\ndata: {tool_start}\n\n\
-         event: content_block_delta\ndata: {tool_delta}\n\n\
-         event: content_block_stop\ndata: {tool_stop}\n\n\
-         event: message_delta\ndata: {msg_delta}\n\n\
+        "event: message_delta\ndata: {msg_delta}\n\n\
          event: message_stop\ndata: {msg_stop}\n\n"
     ));
     out
+}
+
+fn sse_tool_block(index: u64, call_id: &str, tool_name: &str, input_json: &str) -> String {
+    let tool_start = json!({
+        "type": "content_block_start",
+        "index": index,
+        "content_block": {
+            "type": "tool_use",
+            "id": call_id,
+            "name": tool_name,
+            "input": {}
+        }
+    });
+    let tool_delta = json!({
+        "type": "content_block_delta",
+        "index": index,
+        "delta": { "type": "input_json_delta", "partial_json": input_json }
+    });
+    let tool_stop = json!({ "type": "content_block_stop", "index": index });
+    format!(
+        "event: content_block_start\ndata: {tool_start}\n\n\
+         event: content_block_delta\ndata: {tool_delta}\n\n\
+         event: content_block_stop\ndata: {tool_stop}\n\n"
+    )
 }
 
 fn sse_openai_text(resp_id: &str, model: &str, text: &str) -> String {

@@ -9,6 +9,7 @@ const TOOL: &str = "change_directory";
 const INITIAL: &str = "/workspace";
 const CHANGED: &str = "/workspace/subdir";
 const CALL: &str = "cd";
+const SECOND: &str = "cd2";
 const NEXT: &str = "next prompt";
 const KEEP: &str = "keepalive prompt";
 const INTERRUPTED: &str = concat!(
@@ -111,13 +112,18 @@ async fn session(
     reopen: bool,
     stop: Stop,
 ) -> Result<Vec<CapturedRequest>, String> {
+    let calls: &[&str] = if matches!(stop, Stop::CancelPending) {
+        &[CALL, SECOND]
+    } else {
+        &[CALL]
+    };
     let mut fixture = Fixture {
         gates: Arc::new(MemoryGates::new()),
         transport: MockTransport::scripted(
             clock,
             vec![ScriptedReply::Sse {
                 status: 200,
-                body: sse_tool_use("msg_cd", MODEL_SONNET, None, CALL, TOOL, &json!({})),
+                body: sse_tool_uses("msg_cd", MODEL_SONNET, None, calls, TOOL, &json!({})),
             }],
         ),
         directory: Arc::new(Atom::new(INITIAL.into())),
@@ -198,15 +204,15 @@ pub(super) fn check(
     };
     let ended = run(false, Stop::EndAfterTools)?;
     let closed = run(true, Stop::EndAfterTools)?;
-    check_prefix(&ended, &closed, "moved")?;
+    check_prefix(&ended, &closed, &[CALL], "moved")?;
     record_wires(digest, &ended);
     record_wires(digest, &closed);
     let live = run(false, Stop::CancelCommitted)?;
     let reopened = run(true, Stop::CancelCommitted)?;
-    check_prefix(&live, &reopened, "moved")?;
+    check_prefix(&live, &reopened, &[CALL], "moved")?;
     let pending = run(false, Stop::CancelPending)?;
     let restored = run(true, Stop::CancelPending)?;
-    check_prefix(&pending, &restored, INTERRUPTED)?;
+    check_prefix(&pending, &restored, &[CALL, SECOND], INTERRUPTED)?;
     let continued = run(false, Stop::Continue)?;
     let [_, sent] = continued.as_slice() else {
         return Err("round notice: expected a second model call after tools".into());
@@ -234,6 +240,7 @@ pub(super) fn check(
 fn check_prefix(
     live: &[CapturedRequest],
     reopened: &[CapturedRequest],
+    calls: &[&str],
     expected: &str,
 ) -> Result<(), String> {
     let ([_, child, parent], [_, restored]) = (live, reopened) else {
@@ -256,16 +263,23 @@ fn check_prefix(
     let (prefix, notices) = history
         .split_once(NEXT)
         .ok_or("round notice: missing next prompt")?;
-    let result = restored["messages"]
+    let mut results = restored["messages"]
         .as_array()
         .into_iter()
         .flatten()
         .filter_map(|message| message["content"].as_array())
         .flatten()
-        .find(|block| block["type"] == "tool_result" && block["tool_use_id"] == CALL)
-        .ok_or("round notice: missing tool result")?;
-    if result["content"] != expected
-        || (expected == INTERRUPTED && result["is_error"] != true)
+        .filter(|block| block["type"] == "tool_result");
+    for &call in calls {
+        let result = results.next().ok_or("round notice: missing tool result")?;
+        if result["tool_use_id"] != call
+            || result["content"] != expected
+            || (expected == INTERRUPTED && result["is_error"] != true)
+        {
+            return Err(format!("round notice: wrong result for {call}: {result}"));
+        }
+    }
+    if results.next().is_some()
         || !prefix.contains("tool_result")
         || prefix.matches("<total_tokens>").count() != 1
         || notices.matches("<total_tokens>").count() != 1
