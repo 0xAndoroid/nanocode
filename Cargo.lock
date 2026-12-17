@@ -672,6 +672,7 @@ dependencies = [
  "nanocode-tempo",
  "nanocode-trace",
  "nanocode-tui",
+ "nanocode-websocket",
  "serde",
  "serde_json",
 ]

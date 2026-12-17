@@ -1,7 +1,7 @@
 use super::{
     AttachmentError, AttachmentTarget, RemoteMode, RemoteRunner, RunnerConnection,
-    catalog_wait_error, dial_upgrade_error, host::DialedSocket, routing::Route,
-    websocket_upgrade_error,
+    catalog_wait_error, dial_upgrade_error, host::DialedSocket, is_absolute_remote_workspace,
+    routing::Route, websocket_upgrade_error,
 };
 use crate::{
     embedded::CodeModeHost,
@@ -574,8 +574,7 @@ impl RunnerPool {
             || config.workspace.is_some()
             || config.naming == Naming::Alias
             || config.token.trim().is_empty()
-            || !cwd.is_absolute()
-            || cwd.to_str().is_none()
+            || !is_absolute_remote_workspace(cwd)
         {
             return Err(AttachmentError::Catalog("replacement binding requires an authenticated unaliased runner and an absolute UTF-8 workspace".into()));
         }
@@ -1935,5 +1934,132 @@ fn revoked_close() -> CloseFrame {
     CloseFrame {
         code: CloseCode::Policy,
         reason: super::driver::ATTACHMENT_REVOKED_REASON.into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{AttachmentError, JoinHandle, Message, Request, Runner, RunnerPool, TcpListener};
+    use nanocode_executor::Builder;
+    use nanocode_sync::{SinkExt, StreamExt};
+    use serde_json::json;
+    use std::{future::Future, path::Path, time::Duration};
+
+    const UNIX: &str = "/remote/work space";
+    const VERBATIM: &str = r"\\?\C:\Users\user\work space";
+    const FOREIGN: &str = if cfg!(windows) { UNIX } else { VERBATIM };
+    const TOKEN: &str = "fixture-only";
+    const NAME: &str = "loopback";
+    const DEADLINE: Duration = Duration::from_secs(30);
+
+    type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
+
+    fn run(future: impl Future<Output = Result<()>>) -> Result<()> {
+        let runtime = Builder::new_current_thread().enable_all().build()?;
+        runtime.block_on(async { nanocode_executor::timeout(DEADLINE, future).await? })
+    }
+
+    async fn advertise(name: &str, workspace: &str) -> Result<(String, JoinHandle<Result<()>>)> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let url = format!("ws://{}", listener.local_addr()?);
+        let catalog =
+            json!({"type": "catalog", "name": name, "workspace": workspace, "definitions": []})
+                .to_string();
+        let served = nanocode_executor::spawn(async move {
+            let (stream, _) = listener.accept().await?;
+            let mut ws =
+                nanocode_websocket::accept_hdr_async(stream, |request: &Request, response| {
+                    assert_eq!(
+                        request
+                            .headers()
+                            .get("authorization")
+                            .and_then(|value| value.to_str().ok()),
+                        Some("Bearer fixture-only")
+                    );
+                    Ok(response)
+                })
+                .await?;
+            ws.send(Message::text(catalog)).await?;
+            while let Some(Ok(message)) = ws.next().await {
+                if matches!(message, Message::Close(_)) {
+                    break;
+                }
+            }
+            Ok(())
+        });
+        Ok((url, served))
+    }
+
+    fn replacement(url: String) -> Runner {
+        Runner::connect(url)
+            .token(TOKEN)
+            .replace()
+            .connect_within(DEADLINE)
+    }
+
+    #[test]
+    fn bind_replacement_keeps_foreign_workspace() -> Result<()> {
+        run(async {
+            let (url, served) = advertise(NAME, FOREIGN).await?;
+            let pool = RunnerPool::new();
+            let description = pool
+                .bind_replacement(replacement(url), NAME, Path::new(FOREIGN))
+                .await?;
+            assert_eq!(description.workspace.as_deref(), Some(FOREIGN));
+            assert_eq!(
+                pool.code_mode_executors().required_executor().as_deref(),
+                Some(NAME)
+            );
+            pool.shutdown().await?;
+            served.await??;
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn bind_replacement_rejects_changed_catalog_before_registration() -> Result<()> {
+        run(async {
+            let alternate = if cfg!(windows) {
+                "/remote//work space"
+            } else {
+                r"\\?\c:\Users\user\work space"
+            };
+            for (name, workspace) in [(NAME, alternate), ("different", FOREIGN)] {
+                let (url, served) = advertise(name, workspace).await?;
+                let pool = RunnerPool::new();
+                let result = pool
+                    .bind_replacement(replacement(url), NAME, Path::new(FOREIGN))
+                    .await;
+                assert!(matches!(result, Err(AttachmentError::Catalog(_))));
+                assert!(pool.list().is_empty());
+                assert!(pool.code_mode_executors().required_executor().is_none());
+                pool.shutdown().await?;
+                served.await??;
+            }
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn bind_replacement_refuses_bad_credentials_mode_alias_override_and_relative_cwd() -> Result<()>
+    {
+        run(async {
+            let pool = RunnerPool::new();
+            let runner = replacement("ws://127.0.0.1:0".into());
+            for (config, cwd) in [
+                (runner.clone().token(""), FOREIGN),
+                (runner.clone().alongside(), FOREIGN),
+                (runner.clone().name(NAME), FOREIGN),
+                (runner.clone().workspace(std::env::temp_dir()), FOREIGN),
+                (runner.clone(), "C:work"),
+                (runner, "../foo"),
+            ] {
+                let result = pool.bind_replacement(config, NAME, Path::new(cwd)).await;
+                assert!(matches!(result, Err(AttachmentError::Catalog(_))));
+            }
+            assert!(pool.list().is_empty());
+            pool.shutdown().await?;
+            Ok(())
+        })
     }
 }
