@@ -1738,7 +1738,7 @@ upload() {
   lines=$(wc -l <"$root/tmp/upload.raw")
   head -n "$lines" "$root/tmp/upload.raw" >"$root/tmp/upload.jsonl"
   consumed=$(wc -c <"$root/tmp/upload.jsonl")
-  if [ "$offset" -gt 0 ] && [ "$(tail -c +"$offset" "$results" | head -c 1)" != $'\n' ]; then
+  if [ "$offset" -gt 0 ] && [ "$(tail -c +"$offset" "$results" | head -c 1 | wc -l)" -eq 0 ]; then
     sed -i 1d "$root/tmp/upload.jsonl"
   fi
   rm -f "$root/tmp/upload.raw"
@@ -1758,7 +1758,7 @@ upload() {
     cat "$db/fuzzing/data.jsonl" "$root/tmp/upload.jsonl" | gawk -v host="$host" -v now="$(now)" \
       -v commits_kept="$commits_kept" -v failures_kept="$failures_kept" -v keep_logs="$root/tmp/keep_logs" \
       "$field_awk$merge_awk" >"$root/tmp/data.jsonl" || return 1
-    mv "$root/tmp/data.jsonl" "$db/fuzzing/data.jsonl"
+    mv "$root/tmp/data.jsonl" "$db/fuzzing/data.jsonl" || return 1
     while read -r name; do
       file=$db/fuzzing/logs/$name
       [ -f "$file" ] || [ ! -f "$logs/$name" ] || tail -c "$log_bytes_max" "$logs/$name" >"$file"
@@ -1769,7 +1769,7 @@ upload() {
     done
     gawk -v now="$(now)" -v failing_shown="$failing_shown" -v message_chars="$message_chars" \
       "$field_awk$readme_awk" "$db/fuzzing/data.jsonl" >"$db/README.md" || return 1
-    git -C "$db" add -A
+    git -C "$db" add -A || return 1
     if git -C "$db" diff --cached --quiet; then
       echo $(( offset + consumed )) >"$root/state/uploaded"
       return 0
@@ -1850,7 +1850,7 @@ summary() {
       if (time < since) next
       kind = field("kind")
       scenario = field("scenario")
-      if (kind == "seed" || scenario == "build") next
+      if (kind == "seed" || kind == "triage" || scenario == "build") next
       runs[scenario]++
       seeds[scenario] += field("count")
       if (field("ok") != "true" && field("known") == "true") known[scenario]++
@@ -1876,7 +1876,9 @@ failures() {
   awk -v since="$since" "$field_awk"'
     {
       if (field("time") + 0 < since || field("ok") == "true" || field("scenario") == "build") next
-      if (field("kind") == "pass" && field("failed") + 0 > 0) next
+      kind = field("kind")
+      if (kind == "triage") next
+      if (kind ~ /^pass(:|$)/ && field("failed") + 0 > 0) next
       group = field("message")
       sub(/ :: replay:.*/, "", group)
       gsub(/[0-9]+/, "N", group)
