@@ -24,7 +24,7 @@ use nanocode_agent_core::{
     SpawnOptions, Thinking, TurnResult,
     backend::{
         BackendFuture, BackendPrompt, BackendPromptRoute, BackendTurn, BackendTurnKey,
-        CompactionResult, LifecycleBackend,
+        CompactionResult, LifecycleBackend, SteerReceiptStatus,
     },
     events::{AgentEventKind, AgentEventPublisher, AgentEvents, OpenToolCalls},
     input::{Prompt, PromptInput, PromptMessage, UserInput},
@@ -556,6 +556,7 @@ struct ActiveTurn {
     steers: Vec<PendingSteer>,
     key: u64,
     cancel: Arc<Signal>,
+    ending: bool,
 }
 
 pub struct Inner {
@@ -568,6 +569,7 @@ pub struct Inner {
     local_completed: Atom<Option<ForkBoundary>>,
     folded: Atom<Option<Folded<PiFold>>>,
     active: Atom<Option<ActiveTurn>>,
+    withdrawn_steers: Atom<std::collections::HashSet<String>>,
     turn_counter: AtomicU64,
     model_calls: AtomicU32,
     last_input_tokens: AtomicU64,
@@ -618,6 +620,7 @@ impl Driver {
                 local_completed: Atom::new(completed),
                 folded: Atom::new(folded),
                 active: Atom::new(None),
+                withdrawn_steers: Atom::new(std::collections::HashSet::new()),
                 turn_counter: AtomicU64::new(0),
                 model_calls: AtomicU32::new(0),
                 last_input_tokens: AtomicU64::new(initial_input_tokens),
@@ -2040,6 +2043,7 @@ impl Inner {
         let mut overflow_recoveries: u32 = 0;
         let mut last_tool_error: Option<String> = None;
         let mut consecutive_tool_errors: usize = 0;
+        let mut batched = false;
 
         let outcome = loop {
             if resuming_turn && let Some(text) = resumed_completed_text {
@@ -2059,6 +2063,15 @@ impl Inner {
             }
             if cancel.is_fired() || self.life() != OPEN {
                 break Err(NanocodeError::TurnCancelled);
+            }
+            if std::mem::take(&mut batched) && self.ending_after_tools() {
+                break Ok(TurnResult {
+                    request_id: prompt.request_id.clone(),
+                    turn_id: Some(turn_id.clone()),
+                    final_message: String::new(),
+                    usage: Some(total_usage.to_turn_usage(None)),
+                    boundary: None,
+                });
             }
             if let Some(reason) = continuation.take() {
                 if output_limits > MAX_OUTPUT_CONTINUATIONS {
@@ -2347,7 +2360,8 @@ impl Inner {
                     continuation = response.stop_reason;
                     continue;
                 }
-                if self.has_pending_steers() {
+                let ending = self.ending_after_tools();
+                if !ending && self.has_pending_steers() {
                     continue;
                 }
                 if response.is_empty_answer()
@@ -2355,8 +2369,9 @@ impl Inner {
                         == Some(false)
                 {
                     text.clear();
-                } else if let Some(recovery_prompt) =
-                    turn_recovery_prompt(&text, &mut empty_recovered, &mut incomplete_nudged)
+                } else if !ending
+                    && let Some(recovery_prompt) =
+                        turn_recovery_prompt(&text, &mut empty_recovered, &mut incomplete_nudged)
                 {
                     let nudge = vec![PiContent::Text {
                         text: recovery_prompt.to_owned(),
@@ -2370,7 +2385,7 @@ impl Inner {
                     )))
                     .await?;
                     continue;
-                } else if text.trim().is_empty() {
+                } else if !ending && text.trim().is_empty() {
                     break Err(NanocodeError::InvalidRequest(EMPTY_RESPONSE.into()));
                 }
                 let turn_usage = total_usage.to_turn_usage(None);
@@ -2384,6 +2399,7 @@ impl Inner {
             }
 
             output_limits = 0;
+            batched = true;
 
             let mut cancelled_at: Option<usize> = None;
             let mut round_all_errors = true;
@@ -2701,11 +2717,32 @@ impl Inner {
         outcome
     }
 
+    fn ending_after_tools(&self) -> bool {
+        if crate::sim::mutated(crate::sim::Mutation::EndAfterToolsIgnored) {
+            return false;
+        }
+        let Some(unread) = self.active.update(|active| {
+            let turn = active.as_mut().filter(|turn| turn.ending)?;
+            if crate::sim::mutated(crate::sim::Mutation::EndAfterToolsKeepsSteers) {
+                return Some(Vec::new());
+            }
+            Some(std::mem::take(&mut turn.steers))
+        }) else {
+            return false;
+        };
+        self.withdrawn_steers.update(|withdrawn| {
+            withdrawn.extend(unread.iter().filter_map(|steer| steer.id.clone()));
+        });
+        true
+    }
+
     fn enqueue(&self, key: Option<u64>, steer: PendingSteer) -> Result<()> {
         self.active.update(|active| {
             let turn = active
                 .as_mut()
-                .filter(|turn| key.is_none_or(|id| turn.key == id) && !turn.cancel.is_fired())
+                .filter(|turn| {
+                    key.is_none_or(|id| turn.key == id) && !turn.cancel.is_fired() && !turn.ending
+                })
                 .ok_or(NanocodeError::TurnNotSteerable)?;
             turn.steers.push(steer.clone());
             Ok(())
@@ -2768,7 +2805,9 @@ impl Inner {
             steers: Vec::new(),
             key: prompt.key.0,
             cancel: Arc::clone(&cancel),
+            ending: false,
         }));
+        self.withdrawn_steers.set(std::collections::HashSet::new());
         let request_id = prompt.request_id.clone();
         let fut = async move {
             let outcome = Arc::clone(&self).run_turn(prompt, cancel).await;
@@ -2879,7 +2918,7 @@ impl LifecycleBackend for Driver {
     fn withdraw_steer(&self, key: BackendTurnKey, id: String) -> BackendFuture<Result<bool>> {
         let inner = Arc::clone(&self.inner);
         Box::pin(async move {
-            Ok(inner.active.update(|active| {
+            let withdrawn = inner.active.update(|active| {
                 let Some(turn) = active.as_mut().filter(|turn| turn.key == key.0) else {
                     return false;
                 };
@@ -2887,7 +2926,39 @@ impl LifecycleBackend for Driver {
                 turn.steers
                     .retain(|entry| entry.id.as_deref() != Some(id.as_str()));
                 turn.steers.len() != before
-            }))
+            });
+            if withdrawn {
+                inner.withdrawn_steers.update(|ids| {
+                    ids.insert(id.clone());
+                });
+            }
+            Ok(withdrawn)
+        })
+    }
+
+    fn steer_receipt(
+        &self,
+        id: String,
+        _prompt: Prompt,
+    ) -> BackendFuture<Result<SteerReceiptStatus>> {
+        let inner = Arc::clone(&self.inner);
+        Box::pin(async move {
+            Ok(match inner.withdrawn_steers.read(|ids| ids.contains(&id)) {
+                true => SteerReceiptStatus::Withdrawn,
+                false => SteerReceiptStatus::Unknown,
+            })
+        })
+    }
+
+    fn end_after_tools(&self, key: BackendTurnKey) -> BackendFuture<Result<()>> {
+        let inner = Arc::clone(&self.inner);
+        Box::pin(async move {
+            inner.active.update(|active| {
+                if let Some(turn) = active.as_mut().filter(|turn| turn.key == key.0) {
+                    turn.ending = true;
+                }
+            });
+            Ok(())
         })
     }
 

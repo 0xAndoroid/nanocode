@@ -305,6 +305,13 @@ default_table='
 1 canary_steer_carry_pass_end_skips_steer_read canary:8 --scenario steer_carry --mutation pass_end_skips_steer_read
 1 canary_codex_sampling_steer_preempts_cell canary:8 --scenario steer_carry --mutation codex_sampling_steer_preempts_cell
 1 canary_codex_tool_steer_waits canary:8 --scenario steer_carry --mutation codex_tool_steer_waits
+1 canary_claude_end_after_tools_ignored canary:8 --scenario steer_carry --mutation claude_end_after_tools_ignored
+1 canary_claude_end_after_tools_keeps_steers canary:8 --scenario steer_carry --mutation claude_end_after_tools_keeps_steers
+1 canary_codex_end_after_tools_keeps_steers canary:8 --scenario steer_carry --mutation codex_end_after_tools_keeps_steers
+1 canary_antigravity_end_after_tools_ignored canary:8 --scenario steer_carry --mutation antigravity_end_after_tools_ignored
+1 canary_antigravity_end_after_tools_keeps_steers canary:8 --scenario steer_carry --mutation antigravity_end_after_tools_keeps_steers
+1 canary_pi_end_after_tools_ignored canary:8 --scenario steer_carry --mutation pi_end_after_tools_ignored
+1 canary_pi_end_after_tools_keeps_steers canary:8 --scenario steer_carry --mutation pi_end_after_tools_keeps_steers
 1 canary_codex_facts_resume_executes canary:16 --scenario steer_carry --mutation codex_facts_resume_executes
 1 canary_codex_facts_turn_unseeded canary:16 --scenario steer_carry --mutation codex_facts_turn_unseeded
 1 canary_codex_compaction_unclassified canary:16 --scenario steer_carry --mutation codex_compaction_unclassified

@@ -1312,10 +1312,16 @@ impl Inner {
             let answered = recovering
                 && matches!(state.phase(), Phase::Answered)
                 && turn.steers.get().is_empty();
-            match state.phase() {
-                Phase::Calls => self.calls(state, turn, recovering).await?,
+            let batched = match state.phase() {
+                Phase::Calls => {
+                    self.calls(state, turn, recovering).await?;
+                    true
+                }
                 Phase::Answered if answered && !holds => return Ok(()),
-                Phase::Answered | Phase::Request => {}
+                Phase::Answered | Phase::Request => false,
+            };
+            if self.ending_after_tools(state, turn, batched).await? {
+                return Ok(());
             }
             recovering = false;
             let advance = !resumed;
@@ -1348,6 +1354,9 @@ impl Inner {
                 {
                     continue;
                 }
+            }
+            if self.ending_after_tools(state, turn, false).await? {
+                return Ok(());
             }
             let waits = |pending: &crate::nanotools::Notices| {
                 !releases && (pending.busy || (holds && pending.unavailable))

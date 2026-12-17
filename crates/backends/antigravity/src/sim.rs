@@ -82,6 +82,8 @@ pub enum Mutation {
     CompactionUsageRaw,
     CompactionCallPublished,
     CompactionUsageUncounted,
+    EndAfterToolsIgnored,
+    EndAfterToolsKeepsSteers,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);

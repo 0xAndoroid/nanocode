@@ -4267,10 +4267,17 @@ struct TurnSteering {
     next_index: u32,
     revision: Option<u64>,
     accepting: bool,
+    ending: bool,
     preempt: watch::Sender<u64>,
 
     images: crate::prompt::ImageResolution,
     events: AgentEventPublisher,
+}
+
+impl TurnSteering {
+    fn ends_after_tools(&self) -> bool {
+        self.ending && !crate::sim::mutated(crate::sim::Mutation::EndAfterToolsIgnored)
+    }
 }
 
 struct AgentLife(AtomicU8);
@@ -4806,6 +4813,7 @@ async fn start_turn(
         next_index: 0,
         revision: request.prompt.instruction_revision(),
         accepting: true,
+        ending: false,
         preempt: watch::Sender::new(0),
         images: resolution,
         events: request.events.clone(),
@@ -8113,7 +8121,7 @@ impl State {
         boundary: u32,
         replaying_boundary: bool,
     ) -> Result<Option<Steered>> {
-        let Some(turn) = turn else {
+        let Some(turn) = turn.filter(|turn| !turn.ends_after_tools()) else {
             return Ok(None);
         };
         let mut steered = Steered {
@@ -8174,6 +8182,42 @@ impl State {
         }
         self.settle_code_preempt().await;
         Ok(Some(steered))
+    }
+
+    async fn ending_after_tools(&self, key: BackendTurnKey) -> Result<bool> {
+        let state = self.shared();
+        self.steering()
+            .run(move |turns| {
+                Box::pin(async move {
+                    let Some(turn) = turns.get_mut(&key).filter(|turn| turn.ends_after_tools())
+                    else {
+                        return Ok(false);
+                    };
+                    turn.accepting = false;
+                    if crate::sim::mutated(crate::sim::Mutation::EndAfterToolsKeepsSteers) {
+                        return Ok(true);
+                    }
+                    while let Some(steer) = turn.pending.pop_front() {
+                        if steer.durable
+                            && let (Some(policy), Some(operation)) =
+                                (&state.policy, &turn.operation)
+                        {
+                            policy
+                                .withdraw_steer(operation.clone(), steer.index)
+                                .await?;
+                        }
+                        if let Some(receipt) = steer
+                            .message_id
+                            .as_ref()
+                            .and_then(|id| turn.receipts.get_mut(id))
+                        {
+                            receipt.1 = true;
+                        }
+                    }
+                    Ok(true)
+                })
+            })
+            .await?
     }
 
     async fn steer_turn(
@@ -8638,6 +8682,20 @@ impl LifecycleBackend for Driver {
     }
     fn cancel(&self, key: BackendTurnKey) -> BackendFuture<Result<()>> {
         driver::cancel(self, key)
+    }
+    fn end_after_tools(&self, key: BackendTurnKey) -> BackendFuture<Result<()>> {
+        let state = self.state.clone();
+        Box::pin(async move {
+            state
+                .steering()
+                .call(move |turns| {
+                    if let Some(turn) = turns.get_mut(&key) {
+                        turn.ending = true;
+                        turn.accepting = false;
+                    }
+                })
+                .await
+        })
     }
     fn cancel_active(&self) -> BackendFuture<Result<()>> {
         let driver = self.clone();
