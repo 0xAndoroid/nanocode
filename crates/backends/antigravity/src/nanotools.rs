@@ -746,6 +746,7 @@ mod python_tool_tests {
             system: "pinned".into(),
             declarations: vec![old.to_string(), other.clone()],
             clearing: None,
+            settings: None,
         };
         let mut fold = AntigravityFold::default();
         let fact = AntigravityDecision::Template(pinned.clone());

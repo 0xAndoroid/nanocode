@@ -95,6 +95,7 @@ pub enum Mutation {
     CompactionKeepsPin,
     TransientForkPersists,
     TransientForkChangesCacheKey,
+    SettingsChangeKeepsPin,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);

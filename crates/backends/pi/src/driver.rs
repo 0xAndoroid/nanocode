@@ -1797,6 +1797,9 @@ impl Inner {
                 provider: Some(self.provider_kind()),
                 prompt_cache_key: Some(self.config.session_id.clone()),
                 date: Some(today.clone()),
+                settings: nanocode_agent_core::pinned_settings(
+                    &nanocode_process_contracts::session_settings(),
+                ),
             })
         };
         if let Some(log) = &self.config.fact_log {
@@ -2163,14 +2166,22 @@ impl Inner {
             let (live_specs, tool_routes) =
                 collect_tool_specs(&self.config.runtime, &self.config.session_id)?;
             let today = utc_date_ymd(nanocode_platform::unix_millis());
+            let settings = nanocode_process_contracts::session_settings();
             let refresh = crate::sim::mutated(crate::sim::Mutation::PinDropsOnSettings)
-                && nanocode_process_contracts::session_settings().overrides_prefix();
+                && settings.overrides_prefix();
+            let live_settings = nanocode_agent_core::pinned_settings(&settings);
             let (mut system_prompt, mut specs, mut pinned_cache_key) = if crate::sim::mutated(
                 crate::sim::Mutation::ResumeRebuildsPrefix,
             ) || refresh
             {
                 (self.system_prompt(&live_specs), live_specs, None)
-            } else if let Some(pinned) = (*self.pinned_template.get()).clone() {
+            } else if let Some(pinned) = (*self.pinned_template.get()).clone()
+                && (crate::sim::mutated(crate::sim::Mutation::SettingsChangeKeepsPin)
+                    || !nanocode_agent_core::settings_repin(
+                        pinned.settings.as_deref(),
+                        live_settings.as_deref(),
+                    ))
+            {
                 if !self.template_drift_checked.swap(true, Ordering::AcqRel)
                     && let Some(changed) = nanocode_agent_core::instructions_changed(
                         &pinned.system_prompt,
@@ -2218,6 +2229,7 @@ impl Inner {
                     provider: Some(provider),
                     prompt_cache_key: Some(self.config.session_id.clone()),
                     date: Some(today.clone()),
+                    settings: live_settings,
                 };
                 self.pinned_template.set(Some(pinned.clone()));
                 self.last_announced_date.set(Some(today));

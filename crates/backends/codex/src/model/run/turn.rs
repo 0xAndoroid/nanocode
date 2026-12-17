@@ -128,7 +128,11 @@ impl ModelRun {
                 return Ok(ModelCompactOutcome::Failed { error, checkpoint });
             }
         };
-        self.repin(&mut session.factory, &session.tools)?;
+        self.repin(
+            &mut session.factory,
+            &session.tools,
+            &mut session.prefix_settings,
+        )?;
         session
             .conversation
             .observe_server_reasoning(server_reasoning_included);
@@ -494,6 +498,7 @@ impl ModelRun {
                     snapshot: session.context.snapshot(),
                     phase: CompactionPhase::PreTurn,
                     tools: &session.tools,
+                    settings: &mut session.prefix_settings,
                 },
             );
             let mut compaction = std::pin::pin!(compaction);
@@ -676,6 +681,7 @@ impl ModelRun {
                 workspace,
                 tools,
                 factory,
+                prefix_settings: super::live_prefix_settings(),
                 conversation,
                 context,
                 preserve_inherited_delta: false,
@@ -927,6 +933,7 @@ impl ModelRun {
             provider_session_id: Arc::from(session.factory.profile().session_id()),
             conversation: session.conversation.clone(),
             request_prefix: session.factory.profile().shared_prefix(),
+            prefix_settings: session.prefix_settings.clone(),
             prompt_cache_key: Arc::from(session.factory.profile().prompt_cache_key()),
             preserve_inherited_delta,
             global_instructions,
@@ -952,6 +959,7 @@ impl ModelRun {
             provider_session_id: Arc::from(session.factory.profile().session_id()),
             conversation: session.conversation.clone(),
             request_prefix: session.factory.profile().shared_prefix(),
+            prefix_settings: session.prefix_settings.clone(),
             prompt_cache_key: Arc::from(session.factory.profile().prompt_cache_key()),
             preserve_inherited_delta: true,
             global_instructions: global_instructions.cloned(),
@@ -1081,7 +1089,12 @@ impl ModelRun {
                 let steered = std::pin::pin!(steered(&pending_steers, &steers, &mut preempt));
                 self.perform_model_call(
                     call_index,
-                    (&session.workspace, &session.conversation, &session.factory),
+                    (
+                        &session.workspace,
+                        &session.conversation,
+                        &session.factory,
+                        session.prefix_settings.as_deref(),
+                    ),
                     admitted,
                     &mut refusal_nudged,
                     steered,
@@ -1123,6 +1136,7 @@ impl ModelRun {
                             snapshot: session.context.snapshot(),
                             phase: CompactionPhase::MidTurn,
                             tools: &session.tools,
+                            settings: &mut session.prefix_settings,
                         },
                     )
                     .await?;
@@ -1225,6 +1239,7 @@ impl ModelRun {
                             snapshot: session.context.snapshot(),
                             phase: CompactionPhase::MidTurn,
                             tools: &session.tools,
+                            settings: &mut session.prefix_settings,
                         },
                     )
                     .await?;
@@ -1256,6 +1271,7 @@ impl ModelRun {
                             snapshot: session.context.snapshot(),
                             phase: CompactionPhase::MidTurn,
                             tools: &session.tools,
+                            settings: &mut session.prefix_settings,
                         },
                     )
                     .await?;
@@ -1479,6 +1495,7 @@ impl ModelRun {
                     snapshot: session.context.snapshot(),
                     phase: CompactionPhase::MidTurn,
                     tools: &session.tools,
+                    settings: &mut session.prefix_settings,
                 },
             )
             .await?;

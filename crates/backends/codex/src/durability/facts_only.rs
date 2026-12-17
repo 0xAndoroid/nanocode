@@ -190,6 +190,7 @@ fn resumed(fold: &CodexFold, state_id: &str) -> AgentResult<Option<Resumed>> {
             prompt_cache_key.to_owned(),
             workspace.to_owned(),
             prefix,
+            fold.prefix_settings().map(str::to_owned),
             context.clone(),
             ResponseHistory::new(history),
             fold.client_authored().clone(),
@@ -530,6 +531,7 @@ impl ExecutionPolicy for FactsExecution {
                     ))
                 })?,
                 tool_output_tokens: crate::model::run::spawned_tool_output_tokens(settings.model),
+                settings: None,
             };
             let fact = crate::model::run::facts::decided_by(true, &self.state_id, decision)?;
             self.facts.commit(fact).await.map(drop)

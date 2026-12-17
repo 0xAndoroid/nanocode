@@ -109,6 +109,7 @@ pub(super) struct CompactionContext<'a> {
     pub(super) snapshot: Option<&'a ContextSnapshot>,
     pub(super) phase: CompactionPhase,
     pub(super) tools: &'a ToolRuntime,
+    pub(super) settings: &'a mut Option<Arc<str>>,
 }
 
 pub(crate) fn compaction_trigger(config: &ModelConfig, model: Model) -> Option<u64> {
@@ -183,6 +184,7 @@ impl ModelRun {
             snapshot,
             phase,
             tools,
+            settings,
         } = context;
         if let Some(policy) = self.config.working_state {
             conversation.managed.apply_working_state(policy);
@@ -204,7 +206,7 @@ impl ModelRun {
                 self.compaction_effort(&conversation.reasoning),
             )
             .await?;
-        self.repin(factory, tools)?;
+        self.repin(factory, tools, settings)?;
         conversation.observe_server_reasoning(server_reasoning_included);
         match phase {
             CompactionPhase::MidTurn if !nanocode_home::session_settings().exact_instructions => {
@@ -247,6 +249,7 @@ impl ModelRun {
         &self,
         factory: &mut ResponsesAttemptFactory,
         tools: &ToolRuntime,
+        settings: &mut Option<Arc<str>>,
     ) -> Result<()> {
         if crate::sim::mutated(crate::sim::Mutation::CompactionKeepsPin) {
             return Ok(());
@@ -262,6 +265,7 @@ impl ModelRun {
         )?
         .shared_prefix();
         *factory = factory.with_prefix(live);
+        *settings = super::live_prefix_settings();
         Ok(())
     }
 
