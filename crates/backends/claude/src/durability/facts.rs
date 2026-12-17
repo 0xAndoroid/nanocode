@@ -613,7 +613,13 @@ impl ClaudeFacts {
                 let boundary = Folded::<ClaudeFold>::before_incomplete_turn_by(&*owner.log, policy)
                     .await
                     .map_err(store_error)?;
-                Ok(boundary.map(|fold| fold.state().restored()))
+                match (boundary, policy) {
+                    (Some(fold), _) => Ok(Some(fold.state().restored())),
+                    (None, ForkPolicy::Compactable) => {
+                        owner.read(ClaudeFold::restored).await.map(Some)
+                    }
+                    (None, ForkPolicy::Ordinary) => Ok(None),
+                }
             })
         })
         .await?

@@ -1,8 +1,9 @@
 use crate::anthropic::{self, AnthropicEndpoint};
 use crate::durability::{FAMILY, PiCheckpointPayload, decode_messages, prompt_messages};
 use crate::fold::{
-    ForkBoundary, MAX_OUTPUT_CONTINUATIONS, OUTPUT_CONTINUATION_PROMPT, PiCompacted, PiDecision,
-    PiFold, PiPinnedTemplate, TurnEnd, before_trailing_users, output_limit, successful_stop,
+    ENDED_AFTER_TOOLS, ForkBoundary, MAX_OUTPUT_CONTINUATIONS, OUTPUT_CONTINUATION_PROMPT,
+    PiCompacted, PiDecision, PiFold, PiPinnedTemplate, TurnEnd, before_trailing_users,
+    output_limit, successful_stop,
 };
 use crate::google::{self, GoogleEndpoint};
 use crate::openai::{self, OpenAiEndpoint};
@@ -2116,6 +2117,12 @@ impl Inner {
                 break Err(NanocodeError::TurnCancelled);
             }
             if std::mem::take(&mut batched) && self.ending_after_tools() {
+                if !crate::sim::mutated(crate::sim::Mutation::ToolOnlyEndUnrecorded) {
+                    self.commit_pi_fact(Fact::Decision(Decision::Id {
+                        id: ENDED_AFTER_TOOLS.to_owned(),
+                    }))
+                    .await?;
+                }
                 break Ok(TurnResult {
                     request_id: prompt.request_id.clone(),
                     turn_id: Some(turn_id.clone()),

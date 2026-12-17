@@ -127,8 +127,6 @@ pub(super) fn fork(
             *committed
                 .restored
                 .ok_or(NanocodeError::ForkBeforeCompletedTurn)?
-        } else if matches!(point, ForkPoint::Compactable) && facts.is_some() {
-            state.fork_point(ForkPoint::Latest).await?
         } else {
             state.fork_point(point).await?
         };
