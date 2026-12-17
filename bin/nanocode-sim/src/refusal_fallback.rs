@@ -17,6 +17,7 @@ use nanocode::{
     },
     tools::{ToolContext, ToolOutput},
 };
+use nanocode_agent_core::events::{AgentEventData, AgentEventKind, ModelEvent, RefusalFallback};
 use nanocode_durability_core::{StoreError, StoreFuture};
 use nanocode_gatelog::{
     ChunkKey, ChunkSink, Codec, Encoded, GateError, GateStore, Hash, Head, LiveSink, MemoryGates,
@@ -47,12 +48,14 @@ pub enum RefusalFallbackMutation {
     None,
     ServedFallbackCourseUnsynced,
     ServedFallbackCourseMarksAnswered,
+    StickyFallbackEvent,
 }
 
 impl RefusalFallbackMutation {
     pub fn parse(name: &str) -> Option<Self> {
         match name {
             "none" => Some(Self::None),
+            "sticky_fallback_event" => Some(Self::StickyFallbackEvent),
             "served_fallback_course_unsynced" => Some(Self::ServedFallbackCourseUnsynced),
             "served_fallback_course_marks_answered" => {
                 Some(Self::ServedFallbackCourseMarksAnswered)
@@ -64,6 +67,7 @@ impl RefusalFallbackMutation {
     pub const fn name(self) -> &'static str {
         match self {
             Self::None => "none",
+            Self::StickyFallbackEvent => "sticky_fallback_event",
             Self::ServedFallbackCourseUnsynced => "served_fallback_course_unsynced",
             Self::ServedFallbackCourseMarksAnswered => "served_fallback_course_marks_answered",
         }
@@ -90,6 +94,9 @@ fn apply_mutation(mutation: RefusalFallbackMutation) {
         }
         RefusalFallbackMutation::ServedFallbackCourseMarksAnswered => {
             nanocode::claude::sim::Mutation::ServedFallbackCourseMarksAnswered
+        }
+        RefusalFallbackMutation::StickyFallbackEvent => {
+            nanocode::claude::sim::Mutation::StickyFallbackEvent
         }
         RefusalFallbackMutation::None => nanocode::claude::sim::Mutation::None,
     });
@@ -458,8 +465,13 @@ impl Opened {
         })
     }
 
-    async fn turn(&self, id: &str, prompt: &str) -> Result<String, String> {
-        let turn = self
+    async fn turn(
+        &self,
+        id: &str,
+        prompt: &str,
+        expected: Option<&[RefusalFallback]>,
+    ) -> Result<String, String> {
+        let mut turn = self
             .agent
             .prompt(PromptRequest::new(prompt).request_id(id))
             .await
@@ -468,10 +480,26 @@ impl Opened {
             .acknowledge()
             .await
             .map_err(|e| format!("acknowledge {id}: {e}"))?;
-        turn.result()
-            .await
-            .map(|result| result.final_message().to_owned())
-            .map_err(|e| format!("result {id}: {e}"))
+        let result = (&mut turn).await.map_err(|e| format!("result {id}: {e}"))?;
+        if let Some(expected) = expected {
+            let mut courses = Vec::new();
+            while let Some(event) = turn.try_next() {
+                if event.kind == AgentEventKind::ModelRefusalFallback {
+                    let AgentEventData::Model(ModelEvent::RefusalFallback(course)) =
+                        event.data().map_err(|error| error.to_string())?
+                    else {
+                        return Err(format!("{id}: fallback event lost its typed payload"));
+                    };
+                    courses.push(course);
+                }
+            }
+            if courses != expected {
+                return Err(format!(
+                    "{id}: fallback events {courses:?}, expected {expected:?}"
+                ));
+            }
+        }
+        Ok(result.final_message().to_owned())
     }
 
     async fn close(self) -> Result<(), String> {
@@ -525,6 +553,8 @@ async fn check_single_refusal_reopen_returns_to_main(
     seed: u64,
     stats: &mut RefusalFallbackStats,
 ) -> Result<u64, String> {
+    use RefusalFallback::{Latched, Main, Returned, Serving};
+
     let session = format!("0190f5a2-7c1e-7000-8600-{seed:012x}");
     let gates = Arc::new(MemoryGates::new());
     let mock = MockClaude::new(MockMode::TextOnly, seed);
@@ -534,23 +564,32 @@ async fn check_single_refusal_reopen_returns_to_main(
     let f3 = format!("charlie-benign-{seed}");
     let f4 = format!("delta REFUSE-{seed}");
     let f5 = format!("echo-latched-{seed}");
+    let f6 = format!("foxtrot-reopened-latched-{seed}");
 
-    let first = Opened::open(
-        &session,
-        true,
-        nanocode::ClaudeModel::Sonnet46,
-        false,
-        open_facts(
-            Arc::clone(&gates) as SharedGates,
+    let open = |fresh| {
+        Opened::open(
+            &session,
+            fresh,
+            nanocode::ClaudeModel::Sonnet46,
+            false,
+            open_facts(
+                Arc::clone(&gates) as SharedGates,
+                None,
+                Arc::clone(&recovered),
+            ),
+            &mock,
             None,
-            Arc::clone(&recovered),
-        ),
-        &mock,
-        None,
-    )
-    .await?;
-    first.turn("f1", &f1).await?;
-    first.turn("f2", &f2).await?;
+        )
+    };
+    let first = open(true).await?;
+    let serving = Serving {
+        model: FALLBACK_MODEL.into(),
+        category: Some("cyber".into()),
+    };
+    first.turn("f1", &f1, Some(&[Main])).await?;
+    first
+        .turn("f2", &f2, Some(&[Main, serving, Returned]))
+        .await?;
     first.close().await?;
 
     let f1_models = models(&mock.asking(&f1));
@@ -566,23 +605,16 @@ async fn check_single_refusal_reopen_returns_to_main(
         ));
     }
 
-    let second = Opened::open(
-        &session,
-        false,
-        nanocode::ClaudeModel::Sonnet46,
-        false,
-        open_facts(
-            Arc::clone(&gates) as SharedGates,
-            None,
-            Arc::clone(&recovered),
-        ),
-        &mock,
-        None,
-    )
-    .await?;
-    second.turn("f3", &f3).await?;
-    second.turn("f4", &f4).await?;
-    second.turn("f5", &f5).await?;
+    let second = open(false).await?;
+    let latched = |category| Latched {
+        model: FALLBACK_MODEL.into(),
+        category,
+    };
+    second.turn("f3", &f3, Some(&[Returned])).await?;
+    second
+        .turn("f4", &f4, Some(&[Returned, latched(Some("cyber".into()))]))
+        .await?;
+    second.turn("f5", &f5, Some(&[latched(None)])).await?;
     second.close().await?;
 
     let f3_models = models(&mock.asking(&f3));
@@ -605,9 +637,23 @@ async fn check_single_refusal_reopen_returns_to_main(
         ));
     }
 
+    let third = open(false).await?;
+    third.turn("f6", &f6, Some(&[latched(None)])).await?;
+    third.close().await?;
+    let f6_bodies = mock.asking(&f6);
+    let f6_models = models(&f6_bodies);
+    if f6_models != [FALLBACK_MODEL] {
+        return Err(format!(
+            "turn f6 after latch + reopen ran on {f6_models:?}, expected [{FALLBACK_MODEL}]"
+        ));
+    }
+
     stats.single_refusal_reopens += 1;
-    let wire = f5_bodies.last().map(Value::to_string).unwrap_or_default();
-    Ok(fnv(FNV_OFFSET, wire.as_bytes()))
+    let wire = [f5_bodies, f6_bodies];
+    Ok(fnv(
+        FNV_OFFSET,
+        &serde_json::to_vec(&wire).map_err(|e| e.to_string())?,
+    ))
 }
 
 fn check_crash_after_served_tool_intent_replays_settled(
@@ -639,7 +685,7 @@ fn check_crash_after_served_tool_intent_replays_settled(
             Some(Arc::clone(&tool_runs)),
         )
         .await?;
-        opened.turn("t1", &prompt).await?;
+        opened.turn("t1", &prompt, None).await?;
         opened.close().await?;
         Ok(())
     });
@@ -675,7 +721,7 @@ fn check_crash_after_served_tool_intent_replays_settled(
             Some(Arc::clone(&tool_runs)),
         )
         .await?;
-        let answer = opened.turn("t1", &prompt).await?;
+        let answer = opened.turn("t1", &prompt, None).await?;
         opened.close().await?;
         Ok(answer)
     });

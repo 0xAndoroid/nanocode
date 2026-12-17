@@ -117,6 +117,7 @@ pub enum Mutation {
     ContinuationRenderUnchecked,
     ServedFallbackCourseUnsynced,
     ServedFallbackCourseMarksAnswered,
+    StickyFallbackEvent,
     RewindSkipsSplice,
     RewindKeepsFallbackCourse,
     RewindAllowsCompaction,

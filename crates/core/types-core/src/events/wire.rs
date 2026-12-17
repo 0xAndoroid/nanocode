@@ -83,6 +83,9 @@ pub enum AgentEventKind {
     #[serde(rename = "model.response.started")]
     ModelResponseStarted,
 
+    #[serde(rename = "model.refusal_fallback")]
+    ModelRefusalFallback,
+
     #[serde(rename = "model.call.completed")]
     ModelCallCompleted,
 
@@ -225,6 +228,9 @@ impl AgentEvent {
             }
             AgentEventKind::ModelResponseStarted => {
                 AgentEventData::Model(ModelEvent::ResponseStarted(self.decode_payload()?))
+            }
+            AgentEventKind::ModelRefusalFallback => {
+                AgentEventData::Model(ModelEvent::RefusalFallback(self.decode_payload()?))
             }
             AgentEventKind::ModelCallCompleted => {
                 AgentEventData::Model(ModelEvent::CallCompleted(self.decode_payload()?))

@@ -1168,6 +1168,7 @@ default_table='
 1 canary_cold_resume_wire_codex_checkpoint_missing_no_fallback canary:4 --scenario cold_resume_wire --mutation codex_checkpoint_missing_no_fallback
 1 canary_cold_resume_wire_pi_cache_state_unrestored canary:4 --scenario cold_resume_wire --mutation pi_cache_state_unrestored
 2 refusal_fallback pass --scenario refusal_fallback
+1 canary_refusal_fallback_sticky_event canary:4 --scenario refusal_fallback --mutation sticky_fallback_event
 1 refusal_fallback_twice pass --scenario refusal_fallback --twice
 1 canary_refusal_fallback_course_unsynced canary:4 --scenario refusal_fallback --mutation served_fallback_course_unsynced
 1 canary_refusal_fallback_course_marks_answered canary:4 --scenario refusal_fallback --mutation served_fallback_course_marks_answered
