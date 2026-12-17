@@ -592,6 +592,8 @@ impl AntigravityHarness {
                     .as_ref()
                     .map_or(workspace.as_ref(), |(path, _)| Path::new(path)),
                 skills: &skills,
+                messaging: nanocode_home::session_settings().shell_commands
+                    == nanocode_home::ShellCommands::Background,
             });
             #[cfg(not(target_family = "wasm"))]
             if hand.is_none()

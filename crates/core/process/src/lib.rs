@@ -1,4 +1,4 @@
-pub use nanocode_home::{SessionEnvironment, session_settings};
+pub use nanocode_home::{SessionEnvironment, ShellCommands, session_settings};
 use serde::Serialize;
 use std::{
     ffi::OsString,
