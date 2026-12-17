@@ -672,12 +672,17 @@ impl AntigravityHarness {
             system,
             declarations: nano.declarations.clone(),
             clearing: self.tool_result_clearing,
+            settings: nanocode_agent_core::pinned_settings(&nanocode_home::session_settings()),
         };
         let (pinned_template, pending_system_notice) = if let Some(pinned) =
             resumed_pinned.or(fork_pinned)
             && !(crate::sim::mutated(crate::sim::Mutation::PinDropsOnSettings)
                 && nanocode_home::session_settings().overrides_prefix())
-        {
+            && (crate::sim::mutated(crate::sim::Mutation::SettingsChangeKeepsPin)
+                || !nanocode_agent_core::settings_repin(
+                    pinned.settings.as_deref(),
+                    live.settings.as_deref(),
+                )) {
             let notice = nanocode_agent_core::instructions_changed(&pinned.system, &live.system);
             (pinned, notice)
         } else {

@@ -22,7 +22,7 @@ pub use harness::{
 pub use nanocode_agent_types::{ClaudeTokens, GeminiTokens, estimate_gemini_cost};
 pub use nanocode_types::pricing::estimate_tokens;
 pub use nanocode_types::{CustomModel, Model, ReasoningMode, Thinking, events::AgentEvents};
-pub use prompt::{INSTRUCTIONS_CHANGED, instructions_changed};
+pub use prompt::{INSTRUCTIONS_CHANGED, instructions_changed, pinned_settings, settings_repin};
 pub use session::{
     Capabilities, ForkPoint, ForkRequest, Lineage, Mutability, Origin, Persistence,
     SessionCheckpoint, SessionInfo,

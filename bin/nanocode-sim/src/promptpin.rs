@@ -25,10 +25,12 @@ const FIRST: &str = "You keep the ledger.\nPINLINE_A keep entries short.\nAnswer
 const SECOND: &str = "You keep the ledger.\nPINLINE_B keep entries terse.\nAnswer in one word.";
 const THIRD: &str = "You keep the ledger.\nPINLINE_C keep entries dated.\nAnswer in one word.";
 const FOURTH: &str = "You keep the ledger.\nPINLINE_D keep entries signed.\nAnswer in one word.";
+const FIFTH: &str = "You keep the ledger.\nPINLINE_E keep entries audited.\nAnswer in one word.";
 const FIRST_MARK: &str = "PINLINE_A";
 const SECOND_MARK: &str = "PINLINE_B";
 const THIRD_MARK: &str = "PINLINE_C";
 const FOURTH_MARK: &str = "PINLINE_D";
+const FIFTH_MARK: &str = "PINLINE_E";
 const REPLY: &str = "<summary>done</summary>";
 const CODEX_COMPACTION: &str = "\"type\":\"compaction_trigger\"";
 const FILLER: &str = "The ledger lists every entry in order. ";
@@ -52,6 +54,10 @@ pub enum PromptPinMutation {
     CodexCompactionKeepsPin,
     GeminiCompactionKeepsPin,
     PiCompactionKeepsPin,
+    ClaudeSettingsChangeKeepsPin,
+    CodexSettingsChangeKeepsPin,
+    GeminiSettingsChangeKeepsPin,
+    PiSettingsChangeKeepsPin,
 }
 
 impl PromptPinMutation {
@@ -69,6 +75,10 @@ impl PromptPinMutation {
         Self::CodexCompactionKeepsPin,
         Self::GeminiCompactionKeepsPin,
         Self::PiCompactionKeepsPin,
+        Self::ClaudeSettingsChangeKeepsPin,
+        Self::CodexSettingsChangeKeepsPin,
+        Self::GeminiSettingsChangeKeepsPin,
+        Self::PiSettingsChangeKeepsPin,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -87,6 +97,10 @@ impl PromptPinMutation {
             Self::CodexCompactionKeepsPin => "codex_compaction_keeps_pin",
             Self::GeminiCompactionKeepsPin => "gemini_compaction_keeps_pin",
             Self::PiCompactionKeepsPin => "pi_compaction_keeps_pin",
+            Self::ClaudeSettingsChangeKeepsPin => "claude_settings_change_keeps_pin",
+            Self::CodexSettingsChangeKeepsPin => "codex_settings_change_keeps_pin",
+            Self::GeminiSettingsChangeKeepsPin => "gemini_settings_change_keeps_pin",
+            Self::PiSettingsChangeKeepsPin => "pi_settings_change_keeps_pin",
         }
     }
 
@@ -108,6 +122,9 @@ impl PromptPinMutation {
             Self::ClaudeSystemDriftSilent => nanocode::claude::sim::Mutation::SystemDriftSilent,
             Self::ClaudeDriftNoticeRepeats => nanocode::claude::sim::Mutation::DriftNoticeRepeats,
             Self::ClaudeCompactionKeepsPin => nanocode::claude::sim::Mutation::CompactionKeepsPin,
+            Self::ClaudeSettingsChangeKeepsPin => {
+                nanocode::claude::sim::Mutation::SettingsChangeKeepsPin
+            }
             _ => nanocode::claude::sim::Mutation::None,
         });
         nanocode_backend_codex::sim::mutate(match self {
@@ -119,6 +136,9 @@ impl PromptPinMutation {
             }
             Self::CodexCompactionKeepsPin => {
                 nanocode_backend_codex::sim::Mutation::CompactionKeepsPin
+            }
+            Self::CodexSettingsChangeKeepsPin => {
+                nanocode_backend_codex::sim::Mutation::SettingsChangeKeepsPin
             }
             _ => nanocode_backend_codex::sim::Mutation::None,
         });
@@ -132,12 +152,18 @@ impl PromptPinMutation {
             Self::GeminiCompactionKeepsPin => {
                 nanocode_backend_antigravity::sim::Mutation::CompactionKeepsPin
             }
+            Self::GeminiSettingsChangeKeepsPin => {
+                nanocode_backend_antigravity::sim::Mutation::SettingsChangeKeepsPin
+            }
             _ => nanocode_backend_antigravity::sim::Mutation::None,
         });
         nanocode_backend_pi::sim::mutate(match self {
             Self::PiPinDropsOnSettings => nanocode_backend_pi::sim::Mutation::PinDropsOnSettings,
             Self::PiDriftNoticeRepeats => nanocode_backend_pi::sim::Mutation::DriftNoticeRepeats,
             Self::PiCompactionKeepsPin => nanocode_backend_pi::sim::Mutation::CompactionKeepsPin,
+            Self::PiSettingsChangeKeepsPin => {
+                nanocode_backend_pi::sim::Mutation::SettingsChangeKeepsPin
+            }
             _ => nanocode_backend_pi::sim::Mutation::None,
         });
     }
@@ -149,6 +175,7 @@ pub struct PromptPinStats {
     pub opens: u64,
     pub notices: u64,
     pub compactions: u64,
+    pub repins: u64,
 }
 
 impl PromptPinStats {
@@ -157,6 +184,7 @@ impl PromptPinStats {
         self.opens += other.opens;
         self.notices += other.notices;
         self.compactions += other.compactions;
+        self.repins += other.repins;
     }
 }
 
@@ -519,6 +547,7 @@ async fn spawn(
 struct Sent {
     prefix: String,
     conversation: String,
+    key: Value,
 }
 
 fn split(backend: Backend, body: &Value) -> Sent {
@@ -553,6 +582,7 @@ fn split(backend: Backend, body: &Value) -> Sent {
     Sent {
         prefix: prefix.to_string(),
         conversation: conversation.to_string(),
+        key: body["prompt_cache_key"].clone(),
     }
 }
 
@@ -581,6 +611,7 @@ struct Ran {
     opens: u64,
     notices: u64,
     compactions: u64,
+    repins: u64,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -673,13 +704,23 @@ async fn turn(
     Ok(split(backend, &body))
 }
 
+fn settings(user: bool) -> nanocode_home::SessionSettings {
+    nanocode_home::SessionSettings {
+        load_project_instructions: Some(false),
+        load_user_settings: user.then_some(false),
+        ..nanocode_home::SessionSettings::default()
+    }
+}
+
 async fn run(backend: Backend, wire: &Arc<Wire>) -> Result<Ran, String> {
+    nanocode_home::set_session_settings(settings(false));
     let gates = Arc::new(MemoryGates::new());
     let mut ran = Ran {
         wrong: Vec::new(),
         opens: 0,
         notices: 0,
         compactions: 0,
+        repins: 0,
     };
     let first = turn(backend, wire, &gates, FIRST, false, 0, Compaction::No).await?;
     ran.opens += 1;
@@ -742,6 +783,7 @@ async fn run(backend: Backend, wire: &Arc<Wire>) -> Result<Ran, String> {
             }
         }
     }
+    let mut last = None;
     for (index, instructions, mark, old, compaction) in [
         (4, THIRD, THIRD_MARK, SECOND_MARK, Compaction::Manual),
         (6, FOURTH, FOURTH_MARK, THIRD_MARK, Compaction::InTurn),
@@ -791,7 +833,42 @@ async fn run(backend: Backend, wire: &Arc<Wire>) -> Result<Ran, String> {
         if ran.wrong.len() == wrong {
             ran.compactions += 1;
         }
+        last = Some(sent);
     }
+    let last = last.ok_or("turn 7 sent nothing")?;
+    nanocode_home::set_session_settings(settings(true));
+    let repinned = turn(backend, wire, &gates, FIFTH, true, 8, Compaction::No).await?;
+    ran.opens += 1;
+    let wrong = ran.wrong.len();
+    if !repinned.prefix.contains(FIFTH_MARK) || repinned.prefix.contains(FOURTH_MARK) {
+        ran.wrong.push(
+            "turn 8 reopened with changed explicit settings and kept the pinned prefix".to_owned(),
+        );
+    }
+    if repinned.conversation.contains(FIFTH_MARK) {
+        ran.wrong.push(
+            "turn 8 re-pinned under changed settings and announced the instructions its prefix carries"
+                .to_owned(),
+        );
+    }
+    if repinned.key != last.key {
+        ran.wrong.push(format!(
+            "turn 8 re-pinned under changed settings and changed the cache key: {} vs {}",
+            last.key, repinned.key
+        ));
+    }
+    let sent = turn(backend, wire, &gates, FIFTH, true, 9, Compaction::No).await?;
+    ran.opens += 1;
+    if sent.prefix != repinned.prefix || sent.key != repinned.key {
+        ran.wrong.push(format!(
+            "turn 9 reopened with unchanged settings and rebuilt the re-pinned prefix: {}",
+            differ(&repinned.prefix, &sent.prefix)
+        ));
+    }
+    if ran.wrong.len() == wrong {
+        ran.repins += 1;
+    }
+    nanocode_home::set_session_settings(settings(false));
     Ok(ran)
 }
 
@@ -808,10 +885,7 @@ fn case(seed: u64, clock: &Arc<Clock>, backend: Backend) -> Result<(Ran, usize),
 
 fn run_checks(seed: u64, mutation: PromptPinMutation) -> Result<(u64, PromptPinStats), String> {
     mutation.apply();
-    nanocode_home::set_session_settings(nanocode_home::SessionSettings {
-        load_project_instructions: Some(false),
-        ..nanocode_home::SessionSettings::default()
-    });
+    nanocode_home::set_session_settings(settings(false));
     let clock = Clock::new();
     crate::host::enter(seed, &clock);
     let mut stats = PromptPinStats::default();
@@ -829,11 +903,12 @@ fn run_checks(seed: u64, mutation: PromptPinMutation) -> Result<(u64, PromptPinS
                 stats.opens += ran.opens;
                 stats.notices += ran.notices;
                 stats.compactions += ran.compactions;
+                stats.repins += ran.repins;
                 digest = fnv(
                     digest,
                     format!(
-                        "{backend:?} {calls} {} {} {}",
-                        ran.opens, ran.notices, ran.compactions
+                        "{backend:?} {calls} {} {} {} {}",
+                        ran.opens, ran.notices, ran.compactions, ran.repins
                     )
                     .as_bytes(),
                 );

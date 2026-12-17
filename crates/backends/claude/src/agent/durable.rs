@@ -50,6 +50,7 @@ impl ClaudeBuilder {
             automatic_cache,
             requested_at,
             prefix,
+            settings,
             ..
         } = restored;
         let mut this = self;
@@ -210,6 +211,7 @@ impl ClaudeBuilder {
                     build: crate::environment::build(),
                     prefix,
                     template: None,
+                    settings,
                 }
             });
         let snapshot = Snapshot {
@@ -400,6 +402,8 @@ pub(super) struct SystemContext {
     pub(super) template: Option<String>,
     #[serde(skip)]
     pub(super) prefix: Option<Arc<crate::durability::Prefix>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) settings: Option<String>,
 }
 
 pub(super) fn instructions_key(instructions: Option<&str>) -> Option<String> {
