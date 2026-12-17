@@ -1,8 +1,22 @@
 use crate::stream::sim;
 use nanocode_sync::Atom;
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
+
+mod decoder;
+mod driver;
+mod geometry;
+mod offer;
+mod schema;
+mod stime;
+
+pub use decoder::StreamingCommandDecoder;
+pub use driver::{DesktopAction, DesktopActuator, SkydiveDriver};
+pub use geometry::{ScreenGeometry, capture_size};
+pub use offer::{Offer, OfferBuilder, validate_h264_only_sdp};
+pub use schema::skydive_command_batch_json_schema;
+pub use stime::{extract_stime_sei, inject_stime_sei};
 
 pub const DEFAULT_SIGNALING_URL: &str = "https://chatgpt.com/realtime/sd";
 pub const USER_AGENT: &str = "Skydive/1.0 (macOS)";
@@ -209,7 +223,7 @@ pub fn resolve_signaling_url(raw: &str) -> Result<String, TransceiverError> {
 
 pub fn validate_bearer_token(token: &str) -> Result<&str, TransceiverError> {
     if token.is_empty()
-        || token.chars().any(char::is_whitespace)
+        || !token.bytes().all(|b| b.is_ascii_graphic())
         || token.to_ascii_lowercase().starts_with("bearer")
     {
         return Err(TransceiverError::InvalidCredential(
@@ -346,44 +360,6 @@ pub fn decode_answer_payload(raw: &str) -> Result<AnswerPayload, TransceiverErro
         transport_type: transport_type.to_owned(),
         sdp: sdp.to_owned(),
     })
-}
-
-pub fn validate_h264_only_sdp(sdp: &str) -> Result<(), TransceiverError> {
-    let mut in_video = false;
-    let mut has_h264 = false;
-    for raw_line in sdp.lines() {
-        let line = raw_line.trim_end_matches('\r');
-        if let Some(media) = line.strip_prefix("m=") {
-            in_video = media.starts_with("video ");
-            continue;
-        }
-        if !in_video {
-            continue;
-        }
-        if let Some(rtpmap) = line.strip_prefix("a=rtpmap:") {
-            let codec = rtpmap
-                .split_once(' ')
-                .map(|(_, rhs)| rhs)
-                .unwrap_or_default()
-                .split('/')
-                .next()
-                .unwrap_or_default()
-                .to_ascii_uppercase();
-            if codec == "H264" {
-                has_h264 = true;
-            } else if matches!(codec.as_str(), "VP8" | "VP9" | "AV1" | "H265") {
-                return Err(TransceiverError::InvalidBootstrap(format!(
-                    "Non-H264 video codec present in offer SDP: {codec}"
-                )));
-            }
-        }
-    }
-    if !has_h264 {
-        return Err(TransceiverError::InvalidBootstrap(
-            "Offer SDP video m-line missing H264 codec".into(),
-        ));
-    }
-    Ok(())
 }
 
 #[must_use]
@@ -621,165 +597,6 @@ fn is_known_error_term(term: &str) -> bool {
     )
 }
 
-pub fn inject_stime_sei(
-    input: &[u8],
-    ntp_ms: u64,
-    elapsed_us: i64,
-) -> Result<Vec<u8>, TransceiverError> {
-    let mut cut = None;
-    if input.len() >= 4 {
-        let limit = input.len() - 3;
-        for i in 0..limit {
-            let b0 = input.get(i).copied().unwrap_or(1);
-            let b1 = input.get(i + 1).copied().unwrap_or(1);
-            let b2 = input.get(i + 2).copied().unwrap_or(0);
-            let b3 = input.get(i + 3).copied().unwrap_or(0);
-            if b0 == 0 && b1 == 0 && b2 == 1 {
-                let nal_type = b3 & 0x1F;
-                if (1..=5).contains(&nal_type) {
-                    cut = Some(i);
-                    break;
-                }
-            }
-        }
-    }
-    let Some(slice_index) = cut else {
-        return Err(TransceiverError::InvalidEvent("Missing H.264 slice".into()));
-    };
-    let at = if slice_index > 0 && input.get(slice_index - 1).copied() == Some(0) {
-        slice_index - 1
-    } else {
-        slice_index
-    };
-    let ntp_sec = (ntp_ms / 1_000) as u32;
-    let ntp_frac = ((((ntp_ms % 1_000) << 32).wrapping_add(999)) / 1_000) as u32;
-    let mut payload = Vec::with_capacity(42);
-    payload.extend_from_slice(&STIME_HEADER);
-    if sim::mutated(sim::Mutation::CorruptStimeSei)
-        && let Some(last) = payload.last_mut()
-    {
-        *last = 0x02;
-    }
-    payload.extend_from_slice(&ntp_sec.to_be_bytes());
-    payload.extend_from_slice(&ntp_frac.to_be_bytes());
-    payload.extend_from_slice(&elapsed_us.to_be_bytes());
-    payload.extend_from_slice(&i64::MIN.to_be_bytes());
-
-    let mut out = Vec::with_capacity(input.len() + STIME_HEADROOM);
-    if let Some(prefix) = input.get(..at) {
-        out.extend_from_slice(prefix);
-    }
-    out.extend_from_slice(&[0x00, 0x00, 0x00, 0x01, 0x06]);
-    let mut zeros = 0u8;
-    for &byte in &payload {
-        if zeros == 2 && byte <= 3 {
-            out.push(0x03);
-            zeros = 0;
-        }
-        out.push(byte);
-        zeros = if byte == 0 {
-            zeros.saturating_add(1)
-        } else {
-            0
-        };
-    }
-    out.push(0x80);
-    if let Some(suffix) = input.get(at..) {
-        out.extend_from_slice(suffix);
-    }
-    Ok(out)
-}
-
-#[must_use]
-pub fn extract_stime_sei(input: &[u8]) -> Option<(u64, i64)> {
-    let mut i = 0usize;
-    while i + 4 < input.len() {
-        let start_len = if input.get(i..i + 4) == Some(&[0, 0, 0, 1]) {
-            4
-        } else if input.get(i..i + 3) == Some(&[0, 0, 1]) {
-            3
-        } else {
-            i += 1;
-            continue;
-        };
-        let nal_start = i + start_len;
-        let nal_header = *input.get(nal_start)?;
-        let mut nal_end = input.len();
-        let mut j = nal_start + 1;
-        while j + 3 <= input.len() {
-            if input.get(j..j + 4) == Some(&[0, 0, 0, 1]) || input.get(j..j + 3) == Some(&[0, 0, 1])
-            {
-                nal_end = j;
-                break;
-            }
-            j += 1;
-        }
-        if (nal_header & 0x1F) == 6 {
-            let ebsp = input.get(nal_start + 1..nal_end)?;
-            let rbsp = unescape_epb(ebsp);
-            if rbsp.len() >= 43 && rbsp.get(..18) == Some(&STIME_HEADER) {
-                let ntp_sec = u32::from_be_bytes([
-                    *rbsp.get(18)?,
-                    *rbsp.get(19)?,
-                    *rbsp.get(20)?,
-                    *rbsp.get(21)?,
-                ]);
-                let ntp_frac = u32::from_be_bytes([
-                    *rbsp.get(22)?,
-                    *rbsp.get(23)?,
-                    *rbsp.get(24)?,
-                    *rbsp.get(25)?,
-                ]);
-                let elapsed_us = i64::from_be_bytes([
-                    *rbsp.get(26)?,
-                    *rbsp.get(27)?,
-                    *rbsp.get(28)?,
-                    *rbsp.get(29)?,
-                    *rbsp.get(30)?,
-                    *rbsp.get(31)?,
-                    *rbsp.get(32)?,
-                    *rbsp.get(33)?,
-                ]);
-                let sentinel = i64::from_be_bytes([
-                    *rbsp.get(34)?,
-                    *rbsp.get(35)?,
-                    *rbsp.get(36)?,
-                    *rbsp.get(37)?,
-                    *rbsp.get(38)?,
-                    *rbsp.get(39)?,
-                    *rbsp.get(40)?,
-                    *rbsp.get(41)?,
-                ]);
-                if sentinel == i64::MIN {
-                    let sub_ms = (u64::from(ntp_frac) * 1_000) >> 32;
-                    let ntp_ms = u64::from(ntp_sec) * 1_000 + sub_ms;
-                    return Some((ntp_ms, elapsed_us));
-                }
-            }
-        }
-        i = nal_end;
-    }
-    None
-}
-
-fn unescape_epb(ebsp: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(ebsp.len());
-    let mut zeros = 0u8;
-    for &byte in ebsp {
-        if zeros == 2 && byte == 0x03 {
-            zeros = 0;
-            continue;
-        }
-        out.push(byte);
-        zeros = if byte == 0 {
-            zeros.saturating_add(1)
-        } else {
-            0
-        };
-    }
-    out
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AxisValue {
     pub absolute: Option<i32>,
@@ -994,27 +811,7 @@ pub fn encode_client_event(event: &ClientEvent) -> Result<String, TransceiverErr
             results,
             held_modifiers,
         } => {
-            let items: Vec<Value> = results
-                .iter()
-                .map(|item| {
-                    let mut map = Map::new();
-                    map.insert(
-                        "command_id".to_owned(),
-                        Value::String(item.command_id.clone()),
-                    );
-                    map.insert("status".to_owned(), Value::String(item.status.clone()));
-                    if let Some(code) = &item.code {
-                        map.insert("code".to_owned(), Value::String(code.clone()));
-                    }
-                    Value::Object(map)
-                })
-                .collect();
-            json!({
-                "type": "computer.command.results",
-                "results": items,
-                "held_modifiers": held_modifiers,
-                "event_id": event_id,
-            })
+            return encode_results(event_id, results, held_modifiers);
         }
         ClientEvent::ToolResultSubmit {
             event_id,
@@ -1035,6 +832,44 @@ pub fn encode_client_event(event: &ClientEvent) -> Result<String, TransceiverErr
     };
     let encoded = serde_json::to_string(&payload)
         .map_err(|err| TransceiverError::InvalidJson(err.to_string()))?;
+    check_encoded_size(encoded)
+}
+
+fn encode_results(
+    event_id: &str,
+    results: &[CommandResultItem],
+    held_modifiers: &[String],
+) -> Result<String, TransceiverError> {
+    let invalid = |error: serde_json::Error| TransceiverError::InvalidJson(error.to_string());
+    let mut out = Vec::with_capacity(size_of::<ClientEvent>() + size_of_val(results));
+    out.extend_from_slice(br#"{"event_id":"#);
+    serde_json::to_writer(&mut out, event_id).map_err(invalid)?;
+    out.extend_from_slice(br#","held_modifiers":"#);
+    serde_json::to_writer(&mut out, held_modifiers).map_err(invalid)?;
+    out.extend_from_slice(br#","results":["#);
+    for (index, result) in results.iter().enumerate() {
+        if index != 0 {
+            out.push(b',');
+        }
+        out.push(b'{');
+        if let Some(code) = &result.code {
+            out.extend_from_slice(br#""code":"#);
+            serde_json::to_writer(&mut out, code).map_err(invalid)?;
+            out.push(b',');
+        }
+        out.extend_from_slice(br#""command_id":"#);
+        serde_json::to_writer(&mut out, &result.command_id).map_err(invalid)?;
+        out.extend_from_slice(br#","status":"#);
+        serde_json::to_writer(&mut out, &result.status).map_err(invalid)?;
+        out.push(b'}');
+    }
+    out.extend_from_slice(br#"],"type":"computer.command.results"}"#);
+    check_encoded_size(
+        String::from_utf8(out).map_err(|error| TransceiverError::InvalidJson(error.to_string()))?,
+    )
+}
+
+fn check_encoded_size(encoded: String) -> Result<String, TransceiverError> {
     if encoded.len() > EVENT_MAX_BYTES && !sim::mutated(sim::Mutation::IgnoreTransceiverLimits) {
         return Err(TransceiverError::Oversized {
             kind: "client event",
@@ -1235,7 +1070,13 @@ fn decode_command_update(raw: &Value) -> Result<CommandUpdate, TransceiverError>
     };
     let capture_ntp_ms = obj
         .get("input_video_capture_ntp_ms")
-        .and_then(Value::as_u64);
+        .filter(|value| !value.is_null())
+        .map(|value| {
+            value.as_u64().ok_or_else(|| {
+                TransceiverError::InvalidEvent("Invalid input_video_capture_ntp_ms".into())
+            })
+        })
+        .transpose()?;
     let command = match obj.get("command") {
         Some(cmd_val) if !cmd_val.is_null() => Some(decode_command(cmd_val)?),
         _ => None,
@@ -1263,56 +1104,59 @@ pub fn decode_command(val: &Value) -> Result<SkydiveCommand, TransceiverError> {
             "Missing command type".into(),
         ));
     };
+    let invalid = || TransceiverError::InvalidCommand(format!("Invalid {kind} fields"));
+    let optional = |key: &str| obj.get(key).filter(|v| !v.is_null());
+    let string = |key: &str| {
+        optional(key)
+            .map(|v| v.as_str().ok_or_else(invalid))
+            .transpose()
+    };
+    let number = |key: &str| {
+        optional(key)
+            .map(|v| v.as_f64().ok_or_else(invalid))
+            .transpose()
+    };
     match kind {
         "computer.move" => Ok(SkydiveCommand::Move {
-            x: decode_axis(obj.get("x")),
-            y: decode_axis(obj.get("y")),
+            x: decode_axis(obj.get("x"))?,
+            y: decode_axis(obj.get("y"))?,
         }),
-        "computer.click" => Ok(SkydiveCommand::Click {
-            button: obj
-                .get("button")
-                .and_then(Value::as_str)
-                .unwrap_or("left")
-                .to_owned(),
-            x: obj.get("x").and_then(Value::as_f64),
-            y: obj.get("y").and_then(Value::as_f64),
-            click_count: obj
-                .get("click_count")
-                .and_then(Value::as_u64)
-                .and_then(|v| u8::try_from(v).ok())
-                .unwrap_or(1),
-        }),
-        "computer.double_click" => Ok(SkydiveCommand::Click {
-            button: obj
-                .get("button")
-                .and_then(Value::as_str)
-                .unwrap_or("left")
-                .to_owned(),
-            x: obj.get("x").and_then(Value::as_f64),
-            y: obj.get("y").and_then(Value::as_f64),
-            click_count: 2,
-        }),
+        "computer.click" | "computer.double_click" => {
+            let x = number("x")?;
+            let y = number("y")?;
+            if x.is_some() != y.is_some() {
+                return Err(invalid());
+            }
+            let click_count = match (kind, optional("click_count").map(Value::as_u64)) {
+                ("computer.double_click", None | Some(Some(2))) => 2,
+                ("computer.click", None) => 1,
+                ("computer.click", Some(Some(n))) if n > 0 => {
+                    u8::try_from(n).map_err(|e| TransceiverError::InvalidCommand(e.to_string()))?
+                }
+                _ => return Err(invalid()),
+            };
+            Ok(SkydiveCommand::Click {
+                button: string("button")?.unwrap_or("left").to_owned(),
+                x,
+                y,
+                click_count,
+            })
+        }
         "computer.drag" => {
             if obj.get("x").is_some() || obj.get("y").is_some() {
-                return Err(TransceiverError::InvalidCommand(
-                    "Invalid drag start".into(),
-                ));
+                return Err(invalid());
             }
             Ok(SkydiveCommand::DragStart {
-                button: obj
-                    .get("button")
-                    .and_then(Value::as_str)
-                    .unwrap_or("left")
-                    .to_owned(),
+                button: string("button")?.unwrap_or("left").to_owned(),
             })
         }
         "computer.release" => {
             if obj.get("character").is_some() || obj.get("x").is_some() || obj.get("y").is_some() {
-                return Err(TransceiverError::InvalidCommand("Invalid release".into()));
+                return Err(invalid());
             }
             Ok(SkydiveCommand::Release {
-                key: obj.get("key").and_then(Value::as_str).map(str::to_owned),
-                button: obj.get("button").and_then(Value::as_str).map(str::to_owned),
+                key: string("key")?.map(str::to_owned),
+                button: string("button")?.map(str::to_owned),
             })
         }
         "computer.scroll" => {
@@ -1357,12 +1201,14 @@ pub fn decode_command(val: &Value) -> Result<SkydiveCommand, TransceiverError> {
                     "Ambiguous key command".into(),
                 ));
             }
+            let key = string("key")?;
+            let character = string("character")?;
+            if key.is_some() == character.is_some() {
+                return Err(invalid());
+            }
             Ok(SkydiveCommand::Press {
-                key: obj.get("key").and_then(Value::as_str).map(str::to_owned),
-                character: obj
-                    .get("character")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned),
+                key: key.map(str::to_owned),
+                character: character.map(str::to_owned),
             })
         }
         "computer.hotkey" => {
@@ -1397,35 +1243,26 @@ pub fn decode_command(val: &Value) -> Result<SkydiveCommand, TransceiverError> {
                 .get("ms")
                 .or_else(|| obj.get("duration_ms"))
                 .and_then(Value::as_u64)
-                .unwrap_or(0);
+                .ok_or_else(invalid)?;
             Ok(SkydiveCommand::Sleep { ms })
         }
         "computer.ink" => {
-            let tool = obj
-                .get("tool")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_owned();
+            let tool = string("tool")?.ok_or_else(invalid)?.to_owned();
             let points = obj
                 .get("points")
                 .and_then(Value::as_array)
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(Value::as_str)
-                        .map(str::to_owned)
-                        .collect()
-                })
-                .unwrap_or_default();
+                .filter(|values| (1..=MAX_INK_POINTS).contains(&values.len()))
+                .ok_or_else(invalid)?
+                .iter()
+                .map(|v| v.as_str().map(str::to_owned).ok_or_else(invalid))
+                .collect::<Result<_, _>>()?;
             Ok(SkydiveCommand::Ink {
                 tool,
                 points,
-                text: obj.get("text").and_then(Value::as_str).map(str::to_owned),
-                color: obj.get("color").and_then(Value::as_str).map(str::to_owned),
-                gesture: obj
-                    .get("gesture")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned),
-                size: obj.get("size").and_then(Value::as_f64),
+                text: string("text")?.map(str::to_owned),
+                color: string("color")?.map(str::to_owned),
+                gesture: string("gesture")?.map(str::to_owned),
+                size: number("size")?,
             })
         }
         "computer.annotations.clear" => Ok(SkydiveCommand::AnnotationsClear),
@@ -1441,28 +1278,34 @@ pub fn decode_command(val: &Value) -> Result<SkydiveCommand, TransceiverError> {
     }
 }
 
-fn decode_axis(raw: Option<&Value>) -> AxisValue {
-    let Some(val) = raw else {
-        return AxisValue {
-            absolute: None,
-            relative: None,
-        };
+fn decode_axis(raw: Option<&Value>) -> Result<AxisValue, TransceiverError> {
+    let invalid = || TransceiverError::InvalidCommand("Invalid move axis".into());
+    let val = raw.ok_or_else(invalid)?;
+    let (absolute, relative) = match val.as_object() {
+        Some(obj) => (obj.get("absolute"), obj.get("relative")),
+        None => (Some(val), None),
     };
-    if let Some(obj) = val.as_object() {
-        return AxisValue {
-            absolute: obj
-                .get("absolute")
-                .and_then(Value::as_i64)
-                .and_then(|v| i32::try_from(v).ok()),
-            relative: obj
-                .get("relative")
-                .and_then(Value::as_i64)
-                .and_then(|v| i32::try_from(v).ok()),
-        };
-    }
-    AxisValue {
-        absolute: val.as_i64().and_then(|v| i32::try_from(v).ok()),
-        relative: None,
+    let integer = |v: &Value| {
+        v.as_i64()
+            .and_then(|n| i32::try_from(n).ok())
+            .ok_or_else(invalid)
+    };
+    match (absolute, relative) {
+        (Some(value), None) => {
+            let value = integer(value)?;
+            if value < 0 {
+                return Err(invalid());
+            }
+            Ok(AxisValue {
+                absolute: Some(value),
+                relative: None,
+            })
+        }
+        (None, Some(value)) => Ok(AxisValue {
+            absolute: None,
+            relative: Some(integer(value)?),
+        }),
+        _ => Err(invalid()),
     }
 }
 
@@ -1680,6 +1523,8 @@ impl TransceiverSession {
             s.active_drag = None;
             s.active_safety_checks.clear();
             s.staged_commands.clear();
+            s.pictures.clear();
+            s.picture_order.clear();
         });
     }
 
@@ -1706,14 +1551,7 @@ impl TransceiverSession {
 
     #[must_use]
     pub fn is_frame_fresh(&self, capture_ntp_ms: u64) -> bool {
-        if sim::mutated(sim::Mutation::IgnoreStaleContext) {
-            return true;
-        }
-        self.state.read(|s| {
-            s.pictures
-                .get(&capture_ntp_ms)
-                .is_some_and(|frame| frame.input_window == s.input_window)
-        })
+        self.state.read(|s| s.fresh(capture_ntp_ms))
     }
 
     pub fn on_server_event(
@@ -1772,21 +1610,11 @@ impl TransceiverSession {
                     Ok(effects)
                 }
                 ServerEvent::Commands { batch_seq, updates } => {
-                    if s.lifecycle != SessionLifecycle::Active {
-                        return Err(TransceiverError::InvalidEvent(
-                            "Received commands before session.created".into(),
-                        ));
-                    }
-                    if let Some(prev) = s.last_batch_seq
-                        && *batch_seq <= prev
-                        && !sim::mutated(sim::Mutation::IgnoreBatchSeqOrder)
-                    {
-                        return Err(TransceiverError::SequenceError(format!(
-                            "Non-monotonic batch_seq {batch_seq} after {prev}"
-                        )));
-                    }
-                    s.last_batch_seq = Some(*batch_seq);
-                    process_command_batch(s, updates.clone(), now_ms, &mut effects);
+                    s.admit_batch(*batch_seq, updates)?;
+                    process_command_batch(s, updates.clone(), now_ms, |_, effect| {
+                        effects.push(effect);
+                        Outcome::Succeeded
+                    });
                     Ok(effects)
                 }
                 ServerEvent::Closed { .. } => {
@@ -1861,14 +1689,134 @@ fn next_id(s: &mut SessionState) -> String {
     format!("evt_{id}")
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Outcome {
+    Succeeded,
+    Stale,
+    Invalid,
+    Unsupported,
+    Failed,
+}
+
+impl Outcome {
+    fn result(self, command_id: String) -> CommandResultItem {
+        let (status, code) = match self {
+            Self::Succeeded => ("succeeded", None),
+            Self::Stale => ("skipped", Some("stale_context")),
+            Self::Invalid => ("failed", Some("invalid_command")),
+            Self::Unsupported => ("failed", Some("unsupported_command")),
+            Self::Failed => ("failed", Some("execution_failed")),
+        };
+        CommandResultItem {
+            command_id,
+            status: status.into(),
+            code: code.map(str::to_owned),
+        }
+    }
+}
+
+impl SessionState {
+    fn admit_batch(&mut self, seq: u64, updates: &[CommandUpdate]) -> Result<(), TransceiverError> {
+        if self.lifecycle != SessionLifecycle::Active {
+            return Err(TransceiverError::InvalidEvent(
+                "Received commands before session.created".into(),
+            ));
+        }
+        if let Some(prev) = self.last_batch_seq
+            && seq <= prev
+            && !sim::mutated(sim::Mutation::IgnoreBatchSeqOrder)
+        {
+            return Err(TransceiverError::SequenceError(format!(
+                "Non-monotonic batch_seq {seq} after {prev}"
+            )));
+        }
+        if updates.len() > MAX_UPDATES_PER_BATCH
+            || updates.iter().any(|u| !is_valid_identifier(&u.command_id))
+        {
+            return Err(TransceiverError::InvalidEvent(
+                "Invalid command batch".into(),
+            ));
+        }
+        self.last_batch_seq = Some(seq);
+        Ok(())
+    }
+
+    fn release_holds(&mut self) {
+        self.active_drag = None;
+        self.held_modifiers.clear();
+        self.hold_started_ms = None;
+    }
+
+    fn record_holds(&mut self, command: &SkydiveCommand, now_ms: u64) {
+        match command {
+            SkydiveCommand::Hold { key } => {
+                self.held_modifiers.insert(key.clone());
+            }
+            SkydiveCommand::DragStart { button } => self.active_drag = Some(button.clone()),
+            SkydiveCommand::Release { key, button } => {
+                if let Some(k) = key {
+                    self.held_modifiers.remove(k);
+                }
+                if button.is_some() {
+                    self.active_drag = None;
+                }
+                if key.is_none() && button.is_none() {
+                    self.release_holds();
+                }
+            }
+            SkydiveCommand::Stop | SkydiveCommand::Hangup => self.release_holds(),
+            _ => return,
+        }
+        if self.held_modifiers.is_empty() && self.active_drag.is_none() {
+            self.hold_started_ms = None;
+        } else {
+            self.hold_started_ms.get_or_insert(now_ms);
+        }
+    }
+
+    fn fresh(&self, stamp: u64) -> bool {
+        sim::mutated(sim::Mutation::IgnoreStaleContext)
+            || self
+                .pictures
+                .get(&stamp)
+                .is_some_and(|frame| frame.input_window == self.input_window)
+    }
+}
+
+fn command_effect(
+    update: &CommandUpdate,
+    command: &SkydiveCommand,
+    send: &mut impl FnMut(SessionEffect) -> Outcome,
+) -> Outcome {
+    match command {
+        SkydiveCommand::Unknown(_) => Outcome::Unsupported,
+        SkydiveCommand::Stop => {
+            let released = send(SessionEffect::ReleaseAllHolds);
+            if released != Outcome::Succeeded {
+                return released;
+            }
+            send(SessionEffect::TurnReset)
+        }
+        SkydiveCommand::Hangup => send(SessionEffect::ReleaseAllHolds),
+        SkydiveCommand::Label(text) => send(SessionEffect::ShowLabel(text.clone())),
+        SkydiveCommand::AnnotationsClear => send(SessionEffect::ClearAnnotations),
+        _ => send(SessionEffect::ExecuteCommand {
+            command_id: update.command_id.clone(),
+            command: command.clone(),
+            capture_ntp_ms: update.capture_ntp_ms,
+        }),
+    }
+}
+
 fn process_command_batch(
     s: &mut SessionState,
     updates: Vec<CommandUpdate>,
     now_ms: u64,
-    effects: &mut Vec<SessionEffect>,
+    mut send: impl FnMut(&SessionState, SessionEffect) -> Outcome,
 ) {
-    let mut results = Vec::new();
-    let mut should_hangup = false;
+    let mut results = Vec::with_capacity(updates.len());
+    let mut terminal = false;
+    let mut hangup = false;
     for update in updates {
         match update.op {
             CommandOp::Begin => {
@@ -1880,166 +1828,45 @@ fn process_command_batch(
             }
             CommandOp::Ready => {
                 s.staged_commands.remove(&update.command_id);
-                let Some(cmd) = update.command else {
-                    results.push(CommandResultItem {
-                        command_id: update.command_id,
-                        status: "failed".to_owned(),
-                        code: Some("invalid_command".to_owned()),
-                    });
+                let Some(cmd) = &update.command else {
+                    results.push(Outcome::Invalid.result(update.command_id));
                     continue;
                 };
-                if let Some(stamp) = update.capture_ntp_ms {
-                    let fresh = sim::mutated(sim::Mutation::IgnoreStaleContext)
-                        || s.pictures
-                            .get(&stamp)
-                            .is_some_and(|frame| frame.input_window == s.input_window);
-                    if !fresh {
-                        results.push(CommandResultItem {
-                            command_id: update.command_id,
-                            status: "skipped".to_owned(),
-                            code: Some("stale_context".to_owned()),
-                        });
-                        continue;
-                    }
+                if hangup
+                    || (terminal && !matches!(cmd, SkydiveCommand::Hangup))
+                    || update.capture_ntp_ms.is_some_and(|stamp| !s.fresh(stamp))
+                {
+                    results.push(Outcome::Stale.result(update.command_id));
+                    continue;
                 }
-                match &cmd {
-                    SkydiveCommand::Stop => {
-                        s.held_modifiers.clear();
-                        s.hold_started_ms = None;
-                        s.active_drag = None;
-                        effects.push(SessionEffect::ReleaseAllHolds);
-                        effects.push(SessionEffect::TurnReset);
-                        results.push(CommandResultItem {
-                            command_id: update.command_id,
-                            status: "succeeded".to_owned(),
-                            code: None,
-                        });
-                    }
-                    SkydiveCommand::Hangup => {
-                        s.held_modifiers.clear();
-                        s.hold_started_ms = None;
-                        s.active_drag = None;
-                        should_hangup = true;
-                        results.push(CommandResultItem {
-                            command_id: update.command_id,
-                            status: "succeeded".to_owned(),
-                            code: None,
-                        });
-                    }
-                    SkydiveCommand::Label(text) => {
-                        effects.push(SessionEffect::ShowLabel(text.clone()));
-                        results.push(CommandResultItem {
-                            command_id: update.command_id,
-                            status: "succeeded".to_owned(),
-                            code: None,
-                        });
-                    }
-                    SkydiveCommand::AnnotationsClear => {
-                        effects.push(SessionEffect::ClearAnnotations);
-                        results.push(CommandResultItem {
-                            command_id: update.command_id,
-                            status: "succeeded".to_owned(),
-                            code: None,
-                        });
-                    }
-                    SkydiveCommand::Hold { key } => {
-                        s.held_modifiers.insert(key.clone());
-                        if s.hold_started_ms.is_none() {
-                            s.hold_started_ms = Some(now_ms);
-                        }
-                        effects.push(SessionEffect::ExecuteCommand {
-                            command_id: update.command_id.clone(),
-                            command: cmd,
-                            capture_ntp_ms: update.capture_ntp_ms,
-                        });
-                        results.push(CommandResultItem {
-                            command_id: update.command_id,
-                            status: "succeeded".to_owned(),
-                            code: None,
-                        });
-                    }
-                    SkydiveCommand::DragStart { button } => {
-                        s.active_drag = Some(button.clone());
-                        if s.hold_started_ms.is_none() {
-                            s.hold_started_ms = Some(now_ms);
-                        }
-                        effects.push(SessionEffect::ExecuteCommand {
-                            command_id: update.command_id.clone(),
-                            command: cmd,
-                            capture_ntp_ms: update.capture_ntp_ms,
-                        });
-                        results.push(CommandResultItem {
-                            command_id: update.command_id,
-                            status: "succeeded".to_owned(),
-                            code: None,
-                        });
-                    }
-                    SkydiveCommand::Release { key, button } => {
-                        if let Some(k) = key {
-                            s.held_modifiers.remove(k);
-                        }
-                        if button.is_some() {
-                            s.active_drag = None;
-                        }
-                        if key.is_none() && button.is_none() {
-                            s.held_modifiers.clear();
-                            s.active_drag = None;
-                        }
-                        if s.held_modifiers.is_empty() && s.active_drag.is_none() {
-                            s.hold_started_ms = None;
-                        }
-                        effects.push(SessionEffect::ExecuteCommand {
-                            command_id: update.command_id.clone(),
-                            command: cmd,
-                            capture_ntp_ms: update.capture_ntp_ms,
-                        });
-                        results.push(CommandResultItem {
-                            command_id: update.command_id,
-                            status: "succeeded".to_owned(),
-                            code: None,
-                        });
-                    }
-                    SkydiveCommand::Unknown(_) => {
-                        results.push(CommandResultItem {
-                            command_id: update.command_id,
-                            status: "failed".to_owned(),
-                            code: Some("unsupported_command".to_owned()),
-                        });
-                    }
-                    _ => {
-                        effects.push(SessionEffect::ExecuteCommand {
-                            command_id: update.command_id.clone(),
-                            command: cmd,
-                            capture_ntp_ms: update.capture_ntp_ms,
-                        });
-                        results.push(CommandResultItem {
-                            command_id: update.command_id,
-                            status: "succeeded".to_owned(),
-                            code: None,
-                        });
-                    }
+                hangup = matches!(cmd, SkydiveCommand::Hangup);
+                terminal = hangup || matches!(cmd, SkydiveCommand::Stop);
+                let outcome = command_effect(&update, cmd, &mut |effect| send(s, effect));
+                if outcome == Outcome::Succeeded {
+                    s.record_holds(cmd, now_ms);
                 }
+                results.push(outcome.result(update.command_id));
             }
         }
     }
     if !results.is_empty() {
         let event_id = next_id(s);
-        let held_modifiers: Vec<String> = s.held_modifiers.iter().cloned().collect();
-        effects.push(SessionEffect::SendClientEvent(
-            ClientEvent::CommandResults {
+        send(
+            s,
+            SessionEffect::SendClientEvent(ClientEvent::CommandResults {
                 event_id,
                 results,
-                held_modifiers,
-            },
-        ));
+                held_modifiers: s.held_modifiers.iter().cloned().collect(),
+            }),
+        );
     }
-    if should_hangup {
+    if hangup {
         s.lifecycle = SessionLifecycle::Closed;
         let event_id = next_id(s);
-        effects.push(SessionEffect::ReleaseAllHolds);
-        effects.push(SessionEffect::SendClientEvent(ClientEvent::SessionClose {
-            event_id,
-        }));
-        effects.push(SessionEffect::Closed(CloseReason::Hangup));
+        send(
+            s,
+            SessionEffect::SendClientEvent(ClientEvent::SessionClose { event_id }),
+        );
+        send(s, SessionEffect::Closed(CloseReason::Hangup));
     }
 }

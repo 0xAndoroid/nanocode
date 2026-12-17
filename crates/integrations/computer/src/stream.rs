@@ -56,10 +56,15 @@ pub mod sim {
         IgnoreStaleContext,
         CorruptStimeSei,
         IgnoreUsageLimits,
+        AssumeDispatchSuccess,
+        ReplayScroll,
+        SkipOfferVideoCheck,
+        IgnoreGeometryBounds,
+        IgnoreStreamLimit,
     }
 
     impl Mutation {
-        pub const ALL: [Self; 32] = [
+        pub const ALL: [Self; 37] = [
             Self::AcceptStaleFrame,
             Self::AcceptReorderedFrame,
             Self::SkipFocusCheck,
@@ -92,6 +97,11 @@ pub mod sim {
             Self::IgnoreStaleContext,
             Self::CorruptStimeSei,
             Self::IgnoreUsageLimits,
+            Self::AssumeDispatchSuccess,
+            Self::ReplayScroll,
+            Self::SkipOfferVideoCheck,
+            Self::IgnoreGeometryBounds,
+            Self::IgnoreStreamLimit,
         ];
 
         #[must_use]
@@ -130,6 +140,11 @@ pub mod sim {
                 Self::IgnoreStaleContext => "ignore_stale_context",
                 Self::CorruptStimeSei => "corrupt_stime_sei",
                 Self::IgnoreUsageLimits => "ignore_usage_limits",
+                Self::AssumeDispatchSuccess => "assume_dispatch_success",
+                Self::ReplayScroll => "replay_scroll",
+                Self::SkipOfferVideoCheck => "skip_offer_video_check",
+                Self::IgnoreGeometryBounds => "ignore_geometry_bounds",
+                Self::IgnoreStreamLimit => "ignore_stream_limit",
             }
         }
 

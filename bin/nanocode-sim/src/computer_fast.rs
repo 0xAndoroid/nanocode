@@ -1,7 +1,7 @@
 use std::{ops::Range, process::ExitCode, sync::Arc};
 
 use nanocode_computer::{
-    App, Leases,
+    App, Button, Leases,
     ax_diff::{AxDiffEngine, AxNode},
     session::{
         AdmitOutcome, ClipboardGuard, HandoffAdmission, HandoffMode, InkAction, LiveHud, LiveStep,
@@ -18,15 +18,18 @@ use nanocode_computer::{
         step_line, validate_hold_duration_ms, validate_wait_budget_ms, validated_key_delay_us,
     },
     transceiver::{
-        ANSWER_MAX_BYTES, AxisValue, CALL_LIFETIME_MS, CODEX_OAUTH_CLIENT_ID, ClientEvent,
-        CloseReason, CommandOp, CommandResultItem, DATA_CHANNEL_ID, DATA_CHANNEL_LABEL,
-        DATA_CHANNEL_NEGOTIATED, DEFAULT_SIGNALING_URL, EVENT_MAX_BYTES, EncodedFrame,
-        HANDSHAKE_TIMEOUT_MS, HOLD_WATCHDOG_MS, INPUT_TEXT_MAX_BYTES, InkStrokeRequest,
-        OfferConfig, Platform, ReasoningEffort, ServerEvent, SessionEffect, SessionLifecycle,
-        SkydiveCommand, TransceiverError, TransceiverSession, build_oauth_refresh_body,
-        build_offer_headers, categorize_signaling_error, decode_answer_payload,
-        decode_server_event, encode_client_event, encode_offer_payload, extract_stime_sei,
-        inject_stime_sei, parse_ink_stroke, resolve_signaling_url, validate_h264_only_sdp,
+        ANSWER_MAX_BYTES, AnswerPayload, AxisValue, CALL_LIFETIME_MS, CODEX_OAUTH_CLIENT_ID,
+        ClientEvent, CloseReason, CommandOp, CommandResultItem, DATA_CHANNEL_ID,
+        DATA_CHANNEL_LABEL, DATA_CHANNEL_NEGOTIATED, DEFAULT_SIGNALING_URL, DesktopAction,
+        DesktopActuator, EVENT_MAX_BYTES, EncodedFrame, HANDSHAKE_TIMEOUT_MS, HOLD_WATCHDOG_MS,
+        INPUT_TEXT_MAX_BYTES, InkStrokeRequest, OfferBuilder, OfferConfig, Platform,
+        ReasoningEffort, ScreenGeometry, ServerEvent, SessionEffect, SessionLifecycle,
+        SkydiveCommand, SkydiveDriver, StreamingCommandDecoder, TransceiverError,
+        TransceiverSession, build_oauth_refresh_body, build_offer_headers, capture_size,
+        categorize_signaling_error, decode_answer_payload, decode_server_event,
+        encode_client_event, encode_offer_payload, extract_stime_sei, inject_stime_sei,
+        parse_ink_stroke, resolve_signaling_url, skydive_command_batch_json_schema,
+        validate_h264_only_sdp,
     },
     usage::{
         PlanType, RateLimitReachedType, ReadinessBlocker, ReadinessInput, UsageHudState,
@@ -742,6 +745,8 @@ fn run(seed: u64, stats: &mut ComputerFastStats) -> Result<u64, String> {
     run_ink_dsl_and_fuzz_phase(&mut rng, &mut digest)?;
     run_quiet_guard_phase(&mut rng, &mut digest)?;
     run_transceiver_protocol_phase(&mut rng, &mut digest)?;
+    run_sdk_phase(&mut Rng::derive(seed, "skydive-sdk"), &mut digest)
+        .map_err(|error| error.to_string())?;
     run_usage_and_readiness_phase(&mut rng, &mut digest)?;
     run_sideband_phase(&mut rng, stats, &mut digest)?;
     for _ in 0..rounds {
@@ -1036,7 +1041,7 @@ fn run_repl_interrupt_phase(rng: &mut Rng, digest: &mut u64) -> Result<(), Strin
             gate.interrupt(reason);
         }
     }
-    if executed != interrupt_at + 1 {
+    if executed != interrupt_at + 1 || repl_should_abort(&gate) != Some(reason) {
         return Err(format!(
             "JS REPL executed {executed} calls after interrupt at step {interrupt_at} (expected zero post-interrupt dispatch)"
         ));
@@ -1752,4 +1757,540 @@ fn run_usage_and_readiness_phase(rng: &mut Rng, digest: &mut u64) -> Result<(), 
     let m_len = monitor.milestones().len() as u64 + rng.range(1, 5);
     *digest = fnv(*digest, &m_len.to_le_bytes());
     Ok(())
+}
+
+fn sdk_check(ok: bool, message: &str) -> Result<(), TransceiverError> {
+    if ok {
+        Ok(())
+    } else {
+        Err(TransceiverError::InvalidEvent(message.into()))
+    }
+}
+
+fn run_sdk_phase(rng: &mut Rng, digest: &mut u64) -> Result<(), TransceiverError> {
+    let geometry = ScreenGeometry::new(1440.0, 900.0, 2.0, 960, 600)?;
+    sdk_check(
+        geometry.map_frame_point(480.0, 300.0)? == (720.0, 450.0)
+            && geometry.map_frame_point(960.0, 0.0).is_err()
+            && geometry.map_frame_point(0.0, 600.0).is_err()
+            && geometry.map_frame_point(-1.0, 0.0).is_err()
+            && geometry.map_frame_point(0.0, f64::NAN).is_err(),
+        "Invalid frame mapping",
+    )?;
+    for invalid in [f64::INFINITY, f64::NAN, -1.0, 0.0] {
+        sdk_check(
+            ScreenGeometry::new(invalid, 1.0, 1.0, 1, 1).is_err()
+                && ScreenGeometry::new(1.0, invalid, 1.0, 1, 1).is_err()
+                && ScreenGeometry::new(1.0, 1.0, invalid, 1, 1).is_err(),
+            "Invalid geometry accepted",
+        )?;
+    }
+    sdk_check(
+        ScreenGeometry::new(1.0, 1.0, 1.0, 0, 1).is_err()
+            && capture_size(0, 200).is_err()
+            && capture_size(1921, 1081)? == (1918, 1080)
+            && capture_size(3840, 2160)? == (1920, 1080)
+            && capture_size(1025, 769)? == (1024, 768)
+            && Platform::Android.capture_size(1080, 2426)? == (540, 1212),
+        "Capture budget or rounding changed",
+    )?;
+    sdk_offer()?;
+    sdk_schema()?;
+    sdk_stream(rng, digest)?;
+    sdk_driver(geometry, digest)?;
+    for time in [0, 1, 999, 1000, 4_294_967_295_999] {
+        let frame = [0, 0, 1, 6, 7, 0, 0, 1, 1, 20];
+        let timed = inject_stime_sei(&frame, time, i64::MIN)?;
+        sdk_check(
+            timed.starts_with(&[0, 0, 1, 6, 7, 0, 0, 0, 1, 6])
+                && timed.ends_with(&[0, 0, 1, 1, 20])
+                && extract_stime_sei(&timed) == Some((time, i64::MIN)),
+            "STIME escaping, position or NTP conversion changed",
+        )?;
+    }
+    sdk_check(
+        inject_stime_sei(&[0, 0, 1, 7], 0, 0).is_err()
+            && extract_stime_sei(&[0, 0, 1, 6, 5, 40]).is_none(),
+        "Malformed STIME accepted",
+    )
+}
+
+fn sdk_offer() -> Result<(), TransceiverError> {
+    let sdp =
+        "v=0\r\nm=video 9 RTP/AVP 96 97\r\na=rtpmap:96 H264/90000\r\na=rtpmap:97 rtx/90000\r\n";
+    let offer = OfferBuilder::new("token", sdp)
+        .platform(Platform::Android)
+        .reasoning_effort(ReasoningEffort::High)
+        .drawing_supported(false)
+        .instruction("Open Notes")
+        .build()?;
+    let json: serde_json::Value = serde_json::from_str(offer.body())
+        .map_err(|error| TransceiverError::InvalidJson(error.to_string()))?;
+    let computer = &json["session"]["computer"];
+    sdk_check(
+        offer.url() == DEFAULT_SIGNALING_URL
+            && offer.headers() == build_offer_headers("token")?
+            && computer["platform"] == "android"
+            && computer["reasoning_effort"] == "high"
+            && computer["drawing"]["supported"] == false
+            && json["transport"]["sdp"] == sdp
+            && json["session"]["input"][0]["content"][0]["text"] == "Open Notes",
+        "Offer builder changed wire fields",
+    )?;
+    sdk_check(
+        OfferBuilder::new("Bearer token", sdp).build().is_err()
+            && OfferBuilder::new("token", &sdp.replace("rtx", "VP8"))
+                .build()
+                .is_err()
+            && OfferBuilder::new("token", &sdp.replace("96 97", "96 97 98"))
+                .build()
+                .is_err()
+            && OfferBuilder::new("token", sdp)
+                .instruction("  ")
+                .build()
+                .is_err(),
+        "Invalid SDP, credentials or instruction accepted",
+    )
+}
+
+fn sdk_schema() -> Result<(), TransceiverError> {
+    let schema = skydive_command_batch_json_schema();
+    let mut stack = vec![&schema];
+    while let Some(node) = stack.pop() {
+        if node["type"] == "object" {
+            let fields = node["properties"]
+                .as_object()
+                .ok_or_else(|| TransceiverError::InvalidEvent("Missing properties".into()))?;
+            sdk_check(
+                node["additionalProperties"] == false
+                    && node["required"].as_array().is_some_and(|keys| {
+                        keys.len() == fields.len()
+                            && fields
+                                .keys()
+                                .all(|key| keys.iter().any(|item| item == key.as_str()))
+                    }),
+                "Schema allows extra or missing keys",
+            )?;
+            stack.extend(fields.values());
+        }
+        if let Some(items) = node.get("items") {
+            stack.push(items);
+        }
+        if let Some(variants) = node["anyOf"].as_array() {
+            stack.extend(variants);
+        }
+    }
+    let kinds = [
+        "move",
+        "click",
+        "double_click",
+        "drag",
+        "release",
+        "scroll",
+        "hold",
+        "press",
+        "hotkey",
+        "text",
+        "sleep",
+        "ink",
+        "annotations.clear",
+        "label",
+        "stop",
+        "hangup",
+    ];
+    let variants = schema["properties"]["commands"]["items"]["anyOf"]
+        .as_array()
+        .ok_or_else(|| TransceiverError::InvalidEvent("No command schema".into()))?;
+    sdk_check(
+        variants.len() == kinds.len()
+            && kinds.iter().all(|name| {
+                variants.iter().any(|entry| {
+                    entry["properties"]["type"]["enum"][0] == format!("computer.{name}")
+                })
+            }),
+        "Missing structured command",
+    )
+}
+
+fn sdk_stream(rng: &mut Rng, digest: &mut u64) -> Result<(), TransceiverError> {
+    let text = r#"{"type":"computer.text","text":"🪂 } { \"雪\" \\"}"#;
+    let movement = r#"{"type":"computer.move","x":{"relative":-3},"y":{"absolute":40}}"#;
+    let expected = [
+        SkydiveCommand::Text("🪂 } { \"雪\" \\".into()),
+        SkydiveCommand::Move {
+            x: AxisValue {
+                absolute: None,
+                relative: Some(-3),
+            },
+            y: AxisValue {
+                absolute: Some(40),
+                relative: None,
+            },
+        },
+    ];
+    for raw in [
+        format!("{text}\r\n{movement}\n"),
+        format!("[{text},{movement}]"),
+        format!("{{ \"commands\" : [{text}, {movement}]}}"),
+    ] {
+        for chunk in [1, rng.pick(16) + 1, raw.len()] {
+            let mut decoder = StreamingCommandDecoder::new();
+            let mut got = Vec::new();
+            let mut bytes = raw.as_bytes();
+            let first = raw
+                .find(text)
+                .ok_or_else(|| TransceiverError::InvalidEvent("fixture".into()))?
+                + text.len();
+            while !bytes.is_empty() {
+                let step = if chunk == 1 || chunk == raw.len() {
+                    chunk
+                } else {
+                    rng.pick(chunk) + 1
+                };
+                let (delta, tail) = bytes.split_at(bytes.len().min(step));
+                decoder.push(delta, |cmd| {
+                    got.push(cmd);
+                    Ok(())
+                })?;
+                bytes = tail;
+                sdk_check(
+                    (raw.len() - bytes.len() >= first) == !got.is_empty(),
+                    "Decoder delayed command or emitted before closing brace",
+                )?;
+            }
+            decoder.finish()?;
+            sdk_check(got == expected, "Split command changed")?;
+            *digest = fnv(*digest, raw.as_bytes());
+        }
+    }
+    sdk_bad_streams()
+}
+
+fn sdk_bad_streams() -> Result<(), TransceiverError> {
+    for bad in [
+        b"[".as_slice(),
+        b"{}",
+        b"[{}]",
+        b"[1]",
+        br#"{"type":"computer.click","x":"bad","y":"bad"}"#,
+        br#"{"type":"computer.move","x":{"absolute":1,"relative":1},"y":3}"#,
+        br#"{"type":"computer.sleep","ms":-1}"#,
+        br#"{"type":"computer.press","key":"X","character":"Y"}"#,
+        br#"{"type":"computer.ink","tool":"pen","points":[true]}"#,
+        b"{\"type\":\"computer.stop\"}{}",
+        b"{\"type\":\"computer.text\",\"text\":\"\xff\"}",
+        b"[{\"type\":\"computer.stop\"},]",
+    ] {
+        let mut decoder = StreamingCommandDecoder::new();
+        sdk_check(
+            decoder.push(bad, |_| Ok(())).is_err() || decoder.finish().is_err(),
+            "Invalid JSON stream accepted",
+        )?;
+    }
+    let mut decoder = StreamingCommandDecoder::new();
+    decoder.push(b"{", |_| Ok(()))?;
+    sdk_check(
+        matches!(
+            decoder.push(&vec![b' '; EVENT_MAX_BYTES], |_| Ok(())),
+            Err(TransceiverError::Oversized { .. })
+        ),
+        "Command buffer unbounded",
+    )
+}
+
+#[derive(Default)]
+struct MockActuator {
+    log: Vec<&'static str>,
+}
+
+impl DesktopActuator for MockActuator {
+    fn perform(&mut self, action: DesktopAction<'_>) -> Result<(), TransceiverError> {
+        self.log.push(match action {
+            DesktopAction::ActivateMedia => "active",
+            DesktopAction::Move {
+                point: (150.0, 75.0),
+                drag: None,
+            } => "move",
+            DesktopAction::Move {
+                point: (153.0, 72.0),
+                drag: Some(Button::Left),
+            } => "drag",
+            DesktopAction::Click {
+                point: (153.0, 72.0),
+                count: 1,
+                second_tap: false,
+                ..
+            } => "click",
+            DesktopAction::Click {
+                point: (153.0, 72.0),
+                count: 1,
+                second_tap: true,
+                ..
+            } => "tap",
+            DesktopAction::Click {
+                point: (153.0, 72.0),
+                count: 2,
+                ..
+            } => "double",
+            DesktopAction::Hold("shift") => "shift",
+            DesktopAction::Hold("ctrl") => {
+                return Err(TransceiverError::Disconnected("mock".into()));
+            }
+            DesktopAction::DragStart {
+                point: (150.0, 75.0),
+                button: Button::Left,
+            } => "down",
+            DesktopAction::Release {
+                key: None,
+                button: Some(Button::Left),
+            } => "up",
+            DesktopAction::Release {
+                key: Some("shift"),
+                button: None,
+            } => "unshift",
+            DesktopAction::Scroll {
+                point: (153.0, 72.0),
+                dx: -1,
+                dy: 4,
+            } => "scroll",
+            DesktopAction::PressKey("Return") => "return",
+            DesktopAction::PressCharacter("é") => "character",
+            DesktopAction::Hotkey("copy") => "copy",
+            DesktopAction::Text("only once") => "text",
+            DesktopAction::Sleep { ms: 15 } => "sleep",
+            DesktopAction::Ink { points, .. } if points == [(15.0, 30.0)] => "ink",
+            DesktopAction::ClearAnnotations => "clear",
+            DesktopAction::Label("Ready") => "label",
+            DesktopAction::TurnReset => "reset",
+            DesktopAction::ReleaseAllHolds => "release",
+            DesktopAction::Closed(CloseReason::Hangup) => "hangup",
+            _ => {
+                return Err(TransceiverError::InvalidCommand(
+                    "Unexpected actuator action".into(),
+                ));
+            }
+        });
+        Ok(())
+    }
+}
+
+fn sdk_batch(
+    seq: u64,
+    stamp: u64,
+    commands: &[serde_json::Value],
+) -> Result<ServerEvent, TransceiverError> {
+    let updates = commands.iter().enumerate().map(|(i,cmd)| serde_json::json!({
+        "op":"ready","command_id":format!("c{i}"),"input_video_capture_ntp_ms":stamp,"command":cmd
+    })).collect::<Vec<_>>();
+    decode_server_event(
+        &serde_json::json!({
+            "type":"computer.commands","batch_seq":seq,"updates":updates
+        })
+        .to_string(),
+    )
+}
+
+fn sdk_driver(geometry: ScreenGeometry, digest: &mut u64) -> Result<(), TransceiverError> {
+    use serde_json::json;
+    let mut driver = SkydiveDriver::new(MockActuator::default(), geometry);
+    let answer = AnswerPayload {
+        session_id: "sdk".into(),
+        transport_type: "webrtc".into(),
+        sdp: "v=0".into(),
+    };
+    driver.begin_handshake(&answer, 0)?;
+    driver.on_server_event(
+        ServerEvent::SessionCreated {
+            session_id: "sdk".into(),
+        },
+        1,
+    )?;
+    driver.record_frame(90);
+    let batch = sdk_batch(
+        1,
+        90,
+        &[
+            json!({"type":"computer.move","x":100,"y":50}),
+            json!({"type":"computer.hold","key":"shift"}),
+            json!({"type":"computer.drag","button":"left"}),
+            json!({"type":"computer.move","x":{"relative":2},"y":{"relative":-2}}),
+            json!({"type":"computer.release","button":"left"}),
+            json!({"type":"computer.hold","key":"ctrl"}),
+            json!({"type":"computer.click"}),
+            json!({"type":"computer.click"}),
+            json!({"type":"computer.double_click"}),
+            json!({"type":"computer.scroll","dx":-1,"dy":4}),
+            json!({"type":"computer.scroll","dx":-1,"dy":4}),
+        ],
+    )?;
+    let events = driver.on_server_event(batch.clone(), 5)?;
+    sdk_check(
+        driver.on_server_event(batch, 6).is_err(),
+        "Duplicate batch executed",
+    )?;
+    sdk_results(&driver, &events, digest)?;
+    sdk_controls(&mut driver)?;
+    sdk_resize(&mut driver)
+}
+
+fn sdk_results(
+    driver: &SkydiveDriver<MockActuator>,
+    events: &[ClientEvent],
+    digest: &mut u64,
+) -> Result<(), TransceiverError> {
+    let [
+        event @ ClientEvent::CommandResults {
+            results,
+            held_modifiers,
+            ..
+        },
+    ] = events
+    else {
+        return Err(TransceiverError::InvalidEvent(
+            "Missing command results".into(),
+        ));
+    };
+    sdk_check(
+        held_modifiers == &["shift"]
+            && results.len() == 11
+            && results.iter().enumerate().all(|(index, result)| {
+                result.command_id == format!("c{index}")
+                    && match index {
+                        5 => {
+                            result.status == "failed"
+                                && result.code.as_deref() == Some("execution_failed")
+                        }
+                        10 => {
+                            result.status == "skipped"
+                                && result.code.as_deref() == Some("stale_context")
+                        }
+                        _ => result.status == "succeeded" && result.code.is_none(),
+                    }
+            }),
+        "Incorrect physical acknowledgements",
+    )?;
+    sdk_check(
+        driver.actuator().log
+            == [
+                "active", "move", "shift", "down", "drag", "up", "click", "tap", "double", "scroll",
+            ],
+        "Gesture order or coordinate transformation changed",
+    )?;
+    let encoded = encode_client_event(event)?;
+    let wire: serde_json::Value = serde_json::from_str(&encoded)
+        .map_err(|error| TransceiverError::InvalidJson(error.to_string()))?;
+    sdk_check(
+        wire["type"] == "computer.command.results"
+            && wire["held_modifiers"][0] == "shift"
+            && wire["results"][0].get("code").is_none()
+            && wire["results"][5]["status"] == "failed"
+            && wire["results"][10]["code"] == "stale_context",
+        "Encoded results changed",
+    )?;
+    *digest = fnv(*digest, encoded.as_bytes());
+    Ok(())
+}
+
+fn sdk_controls(driver: &mut SkydiveDriver<MockActuator>) -> Result<(), TransceiverError> {
+    use serde_json::json;
+    let batch = sdk_batch(
+        2,
+        90,
+        &[
+            json!({"type":"computer.release","key":"shift"}),
+            json!({"type":"computer.press","key":"Return"}),
+            json!({"type":"computer.press","character":"é"}),
+            json!({"type":"computer.hotkey","name":"copy"}),
+            json!({"type":"computer.text","text":"only once"}),
+            json!({"type":"computer.sleep","ms":15}),
+            json!({"type":"computer.ink","tool":"pen","points":["10,20"]}),
+            json!({"type":"computer.annotations.clear"}),
+            json!({"type":"computer.label","text":"Ready"}),
+            json!({"type":"computer.hold","key":"shift"}),
+            json!({"type":"computer.stop"}),
+            json!({"type":"computer.text","text":"only once"}),
+        ],
+    )?;
+    let events = driver.on_server_event(batch, 10)?;
+    sdk_check(
+        matches!(events.as_slice(),
+        [ClientEvent::CommandResults{results,held_modifiers,..}] if held_modifiers.is_empty()
+        && results.iter().take(11).all(|r|r.status=="succeeded")
+        && results.last().is_some_and(|r|r.status=="skipped"))
+            && driver.lifecycle() == SessionLifecycle::Active
+            && driver.actuator().log.ends_with(&[
+                "unshift",
+                "return",
+                "character",
+                "copy",
+                "text",
+                "sleep",
+                "ink",
+                "clear",
+                "label",
+                "shift",
+                "release",
+                "reset",
+            ]),
+        "Stop failed to release holds or revoke trailing input",
+    )?;
+    driver.dispatch(
+        SkydiveCommand::Hold {
+            key: "shift".into(),
+        },
+        Some(90),
+        15,
+    )?;
+    driver.tick_watchdogs(15 + HOLD_WATCHDOG_MS)?;
+    sdk_check(
+        driver.actuator().log.ends_with(&["shift", "release"]),
+        "Missing watchdog release",
+    )
+}
+
+fn sdk_resize(driver: &mut SkydiveDriver<MockActuator>) -> Result<(), TransceiverError> {
+    driver.resize(ScreenGeometry::new(1600.0, 900.0, 1.0, 1600, 900)?)?;
+    let count = driver.actuator().log.len();
+    let mut decoder = StreamingCommandDecoder::new();
+    decoder.push(br#"{"type":"computer.click"}"#, |cmd| {
+        let events = driver.dispatch(cmd, Some(90), 11_000)?;
+        sdk_check(
+            matches!(events.as_slice(),[ClientEvent::CommandResults{results,..}]
+            if results.first().is_some_and(|r| r.status=="skipped"
+                && r.code.as_deref()==Some("stale_context"))),
+            "Stale frame acted on after resize",
+        )
+    })?;
+    decoder.finish()?;
+    driver.record_frame(91);
+    let events = driver.dispatch(
+        SkydiveCommand::Click {
+            button: "left".into(),
+            x: None,
+            y: None,
+            click_count: 1,
+        },
+        Some(91),
+        11_001,
+    )?;
+    sdk_check(
+        driver.actuator().log.len() == count
+            && matches!(events.as_slice(),
+        [ClientEvent::CommandResults{results,..}] if results.first().is_some_and(|r|
+        r.status=="failed" && r.code.as_deref()==Some("invalid_command"))),
+        "Stale cursor reused",
+    )?;
+    let events = driver.dispatch(SkydiveCommand::Hangup, None, 11_002)?;
+    sdk_check(
+        matches!(
+            events.as_slice(),
+            [
+                ClientEvent::CommandResults { .. },
+                ClientEvent::SessionClose { .. }
+            ]
+        ) && driver.lifecycle() == SessionLifecycle::Closed
+            && driver.actuator().log.ends_with(&["release", "hangup"])
+            && driver.dispatch(SkydiveCommand::Stop, None, 11_003).is_err(),
+        "Hangup did not close",
+    )
 }
