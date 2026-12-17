@@ -270,6 +270,21 @@ pub(crate) fn estimate_text_tokens(text: &str) -> u64 {
     (utf16_units(text.as_bytes()) as u64).div_ceil(4)
 }
 
+fn message_tokens(message: &HistoryMessage) -> u64 {
+    let units = message
+        .with_json(|json| utf16_units(json.as_bytes()) as u64)
+        .expect("a Claude message serializes");
+    adjust_media_units(units, message).div_ceil(4)
+}
+
+fn adjust_media_units(units: u64, message: &HistoryMessage) -> u64 {
+    if message.mentions("image") || message.mentions("document") {
+        images::media_units(&message.view(), units)
+    } else {
+        units
+    }
+}
+
 fn truncate_middle(text: &str, total: u64, max_tokens: u64) -> String {
     let side = usize::try_from(max_tokens.saturating_mul(2)).unwrap_or(usize::MAX);
     let bytes = text.as_bytes();
@@ -3514,10 +3529,12 @@ impl Conversation {
         rounds > Self::CODE_CALL_ROUNDS || (bytes > Self::CODE_CALL_BYTES as u64 && rounds > 0)
     }
 
-    fn allows_auto_compaction(&self) -> bool {
-        !self.auto_compaction_suppressed
+    fn should_auto_compact(&self, threshold: u64, incoming: u64) -> bool {
+        self.active_context_tokens.saturating_add(incoming) >= threshold
+            && !self.auto_compaction_suppressed
             && nanocode_home::session_settings().auto_compact != Some(false)
             && (self.rapid_compactions < 2 || self.rounds_since_compaction >= 3)
+            && !images::unread_tool_image(&self.messages)
     }
 
     const fn advance_boundary(&mut self) {
@@ -7883,8 +7900,12 @@ impl State {
         if self.recover_server_turn(conversation, &mut messages).await {
             conversation.messages = messages;
             conversation.summary.clear();
-            conversation.active_context_tokens = estimate_text_tokens(
-                &json!({"system":self.request_template(None, EffortPin::Unpinned).system, "tools":self.available_tools(), "messages":conversation.messages}).to_string(),
+            conversation.active_context_tokens = turn::packed_tokens(
+                self.request_template(None, EffortPin::Unpinned)
+                    .system
+                    .as_ref(),
+                &self.available_tools(),
+                &conversation.messages,
             );
         }
     }

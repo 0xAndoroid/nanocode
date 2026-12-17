@@ -134,9 +134,8 @@ pub(super) fn run_rounds<'a>(
                     .as_ref()
                     .is_none_or(|(at, _)| *at != index)
                     || crate::sim::mutated(crate::sim::Mutation::CompactionBeforeReplay))
-                && conversation.allows_auto_compaction()
                 && !conversation.messages.is_empty()
-                && conversation.active_context_tokens >= cursor.threshold
+                && conversation.should_auto_compact(cursor.threshold, 0)
             {
                 state.flush_journal(journal).await?;
                 add_usage(
@@ -993,7 +992,7 @@ pub(super) fn run_rounds<'a>(
                 conversation.advance_boundary();
                 let appended_tokens: u64 = pending[appended_start..]
                     .iter()
-                    .map(|msg| msg.with_json(estimate_text_tokens).unwrap_or(0))
+                    .map(message_tokens)
                     .fold(0u64, u64::saturating_add);
                 conversation.active_context_tokens = response
                     .usage
@@ -1236,15 +1235,17 @@ fn prepare_turn_prompt<'a>(
             .flat_map(|message| message.content.iter())
             .filter_map(|block| match block {
                 ContentBlock::Text { text, .. } => Some(estimate_text_tokens(text)),
+                ContentBlock::Document { source, .. } if source["type"] == "text" => {
+                    source["data"].as_str().map(estimate_text_tokens)
+                }
+                ContentBlock::Image { .. } | ContentBlock::Document { .. } => {
+                    Some(u64::from(crate::prompt::ImageResolution::STANDARD_TOKENS))
+                }
                 _ => None,
             })
             .fold(0u64, u64::saturating_add);
-        if conversation.allows_auto_compaction()
-            && (!conversation.messages.is_empty() || !conversation.summary.is_empty())
-            && conversation
-                .active_context_tokens
-                .saturating_add(incoming_tokens)
-                >= cursor.threshold
+        if (!conversation.messages.is_empty() || !conversation.summary.is_empty())
+            && conversation.should_auto_compact(cursor.threshold, incoming_tokens)
         {
             state.stage_cursor(cursor, conversation, journal).await?;
             state.flush_journal(journal).await?;
@@ -2052,7 +2053,7 @@ fn compact_request_too_large<'a>(
             session_id = %state.session_id,
             model_call_index = index.saturating_add(1),
             error = %error,
-            "Claude refused the request as larger than the Messages API accepts; compacting the conversation without its images and documents and retrying once"
+            "Claude refused the request as larger than the Messages API accepts; compacting earlier context and retrying once"
         );
         cursor.context_recovery_attempted = true;
         conversation.messages.clone_from(pending);

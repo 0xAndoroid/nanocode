@@ -2534,6 +2534,90 @@ fn check_blob_image_eviction(
     Ok(())
 }
 
+fn tool_media_reply(index: usize, request: &CapturedRequest) -> ScriptedReply {
+    match index {
+        0 => ScriptedReply::Sse {
+            status: 200,
+            body: sse_tool_use("first", MODEL_SONNET, None, "read_media", "inspect", &json!({})),
+        },
+        1 if request.body.contains("read_media") => ScriptedReply::Sse {
+            status: 413,
+            body: json!({"type":"error", "error":{"type":"request_too_large", "message":"request_too_large"}}).to_string(),
+        },
+        _ => ScriptedReply::Sse {
+            status: 200,
+            body: sse_text(&format!("msg_{index}"), MODEL_SONNET, "ok", 120, 16),
+        },
+    }
+}
+
+pub(crate) fn check_tool_media(seed: u64, digest: &mut u64) -> Result<(), String> {
+    use nanocode_agent_core::events::AgentEventKind;
+    use nanocode_sys::base64::STANDARD;
+    use nanocode_tool_host::image::{Image, Pixels, encode_png};
+
+    let clock = Clock::new();
+    let mut rng = Rng::derive(seed, "tool_media");
+    let rgb = (0..256 * 256 * 3)
+        .map(|_| rng.draw().to_le_bytes()[0])
+        .collect();
+    let image = Image::new(256, 256, Pixels::Rgb8(rgb)).ok_or("invalid tool image")?;
+    let png = STANDARD.encode(encode_png(&image));
+    let pdf = STANDARD.encode(format!("%PDF-1.4\n%{}\n%%EOF", "x".repeat(150_000)).as_bytes());
+    let blocks = |image: &str, document: &str| {
+        vec![
+            json!({"type":"text", "text":"x".repeat(4000)}),
+            json!({"type":"image", "source":{"type":"base64", "media_type":"image/png", "data":image}}),
+            json!({"type":"document", "source":{"type":"base64", "media_type":"application/pdf", "data":document}}),
+        ]
+    };
+    let envelope = nanocode::claude::Message::tool_results(vec![
+        nanocode::claude::ContentBlock::tool_result_blocks("read_media", blocks("", ""), false),
+    ]);
+    let text = serde_json::to_string(&envelope).map_err(|err| err.to_string())?;
+    let expected = 180 + 32 + 2 * 1568 + (text.len() as u64).div_ceil(4);
+    let blocks = blocks(&png, &pdf);
+    let window = if seed.is_multiple_of(2) { 4000 } else { 8000 };
+    let transport = MockTransport::dynamic(&clock, tool_media_reply);
+    let tokens = run_sync(seed, "tool_media", &clock, async {
+        let def = shuffled_tool_def("inspect", "inspect media", &mut rng);
+        let (agent, _events) = Claude::builder(
+            sim_client(Arc::clone(&transport), "http://claude.sim")?,
+            MODEL_SONNET,
+        )
+        .auto_compact_window_tokens(window)
+        .tool_blocks(def, move |_| std::future::ready(Ok(blocks.clone())))
+        .build()
+        .map_err(|err| err.to_string())?;
+        let mut turn = agent
+            .prompt(PromptRequest::new("inspect"))
+            .await
+            .map_err(|err| err.to_string())?;
+        (&mut turn).await.map_err(|err| err.to_string())?;
+        while let Some(event) = turn.try_next() {
+            if event.kind == AgentEventKind::ModelCompactionStarted {
+                return parse_wire(event.payload.get(), "media compaction")?["active_context_tokens"]
+                    .as_u64().ok_or_else(|| "missing media compaction token count".into());
+            }
+        }
+        Err("missing size recovery".to_owned())
+    })?;
+    let wires = transport.captured();
+    let media = wires
+        .iter()
+        .map(|w| (w.body.contains(&png), w.body.contains(&pdf)))
+        .collect::<Vec<_>>();
+    let sent = (true, true);
+    let absent = (false, false);
+    if tokens != expected || media != [absent, sent, absent, sent] {
+        return Err(format!(
+            "tool media: {tokens} active tokens (expected {expected}), (image, document) in requests {media:?}; expected intact delivery before and after size recovery"
+        ));
+    }
+    *digest = fnv(*digest, &tokens.to_le_bytes());
+    Ok(())
+}
+
 pub fn run(
     seed: u64,
     _mutation: PromptCacheMutation,

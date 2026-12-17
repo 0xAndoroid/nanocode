@@ -336,7 +336,10 @@ pub(super) fn packed_tokens(
         },
     )
     .expect("a packed context encodes");
-    counter.0.div_ceil(4)
+    messages
+        .iter()
+        .fold(counter.0, adjust_media_units)
+        .div_ceil(4)
 }
 
 const AUTO_COMPACT_KEEP_RECENT_TOKENS: u64 = 20_000;
@@ -350,7 +353,8 @@ pub(super) fn auto_compact_retain_start(messages: &[HistoryMessage]) -> Option<u
     let mut assistant_best = None;
     for index in (AUTO_COMPACT_MIN_SUMMARIZED_MESSAGES..messages.len()).rev() {
         let message = &messages[index];
-        kept_tokens = kept_tokens.saturating_add((message.json_len() as u64).div_ceil(4));
+        kept_tokens = kept_tokens
+            .saturating_add(adjust_media_units(message.json_len() as u64, message).div_ceil(4));
         if kept_tokens > AUTO_COMPACT_KEEP_RECENT_TOKENS {
             return assistant_best;
         }
@@ -426,7 +430,7 @@ pub(super) fn summarize_locked<'a>(
             crate::ClaudeLifecycleDecision::Continue => {}
         }
 
-        let mut retained = if context.pending_continuation {
+        let mut retained = if context.pending_continuation || images::unread_tool_image(&messages) {
             let start = unfinished_server_turn_start(&messages)
                 .or_else(|| current_server_turn_start(&messages))
                 .or_else(|| {

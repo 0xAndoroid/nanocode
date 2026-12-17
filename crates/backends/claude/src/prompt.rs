@@ -32,6 +32,8 @@ pub(crate) struct ImageResolution {
 }
 
 impl ImageResolution {
+    pub(crate) const STANDARD_TOKENS: u32 = 1568;
+
     pub(crate) fn of(model: &str) -> Self {
         match model {
             "claude-opus-5-5" | "claude-fable-5-5" | "claude-fable-5-2" | "claude-mythos-5-2"
@@ -42,7 +44,7 @@ impl ImageResolution {
             },
             _ => Self {
                 max_edge: 1568,
-                max_tokens: 1568,
+                max_tokens: Self::STANDARD_TOKENS,
             },
         }
     }

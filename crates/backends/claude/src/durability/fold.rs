@@ -1985,17 +1985,32 @@ impl Kept {
     }
 
     fn units(&self) -> Option<u64> {
-        let (message, memo) = match self {
-            Self::Message(boxed) => (&boxed.0, &boxed.1),
-            Self::Raw(raw) => return Some(units(raw.json.as_bytes())),
-            Self::Cold(block, slot) => return Some(u64::from(block.units[usize::from(*slot)])),
+        let (units, words) = match self {
+            Self::Message(boxed) => {
+                let (message, memo) = &**boxed;
+                let units = *memo.units.get_or_init(|| {
+                    let mut counted = Units(0);
+                    serde_json::to_writer(&mut counted, message)
+                        .expect("a Claude message serializes");
+                    counted.0
+                });
+                return Some(crate::agent::images::media_units(message, units));
+            }
+            Self::Raw(raw) => (units(raw.json.as_bytes()), raw.words),
+            Self::Cold(block, slot) => (
+                u64::from(block.units[usize::from(*slot)]),
+                cold_raw(block, *slot).words(),
+            ),
             Self::Indexed(_) => return None,
         };
-        Some(*memo.units.get_or_init(|| {
-            let mut counted = Units(0);
-            serde_json::to_writer(&mut counted, message).expect("a Claude message serializes");
-            counted.0
-        }))
+        if crate::agent::images::may_have_media(words) {
+            Some(crate::agent::images::media_units(
+                self.message()?.as_ref(),
+                units,
+            ))
+        } else {
+            Some(units)
+        }
     }
 }
 
@@ -4350,15 +4365,12 @@ impl ClaudeFold {
     fn context(&self) -> u64 {
         match &self.answered {
             Some(answered) if answered.tools && self.messages.len() > answered.at + 1 => {
-                let tokens = match self.messages.last() {
-                    Some(Kept::Raw(raw)) => crate::agent::estimate_text_tokens(&raw.json),
-                    Some(Kept::Cold(block, slot)) => {
-                        crate::agent::estimate_text_tokens(&cold_raw(&block, slot).json())
-                    }
-                    Some(Kept::Message(boxed)) => serde_json::to_string(&boxed.0)
-                        .map_or(0, |json| crate::agent::estimate_text_tokens(&json)),
-                    Some(Kept::Indexed(_)) | None => 0,
-                };
+                let tokens = self
+                    .messages
+                    .last()
+                    .and_then(|message| message.units())
+                    .unwrap_or_default()
+                    .div_ceil(4);
                 answered.tokens.saturating_add(tokens)
             }
             Some(answered) => answered.tokens,

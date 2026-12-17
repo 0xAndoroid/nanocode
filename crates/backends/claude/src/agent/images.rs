@@ -198,6 +198,75 @@ pub(super) async fn hydrate_blob_sizes(
     Ok(())
 }
 
+const fn tool_blocks(block: &ContentBlock) -> &[Value] {
+    match block {
+        ContentBlock::ToolResult {
+            content: ToolResultContent::Blocks(blocks),
+            ..
+        } => blocks.as_slice(),
+        _ => &[],
+    }
+}
+
+pub(super) fn unread_tool_image(messages: &[HistoryMessage]) -> bool {
+    if crate::sim::mutated(crate::sim::Mutation::CompactUnreadToolImage) {
+        return false;
+    }
+    messages
+        .iter()
+        .rev()
+        .take_while(|msg| msg.role() != crate::Role::Assistant)
+        .any(|msg| {
+            if msg.role() != crate::Role::User || !msg.mentions("image") {
+                return false;
+            }
+            if msg.is_unloaded() {
+                return !msg.user_turn_start();
+            }
+            msg.any_block(|block| {
+                tool_blocks(block)
+                    .iter()
+                    .any(|item| item["type"] == "image")
+            })
+        })
+}
+
+pub(crate) fn may_have_media(words: u32) -> bool {
+    words & super::history::word_bits(&["image", "document"]) != 0
+}
+
+pub(crate) fn media_units(message: &crate::Message, mut units: u64) -> u64 {
+    if crate::sim::mutated(crate::sim::Mutation::MediaAsText) {
+        return units;
+    }
+    for block in &message.content {
+        let direct = match block {
+            ContentBlock::Image { source, .. } | ContentBlock::Document { source, .. } => {
+                Some(source)
+            }
+            _ => None,
+        };
+        let nested = tool_blocks(block)
+            .iter()
+            .filter(|item| matches!(item["type"].as_str(), Some("image" | "document")))
+            .map(|item| &item["source"]);
+        for source in direct.into_iter().chain(nested) {
+            let payload = match source["type"].as_str() {
+                Some("base64") => &source["data"],
+                Some("url") => &source["url"],
+                Some("file") => &source["file_id"],
+                _ => continue,
+            };
+            if let Some(data) = payload.as_str() {
+                units = units
+                    .saturating_sub(super::utf16_units(data.as_bytes()) as u64)
+                    .saturating_add(4 * u64::from(ImageResolution::STANDARD_TOKENS));
+            }
+        }
+    }
+    units
+}
+
 fn image_sources(message: &crate::Message) -> impl Iterator<Item = &Value> {
     message.content.iter().flat_map(|block| match block {
         ContentBlock::Image { source, .. } => vec![source],
