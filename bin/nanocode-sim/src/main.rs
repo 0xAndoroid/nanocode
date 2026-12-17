@@ -81,6 +81,7 @@ mod scripted;
 mod secrets;
 mod server;
 mod shard_pack;
+mod simpython;
 mod shellmemory;
 #[cfg(unix)]
 mod shellstop;

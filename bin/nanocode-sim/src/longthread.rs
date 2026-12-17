@@ -17,7 +17,7 @@ const CELLS_MIN: u64 = 40;
 const CELLS_MAX: u64 = 400;
 const READS_PER_CALL_MAX: u64 = 12;
 const SESSION: &str = "long-thread";
-const PROBE: &str = "const a = await tools.sh({ command: 'python3 plot.py --out out/probe.png' }); const b = await tools.t({ k: 'probe' }); let e = 0; try { await tools.sh({ command: 'fail' }); } catch { e = 1; } text([a, b, e].join('|'));";
+const PROBE: &str = "a = tools.sh(command='python3 plot.py --out out/probe.png')\nb = tools.t(k='probe')\ne = 0\ntry:\n    tools.sh(command='fail')\nexcept ToolCallError:\n    e = 1\nprint(a, b, e)";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LongThreadMutation {
@@ -184,15 +184,12 @@ fn block<T>(
 
 fn filler(rng: &mut Rng, index: u64) -> String {
     match rng.below(5) {
-        0 => format!(
-            "text(await tools.sh({{ command: 'python3 chart{index}.py --out out/c{index}.png' }}));"
-        ),
-        1 => format!("text(await tools.sh({{ command: 'convert a{index}.jpg b{index}.webp' }}));"),
-        2 => format!("text(await tools.t({{ k: 'k{index}' }}));"),
-        3 => "try { await tools.sh({ command: 'fail' }); } catch { text('failed'); }".to_owned(),
-        _ => format!(
-            "const r = await Promise.all([tools.t({{ k: 'x{index}' }}), tools.sh({{ command: 'ls d{index}.png' }})]); text(r.join(' '));"
-        ),
+        0 => format!("print(tools.sh(command='python3 chart{index}.py --out out/c{index}.png'))"),
+        1 => format!("print(tools.sh(command='convert a{index}.jpg b{index}.webp'))"),
+        2 => format!("print(tools.t(k='k{index}'))"),
+        3 => "try:\n    tools.sh(command='fail')\nexcept ToolCallError:\n    print('failed')"
+            .to_owned(),
+        _ => format!("r = [tools.t(k='x{index}'), tools.sh(command='ls d{index}.png')]\nprint(r)"),
     }
 }
 
@@ -228,6 +225,7 @@ fn simulate(seed: u64, mutation: LongThreadMutation) -> Outcome {
         .add(read)
         .add(sh)
         .add(t)
+        .code_mode_host(crate::simpython::SimPythonHost::new())
         .build()
     {
         Ok(tools) => tools,
@@ -266,6 +264,13 @@ fn simulate(seed: u64, mutation: LongThreadMutation) -> Outcome {
                 break;
             }
             Some(Ok(execution)) => {
+                if !execution.success {
+                    wrong = Some(format!(
+                        "cell {index} returned unsuccessful output: {:?}",
+                        execution.output
+                    ));
+                    break;
+                }
                 serde_json::to_string(&execution.output).map_or(0, |text| text.len())
             }
             Some(Err(error)) => {
