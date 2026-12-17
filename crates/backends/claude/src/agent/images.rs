@@ -26,10 +26,20 @@ pub(super) async fn prepare_tool_images_tracking(
     images: &ImageHistory,
     blob_sizes: Option<&Atom<HashMap<String, usize>>>,
 ) -> Result<(), NanocodeError> {
-    let ToolResultContent::Blocks(blocks) = content else {
-        return Ok(());
+    let blocks = match content {
+        ToolResultContent::Text(text) => {
+            nanocode_image::omit_image_data_from_text(text);
+            return Ok(());
+        }
+        ToolResultContent::Blocks(blocks) => blocks,
     };
-    for block in blocks.iter_mut().filter(|block| block["type"] == "image") {
+    for block in blocks {
+        if block["type"] != "image" {
+            if let Some(Value::String(text)) = block.get_mut("text") {
+                nanocode_image::omit_image_data_from_text(text);
+            }
+            continue;
+        }
         match block["source"]["type"].as_str() {
             Some("url") if is_blob(&block["source"]) => {
                 if images.is_inlined() {
