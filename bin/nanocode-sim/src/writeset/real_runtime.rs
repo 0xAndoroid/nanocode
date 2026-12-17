@@ -42,6 +42,7 @@ use crate::{
 };
 
 pub(super) mod gemini;
+mod preload_binding;
 
 pub const COVERAGE: &[&str] = &[
     "runtime_crash_before_gate",
@@ -1980,6 +1981,16 @@ pub fn drive(run: &mut Run, _workload: &Workload) {
         }
     }
     let scenario = aged(run);
+    let clock = Clock::new();
+    let seed = run.seed;
+    run.checked(Invariant::D1);
+    let preload = crate::host::entered(seed, &clock, || {
+        epoch(seed, &clock, preload_binding::check(seed))
+    });
+    match finished("preload_binding", preload) {
+        Ok(()) => run.count("preload_binding", 1),
+        Err(error) => run.fail(Invariant::D1, error),
+    }
     nanocode_gates::sim::mutate(nanocode_gates::sim::Mutation::None);
     nanocode::claude::sim::mutate(nanocode::claude::sim::Mutation::None);
     nanocode_durability::sim::mutate(nanocode_durability::sim::Mutation::None);
