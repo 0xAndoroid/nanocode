@@ -250,20 +250,17 @@ fn judged(wire: &Wire) -> Vec<String> {
             "a steer accepted while the model sampled cut the next cell short before it finished or yielded"
                 .to_owned(),
         ),
-        Arrival::Tools if held => wrong.push(
-            "a steer accepted while the cell ran waited for the cell to finish".to_owned(),
-        ),
-        Arrival::Tools => {
-            let entered = wire.entered.get().unwrap_or_default();
-            let bound = u64::try_from(YIELD_AFTER.as_nanos()).unwrap_or(u64::MAX);
-            if at.saturating_sub(entered) >= bound {
-                wrong.push(format!(
-                    "a steer accepted while the cell ran reached the model {} ms after the nested call started, not before the cell's yield",
-                    at.saturating_sub(entered) / 1_000_000
-                ));
-            }
+        Arrival::Tools
+            if !held
+                && at.saturating_sub(bodies[0].0)
+                    < u64::try_from(YIELD_AFTER.as_nanos()).unwrap_or(u64::MAX) =>
+        {
+            wrong.push(format!(
+                "a steer accepted while the cell ran cut it short {} ms after the first model request, before it finished or yielded",
+                at.saturating_sub(bodies[0].0) / 1_000_000
+            ));
         }
-        Arrival::Sampling => {}
+        Arrival::Sampling | Arrival::Tools => {}
     }
     wrong
 }

@@ -5,7 +5,7 @@ use nanocode_agent_core::{NanocodeError, Result as AgentResult, SteerReceiptStat
 use nanocode_durability::{
     DurableSession, EncodedPayload, SharedStore, StateStore, StepRecovery, agent_error,
     agent_store_error,
-    facts::{FactLog, Folded},
+    facts::{FactLog, Folded, ForkPolicy},
 };
 use nanocode_sync::SwapOption;
 use serde_json::Value;
@@ -190,6 +190,7 @@ fn resumed(fold: &CodexFold, state_id: &str) -> AgentResult<Option<Resumed>> {
             prompt_cache_key.to_owned(),
             workspace.to_owned(),
             prefix,
+            fold.prefix_settings().map(str::to_owned),
             context.clone(),
             ResponseHistory::new(history),
             fold.client_authored().clone(),
@@ -222,9 +223,10 @@ impl SessionSnapshot {
             .facts()
             .ok_or_else(|| invalid("has no parent fact log"))?;
         let log = logs.scoped(parent, true);
-        let Some(folded) = Folded::<CodexFold>::before_incomplete_turn(&*log)
-            .await
-            .map_err(agent_store_error)?
+        let Some(folded) =
+            Folded::<CodexFold>::before_incomplete_turn_by(&*log, ForkPolicy::Ordinary)
+                .await
+                .map_err(agent_store_error)?
         else {
             return Ok(None);
         };
@@ -529,6 +531,7 @@ impl ExecutionPolicy for FactsExecution {
                     ))
                 })?,
                 tool_output_tokens: crate::model::run::spawned_tool_output_tokens(settings.model),
+                settings: nanocode_agent_core::pinned_settings(&nanocode_home::session_settings()),
             };
             let fact = crate::model::run::facts::decided_by(true, &self.state_id, decision)?;
             self.facts.commit(fact).await.map(drop)

@@ -77,8 +77,6 @@ pub enum CarryMutation {
     GateDropped,
     SteerWaitsRound,
     PassEndSkipsSteerRead,
-    CodexSamplingSteerPreemptsCell,
-    CodexToolSteerWaits,
     CodexFactsResumeExecutes,
     CodexFactsTurnUnseeded,
     CodexCompactionUnclassified,
@@ -124,10 +122,37 @@ pub enum CarryMutation {
     GatesNativeUsesUnreconciled,
     GatesToolTableDropped,
     GatesSteerReadFromOperations,
+    ClaudeEndAfterToolsIgnored,
+    ClaudeEndAfterToolsKeepsSteers,
+    ClaudeEndAfterToolsNudgesSilentAnswer,
+    ClaudeEndAfterToolsResumesLateResult,
+    CodexEndAfterToolsKeepsSteers,
+    AntigravityEndAfterToolsIgnored,
+    AntigravityEndAfterToolsKeepsSteers,
+    PiEndAfterToolsIgnored,
+    PiEndAfterToolsKeepsSteers,
+    ClaudeSteerPreemptsCell,
+    CodexSteerPreemptsCell,
+    AntigravitySteerPreemptsCell,
+    ClaudeNowWaits,
+    ClaudeSteerDeadlineIgnored,
+    CodexNowWaits,
+    CodexSteerDeadlineIgnored,
+    AntigravityNowWaits,
+    AntigravitySteerDeadlineIgnored,
+    PiNowWaits,
+    PiSteerDeadlineIgnored,
+    PiSteerPreemptsCell,
+    ClaudeNowKeepsOutput,
+    AntigravityNowKeepsOutput,
+    PiNowKeepsOutput,
+    CodexNowKeepsOutput,
+    CodexCutUnsettled,
+    CodexCutUngated,
 }
 
 impl CarryMutation {
-    const ALL: [Self; 56] = [
+    const ALL: [Self; 81] = [
         Self::None,
         Self::CarryAsText,
         Self::IgnoresEarlierRead,
@@ -137,8 +162,6 @@ impl CarryMutation {
         Self::GateDropped,
         Self::SteerWaitsRound,
         Self::PassEndSkipsSteerRead,
-        Self::CodexSamplingSteerPreemptsCell,
-        Self::CodexToolSteerWaits,
         Self::CodexFactsResumeExecutes,
         Self::CodexFactsTurnUnseeded,
         Self::CodexCompactionUnclassified,
@@ -184,6 +207,33 @@ impl CarryMutation {
         Self::GatesNativeUsesUnreconciled,
         Self::GatesToolTableDropped,
         Self::GatesSteerReadFromOperations,
+        Self::ClaudeEndAfterToolsIgnored,
+        Self::ClaudeEndAfterToolsKeepsSteers,
+        Self::ClaudeEndAfterToolsNudgesSilentAnswer,
+        Self::ClaudeEndAfterToolsResumesLateResult,
+        Self::CodexEndAfterToolsKeepsSteers,
+        Self::AntigravityEndAfterToolsIgnored,
+        Self::AntigravityEndAfterToolsKeepsSteers,
+        Self::PiEndAfterToolsIgnored,
+        Self::PiEndAfterToolsKeepsSteers,
+        Self::ClaudeSteerPreemptsCell,
+        Self::CodexSteerPreemptsCell,
+        Self::AntigravitySteerPreemptsCell,
+        Self::ClaudeNowWaits,
+        Self::ClaudeSteerDeadlineIgnored,
+        Self::CodexNowWaits,
+        Self::CodexSteerDeadlineIgnored,
+        Self::AntigravityNowWaits,
+        Self::AntigravitySteerDeadlineIgnored,
+        Self::PiNowWaits,
+        Self::PiSteerDeadlineIgnored,
+        Self::PiSteerPreemptsCell,
+        Self::ClaudeNowKeepsOutput,
+        Self::AntigravityNowKeepsOutput,
+        Self::PiNowKeepsOutput,
+        Self::CodexNowKeepsOutput,
+        Self::CodexCutUnsettled,
+        Self::CodexCutUngated,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -203,8 +253,6 @@ impl CarryMutation {
             Self::GateDropped => "carry_gate_dropped",
             Self::SteerWaitsRound => "steer_waits_round",
             Self::PassEndSkipsSteerRead => "pass_end_skips_steer_read",
-            Self::CodexSamplingSteerPreemptsCell => "codex_sampling_steer_preempts_cell",
-            Self::CodexToolSteerWaits => "codex_tool_steer_waits",
             Self::CodexFactsResumeExecutes => "codex_facts_resume_executes",
             Self::CodexFactsTurnUnseeded => "codex_facts_turn_unseeded",
             Self::CodexCompactionUnclassified => "codex_compaction_unclassified",
@@ -250,6 +298,37 @@ impl CarryMutation {
             Self::GatesNativeUsesUnreconciled => "gates_native_uses_unreconciled",
             Self::GatesToolTableDropped => "gates_tool_table_dropped",
             Self::GatesSteerReadFromOperations => "gates_steer_read_from_operations",
+            Self::ClaudeEndAfterToolsIgnored => "claude_end_after_tools_ignored",
+            Self::ClaudeEndAfterToolsKeepsSteers => "claude_end_after_tools_keeps_steers",
+            Self::ClaudeEndAfterToolsNudgesSilentAnswer => {
+                "claude_end_after_tools_nudges_silent_answer"
+            }
+            Self::ClaudeEndAfterToolsResumesLateResult => {
+                "claude_end_after_tools_resumes_late_result"
+            }
+            Self::CodexEndAfterToolsKeepsSteers => "codex_end_after_tools_keeps_steers",
+            Self::AntigravityEndAfterToolsIgnored => "antigravity_end_after_tools_ignored",
+            Self::AntigravityEndAfterToolsKeepsSteers => "antigravity_end_after_tools_keeps_steers",
+            Self::PiEndAfterToolsIgnored => "pi_end_after_tools_ignored",
+            Self::PiEndAfterToolsKeepsSteers => "pi_end_after_tools_keeps_steers",
+            Self::ClaudeSteerPreemptsCell => "claude_steer_preempts_cell",
+            Self::CodexSteerPreemptsCell => "codex_steer_preempts_cell",
+            Self::AntigravitySteerPreemptsCell => "antigravity_steer_preempts_cell",
+            Self::ClaudeNowWaits => "claude_now_waits",
+            Self::ClaudeSteerDeadlineIgnored => "claude_steer_deadline_ignored",
+            Self::CodexNowWaits => "codex_now_waits",
+            Self::CodexSteerDeadlineIgnored => "codex_steer_deadline_ignored",
+            Self::AntigravityNowWaits => "antigravity_now_waits",
+            Self::AntigravitySteerDeadlineIgnored => "antigravity_steer_deadline_ignored",
+            Self::PiNowWaits => "pi_now_waits",
+            Self::PiSteerDeadlineIgnored => "pi_steer_deadline_ignored",
+            Self::PiSteerPreemptsCell => "pi_steer_preempts_cell",
+            Self::ClaudeNowKeepsOutput => "claude_now_keeps_output",
+            Self::AntigravityNowKeepsOutput => "antigravity_now_keeps_output",
+            Self::PiNowKeepsOutput => "pi_now_keeps_output",
+            Self::CodexNowKeepsOutput => "codex_now_keeps_output",
+            Self::CodexCutUnsettled => "codex_cut_unsettled",
+            Self::CodexCutUngated => "codex_cut_ungated",
         }
     }
 
@@ -264,6 +343,12 @@ impl CarryMutation {
             Self::AntigravityFactsSteerFoldIgnored => Mutation::FactsSteerFoldIgnored,
             Self::AntigravityFoldedSettingsOverride => Mutation::FoldedSettingsOverride,
             Self::AntigravityFactsStaleFoldKept => Mutation::FactsStaleFoldKept,
+            Self::AntigravityEndAfterToolsIgnored => Mutation::EndAfterToolsIgnored,
+            Self::AntigravityEndAfterToolsKeepsSteers => Mutation::EndAfterToolsKeepsSteers,
+            Self::AntigravitySteerPreemptsCell => Mutation::SteerPreemptsCell,
+            Self::AntigravityNowWaits => Mutation::NowWaits,
+            Self::AntigravitySteerDeadlineIgnored => Mutation::SteerDeadlineIgnored,
+            Self::AntigravityNowKeepsOutput => Mutation::NowKeepsOutput,
             _ => Mutation::None,
         }
     }
@@ -281,8 +366,6 @@ impl CarryMutation {
             | Self::GateDropped
             | Self::SteerWaitsRound
             | Self::PassEndSkipsSteerRead
-            | Self::CodexSamplingSteerPreemptsCell
-            | Self::CodexToolSteerWaits
             | Self::CodexFactsResumeExecutes
             | Self::CodexFactsTurnUnseeded
             | Self::CodexCompactionUnclassified
@@ -326,6 +409,33 @@ impl CarryMutation {
             | Self::GatesNativeUsesUnreconciled
             | Self::GatesToolTableDropped
             | Self::GatesSteerReadFromOperations
+            | Self::ClaudeEndAfterToolsIgnored
+            | Self::ClaudeEndAfterToolsKeepsSteers
+            | Self::ClaudeEndAfterToolsNudgesSilentAnswer
+            | Self::ClaudeEndAfterToolsResumesLateResult
+            | Self::CodexEndAfterToolsKeepsSteers
+            | Self::AntigravityEndAfterToolsIgnored
+            | Self::AntigravityEndAfterToolsKeepsSteers
+            | Self::PiEndAfterToolsIgnored
+            | Self::PiEndAfterToolsKeepsSteers
+            | Self::ClaudeSteerPreemptsCell
+            | Self::CodexSteerPreemptsCell
+            | Self::AntigravitySteerPreemptsCell
+            | Self::ClaudeNowWaits
+            | Self::ClaudeSteerDeadlineIgnored
+            | Self::CodexNowWaits
+            | Self::CodexSteerDeadlineIgnored
+            | Self::AntigravityNowWaits
+            | Self::AntigravitySteerDeadlineIgnored
+            | Self::PiNowWaits
+            | Self::PiSteerDeadlineIgnored
+            | Self::PiSteerPreemptsCell
+            | Self::ClaudeNowKeepsOutput
+            | Self::AntigravityNowKeepsOutput
+            | Self::PiNowKeepsOutput
+            | Self::CodexNowKeepsOutput
+            | Self::CodexCutUnsettled
+            | Self::CodexCutUngated
             | Self::ClaudeMaxTokensKeepsThinking
             | Self::ClaudePythonOnlyOffersDirect => nanocode_durability::sim::Mutation::None,
         }
@@ -396,16 +506,40 @@ impl CarryMutation {
             Self::ClaudePythonOnlyOffersDirect => {
                 nanocode::claude::sim::Mutation::PythonOnlyOffersDirect
             }
+            Self::ClaudeEndAfterToolsIgnored => {
+                nanocode::claude::sim::Mutation::EndAfterToolsIgnored
+            }
+            Self::ClaudeEndAfterToolsKeepsSteers => {
+                nanocode::claude::sim::Mutation::EndAfterToolsKeepsSteers
+            }
+            Self::ClaudeEndAfterToolsNudgesSilentAnswer => {
+                nanocode::claude::sim::Mutation::EndAfterToolsNudgesSilentAnswer
+            }
+            Self::ClaudeEndAfterToolsResumesLateResult => {
+                nanocode::claude::sim::Mutation::EndAfterToolsResumesLateResult
+            }
+            Self::ClaudeSteerPreemptsCell => nanocode::claude::sim::Mutation::SteerPreemptsCell,
+            Self::ClaudeNowWaits => nanocode::claude::sim::Mutation::NowWaits,
+            Self::ClaudeSteerDeadlineIgnored => {
+                nanocode::claude::sim::Mutation::SteerDeadlineIgnored
+            }
+            Self::ClaudeNowKeepsOutput => nanocode::claude::sim::Mutation::NowKeepsOutput,
             _ => nanocode::claude::sim::Mutation::None,
         }
     }
 
     const fn codex(self) -> nanocode_backend_codex::sim::Mutation {
         match self {
-            Self::CodexSamplingSteerPreemptsCell => {
-                nanocode_backend_codex::sim::Mutation::SamplingSteerPreemptsCell
+            Self::CodexSteerPreemptsCell => {
+                nanocode_backend_codex::sim::Mutation::SteerPreemptsCell
             }
-            Self::CodexToolSteerWaits => nanocode_backend_codex::sim::Mutation::ToolSteerWaits,
+            Self::CodexNowWaits => nanocode_backend_codex::sim::Mutation::NowWaits,
+            Self::CodexNowKeepsOutput => nanocode_backend_codex::sim::Mutation::NowKeepsOutput,
+            Self::CodexCutUnsettled => nanocode_backend_codex::sim::Mutation::CutUnsettled,
+            Self::CodexCutUngated => nanocode_backend_codex::sim::Mutation::CutUngated,
+            Self::CodexSteerDeadlineIgnored => {
+                nanocode_backend_codex::sim::Mutation::SteerDeadlineIgnored
+            }
             Self::CodexExtractUnshifted => nanocode_backend_codex::sim::Mutation::ExtractUnshifted,
             Self::CodexTurnEnvelopeDropped => {
                 nanocode_backend_codex::sim::Mutation::TurnEnvelopeDropped
@@ -455,7 +589,28 @@ impl CarryMutation {
             Self::CodexFactsStaleFoldKept => {
                 nanocode_backend_codex::sim::Mutation::FactsStaleFoldKept
             }
+            Self::CodexEndAfterToolsKeepsSteers => {
+                nanocode_backend_codex::sim::Mutation::EndAfterToolsKeepsSteers
+            }
             _ => nanocode_backend_codex::sim::Mutation::None,
+        }
+    }
+
+    const fn pi(self) -> nanocode_backend_pi::sim::Mutation {
+        match self {
+            Self::PiEndAfterToolsIgnored => {
+                nanocode_backend_pi::sim::Mutation::EndAfterToolsIgnored
+            }
+            Self::PiEndAfterToolsKeepsSteers => {
+                nanocode_backend_pi::sim::Mutation::EndAfterToolsKeepsSteers
+            }
+            Self::PiNowWaits => nanocode_backend_pi::sim::Mutation::NowWaits,
+            Self::PiSteerDeadlineIgnored => {
+                nanocode_backend_pi::sim::Mutation::SteerDeadlineIgnored
+            }
+            Self::PiSteerPreemptsCell => nanocode_backend_pi::sim::Mutation::SteerPreemptsCell,
+            Self::PiNowKeepsOutput => nanocode_backend_pi::sim::Mutation::NowKeepsOutput,
+            _ => nanocode_backend_pi::sim::Mutation::None,
         }
     }
 
@@ -851,7 +1006,7 @@ impl nanocode::http::Layer for CodexWire {
     }
 }
 
-fn json_headers() -> nanocode_http::types::HeaderMap {
+pub(crate) fn json_headers() -> nanocode_http::types::HeaderMap {
     let mut headers = nanocode_http::types::HeaderMap::new();
     headers.insert(
         nanocode_http::types::header::CONTENT_TYPE,
@@ -1227,13 +1382,38 @@ async fn carry_turn(
         _ if facts => PromptRequest::new(format!("{FACTS_TURN} {request_id}"))
             .carry_steer(STEER_ID, Prompt::new(STEER_TEXT)),
         CarryMutation::None
+        | CarryMutation::ClaudeEndAfterToolsIgnored
+        | CarryMutation::ClaudeEndAfterToolsKeepsSteers
+        | CarryMutation::ClaudeEndAfterToolsNudgesSilentAnswer
+        | CarryMutation::ClaudeEndAfterToolsResumesLateResult
+        | CarryMutation::CodexEndAfterToolsKeepsSteers
+        | CarryMutation::AntigravityEndAfterToolsIgnored
+        | CarryMutation::AntigravityEndAfterToolsKeepsSteers
+        | CarryMutation::PiEndAfterToolsIgnored
+        | CarryMutation::PiEndAfterToolsKeepsSteers
         | CarryMutation::CodexExtractUnshifted
         | CarryMutation::CodexTurnEnvelopeDropped
         | CarryMutation::GateDropped
         | CarryMutation::SteerWaitsRound
         | CarryMutation::PassEndSkipsSteerRead
-        | CarryMutation::CodexSamplingSteerPreemptsCell
-        | CarryMutation::CodexToolSteerWaits
+        | CarryMutation::ClaudeSteerPreemptsCell
+        | CarryMutation::CodexSteerPreemptsCell
+        | CarryMutation::AntigravitySteerPreemptsCell
+        | CarryMutation::ClaudeNowWaits
+        | CarryMutation::ClaudeSteerDeadlineIgnored
+        | CarryMutation::CodexNowWaits
+        | CarryMutation::CodexSteerDeadlineIgnored
+        | CarryMutation::AntigravityNowWaits
+        | CarryMutation::AntigravitySteerDeadlineIgnored
+        | CarryMutation::PiNowWaits
+        | CarryMutation::PiSteerDeadlineIgnored
+        | CarryMutation::PiSteerPreemptsCell
+        | CarryMutation::ClaudeNowKeepsOutput
+        | CarryMutation::AntigravityNowKeepsOutput
+        | CarryMutation::PiNowKeepsOutput
+        | CarryMutation::CodexNowKeepsOutput
+        | CarryMutation::CodexCutUnsettled
+        | CarryMutation::CodexCutUngated
         | CarryMutation::CodexFactsResumeExecutes
         | CarryMutation::CodexFactsTurnUnseeded
         | CarryMutation::CodexCompactionUnclassified
@@ -2255,6 +2435,7 @@ fn simulate(seed: u64, mutation: CarryMutation, gatelog: bool) -> Outcome {
     nanocode::claude::sim::mutate(mutation.claude());
     nanocode_backend_codex::sim::mutate(mutation.codex());
     nanocode_backend_antigravity::sim::mutate(mutation.antigravity());
+    nanocode_backend_pi::sim::mutate(mutation.pi());
     nanocode::session_host::inbox_sim::mutate(mutation.inbox());
     nanocode_gates::sim::mutate(mutation.gates());
     nanocode_gatelog::sim::mutate(mutation.gatelog());
@@ -2389,6 +2570,22 @@ fn simulate(seed: u64, mutation: CarryMutation, gatelog: bool) -> Outcome {
         Ok(calls) => {
             stats.model_calls += calls;
             digest = fnv(digest, format!("steer_preempt {calls}").as_bytes());
+        }
+        Err(error) => wrong.push(error),
+    }
+    stats.cases += 1;
+    match crate::endaftertools::check(seed, &clock) {
+        Ok(calls) => {
+            stats.model_calls += calls;
+            digest = fnv(digest, format!("end_after_tools {calls}").as_bytes());
+        }
+        Err(error) => wrong.push(error),
+    }
+    stats.cases += 1;
+    match crate::steercell::check(seed, &clock) {
+        Ok(calls) => {
+            stats.model_calls += calls;
+            digest = fnv(digest, format!("steer_cell {calls}").as_bytes());
         }
         Err(error) => wrong.push(error),
     }

@@ -4,10 +4,10 @@ use crate::request::{Ids, Prefix};
 use nanocode_agent_core::{
     Agent, AgentSessionContext, Capabilities, ForkRequest, HarnessFamily, Lineage, ModelSelection,
     ModelTransport, NanocodeError, Persistence, Result, ServiceTier, SessionCheckpoint, SideAnswer,
-    SpawnOptions, SteerReceiptStatus, Thinking,
+    SpawnOptions, SteerPriority, SteerReceiptStatus, Thinking,
     backend::{
         BackendFuture, BackendPrompt, BackendPromptRoute, BackendTurn, BackendTurnKey,
-        CompactionResult, LifecycleBackend, ParkedCall, TurnBoundary,
+        CompactionResult, ContextBudget, LifecycleBackend, ParkedCall, TurnBoundary,
     },
     events::{AgentEventKind, AgentEventPublisher, AgentEvents, AgentOutput, EventPayload},
     input::{Prompt, PromptInput},
@@ -27,7 +27,6 @@ pub const USAGE_LOG: &str = "usage.jsonl";
 pub struct Config {
     pub client: Client,
     pub profile: Profile,
-    pub prefix: Prefix,
     pub ids: Ids,
     pub nano: NanoTools,
     pub model: ModelSelection,
@@ -46,10 +45,22 @@ pub struct Config {
     pub facts: Option<crate::facts::AntigravityFacts>,
     pub host_reinvokes_root: bool,
     pub steer_preempts_model: bool,
-    pub tool_result_clearing: Option<(u32, u64)>,
     pub images: nanocode_tool_host::image::ImageHistory,
     pub pinned_template: crate::fold::PinnedTemplate,
+    pub live: crate::fold::PinnedTemplate,
     pub pending_system_notice: Option<String>,
+}
+
+pub(crate) struct Pinned {
+    pub(crate) template: crate::fold::PinnedTemplate,
+    pub(crate) prefix: Prefix,
+}
+
+impl Pinned {
+    pub(crate) fn new(template: crate::fold::PinnedTemplate) -> Self {
+        let prefix = Prefix::new(&template);
+        Self { template, prefix }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
@@ -108,6 +119,8 @@ pub(crate) struct Steer {
     pub(crate) bound: Option<u32>,
     pub(crate) id: Option<String>,
     pub(crate) prompt: Prompt,
+    pub(crate) due: Option<nanocode_platform::Instant>,
+    pub(crate) cuts: bool,
 }
 
 pub(crate) struct Turn {
@@ -120,10 +133,12 @@ pub(crate) struct Turn {
     pub(crate) stop: Signal,
     pub(crate) started: AtomicBool,
     pub(crate) accepting: AtomicBool,
+    pub(crate) ending: AtomicBool,
     pub(crate) calls: AtomicU32,
     pub(crate) steered: AtomicU32,
     pub(crate) steers: Atom<Vec<Steer>>,
     pub(crate) preempt: watch::Sender<u64>,
+    pub(crate) cut: watch::Sender<u64>,
     pub(crate) carried: Vec<(String, Prompt)>,
     pub(crate) settled: Signal,
     pub(crate) events: AgentEventPublisher,
@@ -143,6 +158,7 @@ pub(crate) struct Inner {
     pub(crate) noticed: AtomicBool,
     pub(crate) notices: Atom<Vec<String>>,
     pub(crate) pending_system_notice: Atom<Option<String>>,
+    pub(crate) pinned: Atom<Pinned>,
     pub(crate) initialized: AtomicBool,
     pub(crate) pages: nanocode_sync::Slot<crate::pages::Pages>,
     pub(crate) auto_compact: Atom<Option<u64>>,
@@ -308,9 +324,18 @@ impl Inner {
         self.life.store(STOPPED, Ordering::SeqCst);
     }
 
-    pub(crate) fn compaction_limit(&self) -> u64 {
+    pub(crate) fn compaction_trigger(&self) -> Option<u64> {
+        if nanocode_home::session_settings().auto_compact == Some(false) {
+            return None;
+        }
         let limit = self.profile.get().compaction_limit;
-        self.auto_compact.get().map_or(limit, |set| set.min(limit))
+        Some(match *self.auto_compact.get() {
+            Some(trigger) if crate::sim::mutated(crate::sim::Mutation::TriggerClamped) => {
+                trigger.min(limit)
+            }
+            Some(trigger) => trigger,
+            None => limit,
+        })
     }
 
     pub(crate) fn thinking(&self) -> Thinking {
@@ -496,6 +521,7 @@ impl Driver {
         let profile = config.profile.clone();
         let thinking = config.thinking;
         let pending_system_notice = config.pending_system_notice.clone();
+        let pinned = Pinned::new(config.pinned_template.clone());
         let fresh = State {
             transcript: config.logs.is_some().then(Vec::new),
             ..State::default()
@@ -513,6 +539,7 @@ impl Driver {
                 steer_jobs,
                 life: AtomicU8::new(OPEN),
                 pending_system_notice: Atom::new(pending_system_notice),
+                pinned: Atom::new(pinned),
                 noticed: AtomicBool::new(false),
                 notices: Atom::default(),
                 initialized: AtomicBool::new(false),
@@ -659,7 +686,7 @@ impl LifecycleBackend for Driver {
         let inner = Arc::clone(&self.inner);
         Box::pin(async move {
             crate::images::store_prompt_images(&inner.config.images, &mut prompt).await?;
-            inner.steer(key.0, None, prompt).await
+            inner.steer(key.0, None, prompt, SteerPriority::Next).await
         })
     }
 
@@ -672,7 +699,23 @@ impl LifecycleBackend for Driver {
         let inner = Arc::clone(&self.inner);
         Box::pin(async move {
             crate::images::store_prompt_images(&inner.config.images, &mut prompt).await?;
-            inner.steer(key.0, Some(id), prompt).await
+            inner
+                .steer(key.0, Some(id), prompt, SteerPriority::Next)
+                .await
+        })
+    }
+
+    fn steer_with_priority(
+        &self,
+        key: BackendTurnKey,
+        id: String,
+        mut prompt: Prompt,
+        priority: SteerPriority,
+    ) -> BackendFuture<Result<()>> {
+        let inner = Arc::clone(&self.inner);
+        Box::pin(async move {
+            crate::images::store_prompt_images(&inner.config.images, &mut prompt).await?;
+            inner.steer(key.0, Some(id), prompt, priority).await
         })
     }
 
@@ -724,6 +767,14 @@ impl LifecycleBackend for Driver {
         Box::pin(async move { inner.cancel(key.0).await })
     }
 
+    fn end_after_tools(&self, key: BackendTurnKey) -> BackendFuture<Result<()>> {
+        let inner = Arc::clone(&self.inner);
+        Box::pin(async move {
+            inner.end_after_tools(key.0);
+            Ok(())
+        })
+    }
+
     fn cancel_active(&self) -> BackendFuture<Result<()>> {
         let inner = Arc::clone(&self.inner);
         Box::pin(async move { inner.cancel_active().await })
@@ -771,6 +822,9 @@ impl LifecycleBackend for Driver {
             if inner.life() != OPEN {
                 return Err(NanocodeError::AgentStopped);
             }
+            if let Some(trigger) = limit {
+                ContextBudget::check_trigger(trigger, inner.profile.get().context_window)?;
+            }
             inner.auto_compact.set(limit);
             Ok(())
         })
@@ -815,6 +869,20 @@ impl LifecycleBackend for Driver {
     fn side_question(&self, question: String) -> BackendFuture<Result<SideAnswer>> {
         let inner = Arc::clone(&self.inner);
         Box::pin(async move { inner.side_question(question).await })
+    }
+
+    fn context_budget(&self) -> BackendFuture<Result<ContextBudget>> {
+        let inner = Arc::clone(&self.inner);
+        Box::pin(async move {
+            if inner.life() != OPEN {
+                return Err(NanocodeError::AgentStopped);
+            }
+            Ok(ContextBudget {
+                window: inner.profile.get().context_window,
+                trigger: inner.compaction_trigger(),
+                estimated_input: inner.settled.get().prompt_tokens,
+            })
+        })
     }
 
     fn transcript(&self) -> BackendFuture<Result<Vec<nanocode_agent_core::input::PromptMessage>>> {

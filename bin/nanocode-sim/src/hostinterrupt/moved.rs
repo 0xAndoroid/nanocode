@@ -98,7 +98,6 @@ struct Model {
     reached: AtomicBool,
     calls: AtomicU64,
     lookups: AtomicU64,
-    finished_children: AtomicU64,
     replays: AtomicU64,
 }
 
@@ -183,7 +182,6 @@ impl Model {
 
     fn child(&self, messages: &[Value]) -> Reply {
         if has_result(messages, "") {
-            self.finished_children.fetch_add(1, Ordering::AcqRel);
             return Reply::Text(CHILD_DONE);
         }
         python(format!(
@@ -248,10 +246,31 @@ impl nanocode::FunctionHandler for Lookup {
     }
 }
 
+async fn finished(runtime: &Nanocode) -> Result<u64, String> {
+    let control = runtime
+        .subagents()
+        .ok_or("the durable runtime has no subagents")?;
+    let listed = control
+        .registry()
+        .directory(SESSION, true, false)
+        .await
+        .map_err(|error| format!("directory: {error}"))?;
+    let finished = listed
+        .iter()
+        .filter(|entry| {
+            matches!(
+                entry.status,
+                nanocode_subagents::AgentStatus::Completed { .. }
+            )
+        })
+        .count();
+    Ok(u64::try_from(finished).expect("a child count fits in u64"))
+}
+
 async fn reached(runtime: &Nanocode, wire: &Wire) -> Result<(), String> {
     let children = wire.0.case.children;
     while !wire.0.reached.load(Ordering::Acquire)
-        || wire.0.finished_children.load(Ordering::Acquire) < children
+        || finished(runtime).await? < children
         || !runtime
             .pending_turns(SESSION)
             .await
@@ -542,7 +561,6 @@ pub(super) fn simulate_case(seed: u64, case: Case) -> (Vec<String>, u64) {
         reached: AtomicBool::new(false),
         calls: AtomicU64::new(0),
         lookups: AtomicU64::new(0),
-        finished_children: AtomicU64::new(0),
         replays: AtomicU64::new(0),
     }));
     let label = format!("host_interrupt moved gatelog {case:?}");

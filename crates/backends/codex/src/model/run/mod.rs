@@ -13,6 +13,7 @@ mod turn;
 use continuation::ExecutionPhase;
 use images::*;
 use lifecycle::*;
+pub(crate) use lifecycle::{context_budget, set_compaction_trigger};
 use responses::*;
 pub(crate) use state::ContinuationPolicy;
 use state::*;
@@ -70,7 +71,9 @@ use crate::{
     prompt_cache::ModelPromptCache,
     usage::TurnUsage,
 };
-use nanocode_agent_core::backend::{CompactionContent, CompactionResult, EncryptedCompaction};
+use nanocode_agent_core::backend::{
+    CompactionContent, CompactionResult, ContextBudget, EncryptedCompaction,
+};
 use nanocode_code_mode::contract::{HistorySource, SharedHistory};
 use nanocode_tool_host::{
     ToolContext, Tools,
@@ -124,7 +127,6 @@ pub(crate) struct ModelRun {
 
 pub(crate) struct TurnSteering {
     pub(crate) preempt: watch::Receiver<u64>,
-    pub(crate) instant_tool_steering: bool,
     pub(crate) receiver: crate::agent::execution::SteerQueue,
     pub(crate) retained: Vec<QueuedSteer>,
     pub(crate) model_call_index: Arc<std::sync::atomic::AtomicU32>,
@@ -172,6 +174,7 @@ pub(crate) struct ModelCheckpoint {
     provider_session_id: Arc<str>,
     conversation: ConversationState,
     request_prefix: Arc<[ResponseItem]>,
+    prefix_settings: Option<Arc<str>>,
     prompt_cache_key: Arc<str>,
     preserve_inherited_delta: bool,
     global_instructions: Option<Arc<str>>,
@@ -201,6 +204,10 @@ impl ModelCheckpoint {
         self.provider_session_id = provider_session_id;
     }
 
+    pub(crate) fn rekey(&mut self, prompt_cache_key: Arc<str>) {
+        self.prompt_cache_key = prompt_cache_key;
+    }
+
     pub(crate) fn workspace(&self) -> &str {
         &self.workspace
     }
@@ -210,6 +217,14 @@ impl ModelCheckpoint {
 
     pub(crate) const fn shared_request_prefix(&self) -> &Arc<[ResponseItem]> {
         &self.request_prefix
+    }
+
+    pub(crate) fn prefix_settings(&self) -> Option<&str> {
+        self.prefix_settings.as_deref()
+    }
+
+    pub(crate) fn restore_prefix_settings(&mut self, settings: Option<Arc<str>>) {
+        self.prefix_settings = settings;
     }
 
     pub(crate) fn prompt_cache_key(&self) -> &str {
@@ -230,6 +245,10 @@ impl ModelCheckpoint {
 
     pub(crate) fn restore_reasoning(&mut self, reasoning: crate::reasoning::ReasoningState) {
         self.conversation.reasoning = reasoning;
+    }
+
+    pub(crate) fn active_context_tokens(&self) -> u64 {
+        self.conversation.active_context_tokens()
     }
 
     pub(crate) fn context_usage(&self) -> crate::session::ContextUsage {
@@ -292,6 +311,7 @@ impl ModelCheckpoint {
             provider_session_id,
             conversation,
             request_prefix,
+            prefix_settings: None,
             prompt_cache_key,
             preserve_inherited_delta: false,
             global_instructions,
@@ -333,6 +353,7 @@ impl ModelCheckpoint {
             provider_session_id,
             conversation,
             request_prefix,
+            prefix_settings: None,
             prompt_cache_key,
             preserve_inherited_delta: false,
             global_instructions,
@@ -464,6 +485,7 @@ impl ModelRun {
                 workspace: checkpoint.workspace,
                 tools: runtime,
                 factory,
+                prefix_settings: checkpoint.prefix_settings,
                 conversation: checkpoint.conversation,
                 context,
                 preserve_inherited_delta: checkpoint.preserve_inherited_delta,
@@ -522,6 +544,12 @@ impl ModelRun {
         self.compaction_thinking = thinking;
     }
 
+    pub(crate) fn set_compaction_trigger(&mut self, trigger: Option<u64>) {
+        if self.config.auto_compact_token_limit != trigger {
+            Arc::make_mut(&mut self.config).auto_compact_token_limit = trigger;
+        }
+    }
+
     pub(crate) const fn set_defaults(&mut self, defaults: crate::durability::Settings) {
         self.defaults = Some(defaults);
     }
@@ -564,6 +592,17 @@ impl ModelRun {
         if let Some(tools) = &self.active_tools {
             tools.cancel().await;
         }
+    }
+
+    pub(crate) fn instructions_drift(&self) -> Option<String> {
+        let session = self.session.as_ref()?;
+        let changed = nanocode_agent_core::instructions_changed(
+            prefix_instructions(session.factory.profile().prefix())?,
+            &self.config.base_system_prompt(),
+        )?;
+        (crate::sim::mutated(crate::sim::Mutation::DriftNoticeRepeats)
+            || !self.developer_notice_current(nanocode_agent_core::INSTRUCTIONS_CHANGED, &changed))
+        .then_some(changed)
     }
 
     pub(crate) fn developer_notice_current(&self, prefix: &str, text: &str) -> bool {
@@ -643,6 +682,7 @@ impl ModelRun {
             provider_session_id: Arc::from(session.factory.profile().session_id()),
             conversation: session.conversation.clone(),
             request_prefix: session.factory.profile().shared_prefix(),
+            prefix_settings: session.prefix_settings.clone(),
             prompt_cache_key: Arc::from(session.factory.profile().prompt_cache_key()),
             preserve_inherited_delta: true,
             global_instructions: self.global_instructions.clone(),
@@ -743,6 +783,7 @@ impl ModelRun {
             provider_session_id: Arc::from(session.factory.profile().session_id()),
             conversation: session.conversation.clone(),
             request_prefix: session.factory.profile().shared_prefix(),
+            prefix_settings: session.prefix_settings.clone(),
             prompt_cache_key: Arc::from(session.factory.profile().prompt_cache_key()),
             preserve_inherited_delta: true,
             global_instructions: self.global_instructions.clone(),
@@ -779,6 +820,7 @@ impl ModelRun {
             workspace,
             tools,
             factory,
+            prefix_settings: live_prefix_settings(),
             conversation: ConversationState::empty(canonical_context),
             context,
             preserve_inherited_delta: false,
@@ -804,6 +846,10 @@ impl ModelRun {
             ResponsesTransport::Https => &self.config.api_base_url,
         }
     }
+}
+
+pub(super) fn live_prefix_settings() -> Option<Arc<str>> {
+    nanocode_agent_core::pinned_settings(&nanocode_home::session_settings()).map(Arc::from)
 }
 
 pub(crate) fn spawned_tool_output_tokens(model: Model) -> usize {
@@ -893,7 +939,15 @@ pub(crate) fn prepare_resumed_checkpoint(
     if replaced && let ContextBaseline::Known(snapshot) = &mut checkpoint.context_baseline {
         snapshot.environment = None;
     }
-    let refresh = replaced || nanocode_home::session_settings().overrides_prefix();
+    let live_settings = live_prefix_settings();
+    let repin = !crate::sim::mutated(crate::sim::Mutation::SettingsChangeKeepsPin)
+        && nanocode_agent_core::settings_repin(
+            checkpoint.prefix_settings.as_deref(),
+            live_settings.as_deref(),
+        );
+    let refresh = repin
+        || (crate::sim::mutated(crate::sim::Mutation::PinDropsOnSettings)
+            && (replaced || nanocode_home::session_settings().overrides_prefix()));
     if refresh || !config.store_responses {
         checkpoint.conversation.reset_for_full_request();
         checkpoint.preserve_inherited_delta = false;
@@ -933,6 +987,7 @@ pub(crate) fn prepare_resumed_checkpoint(
             config.headless_tuning(),
         )?
         .shared_prefix();
+        checkpoint.prefix_settings = live_settings;
     }
     let selected_agents_md = context_source
         .project_instructions(checkpoint.workspace())
@@ -943,6 +998,20 @@ pub(crate) fn prepare_resumed_checkpoint(
         runtime,
         context_source,
         selected_agents_md,
+    })
+}
+
+fn prefix_instructions(prefix: &[ResponseItem]) -> Option<&str> {
+    prefix.iter().find_map(|item| match item {
+        ResponseItem::Message {
+            role: MessageRole::Developer,
+            content,
+            ..
+        } => match content.as_slice() {
+            [ContentItem::InputText { text }] => Some(&**text),
+            _ => None,
+        },
+        _ => None,
     })
 }
 
@@ -996,6 +1065,7 @@ pub(crate) fn prepare_history_checkpoint(
         None,
         None,
     )?;
+    checkpoint.restore_prefix_settings(live_prefix_settings());
     checkpoint.restore_reasoning(reasoning);
     let checkpoint = code_only_checkpoint(checkpoint, &runtime);
     Ok(PreparedCheckpoint {

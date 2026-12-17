@@ -108,24 +108,51 @@ pub(super) struct CompactionEffort {
 pub(super) struct CompactionContext<'a> {
     pub(super) snapshot: Option<&'a ContextSnapshot>,
     pub(super) phase: CompactionPhase,
-    pub(super) has_subagents: bool,
+    pub(super) tools: &'a ToolRuntime,
+    pub(super) settings: &'a mut Option<Arc<str>>,
+}
+
+pub(crate) fn compaction_trigger(config: &ModelConfig, model: Model) -> Option<u64> {
+    if nanocode_home::session_settings().auto_compact == Some(false) {
+        return None;
+    }
+    match config.auto_compact_token_limit {
+        Some(trigger) if !crate::sim::mutated(crate::sim::Mutation::TriggerIgnored) => {
+            Some(trigger)
+        }
+        _ => Some(compaction::default_auto_compact_token_limit(
+            model.as_str(),
+            config.context_window_tokens,
+        )),
+    }
+}
+
+pub(crate) fn set_compaction_trigger(
+    config: &mut Arc<ModelConfig>,
+    trigger: Option<u64>,
+) -> Result<()> {
+    if let Some(trigger) = trigger {
+        ContextBudget::check_trigger(trigger, config.context_window_tokens)?;
+    }
+    Arc::make_mut(config).auto_compact_token_limit = trigger;
+    Ok(())
+}
+
+pub(crate) fn context_budget(
+    config: &ModelConfig,
+    model: Model,
+    estimated_input: u64,
+) -> ContextBudget {
+    ContextBudget {
+        window: config.context_window_tokens,
+        trigger: compaction_trigger(config, model),
+        estimated_input,
+    }
 }
 
 impl ModelRun {
     pub(super) fn auto_compact_token_limit(&self) -> Option<u64> {
-        if nanocode_home::session_settings().auto_compact == Some(false) {
-            return None;
-        }
-        let window = self.config.context_window_tokens;
-        self.config
-            .auto_compact_token_limit
-            .map(|limit| limit.min(window))
-            .or_else(|| {
-                Some(compaction::default_auto_compact_token_limit(
-                    self.model.as_str(),
-                    window,
-                ))
-            })
+        compaction_trigger(&self.config, self.model)
     }
 
     pub(super) fn compaction_effort(
@@ -150,13 +177,14 @@ impl ModelRun {
         &mut self,
         after_model_call_index: u32,
         conversation: &mut ConversationState,
-        factory: &ResponsesAttemptFactory,
+        factory: &mut ResponsesAttemptFactory,
         context: CompactionContext<'_>,
     ) -> Result<bool> {
         let CompactionContext {
             snapshot,
             phase,
-            has_subagents,
+            tools,
+            settings,
         } = context;
         if let Some(policy) = self.config.working_state {
             conversation.managed.apply_working_state(policy);
@@ -178,6 +206,7 @@ impl ModelRun {
                 self.compaction_effort(&conversation.reasoning),
             )
             .await?;
+        self.repin(factory, tools, settings)?;
         conversation.observe_server_reasoning(server_reasoning_included);
         match phase {
             CompactionPhase::MidTurn if !nanocode_home::session_settings().exact_instructions => {
@@ -188,7 +217,7 @@ impl ModelRun {
                 let budget = self.turn_budget(conversation, BudgetPhase::Compact)?;
                 conversation.install_mid_turn_compaction(
                     item,
-                    developer_context(&self.config, self.thinking, has_subagents),
+                    developer_context(&self.config, self.thinking, tools.contains("spawn_agent")),
                     canonical_context,
                     factory.profile().prefix(),
                 );
@@ -214,6 +243,30 @@ impl ModelRun {
         .await?;
         self.force_compaction = false;
         Ok(true)
+    }
+
+    pub(super) fn repin(
+        &self,
+        factory: &mut ResponsesAttemptFactory,
+        tools: &ToolRuntime,
+        settings: &mut Option<Arc<str>>,
+    ) -> Result<()> {
+        if crate::sim::mutated(crate::sim::Mutation::CompactionKeepsPin) {
+            return Ok(());
+        }
+        let live = request_profile(
+            factory.profile().session_id(),
+            factory.profile().prompt_cache_key(),
+            try_model_tools(tools, &self.config, self.model, self.events.request_id())?,
+            &self.config.base_system_prompt(),
+            self.model,
+            self.config.lean_custom_tool_arguments,
+            self.config.headless_tuning(),
+        )?
+        .shared_prefix();
+        *factory = factory.with_prefix(live);
+        *settings = super::live_prefix_settings();
+        Ok(())
     }
 
     pub(super) fn sends_warmup(&self) -> bool {

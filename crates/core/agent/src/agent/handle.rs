@@ -1448,6 +1448,10 @@ impl Agent {
         self.backend.set_compaction_thinking(thinking).await
     }
 
+    pub async fn context_budget(&self) -> Result<backend::ContextBudget> {
+        self.backend.context_budget().await
+    }
+
     pub async fn set_fast_mode(&self, enabled: bool) -> Result<()> {
         self.set_service_tier(ServiceTier::from_fast_mode(enabled))
             .await

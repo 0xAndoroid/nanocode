@@ -124,6 +124,7 @@ impl ClaudeFold {
             tool_result_tokens: template.tool_result_tokens,
             policy: rendering.policy.clone(),
             wire_profile: rendering.wire_profile.clone(),
+            settings: template.settings.clone(),
         };
         Ok(Some(Fact::Decision(Decision::Backend(
             to_raw_value(&head).map_err(invalid)?,

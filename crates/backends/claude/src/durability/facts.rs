@@ -1,8 +1,8 @@
 use std::{future::Future, pin::Pin, sync::Arc};
 
 use crate::durability_rt::facts::{
-    Decision, Fact, FactLog, FoldError, Folded, Input, InputKind, OwnedFact, PackSource,
-    commit_fact_with, fold_facts,
+    Decision, Fact, FactLog, FoldError, Folded, ForkPolicy, Input, InputKind, OwnedFact,
+    PackSource, commit_fact_with, fold_facts,
 };
 use nanocode_agent_core::{NanocodeError, Result};
 use nanocode_sync::{future, mpsc, oneshot};
@@ -605,12 +605,39 @@ impl ClaudeFacts {
     }
 
     pub(crate) async fn fork_boundary(&self) -> Result<Option<super::Restored>> {
-        self.run(|owner| {
+        self.run(move |owner| {
             Box::pin(async move {
-                let boundary = Folded::<ClaudeFold>::before_incomplete_turn(&*owner.log)
-                    .await
-                    .map_err(store_error)?;
+                let boundary = Folded::<ClaudeFold>::before_incomplete_turn_by(
+                    &*owner.log,
+                    ForkPolicy::Ordinary,
+                )
+                .await
+                .map_err(store_error)?;
                 Ok(boundary.map(|fold| fold.state().restored()))
+            })
+        })
+        .await?
+    }
+
+    pub(crate) async fn compactable_seed(&self) -> Result<Option<super::Restored>> {
+        self.run(move |owner| {
+            Box::pin(async move {
+                let folded = match Folded::<ClaudeFold>::before_incomplete_turn_by(
+                    &*owner.log,
+                    ForkPolicy::compactable(),
+                )
+                .await
+                .map_err(store_error)?
+                {
+                    Some(fold) => fold,
+                    None if crate::sim::mutated(crate::sim::Mutation::CompactableSeedLive) => {
+                        return Ok(None);
+                    }
+                    None => fold_facts::<ClaudeFold>(&*owner.log)
+                        .await
+                        .map_err(store_error)?,
+                };
+                Ok(Some(folded.state().restored()))
             })
         })
         .await?

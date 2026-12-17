@@ -179,9 +179,10 @@ enum Case {
     HostOwnedCancelCompletion,
     HostOwnedCancelPendingCompletion,
     WaitRead,
+    FastChild,
 }
 
-const CASES: [Case; 13] = [
+const CASES: [Case; 14] = [
     Case::NoCrash,
     Case::CrashWhileAwaitingChild,
     Case::CrashInContinuation,
@@ -195,6 +196,7 @@ const CASES: [Case; 13] = [
     Case::HostOwnedCancelCompletion,
     Case::HostOwnedCancelPendingCompletion,
     Case::WaitRead,
+    Case::FastChild,
 ];
 
 #[derive(Default)]
@@ -367,6 +369,8 @@ impl HttpTransport for WireTransport {
 struct Inbox {
     hang_result: AtomicBool,
     hang_finishing: AtomicBool,
+    pause_pass_end: AtomicBool,
+    pass_end_paused: AtomicBool,
     owns: AtomicBool,
     answer: Atom<Option<String>>,
     replayed: Atom<Vec<String>>,
@@ -400,6 +404,16 @@ impl InboxHost for Inbox {
                 event.request_id.as_deref() == Some(REQUEST)
                     && event.event.get().contains("\"type\":\"result\"")
             });
+            let pass_end = events.iter().any(|event| {
+                event.request_id.as_deref() == Some(REQUEST)
+                    && event.event.get().contains("\"run.completed\"")
+            });
+            if pass_end && self.pause_pass_end.swap(false, Ordering::AcqRel) {
+                self.pass_end_paused.store(true, Ordering::Release);
+                while self.pass_end_paused.load(Ordering::Acquire) {
+                    nanocode_platform::sleep(Duration::from_millis(5)).await;
+                }
+            }
             for event in &events {
                 if let Ok(body) = serde_json::from_str::<Value>(event.event.get()) {
                     if body
@@ -495,6 +509,7 @@ struct Process<L: TurnLog + ?Sized = GateLog> {
     pump: HostFuture<'static, ()>,
     runtime: Nanocode,
     store: SessionStore,
+    host: Arc<Inbox>,
 }
 
 struct SessionMedia {
@@ -556,6 +571,7 @@ async fn open_session_log(
         pump,
         runtime,
         store,
+        host: Arc::clone(inbox_host),
     })
 }
 
@@ -636,6 +652,7 @@ async fn open(
         pump,
         runtime,
         store,
+        host: Arc::clone(inbox_host),
     })
 }
 
@@ -765,6 +782,9 @@ async fn watch<L: Submittable + ?Sized>(
     case: Case,
 ) -> Result<(), String> {
     let inbox = &process.inbox;
+    if case == Case::FastChild {
+        return finish_child_at_pass_end(process, wire).await;
+    }
     let cancels = matches!(
         case,
         Case::CancelWhileAwaitingChild | Case::HostOwnedCancel | Case::HostOwnedCancelLate
@@ -832,6 +852,25 @@ async fn watch<L: Submittable + ?Sized>(
         }
         return Ok(());
     }
+}
+
+async fn finish_child_at_pass_end<L: Submittable + ?Sized>(
+    process: &Process<L>,
+    wire: &Wire,
+) -> Result<(), String> {
+    let Some(subagents) = process.runtime.subagents() else {
+        return Err("the runtime has no subagent control".to_owned());
+    };
+    while !process.host.pass_end_paused.load(Ordering::Acquire) {
+        nanocode_platform::sleep(Duration::from_millis(5)).await;
+    }
+    wire.released.store(true, Ordering::Release);
+    let mut activity = subagents.activity(SESSION).await;
+    while !activity.active.is_empty() || activity.pending_completions.is_empty() {
+        activity = subagents.activity_after(SESSION, activity.revision).await;
+    }
+    process.host.pass_end_paused.store(false, Ordering::Release);
+    Ok(())
 }
 
 async fn settle<L: TurnLog + ?Sized>(process: &Process<L>) -> Result<(), String> {
@@ -939,6 +978,10 @@ fn simulate_case(seed: u64, case: Case, drop_receipts: bool) -> (Run, u64) {
                 .set(Some((PROMPT.to_owned(), "spawned".to_owned())));
         }
         Case::WaitRead => wire.waits.store(true, Ordering::Release),
+        Case::FastChild => {
+            wire.held.store(true, Ordering::Release);
+            inbox.pause_pass_end.store(true, Ordering::Release);
+        }
     }
     let mut run = Run::default();
     let mut done = false;
@@ -991,6 +1034,12 @@ fn simulate_case(seed: u64, case: Case, drop_receipts: bool) -> (Run, u64) {
     ) {
         run.wrong
             .extend((run.crashes == 0).then(|| "the crash never happened".to_owned()));
+    }
+    if case == Case::FastChild && run.crashes > 0 {
+        run.wrong.push(format!(
+            "the request's pass end waited for child B to finish and the run crashed {} times",
+            run.crashes
+        ));
     }
     let calls = *wire.calls.get();
     if !run.wrong.is_empty() {
@@ -1121,7 +1170,7 @@ fn simulate_case(seed: u64, case: Case, drop_receipts: bool) -> (Run, u64) {
             }
             for result in [RESULT_A, RESULT_B] {
                 let count = delivered(result);
-                let ok = if case == Case::NoCrash {
+                let ok = if matches!(case, Case::NoCrash | Case::FastChild) {
                     count == 1
                 } else {
                     count >= 1

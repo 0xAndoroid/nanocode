@@ -19,6 +19,8 @@ pub struct PiPinnedTemplate {
     pub prompt_cache_key: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub date: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settings: Option<String>,
 }
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -184,6 +186,8 @@ pub struct PiFold {
     pub(crate) tail_stop: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     empty_answer: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    ended_after_tools: bool,
     #[serde(default)]
     pub(crate) output_limits: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -213,6 +217,7 @@ pub struct PiFold {
 }
 
 const COMPACTED_FORK_POINT: &str = "nanocode:pi:compacted-fork-point";
+pub(crate) const ENDED_AFTER_TOOLS: &str = "nanocode:pi:ended-after-tools";
 
 pub(crate) const MAX_OUTPUT_CONTINUATIONS: u32 = 3;
 pub(crate) const OUTPUT_CONTINUATION_PROMPT: &str =
@@ -362,7 +367,7 @@ impl PiFold {
     }
 
     fn completion(&self) -> Completion {
-        if self.empty_answer || self.completed_tail_text().is_some() {
+        if self.empty_answer || self.ended_after_tools || self.completed_tail_text().is_some() {
             return Completion::Answered;
         }
         match self.messages.last() {
@@ -386,6 +391,14 @@ impl PiFold {
                 self.boundary_ends = None;
                 self.completion()
             }
+            Outcome::Cancelled
+                if finished
+                    && !crate::sim::mutated(crate::sim::Mutation::CancelledTurnUnforkable) =>
+            {
+                self.completed = Some(ForkBoundary::Prefix(self.messages.len()));
+                self.boundary_ends = None;
+                Completion::Cancelled
+            }
             Outcome::Cancelled => Completion::Cancelled,
             Outcome::Completed | Outcome::Failed => {
                 if crate::sim::mutated(crate::sim::Mutation::FailedTurnUnrecorded) {
@@ -397,6 +410,7 @@ impl PiFold {
             }
         };
         self.empty_answer = false;
+        self.ended_after_tools = false;
         self.ends.push(TurnEnd {
             at: self.messages.len(),
             completion,
@@ -639,7 +653,7 @@ impl PiFold {
 
 impl DurableFold for PiFold {
     const FAMILY: &'static str = FAMILY;
-    const FORMAT: u32 = 3;
+    const FORMAT: u32 = 4;
     type Decision = PiDecision;
 
     fn apply(&mut self, seq: u64, fact: Seen<'_, Self::Decision>) -> Result<(), FoldError> {
@@ -654,6 +668,7 @@ impl DurableFold for PiFold {
                     })?;
                 self.messages = decode_messages(&value);
                 self.empty_answer = false;
+                self.ended_after_tools = false;
                 self.tail_stop = None;
                 self.active_turn = None;
                 self.answered_calls.clear();
@@ -691,6 +706,7 @@ impl DurableFold for PiFold {
                 } => {
                     self.active_turn = Some(request_id.clone());
                     self.empty_answer = false;
+                    self.ended_after_tools = false;
                     self.tail_stop = None;
                     self.output_limits = 0;
                     self.answered_calls.clear();
@@ -706,6 +722,7 @@ impl DurableFold for PiFold {
                 }
                 PiDecision::UserMessage { content } => {
                     self.empty_answer = false;
+                    self.ended_after_tools = false;
                     if let [PiContent::Text { text }] = content.as_slice()
                         && text == OUTPUT_CONTINUATION_PROMPT
                         && self.output_limits <= MAX_OUTPUT_CONTINUATIONS
@@ -718,6 +735,7 @@ impl DurableFold for PiFold {
                 }
                 PiDecision::Compacted { messages } => {
                     self.empty_answer = false;
+                    self.ended_after_tools = false;
                     self.tail_stop = None;
                     self.ends = TurnEnd::recorded(None, messages.len());
                     self.boundary_ends = None;
@@ -771,6 +789,7 @@ impl DurableFold for PiFold {
                     self.completed = compacted.completed;
                     self.active_turn = active_turn;
                     self.empty_answer = false;
+                    self.ended_after_tools = false;
                     self.tail_stop = None;
                     self.output_limits = compacted.output_limits.unwrap_or_default();
                     self.answered_calls.clear();
@@ -806,6 +825,7 @@ impl DurableFold for PiFold {
                     .any(|item| matches!(item, PiContent::ToolCall { .. }));
                 let has_visible = !response.text().trim().is_empty() || has_tools;
                 self.empty_answer = !has_visible && response.is_empty_answer();
+                self.ended_after_tools = false;
                 self.tail_stop = response.stop_reason.as_deref().map(str::to_ascii_lowercase);
                 if has_tools {
                     self.tail_stop = None;
@@ -844,10 +864,12 @@ impl DurableFold for PiFold {
             }
             Fact::Intent(intent) => {
                 self.empty_answer = false;
+                self.ended_after_tools = false;
                 self.intended_calls.insert(intent.call_id);
             }
             Fact::EffectResult(result) => {
                 self.empty_answer = false;
+                self.ended_after_tools = false;
                 self.intended_calls.remove(&result.call_id);
                 let value: Value = serde_json::from_str(result.output.get())
                     .unwrap_or_else(|_| Value::String(result.output.get().to_owned()));
@@ -896,6 +918,9 @@ impl DurableFold for PiFold {
                 if finished || running {
                     self.finish(outcome, finished);
                 }
+            }
+            Fact::Decision(Decision::Id { id }) if id == ENDED_AFTER_TOOLS => {
+                self.ended_after_tools = true;
             }
             Fact::Decision(Decision::Id { id }) if id == COMPACTED_FORK_POINT => {
                 self.completed = Some(ForkBoundary::Prefix(self.messages.len()));

@@ -127,6 +127,7 @@ impl<F> CodexBuilder<F> {
             .workspace(request.workspace)
             .spawn_factory(request.spawn_factory)
             .host_context(request.host_context);
+        builder.model_explicit = request.checkpoint.is_none();
         builder = builder.reasoning_mode(
             nanocode_agent_core::ModelSelection::Codex(model)
                 .capabilities(nanocode_agent_core::ModelTransport::Native)

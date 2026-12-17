@@ -128,6 +128,11 @@ impl ModelRun {
                 return Ok(ModelCompactOutcome::Failed { error, checkpoint });
             }
         };
+        self.repin(
+            &mut session.factory,
+            &session.tools,
+            &mut session.prefix_settings,
+        )?;
         session
             .conversation
             .observe_server_reasoning(server_reasoning_included);
@@ -488,11 +493,12 @@ impl ModelRun {
             let compaction = self.maybe_compact(
                 self.stats.model_calls,
                 &mut session.conversation,
-                &session.factory,
+                &mut session.factory,
                 CompactionContext {
                     snapshot: session.context.snapshot(),
                     phase: CompactionPhase::PreTurn,
-                    has_subagents: session.tools.contains("spawn_agent"),
+                    tools: &session.tools,
+                    settings: &mut session.prefix_settings,
                 },
             );
             let mut compaction = std::pin::pin!(compaction);
@@ -675,6 +681,7 @@ impl ModelRun {
                 workspace,
                 tools,
                 factory,
+                prefix_settings: super::live_prefix_settings(),
                 conversation,
                 context,
                 preserve_inherited_delta: false,
@@ -926,6 +933,7 @@ impl ModelRun {
             provider_session_id: Arc::from(session.factory.profile().session_id()),
             conversation: session.conversation.clone(),
             request_prefix: session.factory.profile().shared_prefix(),
+            prefix_settings: session.prefix_settings.clone(),
             prompt_cache_key: Arc::from(session.factory.profile().prompt_cache_key()),
             preserve_inherited_delta,
             global_instructions,
@@ -951,6 +959,7 @@ impl ModelRun {
             provider_session_id: Arc::from(session.factory.profile().session_id()),
             conversation: session.conversation.clone(),
             request_prefix: session.factory.profile().shared_prefix(),
+            prefix_settings: session.prefix_settings.clone(),
             prompt_cache_key: Arc::from(session.factory.profile().prompt_cache_key()),
             preserve_inherited_delta: true,
             global_instructions: global_instructions.cloned(),
@@ -1011,7 +1020,6 @@ impl ModelRun {
             receiver: steers,
             retained: retained_steers,
             mut preempt,
-            instant_tool_steering,
             model_call_index,
             ending,
         } = steering;
@@ -1077,27 +1085,34 @@ impl ModelRun {
             try_model_tool_contract(&session.tools, self.events.request_id())
                 .map_err(NanocodeError::InvalidRequest)?;
             Self::publish_fork_snapshot(session, fork_snapshots, self.global_instructions.as_ref());
+            let called = {
+                let steered = std::pin::pin!(steered(&pending_steers, &steers, &mut preempt));
+                self.perform_model_call(
+                    call_index,
+                    (
+                        &session.workspace,
+                        &session.conversation,
+                        &session.factory,
+                        session.prefix_settings.as_deref(),
+                    ),
+                    admitted,
+                    &mut refusal_nudged,
+                    steered,
+                )
+                .await
+            };
             let ModelCallOutcome {
                 request,
                 response,
                 transport_continuation_valid,
                 server_reasoning_included,
                 images_omitted,
-            } = match self
-                .perform_model_call(
-                    call_index,
-                    &session.workspace,
-                    &session.conversation,
-                    &session.factory,
-                    admitted,
-                    &mut refusal_nudged,
-                )
-                .await
-            {
-                Ok(outcome) => {
+            } = match called {
+                Ok(Some(outcome)) => {
                     mid_turn_overflow_recoveries = 0;
                     outcome
                 }
+                Ok(None) => continue,
                 Err(error)
                     if error
                         .responses_error()
@@ -1116,11 +1131,12 @@ impl ModelRun {
                     self.maybe_compact(
                         call_index,
                         &mut session.conversation,
-                        &session.factory,
+                        &mut session.factory,
                         CompactionContext {
                             snapshot: session.context.snapshot(),
                             phase: CompactionPhase::MidTurn,
-                            has_subagents: session.tools.contains("spawn_agent"),
+                            tools: &session.tools,
+                            settings: &mut session.prefix_settings,
                         },
                     )
                     .await?;
@@ -1203,16 +1219,27 @@ impl ModelRun {
             acted |= !code_calls.is_empty();
 
             if code_calls.is_empty() {
+                if ending.requested()
+                    && !crate::sim::mutated(crate::sim::Mutation::EndAfterToolsKeepsSteers)
+                {
+                    pending_steers.extend(steers.drain());
+                    withdraw_unread(self.execution_steps.as_ref(), &mut pending_steers).await?;
+                    return Ok(nudged_final
+                        .or(final_message.filter(|message| !message.trim().is_empty()))
+                        .or(checked_final)
+                        .unwrap_or_default());
+                }
                 if end_turn == Some(false) {
                     session.conversation.clear_delta();
                     self.maybe_compact(
                         call_index,
                         &mut session.conversation,
-                        &session.factory,
+                        &mut session.factory,
                         CompactionContext {
                             snapshot: session.context.snapshot(),
                             phase: CompactionPhase::MidTurn,
-                            has_subagents: session.tools.contains("spawn_agent"),
+                            tools: &session.tools,
+                            settings: &mut session.prefix_settings,
                         },
                     )
                     .await?;
@@ -1239,11 +1266,12 @@ impl ModelRun {
                     self.maybe_compact(
                         call_index,
                         &mut session.conversation,
-                        &session.factory,
+                        &mut session.factory,
                         CompactionContext {
                             snapshot: session.context.snapshot(),
                             phase: CompactionPhase::MidTurn,
-                            has_subagents: session.tools.contains("spawn_agent"),
+                            tools: &session.tools,
+                            settings: &mut session.prefix_settings,
                         },
                     )
                     .await?;
@@ -1383,10 +1411,6 @@ impl ModelRun {
                 .any(|call| call.name == nanocode_tool_host::code_mode::PYTHON_TOOL_NAME)
                 .then(|| session.exec_history());
             {
-                let tool_control = session.tools.control();
-                if !crate::sim::mutated(crate::sim::Mutation::SamplingSteerPreemptsCell) {
-                    preempt.mark_unchanged();
-                }
                 let tools = self.execute_model_tools(
                     &session.tools,
                     &mut session.conversation,
@@ -1395,30 +1419,60 @@ impl ModelRun {
                     history,
                     session.factory.profile().turn_id(),
                 );
+                let tool_control = session.tools.control();
+                let mut preempted = false;
                 let mut tools = std::pin::pin!(tools);
                 loop {
+                    let mut due = None;
+                    let mut steer_due = |steer: &crate::agent::execution::QueuedSteer| {
+                        if steer.delivery.get() == crate::agent::execution::SteerDelivery::Pending {
+                            let at = if crate::sim::mutated(crate::sim::Mutation::SteerPreemptsCell)
+                            {
+                                Some(nanocode_platform::now())
+                            } else {
+                                steer.due
+                            };
+                            due = match (due, at) {
+                                (Some(earlier), Some(at)) => Some(std::cmp::min(earlier, at)),
+                                (earlier, at) => earlier.or(at),
+                            };
+                        }
+                        false
+                    };
+                    pending_steers.iter().for_each(|steer| {
+                        steer_due(steer);
+                    });
+                    steers.any(steer_due);
+                    if !preempted && due.is_some_and(|at| at <= nanocode_platform::now()) {
+                        preempted = true;
+                        tool_control.preempt_turn().await;
+                    }
+                    let expired = async {
+                        match due.filter(|_| !preempted) {
+                            Some(at) => nanocode_platform::sleep_until(at).await,
+                            None => std::future::pending().await,
+                        }
+                    };
                     nanocode_sync::select! {
                         outcome = &mut tools => { outcome?; break; }
-                        changed = preempt.changed(), if instant_tool_steering => {
+                        changed = preempt.changed() => {
                             if changed.is_err() { break tools.await?; }
-
-                            let pending = steers.any(|steer| {
-                                steer.delivery.get() == crate::agent::execution::SteerDelivery::Pending
-                            });
-                            if pending && !crate::sim::mutated(crate::sim::Mutation::ToolSteerWaits) {
-                                tool_control.preempt_turn().await;
-                            }
                         }
+                        () = expired => {}
                     }
                 }
             }
             self.prompt_cache.publish_live(None);
             if ending.requested()
-                && pending_steers.is_empty()
-                && !steers.any(|steer| {
-                    steer.delivery.get() != crate::agent::execution::SteerDelivery::Withdrawn
-                })
+                && !(crate::sim::mutated(crate::sim::Mutation::EndAfterToolsKeepsSteers)
+                    && (!pending_steers.is_empty()
+                        || steers.any(|steer| {
+                            steer.delivery.get()
+                                != crate::agent::execution::SteerDelivery::Withdrawn
+                        })))
             {
+                pending_steers.extend(steers.drain());
+                withdraw_unread(self.execution_steps.as_ref(), &mut pending_steers).await?;
                 nanocode_trace::info!(
                     target: "nanocode",
                     model_call_index = call_index,
@@ -1436,11 +1490,12 @@ impl ModelRun {
             self.maybe_compact(
                 call_index,
                 &mut session.conversation,
-                &session.factory,
+                &mut session.factory,
                 CompactionContext {
                     snapshot: session.context.snapshot(),
                     phase: CompactionPhase::MidTurn,
-                    has_subagents: session.tools.contains("spawn_agent"),
+                    tools: &session.tools,
+                    settings: &mut session.prefix_settings,
                 },
             )
             .await?;
@@ -1554,6 +1609,37 @@ const fn resolve_commentary_end_turn(
     }
     *commentary_only_loops = 0;
     end_turn
+}
+
+async fn steered(
+    pending: &VecDeque<crate::agent::execution::QueuedSteer>,
+    steers: &nanocode_sync::Inbox<crate::agent::execution::QueuedSteer>,
+    preempt: &mut watch::Receiver<u64>,
+) {
+    let cuts = |steer: &crate::agent::execution::QueuedSteer| {
+        steer.cuts && steer.delivery.get() == crate::agent::execution::SteerDelivery::Pending
+    };
+    loop {
+        if pending.iter().any(cuts) || steers.any(cuts) {
+            return;
+        }
+        if preempt.changed().await.is_err() {
+            return std::future::pending().await;
+        }
+    }
+}
+
+async fn withdraw_unread(
+    steps: Option<&ExecutionSteps>,
+    pending: &mut VecDeque<crate::agent::execution::QueuedSteer>,
+) -> Result<()> {
+    for steer in pending.drain(..) {
+        match steps {
+            Some(steps) => steps.withdraw_unread(&steer).await?,
+            None => steer.delivery.withdraw_local(),
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
