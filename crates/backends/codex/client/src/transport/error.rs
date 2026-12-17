@@ -199,7 +199,7 @@ impl std::fmt::Display for ResponsesError {
             ),
             Self::ReceiveTimeout { seconds } => write!(
                 formatter,
-                "the Responses WebSocket sent no frame for {seconds} seconds; the stream stalled"
+                "no Responses WebSocket event for {seconds} seconds; the stream stalled"
             ),
             Self::InvalidJson(..) => {
                 formatter.write_str("Responses WebSocket event was not valid JSON")
@@ -371,7 +371,7 @@ impl ResponsesError {
         *self = match std::mem::replace(self, Self::UnexpectedEnd) {
             Self::ReceiveTimeout { seconds } => Self::Receive {
                 detail: format!(
-                    "the Responses WebSocket sent no frame for {seconds} seconds, twice in a row; the stream stalled"
+                    "no Responses WebSocket event for {seconds} seconds, twice in a row; the stream stalled"
                 ),
                 reconnectable: false,
             },
