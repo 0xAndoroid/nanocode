@@ -1923,7 +1923,7 @@ pub struct GateFactLog {
     acked: Atom<HashSet<String>>,
     running: Atom<HashSet<String>>,
     rejected_input: Arc<Atom<Option<String>>>,
-    preloaded: nanocode_sync::Slot<crate::open::Preloaded>,
+    preloaded: nanocode_sync::Slot<(Arc<dyn Extract>, crate::open::Preloaded)>,
 }
 
 impl GateFactLog {
@@ -2060,7 +2060,7 @@ impl GateFactLog {
                     self.config.policy,
                 )
                 .await?;
-                if let Some(pre) = self.preloaded.take() {
+                if let Some((_, pre)) = self.preloaded.take() {
                     opened.decoded_chunks = pre.decoded_chunks;
                 }
                 let task = GateTask::from_session(opened, self.config.workspace.clone())?;
@@ -2214,7 +2214,7 @@ impl GateFactLog {
         {
             let mut reusable_preloaded = None;
             let mut reusable_decoded = None;
-            if let Some(pre) = preloaded {
+            if let Some((indexed, pre)) = preloaded {
                 let expected = pre.resumable.live.head();
                 if !crate::sim::mutated(crate::sim::Mutation::ResumableReread)
                     && self
@@ -2223,6 +2223,7 @@ impl GateFactLog {
                         .tip(&self.session)
                         .await?
                         .is_some_and(|tip| tip.head == expected)
+                    && Arc::ptr_eq(&indexed, &self.extract())
                 {
                     reusable_preloaded = Some(pre);
                 } else {
@@ -2756,7 +2757,8 @@ impl FactLogs for GateFacts {
             .await
             .map_err(stored)?;
             if let Some(opened) = opened {
-                drop(self.log(&state).preloaded.put(opened));
+                let extract = Arc::clone(&self.config.extract);
+                drop(self.log(&state).preloaded.put((extract, opened)));
             }
             Ok(history)
         })
