@@ -465,7 +465,8 @@ impl EvalState<'_, '_, '_> {
         .with_host_context(self.context.host_context())
         .with_turn_id(self.context.turn_id())
         .with_tool_settings(self.context.tool_settings())
-        .with_cell_gate(self.context.cell_gate());
+        .with_cell_gate(self.context.cell_gate())
+        .with_deferred_output();
 
         let raw = serde_json::value::to_raw_value(&input)
             .map_err(|error| EvalError::Runtime(error.to_string()))?;
