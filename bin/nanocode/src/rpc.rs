@@ -882,7 +882,7 @@ async fn handle_session_open(
         settings: crate::host::TurnSettings {
             thinking: prepared.thinking,
             tier: prepared.tier,
-            auto_compact_token_limit: params.auto_compact_token_limit,
+            compaction_trigger: params.auto_compact_token_limit,
         },
         route: prepared.route,
         active_turn: None,

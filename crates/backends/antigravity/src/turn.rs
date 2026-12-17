@@ -950,7 +950,7 @@ impl Inner {
             json!({
                 "after_model_call_index": after_model_call_index,
                 "active_context_tokens": state.prompt_tokens,
-                "auto_compact_token_limit": self.compaction_limit(),
+                "auto_compact_token_limit": self.compaction_trigger(),
             }),
         );
         self.write_transcript(state).await;
@@ -1327,7 +1327,10 @@ impl Inner {
             let advance = !resumed;
             resumed = false;
             if !answered {
-                if auto_compact && state.prompt_tokens >= self.compaction_limit() {
+                if self
+                    .compaction_trigger()
+                    .is_some_and(|trigger| state.prompt_tokens >= trigger)
+                {
                     self.run_compaction(state, turn, advance).await?;
                 }
                 let outcome = match self.reply(state, turn, advance).await {

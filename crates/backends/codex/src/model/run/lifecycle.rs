@@ -109,21 +109,47 @@ pub(super) struct CompactionContext<'a> {
     pub(super) has_subagents: bool,
 }
 
+pub(crate) fn compaction_trigger(config: &ModelConfig, model: Model) -> Option<u64> {
+    if nanocode_home::session_settings().auto_compact == Some(false) {
+        return None;
+    }
+    match config.auto_compact_token_limit {
+        Some(trigger) if !crate::sim::mutated(crate::sim::Mutation::TriggerIgnored) => {
+            Some(trigger)
+        }
+        _ => Some(compaction::default_auto_compact_token_limit(
+            model.as_str(),
+            config.context_window_tokens,
+        )),
+    }
+}
+
+pub(crate) fn set_compaction_trigger(
+    config: &mut Arc<ModelConfig>,
+    trigger: Option<u64>,
+) -> Result<()> {
+    if let Some(trigger) = trigger {
+        ContextBudget::check_trigger(trigger, config.context_window_tokens)?;
+    }
+    Arc::make_mut(config).auto_compact_token_limit = trigger;
+    Ok(())
+}
+
+pub(crate) fn context_budget(
+    config: &ModelConfig,
+    model: Model,
+    estimated_input: u64,
+) -> ContextBudget {
+    ContextBudget {
+        window: config.context_window_tokens,
+        trigger: compaction_trigger(config, model),
+        estimated_input,
+    }
+}
+
 impl ModelRun {
     pub(super) fn auto_compact_token_limit(&self) -> Option<u64> {
-        if nanocode_home::session_settings().auto_compact == Some(false) {
-            return None;
-        }
-        let window = self.config.context_window_tokens;
-        self.config
-            .auto_compact_token_limit
-            .map(|limit| limit.min(window))
-            .or_else(|| {
-                Some(compaction::default_auto_compact_token_limit(
-                    self.model.as_str(),
-                    window,
-                ))
-            })
+        compaction_trigger(&self.config, self.model)
     }
 
     pub(super) fn compaction_effort(

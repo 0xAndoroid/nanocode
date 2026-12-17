@@ -871,6 +871,12 @@ default_table='
 1 canary_scope_release_stops_at_drain canary:16 --scenario scope --mutation release_stops_at_drain
 1 pi_parity pass --scenario pi_parity
 1 canary_pi_parity_turn_usage_exclusive canary:8 --scenario pi_parity --mutation turn_usage_exclusive
+1 compaction_trigger pass --scenario compaction_trigger
+1 canary_compaction_trigger_claude_trigger_ignored canary:8 --scenario compaction_trigger --mutation claude_trigger_ignored
+1 canary_compaction_trigger_codex_trigger_ignored canary:8 --scenario compaction_trigger --mutation codex_trigger_ignored
+1 canary_compaction_trigger_pi_trigger_as_window canary:8 --scenario compaction_trigger --mutation pi_trigger_as_window
+1 canary_compaction_trigger_antigravity_trigger_clamped canary:8 --scenario compaction_trigger --mutation antigravity_trigger_clamped
+1 canary_compaction_trigger_trigger_over_window_accepted canary:8 --scenario compaction_trigger --mutation trigger_over_window_accepted
 4 wire_parity pass --scenario wire_parity
 8 pi_parity pass --scenario pi_parity
 2 pi_parity_twice pass --scenario pi_parity --twice

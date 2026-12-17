@@ -965,7 +965,7 @@ pub struct Host {
 pub(crate) struct TurnSettings {
     pub(crate) thinking: Thinking,
     pub(crate) tier: ServiceTier,
-    pub(crate) auto_compact_token_limit: Option<u64>,
+    pub(crate) compaction_trigger: Option<u64>,
 }
 
 impl TurnSettings {
@@ -983,8 +983,8 @@ impl TurnSettings {
             .await?;
         if reopened {
             crate::app::apply_tier(agent, model, self.tier).await?;
-            if let Some(limit) = self.auto_compact_token_limit {
-                agent.set_auto_compact_token_limit(Some(limit)).await?;
+            if let Some(trigger) = self.compaction_trigger {
+                agent.set_auto_compact_token_limit(Some(trigger)).await?;
             }
         }
         if let Some(level) = thinking.or(reopened.then_some(self.thinking)) {

@@ -460,6 +460,7 @@ pub mod sim {
         DroppedUnfinished,
         FinishedRerun,
         ResumedOrderLost,
+        TriggerOverWindowAccepted,
     }
 
     static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);
@@ -485,6 +486,26 @@ pub enum SteerReceiptStatus {
     Different,
     Withdrawn,
     Unknown,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct ContextBudget {
+    pub window: u64,
+    pub trigger: Option<u64>,
+    pub estimated_input: u64,
+}
+
+impl ContextBudget {
+    pub fn check_trigger(trigger: u64, window: u64) -> Result<()> {
+        if (trigger == 0 || trigger > window)
+            && !sim::mutated(sim::Mutation::TriggerOverWindowAccepted)
+        {
+            return Err(NanocodeError::InvalidRequest(format!(
+                "a compaction trigger of {trigger} tokens is outside the {window}-token context window"
+            )));
+        }
+        Ok(())
+    }
 }
 
 pub struct CompactionResult {
@@ -625,6 +646,10 @@ pub trait LifecycleBackend: Send + Sync + 'static {
 
     fn set_compaction_thinking(&self, _thinking: Option<Thinking>) -> BackendFuture<Result<()>> {
         unsupported("compaction_thinking")
+    }
+
+    fn context_budget(&self) -> BackendFuture<Result<ContextBudget>> {
+        unsupported("context_budget")
     }
 
     fn set_service_tier(&self, service_tier: ServiceTier) -> BackendFuture<Result<()>> {

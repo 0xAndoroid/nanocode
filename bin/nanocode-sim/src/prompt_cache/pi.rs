@@ -972,7 +972,7 @@ fn check_compaction_usage(
             .await
             .map_err(|e| format!("pi compaction usage spawn: {e}"))?;
         agent
-            .set_auto_compact_token_limit(Some(70_000))
+            .set_auto_compact_token_limit(Some(50_000))
             .await
             .map_err(|e| e.to_string())?;
         for (prompt, id) in [(p1, "pi-cu-t1"), (p2, "pi-cu-t2")] {

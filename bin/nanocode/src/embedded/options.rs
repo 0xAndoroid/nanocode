@@ -58,7 +58,7 @@ pub struct OpenOptions {
     pub instructions: Option<String>,
     pub instructions_file: Option<String>,
     pub context_window: Option<u64>,
-    pub auto_compact_token_limit: Option<u64>,
+    pub compaction_trigger: Option<u64>,
     pub settings: SessionSettings,
     pub finish_check: Option<bool>,
     pub env: HashMap<String, String>,
@@ -81,7 +81,7 @@ pub(super) struct Launch {
     pub(super) resume: Option<String>,
     pub(super) thinking: Thinking,
     pub(super) tier: ServiceTier,
-    pub(super) auto_compact_token_limit: Option<u64>,
+    pub(super) compaction_trigger: Option<u64>,
     pub(super) hand: Option<(Hand, PathBuf)>,
 }
 
@@ -280,7 +280,7 @@ impl OpenOptions {
                 resume: self.resume_session_id,
                 thinking,
                 tier,
-                auto_compact_token_limit: self.auto_compact_token_limit,
+                compaction_trigger: self.compaction_trigger,
                 hand: self.hand.map(|hand| (hand, self.cwd.into())),
             },
         })
