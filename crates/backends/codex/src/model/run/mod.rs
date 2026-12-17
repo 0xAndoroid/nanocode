@@ -203,6 +203,10 @@ impl ModelCheckpoint {
         self.provider_session_id = provider_session_id;
     }
 
+    pub(crate) fn rekey(&mut self, prompt_cache_key: Arc<str>) {
+        self.prompt_cache_key = prompt_cache_key;
+    }
+
     pub(crate) fn workspace(&self) -> &str {
         &self.workspace
     }

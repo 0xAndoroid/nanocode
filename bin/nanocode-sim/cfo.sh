@@ -917,6 +917,15 @@ default_table='
 1 canary_pi_unlisted_tools_unlisted_dropped canary:8 --scenario pi_unlisted_tools --mutation unlisted_dropped
 1 canary_pi_unlisted_tools_unlisted_unread canary:8 --scenario pi_unlisted_tools --mutation unlisted_unread
 1 canary_pi_unlisted_tools_unlisted_refused canary:8 --scenario pi_unlisted_tools --mutation unlisted_refused
+1 fork_transient pass --scenario fork_transient
+1 canary_fork_transient_claude_transient_fork_persists canary:8 --scenario fork_transient --mutation claude_transient_fork_persists
+1 canary_fork_transient_claude_transient_fork_changes_cache_key canary:8 --scenario fork_transient --mutation claude_transient_fork_changes_cache_key
+1 canary_fork_transient_codex_transient_fork_persists canary:8 --scenario fork_transient --mutation codex_transient_fork_persists
+1 canary_fork_transient_codex_transient_fork_changes_cache_key canary:8 --scenario fork_transient --mutation codex_transient_fork_changes_cache_key
+1 canary_fork_transient_gemini_transient_fork_persists canary:8 --scenario fork_transient --mutation gemini_transient_fork_persists
+1 canary_fork_transient_gemini_transient_fork_changes_cache_key canary:8 --scenario fork_transient --mutation gemini_transient_fork_changes_cache_key
+1 canary_fork_transient_pi_transient_fork_persists canary:8 --scenario fork_transient --mutation pi_transient_fork_persists
+1 canary_fork_transient_pi_transient_fork_changes_cache_key canary:8 --scenario fork_transient --mutation pi_transient_fork_changes_cache_key
 4 wire_parity pass --scenario wire_parity
 8 pi_parity pass --scenario pi_parity
 2 pi_parity_twice pass --scenario pi_parity --twice

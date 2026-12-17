@@ -41,6 +41,7 @@ struct Child {
     host_context: Option<Arc<str>>,
     minted: bool,
     parent_template: Option<crate::fold::PinnedTemplate>,
+    transient: Option<String>,
 }
 
 impl AntigravityFactory {
@@ -66,6 +67,11 @@ impl AntigravityFactory {
     }
 
     async fn durable(&self, child: &Child) -> Result<Option<DurableSession>> {
+        if child.transient.is_some()
+            && !crate::sim::mutated(crate::sim::Mutation::TransientForkPersists)
+        {
+            return Ok(None);
+        }
         if let Some(store) = &self.recipe.facts {
             return self.facts_child(store, child).await;
         }
@@ -146,6 +152,7 @@ impl AntigravityFactory {
                 Some(child.lineage),
                 child.parent_template,
                 inherited_fast,
+                child.transient,
             )
             .await
     }
@@ -237,6 +244,7 @@ impl AgentFactory for AntigravityFactory {
                 host_context,
                 minted,
                 parent_template: None,
+                transient: None,
             };
             this.build(parent, child).await
         })
@@ -255,6 +263,7 @@ impl AgentFactory for AntigravityFactory {
         Box::pin(async move {
             let inner = owner?;
             let requested = request.requested_session_id().map(str::to_owned);
+            let transient = request.is_transient();
             let (point, origin) = request.into_parts();
             if !matches!(origin, Origin::Fork | Origin::SideConversation) {
                 return Err(NanocodeError::InvalidRequest(
@@ -284,6 +293,12 @@ impl AgentFactory for AntigravityFactory {
             );
             let parent_template = (!crate::sim::mutated(crate::sim::Mutation::ForkPrefixDiverges))
                 .then(|| inner.pinned.get().template.clone());
+            let transient = transient.then(|| {
+                match crate::sim::mutated(crate::sim::Mutation::TransientForkChangesCacheKey) {
+                    true => session.clone(),
+                    false => inner.config.ids.cascade.clone(),
+                }
+            });
             let child = Child {
                 model: inner.config.model.clone(),
                 thinking,
@@ -293,6 +308,7 @@ impl AgentFactory for AntigravityFactory {
                 host_context: None,
                 minted: true,
                 parent_template,
+                transient,
             };
             this.build(parent, child).await
         })
@@ -322,6 +338,7 @@ impl AgentFactory for AntigravityFactory {
                 host_context,
                 minted: false,
                 parent_template: None,
+                transient: None,
             };
             this.build(parent, child).await
         })

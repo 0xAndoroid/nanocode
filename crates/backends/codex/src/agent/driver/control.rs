@@ -362,6 +362,28 @@ fn spawn_facts_fork(
     }
 }
 
+fn spawn_transient_fork(
+    fork: BranchSpawner,
+    store: Option<nanocode_durability::SharedStore>,
+    session_id: SessionId,
+    workspace: Arc<str>,
+    initial: InitialResume,
+    latest_from: Option<String>,
+    result: oneshot::Sender<Result<(Agent, AgentEvents)>>,
+) {
+    let task = async move {
+        drop(
+            result.send(
+                fork.spawn_transient_fork(store, session_id, workspace, initial, latest_from)
+                    .await,
+            ),
+        );
+    };
+    if let Err(error) = crate::agent::executor::spawn_driver(Box::pin(task)) {
+        nanocode_trace::warn!(target: "nanocode", %error, "transient fork could not start");
+    }
+}
+
 fn spawn_facts_children(
     children: Vec<(BranchSpawner, SessionId)>,
     store: nanocode_durability::SharedStore,
@@ -485,11 +507,38 @@ pub(super) fn handle_idle_command(
             origin,
             point,
             session_id: child_session_id,
-            policy,
+            keep,
             result,
         } => {
+            let latest_from = matches!(point, ForkFrom::Latest).then(|| session_id.to_owned());
+            let policy = match keep {
+                ForkKeep::Transient => {
+                    match spawner.facts_fork(
+                        point,
+                        latest,
+                        session_id,
+                        defaults.model,
+                        defaults.thinking,
+                        defaults.service_tier,
+                        spawner.host_context.as_ref().map(Arc::clone),
+                        origin,
+                    ) {
+                        Ok((fork, workspace, initial)) => spawn_transient_fork(
+                            fork,
+                            execution.facts_store(),
+                            child_session_id,
+                            workspace,
+                            initial,
+                            latest_from,
+                            result,
+                        ),
+                        Err(error) => drop(result.send(Err(error))),
+                    }
+                    return;
+                }
+                ForkKeep::Stored(policy) => policy,
+            };
             if let Some(store) = execution.facts_store().filter(|_| policy.is_none()) {
-                let latest_from = matches!(point, ForkFrom::Latest).then(|| session_id.to_owned());
                 match spawner.facts_fork(
                     point,
                     latest,

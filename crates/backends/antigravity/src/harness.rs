@@ -245,7 +245,7 @@ impl RuntimeBackend for AntigravityHarness {
 
 impl AntigravityHarness {
     async fn assemble(&self, request: RuntimeRequest) -> AgentResult {
-        self.assemble_child(request, None, None, false).await
+        self.assemble_child(request, None, None, false, None).await
     }
 
     pub(crate) async fn assemble_child(
@@ -254,6 +254,7 @@ impl AntigravityHarness {
         explicit: Option<Lineage>,
         parent_template: Option<crate::fold::PinnedTemplate>,
         inherited_fast: bool,
+        transient: Option<String>,
     ) -> AgentResult {
         use crate::driver::{Config, Driver};
         use crate::nanotools::NanoTools;
@@ -682,15 +683,14 @@ impl AntigravityHarness {
         } else {
             (live.clone(), None)
         };
+        let logs = (durable.is_none() && transient.is_none())
+            .then(|| brain.join(".system_generated").join("logs"));
         let ids = Ids {
-            cascade: session.clone(),
+            cascade: transient.unwrap_or_else(|| session.clone()),
             trajectory: new_id(&format!("trajectory{session}")),
         };
         let (runtime, events) = BackendRuntime::new(session.clone());
         let runtime = runtime.with_lineage(lineage.clone());
-        let logs = durable
-            .is_none()
-            .then(|| brain.join(".system_generated").join("logs"));
         let (owner, keep) = match durable {
             Some(durable) => (Some(durable.owner), Some(durable.session)),
             None => (None, None),

@@ -1025,6 +1025,7 @@ pub struct Host {
     hand: std::sync::Arc<nanocode_sync::Atom<Option<nanocode::HandDescription>>>,
 }
 
+#[derive(Clone)]
 pub(crate) struct TurnSettings {
     pub(crate) thinking: Thinking,
     pub(crate) tier: ServiceTier,
@@ -1044,6 +1045,16 @@ impl TurnSettings {
             .runtime
             .prepare_serial_turn_with_status(agent, durable_id)
             .await?;
+        self.apply(agent, model, thinking, reopened).await
+    }
+
+    pub(crate) async fn apply(
+        &mut self,
+        agent: &Agent,
+        model: &ModelSelection,
+        thinking: Option<Thinking>,
+        reopened: bool,
+    ) -> Result<()> {
         if reopened {
             crate::app::apply_tier(agent, model, self.tier).await?;
             if let Some(trigger) = self.compaction_trigger {
