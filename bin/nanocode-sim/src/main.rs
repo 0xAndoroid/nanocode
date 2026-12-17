@@ -72,6 +72,7 @@ mod prompt_cache;
 mod pythononly;
 mod refusal_fallback;
 mod refusals;
+mod reopenmodel;
 mod repocache;
 mod requestclose;
 mod rewind;
@@ -168,6 +169,7 @@ use crate::{
     plog::{PlogMutation, PlogStats},
     prompt_cache::{PromptCacheMutation, PromptCacheStats},
     refusal_fallback::{RefusalFallbackMutation, RefusalFallbackStats},
+    reopenmodel::{ReopenModelMutation, ReopenModelStats},
     repocache::{RepoCacheMutation, RepoCacheStats},
     requestclose::{RequestCloseMutation, RequestCloseStats},
     rewind::{RewindMutation, RewindStats},
@@ -262,6 +264,7 @@ enum Scenario {
     PiParity,
     CompactionCache,
     CompactionTrigger,
+    ReopenModel,
     ColdResumeWire,
     RefusalFallback,
     Rewind,
@@ -346,6 +349,7 @@ struct Args {
     pi_parity: PiParityMutation,
     compaction_cache: compaction_cache::Mutation,
     compaction_trigger: CompactionTriggerMutation,
+    reopen_model: ReopenModelMutation,
     cold_resume_wire: ColdResumeWireMutation,
     refusal_fallback: RefusalFallbackMutation,
     rewind: RewindMutation,
@@ -369,7 +373,7 @@ type Caught = BTreeMap<Invariant, (u64, u64, (u64, u64))>;
 
 fn usage() -> ExitCode {
     eprintln!(
-        "usage: nanocode-sim --tidy | --mutations | (--seed S | --seeds A..B) [--scenario agents|turns|runtime|websocket|http_server|alloc|egress|mpp|sync|streams|hands|cell_calls|long_thread|retention|request_close|host_interrupt|steer_carry|antigravity_durable|inbox_stress|capture|shell_stop|shell_output|shell_memory|executor|dns|board|board_shards|controlplane|cost|compaction_cache|plog|secrets|wakes|mcp_events|imports|facts|backend_facts|hand_router|workspace_host|board_sync|dispatcher|board_steer|board_brief|workspace_fs|repo_cache|workspace_sql|git_remote|workspace_stack|workspace_crash|live|partitions|lease|durable|scale|gc_unwind|interp_drop|credential_pool|held_await|holds|slog|append|spawn_burst|migrated|write_set|scope|thread_scope|pg_pool|flips|admission|formats|memory|audit_parity|cross_provider_parity|pi_parity|compaction_trigger|wire_parity|harness_bisect] [--ops N] [--twice] [--seed-lines] [--jobs N] [--verbose]\n       turns: [--mutation {}] [--without {}]... [--live-seqs temporary|floor|gap|reuse] [--calm] [--policy gatelog|turnlog] [--row-limit BYTES] [--reopen-row-limit BYTES] [--chain-bytes BYTES] [--long TURNS] [--snapshot-ratio K] [--snapshot-rows N] [--takeover] [--retain TURNS] [--state-bytes N] [--event-bytes N] [--owners N]\n       runtime: [--store memory|sql|log] [--deferred-start] [--calm] [--wire transport|http] [--children local|remote] [--child-cancel-unsent-once] [--mutation {}|{}]\n       agents: [--mutation {}]
+        "usage: nanocode-sim --tidy | --mutations | (--seed S | --seeds A..B) [--scenario agents|turns|runtime|websocket|http_server|alloc|egress|mpp|sync|streams|hands|cell_calls|long_thread|retention|request_close|host_interrupt|steer_carry|antigravity_durable|inbox_stress|capture|shell_stop|shell_output|shell_memory|executor|dns|board|board_shards|controlplane|cost|compaction_cache|plog|secrets|wakes|mcp_events|imports|facts|backend_facts|hand_router|workspace_host|board_sync|dispatcher|board_steer|board_brief|workspace_fs|repo_cache|workspace_sql|git_remote|workspace_stack|workspace_crash|live|partitions|lease|durable|scale|gc_unwind|interp_drop|credential_pool|held_await|holds|slog|append|spawn_burst|migrated|write_set|scope|thread_scope|pg_pool|flips|admission|formats|memory|audit_parity|cross_provider_parity|pi_parity|compaction_trigger|reopen_model|wire_parity|harness_bisect] [--ops N] [--twice] [--seed-lines] [--jobs N] [--verbose]\n       turns: [--mutation {}] [--without {}]... [--live-seqs temporary|floor|gap|reuse] [--calm] [--policy gatelog|turnlog] [--row-limit BYTES] [--reopen-row-limit BYTES] [--chain-bytes BYTES] [--long TURNS] [--snapshot-ratio K] [--snapshot-rows N] [--takeover] [--retain TURNS] [--state-bytes N] [--event-bytes N] [--owners N]\n       runtime: [--store memory|sql|log] [--deferred-start] [--calm] [--wire transport|http] [--children local|remote] [--child-cancel-unsent-once] [--mutation {}|{}]\n       agents: [--mutation {}]
        websocket: [--mutation {}]
        http_server: [--mutation {}]
        alloc: [--mutation overstate_size|forget_free|scribble]
@@ -574,6 +578,7 @@ fn parse_args(args: &[String]) -> Option<Args> {
     let mut pi_parity = PiParityMutation::None;
     let mut compaction_cache = compaction_cache::Mutation::NONE;
     let mut compaction_trigger = CompactionTriggerMutation::None;
+    let mut reopen_model = ReopenModelMutation::None;
     let mut cold_resume_wire = ColdResumeWireMutation::None;
     let mut refusal_fallback = RefusalFallbackMutation::None;
     let mut rewind = RewindMutation::None;
@@ -720,6 +725,7 @@ fn parse_args(args: &[String]) -> Option<Args> {
                     "pi_parity" => Scenario::PiParity,
                     "compaction_cache" => Scenario::CompactionCache,
                     "compaction_trigger" => Scenario::CompactionTrigger,
+                    "reopen_model" => Scenario::ReopenModel,
                     "cold_resume_wire" => Scenario::ColdResumeWire,
                     "refusal_fallback" => Scenario::RefusalFallback,
                     "rewind" => Scenario::Rewind,
@@ -834,6 +840,7 @@ fn parse_args(args: &[String]) -> Option<Args> {
         (Scenario::CompactionTrigger, Some(name)) => {
             compaction_trigger = CompactionTriggerMutation::parse(name)?;
         }
+        (Scenario::ReopenModel, Some(name)) => reopen_model = ReopenModelMutation::parse(name)?,
         (Scenario::ColdResumeWire, Some(name)) => {
             cold_resume_wire = ColdResumeWireMutation::parse(name)?;
         }
@@ -947,6 +954,7 @@ fn parse_args(args: &[String]) -> Option<Args> {
         pi_parity,
         compaction_cache,
         compaction_trigger,
+        reopen_model,
         cold_resume_wire,
         refusal_fallback,
         rewind,
@@ -1121,6 +1129,9 @@ fn scenario_replay(seed: u64, args: &Args) -> String {
     }
     if args.scenario == Scenario::CompactionTrigger {
         return compactiontrigger::replay(seed, args.compaction_trigger);
+    }
+    if args.scenario == Scenario::ReopenModel {
+        return reopenmodel::replay(seed, args.reopen_model);
     }
     if args.scenario == Scenario::ColdResumeWire {
         return cold_resume_wire::replay(seed, args.cold_resume_wire);
@@ -1526,6 +1537,7 @@ fn mutations() -> ExitCode {
     );
     add("pi_parity", PiParityMutation::names());
     add("compaction_trigger", CompactionTriggerMutation::names());
+    add("reopen_model", ReopenModelMutation::names());
     add("wire_parity", WireParityMutation::names());
     add("harness_bisect", HarnessBisectMutation::names());
     add("formats", FormatsMutation::names());
@@ -1624,6 +1636,7 @@ struct Totals {
     cross_provider_parity_totals: CrossProviderParityStats,
     pi_parity_totals: PiParityStats,
     compaction_trigger_totals: CompactionTriggerStats,
+    reopen_model_totals: ReopenModelStats,
     cold_resume_wire_totals: ColdResumeWireStats,
     refusal_fallback_totals: RefusalFallbackStats,
     rewind_totals: RewindStats,
@@ -1706,6 +1719,7 @@ impl Totals {
         self.pi_parity_totals.add(&other.pi_parity_totals);
         self.compaction_trigger_totals
             .add(&other.compaction_trigger_totals);
+        self.reopen_model_totals.add(&other.reopen_model_totals);
         self.cold_resume_wire_totals
             .add(&other.cold_resume_wire_totals);
         self.refusal_fallback_totals
@@ -2105,6 +2119,13 @@ fn judge_one(seed: u64, args: &Args, totals: &mut Totals, caught: &mut Caught) -
             args.options.verbose,
             &mut totals.compaction_trigger_totals,
         ),
+        Scenario::ReopenModel => reopenmodel::judge(
+            seed,
+            args.reopen_model,
+            args.twice,
+            args.options.verbose,
+            &mut totals.reopen_model_totals,
+        ),
         Scenario::ColdResumeWire => cold_resume_wire::judge(
             seed,
             args.cold_resume_wire,
@@ -2448,6 +2469,8 @@ fn main() -> ExitCode {
             && args.compaction_cache != compaction_cache::Mutation::NONE)
         || (args.scenario == Scenario::CompactionTrigger
             && args.compaction_trigger != CompactionTriggerMutation::None)
+        || (args.scenario == Scenario::ReopenModel
+            && args.reopen_model != ReopenModelMutation::None)
         || (args.scenario == Scenario::ColdResumeWire
             && args.cold_resume_wire != ColdResumeWireMutation::None)
         || (args.scenario == Scenario::RefusalFallback
@@ -2567,6 +2590,7 @@ fn main() -> ExitCode {
         cross_provider_parity_totals,
         pi_parity_totals,
         compaction_trigger_totals,
+        reopen_model_totals,
         cold_resume_wire_totals,
         refusal_fallback_totals,
         rewind_totals,
@@ -3069,6 +3093,16 @@ fn main() -> ExitCode {
             args.twice,
             args.compaction_trigger,
             &compaction_trigger_totals,
+        );
+    }
+    if args.scenario == Scenario::ReopenModel {
+        return reopenmodel::report(
+            &args.seeds,
+            passed,
+            failed,
+            args.twice,
+            args.reopen_model,
+            &reopen_model_totals,
         );
     }
     if args.scenario == Scenario::ColdResumeWire {

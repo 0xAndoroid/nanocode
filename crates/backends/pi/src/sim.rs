@@ -38,6 +38,7 @@ pub enum Mutation {
     SteerPreemptsCell,
     NowKeepsOutput,
     TriggerAsWindow,
+    ReopenKeepsRecordedModel,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);

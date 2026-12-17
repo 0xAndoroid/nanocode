@@ -398,13 +398,29 @@ impl AntigravityHarness {
         let child = explicit.is_some()
             && !crate::sim::mutated(crate::sim::Mutation::FactsChildModelUnrestored);
         let folded_settings = folded.as_ref().filter(|_| explicit.is_none() || child);
-        let model = stored
+        let model = match stored
             .as_ref()
             .or(imported.as_ref())
             .and_then(crate::driver::payload_model)
             .or_else(|| folded_settings.and_then(|folded| folded.model.clone()))
             .filter(|stored| stored.family() == model.family())
-            .unwrap_or(model);
+        {
+            Some(recorded)
+                if explicit.is_none()
+                    && spec.parent.is_none()
+                    && spec.checkpoint.is_none()
+                    && recorded != model
+                    && !crate::sim::mutated(crate::sim::Mutation::ReopenKeepsRecordedModel) =>
+            {
+                return Err(invalid(format!(
+                    "this Antigravity thread runs {}, and reopening it cannot switch it to {}: the model is fixed for a thread, so start a new thread to use another model",
+                    recorded.as_str(),
+                    model.as_str()
+                )));
+            }
+            Some(recorded) => recorded,
+            None => model,
+        };
         let thinking = durable
             .as_ref()
             .and_then(|durable| durable.initial)

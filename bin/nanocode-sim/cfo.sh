@@ -877,6 +877,12 @@ default_table='
 1 canary_compaction_trigger_pi_trigger_as_window canary:8 --scenario compaction_trigger --mutation pi_trigger_as_window
 1 canary_compaction_trigger_antigravity_trigger_clamped canary:8 --scenario compaction_trigger --mutation antigravity_trigger_clamped
 1 canary_compaction_trigger_trigger_over_window_accepted canary:8 --scenario compaction_trigger --mutation trigger_over_window_accepted
+1 reopen_model pass --scenario reopen_model
+1 canary_reopen_model_claude_keeps_recorded_model canary:8 --scenario reopen_model --mutation claude_keeps_recorded_model
+1 canary_reopen_model_claude_switch_keeps_latch canary:8 --scenario reopen_model --mutation claude_switch_keeps_latch
+1 canary_reopen_model_codex_keeps_recorded_model canary:8 --scenario reopen_model --mutation codex_keeps_recorded_model
+1 canary_reopen_model_antigravity_keeps_recorded_model canary:8 --scenario reopen_model --mutation antigravity_keeps_recorded_model
+1 canary_reopen_model_pi_keeps_recorded_model canary:8 --scenario reopen_model --mutation pi_keeps_recorded_model
 4 wire_parity pass --scenario wire_parity
 8 pi_parity pass --scenario pi_parity
 2 pi_parity_twice pass --scenario pi_parity --twice
