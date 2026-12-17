@@ -181,8 +181,9 @@ impl SpawnAgentTask {
     fn into_parts_with_parent(
         self,
         parent: Option<HarnessFamily>,
-        providers: Option<&[SpawnProvider]>,
+        policy: &SpawnPolicy,
     ) -> std::io::Result<(AgentTask, SpawnOptions, Option<UsdAmount>)> {
+        let providers = policy.providers.as_deref();
         let output_schema = match (self.output_contract, self.output_schema) {
             (Some(contract), None) => contract.into_schema()?,
             (None, Some(schema)) => schema,
@@ -210,7 +211,10 @@ impl SpawnAgentTask {
             };
             let backend = match self.harness.clone() {
                 Some(harness) => harness,
-                None => match provider.and_then(|provider| listed_family(provider, &model)) {
+                None => match provider
+                    .and_then(|provider| listed_family(provider, &model))
+                    .or_else(|| offered_family(policy, parent.as_ref(), &model))
+                {
                     Some(family) => family,
                     None => inferred_harness(parent, &model)?,
                 },
@@ -270,6 +274,26 @@ fn listed_family(provider: &SpawnProvider, model: &str) -> Option<HarnessFamily>
         .iter()
         .find(|listed| listed.as_str() == model)
         .map(ModelSelection::family)
+}
+
+fn offered_family(
+    policy: &SpawnPolicy,
+    parent: Option<&HarnessFamily>,
+    model: &str,
+) -> Option<HarnessFamily> {
+    let families: Vec<HarnessFamily> = policy
+        .offered_models()?
+        .iter()
+        .filter(|offered| offered.as_str() == model)
+        .map(ModelSelection::family)
+        .collect();
+    if parent.is_some_and(|parent| families.contains(parent)) {
+        return None;
+    }
+    match families.as_slice() {
+        [family] => Some(family.clone()),
+        _ => None,
+    }
 }
 
 fn inferred_harness(parent: Option<HarnessFamily>, model: &str) -> std::io::Result<HarnessFamily> {
@@ -918,7 +942,7 @@ pub(crate) async fn reopened_facts(
         .facts_messages(root_session_id, tree.messages)
         .await;
     registry.load_providers().await;
-    let providers = registry.spawn_policy().providers;
+    let policy = registry.spawn_policy();
     let host_context = registry.host_context_for_session(root_session_id).await;
     let mut families = std::collections::BTreeMap::new();
     families.insert(root_session_id.to_owned(), parent.harness_family());
@@ -933,7 +957,7 @@ pub(crate) async fn reopened_facts(
         let (task, options, budget) = match child.origin {
             crate::facts::Origin::Call => {
                 serde_json::from_slice::<SpawnAgentTask>(&child.input)?
-                    .into_parts_with_parent(Some(immediate_parent_family.clone()), providers.as_deref())?
+                    .into_parts_with_parent(Some(immediate_parent_family.clone()), &policy)?
             }
             crate::facts::Origin::Spawned { .. } => {
                 let spawn = serde_json::from_slice::<crate::facts::Spawn>(&child.input)?;
@@ -1773,10 +1797,7 @@ impl SpawnAgent {
         let policy = registry.spawn_policy();
         let (task, options, budget) = input
             .decode_json::<SpawnAgentTask>()?
-            .into_parts_with_parent(
-                Some(self.parent.harness_family()),
-                policy.providers.as_deref(),
-            )?;
+            .into_parts_with_parent(Some(self.parent.harness_family()), &policy)?;
         let host_context = context.host_context().map(Arc::<str>::from);
         let lineage = Arc::clone(&registry);
         if registry.queues_spawns() {
