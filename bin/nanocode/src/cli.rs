@@ -27,6 +27,8 @@ pub enum Command {
     },
     #[cfg(unix)]
     Cua(CuaArgs),
+    #[cfg(unix)]
+    Update,
     Setup(SetupArgs),
     Login(LoginArgs),
     Default {
@@ -982,6 +984,9 @@ pub static COMMAND: arguments::Command = arguments::Command::new("nanocode")
             )]),
         #[cfg(unix)]
         CUA,
+        #[cfg(unix)]
+        arguments::Command::new("update")
+            .about("Install the latest nanocode release over this one, if it is newer"),
         SETUP,
         LOGIN,
         DEFAULT,
@@ -1031,6 +1036,8 @@ impl Command {
             },
             #[cfg(unix)]
             "cua" => Self::Cua(CuaArgs::from_matches(matches)),
+            #[cfg(unix)]
+            "update" => Self::Update,
             "setup" => Self::Setup(SetupArgs::from_matches(matches)),
             "login" => Self::Login(LoginArgs::from_matches(matches)),
             "default" => Self::Default {

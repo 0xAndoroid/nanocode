@@ -310,10 +310,31 @@ publish() {
   [ -z "$(git status --porcelain --untracked-files=no)" ] || { echo "release-cli.sh: tracked source must be clean" >&2; exit 1; }
   current="$(git rev-parse HEAD)"
   master="$(git ls-remote origin refs/heads/master | cut -f1)"
-  [ "$current" = "$master" ] || { echo "release-cli.sh: publication requires current origin/master" >&2; exit 1; }
-  git push -f origin "$current:refs/tags/nanocode-cli"
+  version="$(git tag --points-at HEAD | grep -E '^v[0-9]+[.][0-9]+[.][0-9]+$' || true)"
+  case $version in *"
+"*) echo "release-cli.sh: several version tags point at HEAD" >&2; exit 1 ;; esac
+  [ "$current" = "$master" ] || [ -n "$version" ] || { echo "release-cli.sh: publication requires current origin/master or a version tag" >&2; exit 1; }
   awk -v sums="$staged/SHA256SUMS" '$0 == "sums=" { printf "sums=\047"; while ((getline line < sums) > 0) print line; print "\047"; next } 1' install > "$staged/install.sh"
   cp install.ps1 "$staged/install.ps1"
+  if [ -n "$version" ]; then
+    [ "$(git ls-remote origin "refs/tags/$version" "refs/tags/$version^{}" | tail -n 1 | cut -f1)" = "$current" ] || { echo "release-cli.sh: origin's $version doesn't point at HEAD" >&2; exit 1; }
+    git merge-base --is-ancestor "$current" "$master" || { echo "release-cli.sh: $version isn't on origin/master" >&2; exit 1; }
+    [ "${version#v}" = "$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' Cargo.toml)" ] || { echo "release-cli.sh: $version doesn't match the workspace version" >&2; exit 1; }
+    mkdir "$staged/$version"
+    for script in install.sh install.ps1; do
+      sed "s#/releases/download/nanocode-cli#/releases/download/$version#" "$staged/$script" > "$staged/$version/$script"
+      grep -q "/releases/download/$version" "$staged/$version/$script" || { echo "release-cli.sh: $script names no nanocode-cli release URL to rewrite" >&2; exit 1; }
+    done
+    newest="$(git ls-remote --tags --refs origin 'v*' | sed 's#.*refs/tags/##' | grep -E '^v[0-9]+[.][0-9]+[.][0-9]+$' | sort -V | tail -n 1)"
+    gh release view "$version" --repo "$repo" >/dev/null 2>&1 \
+      || gh release create "$version" --repo "$repo" --verify-tag --draft --title "nanocode ${version#v}" --notes "Nanocode ${version#v}, built from commit $current."
+    cut -d' ' -f3 "$staged/SHA256SUMS" | (cd "$staged" && xargs gh release upload "$version" --repo "$repo" --clobber SHA256SUMS INPUTS)
+    (cd "$staged/$version" && gh release upload "$version" --repo "$repo" --clobber install.sh install.ps1)
+    gh release edit "$version" --repo "$repo" --draft=false --latest="$([ "$version" = "$newest" ] && echo true || echo false)"
+    echo "release-cli.sh: published $short as $version" >&2
+  fi
+  [ "$current" = "$master" ] || return 0
+  git push -f origin "$current:refs/tags/nanocode-cli"
   gh release upload nanocode-cli --repo "$repo" --clobber "$staged/SHA256SUMS" "$staged/INPUTS" "$staged/install.sh" "$staged/install.ps1"
   keep="$staged/keep"
   { cut -d' ' -f3 "$staged/SHA256SUMS"; cut -d' ' -f3 "$staged/previous"; printf '%s\n' SHA256SUMS INPUTS install.sh install.ps1; for name in $all; do printf '%s\n' "parts-$short-$name.sums" "parts-$short-$name.inputs" "parts-$short-$name.attestation.json"; done; } > "$keep"

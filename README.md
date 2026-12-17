@@ -126,6 +126,8 @@ nc
 
 `nc` shadows netcat. To keep netcat, install with `curl -fsSL https://nanocode.xyz/install | NANOCODE_NC=0 sh` (Nix: `nanocode-no-nc`) and run `nanocode`.
 
+The terminal UI says when a newer release is out, and on macOS and Linux `nanocode update` installs it over the running binary's directory when the installer put it there. Set `NANOCODE_SKIP_VERSION_CHECK` to any value to skip the check.
+
 `nc default` saves the harness, model, thinking and tier every new session starts with: `nc default claude opus high fast`. `nc default` alone shows them and where they come from, and `nc default reset` clears them. `--model`, `--harness`, `--thinking`, `--tier` and `NANOCODE_MODEL` still win for one run. In the terminal UI, `/default` saves the selected settings and `/default show` displays them.
 
 ### Stop a run
