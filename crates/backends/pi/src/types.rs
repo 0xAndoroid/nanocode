@@ -226,7 +226,11 @@ impl PiUsage {
             CostStatus::UsageNotReported
         };
         TurnUsage::from_reported(ReportedTurnUsage {
-            input_tokens: self.input_tokens,
+            input_tokens: if crate::sim::mutated(crate::sim::Mutation::TurnUsageExclusive) {
+                self.input_tokens
+            } else {
+                self.total_input_tokens()
+            },
             cached_input_tokens: self.cached_input_tokens,
             cache_write_input_tokens: self.cache_write_input_tokens,
             output_tokens: self.output_tokens,
