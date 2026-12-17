@@ -1,4 +1,4 @@
-use super::{CaptureText, Redaction};
+use super::{CaptureText, Redaction, command_output::CommandOutput};
 use nanocode_io::{AsyncRead, AsyncReadExt};
 use nanocode_process_contracts::{OutputCut, Redactor, SpilledOutput, format_size};
 use std::{
@@ -164,10 +164,15 @@ impl Preview {
     }
 
     fn note(&self, text: &mut String) {
-        match &self.spill {
-            Some(Ok((path, _))) => text.push_str(&format!("Full output: {}", path.display())),
-            Some(Err(error)) => text.push_str(&format!("Output truncated; spill failed: {error}")),
-            None => {}
+        if let Some(spill) = &self.spill {
+            text.push_str(&Self::spill_note(spill));
+        }
+    }
+
+    fn spill_note(spill: &io::Result<(PathBuf, File)>) -> String {
+        match spill {
+            Ok((path, _)) => format!("Full output: {}", path.display()),
+            Err(error) => format!("Output truncated; spill failed: {error}"),
         }
     }
 }
@@ -272,6 +277,17 @@ impl SpillOutput {
         (output.cut.take(true), output.cut.spill.is_some())
     }
 
+    #[must_use]
+    pub fn prepare_file(mut text: String, offset: usize) -> (String, Option<String>) {
+        let Some(limit) = nanocode_home::session_settings().tool_output_max_chars else {
+            return (text, None);
+        };
+        super::output_redactor(&[]).text(&mut text);
+        let note = (offset == 0 && text.len() > limit)
+            .then(|| Preview::spill_note(&Preview::start_spill(&text)));
+        (text, note)
+    }
+
     pub fn save(text: &str) -> io::Result<PathBuf> {
         Preview::start_spill(text).map(|(path, _)| path)
     }
@@ -296,19 +312,19 @@ impl SpillOutput {
     ) -> io::Result<()> {
         let mut out = [0; super::output::READ_BUFFER_LENGTH];
         let mut err = [0; super::output::READ_BUFFER_LENGTH];
-        let mut out_text = Redaction::new(&self.secrets, String::new());
-        let mut err_text = Redaction::new(&self.secrets, String::new());
+        let mut out_text = CommandOutput::new(&self.secrets, false);
+        let mut err_text = CommandOutput::new(&self.secrets, false);
         let (mut read_out, mut read_err) = (true, true);
         while read_out || read_err {
             nanocode_sync::select! {
                 n = stdout.read(&mut out), if read_out => {
                     let n = n?;
-                    self.preview.write(out_text.chunk(&out[..n]));
+                    self.preview.write(out_text.chunk(&out[..n], None));
                     read_out = n != 0;
                 }
                 n = stderr.read(&mut err), if read_err => {
                     let n = n?;
-                    self.preview.write(err_text.chunk(&err[..n]));
+                    self.preview.write(err_text.chunk(&err[..n], None));
                     read_err = n != 0;
                 }
             }
