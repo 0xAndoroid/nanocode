@@ -5497,9 +5497,16 @@ struct ResponseOutcome {
     time_to_first_event_ns: Option<u64>,
     time_to_first_output_ns: Option<u64>,
 }
+#[derive(Clone, Copy)]
+enum CompactionBoundary {
+    BeforeReply,
+    BeforeInstructions,
+    End,
+}
+
 struct ResponseContext<'a> {
     origin: Option<Arc<str>>,
-    disable_tools: bool,
+    compaction: Option<CompactionBoundary>,
     force_text: bool,
     container: Option<&'a str>,
     previous_message_id: Option<&'a str>,
@@ -7745,7 +7752,7 @@ impl State {
         &self,
         context: &mut Conversation,
         messages: &[HistoryMessage],
-        tools: &[ClaudeToolSpec],
+        boundary: CompactionBoundary,
         cancel: &Cancellation,
         cursor: &Cursor,
         step: &str,
@@ -7759,13 +7766,13 @@ impl State {
         let outcome = self
             .response(
                 messages,
-                Some(tools.to_vec()),
+                Some(template.tools.clone()),
                 cancel,
                 None,
                 0,
                 ResponseContext {
                     origin: cursor.host_context(self),
-                    disable_tools: true,
+                    compaction: Some(boundary),
                     force_text: false,
                     container: context.container.as_deref(),
                     previous_message_id: context.previous_message_id.as_deref(),

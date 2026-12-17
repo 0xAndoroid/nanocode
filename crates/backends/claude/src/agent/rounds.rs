@@ -251,7 +251,7 @@ pub(super) fn run_rounds<'a>(
                         index,
                         ResponseContext {
                             origin: cursor.host_context(state),
-                            disable_tools: false,
+                            compaction: None,
                             force_text: false,
                             container: conversation.container.as_deref(),
                             previous_message_id: previous_message_id.as_deref(),

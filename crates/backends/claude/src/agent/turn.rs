@@ -434,7 +434,8 @@ pub(super) fn summarize_locked<'a>(
             crate::ClaudeLifecycleDecision::Continue => {}
         }
 
-        let mut retained = if context.pending_continuation || images::unread_tool_image(&messages) {
+        let split_round = context.pending_continuation || images::unread_tool_image(&messages);
+        let mut retained = if split_round {
             let start = unfinished_server_turn_start(&messages)
                 .or_else(|| current_server_turn_start(&messages))
                 .or_else(|| {
@@ -454,7 +455,6 @@ pub(super) fn summarize_locked<'a>(
         let retained_count = retained.len();
         let tools = cursor.template.tools.clone();
         let mut template = cursor.template.clone();
-        let mut inline_effort_low = false;
         if matches!(mode, CompactionMode::ContextRecovery) {
             template.effort_updates = false;
             match recovery_thinking(&template.model) {
@@ -481,23 +481,14 @@ pub(super) fn summarize_locked<'a>(
                 }
             }
         } else if matches!(mode, CompactionMode::Automatic) {
-            if template.effort_updates
-                && !crate::sim::mutated(crate::sim::Mutation::CompactionDropsEffortUpdates)
-            {
-                inline_effort_low = true;
-            } else {
+            if crate::sim::mutated(crate::sim::Mutation::CompactionDropsEffortUpdates) {
                 template.effort_updates = false;
-                if let Some(output_config) = &mut template.output_config {
-                    output_config.effort = Some(crate::Effort::Low);
-                } else if !matches!(
-                    recovery_thinking(&template.model),
-                    RecoveryThinking::Disabled
-                ) {
-                    template.output_config = Some(crate::OutputConfig {
-                        effort: Some(crate::Effort::Low),
-                        format: None,
-                    });
-                }
+            }
+            if !template.effort_updates
+                && crate::sim::mutated(crate::sim::Mutation::CompactionLowersEffort)
+                && let Some(config) = &mut template.output_config
+            {
+                config.effort = Some(crate::Effort::Low);
             }
         }
         let mut usage = Usage::default();
@@ -513,9 +504,14 @@ pub(super) fn summarize_locked<'a>(
         {
             None
         } else {
+            let boundary = if split_round {
+                CompactionBoundary::End
+            } else {
+                CompactionBoundary::BeforeReply
+            };
             state
                 .summarized_by_server(
-                    context, &messages, &tools, cancel, cursor, step, &template, &mut usage,
+                    context, &messages, boundary, cancel, cursor, step, &template, &mut usage,
                 )
                 .await?
         };
@@ -546,12 +542,15 @@ pub(super) fn summarize_locked<'a>(
                 (response, kept, String::new(), summary)
             }
             None => {
+                if crate::sim::mutated(crate::sim::Mutation::CompactionDropsFallbackContext) {
+                    template.context_management = None;
+                }
                 if matches!(mode, CompactionMode::ContextRecovery)
                     || crate::sim::mutated(crate::sim::Mutation::CompactionRewritesCachedMedia)
                 {
                     history::media_placeholders(&mut messages);
                 }
-                if inline_effort_low {
+                if matches!(mode, CompactionMode::Automatic) && template.effort_updates {
                     messages.push(Message::effort(crate::Effort::Low).into());
                 }
                 messages.push(Message::text(Role::User, COMPACTION_INSTRUCTIONS).into());
@@ -571,7 +570,11 @@ pub(super) fn summarize_locked<'a>(
                                 0,
                                 ResponseContext {
                                     origin: cursor.host_context(state),
-                                    disable_tools: true,
+                                    compaction: Some(if split_round {
+                                        CompactionBoundary::BeforeInstructions
+                                    } else {
+                                        CompactionBoundary::BeforeReply
+                                    }),
                                     force_text,
                                     container: context.container.as_deref(),
                                     previous_message_id: context.previous_message_id.as_deref(),

@@ -257,7 +257,7 @@ impl State {
                 0,
                 ResponseContext {
                     origin: self.host_context.clone(),
-                    disable_tools: false,
+                    compaction: None,
                     force_text: false,
                     container: None,
                     previous_message_id: None,

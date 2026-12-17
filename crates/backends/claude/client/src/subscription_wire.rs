@@ -279,7 +279,11 @@ fn prepare_with<M: WireMessage>(
                     .and_then(|c| c.get("ttl"))
                     .and_then(Value::as_str)
                     == Some("1h")
-            }) {
+            }) || messages
+                .iter()
+                .rev()
+                .any(|message| message.layout().cache.bits & crate::CACHE_LONG_TTL != 0)
+            {
                 json!({"type":"ephemeral","ttl":"1h"})
             } else {
                 json!({"type":"ephemeral"})
