@@ -2253,7 +2253,14 @@ fn main() -> ExitCode {
         return writeset::native_child(&args[1..]);
     }
     log::install();
-    if let Err(error) = host::install() {
+    let parsed = match args.first().map(String::as_str) {
+        Some("--memory" | "--shard-pack-bench" | "--formats-corpus") => None,
+        _ => parse_args(&args),
+    };
+    let native = parsed.as_ref().is_some_and(|args| {
+        args.scenario == Scenario::WriteSet && args.write_set.subject == writeset::Subject::Native
+    });
+    if !native && let Err(error) = host::install() {
         eprintln!("could not install the simulated platform host: {error}");
         return ExitCode::FAILURE;
     }
@@ -2266,7 +2273,7 @@ fn main() -> ExitCode {
     if args == ["--formats-corpus"] {
         return formats::write_corpus();
     }
-    let Some(args) = parse_args(&args) else {
+    let Some(args) = parsed else {
         return usage();
     };
     let experiment = (args.scenario == Scenario::Turns
