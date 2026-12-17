@@ -886,6 +886,10 @@ default_table='
 1 canary_reopen_model_codex_keeps_recorded_model canary:8 --scenario reopen_model --mutation codex_keeps_recorded_model
 1 canary_reopen_model_antigravity_keeps_recorded_model canary:8 --scenario reopen_model --mutation antigravity_keeps_recorded_model
 1 canary_reopen_model_pi_keeps_recorded_model canary:8 --scenario reopen_model --mutation pi_keeps_recorded_model
+1 fork_boundary pass --scenario fork_boundary
+1 canary_fork_boundary_facts_cancelled_turn_unforkable canary:8 --scenario fork_boundary --mutation facts_cancelled_turn_unforkable
+1 canary_fork_boundary_pi_cancelled_turn_unforkable canary:8 --scenario fork_boundary --mutation pi_cancelled_turn_unforkable
+1 canary_fork_boundary_compactable_fork_ordinary canary:8 --scenario fork_boundary --mutation compactable_fork_ordinary
 1 pi_harness_tools pass --scenario pi_harness_tools
 1 canary_pi_harness_tools_harness_tools_unlisted canary:8 --scenario pi_harness_tools --mutation harness_tools_unlisted
 1 prompt_pin pass --scenario prompt_pin
@@ -922,6 +926,7 @@ default_table='
 1 canary_pi_parity_gates_cut_at_last_close canary:8 --scenario pi_parity --mutation gates_cut_at_last_close
 1 canary_pi_parity_fork_point_at_last_close canary:8 --scenario pi_parity --mutation fork_point_at_last_close
 1 canary_pi_parity_unrecorded_refused canary:8 --scenario pi_parity --mutation unrecorded_refused
+1 canary_pi_parity_compactable_fork_ordinary canary:8 --scenario pi_parity --mutation compactable_fork_ordinary
 4 cross_provider_parity pass --scenario cross_provider_parity
 1 cross_provider_parity_twice pass --scenario cross_provider_parity --twice
 1 canary_cross_provider_parity_unpriced_as_zero canary --scenario cross_provider_parity --mutation unpriced_as_zero

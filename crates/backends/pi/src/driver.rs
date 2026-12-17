@@ -32,8 +32,8 @@ use nanocode_agent_core::{
 use nanocode_durability::{
     DurableOwner, EncodedPayload, StoreError, agent_error,
     facts::{
-        BlockRef, Decision, EffectResult, Fact, FactLog, Folded, Intent, IntentTarget, ModelOut,
-        OwnedFact, commit_fact, fold_facts,
+        BlockRef, Decision, EffectResult, Fact, FactLog, Folded, ForkPolicy, Intent, IntentTarget,
+        ModelOut, OwnedFact, commit_fact, fold_facts,
     },
 };
 use nanocode_http::layer::Sender;
@@ -1228,7 +1228,7 @@ impl Inner {
         Ok(payload)
     }
 
-    pub(crate) async fn fork_point(&self) -> Result<SessionCheckpoint> {
+    pub(crate) async fn fork_point(&self, policy: ForkPolicy) -> Result<SessionCheckpoint> {
         if self.life() != OPEN {
             return Err(NanocodeError::AgentStopped);
         }
@@ -1236,6 +1236,24 @@ impl Inner {
             return Err(NanocodeError::ForkBeforeCompletedTurn);
         }
         let mut payload = self.checkpoint_payload().await?;
+        if policy == ForkPolicy::Compactable {
+            let Some(log) = &self.config.fact_log else {
+                return Err(NanocodeError::UnsupportedCapability {
+                    capability: "fork_at",
+                });
+            };
+            if let Some(mut prefix) =
+                Folded::<PiFold>::before_incomplete_turn_by(log.as_ref(), policy)
+                    .await
+                    .map_err(|error| agent_error(error.into()))?
+            {
+                let state = prefix.state_mut();
+                payload.messages = std::mem::take(&mut state.messages);
+                payload.completed = state.completed.take();
+                payload.ends = Some(std::mem::take(&mut state.ends));
+                payload.boundary_ends = state.boundary_ends.take();
+            }
+        }
         let boundary = payload
             .completed
             .take()
@@ -2698,11 +2716,11 @@ impl Inner {
             }
         };
 
-        if outcome.is_ok()
+        let finished = outcome.is_ok()
             || (matches!(outcome, Err(NanocodeError::TurnCancelled))
                 && cancel.is_fired()
-                && self.life() == OPEN)
-        {
+                && self.life() == OPEN);
+        if finished {
             self.commit_pi_fact(Fact::Decision(Decision::Backend(
                 PiDecision::TurnFinished {
                     request_id: request_id_str.clone(),
@@ -2710,8 +2728,11 @@ impl Inner {
             )))
             .await?;
         }
-        let completed =
-            (outcome.is_ok() && self.config.fact_log.is_none()).then_some(messages.len());
+        let completed = (finished
+            && (outcome.is_ok()
+                || !crate::sim::mutated(crate::sim::Mutation::CancelledTurnUnforkable))
+            && self.config.fact_log.is_none())
+        .then_some(messages.len());
         self.messages.set(messages);
         self.persist_checkpoint_with(completed).await?;
         if let Some(len) = completed {

@@ -46,6 +46,7 @@ pub enum Mutation {
     UnlistedDropped,
     UnlistedUnread,
     UnlistedRefused,
+    CancelledTurnUnforkable,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);

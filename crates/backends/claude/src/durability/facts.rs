@@ -1,8 +1,8 @@
 use std::{future::Future, pin::Pin, sync::Arc};
 
 use crate::durability_rt::facts::{
-    Decision, Fact, FactLog, FoldError, Folded, Input, InputKind, OwnedFact, PackSource,
-    commit_fact_with, fold_facts,
+    Decision, Fact, FactLog, FoldError, Folded, ForkPolicy, Input, InputKind, OwnedFact,
+    PackSource, commit_fact_with, fold_facts,
 };
 use nanocode_agent_core::{NanocodeError, Result};
 use nanocode_sync::{future, mpsc, oneshot};
@@ -604,10 +604,13 @@ impl ClaudeFacts {
         self.commit(decided(self.facts_only, turn, decision)?).await
     }
 
-    pub(crate) async fn fork_boundary(&self) -> Result<Option<super::Restored>> {
-        self.run(|owner| {
+    pub(crate) async fn fork_boundary(
+        &self,
+        policy: ForkPolicy,
+    ) -> Result<Option<super::Restored>> {
+        self.run(move |owner| {
             Box::pin(async move {
-                let boundary = Folded::<ClaudeFold>::before_incomplete_turn(&*owner.log)
+                let boundary = Folded::<ClaudeFold>::before_incomplete_turn_by(&*owner.log, policy)
                     .await
                     .map_err(store_error)?;
                 Ok(boundary.map(|fold| fold.state().restored()))
