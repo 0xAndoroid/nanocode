@@ -30,6 +30,7 @@ use nanocode::{
     },
     tools::ToolContext,
 };
+use nanocode_agent_core::events::{AgentEvent, AgentEventKind, AgentEvents};
 use nanocode_backend_claude_client::{
     ANTHROPIC_SUBSCRIPTION_MESSAGES_URL, ClaudeToolSpec, ContentBlock, ContentDelta, Effort,
     Message, MessagesRequest, OutputConfig, Role, ServerToolDefinition, StopReason, StreamEvent,
@@ -61,6 +62,7 @@ pub enum CrossProviderParityMutation {
     #[default]
     None,
     MissingTextBlockEnd,
+    LateTextBlockEnd,
     ClaudeOpenAiEffortDrift,
     ClaudeOpenAiRefusalDrift,
     ClaudeOpenAiSanitizeDrift,
@@ -78,6 +80,7 @@ impl CrossProviderParityMutation {
         match name {
             "none" => Some(Self::None),
             "missing_text_block_end" => Some(Self::MissingTextBlockEnd),
+            "late_text_block_end" => Some(Self::LateTextBlockEnd),
             "claude_openai_effort_drift" => Some(Self::ClaudeOpenAiEffortDrift),
             "claude_openai_refusal_drift" => Some(Self::ClaudeOpenAiRefusalDrift),
             "claude_openai_sanitize_drift" => Some(Self::ClaudeOpenAiSanitizeDrift),
@@ -96,6 +99,7 @@ impl CrossProviderParityMutation {
         match self {
             Self::None => "none",
             Self::MissingTextBlockEnd => "missing_text_block_end",
+            Self::LateTextBlockEnd => "late_text_block_end",
             Self::ClaudeOpenAiEffortDrift => "claude_openai_effort_drift",
             Self::ClaudeOpenAiRefusalDrift => "claude_openai_refusal_drift",
             Self::ClaudeOpenAiSanitizeDrift => "claude_openai_sanitize_drift",
@@ -112,6 +116,7 @@ impl CrossProviderParityMutation {
     pub fn names() -> String {
         [
             "missing_text_block_end",
+            "late_text_block_end",
             "claude_openai_effort_drift",
             "claude_openai_refusal_drift",
             "claude_openai_sanitize_drift",
@@ -421,14 +426,47 @@ data: ",
     out
 }
 
-pub(crate) fn check_text_blocks(
-    mut events: nanocode_agent_core::AgentEvents,
+fn check_tool_text_blocks(
+    mut events: AgentEvents,
+    expected: &[&str],
+    mutation: CrossProviderParityMutation,
+) -> Result<(), String> {
+    let mut stream: Vec<_> = std::iter::from_fn(|| events.try_recv()).collect();
+    if !stream
+        .iter()
+        .any(|event| event.kind == AgentEventKind::ToolInputDelta)
+    {
+        return Err("tool fixture emitted no tool input delta".to_owned());
+    }
+    if mutation == CrossProviderParityMutation::LateTextBlockEnd {
+        let position = |kind| {
+            stream
+                .iter()
+                .position(|event| event.kind == kind)
+                .ok_or_else(|| format!("missing {kind:?} in tool stream"))
+        };
+        let end = position(AgentEventKind::AssistantTextBlockEnd)?;
+        let complete = position(AgentEventKind::ModelCallCompleted)?;
+        stream
+            .get_mut(end..complete)
+            .ok_or("text end after model completion")?
+            .rotate_left(1);
+    }
+    check_block_order(stream, expected)
+}
+
+pub(crate) fn check_text_blocks(mut events: AgentEvents, expected: &[&str]) -> Result<(), String> {
+    check_block_order(std::iter::from_fn(|| events.try_recv()), expected)
+}
+
+fn check_block_order(
+    events: impl IntoIterator<Item = AgentEvent>,
     expected: &[&str],
 ) -> Result<(), String> {
-    use nanocode_agent_core::events::{AgentEventData, AgentEventKind, AssistantEvent};
+    use nanocode_agent_core::events::{AgentEventData, AssistantEvent};
     let mut blocks = Vec::new();
     let mut text = String::new();
-    while let Some(event) = events.try_recv() {
+    for event in events {
         match event.kind {
             AgentEventKind::AssistantDelta | AgentEventKind::AssistantTextBlockEnd => {
                 match event.data().map_err(|error| error.to_string())? {
@@ -442,6 +480,7 @@ pub(crate) fn check_text_blocks(
                 }
             }
             AgentEventKind::AssistantMessage
+            | AgentEventKind::ToolInputDelta
             | AgentEventKind::ToolCall
             | AgentEventKind::ModelCallCompleted
                 if !text.is_empty() =>
@@ -1589,6 +1628,7 @@ async fn check_claude_openai_first_party_refused(
 }
 
 async fn run_claude_openai_e2e_one(
+    mutation: CrossProviderParityMutation,
     seed: u64,
     clock: &Arc<Clock>,
     model: &str,
@@ -1638,7 +1678,11 @@ async fn run_claude_openai_e2e_one(
                 .runner_management(false)
                 .thinking(Thinking::Max)
                 .workspace(std::env::temp_dir())
-                .claude(ClaudeHarness::new(client).direct_tools_for(|_| true));
+                .claude(
+                    ClaudeHarness::new(client)
+                        .configure(|builder| Ok(builder.tool_input_deltas(true)))
+                        .direct_tools_for(|_| true),
+                );
             let runtime = if let Some(lite_db) = lite_opt {
                 let gates = Arc::new(
                     SqlGates::sole(lite_db)
@@ -1687,7 +1731,7 @@ async fn run_claude_openai_e2e_one(
         .result()
         .await
         .map_err(|error| format!("result1 claude->{model}: {error}"))?;
-    check_text_blocks(events1, &["Checking.", &first_reply])?;
+    check_tool_text_blocks(events1, &["Checking.", &first_reply], mutation)?;
     if turn1.final_message != first_reply {
         return Err(format!(
             "claude->{model} turn1 final_message={:?} expected {:?}",
@@ -2768,6 +2812,7 @@ async fn check_chat_tool_boundary(seed: u64, clock: &Arc<Clock>) -> Result<(), S
     let sender = Arc::new(ScriptedCodexSender::new(vec![first, last]));
     let client = OpenAi::builder(OpenAiAuth::api_key("sk-sim"))
         .model(Model::Glm53)
+        .tool_input_deltas(true)
         .chat_gateway(ChatGateway::openrouter())
         .host_transport(ScriptedCodexHostTransport(sender))
         .build()
@@ -2799,7 +2844,12 @@ async fn check_chat_tool_boundary(seed: u64, clock: &Arc<Clock>) -> Result<(), S
         .result()
         .await
         .map_err(|error| format!("Chat probe: {error}"))?;
-    check_text_blocks(events, &["Checking.", "Done."])?;
+    check_tool_text_blocks(
+        events,
+        &["Checking.", "Done."],
+        CrossProviderParityMutation::None,
+    )
+    .map_err(|error| format!("Chat: {error}"))?;
     agent.shutdown().await.map_err(|error| error.to_string())?;
     runtime.shutdown().await.map_err(|error| error.to_string())
 }
@@ -3060,6 +3110,7 @@ async fn run_codex_anthropic_e2e_one(
                 .transport(ResponsesTransport::Https)
                 .host_transport(ScriptedCodexHostTransport(sender))
                 .model(parsed)
+                .tool_input_deltas(true)
                 .thinking(Thinking::Max)
                 .build()
                 .map_err(|error| format!("openai client: {error}"))?;
@@ -3123,7 +3174,12 @@ async fn run_codex_anthropic_e2e_one(
         .result()
         .await
         .map_err(|error| format!("result1 codex->{model}: {error}"))?;
-    check_text_blocks(events1, &["Checking.", &first_reply])?;
+    check_tool_text_blocks(
+        events1,
+        &["Checking.", &first_reply],
+        CrossProviderParityMutation::None,
+    )
+    .map_err(|error| format!("Codex on Messages: {error}"))?;
     if turn1.final_message != first_reply {
         return Err(format!(
             "codex->{model} turn1 final_message={:?} expected {:?}",
@@ -3327,8 +3383,10 @@ fn run_checks_mutated(
                     check_claude_openai_first_party_refused(seed, &clock).await?;
                 inner_digest = fnv(inner_digest, &d_refused.to_le_bytes());
 
-                let d2 = run_claude_openai_e2e_one(seed, &clock, "gpt-6.2-astra", true).await?;
-                let d3 = run_claude_openai_e2e_one(seed, &clock, "gpt-6.2-sol", false).await?;
+                let d2 = run_claude_openai_e2e_one(mutation, seed, &clock, "gpt-6.2-astra", true)
+                    .await?;
+                let d3 =
+                    run_claude_openai_e2e_one(mutation, seed, &clock, "gpt-6.2-sol", false).await?;
                 inner_digest = fnv(inner_digest, &d2.to_le_bytes());
                 inner_digest = fnv(inner_digest, &d3.to_le_bytes());
 
@@ -3399,6 +3457,13 @@ pub fn judge(
                 )),
                 Err(error) => Some(format!("cross_provider_parity :: {error}")),
             }
+        }
+        Err(error)
+            if mutation == CrossProviderParityMutation::LateTextBlockEnd
+                && !error.starts_with("missing_text_block_end before ToolInputDelta:") =>
+        {
+            eprintln!("seed {seed} did not detect a late end: {error}");
+            None
         }
         Err(error) => Some(format!("cross_provider_parity :: {error}")),
     }

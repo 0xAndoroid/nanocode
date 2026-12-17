@@ -78,6 +78,10 @@
 
 Pi retries within a model call compare visible blocks by ordinal and exact text, independent of delta splits. A repeat of a completed block emits neither its deltas nor its end again. A cut is not an end: a matching unfinished prefix resumes with the suffix, and the provider verdict can still end that block. Changed text and equal text at a later position have their own ends.
 
+After a cut, a Pi retry that diverges from the published prefix restarts the whole block. No marker distinguishes a restart from a resume, so consumers that append each delta can repeat text.
+
+`AssistantText` clears the call's live text on `ModelAttemptRetrying`. Until `assistant.message` arrives, it shows only the suffix of a resumed Pi block and nothing for a replayed block.
+
 | Stream | Boundary |
 | --- | --- |
 | Claude Messages and pi Anthropic | `content_block_stop` for text. Pi also closes open text at the next block, stop reason or message stop. |
