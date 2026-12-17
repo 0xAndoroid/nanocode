@@ -1,4 +1,4 @@
-use super::{CaptureText, Redaction, process, selection, spill::Preview};
+use super::{CaptureText, command_output::CommandOutput, process, selection, spill::Preview};
 use nanocode_io::{AsyncRead, AsyncReadExt};
 use std::{
     ffi::OsString,
@@ -250,7 +250,7 @@ impl<P: AsyncRead + process::Ready + Unpin + Send + 'static> Pipe for P {}
 struct Capture<P> {
     pipe: Option<P>,
     text: String,
-    decoder: Redaction<String>,
+    decoder: CommandOutput,
     limit: usize,
     truncated: bool,
     _open: crate::output::Open,
@@ -264,7 +264,7 @@ impl<P: Pipe> Capture<P> {
                 .map_or_else(crate::output::Open::none, process::Ready::open),
             pipe,
             text: String::new(),
-            decoder: Redaction::new(secrets, String::new()),
+            decoder: CommandOutput::new(secrets, false),
             limit,
             truncated: false,
         }
@@ -274,10 +274,7 @@ impl<P: Pipe> Capture<P> {
         if chunk.is_empty() {
             self.pipe = None;
         }
-        let text = self.decoder.chunk(chunk);
-        if let Some(output) = output {
-            output.write(text.as_bytes());
-        }
+        let text = self.decoder.chunk(chunk, output);
         if let Some(spill) = spill {
             spill.write(text);
         } else if !self.truncated {
