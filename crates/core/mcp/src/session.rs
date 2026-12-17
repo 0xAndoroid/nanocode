@@ -207,6 +207,7 @@ impl Drop for StreamHandle {
 struct Shared {
     outbound: unbounded::Sender<Message>,
     next_id: AtomicU32,
+    tools_revision: AtomicU32,
     pending: Swap<Pending>,
     streams: Swap<Streams>,
     listeners: Swap<Listeners>,
@@ -309,6 +310,7 @@ impl Session {
         let shared = Arc::new(Shared {
             outbound,
             next_id: AtomicU32::new(0),
+            tools_revision: AtomicU32::new(0),
             pending: Swap::default(),
             streams: Swap::default(),
             listeners: Swap::default(),
@@ -346,6 +348,11 @@ impl Session {
     #[must_use]
     pub fn server(&self) -> Option<InitializeResult> {
         self.shared.server.load().as_deref().cloned()
+    }
+
+    #[must_use]
+    pub fn tools_revision(&self) -> u32 {
+        self.shared.tools_revision.load(Ordering::Acquire)
     }
 
     #[must_use]
@@ -437,9 +444,18 @@ impl Session {
     }
 
     pub async fn request_value(&self, method: &str, params: Option<Value>) -> Result<Value, Error> {
+        self.request_value_if(method, params, || Ok(())).await
+    }
+
+    async fn request_value_if<E: From<Error>>(
+        &self,
+        method: &str,
+        params: Option<Value>,
+        admit: impl FnOnce() -> Result<(), E>,
+    ) -> Result<Value, E> {
         let (reply, response) = oneshot::channel();
         if self.shared.is_closed() {
-            return Err(unsent_closed());
+            return Err(unsent_closed().into());
         }
         let id = RequestId::Number(i64::from(
             self.shared.next_id.fetch_add(1, Ordering::Relaxed),
@@ -452,20 +468,22 @@ impl Session {
         });
         if self.shared.is_closed() {
             drop(self.shared.take_pending(&id));
-            return Err(unsent_closed());
+            return Err(unsent_closed().into());
         }
         let mut guard = PendingGuard {
             shared: &self.shared,
             id: Some(id.clone()),
-            cancellable: method != INITIALIZE,
+            cancellable: false,
         };
+        admit()?;
         self.shared
             .outbound
             .send(Message::request(id, method, params))
             .map_err(|_| unsent_closed())?;
+        guard.cancellable = method != INITIALIZE;
         let result = response.await.map_err(|_| Error::Closed)?;
         guard.id = None;
-        result
+        result.map_err(Into::into)
     }
 
     pub async fn request<P, R>(&self, method: &str, params: &P) -> Result<R, Error>
@@ -540,16 +558,28 @@ impl Session {
         &self,
         params: &CallToolParams,
     ) -> Result<CallToolOutcome, Error> {
+        self.call_tool_outcome_if(params, || Ok(())).await
+    }
+
+    pub async fn call_tool_outcome_if<E: From<Error>>(
+        &self,
+        params: &CallToolParams,
+        admit: impl FnOnce() -> Result<(), E>,
+    ) -> Result<CallToolOutcome, E> {
         let encoded = serde_json::to_value(params).map_err(|error| {
             Error::Transport(TransportError::unsent(format!(
                 "Serialize error for {TOOLS_CALL}: {error}"
             )))
         })?;
-        let value = self.request_value(TOOLS_CALL, Some(encoded)).await?;
-        CallToolOutcome::from_value(value).map_err(|error| Error::InvalidResult {
-            method: TOOLS_CALL.to_owned(),
-            error: error.to_string(),
-        })
+        let value = self
+            .request_value_if(TOOLS_CALL, Some(encoded), admit)
+            .await?;
+        CallToolOutcome::from_value(value)
+            .map_err(|error| Error::InvalidResult {
+                method: TOOLS_CALL.to_owned(),
+                error: error.to_string(),
+            })
+            .map_err(Into::into)
     }
 
     pub async fn get_task(&self, task_id: &str) -> Result<DetailedTask, Error> {
@@ -758,6 +788,9 @@ fn complete(shared: &Shared, id: &RequestId, result: Result<Value, Error>) {
 }
 
 fn dispatch_notification(shared: &Shared, method: String, params: Option<Value>) {
+    if method == "notifications/tools/list_changed" {
+        shared.tools_revision.fetch_add(1, Ordering::Release);
+    }
     let subscription_id = params
         .as_ref()
         .and_then(|value| value.get("_meta"))

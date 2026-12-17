@@ -171,6 +171,8 @@ pub(super) struct ToolCall<'a> {
     pub(super) call_id: &'a str,
     pub(super) tool: &'a str,
     pub(super) arguments: Cow<'a, Value>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub(super) mcp_dispatch: bool,
     pub(super) model_call_index: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) parent_call_id: Option<&'a Value>,
@@ -183,10 +185,12 @@ impl<'a> ToolCall<'a> {
         input: Option<&'a Value>,
         model_call_index: u32,
         parent: &'a Value,
+        route: super::NestedToolRoute,
     ) -> Self {
         Self {
             call_id,
             tool,
+            mcp_dispatch: route == super::NestedToolRoute::McpDispatch,
             arguments: Cow::Borrowed(input.unwrap_or(&Value::Null)),
             model_call_index,
             parent_call_id: Some(parent),

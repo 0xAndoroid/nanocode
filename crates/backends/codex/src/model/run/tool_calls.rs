@@ -3,6 +3,7 @@ use crate::client::responses::FunctionOutputContent;
 use nanocode_code_mode::contract::ToolOutputContent;
 use nanocode_sync::{Slot, Swap, SwapOption};
 use nanocode_tool_host::deadline::{Cap, Deadline};
+use nanocode_tool_host::embedded::NestedToolRoute;
 use nanocode_types::preview::{self, EventBody, EventOutput};
 
 #[derive(Clone)]
@@ -246,6 +247,10 @@ pub(super) struct NestedToolEventObserver<'a> {
 
 impl CodeModeObserver for NestedToolEventObserver<'_> {
     fn update(&mut self, update: CodeModeUpdate<'_>) {
+        self.update_routed(update, NestedToolRoute::Direct);
+    }
+
+    fn update_routed(&mut self, update: CodeModeUpdate<'_>, route: NestedToolRoute) {
         if self.error.is_some() {
             return;
         }
@@ -263,6 +268,7 @@ impl CodeModeObserver for NestedToolEventObserver<'_> {
                         call_id: &call_id,
                         tool: name,
                         arguments: input,
+                        mcp_dispatch: route == NestedToolRoute::McpDispatch,
                         model_call_index: call_index,
                         parent_call_id: Some(
                             call_id
@@ -381,6 +387,10 @@ impl DetachedNestedToolEvents {
 
 impl CodeModeObserver for DetachedNestedToolEvents {
     fn update(&mut self, update: CodeModeUpdate<'_>) {
+        self.update_routed(update, NestedToolRoute::Direct);
+    }
+
+    fn update_routed(&mut self, update: CodeModeUpdate<'_>, route: NestedToolRoute) {
         let fallback_call_index = self
             .tool_call_indices
             .get(self.parent_call_id.as_str())
@@ -394,7 +404,7 @@ impl CodeModeObserver for DetachedNestedToolEvents {
             parent_call_id: &self.parent_call_id,
             error: None,
         };
-        observer.update(update);
+        observer.update_routed(update, route);
         if let Some(error) = observer.error {
             nanocode_trace::debug!(%error, "detached Code Mode update was not emitted");
         }
@@ -432,6 +442,10 @@ impl CodeModeObserver for TurnTeardownEvents<'_> {
     }
 
     fn update(&mut self, update: CodeModeUpdate<'_>) {
+        self.update_routed(update, NestedToolRoute::Direct);
+    }
+
+    fn update_routed(&mut self, update: CodeModeUpdate<'_>, route: NestedToolRoute) {
         let mut observer = NestedToolEventObserver {
             events: self.events,
             tool_call_indices: self.tool_call_indices,
@@ -453,7 +467,7 @@ impl CodeModeObserver for TurnTeardownEvents<'_> {
                 return;
             }
         }
-        observer.update(update);
+        observer.update_routed(update, route);
         if let Some(error) = observer.error {
             nanocode_trace::debug!(%error, "terminated Code Mode update was not emitted");
         }
@@ -565,11 +579,14 @@ async fn execute_code_call(
             .iter()
             .flat_map(|execution| &execution.nested_calls)
         {
-            observer.update(CodeModeUpdate::NestedCallStarted {
-                call_id: &nested.call_id,
-                name: &nested.name,
-                input: &nested.input,
-            });
+            observer.update_routed(
+                CodeModeUpdate::NestedCallStarted {
+                    call_id: &nested.call_id,
+                    name: &nested.name,
+                    input: &nested.input,
+                },
+                nested.route(),
+            );
             observer.update(CodeModeUpdate::NestedCallCompleted(nested));
         }
         return Ok(recovered);
@@ -855,6 +872,7 @@ impl ModelRun {
             ToolCallEvent {
                 call_id: &call.call_id,
                 tool: &qualified_name,
+                mcp_dispatch: false,
                 arguments,
                 model_call_index: call_index,
                 parent_call_id: None,

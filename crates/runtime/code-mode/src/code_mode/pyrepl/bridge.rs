@@ -626,11 +626,19 @@ where
     let started_after_ns =
         u64::try_from(nanocode_platform::elapsed(parent_started).as_nanos()).unwrap_or(u64::MAX);
 
-    observer.update(CodeModeUpdate::NestedCallStarted {
-        call_id: &call_id,
-        name: &canonical_name,
-        input: &arguments,
-    });
+    let route = if target.is_some() || (catalog.mcp && canonical_name == MCP_DISPATCH_TOOL) {
+        crate::embedded::NestedToolRoute::McpDispatch
+    } else {
+        crate::embedded::NestedToolRoute::Direct
+    };
+    observer.update_routed(
+        CodeModeUpdate::NestedCallStarted {
+            call_id: &call_id,
+            name: &canonical_name,
+            input: &arguments,
+        },
+        route,
+    );
 
     let fut = async move {
         let call_started = nanocode_platform::now();
@@ -684,6 +692,7 @@ where
         };
 
         output.project_event_fields(&mut structured);
+        let output = route.record(output);
         let mut nested_call = NestedToolCall {
             call_id,
             name: canonical_name,
@@ -774,6 +783,8 @@ mod tests {
                 }));
             }
             if self.mcp {
+                tools
+                    .push(json!({"name": "mcp__cua_repl__js", "input_schema": {"type": "object"}}));
                 tools.push(json!({
                     "name": MCP_DISPATCH_TOOL,
                     "description": "- `alpha`: alpha fixture server",
@@ -810,10 +821,24 @@ mod tests {
     #[derive(Default)]
     struct RecordingObserver {
         started: Vec<String>,
+        dispatched: Vec<String>,
         completed: Vec<String>,
     }
 
     impl CodeModeObserver for RecordingObserver {
+        fn update_routed(
+            &mut self,
+            update: CodeModeUpdate<'_>,
+            route: crate::embedded::NestedToolRoute,
+        ) {
+            if route == crate::embedded::NestedToolRoute::McpDispatch
+                && let CodeModeUpdate::NestedCallStarted { name, .. } = &update
+            {
+                self.dispatched.push((*name).to_owned());
+            }
+            self.update(update);
+        }
+
         fn update(&mut self, update: CodeModeUpdate<'_>) {
             match update {
                 CodeModeUpdate::NestedCallStarted { name, .. } => {
@@ -1063,6 +1088,7 @@ print(json.dumps({
     'per_server': tools.list(server='alpha'),
     'doc': 'Echo the given text back' in doc and '\"text\"' in doc,
     'native': tools.echo_text(text='still-native'),
+    'cua': tools.mcp__cua_repl__js(text='also-native'),
 }))
 ";
             let parsed = bridge
@@ -1075,7 +1101,8 @@ print(json.dumps({
             assert_eq!(
                 parsed,
                 json!({
-                    "listed": ["echo_text"],
+                    "listed": ["echo_text", "mcp__cua_repl__js"],
+                    "cua": "mcp__cua_repl__js:also-native",
                     "called": {"dispatched": {"op": "call", "tool": "mcp__alpha__echo", "arguments": {"text": "hi"}}},
                     "searched": {"dispatched": {"op": "search", "query": "echo", "server": "alpha", "limit": 3}},
                     "per_server": {"dispatched": {"op": "list", "server": "alpha"}},
@@ -1084,13 +1111,14 @@ print(json.dumps({
                 })
             );
             let started = &bridge.observer.started;
-            let tail = &started[started.len() - 4..];
+            assert_eq!(bridge.observer.dispatched, started[..started.len() - 2]);
+            let tail = &started[started.len() - 5..];
             assert_eq!(
                 tail,
-                ["mcp__alpha__echo", MCP_DISPATCH_TOOL, MCP_DISPATCH_TOOL, "echo_text"]
+                ["mcp__alpha__echo", MCP_DISPATCH_TOOL, MCP_DISPATCH_TOOL, "echo_text", "mcp__cua_repl__js"]
             );
             assert!(
-                started[..started.len() - 4]
+                started[..started.len() - 5]
                     .iter()
                     .all(|name| name == MCP_DISPATCH_TOOL)
             );

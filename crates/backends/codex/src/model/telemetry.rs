@@ -203,6 +203,8 @@ pub(super) struct ToolCallEvent<'a, T> {
     pub(super) call_id: &'a str,
     pub(super) tool: &'a str,
     pub(super) arguments: T,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub(super) mcp_dispatch: bool,
     pub(super) model_call_index: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) parent_call_id: Option<&'a str>,

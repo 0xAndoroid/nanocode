@@ -1,7 +1,4 @@
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
-};
+use std::sync::Arc;
 
 #[cfg(not(target_family = "wasm"))]
 use nanocode_http::types::header::PROXY_AUTHORIZATION;
@@ -30,7 +27,7 @@ use nanocode_mcp_http::{
 use super::config::{McpPaymentManagement, McpPaymentProvider, McpServer, McpTransport};
 #[cfg(not(target_family = "wasm"))]
 use super::config::{McpSecrets, McpStderrSink, StdioEnvironment};
-use super::pagination::collect_paginated;
+use super::pagination::{DEFAULT_MCP_PAGINATION_TIMEOUT, collect_paginated};
 #[cfg(not(target_family = "wasm"))]
 use super::stdio;
 use super::{McpCallError, McpServerError};
@@ -108,6 +105,14 @@ impl ClientInner {
         params: CallToolParams,
     ) -> Result<CallToolOutcome, McpCallError> {
         let first = self.session.call_tool_outcome(&params).await;
+        self.finish_tool_call(params, first).await
+    }
+
+    pub(super) async fn finish_tool_call(
+        &self,
+        params: CallToolParams,
+        first: Result<CallToolOutcome, SessionError>,
+    ) -> Result<CallToolOutcome, McpCallError> {
         if matches!(first, Ok(CallToolOutcome::Task(_))) {
             return first.map_err(McpCallError::Session);
         }
@@ -194,23 +199,32 @@ impl ClientInner {
         }
     }
 
-    async fn list_all_tools(&self) -> Result<Vec<Tool>, McpServerError> {
-        let refused = AtomicBool::new(false);
-        let tools = collect_paginated("tools/list", |cursor| {
-            let refused = &refused;
-            async move {
-                let result = self.session.list_tools(cursor).await.map_err(|error| {
-                    refused.store(is_refusal(&error), Ordering::Relaxed);
-                    error_chain(&error)
+    async fn list_all_tools(
+        &self,
+        listing: ToolListing,
+    ) -> Result<(u32, Vec<Tool>), McpServerError> {
+        collect_paginated(
+            "tools/list",
+            listing.timeout(),
+            || self.session.tools_revision(),
+            |cursor| async move {
+                let page = self.session.list_tools(cursor.clone()).await;
+                let page = match page {
+                    Err(SessionError::Transport(error))
+                        if matches!(listing, ToolListing::Refresh(_)) && error.is_unsent() =>
+                    {
+                        self.session.list_tools(cursor).await
+                    }
+                    other => other,
+                };
+                let result = page.map_err(|error| McpServerError {
+                    message: error_chain(&error),
+                    refused: is_refusal(&error),
                 })?;
                 Ok((result.tools, result.next_cursor))
-            }
-        })
-        .await;
-        tools.map_err(|message| McpServerError {
-            message,
-            refused: refused.load(Ordering::Relaxed),
-        })
+            },
+        )
+        .await
     }
 
     pub(crate) async fn native_tools(&self) -> Result<Vec<Tool>, String> {
@@ -218,7 +232,10 @@ impl ClientInner {
             return Ok(Vec::new());
         }
         self.refresh_oauth().await?;
-        self.list_all_tools().await.map_err(|error| error.message)
+        self.list_all_tools(ToolListing::Native)
+            .await
+            .map(|(_, tools)| tools)
+            .map_err(|error| error.message)
     }
 
     pub(crate) fn supports_resources(&self) -> bool {
@@ -227,23 +244,33 @@ impl ClientInner {
 
     pub(crate) async fn list_resources(&self) -> Result<Value, String> {
         self.refresh_oauth().await?;
-        let resources = collect_paginated("resources/list", |cursor| async move {
-            let result = self
-                .session
-                .list_resources(cursor)
-                .await
-                .map_err(|e| e.to_string())?;
-            Ok((result.resources, result.next_cursor))
-        })
+        let (_, resources) = collect_paginated(
+            "resources/list",
+            DEFAULT_MCP_PAGINATION_TIMEOUT,
+            || (),
+            |cursor| async move {
+                let result = self
+                    .session
+                    .list_resources(cursor)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                Ok::<_, String>((result.resources, result.next_cursor))
+            },
+        )
         .await?;
-        let templates = collect_paginated("resources/templates/list", |cursor| async move {
-            let result = self
-                .session
-                .list_resource_templates(cursor)
-                .await
-                .map_err(|e| e.to_string())?;
-            Ok((result.resource_templates, result.next_cursor))
-        })
+        let (_, templates) = collect_paginated(
+            "resources/templates/list",
+            DEFAULT_MCP_PAGINATION_TIMEOUT,
+            || (),
+            |cursor| async move {
+                let result = self
+                    .session
+                    .list_resource_templates(cursor)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                Ok::<_, String>((result.resource_templates, result.next_cursor))
+            },
+        )
         .await?;
         Ok(serde_json::json!({"resources": resources, "resourceTemplates": templates}))
     }
@@ -310,6 +337,7 @@ impl McpPaymentManagement for ToolManagement<'_> {
 }
 
 pub(crate) struct ConnectedServer {
+    pub revision: u32,
     pub client: Client,
     pub tools: Vec<Tool>,
 }
@@ -730,7 +758,7 @@ async fn connect_session(
                 message: format!("MCP initialize failed: {}", error_chain(&error)),
                 refused: is_refusal(&error),
             }),
-            Err(_) => Err(startup_timeout(server, "initialize").into()),
+            Err(_) => Err(operation_timeout(server.startup_timeout, "initialize").into()),
         };
     span.record(
         "status",
@@ -849,6 +877,38 @@ async fn finish_startup(
         event_sink: server.event_sink.clone(),
         state_store: server.state_store.clone(),
     });
+    list_tools(
+        server,
+        client,
+        parent,
+        ToolListing::Startup(server.startup_timeout),
+    )
+    .await
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum ToolListing {
+    Native,
+    Startup(std::time::Duration),
+    Refresh(std::time::Duration),
+}
+
+impl ToolListing {
+    pub(super) fn timeout(self) -> std::time::Duration {
+        match self {
+            Self::Native => DEFAULT_MCP_PAGINATION_TIMEOUT,
+            Self::Startup(limit) => limit.min(DEFAULT_MCP_PAGINATION_TIMEOUT),
+            Self::Refresh(limit) => limit,
+        }
+    }
+}
+
+pub(super) async fn list_tools(
+    server: &McpServer,
+    client: Client,
+    parent: &Span,
+    listing: ToolListing,
+) -> Result<ConnectedServer, McpServerError> {
     let span = info_span!(
         target: "nanocode_code_mode",
         parent: parent,
@@ -860,35 +920,40 @@ async fn finish_startup(
     );
     client.refresh_oauth().await?;
     let tools = if !client.session.supports_tools() {
-        Ok(Vec::new())
+        Ok((client.session.tools_revision(), Vec::new()))
     } else {
-        match nanocode_platform::timeout(
-            server.startup_timeout,
-            client.list_all_tools().instrument(span.clone()),
-        )
-        .await
-        {
-            Ok(Ok(tools)) => Ok(tools
-                .into_iter()
-                .filter(|tool| server.includes_tool(&tool.name))
-                .collect::<Vec<_>>()),
-            Ok(Err(error)) => Err(McpServerError {
+        client
+            .list_all_tools(listing)
+            .instrument(span.clone())
+            .await
+            .map(|(revision, tools)| {
+                (
+                    revision,
+                    tools
+                        .into_iter()
+                        .filter(|tool| server.includes_tool(&tool.name))
+                        .collect::<Vec<_>>(),
+                )
+            })
+            .map_err(|error| McpServerError {
                 message: format!("MCP tools/list failed: {}", error.message),
                 refused: error.refused,
-            }),
-            Err(_) => Err(startup_timeout(server, "tools/list").into()),
-        }
+            })
     };
     span.record("status", if tools.is_ok() { "completed" } else { "failed" });
     span.record(
         "otel.status_code",
         if tools.is_ok() { "OK" } else { "ERROR" },
     );
-    if let Ok(tools) = &tools {
+    if let Ok((_, tools)) = &tools {
         span.record("tool.count", tools.len());
     }
-    let tools = tools?;
-    Ok(ConnectedServer { client, tools })
+    let (revision, tools) = tools?;
+    Ok(ConnectedServer {
+        client,
+        tools,
+        revision,
+    })
 }
 
 fn is_refusal(error: &SessionError) -> bool {
@@ -900,9 +965,9 @@ fn is_refusal(error: &SessionError) -> bool {
     }
 }
 
-fn startup_timeout(server: &McpServer, operation: &str) -> String {
+fn operation_timeout(timeout: std::time::Duration, operation: &str) -> String {
     format!(
         "MCP {operation} exceeded {:.1} seconds",
-        server.startup_timeout.as_secs_f64()
+        timeout.as_secs_f64()
     )
 }
