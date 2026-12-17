@@ -1145,6 +1145,7 @@ pub fn main(args: &[String]) -> u8 {
             ui.line(Status::Fail, "sim", 0.0, "the simulator runner panicked");
             ui.fail("sim");
         }
+        (None, _) if !options.sim => ui.line(Status::Skip, "sim", 0.0, "disabled by --no-sim"),
         (None, _) => ui.line(
             Status::Skip,
             "sim",
