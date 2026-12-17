@@ -191,7 +191,7 @@ async fn turn(
 
 async fn rounds(wire: &Arc<StreakWire>, media: &Media) -> Result<(), String> {
     wire.script
-        .set((0..ROUNDS).map(|_| exec("text('ok');")).collect());
+        .set((0..ROUNDS).map(|_| exec("print('ok')")).collect());
     let streak = turn(wire, media, agy_tools(), false, false, TURN).await?;
     quiet(wire, "single-call exec rounds")?;
     if streak != 0 {
@@ -203,14 +203,11 @@ async fn rounds(wire: &Arc<StreakWire>, media: &Media) -> Result<(), String> {
 }
 
 fn command(script: &str) -> String {
-    format!(
-        "await tools.run_command({{CommandLine: '{script}', toolSummary: 'Run', \
-         WaitMsBeforeAsync: 500}});"
-    )
+    format!("tools.run_command(CommandLine='{script}', toolSummary='Run', WaitMsBeforeAsync=500)")
 }
 
 async fn idle(wire: &Arc<StreakWire>, media: &Media) -> Result<(), String> {
-    let code = format!("{} {} text('started');", command(SHORT), command(LONG));
+    let code = format!("{}\n{}\nprint('started')", command(SHORT), command(LONG));
     let waiting = vec![json!({"text": WAITING})];
     wire.script
         .set(VecDeque::from([exec(&code), waiting.clone(), waiting]));
@@ -241,7 +238,7 @@ async fn resumed(wire: &Arc<StreakWire>, media: &Media) -> Result<(), String> {
     }
     wire.bodies.update(Vec::clear);
     let before = wire.calls.load(Ordering::Acquire);
-    let code = format!("{} text('started');", command(SHORT));
+    let code = format!("{}\nprint('started')", command(SHORT));
     let waiting = vec![json!({"text": WAITING})];
     wire.script.set(VecDeque::from([exec(&code), waiting]));
     let streak = turn(wire, media, staged_tools()?, false, true, RESUMED_TURN).await?;

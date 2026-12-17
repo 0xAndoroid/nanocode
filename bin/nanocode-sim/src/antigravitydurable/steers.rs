@@ -289,10 +289,9 @@ impl nanocode_http::layer::Sender for ToolPreemptSender {
             let parts = match call {
                 0 => vec![json!({
                     "functionCall": {
-                        "name": "exec",
+                        "name": "python",
                         "args": {
-                            "code": format!("const held = await tools.{HOLD}({{}}); text(JSON.stringify(held));"),
-                            "yield_time_ms": PREEMPT_YIELD.as_millis()
+                            "code": format!("held = tools.{HOLD}()\nprint(json.dumps(held))")
                         }
                     }
                 })],
