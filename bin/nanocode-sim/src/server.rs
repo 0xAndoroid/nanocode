@@ -5,7 +5,7 @@ use serde_json::{Value, json};
 use crate::{
     httpd::WireMutation,
     rng::{FNV_OFFSET, Rng, fnv},
-    world::World,
+    world::{Stop, World},
 };
 
 pub const ROOT_MARK: &str = "SIMROOT";
@@ -387,6 +387,31 @@ fn duplicate_first_tool_result(messages: &mut [Value]) {
     }
 }
 
+fn positive_integer(text: &str) -> bool {
+    matches!(text.as_bytes(), [b'1'..=b'9', ..]) && text.parse::<u64>().is_ok()
+}
+
+fn closed_before_start(text: &str) -> bool {
+    text.strip_prefix("ToolCallError: agent ")
+        .and_then(|id| id.strip_suffix(" closed before its turn started"))
+        .is_some_and(positive_integer)
+}
+
+fn session_stopped(text: &str) -> bool {
+    const REASON: &str = "s because nanocode stopped this session (the user quit nanocode or \
+        the agent was closed); the call and the commands it started were stopped then. It may \
+        have partly run: check its effects before relying on it, and do not automatically \
+        repeat it.";
+    let Some((seconds, tenths)) = text
+        .strip_prefix("Tool execution stopped after ")
+        .and_then(|time| time.strip_suffix(REASON))
+        .and_then(|time| time.split_once('.'))
+    else {
+        return false;
+    };
+    (seconds == "0" || positive_integer(seconds)) && matches!(tenths.as_bytes(), [b'0'..=b'9'])
+}
+
 impl ModelServer {
     pub const fn new(seed: u64, world: Arc<World>, mutation: WireMutation) -> Self {
         Self {
@@ -571,8 +596,14 @@ impl ModelServer {
         })
     }
 
-    fn interrupted(&self, label: &str, action: Option<&Action>, text: &str) -> bool {
-        if self.world.epoch() > 0 && text.contains("interrupted by a host crash; outcome unknown") {
+    fn interrupted(&self, agent: &Agent, action: Option<&Action>, text: &str) -> bool {
+        const STOPPED: &str = "Tool execution stopped by the user. The cell was terminated and \
+            no nested tool call was left running.";
+        const UNKNOWN: &str = "Tool execution stopped by the user. The cell was terminated while a \
+            nested tool call was still running; that call's outcome is unknown. Do not assume it \
+            did not run or automatically repeat it.";
+        const CLOSING: &str = "ToolCallError: subagent scope is closing and cannot spawn children";
+        if self.world.epoch() > 0 && text == nanocode_gates::UNKNOWN_OUTCOME {
             return true;
         }
         if matches!(action, Some(Action::Spawn(_))) && crate::sqlstore::journal_losses() > 0
@@ -581,15 +612,25 @@ impl ModelServer {
         {
             return true;
         }
-        if self.world.stopped(label)
-            && text.starts_with("Tool execution stopped by the user. The cell was terminated")
-        {
+        let Some(action) = action else {
+            return false;
+        };
+        if matches!(action, Action::Effects(keys) if keys.len() == 1) {
+            return false;
+        }
+        let stop = self.world.stop_of(agent.label());
+        if matches!(text, STOPPED | UNKNOWN) {
+            return match agent {
+                Agent::Root { label, turn } => self.world.cancelled_turns(label).contains(turn),
+                Agent::Child { .. } => stop != Stop::Never,
+            };
+        }
+        if stop == Stop::Close && matches!(agent, Agent::Child { .. }) && session_stopped(text) {
             return true;
         }
-        matches!(action, Some(Action::Spawn(_)))
+        matches!(action, Action::Spawn(_))
             && (text == "Python execution cancelled"
-                || self.world.stopped(label)
-                    && text.ends_with("scope is closing and cannot spawn children"))
+                || stop == Stop::Close && (closed_before_start(text) || text == CLOSING))
     }
 
     fn next_action(&self, conversation: &Conversation) -> Option<Action> {
@@ -612,7 +653,7 @@ impl ModelServer {
             };
             let text = text_of(&block["content"]);
             if block["is_error"] == true {
-                if self.interrupted(label, next.as_ref(), &text) {
+                if self.interrupted(&conversation.agent, next.as_ref(), &text) {
                     self.world
                         .trace(&format!("{label} {id} interrupted: {text}"));
                 } else {

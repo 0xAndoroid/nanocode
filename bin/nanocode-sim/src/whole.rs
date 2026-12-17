@@ -24,7 +24,7 @@ use crate::{
     rng::Rng,
     server::{CHILD_MARK, EFFECT_TOOL, final_text, root_prompt, word_after},
     sqlstore::SimSql,
-    world::{World, WorldCounts},
+    world::{Stop, World, WorldCounts},
 };
 
 pub const ROOTS_MAX: u64 = 2;
@@ -193,13 +193,6 @@ impl Default for WholeOptions {
 enum Wire {
     Transport(Arc<Network>),
     Http(Arc<HttpServer>),
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Stop {
-    Never,
-    Cancel,
-    Close,
 }
 
 struct Shape {
@@ -753,8 +746,7 @@ async fn open_root(
         }
         Err(error) => {
             let failure = format!("spawn {session}: {error}");
-            if epoch == 0
-                && let Some(sql) = sql
+            if let Some(sql) = sql
                 && failure.ends_with("sim: commit_many landed a journal head and reported it lost")
                 && sql.lost_creation(&session)
             {
@@ -821,7 +813,6 @@ async fn submit(
     world: &World,
 ) -> Result<String, String> {
     let request_id = format!("turn-{turn}");
-    world.start_turn(label, turn)?;
     let submitted = agent
         .prompt(PromptRequest::new(root_prompt(label, turn)).request_id(&request_id))
         .await;
@@ -887,6 +878,7 @@ async fn run_turn(
 ) -> Result<String, String> {
     let session = agent.session_id().to_owned();
     let request_id = format!("turn-{turn}");
+    world.start_turn(label, turn);
     let mut attempt = 0;
     loop {
         world.trace(&format!("submit {label} {request_id} attempt {attempt}"));
@@ -1041,7 +1033,7 @@ async fn stop(
     for root in 0..shape.roots {
         let session = session_of(root);
         world.trace(&format!("{:?} {session}", shape.stop));
-        world.stop(&label_of(root));
+        world.stop(&label_of(root), shape.stop);
         match shape.stop {
             Stop::Cancel => control.cancel_all(&session).await,
             Stop::Close => {
