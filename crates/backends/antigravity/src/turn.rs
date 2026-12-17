@@ -1665,21 +1665,23 @@ impl Inner {
                     self.pin_facts().await?;
                     let execution =
                         self.execute(&call.name, &call.args, context, events, call_index);
-                    let mut execution = std::pin::pin!(execution);
-                    loop {
-                        nanocode_sync::select! {
-                            ran = &mut execution => break ran,
-                            changed = preempt.changed() => {
-                                if changed.is_err() {
-                                    break execution.await;
-                                }
-                                if !turn.steers.get().is_empty()
-                                    && !crate::sim::mutated(crate::sim::Mutation::ToolSteerWaits)
-                                {
-                                    self.config.nano.preempt_turn().await;
+                    if crate::sim::mutated(crate::sim::Mutation::SteerPreemptsCell) {
+                        let mut execution = std::pin::pin!(execution);
+                        loop {
+                            nanocode_sync::select! {
+                                ran = &mut execution => break ran,
+                                changed = preempt.changed() => {
+                                    if changed.is_err() {
+                                        break execution.await;
+                                    }
+                                    if !turn.steers.get().is_empty() {
+                                        self.config.nano.preempt_turn().await;
+                                    }
                                 }
                             }
                         }
+                    } else {
+                        execution.await
                     }
                 }
             };

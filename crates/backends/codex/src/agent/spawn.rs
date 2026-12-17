@@ -149,7 +149,6 @@ pub(super) fn build_agent(
             before_tool_call: codex.before_tool_call,
             deadline: codex.deadline,
             images: codex.images,
-            instant_tool_steering: codex.instant_tool_steering,
             context_config: codex.context,
             context_source,
             lineage: lineage.unwrap_or_else(|| Lineage::root(session_id_text.as_str())),

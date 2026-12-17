@@ -92,6 +92,7 @@ mod slog;
 mod socket;
 mod sqlstore;
 mod steercarry;
+mod steercell;
 mod steerorder;
 mod steerpreempt;
 mod steerread;
