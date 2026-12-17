@@ -1000,7 +1000,8 @@ impl GateSession {
                 } else {
                     walk.seq()
                 };
-                walk.state.output(call, blocks, extract, tools, keep_reads);
+                walk.state
+                    .output(call, None, blocks, extract, tools, keep_reads);
                 let effect = live && gated_at(writer.live(), index, &mut walk.ahead);
                 for block in 0..blocks.len() {
                     let Some(used) = used(extract, blocks, block) else {

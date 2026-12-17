@@ -824,7 +824,7 @@ pub(super) fn run_rounds<'a>(
             );
             if state.policy.is_some() {
                 for (number, batch) in batches.into_iter().enumerate() {
-                    if number > 0 && !replaying_boundary {
+                    if number > 0 && !replaying_boundary && !cancel.is_cancelled() {
                         state
                             .steers_between(request, steer_boundary, &mut read_between)
                             .await?;
@@ -928,6 +928,10 @@ pub(super) fn run_rounds<'a>(
             if interrupted {
                 for (position, (id, _, _, _)) in tool_calls.iter().enumerate() {
                     if results[position].is_none() {
+                        if let Some(result) = state.abandoned(id).await? {
+                            results[position] = Some(result);
+                            continue;
+                        }
                         let reason = StartedToolCall::REASON;
                         results[position] = Some(ContentBlock::tool_result_content(
                             id.as_str(),

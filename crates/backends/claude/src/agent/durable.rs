@@ -2133,7 +2133,7 @@ impl State {
             }
             ContentBlock::tool_result_content(id, content, true)
         } else if cancel.is_cancelled() {
-            unknown()
+            self.abandoned(id).await?.unwrap_or_else(unknown)
         } else if handler.is_some()
             && let Some((Some(raw), Some(len))) = &unparsed
         {

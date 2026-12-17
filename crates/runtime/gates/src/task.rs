@@ -251,6 +251,21 @@ impl GateTask {
         })
     }
 
+    pub(crate) async fn abandon(
+        &self,
+        extract: Arc<dyn Extract>,
+        tools: Arc<dyn Tools>,
+        keys: Arc<AtomMap<String, Key>>,
+        call: String,
+    ) -> Result<Option<(u64, &'static str)>, GatesError> {
+        owned!(self, |session| {
+            if !crate::sim::mutated(crate::sim::Mutation::AbandonUndrained) {
+                session.drain(&*extract, &*tools, &keys).await?;
+            }
+            session.abandon_call(call, &*extract, &keys)
+        })
+    }
+
     pub(crate) async fn pin(
         &self,
         extract: Arc<dyn Extract>,

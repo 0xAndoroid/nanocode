@@ -85,6 +85,13 @@ impl EffectGate for GateEffects {
         self.log.config.tools.recover(tool, key)
     }
 
+    fn abandon<'a>(
+        &'a self,
+        call_id: &'a str,
+    ) -> HostFuture<'a, Result<Option<ToolOutput>, String>> {
+        Box::pin(self.log.abandon(call_id))
+    }
+
     fn after<'a>(&'a self, _call_id: &'a str, _output: &'a ToolOutput) -> HostFuture<'a, ()> {
         Box::pin(async {})
     }
@@ -126,6 +133,13 @@ impl EffectGate for GateFacts {
         key: &'a EffectKey,
     ) -> HostFuture<'a, Result<Recovered, String>> {
         self.config().tools.recover(tool, key)
+    }
+
+    fn abandon<'a>(
+        &'a self,
+        call_id: &'a str,
+    ) -> HostFuture<'a, Result<Option<ToolOutput>, String>> {
+        Box::pin(self.abandon(call_id))
     }
 
     fn after<'a>(&'a self, call_id: &'a str, _output: &'a ToolOutput) -> HostFuture<'a, ()> {

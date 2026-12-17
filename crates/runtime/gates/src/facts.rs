@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 
 use nanocode_durability_core::{
-    Append, Base, BriefFilter, BriefState, COMPLETION_REQUEST_PREFIX, Decision, Digest,
+    Append, Base, BlockRef, BriefFilter, BriefState, COMPLETION_REQUEST_PREFIX, Decision, Digest,
     EffectResult, Fact, FactLog, FactLogs, FactSink, FoldError, Input, InputKind, Intent,
     IntentTarget, KnownSummary, ListedState, ListedSummary, Marker, ModelOut,
     Outcome as FactOutcome, OwnedFact, OwnedState, OwnerId, OwnerToken, Replay, Snapshot,
@@ -30,7 +30,11 @@ use crate::task::GateTask;
 use crate::turns::{SnapshotTurns, TurnCursor, TurnIndex};
 use crate::waypoints::Waypoints;
 use crate::writer::{Batch, GateSession, GatesError, Policy};
+use nanocode_tool_contracts::ToolOutput;
 use nanocode_tool_host::effects::EffectClass;
+
+const ABANDONED: &str = "Tool execution interrupted; outcome unknown. Do not assume it did not run or automatically repeat it.";
+const NOT_RUN: &str = "Tool not run: the turn was cancelled before it started.";
 
 pub type SharedGates = Arc<dyn GateStore + Send + Sync>;
 
@@ -131,6 +135,7 @@ pub(crate) struct FactState {
     pub(crate) calls: u64,
     pub(crate) unkeyed: u64,
     pub(crate) uses: HashMap<String, (u64, u64)>,
+    queued: HashMap<String, (BlockRef, String)>,
     pub(crate) outputs: HashMap<u64, Vec<Block>>,
     pub(crate) resulted: HashSet<(u64, u64)>,
     pub(crate) template: Option<Hash>,
@@ -146,6 +151,7 @@ impl FactState {
             && self.calls == 0
             && self.unkeyed == 0
             && self.uses.is_empty()
+            && self.queued.is_empty()
             && self.outputs.is_empty()
             && self.resulted.is_empty()
             && self.compacting.is_none()
@@ -189,6 +195,7 @@ impl FactState {
         self.calls = 0;
         self.unkeyed = 0;
         self.uses.clear();
+        self.queued.clear();
         self.outputs.clear();
         self.resulted.clear();
         self.compacting = None;
@@ -198,32 +205,50 @@ impl FactState {
     pub(crate) fn output(
         &mut self,
         call: u64,
+        model_out: Option<u64>,
         blocks: &[Block],
         extract: &dyn Extract,
         tools: &dyn Tools,
         keep_reads: bool,
     ) {
+        self.queued.clear();
         let mut kept_blocks = keep_reads.then(|| Vec::with_capacity(blocks.len()));
         let mut any_read = false;
         for (block, kind) in blocks.iter().enumerate() {
+            let mut retain = false;
             match kind {
                 Block::ToolUse { id, .. } => {
                     self.uses.insert(id.clone(), (call, block as u64));
+                    if (model_out.is_some() || keep_reads)
+                        && let Some(intended) = extract.intended(blocks, block)
+                    {
+                        retain = keep_reads && tools.reads(&intended.tool);
+                        if let Some(model_out) = model_out {
+                            let target = BlockRef {
+                                model_out,
+                                block: intended.block,
+                            };
+                            self.queued.insert(id.clone(), (target, intended.tool));
+                        }
+                    }
                 }
                 Block::Native(_)
                     if !crate::sim::mutated(crate::sim::Mutation::NativeResultDropped) =>
                 {
                     if let Some(used) = extract.native(blocks, block) {
+                        if let Some(model_out) = model_out {
+                            let target = BlockRef {
+                                model_out,
+                                block: used.block,
+                            };
+                            self.queued.insert(used.id.clone(), (target, used.tool));
+                        }
                         self.uses.insert(used.id, (call, block as u64));
                     }
                 }
                 _ => {}
             }
             if let Some(out) = &mut kept_blocks {
-                let retain = matches!(kind, Block::ToolUse { .. })
-                    && extract
-                        .intended(blocks, block)
-                        .is_some_and(|intended| tools.reads(&intended.tool));
                 if retain {
                     any_read = true;
                     out.push(kind.clone());
@@ -289,6 +314,12 @@ pub(crate) struct FactSeq {
 }
 
 impl FactSeq {
+    fn push(&mut self, fact: StoredFact) {
+        self.last += 1;
+        self.waypoints.made(self.last, &fact);
+        self.tail.push((self.last, fact));
+    }
+
     pub(crate) fn compacted(&mut self, through: u64) {
         self.prefix.clear();
         self.tail.retain(|(seq, _)| *seq > through);
@@ -591,6 +622,7 @@ impl GateSession {
                         let call = self.facts.calls;
                         self.facts.output(
                             call,
+                            Some(seq),
                             &extracted.blocks,
                             extract,
                             tools,
@@ -771,6 +803,7 @@ impl GateSession {
                 let call = self.facts.calls;
                 self.facts.output(
                     call,
+                    Some(seq),
                     &extracted.blocks,
                     extract,
                     tools,
@@ -784,12 +817,16 @@ impl GateSession {
                 )
                 .await?;
             }
-            Fact::Intent(intent) if eager(tools, &intent) => {
+            Fact::Intent(intent) => {
                 let id = match &intent.target {
                     IntentTarget::ToolUse(_) => intent.call_id.as_str(),
                     IntentTarget::Nested { parent, .. } => parent.as_str(),
                 };
-                self.gate_call(id, keys).await?;
+                if eager(tools, &intent) {
+                    self.gate_call(id, keys).await?;
+                } else {
+                    self.facts.queued.remove(id);
+                }
             }
             Fact::EffectResult(result) => {
                 let Some(&(call, block)) = self.facts.uses.get(&result.call_id) else {
@@ -893,7 +930,7 @@ impl GateSession {
                 .map_err(|error| GatesError::Facts(error.to_string()))?;
                 self.value(ValueKind::ContextNotice, bytes)?;
             }
-            Fact::Intent(_) | Fact::Base(_) | Fact::Marker(_) => {}
+            Fact::Base(_) | Fact::Marker(_) => {}
         }
         Ok(())
     }
@@ -1807,11 +1844,56 @@ impl GateSession {
         ))
     }
 
+    pub(crate) fn abandon_call(
+        &mut self,
+        id: String,
+        extract: &dyn Extract,
+        keys: &AtomMap<String, Key>,
+    ) -> Result<Option<(u64, &'static str)>, GatesError> {
+        if !keys.contains_key(&id) || crate::sim::mutated(crate::sim::Mutation::AbandonSkipped) {
+            return Ok(None);
+        }
+        let &(call, block) = self.facts.uses.get(&id).ok_or_else(|| {
+            GatesError::Facts(format!("call {id} has no tool use in the open turn"))
+        })?;
+        let (status, message) = if self.facts.queued.contains_key(&id) {
+            (Status::NotRun, NOT_RUN)
+        } else {
+            (Status::Unknown, ABANDONED)
+        };
+        let output = extract.failed(message).map_err(GatesError::Facts)?;
+        let (_, bytes) = extract.result_bytes(&output).map_err(GatesError::Facts)?;
+        self.result(call, block, status, &bytes)?;
+        self.facts.resulted.insert((call, block));
+        keys.remove_if(&id, |_| true);
+        if let Some((target, tool)) = self.facts.queued.remove(&id) {
+            let intent = Fact::Intent(Intent {
+                turn: Some(self.facts.turn.clone()),
+                call_id: id.clone(),
+                tool,
+                target: IntentTarget::ToolUse(target),
+                cell: false,
+            });
+            self.log.push(intent);
+        }
+        let fact = Fact::EffectResult(EffectResult {
+            call_id: id,
+            output: Value::Inline(output),
+            duration_ns: None,
+            status: None,
+            tool: None,
+            structured_result: None,
+        });
+        self.log.push(fact);
+        Ok(Some((self.log.last, message)))
+    }
+
     pub(crate) async fn gate_call(
         &mut self,
         id: &str,
         keys: &AtomMap<String, Key>,
     ) -> Result<(), GatesError> {
+        self.facts.queued.remove(id);
         if keys.contains_key(id) {
             return Ok(());
         }
@@ -2197,6 +2279,23 @@ impl GateFactLog {
             call,
         )
         .await
+    }
+
+    pub(crate) async fn abandon(&self, id: &str) -> Result<Option<ToolOutput>, String> {
+        let task = self.task().await.map_err(|error| error.to_string())?;
+        let seq = task
+            .abandon(
+                self.extract(),
+                Arc::clone(&self.config.tools),
+                Arc::clone(&self.keys),
+                id.to_owned(),
+            )
+            .await
+            .map_err(|error| error.to_string())?;
+        Ok(seq.map(|(seq, message)| {
+            self.last.fetch_max(seq, Ordering::Release);
+            ToolOutput::error(message)
+        }))
     }
 
     pub async fn sync(&self) -> Result<(), GatesError> {
@@ -2639,6 +2738,23 @@ impl GateFacts {
     #[must_use]
     pub fn cell_journals(&self) -> Option<Arc<crate::cells::GateCells>> {
         self.cells.clone()
+    }
+
+    pub(crate) async fn abandon(&self, id: &str) -> Result<Option<ToolOutput>, String> {
+        let log = self.logs.update(|logs| {
+            let mut matching = logs.values().filter(|log| log.keys.contains_key(id));
+            let log = matching.next().cloned();
+            if matching.next().is_some() {
+                return Err(format!("call {id} is outstanding in more than one session"));
+            }
+            Ok(log)
+        })?;
+        let Some(log) = log else {
+            return Ok(None);
+        };
+        let result = log.abandon(id).await?;
+        self.calls.remove_if(id, |owner| owner == log.session.id());
+        Ok(result)
     }
 
     pub(crate) fn config(&self) -> &GateConfig {

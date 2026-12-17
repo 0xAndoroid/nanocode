@@ -64,10 +64,12 @@ pub enum Mutation {
     CutAtLastClose,
     FirstStartUnpinned,
     MixedStartPinned,
+    AbandonSkipped,
+    AbandonUndrained,
 }
 
 impl Mutation {
-    pub const ALL: [Self; 57] = [
+    pub const ALL: [Self; 59] = [
         Self::None,
         Self::ReplyBeforeGate,
         Self::RedispatchOnResume,
@@ -125,6 +127,8 @@ impl Mutation {
         Self::CutAtLastClose,
         Self::FirstStartUnpinned,
         Self::MixedStartPinned,
+        Self::AbandonSkipped,
+        Self::AbandonUndrained,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -186,6 +190,8 @@ impl Mutation {
             Self::CutAtLastClose => "gates_cut_at_last_close",
             Self::FirstStartUnpinned => "gates_first_start_unpinned",
             Self::MixedStartPinned => "gates_mixed_start_pinned",
+            Self::AbandonSkipped => "gates_abandon_skipped",
+            Self::AbandonUndrained => "gates_abandon_undrained",
         }
     }
 }

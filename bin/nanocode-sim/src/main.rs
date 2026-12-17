@@ -250,7 +250,6 @@ struct Args {
     log_query: LogQueryMutation,
     long_thread: LongThreadMutation,
     request_close: RequestCloseMutation,
-    steer_carry_gatelog: bool,
 
     host_interrupt: HostInterruptMutation,
     host_interrupt_gatelog: bool,
@@ -500,7 +499,6 @@ fn parse_args(args: &[String]) -> Option<Args> {
     let mut log_query = LogQueryMutation::None;
     let mut long_thread = LongThreadMutation::None;
     let mut request_close = RequestCloseMutation::None;
-    let steer_carry_gatelog = false;
 
     let mut host_interrupt = HostInterruptMutation::None;
     let mut host_interrupt_gatelog = false;
@@ -822,7 +820,6 @@ fn parse_args(args: &[String]) -> Option<Args> {
         log_query,
         long_thread,
         request_close,
-        steer_carry_gatelog,
         host_interrupt,
         host_interrupt_gatelog,
         tasks,
@@ -1788,7 +1785,6 @@ fn judge_one(seed: u64, args: &Args, totals: &mut Totals, caught: &mut Caught) -
             args.twice,
             args.options.verbose,
             &mut totals.steer_carry_totals,
-            args.steer_carry_gatelog,
         ),
         Scenario::AntigravityDurable => antigravitydurable::judge(
             seed,

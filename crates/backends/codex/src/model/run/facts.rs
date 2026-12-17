@@ -543,22 +543,23 @@ pub(super) async fn settled_aborts(
     let Some(facts) = steps.facts() else {
         return Ok(HashMap::new());
     };
-    let intended = facts
+    let reconciles = facts.reconciles();
+    let unanswered = facts
         .read(move |fold| {
             open.into_iter()
                 .filter(|id| {
                     fold.open_call(id)
-                        .is_some_and(|call| call.intended && !call.output)
+                        .is_some_and(|call| (call.intended || reconciles) && !call.output)
                 })
                 .collect::<Vec<_>>()
         })
         .await?;
-    if intended.is_empty() {
+    if unanswered.is_empty() {
         return Ok(HashMap::new());
     }
     let mut abandoned = Vec::new();
     if let Some(tools) = tools {
-        for id in &intended {
+        for id in &unanswered {
             if tools
                 .abandon(id)
                 .await
@@ -572,7 +573,7 @@ pub(super) async fn settled_aborts(
     facts.refresh().await?;
     let settled = facts
         .read(move |fold| {
-            intended
+            unanswered
                 .iter()
                 .filter_map(|id| Some((id.clone(), fold.settled_output(id).cloned()?)))
                 .collect::<HashMap<_, _>>()

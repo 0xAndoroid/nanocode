@@ -869,12 +869,13 @@ impl State {
         let Some(facts) = self.facts() else {
             return Ok(None);
         };
+        let reconciles = facts.reconciles();
         let open = facts
             .read({
                 let id = id.to_owned();
                 move |fold| {
                     fold.open_call(&id)
-                        .is_some_and(|call| call.intended && !call.output)
+                        .is_some_and(|call| (call.intended || reconciles) && !call.output)
                 }
             })
             .await?;

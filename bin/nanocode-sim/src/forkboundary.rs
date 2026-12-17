@@ -138,7 +138,6 @@ pub struct ForkBoundaryStats {
     pub cuts: u64,
     pub refused_cuts: u64,
     pub model_calls: u64,
-    pub known_defects: u64,
 }
 
 impl ForkBoundaryStats {
@@ -148,7 +147,6 @@ impl ForkBoundaryStats {
         self.cuts += other.cuts;
         self.refused_cuts += other.refused_cuts;
         self.model_calls += other.model_calls;
-        self.known_defects += other.known_defects;
     }
 }
 
@@ -721,19 +719,13 @@ async fn hold(flag: &AtomicBool) {
     }
 }
 
-enum Sessioned {
-    Ran(Vec<String>, bool, Option<bool>),
-    Known,
-}
-
 async fn session(
     backend: Backend,
     shape: Shape,
     reopen: Reopen,
     medium: &Medium,
     wire: &Arc<Wire>,
-    known: Option<KnownDefect>,
-) -> Result<Sessioned, String> {
+) -> Result<(Vec<String>, bool, Option<bool>), String> {
     let mut wrong = Vec::new();
     wire.stage.set("open");
     let first = open(backend, medium, wire, false).await?;
@@ -768,8 +760,8 @@ async fn session(
                     .map_err(|error| error.to_string())
             ));
         }
-    } else if held_turn(shape, &first, wire, known, &mut wrong).await? {
-        return Ok(Sessioned::Known);
+    } else {
+        held_turn(shape, &first, wire, &mut wrong).await?;
     }
     let source = match reopen {
         Reopen::Closed => {
@@ -787,9 +779,8 @@ async fn held_turn(
     shape: Shape,
     first: &Opened,
     wire: &Wire,
-    known: Option<KnownDefect>,
     wrong: &mut Vec<String>,
-) -> Result<bool, String> {
+) -> Result<(), String> {
     let ending = shape == Shape::EndedAfterTools;
     let (prompt, request) = if ending {
         (END, "fork-end")
@@ -847,12 +838,6 @@ async fn held_turn(
         wire.stage.set("cancelled result");
         let ended = result.await;
         wire.released.store(true, Ordering::Release);
-        if let (Some(defect), Err(error)) = (known, &ended)
-            && wrong.is_empty()
-            && error.to_string().contains(defect.symptom)
-        {
-            return Ok(true);
-        }
         if !matches!(ended, Err(NanocodeError::TurnCancelled)) {
             wrong.push(format!(
                 "the cancelled turn ended {:?}",
@@ -862,7 +847,7 @@ async fn held_turn(
             ));
         }
     }
-    Ok(false)
+    Ok(())
 }
 
 async fn source_checks(
@@ -872,7 +857,7 @@ async fn source_checks(
     wire: &Wire,
     source: Opened,
     mut wrong: Vec<String>,
-) -> Result<Sessioned, String> {
+) -> Result<(Vec<String>, bool, Option<bool>), String> {
     if shape == Shape::CancelledThenCompacted {
         wire.stage.set("compact");
         source
@@ -934,7 +919,7 @@ async fn source_checks(
     if effects != 1 {
         wrong.push(format!("the probe ran {effects} times, not once"));
     }
-    Ok(Sessioned::Ran(wrong, forked, cut))
+    Ok((wrong, forked, cut))
 }
 
 async fn proof(
@@ -1126,45 +1111,6 @@ struct Ran {
     calls: u64,
     forked: bool,
     cut: Option<bool>,
-    known: bool,
-}
-
-#[derive(Clone, Copy)]
-struct KnownDefect {
-    bug: &'static str,
-    symptom: &'static str,
-}
-
-const CANCEL_EXECUTING_REPLIED: KnownDefect = KnownDefect {
-    bug: "nanocode-gates:cancel-executing-replied",
-    symptom: "TurnGate may not move from executing to replied",
-};
-
-const fn known_defect(backend: Backend, store: Store, shape: Shape) -> Option<KnownDefect> {
-    match (backend, store, shape) {
-        (
-            Backend::Claude | Backend::Codex,
-            Store::Gates | Store::Snapshotless,
-            Shape::CancelledInTool,
-        ) => Some(CANCEL_EXECUTING_REPLIED),
-        _ => None,
-    }
-}
-
-fn excluded(
-    backend: Backend,
-    store: Store,
-    shape: Shape,
-    reopen: Reopen,
-    ran: Result<Ran, String>,
-) -> Result<Ran, String> {
-    match (known_defect(backend, store, shape), ran) {
-        (Some(defect), Ok(ran)) if !ran.known => Err(format!(
-            "fork_boundary {backend:?} {store:?} {shape:?} {reopen:?}: the known defect {} no longer reproduces; remove its exclusion",
-            defect.bug
-        )),
-        (_, ran) => ran,
-    }
 }
 
 fn case(
@@ -1182,22 +1128,13 @@ fn case(
         Store::Sql => Medium::Sql(SimSql::open(seed, clock)),
     };
     let label = format!("fork_boundary {backend:?} {store:?} {shape:?} {reopen:?}");
-    let known = known_defect(backend, store, shape);
     let (mut wrong, forked, cut) = match epoch(
         seed,
         clock,
         &label,
-        session(backend, shape, reopen, &medium, &wire, known),
+        session(backend, shape, reopen, &medium, &wire),
     ) {
-        (Ended::Finished, Some(Ok(Sessioned::Ran(wrong, forked, cut)))) => (wrong, forked, cut),
-        (Ended::Finished, Some(Ok(Sessioned::Known))) => {
-            return Ok(Ran {
-                calls: 0,
-                forked: false,
-                cut: None,
-                known: true,
-            });
-        }
+        (Ended::Finished, Some(Ok(ran))) => ran,
         (Ended::Finished, Some(Err(error))) => return Err(format!("{label}: {error}")),
         (ended, _) => {
             return Err(format!(
@@ -1213,7 +1150,6 @@ fn case(
             calls: wire.calls.load(Ordering::Acquire),
             forked,
             cut,
-            known: false,
         })
     } else {
         Err(format!("{label}: {}", wrong.join("; ")))
@@ -1240,19 +1176,17 @@ fn run_checks(
             for &shape in Shape::of(backend) {
                 for reopen in [Reopen::Closed, Reopen::Live] {
                     stats.cases += 1;
-                    let ran = case(seed, &clock, backend, store, shape, reopen);
-                    match excluded(backend, store, shape, reopen, ran) {
+                    match case(seed, &clock, backend, store, shape, reopen) {
                         Ok(ran) => {
                             stats.forks += u64::from(ran.forked);
                             stats.cuts += u64::from(ran.cut == Some(true));
                             stats.refused_cuts += u64::from(ran.cut == Some(false));
                             stats.model_calls += ran.calls;
-                            stats.known_defects += u64::from(ran.known);
                             digest = fnv(
                                 digest,
                                 format!(
-                                    "{backend:?} {store:?} {shape:?} {reopen:?} {} {} {:?} {}",
-                                    ran.calls, ran.forked, ran.cut, ran.known
+                                    "{backend:?} {store:?} {shape:?} {reopen:?} {} {} {:?}",
+                                    ran.calls, ran.forked, ran.cut
                                 )
                                 .as_bytes(),
                             );
@@ -1321,12 +1255,6 @@ pub fn report(
         seeds.end,
         mutation.name()
     );
-    if totals.known_defects > 0 {
-        println!(
-            "KNOWN DEFECT {} reproduced in {} cases",
-            CANCEL_EXECUTING_REPLIED.bug, totals.known_defects
-        );
-    }
     match mutation {
         ForkBoundaryMutation::None if failed == 0 => ExitCode::SUCCESS,
         ForkBoundaryMutation::None => ExitCode::FAILURE,
