@@ -18,7 +18,7 @@ mod native {
         process::Stdio,
         sync::{
             Arc,
-            atomic::{AtomicU64, Ordering},
+            atomic::{AtomicBool, AtomicU64, Ordering},
         },
         time::{Duration, Instant},
     };
@@ -39,6 +39,7 @@ mod native {
         process_environment: Atom<Arc<Vec<(OsString, OsString)>>>,
         bootstrapped: Atom<HashMap<PathBuf, String>>,
         cancel: watch::Sender<u64>,
+        preempted: AtomicBool,
         active_count: AtomicU64,
         nested_limit: Atom<Option<usize>>,
         guard: Atom<Option<CellGuard>>,
@@ -59,6 +60,7 @@ mod native {
                 process_environment: Atom::new(Arc::new(Vec::new())),
                 bootstrapped: Atom::new(HashMap::new()),
                 cancel,
+                preempted: AtomicBool::new(false),
                 active_count: AtomicU64::new(0),
                 nested_limit: Atom::default(),
                 guard: Atom::default(),
@@ -88,6 +90,15 @@ mod native {
         pub fn signal_cancel(&self) {
             let next = self.cancel.borrow().wrapping_add(1);
             let _ = self.cancel.send(next);
+        }
+
+        pub fn preempt(&self) {
+            self.preempted.store(true, Ordering::Release);
+            self.signal_cancel();
+        }
+
+        pub fn settle(&self) {
+            self.preempted.store(false, Ordering::Release);
         }
 
         pub async fn execute(
@@ -161,6 +172,13 @@ mod native {
             let _active_guard = ActiveLeaseGuard(&self.active_count);
             let mut cancel_rx = self.cancel.subscribe();
             let _ = *cancel_rx.borrow_and_update();
+            if self.preempted.load(Ordering::Acquire) {
+                return interrupted(
+                    nanocode_platform::elapsed(started).as_secs_f64(),
+                    None,
+                    completed_calls,
+                );
+            }
 
             let catalog = BridgeCatalog::from_toolset(tools.as_ref());
             let listener = match BridgeListener::bind() {
@@ -378,6 +396,7 @@ mod native {
                 &mut completed_calls,
                 &mut collected_attachments,
             );
+            let mut cancelled = false;
             let result = nanocode_sync::select! {
                 result = async {
                     match interrupt {
@@ -385,7 +404,10 @@ mod native {
                         None => Ok(serve.await),
                     }
                 } => result,
-                _ = cancel_rx.changed() => Ok(None),
+                _ = cancel_rx.changed() => {
+                    cancelled = true;
+                    Ok(None)
+                }
             };
             let exit_status = match result {
                 Ok(Some(status)) => {
@@ -396,11 +418,26 @@ mod native {
                 }
                 Ok(None) | Err(_) => {
                     drop(client);
-                    let reset = self.stop_worker(&directory, &mut worker, deadline).await;
+                    let stop = self.stop_worker(&directory, &mut worker, deadline).await;
+                    if cancelled && self.preempted.load(Ordering::Acquire) {
+                        let _ = child.wait().await;
+                        let captured = match read_output.await {
+                            Ok(Ok(text)) if text.is_empty() => "(no output)".to_owned(),
+                            Ok(Ok(text)) => text,
+                            Ok(Err(error)) => format!("(the output could not be read: {error})"),
+                            Err(error) => format!("(the output could not be read: {error})"),
+                        };
+                        return interrupted(
+                            nanocode_platform::elapsed(started).as_secs_f64(),
+                            Some((captured, stop)),
+                            completed_calls,
+                        );
+                    }
                     let message = if result.is_err() {
-                        reset.unwrap_or_else(|| {
-                            "Python execution timed out; the session keeps its state".into()
-                        })
+                        stop.map_or_else(
+                            || "Python execution timed out; the session keeps its state".into(),
+                            |stop| stop.timed_out(),
+                        )
                     } else {
                         policy
                             .stopped
@@ -418,11 +455,11 @@ mod native {
             if exit_status
                 .as_ref()
                 .is_ok_and(|status| status.code() == Some(124))
-                && let Some(message) = self.stop_worker(&directory, &mut worker, deadline).await
+                && let Some(stop) = self.stop_worker(&directory, &mut worker, deadline).await
             {
                 return CodeModeExecution::failed(
                     nanocode_platform::elapsed(started).as_secs_f64(),
-                    &message,
+                    &stop.timed_out(),
                     completed_calls,
                 );
             }
@@ -493,7 +530,7 @@ mod native {
             directory: &Path,
             worker: &mut Worker,
             deadline: Option<Deadline>,
-        ) -> Option<String> {
+        ) -> Option<WorkerStop> {
             let deadline = Deadline::stopping(deadline);
             if worker.acknowledged(deadline).await {
                 worker.active = false;
@@ -505,11 +542,9 @@ mod native {
             Some(match worker.terminate(deadline).await {
                 Ok(()) => {
                     worker.active = false;
-                    "Python execution timed out; Python session reset (state lost)".into()
+                    WorkerStop::Reset
                 }
-                Err(error) => {
-                    format!("Python execution timed out; worker stop unconfirmed: {error}")
-                }
+                Err(error) => WorkerStop::Unconfirmed(error.to_string()),
             })
         }
 
@@ -519,6 +554,58 @@ mod native {
             };
             self.bootstrapped
                 .read(|map| map.get(directory).is_some_and(|known| known == &current))
+        }
+    }
+
+    enum WorkerStop {
+        Reset,
+        Unconfirmed(String),
+    }
+
+    impl WorkerStop {
+        fn timed_out(&self) -> String {
+            match self {
+                Self::Reset => {
+                    "Python execution timed out; Python session reset (state lost)".to_owned()
+                }
+                Self::Unconfirmed(error) => {
+                    format!("Python execution timed out; worker stop unconfirmed: {error}")
+                }
+            }
+        }
+    }
+
+    fn interrupted(
+        wall_time: f64,
+        ran: Option<(String, Option<WorkerStop>)>,
+        nested_calls: Vec<crate::embedded::NestedToolCall>,
+    ) -> CodeModeExecution {
+        let text = match ran {
+            None => format!(
+                "Script interrupted\nWall time {wall_time:.1} seconds\nThe user interrupted this command before it started, so it did not run."
+            ),
+            Some((captured, stop)) => {
+                let stopped = match stop {
+                    None => String::new(),
+                    Some(WorkerStop::Reset) => {
+                        "\nStopping it reset the Python session, so its state is lost.".to_owned()
+                    }
+                    Some(WorkerStop::Unconfirmed(error)) => {
+                        format!("\nStopping the Python worker was not confirmed: {error}")
+                    }
+                };
+                format!(
+                    "Script interrupted\nWall time {wall_time:.1} seconds\nThe user interrupted this command before it finished. It did not complete, and its side effects may be partial.{stopped}\nOutput captured before the interruption:\n{captured}"
+                )
+            }
+        };
+        CodeModeExecution {
+            cell: None,
+            output: ToolOutputBody::Text(text),
+            success: false,
+            nested_calls,
+            notifications: Vec::new(),
+            truncated: false,
         }
     }
 
@@ -1258,6 +1345,10 @@ mod wasm {
         }
 
         pub fn signal_cancel(&self) {}
+
+        pub fn preempt(&self) {}
+
+        pub fn settle(&self) {}
 
         pub async fn execute(
             &self,

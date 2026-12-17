@@ -867,11 +867,15 @@ pub(super) fn build_inner(mut builder: ClaudeBuilder) -> Result<(Arc<State>, Age
                 .steering()
                 .run(move |turns| {
                     Box::pin(async move {
-                        let (_, turn) = turns
+                        let (key, turn) = turns
                             .iter_mut()
                             .filter(|(_, turn)| turn.accepting)
                             .min_by_key(|(key, _)| key.0)?;
-                        Some(owner.steer_turn(turn, None, text.into()).await)
+                        Some(
+                            owner
+                                .steer_turn(turn, *key, None, text.into(), SteerPriority::Next)
+                                .await,
+                        )
                     })
                 })
                 .await;
