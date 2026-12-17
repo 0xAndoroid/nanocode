@@ -1809,6 +1809,7 @@ fn scenario(run: &mut Run) -> Result<(), String> {
         agent.spawns.clear();
     }
     live_plan.listed = run.seed & 2 == 0;
+    fork_intent(run, &live_plan, Family::of(run.seed))?;
     live_scenario(run, &live_plan, Family::of(run.seed))?;
     live_scenario(run, &live_plan, Family::Gemini)?;
     compacted_scenario(run, &live_plan)?;
@@ -3773,6 +3774,66 @@ fn ledgered(run: &mut Run, plan: &Plan) -> Plan {
         }
     }
     plan
+}
+
+fn fork_intent(run: &mut Run, live: &Plan, family: Family) -> Result<(), String> {
+    let seed = run.seed;
+    let clock = Clock::new();
+    let mut plan = live.clone();
+    plan.sends.clear();
+    plan.roots.truncate(1);
+    plan.agents.truncate(1);
+    let parent = plan.agents[0].state.clone();
+    let call = facts::spawn_call(0, 0);
+    let state = facts::child_state(&parent, &call);
+    plan.fork = Some(Agent {
+        state: state.clone(),
+        parent,
+        call,
+        id: 2,
+        sync: false,
+        late: false,
+        spawns: Vec::new(),
+    });
+    let execute = |memory: &Arc<MemoryGates>, crash| {
+        crate::host::entered(seed, &clock, || {
+            epoch(
+                seed,
+                &clock,
+                live_run(&plan, memory, crash, &Answers::new(seed), family),
+            )
+        })
+    };
+    let reference = Arc::new(MemoryGates::new());
+    let (counted, _) = finished("fork reference", execute(&reference, Crash::Never))?;
+    let key = Session::new(&state).key();
+    let bootstrap = counted
+        .starts
+        .read(|starts| starts.iter().find(|(id, _)| *id == key).map(|(_, op)| *op))
+        .ok_or("fork reference never wrote the child")?;
+    let memory = Arc::new(MemoryGates::new());
+    if execute(&memory, Crash::After(bootstrap)).1.is_some() {
+        return Err("fork bootstrap did not crash".into());
+    }
+    let (tree, prompts) = finished(
+        "fork_intent_after_bootstrap",
+        crate::host::entered(seed, &clock, || {
+            epoch(seed, &clock, async {
+                let answers = Answers::new(seed);
+                let tree = live_reopened(&plan, &memory, &answers, family, LIVE_MODEL).await?;
+                Ok((tree, durable(&memory, &state).await?.prompts))
+            })
+        }),
+    )?;
+    run.checked(Invariant::D1);
+    if !tree.fork_failed || !tree.converged || prompts != 0 {
+        return Err(format!(
+            "fork_intent_after_bootstrap: failed={}, converged={}, prompts={prompts}",
+            tree.fork_failed, tree.converged
+        ));
+    }
+    run.count("fork_intent_after_bootstrap", 1);
+    Ok(())
 }
 
 fn live_scenario(run: &mut Run, plan: &Plan, family: Family) -> Result<(), String> {

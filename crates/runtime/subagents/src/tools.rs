@@ -1029,7 +1029,7 @@ pub(crate) async fn reopened_facts(
                     root_session_id,
                     child.of.agent_id,
                     format!(
-                        "subagent {} was forked, but its first turn was never recorded, so the history it inherited is lost; fork it again",
+                        "subagent {} has a fork intent but no recorded first turn; fork it again",
                         child.of.agent_id
                     ),
                 )
@@ -1240,7 +1240,21 @@ fn start_child<'a>(
             Some(session) if !fork => options.session_id(session),
             _ => options,
         };
+        let mut admission = ledger.as_ref().map(|ledger| crate::facts::Spawn {
+            call: ledger.call(0),
+            agent_id: id,
+            role: role.clone(),
+            task: task.clone(),
+            output_schema,
+            fork,
+            budget_usd: budget,
+            options: super::durable::Unstarted::of(&options),
+            nested: nested.map(str::to_owned),
+        });
         let (child, events) = if fork {
+            if let (Some(ledger), Some(spawn)) = (&ledger, admission.take()) {
+                record_one(ledger, spawn).await?;
+            }
             let request = match &session {
                 Some(session) => ForkRequest::latest().session_id(session.clone()),
                 None => ForkRequest::latest(),
@@ -1283,18 +1297,9 @@ fn start_child<'a>(
         let caller = session_id;
         let spawned = match (&ledger, call_id) {
             (Some(ledger), _) => {
-                let spawn = crate::facts::Spawn {
-                    call: ledger.call(0),
-                    agent_id: id,
-                    role: role.clone(),
-                    task: task.clone(),
-                    output_schema,
-                    fork,
-                    budget_usd: budget,
-                    options: super::durable::Unstarted::of(&options),
-                    nested: nested.map(str::to_owned),
-                };
-                if let Err(error) = record_one(ledger, spawn).await {
+                if let Some(spawn) = admission
+                    && let Err(error) = record_one(ledger, spawn).await
+                {
                     child.abandon_created().await;
                     return Err(error);
                 }
