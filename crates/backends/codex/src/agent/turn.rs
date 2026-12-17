@@ -27,6 +27,7 @@ pub(super) enum Command {
         key: TurnKey,
         id: String,
         prompt: Prompt,
+        priority: SteerPriority,
         result: oneshot::Sender<Result<()>>,
     },
     WithdrawSteer {

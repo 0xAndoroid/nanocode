@@ -1557,6 +1557,7 @@ impl AgentDriver {
                                     &execution_turn,
                                     &model_call_index,
                                     prompt,
+                                    SteerPriority::Next,
                                 )
                                 .await;
                                 let reopen = outcome_requires_reopen(&outcome);
@@ -1576,7 +1577,7 @@ impl AgentDriver {
                                     break execution.as_mut().await;
                                 }
                             }
-                            Some(Command::SteerWithId { key: target, id, prompt, result }) => {
+                            Some(Command::SteerWithId { key: target, id, prompt, priority, result }) => {
                                 if target != key {
                                     drop(result.send(Err(NanocodeError::TurnNotSteerable)));
                                     continue;
@@ -1598,7 +1599,7 @@ impl AgentDriver {
                                     }));
                                     continue;
                                 }
-                                let outcome = accept_turn_steer(self.ending_turn.read(|turn| *turn == Some(key.0)), &self.execution, &input_events, &steers, &steer_preempt, &mut accepted_steers, Some(id.clone()), &execution_turn, &model_call_index, prompt).await;
+                                let outcome = accept_turn_steer(self.ending_turn.read(|turn| *turn == Some(key.0)), &self.execution, &input_events, &steers, &steer_preempt, &mut accepted_steers, Some(id.clone()), &execution_turn, &model_call_index, prompt, priority).await;
                                 if let Some(input) = receipt && outcome.is_ok() {
                                     steer_ids.insert(id, (input, false));
                                 }
@@ -1673,6 +1674,7 @@ impl AgentDriver {
                                         &execution_turn,
                                         &model_call_index,
                                         prompt.clone(),
+                                        SteerPriority::Next,
                                     )
                                     .await
                                     .map(|()| PromptRouteKind::Steered),
@@ -2309,19 +2311,36 @@ async fn accept_turn_steer(
     execution_turn: &ExecutionTurn,
     model_call_index: &std::sync::atomic::AtomicU32,
     prompt: Prompt,
+    priority: SteerPriority,
 ) -> Result<()> {
     if ending {
         return Err(NanocodeError::TurnNotSteerable);
     }
+    let accepted_at = nanocode_platform::now();
     let steers = steers.upgrade().ok_or(NanocodeError::TurnNotSteerable)?;
     accepted.retain(|receipt| receipt.1.delivery.get() == SteerDelivery::Pending);
 
     let call_index = model_call_index.load(std::sync::atomic::Ordering::Acquire);
-    let Some(steer) = execution_turn
+    let Some(mut steer) = execution_turn
         .accept_steer(prompt.clone(), id.clone(), call_index)
         .await?
     else {
         return Ok(());
+    };
+    steer.due = match priority {
+        _ if crate::sim::mutated(crate::sim::Mutation::NowWaits)
+            && priority == SteerPriority::Now =>
+        {
+            None
+        }
+        SteerPriority::Now => Some(accepted_at),
+        SteerPriority::NextWithin(_)
+            if crate::sim::mutated(crate::sim::Mutation::SteerDeadlineIgnored) =>
+        {
+            None
+        }
+        SteerPriority::NextWithin(after) => accepted_at.checked_add(after),
+        SteerPriority::Next => None,
     };
     execution
         .accepted_input(events, &prompt, "steer", id.as_deref())

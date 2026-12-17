@@ -130,6 +130,9 @@ pub enum Mutation {
     EndAfterToolsNudgesSilentAnswer,
     EndAfterToolsResumesLateResult,
     SteerPreemptsCell,
+    NowWaits,
+    SteerDeadlineIgnored,
+    NowKeepsOutput,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);

@@ -1400,27 +1400,47 @@ impl ModelRun {
                     history,
                     session.factory.profile().turn_id(),
                 );
-                if crate::sim::mutated(crate::sim::Mutation::SteerPreemptsCell) {
-                    let tool_control = session.tools.control();
-                    preempt.mark_unchanged();
-                    let mut tools = std::pin::pin!(tools);
-                    loop {
-                        nanocode_sync::select! {
-                            outcome = &mut tools => { outcome?; break; }
-                            changed = preempt.changed() => {
-                                if changed.is_err() { break tools.await?; }
-
-                                let pending = steers.any(|steer| {
-                                    steer.delivery.get() == crate::agent::execution::SteerDelivery::Pending
-                                });
-                                if pending {
-                                    tool_control.preempt_turn().await;
-                                }
-                            }
+                let tool_control = session.tools.control();
+                let mut preempted = false;
+                let mut tools = std::pin::pin!(tools);
+                loop {
+                    let mut due = None;
+                    let mut steer_due = |steer: &crate::agent::execution::QueuedSteer| {
+                        if steer.delivery.get() == crate::agent::execution::SteerDelivery::Pending {
+                            let at = if crate::sim::mutated(crate::sim::Mutation::SteerPreemptsCell)
+                            {
+                                Some(nanocode_platform::now())
+                            } else {
+                                steer.due
+                            };
+                            due = match (due, at) {
+                                (Some(earlier), Some(at)) => Some(std::cmp::min(earlier, at)),
+                                (earlier, at) => earlier.or(at),
+                            };
                         }
+                        false
+                    };
+                    pending_steers.iter().for_each(|steer| {
+                        steer_due(steer);
+                    });
+                    steers.any(steer_due);
+                    if !preempted && due.is_some_and(|at| at <= nanocode_platform::now()) {
+                        preempted = true;
+                        tool_control.preempt_turn().await;
                     }
-                } else {
-                    tools.await?;
+                    let expired = async {
+                        match due.filter(|_| !preempted) {
+                            Some(at) => nanocode_platform::sleep_until(at).await,
+                            None => std::future::pending().await,
+                        }
+                    };
+                    nanocode_sync::select! {
+                        outcome = &mut tools => { outcome?; break; }
+                        changed = preempt.changed() => {
+                            if changed.is_err() { break tools.await?; }
+                        }
+                        () = expired => {}
+                    }
                 }
             }
             self.prompt_cache.publish_live(None);

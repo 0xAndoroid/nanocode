@@ -262,7 +262,17 @@ impl LifecycleBackend for LocalLifecycle {
         &self,
         key: BackendTurnKey,
         id: String,
+        prompt: Prompt,
+    ) -> BackendFuture<Result<()>> {
+        self.steer_with_priority(key, id, prompt, SteerPriority::Next)
+    }
+
+    fn steer_with_priority(
+        &self,
+        key: BackendTurnKey,
+        id: String,
         mut prompt: Prompt,
+        priority: SteerPriority,
     ) -> BackendFuture<Result<()>> {
         let commands = self.commands.clone();
         let shutdown = self.shutdown.clone();
@@ -273,6 +283,7 @@ impl LifecycleBackend for LocalLifecycle {
                 key: TurnKey(key.0),
                 id,
                 prompt,
+                priority,
                 result,
             })
             .await

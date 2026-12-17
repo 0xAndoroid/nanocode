@@ -551,6 +551,19 @@ pub trait LifecycleBackend: Send + Sync + 'static {
         unsupported("identified_steering")
     }
 
+    fn steer_with_priority(
+        &self,
+        key: BackendTurnKey,
+        id: String,
+        prompt: Prompt,
+        priority: SteerPriority,
+    ) -> BackendFuture<Result<()>> {
+        match priority {
+            SteerPriority::Next => self.steer_with_id(key, id, prompt),
+            SteerPriority::Now | SteerPriority::NextWithin(_) => unsupported("steer_priority"),
+        }
+    }
+
     fn withdraw_steer(&self, _key: BackendTurnKey, _id: String) -> BackendFuture<Result<bool>> {
         unsupported("identified_steering")
     }
