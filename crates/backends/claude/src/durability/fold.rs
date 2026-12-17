@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::{Arc, OnceLock};
 
-use nanocode_agent_core::input::{ImageDetail, Prompt};
+use nanocode_agent_core::input::{ImageDetail, Prompt, PromptInput, UserInput};
 use nanocode_durability_core::{
     Base, BlockRef, ContentRef, Decision, Digest, DurableFold, EffectResult, Fact, FoldError,
     Input, InputKind, Intent, IntentTarget, Marker, ModelOut, PENDING_AFTER, PackRead, Seen,
@@ -4486,7 +4486,16 @@ impl ClaudeFold {
             }
             _ => None,
         };
-        let prompt: Prompt = decode(seq, "prompt", input.value)?;
+        let mut prompt: Prompt = decode(seq, "prompt", input.value)?;
+        if let PromptInput::Content(items) = &mut prompt.instruction {
+            for item in items {
+                if let UserInput::LocalImage { path, .. } = item {
+                    *item = UserInput::Text {
+                        text: format!("[local image at `{}`]", path.display()),
+                    };
+                }
+            }
+        }
         let messages =
             crate::prompt::messages(&prompt).map_err(|error| rejected(seq, error.to_string()))?;
         let queued = messages.into_iter().map(|message| Queued {
