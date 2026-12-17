@@ -1,4 +1,4 @@
-use super::{OutputSink, Redaction};
+use super::{OutputSink, Redaction, output::READ_BUFFER_LENGTH};
 use nanocode_process_contracts::Redactor;
 
 pub(super) struct CommandOutput {
@@ -12,6 +12,12 @@ impl CommandOutput {
             decoder: Redaction::new(secrets, String::new()),
             plain: (!interactive).then(Plain::default),
         }
+    }
+
+    pub(super) fn flush_line(&mut self) -> &str {
+        self.plain
+            .as_mut()
+            .map_or("", |plain| plain.lines("", true))
     }
 
     pub(super) fn chunk(&mut self, bytes: &[u8], live: Option<&dyn OutputSink>) -> &str {
@@ -59,6 +65,12 @@ impl Plain {
             if part.ends_with('\n') {
                 self.text.push('\n');
                 self.complete = self.text.len();
+            } else {
+                while self.text.len() - self.complete >= READ_BUFFER_LENGTH {
+                    self.complete = self
+                        .text
+                        .ceil_char_boundary(self.complete + READ_BUFFER_LENGTH);
+                }
             }
         }
         if finished {
@@ -76,16 +88,14 @@ enum Escape {
     Intermediate,
     Csi,
     String,
-    Terminator,
 }
 
 impl Escape {
     const fn visible(&mut self, byte: u8) -> bool {
         *self = match (&*self, byte) {
-            (Self::Terminator, b'\\') | (Self::String | Self::Terminator, 7) => Self::Text,
-            (Self::String | Self::Terminator, 0x1b) => Self::Terminator,
-            (Self::String | Self::Terminator, _) => Self::String,
             (_, 0x1b) => Self::Start,
+            (_, 0x18 | 0x1a) | (Self::String, 7) => Self::Text,
+            (Self::String, byte) if byte != b'\n' => Self::String,
             (Self::Start, b'[') => Self::Csi,
             (Self::Start, b']' | b'P' | b'X' | b'^' | b'_') => Self::String,
             (Self::Start | Self::Intermediate, 0x20..=0x2f) => Self::Intermediate,
