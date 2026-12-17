@@ -903,7 +903,7 @@ fn run_seed_inner(seed: u64) -> (u64, Option<String>, ShardPackStats) {
         ];
 
         let mut expected_main: Vec<(u64, Vec<u8>)> = Vec::new();
-        let mut expected_chunks: Vec<(ChunkKey, Vec<u8>)> = Vec::new();
+        let mut expected_chunks: Vec<(ChunkKey, Option<u64>, Vec<u8>)> = Vec::new();
         let mut expected_peers: [Vec<(u64, Vec<u8>)>; 3] = [Vec::new(), Vec::new(), Vec::new()];
         let mut raw_main_bytes = 0_u64;
 
@@ -914,6 +914,7 @@ fn run_seed_inner(seed: u64) -> (u64, Option<String>, ShardPackStats) {
             let (gate, chunks) =
                 realistic_turn_gate(main_session.key(), seed, seq, turn, codec, wide)?;
             raw_main_bytes += gate.bytes.len() as u64 + pack_chunks(&gate.chunks).len() as u64;
+            let compressed = gate.compressed();
             for (ord, (digest, plain)) in chunks.into_iter().enumerate() {
                 expected_chunks.push((
                     ChunkKey {
@@ -921,6 +922,7 @@ fn run_seed_inner(seed: u64) -> (u64, Option<String>, ShardPackStats) {
                         ord: ord as u32,
                         hash: digest,
                     },
+                    compressed,
                     plain,
                 ));
             }
@@ -1106,7 +1108,7 @@ fn run_seed_inner(seed: u64) -> (u64, Option<String>, ShardPackStats) {
             }
         }
 
-        let keys: Vec<ChunkKey> = expected_chunks.iter().map(|(key, _)| *key).collect();
+        let keys: Vec<ChunkKey> = expected_chunks.iter().map(|(key, _, _)| *key).collect();
         let mut got_chunks = ChunkCollect(Vec::new());
         reopened
             .chunks(&main_session, &keys, &mut got_chunks)
@@ -1119,7 +1121,8 @@ fn run_seed_inner(seed: u64) -> (u64, Option<String>, ShardPackStats) {
                 expected_chunks.len()
             ));
         }
-        for ((key, want_plain), (got_key, stored_body)) in expected_chunks.iter().zip(&got_chunks.0)
+        for ((key, compressed, want_plain), (got_key, stored_body)) in
+            expected_chunks.iter().zip(&got_chunks.0)
         {
             if key != got_key {
                 return Err("chunk key order mismatch".to_owned());
@@ -1128,7 +1131,7 @@ fn run_seed_inner(seed: u64) -> (u64, Option<String>, ShardPackStats) {
                 hash: key.hash,
                 body: stored_body.clone(),
             };
-            let plain = chunk_body(&row, Some(dict.id()))
+            let plain = chunk_body(&row, *compressed)
                 .map_err(|error| format!("chunk_body verify failed: {error}"))?;
             if &plain != want_plain {
                 return Err(format!("chunk plain bytes mismatch at seq {}", key.seq));
