@@ -40,6 +40,7 @@ use crate::client::{
     transport::{
         SendOutcome,
         error::Credentials,
+        idle::HedgeProgress,
         platform::{self, ServiceFuture},
     },
 };
@@ -597,13 +598,20 @@ impl ResponsesService {
                 generation,
             ));
         };
+        let progress = &HedgeProgress::new();
         let (ready, mut prepared) = nanocode_sync::oneshot::channel();
         let primary = async {
             let output = async {
-                stream::first_output(socket, &request.observer.events, call_index, starts)
-                    .await
-                    .map(Lead::Primary)
-                    .map_err(|error| error.with_connection_generation(generation))
+                stream::first_output_with_progress(
+                    socket,
+                    &request.observer.events,
+                    call_index,
+                    starts,
+                    || progress.record(),
+                )
+                .await
+                .map(Lead::Primary)
+                .map_err(|error| error.with_connection_generation(generation))
             };
             let prepare = async {
                 let spare = match spare {
@@ -668,22 +676,24 @@ impl ResponsesService {
                         generation + 1,
                     ));
                 }
-                let buffered = stream::first_output(
+                let buffered = stream::first_output_with_progress(
                     &mut established.socket,
                     &request.observer.events,
                     call_index,
                     starts,
+                    || progress.record(),
                 )
                 .await
                 .map_err(|error| error.with_connection_generation(generation + 1))?;
                 Ok(Lead::Hedge(Box::new((established, connected_at)), buffered))
             })
         };
-        let hedged = hedging
-            .race_when(request.model().as_str(), Box::pin(primary), || {
-                hedge().map(Box::pin)
-            })
-            .await;
+        let race = hedging.race_when(request.model().as_str(), Box::pin(primary), || {
+            hedge().map(Box::pin)
+        });
+        let hedged = progress.wait(race).await.map_err(|error| {
+            ResponsesServiceError::responses(error, FailurePhase::Receive, generation)
+        })?;
         let unused = prepared.try_recv();
         match hedged.result? {
             Lead::Primary(buffered) => {
