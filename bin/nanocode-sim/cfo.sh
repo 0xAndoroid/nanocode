@@ -523,6 +523,7 @@ default_table='
 1 canary_agents_wait_drops_unread canary:40 --scenario agents --mutation wait_drops_unread
 1 canary_agents_plain_final_message_rejected canary:8 --scenario agents --mutation plain_final_message_rejected
 1 canary_agents_code_mode_binds_post_cell canary:40 --scenario agents --mutation code_mode_binds_post_cell
+1 canary_agents_compact_drops_flags canary:8 --scenario agents --mutation compact_drops_flags
 1 canary_agents_board_pool_forgets_intent canary:40 --scenario agents --subagents-board --mutation pool_forgets_intent
 4 agents_subagents_board_delayed pass --scenario agents --subagents-board-delayed
 4 agents_subagents_board_lagging pass --scenario agents --subagents-board-lagging

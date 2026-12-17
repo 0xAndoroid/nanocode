@@ -617,13 +617,26 @@ impl SentCalls {
             .iter()
             .map(|call| {
                 if self.completed.contains(&call.call_id) {
-                    json!({"call_id":call.call_id,"delivered":true})
+                    if call.settled_after_script
+                        && !crate::sim::mutated(crate::sim::Mutation::CompactDropsFlags)
+                    {
+                        json!({"call_id":call.call_id,"delivered":true,"settled_after_script":true})
+                    } else {
+                        json!({"call_id":call.call_id,"delivered":true})
+                    }
                 } else {
                     self.call(call)
                 }
             })
             .collect::<Vec<_>>();
-        json!({"cell":execution.cell,"output":execution.output,"success":execution.success,"nested_calls":calls,"notifications":execution.notifications.iter().map(|n| json!({"call_id":n.call_id,"text":n.text})).collect::<Vec<_>>()})
+        let mut object = json!({"cell":execution.cell,"output":execution.output,"success":execution.success,"nested_calls":calls,"notifications":execution.notifications.iter().map(|n| json!({"call_id":n.call_id,"text":n.text})).collect::<Vec<_>>()});
+        if execution.truncated
+            && !crate::sim::mutated(crate::sim::Mutation::CompactDropsFlags)
+            && let Some(map) = object.as_object_mut()
+        {
+            map.insert("truncated".into(), Value::Bool(true));
+        }
+        object
     }
 
     fn call(&self, call: &NestedToolCall) -> Value {
@@ -635,6 +648,11 @@ impl SentCalls {
         fields.insert("name".into(), Value::String(call.name.clone()));
         if !self.started.contains(&call.call_id) {
             fields.insert("input".into(), call.input.clone());
+        }
+        if call.settled_after_script
+            && !crate::sim::mutated(crate::sim::Mutation::CompactDropsFlags)
+        {
+            fields.insert("settled_after_script".into(), Value::Bool(true));
         }
         let metadata = match &call.metadata {
             None => Value::Null,
@@ -860,11 +878,19 @@ impl ReceivedCalls {
         for call in calls {
             if call.get("delivered").and_then(Value::as_bool) == Some(true) {
                 let id = call.as_object().map(call_id).unwrap_or_default();
-                *call = self.completed.remove(&id).ok_or_else(|| {
+                let settled_after_script = call
+                    .get("settled_after_script")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let mut completed = self.completed.remove(&id).ok_or_else(|| {
                     error(format!(
                         "remote reply references nested call {id}, which no update carried"
                     ))
                 })?;
+                if settled_after_script && let Some(fields) = completed.as_object_mut() {
+                    fields.insert("settled_after_script".into(), Value::Bool(true));
+                }
+                *call = completed;
             } else {
                 self.expand(call)?;
             }

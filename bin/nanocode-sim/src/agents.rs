@@ -10,9 +10,7 @@ use nanocode_code_mode::{
         CodeModeExecution, CodeModeHost, CodeModeHostError, CodeModeObserver, CodeModeUpdate,
         NestedToolCall, OwnedToolContext,
     },
-    remote::{
-        RemoteClient, RemoteDelivery, RemoteFrame, RemoteLink, RemoteOperation, execution_to_wire,
-    },
+    remote::{RemoteClient, RemoteDelivery, RemoteFrame, RemoteLink, RemoteOperation, SentCalls},
 };
 use nanocode_dispatch::{Budgets, IntentState, Policy, Role};
 use nanocode_dispatcher::{BRIEF, Dispatcher, Pool};
@@ -102,11 +100,12 @@ pub enum AgentsMutation {
     WaitReadsOmittedCarrier,
     WaitDropsUnread,
     CodeModeBindsPostCell,
+    CompactDropsFlags,
     PlainFinalMessageRejected,
 }
 
 impl AgentsMutation {
-    const ALL: [Self; 36] = [
+    const ALL: [Self; 37] = [
         Self::None,
         Self::CancelIgnored,
         Self::ShutdownHangs,
@@ -142,6 +141,7 @@ impl AgentsMutation {
         Self::WaitReadsOmittedCarrier,
         Self::WaitDropsUnread,
         Self::CodeModeBindsPostCell,
+        Self::CompactDropsFlags,
         Self::PlainFinalMessageRejected,
     ];
 
@@ -188,6 +188,7 @@ impl AgentsMutation {
             Self::WaitReadsOmittedCarrier => "wait_reads_omitted_carrier",
             Self::WaitDropsUnread => "wait_drops_unread",
             Self::CodeModeBindsPostCell => "code_mode_binds_post_cell",
+            Self::CompactDropsFlags => "compact_drops_flags",
             Self::PlainFinalMessageRejected => "plain_final_message_rejected",
         }
     }
@@ -1162,6 +1163,39 @@ impl RemoteLink for AgentWaitLink {
                             metadata: None,
                             settled_after_script: self.scenario == WaitClaim::CodeModePostCell,
                         };
+                        let mut sent = SentCalls::new();
+                        if self.scenario == WaitClaim::CodeModePostCell {
+                            let start = CodeModeUpdate::NestedCallStarted {
+                                call_id: &nested.call_id,
+                                name: &nested.name,
+                                input: &nested.input,
+                            };
+                            let start_wire = sent.update(&start);
+                            sent.sent(&start);
+                            let _ = self.to_client.send(RemoteFrame::Update {
+                                id: req_id,
+                                update: start_wire,
+                            });
+                            let early = NestedToolCall {
+                                call_id: nested.call_id.clone(),
+                                name: nested.name.clone(),
+                                input: nested.input.clone(),
+                                output: ToolOutputBody::Text(body.clone()),
+                                structured_result: Value::Null,
+                                success,
+                                started_after_ns: 0,
+                                duration_ns: 0,
+                                metadata: None,
+                                settled_after_script: false,
+                            };
+                            let complete = CodeModeUpdate::NestedCallCompleted(&early);
+                            let complete_wire = sent.update(&complete);
+                            sent.sent(&complete);
+                            let _ = self.to_client.send(RemoteFrame::Update {
+                                id: req_id,
+                                update: complete_wire,
+                            });
+                        }
                         let execution = CodeModeExecution {
                             cell: None,
                             output: ToolOutputBody::Text(body),
@@ -1172,7 +1206,7 @@ impl RemoteLink for AgentWaitLink {
                         };
                         let _ = self.to_client.send(RemoteFrame::Reply {
                             id: req_id,
-                            result: Ok(Some(execution_to_wire(execution))),
+                            result: Ok(Some(sent.encode(&execution))),
                         });
                     }
                 }
@@ -2974,6 +3008,9 @@ pub fn simulate(seed: u64, mutation: AgentsMutation) -> AgentOutcome {
     if mutation == AgentsMutation::CodeModeBindsPostCell {
         nanocode_code_mode::sim::mutate(nanocode_code_mode::sim::Mutation::BindsPostCell);
     }
+    if mutation == AgentsMutation::CompactDropsFlags {
+        nanocode_code_mode::sim::mutate(nanocode_code_mode::sim::Mutation::CompactDropsFlags);
+    }
     if mutation == AgentsMutation::PlainFinalMessageRejected {
         nanocode_subagents::sim::mutate(
             nanocode_subagents::sim::Mutation::PlainFinalMessageRejected,
@@ -2998,6 +3035,7 @@ pub fn simulate(seed: u64, mutation: AgentsMutation) -> AgentOutcome {
     let stop_ms = *outcome.as_ref().unwrap_or(&0);
     nanocode_board::sim::mutate(nanocode_board::sim::Mutation::None);
     nanocode_subagents::sim::mutate(nanocode_subagents::sim::Mutation::None);
+    nanocode_code_mode::sim::mutate(nanocode_code_mode::sim::Mutation::None);
     AgentOutcome {
         digest: ledger.digest(),
         wrong: outcome.err(),
