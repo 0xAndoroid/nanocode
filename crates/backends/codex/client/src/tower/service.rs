@@ -495,9 +495,11 @@ impl ResponsesService {
     ) -> Result<ResponsesServiceResponse, ResponsesServiceError> {
         let sent = self.send_websocket(connection, request).await?;
         let request = request.as_ref();
+        let starts = stream::Starts::default();
         let (hedge, buffered) = match (request.kind, self.config.hedging.as_deref()) {
             (ResponsesAttemptKind::Generation, Some(hedging)) => {
-                self.hedge_websocket(connection, request, hedging).await?
+                self.hedge_websocket(connection, request, hedging, &starts)
+                    .await?
             }
             _ => (HedgeOutcome::Unneeded, VecDeque::new()),
         };
@@ -530,6 +532,7 @@ impl ResponsesService {
                     &request.observer,
                     &credentials,
                     required_call_index(request)?,
+                    &starts,
                     started_at,
                     request.model_call_started_at,
                 )
@@ -578,7 +581,9 @@ impl ResponsesService {
         connection: &mut ConnectionState,
         request: &ResponsesAttempt,
         hedging: &Hedging,
+        starts: &stream::Starts,
     ) -> Result<(HedgeOutcome, VecDeque<ReceivedText>), ResponsesServiceError> {
+        let call_index = required_call_index(request)?;
         let generation = connection.generation;
         let spare = connection.spare.take().filter(|(spare, connected_at)| {
             !spare.socket.is_closed()
@@ -595,12 +600,10 @@ impl ResponsesService {
         let (ready, mut prepared) = nanocode_sync::oneshot::channel();
         let primary = async {
             let output = async {
-                stream::first_output(socket)
+                stream::first_output(socket, &request.observer.events, call_index, starts)
                     .await
                     .map(Lead::Primary)
-                    .map_err(|error| {
-                        ResponsesServiceError::responses(error, FailurePhase::Receive, generation)
-                    })
+                    .map_err(|error| error.with_connection_generation(generation))
             };
             let prepare = async {
                 let spare = match spare {
@@ -665,15 +668,14 @@ impl ResponsesService {
                         generation + 1,
                     ));
                 }
-                let buffered = stream::first_output(&mut established.socket)
-                    .await
-                    .map_err(|error| {
-                        ResponsesServiceError::responses(
-                            error,
-                            FailurePhase::Receive,
-                            generation + 1,
-                        )
-                    })?;
+                let buffered = stream::first_output(
+                    &mut established.socket,
+                    &request.observer.events,
+                    call_index,
+                    starts,
+                )
+                .await
+                .map_err(|error| error.with_connection_generation(generation + 1))?;
                 Ok(Lead::Hedge(Box::new((established, connected_at)), buffered))
             })
         };

@@ -1851,3 +1851,108 @@ fn intact_tool_results(contents: &[Content], turn_id: &str, prev_call: u64) -> V
     }
     ids
 }
+
+#[cfg(test)]
+#[test]
+fn stream_starts_on_metadata_then_empty_thought() {
+    use nanocode_backend_antigravity_client::{
+        Auth, BodyFacts, Client, ContentsBody, Endpoint, Route,
+    };
+    use nanocode_http::layer::{BoxFuture, Error, Request, Response, Sender};
+    use nanocode_sync::{FutureExt as _, Signal, stream};
+
+    struct Sse(&'static str, Arc<Signal>);
+
+    impl Sender for Sse {
+        fn send(&self, _: Request) -> BoxFuture<'_, std::result::Result<Response, Error>> {
+            Box::pin(async move {
+                let split = self.0.find("\n\n").unwrap() + 2;
+                let (metadata, thought) = self.0.split_at(split);
+                let observed = Arc::clone(&self.1);
+                let chunks = std::iter::once(Ok(metadata.as_bytes().to_vec())).chain(
+                    std::iter::once_with(move || {
+                        assert!(observed.is_fired(), "response started before thought data");
+                        Ok(thought.as_bytes().to_vec())
+                    }),
+                );
+                Ok(Response::new(
+                    nanocode_http::StatusCode::OK,
+                    Default::default(),
+                    Box::pin(stream::iter(chunks)),
+                ))
+            })
+        }
+    }
+
+    let plan = concat!(
+        "data: {\"event_type\":\"interaction.start\"}\n\n",
+        "data: {\"event_type\":\"step.start\",\"index\":0,\"step\":{\"type\":\"thought\"}}\n\n",
+        "data: {\"event_type\":\"step.stop\",\"index\":0}\n\n",
+        "data: {\"event_type\":\"interaction.completed\",\"interaction\":{\"status\":\"completed\"}}\n\n",
+    );
+    let gemini = concat!(
+        "data: {\"modelVersion\":\"gemini\"}\n\n",
+        "data: {\"candidates\":[{\"content\":{\"parts\":[{\"thought\":true},{\"thought\":true}]},\"finishReason\":\"STOP\"}]}\n\n",
+    );
+    for (route, body) in [(Route::GoogleAiPlan, plan), (Route::GeminiApi, gemini)] {
+        let endpoint = Endpoint {
+            base_url: "https://example.invalid".into(),
+            auth: Auth::None,
+            user_agent: route.user_agent().into(),
+            route,
+            notice: None,
+        };
+        let observed = Arc::new(Signal::new());
+        let client = Client::new(endpoint, Arc::new(Sse(body, Arc::clone(&observed))));
+        let (events, mut rx) = AgentEventPublisher::channel("turn");
+        let mut stream = ModelStream {
+            call: 1,
+            model: "gemini",
+            output: Output::Published,
+            events: &events,
+            started: nanocode_platform::now(),
+            attempt_started_ns: None,
+            send_ns: None,
+            response_headers_ns: None,
+            first_event: None,
+            first_output: None,
+            text_open: false,
+            reasoning_started: false,
+        };
+        let mut first = None;
+        client
+            .stream_contents_events(
+                "gemini",
+                ContentsBody::new(Arc::default(), None, "]}".into()),
+                &BodyFacts::default(),
+                &mut |event| {
+                    let headers = matches!(event, StreamEvent::ResponseHeaders { .. });
+                    let started = matches!(event, StreamEvent::ResponseStarted);
+                    stream.observe(event);
+                    if headers {
+                        assert!(stream.first_event.is_none());
+                    }
+                    if started {
+                        assert!(first.is_none());
+                        first = Some(stream.first_event.expect("timestamp before any part"));
+                        assert_eq!(
+                            rx.try_recv().unwrap().kind,
+                            AgentEventKind::ModelResponseStarted
+                        );
+                        observed.fire();
+                    }
+                },
+            )
+            .now_or_never()
+            .unwrap()
+            .unwrap();
+        assert!(first.is_some());
+        assert_eq!(stream.first_event, first);
+        assert!(stream.first_output.is_none());
+        assert_eq!(
+            rx.try_recv().unwrap().kind,
+            AgentEventKind::ReasoningStarted
+        );
+        assert!(rx.try_recv().is_none());
+    }
+}

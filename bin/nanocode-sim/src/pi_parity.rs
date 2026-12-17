@@ -877,7 +877,7 @@ fn run_checks_inner(
     let sse_turn_2 = concat!(
         "data: {\"type\":\"response.output_text.delta\",\"delta\":\"All done!\"}\n\n",
         "data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"All done!\"}]}}\n\n",
-        "data: {\"type\":\"response.completed\",\"response\":{\"model\":\"gpt-6.2-astra\",\"status\":\"completed\",\"usage\":{\"input_tokens\":120,\"input_tokens_details\":{\"cached_tokens\":80},\"output_tokens\":8,\"output_tokens_details\":{\"reasoning_tokens\":0}}}}\n\n",
+        "data: {\"type\":\"response.completed\",\"response\":{\"model\":\"gpt-6.2-astra\",\"status\":\"completed\",\"usage\":{\"input_tokens\":120,\"input_tokens_details\":{\"cached_tokens\":80},\"output_tokens\":8,\"output_tokens_details\":{\"reasoning_tokens\":3}}}}\n\n",
     ).to_owned();
     let sender = Arc::new(ScriptedOpenAiSender::new(vec![sse_turn_1, sse_turn_2]));
     let tools =
