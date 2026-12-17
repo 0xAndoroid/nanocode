@@ -1,5 +1,7 @@
 use crate::types::ProviderKind;
-use nanocode_agent_core::events::{AgentEventKind, AgentEventPublisher, AssistantTextBlockEnd};
+use nanocode_agent_core::events::{
+    AgentEventKind, AgentEventPublisher, AssistantTextBlockEnd, StreamStart,
+};
 use nanocode_agent_core::{NanocodeError, Result};
 use nanocode_http::layer::{Body, Error as HttpError, Request, Sender, retry};
 use nanocode_sync::StreamExt;
@@ -20,6 +22,8 @@ pub(crate) struct Call<'a> {
     pub(crate) index: u32,
     pub(crate) events: &'a AgentEventPublisher,
     retries: u32,
+    pub(crate) first_event: Option<Duration>,
+    reasoning_started: bool,
     blocks: Vec<TextBlock>,
     ordinal: usize,
     text: String,
@@ -32,10 +36,34 @@ impl<'a> Call<'a> {
             index,
             events,
             retries: 0,
+            first_event: None,
+            reasoning_started: false,
             blocks: Vec::new(),
             ordinal: 0,
             text: String::new(),
             matching: Vec::new(),
+        }
+    }
+
+    fn publish_start(&self, kind: AgentEventKind) {
+        if let Ok(payload) = EventPayload::encode(&StreamStart {
+            model_call_index: self.index,
+        }) {
+            let _ = self.events.publish_next(kind, payload);
+        }
+    }
+
+    pub(crate) fn stream_event(&mut self, started: nanocode_platform::Instant) {
+        if self.first_event.is_none() {
+            self.first_event = Some(nanocode_platform::elapsed(started));
+            self.publish_start(AgentEventKind::ModelResponseStarted);
+        }
+    }
+
+    pub(crate) fn start_reasoning(&mut self) {
+        if !self.reasoning_started {
+            self.reasoning_started = true;
+            self.publish_start(AgentEventKind::ReasoningStarted);
         }
     }
 
@@ -204,6 +232,8 @@ impl<'a> Call<'a> {
         }
         self.text.clear();
         self.ordinal = 0;
+        self.first_event = None;
+        self.reasoning_started = false;
         if crate::sim::mutated(crate::sim::Mutation::ReplayTextBlock) {
             self.blocks.clear();
         }

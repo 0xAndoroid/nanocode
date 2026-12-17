@@ -72,6 +72,12 @@
 | `nanocode-backend-codex-client` | The Responses protocol, ChatGPT and API authentication, credential pools, WebSocket and HTTPS transports, gateways, pricing |
 | `nanocode-backend-codex` | The Codex driver, built-in tools, compaction, durability format |
 
+### Stream starts
+
+`model.response.started` marks the first provider stream event of a generation attempt, not request dispatch, response headers or a replay. `reasoning.started` marks the first reasoning block or reasoning delta, including empty and redacted blocks. Both carry `model_call_index` but no content.
+
+Retries can repeat these markers for the same call. Neither implies visible output. A provider that reports only a final reasoning token count supplies no reasoning start.
+
 ### Text boundaries
 
 `assistant.text_block_end` closes a nonempty run of `assistant.delta` events. It carries `model_call_index` and, when available, `item_id` and `phase`, but no text. It neither completes a message nor replaces `assistant.message`. Consumers that assemble whole messages can ignore it.

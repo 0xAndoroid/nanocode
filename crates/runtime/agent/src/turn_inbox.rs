@@ -627,7 +627,7 @@ struct Pending {
 
 enum Role {
     Delta(Scope, Streamed, String, String),
-    TextBlockEnd,
+    StreamMarker,
     Final(Scope, Streamed, String),
     Settled(Scope),
     Boundary { scope: Scope, ends_run: bool },
@@ -660,6 +660,9 @@ fn role(event: &SessionEvent) -> Role {
         SessionEvent::Subagent(_) => return Role::Other,
     };
     let streamed = match event.kind {
+        AgentEventKind::ModelResponseStarted | AgentEventKind::ReasoningStarted => {
+            return Role::StreamMarker;
+        }
         AgentEventKind::AssistantDelta
         | AgentEventKind::AssistantTextBlockEnd
         | AgentEventKind::AssistantMessage => Streamed::Assistant,
@@ -701,7 +704,7 @@ fn role(event: &SessionEvent) -> Role {
         return Role::Other;
     };
     match (event.kind, fields.text) {
-        (AgentEventKind::AssistantTextBlockEnd, _) => Role::TextBlockEnd,
+        (AgentEventKind::AssistantTextBlockEnd, _) => Role::StreamMarker,
         (
             AgentEventKind::AssistantDelta
             | AgentEventKind::ToolInputDelta
@@ -840,7 +843,7 @@ fn route(
                     stream(streams, scope, kind, key, &text, event).map_err(encode)?,
                 );
             }
-            Role::TextBlockEnd => push(deltas, event),
+            Role::StreamMarker => push(deltas, event),
             Role::Progress if progress => push(true, event),
             Role::Final(scope, kind, key) => {
                 for merged in
