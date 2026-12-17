@@ -157,7 +157,7 @@ pub(super) fn run_rounds<'a>(
                             &request.events,
                             index,
                             (conversation, cancel, CompactionMode::Automatic),
-                            &cursor,
+                            &mut cursor,
                             &format!("compact-{index}"),
                         )
                         .await?,
@@ -2068,20 +2068,7 @@ fn try_recover_refusal(
         state.sent_prefix.update(super::SentPrefix::clear);
         strip_tool_changes(pending);
         strip_tool_changes(&mut conversation.messages);
-        cursor.template.tools = state.available_tools();
-        cursor.dynamic_tool_names = cursor
-            .template
-            .tools
-            .iter()
-            .filter_map(|tool| match tool {
-                ClaudeToolSpec::Client(tool)
-                    if !state.tools.iter().any(|fixed| fixed.name == tool.name) =>
-                {
-                    Some(tool.name.clone())
-                }
-                _ => None,
-            })
-            .collect();
+        state.offer_current_tools(cursor);
         *fresh_tools = true;
         return true;
     }

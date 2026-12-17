@@ -434,6 +434,9 @@ fn compact_held(
                 "manual-compact",
             )
             .await;
+        if result.is_ok() {
+            state.repin();
+        }
         let (kind, payload) = match &result {
             Ok((usage, summary)) => (
                 AgentEventKind::ModelCompactionCompleted,

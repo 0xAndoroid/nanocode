@@ -277,7 +277,7 @@ impl AgentFactory for AntigravityFactory {
                 payload,
             );
             let parent_template = (!crate::sim::mutated(crate::sim::Mutation::ForkPrefixDiverges))
-                .then(|| inner.config.pinned_template.clone());
+                .then(|| inner.pinned.get().template.clone());
             let child = Child {
                 model: inner.config.model.clone(),
                 thinking,

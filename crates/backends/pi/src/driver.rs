@@ -1274,7 +1274,7 @@ impl Inner {
                 messages,
             };
             let current = self.folded.update(Option::take).unwrap_or_default();
-            let facts = self.compaction_facts(current.state(), "", None, &seed)?;
+            let facts = self.compaction_facts(current.state(), "", None, None, &seed)?;
             let updated = current
                 .commit_batch(log.as_ref(), facts, None)
                 .await
@@ -1516,9 +1516,9 @@ impl Inner {
         events: &AgentEventPublisher,
         cancel: &Signal,
         total_usage: &mut PiUsage,
-    ) -> Result<bool> {
+    ) -> Result<Option<PiPinnedTemplate>> {
         let Some(plan) = plan_compaction_split(messages, DEFAULT_KEEP_RECENT_TOKENS) else {
-            return Ok(false);
+            return Ok(None);
         };
         let after_model_call_index = self.model_calls.load(Ordering::Acquire);
         let started = nanocode_platform::now();
@@ -1554,18 +1554,18 @@ impl Inner {
         {
             self.commit_compaction(turn, Some(turn.to_owned()), &plan, &replacement)
                 .await
-                .map(|()| {
+                .map(|pinned| {
                     *messages = replacement;
-                    true
+                    Some(pinned)
                 })
         } else {
-            Ok(false)
+            Ok(None)
         };
         let mut payload = json!({
             "after_model_call_index": after_model_call_index,
             "attempt": 1,
             "connection_generation": 0,
-            "status": if matches!(applied, Ok(true)) { "completed" } else { "failed" },
+            "status": if matches!(applied, Ok(Some(_))) { "completed" } else { "failed" },
             "duration_ns": u64::try_from(nanocode_platform::elapsed(started).as_nanos()).unwrap_or(u64::MAX),
             "time_to_first_event_ns": 0,
             "time_to_first_output_ns": null,
@@ -1746,7 +1746,7 @@ impl Inner {
         active_turn: Option<String>,
         plan: &CompactionPlan,
         messages: &[PiMessage],
-    ) -> Result<()> {
+    ) -> Result<PiPinnedTemplate> {
         let previous = self.messages.get();
         let before = |boundary: &Option<ForkBoundary>| match boundary {
             Some(ForkBoundary::Prefix(len)) if *len == previous.len() && active_turn.is_none() => {
@@ -1756,6 +1756,19 @@ impl Inner {
                 .history(&previous)
                 .map(|history| ForkBoundary::BeforeCompaction(history.to_vec())),
             None => None,
+        };
+        let today = utc_date_ymd(nanocode_platform::unix_millis());
+        let live = if crate::sim::mutated(crate::sim::Mutation::CompactionKeepsPin) {
+            None
+        } else {
+            let (specs, _) = collect_tool_specs(&self.config.runtime, &self.config.session_id)?;
+            Some(PiPinnedTemplate {
+                system_prompt: self.system_prompt(&specs),
+                tools: specs,
+                provider: Some(self.provider_kind()),
+                prompt_cache_key: Some(self.config.session_id.clone()),
+                date: Some(today.clone()),
+            })
         };
         if let Some(log) = &self.config.fact_log {
             let current = self.folded.update(Option::take).ok_or_else(|| {
@@ -1787,7 +1800,8 @@ impl Inner {
                 boundary_ends: boundary_ends.filter(|_| !legacy),
                 messages: messages.to_vec(),
             };
-            let facts = self.compaction_facts(state, turn, active_turn, &compacted)?;
+            let facts =
+                self.compaction_facts(state, turn, active_turn, live.as_ref(), &compacted)?;
             let updated = current
                 .commit_batch(log.as_ref(), facts, None)
                 .await
@@ -1799,7 +1813,15 @@ impl Inner {
         self.messages.set(messages.to_vec());
         self.last_input_tokens.store(0, Ordering::Release);
         self.last_est_tokens.store(0, Ordering::Release);
-        Ok(())
+        match live {
+            Some(live) => {
+                self.pinned_template.set(Some(live.clone()));
+                self.last_announced_date.set(Some(today));
+                self.template_drift_checked.store(true, Ordering::Release);
+                Ok(live)
+            }
+            None => Ok((*self.pinned_template.get()).clone().unwrap_or_default()),
+        }
     }
 
     fn compaction_facts(
@@ -1807,12 +1829,17 @@ impl Inner {
         state: &PiFold,
         turn: &str,
         active_turn: Option<String>,
+        live: Option<&PiPinnedTemplate>,
         compacted: &PiCompacted,
     ) -> Result<Vec<OwnedFact<PiDecision>>> {
         let response = serde_json::value::to_raw_value(compacted)
             .map_err(|error| NanocodeError::InvalidRequest(error.to_string()))?;
         let mut facts = Vec::new();
-        if !state.has_template() {
+        if let Some(live) = live {
+            facts.push(Fact::Decision(Decision::Backend(PiDecision::Template(
+                live.clone(),
+            ))));
+        } else if !state.has_template() {
             let pinned = (*self.pinned_template.get()).clone().unwrap_or_default();
             facts.push(Fact::Decision(Decision::Backend(PiDecision::Template(
                 pinned,
@@ -2103,7 +2130,7 @@ impl Inner {
             let today = utc_date_ymd(nanocode_platform::unix_millis());
             let refresh = crate::sim::mutated(crate::sim::Mutation::PinDropsOnSettings)
                 && nanocode_process_contracts::session_settings().overrides_prefix();
-            let (system_prompt, specs, pinned_cache_key) = if crate::sim::mutated(
+            let (mut system_prompt, mut specs, mut pinned_cache_key) = if crate::sim::mutated(
                 crate::sim::Mutation::ResumeRebuildsPrefix,
             ) || refresh
             {
@@ -2229,7 +2256,7 @@ impl Inner {
             let est_now = estimate_messages_tokens(&messages);
             let est_tokens = calibrated_tokens(est_now, last_input_tokens, last_est_tokens);
             if trigger.is_some_and(|trigger| est_tokens >= trigger)
-                && self
+                && let Some(pinned) = self
                     .auto_compact(
                         &mut messages,
                         est_now,
@@ -2242,6 +2269,9 @@ impl Inner {
             {
                 last_input_tokens = 0;
                 last_est_tokens = 0;
+                system_prompt = pinned.system_prompt;
+                specs = pinned.tools;
+                pinned_cache_key = pinned.prompt_cache_key;
             }
 
             let thinking = self.thinking();
@@ -2290,6 +2320,7 @@ impl Inner {
                                 &mut total_usage,
                             )
                             .await?
+                            .is_some()
                         {
                             last_input_tokens = 0;
                             last_est_tokens = 0;
@@ -3176,9 +3207,11 @@ impl LifecycleBackend for Driver {
                 .summarize(&messages, &plan, &mut usage, &private)
                 .await?;
             let replacement = plan.replacement(&messages, &summary);
-            inner
-                .commit_compaction("", None, &plan, &replacement)
-                .await?;
+            drop(
+                inner
+                    .commit_compaction("", None, &plan, &replacement)
+                    .await?,
+            );
             inner.persist_checkpoint().await?;
             Ok(Some(CompactionResult::plaintext(
                 usage.to_turn_usage(None),
