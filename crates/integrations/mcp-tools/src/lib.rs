@@ -17,6 +17,7 @@ mod client;
 mod config;
 #[cfg(not(target_family = "wasm"))]
 mod dispatch;
+pub mod embedded;
 #[cfg(not(target_family = "wasm"))]
 mod native;
 mod pagination;
@@ -60,6 +61,7 @@ pub use config::{
 };
 #[cfg(not(target_family = "wasm"))]
 pub use dispatch::{McpCatalogObserver, McpDispatch};
+pub use embedded::McpEmbeddedTransport;
 #[cfg(not(target_family = "wasm"))]
 pub use nanocode_mcp_http::oauth::{McpOAuthCredentials, McpOAuthRefreshGuard, McpOAuthStore};
 pub use nanocode_mcp_http::streamable_http::BearerSource;
@@ -931,7 +933,7 @@ impl McpHandle {
                 bearer.is_some() || source.is_some(),
                 headers.clone(),
             ),
-            config::McpTransport::Stdio { .. } => {
+            config::McpTransport::Stdio { .. } | config::McpTransport::Embedded(_) => {
                 return Err(McpControlError::NotHttp(server_name.to_owned()));
             }
         };
@@ -1782,11 +1784,14 @@ fn validate_server(name: &str, server: &McpServer) -> Result<(), McpBuildError> 
             option,
         });
     }
-    let (field, value) = match &server.transport {
-        config::McpTransport::Stdio { command, .. } => ("command", command.as_str()),
-        config::McpTransport::StreamableHttp { url, .. } => ("URL", url.as_str()),
+    let endpoint = match &server.transport {
+        config::McpTransport::Embedded(_) => None,
+        config::McpTransport::Stdio { command, .. } => Some(("command", command)),
+        config::McpTransport::StreamableHttp { url, .. } => Some(("URL", url)),
     };
-    if value.trim().is_empty() {
+    if let Some((field, value)) = endpoint
+        && value.trim().is_empty()
+    {
         return Err(McpBuildError::EmptyField {
             server: name.to_owned(),
             field,

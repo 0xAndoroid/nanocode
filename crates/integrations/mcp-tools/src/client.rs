@@ -27,6 +27,7 @@ use nanocode_mcp_http::{
 use super::config::{McpPaymentManagement, McpPaymentProvider, McpServer, McpTransport};
 #[cfg(not(target_family = "wasm"))]
 use super::config::{McpSecrets, McpStderrSink, StdioEnvironment};
+use super::embedded::{Connection, McpEmbeddedTransport};
 use super::pagination::{DEFAULT_MCP_PAGINATION_TIMEOUT, collect_paginated};
 #[cfg(not(target_family = "wasm"))]
 use super::stdio;
@@ -366,6 +367,17 @@ struct StoredOAuthConnect<'a> {
     parent: &'a Span,
 }
 
+async fn connect_embedded(
+    server_name: &str,
+    server: &McpServer,
+    transport: &dyn McpEmbeddedTransport,
+    parent: &Span,
+) -> Result<ConnectedServer, McpServerError> {
+    let session = Connection::open(server_name, transport)?;
+    let session = connect_session(server, session, parent).await?;
+    finish_startup(server, session, None, parent).await
+}
+
 #[cfg(target_family = "wasm")]
 pub(crate) async fn connect(
     server_name: &str,
@@ -373,16 +385,22 @@ pub(crate) async fn connect(
     sender: Option<&Arc<dyn nanocode_http::layer::Sender>>,
     parent: &Span,
 ) -> Result<ConnectedServer, McpServerError> {
-    let McpTransport::StreamableHttp {
-        url,
-        bearer,
-        source,
-        headers,
-    } = &server.transport
-    else {
-        return Err(
-            format!("MCP server `{server_name}` uses stdio, which needs a native target").into(),
-        );
+    let (url, bearer, source, headers) = match &server.transport {
+        McpTransport::Embedded(transport) => {
+            return connect_embedded(server_name, server, transport.as_ref(), parent).await;
+        }
+        McpTransport::Stdio { .. } => {
+            return Err(format!(
+                "MCP server `{server_name}` uses stdio, which needs a native target"
+            )
+            .into());
+        }
+        McpTransport::StreamableHttp {
+            url,
+            bearer,
+            source,
+            headers,
+        } => (url, bearer, source, headers),
     };
     let sender = sender.ok_or_else(|| {
         format!("MCP server `{server_name}` needs an HTTP sender (McpBuilder::http_sender)")
@@ -443,6 +461,7 @@ pub(crate) async fn connect(
     let (resolved, secret_values) = server.with_secrets(server_name, secrets).await?;
     let server = &resolved;
     let (transport_name, auth_mode) = match &server.transport {
+        McpTransport::Embedded(_) => ("embedded", "none"),
         McpTransport::Stdio { .. } => ("stdio", "none"),
         McpTransport::StreamableHttp { bearer, .. } if bearer.is_some() => {
             ("streamable_http", "bearer")
@@ -468,6 +487,9 @@ pub(crate) async fn connect(
     );
 
     let result = match &server.transport {
+        McpTransport::Embedded(transport) => {
+            connect_embedded(server_name, server, transport.as_ref(), &span).await
+        }
         McpTransport::Stdio {
             command,
             args,

@@ -9,6 +9,8 @@ use nanocode_mcp_events::{McpEventSink, McpStateStore};
 use nanocode_mcp_http::{SecretSource, streamable_http::BearerSource};
 use serde_json::Value;
 
+use super::embedded::McpEmbeddedTransport;
+
 const DEFAULT_STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
 const DEFAULT_TOOL_TIMEOUT: Duration = Duration::from_mins(5);
 
@@ -153,6 +155,7 @@ pub trait McpPendingPayment: Send {
 
 #[derive(Clone)]
 pub(crate) enum McpTransport {
+    Embedded(Arc<dyn McpEmbeddedTransport>),
     Stdio {
         command: String,
         args: Vec<String>,
@@ -168,15 +171,9 @@ pub(crate) enum McpTransport {
 }
 
 impl McpServer {
-    #[must_use]
-    pub fn stdio(command: impl Into<String>) -> Self {
+    fn new(transport: McpTransport) -> Self {
         Self {
-            transport: McpTransport::Stdio {
-                command: command.into(),
-                args: Vec::new(),
-                env: BTreeMap::new(),
-                cwd: None,
-            },
+            transport,
             description: None,
             startup_timeout: DEFAULT_STARTUP_TIMEOUT,
             tool_timeout: DEFAULT_TOOL_TIMEOUT,
@@ -197,31 +194,28 @@ impl McpServer {
     }
 
     #[must_use]
+    pub fn embedded(transport: Arc<dyn McpEmbeddedTransport>) -> Self {
+        Self::new(McpTransport::Embedded(transport))
+    }
+
+    #[must_use]
+    pub fn stdio(command: impl Into<String>) -> Self {
+        Self::new(McpTransport::Stdio {
+            command: command.into(),
+            args: Vec::new(),
+            env: BTreeMap::new(),
+            cwd: None,
+        })
+    }
+
+    #[must_use]
     pub fn http(url: impl Into<String>) -> Self {
-        Self {
-            transport: McpTransport::StreamableHttp {
-                url: url.into(),
-                bearer: None,
-                source: None,
-                headers: BTreeMap::new(),
-            },
-            description: None,
-            startup_timeout: DEFAULT_STARTUP_TIMEOUT,
-            tool_timeout: DEFAULT_TOOL_TIMEOUT,
-            supports_parallel_tool_calls: false,
-            parallel_tools: BTreeSet::new(),
-            tool_exposure: McpToolExposure::default(),
-            enabled_tools: None,
-            disabled_tools: Vec::new(),
-            payment: None,
-            unsupported_option: None,
-            http: nanocode_mcp_http::streamable_http::HttpOptions::default(),
-            task_inline_wait: None,
-            event_sink: None,
-            state_store: None,
-            secrets: Vec::new(),
-            environment: StdioEnvironment::Inherited,
-        }
+        Self::new(McpTransport::StreamableHttp {
+            url: url.into(),
+            bearer: None,
+            source: None,
+            headers: BTreeMap::new(),
+        })
     }
 
     #[must_use]
@@ -232,19 +226,31 @@ impl McpServer {
 
     #[must_use]
     pub const fn max_response_bytes(mut self, bytes: usize) -> Self {
-        self.http.max_response_bytes = Some(bytes);
+        if matches!(self.transport, McpTransport::Embedded(_)) {
+            self.unsupported_option = Some("max_response_bytes");
+        } else {
+            self.http.max_response_bytes = Some(bytes);
+        }
         self
     }
 
     #[must_use]
     pub const fn standalone_stream(mut self, open: bool) -> Self {
-        self.http.standalone_stream = open;
+        if matches!(self.transport, McpTransport::Embedded(_)) {
+            self.unsupported_option = Some("standalone_stream");
+        } else {
+            self.http.standalone_stream = open;
+        }
         self
     }
 
     #[must_use]
     pub const fn reuse_connections(mut self, reuse: bool) -> Self {
-        self.http.reuse_connections = reuse;
+        if matches!(self.transport, McpTransport::Embedded(_)) {
+            self.unsupported_option = Some("reuse_connections");
+        } else {
+            self.http.reuse_connections = reuse;
+        }
         self
     }
 
@@ -318,7 +324,7 @@ impl McpServer {
     pub fn arg(mut self, argument: impl Into<String>) -> Self {
         match &mut self.transport {
             McpTransport::Stdio { args, .. } => args.push(argument.into()),
-            McpTransport::StreamableHttp { .. } => self.unsupported_option = Some("arg"),
+            _ => self.unsupported_option = Some("arg"),
         }
         self
     }
@@ -329,7 +335,7 @@ impl McpServer {
             McpTransport::Stdio { args, .. } => {
                 args.extend(arguments.into_iter().map(Into::into));
             }
-            McpTransport::StreamableHttp { .. } => self.unsupported_option = Some("args"),
+            _ => self.unsupported_option = Some("args"),
         }
         self
     }
@@ -340,7 +346,7 @@ impl McpServer {
             McpTransport::Stdio { env, .. } => {
                 env.insert(name.into(), value.into());
             }
-            McpTransport::StreamableHttp { .. } => self.unsupported_option = Some("env"),
+            _ => self.unsupported_option = Some("env"),
         }
         self
     }
@@ -349,7 +355,7 @@ impl McpServer {
     pub fn cwd(mut self, cwd: impl Into<PathBuf>) -> Self {
         match &mut self.transport {
             McpTransport::Stdio { cwd: current, .. } => *current = Some(cwd.into()),
-            McpTransport::StreamableHttp { .. } => self.unsupported_option = Some("cwd"),
+            _ => self.unsupported_option = Some("cwd"),
         }
         self
     }
@@ -360,7 +366,7 @@ impl McpServer {
             McpTransport::StreamableHttp { bearer, .. } => {
                 *bearer = Some(SecretSource::Value(token.into()));
             }
-            McpTransport::Stdio { .. } => self.unsupported_option = Some("bearer_token"),
+            _ => self.unsupported_option = Some("bearer_token"),
         }
         self
     }
@@ -371,7 +377,7 @@ impl McpServer {
             McpTransport::StreamableHttp { bearer, .. } => {
                 *bearer = Some(SecretSource::Environment(variable.into()));
             }
-            McpTransport::Stdio { .. } => self.unsupported_option = Some("bearer_token_env"),
+            _ => self.unsupported_option = Some("bearer_token_env"),
         }
         self
     }
@@ -380,7 +386,7 @@ impl McpServer {
     pub fn bearer_source(mut self, bearer_source: Arc<dyn BearerSource>) -> Self {
         match &mut self.transport {
             McpTransport::StreamableHttp { source, .. } => *source = Some(bearer_source),
-            McpTransport::Stdio { .. } => self.unsupported_option = Some("bearer_source"),
+            _ => self.unsupported_option = Some("bearer_source"),
         }
         self
     }
@@ -391,7 +397,7 @@ impl McpServer {
             McpTransport::StreamableHttp { headers, .. } => {
                 headers.insert(name.into(), SecretSource::Value(value.into()));
             }
-            McpTransport::Stdio { .. } => self.unsupported_option = Some("header"),
+            _ => self.unsupported_option = Some("header"),
         }
         self
     }
@@ -402,7 +408,7 @@ impl McpServer {
             McpTransport::StreamableHttp { headers, .. } => {
                 headers.insert(name.into(), SecretSource::Environment(variable.into()));
             }
-            McpTransport::Stdio { .. } => self.unsupported_option = Some("header_env"),
+            _ => self.unsupported_option = Some("header_env"),
         }
         self
     }
@@ -418,7 +424,7 @@ impl McpServer {
                 self.secrets
                     .push((SecretUse::Env(variable.into()), secret.into()));
             }
-            McpTransport::StreamableHttp { .. } => self.unsupported_option = Some("secret_env"),
+            _ => self.unsupported_option = Some("secret_env"),
         }
         self
     }
@@ -433,7 +439,7 @@ impl McpServer {
             McpTransport::StreamableHttp { .. } => {
                 self.secrets.push((SecretUse::Bearer, secret.into()));
             }
-            McpTransport::Stdio { .. } => self.unsupported_option = Some("bearer_secret"),
+            _ => self.unsupported_option = Some("bearer_secret"),
         }
         self
     }
@@ -449,7 +455,7 @@ impl McpServer {
                 self.secrets
                     .push((SecretUse::Header(name.into()), secret.into()));
             }
-            McpTransport::Stdio { .. } => self.unsupported_option = Some("header_secret"),
+            _ => self.unsupported_option = Some("header_secret"),
         }
         self
     }
@@ -458,7 +464,7 @@ impl McpServer {
     pub const fn clear_env(mut self) -> Self {
         match &self.transport {
             McpTransport::Stdio { .. } => self.environment = StdioEnvironment::Cleared,
-            McpTransport::StreamableHttp { .. } => self.unsupported_option = Some("clear_env"),
+            _ => self.unsupported_option = Some("clear_env"),
         }
         self
     }
@@ -496,7 +502,8 @@ impl McpServer {
                 (SecretUse::Header(header), McpTransport::StreamableHttp { headers, .. }) => {
                     headers.insert(header.clone(), SecretSource::Value(value.clone()));
                 }
-                (SecretUse::Env(_), McpTransport::StreamableHttp { .. })
+                (_, McpTransport::Embedded(_))
+                | (SecretUse::Env(_), McpTransport::StreamableHttp { .. })
                 | (SecretUse::Bearer | SecretUse::Header(_), McpTransport::Stdio { .. }) => {
                     return Err(format!(
                         "MCP server `{server_name}` uses secret `{name}` where its transport cannot"
