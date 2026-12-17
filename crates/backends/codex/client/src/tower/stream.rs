@@ -1,6 +1,7 @@
 use std::{
     borrow::Cow,
     collections::{HashMap, VecDeque},
+    sync::atomic::{AtomicBool, Ordering},
 };
 
 use crate::client::{
@@ -18,7 +19,7 @@ use serde_json::value::RawValue;
 use crate::client::{
     ResponsesError,
     attempt::ResponsesObserver,
-    service_error::ResponsesServiceError,
+    service_error::{FailurePhase, ResponsesServiceError},
     socket::{ReceivedText, ResponsesSocket},
     telemetry::{ApiEvent, ApiEventData, elapsed_ns},
     transport::{error::Credentials, freeform::FreeformCalls},
@@ -343,9 +344,46 @@ impl<S: ResponseEventSource> ResponseEventSource for Primed<'_, S> {
     }
 }
 
+#[derive(Default)]
+pub(crate) struct Starts {
+    response: AtomicBool,
+    reasoning: AtomicBool,
+}
+
+impl Starts {
+    fn observe(
+        &self,
+        events: &EventSink,
+        call_index: u32,
+        received_ns: u64,
+        reasoning: bool,
+    ) -> Result<(), ResponsesServiceError> {
+        let emit = |sent: &AtomicBool, kind| -> Result<(), ResponsesServiceError> {
+            if !sent.load(Ordering::Relaxed) && !sent.swap(true, Ordering::Relaxed) {
+                events.emit_with_source_sequence(
+                    kind,
+                    StreamStart {
+                        model_call_index: call_index,
+                    },
+                    Some(received_ns),
+                )?;
+            }
+            Ok(())
+        };
+        emit(&self.response, AgentEventKind::ModelResponseStarted)?;
+        if reasoning {
+            emit(&self.reasoning, AgentEventKind::ReasoningStarted)?;
+        }
+        Ok(())
+    }
+}
+
 pub(crate) async fn first_output<S: ResponseEventSource>(
     source: &mut S,
-) -> Result<VecDeque<ReceivedText>, ResponsesError> {
+    events: &EventSink,
+    call_index: u32,
+    starts: &Starts,
+) -> Result<VecDeque<ReceivedText>, ResponsesServiceError> {
     #[derive(Deserialize)]
     struct Item<'a> {
         #[serde(rename = "type", borrow)]
@@ -362,16 +400,21 @@ pub(crate) async fn first_output<S: ResponseEventSource>(
 
     let mut buffered = VecDeque::new();
     loop {
-        let received = source.next_text().await?;
-        let preamble =
-            serde_json::from_str::<Kind<'_>>(received.text.as_str()).is_ok_and(|event| {
-                matches!(&*event.kind, "response.created" | "response.in_progress")
-                    || event.kind.starts_with("codex.")
-                    || (matches!(
-                        &*event.kind,
-                        "response.output_item.added" | "response.output_item.done"
-                    ) && event.item.is_some_and(|item| item.kind == "reasoning"))
-            });
+        let received = source
+            .next_text()
+            .await
+            .map_err(|error| ResponsesServiceError::responses(error, FailurePhase::Receive, 0))?;
+        let preamble = if let Ok(event) = serde_json::from_str::<Kind<'_>>(received.text.as_str()) {
+            let reasoning_item = event.item.is_some_and(|item| item.kind == "reasoning");
+            let added = reasoning_item && event.kind == "response.output_item.added";
+            starts.observe(events, call_index, received.received_ns, added)?;
+            matches!(&*event.kind, "response.created" | "response.in_progress")
+                || event.kind.starts_with("codex.")
+                || added
+                || (reasoning_item && event.kind == "response.output_item.done")
+        } else {
+            false
+        };
         buffered.push_back(received);
         if !preamble {
             return Ok(buffered);
@@ -462,7 +505,6 @@ enum StreamEvent<'a> {
         output_index: Option<u32>,
         delta: Cow<'a, str>,
     },
-    ReasoningPartAdded,
     ReasoningDelta {
         output_index: Option<u32>,
         part: ReasoningPart,
@@ -499,7 +541,7 @@ impl StreamEvent<'_> {
             Self::PartDone { output_index }
             | Self::TextDone { output_index, .. }
             | Self::ItemDone { output_index, .. } => output_index.is_none_or(|i| i == index),
-            Self::Failure | Self::Other | Self::ReasoningPartAdded => false,
+            Self::Failure | Self::Other => false,
             Self::ItemAdded { .. }
             | Self::PartAdded { .. }
             | Self::ToolInputDelta { .. }
@@ -734,7 +776,7 @@ fn decode_wire_event(raw: &str, responses: bool) -> Result<DecodedEvent<'_>, ser
             let summary_index = optional(event.summary_index)?.unwrap_or(0);
             let response =
                 responses.then_some(ResponseEvent::ReasoningSummaryPartAdded { summary_index });
-            (StreamEvent::ReasoningPartAdded, response)
+            (StreamEvent::Other, response)
         }
         "response.created" => (
             StreamEvent::Other,
@@ -920,6 +962,7 @@ pub(crate) async fn receive<S>(
     observer: &ResponsesObserver,
     credentials: &Credentials,
     call_index: u32,
+    starts: &Starts,
     started_at: Instant,
     model_started_at: Option<Instant>,
 ) -> Result<GenerationOutput, ResponsesServiceError>
@@ -934,7 +977,6 @@ where
     let mut assistant_items = HashMap::new();
     let mut tool_items = HashMap::new();
     let mut reasoning = StreamedReasoning::default();
-    let mut reasoning_started = false;
     let mut assistant_texts = HashMap::<u32, (Option<MessagePhase>, String)>::new();
     let mut done_texts = HashMap::<u32, String>::new();
     let mut done_message = None::<DoneMessage>;
@@ -984,34 +1026,17 @@ where
                 return Err(error.into());
             }
         };
-        let start = StreamStart {
-            model_call_index: call_index,
-        };
-        if timing.pipeline.event_count == 1 {
-            events.emit_with_source_sequence(
-                AgentEventKind::ModelResponseStarted,
-                start,
-                Some(received.received_ns),
-            )?;
-        }
-        if !reasoning_started
-            && let Ok((decoded, _)) = &event.decoded
-            && matches!(
-                decoded,
+        let thinking = matches!(
+            &event.decoded,
+            Ok((
                 StreamEvent::ItemAdded {
                     item: ResponseItem::Reasoning { .. },
                     ..
-                } | StreamEvent::ReasoningPartAdded
-                    | StreamEvent::ReasoningDelta { .. }
-            )
-        {
-            reasoning_started = true;
-            events.emit_with_source_sequence(
-                AgentEventKind::ReasoningStarted,
-                start,
-                Some(received.received_ns),
-            )?;
-        }
+                } | StreamEvent::ReasoningDelta { .. },
+                _
+            ))
+        );
+        starts.observe(events, call_index, received.received_ns, thinking)?;
         if !matches!(&event.decoded, Ok((decoded, _)) if decoded.is_delta()) {
             flush_display_deltas(events, &mut timing)?;
         }
@@ -1019,10 +1044,9 @@ where
             && let Some(message) = done_message.take()
         {
             match decoded {
-                StreamEvent::Failure
-                | StreamEvent::Other
-                | StreamEvent::ReasoningPartAdded
-                | StreamEvent::PartDone { .. } => done_message = Some(message),
+                StreamEvent::Failure | StreamEvent::Other | StreamEvent::PartDone { .. } => {
+                    done_message = Some(message)
+                }
                 StreamEvent::PartAdded { output_index }
                     if output_index.unwrap_or(0) == message.index =>
                 {
@@ -1304,7 +1328,7 @@ where
                     hedge: HedgeOutcome::Unneeded,
                 });
             }
-            StreamEvent::Failure | StreamEvent::Other | StreamEvent::ReasoningPartAdded => {}
+            StreamEvent::Failure | StreamEvent::Other => {}
         }
     }
 }
@@ -1737,6 +1761,105 @@ fn output_text(content: &[ContentItem]) -> Cow<'_, str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    impl ResponseEventSource for nanocode_sync::mpsc::UnboundedReceiver<ReceivedText> {
+        async fn next_text(&mut self) -> Result<ReceivedText, ResponsesError> {
+            self.recv().await.ok_or(ResponsesError::UnexpectedEnd)
+        }
+
+        fn try_next_text(&mut self) -> Result<Option<ReceivedText>, ResponsesError> {
+            Ok(self.try_recv().ok())
+        }
+    }
+
+    #[test]
+    fn hedged_stream_starts_before_first_output() {
+        check_stream_starts(true);
+    }
+
+    #[test]
+    fn unhedged_stream_starts_before_first_output() {
+        check_stream_starts(false);
+    }
+
+    fn check_stream_starts(hedged: bool) {
+        use crate::{
+            __private::ManagedSessionState, Model, ModelConfig, ResponsesAttemptFactory,
+            responses::RequestProfile,
+        };
+        use nanocode_sync::{FutureExt as _, mpsc};
+        use std::sync::Arc;
+
+        let (sink, mut events) = EventSink::channel("session".to_owned());
+        let config = ModelConfig::for_sim(Model::Luna);
+        let profile = RequestProfile::new("session", "key", Arc::default());
+        let mut observer =
+            ResponsesAttemptFactory::new(profile, sink.with_raw_api_events(false), Arc::default())
+                .generation(
+                    1,
+                    &ManagedSessionState::new(Vec::new()).generation_request(),
+                    Model::Luna,
+                    config.thinking,
+                    config.service_tier,
+                )
+                .observer;
+        observer.raw_api_events = false;
+        let (tx, mut source) = mpsc::unbounded_channel();
+        let send = |text: &'static str, received_ns| {
+            tx.send(ReceivedText {
+                text: text.into(),
+                received_ns,
+                retry_receipt: crate::transport::RetryReceipt::now(),
+            })
+            .unwrap();
+        };
+        let mut run = std::pin::pin!(async {
+            let starts = Starts::default();
+            let buffered = if hedged {
+                first_output(&mut source, &observer.events, 1, &starts)
+                    .await
+                    .unwrap()
+            } else {
+                VecDeque::new()
+            };
+            receive(
+                &mut Primed::new(buffered, &mut source),
+                None,
+                "https",
+                &observer,
+                &Credentials::new(),
+                1,
+                &starts,
+                Instant::now(),
+                None,
+            )
+            .await
+            .unwrap()
+        });
+        for (text, ns, kind) in [
+            (
+                r#"{"type":"response.created"}"#,
+                1,
+                AgentEventKind::ModelResponseStarted,
+            ),
+            (
+                r#"{"type":"response.output_item.added","output_index":0,"item":{"type":"reasoning","summary":[]}}"#,
+                2,
+                AgentEventKind::ReasoningStarted,
+            ),
+        ] {
+            send(text, ns);
+            assert!(run.as_mut().now_or_never().is_none());
+            let marker = events.try_recv_timed().expect("marker before more input");
+            assert_eq!(marker.event.kind, kind);
+            assert_eq!(marker.timing.source_received_ns, Some(ns));
+            assert!(events.try_recv().is_none());
+        }
+        send(r#"{"type":"response.completed","response":{"id":"r"}}"#, 3);
+        drop(tx);
+        assert_eq!(run.now_or_never().unwrap().pipeline_stats.event_count, 3);
+        assert!(events.try_recv().is_none());
+    }
 
     #[test]
     fn refusal_content_item_deserializes_and_extracts() {

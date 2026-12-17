@@ -797,7 +797,6 @@ impl StreamAccumulator {
             "response.output_item.added" if value["item"]["type"] == "reasoning" => {
                 call.start_reasoning();
             }
-            "response.reasoning_summary_part.added" => call.start_reasoning(),
             "response.reasoning_summary_text.delta"
             | "response.reasoning_summary.delta"
             | "response.reasoning_text.delta" => {
