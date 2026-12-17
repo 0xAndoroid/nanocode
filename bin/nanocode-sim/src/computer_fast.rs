@@ -2,11 +2,10 @@ use std::{ops::Range, process::ExitCode, sync::Arc};
 
 use nanocode_computer::{
     App, Leases,
+    ax_diff::{AxDiffEngine, AxNode},
     session::{
-        AdmitOutcome, AstraProfile, AstraWireSession, CONTEXT_APPEND_MAX_BYTES, ClipboardGuard,
-        HandoffAdmission, HandoffChannel, HandoffMode, ImageDetailMode, InkAction, LiveHud,
-        LiveStep, SidebandCommand, StreamingStatementParser, WireTurnEvent, chunk_bem_context,
-        is_supported_annotation_kind, parse_ink_commands, sideband_context_events, synth_pcm_wav,
+        AdmitOutcome, ClipboardGuard, HandoffAdmission, HandoffMode, InkAction, LiveHud, LiveStep,
+        SidebandCommand, is_supported_annotation_kind, parse_ink_commands,
     },
     stream::{
         AudioWireOutcome, BATCH_STEPS_MAX, BatchStep, CaptureSource, ControlGate,
@@ -18,28 +17,20 @@ use nanocode_computer::{
         hash_bytes, repl_should_abort, run_batch, settle_budget_for_action, sim as stream_sim,
         step_line, validate_hold_duration_ms, validate_wait_budget_ms, validated_key_delay_us,
     },
-    ax_diff::{AxDiffEngine, AxNode},
     transceiver::{
-        BootstrapSession, CONTEXT_MAX_BYTES, ClientEvent, CloseReason, DATA_CHANNEL_ID,
-        DATA_CHANNEL_LABEL, DATA_CHANNEL_NEGOTIATED, DEFAULT_SIGNALING_URL, DEFAULT_SKYDIVE_MODEL,
-        EVENT_MAX_BYTES, INPUT_TEXT_MAX_BYTES, ReasoningEffort, ServerEvent, SessionEffect,
-        SessionLifecycle, TelemetryEvent, TransceiverSession, WebRtcReservation, audio_clear_json,
-        build_offer_headers, command_to_ink_actions, decode_answer_payload, decode_server_event,
-        encode_client_event, encode_offer_payload, is_valid_history_item_id,
-        parse_cache_expires_at, parse_command_line, resolve_signaling_url,
+        ANSWER_MAX_BYTES, AxisValue, CALL_LIFETIME_MS, CODEX_OAUTH_CLIENT_ID, ClientEvent,
+        CloseReason, CommandOp, CommandResultItem, DATA_CHANNEL_ID, DATA_CHANNEL_LABEL,
+        DATA_CHANNEL_NEGOTIATED, DEFAULT_SIGNALING_URL, EVENT_MAX_BYTES, EncodedFrame,
+        HANDSHAKE_TIMEOUT_MS, HOLD_WATCHDOG_MS, INPUT_TEXT_MAX_BYTES, InkStrokeRequest,
+        OfferConfig, Platform, ReasoningEffort, ServerEvent, SessionEffect, SessionLifecycle,
+        SkydiveCommand, TransceiverError, TransceiverSession, build_oauth_refresh_body,
+        build_offer_headers, categorize_signaling_error, decode_answer_payload,
+        decode_server_event, encode_client_event, encode_offer_payload, extract_stime_sei,
+        inject_stime_sei, parse_ink_stroke, resolve_signaling_url, validate_h264_only_sdp,
     },
     usage::{
         PlanType, RateLimitReachedType, ReadinessBlocker, ReadinessInput, UsageHudState,
         UsageMilestone, UsageMonitor, UsageSnapshot, evaluate_readiness,
-    },
-    voice::{
-        BemChannelParser, BemPhase, CHATGPT_REALTIME_CALLS_URL, CHATGPT_REALTIME_MODEL, CallState,
-        PersistentWsPool, RealtimeCallSession, RealtimeConversationVersion,
-        SIDEBAND_RECONNECT_MAX_MS, SdpExchange, VoiceAction, VoiceConfig, VoicePipe,
-        VoiceSessionMode, VoiceTransport, WEBRTC_INPUT_FRAME_SAMPLES, WEBRTC_MAX_QUEUED_FRAMES,
-        audio_clear_payload, build_realtime_session_headers, chatgpt_live_sideband_url,
-        chatgpt_realtime_alpha_header, parse_call_id_from_location,
-        thread_realtime_append_speech_payload, validate_pcm48k_stereo_frame,
     },
 };
 
@@ -552,10 +543,14 @@ fn run_turbo_phase(
     if first.pid != pid || loads != 1 {
         return Err("initial cache miss did not load app once".into());
     }
-    let second = cache.resolve_app(pid, |_| true, |_| {
-        loads += 1;
-        Err("should have hit cache".into())
-    })?;
+    let second = cache.resolve_app(
+        pid,
+        |_| true,
+        |_| {
+            loads += 1;
+            Err("should have hit cache".into())
+        },
+    )?;
     if second.pid != pid || loads != 1 {
         return Err("live pid did not hit TargetCache".into());
     }
@@ -596,7 +591,12 @@ fn run_turbo_phase(
     let flow = FrameFlow::new();
     let burst = rng.range(3, 8);
     for step in 1..=burst {
-        flow.offer(make_frame(7, step, now_ms + step * 16, &format!("burst-{step}")));
+        flow.offer(make_frame(
+            7,
+            step,
+            now_ms + step * 16,
+            &format!("burst-{step}"),
+        ));
     }
     let flow_stats = flow.stats();
     if flow_stats.pending > 1 || flow_stats.dropped_superseded != burst - 1 {
@@ -611,7 +611,7 @@ fn run_turbo_phase(
     stats.frames_superseded += flow_stats.dropped_superseded;
 
     let steers = SteerQueue::new();
-    let wav = synth_pcm_wav(60, 440);
+    let wav = b"RIFF\x24\x00\x00\x00WAVEfmt \x10\x00\x00\x00\x01\x00\x01\x00\x80\x3e\x00\x00\x00\x7d\x00\x00\x02\x00\x10\x00data\x00\x00\x00\x00".to_vec();
     if !matches!(
         SteerQueue::resolve_audio(&wav, Some("click green"), false, true, gate),
         AudioWireOutcome::Refused(_)
@@ -628,7 +628,9 @@ fn run_turbo_phase(
         SteerQueue::resolve_audio(&wav, Some("click green"), true, false, gate),
         AudioWireOutcome::TranscriptFallback { text, .. } if text == "click green"
     ) {
-        return Err("audio fallback did not emit transcript when endpoint omits input_audio".into());
+        return Err(
+            "audio fallback did not emit transcript when endpoint omits input_audio".into(),
+        );
     }
     steers.push(SteerEvent::Text("switch to blue".into()), gate);
     steers.push(SteerEvent::Takeover(InterruptReason::UserPointerMove), gate);
@@ -643,18 +645,11 @@ fn run_turbo_phase(
     gate.clear_interrupt();
     stats.steers_delivered += drained.len() as u64;
 
-    let profile = AstraProfile::turbo();
-    if profile.detail_for_step(false, 0) != ImageDetailMode::Low
-        || profile.detail_for_step(false, 2) != ImageDetailMode::Original
-    {
-        return Err("AstraProfile detail escalation invariant failed".into());
-    }
     *digest = fnv(*digest, &stats.cache_evictions.to_le_bytes());
     *digest = fnv(*digest, &stats.frames_superseded.to_le_bytes());
     *digest = fnv(*digest, &stats.steers_delivered.to_le_bytes());
     Ok(())
 }
-
 
 fn run_sideband_phase(
     rng: &mut Rng,
@@ -675,7 +670,10 @@ fn run_sideband_phase(
     }
 
     match admission.admit(&id1, &gate) {
-        AdmitOutcome::Accepted { mode: HandoffMode::Start, .. } => {
+        AdmitOutcome::Accepted {
+            mode: HandoffMode::Start,
+            ..
+        } => {
             stats.sideband_handoffs += 1;
         }
         other => return Err(format!("expected initial Start handoff, got {other:?}")),
@@ -689,26 +687,17 @@ fn run_sideband_phase(
     }
 
     match admission.admit(&id2, &gate) {
-        AdmitOutcome::Accepted { mode: HandoffMode::Steer, .. } => {
+        AdmitOutcome::Accepted {
+            mode: HandoffMode::Steer,
+            ..
+        } => {
             stats.sideband_handoffs += 1;
         }
-        other => return Err(format!("expected active handoff to upgrade to Steer, got {other:?}")),
-    }
-
-    let long_utf8 = format!(
-        "[COMMENTARY] {}",
-        "Δpixel-update-✓ ".repeat(60)
-    );
-    let chunks = chunk_bem_context(&long_utf8, CONTEXT_APPEND_MAX_BYTES);
-    if chunks.len() < 2 || chunks.iter().any(|c| c.len() > CONTEXT_APPEND_MAX_BYTES) {
-        return Err("BEM context chunking exceeded CONTEXT_APPEND_MAX_BYTES".into());
-    }
-    if chunks.concat() != long_utf8 {
-        return Err("BEM context chunking corrupted UTF-8 text".into());
-    }
-    let events = sideband_context_events(&id2, HandoffChannel::Commentary, &long_utf8);
-    if events.len() != chunks.len() {
-        return Err("sideband_context_events count mismatch".into());
+        other => {
+            return Err(format!(
+                "expected active handoff to upgrade to Steer, got {other:?}"
+            ));
+        }
     }
 
     admission.retire("focus_misalignment");
@@ -716,7 +705,11 @@ fn run_sideband_phase(
         AdmitOutcome::Retired(_) => {
             stats.sideband_retired_blocked += 1;
         }
-        other => return Err(format!("retired sideband session admitted handoff: {other:?}")),
+        other => {
+            return Err(format!(
+                "retired sideband session admitted handoff: {other:?}"
+            ));
+        }
     }
 
     let st = admission.stats();
@@ -744,14 +737,10 @@ fn run(seed: u64, stats: &mut ComputerFastStats) -> Result<u64, String> {
     let rounds = rng.range(ROUNDS_MIN, ROUNDS_MAX);
     run_turbo_phase(&mut rng, &gate, now_ms, stats, &mut digest)?;
     run_hand_integration_phase(&mut rng, now_ms, &mut digest)?;
-    run_voice_and_ws_phase(&mut rng, &mut digest)?;
-    run_astra_wire_phase(&mut rng, &mut digest)?;
     run_sky_ax_and_settle_phase(&mut rng, &mut digest)?;
-    run_frameless_voice_and_bem_phase(&mut rng, &mut digest)?;
     run_repl_interrupt_phase(&mut rng, &mut digest)?;
     run_ink_dsl_and_fuzz_phase(&mut rng, &mut digest)?;
     run_quiet_guard_phase(&mut rng, &mut digest)?;
-    run_webrtc_call_lifecycle_phase(&mut rng, &mut digest)?;
     run_transceiver_protocol_phase(&mut rng, &mut digest)?;
     run_usage_and_readiness_phase(&mut rng, &mut digest)?;
     run_sideband_phase(&mut rng, stats, &mut digest)?;
@@ -863,18 +852,22 @@ pub fn report(
     }
 }
 
-fn run_hand_integration_phase(
-    rng: &mut Rng,
-    now_ms: u64,
-    digest: &mut u64,
-) -> Result<(), String> {
+fn run_hand_integration_phase(rng: &mut Rng, now_ms: u64, digest: &mut u64) -> Result<(), String> {
     if !DesktopMode::ObserveOnly.permits("observe")
         || !DesktopMode::ObserveOnly.permits("scroll")
         || !DesktopMode::ObserveOnly.permits("turn_ended")
     {
         return Err("ObserveOnly mode blocked a permitted read/scroll action".into());
     }
-    for blocked in ["click", "drag", "press_key", "type_text", "paste", "launch_app", "run_steps"] {
+    for blocked in [
+        "click",
+        "drag",
+        "press_key",
+        "type_text",
+        "paste",
+        "launch_app",
+        "run_steps",
+    ] {
         if DesktopMode::ObserveOnly.permits(blocked) {
             return Err(format!("ObserveOnly mode permitted write action {blocked}"));
         }
@@ -901,16 +894,8 @@ fn run_hand_integration_phase(
         return Err("app lease was not released by turn_ended".into());
     }
     let secret = format!("sk-secret-{}", rng.range(1000, 9999));
-    let typed_line = step_line(
-        "type_text",
-        "Notes",
-        &serde_json::json!({"text": secret}),
-    );
-    let pasted_line = step_line(
-        "paste",
-        "Notes",
-        &serde_json::json!({"text": secret}),
-    );
+    let typed_line = step_line("type_text", "Notes", &serde_json::json!({"text": secret}));
+    let pasted_line = step_line("paste", "Notes", &serde_json::json!({"text": secret}));
     if typed_line.contains(&secret) || pasted_line.contains(&secret) {
         return Err("HUD step_line leaked typed or pasted text".into());
     }
@@ -945,325 +930,6 @@ fn run_hand_integration_phase(
     Ok(())
 }
 
-fn run_voice_and_ws_phase(rng: &mut Rng, digest: &mut u64) -> Result<(), String> {
-    let headless = VoicePipe::headless();
-    if headless.enabled() || headless.session_update().is_some() {
-        return Err("headless Skydive mode must stay decoupled from voice session.update".into());
-    }
-    if !matches!(headless.encode_audio_append(&[1, 2, 3, 4]), Ok(None)) {
-        return Err("headless Skydive mode must not emit or require voice audio".into());
-    }
-    let ws = PersistentWsPool::new();
-    ws.prewarm();
-    let turns = 3 + rng.range(1, 6);
-    for _ in 0..turns {
-        ws.dispatch_turn(true);
-    }
-    let ws_stats = ws.stats();
-    if ws_stats.connections_opened != 1 || ws_stats.turns_reused != turns {
-        return Err(format!(
-            "persistent WebSocket reopened per step instead of reusing connection: {ws_stats:?}"
-        ));
-    }
-
-    let voice = VoicePipe::new(VoiceConfig::realtime(true));
-    if !voice.enabled() || voice.session_update().is_none() {
-        return Err("realtime voice mode did not produce session.update".into());
-    }
-    if !matches!(voice.encode_audio_append(&[0u8; 64]), Ok(Some(_))) {
-        return Err("consented realtime voice mode did not encode PCM16 append".into());
-    }
-    let gate = ControlGate::new();
-    let steers = SteerQueue::new();
-    let admission = HandoffAdmission::new();
-    let delegate_ev = serde_json::json!({
-        "type": "response.function_call_arguments.done",
-        "name": "delegate_desktop",
-        "arguments": serde_json::json!({"handoff_id": format!("vh-{}", rng.range(1, 999)), "prompt": "click green tile"}).to_string(),
-    });
-    match voice.on_server_event(&delegate_ev, &gate, &steers, &admission) {
-        VoiceAction::Delegate { mode, .. } if mode == HandoffMode::Start => {}
-        other => return Err(format!("voice delegation failed to admit Start handoff: {other:?}")),
-    }
-    let barge_ev = serde_json::json!({"type": "input_audio_buffer.speech_started"});
-    match voice.on_server_event(&barge_ev, &gate, &steers, &admission) {
-        VoiceAction::BargeInInterrupt {
-            reason: InterruptReason::UserVoiceBargeIn,
-            ..
-        } if gate.interrupted() == Some(InterruptReason::UserVoiceBargeIn) => {}
-        other => {
-            return Err(format!(
-                "voice barge-in speech_started did not halt CUA immediately: {other:?}"
-            ));
-        }
-    }
-    let backpipe = voice.backpipe_events("vh-1", HandoffChannel::Speakable, "Clicked green tile.");
-    if backpipe.len() < 3 {
-        return Err("voice speakable backpipe did not emit delegation + conversation + response.create".into());
-    }
-    let frameless = VoicePipe::new(VoiceConfig::frameless_bidi(true));
-    let Some(fu) = frameless.session_update_frameless(&[]) else {
-        return Err("frameless_bidi session_update_frameless returned None".into());
-    };
-    if fu["session"]["delegation"]["type"] != "client" {
-        return Err("frameless_bidi session update missing client delegation".into());
-    }
-    let gate2 = ControlGate::new();
-    let steers2 = SteerQueue::new();
-    let admission2 = HandoffAdmission::new();
-    let del_ev = serde_json::json!({"type": "delegation.created", "id": "fd-1", "prompt": "ship it"});
-    match frameless.on_server_event(&del_ev, &gate2, &steers2, &admission2) {
-        VoiceAction::Delegate { handoff_id, .. } if handoff_id == "fd-1" => {}
-        other => return Err(format!("frameless delegation.created failed: {other:?}")),
-    }
-    let chunks = frameless.delegation_context_append_events("fd-1", HandoffChannel::Commentary, &"x".repeat(1100));
-    if chunks.len() != 3 || chunks[0]["type"] != "delegation.context.append" {
-        return Err("frameless delegation_context_append_events did not chunk at 500 bytes".into());
-    }
-    let mut bem = BemChannelParser::new();
-    if !bem.push_delta("[COM").is_empty() {
-        return Err("BEM parser flushed partial prefix early".into());
-    }
-    let c1 = bem.push_delta("MENTARY] working [FI");
-    let c2 = bem.push_delta("NAL] shipped");
-    if c1 != vec![(BemPhase::Commentary, "working ".to_owned())]
-        || c2 != vec![(BemPhase::Final, "shipped".to_owned())]
-    {
-        return Err(format!("BEM parser produced wrong phases: {c1:?} {c2:?}"));
-    }
-    let mut ax = AxDiffEngine::new();
-    let n0 = AxNode {
-        index: 0,
-        role: "AXButton".into(),
-        title: "Ship".into(),
-        value: String::new(),
-        actions: vec!["AXPress".into()],
-        frame: Some((10.0, 20.0, 80.0, 30.0)),
-    };
-    let n1 = AxNode {
-        index: 1,
-        role: "AXTextField".into(),
-        title: "Title".into(),
-        value: "Draft".into(),
-        actions: vec![],
-        frame: Some((10.0, 60.0, 200.0, 24.0)),
-    };
-    let first = ax.update(99, vec![n0.clone(), n1.clone()], false);
-    let same = ax.update(99, vec![n0.clone(), n1], false);
-    let n1_mod = AxNode {
-        index: 1,
-        role: "AXTextField".into(),
-        title: "Title".into(),
-        value: "Live".into(),
-        actions: vec![],
-        frame: Some((10.0, 60.0, 200.0, 24.0)),
-    };
-    let diff = ax.update(99, vec![n0, n1_mod], false);
-    if first.is_diff || !same.is_diff || same.changed || !diff.is_diff || diff.modified != 1 {
-        return Err(format!("AXDiffEngine invariant failed: {first:?} {same:?} {diff:?}"));
-    }
-    *digest = fnv(*digest, &ws_stats.turns_reused.to_le_bytes());
-    *digest = fnv(*digest, &voice.stats().barge_ins.to_le_bytes());
-    *digest = fnv(*digest, &(diff.modified as u64).to_le_bytes());
-    Ok(())
-}
-
-fn run_astra_wire_phase(rng: &mut Rng, digest: &mut u64) -> Result<(), String> {
-    let tools = serde_json::json!([
-        {"type": "custom", "name": "cua_repl"},
-    ]);
-    let session_id = format!("sim-cua-{}", rng.range(100, 9999));
-    let instructions = "You are a fast CUA agent.";
-    let developer_prompt = "Use cua_repl custom tool for desktop actions.";
-    let mut wire = AstraWireSession::with_developer_prompt(
-        AstraProfile::turbo(),
-        true,
-        session_id,
-        instructions.into(),
-        Some(developer_prompt.into()),
-        tools,
-    );
-    let sticky = format!("ts-{}", rng.range(1000, 99999));
-    wire.record_upgrade_turn_state(Some(&sticky));
-    if wire.sticky_turn_state() != Some(sticky.as_str()) {
-        return Err("AstraWireSession dropped sticky x-codex-turn-state header".into());
-    }
-    let Some(prewarm) = wire.build_prewarm_request() else {
-        return Err("AstraWireSession skipped generate=false WS prewarm".into());
-    };
-    if prewarm["generate"] != false || prewarm["type"] != "response.create" {
-        return Err(format!("invalid WS prewarm payload: {prewarm}"));
-    }
-    if prewarm["input"][0]["role"] != "developer" || prewarm["instructions"] == developer_prompt {
-        return Err(format!("WS prewarm missing developer prompt input or clobbered instructions: {prewarm}"));
-    }
-    if prewarm["service_tier"] != "priority" {
-        return Err(format!("WS prewarm dropped priority service_tier: {prewarm}"));
-    }
-    if prewarm["reasoning"].get("summary").is_some_and(|v| !v.is_null()) {
-        return Err(format!("WS prewarm included forbidden reasoning.summary: {prewarm}"));
-    }
-    if prewarm["tools"][0]["type"] != "custom" || prewarm["tools"][0]["name"] != "cua_repl" {
-        return Err(format!("WS prewarm broke custom tool mode: {prewarm}"));
-    }
-    if prewarm["client_metadata"]["x-codex-responses-lite"] != "true" {
-        return Err("ChatGPT Codex WS prewarm missing x-codex-responses-lite metadata".into());
-    }
-    let prewarm_fp = AstraWireSession::continuation_fingerprint(&prewarm);
-    let prewarm_id = format!("resp_prewarm_{}", rng.range(1, 9999));
-    wire.set_previous_response_id(Some(prewarm_id.clone()));
-    if wire.previous_response_id() != Some(prewarm_id.as_str()) {
-        return Err("AstraWireSession failed to seed Turn 1 previous_response_id from prewarm".into());
-    }
-
-    let mut parser = StreamingStatementParser::new();
-    let p1 = parser.push_delta("await sky.type(\"a;b\"); ");
-    let p2 = parser.push_delta("if (ok) { await sky.click(1, 2); await sky.click(3, 4); }\n");
-    let p3 = parser.push_delta("await sky.click(5, 6)");
-    let p4 = parser.finish();
-    if p1 != vec!["await sky.type(\"a;b\")".to_owned()]
-        || p2 != vec!["if (ok) { await sky.click(1, 2); await sky.click(3, 4); }".to_owned()]
-        || !p3.is_empty()
-        || p4 != vec!["await sky.click(5, 6)".to_owned()]
-    {
-        return Err(format!(
-            "StreamingStatementParser failed statement boundary invariants: {p1:?} {p2:?} {p3:?} {p4:?}"
-        ));
-    }
-
-    let turns = 3 + rng.range(1, 5);
-    for t in 0..turns {
-        wire.begin_turn();
-        let req = wire.build_turn_request(serde_json::json!([
-            {"role": "user", "content": [{"type": "input_text", "text": format!("turn {t}")}]}
-        ]));
-        if req["service_tier"] != "priority" {
-            return Err(format!("turn {t} dropped priority service_tier"));
-        }
-        if req["reasoning"].get("summary").is_some_and(|v| !v.is_null()) {
-            return Err(format!("turn {t} included forbidden reasoning.summary"));
-        }
-        if req["tools"][0]["type"] != "custom" || req["tools"][0]["name"] != "cua_repl" {
-            return Err(format!("turn {t} broke custom tool mode"));
-        }
-        if req["previous_response_id"].as_str().is_none() {
-            return Err(format!("turn {t} lost incremental previous_response_id"));
-        }
-        let fp = AstraWireSession::continuation_fingerprint(&req);
-        if fp != prewarm_fp {
-            return Err(format!(
-                "WS continuation properties drifted on turn {t} (fp {fp:016x} != {prewarm_fp:016x}), busting server cache"
-            ));
-        }
-
-        let call_id = format!("call_{t}_{}", rng.range(1, 999));
-        let added = wire.on_ws_event(&serde_json::json!({
-            "type": "response.output_item.added",
-            "item": {
-                "type": "custom_tool_call",
-                "call_id": call_id,
-                "name": "cua_repl",
-            },
-        }));
-        if !added.is_empty() {
-            return Err(format!("response.output_item.added emitted unexpected events: {added:?}"));
-        }
-
-        let stmt_a = format!("await sky.type(\"semi;colon-{t}\")");
-        let stmt_b = format!("if (true) {{ await sky.click(10, {}); }}", 20 + t);
-        let stmt_c = format!("await sky.click(30, {})", 40 + t);
-        let d1 = wire.on_ws_event(&serde_json::json!({
-            "type": "response.custom_tool_call_input.delta",
-            "delta": format!("{stmt_a}; "),
-        }));
-        let d2 = wire.on_ws_event(&serde_json::json!({
-            "type": "response.custom_tool_call_input.delta",
-            "delta": format!("{stmt_b}\n{stmt_c}"),
-        }));
-        let streamed_before_done: Vec<String> = d1
-            .into_iter()
-            .chain(d2)
-            .filter_map(|ev| match ev {
-                WireTurnEvent::StreamedStatement {
-                    call_id: cid,
-                    tool_name,
-                    statement,
-                } if cid == call_id && tool_name == "cua_repl" => Some(statement),
-                _ => None,
-            })
-            .collect();
-        if streamed_before_done != vec![stmt_a.clone(), stmt_b.clone()] {
-            return Err(format!(
-                "expected 2 streamed statements before output_item.done, got {streamed_before_done:?}"
-            ));
-        }
-
-        let custom_item = serde_json::json!({
-            "type": "custom_tool_call",
-            "call_id": call_id,
-            "name": "cua_repl",
-            "input": format!("{stmt_a}; {stmt_b}\n{stmt_c}"),
-        });
-        let tool_out = AstraWireSession::tool_output_item(&custom_item, &call_id, "ok".into());
-        if tool_out["type"] != "custom_tool_call_output" || tool_out["call_id"] != call_id {
-            return Err(format!("tool_output_item broke custom_tool_call_output: {tool_out}"));
-        }
-
-        let early = wire.on_ws_event(&serde_json::json!({
-            "type": "response.output_item.done",
-            "item": custom_item,
-        }));
-        let trailing_stmts: Vec<String> = early
-            .iter()
-            .filter_map(|ev| match ev {
-                WireTurnEvent::StreamedStatement { statement, .. } => Some(statement.clone()),
-                _ => None,
-            })
-            .collect();
-        if trailing_stmts != vec![stmt_c] {
-            return Err(format!("expected trailing streamed statement on output_item.done, got {trailing_stmts:?}"));
-        }
-        let early_calls = early
-            .iter()
-            .filter(|ev| matches!(ev, WireTurnEvent::FunctionCall(_)))
-            .count();
-        if early_calls != 1 {
-            return Err(format!("expected 1 early streamed FunctionCall, got {early_calls}"));
-        }
-
-        let resp_id = format!("resp_turn_{t}_{}", rng.range(1, 9999));
-        let done = wire.on_ws_event(&serde_json::json!({
-            "type": "response.completed",
-            "response": {
-                "id": resp_id,
-                "output": [custom_item],
-            }
-        }));
-        let dup_calls = done
-            .iter()
-            .filter(|ev| matches!(ev, WireTurnEvent::FunctionCall(_)))
-            .count();
-        if dup_calls != 0 {
-            return Err(format!(
-                "streamed custom_tool_call was duplicated on response.completed ({dup_calls} extra)"
-            ));
-        }
-        if wire.previous_response_id() != Some(resp_id.as_str()) {
-            return Err("response.completed did not advance previous_response_id".into());
-        }
-        *digest = fnv(*digest, &fp.to_le_bytes());
-    }
-
-    let _ = wire.on_ws_event(&serde_json::json!({
-        "type": "error",
-        "error": {"code": "previous_response_not_found"}
-    }));
-    if wire.previous_response_id().is_some() {
-        return Err("previous_response_not_found did not reset continuation chain".into());
-    }
-    Ok(())
-}
-
 fn run_sky_ax_and_settle_phase(rng: &mut Rng, digest: &mut u64) -> Result<(), String> {
     let mut engine = AxDiffEngine::new();
     let pid = 100 + rng.range(1, 900) as i64;
@@ -1284,19 +950,32 @@ fn run_sky_ax_and_settle_phase(rng: &mut Rng, digest: &mut u64) -> Result<(), St
         .collect();
     let first = engine.update(pid, nodes.clone(), false);
     if first.is_diff || !first.changed || first.node_count != count {
-        return Err(format!("first AX observation must emit full tree: {first:?}"));
+        return Err(format!(
+            "first AX observation must emit full tree: {first:?}"
+        ));
     }
     let unchanged = engine.update(pid, nodes.clone(), false);
     if !unchanged.is_diff || unchanged.changed {
-        return Err(format!("identical AX observation must emit unchanged diff: {unchanged:?}"));
+        return Err(format!(
+            "identical AX observation must emit unchanged diff: {unchanged:?}"
+        ));
     }
     let target_idx = rng.range(0, count as u64 - 1) as usize;
     nodes[target_idx].value = format!("edited-{}", rng.range(10, 999));
     let modified = engine.update(pid, nodes.clone(), false);
-    if !modified.is_diff || !modified.changed || modified.modified != 1 || modified.added != 0 || modified.removed != 0 {
-        return Err(format!("AXDiffEngine did not emit exact 1-node delta: {modified:?}"));
+    if !modified.is_diff
+        || !modified.changed
+        || modified.modified != 1
+        || modified.added != 0
+        || modified.removed != 0
+    {
+        return Err(format!(
+            "AXDiffEngine did not emit exact 1-node delta: {modified:?}"
+        ));
     }
-    if engine.lookup(pid, target_idx).map(|n| n.value.as_str()) != Some(nodes[target_idx].value.as_str()) {
+    if engine.lookup(pid, target_idx).map(|n| n.value.as_str())
+        != Some(nodes[target_idx].value.as_str())
+    {
         return Err("AXDiffEngine lookup returned stale element value".into());
     }
     let forced_full = engine.update(pid, nodes, true);
@@ -1314,147 +993,31 @@ fn run_sky_ax_and_settle_phase(rng: &mut Rng, digest: &mut u64) -> Result<(), St
         return Err("ClipboardGuard clobbered a newer user copy made after paste".into());
     }
 
-    for key_act in ["press_key", "type_text", "paste", "set_value", "select_text"] {
+    for key_act in [
+        "press_key",
+        "type_text",
+        "paste",
+        "set_value",
+        "select_text",
+    ] {
         let wait = settle_budget_for_action(key_act);
         if wait > 120 {
-            return Err(format!("keyboard/AX action {key_act} used slow settle budget {wait}ms"));
+            return Err(format!(
+                "keyboard/AX action {key_act} used slow settle budget {wait}ms"
+            ));
         }
         *digest = fnv(*digest, &wait.to_le_bytes());
     }
     for ptr_act in ["click", "drag", "scroll", "perform_secondary_action"] {
         let wait = settle_budget_for_action(ptr_act);
         if wait > 260 {
-            return Err(format!("pointer action {ptr_act} used slow settle budget {wait}ms"));
+            return Err(format!(
+                "pointer action {ptr_act} used slow settle budget {wait}ms"
+            ));
         }
         *digest = fnv(*digest, &wait.to_le_bytes());
     }
     *digest = fnv(*digest, &(modified.modified as u64).to_le_bytes());
-    Ok(())
-}
-
-fn run_frameless_voice_and_bem_phase(rng: &mut Rng, digest: &mut u64) -> Result<(), String> {
-    if chatgpt_realtime_alpha_header() != "quicksilver=v2" {
-        return Err(format!(
-            "chatgpt_realtime_alpha_header mismatch: {}",
-            chatgpt_realtime_alpha_header()
-        ));
-    }
-    let frameless = VoicePipe::new(VoiceConfig::frameless_bidi(true));
-    let initial_items = [serde_json::json!({"role": "system", "text": "skydive"})];
-    let Some(fu) = frameless.session_update_frameless(&initial_items) else {
-        return Err("frameless_bidi session_update_frameless returned None".into());
-    };
-    if fu["session"]["model"] != CHATGPT_REALTIME_MODEL {
-        return Err(format!("frameless_bidi wrong realtime model: {fu}"));
-    }
-    if fu["session"]["delegation"]["type"] != "client"
-        || fu["session"]["delegation"]["ack_filler"] != true
-    {
-        return Err(format!("frameless_bidi missing client delegation + ack_filler: {fu}"));
-    }
-    let Some(call_req) = frameless.chatgpt_call_request("v=0\r\ns=-\r\n", &initial_items) else {
-        return Err("chatgpt_call_request returned None".into());
-    };
-    if call_req["sdp"] != "v=0\r\ns=-\r\n"
-        || call_req["session"]["model"] != CHATGPT_REALTIME_MODEL
-        || call_req["session"]["delegation"]["type"] != "client"
-    {
-        return Err(format!("chatgpt_call_request invalid payload: {call_req}"));
-    }
-    let rtc_id = format!("rtc_{}", rng.range(1000, 99999));
-    let rtc_loc = format!("https://chatgpt.com/backend-api/realtime/calls/{rtc_id}?intent=quicksilver");
-    if parse_call_id_from_location(&rtc_loc).as_deref() != Some(rtc_id.as_str()) {
-        return Err(format!("parse_call_id_from_location failed for rtc id: {rtc_loc}"));
-    }
-    let uuid_id = "550e8400-e29b-41d4-a716-446655440000";
-    let uuid_loc = format!("/backend-api/realtime/calls/{uuid_id}");
-    if parse_call_id_from_location(&uuid_loc).as_deref() != Some(uuid_id) {
-        return Err(format!("parse_call_id_from_location failed for uuid: {uuid_loc}"));
-    }
-    let sideband_url = chatgpt_live_sideband_url(&rtc_id);
-    if sideband_url != format!("wss://chatgpt.com/backend-api/live/{rtc_id}") {
-        return Err(format!("chatgpt_live_sideband_url mismatch: {sideband_url}"));
-    }
-
-    let gate = ControlGate::new();
-    let steers = SteerQueue::new();
-    let admission = HandoffAdmission::new();
-    let del_id = format!("del-{}", rng.range(10, 9999));
-    let del_ev = serde_json::json!({
-        "type": "delegation.created",
-        "id": del_id,
-        "prompt": "hit 5 green tiles and ship",
-    });
-    match frameless.on_server_event(&del_ev, &gate, &steers, &admission) {
-        VoiceAction::Delegate { handoff_id, mode, .. }
-            if handoff_id == del_id && mode == HandoffMode::Start => {}
-        other => return Err(format!("frameless delegation.created failed: {other:?}")),
-    }
-
-    let stream = "[ANALYSIS] internal plan [COMMENTARY] clicking tile 1 [FINAL] All 5 hits shipped!";
-    let mut bem = BemChannelParser::new();
-    let mut pos = 0usize;
-    let mut analysis_out = String::new();
-    let mut commentary_out = String::new();
-    let mut final_out = String::new();
-    let bytes = stream.as_bytes();
-    while pos < bytes.len() {
-        let step = (1 + rng.range(0, 4) as usize).min(bytes.len() - pos);
-        let chunk = std::str::from_utf8(&bytes[pos..pos + step]).unwrap_or_default();
-        for (phase, text) in bem.push_delta(chunk) {
-            if text.contains("[COM") || text.contains("[FIN") || text.contains("[ANA") {
-                return Err(format!("BemChannelParser leaked partial BEM tag: {text:?}"));
-            }
-            match phase {
-                BemPhase::Analysis => analysis_out.push_str(&text),
-                BemPhase::Commentary => commentary_out.push_str(&text),
-                BemPhase::Final => final_out.push_str(&text),
-            }
-        }
-        pos += step;
-    }
-    for (phase, text) in bem.finish() {
-        match phase {
-            BemPhase::Analysis => analysis_out.push_str(&text),
-            BemPhase::Commentary => commentary_out.push_str(&text),
-            BemPhase::Final => final_out.push_str(&text),
-        }
-    }
-    if analysis_out.trim() != "internal plan"
-        || commentary_out.trim() != "clicking tile 1"
-        || final_out.trim() != "All 5 hits shipped!"
-    {
-        return Err(format!(
-            "BEM split-chunk routing mismatch: analysis={analysis_out:?} commentary={commentary_out:?} final={final_out:?}"
-        ));
-    }
-    if BemPhase::Analysis.channel().is_some()
-        || BemPhase::Commentary.channel() != Some(HandoffChannel::Commentary)
-        || BemPhase::Final.channel() != Some(HandoffChannel::Speakable)
-    {
-        return Err("BEM phase-to-voice-channel mapping violated".into());
-    }
-
-    let unicode_big = "π✓".repeat(320);
-    let chunks = frameless.delegation_context_append_events(
-        &del_id,
-        HandoffChannel::Speakable,
-        &unicode_big,
-    );
-    if chunks.len() < 3 {
-        return Err("frameless delegation_context_append_events failed to chunk multi-byte UTF-8".into());
-    }
-    for ev in &chunks {
-        let len = ev["text"].as_str().map_or(0, str::len);
-        if ev["type"] != "delegation.context.append"
-            || ev["delegation_item_id"] != del_id
-            || len == 0
-            || len > CONTEXT_APPEND_MAX_BYTES
-        {
-            return Err(format!("invalid delegation.context.append chunk: {ev}"));
-        }
-    }
-    *digest = fnv(*digest, &(chunks.len() as u64).to_le_bytes());
     Ok(())
 }
 
@@ -1482,7 +1045,9 @@ fn run_repl_interrupt_phase(rng: &mut Rng, digest: &mut u64) -> Result<(), Strin
     Ok(())
 }
 
-fn check_ink_annotation_invariants(ann: &nanocode_computer::session::ScreenAnnotation) -> Result<(), String> {
+fn check_ink_annotation_invariants(
+    ann: &nanocode_computer::session::ScreenAnnotation,
+) -> Result<(), String> {
     if !is_supported_annotation_kind(&ann.kind) {
         return Err(format!("unsupported annotation kind {:?}", ann.kind));
     }
@@ -1513,7 +1078,11 @@ fn check_ink_annotation_invariants(ann: &nanocode_computer::session::ScreenAnnot
         return Err(format!("invalid ink stroke_width: {sw}"));
     }
     for &(px, py) in &ann.points {
-        if !px.is_finite() || !py.is_finite() || !(0.0..=1.0).contains(&px) || !(0.0..=1.0).contains(&py) {
+        if !px.is_finite()
+            || !py.is_finite()
+            || !(0.0..=1.0).contains(&px)
+            || !(0.0..=1.0).contains(&py)
+        {
             return Err(format!("invalid ink polyline point: ({px}, {py})"));
         }
     }
@@ -1561,7 +1130,10 @@ clear
                     saw_symbol = true;
                 }
                 if ann.id == "p1" && ann.points.len() != 3 {
-                    return Err(format!("polyline expected 3 points, got {}", ann.points.len()));
+                    return Err(format!(
+                        "polyline expected 3 points, got {}",
+                        ann.points.len()
+                    ));
                 }
                 hud.upsert_annotation(ann.clone(), 100);
             }
@@ -1576,7 +1148,8 @@ clear
         return Err("clear ink action did not clear HUD annotations".into());
     }
 
-    let bad_script = "line NaN,0.1,0.2,0.3\ncircle 0.5,inf,0.1\nrect -inf,0,1,1\npolyline 0.1,0.2\n";
+    let bad_script =
+        "line NaN,0.1,0.2,0.3\ncircle 0.5,inf,0.1\nrect -inf,0,1,1\npolyline 0.1,0.2\n";
     let bad_actions = parse_ink_commands(bad_script);
     if !bad_actions.is_empty() {
         return Err(format!(
@@ -1600,10 +1173,34 @@ clear
     }
 
     let fuzz_tokens: [&str; 28] = [
-        "platter", "label", "line", "arrow", "polyline", "pen", "circle", "rect", "erase", "clear",
-        "0.25,0.75", "-9.5,4.2,1.5,0.5", "0.5,0.5,0.2", "NaN,0.1", "inf,-inf", "1e309,0",
-        "tint", "fill", "radius", "width", "size", "id", "#ff00aa", ":", "[[sf:bolt.fill]]",
-        ";\n", "sky.click({x:1});", "π✓🚀",
+        "platter",
+        "label",
+        "line",
+        "arrow",
+        "polyline",
+        "pen",
+        "circle",
+        "rect",
+        "erase",
+        "clear",
+        "0.25,0.75",
+        "-9.5,4.2,1.5,0.5",
+        "0.5,0.5,0.2",
+        "NaN,0.1",
+        "inf,-inf",
+        "1e309,0",
+        "tint",
+        "fill",
+        "radius",
+        "width",
+        "size",
+        "id",
+        "#ff00aa",
+        ":",
+        "[[sf:bolt.fill]]",
+        ";\n",
+        "sky.click({x:1});",
+        "π✓🚀",
     ];
     let mut fuzz_total = 0u64;
     for _ in 0..30 {
@@ -1629,19 +1226,6 @@ clear
             }
         }
         fuzz_total += parsed.len() as u64;
-
-        let mut stmt_parser = StreamingStatementParser::new();
-        let bytes = s.as_bytes();
-        let mut pos = 0usize;
-        while pos < bytes.len() {
-            let mut end = (pos + 1 + rng.range(0, 5) as usize).min(bytes.len());
-            while end < bytes.len() && !s.is_char_boundary(end) {
-                end += 1;
-            }
-            fuzz_total += stmt_parser.push_delta(&s[pos..end]).len() as u64;
-            pos = end;
-        }
-        fuzz_total += stmt_parser.finish().len() as u64;
     }
     *digest = fnv(*digest, &fuzz_total.to_le_bytes());
     Ok(())
@@ -1699,456 +1283,365 @@ fn run_quiet_guard_phase(rng: &mut Rng, digest: &mut u64) -> Result<(), String> 
         ));
     }
 
-    *digest = fnv(*digest, &(click_wait + ptr_wait + kb_wait + default_delay).to_le_bytes());
-    Ok(())
-}
-
-fn run_webrtc_call_lifecycle_phase(rng: &mut Rng, digest: &mut u64) -> Result<(), String> {
-    let headless = RealtimeCallSession::new(true, VoiceConfig::headless());
-    if headless
-        .build_call_http_spec("tok", None, "sess", "v=0\r\n", &[])
-        .is_ok()
-    {
-        return Err("headless RealtimeCallSession must reject build_call_http_spec".into());
-    }
-    let valid_frame = vec![0i16; WEBRTC_INPUT_FRAME_SAMPLES];
-    if headless.queue_pcm_frame(&valid_frame).is_ok() {
-        return Err("headless RealtimeCallSession must reject PCM frames".into());
-    }
-
-    let session = RealtimeCallSession::new(true, VoiceConfig::frameless_bidi(true));
-    if session.state() != CallState::Idle {
-        return Err("new RealtimeCallSession did not start Idle".into());
-    }
-    if session
-        .on_call_response(201, Some("/calls/rtc_early"), "v=0\r\n")
-        .is_ok()
-    {
-        return Err("on_call_response accepted before OfferCreated".into());
-    }
-
-    let spec = session.build_call_http_spec(
-        "bearer-tok",
-        Some("acct-42"),
-        "sess-99",
-        "v=0\r\ns=-\r\n",
-        &[serde_json::json!({"role": "system", "text": "voice"})],
-    )?;
-    if spec.url != CHATGPT_REALTIME_CALLS_URL {
-        return Err(format!("wrong ChatGPT WebRTC calls URL: {}", spec.url));
-    }
-    if session.state() != CallState::OfferCreated {
-        return Err(format!(
-            "build_call_http_spec did not transition to OfferCreated: {:?}",
-            session.state()
-        ));
-    }
-    let has_alpha = spec
-        .headers
-        .iter()
-        .any(|(k, v)| k == "OpenAI-Alpha" && v == "quicksilver=v2");
-    let has_acct = spec
-        .headers
-        .iter()
-        .any(|(k, v)| k == "ChatGPT-Account-Id" && v == "acct-42");
-    if !has_alpha || !has_acct {
-        return Err(format!("missing required ChatGPT call headers: {:?}", spec.headers));
-    }
-
-    let call_id = format!("rtc_{}", rng.range(1000, 999_999));
-    let location = format!("https://chatgpt.com/backend-api/realtime/calls/{call_id}?intent=quicksilver");
-    let accepted = session.on_call_response(201, Some(&location), "v=0\r\na=answer\r\n")?;
-    let expected_sb = chatgpt_live_sideband_url(&call_id);
-    match accepted {
-        CallState::CallAccepted {
-            call_id: cid,
-            sideband_url,
-            ..
-        } if cid == call_id && sideband_url == expected_sb => {}
-        other => return Err(format!("unexpected CallAccepted state: {other:?}")),
-    }
-
-    let connected = session.mark_sideband_connected()?;
-    if connected != (CallState::SidebandConnected { call_id: call_id.clone() }) {
-        return Err(format!("unexpected SidebandConnected state: {connected:?}"));
-    }
-
-    let expected_backoffs = [200u64, 400, 800, 1600, 3200, 5000, 5000, 5000];
-    let mut backoff_sum = 0u64;
-    for expected in expected_backoffs {
-        let b = session.on_sideband_disconnected();
-        if b != expected || b > SIDEBAND_RECONNECT_MAX_MS {
-            return Err(format!(
-                "sideband reconnect backoff mismatch: got {b}ms expected {expected}ms (cap {SIDEBAND_RECONNECT_MAX_MS}ms)"
-            ));
-        }
-        backoff_sum += b;
-    }
-
-    let _ = session.mark_sideband_connected()?;
-    if session.on_sideband_disconnected() != 200 {
-        return Err("sideband reconnect backoff did not reset after reconnect".into());
-    }
-
-    if session.queue_pcm_frame(&[0i16; 160]).is_ok() {
-        return Err("non-480 sample PCM frame was accepted".into());
-    }
-    let mut max_depth = 0usize;
-    for _ in 0..(WEBRTC_MAX_QUEUED_FRAMES + 24) {
-        let depth = session.queue_pcm_frame(&valid_frame)?;
-        if depth > WEBRTC_MAX_QUEUED_FRAMES {
-            return Err(format!(
-                "WebRTC PCM audio queue exceeded bound: {depth} > {WEBRTC_MAX_QUEUED_FRAMES}"
-            ));
-        }
-        max_depth = max_depth.max(depth);
-    }
-    session.close();
-    if session.state() != CallState::Closed {
-        return Err("close() did not transition RealtimeCallSession to Closed".into());
-    }
-
-    *digest = fnv(*digest, &(backoff_sum + max_depth as u64).to_le_bytes());
+    *digest = fnv(
+        *digest,
+        &(click_wait + ptr_wait + kb_wait + default_delay).to_le_bytes(),
+    );
     Ok(())
 }
 
 fn run_transceiver_protocol_phase(rng: &mut Rng, digest: &mut u64) -> Result<(), String> {
-    if DEFAULT_SKYDIVE_MODEL != "gpt-6.1-terra"
+    if DEFAULT_SIGNALING_URL != "https://chatgpt.com/realtime/sd"
         || DATA_CHANNEL_ID != 0
         || !DATA_CHANNEL_NEGOTIATED
         || !DATA_CHANNEL_LABEL.is_empty()
     {
-        return Err("transceiver Skydive constants mismatch".into());
+        return Err("Joyride transceiver constants mismatch".into());
     }
     let url = resolve_signaling_url(DEFAULT_SIGNALING_URL).map_err(|e| e.to_string())?;
     if url != "https://chatgpt.com/realtime/sd" {
         return Err(format!("resolved signaling URL mismatch: {url}"));
     }
-    let stripped = resolve_signaling_url("https+skydive-v1://chatgpt.com/realtime/sd?foo=bar#frag")
+    let stripped = resolve_signaling_url("https://chatgpt.com/realtime/sd?foo=bar#frag")
         .map_err(|e| e.to_string())?;
     if stripped != "https://chatgpt.com/realtime/sd" {
-        return Err(format!("signaling URL did not strip query/fragment: {stripped}"));
+        return Err(format!(
+            "signaling URL did not strip query/fragment: {stripped}"
+        ));
     }
-    if resolve_signaling_url("http://insecure.local/realtime/sd").is_ok() {
-        return Err("insecure http signaling URL was accepted".into());
+    if resolve_signaling_url("http://insecure.local/realtime/sd").is_ok()
+        || resolve_signaling_url("https+skydive-v1://chatgpt.com/realtime/sd").is_ok()
+    {
+        return Err("non-HTTPS signaling URL was accepted".into());
     }
-    if build_offer_headers("Bearer tok", None, None, None).is_ok() {
+    if build_offer_headers("Bearer tok").is_ok() {
         return Err("token with Bearer prefix was accepted".into());
     }
-    let headers = build_offer_headers("raw_tok_123", Some("acct-1"), Some("1.0"), Some("1"))
-        .map_err(|e| e.to_string())?;
-    if !headers.iter().any(|(k, v)| k == "Authorization" && v == "Bearer raw_tok_123")
-        || !headers.iter().any(|(k, v)| k == "X-Skydive-Preview" && v == "1")
+    let headers = build_offer_headers("raw_tok_123").map_err(|e| e.to_string())?;
+    if headers.len() != 3
+        || !headers
+            .iter()
+            .any(|(k, v)| k == "Authorization" && v == "Bearer raw_tok_123")
+        || !headers
+            .iter()
+            .any(|(k, v)| k == "Content-Type" && v == "application/json")
+        || headers
+            .iter()
+            .any(|(k, _)| k == "ChatGPT-Account-ID" || k == "X-Skydive-Preview")
     {
-        return Err(format!("missing expected transceiver offer headers: {headers:?}"));
+        return Err(format!("offer headers violated Joyride spec: {headers:?}"));
     }
-    if parse_cache_expires_at("1700000000") != Some(1_700_000_000_000) {
-        return Err("cache expiry seconds conversion failed".into());
+    let refresh_body = build_oauth_refresh_body("rt_abc+123/=");
+    if !refresh_body.contains("grant_type=refresh_token")
+        || !refresh_body.contains(CODEX_OAUTH_CLIENT_ID)
+        || !refresh_body.contains("rt_abc%2B123%2F%3D")
+    {
+        return Err(format!("OAuth refresh body invalid: {refresh_body}"));
     }
 
-    let server_default = BootstrapSession::server_default();
-    let default_val: serde_json::Value =
-        serde_json::from_str(&server_default.validate_and_encode().map_err(|e| e.to_string())?)
-            .map_err(|e| e.to_string())?;
-    if default_val.get("model").is_some() {
-        return Err(format!("server_default unexpectedly emitted model: {default_val}"));
+    let h264_sdp = "v=0\r\no=- 0 0 IN IP4 127.0.0.1\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\na=rtpmap:96 H264/90000\r\n";
+    validate_h264_only_sdp(h264_sdp).map_err(|e| e.to_string())?;
+    let vp8_sdp = "v=0\r\nm=video 9 UDP/TLS/RTP/SAVPF 96 97\r\na=rtpmap:96 H264/90000\r\na=rtpmap:97 VP8/90000\r\n";
+    if validate_h264_only_sdp(vp8_sdp).is_ok() {
+        return Err("non-H264 video codec was accepted in offer SDP".into());
     }
 
-    let mut boot = BootstrapSession::default_terra();
-    boot.reasoning_effort = ReasoningEffort::XLow;
-    boot.context = Some("x".repeat(CONTEXT_MAX_BYTES + 1));
-    if boot.validate_and_encode().is_ok() {
-        return Err("oversized application context was accepted".into());
-    }
-    boot.context = Some("short context".into());
-    boot.state_checkpoint = Some(serde_json::json!({"rev": 1}));
-    if boot.validate_and_encode().is_ok() {
-        return Err("state_checkpoint without history_id was accepted".into());
-    }
-    boot.history_id = Some("hist-1".into());
-    let offer = encode_offer_payload("v=0\r\no=- 0 0 IN IP4 127.0.0.1\r\n", &boot)
-        .map_err(|e| e.to_string())?;
-    let offer_val: serde_json::Value = serde_json::from_str(&offer).map_err(|e| e.to_string())?;
-    if offer_val.get("sdp").is_some()
-        || offer_val["transport"]["type"] != "webrtc"
-        || offer_val["transport"]["sdp"] != "v=0\r\no=- 0 0 IN IP4 127.0.0.1\r\n"
-        || offer_val["session"]["model"] != "gpt-6.1-terra"
-    {
-        return Err(format!("offer wire format violated /realtime/sd schema: {offer_val}"));
-    }
-    let ans = decode_answer_payload(
-        r#"{"session":{"id":"sd_ans_1"},"transport":{"type":"webrtc","sdp":"v=0\r\n"}}"#,
-    )
-    .map_err(|e| e.to_string())?;
-    if ans.session_id != "sd_ans_1" || ans.transport_type != "webrtc" || ans.sdp != "v=0\r\n" {
-        return Err(format!("answer decode mismatch: {ans:?}"));
-    }
-    if decode_answer_payload(r#"{"session":{"id":"sd_1"},"transport":{"type":"ws","sdp":"v=0"}}"#)
-        .is_ok()
-        || decode_answer_payload(r#"{"session":{"id":""},"transport":{"type":"webrtc","sdp":"v=0"}}"#)
-            .is_ok()
-    {
-        return Err("invalid WebRTC answer payload was accepted".into());
-    }
-
-    if !is_valid_history_item_id("session12345/window0/item000001")
-        || is_valid_history_item_id("session0/window0/item000001")
-        || is_valid_history_item_id("session1/window01/item000001")
-        || is_valid_history_item_id("session1/window0/item12345")
-    {
-        return Err("history item ID validator failed".into());
-    }
-
-    let over_input = ClientEvent::InputTextAppend {
-        submission_id: "sub-1".into(),
-        text: "a".repeat(INPUT_TEXT_MAX_BYTES + 1),
-        state_revision: 1,
+    let cfg = OfferConfig {
+        platform: Platform::Macos,
+        reasoning_effort: ReasoningEffort::Low,
+        drawing_supported: true,
+        command_extensions: vec!["hangup".into()],
+        input: Vec::new(),
     };
-    if encode_client_event(&over_input).is_ok() {
-        return Err("oversized input.text.append was accepted".into());
-    }
-    if decode_server_event(&" ".repeat(EVENT_MAX_BYTES + 1)).is_ok() {
-        return Err("oversized server event was accepted".into());
-    }
-    if audio_clear_json() != r#"{"type":"audio_clear"}"# {
-        return Err("audio_clear_json mismatch".into());
+    let offer = encode_offer_payload(h264_sdp, &cfg).map_err(|e| e.to_string())?;
+    let offer_val: serde_json::Value = serde_json::from_str(&offer).map_err(|e| e.to_string())?;
+    if offer_val["session"]["type"] != "skydive"
+        || offer_val["session"]["computer"]["platform"] != "macos"
+        || offer_val["session"]["computer"]["reasoning_effort"] != "low"
+        || offer_val["session"]["computer"]["timing"]["sleep_mode"] != "relative"
+        || offer_val["session"]["computer"]["timing"]["client_monotonic"] != true
+        || offer_val["session"]["computer"]["timing"]["client_action_freshness"] != true
+        || offer_val["transport"]["type"] != "webrtc"
+        || offer_val["transport"]["dcid"] != 0
+        || offer_val["session"].get("model").is_some()
+    {
+        return Err(format!(
+            "offer JSON violated Joyride /realtime/sd schema: {offer_val}"
+        ));
     }
 
-    let all_cmds = [
-        "move 0.25,0.25",
-        "click 0.5,0.5 left",
-        "hold 0.3,0.4 left",
-        "drag 0.1,0.2 0.8,0.9",
-        "scroll 0.5,0.5 0 -120",
-        "press Return",
-        "hotkey cmd+shift+p",
-        "sleep 50",
-        "wait 1700000000",
-        "stop",
-        "hangup",
-        "release",
-        "inspect",
-        "clear",
-        "box 0.1,0.1 0.3,0.2 #ff00aa",
-        "fill 0.2,0.2 0.4,0.3 blue",
-        "rect 0.15,0.15 0.25,0.2 red",
-        "platter 0.2,0.2 0.3,0.25 #11223380",
-        "line 0.1,0.1 0.9,0.9 green 3",
-        "circle 0.5,0.5 0.15 yellow",
-        "arc 0.5,0.5 0.2 0 180 cyan",
-        "polyline 0.1,0.1 0.5,0.5 0.9,0.2 #00ff00 2.5",
-        "canvas clear c1",
-        "canvas.list",
-        "ink stroke 0.1,0.2 0.3,0.4 pen5 red",
-        "ink hold 0.4,0.4",
-        "ink lift",
-        "ink move 0.5,0.5",
-        "ink down 0.5,0.5",
-        "ink off",
-        "ink copy",
-        "ink cut",
-        "ink paste",
-        "ink pen2",
-        "ink pen3",
-        "ink selection",
-        "ink bg on #112233",
-        "ink bg off",
-        "angle 45",
-        "confirm proceed?",
-        "confirm.cancel",
-        "task.activate t_1",
-        "task.dismiss t_1",
-        "task.finish t_1",
-    ];
-    let mut ink_count = 0u64;
-    for (idx, line) in all_cmds.iter().enumerate() {
-        let parsed = parse_command_line(line).map_err(|e| format!("{line}: {e}"))?;
-        ink_count += command_to_ink_actions(&parsed, &format!("c{idx}")).len() as u64;
+    let cat403 = categorize_signaling_error(403, Some(br#"{"error":{"code":"forbidden"}}"#));
+    let cat400_ent = categorize_signaling_error(400, Some(b"Skydive access required"));
+    let cat401 = categorize_signaling_error(401, None);
+    if !cat403.access_denied || !cat400_ent.access_denied || cat401.access_denied {
+        return Err("signaling error categorization mismatch".into());
     }
-    if parse_command_line("inspect extra").is_ok()
-        || parse_command_line("clear extra").is_ok()
-        || parse_command_line("click 0.5,0.5
-stop").is_ok()
-    {
-        return Err("invalid Skydive command was accepted".into());
+
+    let oversized_answer = "x".repeat(ANSWER_MAX_BYTES + 1);
+    if decode_answer_payload(&oversized_answer).is_ok() {
+        return Err("oversized signaling answer was accepted".into());
+    }
+    let answer_json = serde_json::json!({
+        "session": {"id": "sess_joy_1"},
+        "transport": {"type": "webrtc", "dcid": 0, "sdp": h264_sdp},
+    })
+    .to_string();
+    let answer = decode_answer_payload(&answer_json).map_err(|e| e.to_string())?;
+    if answer.session_id != "sess_joy_1" {
+        return Err("answer session_id mismatch".into());
+    }
+
+    let sample_idr = [
+        0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0x00, 0x1e, 0x00, 0x00, 0x00, 0x01, 0x68, 0xce, 0x3c,
+        0x80, 0x00, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84, 0x00,
+    ];
+    let ntp_ms = 3_999_000_000_000_u64 + rng.below(10_000);
+    let elapsed_us = 12_345_678_i64 + rng.below(5_000) as i64;
+    let timed = inject_stime_sei(&sample_idr, ntp_ms, elapsed_us).map_err(|e| e.to_string())?;
+    let Some((got_ntp, got_elapsed)) = extract_stime_sei(&timed) else {
+        return Err("STIME v3 SEI failed round-trip extraction".into());
+    };
+    if got_ntp.abs_diff(ntp_ms) > 1 || got_elapsed != elapsed_us {
+        return Err(format!(
+            "STIME v3 SEI values corrupted: got ({got_ntp}, {got_elapsed}) vs ({ntp_ms}, {elapsed_us})"
+        ));
     }
 
     let sess = TransceiverSession::new();
-    let sid = format!("sd_{}", rng.range(100, 999_999));
-    sess.store_reservation(WebRtcReservation {
-        sdp: "v=0
-".into(),
-        session_id: sid.clone(),
-        expiry_ms: 5_000,
-        dot_id: Some("dot-1".into()),
-        history_id: Some("hist-1".into()),
-        digest: Some("sha256:abc".into()),
-    });
-    if sess.take_valid_reservation(5_000).is_ok() {
-        return Err("expired WebRTC reservation was accepted".into());
+    sess.begin_handshake(&answer, 1_000);
+    let wrong_created = ServerEvent::SessionCreated {
+        session_id: "sess_wrong".into(),
+    };
+    if sess.on_server_event(wrong_created, 1_100).is_ok() {
+        return Err("mismatched session.created id was accepted".into());
     }
-    sess.store_reservation(WebRtcReservation {
-        sdp: "v=0
-".into(),
-        session_id: sid.clone(),
-        expiry_ms: 10_000,
-        dot_id: Some("dot-1".into()),
-        history_id: Some("hist-1".into()),
-        digest: None,
-    });
-    let _ = sess.take_valid_reservation(9_999).map_err(|e| e.to_string())?;
-
-    sess.begin_offer(&sid, Some(7), Some("hist-1".into()));
-    if sess
-        .apply_server_event(ServerEvent::SessionCreated {
-            session_id: "wrong-id".into(),
-            state_revision: Some(7),
-            history_id: Some("hist-1".into()),
-        })
-        .is_ok()
-    {
-        return Err("mismatched session.created was accepted".into());
-    }
-    let ready = sess
-        .apply_server_event(ServerEvent::SessionCreated {
-            session_id: sid.clone(),
-            state_revision: Some(7),
-            history_id: Some("hist-1".into()),
-        })
+    let effects = sess
+        .on_server_event(
+            ServerEvent::SessionCreated {
+                session_id: "sess_joy_1".into(),
+            },
+            1_200,
+        )
         .map_err(|e| e.to_string())?;
-    if ready != (SessionEffect::Ready { session_id: sid.clone() })
-        || sess.lifecycle() != (SessionLifecycle::Connected { session_id: sid })
+    if sess.lifecycle() != SessionLifecycle::Active
+        || !effects.contains(&SessionEffect::ActivateMedia)
     {
-        return Err(format!("unexpected session.created effect: {ready:?}"));
+        return Err("session.created did not activate media".into());
     }
 
-    if sess
-        .apply_server_event(ServerEvent::ComputerCommands {
-            batch_seq: 2,
-            commands: vec!["inspect".into()],
-            input_video_capture_ntp_ms: Some(1234),
-        })
-        .is_ok()
-    {
-        return Err("out-of-order batch_seq 2 accepted before batch_seq 1".into());
+    let win1 = sess.current_input_window();
+    sess.record_encoded_frame(EncodedFrame {
+        input_window: win1,
+        capture_ntp_ms: ntp_ms,
+        width: 1440,
+        height: 900,
+    });
+    if !sess.is_frame_fresh(ntp_ms) {
+        return Err("current window frame reported stale".into());
     }
-    let cmd_ev = decode_server_event(
-        r#"{"type":"computer.commands","batch_seq":1,"commands":["box 0.1,0.1 0.2,0.2 red","inspect"],"input_video_capture_ntp_ms":1234}"#,
+
+    let batch1_json = serde_json::json!({
+        "type": "computer.commands",
+        "batch_seq": 1,
+        "updates": [
+            {
+                "op": "ready",
+                "command_id": "cmd_1",
+                "input_video_capture_ntp_ms": ntp_ms,
+                "command": {"type": "computer.move", "x": {"absolute": 420}, "y": {"absolute": 300}}
+            },
+            {
+                "op": "ready",
+                "command_id": "cmd_2",
+                "input_video_capture_ntp_ms": ntp_ms,
+                "command": {"type": "computer.hold", "key": "shift"}
+            }
+        ]
+    })
+    .to_string();
+    let ev1 = decode_server_event(&batch1_json).map_err(|e| e.to_string())?;
+    let eff1 = sess
+        .on_server_event(ev1, 1_500)
+        .map_err(|e| e.to_string())?;
+    let executed_count = eff1
+        .iter()
+        .filter(|e| matches!(e, SessionEffect::ExecuteCommand { .. }))
+        .count();
+    if executed_count != 2 {
+        return Err(format!(
+            "expected 2 executed commands, got {executed_count}"
+        ));
+    }
+
+    let dup_batch = decode_server_event(&batch1_json).map_err(|e| e.to_string())?;
+    if sess.on_server_event(dup_batch, 1_600).is_ok() {
+        return Err("non-monotonic batch_seq was accepted".into());
+    }
+
+    let hold_watchdog = sess.tick_watchdogs(1_500 + HOLD_WATCHDOG_MS);
+    if !hold_watchdog.contains(&SessionEffect::ReleaseAllHolds) {
+        return Err("hold watchdog did not release held modifier".into());
+    }
+
+    let _win2 = sess.advance_input_window();
+    let stale_batch_json = serde_json::json!({
+        "type": "computer.commands",
+        "batch_seq": 2,
+        "updates": [
+            {
+                "op": "ready",
+                "command_id": "cmd_stale",
+                "input_video_capture_ntp_ms": ntp_ms,
+                "command": {"type": "computer.click", "button": "left", "x": 100.0, "y": 100.0}
+            }
+        ]
+    })
+    .to_string();
+    let stale_ev = decode_server_event(&stale_batch_json).map_err(|e| e.to_string())?;
+    let stale_eff = sess
+        .on_server_event(stale_ev, 2_000)
+        .map_err(|e| e.to_string())?;
+    let has_stale_skip = stale_eff.iter().any(|e| {
+        matches!(
+            e,
+            SessionEffect::SendClientEvent(ClientEvent::CommandResults { results, .. })
+                if results.iter().any(|r| r.command_id == "cmd_stale" && r.status == "skipped" && r.code.as_deref() == Some("stale_context"))
+        )
+    });
+    if !has_stale_skip {
+        return Err("stale_context frame command was not skipped".into());
+    }
+
+    let tool_ev = decode_server_event(r#"{"type":"tool.call","call_id":"tc_1"}"#)
+        .map_err(|e| e.to_string())?;
+    let tool_eff = sess
+        .on_server_event(tool_ev, 2_100)
+        .map_err(|e| e.to_string())?;
+    let refused_tool = tool_eff.iter().any(|e| {
+        matches!(
+            e,
+            SessionEffect::SendClientEvent(ClientEvent::ToolResultSubmit { call_id, status, .. })
+                if call_id == "tc_1" && status == "error"
+        )
+    });
+    if !refused_tool {
+        return Err("tool.call was not refused".into());
+    }
+
+    let stop_batch = decode_server_event(
+        r#"{"type":"computer.commands","batch_seq":3,"updates":[{"op":"ready","command_id":"cmd_stop","command":{"type":"computer.stop"}}]}"#,
     )
     .map_err(|e| e.to_string())?;
-    let _ = sess.apply_server_event(cmd_ev).map_err(|e| e.to_string())?;
-
-    sess.record_submission("sub-42");
-    let _ = sess
-        .apply_server_event(ServerEvent::ComputerInputNack {
-            submission_id: "sub-42".into(),
-            code: "busy".into(),
-            message: "retry".into(),
-        })
+    let stop_eff = sess
+        .on_server_event(stop_batch, 2_200)
         .map_err(|e| e.to_string())?;
-
-    let _ = sess
-        .apply_server_event(ServerEvent::MemoryUpdateChunk {
-            update_id: "u1".into(),
-            base_revision: 7,
-            chunk_index: 0,
-            chunk_count: 2,
-            data: "part1-".into(),
-        })
-        .map_err(|e| e.to_string())?;
-    if sess
-        .apply_server_event(ServerEvent::MemoryUpdateChunk {
-            update_id: "u2".into(),
-            base_revision: 7,
-            chunk_index: 1,
-            chunk_count: 2,
-            data: "wrong".into(),
-        })
-        .is_ok()
+    if !stop_eff.contains(&SessionEffect::TurnReset) || sess.lifecycle() != SessionLifecycle::Active
     {
-        return Err("interleaved memory update chunk was accepted".into());
-    }
-    let assembled = sess
-        .apply_server_event(ServerEvent::MemoryUpdateChunk {
-            update_id: "u1".into(),
-            base_revision: 7,
-            chunk_index: 1,
-            chunk_count: 2,
-            data: "part2".into(),
-        })
-        .map_err(|e| e.to_string())?;
-    match assembled {
-        SessionEffect::MemoryUpdateAssembled { payload, .. } if payload == "part1-part2" => {}
-        other => return Err(format!("memory chunk reassembly failed: {other:?}")),
+        return Err("computer.stop must reset turn while keeping session active".into());
     }
 
-    let tel = encode_client_event(&ClientEvent::TelemetryReport {
-        event_id: "ev-1".into(),
-        observed_at_ntp_ms: 9000,
-        payload: TelemetryEvent::Command {
-            command_id: "cmd-1".into(),
-            input_video_capture_ntp_ms: 8800,
-            capture_to_ready_ms: 40,
-            ready_to_start_ms: 10,
-            execution_ms: 15,
+    let hangup_batch = decode_server_event(
+        r#"{"type":"computer.commands","batch_seq":4,"updates":[{"op":"ready","command_id":"cmd_bye","command":{"type":"computer.hangup"}}]}"#,
+    )
+    .map_err(|e| e.to_string())?;
+    let hangup_eff = sess
+        .on_server_event(hangup_batch, 2_300)
+        .map_err(|e| e.to_string())?;
+    if sess.lifecycle() != SessionLifecycle::Closed
+        || !hangup_eff.contains(&SessionEffect::Closed(CloseReason::Hangup))
+    {
+        return Err("computer.hangup did not close session".into());
+    }
+
+    let expired_sess = TransceiverSession::new();
+    expired_sess.begin_handshake(&answer, 5_000);
+    let hs_timeout = expired_sess.tick_watchdogs(5_000 + HANDSHAKE_TIMEOUT_MS);
+    if !hs_timeout.contains(&SessionEffect::Closed(CloseReason::Expired)) {
+        return Err("handshake timeout did not close session".into());
+    }
+
+    let long_sess = TransceiverSession::new();
+    long_sess.begin_handshake(&answer, 1_000);
+    let _ = long_sess.on_server_event(
+        ServerEvent::SessionCreated {
+            session_id: "sess_joy_1".into(),
         },
+        1_100,
+    );
+    let life_timeout = long_sess.tick_watchdogs(1_100 + CALL_LIFETIME_MS);
+    if !life_timeout.contains(&SessionEffect::Closed(CloseReason::Expired)) {
+        return Err("call lifetime watchdog did not close session".into());
+    }
+
+    let stroke_pts = ["10,20".to_owned(), "100,200".to_owned()];
+    let stroke = parse_ink_stroke(&InkStrokeRequest {
+        tool: "pen",
+        points: &stroke_pts,
+        text: None,
+        color: Some("blue"),
+        gesture: Some("stroke"),
+        size: Some(4.0),
+        frame_width: 1440,
+        frame_height: 900,
     })
     .map_err(|e| e.to_string())?;
-    let tel_val: serde_json::Value = serde_json::from_str(&tel).map_err(|e| e.to_string())?;
-    if tel_val["type"] != "telemetry.report"
-        || tel_val["records"][0]["type"] != "command"
-        || tel_val["records"][0]["observed_at_ntp_ms"] != 9000
-        || tel_val["records"][0]["data"]["command_id"] != "cmd-1"
-    {
-        return Err(format!("telemetry.report wire format violated /realtime/sd schema: {tel_val}"));
+    if stroke.points.len() != 2 {
+        return Err("parse_ink_stroke failed".into());
     }
-    let guardian_tel = encode_client_event(&ClientEvent::TelemetryReport {
-        event_id: "ev-2".into(),
-        observed_at_ntp_ms: 9010,
-        payload: TelemetryEvent::Guardian {
-            check_id: "chk-1".into(),
-            outcome: "allowed".into(),
-            client_wait_ms: 12,
-        },
-    })
-    .map_err(|e| e.to_string())?;
-    let g_val: serde_json::Value = serde_json::from_str(&guardian_tel).map_err(|e| e.to_string())?;
-    if g_val["records"][0]["type"] != "guardian" || g_val["records"][0]["data"]["client_wait_ms"] != 12 {
-        return Err(format!("guardian telemetry record mismatch: {g_val}"));
-    }
-    let _ = sess
-        .apply_server_event(ServerEvent::SessionClosed {
-            reason: CloseReason::ClientClosed,
-        })
-        .map_err(|e| e.to_string())?;
 
-    let v_hdrs = build_realtime_session_headers(RealtimeConversationVersion::V3, Some("xs-9"));
-    if !v_hdrs.iter().any(|(k, v)| k == "openai-alpha" && v == "quicksilver=v3")
-        || !v_hdrs.iter().any(|(k, v)| k == "x-session-id" && v == "xs-9")
+    let oversized_input = "a".repeat(INPUT_TEXT_MAX_BYTES + 1);
+    if encode_client_event(&ClientEvent::InputTextAppend {
+        event_id: "e1".into(),
+        submission_id: "s1".into(),
+        text: oversized_input,
+    })
+    .is_ok()
     {
-        return Err(format!("realtime v3 headers mismatch: {v_hdrs:?}"));
+        return Err("oversized input.text.append was accepted".into());
     }
-    let sdp_ex = SdpExchange {
-        call_id: Some("rtc_55".into()),
-        sdp: "v=0
-".into(),
-        mode: VoiceSessionMode::Conversational,
-        transport: VoiceTransport::WebRtc,
+    let oversized_srv = " ".repeat(EVENT_MAX_BYTES + 1);
+    if decode_server_event(&oversized_srv).is_ok() {
+        return Err("oversized server event was accepted".into());
+    }
+    let axis = AxisValue {
+        absolute: None,
+        relative: Some(-5),
     };
-    let sdp_msg = sdp_ex.thread_realtime_sdp_payload("th-1");
-    if sdp_msg["method"] != "thread/realtime/sdp" || sdp_msg["params"]["existingCall"] != true {
-        return Err(format!("thread/realtime/sdp payload invalid: {sdp_msg}"));
+    if axis.resolve(Some(20)).map_err(|e| e.to_string())? != 15 {
+        return Err("relative axis resolution failed".into());
     }
-    let speech_msg = thread_realtime_append_speech_payload("th-1", "AAAA", 48_000, 2);
-    if speech_msg["method"] != "thread/realtime/appendSpeech"
-        || audio_clear_payload()["type"] != "audio_clear"
-        || validate_pcm48k_stereo_frame(&[0u8; 16]).ok() != Some(4)
-        || validate_pcm48k_stereo_frame(&[0u8; 3]).is_ok()
-    {
-        return Err("realtime voice v3 / 48kHz PCM validation failed".into());
+    let cmd_check = CommandOp::parse("ready");
+    let res_item = CommandResultItem {
+        command_id: "c1".into(),
+        status: "succeeded".into(),
+        code: None,
+    };
+    let encoded_res = encode_client_event(&ClientEvent::CommandResults {
+        event_id: "e2".into(),
+        results: vec![res_item],
+        held_modifiers: Vec::new(),
+    })
+    .map_err(|e| e.to_string())?;
+    if cmd_check != Some(CommandOp::Ready) || !encoded_res.contains("computer.command.results") {
+        return Err("command results encoding failed".into());
     }
+    if matches!(
+        sess.on_server_event(
+            ServerEvent::Error {
+                code: Some("forbidden".into()),
+                message: Some("Skydive access required".into()),
+            },
+            3_000,
+        ),
+        Ok(_)
+    ) {
+        return Err("service error did not fail".into());
+    }
+    let _ = std::mem::discriminant(&SkydiveCommand::Stop);
+    let _ = std::mem::discriminant(&TransceiverError::AccessDenied(String::new()));
 
-    *digest = fnv(*digest, &(ink_count + tel.len() as u64).to_le_bytes());
+    *digest = fnv(*digest, &got_ntp.to_le_bytes());
+    *digest = fnv(*digest, &got_elapsed.to_le_bytes());
     Ok(())
 }
 
@@ -2171,10 +1664,17 @@ fn run_usage_and_readiness_phase(rng: &mut Rng, digest: &mut u64) -> Result<(), 
         return Err(format!("unexpected plan_type: {:?}", warn_snap.plan_type));
     }
     let (hud1, ms1) = monitor.update(&warn_snap);
-    if !matches!(hud1, UsageHudState::Warning { used_percent: 85, .. })
-        || ms1 != Some(UsageMilestone::NoticeShown)
+    if !matches!(
+        hud1,
+        UsageHudState::Warning {
+            used_percent: 85,
+            ..
+        }
+    ) || ms1 != Some(UsageMilestone::NoticeShown)
     {
-        return Err(format!("expected Warning + NoticeShown, got {hud1:?} {ms1:?}"));
+        return Err(format!(
+            "expected Warning + NoticeShown, got {hud1:?} {ms1:?}"
+        ));
     }
 
     let credits_json = serde_json::json!({
@@ -2253,4 +1753,3 @@ fn run_usage_and_readiness_phase(rng: &mut Rng, digest: &mut u64) -> Result<(), 
     *digest = fnv(*digest, &m_len.to_le_bytes());
     Ok(())
 }
-

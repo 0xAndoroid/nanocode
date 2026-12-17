@@ -98,11 +98,8 @@ Its ID is {}.",
                 }
                 println!("browser socket: {}", browser_socket(&home).display());
             }
-            CuaCommand::Run(run_args) => super::run::execute(run_args).await?,
             #[cfg(target_os = "macos")]
-            CuaCommand::DriverMcp => nanocode_computer::embedded::serve_stdio()
-                .await
-                ?,
+            CuaCommand::DriverMcp => nanocode_computer::embedded::serve_stdio().await?,
             CuaCommand::BrowserHost { .. } => {
                 let socket = browser_socket(&home);
                 nanocode_platform::spawn_blocking(move || browser::serve_host(&socket)).await??;

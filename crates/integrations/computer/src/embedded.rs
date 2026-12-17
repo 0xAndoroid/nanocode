@@ -5,8 +5,8 @@ use crate::{
         capture::{CaptureHub, CaptureRequest},
     },
     session::{
-        AstraProfile, ChecklistItem, InkAction, LiveHud, LiveSnapshot, LiveStep, ScreenAnnotation,
-        parse_ink_commands,
+        ChecklistItem, InkAction, LiveHud, LiveSnapshot, LiveStep, ScreenAnnotation,
+        TURBO_CAPTURE_FPS, TURBO_WAIT_BUDGET_MS, parse_ink_commands,
     },
     stream::{
         ActionFence, BATCH_STEPS_MAX, CachedWindow, ControlGate, DesktopMode, FocusTarget,
@@ -1092,7 +1092,8 @@ impl DesktopSession {
     }
 
     fn stream_status(&mut self, args: &Value) -> Result<Value, String> {
-        let profile = AstraProfile::turbo().wire_summary();
+        let profile =
+            json!({"target_fps": TURBO_CAPTURE_FPS, "wait_budget_ms": TURBO_WAIT_BUDGET_MS});
         let cache = self.cache.stats();
         let cache_json = json!({
             "app_hits": cache.app_hits,
@@ -1583,7 +1584,7 @@ fn tools() -> Value {
         tool("interrupt", "Interrupt active and queued desktop actions immediately (zero replay).", obj(json!({"reason": string}), &[])),
         tool("resume", "Clear interrupt state so desktop actions can continue.", obj(json!({}), &[])),
         tool("turn_ended", "Release per-thread desktop leases and clear active HUD overlay state.", obj(json!({"session_id": string, "turn_id": string}), &[])),
-        tool("stream_status", "Inspect active 60fps capture stream, TargetCache metrics, and Astra turbo profile.", obj(json!({"pid": integer, "window_id": integer}), &[])),
+        tool("stream_status", "Inspect active capture stream and TargetCache metrics.", obj(json!({"pid": integer, "window_id": integer}), &[])),
         tool("clipboard_read", "Read clipboard text.", obj(json!({}), &[])),
         tool("clipboard_write", "Write clipboard text.", obj(json!({"text": string}), &["text"])),
     ]})

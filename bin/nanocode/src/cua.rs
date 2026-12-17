@@ -1,6 +1,6 @@
+use std::path::{Path, PathBuf};
 #[cfg(target_os = "macos")]
 use std::process::Command;
-use std::path::{Path, PathBuf};
 
 use nanocode_computer_repl::{browser, browser_socket};
 
@@ -10,8 +10,6 @@ use crate::{
 };
 
 mod command;
-mod repl;
-mod run;
 
 fn home() -> Result<PathBuf> {
     Ok(std::env::var_os("HOME")

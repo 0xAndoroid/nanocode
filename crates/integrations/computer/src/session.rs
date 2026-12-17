@@ -1,124 +1,11 @@
 use crate::stream::{CaptureSource, ControlGate, InterruptReason, LatencySummary, sim};
 use nanocode_sync::Atom;
-use nanocode_sys::base64::STANDARD;
 use serde_json::{Value, json};
 
-pub const ASTRA_MODEL: &str = "gpt-6.3-astra";
-pub const ASTRA_TRANSPORT: &str = "responses_websocket_v2";
 pub const TURBO_CAPTURE_FPS: u32 = 60;
 pub const TURBO_WAIT_BUDGET_MS: u64 = 550;
 pub const TURBO_KEY_WAIT_MS: u64 = 90;
 pub const TURBO_POINTER_WAIT_MS: u64 = 220;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ImageDetailMode {
-    Low,
-    Original,
-    Auto,
-}
-
-impl ImageDetailMode {
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Low => "low",
-            Self::Original => "original",
-            Self::Auto => "auto",
-        }
-    }
-
-    #[must_use]
-    pub fn parse(value: &str) -> Option<Self> {
-        match value.trim().to_ascii_lowercase().as_str() {
-            "low" => Some(Self::Low),
-            "original" | "high" => Some(Self::Original),
-            "auto" => Some(Self::Auto),
-            _ => None,
-        }
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct AstraProfile {
-    pub model: String,
-    pub transport: String,
-    pub responses_lite: bool,
-    pub websocket_warmup: bool,
-    pub incremental_history: bool,
-    pub thinking: String,
-    pub escalate_thinking: String,
-    pub service_tier: String,
-    pub default_image_detail: ImageDetailMode,
-    pub precision_image_detail: ImageDetailMode,
-    pub target_fps: u32,
-    pub wait_budget_ms: u64,
-    pub max_inflight_frames: usize,
-    pub supports_native_audio_input: bool,
-    pub supports_native_video_stream: bool,
-}
-
-impl AstraProfile {
-    #[must_use]
-    pub fn turbo() -> Self {
-        Self {
-            model: ASTRA_MODEL.to_owned(),
-            transport: ASTRA_TRANSPORT.to_owned(),
-            responses_lite: true,
-            websocket_warmup: true,
-            incremental_history: true,
-            thinking: "low".to_owned(),
-            escalate_thinking: "medium".to_owned(),
-            service_tier: "priority".to_owned(),
-            default_image_detail: ImageDetailMode::Low,
-            precision_image_detail: ImageDetailMode::Original,
-            target_fps: TURBO_CAPTURE_FPS,
-            wait_budget_ms: TURBO_WAIT_BUDGET_MS,
-            max_inflight_frames: 1,
-            supports_native_audio_input: true,
-            supports_native_video_stream: false,
-        }
-    }
-
-    #[must_use]
-    pub const fn detail_for_step(&self, precision_needed: bool, consecutive_unchanged: u32) -> ImageDetailMode {
-        if precision_needed || consecutive_unchanged >= 2 {
-            self.precision_image_detail
-        } else {
-            self.default_image_detail
-        }
-    }
-
-    #[must_use]
-    pub fn thinking_for_step(&self, consecutive_unchanged: u32) -> &str {
-        if consecutive_unchanged >= 2 {
-            &self.escalate_thinking
-        } else {
-            &self.thinking
-        }
-    }
-
-    #[must_use]
-    pub fn wire_summary(&self) -> Value {
-        json!({
-            "model": self.model,
-            "transport": self.transport,
-            "responses_lite": self.responses_lite,
-            "websocket_warmup": self.websocket_warmup,
-            "incremental_history": self.incremental_history,
-            "thinking": self.thinking,
-            "escalate_thinking": self.escalate_thinking,
-            "service_tier": self.service_tier,
-            "default_image_detail": self.default_image_detail.as_str(),
-            "precision_image_detail": self.precision_image_detail.as_str(),
-            "target_fps": self.target_fps,
-            "wait_budget_ms": self.wait_budget_ms,
-            "max_inflight_frames": self.max_inflight_frames,
-            "supports_native_audio_input": self.supports_native_audio_input,
-            "supports_native_video_stream": self.supports_native_video_stream,
-            "video_fallback": "bounded_latest_frame_screencapturekit_60fps",
-        })
-    }
-}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HudEvent {
@@ -141,20 +28,9 @@ pub enum HudEvent {
         fused_observe: bool,
         elapsed_ms: u64,
     },
-    ModelTurn {
-        turn: u64,
-        response_id: String,
-        incremental: bool,
-        detail: ImageDetailMode,
-        latency_ms: u64,
-    },
     SteerApplied {
         kind: String,
         summary: String,
-    },
-    AudioFallback {
-        reason: String,
-        transcript: String,
     },
     Interrupted {
         reason: InterruptReason,
@@ -204,21 +80,8 @@ impl HudEvent {
             } => format!(
                 "[cua] act step={step} tool={tool} fused={fused_observe} elapsed={elapsed_ms}ms"
             ),
-            Self::ModelTurn {
-                turn,
-                response_id,
-                incremental,
-                detail,
-                latency_ms,
-            } => format!(
-                "[cua] model turn={turn} id={response_id} delta={incremental} detail={} lat={latency_ms}ms",
-                detail.as_str()
-            ),
             Self::SteerApplied { kind, summary } => {
                 format!("[cua] steer kind={kind} text={summary}")
-            }
-            Self::AudioFallback { reason, transcript } => {
-                format!("[cua] audio-fallback reason={reason} transcript={transcript}")
             }
             Self::Interrupted { reason } => {
                 format!("[cua] STOP interrupted={} (zero replay)", reason.name())
@@ -250,32 +113,28 @@ impl HudEvent {
                 transport,
                 pid,
                 window_id,
-            } => json!({"event": "session_started", "model": model, "transport": transport, "pid": pid, "window_id": window_id}),
+            } => {
+                json!({"event": "session_started", "model": model, "transport": transport, "pid": pid, "window_id": window_id})
+            }
             Self::FrameCaptured {
                 seq,
                 source,
                 changed,
                 latency_ms,
                 dropped_superseded,
-            } => json!({"event": "frame_captured", "seq": seq, "source": source.name(), "changed": changed, "latency_ms": latency_ms, "dropped_superseded": dropped_superseded}),
+            } => {
+                json!({"event": "frame_captured", "seq": seq, "source": source.name(), "changed": changed, "latency_ms": latency_ms, "dropped_superseded": dropped_superseded})
+            }
             Self::ActionDispatched {
                 step,
                 tool,
                 fused_observe,
                 elapsed_ms,
-            } => json!({"event": "action_dispatched", "step": step, "tool": tool, "fused_observe": fused_observe, "elapsed_ms": elapsed_ms}),
-            Self::ModelTurn {
-                turn,
-                response_id,
-                incremental,
-                detail,
-                latency_ms,
-            } => json!({"event": "model_turn", "turn": turn, "response_id": response_id, "incremental": incremental, "detail": detail.as_str(), "latency_ms": latency_ms}),
+            } => {
+                json!({"event": "action_dispatched", "step": step, "tool": tool, "fused_observe": fused_observe, "elapsed_ms": elapsed_ms})
+            }
             Self::SteerApplied { kind, summary } => {
                 json!({"event": "steer_applied", "kind": kind, "summary": summary})
-            }
-            Self::AudioFallback { reason, transcript } => {
-                json!({"event": "audio_fallback", "reason": reason, "transcript": transcript})
             }
             Self::Interrupted { reason } => {
                 json!({"event": "interrupted", "reason": reason.name()})
@@ -283,7 +142,9 @@ impl HudEvent {
             Self::FocusLost {
                 expected_pid,
                 actual_pid,
-            } => json!({"event": "focus_lost", "expected_pid": expected_pid, "actual_pid": actual_pid}),
+            } => {
+                json!({"event": "focus_lost", "expected_pid": expected_pid, "actual_pid": actual_pid})
+            }
             Self::Completed {
                 steps,
                 driver_latency,
@@ -301,40 +162,6 @@ impl HudEvent {
             Self::Error { message } => json!({"event": "error", "message": message}),
         }
     }
-}
-
-#[must_use]
-pub fn encode_wav_data_url(wav_bytes: &[u8]) -> String {
-    format!("data:audio/wav;base64,{}", STANDARD.encode(wav_bytes))
-}
-
-#[must_use]
-pub fn synth_pcm_wav(duration_ms: u32, freq_hz: u32) -> Vec<u8> {
-    let sample_rate: u32 = 16_000;
-    let samples = ((u64::from(sample_rate) * u64::from(duration_ms.clamp(20, 5_000))) / 1000) as usize;
-    let data_len = (samples * 2) as u32;
-    let riff_len = 36 + data_len;
-    let mut out = Vec::with_capacity(44 + samples * 2);
-    out.extend_from_slice(b"RIFF");
-    out.extend_from_slice(&riff_len.to_le_bytes());
-    out.extend_from_slice(b"WAVE");
-    out.extend_from_slice(b"fmt ");
-    out.extend_from_slice(&16u32.to_le_bytes());
-    out.extend_from_slice(&1u16.to_le_bytes());
-    out.extend_from_slice(&1u16.to_le_bytes());
-    out.extend_from_slice(&sample_rate.to_le_bytes());
-    out.extend_from_slice(&(sample_rate * 2).to_le_bytes());
-    out.extend_from_slice(&2u16.to_le_bytes());
-    out.extend_from_slice(&16u16.to_le_bytes());
-    out.extend_from_slice(b"data");
-    out.extend_from_slice(&data_len.to_le_bytes());
-    let period = (sample_rate / freq_hz.max(80)).max(2) as usize;
-    for idx in 0..samples {
-        let half = period / 2;
-        let sample: i16 = if idx % period < half { 6_000 } else { -6_000 };
-        out.extend_from_slice(&sample.to_le_bytes());
-    }
-    out
 }
 
 pub const SIDEBAND_MAX_BYTES: usize = 1024 * 1024;
@@ -395,8 +222,8 @@ impl SidebandCommand {
         if line.len() > SIDEBAND_MAX_BYTES {
             return Err("sideband message exceeds 1 MiB limit".into());
         }
-        let value: Value =
-            serde_json::from_str(line).map_err(|error| format!("invalid sideband JSON: {error}"))?;
+        let value: Value = serde_json::from_str(line)
+            .map_err(|error| format!("invalid sideband JSON: {error}"))?;
         let kind = value["type"]
             .as_str()
             .ok_or("sideband message missing type")?;
@@ -562,51 +389,6 @@ impl HandoffAdmission {
             retired: state.retired_reason.is_some(),
         })
     }
-}
-
-#[must_use]
-pub fn chunk_bem_context(text: &str, max_bytes: usize) -> Vec<String> {
-    let cap = max_bytes.max(1);
-    if text.len() <= cap {
-        return vec![text.to_owned()];
-    }
-    let mut chunks = Vec::new();
-    let mut start = 0;
-    while start < text.len() {
-        let mut end = (start + cap).min(text.len());
-        while end > start && !text.is_char_boundary(end) {
-            end -= 1;
-        }
-        if end == start {
-            if let Some(ch) = text[start..].chars().next() {
-                end = start + ch.len_utf8();
-            } else {
-                break;
-            }
-        }
-        chunks.push(text[start..end].to_owned());
-        start = end;
-    }
-    chunks
-}
-
-#[must_use]
-pub fn sideband_context_events(
-    handoff_id: &str,
-    channel: HandoffChannel,
-    text: &str,
-) -> Vec<Value> {
-    chunk_bem_context(text, CONTEXT_APPEND_MAX_BYTES)
-        .into_iter()
-        .map(|chunk| {
-            json!({
-                "type": "delegation.context.append",
-                "handoff_id": handoff_id,
-                "channel": channel.as_str(),
-                "text": chunk,
-            })
-        })
-        .collect()
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -822,7 +604,10 @@ pub fn parse_ink_commands(script: &str) -> Vec<InkAction> {
                             }
                         }
                         "radius" => {
-                            if let Some(v) = rest.get(idx + 1).and_then(|s| parse_ink_finite(s, 0.0, 512.0)) {
+                            if let Some(v) = rest
+                                .get(idx + 1)
+                                .and_then(|s| parse_ink_finite(s, 0.0, 512.0))
+                            {
                                 radius = Some(v);
                                 idx += 2;
                             } else {
@@ -955,7 +740,10 @@ pub fn parse_ink_commands(script: &str) -> Vec<InkAction> {
                 while idx < rest.len() {
                     match rest[idx].to_ascii_lowercase().as_str() {
                         "width" => {
-                            if let Some(v) = rest.get(idx + 1).and_then(|s| parse_ink_finite(s, 0.5, 64.0)) {
+                            if let Some(v) = rest
+                                .get(idx + 1)
+                                .and_then(|s| parse_ink_finite(s, 0.5, 64.0))
+                            {
                                 stroke_width = Some(v);
                                 idx += 2;
                             } else {
@@ -1019,7 +807,10 @@ pub fn parse_ink_commands(script: &str) -> Vec<InkAction> {
                 while idx < tokens.len() {
                     match tokens[idx].to_ascii_lowercase().as_str() {
                         "width" => {
-                            if let Some(v) = tokens.get(idx + 1).and_then(|s| parse_ink_finite(s, 0.5, 64.0)) {
+                            if let Some(v) = tokens
+                                .get(idx + 1)
+                                .and_then(|s| parse_ink_finite(s, 0.5, 64.0))
+                            {
                                 stroke_width = Some(v);
                                 idx += 2;
                             } else {
@@ -1086,7 +877,10 @@ pub fn parse_ink_commands(script: &str) -> Vec<InkAction> {
                             }
                         }
                         "width" => {
-                            if let Some(v) = rest.get(idx + 1).and_then(|s| parse_ink_finite(s, 0.5, 64.0)) {
+                            if let Some(v) = rest
+                                .get(idx + 1)
+                                .and_then(|s| parse_ink_finite(s, 0.5, 64.0))
+                            {
                                 stroke_width = Some(v);
                                 idx += 2;
                             } else {
@@ -1150,7 +944,10 @@ pub fn parse_ink_commands(script: &str) -> Vec<InkAction> {
                             }
                         }
                         "width" => {
-                            if let Some(v) = rest.get(idx + 1).and_then(|s| parse_ink_finite(s, 0.5, 64.0)) {
+                            if let Some(v) = rest
+                                .get(idx + 1)
+                                .and_then(|s| parse_ink_finite(s, 0.5, 64.0))
+                            {
                                 stroke_width = Some(v);
                                 idx += 2;
                             } else {
@@ -1224,7 +1021,11 @@ pub struct LiveSnapshot {
 impl LiveSnapshot {
     #[must_use]
     pub fn meta_json(&self) -> Value {
-        let annotations: Vec<Value> = self.annotations.iter().map(ScreenAnnotation::to_json).collect();
+        let annotations: Vec<Value> = self
+            .annotations
+            .iter()
+            .map(ScreenAnnotation::to_json)
+            .collect();
         let pill = if self.pill_label.is_empty() {
             &self.step_summary
         } else {
@@ -1398,531 +1199,6 @@ pub struct LiveStep<'a> {
     pub step_summary: &'a str,
     pub cursor: Option<(f64, f64)>,
     pub updated_ms: u64,
-}
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum WireTurnEvent {
-    TextDelta {
-        phase: crate::voice::BemPhase,
-        text: String,
-    },
-    StreamedStatement {
-        call_id: String,
-        tool_name: String,
-        statement: String,
-    },
-    FunctionCall(Value),
-    Completed(Value),
-    Failed(u16, Value),
-}
-
-#[derive(Clone, Debug, Default)]
-pub struct StreamingStatementParser {
-    buf: String,
-    depth: usize,
-    in_quote: Option<char>,
-    escaped: bool,
-    in_line_comment: bool,
-    in_block_comment: bool,
-    prev_char: Option<char>,
-}
-
-impl StreamingStatementParser {
-    #[must_use]
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    pub fn push_delta(&mut self, delta: &str) -> Vec<String> {
-        let mut out = Vec::new();
-        if sim::mutated(sim::Mutation::BreakStatementStreaming) {
-            self.buf.push_str(delta);
-            return out;
-        }
-        for ch in delta.chars() {
-            if self.in_line_comment {
-                self.buf.push(ch);
-                if ch == '\n' {
-                    self.in_line_comment = false;
-                }
-                self.prev_char = Some(ch);
-                continue;
-            }
-            if self.in_block_comment {
-                self.buf.push(ch);
-                if self.prev_char == Some('*') && ch == '/' {
-                    self.in_block_comment = false;
-                }
-                self.prev_char = Some(ch);
-                continue;
-            }
-            if let Some(q) = self.in_quote {
-                self.buf.push(ch);
-                if self.escaped {
-                    self.escaped = false;
-                } else if ch == '\\' {
-                    self.escaped = true;
-                } else if ch == q {
-                    self.in_quote = None;
-                }
-                self.prev_char = Some(ch);
-                continue;
-            }
-            if self.prev_char == Some('/') && ch == '/' {
-                self.buf.push(ch);
-                self.in_line_comment = true;
-                self.prev_char = Some(ch);
-                continue;
-            }
-            if self.prev_char == Some('/') && ch == '*' {
-                self.buf.push(ch);
-                self.in_block_comment = true;
-                self.prev_char = Some(ch);
-                continue;
-            }
-            match ch {
-                '\'' | '"' | '\u{60}' => {
-                    self.in_quote = Some(ch);
-                    self.buf.push(ch);
-                }
-                '(' | '{' | '[' => {
-                    self.depth += 1;
-                    self.buf.push(ch);
-                }
-                ')' | '}' | ']' => {
-                    self.depth = self.depth.saturating_sub(1);
-                    self.buf.push(ch);
-                }
-                ';' | '\n' if self.depth == 0 => {
-                    let trimmed = self.buf.trim();
-                    if !trimmed.is_empty() && !trimmed.starts_with("//") {
-                        out.push(trimmed.to_owned());
-                    }
-                    self.buf.clear();
-                }
-                _ => self.buf.push(ch),
-            }
-            self.prev_char = Some(ch);
-        }
-        out
-    }
-
-    pub fn finish(&mut self) -> Vec<String> {
-        let mut out = Vec::new();
-        let trimmed = self.buf.trim();
-        if !trimmed.is_empty() {
-            out.push(trimmed.to_owned());
-        }
-        self.buf.clear();
-        self.depth = 0;
-        self.in_quote = None;
-        self.escaped = false;
-        self.in_line_comment = false;
-        self.in_block_comment = false;
-        self.prev_char = None;
-        out
-    }
-}
-
-pub struct AstraWireSession {
-    profile: AstraProfile,
-    codex_chatgpt: bool,
-    session_id: String,
-    instructions: String,
-    developer_prompt: Option<String>,
-    tools_schema: Value,
-    use_priority_tier: bool,
-    turn_state: Option<String>,
-    previous_response_id: Option<String>,
-    turn_index: u64,
-    dispatched_call_ids: Vec<String>,
-    active_custom_call_id: Option<String>,
-    active_custom_call_name: Option<String>,
-    active_custom_streamed_count: usize,
-    stmt_parser: StreamingStatementParser,
-    bem: crate::voice::BemChannelParser,
-}
-
-impl AstraWireSession {
-    #[must_use]
-    pub fn new(
-        profile: AstraProfile,
-        codex_chatgpt: bool,
-        session_id: String,
-        instructions: String,
-        tools_schema: Value,
-    ) -> Self {
-        Self::with_developer_prompt(
-            profile,
-            codex_chatgpt,
-            session_id,
-            instructions,
-            None,
-            tools_schema,
-        )
-    }
-
-    #[must_use]
-    pub fn with_developer_prompt(
-        profile: AstraProfile,
-        codex_chatgpt: bool,
-        session_id: String,
-        instructions: String,
-        developer_prompt: Option<String>,
-        tools_schema: Value,
-    ) -> Self {
-        let use_priority_tier = profile.service_tier == "priority";
-        Self {
-            profile,
-            codex_chatgpt,
-            session_id,
-            instructions,
-            developer_prompt,
-            tools_schema,
-            use_priority_tier,
-            turn_state: None,
-            previous_response_id: None,
-            turn_index: 0,
-            dispatched_call_ids: Vec::new(),
-            active_custom_call_id: None,
-            active_custom_call_name: None,
-            active_custom_streamed_count: 0,
-            stmt_parser: StreamingStatementParser::new(),
-            bem: crate::voice::BemChannelParser::new(),
-        }
-    }
-
-    pub const fn disable_priority_tier(&mut self) {
-        self.use_priority_tier = false;
-    }
-
-    #[must_use]
-    pub const fn priority_tier_enabled(&self) -> bool {
-        self.use_priority_tier
-    }
-
-    pub fn record_upgrade_turn_state(&mut self, header: Option<&str>) {
-        if sim::mutated(sim::Mutation::DropStickyTurnState) {
-            self.turn_state = None;
-            return;
-        }
-        if let Some(value) = header.map(str::trim).filter(|s| !s.is_empty()) {
-            self.turn_state = Some(value.to_owned());
-        }
-    }
-
-    #[must_use]
-    pub fn sticky_turn_state(&self) -> Option<&str> {
-        if sim::mutated(sim::Mutation::DropStickyTurnState) {
-            return None;
-        }
-        self.turn_state.as_deref()
-    }
-
-    #[must_use]
-    pub fn previous_response_id(&self) -> Option<&str> {
-        self.previous_response_id.as_deref()
-    }
-
-    pub fn set_previous_response_id(&mut self, id: Option<String>) {
-        if sim::mutated(sim::Mutation::SkipWsPrewarm) && self.turn_index == 0 {
-            self.previous_response_id = None;
-            return;
-        }
-        self.previous_response_id = id;
-    }
-
-    #[must_use]
-    pub fn build_prewarm_request(&self) -> Option<Value> {
-        if !self.profile.websocket_warmup || sim::mutated(sim::Mutation::SkipWsPrewarm) {
-            return None;
-        }
-        let prewarm_input = if let Some(dev) = &self.developer_prompt
-            && !sim::mutated(sim::Mutation::SkipDeveloperPrewarm)
-        {
-            json!([{
-                "role": "developer",
-                "content": [{ "type": "input_text", "text": dev }]
-            }])
-        } else {
-            json!([])
-        };
-        let mut body = self.base_request(prewarm_input, false);
-        body["type"] = "response.create".into();
-        body["generate"] = false.into();
-        Some(body)
-    }
-
-    #[must_use]
-    pub fn build_turn_request(&mut self, input_items: Value) -> Value {
-        self.turn_index += 1;
-        let mutate_props =
-            sim::mutated(sim::Mutation::MutateContinuationProps) && self.turn_index >= 2;
-        let mut body = self.base_request(input_items, mutate_props);
-        if let Some(prev) = &self.previous_response_id {
-            body["previous_response_id"] = prev.clone().into();
-        }
-        body
-    }
-
-    fn base_request(&self, input_items: Value, mutate_props: bool) -> Value {
-        let effort = if mutate_props {
-            self.profile.escalate_thinking.as_str()
-        } else {
-            self.profile.thinking.as_str()
-        };
-        let mut reasoning = json!({"effort": effort});
-        if sim::mutated(sim::Mutation::InvalidReasoningSummary) {
-            reasoning["summary"] = "none".into();
-        }
-        let effective_instructions = if sim::mutated(sim::Mutation::SkipDeveloperPrewarm)
-            && let Some(dev) = &self.developer_prompt
-        {
-            dev.as_str()
-        } else {
-            self.instructions.as_str()
-        };
-        let tools_val = if sim::mutated(sim::Mutation::BreakCustomToolMode) {
-            json!([{
-                "type": "function",
-                "name": "cua_repl",
-                "parameters": {"type": "object", "properties": {"code": {"type": "string"}}}
-            }])
-        } else {
-            self.tools_schema.clone()
-        };
-        if self.codex_chatgpt {
-            let mut body = json!({
-                "model": self.profile.model,
-                "instructions": effective_instructions,
-                "input": input_items,
-                "tools": tools_val,
-                "tool_choice": "auto",
-                "parallel_tool_calls": true,
-                "reasoning": reasoning,
-                "store": false,
-                "prompt_cache_key": self.session_id,
-                "client_metadata": {
-                    "x-codex-responses-lite": if self.profile.responses_lite { "true" } else { "false" }
-                }
-            });
-            if self.use_priority_tier && !sim::mutated(sim::Mutation::DropPriorityTier) {
-                body["service_tier"] = "priority".into();
-            }
-            body
-        } else {
-            let mut body = json!({
-                "model": self.profile.model,
-                "instructions": effective_instructions,
-                "input": input_items,
-                "tools": tools_val,
-                "tool_choice": "auto",
-                "parallel_tool_calls": true,
-                "reasoning": reasoning,
-                "prompt_cache_key": self.session_id,
-                "prompt_cache_retention": "in-memory"
-            });
-            if self.use_priority_tier && !sim::mutated(sim::Mutation::DropPriorityTier) {
-                body["service_tier"] = self.profile.service_tier.clone().into();
-            }
-            body
-        }
-    }
-
-    #[must_use]
-    pub fn continuation_fingerprint(request: &Value) -> u64 {
-        let projected = json!({
-            "model": request["model"],
-            "instructions": request["instructions"],
-            "tools": request["tools"],
-            "tool_choice": request["tool_choice"],
-            "parallel_tool_calls": request["parallel_tool_calls"],
-            "reasoning": request["reasoning"],
-            "store": request["store"],
-            "prompt_cache_key": request["prompt_cache_key"],
-            "service_tier": request["service_tier"],
-            "client_metadata": request["client_metadata"],
-        });
-        let raw = projected.to_string();
-        crate::stream::hash_bytes(raw.as_bytes())
-    }
-
-    #[must_use]
-    pub fn tool_output_item(call_item: &Value, call_id: &str, output: String) -> Value {
-        let is_custom = call_item["type"] == "custom_tool_call"
-            && !sim::mutated(sim::Mutation::BreakCustomToolMode);
-        json!({
-            "type": if is_custom { "custom_tool_call_output" } else { "function_call_output" },
-            "call_id": call_id,
-            "output": output,
-        })
-    }
-
-    pub fn begin_turn(&mut self) {
-        self.dispatched_call_ids.clear();
-        self.active_custom_call_id = None;
-        self.active_custom_call_name = None;
-        self.active_custom_streamed_count = 0;
-        self.stmt_parser = StreamingStatementParser::new();
-        self.bem = crate::voice::BemChannelParser::new();
-    }
-
-    pub fn on_ws_event(&mut self, event: &Value) -> Vec<WireTurnEvent> {
-        let mut out = Vec::new();
-        match event["type"].as_str() {
-            Some("response.output_text.delta") => {
-                if let Some(delta) = event["delta"].as_str() {
-                    for (phase, text) in self.bem.push_delta(delta) {
-                        out.push(WireTurnEvent::TextDelta { phase, text });
-                    }
-                }
-            }
-            Some("response.output_item.added") => {
-                if event["item"]["type"] == "custom_tool_call" {
-                    let cid = event["item"]["call_id"]
-                        .as_str()
-                        .unwrap_or("call")
-                        .to_owned();
-                    let name = event["item"]["name"]
-                        .as_str()
-                        .unwrap_or("cua_repl")
-                        .to_owned();
-                    self.active_custom_call_id = Some(cid);
-                    self.active_custom_call_name = Some(name);
-                    self.active_custom_streamed_count = 0;
-                    self.stmt_parser = StreamingStatementParser::new();
-                }
-            }
-            Some("response.custom_tool_call_input.delta") => {
-                if let Some(delta) = event["delta"].as_str() {
-                    let cid = self
-                        .active_custom_call_id
-                        .clone()
-                        .unwrap_or_else(|| "call".to_owned());
-                    let name = self
-                        .active_custom_call_name
-                        .clone()
-                        .unwrap_or_else(|| "cua_repl".to_owned());
-                    for statement in self.stmt_parser.push_delta(delta) {
-                        self.active_custom_streamed_count += 1;
-                        out.push(WireTurnEvent::StreamedStatement {
-                            call_id: cid.clone(),
-                            tool_name: name.clone(),
-                            statement,
-                        });
-                    }
-                }
-            }
-            Some("response.output_item.done") => {
-                let it = event["item"]["type"].as_str();
-                if matches!(it, Some("function_call" | "custom_tool_call")) {
-                    if it == Some("custom_tool_call") {
-                        let cid = event["item"]["call_id"]
-                            .as_str()
-                            .or(self.active_custom_call_id.as_deref())
-                            .unwrap_or("call")
-                            .to_owned();
-                        let name = event["item"]["name"]
-                            .as_str()
-                            .or(self.active_custom_call_name.as_deref())
-                            .unwrap_or("cua_repl")
-                            .to_owned();
-                        for statement in self.stmt_parser.finish() {
-                            self.active_custom_streamed_count += 1;
-                            out.push(WireTurnEvent::StreamedStatement {
-                                call_id: cid.clone(),
-                                tool_name: name.clone(),
-                                statement,
-                            });
-                        }
-                        self.active_custom_call_id = None;
-                        self.active_custom_call_name = None;
-                    }
-                    let cid = event["item"]["call_id"]
-                        .as_str()
-                        .unwrap_or_default()
-                        .to_owned();
-                    let already = !cid.is_empty()
-                        && self.dispatched_call_ids.iter().any(|seen| seen == &cid);
-                    if !already || sim::mutated(sim::Mutation::DuplicateStreamedToolCall) {
-                        if !cid.is_empty() {
-                            self.dispatched_call_ids.push(cid);
-                        }
-                        let mut item = event["item"].clone();
-                        if it == Some("custom_tool_call") && self.active_custom_streamed_count > 0 {
-                            item["streamed_statements"] =
-                                (self.active_custom_streamed_count as u64).into();
-                        }
-                        self.active_custom_streamed_count = 0;
-                        out.push(WireTurnEvent::FunctionCall(item));
-                    }
-                }
-            }
-            Some("response.completed") => {
-                for (phase, text) in self.bem.finish() {
-                    out.push(WireTurnEvent::TextDelta { phase, text });
-                }
-                let resp = event["response"].clone();
-                if let Some(id) = resp["id"].as_str().filter(|s| !s.is_empty()) {
-                    self.previous_response_id = Some(id.to_owned());
-                }
-                if let Some(items) = resp["output"].as_array() {
-                    for item in items {
-                        if !matches!(
-                            item["type"].as_str(),
-                            Some("function_call" | "custom_tool_call")
-                        ) {
-                            continue;
-                        }
-                        let cid = item["call_id"].as_str().unwrap_or_default();
-                        let already = !cid.is_empty()
-                            && self.dispatched_call_ids.iter().any(|seen| seen == cid);
-                        if !already || sim::mutated(sim::Mutation::DuplicateStreamedToolCall) {
-                            if !cid.is_empty() {
-                                self.dispatched_call_ids.push(cid.to_owned());
-                            }
-                            out.push(WireTurnEvent::FunctionCall(item.clone()));
-                        }
-                    }
-                }
-                out.push(WireTurnEvent::Completed(resp));
-            }
-            Some("response.failed" | "error") => {
-                let raw = event.to_string();
-                if raw.contains("previous_response_not_found")
-                    || raw.contains("responses_request_properties_mismatch")
-                {
-                    self.previous_response_id = None;
-                }
-                out.push(WireTurnEvent::Failed(400, event.clone()));
-            }
-            None if event.get("output").is_some() => {
-                if let Some(id) = event["id"].as_str().filter(|s| !s.is_empty()) {
-                    self.previous_response_id = Some(id.to_owned());
-                }
-                if let Some(items) = event["output"].as_array() {
-                    for item in items {
-                        if matches!(
-                            item["type"].as_str(),
-                            Some("function_call" | "custom_tool_call")
-                        ) {
-                            let cid = item["call_id"].as_str().unwrap_or_default();
-                            let already = !cid.is_empty()
-                                && self.dispatched_call_ids.iter().any(|seen| seen == cid);
-                            if !already || sim::mutated(sim::Mutation::DuplicateStreamedToolCall) {
-                                if !cid.is_empty() {
-                                    self.dispatched_call_ids.push(cid.to_owned());
-                                }
-                                out.push(WireTurnEvent::FunctionCall(item.clone()));
-                            }
-                        }
-                    }
-                }
-                out.push(WireTurnEvent::Completed(event.clone()));
-            }
-            _ => {}
-        }
-        out
-    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

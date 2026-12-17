@@ -42,42 +42,24 @@ pub mod sim {
         IgnoreDeadline,
         IgnoreAppLease,
         LeakTypedTextInHud,
-        IgnoreVoiceBargeIn,
-        ReopenWsPerStep,
-        CoupleVoiceToHeadless,
-        SkipWsPrewarm,
-        MutateContinuationProps,
-        InvalidReasoningSummary,
-        DropPriorityTier,
-        SkipDeveloperPrewarm,
-        BreakCustomToolMode,
-        BreakStatementStreaming,
-        DropStickyTurnState,
-        DuplicateStreamedToolCall,
         SkipAxDiff,
         ClobberClipboardOnPaste,
         FlatSlowSettleBudget,
-        FlushPartialBemTag,
-        DropFramelessDelegation,
-        WrongQuicksilverHeader,
         ReplSkipInterrupt,
         DropInkPrimitives,
         CorruptInkCoords,
         IgnoreQuietPeriod,
         ExcessiveKeyDelay,
-        BreakWebRtcCallFlow,
-        UnboundedSidebandBackoff,
-        UnboundedAudioFrameQueue,
         IgnoreTransceiverLimits,
         SkipSessionCreatedMatch,
         IgnoreBatchSeqOrder,
-        AllowInterleavedMemoryChunks,
-        IgnoreReservationExpiry,
+        IgnoreStaleContext,
+        CorruptStimeSei,
         IgnoreUsageLimits,
     }
 
     impl Mutation {
-        pub const ALL: [Self; 50] = [
+        pub const ALL: [Self; 32] = [
             Self::AcceptStaleFrame,
             Self::AcceptReorderedFrame,
             Self::SkipFocusCheck,
@@ -96,37 +78,19 @@ pub mod sim {
             Self::IgnoreDeadline,
             Self::IgnoreAppLease,
             Self::LeakTypedTextInHud,
-            Self::IgnoreVoiceBargeIn,
-            Self::ReopenWsPerStep,
-            Self::CoupleVoiceToHeadless,
-            Self::SkipWsPrewarm,
-            Self::MutateContinuationProps,
-            Self::InvalidReasoningSummary,
-            Self::DropPriorityTier,
-            Self::SkipDeveloperPrewarm,
-            Self::BreakCustomToolMode,
-            Self::BreakStatementStreaming,
-            Self::DropStickyTurnState,
-            Self::DuplicateStreamedToolCall,
             Self::SkipAxDiff,
             Self::ClobberClipboardOnPaste,
             Self::FlatSlowSettleBudget,
-            Self::FlushPartialBemTag,
-            Self::DropFramelessDelegation,
-            Self::WrongQuicksilverHeader,
             Self::ReplSkipInterrupt,
             Self::DropInkPrimitives,
             Self::CorruptInkCoords,
             Self::IgnoreQuietPeriod,
             Self::ExcessiveKeyDelay,
-            Self::BreakWebRtcCallFlow,
-            Self::UnboundedSidebandBackoff,
-            Self::UnboundedAudioFrameQueue,
             Self::IgnoreTransceiverLimits,
             Self::SkipSessionCreatedMatch,
             Self::IgnoreBatchSeqOrder,
-            Self::AllowInterleavedMemoryChunks,
-            Self::IgnoreReservationExpiry,
+            Self::IgnoreStaleContext,
+            Self::CorruptStimeSei,
             Self::IgnoreUsageLimits,
         ];
 
@@ -152,37 +116,19 @@ pub mod sim {
                 Self::IgnoreDeadline => "ignore_deadline",
                 Self::IgnoreAppLease => "ignore_app_lease",
                 Self::LeakTypedTextInHud => "leak_typed_text_in_hud",
-                Self::IgnoreVoiceBargeIn => "ignore_voice_barge_in",
-                Self::ReopenWsPerStep => "reopen_ws_per_step",
-                Self::CoupleVoiceToHeadless => "couple_voice_to_headless",
-                Self::SkipWsPrewarm => "skip_ws_prewarm",
-                Self::MutateContinuationProps => "mutate_continuation_props",
-                Self::InvalidReasoningSummary => "invalid_reasoning_summary",
-                Self::DropPriorityTier => "drop_priority_tier",
-                Self::SkipDeveloperPrewarm => "skip_developer_prewarm",
-                Self::BreakCustomToolMode => "break_custom_tool_mode",
-                Self::BreakStatementStreaming => "break_statement_streaming",
-                Self::DropStickyTurnState => "drop_sticky_turn_state",
-                Self::DuplicateStreamedToolCall => "duplicate_streamed_tool_call",
                 Self::SkipAxDiff => "skip_ax_diff",
                 Self::ClobberClipboardOnPaste => "clobber_clipboard_on_paste",
                 Self::FlatSlowSettleBudget => "flat_slow_settle_budget",
-                Self::FlushPartialBemTag => "flush_partial_bem_tag",
-                Self::DropFramelessDelegation => "drop_frameless_delegation",
-                Self::WrongQuicksilverHeader => "wrong_quicksilver_header",
                 Self::ReplSkipInterrupt => "repl_skip_interrupt",
                 Self::DropInkPrimitives => "drop_ink_primitives",
                 Self::CorruptInkCoords => "corrupt_ink_coords",
                 Self::IgnoreQuietPeriod => "ignore_quiet_period",
                 Self::ExcessiveKeyDelay => "excessive_key_delay",
-                Self::BreakWebRtcCallFlow => "break_webrtc_call_flow",
-                Self::UnboundedSidebandBackoff => "unbounded_sideband_backoff",
-                Self::UnboundedAudioFrameQueue => "unbounded_audio_frame_queue",
                 Self::IgnoreTransceiverLimits => "ignore_transceiver_limits",
                 Self::SkipSessionCreatedMatch => "skip_session_created_match",
                 Self::IgnoreBatchSeqOrder => "ignore_batch_seq_order",
-                Self::AllowInterleavedMemoryChunks => "allow_interleaved_memory_chunks",
-                Self::IgnoreReservationExpiry => "ignore_reservation_expiry",
+                Self::IgnoreStaleContext => "ignore_stale_context",
+                Self::CorruptStimeSei => "corrupt_stime_sei",
                 Self::IgnoreUsageLimits => "ignore_usage_limits",
             }
         }
@@ -1301,8 +1247,9 @@ impl SteerQueue {
             return AudioWireOutcome::Refused("Audio steering payload is empty.".into());
         }
         if endpoint_supports_audio {
-            return AudioWireOutcome::NativeInputAudio(crate::session::encode_wav_data_url(
-                wav_bytes,
+            return AudioWireOutcome::NativeInputAudio(format!(
+                "data:audio/wav;base64,{}",
+                nanocode_sys::base64::STANDARD.encode(wav_bytes)
             ));
         }
         match transcript_fallback.map(str::trim).filter(|t| !t.is_empty()) {
@@ -1388,14 +1335,20 @@ pub fn step_line(action: &str, app_name: &str, args: &serde_json::Value) -> Stri
         "press_key" => format!("Pressed key in {target}"),
         "type_text" => {
             if sim::mutated(sim::Mutation::LeakTypedTextInHud) {
-                format!("Typed {} in {target}", args["text"].as_str().unwrap_or_default())
+                format!(
+                    "Typed {} in {target}",
+                    args["text"].as_str().unwrap_or_default()
+                )
             } else {
                 format!("Typed text in {target}")
             }
         }
         "paste" => {
             if sim::mutated(sim::Mutation::LeakTypedTextInHud) {
-                format!("Pasted {} in {target}", args["text"].as_str().unwrap_or_default())
+                format!(
+                    "Pasted {} in {target}",
+                    args["text"].as_str().unwrap_or_default()
+                )
             } else {
                 format!("Pasted text in {target}")
             }
@@ -1459,7 +1412,11 @@ impl InputQuietGuard {
     }
 
     #[must_use]
-    pub fn with_windows(click_quiet_ms: u64, pointer_quiet_ms: u64, keyboard_quiet_ms: u64) -> Self {
+    pub fn with_windows(
+        click_quiet_ms: u64,
+        pointer_quiet_ms: u64,
+        keyboard_quiet_ms: u64,
+    ) -> Self {
         Self {
             state: Atom::new(QuietState::default()),
             click_quiet_ms,
@@ -1496,23 +1453,12 @@ impl InputQuietGuard {
         }
         let state = self.state.read(|s| *s);
         let until = match action {
-            "observe"
-            | "list_apps"
-            | "list_windows"
-            | "screen_annotate"
-            | "stream_status"
-            | "interrupt"
-            | "resume"
-            | "turn_ended" => 0,
+            "observe" | "list_apps" | "list_windows" | "screen_annotate" | "stream_status"
+            | "interrupt" | "resume" | "turn_ended" => 0,
             "click" | "drag" | "scroll" | "pointer" | "move" | "mouse" => {
                 state.click_until_ms.max(state.pointer_until_ms)
             }
-            "type_text"
-            | "press_key"
-            | "paste"
-            | "keyboard"
-            | "key"
-            | "set_value"
+            "type_text" | "press_key" | "paste" | "keyboard" | "key" | "set_value"
             | "select_text" => state.keyboard_until_ms.max(state.click_until_ms),
             _ => state
                 .click_until_ms
