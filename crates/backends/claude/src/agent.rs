@@ -1120,6 +1120,7 @@ pub struct ClaudeBuilder {
     max_tokens: Option<u32>,
     effort: Option<crate::Effort>,
     thinking_explicit: bool,
+    model_choice: ModelChoice,
     thinking_mode: ThinkingMode,
     automatic_cache: bool,
     cache_one_hour: bool,
@@ -1241,6 +1242,7 @@ impl ClaudeBuilder {
             max_tokens: None,
             effort: None,
             thinking_explicit: false,
+            model_choice: ModelChoice::Configured,
             thinking_mode: ThinkingMode::Automatic,
             automatic_cache: true,
             cache_one_hour: false,
@@ -1408,7 +1410,7 @@ impl ClaudeBuilder {
         Ok(this)
     }
 
-    fn apply_restored(mut self, restored: Option<Snapshot>) -> Result<Self> {
+    fn apply_restored(mut self, mut restored: Option<Snapshot>) -> Result<Self> {
         if let (Some(configured), Some(stored)) = (&self.restored, &restored)
             && !configured.same_persisted(stored)
         {
@@ -1425,10 +1427,30 @@ impl ClaudeBuilder {
                     "recorded Claude model must not be empty".into(),
                 ));
             }
-            self.claude.model = model.clone();
+            if self.model_choice == ModelChoice::Configured
+                || crate::sim::mutated(crate::sim::Mutation::ReopenKeepsRecordedModel)
+            {
+                self.claude.model = model.clone();
+            } else if *model != self.claude.model {
+                nanocode_trace::info!(
+                    target: "nanocode_claude",
+                    recorded_model = %model,
+                    requested_model = %self.claude.model,
+                    "the session reopens on the requested model instead of its recorded one; its refusal fallback and escalation start over, and the prompt cache does not carry over"
+                );
+                self.model_choice = ModelChoice::Switched;
+            }
+        }
+        if self.model_choice == ModelChoice::Switched
+            && !crate::sim::mutated(crate::sim::Mutation::SwitchKeepsLatch)
+            && let Some(snapshot) = &mut restored
+        {
+            snapshot.conversation.fallback_latch = FallbackLatch::Main;
+            snapshot.conversation.escalated = false;
         }
 
         if let Some(snapshot) = &restored
+            && self.model_choice != ModelChoice::Switched
             && (snapshot.effort.is_some() || snapshot.thinking_disabled || snapshot.fast_mode)
         {
             if let Ok(model) = self
@@ -1689,6 +1711,11 @@ impl ClaudeBuilder {
 
     pub const fn omit_media_on_empty_cut(mut self, enabled: bool) -> Self {
         self.omit_media_on_empty_cut = enabled;
+        self
+    }
+
+    pub(crate) const fn model_requested(mut self) -> Self {
+        self.model_choice = ModelChoice::Requested;
         self
     }
 
@@ -3378,6 +3405,13 @@ impl EffortPin {
     const fn is_unpinned(&self) -> bool {
         matches!(self, Self::Unpinned)
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ModelChoice {
+    Configured,
+    Requested,
+    Switched,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -9145,6 +9179,9 @@ impl ClaudeBuilder {
         }
         builder.validate_model(&request.model.model)?;
         builder.claude.model = request.model.model;
+        if request.checkpoint.is_none() {
+            builder.model_choice = ModelChoice::Requested;
+        }
         builder = builder
             .workspace(request.workspace.to_string_lossy().into_owned())
             .spawn_factory(request.spawn_factory)
@@ -9520,6 +9557,7 @@ pub fn check_claude_parity(timeout_float: f64) -> std::result::Result<ClaudePari
         open: None,
         steers: Vec::new(),
         model: Some("claude-opus-5-5".into()),
+        main: Some("claude-opus-5-5".into()),
         effort: Some(crate::Effort::Max),
         summary: None,
         tokens: 0,

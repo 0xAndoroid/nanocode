@@ -28,6 +28,7 @@ pub(super) fn build_inner(mut builder: ClaudeBuilder) -> Result<(Arc<State>, Age
     recipe.initial_developer_notices = Vec::new();
     recipe.lineage = None;
     recipe.conversation_id = None;
+    recipe.model_choice = super::ModelChoice::Configured;
     recipe.system_context = None;
 
     recipe.policy = None;

@@ -2534,6 +2534,7 @@ pub(crate) struct Restored {
     pub(crate) open: Option<(String, u32)>,
     pub(crate) steers: Vec<(String, PendingSteer)>,
     pub(crate) model: Option<String>,
+    pub(crate) main: Option<String>,
     pub(crate) effort: Option<crate::Effort>,
     pub(crate) summary: Option<String>,
     pub(crate) tokens: u64,
@@ -4153,6 +4154,12 @@ impl ClaudeFold {
                 .template
                 .as_ref()
                 .map(|template| template.request.model.clone()),
+            main: self.template.as_ref().map(|template| {
+                template.rendering.as_ref().map_or_else(
+                    || template.request.model.clone(),
+                    |rendering| rendering.policy.model.clone(),
+                )
+            }),
             effort: self
                 .messages
                 .iter()
