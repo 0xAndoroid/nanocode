@@ -885,6 +885,16 @@ default_table='
 1 canary_reopen_model_pi_keeps_recorded_model canary:8 --scenario reopen_model --mutation pi_keeps_recorded_model
 1 pi_harness_tools pass --scenario pi_harness_tools
 1 canary_pi_harness_tools_harness_tools_unlisted canary:8 --scenario pi_harness_tools --mutation harness_tools_unlisted
+1 prompt_pin pass --scenario prompt_pin
+1 canary_prompt_pin_claude_pin_drops_on_settings canary:8 --scenario prompt_pin --mutation claude_pin_drops_on_settings
+1 canary_prompt_pin_claude_system_drift_silent canary:8 --scenario prompt_pin --mutation claude_system_drift_silent
+1 canary_prompt_pin_claude_drift_notice_repeats canary:8 --scenario prompt_pin --mutation claude_drift_notice_repeats
+1 canary_prompt_pin_codex_pin_drops_on_settings canary:8 --scenario prompt_pin --mutation codex_pin_drops_on_settings
+1 canary_prompt_pin_codex_drift_notice_repeats canary:8 --scenario prompt_pin --mutation codex_drift_notice_repeats
+1 canary_prompt_pin_gemini_pin_drops_on_settings canary:8 --scenario prompt_pin --mutation gemini_pin_drops_on_settings
+1 canary_prompt_pin_gemini_drift_notice_repeats canary:8 --scenario prompt_pin --mutation gemini_drift_notice_repeats
+1 canary_prompt_pin_pi_pin_drops_on_settings canary:8 --scenario prompt_pin --mutation pi_pin_drops_on_settings
+1 canary_prompt_pin_pi_drift_notice_repeats canary:8 --scenario prompt_pin --mutation pi_drift_notice_repeats
 4 wire_parity pass --scenario wire_parity
 8 pi_parity pass --scenario pi_parity
 2 pi_parity_twice pass --scenario pi_parity --twice

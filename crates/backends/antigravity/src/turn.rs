@@ -1226,8 +1226,16 @@ impl Inner {
             settings.as_deref(),
         ))];
         parts.extend(attachments);
-        if let Some(notice) = self.pending_system_notice.update(Option::take) {
-            parts.push(Part::text(system_message(&notice)));
+        if let Some(notice) = self
+            .pending_system_notice
+            .update(Option::take)
+            .map(|notice| system_message(&notice))
+            .filter(|notice| {
+                crate::sim::mutated(crate::sim::Mutation::DriftNoticeRepeats)
+                    || latest_drift_notice(&state.contents) != Some(notice.as_str())
+            })
+        {
+            parts.push(Part::text(notice));
         }
         state.push(Content::user(parts));
         state.progress = Progress {
@@ -1895,6 +1903,18 @@ fn intact_tool_results(contents: &[Content], turn_id: &str, prev_call: u64) -> V
         }
     }
     ids
+}
+
+fn latest_drift_notice(contents: &[Content]) -> Option<&str> {
+    let changed = nanocode_agent_core::INSTRUCTIONS_CHANGED;
+    let marked = system_message(changed);
+    let opening = &marked[..marked.find(changed)? + changed.len()];
+    contents
+        .iter()
+        .rev()
+        .flat_map(|content| content.parts.iter().rev())
+        .filter_map(|part| part.text.as_deref())
+        .find(|text| text.starts_with(opening))
 }
 
 #[cfg(test)]

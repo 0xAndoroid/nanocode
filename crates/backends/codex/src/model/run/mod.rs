@@ -578,6 +578,17 @@ impl ModelRun {
         }
     }
 
+    pub(crate) fn instructions_drift(&self) -> Option<String> {
+        let session = self.session.as_ref()?;
+        let changed = nanocode_agent_core::instructions_changed(
+            prefix_instructions(session.factory.profile().prefix())?,
+            &self.config.base_system_prompt(),
+        )?;
+        (crate::sim::mutated(crate::sim::Mutation::DriftNoticeRepeats)
+            || !self.developer_notice_current(nanocode_agent_core::INSTRUCTIONS_CHANGED, &changed))
+        .then_some(changed)
+    }
+
     pub(crate) fn developer_notice_current(&self, prefix: &str, text: &str) -> bool {
         self.session
             .as_ref()
@@ -905,7 +916,8 @@ pub(crate) fn prepare_resumed_checkpoint(
     if replaced && let ContextBaseline::Known(snapshot) = &mut checkpoint.context_baseline {
         snapshot.environment = None;
     }
-    let refresh = replaced || nanocode_home::session_settings().overrides_prefix();
+    let refresh = crate::sim::mutated(crate::sim::Mutation::PinDropsOnSettings)
+        && (replaced || nanocode_home::session_settings().overrides_prefix());
     if refresh || !config.store_responses {
         checkpoint.conversation.reset_for_full_request();
         checkpoint.preserve_inherited_delta = false;
@@ -955,6 +967,20 @@ pub(crate) fn prepare_resumed_checkpoint(
         runtime,
         context_source,
         selected_agents_md,
+    })
+}
+
+fn prefix_instructions(prefix: &[ResponseItem]) -> Option<&str> {
+    prefix.iter().find_map(|item| match item {
+        ResponseItem::Message {
+            role: MessageRole::Developer,
+            content,
+            ..
+        } => match content.as_slice() {
+            [ContentItem::InputText { text }] => Some(&**text),
+            _ => None,
+        },
+        _ => None,
     })
 }
 
