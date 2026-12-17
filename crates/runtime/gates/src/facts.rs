@@ -707,7 +707,7 @@ impl GateSession {
         })
     }
 
-    async fn fact(
+    pub(crate) async fn fact(
         &mut self,
         seq: u64,
         fact: OwnedFact<Box<RawValue>>,

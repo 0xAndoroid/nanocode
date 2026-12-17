@@ -106,6 +106,8 @@ pub enum Mutation {
     BlobImageSizeUsesUrlLen,
     SubscriptionDropsDefaultOneHourCache,
     PythonOnlyOffersDirect,
+    ContinuationHeadRequired,
+    ContinuationRenderUnchecked,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);

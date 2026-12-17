@@ -390,30 +390,36 @@ where
     .await
 }
 
+pub fn incomplete_turn<'a, V: 'a, D: 'a>(
+    facts: impl IntoIterator<Item = &'a Fact<V, D>>,
+) -> Option<usize> {
+    let mut pending = None;
+    for (index, fact) in facts.into_iter().enumerate() {
+        match fact {
+            Fact::Input(input) if input.kind == InputKind::Prompt => {
+                pending.get_or_insert(index);
+            }
+            Fact::Marker(Marker::Status {
+                status:
+                    TurnStatus::Finished {
+                        outcome: Outcome::Completed,
+                        ..
+                    },
+                ..
+            }) => pending = None,
+            _ => {}
+        }
+    }
+    pending
+}
+
 impl<F: DurableFold + Send + 'static> Folded<F>
 where
     F::Decision: Send + 'static,
 {
     pub async fn before_incomplete_turn(log: &dyn FactLog) -> Result<Option<Self>, StoreError> {
         let mut replay = log.replay().await?;
-        let mut pending = None;
-        for (index, (_, fact)) in replay.facts.iter().enumerate() {
-            match fact {
-                Fact::Input(input) if input.kind == InputKind::Prompt => {
-                    pending.get_or_insert(index);
-                }
-                Fact::Marker(Marker::Status {
-                    status:
-                        TurnStatus::Finished {
-                            outcome: Outcome::Completed,
-                            ..
-                        },
-                    ..
-                }) => pending = None,
-                _ => {}
-            }
-        }
-        let Some(index) = pending else {
+        let Some(index) = incomplete_turn(replay.facts.iter().map(|(_, fact)| fact)) else {
             return Ok(None);
         };
         replay.facts.truncate(index);

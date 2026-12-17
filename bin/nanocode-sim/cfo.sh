@@ -855,6 +855,18 @@ default_table='
 8 pi_parity pass --scenario pi_parity
 2 pi_parity_twice pass --scenario pi_parity --twice
 1 canary_pi_parity_replay_text_block canary:17 --scenario pi_parity --mutation replay_text_block
+1 canary_pi_parity_cut_prefix_unchecked canary:8 --scenario pi_parity --mutation gates_cut_prefix_unchecked
+1 canary_pi_parity_continuation_answer_unchecked canary:8 --scenario pi_parity --mutation continuation_answer_unchecked
+1 canary_pi_parity_continuation_round_unpaired canary:8 --scenario pi_parity --mutation continuation_round_unpaired
+1 canary_pi_parity_fork_completion_dropped canary:8 --scenario pi_parity --mutation fork_completion_dropped
+1 canary_pi_parity_compaction_completion_dropped canary:8 --scenario pi_parity --mutation compaction_completion_dropped
+1 canary_pi_parity_failed_turn_unrecorded canary:8 --scenario pi_parity --mutation failed_turn_unrecorded
+1 canary_pi_parity_boundary_completion_dropped canary:8 --scenario pi_parity --mutation boundary_completion_dropped
+1 canary_pi_parity_claude_continuation_head_required canary:8 --scenario pi_parity --mutation claude_continuation_head_required
+1 canary_pi_parity_claude_continuation_render_unchecked canary:8 --scenario pi_parity --mutation claude_continuation_render_unchecked
+1 canary_pi_parity_gates_cut_at_last_close canary:8 --scenario pi_parity --mutation gates_cut_at_last_close
+1 canary_pi_parity_fork_point_at_last_close canary:8 --scenario pi_parity --mutation fork_point_at_last_close
+1 canary_pi_parity_unrecorded_refused canary:8 --scenario pi_parity --mutation unrecorded_refused
 4 cross_provider_parity pass --scenario cross_provider_parity
 1 cross_provider_parity_twice pass --scenario cross_provider_parity --twice
 1 canary_cross_provider_parity_unpriced_as_zero canary --scenario cross_provider_parity --mutation unpriced_as_zero
