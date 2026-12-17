@@ -2217,7 +2217,7 @@ impl Inner {
 
             let stop_lower = response.stop_reason.as_deref().map(str::to_ascii_lowercase);
             let tool_calls = response.tool_calls();
-            let text = response.text();
+            let mut text = response.text();
             let has_visible_content = !text.trim().is_empty() || !tool_calls.is_empty();
 
             if matches!(stop_lower.as_deref(), Some("refusal")) {
@@ -2280,7 +2280,12 @@ impl Inner {
                 if self.has_pending_steers() {
                     continue;
                 }
-                if let Some(recovery_prompt) =
+                if response.is_empty_answer()
+                    && nanocode_process_contracts::session_settings().persistence_nudge
+                        == Some(false)
+                {
+                    text.clear();
+                } else if let Some(recovery_prompt) =
                     turn_recovery_prompt(&text, &mut empty_recovered, &mut incomplete_nudged)
                 {
                     let nudge = vec![PiContent::Text {
@@ -2295,8 +2300,7 @@ impl Inner {
                     )))
                     .await?;
                     continue;
-                }
-                if text.trim().is_empty() {
+                } else if text.trim().is_empty() {
                     break Err(NanocodeError::InvalidRequest(EMPTY_RESPONSE.into()));
                 }
                 let turn_usage = total_usage.to_turn_usage(None);
