@@ -71,6 +71,7 @@ pub struct ExecutorOptions {
     pub tools_only: bool,
     pub environment: Option<HandEnvironment>,
     pub moves: bool,
+    pub keeps_runtime: bool,
     pub version: Option<String>,
     pub host_info: Option<HostInfoSource>,
 }
@@ -1998,7 +1999,21 @@ impl State {
                 if standby {
                     self.standby = Some(link);
                 } else {
+                    let superseded = self.ended.take().is_some();
+                    if superseded {
+                        if !crate::sim::mutated(crate::sim::Mutation::SupersedeSkipsHold) {
+                            self.disconnected();
+                        }
+                        if !self.resumable
+                            && !crate::sim::mutated(crate::sim::Mutation::SupersedeSkipsReset)
+                        {
+                            self.reset().await;
+                        }
+                    }
                     self.attach(link);
+                    if superseded {
+                        self.publish();
+                    }
                 }
             }
             Event::Promote { connection } => {
@@ -2080,6 +2095,9 @@ impl State {
         let mut capabilities = self.capability_list().await;
         if self.options.moves {
             capabilities.push(super::move_capability());
+        }
+        if self.options.keeps_runtime {
+            capabilities.push(super::keeps_runtime_capability());
         }
         if self.host.forwards_mcp() && !self.tools_only() {
             capabilities.push(super::mcp_forwarding_capability());

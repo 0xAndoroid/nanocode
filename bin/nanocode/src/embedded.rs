@@ -300,6 +300,10 @@ async fn open_agent(
             .replace()
             .call_timeout(hand.call_timeout)
             .connect_within(hand.connect_timeout);
+        let runner = match hand.reconnect_within {
+            Some(within) => runner.reconnect_within(within),
+            None => runner,
+        };
         host.runtime
             .runner_pool()
             .bind_replacement(runner, &hand.name, &cwd)

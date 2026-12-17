@@ -10,6 +10,8 @@ pub use pool::{
 };
 pub(crate) mod process_routes;
 mod protocol;
+#[cfg(test)]
+mod resume_tests;
 pub(crate) use driver::{INITIAL_TRANSPORT_BACKOFF, MAX_TRANSPORT_BACKOFF};
 pub(crate) use protocol::HEARTBEAT_INTERVAL;
 pub use protocol::{
