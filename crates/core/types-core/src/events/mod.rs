@@ -17,8 +17,8 @@ pub use data::{
     ModelCallStarted, ModelCallTiming, ModelEvent, ModelWarmupCompleted, ModelWarmupFailed,
     ModelWarmupStarted, RateLimitBucket, RateLimitObserved, ReasoningEvent, ReasoningSummaryDelta,
     RunError, RunEvent, RunMetrics, RunNotice, RunStarted, RunStatus, RunSteered, RunTerminal,
-    TextDeltaRef, ToolCall, ToolEvent, ToolInputDelta, ToolNotification, ToolResultEvent,
-    ToolStatus, TransportEvent,
+    StreamStart, TextDeltaRef, ToolCall, ToolEvent, ToolInputDelta, ToolNotification,
+    ToolResultEvent, ToolStatus, TransportEvent,
 };
 pub use observed::{MessagePhases, ModelRetries, Retry, Shown, Streaming};
 pub use payload::{EventPayload, exact_json, exact_raw_value};

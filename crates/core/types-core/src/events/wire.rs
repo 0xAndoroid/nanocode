@@ -35,6 +35,9 @@ pub enum AgentEventKind {
     #[serde(rename = "assistant.message")]
     AssistantMessage,
 
+    #[serde(rename = "reasoning.started")]
+    ReasoningStarted,
+
     #[serde(rename = "reasoning.summary.delta")]
     ReasoningSummaryDelta,
 
@@ -76,6 +79,9 @@ pub enum AgentEventKind {
 
     #[serde(rename = "model.call.started")]
     ModelCallStarted,
+
+    #[serde(rename = "model.response.started")]
+    ModelResponseStarted,
 
     #[serde(rename = "model.call.completed")]
     ModelCallCompleted,
@@ -174,6 +180,9 @@ impl AgentEvent {
             AgentEventKind::AssistantMessage => {
                 AgentEventData::Assistant(AssistantEvent::Message(self.decode_payload()?))
             }
+            AgentEventKind::ReasoningStarted => {
+                AgentEventData::Reasoning(ReasoningEvent::Started(self.decode_payload()?))
+            }
             AgentEventKind::ReasoningSummaryDelta => {
                 AgentEventData::Reasoning(ReasoningEvent::SummaryDelta(self.decode_payload()?))
             }
@@ -213,6 +222,9 @@ impl AgentEvent {
             }
             AgentEventKind::ModelCallStarted => {
                 AgentEventData::Model(ModelEvent::CallStarted(self.decode_payload()?))
+            }
+            AgentEventKind::ModelResponseStarted => {
+                AgentEventData::Model(ModelEvent::ResponseStarted(self.decode_payload()?))
             }
             AgentEventKind::ModelCallCompleted => {
                 AgentEventData::Model(ModelEvent::CallCompleted(self.decode_payload()?))
