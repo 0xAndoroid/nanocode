@@ -9,6 +9,7 @@ use nanocode_code_mode::{
     },
 };
 use nanocode_sync::{Atom, watch};
+use nanocode_types_core::tools::ToolReceipt;
 use serde_json::Value;
 
 #[derive(Clone)]
@@ -20,6 +21,7 @@ struct SessionControl {
 pub struct SimPythonHost {
     mode: EmbeddedToolMode,
     controls: Arc<Atom<HashMap<String, SessionControl>>>,
+    drop_receipts: bool,
 }
 
 impl SimPythonHost {
@@ -27,14 +29,20 @@ impl SimPythonHost {
         Self {
             mode: EmbeddedToolMode::Code,
             controls: Arc::default(),
+            drop_receipts: false,
         }
     }
 
     pub fn code_only() -> Self {
         Self {
             mode: EmbeddedToolMode::CodeOnly,
-            controls: Arc::default(),
+            ..Self::new()
         }
+    }
+
+    pub(crate) const fn with_receipt_loss(mut self, drop_receipts: bool) -> Self {
+        self.drop_receipts = drop_receipts;
+        self
     }
 
     fn control(&self, session_id: &str) -> SessionControl {
@@ -94,6 +102,7 @@ impl SimPythonHost {
             vars: HashMap::new(),
             stdout: Vec::new(),
             nested: Vec::new(),
+            receipts: Vec::new(),
             seq: 0,
             started,
             tools: &tools,
@@ -128,8 +137,8 @@ impl SimPythonHost {
 
         let nested = state.nested;
         let stdout = state.stdout.join("\n");
-        match outcome {
-            Outcome::Done(Ok(())) => Ok(CodeModeExecution {
+        let execution = match outcome {
+            Outcome::Done(Ok(())) => CodeModeExecution {
                 cell: None,
                 output: ToolOutputBody::Text(if stdout.is_empty() {
                     "(no output)".to_owned()
@@ -140,14 +149,20 @@ impl SimPythonHost {
                 nested_calls: nested,
                 notifications: Vec::new(),
                 truncated: false,
-            }),
-            Outcome::Done(Err(error)) => Ok(failed(error.message(), nested)),
-            Outcome::Cancelled => Ok(failed("Python execution cancelled".to_owned(), nested)),
-            Outcome::TimedOut => Ok(failed(
+            },
+            Outcome::Done(Err(error)) => failed(error.message(), nested),
+            Outcome::Cancelled => failed("Python execution cancelled".to_owned(), nested),
+            Outcome::TimedOut => failed(
                 "Python execution timed out; the session keeps its state".to_owned(),
                 nested,
-            )),
+            ),
+        };
+        if execution.success && !execution.truncated && !self.drop_receipts {
+            for receipt in state.receipts {
+                receipt.carried_by_in_turn(context.call_id(), context.turn_id());
+            }
         }
+        Ok(execution)
     }
 }
 
@@ -281,6 +296,7 @@ struct EvalState<'t, 'c, 'o> {
     vars: HashMap<String, Value>,
     stdout: Vec<String>,
     nested: Vec<NestedToolCall>,
+    receipts: Vec<Arc<dyn ToolReceipt>>,
     seq: u64,
     started: std::time::Instant,
     tools: &'t [Arc<dyn Tool>],
@@ -477,6 +493,7 @@ impl EvalState<'_, '_, '_> {
         let duration_ns =
             u64::try_from(nanocode_platform::elapsed(call_started).as_nanos()).unwrap_or(u64::MAX);
 
+        self.receipts.extend(output.take_receipts());
         let mut structured = output.take_structured_result();
         let text = body_text(&output.output);
         let return_val = if !structured.is_null() {
