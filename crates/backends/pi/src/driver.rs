@@ -40,6 +40,7 @@ use nanocode_http::layer::Sender;
 use nanocode_sync::future::{Either, select};
 use nanocode_sync::{Atom, Signal, join_in_order};
 use nanocode_tool_contracts::{ToolContext, ToolDefinition, ToolInput};
+use nanocode_tool_host::embedded::NestedToolRoute;
 use nanocode_tool_host::runtime::ToolRuntime;
 use nanocode_types::events::EventPayload;
 use nanocode_types::preview;
@@ -916,6 +917,14 @@ struct PiCodeModeObserver<'a> {
 
 impl nanocode_tool_host::embedded::CodeModeObserver for PiCodeModeObserver<'_> {
     fn update(&mut self, update: nanocode_tool_host::embedded::CodeModeUpdate<'_>) {
+        self.update_routed(update, NestedToolRoute::Direct);
+    }
+
+    fn update_routed(
+        &mut self,
+        update: nanocode_tool_host::embedded::CodeModeUpdate<'_>,
+        route: NestedToolRoute,
+    ) {
         match update {
             nanocode_tool_host::embedded::CodeModeUpdate::NestedCallStarted {
                 call_id,
@@ -929,13 +938,13 @@ impl nanocode_tool_host::embedded::CodeModeObserver for PiCodeModeObserver<'_> {
                 emit_event(
                     self.events,
                     AgentEventKind::ToolCall,
-                    json!({
+                    route.mark(json!({
                         "call_id": call_id,
                         "parent_call_id": parent,
                         "tool": name,
                         "arguments": input,
                         "model_call_index": self.model_call_index,
-                    }),
+                    })),
                 );
             }
             nanocode_tool_host::embedded::CodeModeUpdate::NestedCallCompleted(call) => {

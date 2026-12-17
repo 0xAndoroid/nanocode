@@ -59,7 +59,7 @@ pub use config::{
     McpStderrSink, McpToolExposure,
 };
 #[cfg(not(target_family = "wasm"))]
-pub use dispatch::McpDispatch;
+pub use dispatch::{McpCatalogObserver, McpDispatch};
 #[cfg(not(target_family = "wasm"))]
 pub use nanocode_mcp_http::oauth::{McpOAuthCredentials, McpOAuthRefreshGuard, McpOAuthStore};
 pub use nanocode_mcp_http::streamable_http::BearerSource;

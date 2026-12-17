@@ -2,7 +2,9 @@ use nanocode_agent_core::events::{AgentEventKind, AgentEventPublisher, OpenToolC
 use nanocode_backend_antigravity_client::{InlineData, Json, Part};
 use nanocode_backend_antigravity_tools::READ_FILE_CLAUDE;
 use nanocode_tool_host::contract::{ToolOutputBody, ToolOutputContent};
-use nanocode_tool_host::embedded::{CodeModeObserver, CodeModeUpdate, OwnedToolContext};
+use nanocode_tool_host::embedded::{
+    CodeModeObserver, CodeModeUpdate, NestedToolRoute, OwnedToolContext,
+};
 use nanocode_tool_host::runtime::ToolRuntime;
 use nanocode_tool_host::{
     CodeModeToolPolicy, ToolContext, ToolDefinition, ToolInput, ToolOutput, Tools,
@@ -95,6 +97,10 @@ impl<'a> Observer<'a> {
 
 impl CodeModeObserver for Observer<'_> {
     fn update(&mut self, update: CodeModeUpdate<'_>) {
+        self.update_routed(update, NestedToolRoute::Direct);
+    }
+
+    fn update_routed(&mut self, update: CodeModeUpdate<'_>, route: NestedToolRoute) {
         match update {
             CodeModeUpdate::NestedCallStarted {
                 call_id,
@@ -106,13 +112,13 @@ impl CodeModeObserver for Observer<'_> {
                 crate::driver::emit(
                     self.events,
                     AgentEventKind::ToolCall,
-                    json!({
+                    route.mark(json!({
                         "call_id": call_id,
                         "parent_call_id": parent,
                         "tool": name,
                         "arguments": input,
                         "model_call_index": self.model_call_index,
-                    }),
+                    })),
                 );
             }
             CodeModeUpdate::NestedCallCompleted(call) => {

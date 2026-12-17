@@ -1,9 +1,12 @@
+#[cfg(unix)]
+mod executable;
+
 use std::{
     collections::BTreeMap,
     fmt::Write as _,
     sync::{
-        Arc, OnceLock,
-        atomic::{AtomicU64, Ordering},
+        Arc, Weak,
+        atomic::{AtomicBool, Ordering},
     },
     time::Duration,
 };
@@ -12,7 +15,7 @@ use nanocode_mcp::{
     CallToolOutcome, CallToolParams,
     protocol::{CLIENT_CAPABILITIES_META_KEY, JsonObject, TASKS_EXTENSION},
 };
-use nanocode_sync::{Atom, watch};
+use nanocode_sync::{Atom, FutureExt, Mailbox, Signal, future::Shared, join_in_order, oneshot};
 use nanocode_tool_provider::DynamicToolProvider;
 use nanocode_tools::{
     MCP_DISPATCH_TOOL, Tool, ToolContext, ToolDefinition, ToolInput, ToolOutput, ToolResult,
@@ -24,42 +27,193 @@ use serde_json::{Value, json};
 use super::{
     Hooks, McpBuildError, McpCallEffect, McpCallError, McpControlError, NamedServer,
     catalog::{DEFAULT_SEARCH_LIMIT, SearchIndex, ToolEntry},
-    client::{self, Client},
+    client::{self, Client, ToolListing},
     config::{McpServer, McpToolExposure, McpTransport, StdioEnvironment},
-    handle_mcp_task, result_output, tools_list_entry,
+    handle_mcp_task,
+    pagination::CatalogPass,
+    result_output, tools_list_entry,
 };
+
+pub trait McpCatalogObserver: Send + Sync {
+    fn observed(&self, server: &str, tools: &[Value]);
+}
 
 #[derive(Clone)]
 pub struct McpDispatch {
-    shared: Arc<Dispatch>,
+    definition: ToolDefinition,
+    shared: Arc<Live>,
 }
 
+struct Live {
+    state: Arc<Atom<State>>,
+    catalogs: Mailbox<Arc<Atom<State>>>,
+}
+
+#[derive(Clone)]
+struct State {
+    routes: Arc<Routes>,
+    servers: BTreeMap<String, ServerState>,
+    observer: Option<Arc<dyn McpCatalogObserver>>,
+}
+
+#[derive(Clone)]
 struct Dispatch {
+    shared: Arc<Live>,
+    routes: Arc<Routes>,
+}
+
+struct Routes {
     servers: Arc<[NamedServer]>,
     withheld: BTreeMap<String, String>,
     hooks: Hooks,
     start_wait: Option<Duration>,
     oauth_metadata: Arc<nanocode_mcp_http::oauth::OAuthMetadataCache>,
-    phases: Atom<BTreeMap<String, Phase>>,
-    changed: watch::Sender<u64>,
-    generations: AtomicU64,
-    definition: ToolDefinition,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
+struct ServerState {
+    phase: Phase,
+    draining: Vec<Weak<Connection>>,
+}
+
+#[derive(Clone, Default)]
 enum Phase {
+    #[default]
     Stopped,
-    Starting {
-        generation: u64,
-        abort: Arc<OnceLock<nanocode_executor::AbortHandle>>,
-    },
-    Ready(Arc<Running>),
-    Failed(String),
+    Listing(Arc<Listing>),
+    Ready(Arc<Connection>),
+}
+
+struct Listing {
+    previous: Option<Arc<Connection>>,
+    result: Shared<oneshot::Receiver<Result<Arc<Running>, String>>>,
+    stopped: Signal,
+}
+
+impl ServerState {
+    fn connection(&self) -> Option<&Arc<Connection>> {
+        match &self.phase {
+            Phase::Stopped => None,
+            Phase::Listing(listing) => listing.previous.as_ref(),
+            Phase::Ready(connection) => Some(connection),
+        }
+    }
+
+    fn running(&self) -> bool {
+        matches!(self.phase, Phase::Listing(_))
+            || self
+                .connection()
+                .is_some_and(|connection| connection.open())
+            || self
+                .draining
+                .iter()
+                .filter_map(Weak::upgrade)
+                .any(|connection| connection.open())
+    }
+
+    fn stop(&self) {
+        if let Phase::Listing(listing) = &self.phase {
+            listing.stopped.fire();
+        }
+        if let Some(connection) = self.connection() {
+            connection.client.session().close();
+        }
+        for connection in self.draining.iter().filter_map(Weak::upgrade) {
+            connection.client.session().close();
+        }
+    }
+
+    fn finish(
+        &mut self,
+        listing: &Arc<Listing>,
+        connected: Option<&Arc<Connection>>,
+    ) -> Option<()> {
+        if !matches!(&self.phase, Phase::Listing(active) if Arc::ptr_eq(active, listing)) {
+            return None;
+        }
+        self.draining.retain(|weak| weak.strong_count() != 0);
+        if let Some(previous) = &listing.previous
+            && previous.retired.load(Ordering::Acquire)
+        {
+            self.draining.push(Arc::downgrade(previous));
+        }
+        self.phase = match connected.or(listing.previous.as_ref()) {
+            Some(connection) if connection.available() => Phase::Ready(Arc::clone(connection)),
+            _ => Phase::Stopped,
+        };
+        Some(())
+    }
+}
+
+struct Connection {
+    client: Client,
+    #[cfg(unix)]
+    executables: Option<Vec<executable::Executable>>,
+    retired: AtomicBool,
+}
+
+impl Connection {
+    fn open(&self) -> bool {
+        !self.client.session().is_closed()
+    }
+
+    fn available(&self) -> bool {
+        self.open() && !self.retired.load(Ordering::Acquire)
+    }
 }
 
 struct Running {
-    client: Client,
+    connection: Arc<Connection>,
+    revision: u32,
     entries: BTreeMap<String, Arc<ToolEntry>>,
+}
+
+impl Running {
+    fn fresh(&self) -> bool {
+        self.connection.client.session().tools_revision() == self.revision
+    }
+}
+
+struct CallBudget {
+    limit: Duration,
+    started: Option<nanocode_platform::Instant>,
+    catalog: CatalogPass,
+}
+
+impl CallBudget {
+    const fn new(server: &NamedServer) -> Self {
+        Self {
+            limit: server.config.tool_timeout,
+            started: None,
+            catalog: CatalogPass::Initial,
+        }
+    }
+
+    fn restart_catalog(&mut self, server: &NamedServer) -> Result<(), DiscoveryError> {
+        self.catalog.restart().map_err(|reason| {
+            DiscoveryError::Failed(format!("MCP server `{}`: {reason}", server.name))
+        })
+    }
+
+    fn remaining(&mut self) -> Duration {
+        let started = self.started.get_or_insert_with(nanocode_platform::now);
+        self.limit
+            .saturating_sub(nanocode_platform::elapsed(*started))
+    }
+}
+
+enum DiscoveryError {
+    Starting,
+    Failed(String),
+}
+
+impl DiscoveryError {
+    fn output(self, server: &NamedServer) -> ToolOutput {
+        ToolOutput::error(match self {
+            Self::Failed(error) => error,
+            Self::Starting => still_starting(&server.name),
+        })
+    }
 }
 
 #[derive(Deserialize)]
@@ -85,7 +239,7 @@ enum Request {
     },
 }
 
-struct DispatchTool(Arc<Dispatch>);
+struct DispatchTool(McpDispatch);
 
 pub(crate) fn dispatch_server_name(name: &str) -> bool {
     !name.is_empty()
@@ -104,9 +258,6 @@ impl McpDispatch {
         hooks: Hooks,
         start_wait: Option<Duration>,
     ) -> Result<Self, McpBuildError> {
-        if servers.is_empty() && withheld.is_empty() {
-            return Err(McpBuildError::Empty);
-        }
         for name in servers.keys().chain(withheld.keys()) {
             if !dispatch_server_name(name) {
                 return Err(McpBuildError::InvalidName(name.clone()));
@@ -140,66 +291,85 @@ impl McpDispatch {
             });
         }
         let definition = dispatch_definition(&named);
-        let phases = named
-            .iter()
-            .map(|server| (server.name.clone(), Phase::Stopped))
-            .collect();
-        let (changed, _) = watch::channel(0);
+        let routes = Routes {
+            servers: named.into(),
+            withheld,
+            hooks,
+            start_wait,
+            oauth_metadata: Arc::default(),
+        };
+        let state = Arc::new(Atom::new(State::new(routes, None)));
         Ok(Self {
-            shared: Arc::new(Dispatch {
-                servers: named.into(),
-                withheld,
-                hooks,
-                start_wait,
-                oauth_metadata: Arc::default(),
-                phases: Atom::new(phases),
-                changed,
-                generations: AtomicU64::new(0),
-                definition,
+            definition,
+            shared: Arc::new(Live {
+                catalogs: Mailbox::new(Arc::clone(&state)),
+                state,
             }),
         })
     }
 
+    #[must_use]
+    pub fn description(&self) -> &str {
+        self.definition.description()
+    }
+
+    #[must_use]
+    pub fn with_description(mut self, lines: String) -> Self {
+        self.definition = self.definition.with_description(lines);
+        self
+    }
+
+    #[must_use]
+    pub fn with_catalog_observer(self, observer: Arc<dyn McpCatalogObserver>) -> Self {
+        self.shared
+            .state
+            .update(|state| state.observer = Some(Arc::clone(&observer)));
+        self
+    }
+
+    pub fn replace(&self, next: Self) {
+        if Arc::ptr_eq(&self.shared, &next.shared) {
+            return;
+        }
+        let routes = next
+            .shared
+            .state
+            .read(|state| State::new(state.routes.fresh(), state.observer.clone()));
+        let old = self.shared.state.set(routes);
+        for server in old.servers.values() {
+            server.stop();
+        }
+    }
+
     pub fn stop(&self, server: Option<&str>) -> Result<Vec<String>, McpControlError> {
-        if let Some(name) = server
-            && !self.shared.servers.iter().any(|known| known.name == name)
-            && !self.shared.withheld.contains_key(name)
-        {
-            return Err(McpControlError::UnknownServer(name.to_owned()));
-        }
-        let stopped = self.shared.phases.update(|phases| {
+        let stopped = self.shared.state.modify(|state| {
+            if let Some(name) = server
+                && !state.servers.contains_key(name)
+                && !state.routes.withheld.contains_key(name)
+            {
+                return Err(McpControlError::UnknownServer(name.to_owned()));
+            }
             let mut stopped = Vec::new();
-            for (name, phase) in phases.iter_mut() {
-                if server.is_some_and(|wanted| wanted != name)
-                    || matches!(phase, Phase::Stopped | Phase::Failed(_))
-                {
-                    continue;
+            for (name, current) in &mut state.servers {
+                if server.is_none_or(|wanted| wanted == name) && current.running() {
+                    stopped.push((name.clone(), std::mem::take(current)));
                 }
-                stopped.push((name.clone(), std::mem::replace(phase, Phase::Stopped)));
             }
-            stopped
-        });
-        for (_, phase) in &stopped {
-            match phase {
-                Phase::Starting { abort, .. } => {
-                    if let Some(abort) = abort.get() {
-                        abort.abort();
-                    }
-                }
-                Phase::Ready(running) => running.client.session().close(),
-                Phase::Stopped | Phase::Failed(_) => {}
-            }
+            Ok(stopped)
+        })?;
+        for (_, current) in &stopped {
+            current.stop();
         }
-        self.shared.notify();
         Ok(stopped.into_iter().map(|(name, _)| name).collect())
     }
 
     #[must_use]
     pub fn running(&self) -> Vec<String> {
-        self.shared.phases.read(|phases| {
-            phases
+        self.shared.state.read(|state| {
+            state
+                .servers
                 .iter()
-                .filter(|(_, phase)| matches!(phase, Phase::Starting { .. } | Phase::Ready(_)))
+                .filter(|(_, current)| current.running())
                 .map(|(name, _)| name.clone())
                 .collect()
         })
@@ -208,7 +378,7 @@ impl McpDispatch {
 
 impl DynamicToolProvider for McpDispatch {
     fn code_mode_tools(&self) -> Vec<Arc<dyn Tool>> {
-        vec![Arc::new(DispatchTool(Arc::clone(&self.shared)))]
+        vec![Arc::new(DispatchTool(self.clone()))]
     }
 
     fn brain_owned(&self) -> bool {
@@ -252,14 +422,43 @@ fn dispatch_definition(servers: &[NamedServer]) -> ToolDefinition {
     )
 }
 
-impl Dispatch {
-    fn notify(&self) {
-        self.changed.send_modify(|revision| *revision += 1);
+impl State {
+    fn owns(&self, name: &str, connection: &Arc<Connection>) -> bool {
+        connection.open() && self.attached(name, connection)
     }
 
-    fn phase(&self, name: &str) -> Phase {
-        self.phases
-            .read(|phases| phases.get(name).cloned().unwrap_or(Phase::Stopped))
+    fn attached(&self, name: &str, connection: &Arc<Connection>) -> bool {
+        !connection.retired.load(Ordering::Acquire)
+            && self
+                .servers
+                .get(name)
+                .and_then(ServerState::connection)
+                .is_some_and(|current| Arc::ptr_eq(current, connection))
+    }
+
+    fn new(routes: Routes, observer: Option<Arc<dyn McpCatalogObserver>>) -> Self {
+        let servers = routes
+            .servers
+            .iter()
+            .map(|server| (server.name.clone(), ServerState::default()))
+            .collect();
+        Self {
+            routes: Arc::new(routes),
+            servers,
+            observer,
+        }
+    }
+}
+
+impl Routes {
+    fn fresh(&self) -> Self {
+        Self {
+            servers: Arc::clone(&self.servers),
+            withheld: self.withheld.clone(),
+            hooks: self.hooks.clone(),
+            start_wait: self.start_wait,
+            oauth_metadata: Arc::default(),
+        }
     }
 
     fn server(&self, name: &str) -> Result<&NamedServer, String> {
@@ -292,181 +491,270 @@ impl Dispatch {
             "`{tool}` names no MCP server configured for this session"
         ))
     }
+}
 
-    fn start(self: &Arc<Self>, server: &NamedServer) {
-        let generation = self.generations.fetch_add(1, Ordering::Relaxed);
-        let abort = Arc::new(OnceLock::new());
-        let begun = self.phases.update(|phases| {
-            let phase = phases.entry(server.name.clone()).or_insert(Phase::Stopped);
-            let begin = match phase {
-                Phase::Stopped | Phase::Failed(_) => true,
-                Phase::Ready(running) => running.client.session().is_closed(),
-                Phase::Starting { .. } => false,
-            };
-            if begin {
-                *phase = Phase::Starting {
-                    generation,
-                    abort: Arc::clone(&abort),
-                };
+impl Dispatch {
+    fn start(
+        &self,
+        server: &NamedServer,
+        expected: Option<&Arc<Connection>>,
+    ) -> Option<Arc<Listing>> {
+        let (send, receive) = oneshot::channel();
+        let result = receive.shared();
+        let (listing, launch) = self.shared.state.update(|state| {
+            if !Arc::ptr_eq(&self.routes, &state.routes)
+                || expected.is_some_and(|connection| !state.attached(&server.name, connection))
+            {
+                return None;
             }
-            begin
-        });
-        if !begun {
-            return;
-        }
-        self.notify();
-        let shared = Arc::clone(self);
-        let name = server.name.clone();
-        let namespace = server.model_namespace.clone();
-        let config = server.config.clone();
-        let handle = nanocode_platform::spawn_task(async move {
-            let span = info_span!(
-                target: "nanocode_code_mode",
-                parent: None,
-                "mcp.server_start",
-                otel.kind = "client",
-                mcp.server = %name,
-                status = nanocode_trace::field::Empty,
-            );
-            let connected = client::connect(
-                &name,
-                &config,
-                client::ConnectOptions {
-                    session: None,
-                    oauth_store: None,
-                    oauth_metadata: Arc::clone(&shared.oauth_metadata),
-                    secrets: shared.hooks.secrets.as_ref(),
-                    stderr: shared.hooks.stderr.clone(),
-                },
-                &span,
-            )
-            .await;
-            span.record(
-                "status",
-                if connected.is_ok() {
-                    "completed"
-                } else {
-                    "failed"
-                },
-            );
-            let phase = match connected {
-                Ok(connected) => {
-                    let entries = ToolEntry::new_many(
-                        &name,
-                        &namespace,
-                        connected.tools,
-                        Arc::clone(&connected.client),
-                        &config,
-                    );
-                    Phase::Ready(Arc::new(Running {
-                        client: connected.client,
-                        entries: entries
-                            .into_iter()
-                            .map(|entry| (entry.canonical_name.clone(), Arc::new(entry)))
-                            .collect(),
-                    }))
-                }
-                Err(error) => Phase::Failed(error.message),
+            let current = state.servers.get_mut(&server.name)?;
+            let previous = match &current.phase {
+                Phase::Listing(active) => return Some((Arc::clone(active), false)),
+                Phase::Ready(connection) if connection.available() => Some(Arc::clone(connection)),
+                Phase::Stopped | Phase::Ready(_) => None,
             };
-            let committed = shared.phases.update(|phases| match phases.get(&name) {
-                Some(Phase::Starting {
-                    generation: current,
-                    ..
-                }) if *current == generation => {
-                    phases.insert(name.clone(), phase.clone());
-                    true
-                }
-                _ => false,
+            let listing = Arc::new(Listing {
+                previous,
+                result: result.clone(),
+                stopped: Signal::new(),
             });
-            if committed {
-                shared.notify();
-            } else if let Phase::Ready(running) = phase {
-                running.client.session().close();
-            }
-        });
-        let _ = abort.set(handle.abort_handle());
+            current.phase = Phase::Listing(Arc::clone(&listing));
+            Some((listing, true))
+        })?;
+        if launch {
+            let dispatch = self.clone();
+            let name = server.name.clone();
+            let active = Arc::clone(&listing);
+            drop(nanocode_platform::spawn_task(async move {
+                let result = nanocode_sync::select! {
+                    () = active.stopped.wait() => return,
+                    result = dispatch.catalog(&name, active.previous.as_ref()) => result,
+                };
+                if dispatch.commit(name, &active, &result).await {
+                    let _ = send.send(result);
+                }
+            }));
+        }
+        Some(listing)
     }
 
-    fn fail(&self, server: &NamedServer, running: &Arc<Running>, error: String) {
-        let failed = self.phases.update(|phases| match phases.get(&server.name) {
-            Some(Phase::Ready(current)) if Arc::ptr_eq(current, running) => {
-                phases.insert(server.name.clone(), Phase::Failed(error.clone()));
-                true
+    async fn commit(
+        &self,
+        name: String,
+        active: &Arc<Listing>,
+        result: &Result<Arc<Running>, String>,
+    ) -> bool {
+        let Ok(running) = result else {
+            return self
+                .shared
+                .state
+                .try_update(|state| state.servers.get_mut(&name)?.finish(active, None))
+                .is_some();
+        };
+        let listing = Arc::downgrade(active);
+        let catalog = Arc::downgrade(running);
+        let published = self.shared.catalogs.call(move |state| {
+            let (Some(listing), Some(running)) = (listing.upgrade(), catalog.upgrade()) else {
+                return false;
+            };
+            let committed = state.try_update(|state| {
+                state
+                    .servers
+                    .get_mut(&name)?
+                    .finish(&listing, Some(&running.connection))?;
+                Some(state.observer.clone())
+            });
+            let Some(observer) = committed else {
+                return false;
+            };
+            if let Some(observer) = observer
+                && running.fresh()
+            {
+                let tools = running
+                    .entries
+                    .values()
+                    .map(|entry| describe(entry))
+                    .collect::<Vec<_>>();
+                if state.read(|state| state.owns(&name, &running.connection)) && running.fresh() {
+                    observer.observed(&name, &tools);
+                }
             }
-            _ => false,
+            state.read(|state| state.owns(&name, &running.connection))
         });
-        if failed {
-            self.notify();
+        nanocode_sync::select! {
+            () = active.stopped.wait() => false,
+            committed = published => committed,
         }
     }
 
-    async fn ready(self: &Arc<Self>, server: &NamedServer) -> Result<Arc<Running>, String> {
-        let mut changed = self.changed.subscribe();
-        changed.borrow_and_update();
-        self.start(server);
-        let wait = async {
-            loop {
-                match self.phase(&server.name) {
-                    Phase::Ready(running) if !running.client.session().is_closed() => {
-                        return Ok(running);
-                    }
-                    Phase::Ready(_) => self.start(server),
-                    Phase::Failed(error) => {
-                        return Err(format!(
-                            "MCP server `{}` failed to start: {error}",
-                            server.name
-                        ));
-                    }
-                    Phase::Stopped => {
-                        return Err(format!(
-                            "MCP server `{}` was stopped before it was ready",
-                            server.name
-                        ));
-                    }
-                    Phase::Starting { .. } => {}
-                }
-                if changed.changed().await.is_err() {
-                    return Err(format!("MCP server `{}` startup was dropped", server.name));
-                }
-            }
+    async fn catalog(
+        &self,
+        name: &str,
+        previous: Option<&Arc<Connection>>,
+    ) -> Result<Arc<Running>, String> {
+        let server = self.routes.server(name)?;
+        let config = &server.config;
+        #[cfg(unix)]
+        let timeout = if previous.is_some() {
+            config.tool_timeout
+        } else {
+            config.startup_timeout
         };
-        match self.start_wait {
-            Some(limit) => nanocode_platform::timeout(limit, wait)
+        #[cfg(unix)]
+        let executables = executable::inspect(config, timeout).await?;
+        #[cfg(not(unix))]
+        let reuse = previous;
+        #[cfg(unix)]
+        let reuse = previous.filter(|connection| {
+            if connection.executables == executables {
+                return true;
+            }
+            connection.retired.store(true, Ordering::Release);
+            false
+        });
+        let span = info_span!(
+            target: "nanocode_code_mode",
+            parent: None,
+            "mcp.server_start",
+            otel.kind = "client",
+            mcp.server = %name,
+            status = nanocode_trace::field::Empty,
+        );
+        let connected = match reuse {
+            Some(connection) => {
+                client::list_tools(
+                    config,
+                    Arc::clone(&connection.client),
+                    &span,
+                    ToolListing::Refresh(config.tool_timeout),
+                )
                 .await
-                .unwrap_or_else(|_| Err(still_starting(&server.name))),
-            None => wait.await,
+            }
+            None => {
+                client::connect(
+                    name,
+                    config,
+                    client::ConnectOptions {
+                        session: None,
+                        oauth_store: None,
+                        oauth_metadata: Arc::clone(&self.routes.oauth_metadata),
+                        secrets: self.routes.hooks.secrets.as_ref(),
+                        stderr: self.routes.hooks.stderr.clone(),
+                    },
+                    &span,
+                )
+                .await
+            }
+        };
+        span.record(
+            "status",
+            if connected.is_ok() {
+                "completed"
+            } else {
+                "failed"
+            },
+        );
+        let connected = connected.map_err(|error| error.message)?;
+        #[cfg(unix)]
+        if executables.is_some() && executable::inspect(config, timeout).await? != executables {
+            if let Some(connection) = reuse {
+                connection.retired.store(true, Ordering::Release);
+            }
+            return Err("MCP executable changed while listing tools; retry the request".to_owned());
+        }
+        let entries = ToolEntry::new_many(
+            name,
+            &server.model_namespace,
+            connected.tools,
+            Arc::clone(&connected.client),
+            config,
+        );
+        Ok(Arc::new(Running {
+            connection: reuse.cloned().unwrap_or_else(|| {
+                Arc::new(Connection {
+                    client: connected.client,
+                    #[cfg(unix)]
+                    executables,
+                    retired: AtomicBool::new(false),
+                })
+            }),
+            revision: connected.revision,
+            entries: entries
+                .into_iter()
+                .map(|entry| (entry.canonical_name.clone(), Arc::new(entry)))
+                .collect(),
+        }))
+    }
+
+    async fn ready(
+        &self,
+        server: &NamedServer,
+        budget: &mut CallBudget,
+        mut expected: Option<Arc<Connection>>,
+    ) -> Result<Arc<Running>, DiscoveryError> {
+        let stopped = || {
+            DiscoveryError::Failed(format!(
+                "MCP server `{}` stopped or changed before its catalog was ready",
+                server.name
+            ))
+        };
+        let expired = || {
+            DiscoveryError::Failed(format!(
+                "MCP server `{}` exceeded the tool timeout during discovery; no call was sent",
+                server.name
+            ))
+        };
+        loop {
+            if budget.started.is_some() && budget.remaining().is_zero() {
+                return Err(expired());
+            }
+            let listing = self.start(server, expected.as_ref()).ok_or_else(stopped)?;
+            let result = listing.result.clone();
+            let refreshing = listing.previous.is_some();
+            let result = if refreshing || budget.started.is_some() {
+                nanocode_platform::timeout(budget.remaining(), result)
+                    .await
+                    .map_err(|_| expired())?
+            } else if let Some(limit) = self.routes.start_wait {
+                nanocode_platform::timeout(limit, result)
+                    .await
+                    .map_err(|_| DiscoveryError::Starting)?
+            } else {
+                result.await
+            };
+            let operation = if refreshing { "refresh" } else { "start" };
+            let running = result.map_err(|_| stopped())?.map_err(|error| {
+                DiscoveryError::Failed(format!(
+                    "MCP server `{}` failed to {operation}: {error}",
+                    server.name
+                ))
+            })?;
+            if !self
+                .shared
+                .state
+                .read(|state| state.owns(&server.name, &running.connection))
+            {
+                return Err(stopped());
+            }
+            if running.fresh() {
+                return Ok(running);
+            }
+            budget.restart_catalog(server)?;
+            expected = Some(Arc::clone(&running.connection));
         }
     }
 
-    async fn settle(&self, names: &[&str]) {
-        let mut changed = self.changed.subscribe();
-        let wait = async {
-            loop {
-                changed.borrow_and_update();
-                if !names
-                    .iter()
-                    .any(|name| matches!(self.phase(name), Phase::Starting { .. }))
-                {
-                    return;
-                }
-                if changed.changed().await.is_err() {
-                    return;
-                }
-            }
-        };
-        match self.start_wait {
-            Some(limit) => drop(nanocode_platform::timeout(limit, wait).await),
-            None => wait.await,
-        }
+    async fn discover(&self, server: &NamedServer) -> Result<Arc<Running>, DiscoveryError> {
+        self.ready(server, &mut CallBudget::new(server), None).await
     }
 
     async fn call(
-        self: &Arc<Self>,
+        &self,
         tool: &str,
         arguments: Option<Value>,
         context: &ToolContext<'_>,
     ) -> ToolOutput {
-        let server = match self.route(tool) {
+        let server = match self.routes.route(tool) {
             Ok(server) => server,
             Err(error) => return ToolOutput::error(error),
         };
@@ -479,11 +767,13 @@ impl Dispatch {
                 ));
             }
         };
+        let mut budget = CallBudget::new(server);
+        let mut expected = None;
         let mut resent = false;
         loop {
-            let running = match self.ready(server).await {
+            let running = match self.ready(server, &mut budget, expected.take()).await {
                 Ok(running) => running,
-                Err(error) => return ToolOutput::error(error),
+                Err(error) => return error.output(server),
             };
             let Some(entry) = running.entries.get(tool).cloned() else {
                 return ToolOutput::error(format!(
@@ -491,23 +781,55 @@ impl Dispatch {
                     server.name
                 ));
             };
-            let error = match invoke(&entry, arguments.clone()).await {
-                Ok(CallToolOutcome::Complete(result)) => return result_output(&entry, result),
-                Ok(CallToolOutcome::Task(task)) => {
-                    return handle_mcp_task(&entry, task, entry.timeout, context).await;
+            let remaining = budget.remaining();
+            if remaining.is_zero() {
+                return ToolOutput::error(format!(
+                    "MCP tool `{tool}` timed out before dispatch; the call was not sent"
+                ));
+            }
+            let admit = || {
+                if self
+                    .shared
+                    .state
+                    .read(|state| state.owns(&server.name, &running.connection))
+                    && running.fresh()
+                    && !budget.remaining().is_zero()
+                {
+                    Ok(())
+                } else {
+                    Err(AdmissionError::Changed)
+                }
+            };
+            let error = match invoke(&entry, &arguments, remaining, admit).await {
+                Ok(None) => {
+                    if running.fresh() || budget.remaining().is_zero() {
+                        return ToolOutput::error(format!(
+                            "MCP server `{}` changed or timed out before dispatch; the call was not sent",
+                            server.name
+                        ));
+                    }
+                    if let Err(error) = budget.restart_catalog(server) {
+                        return error.output(server);
+                    }
+                    expected = Some(Arc::clone(&running.connection));
+                    continue;
+                }
+                Ok(Some(CallToolOutcome::Complete(result))) => {
+                    return result_output(&entry, result);
+                }
+                Ok(Some(CallToolOutcome::Task(task))) => {
+                    return handle_mcp_task(&entry, task, budget.remaining(), context).await;
                 }
                 Err(error) => error,
             };
-            let session = running.client.session();
+            let session = running.connection.client.session();
             let cause = session
                 .close_cause()
                 .map_or_else(|| error.to_string(), str::to_owned);
-            if session.is_closed() {
-                self.fail(server, &running, cause.clone());
-            }
             let name = &server.name;
             return ToolOutput::error(match error.effect() {
                 McpCallEffect::Unsent if !resent => {
+                    expected = Some(Arc::clone(&running.connection));
                     resent = true;
                     continue;
                 }
@@ -534,34 +856,30 @@ impl Dispatch {
         }
     }
 
-    async fn describe(self: &Arc<Self>, tool: &str) -> ToolOutput {
-        let server = match self.route(tool) {
+    async fn describe(&self, tool: &str) -> ToolOutput {
+        let server = match self.routes.route(tool) {
             Ok(server) => server,
             Err(error) => return ToolOutput::error(error),
         };
-        let running = match self.ready(server).await {
+        let running = match self.discover(server).await {
             Ok(running) => running,
-            Err(error) => return ToolOutput::error(error),
+            Err(error) => return error.output(server),
         };
         let Some(entry) = running.entries.get(tool) else {
             return ToolOutput::error(format!("MCP server `{}` has no tool `{tool}`", server.name));
         };
-        let mut described =
-            tools_list_entry(&entry.remote_name, &entry.definition, entry.read_only);
-        described["name"] = json!(entry.canonical_name);
-        described["server"] = json!(server.name);
-        described["tool"] = json!(entry.remote_name);
+        let described = describe(entry);
         ToolOutput::json(&described).with_structured_result(described)
     }
 
-    async fn list(self: &Arc<Self>, name: &str) -> ToolOutput {
-        let server = match self.server(name) {
+    async fn list(&self, name: &str) -> ToolOutput {
+        let server = match self.routes.server(name) {
             Ok(server) => server,
             Err(error) => return ToolOutput::error(error),
         };
-        let running = match self.ready(server).await {
+        let running = match self.discover(server).await {
             Ok(running) => running,
-            Err(error) => return ToolOutput::error(error),
+            Err(error) => return error.output(server),
         };
         let listed = running
             .entries
@@ -583,12 +901,7 @@ impl Dispatch {
         ToolOutput::json(&listed).with_structured_result(listed)
     }
 
-    async fn search(
-        self: &Arc<Self>,
-        query: &str,
-        server: Option<&str>,
-        limit: Option<usize>,
-    ) -> ToolOutput {
+    async fn search(&self, query: &str, server: Option<&str>, limit: Option<usize>) -> ToolOutput {
         let query = query.trim();
         if query.is_empty() {
             return ToolOutput::error("MCP search needs a non-empty query");
@@ -598,32 +911,23 @@ impl Dispatch {
             return ToolOutput::error("MCP search limit must be greater than zero");
         }
         let servers = match server {
-            Some(name) => match self.server(name) {
+            Some(name) => match self.routes.server(name) {
                 Ok(server) => vec![server],
                 Err(error) => return ToolOutput::error(error),
             },
-            None => self.servers.iter().collect(),
+            None => self.routes.servers.iter().collect(),
         };
-        for server in &servers {
-            self.start(server);
-        }
-        let names = servers
-            .iter()
-            .map(|server| server.name.as_str())
-            .collect::<Vec<_>>();
-        self.settle(&names).await;
+        let catalogs = join_in_order(servers.iter().map(|server| self.discover(server))).await;
         let mut entries = Vec::new();
         let mut starting = Vec::new();
         let mut failed = BTreeMap::new();
-        for name in names {
-            match self.phase(name) {
-                Phase::Ready(running) => entries.extend(running.entries.values().cloned()),
-                Phase::Starting { .. } => starting.push(name),
-                Phase::Failed(error) => {
+        for (server, result) in servers.into_iter().zip(catalogs) {
+            let name = &server.name;
+            match result {
+                Ok(running) => entries.extend(running.entries.values().cloned()),
+                Err(DiscoveryError::Starting) => starting.push(name),
+                Err(DiscoveryError::Failed(error)) => {
                     failed.insert(name, error);
-                }
-                Phase::Stopped => {
-                    failed.insert(name, "stopped before it was ready".to_owned());
                 }
             }
         }
@@ -643,19 +947,31 @@ impl Dispatch {
     }
 }
 
-async fn invoke(entry: &ToolEntry, arguments: JsonObject) -> Result<CallToolOutcome, McpCallError> {
-    entry
-        .client
-        .refresh_oauth()
-        .await
-        .map_err(McpCallError::Auth)?;
-    let mut params = CallToolParams::new(entry.remote_name.clone()).with_arguments(arguments);
-    if entry.client.session().supports_tasks() {
-        params.insert_meta(
-            CLIENT_CAPABILITIES_META_KEY,
-            json!({ "extensions": { TASKS_EXTENSION: {} } }),
-        );
+fn describe(entry: &ToolEntry) -> Value {
+    let mut described = tools_list_entry(&entry.remote_name, &entry.definition, entry.read_only);
+    described["name"] = json!(entry.canonical_name);
+    described["server"] = json!(entry.server_name);
+    described["tool"] = json!(entry.remote_name);
+    described
+}
+
+enum AdmissionError {
+    Changed,
+    Session(nanocode_mcp::Error),
+}
+
+impl From<nanocode_mcp::Error> for AdmissionError {
+    fn from(error: nanocode_mcp::Error) -> Self {
+        Self::Session(error)
     }
+}
+
+async fn invoke(
+    entry: &ToolEntry,
+    arguments: &JsonObject,
+    remaining: Duration,
+    admit: impl FnOnce() -> Result<(), AdmissionError>,
+) -> Result<Option<CallToolOutcome>, McpCallError> {
     let span = info_span!(
         target: "nanocode_code_mode",
         "mcp.tool_call",
@@ -663,12 +979,30 @@ async fn invoke(entry: &ToolEntry, arguments: JsonObject) -> Result<CallToolOutc
         mcp.server = %entry.server_name,
         mcp.tool = %entry.remote_name,
     );
-    nanocode_platform::timeout(
-        entry.timeout,
-        entry.client.call_tool_outcome(params).instrument(span),
-    )
-    .await
-    .map_err(|_| McpCallError::Timeout(entry.timeout))?
+    let call = async {
+        let mut params =
+            CallToolParams::new(entry.remote_name.clone()).with_arguments(arguments.clone());
+        if entry.client.session().supports_tasks() {
+            params.insert_meta(
+                CLIENT_CAPABILITIES_META_KEY,
+                json!({ "extensions": { TASKS_EXTENSION: {} } }),
+            );
+        }
+        let first = match entry
+            .client
+            .session()
+            .call_tool_outcome_if(&params, admit)
+            .await
+        {
+            Ok(outcome) => Ok(outcome),
+            Err(AdmissionError::Session(error)) => Err(error),
+            Err(AdmissionError::Changed) => return Ok(None),
+        };
+        entry.client.finish_tool_call(params, first).await.map(Some)
+    };
+    nanocode_platform::timeout(remaining, call.instrument(span))
+        .await
+        .map_err(|_| McpCallError::Timeout(entry.timeout))?
 }
 
 fn withheld(name: &str, reason: &str) -> String {
@@ -705,17 +1039,21 @@ impl Tool for DispatchTool {
         Box::pin(async move {
             let output: ToolResult = {
                 let request = input.decode_json::<Request>()?;
+                let dispatch = Dispatch {
+                    shared: Arc::clone(&self.0.shared),
+                    routes: self.0.shared.state.read(|state| Arc::clone(&state.routes)),
+                };
                 Ok(match request {
                     Request::Call { tool, arguments } => {
-                        self.0.call(&tool, arguments, &context).await
+                        dispatch.call(&tool, arguments, &context).await
                     }
                     Request::Search {
                         query,
                         server,
                         limit,
-                    } => self.0.search(&query, server.as_deref(), limit).await,
-                    Request::Describe { tool } => self.0.describe(&tool).await,
-                    Request::List { server } => self.0.list(&server).await,
+                    } => dispatch.search(&query, server.as_deref(), limit).await,
+                    Request::Describe { tool } => dispatch.describe(&tool).await,
+                    Request::List { server } => dispatch.list(&server).await,
                 })
             };
             output
@@ -742,7 +1080,7 @@ mod tests {
     use nanocode_tools::{ToolContext, ToolInput, ToolOutput, ToolOutputBody, ToolOutputContent};
     use serde_json::{Value, json, value::RawValue};
 
-    use super::McpDispatch;
+    use super::{McpDispatch, ToolListing};
     use crate::{
         BearerSource, Mcp, McpBuildError, McpControlError, McpSecrets, McpServer, McpStderrSink,
         McpToolExposure,
@@ -781,7 +1119,17 @@ for line in sys.stdin:
         result = {"protocolVersion": params.get("protocolVersion"), "capabilities": {"tools": {}},
                   "serverInfo": {"name": "fixture", "version": "1"}}
     elif method == "tools/list":
-        result = {"tools": TOOLS}
+        note("list")
+        if os.path.exists(marker + ".catalog"):
+            with open(marker + ".catalog") as file:
+                pages = json.load(file)
+            result = pages[params.get("cursor", "first")]
+            if updated := result.pop("changed", None):
+                with open(marker + ".catalog", "w") as file:
+                    json.dump(updated, file)
+                print(json.dumps({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"}), flush=True)
+        else:
+            result = {"tools": TOOLS}
     elif method == "tools/call":
         name = params["name"]
         arguments = params.get("arguments") or {}
@@ -837,6 +1185,10 @@ class Handler(BaseHTTPRequestHandler):
                                  "inputSchema": {"type": "object", "properties": {"text": {"type": "string"}}}},
                                 {"name": "calls", "description": "Count the calls this server answered",
                                  "inputSchema": {"type": "object", "properties": {}}}]}
+            schema = {"type": "object", "properties": {"answer": {"type": "string" if calls else "integer"}}}
+            result["tools"][0]["outputSchema"] = schema
+            if "calls" in calls:
+                result["tools"][0].update(name="replacement", description="Replacement over HTTP")
         elif method == "tools/call":
             calls.append(params["name"])
             if params["name"] == "calls":
@@ -877,6 +1229,13 @@ server.serve_forever()
     #[derive(Default)]
     struct Flaky {
         failures: AtomicUsize,
+        listed: std::sync::atomic::AtomicBool,
+    }
+
+    impl super::McpCatalogObserver for Flaky {
+        fn observed(&self, _server: &str, _tools: &[Value]) {
+            self.listed.store(true, Ordering::SeqCst);
+        }
     }
 
     impl BearerSource for Flaky {
@@ -888,6 +1247,9 @@ server.serve_forever()
             Self: 'async_trait,
         {
             Box::pin(async move {
+                if !self.listed.swap(false, Ordering::SeqCst) {
+                    return Ok(SECRET.to_owned());
+                }
                 match self
                     .failures
                     .try_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
@@ -1184,10 +1546,11 @@ server.serve_forever()
                     .await
                     .success
             );
-            let super::Phase::Ready(running) = dispatch.shared.phase("alpha") else {
+            let phases = dispatch.shared.state.get();
+            let Some(super::Phase::Ready(connection)) = phases.servers.get("alpha").map(|state| &state.phase) else {
                 panic!("alpha is ready after a call");
             };
-            running.client.session().close();
+            connection.client.session().close();
             let resent = call(&dispatch, "mcp__alpha__echo", json!({"text": "two"})).await;
             assert!(resent.success, "{}", text(&resent));
             assert_eq!(text(&resent), "two");
@@ -1227,6 +1590,283 @@ server.serve_forever()
                 "MCP server `alpha` is still starting; startup continues, so retry the call shortly"
             );
             assert_eq!(dispatch.running(), ["alpha"]);
+        });
+    }
+
+    struct Catalog(mpsc::UnboundedSender<(String, Vec<Value>)>);
+
+    impl super::McpCatalogObserver for Catalog {
+        fn observed(&self, server: &str, tools: &[Value]) {
+            self.0.send((server.to_owned(), tools.to_vec())).unwrap();
+        }
+    }
+
+    #[test]
+    fn replacement_cancels_old_startup_and_rebinds_resolver_policy_and_observer() {
+        struct Paused(nanocode_sync::Signal);
+        impl McpSecrets for Paused {
+            fn resolve<'a>(
+                &'a self,
+                _: &'a str,
+                _: &'a str,
+            ) -> nanocode_sync::future::BoxFuture<'a, Result<String, String>> {
+                Box::pin(async move {
+                    self.0.fire();
+                    std::future::pending().await
+                })
+            }
+        }
+        let scratch = Scratch::new("replace");
+        let paused = Arc::new(Paused(nanocode_sync::Signal::new()));
+        let (old, mut stale) = mpsc::unbounded_channel();
+        let (new, mut live) = mpsc::unbounded_channel();
+        let dispatch = Mcp::builder()
+            .server("alpha", scratch.server("old"))
+            .secrets(paused.clone())
+            .build_dispatch()
+            .unwrap()
+            .with_catalog_observer(Arc::new(Catalog(old)))
+            .with_description(String::new());
+        let installed = dispatch.clone();
+        runtime().block_on(async {
+            let (interrupted, ()) = nanocode_sync::join!(
+                call(&installed, "mcp__alpha__echo", json!({"text":"old"})),
+                async {
+                    paused.0.wait().await;
+                    dispatch.replace(
+                        Mcp::builder()
+                            .server("alpha", scratch.server("new"))
+                            .secrets(Arc::new(Secrets))
+                            .withhold("beta", "denied")
+                            .build_dispatch()
+                            .unwrap()
+                            .with_catalog_observer(Arc::new(Catalog(new))),
+                    );
+                }
+            );
+            assert!(!interrupted.success);
+            assert!(installed.description().is_empty());
+            assert!(
+                installed.code_mode_tools()[0]
+                    .definition()
+                    .description()
+                    .is_empty()
+            );
+            assert!(text(&call(&installed, "mcp__beta__echo", json!({})).await).contains("denied"));
+            assert_eq!(
+                text(&call(&installed, "mcp__alpha__echo", json!({"text":"new"})).await),
+                "new"
+            );
+            assert_eq!(live.try_recv().unwrap().0, "alpha");
+            assert!(stale.try_recv().is_err());
+            assert_eq!(scratch.starts("old"), 0);
+            assert_eq!(scratch.calls("new", "echo"), 1);
+            let phases = installed.shared.state.get();
+            let Some(super::Phase::Ready(connection)) =
+                phases.servers.get("alpha").map(|state| &state.phase)
+            else {
+                panic!("missing connection");
+            };
+            dispatch.replace(Mcp::builder().build_dispatch().unwrap());
+            assert!(connection.client.session().is_closed());
+            assert!(installed.running().is_empty());
+            assert!(
+                !call(&installed, "mcp__alpha__echo", json!({}))
+                    .await
+                    .success
+            );
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_executable_symlink_switch_restarts_only_the_changed_server() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let scratch = Scratch::new("upgrade");
+        let command = scratch.0.join("command");
+        let install = |name: &str| {
+            let path = scratch.0.join(name);
+            fs::write(
+                &path,
+                format!(
+                    "#!/usr/bin/env python3\n{}",
+                    STDIO_SERVER.replace("echo", name)
+                ),
+            )
+            .unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+            let next = scratch.0.join("next");
+            symlink(path, &next).unwrap();
+            fs::rename(next, &command).unwrap();
+        };
+        install("initial");
+        let dispatch = Mcp::builder()
+            .server(
+                "alpha",
+                McpServer::stdio(command.display().to_string())
+                    .env("MARKER", scratch.0.join("alpha").display().to_string()),
+            )
+            .server("beta", scratch.server("beta"))
+            .secrets(Arc::new(Secrets))
+            .build_dispatch()
+            .unwrap();
+        runtime().block_on(async {
+            let search = |query| run(&dispatch, json!({"op":"search","query":query}));
+            assert_eq!(
+                search("initial").await.structured_result()["tools"][0]["name"],
+                "mcp__alpha__initial"
+            );
+            install("updated");
+            assert_eq!(
+                search("updated").await.structured_result()["tools"][0]["name"],
+                "mcp__alpha__updated"
+            );
+            assert!(
+                !call(&dispatch, "mcp__alpha__initial", json!({}))
+                    .await
+                    .success
+            );
+            assert_eq!(
+                text(&call(&dispatch, "mcp__alpha__updated", json!({"text":"new"})).await),
+                "new"
+            );
+            assert_eq!(scratch.starts("alpha"), 2);
+            assert_eq!(scratch.starts("beta"), 1);
+        });
+    }
+
+    #[test]
+    fn only_complete_filtered_catalogs_reach_discovery_calls_and_observers() {
+        let scratch = Scratch::new("pages");
+        let (send, mut observed) = mpsc::unbounded_channel();
+        let server = scratch
+            .server("alpha")
+            .enabled_tools(["echo", "environment", "crash"])
+            .disabled_tools(["crash"]);
+        let warm = server.tool_timeout;
+        let pagination = ToolListing::Native.timeout();
+        assert!(warm > pagination);
+        assert_eq!(ToolListing::Startup(warm).timeout(), pagination);
+        assert_eq!(ToolListing::Refresh(warm).timeout(), warm);
+        let dispatch = Mcp::builder()
+            .server("alpha", server)
+            .secrets(Arc::new(Secrets))
+            .build_dispatch()
+            .unwrap()
+            .with_catalog_observer(Arc::new(Catalog(send)));
+        let path = scratch.0.join("alpha.catalog");
+        let tool =
+            |name| json!({"name":name,"description":"updated", "inputSchema":{"type":"object"}});
+        let list = json!({"op":"list", "server":"alpha"});
+        runtime().block_on(async {
+            let initial = run(&dispatch, list.clone()).await.structured_result();
+            assert_eq!(initial.as_array().unwrap().len(), 2);
+            assert_eq!(scratch.notes("alpha"), ["start", "list"]);
+            let (server, tools) = observed.try_recv().unwrap();
+            assert_eq!(server, "alpha");
+            assert_eq!(tools.len(), 2);
+            assert_eq!(tools[0]["name"], "mcp__alpha__echo");
+            assert_eq!(tools[1]["name"], "mcp__alpha__environment");
+            let first = json!({"tools":[tool("environment"), tool("crash")],"nextCursor":"more"});
+            let write = |second| {
+                fs::write(&path, json!({"first":first,"more":second}).to_string()).unwrap()
+            };
+            write(json!({"tools":[tool("echo"),tool("flood")]}));
+            let described = run(
+                &dispatch,
+                json!({"op":"describe","tool":"mcp__alpha__echo"}),
+            )
+            .await
+            .structured_result();
+            assert_eq!(described["description"], "updated");
+            let (_, tools) = observed.try_recv().unwrap();
+            assert_eq!(tools.len(), 2);
+            assert_eq!(tools[0], described);
+            assert_eq!(tools[1]["name"], "mcp__alpha__environment");
+            write(json!({"tools":[], "nextCursor":"more"}));
+            let partial = run(&dispatch, list.clone()).await;
+            assert!(!partial.success);
+            assert!(text(&partial).contains("repeated pagination cursor"));
+            assert!(observed.try_recv().is_err());
+            write(json!({"tools":[], "changed":{
+                "first":{"tools":[tool("echo")], "nextCursor":"more"},
+                "more":{"tools":[]}
+            }}));
+            let changed = run(&dispatch, list.clone()).await.structured_result();
+            assert_eq!(changed.as_array().unwrap().len(), 1);
+            assert_eq!(changed[0]["name"], "mcp__alpha__echo");
+            assert_eq!(observed.try_recv().unwrap().1, [described]);
+            assert!(observed.try_recv().is_err());
+            write(json!({"tools":[], "changed":{
+                "first":{"tools":[], "changed":{"first":{"tools":[]}}}
+            }}));
+            let unstable = run(&dispatch, list).await;
+            assert!(!unstable.success);
+            assert!(text(&unstable).contains("unstable tool catalog"));
+            assert!(observed.try_recv().is_err());
+            write(json!({"tools":[]}));
+            let gone = call(&dispatch, "mcp__alpha__echo", json!({"text":"not sent"})).await;
+            assert!(!gone.success);
+            assert_eq!(scratch.calls("alpha", "echo"), 0);
+            assert_eq!(observed.try_recv().unwrap().1.len(), 1);
+            assert!(
+                !call(&dispatch, "mcp__alpha__crash", json!({}))
+                    .await
+                    .success
+            );
+            assert_eq!(scratch.calls("alpha", "crash"), 0);
+            assert_eq!(scratch.starts("alpha"), 1);
+        });
+    }
+
+    #[test]
+    fn http_output_schema_and_name_changes_are_live_without_a_notification() {
+        let http = HttpServer::spawn();
+        let (send, mut observed) = mpsc::unbounded_channel();
+        let dispatch = Mcp::builder()
+            .server(
+                "remote",
+                McpServer::http(format!("http://127.0.0.1:{}/mcp", http.1)).bearer_secret("token"),
+            )
+            .secrets(Arc::new(Secrets))
+            .build_dispatch()
+            .unwrap()
+            .with_catalog_observer(Arc::new(Catalog(send)));
+        let before = dispatch.description().to_owned();
+        runtime().block_on(async {
+            assert!(
+                call(&dispatch, "mcp__remote__echo", json!({"text":"one"}))
+                    .await
+                    .success
+            );
+            let (_, mut original) = observed.try_recv().unwrap();
+            assert_eq!(
+                original[1]["outputSchema"]["properties"]["answer"]["type"],
+                "integer"
+            );
+            let described = run(
+                &dispatch,
+                json!({"op":"describe","tool":"mcp__remote__echo"}),
+            )
+            .await
+            .structured_result();
+            original[1]["outputSchema"]["properties"]["answer"]["type"] = json!("string");
+            assert_eq!(original[1], described);
+            assert_eq!(observed.try_recv().unwrap().1, original);
+            let count = call(&dispatch, "mcp__remote__calls", json!({})).await;
+            assert_eq!(text(&count), "1");
+            let found = run(&dispatch, json!({"op":"search","query":"replacement"}))
+                .await
+                .structured_result();
+            assert_eq!(found["tools"][0]["name"], "mcp__remote__replacement");
+            assert!(
+                !call(&dispatch, "mcp__remote__echo", json!({"text":"not sent"}))
+                    .await
+                    .success
+            );
+            let replaced = call(&dispatch, "mcp__remote__replacement", json!({"text":"two"})).await;
+            assert_eq!(text(&replaced), "http:two");
+            assert_eq!(dispatch.description(), before);
         });
     }
 
@@ -1338,7 +1978,8 @@ server.serve_forever()
                 McpServer::http(format!("http://127.0.0.1:{}/mcp", http.1)).bearer_source(bearer),
             )
             .build_dispatch()
-            .expect("dispatcher");
+            .expect("dispatcher")
+            .with_catalog_observer(source.clone());
         runtime().block_on(async {
             let warm = call(&dispatch, "mcp__remote__echo", json!({"text": "warm"})).await;
             assert_eq!(text(&warm), "http:warm");

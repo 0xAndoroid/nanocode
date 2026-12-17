@@ -13,7 +13,7 @@ use crate::{
     Tool, ToolContext, ToolDefinition, ToolInput, ToolOutput, ToolResult,
     embedded::{
         CodeModeExecution, CodeModeHost, CodeModeHostError, CodeModeObserver, CodeModeUpdate,
-        EmbeddedToolMode, HandCalls, HostFuture, NestedToolCall,
+        EmbeddedToolMode, HandCalls, HostFuture, NestedToolCall, NestedToolRoute,
     },
 };
 
@@ -452,6 +452,10 @@ impl<'o> Delivered<'o> {
 
 impl CodeModeObserver for Delivered<'_> {
     fn update(&mut self, update: CodeModeUpdate<'_>) {
+        self.update_routed(update, NestedToolRoute::Direct);
+    }
+
+    fn update_routed(&mut self, update: CodeModeUpdate<'_>, route: NestedToolRoute) {
         match &update {
             CodeModeUpdate::NestedCallStarted { call_id, name, .. } => {
                 self.running
@@ -469,7 +473,7 @@ impl CodeModeObserver for Delivered<'_> {
             }
         }
         if let Some(observer) = self.observer.as_deref_mut() {
-            observer.update(update);
+            observer.update_routed(update, route);
         }
     }
 

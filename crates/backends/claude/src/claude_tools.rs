@@ -11,7 +11,8 @@ use nanocode_tool_host::{
     Tools,
     contract::{ToolOutputBody, ToolOutputContent},
     embedded::{
-        CodeModeExecution, CodeModeObserver, CodeModeUpdate, NestedToolCall, OwnedToolContext,
+        CodeModeExecution, CodeModeObserver, CodeModeUpdate, NestedToolCall, NestedToolRoute,
+        OwnedToolContext,
     },
     runtime::ToolRuntime,
 };
@@ -844,27 +845,36 @@ impl CodeModeObserver for Progress<'_> {
     }
 
     fn update(&mut self, update: CodeModeUpdate<'_>) {
+        self.update_routed(update, NestedToolRoute::Direct);
+    }
+
+    fn update_routed(&mut self, update: CodeModeUpdate<'_>, route: NestedToolRoute) {
         let Some(progress) = self.0 else {
             return;
         };
-        progress.update(match update {
-            CodeModeUpdate::NestedCallStarted {
-                call_id,
-                name,
-                input,
-            } => ClaudeNestedToolUpdate::Started {
-                call_id: call_id.to_owned(),
-                name: name.to_owned(),
-                input: input.clone(),
+        progress.update_routed(
+            match update {
+                CodeModeUpdate::NestedCallStarted {
+                    call_id,
+                    name,
+                    input,
+                } => ClaudeNestedToolUpdate::Started {
+                    call_id: call_id.to_owned(),
+                    name: name.to_owned(),
+                    input: input.clone(),
+                },
+                CodeModeUpdate::NestedCallCompleted(call) => ClaudeNestedToolUpdate::Completed(
+                    nested_call(call, call.input.clone(), call.structured_result.clone()),
+                ),
+                CodeModeUpdate::Notification(notification) => {
+                    ClaudeNestedToolUpdate::Notification {
+                        call_id: notification.call_id.clone(),
+                        text: notification.text.clone(),
+                    }
+                }
             },
-            CodeModeUpdate::NestedCallCompleted(call) => ClaudeNestedToolUpdate::Completed(
-                nested_call(call, call.input.clone(), call.structured_result.clone()),
-            ),
-            CodeModeUpdate::Notification(notification) => ClaudeNestedToolUpdate::Notification {
-                call_id: notification.call_id.clone(),
-                text: notification.text.clone(),
-            },
-        });
+            route,
+        );
     }
 }
 

@@ -19,6 +19,7 @@ pub(super) fn call_tool<'a>(
             tool: name,
             arguments,
             model_call_index: index,
+            mcp_dispatch: false,
             parent_call_id: None,
         };
         // A recorded input's bytes already lie in the response record, so the event shares them
@@ -110,16 +111,16 @@ pub(super) fn call_tool<'a>(
                     loop {
                         nanocode_sync::select! {
                             Some(update) = updates.recv() => {
-                                stopped_unknown |= update.outcome_unknown();
-                                collect(&update);
+                                stopped_unknown |= update.0.outcome_unknown();
+                                collect(&update.0);
                                 live.publish(update);
                             }
                             () = &mut stop => break,
                         }
                     }
                     while let Ok(update) = updates.try_recv() {
-                        stopped_unknown |= update.outcome_unknown();
-                        collect(&update);
+                        stopped_unknown |= update.0.outcome_unknown();
+                        collect(&update.0);
                         live.publish(update);
                     }
                     stopped_unknown |= !live.open.is_empty();

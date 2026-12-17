@@ -5,6 +5,7 @@ use std::{
     fs,
     io::{BufRead, BufReader, Read, Write},
     net::TcpListener,
+    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::{Arc, mpsc},
@@ -20,7 +21,7 @@ use serde_json::{Value, json};
 const SECRET: &str = "fixture-secret-loopback-51c2";
 const TOKEN: &str = "loopback-hand-token";
 
-const SERVER: &str = r#"
+const SERVER: &str = r#"#!/usr/bin/env -S python3 -I
 import json, os, sys
 with open(os.environ["MARKER"], "a") as file:
     file.write(json.dumps({"ppid": os.getppid(), "token": os.environ.get("FIXTURE_TOKEN") == sys.argv[1]}) + "\n")
@@ -44,6 +45,8 @@ for line in sys.stdin:
 "#;
 
 const CELL: &str = "import os
+assert not any(t['name'] in ('nanocode_mcp', 'mcp__loopback__echo') for t in tools.list())
+assert tools.describe('mcp__loopback__echo')['tool'] == 'echo'
 echoed = tools.mcp__loopback__echo(text='hand')
 leaked = any('fixture-secret' in value for value in os.environ.values())
 print('echoed', 'echo:hand' in str(echoed), 'leaked', leaked)";
@@ -111,7 +114,7 @@ fn response(step: usize, code: Option<&str>) -> String {
 }
 
 fn serve_model(listener: TcpListener, bodies: mpsc::Sender<Value>) {
-    for step in 0.. {
+    for step in 0..4 {
         let (mut socket, _) = listener.accept().unwrap();
         let mut reader = BufReader::new(&socket);
         let mut size = None;
@@ -127,7 +130,19 @@ fn serve_model(listener: TcpListener, bodies: mpsc::Sender<Value>) {
         }
         let mut body = vec![0; size.unwrap()];
         reader.read_exact(&mut body).unwrap();
-        let reply = response(step, (step == 0).then_some(CELL));
+        let reply = response(
+            step,
+            match step {
+                0 => Some(CELL),
+                2 => Some(
+                    "assert tools.search('ping')['tools'][0]['name'] == 'mcp__loopback__ping'
+assert tools.describe('mcp__loopback__ping')['tool'] == 'ping'
+assert tools.list(server='loopback')[0]['name'] == 'mcp__loopback__ping'
+print('upgraded', 'ping:hand' in str(tools.mcp__loopback__ping(text='hand')))",
+                ),
+                _ => None,
+            },
+        );
         write!(
             socket,
             "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\
@@ -209,7 +224,9 @@ impl Fixture {
         for directory in [&brain, &workspace, &root.join("hand-home")] {
             fs::create_dir_all(directory).unwrap();
         }
-        fs::write(root.join("server.py"), SERVER).unwrap();
+        let command = root.join("server.py");
+        fs::write(&command, SERVER).unwrap();
+        fs::set_permissions(command, fs::Permissions::from_mode(0o700)).unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let base_url = format!("http://{}", listener.local_addr().unwrap());
         let (bodies, requests) = mpsc::channel();
@@ -244,9 +261,7 @@ impl Fixture {
         Mcp::builder()
             .server(
                 "loopback",
-                McpServer::stdio("python3")
-                    .arg("-I")
-                    .arg(self.root.join("server.py").display().to_string())
+                McpServer::stdio(self.root.join("server.py").display().to_string())
                     .arg(SECRET)
                     .env("MARKER", self.marker.display().to_string())
                     .secret_env("FIXTURE_TOKEN", "token")
@@ -266,6 +281,8 @@ impl Fixture {
             .unwrap();
         let (running, stopped) = runtime.block_on(async {
             let mut session = Session::open(options).await.unwrap();
+            let mut events = session.agent().subscribe();
+            dispatch.replace(self.dispatch());
             assert!(dispatch.running().is_empty());
             let turn = session
                 .start("Echo through MCP".into(), "turn-1".into(), None, None)
@@ -274,6 +291,42 @@ impl Fixture {
             nanocode_platform::timeout(Duration::from_secs(120), turn)
                 .await
                 .expect("the turn finishes")
+                .unwrap();
+            let mut calls = Vec::new();
+            let mut results = Vec::new();
+            while let Some(event) = events.try_recv() {
+                let event = serde_json::to_value(event).unwrap();
+                let payload = &event["payload"];
+                if payload["parent_call_id"] == "py0" {
+                    match event["type"].as_str() {
+                        Some("tool.call") => calls.push(payload.clone()),
+                        Some("tool.result") => results.push(payload["call_id"].clone()),
+                        _ => {}
+                    }
+                }
+            }
+
+            assert_eq!(calls.len(), 2);
+            assert_eq!(calls[0]["tool"], "nanocode_mcp");
+            assert_eq!(calls[1]["tool"], "mcp__loopback__echo");
+            assert_eq!(
+                results,
+                [calls[0]["call_id"].clone(), calls[1]["call_id"].clone()]
+            );
+            assert!(calls.iter().all(|call| call["mcp_dispatch"] == true));
+            assert_eq!(dispatch.running(), ["loopback"]);
+            fs::write(
+                self.root.join("server.py"),
+                SERVER.replace("echo", "ping").replace("Echo", "Ping"),
+            )
+            .unwrap();
+            let turn = session
+                .start("Check upgraded server".into(), "turn-2".into(), None, None)
+                .await
+                .unwrap();
+            nanocode_platform::timeout(Duration::from_secs(120), turn)
+                .await
+                .unwrap()
                 .unwrap();
             let running = dispatch.running();
             let stopped = session.stop_mcp(Some("loopback")).unwrap();
@@ -313,11 +366,23 @@ impl Fixture {
             .to_string();
         assert!(second.contains("echoed True leaked False"), "{second}");
         assert!(!second.contains(SECRET));
+        let third = self.requests.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(first["tools"], third["tools"]);
+        let fourth = self
+            .requests
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .to_string();
+        assert!(fourth.contains("upgraded True"), "{fourth}");
         assert_eq!(running, ["loopback"]);
         assert_eq!(stopped, ["loopback"]);
         let started = fs::read_to_string(&self.marker).unwrap();
-        let started: Value = serde_json::from_str(started.trim()).unwrap();
-        assert_eq!(started, json!({"ppid": std::process::id(), "token": true}));
+        let starts = started
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .collect::<Vec<_>>();
+        let expected = json!({"ppid": std::process::id(), "token": true});
+        assert_eq!(starts, [expected.clone(), expected]);
     }
 }
 
@@ -332,7 +397,10 @@ fn hand_cells_call_brain_side_mcp_servers_without_seeing_their_secrets() {
     let fixture = Fixture::new("hand");
     let (hand, endpoint, hand_log) =
         spawn_hand(&fixture.root.join("hand-home"), &fixture.workspace);
-    let dispatch = fixture.dispatch();
+    let dispatch = Mcp::builder()
+        .build_dispatch()
+        .unwrap()
+        .with_description(fixture.dispatch().description().to_owned());
     let options = OpenOptions {
         hand: Some(Hand {
             endpoint,
@@ -353,7 +421,10 @@ fn hand_cells_call_brain_side_mcp_servers_without_seeing_their_secrets() {
 #[test]
 fn local_cells_call_mcp_servers_through_the_dispatcher() {
     let fixture = Fixture::new("local");
-    let dispatch = fixture.dispatch();
+    let dispatch = Mcp::builder()
+        .build_dispatch()
+        .unwrap()
+        .with_description(fixture.dispatch().description().to_owned());
     let real_home = PathBuf::from(std::env::var_os("HOME").unwrap());
     let options = OpenOptions {
         environment: vec![
