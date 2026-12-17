@@ -1758,7 +1758,7 @@ impl Inner {
                 }
                 _ => None,
             };
-            let legacy = crate::sim::legacy_records();
+            let legacy = crate::sim::legacy_records(&self.config.session_id);
             let compacted = PiCompacted {
                 completed,
                 output_limits: active_turn.as_ref().map(|_| state.output_limits),

@@ -2649,7 +2649,7 @@ async fn pi_closed_suffix() -> Result<(), String> {
 /// A source compacted by a binary that wrote no completion records still
 /// cuts, carries and resumes: the source resumes that history as settled.
 async fn pi_legacy_record() -> Result<(), String> {
-    let id = "pi-legacy-record";
+    let id = nanocode_backend_pi::sim::LEGACY_SESSION_ID;
     let sim = PiClosed::new().await?;
     let answer = |text: &str| Some(anthropic_reply(&[reply_text(text)], "end_turn"));
     sim.turns(
