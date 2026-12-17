@@ -852,11 +852,10 @@ fn run_wal_at_risk_jsonl_dst(root: &Path, seed: u64) -> Result<(), String> {
 
     let sess_a = format!("wal-zstd-{seed}");
     let sess_b = format!("wal-plain-{seed}");
-    let big_marker = format!("ZSTD_WAL_CHUNK_{seed}_");
-    let mut big_payload = big_marker.clone().into_bytes();
-    big_payload.resize(80 * 1024, b'K');
-    let big_expected = String::from_utf8(big_payload.clone())
-        .map_err(|e| format!("utf8 big payload: {e}"))?;
+    let big_expected = format!(
+        "ZSTD_WAL_CHUNK_{seed}_{}",
+        "K".repeat(3 * nanocode_gatelog::CHUNK_MAX)
+    );
 
     let (expected_a_gates, root_a, expected_b_gates, early) = block_on(async {
         let writer_sql = std::sync::Arc::new(
@@ -1009,7 +1008,11 @@ fn run_wal_at_risk_jsonl_dst(root: &Path, seed: u64) -> Result<(), String> {
                     false,
                 )
                 .map_err(|e| format!("wa output: {e:?}"))?;
-            let payload: &[u8] = if r == 2 { &big_payload } else { b"ok-read" };
+            let payload: &[u8] = if matches!(r, 2 | 5) {
+                big_expected.as_bytes()
+            } else {
+                b"ok-read"
+            };
             wa.result(r - 1, 0, nanocode_gatelog::Status::Ok, payload)
                 .map_err(|e| format!("wa result: {e:?}"))?;
             if flush {
@@ -1236,29 +1239,31 @@ fn run_wal_at_risk_jsonl_dst(root: &Path, seed: u64) -> Result<(), String> {
     if found_pre_compact_prompt || found_big_plain || found_at_risk_gate {
         return Err("dump_jsonl read gates its compaction retired".to_owned());
     }
-    let (early_prompt, early_big, early_at_risk) = early?;
+    let (early_prompt, early_reply, early_at_risk) = early?;
     if !early_prompt {
         return Err("dump_jsonl dropped the pre-compaction prompt gate".to_owned());
     }
-    if !early_big {
-        return Err("dump_jsonl failed to decompress 80 KiB zstd chunked tool result".to_owned());
-    }
     if !early_at_risk {
-        return Err("dump_jsonl missing at_risk checkpoint gate".to_owned());
+        return Err("dump_jsonl lost the chunked result in the at_risk gate".to_owned());
+    }
+    if !early_reply {
+        return Err("dump_jsonl lost the reused result in the reply gate".to_owned());
     }
     Ok(())
 }
 
 fn scanned_dump(text: &str, big: &str) -> (bool, bool, bool) {
-    let (mut prompt, mut chunked, mut at_risk) = (false, false, false);
+    let (mut prompt, mut reply, mut at_risk) = (false, false, false);
     for line in text.lines() {
         let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
             continue;
         };
         let content = v["entry"]["content"].as_str();
         prompt |= v["kind"].as_str() == Some("input") && content == Some("pre-compact turn");
-        chunked |= v["kind"].as_str() == Some("result") && content == Some(big);
-        at_risk |= v["gate_kind"].as_str() == Some("at_risk");
+        if v["kind"].as_str() == Some("result") && content == Some(big) {
+            reply |= v["gate_kind"].as_str() == Some("reply");
+            at_risk |= v["gate_kind"].as_str() == Some("at_risk");
+        }
     }
-    (prompt, chunked, at_risk)
+    (prompt, reply, at_risk)
 }
