@@ -571,7 +571,36 @@ fn away(
     Ok(clock.now_ns())
 }
 
-fn resumed(seed: u64, clock: &Clock) -> Result<(), String> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Invariant {
+    Unsent,
+    Runtime,
+    Deadline,
+    HeldCallback,
+    FreshCallback,
+    Other,
+}
+
+pub(super) const fn target(mutation: CellCallsMutation) -> Option<Invariant> {
+    match mutation {
+        CellCallsMutation::RedialFailsUnsent => Some(Invariant::Unsent),
+        CellCallsMutation::RedialForgetsRuntime => Some(Invariant::Runtime),
+        CellCallsMutation::DeadlineCountsOffline => Some(Invariant::Deadline),
+        CellCallsMutation::SupersedeSkipsHold => Some(Invariant::HeldCallback),
+        CellCallsMutation::SupersedeSkipsReset => Some(Invariant::FreshCallback),
+        _ => None,
+    }
+}
+
+struct Failure(Invariant, String);
+
+impl From<String> for Failure {
+    fn from(message: String) -> Self {
+        Self(Invariant::Other, message)
+    }
+}
+
+fn resumed(seed: u64, clock: &Clock) -> Result<(), Failure> {
     let mut rng = Rng::derive(seed, "cell_calls_hand_resume");
     let first_ms = rng.range(15_000, 25_000);
     let second_ms = rng.range(1_000, 10_000);
@@ -592,18 +621,35 @@ fn resumed(seed: u64, clock: &Clock) -> Result<(), String> {
         outage.is_fired() || calls.iter().any(|pending| pending.answer.is_some())
     })?;
     if let Some((answer, at)) = calls.iter().find_map(|pending| pending.answer.as_ref()) {
-        return Err(format!(
-            "hand_resume: a call settled {} ms into a {outage_ms} ms outage instead of waiting for the hand: {answer:?}",
-            (at - severed) / NS_PER_MS
+        let invariant = match answer {
+            Err(issue) if *at == severed && issue.starts_with(SEVERED) => Invariant::Unsent,
+            Err(issue) if issue.starts_with("remote operation deadline elapsed") => {
+                Invariant::Deadline
+            }
+            _ => Invariant::Other,
+        };
+        return Err(Failure(
+            invariant,
+            format!(
+                "hand_resume: a call settled {} ms into a {outage_ms} ms outage instead of waiting for the hand: {answer:?}",
+                (at - severed) / NS_PER_MS
+            ),
         ));
     }
     remote.reachable.store(true, Ordering::SeqCst);
     advance(&mut calls, &mut spawned, clock, |calls, _| answered(calls))?;
     let expected = format!("Sleep-done-{first_ms}ms");
-    if answer(&calls[0]).as_deref() != Ok(expected.as_str()) {
-        return Err(format!(
-            "hand_resume: the call in flight across a {outage_ms} ms outage answered {:?}, not the hand's result {expected:?}",
-            answer(&calls[0])
+    let first = answer(&calls[0]);
+    if first.as_deref() != Ok(expected.as_str()) {
+        let invariant = match &first {
+            Err(issue) if issue.contains(HAND_RESTARTED) => Invariant::Runtime,
+            _ => Invariant::Other,
+        };
+        return Err(Failure(
+            invariant,
+            format!(
+                "hand_resume: the call in flight across a {outage_ms} ms outage answered {first:?}, not the hand's result {expected:?}"
+            ),
         ));
     }
     let expected = format!("Sleep-done-{second_ms}ms");
@@ -611,13 +657,12 @@ fn resumed(seed: u64, clock: &Clock) -> Result<(), String> {
         return Err(format!(
             "hand_resume: the call made while the hand was away answered {:?}, not {expected:?}",
             answer(&calls[1])
-        ));
+        )
+        .into());
     }
     let ran = started.load(Ordering::SeqCst);
     if ran != 2 {
-        return Err(format!(
-            "hand_resume: the hand ran {ran} calls for 2 dispatched calls"
-        ));
+        return Err(format!("hand_resume: the hand ran {ran} calls for 2 dispatched calls").into());
     }
     Ok(())
 }
@@ -676,7 +721,7 @@ fn expired(seed: u64, clock: &Clock) -> Result<(), String> {
     }
 }
 
-fn superseded(seed: u64, clock: &Clock) -> Result<(), String> {
+fn superseded(seed: u64, clock: &Clock) -> Result<(), Failure> {
     let mut rng = Rng::derive(seed, "cell_calls_hand_superseded");
     let sever_ms = rng.range(1_000, 5_000);
     let ask_ms = sever_ms + rng.range(1_000, 5_000);
@@ -701,13 +746,26 @@ fn superseded(seed: u64, clock: &Clock) -> Result<(), String> {
     let ran = started.load(Ordering::SeqCst);
     match answer(&calls[0]) {
         Ok(_) if ran == 1 => Ok(()),
-        other => Err(format!(
-            "hand_resume: a cell whose brain callback was sent on a link the hand had not yet noticed was gone answered {other:?} after {ran} runs, not its callback's result"
-        )),
+        other => {
+            let invariant = match &other {
+                Err(issue)
+                    if ran == 1 && issue.starts_with("remote operation deadline elapsed") =>
+                {
+                    Invariant::HeldCallback
+                }
+                _ => Invariant::Other,
+            };
+            Err(Failure(
+                invariant,
+                format!(
+                    "hand_resume: a cell whose brain callback was sent on a link the hand had not yet noticed was gone answered {other:?} after {ran} runs, not its callback's result"
+                ),
+            ))
+        }
     }
 }
 
-fn unresumed(seed: u64, clock: &Clock) -> Result<(), String> {
+fn unresumed(seed: u64, clock: &Clock) -> Result<(), Failure> {
     let mut rng = Rng::derive(seed, "cell_calls_hand_unresumed");
     let sever_ms = rng.range(1_000, 5_000);
     let old_ms = sever_ms + rng.range(5_000, 30_000);
@@ -738,17 +796,26 @@ fn unresumed(seed: u64, clock: &Clock) -> Result<(), String> {
     let past_old = alarm(&mut spawned, old_ms);
     advance(&mut fresh, &mut spawned, clock, |_, _| past_old.is_fired())?;
     drop(swallowed);
-    if answer(&fresh[0]).as_deref() != Ok(ANSWERED) {
-        return Err(format!(
-            "hand_resume: after a brain that does not resume was superseded, the next brain's callback held across {slow_ms} ms answered {:?}, not {ANSWERED:?}",
-            answer(&fresh[0])
+    let next = answer(&fresh[0]);
+    if next.as_deref() != Ok(ANSWERED) {
+        let invariant = match &next {
+            Ok(text) if text.contains("connection to its brain dropped") => {
+                Invariant::FreshCallback
+            }
+            _ => Invariant::Other,
+        };
+        return Err(Failure(
+            invariant,
+            format!(
+                "hand_resume: after a brain that does not resume was superseded, the next brain's callback held across {slow_ms} ms answered {next:?}, not {ANSWERED:?}"
+            ),
         ));
     }
     let ran = asked.load(Ordering::SeqCst);
     if ran != 1 {
         return Err(format!(
             "hand_resume: {ran} cells called their brain after a brain that does not resume was superseded, not just the next brain's one: the superseded brain's cell kept running"
-        ));
+        ).into());
     }
     Ok(())
 }
@@ -774,7 +841,7 @@ fn plain(seed: u64, clock: &Clock) -> Result<(), String> {
     }
 }
 
-pub fn hand_resume(seed: u64, mutation: CellCallsMutation, clock: &Clock) -> Result<(), String> {
+fn run(seed: u64, mutation: CellCallsMutation) -> Result<(), Failure> {
     nanocode_tool_runtime::remote::sim::mutate(match mutation {
         CellCallsMutation::RedialFailsUnsent => {
             nanocode_tool_runtime::remote::sim::Mutation::RedialFailsUnsent
@@ -796,13 +863,34 @@ pub fn hand_resume(seed: u64, mutation: CellCallsMutation, clock: &Clock) -> Res
         }
         _ => nanocode_code_mode::sim::Mutation::None,
     });
-    let checked = resumed(seed, clock)
-        .and_then(|()| restarted(seed, clock))
-        .and_then(|()| expired(seed, clock))
-        .and_then(|()| superseded(seed, clock))
-        .and_then(|()| unresumed(seed, clock))
-        .and_then(|()| plain(seed, clock));
+    let clock = Clock::new();
+    let checked = crate::host::entered(seed, &clock, || -> Result<(), Failure> {
+        resumed(seed, &clock)?;
+        restarted(seed, &clock)?;
+        expired(seed, &clock)?;
+        superseded(seed, &clock)?;
+        unresumed(seed, &clock)?;
+        plain(seed, &clock)?;
+        Ok(())
+    });
     nanocode_tool_runtime::remote::sim::mutate(nanocode_tool_runtime::remote::sim::Mutation::None);
     nanocode_code_mode::sim::mutate(nanocode_code_mode::sim::Mutation::None);
     checked
+}
+
+pub(super) fn control(seed: u64) -> Result<(), String> {
+    run(seed, CellCallsMutation::None).map_err(|Failure(_, message)| message)
+}
+
+pub(super) fn canary(
+    seed: u64,
+    mutation: CellCallsMutation,
+    target: Invariant,
+) -> Result<Option<String>, String> {
+    control(seed).map_err(|error| format!("unmutated control failed: {error}"))?;
+    match run(seed, mutation) {
+        Ok(()) => Ok(None),
+        Err(Failure(observed, message)) if observed == target => Ok(Some(message)),
+        Err(Failure(_, message)) => Err(format!("unrelated failure: {message}")),
+    }
 }
