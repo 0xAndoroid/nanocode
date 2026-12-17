@@ -3,7 +3,7 @@ mod estimate;
 
 use serde::{Deserialize, Serialize};
 
-pub use amount::{UsdAmount, usd_number};
+pub use amount::{UsdAmount, reported_usd_number, usd_number};
 pub use estimate::{
     EstimatedUsdCost, ReportedCost, ServiceTier, estimate, estimate_for_model, estimate_tokens,
     try_estimate_for_model,

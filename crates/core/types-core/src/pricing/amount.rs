@@ -78,6 +78,26 @@ pub mod usd_number {
     }
 }
 
+pub mod reported_usd_number {
+    use super::UsdAmount;
+    use serde::{Deserialize, Deserializer};
+
+    pub use super::usd_number::serialize;
+
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<Option<UsdAmount>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        Ok(Option::<f64>::deserialize(deserializer)?
+            .filter(|usd| usd.is_finite() && *usd >= 0.0)
+            .map(|usd| {
+                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                let nano_usd = (usd * 1e9).round() as u64;
+                UsdAmount::from_nano_usd(nano_usd)
+            }))
+    }
+}
+
 impl fmt::Display for UsdAmount {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(formatter, "${}", self.decimal())

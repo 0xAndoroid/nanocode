@@ -19,7 +19,7 @@ pub struct Usage {
 
     #[serde(
         default,
-        with = "crate::pricing::usd_number",
+        with = "crate::pricing::reported_usd_number",
         skip_serializing_if = "Option::is_none"
     )]
     pub cost: Option<crate::pricing::UsdAmount>,
