@@ -11,7 +11,7 @@ use nanocode_agent_core::{
     input::{Prompt, PromptMessageRole},
 };
 use nanocode_backend_antigravity_client::{
-    ClientError, Content, FunctionCall, Part, Reply, StreamEvent,
+    ClientError, Content, Failure, FunctionCall, Part, Reply, StreamEvent,
 };
 use nanocode_backend_antigravity_tools::{
     REMINDER, local_timestamp, system_message, truncate, with_header,
@@ -201,8 +201,9 @@ impl ModelStream<'_> {
 }
 
 #[derive(Debug)]
-pub(crate) struct ModelFailure {
+struct ModelFailure {
     message: String,
+    kind: Failure,
     retryable: bool,
     overflow: bool,
 }
@@ -235,23 +236,25 @@ fn model_error(error: &ClientError) -> NanocodeError {
     assert!(!matches!(error, ClientError::Interrupted(_)));
     NanocodeError::Response(BackendError(Box::new(ModelFailure {
         message: error.to_string(),
+        kind: error.failure(),
         retryable,
         overflow,
     })))
 }
 
-fn is_context_overflow(error: &NanocodeError) -> bool {
+fn model_failure(error: &NanocodeError) -> Option<&ModelFailure> {
     let NanocodeError::Response(backend) = error else {
-        return false;
+        return None;
     };
-    let overflow = backend
-        .0
-        .as_any()
-        .downcast_ref::<ModelFailure>()
-        .is_some_and(|failure| failure.overflow);
-    assert!(!overflow || !backend.0.retryable());
-    assert!(matches!(error, NanocodeError::Response(_)));
-    overflow
+    backend.as_any().downcast_ref()
+}
+
+fn is_context_overflow(error: &NanocodeError) -> bool {
+    model_failure(error).is_some_and(|failure| failure.overflow)
+}
+
+pub(crate) fn is_rate_limited(error: &NanocodeError) -> bool {
+    model_failure(error).is_some_and(|failure| failure.kind == Failure::RateLimited)
 }
 
 pub(crate) fn normalize(parts: Vec<Part>, skip: bool) -> Vec<Part> {
