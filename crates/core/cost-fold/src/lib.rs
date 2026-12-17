@@ -30,10 +30,7 @@ impl Tokens {
 
     #[must_use]
     pub const fn total(self) -> u64 {
-        self.input
-            .saturating_add(self.cache_read)
-            .saturating_add(self.cache_write)
-            .saturating_add(self.output)
+        self.input.saturating_add(self.output)
     }
 
     const fn add(&mut self, other: Self) {
