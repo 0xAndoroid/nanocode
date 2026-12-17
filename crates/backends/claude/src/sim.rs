@@ -120,6 +120,10 @@ pub enum Mutation {
     RewindKeepsFallbackCourse,
     RewindAllowsCompaction,
     RewindKeepsAnswered,
+    CompactionLowersEffort,
+    CompactionHedged,
+    CompactionCachesTail,
+    CompactionDropsFallbackContext,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);
