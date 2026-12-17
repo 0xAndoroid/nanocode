@@ -461,6 +461,8 @@ pub mod sim {
         FinishedRerun,
         ResumedOrderLost,
         TriggerOverWindowAccepted,
+        FingerprintMapOrder,
+        RepinWithoutSettings,
     }
 
     static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);

@@ -26,11 +26,14 @@ const SECOND: &str = "You keep the ledger.\nPINLINE_B keep entries terse.\nAnswe
 const THIRD: &str = "You keep the ledger.\nPINLINE_C keep entries dated.\nAnswer in one word.";
 const FOURTH: &str = "You keep the ledger.\nPINLINE_D keep entries signed.\nAnswer in one word.";
 const FIFTH: &str = "You keep the ledger.\nPINLINE_E keep entries audited.\nAnswer in one word.";
+const SIXTH: &str = "You keep the ledger.\nPINLINE_F keep entries indexed.\nAnswer in one word.";
 const FIRST_MARK: &str = "PINLINE_A";
 const SECOND_MARK: &str = "PINLINE_B";
 const THIRD_MARK: &str = "PINLINE_C";
 const FOURTH_MARK: &str = "PINLINE_D";
 const FIFTH_MARK: &str = "PINLINE_E";
+const SIXTH_MARK: &str = "PINLINE_F";
+const FINGERPRINT: &str = r#"{"exact_instructions":false,"no_subagents":null,"disable_todo_tool":null,"disable_background_tasks_tool":null,"web_fetch_command":null,"web_search_command":null,"load_project_instructions":false,"load_user_settings":false,"python_only":null,"shell_commands":"background"}"#;
 const REPLY: &str = "<summary>done</summary>";
 const CODEX_COMPACTION: &str = "\"type\":\"compaction_trigger\"";
 const FILLER: &str = "The ledger lists every entry in order. ";
@@ -58,6 +61,8 @@ pub enum PromptPinMutation {
     CodexSettingsChangeKeepsPin,
     GeminiSettingsChangeKeepsPin,
     PiSettingsChangeKeepsPin,
+    FingerprintMapOrder,
+    RepinWithoutSettings,
 }
 
 impl PromptPinMutation {
@@ -79,6 +84,8 @@ impl PromptPinMutation {
         Self::CodexSettingsChangeKeepsPin,
         Self::GeminiSettingsChangeKeepsPin,
         Self::PiSettingsChangeKeepsPin,
+        Self::FingerprintMapOrder,
+        Self::RepinWithoutSettings,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -101,6 +108,8 @@ impl PromptPinMutation {
             Self::CodexSettingsChangeKeepsPin => "codex_settings_change_keeps_pin",
             Self::GeminiSettingsChangeKeepsPin => "gemini_settings_change_keeps_pin",
             Self::PiSettingsChangeKeepsPin => "pi_settings_change_keeps_pin",
+            Self::FingerprintMapOrder => "fingerprint_map_order",
+            Self::RepinWithoutSettings => "repin_without_settings",
         }
     }
 
@@ -165,6 +174,15 @@ impl PromptPinMutation {
                 nanocode_backend_pi::sim::Mutation::SettingsChangeKeepsPin
             }
             _ => nanocode_backend_pi::sim::Mutation::None,
+        });
+        nanocode_agent_core::backend::sim::mutate(match self {
+            Self::FingerprintMapOrder => {
+                nanocode_agent_core::backend::sim::Mutation::FingerprintMapOrder
+            }
+            Self::RepinWithoutSettings => {
+                nanocode_agent_core::backend::sim::Mutation::RepinWithoutSettings
+            }
+            _ => nanocode_agent_core::backend::sim::Mutation::None,
         });
     }
 }
@@ -547,7 +565,7 @@ async fn spawn(
 struct Sent {
     prefix: String,
     conversation: String,
-    key: Value,
+    key: Option<Value>,
 }
 
 fn split(backend: Backend, body: &Value) -> Sent {
@@ -579,10 +597,15 @@ fn split(backend: Backend, body: &Value) -> Sent {
             )
         }
     };
+    let key = match backend {
+        Backend::Claude | Backend::Pi => None,
+        Backend::Gemini => Some(body["labels"]["cascade_id"].clone()),
+        Backend::Codex => Some(body["prompt_cache_key"].clone()),
+    };
     Sent {
         prefix: prefix.to_string(),
         conversation: conversation.to_string(),
-        key: body["prompt_cache_key"].clone(),
+        key,
     }
 }
 
@@ -851,10 +874,12 @@ async fn run(backend: Backend, wire: &Arc<Wire>) -> Result<Ran, String> {
                 .to_owned(),
         );
     }
-    if repinned.key != last.key {
+    if let Some(key) = &repinned.key
+        && (!key.is_string() || repinned.key != last.key)
+    {
         ran.wrong.push(format!(
-            "turn 8 re-pinned under changed settings and changed the cache key: {} vs {}",
-            last.key, repinned.key
+            "turn 8 re-pinned under changed settings and changed the cache key: {:?} vs {key}",
+            last.key
         ));
     }
     let sent = turn(backend, wire, &gates, FIFTH, true, 9, Compaction::No).await?;
@@ -863,6 +888,21 @@ async fn run(backend: Backend, wire: &Arc<Wire>) -> Result<Ran, String> {
         ran.wrong.push(format!(
             "turn 9 reopened with unchanged settings and rebuilt the re-pinned prefix: {}",
             differ(&repinned.prefix, &sent.prefix)
+        ));
+    }
+    nanocode_home::set_session_settings(nanocode_home::SessionSettings::default());
+    let kept = turn(backend, wire, &gates, SIXTH, true, 10, Compaction::No).await?;
+    ran.opens += 1;
+    if kept.prefix != sent.prefix || kept.key != sent.key {
+        ran.wrong.push(format!(
+            "turn 10 reopened without explicit settings and rebuilt the pinned prefix: {}",
+            differ(&sent.prefix, &kept.prefix)
+        ));
+    }
+    let notices = kept.conversation.matches(SIXTH_MARK).count();
+    if notices != 1 {
+        ran.wrong.push(format!(
+            "turn 10 kept the pin without explicit settings and carries {notices} notices of the changed line, not 1"
         ));
     }
     if ran.wrong.len() == wrong {
@@ -891,6 +931,12 @@ fn run_checks(seed: u64, mutation: PromptPinMutation) -> Result<(u64, PromptPinS
     let mut stats = PromptPinStats::default();
     let mut digest = FNV_OFFSET;
     let mut wrong = Vec::new();
+    let fingerprint = nanocode_agent_core::pinned_settings(&settings(true));
+    if fingerprint.as_deref() != Some(FINGERPRINT) {
+        wrong.push(format!(
+            "the settings fingerprint is not the fixed field order: {fingerprint:?}"
+        ));
+    }
     for backend in [
         Backend::Claude,
         Backend::Codex,

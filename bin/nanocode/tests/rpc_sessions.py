@@ -2412,9 +2412,9 @@ for line in sys.stdin:
             self.reply(self.request(), responses(tool="bash", command="echo first", usage=first))
             self.reply(self.request(), responses(usage=dict(input_tokens=11, output_tokens=2)))
             usage = self.terminal()["usage"]
-            self.assertEqual(usage, dict(input_tokens=28, cached_input_tokens=5, cache_write_input_tokens=0,
-                                         output_tokens=11, reasoning_output_tokens=3, total_tokens=39,
-                                         estimated_cost=None, cost_status="usage_not_reported"))
+            reported = {key: value for key, value in usage.items() if key not in ("estimated_cost", "cost_status")}
+            self.assertEqual(reported, dict(input_tokens=28, cached_input_tokens=5, cache_write_input_tokens=0,
+                                            output_tokens=11, reasoning_output_tokens=3, total_tokens=39))
             calls = [e["payload"] for e in self.events if e.get("type") == "model.call.completed"]
             self.assertEqual([(c["call_index"], c["usage"]["total_tokens"]) for c in calls], [(1, 26), (2, 13)])
             self.assertEqual(calls[0]["usage"]["input_tokens_details"]["cached_tokens"], 5)

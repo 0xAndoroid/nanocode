@@ -1,25 +1,56 @@
+use crate::agent::backend::sim;
+
 pub const INSTRUCTIONS_CHANGED: &str = "Updated session context (preserving cached system prefix)";
+
+const SERIALIZES: &str = "a struct of bools, string lists and a unit enum serializes";
+
+#[derive(serde::Serialize)]
+struct PinnedSettings<'a> {
+    exact_instructions: bool,
+    no_subagents: Option<bool>,
+    disable_todo_tool: Option<bool>,
+    disable_background_tasks_tool: Option<bool>,
+    web_fetch_command: Option<&'a [String]>,
+    web_search_command: Option<&'a [String]>,
+    load_project_instructions: Option<bool>,
+    load_user_settings: Option<bool>,
+    python_only: Option<bool>,
+    shell_commands: nanocode_home::ShellCommands,
+}
 
 #[must_use]
 pub fn pinned_settings(settings: &nanocode_home::SessionSettings) -> Option<String> {
     settings.overrides_prefix().then(|| {
-        serde_json::json!({
-            "exact_instructions": settings.exact_instructions,
-            "no_subagents": settings.no_subagents,
-            "disable_todo_tool": settings.disable_todo_tool,
-            "disable_background_tasks_tool": settings.disable_background_tasks_tool,
-            "web_fetch_command": settings.web_fetch_command,
-            "web_search_command": settings.web_search_command,
-            "load_project_instructions": settings.load_project_instructions,
-            "load_user_settings": settings.load_user_settings,
-            "python_only": settings.python_only,
-        })
-        .to_string()
+        let pinned = PinnedSettings {
+            exact_instructions: settings.exact_instructions,
+            no_subagents: settings.no_subagents,
+            disable_todo_tool: settings.disable_todo_tool,
+            disable_background_tasks_tool: settings.disable_background_tasks_tool,
+            web_fetch_command: settings.web_fetch_command.as_deref(),
+            web_search_command: settings.web_search_command.as_deref(),
+            load_project_instructions: settings.load_project_instructions,
+            load_user_settings: settings.load_user_settings,
+            python_only: settings.python_only,
+            shell_commands: settings.shell_commands,
+        };
+        if sim::mutated(sim::Mutation::FingerprintMapOrder) {
+            let value = serde_json::to_value(&pinned).expect(SERIALIZES);
+            let sorted = value
+                .as_object()
+                .into_iter()
+                .flatten()
+                .collect::<std::collections::BTreeMap<_, _>>();
+            return serde_json::to_string(&sorted).expect(SERIALIZES);
+        }
+        serde_json::to_string(&pinned).expect(SERIALIZES)
     })
 }
 
 #[must_use]
 pub fn settings_repin(pinned: Option<&str>, live: Option<&str>) -> bool {
+    if sim::mutated(sim::Mutation::RepinWithoutSettings) {
+        return pinned != live;
+    }
     live.is_some_and(|live| pinned != Some(live))
 }
 
