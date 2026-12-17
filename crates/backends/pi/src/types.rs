@@ -205,6 +205,19 @@ impl PiUsage {
         self.total_input_tokens().saturating_add(self.output_tokens)
     }
 
+    pub(crate) fn event_usage(&self) -> Value {
+        serde_json::json!({
+            "input_tokens": self.total_input_tokens(),
+            "input_tokens_details": {
+                "cached_tokens": self.cached_input_tokens,
+                "cache_write_tokens": self.cache_write_input_tokens,
+            },
+            "output_tokens": self.output_tokens,
+            "output_tokens_details": { "reasoning_tokens": self.reasoning_output_tokens },
+            "total_tokens": self.context_tokens(),
+        })
+    }
+
     #[must_use]
     pub fn to_turn_usage(&self, estimated_cost: Option<EstimatedUsdCost>) -> TurnUsage {
         let cost_status = if estimated_cost.is_some() {
@@ -259,7 +272,6 @@ impl PiModelResponse {
         first_event: Option<std::time::Duration>,
     ) {
         let duration = nanocode_platform::elapsed(started);
-        let usage = &self.usage;
         let payload = serde_json::json!({
             "call_index": call_index,
             "model": self.reported_model.as_deref().or(model),
@@ -269,16 +281,7 @@ impl PiModelResponse {
             "duration_ns": duration.as_nanos(),
             "time_to_first_event_ns": first_event.unwrap_or(duration).as_nanos(),
             "tool_calls": self.content.iter().filter(|item| matches!(item, PiContent::ToolCall { .. })).count(),
-            "usage": {
-                "input_tokens": usage.total_input_tokens(),
-                "input_tokens_details": {
-                    "cached_tokens": usage.cached_input_tokens,
-                    "cache_write_tokens": usage.cache_write_input_tokens,
-                },
-                "output_tokens": usage.output_tokens,
-                "output_tokens_details": { "reasoning_tokens": usage.reasoning_output_tokens },
-                "total_tokens": usage.context_tokens(),
-            },
+            "usage": self.usage.event_usage(),
         });
         if let Ok(encoded) = EventPayload::encode(&payload) {
             let _ = events.publish_next(AgentEventKind::ModelCallCompleted, encoded);

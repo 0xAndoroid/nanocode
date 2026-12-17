@@ -129,10 +129,13 @@ pub enum AntigravityMutation {
     ModelRetriesKeepsStale,
     NeonAliasUnresolved,
     RoutedSessionIdDropped,
+    CompactionUsageRaw,
+    CompactionCallPublished,
+    CompactionUsageUncounted,
 }
 
 impl AntigravityMutation {
-    const ALL: [Self; 60] = [
+    const ALL: [Self; 63] = [
         Self::None,
         Self::MovedForgetsResults,
         Self::ReplayReruns,
@@ -193,6 +196,9 @@ impl AntigravityMutation {
         Self::ModelRetriesKeepsStale,
         Self::NeonAliasUnresolved,
         Self::RoutedSessionIdDropped,
+        Self::CompactionUsageRaw,
+        Self::CompactionCallPublished,
+        Self::CompactionUsageUncounted,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -263,6 +269,9 @@ impl AntigravityMutation {
             Self::ModelRetriesKeepsStale => "antigravity_model_retries_keeps_stale",
             Self::NeonAliasUnresolved => "antigravity_neon_alias_unresolved",
             Self::RoutedSessionIdDropped => "antigravity_routed_session_id_dropped",
+            Self::CompactionUsageRaw => "antigravity_compaction_usage_raw",
+            Self::CompactionCallPublished => "antigravity_compaction_call_published",
+            Self::CompactionUsageUncounted => "antigravity_compaction_usage_uncounted",
         }
     }
 
@@ -279,6 +288,9 @@ impl AntigravityMutation {
             Self::OriginMissing => Production::OriginMissing,
             Self::CompactionOriginMissing => Production::CompactionOriginMissing,
             Self::CompactionStreamed => Production::CompactionStreamed,
+            Self::CompactionUsageRaw => Production::CompactionUsageRaw,
+            Self::CompactionCallPublished => Production::CompactionCallPublished,
+            Self::CompactionUsageUncounted => Production::CompactionUsageUncounted,
             Self::XhighAsHigh => Production::XhighAsHigh,
             Self::HarnessDefaultsHigh => Production::HarnessDefaultsHigh,
             Self::SteerJoinsResponses => Production::SteerJoinsResponses,
@@ -428,7 +440,10 @@ impl AntigravityMutation {
             | Self::RetryHintKept
             | Self::ModelRetriesKeepsStale
             | Self::NeonAliasUnresolved
-            | Self::RoutedSessionIdDropped => Types::None,
+            | Self::RoutedSessionIdDropped
+            | Self::CompactionUsageRaw
+            | Self::CompactionCallPublished
+            | Self::CompactionUsageUncounted => Types::None,
         }
     }
 
@@ -689,9 +704,21 @@ impl nanocode_http::layer::Sender for LevelSender {
 }
 
 fn model_response(parts: Vec<Value>, streaming: bool) -> nanocode_http::layer::Response {
+    model_response_usage(
+        parts,
+        streaming,
+        json!({"promptTokenCount": 1, "candidatesTokenCount": 1, "totalTokenCount": 2}),
+    )
+}
+
+fn model_response_usage(
+    parts: Vec<Value>,
+    streaming: bool,
+    usage: Value,
+) -> nanocode_http::layer::Response {
     let chunk = json!({
         "candidates": [{"content": {"role": "model", "parts": parts}, "finishReason": "STOP"}],
-        "usageMetadata": {"promptTokenCount": 1, "candidatesTokenCount": 1, "totalTokenCount": 2},
+        "usageMetadata": usage,
         "modelVersion": MODEL,
     });
     let (body, headers) = match streaming {

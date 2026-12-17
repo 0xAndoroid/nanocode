@@ -79,6 +79,9 @@ pub enum Mutation {
     RawThoughtsEchoed,
     VertexConversationLabelOmitted,
     GatewayTrajectorySourceOmitted,
+    CompactionUsageRaw,
+    CompactionCallPublished,
+    CompactionUsageUncounted,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);
