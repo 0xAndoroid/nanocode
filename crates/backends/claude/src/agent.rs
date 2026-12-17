@@ -266,8 +266,41 @@ fn tail_start(bytes: &[u8], side: usize) -> usize {
     0
 }
 
+pub fn media_history_for_sim(request: &MessagesRequest) -> (u64, Option<usize>) {
+    let history = request
+        .messages
+        .iter()
+        .cloned()
+        .map(HistoryMessage::from)
+        .collect::<Vec<_>>();
+    (
+        turn::packed_tokens(
+            &request.model,
+            request.system.as_ref(),
+            &request.tools,
+            &history,
+        ),
+        turn::auto_compact_retain_start(&history, &request.model),
+    )
+}
+
 pub(crate) fn estimate_text_tokens(text: &str) -> u64 {
     (utf16_units(text.as_bytes()) as u64).div_ceil(4)
+}
+
+fn message_tokens(model: &str, message: &HistoryMessage) -> u64 {
+    let units = message
+        .with_json(|json| utf16_units(json.as_bytes()) as u64)
+        .expect("a Claude message serializes");
+    adjust_media_units(model, units, message).div_ceil(4)
+}
+
+fn adjust_media_units(model: &str, units: u64, message: &HistoryMessage) -> u64 {
+    if message.mentions("image") || message.mentions("document") {
+        images::media_units(model, &message.view(), units)
+    } else {
+        units
+    }
 }
 
 fn truncate_middle(text: &str, total: u64, max_tokens: u64) -> String {
@@ -3514,8 +3547,9 @@ impl Conversation {
         rounds > Self::CODE_CALL_ROUNDS || (bytes > Self::CODE_CALL_BYTES as u64 && rounds > 0)
     }
 
-    fn allows_auto_compaction(&self) -> bool {
-        !self.auto_compaction_suppressed
+    fn should_auto_compact(&self, threshold: u64, incoming: u64) -> bool {
+        self.active_context_tokens.saturating_add(incoming) >= threshold
+            && !self.auto_compaction_suppressed
             && nanocode_home::session_settings().auto_compact != Some(false)
             && (self.rapid_compactions < 2 || self.rounds_since_compaction >= 3)
     }
@@ -7883,8 +7917,12 @@ impl State {
         if self.recover_server_turn(conversation, &mut messages).await {
             conversation.messages = messages;
             conversation.summary.clear();
-            conversation.active_context_tokens = estimate_text_tokens(
-                &json!({"system":self.request_template(None, EffortPin::Unpinned).system, "tools":self.available_tools(), "messages":conversation.messages}).to_string(),
+            let template = self.request_template(None, EffortPin::Unpinned);
+            conversation.active_context_tokens = turn::packed_tokens(
+                &template.model,
+                template.system.as_ref(),
+                &self.available_tools(),
+                &conversation.messages,
             );
         }
     }
@@ -9446,9 +9484,10 @@ pub fn check_claude_parity(timeout_float: f64) -> std::result::Result<ClaudePari
         Message::text(Role::Assistant, "a5").into(),
         tool_res("t3", "r3"),
     ];
-    let single_turn_compact_retains_tail = turn::auto_compact_retain_start(&single_turn_mid)
-        == Some(5)
-        && turn::auto_compact_retain_start(&single_turn_mid[..5]).is_none();
+    let single_turn_compact_retains_tail =
+        turn::auto_compact_retain_start(&single_turn_mid, "claude-sonnet-4-6") == Some(5)
+            && turn::auto_compact_retain_start(&single_turn_mid[..5], "claude-sonnet-4-6")
+                .is_none();
     let mut conv = Conversation::default();
     conv.messages.push(Message::text(Role::User, "u0").into());
     conv.messages

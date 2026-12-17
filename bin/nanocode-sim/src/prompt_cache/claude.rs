@@ -2516,6 +2516,338 @@ fn check_blob_image_eviction(
     Ok(())
 }
 
+fn first_media_call() -> ScriptedReply {
+    ScriptedReply::Sse {
+        status: 200,
+        body: sse_tool_use(
+            "first",
+            MODEL_SONNET,
+            None,
+            "read_media",
+            "inspect",
+            &json!({}),
+        ),
+    }
+}
+
+fn too_large() -> ScriptedReply {
+    let error = json!({"type":"request_too_large", "message":"request_too_large"});
+    ScriptedReply::Sse {
+        status: 413,
+        body: json!({"type":"error", "error":error}).to_string(),
+    }
+}
+
+fn media_text(index: usize) -> ScriptedReply {
+    ScriptedReply::Sse {
+        status: 200,
+        body: sse_text(&format!("msg_{index}"), MODEL_SONNET, "ok", 120, 16),
+    }
+}
+
+fn media_agent(
+    seed: u64,
+    transport: &Arc<MockTransport>,
+    blocks: Vec<Value>,
+    window: u64,
+) -> Result<Agent, String> {
+    let mut rng = Rng::derive(seed, "media_agent");
+    let def = shuffled_tool_def("inspect", "inspect media", &mut rng);
+    let (agent, _events) = Claude::builder(
+        sim_client(Arc::clone(transport), "http://claude.sim")?,
+        MODEL_SONNET,
+    )
+    .auto_compact_window_tokens(window)
+    .tool_blocks(def, move |_| std::future::ready(Ok(blocks.clone())))
+    .build()
+    .map_err(|err| err.to_string())?;
+    Ok(agent)
+}
+
+fn check_media_loop(seed: u64, png: &str) -> Result<(), String> {
+    use nanocode_agent_core::events::AgentEventKind;
+    let clock = Clock::new();
+    let rounds = Arc::new(AtomicU64::new(0));
+    let transport = MockTransport::dynamic(&clock, {
+        let rounds = Arc::clone(&rounds);
+        move |index, request| {
+            let wire: Value = serde_json::from_str(&request.body).expect("Claude wire body");
+            if wire.get("compaction").is_some() {
+                let error = json!({"type":"invalid_request_error","message":"compaction parameter is not supported"});
+                return ScriptedReply::Sse {
+                    status: 400,
+                    body: json!({"type":"error","error":error}).to_string(),
+                };
+            }
+            let result = wire["messages"]
+                .as_array()
+                .and_then(|m| m.last())
+                .and_then(|m| m["content"].as_array())
+                .is_some_and(|c| c.iter().any(|b| b["type"] == "tool_result"));
+            if index == 0 || result && wire["tool_choice"]["type"] != "none" {
+                let round = rounds.fetch_add(1, Ordering::AcqRel);
+                if round < 8 {
+                    let body = sse_tool_use(
+                        &format!("msg_{index}"),
+                        MODEL_SONNET,
+                        None,
+                        &format!("call_{round}"),
+                        "inspect",
+                        &json!({}),
+                    )
+                    .replace("\"input_tokens\":180", "\"input_tokens\":5000");
+                    return ScriptedReply::Sse { status: 200, body };
+                }
+            }
+            media_text(index)
+        }
+    });
+    let starts = run_sync(seed, "media_loop", &clock, async {
+        let blocks = vec![
+            json!({"type":"image","source":{"type":"base64","media_type":"image/png","data":png}}),
+        ];
+        let agent = media_agent(seed, &transport, blocks, 4000)?;
+        let mut turn = agent
+            .prompt(PromptRequest::new("inspect"))
+            .await
+            .map_err(|err| err.to_string())?;
+        (&mut turn).await.map_err(|err| err.to_string())?;
+        let mut starts = 0;
+        while let Some(event) = turn.try_next() {
+            if event.kind == AgentEventKind::ModelCompactionStarted {
+                starts += 1;
+            }
+        }
+        Ok(starts)
+    })?;
+    let requests = transport.captured();
+    if starts == 0 || rounds.load(Ordering::Acquire) != 9 {
+        return Err(format!(
+            "image loop: {starts} compactions in {} requests",
+            requests.len()
+        ));
+    }
+    for round in 0..8 {
+        let call = format!("call_{round}");
+        let mut delivered = false;
+        for request in &requests {
+            let wire = parse_wire(&request.body, "image loop")?;
+            let result = wire["messages"]
+                .as_array()
+                .and_then(|m| m.last())
+                .and_then(|m| m["content"].as_array())
+                .and_then(|c| c.iter().find(|b| b["tool_use_id"] == call));
+            if let Some(result) = result {
+                delivered = result["content"][0]["source"]["data"] == png;
+                break;
+            }
+        }
+        if !delivered {
+            return Err(format!("image loop lost {call} after compaction"));
+        }
+    }
+    Ok(())
+}
+
+fn check_repeated_oversize(seed: u64, png: &str) -> Result<(), String> {
+    let clock = Clock::new();
+    let needle = png.to_owned();
+    let transport = MockTransport::dynamic(&clock, move |index, request| match index {
+        0 => first_media_call(),
+        _ if request.body.contains(&needle) => too_large(),
+        _ => media_text(index),
+    });
+    let outcomes = run_sync(seed, "media_oversize", &clock, async {
+        let blocks = vec![
+            json!({"type":"text","text":"caption"}),
+            json!({"type":"image","source":{"type":"base64","media_type":"image/png","data":png}}),
+        ];
+        let agent = media_agent(seed, &transport, blocks, 100_000)?;
+        let mut outcomes = Vec::new();
+        for prompt in ["first", "second", "third"] {
+            outcomes.push(
+                run_prompt(&agent, PromptRequest::new(prompt))
+                    .await
+                    .map(|_| ()),
+            );
+        }
+        Ok(outcomes)
+    })?;
+    let wires = transport.captured();
+    let images = wires.iter().filter(|w| w.body.contains(png)).count();
+    let omitted = wires.get(4).is_some_and(|w| {
+        w.body.contains("caption")
+            && w.body.contains("[image]")
+            && w.body.contains("omitted for size")
+    });
+    if outcomes.iter().any(Result::is_err) || images != 2 || !omitted {
+        return Err(format!(
+            "oversize retry: {images} requests with image, omitted={omitted}, turns={outcomes:?}"
+        ));
+    }
+    Ok(())
+}
+
+fn check_prompt_image(seed: u64) -> Result<(), String> {
+    use nanocode_agent_core::events::AgentEventKind;
+    let clock = Clock::new();
+    run_sync(seed, "prompt_image", &clock, async {
+        let transport = MockTransport::dynamic(&clock, |i, _| media_text(i));
+        let (agent, _events) =
+            Claude::builder(sim_client(transport, "http://claude.sim")?, MODEL_OPUS)
+                .auto_compact_window_tokens(4000)
+                .build()
+                .map_err(|err| err.to_string())?;
+        run_prompt(&agent, PromptRequest::new("first")).await?;
+        let image = UserInput::Image {
+            image_url: TINY_PNG_DATA_URL.to_owned(),
+            detail: None,
+        };
+        let mut turn = agent
+            .prompt(PromptRequest::new(Prompt::content(vec![image])))
+            .await
+            .map_err(|err| err.to_string())?;
+        (&mut turn).await.map_err(|err| err.to_string())?;
+        while let Some(event) = turn.try_next() {
+            if event.kind == AgentEventKind::ModelCompactionStarted {
+                return Ok(());
+            }
+        }
+        Err("high-resolution prompt did not cross 3800 tokens".to_owned())
+    })
+}
+
+fn media_blocks(image: &str, document: &str) -> Vec<Value> {
+    vec![
+        json!({"type":"text", "text":"x".repeat(4000)}),
+        json!({"type":"image", "source":{"type":"base64", "media_type":"image/png", "data":image}}),
+        json!({"type":"document", "source":{"type":"base64", "media_type":"application/pdf", "data":document}}),
+    ]
+}
+
+fn check_media_history(png: &str, pdf: &str) -> Result<(), String> {
+    use nanocode::claude::{ContentBlock, Message, MessagesRequest, Role, sim};
+    let history = |image, doc| {
+        vec![
+            Message::text(Role::User, "old"),
+            Message::text(Role::Assistant, "ok"),
+            Message::text(Role::User, "next"),
+            Message::text(Role::Assistant, "ok"),
+            Message::text(Role::User, "inspect"),
+            Message::text(Role::Assistant, "inspecting"),
+            Message::tool_results(vec![ContentBlock::tool_result_blocks(
+                "read_media",
+                media_blocks(image, doc),
+                false,
+            )]),
+        ]
+    };
+    let empty = history("", "");
+    let envelope = json!({"messages":empty,"system":null,"tools":[]})
+        .to_string()
+        .len() as u64;
+    let result = serde_json::to_string(&empty.last())
+        .map_err(|e| e.to_string())?
+        .len() as u64;
+    let request: MessagesRequest = serde_json::from_value(
+        json!({"model":MODEL_OPUS,"max_tokens":4096,"messages":history(png,pdf)}),
+    )
+    .map_err(|e| e.to_string())?;
+    let (packed, retain) = sim::media_history_for_sim(&request);
+    let (resumed, appended) = sim::media_fold_for_sim(request)?;
+    let visual = 4784 + 2 * (1568 + 3000);
+    let expected = visual + envelope.div_ceil(4);
+    let tail = visual + result.div_ceil(4);
+    if packed != expected || resumed != expected || appended != tail || retain != Some(4) {
+        return Err(format!(
+            "packed={packed} resumed={resumed} expected={expected} appended={appended} expected={tail} retain={retain:?} expected=4"
+        ));
+    }
+    Ok(())
+}
+
+fn check_media_recovery(seed: u64, png: &str, pdf: &str, digest: &mut u64) -> Result<(), String> {
+    use nanocode_agent_core::events::AgentEventKind;
+    let clock = Clock::new();
+    let envelope = nanocode::claude::Message::tool_results(vec![
+        nanocode::claude::ContentBlock::tool_result_blocks(
+            "read_media",
+            media_blocks("", ""),
+            false,
+        ),
+    ]);
+    let text = serde_json::to_string(&envelope).map_err(|err| err.to_string())?;
+    let expected = 180 + 32 + 1568 + 2 * (1568 + 3000) + (text.len() as u64).div_ceil(4);
+    let transport = MockTransport::dynamic(&clock, |index, _| match index {
+        0 => first_media_call(),
+        1 => too_large(),
+        _ => media_text(index),
+    });
+    let tokens = run_sync(seed, "tool_media", &clock, async {
+        let agent = media_agent(seed, &transport, media_blocks(png, pdf), 200_000)?;
+        let mut turn = agent
+            .prompt(PromptRequest::new("inspect"))
+            .await
+            .map_err(|err| err.to_string())?;
+        (&mut turn).await.map_err(|err| err.to_string())?;
+        while let Some(event) = turn.try_next() {
+            if event.kind == AgentEventKind::ModelCompactionStarted {
+                return parse_wire(event.payload.get(), "media compaction")?["active_context_tokens"]
+                    .as_u64().ok_or_else(|| "missing media compaction token count".into());
+            }
+        }
+        Err("missing size recovery".to_owned())
+    })?;
+    let media = transport
+        .captured()
+        .iter()
+        .map(|w| (w.body.contains(png), w.body.contains(pdf)))
+        .collect::<Vec<_>>();
+    let sent = (true, true);
+    let absent = (false, false);
+    if tokens != expected || media != [absent, sent, absent, sent] {
+        return Err(format!(
+            "tool media: {tokens} active tokens (expected {expected}), (image, document) in requests {media:?}"
+        ));
+    }
+    *digest = fnv(*digest, &tokens.to_le_bytes());
+    Ok(())
+}
+
+pub(crate) fn check_tool_media(seed: u64, digest: &mut u64) -> Result<(), String> {
+    use nanocode_sys::base64::STANDARD;
+    use nanocode_tool_host::image::{Image, Pixels, encode_png};
+    let mut rng = Rng::derive(seed, "tool_media");
+    let rgb = (0..256 * 256 * 3)
+        .map(|_| rng.draw().to_le_bytes()[0])
+        .collect();
+    let image = Image::new(256, 256, Pixels::Rgb8(rgb)).ok_or("invalid tool image")?;
+    let png = STANDARD.encode(encode_png(&image));
+    let pdf = STANDARD.encode(
+        format!(
+            "%PDF-1.4\n1 0 obj << /Type /Pages /Count 2 /Kids [2 0 R 3 0 R] >> endobj\n%{}\n%%EOF",
+            "x".repeat(150_000)
+        )
+        .as_bytes(),
+    );
+    let small = TINY_PNG_DATA_URL.split_once(',').ok_or("missing PNG")?.1;
+    let failures = [
+        check_media_loop(seed, small),
+        check_repeated_oversize(seed, small),
+        check_prompt_image(seed),
+        check_media_history(&png, &pdf),
+        check_media_recovery(seed, &png, &pdf, digest),
+    ]
+    .into_iter()
+    .filter_map(Result::err)
+    .collect::<Vec<_>>();
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(failures.join("; "))
+    }
+}
+
 pub fn run(
     seed: u64,
     _mutation: PromptCacheMutation,

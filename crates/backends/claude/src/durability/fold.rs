@@ -1984,18 +1984,34 @@ impl Kept {
         write(index)
     }
 
-    fn units(&self) -> Option<u64> {
-        let (message, memo) = match self {
-            Self::Message(boxed) => (&boxed.0, &boxed.1),
-            Self::Raw(raw) => return Some(units(raw.json.as_bytes())),
-            Self::Cold(block, slot) => return Some(u64::from(block.units[usize::from(*slot)])),
+    fn units(&self, model: &str) -> Option<u64> {
+        let (units, words) = match self {
+            Self::Message(boxed) => {
+                let (message, memo) = &**boxed;
+                let units = *memo.units.get_or_init(|| {
+                    let mut counted = Units(0);
+                    serde_json::to_writer(&mut counted, message)
+                        .expect("a Claude message serializes");
+                    counted.0
+                });
+                return Some(crate::agent::images::media_units(model, message, units));
+            }
+            Self::Raw(raw) => (units(raw.json.as_bytes()), raw.words),
+            Self::Cold(block, slot) => (
+                u64::from(block.units[usize::from(*slot)]),
+                cold_raw(block, *slot).words(),
+            ),
             Self::Indexed(_) => return None,
         };
-        Some(*memo.units.get_or_init(|| {
-            let mut counted = Units(0);
-            serde_json::to_writer(&mut counted, message).expect("a Claude message serializes");
-            counted.0
-        }))
+        if crate::agent::images::may_have_media(words) {
+            Some(crate::agent::images::media_units(
+                model,
+                self.message()?.as_ref(),
+                units,
+            ))
+        } else {
+            Some(units)
+        }
     }
 }
 
@@ -4332,7 +4348,7 @@ impl ClaudeFold {
         self.template.as_ref().map_or(0, |template| {
             let mut sum = 0_u64;
             let mut count = 0_usize;
-            for u in kept.iter().filter_map(|k| k.units()) {
+            for u in kept.iter().filter_map(|k| k.units(&template.request.model)) {
                 sum += u;
                 count += 1;
             }
@@ -4350,15 +4366,16 @@ impl ClaudeFold {
     fn context(&self) -> u64 {
         match &self.answered {
             Some(answered) if answered.tools && self.messages.len() > answered.at + 1 => {
-                let tokens = match self.messages.last() {
-                    Some(Kept::Raw(raw)) => crate::agent::estimate_text_tokens(&raw.json),
-                    Some(Kept::Cold(block, slot)) => {
-                        crate::agent::estimate_text_tokens(&cold_raw(&block, slot).json())
-                    }
-                    Some(Kept::Message(boxed)) => serde_json::to_string(&boxed.0)
-                        .map_or(0, |json| crate::agent::estimate_text_tokens(&json)),
-                    Some(Kept::Indexed(_)) | None => 0,
-                };
+                let model = self
+                    .template
+                    .as_ref()
+                    .map_or("", |t| t.request.model.as_str());
+                let tokens = self
+                    .messages
+                    .last()
+                    .and_then(|message| message.units(model))
+                    .unwrap_or_default()
+                    .div_ceil(4);
                 answered.tokens.saturating_add(tokens)
             }
             Some(answered) => answered.tokens,
@@ -5554,6 +5571,7 @@ impl ClaudeFold {
             ),
             _ => crate::agent::EffortPin::Unpinned,
         };
+        let context = self.context();
         Standing {
             course: self.course.clone(),
             effort_pin,
@@ -5562,12 +5580,9 @@ impl ClaudeFold {
                 &self.open,
             ) {
                 (true, _) => Some(self.context_tokens(&self.messages)),
-                (false, _) => Some(self.context()),
+                (false, _) => Some(context),
             },
-            tokens_anchor: self
-                .open
-                .as_ref()
-                .map_or_else(|| self.context(), |open| open.anchor),
+            tokens_anchor: self.open.as_ref().map_or(context, |open| open.anchor),
             suppressed: self.continuing,
             rapid_compactions: self.rapid,
             rounds_since_compaction: self.rounds.saturating_sub(u8::from(self.replays())),
@@ -5786,6 +5801,40 @@ pub fn fold_cold_reading_for_sim(fixture: &[u8]) -> Result<String, String> {
         cold.first().copied().unwrap_or_default(),
         blocks.len()
     ))
+}
+
+pub fn media_fold_for_sim(mut request: MessagesRequest) -> Result<(u64, u64), String> {
+    let mut fold = ClaudeFold::default();
+    let messages = std::mem::take(&mut request.messages);
+    let decision = ClaudeDecision::Template {
+        request,
+        tool_result_tokens: crate::agent::TOOL_RESULT_TOKEN_LIMIT,
+    };
+    fold.apply(1, Fact::Decision(Decision::Backend(&decision)))
+        .map_err(|e| e.to_string())?;
+    for message in messages {
+        fold.push_kept(Kept::of(message));
+    }
+    fold.continuing = true;
+    let resumed = fold
+        .standing()
+        .active_context_tokens
+        .ok_or("missing resumed context")?;
+    fold.continuing = false;
+    fold.answered = Some(Answered {
+        at: fold
+            .messages
+            .len()
+            .checked_sub(2)
+            .ok_or("missing tool exchange")?,
+        tools: true,
+        tokens: 0,
+        usage: None,
+        coursed: false,
+        stop: Some(StopReason::ToolUse),
+        stop_details: None,
+    });
+    Ok((resumed, fold.context()))
 }
 
 #[doc(hidden)]

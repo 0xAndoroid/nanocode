@@ -7,6 +7,7 @@ mod runtime;
 use std::{ops::Range, process::ExitCode};
 
 use crate::rng::FNV_OFFSET;
+pub(crate) use claude::check_tool_media;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum PromptCacheMutation {

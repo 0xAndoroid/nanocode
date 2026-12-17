@@ -880,6 +880,10 @@ default_table='
 1 canary_wire_parity_drop_thinking_signature canary:8 --scenario wire_parity --mutation drop_thinking_signature
 1 canary_wire_parity_drop_encrypted_reasoning canary:8 --scenario wire_parity --mutation drop_encrypted_reasoning
 1 canary_wire_parity_collide_prefix_key canary:8 --scenario wire_parity --mutation collide_prefix_key
+1 canary_wire_parity_claude_media_as_text canary:8 --scenario wire_parity --mutation claude_media_as_text
+1 canary_wire_parity_claude_starve_image_loop canary:8 --scenario wire_parity --mutation claude_starve_image_loop
+1 canary_wire_parity_claude_replay_rejected_media canary:8 --scenario wire_parity --mutation claude_replay_rejected_media
+1 canary_wire_parity_claude_compact_unread_tool_image canary:8 --scenario wire_parity --mutation claude_compact_unread_tool_image
 1 canary_wire_parity_compaction_forgets_state canary:8 --scenario wire_parity --mutation compaction_forgets_state
 1 canary_wire_parity_sol_default_window_272k canary:8 --scenario wire_parity --mutation sol_default_window_272k
 1 canary_wire_parity_drop_transient_transport_retry canary:8 --scenario wire_parity --mutation drop_transient_transport_retry

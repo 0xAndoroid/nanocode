@@ -134,9 +134,9 @@ pub(super) fn run_rounds<'a>(
                     .as_ref()
                     .is_none_or(|(at, _)| *at != index)
                     || crate::sim::mutated(crate::sim::Mutation::CompactionBeforeReplay))
-                && conversation.allows_auto_compaction()
                 && !conversation.messages.is_empty()
-                && conversation.active_context_tokens >= cursor.threshold
+                && conversation.should_auto_compact(cursor.threshold, 0)
+                && !crate::sim::mutated(crate::sim::Mutation::StarveImageLoop)
             {
                 state.flush_journal(journal).await?;
                 add_usage(
@@ -192,7 +192,7 @@ pub(super) fn run_rounds<'a>(
             let mut plain_summary = false;
             let mut stripped_binding = false;
             let mut fresh_tools = false;
-            let mut compacted = false;
+            let mut size_retry = None;
             let mut attempted_scope = String::new();
             let response = loop {
                 if let Some((_, message)) =
@@ -228,15 +228,14 @@ pub(super) fn run_rounds<'a>(
                 state.pin_facts().await?;
                 let effect = cursor.effect(state, &step);
                 let scope = [
-                    (stripped_thinking, "unsigned-thinking"),
-                    (stripped_binding, "no-thinking-binding"),
-                    (plain_summary, "plain-summary"),
-                    (fresh_tools, "fresh-tools"),
-                    (compacted, "request-too-large"),
+                    stripped_thinking.then_some("unsigned-thinking"),
+                    stripped_binding.then_some("no-thinking-binding"),
+                    plain_summary.then_some("plain-summary"),
+                    fresh_tools.then_some("fresh-tools"),
+                    size_retry,
                 ]
-                .iter()
-                .filter(|(retried, _)| *retried)
-                .map(|(_, name)| *name)
+                .into_iter()
+                .flatten()
                 .collect::<Vec<_>>()
                 .join("-");
                 attempted_scope.clone_from(&scope);
@@ -308,7 +307,26 @@ pub(super) fn run_rounds<'a>(
                             usage,
                         )
                         .await?;
-                        compacted = true;
+                        size_retry = Some("request-too-large");
+                    }
+                    Err(failure)
+                        if cursor.context_recovery_attempted
+                            && failure.recovery.is_none()
+                            && request_too_large(&failure.error)
+                            && images::unread_tool_image(&pending)
+                            && !crate::sim::mutated(crate::sim::Mutation::ReplayRejectedMedia) =>
+                    {
+                        omit_rejected_tool_media(
+                            state,
+                            request,
+                            index,
+                            &mut cursor,
+                            conversation,
+                            &mut pending,
+                            journal,
+                        )
+                        .await?;
+                        size_retry = Some("request-too-large-without-media");
                     }
                     response => break response,
                 }
@@ -741,6 +759,7 @@ pub(super) fn run_rounds<'a>(
                         conversation.summary.clear();
                         conversation.advance_boundary();
                         conversation.active_context_tokens = super::turn::packed_tokens(
+                            &cursor.template.model,
                             cursor.template.system.as_ref(),
                             &cursor.template.tools,
                             &conversation.packed_messages(),
@@ -993,7 +1012,7 @@ pub(super) fn run_rounds<'a>(
                 conversation.advance_boundary();
                 let appended_tokens: u64 = pending[appended_start..]
                     .iter()
-                    .map(|msg| msg.with_json(estimate_text_tokens).unwrap_or(0))
+                    .map(|message| message_tokens(&cursor.template.model, message))
                     .fold(0u64, u64::saturating_add);
                 conversation.active_context_tokens = response
                     .usage
@@ -1234,17 +1253,10 @@ fn prepare_turn_prompt<'a>(
         let incoming_tokens = prompt
             .iter()
             .flat_map(|message| message.content.iter())
-            .filter_map(|block| match block {
-                ContentBlock::Text { text, .. } => Some(estimate_text_tokens(text)),
-                _ => None,
-            })
+            .filter_map(|block| images::prompt_tokens(&cursor.template.model, block))
             .fold(0u64, u64::saturating_add);
-        if conversation.allows_auto_compaction()
-            && (!conversation.messages.is_empty() || !conversation.summary.is_empty())
-            && conversation
-                .active_context_tokens
-                .saturating_add(incoming_tokens)
-                >= cursor.threshold
+        if (!conversation.messages.is_empty() || !conversation.summary.is_empty())
+            && conversation.should_auto_compact(cursor.threshold, incoming_tokens)
         {
             state.stage_cursor(cursor, conversation, journal).await?;
             state.flush_journal(journal).await?;
@@ -1684,6 +1696,7 @@ fn finish_turn_round<'a>(
             conversation.previous_message_id = None;
             *previous_message_id = None;
             conversation.active_context_tokens = super::turn::packed_tokens(
+                &cursor.template.model,
                 cursor.template.system.as_ref(),
                 &state.available_tools(),
                 pending,
@@ -2052,7 +2065,7 @@ fn compact_request_too_large<'a>(
             session_id = %state.session_id,
             model_call_index = index.saturating_add(1),
             error = %error,
-            "Claude refused the request as larger than the Messages API accepts; compacting the conversation without its images and documents and retrying once"
+            "Claude refused the request as larger than the Messages API accepts; compacting earlier context and retrying"
         );
         cursor.context_recovery_attempted = true;
         conversation.messages.clone_from(pending);
@@ -2078,6 +2091,45 @@ fn compact_request_too_large<'a>(
         state.defer_cursor(cursor, conversation, journal).await?;
         Ok(())
     })
+}
+
+async fn omit_rejected_tool_media(
+    state: &State,
+    request: &BackendPrompt,
+    index: u32,
+    cursor: &mut Cursor,
+    conversation: &mut Conversation,
+    pending: &mut history::History,
+    journal: &mut Journal,
+) -> Result<()> {
+    const NOTICE: &str = "Tool-result media omitted for size after Claude rejected the reduced request. The media was not read.";
+    for message in pending
+        .iter_mut()
+        .rev()
+        .take_while(|message| message.role() != Role::Assistant)
+    {
+        if message.role() == Role::User && !message.user_turn_start() {
+            history::media_placeholders(std::slice::from_mut(message));
+        }
+    }
+    state.emit(
+        &request.events,
+        AgentEventKind::ContextNotice,
+        json!({
+            "after_model_call_index":index.saturating_add(1),"role":Role::User,"text":NOTICE,
+        }),
+    );
+    pending.push(Message::text(Role::User, NOTICE).into());
+    conversation.messages.clone_from(pending);
+    conversation.summary.clear();
+    conversation.active_context_tokens = super::turn::packed_tokens(
+        &cursor.template.model,
+        cursor.template.system.as_ref(),
+        &cursor.template.tools,
+        pending,
+    );
+    state.retain_pending(cursor, pending);
+    state.defer_cursor(cursor, conversation, journal).await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2146,6 +2198,7 @@ fn handle_model_failure<'a>(
             conversation.summary.clear();
             conversation.advance_boundary();
             conversation.active_context_tokens = super::turn::packed_tokens(
+                &cursor.template.model,
                 cursor.template.system.as_ref(),
                 &cursor.template.tools,
                 &conversation.packed_messages(),

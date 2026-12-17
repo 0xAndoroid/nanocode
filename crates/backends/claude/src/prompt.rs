@@ -28,10 +28,12 @@ fn invalid(message: impl Into<String>) -> NanocodeError {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct ImageResolution {
     max_edge: u32,
-    max_tokens: u32,
+    pub(crate) max_tokens: u32,
 }
 
 impl ImageResolution {
+    pub(crate) const STANDARD_TOKENS: u32 = 1568;
+
     pub(crate) fn of(model: &str) -> Self {
         match model {
             "claude-opus-5-5" | "claude-fable-5-5" | "claude-fable-5-2" | "claude-mythos-5-2"
@@ -42,7 +44,7 @@ impl ImageResolution {
             },
             _ => Self {
                 max_edge: 1568,
-                max_tokens: 1568,
+                max_tokens: Self::STANDARD_TOKENS,
             },
         }
     }
