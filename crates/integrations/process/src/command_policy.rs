@@ -18,16 +18,21 @@ pub async fn check_command(
     command: crate::PolicyCommand,
     cwd: &Path,
 ) -> Result<(), String> {
-    match &context.commands {
-        Some(policy) => {
-            let policy = std::sync::Arc::clone(policy);
-            let cwd = cwd.to_path_buf();
-            nanocode_platform::spawn_blocking(move || policy(command, &cwd))
-                .await
-                .map_err(|error| format!("command policy failed: {error}"))?
-                .map_err(|reason| crate::redact_output(context, reason))
-        }
-        None => Err("command refused: session has no command policy".to_owned()),
+    let Some(policy) = context.commands.clone() else {
+        return Err("command refused: session has no command policy".to_owned());
+    };
+    let cwd = cwd.to_path_buf();
+    let verdict = nanocode_platform::spawn_blocking(move || {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| policy(command, &cwd)))
+    })
+    .await;
+    match verdict {
+        Ok(Ok(Ok(()))) => Ok(()),
+        Ok(Ok(Err(reason))) => Err(crate::redact_output(context, reason)),
+        Ok(Err(_)) => Err("command refused: the command policy panicked".to_owned()),
+        Err(error) => Err(format!(
+            "command refused: the command policy did not run: {error}"
+        )),
     }
 }
 
@@ -163,6 +168,9 @@ mod tests {
             &dir,
             bash(),
             Some(Arc::new(move |command, _| match command {
+                crate::PolicyCommand::Script(script) if script.contains("PANIC_CMD") => {
+                    panic!("panic-payload-must-not-leak");
+                }
                 crate::PolicyCommand::Script(script)
                     if script.starts_with("touch ") && script.ends_with("# FORBIDDEN_CMD") =>
                 {
@@ -196,6 +204,23 @@ mod tests {
                 )
                 .await;
             assert_eq!(denied.err().as_deref(), Some("policy denied [REDACTED]"));
+            assert!(!forbidden_marker.exists());
+
+            let panicked = fg
+                .execute(ForegroundCommand {
+                    workspace: &dir,
+                    command: &format!("touch {} # PANIC_CMD", forbidden_marker.display()),
+                    timeout: Duration::from_secs(5),
+                    max_stdout: 4096,
+                    max_stderr: 4096,
+                    session: None,
+                    output: None,
+                })
+                .await;
+            assert_eq!(
+                panicked.err().as_deref(),
+                Some("command refused: the command policy panicked")
+            );
             assert!(!forbidden_marker.exists());
 
             let shell = executors.shell(Vec::new());

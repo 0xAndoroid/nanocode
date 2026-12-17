@@ -168,7 +168,8 @@ pub mod hand {
     pub use crate::claude::HandFiles;
     #[cfg(feature = "antigravity")]
     pub use configured::{
-        CommandPolicy, HandConfig, HandWorkspace, configured_tools, listen_configured,
+        CommandPolicy, HandConfig, HandWorkspace, PolicyCommand, configured_tools,
+        listen_configured,
     };
     pub use nanocode_tool_runtime::remote::{
         Hand, HandCapabilities, HandEndpoint, HandEvent, HandPricing, PricedOperation,

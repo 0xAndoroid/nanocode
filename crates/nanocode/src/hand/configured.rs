@@ -9,7 +9,7 @@ use std::{
     sync::Arc,
 };
 
-pub use nanocode_process::CommandPolicy;
+pub use nanocode_process::{CommandPolicy, PolicyCommand};
 
 pub struct HandConfig {
     pub name: String,
@@ -19,7 +19,7 @@ pub struct HandConfig {
     pub environment: Vec<(OsString, OsString)>,
     pub pass_env: Vec<(OsString, OsString)>,
     pub pyrepl: nanocode_home::PythonWorker,
-    pub policy: Option<CommandPolicy>,
+    pub policy: CommandPolicy,
 }
 
 #[derive(Clone, Debug)]
@@ -115,9 +115,7 @@ pub async fn listen_configured(
             "pass_env cannot override the Hand's home or shell environment",
         ));
     }
-    let Some(policy) = config.policy else {
-        return Err(invalid("configured hand requires a command policy"));
-    };
+
     let home = config
         .environment
         .iter()
@@ -139,7 +137,7 @@ pub async fn listen_configured(
         config.settings,
         config.environment,
         nanocode_home::SessionShell::System(shell),
-        Some(policy),
+        Some(config.policy),
     );
     context.pass_env = config.pass_env;
     context.pyrepl = Ok(config.pyrepl);

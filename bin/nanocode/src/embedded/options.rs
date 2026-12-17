@@ -634,41 +634,6 @@ mod tests {
     }
 
     #[test]
-    fn listen_configured_refuses_missing_command_policy() {
-        let runtime = nanocode_executor::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .expect("runtime");
-        let result = runtime.block_on(nanocode::hand::listen_configured(
-            "127.0.0.1:0".parse().expect("socket addr"),
-            "test-token".to_owned(),
-            nanocode::hand::HandConfig {
-                name: "test-hand".to_owned(),
-                directory: std::env::temp_dir(),
-                nanocode_home: std::env::temp_dir(),
-                environment: vec![
-                    ("HOME".into(), std::env::temp_dir().into_os_string()),
-                    ("SHELL".into(), "/bin/sh".into()),
-                ],
-                pass_env: Vec::new(),
-                pyrepl: nanocode_home::PythonWorker {
-                    executable: std::path::PathBuf::from("/usr/bin/true"),
-                    lease: nanocode_home::PythonLease::Session,
-                },
-                settings: nanocode_home::SessionSettings::default(),
-                policy: None,
-            },
-        ));
-        let Err(error) = result else {
-            panic!("expected refusal error");
-        };
-        assert!(
-            error.to_string().contains("command policy"),
-            "unexpected error: {error}"
-        );
-    }
-
-    #[test]
     fn embedded_open_binds_exact_cwd_across_platforms() -> Result<()> {
         run(async {
             for cwd in [
