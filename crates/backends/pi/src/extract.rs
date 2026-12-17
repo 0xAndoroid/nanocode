@@ -1,7 +1,7 @@
 use crate::fold::PiDecision;
 use crate::types::{PiContent, PiModelResponse};
 use nanocode_gatelog::{Block, Status};
-use nanocode_gates::{Decided, Extract, Extracted, Intended, Summarized};
+use nanocode_gates::{Decided, Extract, Extracted, Intended, Summarized, Used};
 use serde_json::value::RawValue;
 
 pub struct PiExtract {
@@ -71,22 +71,29 @@ impl Extract for PiExtract {
     fn blocks(&self, response: &RawValue) -> Result<Extracted, String> {
         let decoded: PiModelResponse = serde_json::from_str(response.get())
             .map_err(|error| format!("a pi reply does not decode: {error}"))?;
+        let unlisted = nanocode_gatelog::formats::pi_unlisted_written()
+            && !crate::sim::mutated(crate::sim::Mutation::UnlistedDropped);
         let mut blocks = Vec::with_capacity(decoded.content.len() + 1);
         blocks.push(Block::Native(response.get().as_bytes().to_vec()));
         for item in &decoded.content {
-            if let PiContent::ToolCall {
+            let PiContent::ToolCall {
                 id,
                 name,
                 arguments,
             } = item
-                && let Some(tool) = self.tool_index(name)
-            {
-                let input = serde_json::to_vec(arguments).map_err(|error| error.to_string())?;
-                blocks.push(Block::ToolUse {
+            else {
+                continue;
+            };
+            match self.tool_index(name) {
+                Some(tool) => blocks.push(Block::ToolUse {
                     id: id.clone(),
                     tool: u64::from(tool),
-                    input,
-                });
+                    input: serde_json::to_vec(arguments).map_err(|error| error.to_string())?,
+                }),
+                None if unlisted => blocks.push(Block::Native(
+                    serde_json::to_vec(item).map_err(|error| error.to_string())?,
+                )),
+                None => {}
             }
         }
         Ok(Extracted {
@@ -116,6 +123,55 @@ impl Extract for PiExtract {
 
     fn tools(&self) -> Option<&[String]> {
         Some(&self.tools)
+    }
+
+    fn native(&self, blocks: &[Block], block: usize) -> Option<Used> {
+        let at = u32::try_from(block.checked_sub(1)?).ok()?;
+        let Block::Native(bytes) = blocks.get(block)? else {
+            return None;
+        };
+        if crate::sim::mutated(crate::sim::Mutation::UnlistedUnread) {
+            return None;
+        }
+        let PiContent::ToolCall { id, name, .. } = serde_json::from_slice(bytes).ok()? else {
+            return None;
+        };
+        Some(Used {
+            id,
+            tool: name,
+            block: at,
+        })
+    }
+
+    fn unlisted(&self, id: &str, tool: &str, input: &[u8]) -> Result<Block, String> {
+        if !nanocode_gatelog::formats::pi_unlisted_written()
+            || crate::sim::mutated(crate::sim::Mutation::UnlistedRefused)
+        {
+            return Err(format!(
+                "a Pi gate log keeps a tool use outside its tool list only from {} {}, which this build does not write",
+                nanocode_gatelog::formats::PI_UNLISTED_FAMILY,
+                nanocode_gatelog::formats::PI_UNLISTED_VERSION
+            ));
+        }
+        let arguments = serde_json::from_slice(input)
+            .map_err(|error| format!("a Pi tool use's input does not decode: {error}"))?;
+        serde_json::to_vec(&PiContent::ToolCall {
+            id: id.to_owned(),
+            name: tool.to_owned(),
+            arguments,
+        })
+        .map(Block::Native)
+        .map_err(|error| error.to_string())
+    }
+
+    fn unlisted_arguments(&self, native: &[u8]) -> Result<Vec<u8>, String> {
+        match serde_json::from_slice(native) {
+            Ok(PiContent::ToolCall { arguments, .. }) => {
+                serde_json::to_vec(&arguments).map_err(|error| error.to_string())
+            }
+            Ok(_) => Err("a Pi unlisted tool use holds no tool call".to_owned()),
+            Err(error) => Err(format!("a Pi unlisted tool use does not decode: {error}")),
+        }
     }
 
     fn result(&self, output: &RawValue) -> Result<(Status, Vec<u8>), String> {

@@ -899,6 +899,10 @@ default_table='
 1 canary_prompt_pin_codex_compaction_keeps_pin canary:8 --scenario prompt_pin --mutation codex_compaction_keeps_pin
 1 canary_prompt_pin_gemini_compaction_keeps_pin canary:8 --scenario prompt_pin --mutation gemini_compaction_keeps_pin
 1 canary_prompt_pin_pi_compaction_keeps_pin canary:8 --scenario prompt_pin --mutation pi_compaction_keeps_pin
+1 pi_unlisted_tools pass --scenario pi_unlisted_tools
+1 canary_pi_unlisted_tools_unlisted_dropped canary:8 --scenario pi_unlisted_tools --mutation unlisted_dropped
+1 canary_pi_unlisted_tools_unlisted_unread canary:8 --scenario pi_unlisted_tools --mutation unlisted_unread
+1 canary_pi_unlisted_tools_unlisted_refused canary:8 --scenario pi_unlisted_tools --mutation unlisted_refused
 4 wire_parity pass --scenario wire_parity
 8 pi_parity pass --scenario pi_parity
 2 pi_parity_twice pass --scenario pi_parity --twice
