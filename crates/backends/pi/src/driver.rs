@@ -2,7 +2,7 @@ use crate::anthropic::{self, AnthropicEndpoint};
 use crate::durability::{FAMILY, PiCheckpointPayload, decode_messages, prompt_messages};
 use crate::fold::{
     ForkBoundary, MAX_OUTPUT_CONTINUATIONS, OUTPUT_CONTINUATION_PROMPT, PiCompacted, PiDecision,
-    PiFold, PiPinnedTemplate, before_trailing_users, output_limit,
+    PiFold, PiPinnedTemplate, TurnEnd, before_trailing_users, output_limit, successful_stop,
 };
 use crate::google::{self, GoogleEndpoint};
 use crate::openai::{self, OpenAiEndpoint};
@@ -119,6 +119,16 @@ impl CompactionPlan {
         )));
         replacement.extend_from_slice(&messages[self.split_idx..]);
         replacement
+    }
+
+    fn kept(&self, ends: &[TurnEnd]) -> Vec<TurnEnd> {
+        ends.iter()
+            .filter(|end| end.at > self.split_idx)
+            .map(|end| TurnEnd {
+                at: end.at - self.split_idx + 1,
+                completion: end.completion.clone(),
+            })
+            .collect()
     }
 }
 
@@ -390,16 +400,16 @@ pub fn build_turn_prefix_prompt(transcript: &str) -> String {
 }
 
 pub fn validate_compaction_response(response: &PiModelResponse, label: &str) -> Result<String> {
-    if let Some(stop) = response.stop_reason.as_deref() {
-        let lower = stop.to_ascii_lowercase();
-        if output_limit(&lower) {
-            return Err(NanocodeError::InvalidRequest(format!(
-                "{label} failed: generation hit the token cap and the summary is incomplete"
-            )));
-        }
-        if lower == "error" {
-            return Err(NanocodeError::InvalidRequest(format!("{label} failed")));
-        }
+    let stop = response.stop_reason.as_deref().map(str::to_ascii_lowercase);
+    if stop.as_deref().is_some_and(output_limit) {
+        return Err(NanocodeError::InvalidRequest(format!(
+            "{label} failed: generation hit the token cap and the summary is incomplete"
+        )));
+    }
+    if !successful_stop(response.provider, stop.as_deref()) {
+        return Err(NanocodeError::InvalidRequest(format!(
+            "{label} failed: no successful completion (stop_reason={stop:?})"
+        )));
     }
     if !response.tool_calls().is_empty() {
         return Err(NanocodeError::InvalidRequest(format!(
@@ -1181,6 +1191,8 @@ impl Inner {
             let state = folded.state_mut();
             payload.messages = std::mem::take(&mut state.messages);
             payload.completed = state.completed.take();
+            payload.ends = Some(std::mem::take(&mut state.ends));
+            payload.boundary_ends = state.boundary_ends.take();
             payload.template = state.template.take();
             payload.last_request_unix_ms = state.last_request_unix_ms;
             payload.last_input_tokens = state.last_input_tokens;
@@ -1210,6 +1222,7 @@ impl Inner {
             .completed
             .take()
             .ok_or(NanocodeError::ForkBeforeCompletedTurn)?;
+        payload.ends = boundary.ends(payload.ends.take(), payload.boundary_ends.take());
         payload.messages = boundary
             .history(&payload.messages)
             .ok_or_else(|| {
@@ -1220,8 +1233,8 @@ impl Inner {
         Ok(self.checkpoint_with(payload))
     }
 
-    pub(crate) async fn seed_fork(&self) -> Result<()> {
-        if self.config.fact_log.is_some() {
+    pub(crate) async fn seed_fork(&self, ends: Option<Vec<TurnEnd>>) -> Result<()> {
+        if let Some(log) = &self.config.fact_log {
             if let Some(template) = self.pinned_template.get().as_ref() {
                 self.commit_standalone_pi_decision(PiDecision::Template(template.clone()))
                     .await?;
@@ -1230,10 +1243,25 @@ impl Inner {
                 thinking: self.thinking(),
             })
             .await?;
-            self.commit_standalone_pi_decision(PiDecision::Compacted {
-                messages: (*self.messages.get()).clone(),
-            })
-            .await?;
+            let messages = (*self.messages.get()).clone();
+            let seed = PiCompacted {
+                completed: Some(ForkBoundary::Prefix(messages.len())),
+                output_limits: None,
+                ends: if crate::sim::mutated(crate::sim::Mutation::ForkCompletionDropped) {
+                    Some(Vec::new())
+                } else {
+                    ends
+                },
+                boundary_ends: None,
+                messages,
+            };
+            let current = self.folded.update(Option::take).unwrap_or_default();
+            let facts = self.compaction_facts(current.state(), "", None, &seed)?;
+            let updated = current
+                .commit_batch(log.as_ref(), facts, None)
+                .await
+                .map_err(|error| agent_error(error.into()))?;
+            self.folded.set(Some(updated));
         }
         self.persist_checkpoint().await
     }
@@ -1511,7 +1539,7 @@ impl Inner {
             && estimate_messages_tokens(&replacement) < before
             && !cancel.is_fired()
         {
-            self.commit_compaction(turn, Some(turn.to_owned()), &replacement)
+            self.commit_compaction(turn, Some(turn.to_owned()), &plan, &replacement)
                 .await
                 .map(|()| {
                     *messages = replacement;
@@ -1695,6 +1723,7 @@ impl Inner {
         &self,
         turn: &str,
         active_turn: Option<String>,
+        plan: &CompactionPlan,
         messages: &[PiMessage],
     ) -> Result<()> {
         let previous = self.messages.get();
@@ -1711,32 +1740,33 @@ impl Inner {
             let current = self.folded.update(Option::take).ok_or_else(|| {
                 NanocodeError::InvalidCheckpoint("Pi compaction needs a current fold".into())
             })?;
-            let response = serde_json::value::to_raw_value(&PiCompacted {
-                completed: before(&current.state().completed),
-                output_limits: active_turn.as_ref().map(|_| current.state().output_limits),
+            let state = current.state();
+            let ends = if crate::sim::mutated(crate::sim::Mutation::CompactionCompletionDropped) {
+                Vec::new()
+            } else {
+                plan.kept(&state.ends)
+            };
+            let completed = before(&state.completed);
+            let boundary_ends = match (&completed, &state.completed) {
+                (Some(ForkBoundary::BeforeCompaction(_)), _)
+                    if crate::sim::mutated(crate::sim::Mutation::BoundaryCompletionDropped) =>
+                {
+                    Some(Vec::new())
+                }
+                (Some(ForkBoundary::BeforeCompaction(_)), Some(boundary)) => {
+                    boundary.ends(Some(state.ends.clone()), state.boundary_ends.clone())
+                }
+                _ => None,
+            };
+            let legacy = crate::sim::legacy_records();
+            let compacted = PiCompacted {
+                completed,
+                output_limits: active_turn.as_ref().map(|_| state.output_limits),
+                ends: (!legacy).then_some(ends),
+                boundary_ends: boundary_ends.filter(|_| !legacy),
                 messages: messages.to_vec(),
-            })
-            .map_err(|error| NanocodeError::InvalidRequest(error.to_string()))?;
-            let mut facts = Vec::new();
-            if !current.state().has_template() {
-                let pinned = (*self.pinned_template.get()).clone().unwrap_or_default();
-                facts.push(Fact::Decision(Decision::Backend(PiDecision::Template(
-                    pinned,
-                ))));
-            }
-            facts.push(Fact::Decision(Decision::Backend(PiDecision::Compacting {
-                active_turn,
-            })));
-            facts.push(Fact::ModelOut(ModelOut {
-                turn: turn.to_owned(),
-                response,
-                content: None,
-                duration_ns: None,
-                attempt: None,
-                time_to_first_event_ns: None,
-                time_to_first_output_ns: None,
-                replayed: false,
-            }));
+            };
+            let facts = self.compaction_facts(state, turn, active_turn, &compacted)?;
             let updated = current
                 .commit_batch(log.as_ref(), facts, None)
                 .await
@@ -1749,6 +1779,38 @@ impl Inner {
         self.last_input_tokens.store(0, Ordering::Release);
         self.last_est_tokens.store(0, Ordering::Release);
         Ok(())
+    }
+
+    fn compaction_facts(
+        &self,
+        state: &PiFold,
+        turn: &str,
+        active_turn: Option<String>,
+        compacted: &PiCompacted,
+    ) -> Result<Vec<OwnedFact<PiDecision>>> {
+        let response = serde_json::value::to_raw_value(compacted)
+            .map_err(|error| NanocodeError::InvalidRequest(error.to_string()))?;
+        let mut facts = Vec::new();
+        if !state.has_template() {
+            let pinned = (*self.pinned_template.get()).clone().unwrap_or_default();
+            facts.push(Fact::Decision(Decision::Backend(PiDecision::Template(
+                pinned,
+            ))));
+        }
+        facts.push(Fact::Decision(Decision::Backend(PiDecision::Compacting {
+            active_turn,
+        })));
+        facts.push(Fact::ModelOut(ModelOut {
+            turn: turn.to_owned(),
+            response,
+            content: None,
+            duration_ns: None,
+            attempt: None,
+            time_to_first_event_ns: None,
+            time_to_first_output_ns: None,
+            replayed: false,
+        }));
+        Ok(facts)
     }
 
     async fn refresh_history(&self) -> Result<()> {
@@ -2896,7 +2958,9 @@ impl LifecycleBackend for Driver {
                 .summarize(&messages, &plan, &mut usage, &private)
                 .await?;
             let replacement = plan.replacement(&messages, &summary);
-            inner.commit_compaction("", None, &replacement).await?;
+            inner
+                .commit_compaction("", None, &plan, &replacement)
+                .await?;
             inner.persist_checkpoint().await?;
             Ok(Some(CompactionResult::plaintext(
                 usage.to_turn_usage(None),

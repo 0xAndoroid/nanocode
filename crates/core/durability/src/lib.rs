@@ -22,7 +22,7 @@ pub use fact::{
 };
 pub use fact_log::{
     Append, FactHistory, FactLog, FactLogs, FactToolOutcome, FactTranscriptItem, FactTurn,
-    FactTurnStatus, Opening, Replay, commit_fact, commit_fact_with, fold_facts,
+    FactTurnStatus, Opening, Replay, commit_fact, commit_fact_with, fold_facts, incomplete_turn,
 };
 pub use migrated::Migrated;
 pub use payload::EncodedPayload;

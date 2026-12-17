@@ -1,5 +1,6 @@
 pub mod cells;
 mod compact;
+mod continuation;
 mod effects;
 mod extract;
 mod facts;
@@ -14,6 +15,7 @@ mod waypoints;
 mod writer;
 
 pub use compact::Window;
+pub use continuation::{Continuation, GateCut, History, HistoryFact, continuation_id};
 pub use effects::{GateEffects, Tools, Workspace};
 pub use extract::{Decided, Extract, Extracted, Intended, Messages, Summarized, Used, used};
 pub use facts::{GateConfig, GateFactLog, GateFacts, GateStateStore, SharedGates};

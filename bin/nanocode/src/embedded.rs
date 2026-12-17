@@ -1,18 +1,25 @@
+#[cfg(test)]
+mod carry_tests;
 mod options;
 #[cfg(test)]
 mod tests;
 
-use std::{fmt, sync::Arc};
+use std::{fmt, path::PathBuf, sync::Arc};
 
 pub use nanocode;
-use nanocode::{Agent, ForkRequest, ModelSelection, ModelTransport, PromptRequest, Turn};
+use nanocode::{
+    Agent, ForkRequest, ModelSelection, ModelTransport, PromptRequest, Turn,
+    backend::CompactionResult,
+};
 pub use nanocode_home::{PythonLease, PythonWorker, SessionSettings};
 pub use nanocode_process::{CommandPolicy, SessionScope};
 use nanocode_sync::FutureExt;
 pub use options::{Cua, Hand, OpenOptions};
 
+pub use crate::continuation::CutAttestation;
 use crate::{
     app,
+    continuation::{self, Bound, Home, Receipt},
     host::{self, Host, Route},
 };
 
@@ -46,8 +53,28 @@ impl From<host::Error> for Error {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ForkCut {
+    pub session_id: String,
+    pub source_session_id: String,
+    pub cut_token: String,
+}
+
+pub struct Compaction {
+    pub result: Option<CompactionResult>,
+    pub attestation: Result<CutAttestation, Error>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Carried {
+    pub session_id: String,
+    pub source_session_id: String,
+    pub carried_turns: u64,
+}
+
 pub struct Session {
     scope: Arc<SessionScope>,
+    home: PathBuf,
     host: Host,
     agent: Agent,
     model: ModelSelection,
@@ -97,6 +124,7 @@ impl Session {
         {
             return Err(Error::SessionNotFound);
         }
+        let home = options.home.clone();
         let plan =
             nanocode_platform::spawn_blocking(move || options.prepare(model, store, gates, cua))
                 .await
@@ -121,6 +149,7 @@ impl Session {
         match agent {
             Ok(agent) => Ok(Self {
                 scope,
+                home,
                 host,
                 agent,
                 model: plan.model,
@@ -222,6 +251,10 @@ impl Session {
     async fn fork_latest(&self) -> host::Result<String> {
         self.require_idle().await?;
         save(&self.host, &self.agent).await?;
+        self.fork_child().await
+    }
+
+    async fn fork_child(&self) -> host::Result<String> {
         let (child, events) = self.agent.fork(ForkRequest::latest()).await?;
         drop(events);
         let id = child.session_id().to_owned();
@@ -242,6 +275,82 @@ impl Session {
                 format!("no MCP server named `{name}` is configured for this session").into(),
             )),
         }
+    }
+
+    fn home(&self) -> Home<'_> {
+        Home {
+            path: &self.home,
+            host: &self.host,
+            model: &self.model,
+        }
+    }
+
+    pub async fn fork_with_cut(&mut self) -> Result<ForkCut, Error> {
+        self.scope.run(self.fork_cut()).await.map_err(Error::Host)
+    }
+
+    async fn fork_cut(&self) -> host::Result<ForkCut> {
+        self.require_idle().await?;
+        let cut = continuation::capture(self.home(), &self.agent).await?;
+        let session_id = self.fork_child().await?;
+        let cut_token = Receipt::born(self.home(), self.id(), &session_id, cut).await?;
+        Ok(ForkCut {
+            session_id,
+            source_session_id: self.id().to_owned(),
+            cut_token,
+        })
+    }
+
+    pub async fn compact(&mut self, instructions: Option<String>) -> Result<Compaction, Error> {
+        self.scope
+            .run(self.compact_saved(instructions.as_deref()))
+            .await
+            .map_err(Error::Host)
+    }
+
+    async fn compact_saved(&self, instructions: Option<&str>) -> host::Result<Compaction> {
+        if !self.agent.turn_controls().is_empty() {
+            return Err("a session turn is already active".into());
+        }
+        let (result, attested) =
+            continuation::compact(self.home(), &self.agent, instructions).await?;
+        let attestation = match attested {
+            Ok(CutAttestation::Attested) => Ok(CutAttestation::Attested),
+            Ok(other) => save(&self.host, &self.agent).await.map(|()| other),
+            Err(error) => Err(error),
+        };
+        Ok(Compaction {
+            result,
+            attestation: attestation.map_err(Error::Host),
+        })
+    }
+
+    pub async fn carry_closed(
+        self,
+        source_session_id: &str,
+        cut_token: &str,
+    ) -> Result<Carried, Error> {
+        self.scope()
+            .run(self.carry(source_session_id, cut_token))
+            .await
+            .map_err(Error::Host)
+    }
+
+    async fn carry(self, source_session_id: &str, cut_token: &str) -> host::Result<Carried> {
+        let session_id = self.id().to_owned();
+        let bound = if self.agent.turn_controls().is_empty() {
+            Bound::new(self.home(), &session_id, source_session_id, cut_token).await
+        } else {
+            Err("cannot carry while a turn is active".into())
+        };
+        let closed = self.shutdown(false).await;
+        let bound = bound?;
+        closed?;
+        Ok(Carried {
+            session_id,
+            source_session_id: source_session_id.to_owned(),
+            carried_turns: bound.seal().await?,
+        })
     }
 
     pub async fn close(self, retire_pyrepl: bool) -> Result<(), Error> {

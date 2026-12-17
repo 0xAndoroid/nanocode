@@ -25,10 +25,12 @@ use rusqlite::{
 };
 
 mod archive;
+mod fork;
 mod log_dump;
 pub mod sim;
 
 pub use archive::{export_session, has_session, import_session};
+pub use fork::ForkWrite;
 pub use log_dump::{DumpOptions, DumpStats, dump_jsonl, resolve_db_and_session};
 
 pub const GATES: &str = "gates.sqlite";
@@ -546,8 +548,9 @@ fn serve(
                     && job.access != SqlAccess::Read
                     && (sim::mutated(sim::Mutation::OrderedSynced)
                         || (job.access != SqlAccess::Schema && job.settle == Settle::Durable));
-                let wanted = if job.access == SqlAccess::Read
-                    && !sim::mutated(sim::Mutation::ReadSwitchesSync)
+                let wanted = if !connection.is_autocommit()
+                    || (job.access == SqlAccess::Read
+                        && !sim::mutated(sim::Mutation::ReadSwitchesSync))
                 {
                     current
                 } else {
@@ -599,6 +602,7 @@ fn serve(
                         wal_unsynced = true;
                     }
                     if outcome.is_ok()
+                        && connection.is_autocommit()
                         && WAL_FRAMES.get() >= WAL_INDEX_FIRST_BLOCK_FRAMES
                         && matches!(
                             passive_checkpoint(
@@ -667,7 +671,8 @@ fn run(
     let mut batch = RowBatch::default();
     let streamed = access == SqlAccess::Read;
     let begin = match access {
-        SqlAccess::Read if statements.len() == 1 || !connection.is_autocommit() => None,
+        _ if !connection.is_autocommit() => None,
+        SqlAccess::Read if statements.len() == 1 => None,
         SqlAccess::Read => Some(BEGIN_READ),
         SqlAccess::Write if statements.len() == 1 => None,
         SqlAccess::Write | SqlAccess::Schema => Some(BEGIN_WRITE),

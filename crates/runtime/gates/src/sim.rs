@@ -62,10 +62,12 @@ pub enum Mutation {
     CellPrefixRewritten,
     ReplyWhenOpen,
     CompactionContextNoticeDropped,
+    CutPrefixUnchecked,
+    CutAtLastClose,
 }
 
 impl Mutation {
-    pub const ALL: [Self; 55] = [
+    pub const ALL: [Self; 57] = [
         Self::None,
         Self::ReplyBeforeGate,
         Self::RedispatchOnResume,
@@ -121,6 +123,8 @@ impl Mutation {
         Self::CellPrefixRewritten,
         Self::ReplyWhenOpen,
         Self::CompactionContextNoticeDropped,
+        Self::CutPrefixUnchecked,
+        Self::CutAtLastClose,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -180,6 +184,8 @@ impl Mutation {
             Self::CellSlotsReadEach => "gates_cell_slots_read_each",
             Self::ReplyWhenOpen => "gates_reply_when_open",
             Self::CompactionContextNoticeDropped => "gates_compaction_context_notice_dropped",
+            Self::CutPrefixUnchecked => "gates_cut_prefix_unchecked",
+            Self::CutAtLastClose => "gates_cut_at_last_close",
         }
     }
 }

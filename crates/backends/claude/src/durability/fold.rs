@@ -17,6 +17,7 @@ use serde_json::{Value, value::RawValue};
 use super::Referenced;
 
 mod cold_section;
+mod continuation;
 mod wire_text;
 use crate::agent::RenderPolicy;
 use crate::{
@@ -4920,6 +4921,15 @@ impl ClaudeFold {
         match decision {
             Decision::Time { unix_millis } => {
                 self.last_requested_at = unix_millis / 1000;
+                Ok(())
+            }
+            Decision::Id { id } if nanocode_gates::continuation_id(&id).is_some() => {
+                self.container = None;
+                self.previous_message_id = None;
+                let tokens = self.estimate(&self.messages);
+                if let Some(answered) = &mut self.answered {
+                    answered.tokens = tokens;
+                }
                 Ok(())
             }
             Decision::Id { .. } | Decision::Host { .. } => Ok(()),

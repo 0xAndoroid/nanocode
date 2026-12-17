@@ -723,6 +723,9 @@ impl RuntimeBackend for PiHarness {
                 } else {
                     (0, 0)
                 };
+            let fork_ends = checkpoint_payload
+                .as_ref()
+                .and_then(|payload| payload.ends.clone());
             let initial_completed = checkpoint_payload
                 .filter(|_| fact_log.is_none())
                 .and_then(|payload| payload.completed);
@@ -768,7 +771,7 @@ impl RuntimeBackend for PiHarness {
                 .set(Arc::downgrade(&driver.inner))
                 .map_err(|_| NanocodeError::AgentStopped)?;
             if forking {
-                driver.inner.seed_fork().await?;
+                driver.inner.seed_fork(fork_ends).await?;
             }
             let agent = backend_runtime.bind(driver);
             Ok((agent, events))
