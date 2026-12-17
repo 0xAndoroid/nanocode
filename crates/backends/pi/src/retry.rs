@@ -1,5 +1,5 @@
 use crate::types::ProviderKind;
-use nanocode_agent_core::events::{AgentEventKind, AgentEventPublisher};
+use nanocode_agent_core::events::{AgentEventKind, AgentEventPublisher, AssistantTextBlockEnd};
 use nanocode_agent_core::{NanocodeError, Result};
 use nanocode_http::layer::{Body, Error as HttpError, Request, Sender, retry};
 use nanocode_sync::StreamExt;
@@ -10,10 +10,20 @@ const MAX_RETRIES: u32 = 6;
 const RETRY_BASE_MS: u64 = 500;
 const RETRY_CAP_MS: u64 = 30_000;
 
+#[derive(Default)]
+struct TextBlock {
+    closed: Vec<String>,
+    interrupted: String,
+}
+
 pub(crate) struct Call<'a> {
     pub(crate) index: u32,
     pub(crate) events: &'a AgentEventPublisher,
     retries: u32,
+    blocks: Vec<TextBlock>,
+    ordinal: usize,
+    text: String,
+    matching: Vec<usize>,
 }
 
 impl<'a> Call<'a> {
@@ -22,6 +32,84 @@ impl<'a> Call<'a> {
             index,
             events,
             retries: 0,
+            blocks: Vec::new(),
+            ordinal: 0,
+            text: String::new(),
+            matching: Vec::new(),
+        }
+    }
+
+    pub(crate) fn text_delta(&mut self, delta: &str) {
+        let start = self.text.len();
+        if start == 0 {
+            if self.ordinal == self.blocks.len() {
+                self.blocks.push(TextBlock::default());
+            }
+            self.matching.clear();
+            let block = &self.blocks[self.ordinal];
+            self.matching.extend(0..block.closed.len());
+            if !block.interrupted.is_empty() {
+                self.matching.push(block.closed.len());
+            }
+        }
+        self.text.push_str(delta);
+        if self.matching.is_empty() {
+            self.publish_delta(delta);
+            return;
+        }
+        let block = &self.blocks[self.ordinal];
+        self.matching.retain(|&index| {
+            block
+                .closed
+                .get(index)
+                .unwrap_or(&block.interrupted)
+                .get(start..)
+                .is_some_and(|tail| tail.starts_with(delta))
+        });
+        if self.matching.is_empty() {
+            self.publish_delta(
+                self.text
+                    .strip_prefix(&block.interrupted)
+                    .unwrap_or(&self.text),
+            );
+        }
+    }
+
+    fn publish_delta(&self, text: &str) {
+        if !text.is_empty()
+            && let Ok(payload) =
+                EventPayload::encode(&crate::types::delta_payload(self.index, text))
+        {
+            let _ = self
+                .events
+                .publish_next(AgentEventKind::AssistantDelta, payload);
+        }
+    }
+
+    pub(crate) fn end_text(&mut self) {
+        if self.text.is_empty() {
+            return;
+        }
+        let text = std::mem::take(&mut self.text);
+        let ordinal = self.ordinal;
+        self.ordinal += 1;
+        let block = &self.blocks[ordinal];
+        if block.closed.contains(&text) {
+            return;
+        }
+        if !self.matching.is_empty() {
+            self.publish_delta(text.strip_prefix(&block.interrupted).unwrap_or(&text));
+        }
+        self.blocks[ordinal].interrupted.clear();
+        self.blocks[ordinal].closed.push(text);
+        if let Ok(payload) = EventPayload::encode(&AssistantTextBlockEnd {
+            model_call_index: self.index,
+            item_id: None,
+            phase: None,
+        }) {
+            let _ = self
+                .events
+                .publish_next(AgentEventKind::AssistantTextBlockEnd, payload);
         }
     }
 
@@ -111,6 +199,14 @@ impl<'a> Call<'a> {
         detail: Option<&str>,
         server_delay: Option<Duration>,
     ) -> Result<()> {
+        if !self.text.is_empty() && self.matching.is_empty() {
+            self.blocks[self.ordinal].interrupted = std::mem::take(&mut self.text);
+        }
+        self.text.clear();
+        self.ordinal = 0;
+        if crate::sim::mutated(crate::sim::Mutation::ReplayTextBlock) {
+            self.blocks.clear();
+        }
         let attempt = self.attempt();
         let Some(delay) = self.next_delay(server_delay) else {
             let detail = detail.map(|text| format!(": {text}")).unwrap_or_default();

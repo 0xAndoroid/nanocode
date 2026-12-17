@@ -72,6 +72,20 @@
 | `nanocode-backend-codex-client` | The Responses protocol, ChatGPT and API authentication, credential pools, WebSocket and HTTPS transports, gateways, pricing |
 | `nanocode-backend-codex` | The Codex driver, built-in tools, compaction, durability format |
 
+### Text boundaries
+
+`assistant.text_block_end` closes a nonempty run of `assistant.delta` events. It carries `model_call_index` and, when available, `item_id` and `phase`, but no text. It neither completes a message nor replaces `assistant.message`. Consumers that assemble whole messages can ignore it.
+
+Pi retries within a model call compare visible blocks by ordinal and exact text, independent of delta splits. A repeat of a completed block emits neither its deltas nor its end again. A cut is not an end: a matching unfinished prefix resumes with the suffix, and the provider verdict can still end that block. Changed text and equal text at a later position have their own ends.
+
+| Stream | Boundary |
+| --- | --- |
+| Claude Messages and pi Anthropic | `content_block_stop` for text. Pi also closes open text at the next block, stop reason or message stop. |
+| Codex Responses and pi OpenAI | `response.output_text.done`, with content-part, item or response completion and the next item or tool input as fallbacks. |
+| Claude on Responses | The adapter closes text on output-text or message completion, or before opening a function call. |
+| Codex on Messages or Chat Completions | The adapters translate a text block stop or the first tool fragment into output-text or content-part completion. |
+| Antigravity and pi Google | Gemini streams adjacent text parts without a stop. A thought, function call or successful response end closes the run. A function part may already contain its arguments. |
+
 ## integrations
 
 | Crate | Owns |

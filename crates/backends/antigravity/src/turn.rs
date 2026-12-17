@@ -92,6 +92,7 @@ struct ModelStream<'a> {
     response_headers_ns: Option<u64>,
     first_event: Option<u64>,
     first_output: Option<u64>,
+    text_open: bool,
 }
 
 fn elapsed_ns(started: nanocode_platform::Instant) -> u64 {
@@ -102,6 +103,7 @@ impl ModelStream<'_> {
     fn observe(&mut self, event: StreamEvent<'_>) {
         match event {
             StreamEvent::AttemptStarted { .. } => {
+                self.text_open = false;
                 self.attempt_started_ns = Some(elapsed_ns(self.started));
                 self.send_ns = None;
                 self.response_headers_ns = None;
@@ -144,7 +146,20 @@ impl ModelStream<'_> {
         }
     }
 
+    fn end_text(&mut self) {
+        if std::mem::take(&mut self.text_open) {
+            emit(
+                self.events,
+                AgentEventKind::AssistantTextBlockEnd,
+                json!({"model_call_index": self.call, "item_id": format!("call-{}", self.call)}),
+            );
+        }
+    }
+
     fn part(&mut self, part: &Part) {
+        if part.is_thought() || part.text.is_none() {
+            self.end_text();
+        }
         self.first_event
             .get_or_insert_with(|| elapsed_ns(self.started));
         let Some(text) = part.text.as_deref().filter(|text| !text.is_empty()) else {
@@ -163,6 +178,7 @@ impl ModelStream<'_> {
                 json!({"model_call_index": call, "text": text}),
             );
         } else {
+            self.text_open = true;
             emit(
                 self.events,
                 AgentEventKind::AssistantDelta,
@@ -611,6 +627,7 @@ impl Inner {
             response_headers_ns: None,
             first_event: None,
             first_output: None,
+            text_open: false,
         };
         let mut on_event = |event: StreamEvent<'_>| stream.observe(event);
         let reply = nanocode_sync::select! {
@@ -653,6 +670,7 @@ impl Inner {
                 return Err(model_error(&error));
             }
         };
+        stream.end_text();
         let usage = reply.usage;
         let output_tokens = usage.candidates_token_count + usage.thoughts_token_count;
         let duration_ns = elapsed_ns(started);

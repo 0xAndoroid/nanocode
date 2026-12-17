@@ -1082,6 +1082,7 @@ impl OpenAiStream {
         call_id: String,
         name: String,
     ) -> usize {
+        self.close_text_block();
         let index = self.allocate_block(ContentBlock::ToolUse {
             id: call_id,
             name,
@@ -1099,6 +1100,12 @@ impl OpenAiStream {
             self.tool_by_item_id.insert(item_id.to_owned(), index);
         }
         index
+    }
+
+    fn close_text_block(&mut self) {
+        if let Some(index) = self.active_text_block {
+            self.close_block(index);
+        }
     }
 
     fn close_block(&mut self, index: usize) {
@@ -1194,6 +1201,7 @@ impl OpenAiStream {
                     self.saw_text_delta = true;
                     self.emit_text_delta(text);
                 }
+                self.close_text_block();
             }
             "response.content_part.added" | "response.refusal.delta" | "response.refusal.done" => {
                 self.handle_refusal_event(kind, &event)
@@ -1243,6 +1251,7 @@ impl OpenAiStream {
                     self.saw_refusal_delta = true;
                     self.emit_text_delta(text);
                 }
+                self.close_text_block();
             }
             _ => {}
         }
@@ -1387,9 +1396,7 @@ impl OpenAiStream {
                 }
             }
         }
-        if let Some(index) = self.active_text_block {
-            self.close_block(index);
-        }
+        self.close_text_block();
         self.saw_text_delta = false;
         self.saw_refusal_delta = false;
     }

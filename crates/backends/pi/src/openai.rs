@@ -675,13 +675,13 @@ pub(crate) async fn stream(
         let stream_err = read_stream(body_stream, |bytes| {
             for data in decoder.push(bytes) {
                 first_event.get_or_insert_with(|| nanocode_platform::elapsed(started));
-                state.handle_sse(&data, events)?;
+                state.handle_sse(&data, call)?;
             }
             Ok(())
         })
         .await?;
         for data in decoder.finish() {
-            state.handle_sse(&data, events)?;
+            state.handle_sse(&data, call)?;
         }
         if state.stop_reason.is_none() && !state.saw_refusal {
             call.retry_cut(CUT_STREAM, stream_err).await?;
@@ -735,8 +735,8 @@ struct StreamAccumulator {
 }
 
 impl StreamAccumulator {
-    fn handle_sse(&mut self, data: &str, events: &AgentEventPublisher) -> Result<()> {
-        let model_call_index = self.model_call_index;
+    fn handle_sse(&mut self, data: &str, call: &mut Call<'_>) -> Result<()> {
+        let events = call.events;
         let trimmed = data.trim();
         if trimmed.is_empty() || trimmed == "[DONE]" {
             return Ok(());
@@ -772,17 +772,26 @@ impl StreamAccumulator {
                 "Pi OpenAI refused the request".into(),
             ));
         }
+        if terminal
+            || matches!(
+                kind,
+                "response.output_text.done"
+                    | "response.content_part.done"
+                    | "response.output_item.done"
+                    | "response.output_item.added"
+                    | "response.function_call_arguments.delta"
+                    | "response.custom_tool_call_input.delta"
+            )
+        {
+            call.end_text();
+        }
         match kind {
             "response.output_text.delta" => {
                 if let Some(delta) = value.get("delta").and_then(Value::as_str)
                     && !delta.is_empty()
                 {
                     self.streamed_text.push_str(delta);
-                    if let Ok(encoded) =
-                        EventPayload::encode(&crate::types::delta_payload(model_call_index, &delta))
-                    {
-                        let _ = events.publish_next(AgentEventKind::AssistantDelta, encoded);
-                    }
+                    call.text_delta(delta);
                 }
             }
             "response.reasoning_summary_text.delta"
@@ -1121,8 +1130,9 @@ mod tests {
     fn parse(events: &[&Value]) -> Result<PiModelResponse> {
         let (publisher, _receiver) = AgentEventPublisher::channel("test");
         let mut state = StreamAccumulator::default();
+        let mut call = Call::new(0, &publisher);
         for event in events {
-            state.handle_sse(&event.to_string(), &publisher)?;
+            state.handle_sse(&event.to_string(), &mut call)?;
         }
         state.finish()
     }

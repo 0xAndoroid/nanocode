@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicU8, Ordering};
 pub enum Mutation {
     None,
     CancelAdmissionCorruptsState,
+    ReplayTextBlock,
     ResumeRebuildsPrefix,
     GoogleAliasStripsThoughtSignature,
     ResumeDropsOneHourCache,

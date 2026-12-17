@@ -6,7 +6,7 @@ use std::{
 use crate::client::{
     AgentEventKind, ContentItem, EventSink, MessagePhase, MessageRole, ResponseEvent, ResponseItem,
     ResponseItemId,
-    events::TextDeltaRef,
+    events::{AssistantTextBlockEnd, TextDeltaRef},
     monotonic_now_ns,
     responses::{ReasoningContent, ReasoningPart, ReasoningSummary, StreamedReasoning, Usage},
 };
@@ -479,6 +479,9 @@ enum StreamEvent<'a> {
     PartAdded {
         output_index: Option<u32>,
     },
+    PartDone {
+        output_index: Option<u32>,
+    },
     ItemDone {
         output_index: Option<u32>,
         item: ResponseItem,
@@ -489,6 +492,21 @@ enum StreamEvent<'a> {
 }
 
 impl StreamEvent<'_> {
+    fn ends_text(&self, index: u32) -> bool {
+        match self {
+            Self::TextDelta { output_index, .. } => output_index.unwrap_or(0) != index,
+            Self::PartDone { output_index }
+            | Self::TextDone { output_index, .. }
+            | Self::ItemDone { output_index, .. } => output_index.is_none_or(|i| i == index),
+            Self::Failure | Self::Other => false,
+            Self::ItemAdded { .. }
+            | Self::PartAdded { .. }
+            | Self::ToolInputDelta { .. }
+            | Self::ReasoningDelta { .. }
+            | Self::Completed(_) => true,
+        }
+    }
+
     const fn is_delta(&self) -> bool {
         matches!(
             self,
@@ -676,6 +694,12 @@ fn decode_wire_event(raw: &str, responses: bool) -> Result<DecodedEvent<'_>, ser
         }
         "response.content_part.added" => (
             StreamEvent::PartAdded {
+                output_index: optional(event.output_index)?,
+            },
+            None,
+        ),
+        "response.content_part.done" => (
+            StreamEvent::PartDone {
                 output_index: optional(event.output_index)?,
             },
             None,
@@ -912,6 +936,7 @@ where
     let mut assistant_texts = HashMap::<u32, (Option<MessagePhase>, String)>::new();
     let mut done_texts = HashMap::<u32, String>::new();
     let mut done_message = None::<DoneMessage>;
+    let mut open_text = None::<(u32, AssistantTextBlockEnd)>;
     let item_namespace = nanocode_platform::uuid_v4();
     let mut timing = StreamTiming::new(started_at, model_started_at);
     let context = EventContext {
@@ -964,7 +989,9 @@ where
             && let Some(message) = done_message.take()
         {
             match decoded {
-                StreamEvent::Failure | StreamEvent::Other => done_message = Some(message),
+                StreamEvent::Failure | StreamEvent::Other | StreamEvent::PartDone { .. } => {
+                    done_message = Some(message)
+                }
                 StreamEvent::PartAdded { output_index }
                     if output_index.unwrap_or(0) == message.index =>
                 {
@@ -1037,6 +1064,12 @@ where
             }
             Ok(())
         };
+        if let Some((index, _)) = &open_text
+            && event.ends_text(*index)
+            && let Some((_, end)) = open_text.take()
+        {
+            events.emit(AgentEventKind::AssistantTextBlockEnd, end)?;
+        }
         match event {
             StreamEvent::ItemAdded {
                 output_index,
@@ -1094,6 +1127,18 @@ where
                         )),
                         phase: None,
                     });
+                if !delta.is_empty() {
+                    open_text.get_or_insert_with(|| {
+                        (
+                            index,
+                            AssistantTextBlockEnd {
+                                model_call_index: call_index,
+                                item_id: item.item_id.as_deref().map(str::to_owned),
+                                phase: item.phase,
+                            },
+                        )
+                    });
+                }
                 emit_display_delta(
                     events,
                     &mut timing,
@@ -1171,7 +1216,7 @@ where
                     text: done,
                 });
             }
-            StreamEvent::PartAdded { .. } => {}
+            StreamEvent::PartAdded { .. } | StreamEvent::PartDone { .. } => {}
             StreamEvent::ItemDone {
                 output_index,
                 mut item,
