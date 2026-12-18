@@ -4,7 +4,7 @@ use crate::client::{
     __private::ModelConfig,
     Thinking,
     pricing::{EstimatedUsdCost, ServiceTier, estimate_for_model, try_estimate_for_model},
-    responses::Usage,
+    responses::{CacheWriteTokenDetails, Usage},
     tower::{ResponsePipelineStats, ResponseTiming},
     transport::TransportStatsDelta,
 };
@@ -250,6 +250,8 @@ pub(super) struct UsageTotals {
     pub(super) input_tokens: u64,
     pub(super) cached_input_tokens: u64,
     pub(super) cache_write_input_tokens: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) cache_write_tokens_details: Option<CacheWriteTokenDetails>,
     pub(super) output_tokens: u64,
     pub(super) reasoning_output_tokens: u64,
     pub(super) total_tokens: u64,
@@ -342,10 +344,27 @@ impl UsageTotals {
             .input_tokens_details
             .as_ref()
             .map_or(0, |details| details.cached_tokens);
-        self.cache_write_input_tokens += usage
+        let previous_cache_write = self.cache_write_input_tokens;
+        let call_cache_write = usage
             .input_tokens_details
             .as_ref()
             .map_or(0, |details| details.cache_write_tokens);
+        let call_cache_write_details = usage
+            .input_tokens_details
+            .as_ref()
+            .and_then(|details| details.cache_write_tokens_details);
+        self.cache_write_input_tokens += call_cache_write;
+        self.cache_write_tokens_details =
+            if crate::sim::mutated(crate::sim::Mutation::CacheWriteDetailsDropped) {
+                None
+            } else {
+                CacheWriteTokenDetails::merge_for_totals(
+                    previous_cache_write,
+                    self.cache_write_tokens_details,
+                    call_cache_write,
+                    call_cache_write_details,
+                )
+            };
         self.output_tokens += usage.output_tokens;
         self.reasoning_output_tokens += usage
             .output_tokens_details
@@ -408,6 +427,12 @@ impl RunStats {
             .clone()
             .merge(self.warmup_usage.cost.clone())
             .into_parts();
+        let cache_write_tokens_details = CacheWriteTokenDetails::merge_for_totals(
+            self.usage.cache_write_input_tokens,
+            self.usage.cache_write_tokens_details,
+            self.warmup_usage.cache_write_input_tokens,
+            self.warmup_usage.cache_write_tokens_details,
+        );
         TurnUsage::from_reported(crate::usage::ReportedTurnUsage {
             input_tokens: self.usage.input_tokens + self.warmup_usage.input_tokens,
             cached_input_tokens: self.usage.cached_input_tokens
@@ -421,6 +446,7 @@ impl RunStats {
             estimated_cost,
             cost_status,
         })
+        .with_cache_write_tokens_details(cache_write_tokens_details)
         .with_hedge_input_tokens(self.hedge_input_tokens)
     }
 }
