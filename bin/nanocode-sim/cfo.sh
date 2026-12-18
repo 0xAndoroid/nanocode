@@ -955,6 +955,9 @@ default_table='
 1 canary_pi_unlisted_tools_unlisted_dropped canary:8 --scenario pi_unlisted_tools --mutation unlisted_dropped
 1 canary_pi_unlisted_tools_unlisted_unread canary:8 --scenario pi_unlisted_tools --mutation unlisted_unread
 1 canary_pi_unlisted_tools_unlisted_refused canary:8 --scenario pi_unlisted_tools --mutation unlisted_refused
+1 canary_pi_unlisted_tools_unlisted_unreconciled canary:8 --scenario pi_unlisted_tools --mutation unlisted_unreconciled
+1 canary_pi_unlisted_tools_old_tool_log_accepted canary:8 --scenario pi_unlisted_tools --mutation old_tool_log_accepted
+1 canary_pi_unlisted_tools_old_tool_log_rewound canary:8 --scenario pi_unlisted_tools --mutation old_tool_log_rewound
 1 fork_transient pass --scenario fork_transient
 1 canary_fork_transient_claude_transient_fork_persists canary:8 --scenario fork_transient --mutation claude_transient_fork_persists
 1 canary_fork_transient_claude_transient_fork_changes_cache_key canary:8 --scenario fork_transient --mutation claude_transient_fork_changes_cache_key
@@ -981,7 +984,6 @@ default_table='
 1 canary_pi_parity_claude_continuation_render_unchecked canary:8 --scenario pi_parity --mutation claude_continuation_render_unchecked
 1 canary_pi_parity_gates_cut_at_last_close canary:8 --scenario pi_parity --mutation gates_cut_at_last_close
 1 canary_pi_parity_fork_point_at_last_close canary:8 --scenario pi_parity --mutation fork_point_at_last_close
-1 canary_pi_parity_unrecorded_refused canary:8 --scenario pi_parity --mutation unrecorded_refused
 1 canary_pi_parity_compactable_fork_ordinary canary:8 --scenario pi_parity --mutation compactable_fork_ordinary
 4 cross_provider_parity pass --scenario cross_provider_parity
 1 cross_provider_parity_twice pass --scenario cross_provider_parity --twice

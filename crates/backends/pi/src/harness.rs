@@ -1,8 +1,8 @@
 use crate::anthropic::AnthropicEndpoint;
 #[cfg(not(target_family = "wasm"))]
 use crate::anthropic::DEFAULT_ANTHROPIC_BASE_URL;
-use crate::driver::{Driver, DriverConfig, Inner, decode_checkpoint_messages};
-use crate::durability::{FAMILY, PiCheckpointFormat, decode_messages};
+use crate::driver::{Driver, DriverConfig, Inner};
+use crate::durability::{FAMILY, PiCheckpointFormat, PiCheckpointPayload};
 use crate::extract::PiExtract;
 use crate::fold::PiFold;
 use crate::google::GoogleEndpoint;
@@ -500,11 +500,17 @@ impl RuntimeBackend for PiHarness {
                     let store = state.shared_store();
                     let facts = state.facts();
                     let initial_fold = match &facts {
-                        Some(log) => Some(
-                            fold_facts::<PiFold>(log.as_ref())
+                        Some(log) => {
+                            let folded = fold_facts::<PiFold>(log.as_ref())
                                 .await
-                                .map_err(|error| agent_error(error.into()))?,
-                        ),
+                                .map_err(|error| agent_error(error.into()))?;
+                            if folded.seq() != 0 && !folded.state().format_ready() {
+                                return Err(NanocodeError::InvalidCheckpoint(
+                                    "Pi session has no current tool-log format".into(),
+                                ));
+                            }
+                            Some(folded)
+                        }
                         None => None,
                     };
                     if state.facts_only() && facts.is_some() {
@@ -524,18 +530,13 @@ impl RuntimeBackend for PiHarness {
                     } else {
                         let (owner, checkpoint) =
                             state.acquire_agent().await.map_err(agent_error)?;
-                        let decoded_val = checkpoint
+                        let checkpoint_payload = checkpoint
                             .as_ref()
-                            .and_then(|encoded| encoded.decode::<serde_json::Value>().ok());
-                        let checkpoint_payload = decoded_val.as_ref().and_then(|val| {
-                            serde_json::from_value::<crate::durability::PiCheckpointPayload>(
-                                val.clone(),
-                            )
-                            .ok()
-                        });
-                        let checkpoint_msgs = decoded_val
+                            .map(PiCheckpointPayload::decode)
+                            .transpose()?;
+                        let checkpoint_msgs = checkpoint_payload
                             .as_ref()
-                            .map(decode_messages)
+                            .map(|payload| payload.messages.clone())
                             .unwrap_or_default();
                         let fold_msgs = initial_fold
                             .as_ref()
@@ -561,21 +562,32 @@ impl RuntimeBackend for PiHarness {
             };
 
             let has_stored_checkpoint = durable_payload.is_some();
-            let checkpoint_payload = durable_payload.or_else(|| {
-                spec.checkpoint.as_ref().and_then(|checkpoint| {
-                    checkpoint
-                        .payload()
-                        .decode::<crate::durability::PiCheckpointPayload>()
-                        .ok()
-                })
-            });
+            let checkpoint_payload = match durable_payload {
+                Some(payload) => Some(payload),
+                None => spec
+                    .checkpoint
+                    .as_ref()
+                    .map(|checkpoint| {
+                        let value = checkpoint.payload().decode::<serde_json::Value>().map_err(
+                            |error| {
+                                NanocodeError::InvalidCheckpoint(format!(
+                                    "Pi checkpoint does not decode: {error}"
+                                ))
+                            },
+                        )?;
+                        PiCheckpointPayload::from_value(value)
+                            .map_err(NanocodeError::InvalidCheckpoint)
+                    })
+                    .transpose()?,
+            };
 
             let initial_messages = if !stored_messages.is_empty() {
                 stored_messages
-            } else if let Some(checkpoint) = &spec.checkpoint {
-                decode_checkpoint_messages(checkpoint)
             } else {
-                Vec::new()
+                checkpoint_payload
+                    .as_ref()
+                    .map(|payload| payload.messages.clone())
+                    .unwrap_or_default()
             };
 
             let lineage = spec
@@ -786,6 +798,8 @@ impl RuntimeBackend for PiHarness {
             let initial_completed = checkpoint_payload
                 .filter(|_| fact_log.is_none())
                 .and_then(|payload| payload.completed);
+            let empty_fact_log =
+                fact_log.is_some() && initial_fold.as_ref().is_some_and(|fold| fold.seq() == 0);
             let driver = Driver::new(DriverConfig {
                 transient: harness.transient,
                 session_context,
@@ -827,6 +841,9 @@ impl RuntimeBackend for PiHarness {
                 initial_last_est_tokens,
             });
 
+            if empty_fact_log {
+                driver.inner.start_format().await?;
+            }
             factory
                 .owner
                 .set(Arc::downgrade(&driver.inner))

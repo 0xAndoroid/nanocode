@@ -1,4 +1,3 @@
-use std::cell::Cell;
 use std::sync::atomic::{AtomicU8, Ordering};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -27,7 +26,6 @@ pub enum Mutation {
     CompactionCompletionDropped,
     FailedTurnUnrecorded,
     BoundaryCompletionDropped,
-    UnrecordedRefused,
     ForkPointAtLastClose,
     CompactionUsageRaw,
     CompactionRejectedUsageDropped,
@@ -47,6 +45,8 @@ pub enum Mutation {
     UnlistedDropped,
     UnlistedUnread,
     UnlistedRefused,
+    OldToolLogAccepted,
+    OldToolLogRewound,
     CancelledTurnUnforkable,
     ToolOnlyEndUnrecorded,
     TransientForkPersists,
@@ -65,22 +65,4 @@ pub fn mutate(mutation: Mutation) {
 #[must_use]
 pub fn mutated(mutation: Mutation) -> bool {
     MUTATION.load(Ordering::Relaxed) == mutation as u8
-}
-
-pub const LEGACY_SESSION_ID: &str = "pi-legacy-record";
-
-thread_local! {
-    static LEGACY_SESSION: Cell<Option<&'static str>> = const { Cell::new(None) };
-}
-
-/// Makes this thread's compactions of the session named [`LEGACY_SESSION_ID`]
-/// write no completion records, as Pi did before it kept them, so the
-/// simulator can build sessions an older binary left; other sessions and
-/// threads keep writing them.
-pub fn write_legacy_records(legacy: bool) {
-    LEGACY_SESSION.set(legacy.then_some(LEGACY_SESSION_ID));
-}
-
-pub(crate) fn legacy_records(session_id: &str) -> bool {
-    LEGACY_SESSION.get() == Some(session_id)
 }

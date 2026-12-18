@@ -3,8 +3,8 @@ use crate::durability::{FAMILY, PiCheckpointPayload, decode_messages, prompt_mes
 use crate::fold::ContextSteps;
 use crate::fold::{
     ENDED_AFTER_TOOLS, ForkBoundary, MAX_OUTPUT_CONTINUATIONS, OUTPUT_CONTINUATION_PROMPT,
-    PiCompacted, PiDecision, PiFold, PiPinnedTemplate, TurnEnd, before_trailing_users,
-    output_limit, successful_stop,
+    PI_TOOL_LOG_FORMAT, PiCompacted, PiDecision, PiFold, PiPinnedTemplate, TurnEnd,
+    before_trailing_users, output_limit, successful_stop,
 };
 use crate::google::{self, GoogleEndpoint};
 use crate::openai::{self, OpenAiEndpoint};
@@ -1351,6 +1351,16 @@ impl Inner {
         Ok(self.checkpoint_with(payload))
     }
 
+    pub(crate) async fn start_format(&self) -> Result<()> {
+        if self.config.fact_log.is_some() {
+            self.commit_pi_fact(Fact::Decision(Decision::Id {
+                id: PI_TOOL_LOG_FORMAT.to_owned(),
+            }))
+            .await?;
+        }
+        Ok(())
+    }
+
     pub(crate) async fn seed_fork(&self, ends: Option<Vec<TurnEnd>>) -> Result<()> {
         if let Some(log) = &self.config.fact_log {
             if let Some(template) = self.pinned_template.get().as_ref() {
@@ -1363,6 +1373,7 @@ impl Inner {
             .await?;
             let messages = (*self.messages.get()).clone();
             let seed = PiCompacted {
+                format: PI_TOOL_LOG_FORMAT.to_owned(),
                 steps: *self.steps.get(),
                 completed: Some(ForkBoundary::Prefix(messages.len())),
                 output_limits: None,
@@ -1987,13 +1998,13 @@ impl Inner {
                 }
                 _ => None,
             };
-            let legacy = crate::sim::legacy_records(&self.config.session_id);
             let compacted = PiCompacted {
+                format: PI_TOOL_LOG_FORMAT.to_owned(),
                 steps: compacted_steps(&completed, state.steps),
                 completed,
                 output_limits: active_turn.as_ref().map(|_| state.output_limits),
-                ends: (!legacy).then_some(ends),
-                boundary_ends: boundary_ends.filter(|_| !legacy),
+                ends: Some(ends),
+                boundary_ends,
                 messages: messages.to_vec(),
             };
             let facts =
@@ -2152,14 +2163,14 @@ impl Inner {
             text: reason.to_owned(),
         }];
         for call in calls {
-            if durable
-                && let Ok(output_raw) = serde_json::value::to_raw_value(&json!({
+            if durable {
+                let output_raw = serde_json::value::to_raw_value(&json!({
                     "tool_name": call.name,
                     "content": content,
                     "is_error": true,
                     "success": false,
                 }))
-            {
+                .map_err(|error| NanocodeError::InvalidRequest(error.to_string()))?;
                 self.commit_pi_fact(Fact::EffectResult(EffectResult {
                     call_id: call.id.clone(),
                     output: output_raw,
@@ -2836,14 +2847,14 @@ impl Inner {
                         let cancelled_content = vec![PiContent::Text {
                             text: OpenToolCalls::INTERRUPTED.to_owned(),
                         }];
-                        if self.life() == OPEN
-                            && let Ok(output_raw) = serde_json::value::to_raw_value(&json!({
+                        if self.life() == OPEN {
+                            let output_raw = serde_json::value::to_raw_value(&json!({
                                 "tool_name": call.name,
                                 "content": cancelled_content,
                                 "is_error": true,
                                 "success": false,
                             }))
-                        {
+                            .map_err(|error| NanocodeError::InvalidRequest(error.to_string()))?;
                             self.commit_pi_fact(Fact::EffectResult(EffectResult {
                                 call_id: call.id.clone(),
                                 output: output_raw,

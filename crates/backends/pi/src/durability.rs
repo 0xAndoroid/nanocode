@@ -7,10 +7,10 @@ use nanocode_durability::{
     TranscriptItem,
 };
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::Value;
 
 pub const FAMILY: &str = "pi";
-pub const FORMAT: &str = "pi.v1";
+pub const FORMAT: &str = "pi.v2";
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PiCheckpointPayload {
@@ -42,6 +42,26 @@ pub struct PiCheckpointPayload {
 }
 
 impl PiCheckpointPayload {
+    pub(crate) fn decode(encoded: &EncodedPayload) -> nanocode_agent_core::Result<Self> {
+        let value = encoded.decode::<Value>().map_err(|error| {
+            nanocode_agent_core::NanocodeError::InvalidCheckpoint(format!(
+                "Pi checkpoint does not decode: {error}"
+            ))
+        })?;
+        Self::from_value(value).map_err(nanocode_agent_core::NanocodeError::InvalidCheckpoint)
+    }
+
+    pub(crate) fn from_value(value: Value) -> Result<Self, String> {
+        let format = value.get("format").and_then(Value::as_str);
+        if format != Some(FORMAT) {
+            return Err(format!(
+                "Pi session has retired checkpoint format {format:?}; only {FORMAT} opens"
+            ));
+        }
+        serde_json::from_value(value)
+            .map_err(|error| format!("Pi checkpoint does not decode: {error}"))
+    }
+
     #[must_use]
     pub fn new(model: String, thinking: Thinking, messages: Vec<PiMessage>) -> Self {
         Self {
@@ -69,7 +89,7 @@ impl PiCheckpointPayload {
     }
 
     pub fn to_value(&self) -> Value {
-        serde_json::to_value(self).unwrap_or_else(|_| json!({ "format": FORMAT }))
+        serde_json::to_value(self).expect("Pi checkpoint payload must serialize")
     }
 }
 

@@ -60,7 +60,6 @@ pub enum PiParityMutation {
     ClaudeRenderUnchecked,
     CutAtLastClose,
     ForkPointAtLastClose,
-    UnrecordedRefused,
     FoldReasoningDrift,
     CancelAdmissionCorruptsState,
     TurnUsageExclusive,
@@ -90,7 +89,6 @@ impl PiParityMutation {
         Self::ClaudeRenderUnchecked,
         Self::CutAtLastClose,
         Self::ForkPointAtLastClose,
-        Self::UnrecordedRefused,
         Self::FoldReasoningDrift,
         Self::CancelAdmissionCorruptsState,
         Self::TurnUsageExclusive,
@@ -121,7 +119,6 @@ impl PiParityMutation {
             Self::ClaudeRenderUnchecked => "claude_continuation_render_unchecked",
             Self::CutAtLastClose => nanocode_gates::sim::Mutation::CutAtLastClose.name(),
             Self::ForkPointAtLastClose => "fork_point_at_last_close",
-            Self::UnrecordedRefused => "unrecorded_refused",
             Self::FoldReasoningDrift => "fold_reasoning_drift",
             Self::CancelAdmissionCorruptsState => "cancel_admission_corrupts_state",
             Self::TurnUsageExclusive => "turn_usage_exclusive",
@@ -348,7 +345,21 @@ impl Sender for ScriptedOpenAiSender {
     }
 }
 
+const PI_TOOL_LOG_FORMAT: &str = "nanocode:pi:tool-log/1";
 const EXPECTED_PI_1_8_0_PROMPT: &str = "You are a coding assistant running inside pi, a coding agent harness. Help users inspect files, run commands, and modify code.\n\n<tools>\n- read: Read file contents\n- bash: Execute bash commands (ls, grep, find, etc.)\n- edit: Make precise file edits with exact text replacement, including multiple disjoint edits in one call\n- write: Create or overwrite files\n\nAdditional tools may be available.\n</tools>\n\n<rules>\n- Use bash for file operations like ls, rg, find\n- Use read to examine files instead of cat or sed.\n- You can inspect PI_* environment variables for current model and session details.\n- Use edit for targeted changes. Batch changes to one file in a single call.\n- Each edits[].oldText must exactly and uniquely match the original file. Keep matches short and non-overlapping; merge nearby changes without including large unchanged regions.\n- Use write only for new files or complete rewrites.\n- Be concise in your responses\n- Show file paths clearly when working with files\n</rules>\n\n<cwd>\n/workspace\n</cwd>";
+
+fn new_pi_fold() -> Result<nanocode_backend_pi::PiFold, String> {
+    use nanocode_backend_pi::{PiDecision, PiFold};
+    use nanocode_durability::facts::{Decision, DurableFold, Fact};
+
+    let mut fold = PiFold::default();
+    let marker: Fact<Box<serde_json::value::RawValue>, PiDecision> = Fact::Decision(Decision::Id {
+        id: PI_TOOL_LOG_FORMAT.to_owned(),
+    });
+    fold.apply(0, marker.seen())
+        .map_err(|error| error.to_string())?;
+    Ok(fold)
+}
 
 fn run_checks(seed: u64, mutation: PiParityMutation) -> Result<(u64, PiParityStats), String> {
     let clock = Arc::new(Clock::new());
@@ -1041,7 +1052,7 @@ fn run_checks_inner(
             ));
         }
 
-        let mut fold = PiFold::default();
+        let mut fold = new_pi_fold()?;
         let f1 = Fact::Decision(Decision::Backend(PiDecision::TurnStarted {
             request_id: "req-1".to_owned(),
             prompt: vec![PiContent::Text {
@@ -1585,7 +1596,7 @@ src/a.rs",
 
     {
         use nanocode::RuntimeBackend;
-        use nanocode_backend_pi::{PiDecision, PiFold, default_thinking_for_model};
+        use nanocode_backend_pi::{PiDecision, default_thinking_for_model};
         use nanocode_durability::facts::{DurableFold, Fact, ModelOut};
 
         let harness_default = PiHarness::new().default_thinking();
@@ -1614,7 +1625,7 @@ src/a.rs",
             provider: None,
         };
         let raw = serde_json::value::to_raw_value(&reasoning_only).map_err(|e| e.to_string())?;
-        let mut fold = PiFold::default();
+        let mut fold = new_pi_fold()?;
         let fact: Fact<Box<serde_json::value::RawValue>, PiDecision> = Fact::ModelOut(ModelOut {
             turn: "req-r".to_owned(),
             response: raw,
@@ -2327,7 +2338,7 @@ fn carry_cases() -> [(&'static str, Vec<String>, bool); 4] {
                 answer.clone(),
                 answer.clone(),
             ],
-            false,
+            true,
         ),
         (
             "pi-carry-exhausted",
@@ -2935,64 +2946,6 @@ async fn pi_closed_suffix() -> Result<(), String> {
     .map_err(|e| format!("{forked}: {e}"))
 }
 
-/// A source compacted by a binary that wrote no completion records still
-/// cuts, carries and resumes: the source resumes that history as settled.
-async fn pi_legacy_record() -> Result<(), String> {
-    let id = nanocode_backend_pi::sim::LEGACY_SESSION_ID;
-    let sim = PiClosed::new().await?;
-    let answer = |text: &str| Some(anthropic_reply(&[reply_text(text)], "end_turn"));
-    sim.turns(
-        id,
-        &[
-            ("pi-legacy-first", vec![long_answer("PI-LEGACY-ONE")], true),
-            ("pi-legacy-second", vec![answer("PI-LEGACY-TWO")], true),
-        ],
-    )
-    .await?;
-    nanocode_backend_pi::sim::write_legacy_records(true);
-    let legacy = sim.compact(id, None, "PI-LEGACY-OLD-SUMMARY").await;
-    nanocode_backend_pi::sim::write_legacy_records(false);
-    legacy?;
-    sim.turns(
-        id,
-        &[
-            (
-                "pi-legacy-third",
-                vec![long_answer("PI-LEGACY-THREE")],
-                true,
-            ),
-            ("pi-legacy-fourth", vec![answer("PI-LEGACY-FOUR")], true),
-            ("pi-legacy-cancelled", vec![None], false),
-        ],
-    )
-    .await?;
-    let cut = sim
-        .cut(id)
-        .await
-        .map_err(|e| format!("a cut over an older compaction record: {e}"))?;
-    let forked = sim.fork(id).await?;
-    sim.compact(&forked, None, "PI-LEGACY-SUMMARY").await?;
-    sim.turns(
-        id,
-        &[("pi-legacy-after", vec![answer("PI-LEGACY-AFTER")], true)],
-    )
-    .await?;
-    let turns = sim.carry(id, cut, &forked).await?;
-    if turns != 2 {
-        return Err(format!("{forked}: carried {turns} closed turns, not 2"));
-    }
-    let source = sim.resumed(id).await?;
-    let resumed = sim.resumed(&forked).await?;
-    resumes_suffix(
-        &source,
-        &resumed,
-        "pi-legacy-cancelled",
-        "PI-LEGACY-SUMMARY",
-        "PI-LEGACY-THREE",
-    )
-    .map_err(|e| format!("{forked}: {e}"))
-}
-
 /// The fork's resumed request ends with the source's from the message that
 /// holds `first`, the first carried prompt. The message holding `first` may
 /// also hold the summary, so only its tail must match.
@@ -3542,7 +3495,6 @@ async fn check_carried_turns(
         PiParityMutation::CompactionCompletionDropped => Mutation::CompactionCompletionDropped,
         PiParityMutation::FailedTurnUnrecorded => Mutation::FailedTurnUnrecorded,
         PiParityMutation::BoundaryCompletionDropped => Mutation::BoundaryCompletionDropped,
-        PiParityMutation::UnrecordedRefused => Mutation::UnrecordedRefused,
         PiParityMutation::ForkPointAtLastClose => Mutation::ForkPointAtLastClose,
         _ => Mutation::None,
     };
@@ -3560,12 +3512,10 @@ async fn check_carried_turns(
         nanocode_gates::sim::Mutation::None
     });
     let result = async {
+        check_unpaired_compacted_round()?;
         caller_owned_empty_answer().await?;
         pi_closed_suffix().await?;
         pi_recut_after_carry().await?;
-        pi_legacy_record()
-            .await
-            .map_err(|e| format!("an older Pi compaction record: {e}"))?;
         carried_turns(facts).await
     }
     .await;
@@ -3593,6 +3543,36 @@ async fn check_carried_turns(
     nanocode_gates::sim::mutate(nanocode_gates::sim::Mutation::None);
     nanocode_durability_core::sim::mutate(nanocode_durability_core::sim::Mutation::None);
     result
+}
+
+fn check_unpaired_compacted_round() -> Result<(), String> {
+    use nanocode_backend_pi::PiDecision;
+    use nanocode_durability::facts::{Decision, DurableFold, Fact};
+    use nanocode_gates::Continuation;
+
+    let mut fold = new_pi_fold()?;
+    let fact: Fact<Box<serde_json::value::RawValue>, PiDecision> =
+        Fact::Decision(Decision::Backend(PiDecision::Compacted {
+            context_step: 0,
+            messages: vec![PiMessage::Assistant {
+                content: vec![PiContent::ToolCall {
+                    id: "unpaired".to_owned(),
+                    name: "read".to_owned(),
+                    arguments: serde_json::json!({"path": "a.txt"}),
+                }],
+                model: None,
+                provider: None,
+            }],
+        }));
+    fold.apply(1, fact.seen())
+        .map_err(|error| error.to_string())?;
+    match fold.closed_history() {
+        Err(nanocode_gates::GatesError::Facts(_)) => Ok(()),
+        Ok(_) => Err("an unpaired compacted Pi tool call passed a closed-history proof".into()),
+        Err(error) => Err(format!(
+            "an unpaired Pi tool round failed otherwise: {error}"
+        )),
+    }
 }
 
 fn claude_unrendered_suffix() -> Result<(), String> {
@@ -3795,6 +3775,15 @@ fn check_pi_cancel_on_admission(
             let (folded, _) = commit_fact(
                 resume_log.as_ref(),
                 Folded::<PiFold>::default(),
+                Fact::Decision(Decision::Id {
+                    id: PI_TOOL_LOG_FORMAT.to_owned(),
+                }),
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+            let (folded, _) = commit_fact(
+                resume_log.as_ref(),
+                folded,
                 Fact::Decision(Decision::Backend(PiDecision::TurnStarted {
                     request_id: resume_req.to_owned(),
                     prompt: vec![PiContent::Text {

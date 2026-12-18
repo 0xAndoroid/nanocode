@@ -121,12 +121,30 @@ fn gates(store: Arc<MemoryGates>) -> Arc<GateFactLog> {
     Arc::new(GateFactLog::new(Arc::new(config), Session::new("session")))
 }
 
+async fn new_format(log: &GateFactLog) -> Folded<PiFold> {
+    let folded = fold_facts::<PiFold>(log).await.unwrap();
+    if folded.seq() == 0 {
+        commit_fact(
+            log,
+            folded,
+            Fact::Decision(Decision::Id {
+                id: PI_TOOL_LOG_FORMAT.to_owned(),
+            }),
+        )
+        .await
+        .unwrap()
+        .0
+    } else {
+        folded
+    }
+}
+
 async fn open(mut cfg: DriverConfig, log: Arc<GateFactLog>) -> (Agent, GateTurns) {
+    let folded = new_format(&log).await;
     let turns = GateTurns::open(log.clone(), "session")
         .await
         .unwrap()
         .acknowledging(true);
-    let folded = fold_facts::<PiFold>(&*log).await.unwrap();
     cfg.initial_messages = folded.state().messages.clone();
     cfg.initial_template = folded.state().template.clone();
     cfg.initial_fold = Some(folded);
@@ -142,6 +160,7 @@ async fn open(mut cfg: DriverConfig, log: Arc<GateFactLog>) -> (Agent, GateTurns
 async fn interrupted(stop: &str, outputs: u32, nudges: u32) -> Arc<GateFactLog> {
     let store = Arc::new(MemoryGates::new());
     let log = gates(store.clone());
+    new_format(&log).await;
     let turns = GateTurns::open(log.clone(), "session")
         .await
         .unwrap()
@@ -689,6 +708,7 @@ fn context_prefix_keeps_effect_result_and_gate_log_tool_result_raw() {
     run(async {
         let store = Arc::new(MemoryGates::new());
         let log = gates(store.clone());
+        new_format(&log).await;
         let turns = GateTurns::open(log.clone(), "session")
             .await
             .unwrap()

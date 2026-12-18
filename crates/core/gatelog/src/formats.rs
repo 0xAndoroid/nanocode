@@ -88,7 +88,7 @@ pub const PI_UNLISTED_VERSION: u8 = 1;
 
 const PI_UNLISTED_RELEASES: [(u8, Option<&str>); 1] = [(PI_UNLISTED_VERSION, None)];
 
-pub const DEFAULT_PI_UNLISTED: Option<u8> = None;
+pub const DEFAULT_PI_UNLISTED: Option<u8> = Some(PI_UNLISTED_VERSION);
 
 #[must_use]
 pub fn pi_unlisted_releases() -> Vec<(u8, Option<&'static str>)> {
@@ -101,8 +101,8 @@ pub const fn pi_unlisted_default() -> Option<u8> {
 }
 
 #[must_use]
-pub fn pi_unlisted_written() -> bool {
-    pi_unlisted_default().is_some() || crate::sim::pi_unlisted_released()
+pub const fn pi_unlisted_written() -> bool {
+    pi_unlisted_default().is_some()
 }
 
 /// A compressed gate keeps its new chunks as one row: their hashes and plain lengths, then one

@@ -2,6 +2,7 @@ use crate::fold::PiDecision;
 use crate::types::{PiContent, PiModelResponse};
 use nanocode_gatelog::{Block, Status};
 use nanocode_gates::{Decided, Extract, Extracted, Intended, Summarized, Used};
+use nanocode_tool_host::ToolOutput;
 use serde_json::value::RawValue;
 
 pub struct PiExtract {
@@ -72,8 +73,8 @@ impl Extract for PiExtract {
     fn blocks(&self, response: &RawValue) -> Result<Extracted, String> {
         let decoded: PiModelResponse = serde_json::from_str(response.get())
             .map_err(|error| format!("a pi reply does not decode: {error}"))?;
-        let unlisted = nanocode_gatelog::formats::pi_unlisted_written()
-            && !crate::sim::mutated(crate::sim::Mutation::UnlistedDropped);
+        let unlisted = !crate::sim::mutated(crate::sim::Mutation::UnlistedDropped)
+            && !crate::sim::mutated(crate::sim::Mutation::HarnessToolsUnlisted);
         let mut blocks = Vec::with_capacity(decoded.content.len() + 1);
         blocks.push(Block::Native(response.get().as_bytes().to_vec()));
         for item in &decoded.content {
@@ -145,14 +146,8 @@ impl Extract for PiExtract {
     }
 
     fn unlisted(&self, id: &str, tool: &str, input: &[u8]) -> Result<Block, String> {
-        if !nanocode_gatelog::formats::pi_unlisted_written()
-            || crate::sim::mutated(crate::sim::Mutation::UnlistedRefused)
-        {
-            return Err(format!(
-                "a Pi gate log keeps a tool use outside its tool list only from {} {}, which this build does not write",
-                nanocode_gatelog::formats::PI_UNLISTED_FAMILY,
-                nanocode_gatelog::formats::PI_UNLISTED_VERSION
-            ));
+        if crate::sim::mutated(crate::sim::Mutation::UnlistedRefused) {
+            return Err("a Pi gate log refused a tool use outside its tool list".to_owned());
         }
         let arguments = serde_json::from_slice(input)
             .map_err(|error| format!("a Pi tool use's input does not decode: {error}"))?;
@@ -178,15 +173,35 @@ impl Extract for PiExtract {
     fn result(&self, output: &RawValue) -> Result<(Status, Vec<u8>), String> {
         let value: serde_json::Value =
             serde_json::from_str(output.get()).map_err(|error| error.to_string())?;
-        let status = if value
+        let content = value
+            .get("content")
+            .ok_or_else(|| "a Pi tool result has no content".to_owned())?;
+        serde_json::from_value::<Vec<PiContent>>(content.clone())
+            .map_err(|error| format!("a Pi tool result content does not decode: {error}"))?;
+        let is_error = value
             .get("is_error")
             .and_then(serde_json::Value::as_bool)
-            .unwrap_or(false)
-        {
-            Status::Error
-        } else {
-            Status::Ok
-        };
+            .ok_or_else(|| "a Pi tool result has no boolean is_error".to_owned())?;
+        let status = if is_error { Status::Error } else { Status::Ok };
         Ok((status, output.get().as_bytes().to_vec()))
+    }
+
+    fn recovered(&self, output: &ToolOutput) -> Option<Box<RawValue>> {
+        let (content, is_error) = crate::tools::tool_output_to_pi_content(output);
+        serde_json::value::to_raw_value(&serde_json::json!({
+            "content": content,
+            "is_error": is_error,
+            "success": !is_error,
+        }))
+        .ok()
+    }
+
+    fn failed(&self, text: &str) -> Result<Box<RawValue>, String> {
+        serde_json::value::to_raw_value(&serde_json::json!({
+            "content": [PiContent::Text { text: text.to_owned() }],
+            "is_error": true,
+            "success": false,
+        }))
+        .map_err(|error| error.to_string())
     }
 }

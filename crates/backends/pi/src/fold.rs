@@ -1,4 +1,4 @@
-use crate::durability::{FAMILY, PiCheckpointPayload, decode_messages, parse_thinking};
+use crate::durability::{FAMILY, PiCheckpointPayload, parse_thinking};
 use crate::types::{
     CacheRetention, PiContent, PiMessage, PiModelResponse, PiToolCall, ProviderKind,
 };
@@ -137,10 +137,7 @@ impl Completion {
     fn refusal(&self) -> Option<String> {
         match self {
             Self::Answered | Self::Cancelled => None,
-            // A record written before completion records existed has no evidence either way;
-            // the source forks and resumes that history as settled, so the proof does too.
-            Self::Unrecorded => crate::sim::mutated(crate::sim::Mutation::UnrecordedRefused)
-                .then(|| "a retained Pi turn has no completion record".to_owned()),
+            Self::Unrecorded => None,
             Self::Unanswered { stop_reason } => Some(format!(
                 "a completed Pi turn lacks a successful provider answer \
                  (stop_reason={stop_reason:?})"
@@ -201,6 +198,7 @@ pub(crate) struct ContextSteps {
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct PiCompacted {
+    pub(crate) format: String,
     pub messages: Vec<PiMessage>,
     #[serde(flatten)]
     pub(crate) steps: ContextSteps,
@@ -214,8 +212,25 @@ pub struct PiCompacted {
     pub(crate) boundary_ends: Option<Vec<TurnEnd>>,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum PiToolLog {
+    #[default]
+    Unmarked,
+    Compaction,
+    Current,
+}
+
+impl PiToolLog {
+    fn unmarked(&self) -> bool {
+        *self == Self::Unmarked
+    }
+}
+
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct PiFold {
+    #[serde(default, skip_serializing_if = "PiToolLog::unmarked")]
+    log_format: PiToolLog,
     pub messages: Vec<PiMessage>,
     #[serde(flatten)]
     pub(crate) steps: ContextSteps,
@@ -261,6 +276,7 @@ pub struct PiFold {
     pub last_est_tokens: u64,
 }
 
+pub(crate) const PI_TOOL_LOG_FORMAT: &str = "nanocode:pi:tool-log/1";
 const COMPACTED_FORK_POINT: &str = "nanocode:pi:compacted-fork-point";
 pub(crate) const ENDED_AFTER_TOOLS: &str = "nanocode:pi:ended-after-tools";
 
@@ -310,6 +326,13 @@ impl PiFold {
             turn,
             ..
         } = rewinding;
+        if !crate::sim::mutated(crate::sim::Mutation::OldToolLogRewound)
+            && (!current.format_ready() || !boundary.format_ready())
+        {
+            return Err(RewindError::Refused(
+                "Pi session has no current tool-log format".into(),
+            ));
+        }
         if current.active_turn.is_some() || current.compacting.is_some() {
             return Err(RewindError::Refused(
                 "the Pi session holds an open turn or compaction".into(),
@@ -344,6 +367,114 @@ impl PiFold {
     pub fn resolved_cache_retention(&self) -> Option<CacheRetention> {
         self.cache_retention
             .or_else(|| self.cache_one_hour.then_some(CacheRetention::Long))
+    }
+
+    pub(crate) fn format_ready(&self) -> bool {
+        self.log_format == PiToolLog::Current
+    }
+
+    fn enter_format(&mut self, seq: u64, fact: &Seen<'_, PiDecision>) -> Result<bool, FoldError> {
+        match (self.log_format, fact) {
+            (PiToolLog::Current, _) | (_, Fact::Base(_)) => Ok(false),
+            (PiToolLog::Unmarked, Fact::Decision(Decision::Id { id }))
+                if id == PI_TOOL_LOG_FORMAT =>
+            {
+                self.log_format = PiToolLog::Current;
+                Ok(true)
+            }
+            (
+                PiToolLog::Unmarked,
+                Fact::Decision(Decision::Backend(
+                    PiDecision::Template(_) | PiDecision::Compacting { .. },
+                )),
+            ) => {
+                self.log_format = PiToolLog::Compaction;
+                Ok(false)
+            }
+            (PiToolLog::Compaction, Fact::ModelOut(_)) if self.compacting.is_none() => {
+                Err(FoldError::Rejected {
+                    seq,
+                    reason: "Pi session uses a retired tool-log format; only new Pi histories open"
+                        .to_owned(),
+                })
+            }
+            (PiToolLog::Compaction, _) => Ok(false),
+            _ if crate::sim::mutated(crate::sim::Mutation::OldToolLogAccepted) => {
+                self.log_format = PiToolLog::Current;
+                Ok(false)
+            }
+            _ => Err(FoldError::Rejected {
+                seq,
+                reason: "Pi session uses a retired tool-log format; only new Pi histories open"
+                    .to_owned(),
+            }),
+        }
+    }
+
+    fn decode_result(
+        &self,
+        seq: u64,
+        result: &nanocode_durability::facts::EffectResult<&serde_json::value::RawValue>,
+    ) -> Result<(String, Vec<PiContent>, bool), FoldError> {
+        let value: Value =
+            serde_json::from_str(result.output.get()).map_err(|error| FoldError::Decode {
+                seq,
+                reason: format!("Pi tool result does not decode: {error}"),
+            })?;
+        let fields = value.as_object().ok_or_else(|| FoldError::Decode {
+            seq,
+            reason: "Pi tool result must hold content and is_error".to_owned(),
+        })?;
+        let content = fields.get("content").ok_or_else(|| FoldError::Decode {
+            seq,
+            reason: "Pi tool result has no content".to_owned(),
+        })?;
+        let content: Vec<PiContent> =
+            serde_json::from_value(content.clone()).map_err(|error| FoldError::Decode {
+                seq,
+                reason: format!("Pi tool result content does not decode: {error}"),
+            })?;
+        let is_error = fields
+            .get("is_error")
+            .and_then(Value::as_bool)
+            .ok_or_else(|| FoldError::Decode {
+                seq,
+                reason: "Pi tool result has no boolean is_error".to_owned(),
+            })?;
+        // Gates omits both name fields when replaying recovered outputs. Only a
+        // decoded Pi envelope authorizes the matching assistant call as its name.
+        let tool_name = match fields.get("tool_name") {
+            Some(Value::String(name)) => name.as_str(),
+            None => result
+                .tool
+                .as_deref()
+                .or_else(|| self.tool_name_for_call(&result.call_id))
+                .unwrap_or_default(),
+            Some(_) => {
+                return Err(FoldError::Decode {
+                    seq,
+                    reason: "Pi tool result has an invalid tool_name".to_owned(),
+                });
+            }
+        };
+        Ok((tool_name.to_owned(), content, is_error))
+    }
+
+    fn tool_name_for_call(&self, call_id: &str) -> Option<&str> {
+        self.messages
+            .iter()
+            .rev()
+            .find_map(|message| match message {
+                PiMessage::Assistant { content, .. } => {
+                    content.iter().find_map(|block| match block {
+                        PiContent::ToolCall { id, name, .. } if id == call_id => {
+                            Some(name.as_str())
+                        }
+                        _ => None,
+                    })
+                }
+                _ => None,
+            })
     }
 
     #[must_use]
@@ -486,6 +617,11 @@ impl nanocode_gates::Continuation for PiFold {
 
     fn closed_history(&self) -> Result<Vec<nanocode_gatelog::Hash>, nanocode_gates::GatesError> {
         use nanocode_gates::GatesError;
+        if !self.format_ready() {
+            return Err(GatesError::Facts(
+                "Pi history has no current tool-log format".into(),
+            ));
+        }
         if self.active_turn.is_some()
             || self.awaiting_outcome.is_some()
             || self.compacting.is_some()
@@ -715,45 +851,45 @@ impl PiFold {
 
 impl DurableFold for PiFold {
     const FAMILY: &'static str = FAMILY;
-    const FORMAT: u32 = 4;
+    const FORMAT: u32 = 5;
     type Decision = PiDecision;
 
     fn apply(&mut self, seq: u64, fact: Seen<'_, Self::Decision>) -> Result<(), FoldError> {
+        if self.enter_format(seq, &fact)? {
+            return Ok(());
+        }
         match fact {
             Fact::Base(base) => {
                 let value: Value =
                     serde_json::from_str(base.checkpoint.get()).map_err(|error| {
                         FoldError::Decode {
                             seq,
-                            reason: format!("pi base checkpoint does not decode: {error}"),
+                            reason: format!("Pi base checkpoint does not decode: {error}"),
                         }
                     })?;
-                self.messages = decode_messages(&value);
+                let payload = PiCheckpointPayload::from_value(value)
+                    .map_err(|reason| FoldError::Decode { seq, reason })?;
+                self.log_format = PiToolLog::Current;
+                self.messages = payload.messages;
                 self.empty_answer = false;
                 self.ended_after_tools = false;
                 self.tail_stop = None;
                 self.active_turn = None;
                 self.answered_calls.clear();
                 self.intended_calls.clear();
-                let payload = serde_json::from_value::<PiCheckpointPayload>(value).ok();
-                self.ends = TurnEnd::recorded(
-                    payload.as_ref().and_then(|payload| payload.ends.clone()),
-                    self.messages.len(),
-                );
-                if let Some(payload) = payload {
-                    self.completed = payload.completed;
-                    self.steps = payload.steps;
-                    self.boundary_ends = payload.boundary_ends;
-                    self.template = payload.template;
-                    self.cache_one_hour = payload.cache_one_hour;
-                    self.cache_retention = payload
-                        .cache_retention
-                        .or_else(|| payload.cache_one_hour.then_some(CacheRetention::Long));
-                    self.last_request_unix_ms = payload.last_request_unix_ms;
-                    self.thinking = parse_thinking(&payload.thinking);
-                    self.last_input_tokens = payload.last_input_tokens;
-                    self.last_est_tokens = payload.last_est_tokens;
-                }
+                self.ends = TurnEnd::recorded(payload.ends, self.messages.len());
+                self.completed = payload.completed;
+                self.steps = payload.steps;
+                self.boundary_ends = payload.boundary_ends;
+                self.template = payload.template;
+                self.cache_one_hour = payload.cache_one_hour;
+                self.cache_retention = payload
+                    .cache_retention
+                    .or_else(|| payload.cache_one_hour.then_some(CacheRetention::Long));
+                self.last_request_unix_ms = payload.last_request_unix_ms;
+                self.thinking = parse_thinking(&payload.thinking);
+                self.last_input_tokens = payload.last_input_tokens;
+                self.last_est_tokens = payload.last_est_tokens;
             }
             Fact::Decision(Decision::Backend(decision)) => match decision {
                 PiDecision::Template(pinned) => {
@@ -879,6 +1015,13 @@ impl DurableFold for PiFold {
                                 reason: format!("pi compacted history does not decode: {error}"),
                             }
                         })?;
+                    if compacted.format != PI_TOOL_LOG_FORMAT {
+                        return Err(FoldError::Rejected {
+                            seq,
+                            reason: "Pi compaction uses a retired tool-log format".to_owned(),
+                        });
+                    }
+                    self.log_format = PiToolLog::Current;
                     self.ends = TurnEnd::recorded(compacted.ends, compacted.messages.len());
                     self.boundary_ends = compacted.boundary_ends;
                     self.messages = compacted.messages;
@@ -965,29 +1108,10 @@ impl DurableFold for PiFold {
                 self.intended_calls.insert(intent.call_id);
             }
             Fact::EffectResult(result) => {
+                let (tool_name, content, is_error) = self.decode_result(seq, &result)?;
                 self.empty_answer = false;
                 self.ended_after_tools = false;
                 self.intended_calls.remove(&result.call_id);
-                let value: Value = serde_json::from_str(result.output.get())
-                    .unwrap_or_else(|_| Value::String(result.output.get().to_owned()));
-                let tool_name = value
-                    .get("tool_name")
-                    .and_then(Value::as_str)
-                    .or(result.tool.as_deref())
-                    .unwrap_or_default()
-                    .to_owned();
-                let content = value
-                    .get("content")
-                    .and_then(|c| serde_json::from_value::<Vec<PiContent>>(c.clone()).ok())
-                    .unwrap_or_else(|| {
-                        vec![PiContent::Text {
-                            text: value.to_string(),
-                        }]
-                    });
-                let is_error = value
-                    .get("is_error")
-                    .and_then(Value::as_bool)
-                    .unwrap_or_else(|| result.status.as_deref() == Some("failed"));
                 if self.answered_calls.insert(result.call_id.clone()) {
                     self.messages.insert(
                         before_trailing_users(&self.messages),
