@@ -15,7 +15,7 @@ use crate::formats::FAMILY;
 use crate::formats::LOG_FAMILY;
 use crate::store::{
     ChunkKey, ChunkSink, GateError, GateStore, Head, LiveSink, Opened, OpenedLive, Session,
-    SnapshotRows, SnapshotSink, Tip, cells_key,
+    SnapshotRows, SnapshotSink, Tip, cells_key, record_key,
 };
 use crate::wire::{Encoded, Hash};
 
@@ -351,6 +351,7 @@ impl<H: Sql + ?Sized + 'static> SqlGates<H> {
         }
         migrate_format(host.as_ref(), FAMILY, &LAZY_MIGRATIONS).await?;
         crate::sqlite::carry_roots(host.as_ref()).await?;
+        crate::sqlite::sole_indexes(host.as_ref()).await?;
         let rows = if host.binary_rows() {
             Rows::Binary
         } else {
@@ -471,6 +472,16 @@ impl<H: Sql + ?Sized> SqlGates<H> {
         matches!(self.layout, Layout::Sole(_))
     }
 
+    fn require_records(&self) -> Result<(), StoreError> {
+        if self.sole_writer() {
+            Ok(())
+        } else {
+            Err(invalid(
+                "session records live only in the sole writer's gate layout",
+            ))
+        }
+    }
+
     pub(crate) const fn sqlite_rows(&self) -> Rows {
         match self.layout {
             #[cfg(not(nanocode_gates_only))]
@@ -535,7 +546,7 @@ impl<H: Sql + ?Sized> SqlGates<H> {
 
 impl<H: Sql + ?Sized> GateStore for SqlGates<H> {
     fn keeps_records(&self) -> bool {
-        matches!(self.layout, Layout::Sole(_))
+        self.sole_writer()
     }
 
     fn put_record<'a>(
@@ -544,23 +555,32 @@ impl<H: Sql + ?Sized> GateStore for SqlGates<H> {
         body: &'a [u8],
     ) -> StoreFuture<'a, Result<(), StoreError>> {
         Box::pin(async move {
-            match self.layout {
-                Layout::Sole(_) => self.put_record_sqlite(session, body).await,
-                _ => Err(invalid(
-                    "session records live only in the sole writer's gate layout",
-                )),
-            }
+            self.require_records()?;
+            self.put_record_sqlite(session, body).await
+        })
+    }
+
+    fn record<'a>(
+        &'a self,
+        session: &'a Session,
+    ) -> StoreFuture<'a, Result<Option<Vec<u8>>, StoreError>> {
+        Box::pin(async move {
+            self.require_records()?;
+            self.keyed_sqlite(&record_key(session), "mws_record").await
+        })
+    }
+
+    fn newest_facing(&self) -> StoreFuture<'_, Result<Option<(String, Vec<u8>)>, StoreError>> {
+        Box::pin(async move {
+            self.require_records()?;
+            self.newest_facing_sqlite().await
         })
     }
 
     fn records(&self) -> StoreFuture<'_, Result<Vec<(String, Vec<u8>)>, StoreError>> {
         Box::pin(async move {
-            match self.layout {
-                Layout::Sole(_) => self.records_sqlite().await,
-                _ => Err(invalid(
-                    "session records live only in the sole writer's gate layout",
-                )),
-            }
+            self.require_records()?;
+            self.records_sqlite().await
         })
     }
 

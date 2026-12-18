@@ -63,6 +63,53 @@ pub(crate) async fn carry_roots<H: Sql + ?Sized>(host: &H) -> Result<(), StoreEr
     Ok(())
 }
 
+macro_rules! facing_records {
+    () => {
+        concat!(
+            "CASE WHEN digest >= CAST(x'00' || 'nanocode-session' || x'00' AS BLOB) ",
+            "AND digest < CAST(x'00' || 'nanocode-session' || x'01' AS BLOB) ",
+            "THEN CASE WHEN json_valid(CAST(body AS TEXT)) THEN ",
+            "json_type(CAST(body AS TEXT), '$.attributes') = 'object' ",
+            "AND json_type(CAST(body AS TEXT), '$.value') = 'text' ",
+            "AND json_type(CAST(body AS TEXT), '$.updated_at_ms') = 'integer' ",
+            "AND substr(CAST(body AS TEXT) -> '$.updated_at_ms', 1, 1) != '-' ",
+            "AND (length(CAST(body AS TEXT) -> '$.updated_at_ms'), ",
+            "CAST(body AS TEXT) -> '$.updated_at_ms') <= (20, '18446744073709551615') ",
+            "AND ((CAST(body AS TEXT) ->> '$.attributes.origin') IN ('root', 'fork', 'branch') ",
+            "OR (json_type(CAST(body AS TEXT), '$.attributes.origin') IS NULL ",
+            "AND (CAST(body AS TEXT) ->> '$.parent') IS NULL)) END END"
+        )
+    };
+}
+
+macro_rules! facing_order {
+    () => {
+        concat!(
+            "length(CAST(body AS TEXT) -> '$.updated_at_ms') DESC, ",
+            "(CAST(body AS TEXT) -> '$.updated_at_ms') DESC, digest ASC"
+        )
+    };
+}
+
+pub(crate) async fn sole_indexes<H: Sql + ?Sized>(host: &H) -> Result<(), StoreError> {
+    let indexes = [
+        "CREATE INDEX IF NOT EXISTS mws_root_slot ON mws_root(slot)",
+        concat!(
+            "CREATE INDEX IF NOT EXISTS mws_newest_facing ON mws_template(",
+            facing_order!(),
+            ") WHERE ",
+            facing_records!()
+        ),
+    ]
+    .map(|sql| SqlStatement {
+        sql,
+        params: Vec::new(),
+    });
+    host.run(SqlAccess::Autocommit, "mws_sole_indexes", &indexes)
+        .await?;
+    Ok(())
+}
+
 pub(crate) const LAZY_SCHEMA: &[&str] = &[
     "CREATE TABLE IF NOT EXISTS mws_root (session INTEGER PRIMARY KEY, slot INTEGER NOT NULL, root INTEGER NOT NULL, id TEXT NOT NULL)",
     "CREATE TABLE IF NOT EXISTS mws_gate (id INTEGER PRIMARY KEY, body BLOB NOT NULL, chunks BLOB)",
@@ -2442,6 +2489,44 @@ impl<H: Sql + ?Sized> SqlGates<H> {
             head: row.head(),
             check,
         }))
+    }
+
+    pub(crate) async fn newest_facing_sqlite(
+        &self,
+    ) -> Result<Option<(String, Vec<u8>)>, StoreError> {
+        macro_rules! newest {
+            ($columns:literal) => {
+                concat!(
+                    "SELECT ",
+                    $columns,
+                    " FROM mws_template WHERE ",
+                    facing_records!(),
+                    " ORDER BY ",
+                    facing_order!(),
+                    " LIMIT 1"
+                )
+            };
+        }
+        let rows = self.sqlite_rows();
+        let sql = match rows {
+            Rows::Binary => newest!("digest, body"),
+            Rows::Text => newest!("hex(digest), hex(body)"),
+        };
+        let statements = [SqlQuery {
+            sql,
+            params: Vec::new(),
+        }];
+        let mut newest = None;
+        let mut sink = |_: usize, columns: &[Option<&[u8]>]| {
+            newest = Some((
+                record_id(&blob(rows, columns, 0)?)?,
+                blob(rows, columns, 1)?.into_owned(),
+            ));
+            Ok(())
+        };
+        self.batch(SqlAccess::Read, "mws_newest_facing", &statements, &mut sink)
+            .await?;
+        Ok(newest)
     }
 
     pub(crate) async fn records_sqlite(&self) -> Result<Vec<(String, Vec<u8>)>, StoreError> {

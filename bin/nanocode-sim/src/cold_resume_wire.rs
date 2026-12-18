@@ -263,6 +263,17 @@ impl GateStore for MeteredGates {
         self.inner.put_record_fenced(session, epoch, body)
     }
 
+    fn record<'a>(
+        &'a self,
+        session: &'a Session,
+    ) -> StoreFuture<'a, Result<Option<Vec<u8>>, StoreError>> {
+        self.inner.record(session)
+    }
+
+    fn newest_facing(&self) -> StoreFuture<'_, Result<Option<(String, Vec<u8>)>, StoreError>> {
+        self.inner.newest_facing()
+    }
+
     fn records(&self) -> StoreFuture<'_, Result<Vec<(String, Vec<u8>)>, StoreError>> {
         self.inner.records()
     }

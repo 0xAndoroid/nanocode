@@ -405,7 +405,9 @@ impl Statement {
             Self::RetireSpill
         } else if sql.starts_with("CREATE TABLE") && sql.contains("mws_spill") {
             Self::CreateSpill
-        } else if sql.starts_with("CREATE TABLE") {
+        } else if sql.starts_with("CREATE TABLE")
+            || sql.starts_with("CREATE INDEX IF NOT EXISTS mws_")
+        {
             Self::Create
         } else if sql.contains("FROM sqlite_master") && sql.contains("'mws_gate'") {
             Self::RootPresent

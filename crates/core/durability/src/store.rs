@@ -236,6 +236,21 @@ pub struct StateSummary {
     pub value: String,
 }
 
+impl StateSummary {
+    pub fn from_record(body: &[u8]) -> Result<Option<Self>, StoreError> {
+        serde_json::from_slice(body)
+            .map_err(|error| StoreError::Backend(format!("a session record is invalid: {error}")))
+    }
+
+    #[must_use]
+    pub fn facing(&self) -> bool {
+        match self.attributes.get("origin") {
+            Some(origin) => matches!(origin.as_str(), "root" | "fork" | "branch"),
+            None => self.parent.is_none(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ListedSummary {
     Listed(StateSummary),
