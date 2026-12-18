@@ -20,7 +20,9 @@ mod worker;
 
 pub use backend::{App, Button, Direction};
 pub use keys::{Chord, Key, Modifiers};
-pub use nanocode_computer_repl::{browser, browser_socket, embedded_driver};
+#[cfg(unix)]
+pub use nanocode_computer_repl::browser;
+pub use nanocode_computer_repl::{browser_socket, embedded_driver};
 pub use policy::{AppIdentity, Leases, Policy, SENSITIVE, app_key, sensitive};
 pub use session::{LiveHud, LiveSnapshot, LiveStep};
 pub use stream::{DesktopMode, check_deadline, step_line};
