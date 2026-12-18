@@ -144,6 +144,7 @@ pub enum Mutation {
     TransientForkPersists,
     TransientForkChangesCacheKey,
     SettingsChangeKeepsPin,
+    CodeOnlyAnnouncesDirect,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);

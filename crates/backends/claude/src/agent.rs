@@ -6396,9 +6396,14 @@ impl State {
     }
     fn tool_changes(&self, messages: &[HistoryMessage]) -> Option<HistoryMessage> {
         let kept = Option::clone(&self.kept_prefix.get())?;
-        let fresh = self
-            .offered
-            .get_or_init(|| offered_tools(&self.fresh_tools()));
+        let fresh = self.offered.get_or_init(|| {
+            let mut tools = self.fresh_tools();
+            if self.code_only && !crate::sim::mutated(crate::sim::Mutation::CodeOnlyAnnouncesDirect)
+            {
+                tools.retain(durable::is_code_tool);
+            }
+            offered_tools(&tools)
+        });
         let mut offered = offered_tools(&kept.tools);
         let views = messages
             .iter()

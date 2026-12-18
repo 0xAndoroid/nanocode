@@ -355,6 +355,7 @@ default_table='
 1 canary_claude_facts_stale_fold_kept canary:16 --scenario steer_carry --mutation claude_facts_stale_fold_kept
 1 canary_claude_max_tokens_keeps_thinking canary:8 --scenario steer_carry --mutation claude_max_tokens_keeps_thinking
 1 canary_claude_python_only_offers_direct canary:8 --scenario steer_carry --mutation claude_python_only_offers_direct
+1 canary_claude_code_only_announces_direct canary:8 --scenario steer_carry --mutation claude_code_only_announces_direct
 1 canary_python_only_native_search canary:8 --scenario steer_carry --mutation python_only_native_search
 1 canary_python_only_no_hint canary:8 --scenario steer_carry --mutation python_only_no_hint
 1 canary_pi_python_only_no_shared canary:8 --scenario steer_carry --mutation pi_python_only_no_shared
