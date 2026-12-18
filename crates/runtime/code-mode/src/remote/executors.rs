@@ -1453,6 +1453,9 @@ impl CodeModeExecutors {
             return Self::failed(&disconnected(&hand.name));
         };
         let mut delivered = Delivered::new(observer);
+        let dispatch = tools
+            .iter()
+            .any(|tool| tool.definition().name() == crate::MCP_DISPATCH_TOOL);
         let result = if host.supports_local_tools(context.session_id()) {
             host.execute_with_local_tools(source, context, tools, Some(&mut delivered))
                 .await
@@ -1465,7 +1468,17 @@ impl CodeModeExecutors {
                 self.record(context.session_id(), Some(&hand.name), &execution);
                 execution
             }
-            Err(error) => Self::failed_after(&error, &delivered),
+            Err(error) => {
+                let mut execution = Self::failed_after(&error, &delivered);
+                if dispatch
+                    && !crate::sim::mutated(crate::sim::Mutation::LostDispatchWarning)
+                    && !error.is_unsent()
+                    && let crate::ToolOutputBody::Text(text) = &mut execution.output
+                {
+                    text.insert_str(0, crate::code_mode::pyrepl::DISPATCH_UNCERTAIN);
+                }
+                execution
+            }
         }
     }
 

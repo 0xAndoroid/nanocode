@@ -618,7 +618,7 @@ mod tests {
             status: "completed",
             duration_ns: 42,
             started_after_ns: None,
-            output: EventOutput::new(&output, &structured, Some(&raw_meta)),
+            output: EventOutput::for_tool("exec", &output, &structured, Some(&raw_meta)),
             metadata: Some(raw_meta.as_ref()),
             cell: None,
             truncated: false,

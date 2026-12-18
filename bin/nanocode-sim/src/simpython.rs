@@ -22,6 +22,7 @@ pub struct SimPythonHost {
     mode: EmbeddedToolMode,
     controls: Arc<Atom<HashMap<String, SessionControl>>>,
     drop_receipts: bool,
+    expose_dispatch: bool,
 }
 
 impl SimPythonHost {
@@ -30,6 +31,7 @@ impl SimPythonHost {
             mode: EmbeddedToolMode::Code,
             controls: Arc::default(),
             drop_receipts: false,
+            expose_dispatch: false,
         }
     }
 
@@ -42,6 +44,11 @@ impl SimPythonHost {
 
     pub(crate) const fn with_receipt_loss(mut self, drop_receipts: bool) -> Self {
         self.drop_receipts = drop_receipts;
+        self
+    }
+
+    pub(crate) const fn with_exposed_dispatch(mut self, expose: bool) -> Self {
+        self.expose_dispatch = expose;
         self
     }
 
@@ -105,6 +112,8 @@ impl SimPythonHost {
             nested: Vec::new(),
             receipts: Vec::new(),
             seq: 0,
+            dispatched: 0,
+            expose_dispatch: self.expose_dispatch,
             started,
             tools: &tools,
             context,
@@ -311,6 +320,8 @@ struct EvalState<'t, 'c, 'o> {
     nested: Vec<NestedToolCall>,
     receipts: Vec<Arc<dyn ToolReceipt>>,
     seq: u64,
+    dispatched: u64,
+    expose_dispatch: bool,
     started: std::time::Instant,
     tools: &'t [Arc<dyn Tool>],
     context: ToolContext<'c>,
@@ -482,11 +493,17 @@ impl EvalState<'_, '_, '_> {
                 "TOOL_NOT_AVAILABLE: Tool \"{name}\" is not available"
             )));
         };
-        self.seq += 1;
-        let call_id = format!("{}/code-{}", self.context.call_id(), self.seq);
+        let visible = route == NestedToolRoute::Direct || self.expose_dispatch;
+        let call_id = if visible {
+            self.seq += 1;
+            format!("{}/code-{}", self.context.call_id(), self.seq)
+        } else {
+            self.dispatched += 1;
+            format!("{}/code-m{}", self.context.call_id(), self.dispatched)
+        };
         let started_after_ns =
             u64::try_from(nanocode_platform::elapsed(self.started).as_nanos()).unwrap_or(u64::MAX);
-        if let Some(observer) = self.observer.as_deref_mut() {
+        if visible && let Some(observer) = self.observer.as_deref_mut() {
             observer.update_routed(
                 CodeModeUpdate::NestedCallStarted {
                     call_id: &call_id,
@@ -550,6 +567,13 @@ impl EvalState<'_, '_, '_> {
             Value::String(text.clone())
         };
         let ok = output.success;
+        if !visible {
+            return if ok {
+                Ok(return_val)
+            } else {
+                Err(EvalError::ToolCall(text))
+            };
+        }
         output.project_event_fields(&mut structured);
         let nested_call = NestedToolCall {
             call_id,

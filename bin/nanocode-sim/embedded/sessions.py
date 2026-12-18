@@ -833,7 +833,7 @@ for line in sys.stdin:
     print(json.dumps(dict(jsonrpc="2.0", id=request["id"], result=result)), flush=True)
 """
         for harness in ("claude", "codex"):
-            for case, assign in (("large", True), ("direct", True), ("direct", False), ("structured", False),
+            for case, assign in (("large", True), ("direct", True), ("direct", False), ("mixed", True), ("structured", False),
                                  ("meta", True), ("meta", False), ("resource", True), ("resource", False)):
                 cipher = "cipher" * 7500 if case == "large" else "SYNTHETIC-OPAQUE"
                 images = ["ABCD" * 11500, "eHl6"] if case == "large" else [png]
@@ -852,30 +852,27 @@ for line in sys.stdin:
                 with self.subTest(harness=harness, case=case, assign=assign), self.session(harness, mcp=args):
                     name = "mcp__sample__mixed"
                     code = f"{'r = ' if assign else ''}tools.{name}()"
+                    expected = [("tool.call", "python"), ("tool.result", "python")]
+                    if case == "mixed":
+                        path = self.home / "native.png"
+                        path.write_bytes(png_bytes(2))
+                        tool, arg = ("Read", "file_path") if harness == "claude" else ("view_image", "path")
+                        code += f"\nnative = tools.{tool}({arg}={str(path)!r})"
+                        expected[1:1] = [("tool.call", tool), ("tool.result", tool)]
                     model = self.tool_round(harness, "python", dict(code=code))
-                    body = self.tool_result(name, {})
-                    structured = self.event_payload("tool.result", name)["structured_result"]
-                    if case == "structured":
-                        body = json.loads(body)["content"]
-                        structured = structured["structuredContent"]
-                    elif case in ("meta", "resource"):
-                        body = json.loads(body)
-                    for blocks in (body, structured["content"]):
-                        self.assertEqual(blocks[0]["text"], "readable")
-                        if case == "resource":
-                            self.assertEqual(blocks[1], dict(type="resource", uri="file:///image.png",
-                                                             mimeType="image/png", byte_len=len(png)))
-                        else:
-                            marked, *media = blocks[0]["_meta"]["preview"] if case == "meta" else blocks[1:]
-                            self.assertEqual(marked, dict(type="encrypted_content", byte_len=len(cipher)))
-                            self.assertEqual([b["encoded_bytes"] for b in media], list(map(len, images)))
+                    self.assertEqual([(e["type"], e["payload"]["tool"]) for e in self.events
+                                      if e.get("type") in ("tool.call", "tool.result")], expected)
                     outer = self.event_payload("tool.result", "python")
-                    self.assertEqual(outer["status"], "completed")
+                    self.assertEqual(outer["status"], "completed", str(outer)[:400])
                     if not assign:
                         self.assertIn("readable", str(outer["result"]))
                         if case == "resource":
                             self.assertIn("file:///image.png", str(outer["result"]))
-                    if case == "direct":
+                    if case in ("direct", "mixed"):
+                        if case == "mixed":
+                            native = base64.b64encode(path.read_bytes()).decode()
+                            self.assertIn(native, model)
+                            self.assertIn(native, str(self.event_payload("tool.result", tool)))
                         if harness == "claude":
                             blocks = self.body["messages"][-1]["content"][0]["content"]
                             self.assertIn(png, [b["source"]["data"] for b in blocks if b["type"] == "image"])
@@ -888,7 +885,103 @@ for line in sys.stdin:
                     for event in self.events:
                         encoded = json.dumps(event)
                         for payload in (cipher, *images):
-                            self.assertNotIn(payload[:12], encoded, event.get("type"))
+                            self.assertNotIn(payload[:40] if case == "mixed" and payload == png else payload[:12], encoded, event.get("type"))
+
+    def test_python_catches_dispatch_failure(self):
+        server = """
+import json, sys
+for line in sys.stdin:
+    request = json.loads(line)
+    if "id" not in request:
+        continue
+    if request["method"] == "tools/call":
+        with open(sys.argv[1], 'a') as calls:
+            calls.write('x')
+        if sys.argv[2] == 'disconnect':
+            sys.exit(0)
+    result = {
+        "initialize": dict(protocolVersion=request.get("params", {}).get("protocolVersion"),
+                           capabilities=dict(tools={}), serverInfo=dict(name="sample", version="1")),
+        "tools/list": dict(tools=[dict(name="probe", inputSchema=dict(type="object"))]),
+        "tools/call": dict(isError=True, content=[dict(type="text", text="outcome unknown")]),
+    }.get(request["method"], {})
+    print(json.dumps(dict(jsonrpc="2.0", id=request["id"], result=result)), flush=True)
+"""
+        code = """
+try:
+    tools.mcp__sample__probe()
+except ToolCallError:
+    print('caught', 'x' * 9000)
+"""
+        for remote in (False, True):
+            for mode in ('disconnect', 'returned'):
+                calls = self.home / f"calls-{remote}-{mode}"
+                settings = dict(tool_timeout_max_ms=10000, tool_output_max_chars=220)
+                if remote:
+                    settings['hand'] = self.configured_hand(settings)
+                with self.subTest(remote=remote, mode=mode), self.session(
+                        'pi', mcp=['-c', server, str(calls), mode], **settings):
+                    output = self.tool_round('pi', 'python', dict(code=code))
+                    self.assertEqual(calls.read_text(), 'x')
+                    self.assertIn('caught', output)
+                    self.assertNotIn('/code-m', json.dumps(self.events))
+                    self.assertEqual([e['payload']['tool'] for e in self.events
+                                      if e['type'] in ('tool.call', 'tool.result')], ['python', 'python'])
+                    self.assertEqual(output.startswith('Tool outcome unknown. Check effects; do not automatically repeat.'),
+                                     mode == 'disconnect', output[:220])
+                    self.assertEqual(self.event_payload('tool.result')['status'],
+                                     'failed' if mode == 'disconnect' else 'completed')
+
+    def test_python_read_document_and_image(self):
+        pdf, image = self.home / 'page.pdf', self.home / 'native.png'
+        pdf.write_bytes(b'%PDF-1.4\n%%EOF\n')
+        image.write_bytes(png_bytes(2))
+        native = base64.b64encode(image.read_bytes()).decode()
+        with self.session('claude'):
+            code = f"page = tools.Read(file_path={str(pdf)!r})\nimg = tools.Read(file_path={str(image)!r})"
+            model = self.tool_round('claude', 'python', dict(code=code))
+            self.assertIn(native, model)
+            result = self.event_payload('tool.result', 'python')['result']
+            self.assertIn('document', str(result))
+            self.assertIn(native, str(result))
+
+    def test_python_exits_during_dispatch(self):
+        server = """
+import json, socket, sys
+for line in sys.stdin:
+    request = json.loads(line)
+    if "id" not in request:
+        continue
+    if request["method"] == "tools/call":
+        with socket.create_connection(("127.0.0.1", request["params"]["arguments"]["port"])) as ready:
+            ready.recv(1)
+    result = {
+        "initialize": dict(protocolVersion=request.get("params", {}).get("protocolVersion"),
+                           capabilities=dict(tools={}), serverInfo=dict(name="sample", version="1")),
+        "tools/list": dict(tools=[dict(name="hold", inputSchema=dict(type="object"))]),
+    }.get(request["method"], {})
+    print(json.dumps(dict(jsonrpc="2.0", id=request["id"], result=result)), flush=True)
+"""
+        code = """
+import socket, threading
+listener = socket.socket()
+listener.bind(('127.0.0.1', 0))
+listener.listen()
+threading.Thread(target=tools.mcp__sample__hold, kwargs={'port': listener.getsockname()[1]}, daemon=True).start()
+held, _ = listener.accept()
+print('x' * 9000)
+"""
+        for remote in (False, True):
+            settings = dict(tool_timeout_max_ms=10000, tool_output_max_chars=220)
+            if remote:
+                settings['hand'] = self.configured_hand(settings)
+            with self.subTest(remote=remote), self.session(mcp=['-c', server], **settings):
+                output = self.tool_round('pi', 'python', dict(code=code))
+                self.assertTrue(output.startswith('Tool outcome unknown.'), output[:300])
+                self.assertIn('do not automatically repeat', output)
+                self.assertIn('xxxxxxxx', output)
+                self.assertEqual(self.event_payload('tool.result')['status'], 'failed')
+                self.assertEqual(self.event_payload('tool.call')['tool'], 'python')
 
     def test_shell_event_single_body(self):
         output = "a" * 60000 + "MIDDLE" + "b" * 60000

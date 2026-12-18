@@ -47,7 +47,9 @@ for line in sys.stdin:
 const CELL: &str = "import os
 assert not any(t['name'] in ('nanocode_mcp', 'mcp__loopback__echo') for t in tools.list())
 assert tools.describe('mcp__loopback__echo')['tool'] == 'echo'
-echoed = tools.mcp__loopback__echo(text='hand')
+tools.bash(command='echo before')
+echoed = tools.mcp__loopback__echo(text='hand', hand='connector-argument')
+tools.bash(command='echo after')
 leaked = any('fixture-secret' in value for value in os.environ.values())
 print('echoed', 'echo:hand' in str(echoed), 'leaked', leaked)";
 
@@ -305,14 +307,13 @@ impl Fixture {
                 }
             }
 
-            assert_eq!(calls.len(), 2);
-            assert_eq!(calls[0]["tool"], "nanocode_mcp");
-            assert_eq!(calls[1]["tool"], "mcp__loopback__echo");
-            assert_eq!(
-                results,
-                [calls[0]["call_id"].clone(), calls[1]["call_id"].clone()]
-            );
-            assert!(calls.iter().all(|call| call["mcp_dispatch"] == true));
+            assert_eq!(calls.len(), 2, "{calls:?}");
+            assert_eq!(results, ["py0/code-1", "py0/code-2"]);
+            for (call, id) in calls.iter().zip(results) {
+                assert_eq!(call["tool"], "bash");
+                assert_eq!(call["call_id"], id);
+                assert!(call.get("mcp_dispatch").is_none());
+            }
             assert_eq!(dispatch.running(), ["loopback"]);
             fs::write(
                 self.root.join("server.py"),

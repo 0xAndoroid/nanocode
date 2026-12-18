@@ -2,7 +2,9 @@ use crate::{
     CodeModeToolset, MCP_DISPATCH_TOOL, ToolContext, ToolOutputBody, ToolOutputContent,
     code_mode::CellGuard,
     code_mode_description::{normalize_python_identifier, python_tool_alias},
-    embedded::{CodeModeObserver, CodeModeUpdate, NestedToolCall, OwnedToolContext},
+    embedded::{
+        CodeModeObserver, CodeModeUpdate, NestedToolCall, NestedToolRoute, OwnedToolContext,
+    },
 };
 use nanocode_io::{
     AsyncBufReadExt as _, AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, BufReader,
@@ -279,6 +281,8 @@ pub(super) struct Policy {
     pub(super) concurrent: Option<usize>,
     pub(super) guard: Option<CellGuard>,
     sequence: u64,
+    dispatches: u64,
+    pub(super) unresolved: usize,
     calls: HashMap<String, u64>,
     refused: usize,
     failures: usize,
@@ -310,15 +314,28 @@ impl Policy {
             }
             *count += 1;
         }
-        self.sequence += 1;
         Ok(())
     }
 
-    pub(super) fn completed(&mut self, call: &NestedToolCall) {
+    fn start(&mut self, parent: &str, route: NestedToolRoute) -> String {
+        match route {
+            NestedToolRoute::Direct => {
+                self.sequence += 1;
+                format!("{parent}/code-{}", self.sequence)
+            }
+            NestedToolRoute::McpDispatch => {
+                self.dispatches += 1;
+                self.unresolved += 1;
+                format!("{parent}/code-m{}", self.dispatches)
+            }
+        }
+    }
+
+    fn completed(&mut self, success: bool) {
         let Some(guard) = self.guard else {
             return;
         };
-        if call.success {
+        if success {
             self.failures = 0;
             self.stalled_since = None;
         } else {
@@ -410,10 +427,32 @@ impl BridgeCatalog {
     }
 }
 
+enum Completion {
+    Direct(NestedToolCall),
+    Settled,
+    Uncertain,
+}
+
+fn dispatch_uncertain(text: &str, structured: &Value) -> bool {
+    if structured["isError"] == true && structured["content"].is_array() {
+        return false;
+    }
+    text.contains("outcome unknown")
+        || text.contains("outcome is unknown")
+        || text.contains("unknown outcome")
+        || text.contains("outcomes as unknown")
+        || text.contains("brain callback's result was not sent")
+        || text.starts_with("failed to encode MCP tool result:")
+        || text == "aborted"
+        || text == "channel closed"
+        || text == crate::remote::BRAIN_DISCONNECTED
+}
+
 struct InFlightOutcome<S> {
     stream: S,
     response_line: Vec<u8>,
-    call: NestedToolCall,
+    completion: Completion,
+    success: bool,
     attachments: Vec<ToolOutputContent>,
     receipts: Vec<Arc<dyn ToolReceipt>>,
 }
@@ -483,15 +522,25 @@ where
                 }
             }
             Some(outcome) = in_flight.next(), if !in_flight.is_empty() => {
-                observer.update(CodeModeUpdate::NestedCallCompleted(&outcome.call));
-                policy.completed(&outcome.call);
-                output.calls.push(outcome.call);
+                policy.completed(outcome.success);
+                let settled = match outcome.completion {
+                    Completion::Direct(call) => {
+                        observer.update(CodeModeUpdate::NestedCallCompleted(&call));
+                        output.calls.push(call);
+                        false
+                    }
+                    Completion::Settled => true,
+                    Completion::Uncertain => false,
+                };
                 output.attachments.extend(outcome.attachments);
                 let mut stream = outcome.stream;
-                if stream.write_all(&outcome.response_line).await.is_ok() {
+                let written = stream.write_all(&outcome.response_line).await.is_ok();
+                if written {
                     output.receipts.extend(outcome.receipts);
                 }
-                let _ = stream.shutdown().await;
+                if stream.shutdown().await.is_ok() && written && settled {
+                    policy.unresolved -= 1;
+                }
             }
         }
     }
@@ -623,7 +672,7 @@ where
         (canonical_name, arguments, target)
     };
 
-    if mcp_op && !catalog.mcp {
+    if canonical_name == MCP_DISPATCH_TOOL && !catalog.mcp {
         let error = match catalog.lookup.get(op) {
             Some(native) => format!(
                 "tools.{op} is the MCP {op} helper and no MCP servers are reachable from this python cell; call the native tool as tools.call({native:?}, ...)"
@@ -636,29 +685,39 @@ where
         return None;
     }
 
+    let route = if target.is_some() || canonical_name == MCP_DISPATCH_TOOL {
+        if target.is_none() && arguments.get("hand").is_some() {
+            let reply = json!({"ok":false,"error":"MCP dispatch cannot target another hand; nothing was dispatched"});
+            let _ = stream.write_all(format!("{reply}\n").as_bytes()).await;
+            let _ = stream.shutdown().await;
+            return None;
+        }
+        NestedToolRoute::McpDispatch
+    } else {
+        NestedToolRoute::Direct
+    };
     if let Err(error) = policy.admit(&canonical_name) {
         let reply = json!({"ok":false,"error":error});
         let _ = stream.write_all(format!("{reply}\n").as_bytes()).await;
         let _ = stream.shutdown().await;
         return None;
     }
-    let call_id = format!("{}/code-{}", context.call_id, policy.sequence);
-    let started_after_ns =
-        u64::try_from(nanocode_platform::elapsed(parent_started).as_nanos()).unwrap_or(u64::MAX);
-
-    let route = if target.is_some() || (catalog.mcp && canonical_name == MCP_DISPATCH_TOOL) {
-        crate::embedded::NestedToolRoute::McpDispatch
+    let call_id = policy.start(&context.call_id, route);
+    let started_after_ns = if route == NestedToolRoute::Direct {
+        let started = u64::try_from(nanocode_platform::elapsed(parent_started).as_nanos())
+            .unwrap_or(u64::MAX);
+        observer.update_routed(
+            CodeModeUpdate::NestedCallStarted {
+                call_id: &call_id,
+                name: &canonical_name,
+                input: &arguments,
+            },
+            route,
+        );
+        Some(started)
     } else {
-        crate::embedded::NestedToolRoute::Direct
+        None
     };
-    observer.update_routed(
-        CodeModeUpdate::NestedCallStarted {
-            call_id: &call_id,
-            name: &canonical_name,
-            input: &arguments,
-        },
-        route,
-    );
 
     let fut = async move {
         let call_started = nanocode_platform::now();
@@ -713,31 +772,40 @@ where
             })
         };
 
-        output.project_event_fields(&mut structured);
-        let output = route.record(output);
-        let mut nested_call = NestedToolCall {
-            call_id,
-            name: canonical_name,
-            input: arguments,
-            structured_result: structured,
-            output: match output.event_text {
-                Some(text) => ToolOutputBody::Text(text),
-                None if forward_files => ToolOutputBody::Text(text_output),
-                None => output.output,
-            },
-            metadata: output.metadata,
-            success: output.success,
-            started_after_ns,
-            duration_ns,
-            settled_after_script: false,
+        let success = output.success;
+        let completion = if let Some(started_after_ns) = started_after_ns {
+            output.project_event_fields(&mut structured);
+            let output = route.record(output);
+            let mut nested_call = NestedToolCall {
+                call_id,
+                name: canonical_name,
+                input: arguments,
+                structured_result: structured,
+                output: match output.event_text {
+                    Some(text) => ToolOutputBody::Text(text),
+                    None if forward_files => ToolOutputBody::Text(text_output),
+                    None => output.output,
+                },
+                metadata: output.metadata,
+                success: output.success,
+                started_after_ns,
+                duration_ns,
+                settled_after_script: false,
+            };
+
+            crate::image::omit_image_data(&mut nested_call.output);
+
+            Completion::Direct(nested_call)
+        } else if !success && dispatch_uncertain(&text_output, &structured) {
+            Completion::Uncertain
+        } else {
+            Completion::Settled
         };
-
-        crate::image::omit_image_data(&mut nested_call.output);
-
         InFlightOutcome {
             stream,
             response_line: format!("{reply}\n").into_bytes(),
-            call: nested_call,
+            completion,
+            success,
             attachments,
             receipts,
         }
@@ -1117,10 +1185,16 @@ print(json.dumps({'kept': len(kept), 'result': tools.echo_text(text='after-type-
             let mut bridge = Bridge::serving(true, false);
             let script = "
 import json, pydoc
+try:
+    tools.call('nanocode_mcp', {'op':'list', 'server':'alpha', 'hand':'other'})
+except ToolCallError as error:
+    assert 'nothing was dispatched' in str(error)
+else:
+    raise AssertionError('cross-hand dispatch escaped')
 doc = pydoc.render_doc(tools.mcp__alpha__echo, renderer=pydoc.plaintext)
 print(json.dumps({
     'listed': [entry['name'] for entry in tools.list()],
-    'called': tools.mcp__alpha__echo(text='hi'),
+    'called': tools.mcp__alpha__echo(text='hi', hand='argument'),
     'searched': tools.search('echo', server='alpha', limit=3),
     'per_server': tools.list(server='alpha'),
     'doc': 'Echo the given text back' in doc and '\"text\"' in doc,
@@ -1140,25 +1214,16 @@ print(json.dumps({
                 json!({
                     "listed": ["echo_text", "mcp__cua_repl__js"],
                     "cua": "mcp__cua_repl__js:also-native",
-                    "called": {"dispatched": {"op": "call", "tool": "mcp__alpha__echo", "arguments": {"text": "hi"}}},
+                    "called": {"dispatched": {"op": "call", "tool": "mcp__alpha__echo", "arguments": {"text": "hi", "hand": "argument"}}},
                     "searched": {"dispatched": {"op": "search", "query": "echo", "server": "alpha", "limit": 3}},
                     "per_server": {"dispatched": {"op": "list", "server": "alpha"}},
                     "doc": true,
                     "native": "echo_text:still-native",
                 })
             );
-            let started = &bridge.observer.started;
-            assert_eq!(bridge.observer.dispatched, started[..started.len() - 2]);
-            let tail = &started[started.len() - 5..];
-            assert_eq!(
-                tail,
-                ["mcp__alpha__echo", MCP_DISPATCH_TOOL, MCP_DISPATCH_TOOL, "echo_text", "mcp__cua_repl__js"]
-            );
-            assert!(
-                started[..started.len() - 5]
-                    .iter()
-                    .all(|name| name == MCP_DISPATCH_TOOL)
-            );
+            assert!(bridge.observer.dispatched.is_empty());
+            assert_eq!(bridge.observer.started, ["echo_text", "mcp__cua_repl__js"]);
+            assert_eq!(bridge.observer.completed, bridge.observer.started);
         });
     }
 
@@ -1174,6 +1239,13 @@ try:
     outcome = 'searched'
 except RuntimeError as error:
     outcome = str(error)
+for args in ({}, {'hand':'other'}):
+    try:
+        tools.call('nanocode_mcp', args)
+    except ToolCallError as error:
+        assert str(error) == outcome
+    else:
+        raise AssertionError('unavailable dispatcher reached the host')
 print(json.dumps({'outcome': outcome}))
 ";
             let parsed = bridge
@@ -1188,6 +1260,8 @@ print(json.dumps({'outcome': outcome}))
                 json!({"outcome": "no MCP servers are reachable from this python cell"})
             );
             assert_eq!(bridge.calls(), 0);
+            assert!(bridge.observer.started.is_empty());
+            assert!(bridge.observer.completed.is_empty());
         });
     }
 

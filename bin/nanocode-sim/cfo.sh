@@ -609,6 +609,9 @@ default_table='
 1 canary_cell_calls_nested_starts_first canary:8 --scenario cell_calls --mutation nested_starts_first
 1 canary_cell_calls_image_not_inflated canary:8 --scenario cell_calls --mutation image_not_inflated
 1 canary_cell_calls_failure_drops_delivered canary:8 --scenario cell_calls --mutation failure_drops_delivered
+1 canary_cell_calls_expose_dispatch canary:8 --scenario cell_calls --mutation expose_dispatch
+1 canary_cell_calls_lost_dispatch_warning canary:8 --scenario cell_calls --mutation lost_dispatch_warning
+1 canary_cell_calls_clipped_dispatch_warning canary:8 --scenario cell_calls --mutation clipped_dispatch_warning
 1 canary_cell_calls_cell_drops_receipts canary:8 --scenario cell_calls --mutation cell_drops_receipts
 1 canary_cell_calls_turn_keeps_metadata canary:8 --scenario cell_calls --mutation turn_keeps_metadata
 1 canary_cell_calls_held_skips_tools canary:8 --scenario cell_calls --mutation held_skips_tools

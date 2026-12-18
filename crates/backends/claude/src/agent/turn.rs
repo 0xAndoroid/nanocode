@@ -70,6 +70,11 @@ pub(super) fn call_tool<'a>(
         let outcome = if let Some(reply) = recovered {
             Ok(reply)
         } else if matches!(name, "python" | "exec" | "wait") {
+            let dispatch = name == "python"
+                && state
+                    .nested_tools
+                    .as_ref()
+                    .is_none_or(|has| has(nanocode_tools::MCP_DISPATCH_TOOL));
             let (sender, mut updates) = nanocode_sync::mpsc::unbounded_channel();
             let stopper = sender.clone();
             let mut invocation = invocation;
@@ -84,7 +89,11 @@ pub(super) fn call_tool<'a>(
                         if cancel.stopped() {
                             return Ok(ContentBlock::tool_result_content(
                                 id,
-                                ToolResultContent::Text(StartedToolCall::session_stopped(nanocode_platform::elapsed(began))),
+                                ToolResultContent::Text(if dispatch {
+                                    StartedToolCall::stopped_dispatch()
+                                } else {
+                                    StartedToolCall::session_stopped(nanocode_platform::elapsed(began))
+                                }),
                                 true,
                             ));
                         }
@@ -129,11 +138,13 @@ pub(super) fn call_tool<'a>(
                         live.publish(update);
                     }
                     stopped_unknown |= !live.open.is_empty();
-                    let mut text = String::from(if stopped_unknown {
-                        StartedToolCall::STOPPED_UNKNOWN
+                    let mut text = if dispatch {
+                        StartedToolCall::stopped_dispatch()
+                    } else if stopped_unknown {
+                        StartedToolCall::STOPPED_UNKNOWN.to_owned()
                     } else {
-                        StartedToolCall::STOPPED
-                    });
+                        StartedToolCall::STOPPED.to_owned()
+                    };
                     let own = partial
                         .iter()
                         .position(|(origin, _)| origin == id)

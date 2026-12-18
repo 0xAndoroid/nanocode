@@ -9,6 +9,8 @@ pub enum Mutation {
     HeldSkipsTools,
     UnsharedToolMetadata,
     FailureDropsDelivered,
+    LostDispatchWarning,
+    ClippedDispatchWarning,
     BindsPostCell,
     ForceRemote10sYield,
     ExecDescPlatformDrift,

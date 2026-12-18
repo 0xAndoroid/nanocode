@@ -1,5 +1,10 @@
 #[cfg(not(target_family = "wasm"))]
 mod bridge;
+
+#[doc(hidden)]
+pub const DISPATCH_UNCERTAIN: &str =
+    "Tool outcome unknown. Check effects; do not automatically repeat.\n";
+
 #[cfg(not(target_family = "wasm"))]
 mod worker;
 #[cfg(not(target_family = "wasm"))]
@@ -136,13 +141,18 @@ mod native {
             let started = nanocode_platform::now();
             let session_context = Arc::clone(&self.context);
             let cap = session_context.bash_timeout_ms().map(Duration::from_millis);
+            let settings = context.tool_settings;
+            let mut policy = Policy::new(
+                settings.nested_call_limit.or(*self.nested_limit.get()),
+                settings.cell_guard.or(*self.guard.get()),
+            );
             let run = self.run(
                 raw_input,
                 tools,
-                context,
-                session_context,
+                (context, session_context),
                 observer,
                 (started, cap),
+                &mut policy,
             );
             let mut execution = match cap {
                 Some(limit) => nanocode_platform::timeout_at(started + limit, run)
@@ -156,6 +166,18 @@ mod native {
                     }),
                 None => run.await,
             };
+            if policy.unresolved != 0 {
+                execution.success = false;
+                match &mut execution.output {
+                    ToolOutputBody::Text(text) => text.insert_str(0, super::DISPATCH_UNCERTAIN),
+                    ToolOutputBody::Content(items) => items.insert(
+                        0,
+                        ToolOutputContent::InputText {
+                            text: super::DISPATCH_UNCERTAIN.into(),
+                        },
+                    ),
+                }
+            }
             crate::image::omit_image_data(&mut execution.output);
             execution
         }
@@ -164,10 +186,10 @@ mod native {
             &self,
             raw_input: &str,
             tools: Arc<dyn CodeModeToolset>,
-            context: OwnedToolContext,
-            session_context: Arc<nanocode_home::SessionContext>,
+            (context, session_context): (OwnedToolContext, Arc<nanocode_home::SessionContext>),
             observer: &mut dyn CodeModeObserver,
             (started, cap): (Instant, Option<Duration>),
+            policy: &mut Policy,
         ) -> CodeModeExecution {
             let input = match PythonInput::parse_str(raw_input) {
                 Ok(input) => input,
@@ -403,11 +425,6 @@ mod native {
 
             let started_at = nanocode_platform::now();
             let context = Arc::new(context);
-            let settings = context.tool_settings;
-            let mut policy = Policy::new(
-                settings.nested_call_limit.or(*self.nested_limit.get()),
-                settings.cell_guard.or(*self.guard.get()),
-            );
             let mut nested = BridgeOutput::default();
 
             let serve = serve_bridge(
@@ -421,7 +438,7 @@ mod native {
                     session_context: &session_context,
                     parent_started: started_at,
                 },
-                &mut policy,
+                policy,
                 observer,
                 &mut nested,
             );
@@ -523,7 +540,7 @@ mod native {
             };
 
             let success = exit_code == 0;
-            if success && !truncated {
+            if success && !truncated && policy.unresolved == 0 {
                 for receipt in nested.receipts {
                     receipt.carried_by_in_turn(&context.call_id, context.turn_id.as_deref());
                 }

@@ -532,20 +532,14 @@ fn embedded_claude_and_codex_cache_python_while_the_dispatcher_changes() {
                     |name| format!("live:mcp__{name}__list_apps True"),
                 );
                 assert!(output.contains(&expected), "{output}");
-                let calls = std::iter::from_fn(|| events.try_recv())
+                let tools = std::iter::from_fn(|| events.try_recv())
                     .map(|event| serde_json::to_value(event).unwrap())
                     .filter(|event| {
-                        event["type"] == "tool.call"
-                            && event["payload"]["parent_call_id"].is_string()
+                        matches!(event["type"].as_str(), Some("tool.call" | "tool.result"))
                     })
-                    .map(|event| event["payload"].clone())
+                    .map(|event| event["payload"]["tool"].clone())
                     .collect::<Vec<_>>();
-                assert_eq!(calls.len(), 1 + usize::from(server.is_some()), "{calls:?}");
-                assert_eq!(calls[0]["tool"], "nanocode_mcp");
-                assert!(
-                    calls.iter().all(|call| call["mcp_dispatch"] == true),
-                    "{calls:?}"
-                );
+                assert_eq!(tools, ["python", "python"]);
             }
             session.close(true).await.unwrap();
             assert!(dispatch.running().is_empty());

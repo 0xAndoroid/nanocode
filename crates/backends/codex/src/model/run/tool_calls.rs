@@ -1055,7 +1055,8 @@ impl ModelRun {
         events: &EventSink,
         completed: &mut CompletedToolCall,
     ) -> Result<()> {
-        let mut output = EventOutput::new(
+        let mut output = EventOutput::for_tool(
+            &completed.tool,
             &completed.output,
             &completed.structured_result,
             completed.metadata.as_deref(),

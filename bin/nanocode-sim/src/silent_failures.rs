@@ -1178,6 +1178,7 @@ fn check_eval_drilldown_3_sync(mutation: WireParityMutation) -> Result<(), Strin
     let Some(cut_exec) = cut else {
         return Err("cut_output_for_sim failed to fit oversized text + small image".to_owned());
     };
+    check_dispatch_cuts()?;
     let preserved = cut_exec
         .get("output")
         .and_then(Value::as_array)
@@ -1198,6 +1199,66 @@ fn check_eval_drilldown_3_sync(mutation: WireParityMutation) -> Result<(), Strin
         return Err(format!(
             "remote/hand cut_output failed to preserve InputImage when trimming text: {cut_exec}"
         ));
+    }
+    Ok(())
+}
+
+pub(crate) fn check_dispatch_cuts() -> Result<(), String> {
+    let warning = nanocode_code_mode::code_mode::pyrepl::DISPATCH_UNCERTAIN;
+    let file = json!({"type": "input_file", "file_data": "x".repeat(8000)});
+    let image = json!({"type": "input_image", "image_url": "data:image/png;base64,iVBORw0KGgo="});
+    let long = "🍃".repeat(2000);
+    for suffix in ["", "(no output)", "python exited with status 1", &long] {
+        let text = format!("{warning}{suffix}");
+        let joined = format!("{warning}\n{suffix}");
+        for (output, whole) in [
+            (json!(text), &text),
+            (json!([{"type":"input_text","text":text}, image]), &text),
+            (
+                json!([{"type":"input_text","text":warning}, file, {"type":"input_text","text":suffix}]),
+                &joined,
+            ),
+        ] {
+            let failed = json!({"cell":null, "output":output, "success":false, "nested_calls":[], "notifications":[]});
+            for limit in (0..=2000).rev().step_by(warning.len()) {
+                let Some(cut) =
+                    nanocode_code_mode::remote::cut_output_for_sim(failed.clone(), limit)
+                else {
+                    if limit == 2000 {
+                        return Err("failed execution no longer fits the control frame".to_owned());
+                    }
+                    break;
+                };
+                let output = &cut["output"];
+                let body = output
+                    .as_str()
+                    .or_else(|| output[0]["text"].as_str())
+                    .unwrap_or_default();
+                if !body.starts_with(warning) {
+                    return Err(format!(
+                        "frame cut lost the uncertainty warning at {limit} bytes"
+                    ));
+                }
+                if body == whole {
+                    continue;
+                }
+                let valid = body.split_once("\n…[").and_then(|(head, marker)| {
+                    let (count, marker) = marker.split_once(" of this output's ")?;
+                    let (_, tail) = marker.split_once("]…\n")?;
+                    Some(
+                        whole.starts_with(head)
+                            && whole.ends_with(tail)
+                            && whole.len().checked_sub(head.len() + tail.len())
+                                == Some(count.parse::<usize>().ok()?),
+                    )
+                });
+                if valid != Some(true) {
+                    return Err(format!(
+                        "frame cut miscounted omitted bytes at {limit} bytes"
+                    ));
+                }
+            }
+        }
     }
     Ok(())
 }

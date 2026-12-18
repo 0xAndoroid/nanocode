@@ -38,11 +38,11 @@ impl Drop for Receipt {
     }
 }
 
-struct Wait(Arc<Atom<Vec<Event>>>);
+struct Wait(Arc<Atom<Vec<Event>>>, &'static str);
 
 impl Tool for Wait {
     fn definition(&self) -> ToolDefinition {
-        ToolDefinition::function("wait_agent", "wait", json!({"type": "object"}))
+        ToolDefinition::function(self.1, "wait", json!({"type": "object"}))
     }
 
     fn execute<'a, 'b, 'c>(
@@ -74,25 +74,36 @@ pub(super) fn check(seed: u64, host: &impl CodeModeHost) -> Result<(), String> {
         ("not_defined", "NameError: not_defined", false),
         ("w['agents'][0]['status']", "completed", true),
     ] {
-        let source =
-            format!("w = tools.wait_agent(agent_ids=[1], timeout_ms=300000)\nprint({expr})");
+        let source = format!(
+            "m = tools.mcp__stub__probe()\nw = tools.wait_agent(agent_ids=[1], timeout_ms=300000)\nprint({expr})"
+        );
         let events = Arc::new(Atom::default());
+        let mut counted = super::Counted(0);
         let execution = block(host.execute_with_local_tools(
             &source,
             context.as_context(),
-            vec![Arc::new(Wait(Arc::clone(&events)))],
-            None,
+            vec![
+                Arc::new(Wait(Arc::clone(&events), "wait_agent")),
+                Arc::new(Wait(
+                    Arc::clone(&events),
+                    nanocode_code_mode::MCP_DISPATCH_TOOL,
+                )),
+            ],
+            Some(&mut counted),
         ))
         .map_err(|error| format!("cell_receipt: {error}"))?;
-        let mut expected = vec![Event::Wait { deferred: true }];
-        if success {
-            expected.push(Event::Bound(Some("cell".into()), Some("t1".into())));
+        let mut expected = vec![Event::Wait { deferred: true }; 2];
+        for _ in 0..2 {
+            if success {
+                expected.push(Event::Bound(Some("cell".into()), Some("t1".into())));
+            }
+            expected.push(Event::Dropped);
         }
-        expected.push(Event::Dropped);
         let observed = events.get();
         if execution.success != success
             || execution.truncated
-            || execution.nested_calls.len() != 1
+            || counted.0 != 2
+            || !matches!(&execution.nested_calls[..], [call] if call.name == "wait_agent" && call.call_id == "cell/code-1")
             || !matches!(&execution.output, ToolOutputBody::Text(output) if output == text)
             || *observed != expected
         {

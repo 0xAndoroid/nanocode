@@ -4302,6 +4302,12 @@ impl StartedToolCall<'_> {
             after.as_secs_f64()
         )
     }
+    fn stopped_dispatch() -> String {
+        format!(
+            "{}The user or session stopped this cell.",
+            nanocode_code_mode::code_mode::pyrepl::DISPATCH_UNCERTAIN
+        )
+    }
     const STOPPED: &'static str = "Tool execution stopped by the user. The cell was terminated and no nested tool call was left running.";
     const STOPPED_UNKNOWN: &'static str = "Tool execution stopped by the user. The cell was terminated while a nested tool call was still running; that call's outcome is unknown. Do not assume it did not run or automatically repeat it.";
 }
@@ -9757,7 +9763,7 @@ pub fn check_claude_parity(
         ToolResultContent::Text(_) => false,
     };
     let sanitized_blocks = match large_image_reply.content {
-        ToolResultContent::Blocks(blocks) => event::sanitize_event_blocks(&blocks, None),
+        ToolResultContent::Blocks(blocks) => event::sanitize_event_blocks(&blocks, None, "Read"),
         ToolResultContent::Text(_) => Vec::new(),
     };
     let sanitized_json = serde_json::to_string(&sanitized_blocks).unwrap_or_default();

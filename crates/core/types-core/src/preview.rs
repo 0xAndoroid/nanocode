@@ -27,15 +27,32 @@ impl<'a> EventOutput<'a> {
         structured: &'a Value,
         metadata: Option<&RawValue>,
     ) -> Self {
+        Self::for_tool("", body, structured, metadata)
+    }
+
+    #[doc(hidden)]
+    #[must_use]
+    pub fn for_tool(
+        tool: &str,
+        body: &'a ToolOutputBody,
+        structured: &'a Value,
+        metadata: Option<&RawValue>,
+    ) -> Self {
         match body {
             ToolOutputBody::Text(text) => Self {
                 result: EventBody::Text(text),
                 structured_result: event_structured_result(Some(text), structured),
             },
             ToolOutputBody::Content(items) => {
-                let provider_only = metadata
-                    .and_then(|raw| serde_json::from_str::<Value>(raw.get()).ok())
-                    .is_some_and(|metadata| provider_media(&metadata));
+                let metadata =
+                    metadata.and_then(|raw| serde_json::from_str::<Value>(raw.get()).ok());
+                let images = items.iter().filter_map(|item| match item {
+                    ToolOutputContent::InputImage { image_url, .. } => {
+                        Some(split_image(image_url)?.1)
+                    }
+                    _ => None,
+                });
+                let provider_only = mask_event_images(tool, metadata.as_ref(), images);
                 let items = items
                     .iter()
                     .map(|item| match item {
@@ -97,7 +114,7 @@ pub fn opaque(text: &str) -> Value {
     json!({"type": "encrypted_content", "byte_len": text.len()})
 }
 
-fn image_preview(url: &str, provider_only: bool) -> Option<(String, usize)> {
+fn split_image(url: &str) -> Option<(&str, &str)> {
     if !url.get(..5)?.eq_ignore_ascii_case("data:") {
         return None;
     }
@@ -105,14 +122,43 @@ fn image_preview(url: &str, provider_only: bool) -> Option<(String, usize)> {
         .as_bytes()
         .windows(8)
         .position(|window| window.eq_ignore_ascii_case(b";base64,"))?;
-    let bytes = url.len() - marker - 8;
+    Some((&url[..marker], &url[marker + 8..]))
+}
+
+fn image_preview(url: &str, provider_only: bool) -> Option<(String, usize)> {
+    let (prefix, data) = split_image(url)?;
+    let bytes = data.len();
     if !provider_only && bytes <= 256 {
         return None;
     }
     Some((
-        format!("{};base64,[omitted base64: {bytes} bytes]", &url[..marker]),
+        format!("{prefix};base64,[omitted base64: {bytes} bytes]"),
         bytes,
     ))
+}
+
+#[doc(hidden)]
+pub fn mask_event_images<'a>(
+    tool: &str,
+    metadata: Option<&Value>,
+    mut images: impl Iterator<Item = &'a str>,
+) -> bool {
+    if metadata.is_some_and(provider_media) {
+        return true;
+    }
+    if tool != "python" {
+        return false;
+    }
+    let direct = metadata
+        .and_then(|meta| meta["_nanocode_code"]["calls"].as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|call| call["output"].as_array())
+        .flatten()
+        .filter(|part| part["type"] == "input_image")
+        .filter_map(|part| Some(split_image(part["image_url"].as_str()?)?.1))
+        .collect::<std::collections::HashSet<_>>();
+    images.any(|data| !direct.contains(data))
 }
 
 #[must_use]

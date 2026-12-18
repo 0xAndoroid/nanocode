@@ -66,7 +66,10 @@ pub enum CellCallsMutation {
     HeldSkipsTools,
     UnsharedToolMetadata,
     FailureDropsDelivered,
+    LostDispatchWarning,
+    ClippedDispatchWarning,
     CellDropsReceipts,
+    ExposeDispatch,
     ForceRemote10sYield,
     CellsUngated,
     PythonTimeoutNoAdvice,
@@ -78,7 +81,7 @@ pub enum CellCallsMutation {
 }
 
 impl CellCallsMutation {
-    const ALL: [Self; 18] = [
+    const ALL: [Self; 21] = [
         Self::None,
         Self::CrossResults,
         Self::NestedEndsFirst,
@@ -88,7 +91,10 @@ impl CellCallsMutation {
         Self::HeldSkipsTools,
         Self::UnsharedToolMetadata,
         Self::FailureDropsDelivered,
+        Self::LostDispatchWarning,
+        Self::ClippedDispatchWarning,
         Self::CellDropsReceipts,
+        Self::ExposeDispatch,
         Self::ForceRemote10sYield,
         Self::CellsUngated,
         Self::PythonTimeoutNoAdvice,
@@ -116,7 +122,10 @@ impl CellCallsMutation {
             Self::HeldSkipsTools => "held_skips_tools",
             Self::UnsharedToolMetadata => "unshared_tool_metadata",
             Self::FailureDropsDelivered => "failure_drops_delivered",
+            Self::LostDispatchWarning => "lost_dispatch_warning",
+            Self::ClippedDispatchWarning => "clipped_dispatch_warning",
             Self::CellDropsReceipts => "cell_drops_receipts",
+            Self::ExposeDispatch => "expose_dispatch",
             Self::ForceRemote10sYield => "force_remote_10s_yield",
             Self::CellsUngated => "cells_ungated",
             Self::PythonTimeoutNoAdvice => "python_timeout_no_advice",
@@ -245,6 +254,8 @@ const fn code_mode_mutation(mutation: CellCallsMutation) -> CodeModeMutation {
         CellCallsMutation::HeldSkipsTools => CodeModeMutation::HeldSkipsTools,
         CellCallsMutation::UnsharedToolMetadata => CodeModeMutation::UnsharedToolMetadata,
         CellCallsMutation::FailureDropsDelivered => CodeModeMutation::FailureDropsDelivered,
+        CellCallsMutation::LostDispatchWarning => CodeModeMutation::LostDispatchWarning,
+        CellCallsMutation::ClippedDispatchWarning => CodeModeMutation::ClippedDispatchWarning,
         CellCallsMutation::ForceRemote10sYield => CodeModeMutation::ForceRemote10sYield,
         CellCallsMutation::PythonTimeoutNoAdvice => CodeModeMutation::PythonTimeoutNoAdvice,
         _ => CodeModeMutation::None,
@@ -1077,6 +1088,7 @@ fn severed_cell(seed: u64, mutation: CellCallsMutation) -> Result<(), String> {
         printed,
         error,
     });
+    let dispatch = seed.is_multiple_of(2);
     let context = cell_context(&format!("cell-severed-{seed}"), "severed-exec");
     let mut counted = Counted(0);
     let execution = block(CodeModeExecutors::new().execute_on(
@@ -1084,7 +1096,14 @@ fn severed_cell(seed: u64, mutation: CellCallsMutation) -> Result<(), String> {
             name: Arc::from("severed"),
             host: Some(host),
         },
-        Vec::new(),
+        if dispatch {
+            vec![Arc::new(registry_tool(
+                nanocode_code_mode::MCP_DISPATCH_TOOL,
+                0,
+            ))]
+        } else {
+            Vec::new()
+        },
         "print(1)",
         context.as_context(),
         Some(&mut counted),
@@ -1092,11 +1111,17 @@ fn severed_cell(seed: u64, mutation: CellCallsMutation) -> Result<(), String> {
     let ToolOutputBody::Text(text) = &execution.output else {
         return Err("severed_cell: a failed cell answered content instead of text".to_owned());
     };
-    if execution.success || !text.contains(error) {
+    if execution.success
+        || !text.contains(error)
+        || text.starts_with("Tool outcome unknown") != dispatch
+    {
         return Err(format!(
             "severed_cell: the cell lost to {error:?} answered success={} {text:?}",
             execution.success
         ));
+    }
+    if dispatch {
+        crate::silent_failures::check_dispatch_cuts()?;
     }
     if counted.0 != updates {
         return Err(format!(
@@ -1159,7 +1184,8 @@ fn simulate(seed: u64, mutation: CellCallsMutation) -> CellCallsOutcome {
         .and_then(|()| held_journals(seed, mutation))
         .and_then(|()| {
             let python = crate::simpython::SimPythonHost::new()
-                .with_receipt_loss(mutation == CellCallsMutation::CellDropsReceipts);
+                .with_receipt_loss(mutation == CellCallsMutation::CellDropsReceipts)
+                .with_exposed_dispatch(mutation == CellCallsMutation::ExposeDispatch);
             receipts::check(seed, &python)
         })
         .and_then(|()| severed_cell(seed, mutation))
