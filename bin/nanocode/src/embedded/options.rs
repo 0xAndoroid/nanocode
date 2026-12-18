@@ -1,6 +1,7 @@
 use std::{
     collections::HashMap,
     ffi::OsString,
+    num::NonZeroU32,
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
@@ -59,6 +60,7 @@ pub struct OpenOptions {
     pub instructions_file: Option<String>,
     pub context_window: Option<u64>,
     pub compaction_trigger: Option<u64>,
+    pub max_model_requests: Option<NonZeroU32>,
     pub settings: SessionSettings,
     pub finish_check: Option<bool>,
     pub env: HashMap<String, String>,
@@ -377,6 +379,12 @@ impl OpenOptions {
         model: &ModelSelection,
         google: &GoogleArgs,
     ) -> Result<(ModelClients, Option<nanocode::antigravity::GoogleConfig>)> {
+        let antigravity = model.family().as_str() == nanocode::antigravity::FAMILY;
+        if self.max_model_requests.is_some() && !(antigravity && mode == AuthModeArg::ApiKey) {
+            return Err(
+                "max_model_requests requires antigravity with api-key authentication".into(),
+            );
+        }
         let pi = model.family().as_str() == nanocode::pi::FAMILY;
         if self.base_url.is_some() && (!pi || mode == AuthModeArg::Plan) {
             return Err(
@@ -420,11 +428,13 @@ impl OpenOptions {
                 host::configure_pi_harness(PiHarness::new(), Some(&endpoint), &env)?
                     .require_explicit_api_key()?,
             );
-        } else if model.family().as_str() == nanocode::antigravity::FAMILY {
-            clients.antigravity = Some(
-                nanocode::antigravity::AntigravityHarness::new()
-                    .app_data(self.home.join("antigravity")),
-            );
+        } else if antigravity {
+            let mut harness = nanocode::antigravity::AntigravityHarness::new()
+                .app_data(self.home.join("antigravity"));
+            if let Some(limit) = self.max_model_requests {
+                harness = harness.max_requests(limit);
+            }
+            clients.antigravity = Some(harness);
         }
         if let Some(dispatch) = &self.mcp {
             clients = clients.mcp_dispatch(dispatch.clone());

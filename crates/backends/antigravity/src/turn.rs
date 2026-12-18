@@ -249,12 +249,12 @@ impl BackendFailure for ModelFailure {
     }
 }
 
-fn model_error(error: &ClientError) -> NanocodeError {
+fn model_error(error: &ClientError, retry_allowed: bool) -> NanocodeError {
     if matches!(error, ClientError::Interrupted(_)) {
         return NanocodeError::TurnStopped;
     }
     let overflow = error.is_context_overflow();
-    let retryable = error.retryable();
+    let retryable = retry_allowed && error.retryable();
     assert!(!(overflow && retryable));
     assert!(!matches!(error, ClientError::Interrupted(_)));
     NanocodeError::Response(BackendError(Box::new(ModelFailure {
@@ -355,13 +355,16 @@ fn finish_reason_error(reason: Option<&str>, called: bool) -> Option<NanocodeErr
     match reason.to_ascii_uppercase().as_str() {
         "SAFETY" | "RECITATION" | "PROHIBITED_CONTENT" | "BLOCKLIST" | "SPII" => Some(model_error(
             &ClientError::Blocked(format!("response stopped with finish_reason={reason}")),
+            true,
         )),
         "MALFORMED_FUNCTION_CALL" | "UNEXPECTED_TOOL_CALL" => Some(model_error(
             &ClientError::Decode(format!("response stopped with finish_reason={reason}")),
+            true,
         )),
-        "MAX_TOKENS" if !called => Some(model_error(&ClientError::Decode(
-            "response truncated by MAX_TOKENS without tool calls".to_owned(),
-        ))),
+        "MAX_TOKENS" if !called => Some(model_error(
+            &ClientError::Decode("response truncated by MAX_TOKENS without tool calls".to_owned()),
+            true,
+        )),
         _ => None,
     }
 }
@@ -728,7 +731,9 @@ impl Inner {
                         }),
                     );
                 }
-                return Err(model_error(&error));
+                let exhausted = config.client.budget_exhausted()
+                    && !crate::sim::mutated(crate::sim::Mutation::BudgetExhaustedRetryable);
+                return Err(model_error(&error, !exhausted));
             }
         };
         let priority = nanocode_agent_core::ServiceTier::from_fast_mode(request.fast_mode)
