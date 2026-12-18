@@ -1,4 +1,4 @@
-pub use crate::agent::media_history_for_sim;
+pub use crate::agent::{media_history_eliding_for_sim, media_history_for_sim};
 pub use crate::durability::fold::media_fold_for_sim;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 
@@ -146,6 +146,19 @@ pub enum Mutation {
     TransientForkChangesCacheKey,
     SettingsChangeKeepsPin,
     CodeOnlyAnnouncesDirect,
+    ImageElisionMidTurnSteerMovesBoundary,
+    ImageElisionIncludesRequestOnly,
+    ImageElisionBlocksNoticeTurnStart,
+    ImageElisionDropsFloor,
+    ImageElisionFloorStaysOnFinishedTurn,
+    ImageElisionFloorSingleTurnOnly,
+    ImageElisionRebuildsEveryRequest,
+    ImageElisionElidesUserImages,
+    ImageElisionSkipsSplicedDecline,
+    ImageElisionOffStillElides,
+    ImageElisionCountsElidedMedia,
+    ImageElisionUsesIndexLookup,
+    ImageElisionPlanLoadsAll,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);
@@ -486,15 +499,47 @@ pub(crate) fn refolded() {
     REFOLDS.set(REFOLDS.get() + 1);
 }
 
-static WIRE_REBUILDS: AtomicU64 = AtomicU64::new(0);
+std::thread_local! {
+    static WIRE_REBUILDS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static ELISION_REWRITES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static ELISION_PLAN_LOADS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static ELISION_WIRE_LOADS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
 
 #[must_use]
 pub fn wire_rebuilds() -> u64 {
-    WIRE_REBUILDS.load(Ordering::Acquire)
+    WIRE_REBUILDS.get()
 }
 
 pub(crate) fn wire_rebuilt() {
-    WIRE_REBUILDS.fetch_add(1, Ordering::AcqRel);
+    WIRE_REBUILDS.set(WIRE_REBUILDS.get() + 1);
+}
+
+#[must_use]
+pub fn elision_rewrites() -> u64 {
+    ELISION_REWRITES.get()
+}
+
+pub(crate) fn record_elision_rewrite() {
+    ELISION_REWRITES.set(ELISION_REWRITES.get() + 1);
+}
+
+#[must_use]
+pub fn elision_plan_loads() -> u64 {
+    ELISION_PLAN_LOADS.get()
+}
+
+pub(crate) fn record_elision_plan_loads(count: u64) {
+    ELISION_PLAN_LOADS.set(ELISION_PLAN_LOADS.get() + count);
+}
+
+#[must_use]
+pub fn elision_wire_loads() -> u64 {
+    ELISION_WIRE_LOADS.get()
+}
+
+pub(crate) fn record_elision_wire_loads(count: u64) {
+    ELISION_WIRE_LOADS.set(ELISION_WIRE_LOADS.get() + count);
 }
 
 static ZSTD_DECOMPRESSED: AtomicU64 = AtomicU64::new(0);
