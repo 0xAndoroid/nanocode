@@ -803,7 +803,7 @@ pub(super) fn is_code_only_catalog(tools: &[ClaudeToolSpec]) -> bool {
         })
 }
 
-fn is_code_tool(tool: &ClaudeToolSpec) -> bool {
+pub(super) fn is_code_tool(tool: &ClaudeToolSpec) -> bool {
     match tool {
         ClaudeToolSpec::Client(tool) => tool.name == "python",
         ClaudeToolSpec::Server(tool) => {
