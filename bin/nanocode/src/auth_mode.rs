@@ -44,6 +44,9 @@ pub enum ResolvedAuth {
         api_key: String,
         base_url: &'static str,
     },
+    AntigravityApiKey {
+        api_key: String,
+    },
     ClaudePlan {
         account: Option<String>,
     },
@@ -207,8 +210,26 @@ pub fn validate_and_resolve(
                     base_url: OPENAI_FIRST_PARTY_BASE_URL,
                 });
             }
+            if family.as_str() == nanocode::antigravity::FAMILY {
+                for name in ["GEMINI_BASE_URL", "GOOGLE_GEMINI_BASE_URL"] {
+                    if non_empty(env, name).is_some() {
+                        return Err(format!(
+                            "--auth-mode api-key refuses {name} to guarantee first-party Gemini API key auth"
+                        )
+                        .into());
+                    }
+                }
+                let api_key = non_empty(env, "GEMINI_API_KEY").ok_or(
+                    "--auth-mode api-key requires a non-empty GEMINI_API_KEY for the antigravity harness",
+                )?;
+                nanocode_http::types::header::HeaderValue::from_str(api_key)
+                    .map_err(|error| format!("GEMINI_API_KEY: {error}"))?;
+                return Ok(ResolvedAuth::AntigravityApiKey {
+                    api_key: api_key.to_owned(),
+                });
+            }
             Err(format!(
-                "--auth-mode api-key only allows the claude, codex or pi harness (got {family})"
+                "--auth-mode api-key only allows the claude, codex, antigravity or pi harness (got {family})"
             )
             .into())
         }
@@ -365,6 +386,15 @@ pub fn apply(
             });
             Ok((clients, None))
         }
+        ResolvedAuth::AntigravityApiKey { api_key } => {
+            let endpoint = nanocode::antigravity::Endpoint::from_env(|name| {
+                (name == "GEMINI_API_KEY").then(|| api_key.clone())
+            })
+            .ok_or("could not resolve the first-party Gemini endpoint")?;
+            let harness = clients.antigravity.take().unwrap_or_default();
+            clients.antigravity = Some(harness.endpoint(endpoint));
+            Ok((clients, None))
+        }
         ResolvedAuth::ClaudePlan { account } => {
             let client = ClaudeClient::home_subscription_only_at(home, account.as_deref())
                 .map_err(|error| format!("Claude subscription auth failed: {error}"))?;
@@ -452,7 +482,7 @@ mod tests {
         let pi = nanocode::pi::PiHarness::selection("claude-sonnet-4-6");
         let google = GoogleArgs::default();
 
-        assert!(
+        assert!(matches!(
             validate_and_resolve(
                 AuthModeArg::ApiKey,
                 &agy,
@@ -461,9 +491,9 @@ mod tests {
                 &google,
                 &home,
                 &env_of(&[("GEMINI_API_KEY", "AIza-test")]),
-            )
-            .is_err()
-        );
+            ),
+            Ok(ResolvedAuth::AntigravityApiKey { .. })
+        ));
 
         assert!(
             validate_and_resolve(

@@ -12,6 +12,7 @@ mod tests;
 mod wire;
 
 pub use body::ContentsBody;
+pub use http::RequestBudget;
 pub use http::{
     ADC_LOGIN_COMMAND, Auth, AuthMethod, BodyFacts, Client, ClientError, Endpoint, Failure,
     GoogleConfig, PLAN_USER_AGENT, RetryPolicy, Route, SETUP_COMMAND, SUBSCRIPTION_BASE_URL,

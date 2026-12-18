@@ -1,3 +1,4 @@
+mod budget;
 mod cancel;
 mod clearing;
 mod close;
@@ -135,10 +136,12 @@ pub enum AntigravityMutation {
     CompactionCallPublished,
     CompactionUsageUncounted,
     CompactionRejectedUsageDropped,
+    RequestBudgetIgnored,
+    BudgetExhaustedRetryable,
 }
 
 impl AntigravityMutation {
-    const ALL: [Self; 64] = [
+    const ALL: [Self; 67] = [
         Self::None,
         Self::MovedForgetsResults,
         Self::ReplayReruns,
@@ -204,6 +207,8 @@ impl AntigravityMutation {
         Self::CompactionCallPublished,
         Self::CompactionUsageUncounted,
         Self::CompactionRejectedUsageDropped,
+        Self::RequestBudgetIgnored,
+        Self::BudgetExhaustedRetryable,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -279,6 +284,8 @@ impl AntigravityMutation {
             Self::CompactionCallPublished => "antigravity_compaction_call_published",
             Self::CompactionUsageUncounted => "antigravity_compaction_usage_uncounted",
             Self::CompactionRejectedUsageDropped => "antigravity_compaction_rejected_usage_dropped",
+            Self::RequestBudgetIgnored => "antigravity_request_budget_ignored",
+            Self::BudgetExhaustedRetryable => "antigravity_budget_exhausted_retryable",
         }
     }
 
@@ -299,6 +306,8 @@ impl AntigravityMutation {
             Self::CompactionCallPublished => Production::CompactionCallPublished,
             Self::CompactionUsageUncounted => Production::CompactionUsageUncounted,
             Self::CompactionRejectedUsageDropped => Production::CompactionRejectedUsageDropped,
+            Self::RequestBudgetIgnored => Production::RequestBudgetIgnored,
+            Self::BudgetExhaustedRetryable => Production::BudgetExhaustedRetryable,
             Self::XhighAsHigh => Production::XhighAsHigh,
             Self::HarnessDefaultsHigh => Production::HarnessDefaultsHigh,
             Self::SteerJoinsResponses => Production::SteerJoinsResponses,
@@ -454,7 +463,9 @@ impl AntigravityMutation {
             | Self::CompactionUsageRaw
             | Self::CompactionCallPublished
             | Self::CompactionUsageUncounted
-            | Self::CompactionRejectedUsageDropped => Types::None,
+            | Self::CompactionRejectedUsageDropped
+            | Self::RequestBudgetIgnored
+            | Self::BudgetExhaustedRetryable => Types::None,
         }
     }
 
@@ -1574,6 +1585,12 @@ fn simulate(seed: u64, mutation: AntigravityMutation) -> Outcome {
     wrong.extend(errors);
     let (calls, errors) = retry::simulate(seed);
     stats.cases += 1;
+    stats.epochs += 1;
+    stats.model_calls += calls;
+    digest = fnv(digest, &calls.to_le_bytes());
+    wrong.extend(errors);
+    let (calls, errors) = budget::simulate(seed);
+    stats.cases += 3;
     stats.epochs += 1;
     stats.model_calls += calls;
     digest = fnv(digest, &calls.to_le_bytes());
