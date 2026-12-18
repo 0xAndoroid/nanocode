@@ -828,8 +828,28 @@ impl Log<'_> {
 #[expect(clippy::too_many_lines, reason = "one pass over the live entries")]
 async fn walk(gates: &GateSession, log: &mut Log<'_>) -> Result<Option<()>, String> {
     let live = gates.live().map_err(|error| format!("{error:?}"))?;
-    for live in live.iter() {
-        let entry = &live.entry;
+    let latest = (log.tool_result_tokens, log.tool_output_max_chars);
+    for item in live.iter() {
+        let entry = &item.entry;
+        if let Entry::Template(digest) = entry {
+            (log.tool_result_tokens, log.tool_output_max_chars) = if Some(*digest)
+                == live.template()
+                || crate::sim::mutated(crate::sim::Mutation::SplicedLatestLimits)
+            {
+                latest
+            } else {
+                let body = gates
+                    .store()
+                    .template(digest)
+                    .await
+                    .map_err(|error| error.to_string())?
+                    .ok_or("a historical template is missing")?;
+                let Some(head) = template(&body) else {
+                    return Ok(None);
+                };
+                (head.tool_result_tokens, head.tool_output_max_chars)
+            };
+        }
         if log.summary.is_some() {
             match entry {
                 Entry::Seen(_) => {

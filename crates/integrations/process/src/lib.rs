@@ -596,10 +596,16 @@ impl ShellSessions {
                 .iter()
                 .find(|(name, _)| name == "PATH")
                 .map(|(_, value)| value.clone());
+            #[cfg(unix)]
             let requested = command
                 .shell
                 .as_deref()
                 .and_then(|requested| self.context.requested_shell(requested, search.as_deref()));
+            #[cfg(not(unix))]
+            let requested = command
+                .shell
+                .as_deref()
+                .and_then(|requested| selection::requested(requested, search.as_deref()));
             let stands_in = requested.is_none();
             if stands_in {
                 let bash = OsString::from(selection::default_shell_path());

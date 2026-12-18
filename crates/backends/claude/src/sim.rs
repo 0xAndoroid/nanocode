@@ -94,6 +94,7 @@ pub enum Mutation {
     SubagentInheritsOneHourCache,
     FoldedCacheTtlDropped,
     OutputLimitUnrecorded,
+    SplicedLatestLimits,
     FoldedRequestedAtDropped,
     FoldedPrefixDropped,
     FoldedDateStrictTtlMatch,

@@ -27,6 +27,7 @@ pub enum PromptCacheMutation {
     SubagentsIdBeforePreamble,
     ClaudeFoldedCacheTtlDropped,
     ClaudeOutputLimitUnrecorded,
+    ClaudeSplicedLatestLimits,
     ClaudeFoldedRequestedAtDropped,
     ClaudeFoldedPrefixDropped,
     ClaudeFoldedDateStrictTtlMatch,
@@ -103,6 +104,7 @@ impl PromptCacheMutation {
         Self::SubagentsIdBeforePreamble,
         Self::ClaudeFoldedCacheTtlDropped,
         Self::ClaudeOutputLimitUnrecorded,
+        Self::ClaudeSplicedLatestLimits,
         Self::ClaudeFoldedRequestedAtDropped,
         Self::ClaudeFoldedPrefixDropped,
         Self::ClaudeFoldedDateStrictTtlMatch,
@@ -187,6 +189,7 @@ impl PromptCacheMutation {
             Self::SubagentsIdBeforePreamble => "subagents_id_before_preamble",
             Self::ClaudeFoldedCacheTtlDropped => "claude_folded_cache_ttl_dropped",
             Self::ClaudeOutputLimitUnrecorded => "claude_output_limit_unrecorded",
+            Self::ClaudeSplicedLatestLimits => "claude_spliced_latest_limits",
             Self::ClaudeFoldedRequestedAtDropped => "claude_folded_requested_at_dropped",
             Self::ClaudeFoldedPrefixDropped => "claude_folded_prefix_dropped",
             Self::ClaudeFoldedDateStrictTtlMatch => "claude_folded_date_strict_ttl_match",
@@ -331,6 +334,9 @@ impl PromptCacheMutation {
                 nanocode::claude::sim::mutate(
                     nanocode::claude::sim::Mutation::OutputLimitUnrecorded,
                 );
+            }
+            Self::ClaudeSplicedLatestLimits => {
+                nanocode::claude::sim::mutate(nanocode::claude::sim::Mutation::SplicedLatestLimits);
             }
             Self::ClaudeFoldedRequestedAtDropped => {
                 nanocode::claude::sim::mutate(

@@ -3623,6 +3623,75 @@ pub(crate) fn check_tool_media(seed: u64, digest: &mut u64) -> Result<(), String
     }
 }
 
+async fn check_historical_limit(reader: &mut nanocode_gates::GateSession) -> Result<(), String> {
+    use nanocode::claude::durability::{Resumed, resumed, spliced};
+
+    reader
+        .reply(nanocode_gatelog::Outcome::Completed)
+        .await
+        .map_err(|err| format!("{err:?}"))?;
+    reader.published().map_err(|err| format!("{err:?}"))?;
+    let store = Arc::clone(reader.store());
+    let session = reader.session().clone();
+    let digest = reader
+        .live()
+        .map_err(|err| format!("{err:?}"))?
+        .template()
+        .ok_or("missing Bash template")?;
+    let body = store
+        .template(&digest)
+        .await
+        .map_err(|err| err.to_string())?
+        .ok_or("missing Bash template body")?;
+    let mut next: Value = serde_json::from_slice(&body).map_err(|err| err.to_string())?;
+    next["rendering"]
+        .as_object_mut()
+        .ok_or("missing rendering")?
+        .remove("tool_output_max_chars");
+    let bytes = serde_json::to_vec(&next).map_err(|err| err.to_string())?;
+    reader
+        .template(nanocode_gatelog::hash(&bytes), &bytes)
+        .await
+        .map_err(|err| format!("{err:?}"))?;
+    reader.ack().await.map_err(|err| format!("{err:?}"))?;
+    let prompt = nanocode::backend::Prompt::new("continue");
+    let names = vec!["Bash".to_owned()];
+    let walked = spliced(
+        Arc::clone(&store),
+        session.clone(),
+        gate_policy(),
+        names.clone(),
+        "next",
+        &prompt,
+    )
+    .await?;
+    let folded = resumed(
+        store,
+        session,
+        gate_policy(),
+        None,
+        &NoEffects,
+        names,
+        "next",
+        &prompt,
+    )
+    .await?;
+    match (walked, folded) {
+        (Resumed::Rendered { body, .. }, Resumed::Rendered { body: expected, .. })
+            if body == expected =>
+        {
+            Ok(())
+        }
+        (Resumed::Declined(reason), _) => Err(format!("cold splice declined: {reason}")),
+        (_, Resumed::Declined(reason)) => Err(format!("fold declined: {reason}")),
+        (Resumed::Rendered { body, .. }, Resumed::Rendered { body: expected, .. }) => Err(format!(
+            "historical Bash limit: splice {} bytes, fold {} bytes",
+            body.len(),
+            expected.len()
+        )),
+    }
+}
+
 fn check_bash_output_limit(seed: u64) -> Result<(), String> {
     use nanocode::claude::{durability::pending_wire, upstream::tool_definition};
     use nanocode_durability_core::{Decision, Fact, InputKind};
@@ -3648,7 +3717,7 @@ fn check_bash_output_limit(seed: u64) -> Result<(), String> {
     );
     let output: String = (1..=30_000).map(|n| format!("{n}\n")).collect();
     let limit = 200_000;
-    let mut log = run_sync(seed, "bash_output_limit", &clock, async {
+    let (mut log, mut reader) = run_sync(seed, "bash_output_limit", &clock, async {
         let gates = Arc::new(MemoryGates::new());
         let facts = gate_facts(&gates, vec!["Bash".into()]);
         let state = DurableSession::open(GateStateStore::new(Arc::clone(&facts)), session.clone())
@@ -3683,11 +3752,12 @@ fn check_bash_output_limit(seed: u64) -> Result<(), String> {
         )
         .await
         .map_err(|err| format!("open Bash log: {err:?}"))?;
-        reader
+        let entries = reader
             .read_facts(&*facts.extract(), &NoEffects)
             .await
             .map_err(|err| format!("read Bash facts: {err:?}"))?
-            .ok_or_else(|| "Bash result is still pending".to_owned())
+            .ok_or_else(|| "Bash result is still pending".to_owned())?;
+        Ok((entries, reader))
     })?;
     let whole = serde_json::to_string(&output).map_err(|err| err.to_string())?;
     if !transport
@@ -3729,7 +3799,12 @@ fn check_bash_output_limit(seed: u64) -> Result<(), String> {
             "Bash output limit: recorded={recorded:?} expected={limit} corrective_splice={spliced} pending_whole={intact}"
         ));
     }
-    Ok(())
+    run_sync(
+        seed,
+        "historical_limit",
+        &clock,
+        check_historical_limit(&mut reader),
+    )
 }
 
 pub fn run(

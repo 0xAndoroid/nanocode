@@ -115,29 +115,14 @@ impl EmbeddedToolRuntime {
         }
     }
 
-    #[cfg(not(target_family = "wasm"))]
     #[must_use]
     pub fn new_with_tools(
         workspace: impl Into<PathBuf>,
         builtin_tools: Vec<Arc<dyn Tool>>,
         tools: &Tools,
+        #[cfg(target_family = "wasm")] _context: Arc<nanocode_home::SessionContext>,
     ) -> Self {
         Self::new(workspace, builtin_tools).with_tools(tools, false)
-    }
-
-    #[cfg(target_family = "wasm")]
-    #[must_use]
-    pub fn new_with_tools(
-        workspace: impl Into<PathBuf>,
-        builtin_tools: Vec<Arc<dyn Tool>>,
-        tools: &Tools,
-        context: Arc<nanocode_home::SessionContext>,
-    ) -> Self {
-        let scoped = (context.settings.python_only == Some(true)
-            && !crate::sim::mutated(crate::sim::Mutation::PythonOnlyIgnored))
-        .then(|| tools.clone().python_only());
-        let tools = scoped.as_ref().unwrap_or(tools);
-        Self::new(workspace, builtin_tools).with_tools(tools, scoped.is_some())
     }
 
     pub(crate) fn with_tools(mut self, tools: &Tools, python_only: bool) -> Self {
