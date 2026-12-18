@@ -72,6 +72,7 @@ pub enum CrossProviderParityMutation {
     CodexAnthropicFreeformDrift,
     CodexAnthropicFirstPartyRetarget,
     UnpricedAsZero,
+    CacheWriteDetailsDropped,
 }
 
 impl CrossProviderParityMutation {
@@ -89,6 +90,7 @@ impl CrossProviderParityMutation {
             "codex_anthropic_freeform_drift" => Some(Self::CodexAnthropicFreeformDrift),
             "codex_anthropic_first_party_retarget" => Some(Self::CodexAnthropicFirstPartyRetarget),
             "unpriced_as_zero" => Some(Self::UnpricedAsZero),
+            "cache_write_details_dropped" => Some(Self::CacheWriteDetailsDropped),
             _ => None,
         }
     }
@@ -107,6 +109,7 @@ impl CrossProviderParityMutation {
             Self::CodexAnthropicFreeformDrift => "codex_anthropic_freeform_drift",
             Self::CodexAnthropicFirstPartyRetarget => "codex_anthropic_first_party_retarget",
             Self::UnpricedAsZero => "unpriced_as_zero",
+            Self::CacheWriteDetailsDropped => "cache_write_details_dropped",
         }
     }
 
@@ -123,6 +126,7 @@ impl CrossProviderParityMutation {
             "codex_anthropic_freeform_drift",
             "codex_anthropic_first_party_retarget",
             "unpriced_as_zero",
+            "cache_write_details_dropped",
         ]
         .join("|")
     }
@@ -3128,6 +3132,244 @@ async fn check_codex_pricing(seed: u64, clock: &Arc<Clock>) -> Result<(), String
             "pricing total did not flag one unpriced turn: {totals:?}"
         ));
     }
+    check_codex_cache_write_details_wire(seed, clock).await?;
+    Ok(())
+}
+
+fn codex_tool_sse(resp_id: &str, call_id: &str, usage: Value) -> String {
+    let call = json!({
+        "type": "function_call", "id": format!("fc_{call_id}"), "call_id": call_id,
+        "name": TOOL_PROBE, "arguments": "{\"tag\":\"ok\"}"
+    });
+    openai_sse(&[
+        json!({ "type": "response.created", "response": { "id": resp_id, "model": "gpt-6.3-astra" } }),
+        json!({ "type": "response.output_item.added", "output_index": 0, "item": call }),
+        json!({ "type": "response.output_item.done", "output_index": 0, "item": call }),
+        json!({ "type": "response.completed", "response": {
+            "id": resp_id, "model": "gpt-6.3-astra", "status": "completed",
+            "usage": usage, "output": [call]
+        } }),
+    ])
+}
+
+fn codex_text_sse(resp_id: &str, msg_id: &str, text: &str, usage: Value) -> String {
+    let item = json!({
+        "id": msg_id, "type": "message", "role": "assistant",
+        "content": [{ "type": "output_text", "text": text }]
+    });
+    openai_sse(&[
+        json!({ "type": "response.created", "response": { "id": resp_id, "model": "gpt-6.3-astra" } }),
+        json!({ "type": "response.output_text.delta", "delta": text }),
+        json!({ "type": "response.output_item.done", "item": item }),
+        json!({ "type": "response.completed", "response": {
+            "id": resp_id, "model": "gpt-6.3-astra", "status": "completed",
+            "usage": usage, "output": [item]
+        } }),
+    ])
+}
+
+async fn check_codex_cache_write_details_wire(seed: u64, clock: &Arc<Clock>) -> Result<(), String> {
+    use nanocode::agent::usage::CacheWriteTokenDetails;
+    use nanocode_types_core::events::AgentEventKind;
+
+    let split_usage = json!({
+        "input_tokens": 12_000,
+        "input_tokens_details": {
+            "cached_tokens": 4_000, "cache_write_tokens": 7_000,
+            "cache_write_tokens_details": { "ttl_30m_tokens": 3_000, "ttl_12h_tokens": 4_000 }
+        },
+        "output_tokens": 500, "total_tokens": 12_500
+    });
+    let zero_missing = json!({
+        "input_tokens": 100,
+        "input_tokens_details": { "cached_tokens": 20, "cache_write_tokens": 0 },
+        "output_tokens": 10, "total_tokens": 110
+    });
+    let zero_observed = json!({
+        "input_tokens": 100,
+        "input_tokens_details": {
+            "cached_tokens": 20, "cache_write_tokens": 0,
+            "cache_write_tokens_details": { "ttl_30m_tokens": 0, "ttl_12h_tokens": 0 }
+        },
+        "output_tokens": 10, "total_tokens": 110
+    });
+    let unattributed_write = json!({
+        "input_tokens": 500,
+        "input_tokens_details": { "cached_tokens": 0, "cache_write_tokens": 100 },
+        "output_tokens": 20, "total_tokens": 520
+    });
+    let incomplete_split = json!({
+        "input_tokens": 12_000,
+        "input_tokens_details": {
+            "cached_tokens": 4_000, "cache_write_tokens": 7_000,
+            "cache_write_tokens_details": { "ttl_12h_tokens": 4_000 }
+        },
+        "output_tokens": 500, "total_tokens": 12_500
+    });
+    let sender = Arc::new(ScriptedCodexSender::new(vec![
+        codex_tool_sse("resp_cw_1a", "call_cw_1", split_usage.clone()),
+        codex_text_sse("resp_cw_1b", "msg_cw_1", "split", zero_missing),
+        codex_text_sse("resp_cw_2", "msg_cw_2", "zero", zero_observed),
+        codex_tool_sse("resp_cw_3a", "call_cw_3a", split_usage.clone()),
+        codex_tool_sse("resp_cw_3b", "call_cw_3b", unattributed_write),
+        codex_text_sse("resp_cw_3c", "msg_cw_3", "poison", split_usage),
+        codex_text_sse("resp_cw_4", "msg_cw_4", "incomplete", incomplete_split),
+    ]));
+    let client = OpenAi::builder(OpenAiAuth::api_key("sk-sim"))
+        .api_base_url("https://pricing.invalid/v1")
+        .raw_api_events(false)
+        .host_transport(ScriptedCodexHostTransport(sender))
+        .transport(ResponsesTransport::Https)
+        .model(Model::Astra63)
+        .build()
+        .map_err(|error| error.to_string())?;
+    let store = nanocode::session_store(SimSql::open(seed, clock).store())
+        .map_err(|error| error.to_string())?;
+    let runtime = Nanocode::builder()
+        .tools(build_probe_tools("cache-write")?)
+        .runner_management(false)
+        .workspace(std::env::temp_dir())
+        .openai(CodexHarness::new(client).headless(true))
+        .durability(store)
+        .build()
+        .map_err(|error| error.to_string())?;
+    let (agent, mut events) = runtime
+        .spawn()
+        .harness_model(ModelSelection::new(HarnessFamily::Codex, "gpt-6.3-astra"))
+        .build()
+        .await
+        .map_err(|error| error.to_string())?;
+    let expected = CacheWriteTokenDetails::new(3_000, 4_000);
+    let expected_json = json!({ "ttl_30m_tokens": 3_000, "ttl_12h_tokens": 4_000 });
+    let t1 = agent
+        .prompt(PromptRequest::new("split").request_id("req-cache-split"))
+        .await
+        .map_err(|error| error.to_string())?
+        .result()
+        .await
+        .map_err(|error| error.to_string())?;
+    let t1_replay = agent
+        .prompt(PromptRequest::new("split").request_id("req-cache-split"))
+        .await
+        .map_err(|error| error.to_string())?
+        .result()
+        .await
+        .map_err(|error| error.to_string())?;
+    let t2 = agent
+        .prompt(PromptRequest::new("zero"))
+        .await
+        .map_err(|error| error.to_string())?
+        .result()
+        .await
+        .map_err(|error| error.to_string())?;
+    let t3 = agent
+        .prompt(PromptRequest::new("poison"))
+        .await
+        .map_err(|error| error.to_string())?
+        .result()
+        .await
+        .map_err(|error| error.to_string())?;
+    let t4 = agent
+        .prompt(PromptRequest::new("incomplete"))
+        .await
+        .map_err(|error| error.to_string())?
+        .result()
+        .await
+        .map_err(|error| error.to_string())?;
+    let mut call_details = Vec::new();
+    let mut run_details = Vec::new();
+    let mut saw_replayed_split = false;
+    while let Some(event) = events.try_recv() {
+        let payload: Value = event.decode_payload().map_err(|error| error.to_string())?;
+        match event.kind {
+            AgentEventKind::ModelCallCompleted => {
+                call_details.push(
+                    payload["usage"]["input_tokens_details"]
+                        .get("cache_write_tokens_details")
+                        .cloned(),
+                );
+            }
+            AgentEventKind::RunCompleted => {
+                let details = payload["usage"].get("cache_write_tokens_details").cloned();
+                if payload.get("replayed").and_then(Value::as_bool) == Some(true) {
+                    if details.as_ref() == Some(&expected_json) {
+                        saw_replayed_split = true;
+                    }
+                } else {
+                    if payload["warmup_usage"]
+                        .get("cache_write_tokens_details")
+                        .is_some()
+                    {
+                        return Err(format!("unexpected warmup split: {payload}"));
+                    }
+                    run_details.push(details);
+                }
+            }
+            _ => {}
+        }
+    }
+    agent.shutdown().await.map_err(|error| error.to_string())?;
+    runtime
+        .shutdown()
+        .await
+        .map_err(|error| error.to_string())?;
+    let zero_json = json!({ "ttl_30m_tokens": 0, "ttl_12h_tokens": 0 });
+    let incomplete_json = json!({ "ttl_12h_tokens": 4_000 });
+    let expected_calls = vec![
+        Some(expected_json.clone()),
+        None,
+        Some(zero_json.clone()),
+        Some(expected_json.clone()),
+        None,
+        Some(expected_json.clone()),
+        Some(incomplete_json),
+    ];
+    let expected_runs = vec![Some(expected_json.clone()), Some(zero_json), None, None];
+    if call_details != expected_calls || run_details != expected_runs || !saw_replayed_split {
+        return Err(format!(
+            "codex cache write wire mismatch: calls={call_details:?} runs={run_details:?} replayed={saw_replayed_split}"
+        ));
+    }
+    let u1 = t1.usage().ok_or("t1 missing usage")?;
+    let u1_replay = t1_replay.usage().ok_or("t1 replay missing usage")?;
+    let u2 = t2.usage().ok_or("t2 missing usage")?;
+    let u3 = t3.usage().ok_or("t3 missing usage")?;
+    let u4 = t4.usage().ok_or("t4 missing usage")?;
+    if u1.cache_write_tokens_details() != Some(expected)
+        || u1.cache_write_input_tokens() != 7_000
+        || u1.estimated_cost().map(|cost| cost.amount().nano_usd()) != Some(100_648_000)
+        || serde_json::to_value(u1).map_err(|e| e.to_string())?["cache_write_tokens_details"]
+            != expected_json
+        || u1_replay.cache_write_tokens_details() != Some(expected)
+        || u2.cache_write_tokens_details() != Some(CacheWriteTokenDetails::new(0, 0))
+        || u3.cache_write_input_tokens() != 14_100
+        || u3.cache_write_tokens_details().is_some()
+        || u4.cache_write_tokens_details().is_some()
+    {
+        return Err(format!(
+            "codex cache write turn usage mismatch: u1={u1:?} u2={u2:?} u3={u3:?} u4={u4:?}"
+        ));
+    }
+    let warmup_plus_main = CacheWriteTokenDetails::merge_for_totals(
+        3_000,
+        Some(CacheWriteTokenDetails::new(1_000, 2_000)),
+        4_000,
+        Some(CacheWriteTokenDetails::new(2_000, 2_000)),
+    );
+    let zero_invalid = CacheWriteTokenDetails::merge_for_totals(
+        7_000,
+        Some(expected),
+        0,
+        Some(CacheWriteTokenDetails {
+            ttl_30m_tokens: None,
+            ttl_12h_tokens: Some(0),
+        }),
+    );
+    if warmup_plus_main != Some(expected) || zero_invalid.is_some() {
+        return Err(format!(
+            "merge_for_totals invariant broken: sum={warmup_plus_main:?} invalid={zero_invalid:?}"
+        ));
+    }
     Ok(())
 }
 
@@ -3415,8 +3657,12 @@ fn run_checks(
     claude_client_sim::mutate(mutation.claude_client_rule());
     use nanocode_backend_codex::sim::{self, Mutation};
 
-    if mutation == CrossProviderParityMutation::UnpricedAsZero {
-        sim::mutate(Mutation::UnpricedAsZero);
+    match mutation {
+        CrossProviderParityMutation::UnpricedAsZero => sim::mutate(Mutation::UnpricedAsZero),
+        CrossProviderParityMutation::CacheWriteDetailsDropped => {
+            sim::mutate(Mutation::CacheWriteDetailsDropped)
+        }
+        _ => {}
     }
     let checked = run_checks_mutated(seed, mutation);
     sim::mutate(Mutation::None);
