@@ -11,7 +11,10 @@ use std::{
 use nanocode::{
     Agent, ClaudeClient, ForkRequest, Nanocode, NanocodeError, PromptRequest, Tools,
     antigravity::GoogleBuilder,
-    claude::transport::{HttpError, HttpFuture, HttpRequest, HttpResponse, HttpTransport},
+    claude::{
+        ClaudeToolReply, ClaudeTools, ToolDefinition, ToolResultContent,
+        transport::{HttpError, HttpFuture, HttpRequest, HttpResponse, HttpTransport},
+    },
     gates::{ClaudeFold, PiFold},
     pi::{AnthropicEndpoint, Pi, PiBuilder, PiExtract, PiHarness},
 };
@@ -31,6 +34,7 @@ const SESSION: &str = "0190f5a2-7c1e-7000-8000-0000f0b0da78";
 const CUT_CHILD: &str = "0190f5a2-7c1e-7000-8000-0000f0b0da79";
 const RECUT_CHILD: &str = "0190f5a2-7c1e-7000-8000-0000f0b0da7a";
 const TOOL: &str = "probe";
+const LATE_TOOL: &str = "late_probe";
 const BASE_URL: &str = "http://model.sim/v1";
 const PI_MODEL: &str = "claude-haiku-5-5";
 const GEMINI_MODEL: &str = "gemini-4-neon";
@@ -258,6 +262,7 @@ struct Wire {
     hold_tool: AtomicBool,
     running: AtomicBool,
     released: AtomicBool,
+    dynamic_tool: AtomicBool,
     stage: Atom<&'static str>,
 }
 
@@ -588,9 +593,38 @@ async fn open(
             )
             .map_err(|error| format!("claude client: {error}"))?
             .with_transport(ClaudeWire(Arc::clone(wire)));
+            let dynamic = Arc::clone(wire);
             builder
                 .tools(tools(wire)?)
-                .claude(nanocode::ClaudeHarness::new(client).direct_tools_for(|_| true))
+                .claude(
+                    nanocode::ClaudeHarness::new(client)
+                        .direct_tools_for(|_| true)
+                        .configure(move |claude| {
+                            let dynamic = Arc::clone(&dynamic);
+                            Ok(claude.tools_adapter(move |tools| {
+                                let dynamic = Arc::clone(&dynamic);
+                                Ok(tools.dynamic_tools(move || {
+                                    if !dynamic.dynamic_tool.load(Ordering::Acquire) {
+                                        return ClaudeTools::new();
+                                    }
+                                    let def = ToolDefinition {
+                                        name: LATE_TOOL.into(),
+                                        description: "Late dynamic probe".into(),
+                                        input_schema: json!({"type": "object", "properties": {}})
+                                            .into(),
+                                        strict: None,
+                                        defer_loading: false,
+                                        cache_control: None,
+                                    };
+                                    ClaudeTools::new().tool_with_context(def, |_, _| async {
+                                        Ok(ClaudeToolReply::success(ToolResultContent::Text(
+                                            "ok".into(),
+                                        )))
+                                    })
+                                }))
+                            }))
+                        }),
+                )
                 .build()
         }
         Backend::Codex => {
@@ -818,6 +852,7 @@ async fn held_turn(
             .end_after_tools()
             .await
             .map_err(|error| format!("end_after_tools: {error}"))?;
+        wire.dynamic_tool.store(true, Ordering::Release);
         wire.released.store(true, Ordering::Release);
         wire.stage.set("ended result");
         match result.await {
