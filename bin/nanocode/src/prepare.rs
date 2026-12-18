@@ -263,6 +263,7 @@ pub(super) fn prepare<'a>(
                 .collect(),
             codesign: !args.no_codesign,
             skip_finish_check: args.skip_finish_check,
+            image_elision: nanocode::claude::ImageElision::Off,
             no_reasoning_replay: args.no_reasoning_replay,
             tool_output_token_limit: args
                 .tool_output_token_limit
