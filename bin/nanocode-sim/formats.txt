@@ -64,7 +64,7 @@ default claude_fold_cold 3
 default gatelog_snapshot 8
 default gatelog_delta 2
 default gatelog_codex_turn 1
-default gatelog_pi_unlisted unwritten
+default gatelog_pi_unlisted 1
 default gatelog_frame 1
 default codex_model_cut unwritten
 default session_checkpoint nanocode-session-checkpoint/1

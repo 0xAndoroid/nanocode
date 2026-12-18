@@ -944,6 +944,7 @@ default_table='
 1 canary_pi_unlisted_tools_unlisted_dropped canary:8 --scenario pi_unlisted_tools --mutation unlisted_dropped
 1 canary_pi_unlisted_tools_unlisted_unread canary:8 --scenario pi_unlisted_tools --mutation unlisted_unread
 1 canary_pi_unlisted_tools_unlisted_refused canary:8 --scenario pi_unlisted_tools --mutation unlisted_refused
+1 canary_pi_unlisted_tools_unlisted_unreconciled canary:8 --scenario pi_unlisted_tools --mutation unlisted_unreconciled
 1 fork_transient pass --scenario fork_transient
 1 canary_fork_transient_claude_transient_fork_persists canary:8 --scenario fork_transient --mutation claude_transient_fork_persists
 1 canary_fork_transient_claude_transient_fork_changes_cache_key canary:8 --scenario fork_transient --mutation claude_transient_fork_changes_cache_key

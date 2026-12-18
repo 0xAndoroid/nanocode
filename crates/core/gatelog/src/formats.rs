@@ -88,7 +88,7 @@ pub const PI_UNLISTED_VERSION: u8 = 1;
 
 const PI_UNLISTED_RELEASES: [(u8, Option<&str>); 1] = [(PI_UNLISTED_VERSION, None)];
 
-pub const DEFAULT_PI_UNLISTED: Option<u8> = None;
+pub const DEFAULT_PI_UNLISTED: Option<u8> = Some(PI_UNLISTED_VERSION);
 
 #[must_use]
 pub fn pi_unlisted_releases() -> Vec<(u8, Option<&'static str>)> {

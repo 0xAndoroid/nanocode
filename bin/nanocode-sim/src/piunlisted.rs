@@ -3,17 +3,26 @@ use std::{
     process::ExitCode,
     sync::{
         Arc,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
 
 use nanocode::{
     Agent, Nanocode, PromptRequest, Tools,
+    gates::PiFold,
     pi::{AnthropicEndpoint, Pi, PiBuilder, PiExtract, PiHarness},
+    tools::ToolOutput,
 };
-use nanocode_gatelog::{Codec, MemoryGates, ThinkingRetention};
-use nanocode_gates::{GateConfig, GateFacts, Policy, SharedGates, Window};
+use nanocode_durability_core::{StoreError, StoreFuture, fold_facts};
+use nanocode_gatelog::{
+    ChunkKey, ChunkSink, Codec, Encoded, GateError, GateStore, Hash, Head, Key, Kind, LiveSink,
+    MemoryGates, Session, ThinkingRetention, Tip,
+};
+use nanocode_gates::{
+    Continuation, GateConfig, GateFacts, Policy, SharedGates, UNKNOWN_OUTCOME, Window,
+};
 use nanocode_sync::Atom;
+use nanocode_tool_host::effects::{EffectClass, Recovered};
 use serde_json::{Value, json};
 
 use crate::{
@@ -44,6 +53,7 @@ pub enum PiUnlistedToolsMutation {
     UnlistedDropped,
     UnlistedUnread,
     UnlistedRefused,
+    UnlistedUnreconciled,
 }
 
 impl PiUnlistedToolsMutation {
@@ -51,6 +61,7 @@ impl PiUnlistedToolsMutation {
         Self::UnlistedDropped,
         Self::UnlistedUnread,
         Self::UnlistedRefused,
+        Self::UnlistedUnreconciled,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -59,6 +70,7 @@ impl PiUnlistedToolsMutation {
             Self::UnlistedDropped => "unlisted_dropped",
             Self::UnlistedUnread => "unlisted_unread",
             Self::UnlistedRefused => "unlisted_refused",
+            Self::UnlistedUnreconciled => "unlisted_unreconciled",
         }
     }
 
@@ -79,7 +91,13 @@ impl PiUnlistedToolsMutation {
             Self::UnlistedDropped => nanocode_backend_pi::sim::Mutation::UnlistedDropped,
             Self::UnlistedUnread => nanocode_backend_pi::sim::Mutation::UnlistedUnread,
             Self::UnlistedRefused => nanocode_backend_pi::sim::Mutation::UnlistedRefused,
-            Self::None => nanocode_backend_pi::sim::Mutation::None,
+            Self::None | Self::UnlistedUnreconciled => nanocode_backend_pi::sim::Mutation::None,
+        });
+        nanocode_gates::sim::mutate(match self {
+            Self::UnlistedUnreconciled => nanocode_gates::sim::Mutation::NativeUsesUnreconciled,
+            Self::None | Self::UnlistedDropped | Self::UnlistedUnread | Self::UnlistedRefused => {
+                nanocode_gates::sim::Mutation::None
+            }
         });
     }
 }
@@ -89,6 +107,7 @@ pub struct PiUnlistedToolsStats {
     pub cases: u64,
     pub unlisted_runs: u64,
     pub listed_runs: u64,
+    pub reconciled: u64,
     pub model_calls: u64,
 }
 
@@ -97,6 +116,7 @@ impl PiUnlistedToolsStats {
         self.cases += other.cases;
         self.unlisted_runs += other.unlisted_runs;
         self.listed_runs += other.listed_runs;
+        self.reconciled += other.reconciled;
         self.model_calls += other.model_calls;
     }
 }
@@ -106,23 +126,30 @@ enum Case {
     Factory,
     Provider,
     Dropped,
+    KillMidRun,
 }
 
 impl Case {
-    const ALL: [Self; 3] = [Self::Factory, Self::Provider, Self::Dropped];
+    const ALL: [Self; 4] = [
+        Self::Factory,
+        Self::Provider,
+        Self::Dropped,
+        Self::KillMidRun,
+    ];
 
     const fn name(self) -> &'static str {
         match self {
             Self::Factory => "tools_factory",
             Self::Provider => "provider",
             Self::Dropped => "listed_tool_dropped",
+            Self::KillMidRun => "kill_mid_run",
         }
     }
 
     fn calls(self) -> Vec<(&'static str, &'static str, &'static str)> {
         match self {
             Self::Factory => vec![(PROBE_ID, PROBE_TOOL, PROBED)],
-            Self::Provider | Self::Dropped => {
+            Self::Provider | Self::Dropped | Self::KillMidRun => {
                 vec![(PROBE_ID, PROBE_TOOL, PROBED), (READ_ID, READ_TOOL, READ)]
             }
         }
@@ -131,7 +158,7 @@ impl Case {
     const fn listed(self, reopened: bool) -> bool {
         match self {
             Self::Factory => false,
-            Self::Provider => true,
+            Self::Provider | Self::KillMidRun => true,
             Self::Dropped => !reopened,
         }
     }
@@ -156,7 +183,9 @@ impl Wire {
 
     fn reply(&self, body: &[u8]) -> String {
         let body = String::from_utf8_lossy(body).into_owned();
-        let asks = body.rfind(ASK_MARK) > body.rfind(NEXT_MARK) && !body.contains(PROBED_MARK);
+        let asks = body.rfind(ASK_MARK) > body.rfind(NEXT_MARK)
+            && !body.contains(PROBED_MARK)
+            && !body.contains("\"tool_result\"");
         self.bodies.update(|bodies| bodies.push(body.clone()));
         if asks {
             let uses = self
@@ -258,6 +287,18 @@ fn answered(results: &[Value], id: &str, text: &str) -> bool {
     })
 }
 
+fn answered_with_error(results: &[Value], id: &str, text: &str, is_error: bool) -> bool {
+    results.iter().any(|result| {
+        result["tool_use_id"] == id
+            && crate::server::text_of(&result["content"]) == text
+            && result
+                .get("is_error")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+                == is_error
+    })
+}
+
 struct PiWire(Arc<Wire>);
 
 impl nanocode::http::Sender for PiWire {
@@ -329,11 +370,113 @@ impl nanocode_tool_host::runtime::DynamicToolProvider for Provider {
     }
 }
 
-struct ExternalEffects;
+struct ExternalEffects {
+    recovered: Option<Arc<Atom<Vec<String>>>>,
+}
+
+impl ExternalEffects {
+    fn plain() -> Arc<dyn nanocode_gates::Tools> {
+        Arc::new(Self { recovered: None })
+    }
+
+    fn reconciling(recovered: Arc<Atom<Vec<String>>>) -> Arc<dyn nanocode_gates::Tools> {
+        Arc::new(Self {
+            recovered: Some(recovered),
+        })
+    }
+}
 
 impl nanocode_gates::Tools for ExternalEffects {
-    fn effect(&self, _tool: &str) -> nanocode_tool_host::effects::EffectClass {
-        nanocode_tool_host::effects::EffectClass::External
+    fn effect(&self, _tool: &str) -> EffectClass {
+        EffectClass::External
+    }
+
+    fn recover<'a>(
+        &'a self,
+        tool: &'a str,
+        _key: &'a Key,
+    ) -> nanocode::HostFuture<'a, Result<Recovered, String>> {
+        Box::pin(async move {
+            let Some(recorded) = &self.recovered else {
+                return Ok(Recovered::Unknown);
+            };
+            recorded.update(|tools| tools.push(tool.to_owned()));
+            if tool == PROBE_TOOL {
+                Ok(Recovered::Output(ToolOutput::text(PROBED)))
+            } else {
+                Ok(Recovered::Unknown)
+            }
+        })
+    }
+}
+
+struct CrashAfterEffectGates {
+    inner: Arc<MemoryGates>,
+    crashed: Arc<AtomicBool>,
+}
+
+impl CrashAfterEffectGates {
+    fn new(inner: Arc<MemoryGates>, crashed: Arc<AtomicBool>) -> Arc<Self> {
+        Arc::new(Self { inner, crashed })
+    }
+}
+
+impl GateStore for CrashAfterEffectGates {
+    fn claim<'a>(&'a self, session: &'a Session) -> StoreFuture<'a, Result<Head, StoreError>> {
+        self.inner.claim(session)
+    }
+
+    fn tip<'a>(&'a self, session: &'a Session) -> StoreFuture<'a, Result<Option<Tip>, StoreError>> {
+        self.inner.tip(session)
+    }
+
+    fn append<'a>(
+        &'a self,
+        session: &'a Session,
+        head: Head,
+        gate: &'a Encoded,
+    ) -> StoreFuture<'a, Result<Head, GateError>> {
+        Box::pin(async move {
+            let crash = gate.header.kind == Kind::Effect && !self.crashed.load(Ordering::Acquire);
+            let next = self.inner.append(session, head, gate).await?;
+            if crash {
+                self.crashed.store(true, Ordering::Release);
+                std::future::pending::<()>().await;
+            }
+            Ok(next)
+        })
+    }
+
+    fn live<'a>(
+        &'a self,
+        session: &'a Session,
+        sink: &'a mut dyn LiveSink,
+    ) -> StoreFuture<'a, Result<Head, StoreError>> {
+        self.inner.live(session, sink)
+    }
+
+    fn chunks<'a>(
+        &'a self,
+        session: &'a Session,
+        keys: &'a [ChunkKey],
+        sink: &'a mut dyn ChunkSink,
+    ) -> StoreFuture<'a, Result<(), StoreError>> {
+        self.inner.chunks(session, keys, sink)
+    }
+
+    fn template<'a>(
+        &'a self,
+        digest: &'a Hash,
+    ) -> StoreFuture<'a, Result<Option<Vec<u8>>, StoreError>> {
+        self.inner.template(digest)
+    }
+
+    fn put_template<'a>(
+        &'a self,
+        digest: &'a Hash,
+        body: &'a [u8],
+    ) -> StoreFuture<'a, Result<(), StoreError>> {
+        self.inner.put_template(digest, body)
     }
 }
 
@@ -344,12 +487,13 @@ struct Opened {
 }
 
 async fn open(
-    gates: &Arc<MemoryGates>,
+    store: SharedGates,
+    effects: Arc<dyn nanocode_gates::Tools>,
     wire: &Arc<Wire>,
     reopened: bool,
 ) -> Result<Opened, String> {
     let facts = Arc::new(GateFacts::new(GateConfig {
-        store: Arc::clone(gates) as SharedGates,
+        store,
         policy: Policy {
             codec: Codec::Plain,
             at_risk: Default::default(),
@@ -357,7 +501,7 @@ async fn open(
             thinking: ThinkingRetention::Session,
         },
         extract: Arc::new(PiExtract::new(Vec::new())),
-        tools: Arc::new(ExternalEffects),
+        tools: effects,
         workspace: None,
     }));
     let builder = Nanocode::builder()
@@ -374,7 +518,7 @@ async fn open(
                     .build()
             })
         }
-        Case::Provider | Case::Dropped if wire.case.listed(reopened) => builder
+        Case::Provider | Case::Dropped | Case::KillMidRun if wire.case.listed(reopened) => builder
             .tools(
                 Tools::builder()
                     .without_defaults()
@@ -383,7 +527,7 @@ async fn open(
                     .map_err(|error| format!("tools: {error}"))?,
             )
             .tool_provider(Provider(Arc::new(tool(wire, false)))),
-        Case::Provider | Case::Dropped => builder
+        Case::Provider | Case::Dropped | Case::KillMidRun => builder
             .tools(
                 Tools::builder()
                     .without_defaults()
@@ -460,7 +604,13 @@ async fn session(wire: &Arc<Wire>) -> Result<Vec<String>, String> {
     let calls = wire.case.calls();
     let listed = u64::from(wire.case.listed(false));
     let gates = Arc::new(MemoryGates::new());
-    let first = open(&gates, wire, false).await?;
+    let first = open(
+        Arc::clone(&gates) as SharedGates,
+        ExternalEffects::plain(),
+        wire,
+        false,
+    )
+    .await?;
     let answer = ask(&first.agent, ASK, "unlisted-ask").await?;
     let asked = wire.since(0);
     let before = asked.get(1).map(|body| results(body)).unwrap_or_default();
@@ -486,7 +636,13 @@ async fn session(wire: &Arc<Wire>) -> Result<Vec<String>, String> {
         ));
     }
     close(first).await?;
-    let second = open(&gates, wire, true).await?;
+    let second = open(
+        Arc::clone(&gates) as SharedGates,
+        ExternalEffects::plain(),
+        wire,
+        true,
+    )
+    .await?;
     let from = wire.calls();
     ask(&second.agent, NEXT, "unlisted-next").await?;
     let next = wire.since(from);
@@ -505,33 +661,182 @@ async fn session(wire: &Arc<Wire>) -> Result<Vec<String>, String> {
     Ok(wrong)
 }
 
+fn run_kill_mid_run(
+    seed: u64,
+    clock: &Arc<Clock>,
+    wire: &Arc<Wire>,
+    label: &str,
+) -> Result<u64, String> {
+    let gates = Arc::new(MemoryGates::new());
+    let crashed = Arc::new(AtomicBool::new(false));
+    let crash_gates = CrashAfterEffectGates::new(Arc::clone(&gates), Arc::clone(&crashed));
+    let (ended, first_out) = epoch(seed, clock, &format!("{label} crash"), async {
+        let first = open(
+            Arc::clone(&crash_gates) as SharedGates,
+            ExternalEffects::plain(),
+            wire,
+            false,
+        )
+        .await?;
+        ask(&first.agent, ASK, "unlisted-ask").await?;
+        close(first).await
+    });
+    if !crashed.load(Ordering::Acquire) {
+        return Err(format!(
+            "{label}: never hit the Effect gate before ending ({ended:?}, {first_out:?})"
+        ));
+    }
+    if !matches!(ended, Ended::Stuck | Ended::Crashed) {
+        return Err(format!(
+            "{label}: expected stuck/crashed epoch, got {ended:?}"
+        ));
+    }
+    if wire.calls() != 1
+        || wire.probes.load(Ordering::Acquire) != 0
+        || wire.reads.load(Ordering::Acquire) != 0
+    {
+        return Err(format!(
+            "{label}: before crash saw {} model calls, {} unlisted and {} listed runs, expected 1/0/0",
+            wire.calls(),
+            wire.probes.load(Ordering::Acquire),
+            wire.reads.load(Ordering::Acquire),
+        ));
+    }
+
+    let recovered = Arc::new(Atom::new(Vec::new()));
+    let outcome = match epoch(seed, clock, &format!("{label} reopen"), async {
+        let mut wrong = Vec::new();
+        let second = open(
+            Arc::clone(&gates) as SharedGates,
+            ExternalEffects::reconciling(Arc::clone(&recovered)),
+            wire,
+            true,
+        )
+        .await?;
+        let interrupted = second.agent.interrupted_requests();
+        if !interrupted.iter().any(|id| id == "unlisted-ask") {
+            wrong.push(format!(
+                "restart reported interrupted requests {interrupted:?}, missing unlisted-ask"
+            ));
+        }
+        let from = wire.calls();
+        let answer = ask(&second.agent, ASK, "unlisted-ask").await?;
+        let resumed = wire.since(from);
+        let reconciled = resumed
+            .first()
+            .map(|body| results(body))
+            .unwrap_or_default();
+        if answer != DONE || resumed.len() != 1 {
+            wrong.push(format!(
+                "resumed turn answered {answer:?} after {} model calls, expected {DONE:?} after 1 call",
+                resumed.len()
+            ));
+        }
+        if wire.probes.load(Ordering::Acquire) != 0 || wire.reads.load(Ordering::Acquire) != 0 {
+            wrong.push(format!(
+                "reconciled tools ran locally ({} unlisted, {} listed), expected 0/0",
+                wire.probes.load(Ordering::Acquire),
+                wire.reads.load(Ordering::Acquire),
+            ));
+        }
+        let recovered_tools = recovered.read(Clone::clone);
+        let probe_recovered = recovered_tools
+            .iter()
+            .filter(|name| name.as_str() == PROBE_TOOL)
+            .count();
+        let read_recovered = recovered_tools
+            .iter()
+            .filter(|name| name.as_str() == READ_TOOL)
+            .count();
+        if probe_recovered != 1 || read_recovered != 1 {
+            wrong.push(format!(
+                "reconcile recovered {recovered_tools:?}, expected {PROBE_TOOL} once and {READ_TOOL} once"
+            ));
+        }
+        if reconciled.len() != 2
+            || !answered_with_error(&reconciled, PROBE_ID, PROBED, false)
+            || !answered_with_error(&reconciled, READ_ID, UNKNOWN_OUTCOME, true)
+        {
+            wrong.push(format!(
+                "resumed request carried results {reconciled:?}, expected {PROBE_ID}={PROBED:?} (ok) and {READ_ID}={UNKNOWN_OUTCOME:?} (error)"
+            ));
+        }
+        let folded = fold_facts::<PiFold>(&*second.facts.log(SESSION))
+            .await
+            .map_err(|error| format!("fold after reconcile: {error}"))?;
+        if let Err(error) = folded.state().closed_history() {
+            wrong.push(format!(
+                "folded history after reconcile failed validation: {error}"
+            ));
+        }
+        close(second).await?;
+
+        let third = open(
+            Arc::clone(&gates) as SharedGates,
+            ExternalEffects::plain(),
+            wire,
+            true,
+        )
+        .await?;
+        let from_next = wire.calls();
+        ask(&third.agent, NEXT, "unlisted-next").await?;
+        let next = wire.since(from_next);
+        let after = next.first().map(|body| results(body)).unwrap_or_default();
+        if next.len() != 1 || !next[0].contains(ASK_MARK) || after != reconciled {
+            wrong.push(format!(
+                "cold reopen after reconcile sent {} requests with results {after:?}, expected 1 with {reconciled:?}",
+                next.len()
+            ));
+        }
+        if wire.probes.load(Ordering::Acquire) != 0 || wire.reads.load(Ordering::Acquire) != 0 {
+            wrong.push("cold reopen after reconcile ran a tool again".to_owned());
+        }
+        close(third).await?;
+        Ok(wrong)
+    }) {
+        (Ended::Finished, Some(Ok(wrong))) if wrong.is_empty() => Ok(()),
+        (Ended::Finished, Some(Ok(wrong))) => Err(format!("{label}: {}", wrong.join("; "))),
+        (Ended::Finished, Some(Err(error))) => Err(format!("{label}: {error}")),
+        (ended, _) => Err(format!(
+            "{label}: reopen ended {ended:?} without a result after {} model calls",
+            wire.calls()
+        )),
+    };
+    outcome?;
+    Ok(recovered.read(Vec::len) as u64)
+}
+
 fn run_case(
     seed: u64,
     case: Case,
     mutation: PiUnlistedToolsMutation,
 ) -> Result<PiUnlistedToolsStats, String> {
     mutation.apply();
-    nanocode_gatelog::sim::release_pi_unlisted(true);
     let clock = Clock::new();
     crate::host::enter(seed, &clock);
     let wire = Arc::new(Wire::new(case));
     let label = format!("pi_unlisted_tools {} Gates", case.name());
-    let outcome = match epoch(seed, &clock, &label, session(&wire)) {
-        (Ended::Finished, Some(Ok(wrong))) if wrong.is_empty() => Ok(()),
-        (Ended::Finished, Some(Ok(wrong))) => Err(format!("{label}: {}", wrong.join("; "))),
-        (Ended::Finished, Some(Err(error))) => Err(format!("{label}: {error}")),
-        (ended, _) => Err(format!(
-            "{label}: ended {ended:?} without a result after {} model calls",
-            wire.calls()
-        )),
+    let outcome = match case {
+        Case::KillMidRun => run_kill_mid_run(seed, &clock, &wire, &label),
+        Case::Factory | Case::Provider | Case::Dropped => {
+            match epoch(seed, &clock, &label, session(&wire)) {
+                (Ended::Finished, Some(Ok(wrong))) if wrong.is_empty() => Ok(0),
+                (Ended::Finished, Some(Ok(wrong))) => Err(format!("{label}: {}", wrong.join("; "))),
+                (Ended::Finished, Some(Err(error))) => Err(format!("{label}: {error}")),
+                (ended, _) => Err(format!(
+                    "{label}: ended {ended:?} without a result after {} model calls",
+                    wire.calls()
+                )),
+            }
+        }
     };
-    nanocode_gatelog::sim::release_pi_unlisted(false);
     PiUnlistedToolsMutation::None.apply();
-    outcome?;
+    let reconciled = outcome?;
     Ok(PiUnlistedToolsStats {
         cases: 1,
         unlisted_runs: wire.probes.load(Ordering::Acquire),
         listed_runs: wire.reads.load(Ordering::Acquire),
+        reconciled,
         model_calls: wire.calls() as u64,
     })
 }
@@ -554,8 +859,12 @@ fn run_checks(
     let digest = fnv(
         FNV_OFFSET,
         format!(
-            "{} {} {} {}",
-            stats.cases, stats.unlisted_runs, stats.listed_runs, stats.model_calls
+            "{} {} {} {} {}",
+            stats.cases,
+            stats.unlisted_runs,
+            stats.listed_runs,
+            stats.reconciled,
+            stats.model_calls
         )
         .as_bytes(),
     );

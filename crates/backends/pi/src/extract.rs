@@ -2,6 +2,7 @@ use crate::fold::PiDecision;
 use crate::types::{PiContent, PiModelResponse};
 use nanocode_gatelog::{Block, Status};
 use nanocode_gates::{Decided, Extract, Extracted, Intended, Summarized, Used};
+use nanocode_tool_host::ToolOutput;
 use serde_json::value::RawValue;
 
 pub struct PiExtract {
@@ -187,5 +188,24 @@ impl Extract for PiExtract {
             Status::Ok
         };
         Ok((status, output.get().as_bytes().to_vec()))
+    }
+
+    fn recovered(&self, output: &ToolOutput) -> Option<Box<RawValue>> {
+        let (content, is_error) = crate::tools::tool_output_to_pi_content(output);
+        serde_json::value::to_raw_value(&serde_json::json!({
+            "content": content,
+            "is_error": is_error,
+            "success": !is_error,
+        }))
+        .ok()
+    }
+
+    fn failed(&self, text: &str) -> Result<Box<RawValue>, String> {
+        serde_json::value::to_raw_value(&serde_json::json!({
+            "content": [PiContent::Text { text: text.to_owned() }],
+            "is_error": true,
+            "success": false,
+        }))
+        .map_err(|error| error.to_string())
     }
 }
