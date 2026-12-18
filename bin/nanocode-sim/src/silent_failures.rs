@@ -861,9 +861,29 @@ async fn check_antigravity_fast_mode_and_routed_spawn(kv: SimSql) -> Result<(), 
         .build()
         .await
         .map_err(|error| format!("parent spawn: {error}"))?;
-    if parent.set_fast_mode(true).await.is_ok() {
-        return Err("NC-C1-05: Antigravity set_fast_mode(true) must be rejected".to_owned());
+    parent.set_fast_mode(true).await.map_err(|error| {
+        format!("NC-C1-05: Antigravity gemini-4-neon set_fast_mode(true) must succeed: {error}")
+    })?;
+    parent.set_fast_mode(false).await.map_err(|error| {
+        format!("NC-C1-05: Antigravity set_fast_mode(false) reset failed: {error}")
+    })?;
+    let (non_priority, _non_priority_events) = runtime
+        .spawn()
+        .backend::<Gemini>()
+        .model("claude-sonnet-4-6")
+        .build()
+        .await
+        .map_err(|error| format!("non-priority spawn: {error}"))?;
+    if non_priority.set_fast_mode(true).await.is_ok() {
+        return Err(
+            "NC-C1-05: Antigravity non-priority model set_fast_mode(true) must be rejected"
+                .to_owned(),
+        );
     }
+    non_priority
+        .shutdown()
+        .await
+        .map_err(|error| format!("non-priority shutdown: {error}"))?;
     parent
         .set_thinking(Thinking::Low)
         .await
