@@ -34,6 +34,8 @@ struct Case {
     resume: Option<String>,
     tier: Option<String>,
     thinking: Option<String>,
+    auth_mode: Option<String>,
+    cache_ttl: Option<String>,
     hand: Option<String>,
     pass_env: Vec<(String, String)>,
     prompts: Vec<(String, String)>,
@@ -49,13 +51,22 @@ struct Case {
 impl Case {
     fn options(self) -> io::Result<OpenOptions> {
         let pi = self.harness == "pi";
-        let plan = self.harness == "antigravity";
+        let auth_mode = self.auth_mode.unwrap_or_else(|| {
+            if self.harness == "antigravity" {
+                "plan"
+            } else {
+                "api-key"
+            }
+            .into()
+        });
+        let plan = auth_mode == "plan";
         let mut options = OpenOptions {
             home: self.home,
             cwd: env::current_dir()?.display().to_string(),
             model: self.model,
             harness: self.harness,
-            auth_mode: Some(if plan { "plan" } else { "api-key" }.into()),
+            auth_mode: Some(auth_mode),
+            cache_ttl: self.cache_ttl,
             base_url: pi.then_some(self.endpoint),
             provider: pi.then(|| "openai".into()),
             settings: self.settings,
@@ -229,6 +240,7 @@ fn main() -> io::Result<()> {
                 }
             }
             "no_deadline" => config.settings.tool_timeout_max_ms = None,
+            "drop_cache_ttl" => config.cache_ttl = None,
             _ => return Err(io::Error::other("unknown scenario mutation")),
         }
     }
