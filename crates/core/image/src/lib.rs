@@ -9,6 +9,7 @@ use nanocode_sys::base64::STANDARD;
 mod bmp;
 mod codec;
 mod decode;
+mod elision;
 mod metadata;
 mod pam;
 mod pixels;
@@ -22,6 +23,10 @@ pub use codec::{Builtin, Codec, Encoding, Filter, encode, install};
 pub use decode::{
     DEFAULT_ALLOC_BYTES_MAX, DecodeError, Decoded, Decoder, Format, Header, Limits, dimensions,
     guess_format,
+};
+pub use elision::{
+    ElidedImage, ElisionMessage, ElisionMessageKind, ElisionPlan, ToolImage, ToolImageSource,
+    elision_placeholder, finished_turns_end, plan_elision,
 };
 pub use pixels::{Image, Pixels, RgbLayout};
 pub use resample::lanczos3;

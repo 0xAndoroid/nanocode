@@ -1,3 +1,8 @@
+#[path = "claude_image_elision.rs"]
+mod image_elision;
+
+pub(crate) use image_elision::check_image_elision_spliced;
+
 use std::{
     cell::RefCell,
     collections::VecDeque,
@@ -3094,6 +3099,7 @@ pub fn run(
     check_tool_schema_canonicalization(seed, stats, digest)?;
     check_blob_image_eviction(seed, stats, digest)?;
     check_subscription_default_one_hour_cache(seed, stats, digest)?;
+    image_elision::run(seed, stats, digest)?;
     Ok(())
 }
 
