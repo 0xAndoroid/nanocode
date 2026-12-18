@@ -40,7 +40,6 @@ use crate::client::{
     transport::{
         SendOutcome,
         error::Credentials,
-        idle::HedgeProgress,
         platform::{self, ServiceFuture},
     },
 };
@@ -497,9 +496,10 @@ impl ResponsesService {
         let sent = self.send_websocket(connection, request).await?;
         let request = request.as_ref();
         let starts = stream::Starts::default();
+        let progress = stream::ProgressDeadline::new();
         let (hedge, buffered) = match (request.kind, self.config.hedging.as_deref()) {
             (ResponsesAttemptKind::Generation, Some(hedging)) => {
-                self.hedge_websocket(connection, request, hedging, &starts)
+                self.hedge_websocket(connection, request, hedging, &starts, &progress)
                     .await?
             }
             _ => (HedgeOutcome::Unneeded, VecDeque::new()),
@@ -521,7 +521,7 @@ impl ResponsesService {
             })?;
         let output = match request.kind {
             ResponsesAttemptKind::Warmup => ResponsesOutput::Warmup(
-                receive_warmup(socket, request, &credentials)
+                receive_warmup(socket, request, &credentials, &progress)
                     .await
                     .map_err(|error| error.with_connection_generation(generation))?,
             ),
@@ -529,12 +529,15 @@ impl ResponsesService {
                 let mut output = stream::receive(
                     &mut stream::Primed::new(buffered, socket),
                     request.freeform_calls(self.config.responses_gateway.as_deref()),
-                    ResponsesTransport::WebSocket.as_str(),
-                    &request.observer,
-                    &credentials,
-                    required_call_index(request)?,
+                    stream::StreamContext {
+                        transport: ResponsesTransport::WebSocket.as_str(),
+                        observer: &request.observer,
+                        credentials: &credentials,
+                        call_index: required_call_index(request)?,
+                        progress: &progress,
+                        started_at,
+                    },
                     &starts,
-                    started_at,
                     request.model_call_started_at,
                 )
                 .await
@@ -550,11 +553,14 @@ impl ResponsesService {
                 stream::receive_compaction(
                     socket,
                     request.is_local_compaction(),
-                    ResponsesTransport::WebSocket.as_str(),
-                    &request.observer,
-                    &credentials,
-                    required_call_index(request)?,
-                    started_at,
+                    stream::StreamContext {
+                        transport: ResponsesTransport::WebSocket.as_str(),
+                        observer: &request.observer,
+                        credentials: &credentials,
+                        call_index: required_call_index(request)?,
+                        progress: &progress,
+                        started_at,
+                    },
                 )
                 .await
                 .map_err(|error| error.with_connection_generation(generation))?,
@@ -583,6 +589,7 @@ impl ResponsesService {
         request: &ResponsesAttempt,
         hedging: &Hedging,
         starts: &stream::Starts,
+        progress: &stream::ProgressDeadline,
     ) -> Result<(HedgeOutcome, VecDeque<ReceivedText>), ResponsesServiceError> {
         let call_index = required_call_index(request)?;
         let generation = connection.generation;
@@ -598,16 +605,15 @@ impl ResponsesService {
                 generation,
             ));
         };
-        let progress = &HedgeProgress::new();
         let (ready, mut prepared) = nanocode_sync::oneshot::channel();
         let primary = async {
             let output = async {
-                stream::first_output_with_progress(
+                stream::first_output(
                     socket,
                     &request.observer.events,
                     call_index,
                     starts,
-                    || progress.record(),
+                    progress,
                 )
                 .await
                 .map(Lead::Primary)
@@ -676,12 +682,12 @@ impl ResponsesService {
                         generation + 1,
                     ));
                 }
-                let buffered = stream::first_output_with_progress(
+                let buffered = stream::first_output(
                     &mut established.socket,
                     &request.observer.events,
                     call_index,
                     starts,
-                    || progress.record(),
+                    progress,
                 )
                 .await
                 .map_err(|error| error.with_connection_generation(generation + 1))?;
@@ -1523,10 +1529,17 @@ async fn receive_warmup(
     socket: &mut ResponsesSocket,
     request: &ResponsesAttempt,
     credentials: &Credentials,
+    progress: &stream::ProgressDeadline,
 ) -> Result<WarmupResponse, ResponsesServiceError> {
+    #[derive(serde::Deserialize)]
+    struct Kind<'a> {
+        #[serde(rename = "type", borrow)]
+        kind: Cow<'a, str>,
+    }
+
     let mut first_event = true;
     loop {
-        let received = socket.next_text().await?;
+        let received = progress.wait(socket.next_text()).await??;
         let parsed = decode_event::<WarmupServerEvent>(received.text.as_str())?;
         let raw_event = credentials.redact(parsed.raw);
         let raw_event = raw_event.as_ref();
@@ -1559,8 +1572,16 @@ async fn receive_warmup(
                 ))
                 .with_connection_renewal(first_event));
             }
-            WarmupServerEvent::Created { response } => drop(response.id),
-            WarmupServerEvent::Other => {}
+            WarmupServerEvent::Created { response } => {
+                drop(response.id);
+                progress.record_ignored(Some("response.created"));
+            }
+            WarmupServerEvent::Other => {
+                let kind = serde_json::from_str::<Kind<'_>>(parsed.raw)
+                    .ok()
+                    .map(|event| event.kind);
+                progress.record_ignored(kind.as_deref());
+            }
         }
         first_event = false;
     }
@@ -1583,3 +1604,6 @@ struct Target<'a> {
     transport: ResponsesTransport,
     hedge: bool,
 }
+
+#[cfg(all(test, not(target_family = "wasm")))]
+mod tests;

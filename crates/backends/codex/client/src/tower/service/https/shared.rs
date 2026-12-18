@@ -134,37 +134,44 @@ async fn run_once(
     let send_started_at = Instant::now();
     let turn_state = connection.turn_state.clone();
     let starts = stream::Starts::default();
+    let progress = stream::ProgressDeadline::new();
     let (hedge, opened) = match (request.kind, service.config.hedging.as_deref()) {
         (ResponsesAttemptKind::Generation, Some(hedging)) => {
             let mut hedge_credentials = Credentials::new();
             let generation = connection.generation;
-            let hedged = hedging
-                .race_when(
-                    request.model().as_str(),
-                    Box::pin(open(
-                        service,
-                        request,
-                        &encoded,
-                        &mut connection.credentials,
-                        turn_state.as_deref(),
-                        Some(&starts),
-                    )),
-                    || {
-                        Some(Box::pin(async {
-                            let encoded = service.plan_request(None, generation, request, true)?;
-                            open(
-                                service,
-                                request,
-                                &encoded,
-                                &mut hedge_credentials,
-                                None,
-                                Some(&starts),
-                            )
-                            .await
-                        }))
-                    },
+            let race = hedging.race_when(
+                request.model().as_str(),
+                Box::pin(open(
+                    service,
+                    request,
+                    &encoded,
+                    &mut connection.credentials,
+                    turn_state.as_deref(),
+                    Some(&starts),
+                    &progress,
+                )),
+                || {
+                    Some(Box::pin(async {
+                        let encoded = service.plan_request(None, generation, request, true)?;
+                        open(
+                            service,
+                            request,
+                            &encoded,
+                            &mut hedge_credentials,
+                            None,
+                            Some(&starts),
+                            &progress,
+                        )
+                        .await
+                    }))
+                },
+            );
+            let hedged = progress.wait(race).await.map_err(|error| {
+                (
+                    ResponsesServiceError::responses(error, FailurePhase::Receive, 0),
+                    None,
                 )
-                .await;
+            })?;
             connection.credentials.extend(&hedge_credentials);
             (
                 hedged.outcome,
@@ -173,16 +180,24 @@ async fn run_once(
         }
         _ => (
             HedgeOutcome::Unneeded,
-            Box::pin(open(
-                service,
-                request,
-                &encoded,
-                &mut connection.credentials,
-                turn_state.as_deref(),
-                None,
-            ))
-            .await
-            .map_err(|error| (error, None))?,
+            progress
+                .wait(Box::pin(open(
+                    service,
+                    request,
+                    &encoded,
+                    &mut connection.credentials,
+                    turn_state.as_deref(),
+                    None,
+                    &progress,
+                )))
+                .await
+                .map_err(|error| {
+                    (
+                        ResponsesServiceError::responses(error, FailurePhase::Receive, 0),
+                        None,
+                    )
+                })?
+                .map_err(|error| (error, None))?,
         ),
     };
     let Opened {
@@ -207,12 +222,15 @@ async fn run_once(
             let mut output = stream::receive(
                 &mut stream::Primed::new(buffered, &mut response),
                 request.freeform_calls(service.config.responses_gateway.as_deref()),
-                transport,
-                &request.observer,
-                &connection.credentials,
-                call_index,
+                stream::StreamContext {
+                    transport,
+                    observer: &request.observer,
+                    credentials: &connection.credentials,
+                    call_index,
+                    progress: &progress,
+                    started_at,
+                },
                 &starts,
-                started_at,
                 request.model_call_started_at,
             )
             .await
@@ -229,11 +247,14 @@ async fn run_once(
                 stream::receive_compaction(
                     &mut stream::Primed::new(buffered, &mut response),
                     request.is_local_compaction(),
-                    transport,
-                    &request.observer,
-                    &connection.credentials,
-                    call_index,
-                    started_at,
+                    stream::StreamContext {
+                        transport,
+                        observer: &request.observer,
+                        credentials: &connection.credentials,
+                        call_index,
+                        progress: &progress,
+                        started_at,
+                    },
                 )
                 .await
                 .map_err(|error| (error, Some(auth.clone())))?,
@@ -292,6 +313,7 @@ async fn open(
     credentials: &mut Credentials,
     turn_state: Option<&str>,
     prime: Option<&stream::Starts>,
+    progress: &stream::ProgressDeadline,
 ) -> Result<Opened, ResponsesServiceError> {
     let (mut response, metadata, auth) =
         send_with_auth_recovery(service, request, encoded, credentials, turn_state)
@@ -304,6 +326,7 @@ async fn open(
             &request.observer.events,
             required_call_index(request)?,
             starts,
+            progress,
         )
         .await?
     } else {
