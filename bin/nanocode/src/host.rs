@@ -739,6 +739,7 @@ pub struct HostConfig {
     pub direct_tools: Vec<String>,
     pub codesign: bool,
     pub skip_finish_check: bool,
+    pub image_elision: nanocode::claude::ImageElision,
     pub no_reasoning_replay: bool,
     pub tool_output_token_limit: Option<usize>,
     pub lean_tool_arguments: bool,
@@ -1276,6 +1277,7 @@ impl Host {
                 Some(CacheTtlConfig::Claude(ttl)) => Some(ttl),
                 _ => None,
             };
+            let image_elision = config.image_elision;
             let claude = ClaudeHarness::new(identified(
                 config
                     .clients
@@ -1297,7 +1299,8 @@ impl Host {
             .configure(move |builder| {
                 let builder = builder
                     .hedging(std::sync::Arc::clone(&hedging))
-                    .omit_custom_model_thinking(no_reasoning_replay);
+                    .omit_custom_model_thinking(no_reasoning_replay)
+                    .image_elision(image_elision);
                 let builder = match claude_cache_ttl {
                     Some(nanocode::claude::CacheTtl::OneHour) => builder.cache_one_hour(),
                     Some(nanocode::claude::CacheTtl::FiveMinutes) => builder.cache_five_minutes(),
