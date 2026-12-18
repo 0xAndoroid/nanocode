@@ -14,7 +14,9 @@ use nanocode::{
     codex::{Model, OpenAiAuth, transport::ResponsesTransport},
     durability::DurableSession,
 };
-use nanocode_agent::configuration::{HostServices, NativeDefaults, RuntimeBackend, RuntimeDefaults};
+use nanocode_agent::configuration::{
+    HostServices, NativeDefaults, RuntimeBackend, RuntimeDefaults,
+};
 use nanocode_agent_core::{AgentHandle, BackendId, SpawnOptions, backend::BackendFuture};
 use nanocode_backend_codex::durability::CodexExtract;
 use nanocode_durability_core::{FactLogs, Outcome};
@@ -601,13 +603,23 @@ pub(super) fn epoch(
     scope: &str,
     work: impl Future<Output = Result<(), String>>,
 ) -> (Ended, Option<Result<(), String>>) {
+    epoch_with_limit(seed, clock, scope, EPOCH_LIMIT, work)
+}
+
+fn epoch_with_limit(
+    seed: u64,
+    clock: &Arc<Clock>,
+    scope: &str,
+    limit: Duration,
+    work: impl Future<Output = Result<(), String>>,
+) -> (Ended, Option<Result<(), String>>) {
     crate::host::entered(seed, clock, || {
         let result = RefCell::new(None);
         let mut executor = Executor::new(Arc::clone(clock), Rng::derive(seed, scope));
         let task: Task<'_> = Box::pin(async {
             result.replace(Some(work.await));
         });
-        let limit = u64::try_from(EPOCH_LIMIT.as_nanos()).expect("the deadline fits in u64");
+        let limit = u64::try_from(limit.as_nanos()).expect("the deadline fits in u64");
         let ended = executor.run(vec![task], Some(clock.now_ns() + limit));
         while !crate::host::spawned().is_empty() {}
         (ended, result.into_inner())
@@ -780,10 +792,14 @@ fn scenario(run: &mut Run) -> Result<(), String> {
     let (resumed_from, kept) = if in_call {
         run.cover("codex_children_crash_in_model_call");
         let held = first_turns[usize::try_from(crashed).expect("a turn index fits in usize")];
-        let first = epoch(
+        let crash_limit =
+            (nanocode_backend_codex::client::__private::model_progress_deadline_for_sim() / 2)
+                .min(EPOCH_LIMIT);
+        let first = epoch_with_limit(
             seed,
             &clock,
             SCOPE,
+            crash_limit,
             child(
                 Arc::clone(&memory),
                 Arc::clone(&live),
@@ -956,7 +972,10 @@ fn scenario(run: &mut Run) -> Result<(), String> {
             ),
             (arm == Arm::Fork, false),
         );
-        match finished("the restarted session store", epoch(seed, &clock, RESTARTED, work)) {
+        match finished(
+            "the restarted session store",
+            epoch(seed, &clock, RESTARTED, work),
+        ) {
             Ok(()) => run.cover("codex_children_recorded"),
             Err(error) => run.fail(Invariant::D1, error),
         }

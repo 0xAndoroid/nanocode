@@ -1,7 +1,12 @@
 use std::{
     borrow::Cow,
     collections::{HashMap, VecDeque},
-    sync::atomic::{AtomicBool, Ordering},
+    future::Future,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
+    time::Duration,
 };
 
 use crate::client::{
@@ -13,6 +18,7 @@ use crate::client::{
 };
 use nanocode_hedge::HedgeOutcome;
 use nanocode_platform::Instant;
+use nanocode_sync::Atom;
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 
@@ -21,9 +27,99 @@ use crate::client::{
     attempt::ResponsesObserver,
     service_error::{FailurePhase, ResponsesServiceError},
     socket::{ReceivedText, ResponsesSocket},
-    telemetry::{ApiEvent, ApiEventData, elapsed_ns},
+    telemetry::{ApiEvent, ApiEventData, duration_ns, elapsed_ns},
     transport::{error::Credentials, freeform::FreeformCalls},
 };
+
+pub(crate) const MODEL_PROGRESS_DEADLINE: Duration = Duration::from_secs(300);
+
+pub(crate) struct ProgressDeadline {
+    origin: Instant,
+    deadline_ns: AtomicU64,
+    ignored_frames: AtomicU64,
+    last_ignored_type: Atom<Option<Arc<str>>>,
+}
+
+impl ProgressDeadline {
+    pub(crate) fn new() -> Self {
+        Self {
+            origin: nanocode_platform::now(),
+            deadline_ns: AtomicU64::new(duration_ns(MODEL_PROGRESS_DEADLINE)),
+            ignored_frames: AtomicU64::new(0),
+            last_ignored_type: Atom::new(None),
+        }
+    }
+
+    pub(crate) fn observe(&self, kind: &str) {
+        if is_progress_wire_event(kind) {
+            self.record_progress();
+        } else {
+            self.record_ignored(Some(kind));
+        }
+    }
+
+    pub(crate) fn record_progress(&self) {
+        let next = nanocode_platform::now()
+            .saturating_duration_since(self.origin)
+            .saturating_add(MODEL_PROGRESS_DEADLINE);
+        self.deadline_ns.store(duration_ns(next), Ordering::Release);
+        if self.ignored_frames.swap(0, Ordering::Relaxed) > 0 {
+            self.last_ignored_type.set(None);
+        }
+    }
+
+    pub(crate) fn record_ignored(&self, kind: Option<&str>) {
+        self.ignored_frames.fetch_add(1, Ordering::Relaxed);
+        if let Some(kind) = kind
+            && self.last_ignored_type.get().as_deref() != Some(kind)
+        {
+            self.last_ignored_type.set(Some(Arc::from(kind)));
+        }
+    }
+
+    fn deadline(&self) -> Instant {
+        self.origin + Duration::from_nanos(self.deadline_ns.load(Ordering::Acquire))
+    }
+
+    fn stalled(&self) -> ResponsesError {
+        ResponsesError::Stalled {
+            seconds: MODEL_PROGRESS_DEADLINE.as_secs(),
+            ignored_frames: self.ignored_frames.load(Ordering::Relaxed),
+            last_ignored_type: self.last_ignored_type.get().as_deref().map(str::to_owned),
+        }
+    }
+
+    pub(crate) fn check(&self) -> Result<(), ResponsesError> {
+        if !crate::sim::mutated(crate::sim::Mutation::ModelProgressDeadlineDisabled)
+            && nanocode_platform::now() >= self.deadline()
+        {
+            return Err(self.stalled());
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn wait<T>(
+        &self,
+        future: impl Future<Output = T>,
+    ) -> Result<T, ResponsesError> {
+        if crate::sim::mutated(crate::sim::Mutation::ModelProgressDeadlineDisabled) {
+            return Ok(future.await);
+        }
+        let mut future = std::pin::pin!(future);
+        loop {
+            let deadline = self.deadline();
+            if nanocode_platform::now() >= deadline {
+                return Err(self.stalled());
+            }
+            if let Ok(result) = nanocode_platform::timeout_at(deadline, &mut future).await {
+                return Ok(result);
+            }
+            if nanocode_platform::now() >= self.deadline() {
+                return Err(self.stalled());
+            }
+        }
+    }
+}
 
 #[derive(Deserialize, Serialize)]
 pub struct GenerationOutput {
@@ -280,6 +376,10 @@ pub(crate) trait ResponseEventSource {
     async fn next_text(&mut self) -> Result<ReceivedText, ResponsesError>;
 
     fn try_next_text(&mut self) -> Result<Option<ReceivedText>, ResponsesError>;
+
+    fn is_primed(&self) -> bool {
+        false
+    }
 }
 
 impl ResponseEventSource for ResponsesSocket {
@@ -342,6 +442,10 @@ impl<S: ResponseEventSource> ResponseEventSource for Primed<'_, S> {
             None => self.source.try_next_text(),
         }
     }
+
+    fn is_primed(&self) -> bool {
+        !self.buffered.is_empty()
+    }
 }
 
 #[derive(Default)]
@@ -378,21 +482,33 @@ impl Starts {
     }
 }
 
+fn is_progress_wire_event(kind: &str) -> bool {
+    matches!(
+        kind,
+        "response.output_text.delta"
+            | "response.refusal.delta"
+            | "response.reasoning_summary_text.delta"
+            | "response.reasoning_summary.delta"
+            | "response.reasoning_text.delta"
+            | "response.output_item.added"
+            | "response.output_item.done"
+            | "response.function_call_arguments.delta"
+            | "response.custom_tool_call_input.delta"
+            | "response.output_text.done"
+            | "response.refusal.done"
+            | "response.completed"
+            | "response.incomplete"
+            | "response.failed"
+            | "error"
+    )
+}
+
 pub(crate) async fn first_output<S: ResponseEventSource>(
     source: &mut S,
     events: &EventSink,
     call_index: u32,
     starts: &Starts,
-) -> Result<VecDeque<ReceivedText>, ResponsesServiceError> {
-    first_output_with_progress(source, events, call_index, starts, || {}).await
-}
-
-pub(crate) async fn first_output_with_progress<S: ResponseEventSource>(
-    source: &mut S,
-    events: &EventSink,
-    call_index: u32,
-    starts: &Starts,
-    on_event: impl Fn(),
+    progress: &ProgressDeadline,
 ) -> Result<VecDeque<ReceivedText>, ResponsesServiceError> {
     #[derive(Deserialize)]
     struct Item<'a> {
@@ -410,12 +526,13 @@ pub(crate) async fn first_output_with_progress<S: ResponseEventSource>(
 
     let mut buffered = VecDeque::new();
     loop {
-        let received = source
-            .next_text()
+        let received = progress
+            .wait(source.next_text())
             .await
+            .and_then(|result| result)
             .map_err(|error| ResponsesServiceError::responses(error, FailurePhase::Receive, 0))?;
-        on_event();
         let preamble = if let Ok(event) = serde_json::from_str::<Kind<'_>>(received.text.as_str()) {
+            progress.observe(&event.kind);
             let reasoning_item = event.item.is_some_and(|item| item.kind == "reasoning");
             let added = reasoning_item && event.kind == "response.output_item.added";
             starts.observe(events, call_index, received.received_ns, added)?;
@@ -442,6 +559,10 @@ impl<S: ResponseEventSource> ResponseEventSource for FreeformEvents<'_, S> {
     fn try_next_text(&mut self) -> Result<Option<ReceivedText>, ResponsesError> {
         let received = self.source.try_next_text()?;
         Ok(received.map(|received| self.rewrite(received)))
+    }
+
+    fn is_primed(&self) -> bool {
+        self.source.is_primed()
     }
 }
 
@@ -619,8 +740,15 @@ fn optional<'a, T: Deserialize<'a>>(
 }
 
 fn decode_wire_event(raw: &str, responses: bool) -> Result<DecodedEvent<'_>, serde_json::Error> {
+    decode_wire_event_with_kind(raw, responses).map(|(_, decoded)| decoded)
+}
+
+fn decode_wire_event_with_kind(
+    raw: &str,
+    responses: bool,
+) -> Result<(Cow<'_, str>, DecodedEvent<'_>), serde_json::Error> {
     let event = serde_json::from_str::<WireEvent<'_>>(raw)?;
-    Ok(match event.kind.as_ref() {
+    let decoded = match event.kind.as_ref() {
         "response.output_text.delta" | "response.refusal.delta" => {
             let delta = required_text(event.delta, "delta")?;
             let response =
@@ -817,11 +945,13 @@ fn decode_wire_event(raw: &str, responses: bool) -> Result<DecodedEvent<'_>, ser
         }
         "response.failed" | "error" => (StreamEvent::Failure, None),
         _ => (StreamEvent::Other, None),
-    })
+    };
+    Ok((event.kind, decoded))
 }
 
 struct ReceivedEvent<'a> {
     raw: &'a str,
+    kind: Option<Cow<'a, str>>,
     decoded: Result<DecodedEvent<'a>, ResponsesError>,
     decoded_ns: u64,
 }
@@ -843,15 +973,18 @@ fn decode_received<'a>(
         .event_bytes
         .saturating_add(u64::try_from(text.len()).unwrap_or(u64::MAX));
     let raw = text.trim_matches([' ', '\t', '\n', '\r']);
-    let decoded = match decode_wire_event(raw, responses) {
-        Ok(decoded) => Ok(decoded),
+    let (kind, decoded) = match decode_wire_event_with_kind(raw, responses) {
+        Ok((kind, decoded)) => (Some(kind), Ok(decoded)),
         Err(source) if source.is_syntax() || source.is_eof() => {
             return Err(ResponsesError::InvalidJson(source));
         }
-        Err(source) => Err(ResponsesError::InvalidPayload {
-            source,
-            event: raw.to_owned(),
-        }),
+        Err(source) => (
+            None,
+            Err(ResponsesError::InvalidPayload {
+                source,
+                event: raw.to_owned(),
+            }),
+        ),
     };
     let decoded_ns = monotonic_now_ns();
     timing.pipeline.decode_duration_ns = timing
@@ -864,6 +997,7 @@ fn decode_received<'a>(
     }
     Ok(ReceivedEvent {
         raw,
+        kind,
         decoded,
         decoded_ns,
     })
@@ -962,24 +1096,33 @@ async fn publish_received<'a>(
     ))
 }
 
-#[allow(
-    clippy::too_many_arguments,
-    reason = "each argument is a distinct input of the generation stream"
-)]
+pub(crate) struct StreamContext<'a> {
+    pub(crate) transport: &'static str,
+    pub(crate) observer: &'a ResponsesObserver,
+    pub(crate) credentials: &'a Credentials,
+    pub(crate) call_index: u32,
+    pub(crate) progress: &'a ProgressDeadline,
+    pub(crate) started_at: Instant,
+}
+
 pub(crate) async fn receive<S>(
     source: &mut S,
     freeform: Option<FreeformCalls>,
-    transport: &'static str,
-    observer: &ResponsesObserver,
-    credentials: &Credentials,
-    call_index: u32,
+    stream: StreamContext<'_>,
     starts: &Starts,
-    started_at: Instant,
     model_started_at: Option<Instant>,
 ) -> Result<GenerationOutput, ResponsesServiceError>
 where
     S: ResponseEventSource,
 {
+    let StreamContext {
+        transport,
+        observer,
+        credentials,
+        call_index,
+        progress,
+        started_at,
+    } = stream;
     let source = &mut FreeformEvents {
         source,
         calls: freeform,
@@ -1012,12 +1155,13 @@ where
             }
             nanocode_executor::coop::consume_budget().await;
         }
+        let was_primed = source.is_primed();
         let (received, started_ns) = match source.try_next_text() {
             Ok(Some(received)) => (received, monotonic_now_ns()),
             Ok(None) => {
                 flush_display_deltas(events, &mut timing)?;
                 let wait_started_ns = monotonic_now_ns();
-                let received = source.next_text().await?;
+                let received = progress.wait(source.next_text()).await??;
                 let started_ns = monotonic_now_ns();
                 timing.pipeline.receive_wait_duration_ns = timing
                     .pipeline
@@ -1037,6 +1181,13 @@ where
                 return Err(error.into());
             }
         };
+        if !was_primed && let Some(kind) = event.kind.as_deref() {
+            progress.observe(kind);
+            if let Err(error) = progress.check() {
+                flush_display_deltas(events, &mut timing)?;
+                return Err(error.into());
+            }
+        }
         let thinking = matches!(
             &event.decoded,
             Ok((
@@ -1572,15 +1723,19 @@ fn emit_assistant_message(
 pub(crate) async fn receive_compaction<S>(
     source: &mut S,
     local: bool,
-    transport: &'static str,
-    observer: &ResponsesObserver,
-    credentials: &Credentials,
-    call_index: u32,
-    started_at: Instant,
+    stream: StreamContext<'_>,
 ) -> Result<CompactionOutput, ResponsesServiceError>
 where
     S: ResponseEventSource,
 {
+    let StreamContext {
+        transport,
+        observer,
+        credentials,
+        call_index,
+        progress,
+        started_at,
+    } = stream;
     let mut done_items = Vec::with_capacity(2);
     let mut timing = StreamTiming::new(started_at, None);
     let context = EventContext {
@@ -1593,14 +1748,19 @@ where
     let responses = observer.wants_responses();
 
     loop {
+        let was_primed = source.is_primed();
         let wait_started_ns = monotonic_now_ns();
-        let received = source.next_text().await?;
+        let received = progress.wait(source.next_text()).await??;
         let started_ns = monotonic_now_ns();
         timing.pipeline.receive_wait_duration_ns = timing
             .pipeline
             .receive_wait_duration_ns
             .saturating_add(started_ns.saturating_sub(wait_started_ns));
         let event = decode_received(&received, started_ns, &mut timing, responses)?;
+        if !was_primed && let Some(kind) = event.kind.as_deref() {
+            progress.observe(kind);
+            progress.check()?;
+        }
         match publish_received(&context, &received, event, &mut timing)
             .await?
             .0
@@ -1732,6 +1892,11 @@ fn final_message(items: &[ResponseItem]) -> Option<String> {
 }
 
 #[doc(hidden)]
+pub const fn model_progress_deadline_for_sim() -> Duration {
+    MODEL_PROGRESS_DEADLINE
+}
+
+#[doc(hidden)]
 pub fn final_message_for_sim(items: &[ResponseItem]) -> Option<String> {
     final_message(items)
 }
@@ -1826,8 +1991,9 @@ mod tests {
         };
         let mut run = std::pin::pin!(async {
             let starts = Starts::default();
+            let progress = ProgressDeadline::new();
             let buffered = if hedged {
-                first_output(&mut source, &observer.events, 1, &starts)
+                first_output(&mut source, &observer.events, 1, &starts, &progress)
                     .await
                     .unwrap()
             } else {
@@ -1836,12 +2002,15 @@ mod tests {
             receive(
                 &mut Primed::new(buffered, &mut source),
                 None,
-                "https",
-                &observer,
-                &Credentials::new(),
-                1,
+                StreamContext {
+                    transport: "https",
+                    observer: &observer,
+                    credentials: &Credentials::new(),
+                    call_index: 1,
+                    progress: &progress,
+                    started_at: Instant::now(),
+                },
                 &starts,
-                Instant::now(),
                 None,
             )
             .await

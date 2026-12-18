@@ -69,6 +69,12 @@ pub enum ResponsesError {
         seconds: u64,
     },
 
+    Stalled {
+        seconds: u64,
+        ignored_frames: u64,
+        last_ignored_type: Option<String>,
+    },
+
     InvalidJson(serde_json::Error),
 
     UnexpectedBinary,
@@ -201,6 +207,20 @@ impl std::fmt::Display for ResponsesError {
                 formatter,
                 "no Responses WebSocket event for {seconds} seconds; the stream stalled"
             ),
+            Self::Stalled {
+                seconds,
+                ignored_frames,
+                last_ignored_type,
+            } => match last_ignored_type {
+                Some(kind) => write!(
+                    formatter,
+                    "no model progress for {seconds} seconds after {ignored_frames} ignored frames (last: {kind}); the stream stalled"
+                ),
+                None => write!(
+                    formatter,
+                    "no model progress for {seconds} seconds ({ignored_frames} ignored frames); the stream stalled"
+                ),
+            },
             Self::InvalidJson(..) => {
                 formatter.write_str("Responses WebSocket event was not valid JSON")
             }
@@ -320,6 +340,7 @@ impl ResponsesError {
                 ("receive_transport", None)
             }
             Self::ReceiveTimeout { .. } => ("receive_timeout", None),
+            Self::Stalled { .. } => ("stream_timeout", None),
             Self::Api { event, retry_after } => (retryable_api_error(event)?.0, *retry_after),
 
             Self::HttpRequest { detail, .. } if invalid_provider_stream(detail) => return None,
@@ -357,7 +378,7 @@ impl ResponsesError {
 
     pub(crate) fn is_stall(&self) -> bool {
         match self {
-            Self::ReceiveTimeout { .. } => true,
+            Self::ReceiveTimeout { .. } | Self::Stalled { .. } => true,
             Self::HttpRequest {
                 detail,
                 timeout: true,
@@ -373,6 +394,21 @@ impl ResponsesError {
                 detail: format!(
                     "no Responses WebSocket event for {seconds} seconds, twice in a row; the stream stalled"
                 ),
+                reconnectable: false,
+            },
+            Self::Stalled {
+                seconds,
+                ignored_frames,
+                last_ignored_type,
+            } => Self::Receive {
+                detail: match last_ignored_type {
+                    Some(kind) => format!(
+                        "no model progress for {seconds} seconds, twice in a row, after {ignored_frames} ignored frames (last: {kind}); the stream stalled"
+                    ),
+                    None => format!(
+                        "no model progress for {seconds} seconds, twice in a row ({ignored_frames} ignored frames); the stream stalled"
+                    ),
+                },
                 reconnectable: false,
             },
             Self::HttpRequest {
@@ -452,6 +488,7 @@ impl ResponsesError {
             Self::UnexpectedEnd => "premature_close",
             Self::Receive { .. } => "receive",
             Self::ReceiveTimeout { .. } => "receive_timeout",
+            Self::Stalled { .. } => "stream_timeout",
             Self::InvalidJson(_) => "invalid_json",
             Self::UnexpectedBinary => "unexpected_binary",
             Self::EncodeRequest(_) => "encode_request",
@@ -782,10 +819,18 @@ impl ResponsesError {
             | Self::ContextWindowExceeded { event }
             | Self::InvalidImageRequest { event } => credentials.redact_in_place(event),
             Self::InvalidToolSchema { source, .. } => source.redact(credentials),
+            Self::Stalled {
+                last_ignored_type: Some(kind),
+                ..
+            } => credentials.redact_in_place(kind),
             Self::HostUnavailable
             | Self::HandshakeTimeout { .. }
             | Self::SendTimeout { .. }
             | Self::ReceiveTimeout { .. }
+            | Self::Stalled {
+                last_ignored_type: None,
+                ..
+            }
             | Self::UnexpectedEnd
             | Self::InvalidJson(_)
             | Self::UnexpectedBinary
