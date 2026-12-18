@@ -218,6 +218,10 @@ impl ReasoningState {
         )
     }
 
+    pub(crate) const fn has_authored_override(&self) -> bool {
+        self.latest_override.is_some()
+    }
+
     pub(crate) fn compacted(&mut self) {
         self.pin = ReasoningPin::Compacted;
         self.latest_override = None;

@@ -13,6 +13,7 @@ pub enum Mutation {
     FactsTurnUnseeded,
     CompactionUnclassified,
     CompactionTurnUncounted,
+    CompactionKeepsReasoning,
     SettingsUnrestored,
     ContinuationUnrestored,
     ResultUntruncated,
