@@ -2,8 +2,6 @@ use nanocode_tools::ToolDefinition;
 use nanocode_types::responses::CustomToolFormat;
 use serde::{Deserialize, Serialize};
 
-pub use super::plan::UpdatePlanTool;
-
 const APPLY_PATCH_GRAMMAR: &str = include_str!("apply_patch/apply_patch.lark");
 const CODE_MODE_MAX_OUTPUT_TOKENS: &str =
     "Output token budget. If omitted, return all captured output up to policy limits.";
@@ -14,8 +12,6 @@ pub enum StandardTool {
     ExecCommand,
 
     WriteStdin,
-
-    UpdatePlan,
 
     ApplyPatch,
 
@@ -28,7 +24,6 @@ impl StandardTool {
         match self {
             Self::ExecCommand => "exec_command",
             Self::WriteStdin => "write_stdin",
-            Self::UpdatePlan => "update_plan",
             Self::ApplyPatch => "apply_patch",
             Self::ViewImage => "view_image",
         }
@@ -36,8 +31,8 @@ impl StandardTool {
 
     #[must_use]
     pub fn definition(self) -> ToolDefinition {
-        static DEFINITIONS: [std::sync::OnceLock<ToolDefinition>; 5] =
-            [const { std::sync::OnceLock::new() }; 5];
+        static DEFINITIONS: [std::sync::OnceLock<ToolDefinition>; 4] =
+            [const { std::sync::OnceLock::new() }; 4];
         DEFINITIONS[self as usize]
             .get_or_init(|| self.build_definition())
             .clone()
@@ -68,7 +63,6 @@ impl StandardTool {
         match self {
             Self::ExecCommand => exec_command_definition(self.name()),
             Self::WriteStdin => write_stdin_definition(self.name()),
-            Self::UpdatePlan => update_plan_definition(self.name()),
             Self::ApplyPatch => ToolDefinition::custom(
                 self.name(),
                 "The `apply_patch` tool can be used to edit files. This is a FREEFORM tool, so do not wrap the patch in JSON.",
@@ -162,41 +156,6 @@ fn write_stdin_definition(name: &'static str) -> ToolDefinition {
         }),
     )
     .with_output_schema(unified_exec_output_schema())
-}
-
-fn update_plan_definition(name: &'static str) -> ToolDefinition {
-    ToolDefinition::function(
-        name,
-        "Updates the task plan.\nProvide an optional explanation and a list of plan items, each with a step and status.\nAt most one step can be in_progress at a time.\n",
-        nanocode_tools::json_schema!({
-            "type": "object",
-            "properties": {
-                "explanation": {
-                    "type": "string",
-                    "description": "Optional explanation for this plan update."
-                },
-                "plan": {
-                    "type": "array",
-                    "description": "The list of steps",
-                    "items": {
-                        "type": "object",
-                        "properties": {
-                            "step": { "type": "string", "description": "Task step text." },
-                            "status": {
-                                "type": "string",
-                                "enum": ["pending", "in_progress", "completed"],
-                                "description": "Step status."
-                            }
-                        },
-                        "required": ["step", "status"],
-                        "additionalProperties": false
-                    }
-                }
-            },
-            "required": ["plan"],
-            "additionalProperties": false
-        }),
-    )
 }
 
 fn view_image_definition(name: &'static str) -> ToolDefinition {

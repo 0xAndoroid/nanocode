@@ -49,7 +49,6 @@ impl Effects {
             "TaskList",
             "TaskOutput",
             "ToolSearch",
-            "update_plan",
             "view_image",
             "wait_agent",
             "web_search",

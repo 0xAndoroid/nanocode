@@ -6,7 +6,6 @@ use nanocode_tool_host::{Tools, ToolsBuildError};
 use super::{
     apply_patch::{HostApplyPatchHandler, Patches},
     code_mode_policy::standard_tool_policy,
-    plan::UpdatePlanTool,
     shell::{ExecCommandHandler, WriteStdinHandler},
     view_image::HostViewImageHandler,
 };
@@ -35,12 +34,9 @@ pub fn host_tools(
         true => tools.tool(WriteStdinHandler::new(shell)),
         false => tools,
     };
-    match nanocode_home::session_settings().disable_todo_tool {
-        Some(true) => tools,
-        _ => tools.tool(UpdatePlanTool::new()),
-    }
-    .build()
-    .map(|tools| tools.with_code_mode_policy(standard_tool_policy()))
+    tools
+        .build()
+        .map(|tools| tools.with_code_mode_policy(standard_tool_policy()))
 }
 
 pub fn host_file_tools(

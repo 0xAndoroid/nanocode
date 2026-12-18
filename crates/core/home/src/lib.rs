@@ -59,7 +59,6 @@ pub struct SessionSettings {
     pub tool_timeout_max_ms: Option<u64>,
     pub tool_timeout_error: Option<String>,
     pub tool_output_max_chars: Option<usize>,
-    pub disable_todo_tool: Option<bool>,
     pub disable_background_tasks_tool: Option<bool>,
     pub web_fetch_command: Option<Vec<String>>,
     pub web_search_command: Option<Vec<String>>,
@@ -89,7 +88,6 @@ impl SessionSettings {
     pub const fn overrides_prefix(&self) -> bool {
         self.exact_instructions
             || self.no_subagents.is_some()
-            || self.disable_todo_tool.is_some()
             || self.disable_background_tasks_tool.is_some()
             || self.web_fetch_command.is_some()
             || self.web_search_command.is_some()

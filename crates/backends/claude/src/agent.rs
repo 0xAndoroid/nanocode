@@ -2099,18 +2099,14 @@ impl ClaudeBuilder {
 
     #[cfg(not(target_family = "wasm"))]
     pub fn tasks(mut self, tasks: Arc<crate::tools::tasks::ClaudeTasks>) -> Self {
-        let settings = nanocode_home::session_settings();
         self.task_board = Some(tasks.clone());
+        if nanocode_home::session_settings().disable_background_tasks_tool == Some(true) {
+            return self;
+        }
         for schema in crate::tools::tasks::ClaudeTasks::definitions() {
             let definition: ToolDefinition = serde_json::from_value(schema)
                 .expect("built-in Claude task schema must remain valid");
             let name = definition.name.clone();
-            if (name == "TodoWrite" && settings.disable_todo_tool == Some(true))
-                || (name.starts_with("Task")
-                    && settings.disable_background_tasks_tool == Some(true))
-            {
-                continue;
-            }
             let tasks = tasks.clone();
             self = self.tool(definition, move |input| {
                 let tasks = tasks.clone();

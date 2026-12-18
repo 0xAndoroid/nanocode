@@ -22,10 +22,6 @@
       "sha256": "d024ebb925f64bcc34420d4db8376798c8e8bc4518e220bce47a7ebee44a345f"
     },
     {
-      "path": "codex-rs/core/src/tools/handlers/plan_spec.rs",
-      "sha256": "ecbd36a78158967384269e1fb50f19991fd8f76c8d880cae536b5da105e0b197"
-    },
-    {
       "path": "codex-rs/core/src/tools/handlers/view_image_spec.rs",
       "sha256": "cf14bc701410f00dfac31f071e23129f96e9e1adf9b1f8d5a3b559c3a8e9c0b0"
     },
@@ -49,7 +45,7 @@
   "local_artifacts": [
     {
       "path": "src/builtin_tools/standard.rs",
-      "sha256": "9622d4d282253476e2079203210d654cf9a25f35e3bff749d5bfa5fd74e534a4"
+      "sha256": "2625e5d5a74f9b2d786dfed393891599f90b94f975b8e5ec110e2580dc814540"
     },
     {
       "path": "src/builtin_tools/apply_patch/apply_patch.lark",
