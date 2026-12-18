@@ -284,6 +284,7 @@ pub(super) fn run_rounds<'a>(
                             threaded: true,
                             preempt: preempt.as_mut(),
                             stamp: Some(pending.wire_stamp()),
+                            stored: None,
                         },
                     )
                     .await;
@@ -776,11 +777,12 @@ pub(super) fn run_rounds<'a>(
                         conversation.messages = pending;
                         conversation.summary.clear();
                         conversation.advance_boundary();
-                        conversation.active_context_tokens = super::turn::packed_tokens(
+                        conversation.active_context_tokens = super::turn::packed_tokens_with(
                             &cursor.template.model,
                             cursor.template.system.as_ref(),
                             &cursor.template.tools,
                             &conversation.packed_messages(),
+                            state.image_elision,
                         );
                     }
                     return Err(error);
@@ -1731,11 +1733,12 @@ fn finish_turn_round<'a>(
             conversation.summary.clear();
             conversation.previous_message_id = None;
             *previous_message_id = None;
-            conversation.active_context_tokens = super::turn::packed_tokens(
+            conversation.active_context_tokens = super::turn::packed_tokens_with(
                 &cursor.template.model,
                 cursor.template.system.as_ref(),
                 &state.available_tools(),
                 pending,
+                state.image_elision,
             );
             cursor.fresh_attempts = cursor.fresh_attempts.saturating_add(1);
             cursor.finish_checked = false;
@@ -2153,11 +2156,12 @@ async fn omit_rejected_tool_media(
     pending.push(Message::text(Role::User, NOTICE).into());
     conversation.messages.clone_from(pending);
     conversation.summary.clear();
-    conversation.active_context_tokens = super::turn::packed_tokens(
+    conversation.active_context_tokens = super::turn::packed_tokens_with(
         &cursor.template.model,
         cursor.template.system.as_ref(),
         &cursor.template.tools,
         pending,
+        state.image_elision,
     );
     state.retain_pending(cursor, pending);
     state.defer_cursor(cursor, conversation, journal).await
@@ -2228,11 +2232,12 @@ fn handle_model_failure<'a>(
             conversation.messages = pending;
             conversation.summary.clear();
             conversation.advance_boundary();
-            conversation.active_context_tokens = super::turn::packed_tokens(
+            conversation.active_context_tokens = super::turn::packed_tokens_with(
                 &cursor.template.model,
                 cursor.template.system.as_ref(),
                 &cursor.template.tools,
                 &conversation.packed_messages(),
+                state.image_elision,
             );
         } else if matches!(failure.error, NanocodeError::TurnCancelled)
             && !cancel.stopped()
