@@ -129,7 +129,6 @@ pub mod __private {
             "python" | "exec" | "wait" => 0,
             "exec_command" => 1,
             "write_stdin" => 2,
-            "update_plan" => 3,
             "apply_patch" => 4,
             "view_image" => 5,
             _ => 6,

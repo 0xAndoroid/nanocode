@@ -554,7 +554,8 @@ class Embedded(unittest.TestCase):
         names = {group["name"] for group in groups} | direct.keys()
         reserved = {"image_gen", "image_gen.imagegen", "image_gen__imagegen", "web", "web.run", "web__run"}
         self.assertFalse(names & reserved, names)
-        for name in ("python", "exec_command", "write_stdin", "update_plan", "apply_patch", "view_image"):
+        self.assertNotIn("update_plan", str(groups))
+        for name in ("python", "exec_command", "write_stdin", "apply_patch", "view_image"):
             self.assertIn(name, direct)
         for adapter in ("image_gen__imagegen", "web__run"):
             self.assertIn(f"tools.{adapter}(", direct["python"]["description"])
@@ -1708,7 +1709,7 @@ for line in sys.stdin:
         for harness in MODELS:
             session = None
             for enabled, resume in [(True, False), (False, True), (False, False)]:
-                opts = {} if enabled else dict(disable_todo_tool=True, disable_background_tasks_tool=True,
+                opts = {} if enabled else dict(disable_background_tasks_tool=True,
                         web_fetch_command=[], web_search_command=[], load_project_instructions=False,
                         load_user_settings=False)
                 with self.subTest(harness=harness, enabled=enabled, resume=resume), self.session(
@@ -1734,7 +1735,9 @@ for line in sys.stdin:
                     self.assertIn("python", names)
                     self.assertIn(dict(pi="bash", claude="Bash", codex="exec_command",
                                        antigravity="run_command")[harness], names)
-                    for name in dict(pi=[], claude=["TaskStop"], codex=["update_plan", "job_start",
+                    for removed in ("TodoWrite", "update_plan"):
+                        self.assertNotIn(removed, str(tools))
+                    for name in dict(pi=[], claude=["TaskStop"], codex=["job_start",
                             "job_kill", "job_wait"], antigravity=["manage_task", "schedule", "search_web"])[harness]:
                         self.assertEqual(name in names, enabled, name)
                         if not enabled:
@@ -2077,12 +2080,10 @@ for line in sys.stdin:
 
     def test_end_after_tools_keeps_last_call(self):
         with self.session("codex", interrupt="end_after_tools"):
-            self.reply(self.request(), responses(tool="update_plan", call_id="one",
-                       plan=[dict(step="work", status="in_progress")]))
+            self.reply(self.request(), responses(tool="exec_command", call_id="one", cmd="true"))
             held = self.request()
             self.interrupt()
-            self.reply(held, responses(tool="update_plan", call_id="two",
-                       plan=[dict(step="work", status="completed")]))
+            self.reply(held, responses(tool="exec_command", call_id="two", cmd="true"))
             self.terminal()
             self.assertEqual([e["payload"]["call_id"] for e in self.events
                               if e["type"] == "tool.result"], ["one", "two"])
@@ -2312,8 +2313,7 @@ for line in sys.stdin:
             for encrypted in (True, False):
                 with self.subTest(auto=auto, encrypted=encrypted), self.session("codex", compact=not auto):
                     if auto:
-                        self.reply(self.request(), responses(tool="update_plan",
-                                   plan=[dict(step="work", status="in_progress")],
+                        self.reply(self.request(), responses(tool="exec_command", cmd="true",
                                    usage=dict(input_tokens=500000, output_tokens=1, total_tokens=500001)))
                     else:
                         self.reply(self.request(), responses())

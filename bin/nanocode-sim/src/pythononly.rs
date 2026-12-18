@@ -110,7 +110,6 @@ fn scope(python_only: Option<bool>, native: bool) -> Arc<nanocode_home::SessionS
         settings: Arc::new(nanocode_home::SessionSettings {
             exact_instructions: true,
             no_subagents: Some(true),
-            disable_todo_tool: Some(true),
             disable_background_tasks_tool: Some(true),
             web_search_command: web("search"),
             web_fetch_command: web("fetch"),

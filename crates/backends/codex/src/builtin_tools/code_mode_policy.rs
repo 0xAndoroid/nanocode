@@ -120,7 +120,6 @@ impl CodeModeToolPolicy for StandardToolPolicy {
         [
             StandardTool::ExecCommand,
             StandardTool::WriteStdin,
-            StandardTool::UpdatePlan,
             StandardTool::ApplyPatch,
             StandardTool::ViewImage,
         ]
