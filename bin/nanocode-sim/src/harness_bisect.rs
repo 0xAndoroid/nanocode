@@ -32,6 +32,7 @@ pub enum HarnessBisectMutation {
     InPlaceToolResultMutation,
     StringifyImageAsText,
     RefusalSurfaceDrift,
+    TaskBoardCleared,
     EarlyStopWithoutTool,
     ResetPersistentBudget,
     AllowUltraForPersistent,
@@ -43,6 +44,7 @@ impl HarnessBisectMutation {
         Self::InPlaceToolResultMutation,
         Self::StringifyImageAsText,
         Self::RefusalSurfaceDrift,
+        Self::TaskBoardCleared,
         Self::EarlyStopWithoutTool,
         Self::ResetPersistentBudget,
         Self::AllowUltraForPersistent,
@@ -55,6 +57,7 @@ impl HarnessBisectMutation {
             "in_place_tool_result_mutation" => Some(Self::InPlaceToolResultMutation),
             "stringify_image_as_text" => Some(Self::StringifyImageAsText),
             "refusal_surface_drift" => Some(Self::RefusalSurfaceDrift),
+            "task_board_cleared" => Some(Self::TaskBoardCleared),
             "early_stop_without_tool" => Some(Self::EarlyStopWithoutTool),
             "reset_persistent_budget" => Some(Self::ResetPersistentBudget),
             "allow_ultra_for_persistent" => Some(Self::AllowUltraForPersistent),
@@ -69,6 +72,7 @@ impl HarnessBisectMutation {
             Self::InPlaceToolResultMutation => "in_place_tool_result_mutation",
             Self::StringifyImageAsText => "stringify_image_as_text",
             Self::RefusalSurfaceDrift => "refusal_surface_drift",
+            Self::TaskBoardCleared => "task_board_cleared",
             Self::EarlyStopWithoutTool => "early_stop_without_tool",
             Self::ResetPersistentBudget => "reset_persistent_budget",
             Self::AllowUltraForPersistent => "allow_ultra_for_persistent",
@@ -679,42 +683,71 @@ Output:
     Ok(())
 }
 
+fn check_claude_task_board(mutation: HarnessBisectMutation) -> Result<(), String> {
+    use nanocode::claude_tools::ClaudeTasks;
+    use nanocode_sync::block_on;
+
+    let definitions = ClaudeTasks::definitions();
+    let names = definitions
+        .iter()
+        .filter_map(|tool| tool["name"].as_str())
+        .collect::<Vec<_>>();
+    if names != ["TaskCreate", "TaskGet", "TaskList", "TaskUpdate"] {
+        return Err(format!("Claude task catalog drifted: {names:?}"));
+    }
+    let checkpoint = json!({"version":1,"state":{
+        "next_id":1,
+        "tasks":{"1":{
+            "id":"1","subject":"keep","description":"work","status":"pending",
+            "active_form":null,"owner":null,"metadata":{},"blocks":[],"blocked_by":[]
+        }},
+        "todos":[{"content":"prior","status":"completed","activeForm":"finishing"}]
+    }});
+    let restored = ClaudeTasks::new();
+    if mutation != HarnessBisectMutation::TaskBoardCleared {
+        restored.restore(checkpoint.clone())?;
+    }
+    let listed = block_on(restored.execute("TaskList", json!({})))?;
+    let listed: Value = serde_json::from_str(&listed).map_err(|error| error.to_string())?;
+    if listed["tasks"][0]["subject"] != "keep"
+        || block_on(restored.execute("TodoWrite", json!({"todos":[]}))).is_ok()
+        || restored.snapshot()? != checkpoint
+    {
+        return Err("Claude task checkpoint lost data or allowed a retired write".into());
+    }
+    Ok(())
+}
+
 fn check_codex_refusal_surface(
     seed: u64,
     mutation: HarnessBisectMutation,
     stats: &mut HarnessBisectStats,
     digest: &mut u64,
 ) -> Result<(), String> {
-    let standard_tools = [
-        StandardTool::ExecCommand,
-        StandardTool::WriteStdin,
-        StandardTool::UpdatePlan,
-        StandardTool::ApplyPatch,
-        StandardTool::ViewImage,
-    ];
-    let mut tool_names: Vec<String> = standard_tools
+    let tools = nanocode_tool_host::Tools::builder()
+        .without_defaults()
+        .workspace(true)
+        .exposure(nanocode_tool_host::ToolExposure::DirectOnly)
+        .build()
+        .map_err(|error| error.to_string())?
+        .with_background_jobs(false);
+    let runtime = nanocode_backend_codex::builtin_tools::tool_runtime(
+        ".",
+        &ModelConfig::for_sim(Model::Sol62),
+        &tools,
+    );
+    let (definitions, _) = nanocode_backend_codex::__private::try_model_contract(&runtime, "sim")?;
+    let mut names = definitions
         .iter()
-        .map(|tool| tool.name().to_owned())
-        .collect();
+        .map(CodexToolDef::name)
+        .collect::<Vec<_>>();
     if mutation == HarnessBisectMutation::RefusalSurfaceDrift {
-        tool_names.push("undocumented_safety_tool".to_owned());
+        names.push("update_plan");
     }
-    let expected = [
-        "exec_command",
-        "write_stdin",
-        "update_plan",
-        "apply_patch",
-        "view_image",
-    ];
-    if tool_names.len() != expected.len()
-        || tool_names
-            .iter()
-            .zip(expected.iter())
-            .any(|(actual, want)| actual != want)
+    if names != ["exec_command", "write_stdin", "apply_patch", "view_image"]
+        || runtime.contains("update_plan")
     {
-        return Err(format!(
-            "Codex tool surface drifted from canonical 5-tool baseline: {tool_names:?}"
-        ));
+        return Err(format!("Codex workspace tool surface drifted: {names:?}"));
     }
 
     let mut cfg = ModelConfig::for_sim(Model::Sol62);
@@ -830,6 +863,7 @@ fn run_seed_inner(seed: u64, mutation: HarnessBisectMutation) -> Outcome {
             check_append_only_cache_prefix(seed, &mut rng, mutation, &mut stats, &mut digest)
         })
         .and_then(|()| check_code_mode_image_forwarding(seed, mutation, &mut stats, &mut digest))
+        .and_then(|()| check_claude_task_board(mutation))
         .and_then(|()| check_codex_refusal_surface(seed, mutation, &mut stats, &mut digest))
         .and_then(|()| check_early_stop_guard(seed, mutation, &mut stats, &mut digest))
         .err();

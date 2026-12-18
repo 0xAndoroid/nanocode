@@ -95,7 +95,6 @@ if args.serialize:
     for module, path in [
         ('schema', 'codex-rs/tools/src/json_schema/types.rs'),
         ('shell', 'codex-rs/core/src/tools/handlers/shell_spec.rs'),
-        ('plan', 'codex-rs/core/src/tools/handlers/plan_spec.rs'),
         ('view', 'codex-rs/core/src/tools/handlers/view_image_spec.rs'),
     ]:
         modules.append(f'#[path = {json.dumps(str(output / path.replace("/", "__")))}] mod {module};')
@@ -117,7 +116,7 @@ if args.serialize:
         'fn main() {\nlet tools = ['
         'shell::create_exec_command_tool_with_environment_id('
         'shell::CommandToolOptions {exec_permission_approvals_enabled:false},false,false),'
-        'shell::create_write_stdin_tool(),plan::create_update_plan_tool(),'
+        'shell::create_write_stdin_tool(),'
         'patch::create_apply_patch_freeform_tool(false),'
         'view::create_view_image_tool(view::ViewImageToolOptions {'
         'can_request_original_image_detail:true,unified_image_budget:false,include_environment_id:false})];\n'

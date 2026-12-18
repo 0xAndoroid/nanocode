@@ -76,7 +76,6 @@ impl ClaudeTasks {
             crate::upstream::tool_value("TaskGet"),
             crate::upstream::tool_value("TaskList"),
             crate::upstream::tool_value("TaskUpdate"),
-            json!({"name":"TodoWrite","description":"Replace the session-local todo list.","input_schema":{"type":"object","properties":{"todos":{"type":"array","maxItems":MAX_TODOS,"items":{"type":"object","properties":{"content":{"type":"string"},"status":{"type":"string","enum":["pending","in_progress","completed"]},"activeForm":{"type":"string"}},"required":["content","status","activeForm"],"additionalProperties":false}}},"required":["todos"],"additionalProperties":false}}),
         ]
     }
 
@@ -105,7 +104,6 @@ impl ClaudeTasks {
                 "owner",
                 "metadata",
             ],
-            "TodoWrite" => &["todos"],
             _ => return Err(format!("unknown task tool: {name}")),
         };
         if let Some(field) = fields.keys().find(|key| !allowed.contains(&key.as_str())) {
@@ -116,7 +114,6 @@ impl ClaudeTasks {
             "TaskGet" => self.get(fields)?,
             "TaskList" => self.list()?,
             "TaskUpdate" => self.update(fields)?,
-            "TodoWrite" => self.todo_write(fields)?,
             _ => unreachable!(),
         };
         let output = serde_json::to_string(&result).map_err(|e| e.to_string())?;
@@ -302,20 +299,6 @@ impl ClaudeTasks {
             }
 
             ensure_readable(&state.tasks)?;
-            Ok(result)
-        })
-    }
-
-    fn todo_write(&self, fields: &Map<String, Value>) -> Result<Value, String> {
-        let todos = fields
-            .get("todos")
-            .and_then(Value::as_array)
-            .ok_or("missing or invalid todos")?;
-        validate_todos(todos)?;
-        self.state.modify(|state| {
-            let result = json!({"oldTodos":state.todos,"newTodos":todos});
-            ensure_output(&result)?;
-            state.todos.clone_from(todos);
             Ok(result)
         })
     }

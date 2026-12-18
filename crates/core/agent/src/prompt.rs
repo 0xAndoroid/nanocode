@@ -8,7 +8,6 @@ const SERIALIZES: &str = "a struct of bools, string lists and a unit enum serial
 struct PinnedSettings<'a> {
     exact_instructions: bool,
     no_subagents: Option<bool>,
-    disable_todo_tool: Option<bool>,
     disable_background_tasks_tool: Option<bool>,
     web_fetch_command: Option<&'a [String]>,
     web_search_command: Option<&'a [String]>,
@@ -24,7 +23,6 @@ pub fn pinned_settings(settings: &nanocode_home::SessionSettings) -> Option<Stri
         let pinned = PinnedSettings {
             exact_instructions: settings.exact_instructions,
             no_subagents: settings.no_subagents,
-            disable_todo_tool: settings.disable_todo_tool,
             disable_background_tasks_tool: settings.disable_background_tasks_tool,
             web_fetch_command: settings.web_fetch_command.as_deref(),
             web_search_command: settings.web_search_command.as_deref(),

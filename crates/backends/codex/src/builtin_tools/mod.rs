@@ -18,7 +18,6 @@ mod gateway_unsupported;
 mod host;
 pub mod jobs;
 pub use host::{host_file_tools, host_tools};
-mod plan;
 mod shell;
 mod view_image;
 #[cfg(not(target_family = "wasm"))]
@@ -130,9 +129,6 @@ pub fn tool_runtime(
                 &format!("the {} Chat Completions gateway", gateway.name()),
             );
         }
-        if tools.workspace_enabled() && settings.disable_todo_tool != Some(true) {
-            handlers.push(std::sync::Arc::new(plan::UpdatePlanTool::new()));
-        }
         nanocode_tool_host::runtime::ToolRuntime::new_with_tools(workspace, handlers, &tools)
     }
     #[cfg(target_family = "wasm")]
@@ -171,11 +167,6 @@ pub(crate) fn validate_tool_selection(
     let names = [
         (tools.workspace_enabled(), StandardTool::ExecCommand.name()),
         (tools.workspace_enabled(), StandardTool::WriteStdin.name()),
-        (
-            tools.workspace_enabled()
-                && nanocode_home::session_settings().disable_todo_tool != Some(true),
-            StandardTool::UpdatePlan.name(),
-        ),
         (tools.workspace_enabled(), StandardTool::ApplyPatch.name()),
         (tools.workspace_enabled(), StandardTool::ViewImage.name()),
         (tools.web_search_enabled(), "web__run"),
