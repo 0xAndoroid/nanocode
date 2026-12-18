@@ -6,6 +6,7 @@ use nanocode_types_core::events::{AgentEvent, AgentEventData, ContextEvent, Mode
 
 const OVERFLOW_TURN: &str = "antigravity-compact-overflow";
 const DIRECT_COMPACT_TURN: &str = "antigravity-direct-compact-overflow";
+const REJECTED_COMPACT_TURN: &str = "antigravity-rejected-compact";
 const TOOL: &str = "big_step";
 const SUMMARY: &str = "Compacted summary after overflow recovery";
 const CLEARED: &str = "[Old tool result content cleared]";
@@ -38,6 +39,32 @@ fn response_with_tokens(parts: Vec<Value>, prompt_tokens: u64) -> Response {
             "candidatesTokenCount": 10,
             "totalTokenCount": prompt_tokens + 10
         },
+        "modelVersion": MODEL,
+    });
+    let body = format!("data: {chunk}\n\n");
+    Response::new(
+        StatusCode::OK,
+        event_stream(),
+        Box::pin(nanocode_sync::stream::once(
+            async move { Ok(body.into_bytes()) },
+        )),
+    )
+}
+
+fn compaction_usage() -> Value {
+    json!({
+        "promptTokenCount": 900,
+        "cachedContentTokenCount": 600,
+        "candidatesTokenCount": 30,
+        "thoughtsTokenCount": 10,
+        "totalTokenCount": 940,
+    })
+}
+
+fn truncated_summary() -> Response {
+    let chunk = json!({
+        "candidates": [{"content": {"role": "model", "parts": [{"text": SUMMARY}]}, "finishReason": "MAX_TOKENS"}],
+        "usageMetadata": compaction_usage(),
         "modelVersion": MODEL,
     });
     let body = format!("data: {chunk}\n\n");
@@ -89,6 +116,7 @@ struct OverflowWire {
     saw_dropped_compact: AtomicBool,
     saw_summary: AtomicBool,
     require_drop: AtomicBool,
+    truncate_summary: AtomicBool,
     report_tokens: AtomicU64,
 }
 
@@ -125,16 +153,13 @@ impl layer::Sender for OverflowSender {
                 if !has_early_arg {
                     wire.saw_dropped_compact.store(true, Ordering::Release);
                 }
+                if wire.truncate_summary.load(Ordering::Acquire) {
+                    return Ok(truncated_summary());
+                }
                 return Ok(model_response_usage(
                     vec![json!({"text": SUMMARY})],
                     true,
-                    json!({
-                        "promptTokenCount": 900,
-                        "cachedContentTokenCount": 600,
-                        "candidatesTokenCount": 30,
-                        "thoughtsTokenCount": 10,
-                        "totalTokenCount": 940,
-                    }),
+                    compaction_usage(),
                 ));
             }
             let step = wire.tool_calls.fetch_add(1, Ordering::AcqRel);
@@ -360,6 +385,76 @@ async fn run_direct_compact_overflow(
     Ok(())
 }
 
+async fn run_rejected_compaction(
+    wire: Arc<OverflowWire>,
+    media: &Media,
+    store: Store,
+    session: &str,
+) -> Result<(), String> {
+    let (session_store, facts) = media.open(store).await?;
+    let rt = runtime(
+        Arc::new(OverflowSender(Arc::clone(&wire))),
+        session_store,
+        facts,
+        big_tools()?,
+        true,
+    )?;
+    let (agent, mut events) = rt
+        .spawn()
+        .session_id(session)
+        .build()
+        .await
+        .map_err(|error| format!("spawn rejected compact: {error}"))?;
+    agent
+        .set_auto_compact_token_limit(Some(LOW_LIMIT))
+        .await
+        .map_err(|error| format!("set compact limit: {error}"))?;
+    let result = agent
+        .prompt(PromptRequest::new("Run rejected compaction").request_id(REJECTED_COMPACT_TURN))
+        .await
+        .map_err(|error| format!("admit rejected compact: {error}"))?
+        .result()
+        .await;
+    let mut seen = Vec::new();
+    while let Some(event) = events.try_recv() {
+        seen.push(event);
+    }
+    agent
+        .shutdown()
+        .await
+        .map_err(|error| format!("shutdown rejected compact: {error}"))?;
+    if result.is_ok() {
+        return Err("a compaction truncated by MAX_TOKENS was applied".to_owned());
+    }
+    let mut receipts = Vec::new();
+    for event in &seen {
+        match event.data() {
+            Ok(AgentEventData::Context(ContextEvent::CompactionCompleted(compaction))) => {
+                receipts.push(compaction.status);
+            }
+            Ok(AgentEventData::Context(ContextEvent::CompactionFailed(_))) => {
+                receipts.push("failed without usage".to_owned());
+            }
+            _ => {}
+        }
+    }
+    if receipts != ["failed"] {
+        return Err(format!(
+            "antigravity_compaction_rejected_usage_dropped: a truncated compaction ended with {receipts:?}, not one failed receipt with its usage"
+        ));
+    }
+    crate::prompt_cache::check_compaction_usage(
+        "antigravity_compaction_rejected_usage_dropped",
+        &seen,
+        &crate::prompt_cache::CompactionTokens {
+            input: 900,
+            cached: 600,
+            cache_write: 0,
+            output: 40,
+        },
+    )
+}
+
 pub(super) fn simulate(seed: u64) -> (u64, Vec<String>) {
     let clock = Clock::new();
     crate::host::enter(seed, &clock);
@@ -408,6 +503,28 @@ pub(super) fn simulate(seed: u64) -> (u64, Vec<String>) {
         (Ended::Finished, Some(Ok(()))) => {}
         (Ended::Finished, Some(Err(error))) => wrong.push(error),
         (ended, _) => wrong.push(format!("direct compaction overflow ended {ended:?}")),
+    }
+
+    let wire = Arc::new(OverflowWire::default());
+    wire.report_tokens.store(HIGH_TOKENS, Ordering::Release);
+    wire.truncate_summary.store(true, Ordering::Release);
+    let media = super::media(seed, &clock);
+    let (ended, result) = epoch(
+        seed,
+        &clock,
+        "antigravity rejected compaction",
+        run_rejected_compaction(
+            Arc::clone(&wire),
+            &media,
+            Store::GateLog,
+            "0190f5a2-7c1e-7000-8000-0000000a6d43",
+        ),
+    );
+    calls += wire.calls.load(Ordering::Acquire);
+    match (ended, result) {
+        (Ended::Finished, Some(Ok(()))) => {}
+        (Ended::Finished, Some(Err(error))) => wrong.push(error),
+        (ended, _) => wrong.push(format!("rejected compaction ended {ended:?}")),
     }
 
     (calls, wrong)

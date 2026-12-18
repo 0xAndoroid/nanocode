@@ -964,8 +964,28 @@ impl Inner {
                 return Err(error);
             }
         };
+        let rejected = |error: &NanocodeError| {
+            if crate::sim::mutated(crate::sim::Mutation::CompactionRejectedUsageDropped) {
+                failed(error);
+                return;
+            }
+            emit(
+                events,
+                AgentEventKind::ModelCompactionCompleted,
+                json!({
+                    "after_model_call_index": after_model_call_index,
+                    "attempt": 1,
+                    "connection_generation": 0,
+                    "status": "failed",
+                    "duration_ns": elapsed_ns(started),
+                    "time_to_first_event_ns": 0,
+                    "time_to_first_output_ns": null,
+                    "usage": event_usage(&reply.usage),
+                }),
+            );
+        };
         if let Some(error) = finish_reason_error(reply.finish_reason.as_deref(), false) {
-            failed(&error);
+            rejected(&error);
             return Err(error);
         }
         state.calls = next_calls;
@@ -975,7 +995,7 @@ impl Inner {
             let error = NanocodeError::InvalidRequest(
                 "Antigravity compaction returned an empty or tool-calling reply".into(),
             );
-            failed(&error);
+            rejected(&error);
             return Err(error);
         }
         let keep = self.profile.get().max_user_requests;
