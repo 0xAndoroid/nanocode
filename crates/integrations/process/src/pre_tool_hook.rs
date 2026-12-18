@@ -42,11 +42,14 @@ pub fn active_command_policy() -> Result<ActiveCommandPolicy, String> {
 }
 
 pub async fn check(command: &str, cwd: &Path) -> Result<(), String> {
+    check_command(crate::PolicyCommand::Script(command.to_owned()), cwd).await
+}
+
+pub async fn check_command(command: crate::PolicyCommand, cwd: &Path) -> Result<(), String> {
     match resolve_policy()? {
         ResolvedPolicy::Scoped(policy) => {
             let cwd = cwd.to_path_buf();
-            let command = command.to_owned();
-            nanocode_platform::spawn_blocking(move || policy(&command, &cwd))
+            nanocode_platform::spawn_blocking(move || policy(command, &cwd))
                 .await
                 .map_err(|error| format!("command policy failed: {error}"))?
                 .map_err(crate::redact_output)
@@ -193,12 +196,11 @@ mod tests {
                 environment: scoped_environment(),
                 pass_env: Vec::new(),
                 pyrepl_bin: None,
-                pre_tool_hook: Some(std::sync::Arc::new(|command, _| {
-                    if command.contains("DENY_ME") {
+                pre_tool_hook: Some(std::sync::Arc::new(|command, _| match command {
+                    crate::PolicyCommand::Script(script) if script.contains("DENY_ME") => {
                         Err("policy denied".to_owned())
-                    } else {
-                        Ok(())
                     }
+                    _ => Ok(()),
                 })),
             });
             scope_with_policy
@@ -257,12 +259,13 @@ mod tests {
             environment: scoped_environment(),
             pass_env: vars.clone(),
             pyrepl_bin: None,
-            pre_tool_hook: Some(std::sync::Arc::new(move |command, _| {
-                if command.starts_with("touch ") && command.ends_with("# FORBIDDEN_CMD") {
+            pre_tool_hook: Some(std::sync::Arc::new(move |command, _| match command {
+                crate::PolicyCommand::Script(script)
+                    if script.starts_with("touch ") && script.ends_with("# FORBIDDEN_CMD") =>
+                {
                     Err(format!("policy denied {secret_val}"))
-                } else {
-                    Ok(())
                 }
+                _ => Ok(()),
             })),
         });
         run_async(scope.run(async {

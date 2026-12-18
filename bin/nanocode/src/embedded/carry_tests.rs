@@ -218,7 +218,7 @@ impl Home {
             resume_session_id: resume.map(str::to_owned),
             env: [("ANTHROPIC_API_KEY".to_owned(), "sk-ant-embedded".to_owned())].into(),
             environment: vec![("HOME".into(), self.root.clone().into())],
-            policy: Some(Arc::new(|_: &str, _: &Path| Ok(()))),
+            policy: Some(Arc::new(|_, _| Ok(()))),
             settings: SessionSettings {
                 no_subagents: Some(true),
                 load_project_instructions: Some(false),

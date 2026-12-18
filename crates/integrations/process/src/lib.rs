@@ -1,6 +1,6 @@
 #![cfg(not(target_family = "wasm"))]
 
-pub use nanocode_home::{CommandPolicy, SessionEnvironment, SessionScope};
+pub use nanocode_home::{CommandPolicy, PolicyCommand, SessionEnvironment, SessionScope};
 
 #[cfg(unix)]
 mod bounded;
