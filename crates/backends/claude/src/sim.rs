@@ -1,4 +1,4 @@
-pub use crate::agent::media_history_for_sim;
+pub use crate::agent::{media_history_eliding_for_sim, media_history_for_sim};
 pub use crate::durability::fold::media_fold_for_sim;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 
@@ -146,6 +146,19 @@ pub enum Mutation {
     TransientForkChangesCacheKey,
     SettingsChangeKeepsPin,
     CodeOnlyAnnouncesDirect,
+    ImageElisionMidTurnSteerMovesBoundary,
+    ImageElisionIncludesRequestOnly,
+    ImageElisionBlocksNoticeTurnStart,
+    ImageElisionDropsFloor,
+    ImageElisionFloorStaysOnFinishedTurn,
+    ImageElisionFloorSingleTurnOnly,
+    ImageElisionRebuildsEveryRequest,
+    ImageElisionElidesUserImages,
+    ImageElisionSkipsSplicedDecline,
+    ImageElisionOffStillElides,
+    ImageElisionCountsElidedMedia,
+    ImageElisionUsesIndexLookup,
+    ImageElisionPlanLoadsAll,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);
@@ -495,6 +508,59 @@ pub fn wire_rebuilds() -> u64 {
 
 pub(crate) fn wire_rebuilt() {
     WIRE_REBUILDS.fetch_add(1, Ordering::AcqRel);
+}
+
+#[derive(Debug, Default)]
+pub struct WireCounters {
+    wire_rebuilds: AtomicU64,
+    elision_rewrites: AtomicU64,
+    elision_plan_loads: AtomicU64,
+    elision_wire_loads: AtomicU64,
+}
+
+impl WireCounters {
+    #[must_use]
+    pub fn wire_rebuilds(&self) -> u64 {
+        self.wire_rebuilds.load(Ordering::Acquire)
+    }
+
+    #[must_use]
+    pub fn elision_rewrites(&self) -> u64 {
+        self.elision_rewrites.load(Ordering::Acquire)
+    }
+
+    #[must_use]
+    pub fn elision_plan_loads(&self) -> u64 {
+        self.elision_plan_loads.load(Ordering::Acquire)
+    }
+
+    #[must_use]
+    pub fn elision_wire_loads(&self) -> u64 {
+        self.elision_wire_loads.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn record_wire_rebuild(&self) {
+        self.wire_rebuilds.fetch_add(1, Ordering::AcqRel);
+    }
+
+    pub(crate) fn record_elision_rewrite(&self) {
+        self.elision_rewrites.fetch_add(1, Ordering::AcqRel);
+    }
+
+    pub(crate) fn record_elision_plan_loads(&self, count: u64) {
+        self.elision_plan_loads.fetch_add(count, Ordering::AcqRel);
+    }
+
+    pub(crate) fn record_elision_wire_loads(&self, count: u64) {
+        self.elision_wire_loads.fetch_add(count, Ordering::AcqRel);
+    }
+}
+
+pub fn track_wire(
+    builder: crate::ClaudeBuilder,
+    counters: std::sync::Arc<WireCounters>,
+) -> crate::ClaudeBuilder {
+    builder.sim_wire_counters(counters)
 }
 
 static ZSTD_DECOMPRESSED: AtomicU64 = AtomicU64::new(0);
