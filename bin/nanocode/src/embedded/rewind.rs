@@ -116,10 +116,7 @@ async fn dropped(
 
 #[cfg(test)]
 mod tests {
-    use std::{
-        path::{Path, PathBuf},
-        sync::Arc,
-    };
+    use std::{path::PathBuf, sync::Arc};
 
     use nanocode::pi::{OpenAiEndpoint, PiHarness, ProviderKind};
     use nanocode_http::{
@@ -199,7 +196,7 @@ mod tests {
                 resume_session_id: resume.map(str::to_owned),
                 env: [("OPENAI_API_KEY".to_owned(), "sk-pi-embedded".to_owned())].into(),
                 environment: vec![("HOME".into(), self.root.clone().into())],
-                policy: Some(Arc::new(|_: &str, _: &Path| Ok(()))),
+                policy: Some(Arc::new(|_, _| Ok(()))),
                 settings: SessionSettings {
                     no_subagents: Some(true),
                     load_project_instructions: Some(false),

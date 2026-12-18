@@ -42,7 +42,7 @@ pub use project::{InstructionFile, ProjectHome, ProjectInstructions};
 pub use scoped::{PROJECT_INSTRUCTION_FILES, instruction_candidates, instruction_scopes};
 pub use session_environment::SessionEnvironment;
 #[cfg(not(target_family = "wasm"))]
-pub use session_scope::{CommandPolicy, PythonLease, PythonWorker, SessionScope};
+pub use session_scope::{CommandPolicy, PolicyCommand, PythonLease, PythonWorker, SessionScope};
 pub use skills::{SkillEntry, SkillRoot, SkillSet, resolve_skills};
 
 pub const NANOCODE_HOME_ENV: &str = "NANOCODE_HOME";

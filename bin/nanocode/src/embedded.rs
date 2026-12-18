@@ -17,7 +17,7 @@ use nanocode::{
     backend::CompactionResult,
 };
 pub use nanocode_home::{PythonLease, PythonWorker, SessionSettings};
-pub use nanocode_process::{CommandPolicy, SessionScope};
+pub use nanocode_process::{CommandPolicy, PolicyCommand, SessionScope};
 use nanocode_sync::FutureExt;
 pub use options::{Cua, Hand, OpenOptions};
 pub use rewind::{PromptTurn, Refusal, Rewind, RewindError, Rewound, Trigger, rewind, turns};

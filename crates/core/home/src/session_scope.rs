@@ -9,7 +9,14 @@ use nanocode_sync::TaskContext;
 
 use crate::SessionSettings;
 
-pub type CommandPolicy = Arc<dyn Fn(&str, &Path) -> Result<(), String> + Send + Sync>;
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(untagged)]
+pub enum PolicyCommand {
+    Script(String),
+    Argv(Vec<String>),
+}
+
+pub type CommandPolicy = Arc<dyn Fn(PolicyCommand, &Path) -> Result<(), String> + Send + Sync>;
 
 /// Ownership of the file that keeps a Python interpreter alive.
 #[derive(Clone, Debug, PartialEq, Eq)]

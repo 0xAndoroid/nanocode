@@ -47,7 +47,7 @@ fn base_options(root: &Path) -> OpenOptions {
             ("HOME".into(), tool_home.into_os_string()),
             ("PATH".into(), std::env::var_os("PATH").unwrap_or_default()),
         ],
-        policy: Some(Arc::new(|_: &str, _: &Path| Ok(()))),
+        policy: Some(Arc::new(|_, _| Ok(()))),
         ..OpenOptions::default()
     }
 }

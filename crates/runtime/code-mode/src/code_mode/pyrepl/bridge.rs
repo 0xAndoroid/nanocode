@@ -531,7 +531,7 @@ where
 
 async fn dispatch_bridge_request<S>(
     mut stream: S,
-    request: Value,
+    mut request: Value,
     call_ctx: &BridgeCallContext<'_>,
     policy: &mut Policy,
     observer: &mut dyn CodeModeObserver,
@@ -544,10 +544,13 @@ where
     let context = Arc::clone(call_ctx.context);
     let parent_started = call_ctx.parent_started;
 
-    let op = request.get("op").and_then(Value::as_str).unwrap_or("call");
-
-    if op == "exec_check" {
-        let command = request.get("command").and_then(Value::as_str);
+    if request.get("op").and_then(Value::as_str) == Some("exec_check") {
+        let command = request
+            .get_mut("command")
+            .map(Value::take)
+            .and_then(|value| {
+                serde_json::from_value::<nanocode_process::PolicyCommand>(value).ok()
+            });
         let cwd = request
             .get("cwd")
             .and_then(Value::as_str)
@@ -556,7 +559,7 @@ where
             (Some(command), Some(cwd))
                 if cwd.is_absolute() && nanocode_process::SessionScope::current().is_some() =>
             {
-                nanocode_process::pre_tool_hook::check(command, cwd).await
+                nanocode_process::pre_tool_hook::check_command(command, cwd).await
             }
             _ => Err("exec_check requires a scoped command and absolute cwd".to_owned()),
         };
@@ -568,6 +571,8 @@ where
         let _ = stream.shutdown().await;
         return None;
     }
+
+    let op = request.get("op").and_then(Value::as_str).unwrap_or("call");
 
     let mcp_op = match op {
         "list" => request
