@@ -161,7 +161,7 @@ class _NanocodeTools:
         data = (_json.dumps(payload, separators=(",", ":")) + "\n").encode("utf-8")
         if sock_path.startswith("tcp://"):
             token = _os.environ.get("NANOCODE_TOOL_BRIDGE_TOKEN")
-            if not token:
+            if not token or len(token) != 64 or any(ch not in "0123456789abcdef" for ch in token):
                 raise RuntimeError("nanocode tool bridge token is unavailable")
             data = (token + "\n").encode("ascii") + data
             host, _, port = sock_path[6:].rpartition(":")
@@ -173,7 +173,8 @@ class _NanocodeTools:
                 conn.setsockopt(_socket.IPPROTO_TCP, _socket.TCP_NODELAY, 1)
             conn.connect(address)
             conn.sendall(data)
-            conn.shutdown(_socket.SHUT_WR)
+            # Do not SHUT_WR: the bridge reads newline-delimited frames and closes right after replying,
+            # which makes macOS shutdown() raise ENOTCONN even when the reply is already buffered.
             chunks = []
             while True:
                 chunk = conn.recv(65536)
@@ -1005,6 +1006,12 @@ try:
     raise AssertionError('the client called the bridge without a token')
 except RuntimeError:
     pass
+os.environ['NANOCODE_TOOL_BRIDGE_TOKEN'] = 'a'
+try:
+    tools.list()
+    raise AssertionError('the client called the bridge with a short token')
+except RuntimeError:
+    pass
 os.environ['NANOCODE_TOOL_BRIDGE_TOKEN'] = token
 listed = [entry['name'] for entry in tools.list()]
 print(json.dumps({'listed': listed, 'result': tools.echo_text(text='hello-win-tcp')}))
@@ -1218,6 +1225,98 @@ print(json.dumps({'outcome': outcome}))
                 json!({"outcome": "tools.search is the MCP search helper and no MCP servers are reachable from this python cell; call the native tool as tools.call(\"search\", ...)"})
             );
             assert_eq!(bridge.calls(), 0);
+        });
+    }
+
+    #[test]
+    fn python_rpc_reads_reply_after_peer_closes_and_under_parallel_load() {
+        runtime().block_on(async {
+            let listener = BridgeListener::bind().expect("bind platform bridge");
+            let mut bridge = Bridge::new();
+            let script = r#"
+import concurrent.futures, json, os, socket, tempfile, threading
+
+# Deterministic regression for macOS ENOTCONN when peer replies and closes before read.
+with tempfile.TemporaryDirectory() as tmp:
+    if hasattr(socket, "AF_UNIX") and os.name != "nt":
+        addr = os.path.join(tmp, "b.sock")
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        srv.bind(addr)
+        sock_env, tok_env = addr, None
+    else:
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.bind(("127.0.0.1", 0))
+        host, port = srv.getsockname()
+        sock_env, tok_env = f"tcp://{host}:{port}", "5e" * 32
+    srv.listen(4)
+    closed = threading.Event()
+    def serve():
+        conn, _ = srv.accept()
+        with conn:
+            with conn.makefile("rb") as f:
+                f.readline(65536)
+                if tok_env is not None:
+                    f.readline(65536)
+            conn.sendall(b'{"ok":true,"success":true,"output":"peer-closed"}\n')
+            try:
+                conn.shutdown(socket.SHUT_WR)
+            except OSError:
+                pass
+        closed.set()
+    t = threading.Thread(target=serve)
+    t.start()
+
+    real_socket = socket.socket
+    client_thread = threading.current_thread()
+    class WaitForPeerClose(real_socket):
+        def sendall(self, data, *args, **kwargs):
+            super().sendall(data, *args, **kwargs)
+            if threading.current_thread() is client_thread:
+                assert closed.wait(timeout=5), "bridge did not close after replying"
+
+    orig_sock_env = os.environ.get("NANOCODE_TOOL_BRIDGE_SOCK")
+    orig_tok_env = os.environ.get("NANOCODE_TOOL_BRIDGE_TOKEN")
+    os.environ["NANOCODE_TOOL_BRIDGE_SOCK"] = sock_env
+    if tok_env is not None:
+        os.environ["NANOCODE_TOOL_BRIDGE_TOKEN"] = tok_env
+    else:
+        os.environ.pop("NANOCODE_TOOL_BRIDGE_TOKEN", None)
+    socket.socket = WaitForPeerClose
+    try:
+        deterministic = tools.echo_text(text="ignored")
+    finally:
+        socket.socket = real_socket
+        if orig_sock_env is not None:
+            os.environ["NANOCODE_TOOL_BRIDGE_SOCK"] = orig_sock_env
+        if orig_tok_env is not None:
+            os.environ["NANOCODE_TOOL_BRIDGE_TOKEN"] = orig_tok_env
+        else:
+            os.environ.pop("NANOCODE_TOOL_BRIDGE_TOKEN", None)
+        t.join(timeout=5)
+        srv.close()
+
+with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
+    parallel = list(ex.map(lambda i: tools.echo_text(text=f"p{i}"), range(32)))
+
+print(json.dumps({"deterministic": deterministic, "count": len(parallel), "first": parallel[0], "last": parallel[-1]}))
+"#;
+            let parsed = bridge
+                .serve(
+                    || listener.accept(),
+                    listener.auth_token(),
+                    python(script, listener.env_vars()),
+                )
+                .await;
+            assert_eq!(
+                parsed,
+                json!({
+                    "deterministic": "peer-closed",
+                    "count": 32,
+                    "first": "echo_text:p0",
+                    "last": "echo_text:p31",
+                })
+            );
+            assert_eq!(bridge.calls(), 32);
         });
     }
 }
