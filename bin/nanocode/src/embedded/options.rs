@@ -8,7 +8,7 @@ use std::{
 };
 
 use nanocode::{
-    ModelSelection, ModelTransport, ServiceTier, Thinking,
+    CacheTtlOption, ModelSelection, ModelTransport, ServiceTier, Thinking,
     durability::SessionStore,
     pi::{PiHarness, ProviderKind},
     tools::attachment::is_absolute_remote_workspace,
@@ -18,7 +18,7 @@ use nanocode_agent_host::GateLogs;
 use super::{CommandPolicy, SessionScope, SessionSettings};
 use crate::{
     auth_mode,
-    cli::{AuthModeArg, CacheTtlArg, CyberAccessProgramArg, GoogleArgs, HarnessArg},
+    cli::{AuthModeArg, CyberAccessProgramArg, GoogleArgs, HarnessArg},
     host::{self, HostConfig, ModelClients, PiEndpointConfig, Result, Subagents},
 };
 
@@ -315,19 +315,13 @@ impl OpenOptions {
     ) -> Result<HostConfig> {
         let settings = nanocode_home::session_settings();
         let system_prompt = self.instructions()?;
-        let cache_ttl = self
-            .cache_ttl
-            .as_deref()
-            .map(CacheTtlArg::parse)
-            .transpose()?
-            .or_else(|| {
-                (model.family() == nanocode::HarnessFamily::Claude).then_some(CacheTtlArg::OneHour)
-            });
+        let requested_cache_ttl = self.cache_ttl.as_deref().map(parse_cache_ttl).transpose()?;
         let auth_mode = match self.auth_mode.as_deref() {
             Some("api-key" | "api_key") => AuthModeArg::ApiKey,
             Some("plan") => AuthModeArg::Plan,
             _ => return Err("select plan or api-key authentication".into()),
         };
+        let cache_ttl = resolve_cache_ttl(requested_cache_ttl, model, auth_mode)?;
         let google = GoogleArgs::default();
         let (clients, google_override) = self.clients(auth_mode, model, &google)?;
         Ok(HostConfig {
@@ -356,7 +350,7 @@ impl OpenOptions {
                 .map(CyberAccessProgramArg::parse)
                 .transpose()?
                 .map(Into::into),
-            cache_ttl: cache_ttl.map(Into::into),
+            cache_ttl,
             pi_endpoint: None,
             context_window: self.context_window,
             max_output_tokens: None,
@@ -441,6 +435,63 @@ impl OpenOptions {
         }
         auth_mode::apply(resolved, &self.home, clients)
     }
+}
+
+fn parse_cache_ttl(value: &str) -> Result<CacheTtlOption> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "5m" => Ok(CacheTtlOption::FiveMinutes),
+        "30m" => Ok(CacheTtlOption::ThirtyMinutes),
+        "1h" => Ok(CacheTtlOption::OneHour),
+        "12h" => Ok(CacheTtlOption::TwelveHours),
+        other => Err(format!("unknown cache_ttl {other:?}; expected 5m, 30m, 1h, or 12h").into()),
+    }
+}
+
+const fn claude_cache_ttl(ttl: CacheTtlOption) -> Option<nanocode::claude::CacheTtl> {
+    match ttl {
+        CacheTtlOption::FiveMinutes => Some(nanocode::claude::CacheTtl::FiveMinutes),
+        CacheTtlOption::OneHour => Some(nanocode::claude::CacheTtl::OneHour),
+        CacheTtlOption::ThirtyMinutes | CacheTtlOption::TwelveHours => None,
+    }
+}
+
+const fn codex_cache_ttl(ttl: CacheTtlOption) -> Option<nanocode::codex::PromptCacheTtl> {
+    match ttl {
+        CacheTtlOption::ThirtyMinutes => Some(nanocode::codex::PromptCacheTtl::ThirtyMinutes),
+        CacheTtlOption::TwelveHours => Some(nanocode::codex::PromptCacheTtl::TwelveHours),
+        CacheTtlOption::FiveMinutes | CacheTtlOption::OneHour => None,
+    }
+}
+
+fn resolve_cache_ttl(
+    requested: Option<CacheTtlOption>,
+    model: &ModelSelection,
+    auth_mode: AuthModeArg,
+) -> Result<Option<host::CacheTtlConfig>> {
+    let Some(ttl) = requested else {
+        return Ok(
+            (model.family() == nanocode::HarnessFamily::Claude).then_some(
+                host::CacheTtlConfig::Claude(nanocode::claude::CacheTtl::OneHour),
+            ),
+        );
+    };
+    model
+        .capabilities(ModelTransport::Native)
+        .check_cache_ttl(ttl)?;
+    if model.family() == nanocode::HarnessFamily::Codex {
+        if auth_mode == AuthModeArg::Plan {
+            return Err(
+                "cache_ttl for Codex requires OpenAI API-key authentication and is not supported with plan auth"
+                    .into(),
+            );
+        }
+        let codex_ttl = codex_cache_ttl(ttl)
+            .ok_or_else(|| format!("cache_ttl {:?} is not supported for Codex", ttl.as_str()))?;
+        return Ok(Some(host::CacheTtlConfig::Codex(codex_ttl)));
+    }
+    let claude_ttl = claude_cache_ttl(ttl)
+        .ok_or_else(|| format!("cache_ttl {:?} is not supported for Claude", ttl.as_str()))?;
+    Ok(Some(host::CacheTtlConfig::Claude(claude_ttl)))
 }
 
 #[cfg(test)]

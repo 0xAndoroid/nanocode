@@ -225,7 +225,9 @@ pub(super) fn prepare<'a>(
             clients,
             headless,
             cyber_access_program: args.cyber_access_program.map(Into::into),
-            cache_ttl: args.cache_ttl.map(Into::into),
+            cache_ttl: args
+                .cache_ttl
+                .map(|ttl| host::CacheTtlConfig::Claude(ttl.into())),
             pi_endpoint: if args.pi_provider.is_some() || args.pi_base_url.is_some() {
                 Some(host::PiEndpointConfig {
                     provider: args.pi_provider.clone(),
