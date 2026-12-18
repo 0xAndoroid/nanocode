@@ -356,6 +356,7 @@ pub(super) struct StoredElision {
     pub(super) policy: super::request::ImageElision,
     pub(super) finished_end: usize,
     pub(super) floor: Option<u64>,
+    pub(super) floor_stored_index: Option<usize>,
     pub(super) elided: Vec<ElidedMessage>,
 }
 
@@ -386,7 +387,10 @@ fn paired_tool_source(
     tool_use_id: &str,
 ) -> OwnedToolImageSource {
     for message in stored[..before_index].iter().rev() {
-        if message.role() != crate::Role::Assistant || !message.mentions("tool_use") {
+        if message.role() != crate::Role::Assistant
+            || !message.mentions("tool_use")
+            || message.is_unloaded()
+        {
             continue;
         }
         let view = message.view();
@@ -422,6 +426,9 @@ pub(super) fn history_has_tool_result_image(message: &HistoryMessage) -> bool {
     {
         return false;
     }
+    if message.is_unloaded() {
+        return true;
+    }
     message.view().content.iter().any(|block| {
         matches!(
             block,
@@ -437,10 +444,11 @@ fn collect_stored_tool_images(stored: &[HistoryMessage]) -> Vec<FoundToolImage> 
     let include_user = crate::sim::mutated(crate::sim::Mutation::ImageElisionElidesUserImages);
     let mut found = Vec::new();
     for (stored_index, message) in stored.iter().enumerate() {
-        if message.role() != crate::Role::User || !message.mentions("image") {
-            continue;
-        }
-        if !include_user && message.user_turn_start() {
+        if message.role() != crate::Role::User
+            || !message.mentions("image")
+            || message.is_unloaded()
+            || (!include_user && message.user_turn_start())
+        {
             continue;
         }
         let message_id = message.wire();
@@ -489,78 +497,6 @@ fn collect_stored_tool_images(stored: &[HistoryMessage]) -> Vec<FoundToolImage> 
     found
 }
 
-fn apply_sim_elision_mutations(
-    stored: &[HistoryMessage],
-    kinds: &[nanocode_image::ElisionMessageKind],
-    found: &[FoundToolImage],
-    plan: &mut nanocode_image::ElisionPlan<u64>,
-) {
-    if crate::sim::mutated(crate::sim::Mutation::ImageElisionMidTurnSteerMovesBoundary)
-        || crate::sim::mutated(crate::sim::Mutation::ImageElisionBlocksNoticeTurnStart)
-    {
-        let boundary = super::history::finished_turns_end(stored);
-        plan.finished_end = boundary;
-        plan.elided.clear();
-        let mut open_first: Option<usize> = None;
-        let mut finished_first: Option<usize> = None;
-        for (image_index, image) in found.iter().enumerate() {
-            if image.stored_index >= boundary {
-                open_first = Some(
-                    open_first.map_or(image.stored_index, |best| best.min(image.stored_index)),
-                );
-            } else {
-                finished_first = Some(
-                    finished_first.map_or(image.stored_index, |best| best.min(image.stored_index)),
-                );
-                plan.elided.push(nanocode_image::ElidedImage {
-                    message_id: image.message_id,
-                    image_index,
-                    placeholder: nanocode_image::elision_placeholder(
-                        &image.source.as_ref(),
-                        &image.tool_use_id,
-                    ),
-                });
-            }
-        }
-        plan.floor = open_first.or(finished_first).map(|idx| stored[idx].wire());
-    }
-    if crate::sim::mutated(crate::sim::Mutation::ImageElisionDropsFloor) {
-        plan.floor = None;
-    } else if crate::sim::mutated(crate::sim::Mutation::ImageElisionFloorStaysOnFinishedTurn) {
-        let prev = if plan.finished_end > 0 {
-            nanocode_image::finished_turns_end(&kinds[..plan.finished_end - 1])
-        } else {
-            0
-        };
-        let finished_first = found
-            .iter()
-            .filter(|image| image.stored_index >= prev && image.stored_index < plan.finished_end)
-            .map(|image| image.stored_index)
-            .min();
-        if let Some(idx) = finished_first {
-            plan.floor = Some(stored[idx].wire());
-        }
-    } else if crate::sim::mutated(crate::sim::Mutation::ImageElisionFloorSingleTurnOnly)
-        && plan.finished_end > 0
-        && found
-            .iter()
-            .all(|image| image.stored_index < plan.finished_end)
-    {
-        let last_turn_start = kinds[..plan.finished_end]
-            .iter()
-            .rposition(|kind| *kind == nanocode_image::ElisionMessageKind::TurnStart)
-            .unwrap_or(0);
-        let floor_idx = found
-            .iter()
-            .filter(|image| {
-                image.stored_index >= last_turn_start && image.stored_index < plan.finished_end
-            })
-            .map(|image| image.stored_index)
-            .min();
-        plan.floor = floor_idx.map(|idx| stored[idx].wire());
-    }
-}
-
 pub(super) fn plan_stored_elision(
     policy: super::request::ImageElision,
     stored: &[HistoryMessage],
@@ -577,8 +513,6 @@ pub(super) fn plan_stored_elision(
             kind: super::history::classify_message_for_elision(message),
         })
         .collect();
-    let kinds: Vec<nanocode_image::ElisionMessageKind> =
-        messages.iter().map(|message| message.kind).collect();
     let found = collect_stored_tool_images(stored);
     let images: Vec<nanocode_image::ToolImage<'_, u64>> = found
         .iter()
@@ -589,8 +523,38 @@ pub(super) fn plan_stored_elision(
         })
         .collect();
     let mut plan = nanocode_image::plan_elision(&messages, &images);
-    apply_sim_elision_mutations(stored, &kinds, &found, &mut plan);
+    if crate::sim::mutated(crate::sim::Mutation::ImageElisionDropsFloor) {
+        plan.floor = None;
+    } else if crate::sim::mutated(crate::sim::Mutation::ImageElisionFloorStaysOnFinishedTurn) {
+        let finished_only: Vec<_> = images
+            .iter()
+            .zip(&found)
+            .filter(|(_, f)| f.stored_index < plan.finished_end)
+            .map(|(img, _)| *img)
+            .collect();
+        if let Some(floor) = nanocode_image::plan_elision(&messages, &finished_only).floor {
+            plan.floor = Some(floor);
+        }
+    } else if crate::sim::mutated(crate::sim::Mutation::ImageElisionFloorSingleTurnOnly)
+        && plan.finished_end > 0
+        && let Some(floor_id) = plan.floor
+    {
+        let last_turn_start = messages[..plan.finished_end]
+            .iter()
+            .rposition(|m| m.kind == nanocode_image::ElisionMessageKind::TurnStart)
+            .unwrap_or(0);
+        if stored
+            .iter()
+            .position(|m| m.wire() == floor_id)
+            .is_some_and(|idx| idx < last_turn_start)
+        {
+            plan.floor = None;
+        }
+    }
 
+    let floor_stored_index = plan
+        .floor
+        .and_then(|floor_id| stored.iter().position(|m| m.wire() == floor_id));
     let mut elided: Vec<ElidedMessage> = Vec::new();
     for entry in plan.elided {
         let stored_index = found[entry.image_index].stored_index;
@@ -611,6 +575,7 @@ pub(super) fn plan_stored_elision(
         policy: super::request::ImageElision::FinishedTurns,
         finished_end: plan.finished_end,
         floor: plan.floor,
+        floor_stored_index,
         elided,
     }
 }

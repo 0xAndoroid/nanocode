@@ -2158,7 +2158,6 @@ impl MessagesRequest {
                 self.system = system;
             }
         }
-        // At the 4-breakpoint bound, later ImageWindow floors are dropped while the leading elision floor stays; on the subscription path one system marker is released and the window floors are always dropped there, bounding an in-turn eviction rewrite to that turn.
         for (message, block) in blocks.into_iter().take(spare) {
             edit(&mut messages[message], &mut |message| {
                 message.content[block].set_cache_control(&control)

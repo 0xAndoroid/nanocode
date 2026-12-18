@@ -1031,20 +1031,9 @@ pub(super) fn run_rounds<'a>(
                 conversation.summary.clear();
                 conversation.pending_continuation = true;
                 conversation.advance_boundary();
-                let elide_end = match state.image_elision {
-                    ImageElision::Off => 0,
-                    ImageElision::FinishedTurns => history::finished_turns_end(&pending),
-                };
                 let appended_tokens: u64 = pending[appended_start..]
                     .iter()
-                    .enumerate()
-                    .map(|(offset, message)| {
-                        message_tokens_eliding(
-                            &cursor.template.model,
-                            message,
-                            appended_start + offset < elide_end,
-                        )
-                    })
+                    .map(|message| message_tokens_eliding(&cursor.template.model, message, false))
                     .fold(0u64, u64::saturating_add);
                 conversation.active_context_tokens = response
                     .usage

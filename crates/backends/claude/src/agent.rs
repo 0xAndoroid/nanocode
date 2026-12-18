@@ -58,7 +58,10 @@ pub use durable::{
 };
 use durable::{Cursor, Effect, Journal, Snapshot};
 use history::HistoryMessage;
-pub(crate) use history::classify_raw_message_for_elision;
+pub(crate) use history::{
+    classify_elision_kind, classify_json_for_elision, classify_packed_index_for_elision,
+    is_mid_turn_synthetic_user_message,
+};
 use nanocode_http::layer::retry;
 use nanocode_platform::Instant;
 use nanocode_platform::sleep;
@@ -3757,12 +3760,13 @@ fn wire_messages_tracked(
     messages: &[HistoryMessage],
     suffix: &[HistoryMessage],
     effort_updates: bool,
+    track: bool,
 ) -> (Vec<HistoryMessage>, Vec<u64>) {
     let mut sent = Vec::new();
     let mut sources = Vec::new();
     wire_messages_into_tracked(
         &mut sent,
-        &mut sources,
+        track.then_some(&mut sources),
         messages,
         suffix,
         effort_updates,
@@ -3776,7 +3780,7 @@ fn wire_messages(
     suffix: &[HistoryMessage],
     effort_updates: bool,
 ) -> Vec<HistoryMessage> {
-    wire_messages_tracked(messages, suffix, effort_updates).0
+    wire_messages_tracked(messages, suffix, effort_updates, false).0
 }
 
 #[derive(Default)]
@@ -3879,7 +3883,7 @@ impl WireTraits {
 struct WireScratch {
     sent: history::History,
     wire_sources: Vec<u64>,
-    elided_memo: Arc<HashMap<u64, HistoryMessage>>,
+    elided_memo: Option<Arc<HashMap<u64, HistoryMessage>>>,
     elision_policy: request::ImageElision,
     elision_boundary: usize,
     elision_floor: Option<u64>,
@@ -3908,7 +3912,7 @@ struct WireLineage {
 
 impl WireScratch {
     fn from_history_with_sources(sent: history::History, wire_sources: Vec<u64>) -> Self {
-        assert_eq!(sent.len(), wire_sources.len());
+        assert!(wire_sources.is_empty() || sent.len() == wire_sources.len());
         Self {
             sent,
             wire_sources,
@@ -3953,7 +3957,7 @@ impl std::ops::Deref for WireScratch {
 
 fn wire_messages_into_tracked(
     sent: &mut Vec<HistoryMessage>,
-    wire_sources: &mut Vec<u64>,
+    mut wire_sources: Option<&mut Vec<u64>>,
     messages: &[HistoryMessage],
     suffix: &[HistoryMessage],
     effort_updates: bool,
@@ -3971,8 +3975,10 @@ fn wire_messages_into_tracked(
     if sent.capacity() < total {
         sent.reserve_exact(total - sent.len());
     }
-    if wire_sources.capacity() < total {
-        wire_sources.reserve_exact(total - wire_sources.len());
+    if let Some(sources) = wire_sources.as_deref_mut()
+        && sources.capacity() < total
+    {
+        sources.reserve_exact(total - sources.len());
     }
     for (idx, message) in messages.iter().chain(suffix).enumerate() {
         let kind = traits.at(idx);
@@ -3980,32 +3986,36 @@ fn wire_messages_into_tracked(
             continue;
         }
         changes_any |= kind & WireTraits::CHANGES != 0;
-        let source_id = if idx < messages.len() {
-            message.wire()
-        } else {
-            0
-        };
         let separated =
             (kind & WireTraits::COMPANIONS != 0).then(|| separated_result_companions(message));
-        let message = separated.as_ref().unwrap_or(message);
+        let placed_msg = separated.as_ref().unwrap_or(message);
         match sent.get_mut(placed) {
-            Some(slot) => slot.clone_from(message),
-            None => sent.push(message.clone()),
+            Some(slot) => slot.clone_from(placed_msg),
+            None => sent.push(placed_msg.clone()),
         }
-        match wire_sources.get_mut(placed) {
-            Some(slot) => *slot = source_id,
-            None => wire_sources.push(source_id),
+        if let Some(sources) = wire_sources.as_deref_mut() {
+            let source_id = if idx < messages.len() {
+                message.wire()
+            } else {
+                0
+            };
+            match sources.get_mut(placed) {
+                Some(slot) => *slot = source_id,
+                None => sources.push(source_id),
+            }
         }
         placed += 1;
     }
     sent.truncate(placed);
-    wire_sources.truncate(placed);
+    if let Some(sources) = wire_sources.as_deref_mut() {
+        sources.truncate(placed);
+        assert_eq!(sources.len(), placed);
+    }
     assert_eq!(
         sent.len(),
         placed,
         "the wire list holds each placed message"
     );
-    assert_eq!(wire_sources.len(), placed);
     if !changes_any {
         return;
     }
@@ -4015,7 +4025,9 @@ fn wire_messages_into_tracked(
         let mut at = index;
         while at + 1 < sent.len() && changes(&sent[at]) && sent[at + 1].role() == Role::User {
             sent.swap(at, at + 1);
-            wire_sources.swap(at, at + 1);
+            if let Some(sources) = wire_sources.as_deref_mut() {
+                sources.swap(at, at + 1);
+            }
             at += 1;
         }
     }
@@ -7084,7 +7096,7 @@ impl State {
         let mut scratch = self.wire_scratch(current_stamp);
         let prev_floor_edit = scratch.floor_edit_at;
         let prev_sent_len_before = scratch.sent.len();
-        let prev_source_len_before = scratch.source_len;
+        let track_sources = elision.policy == request::ImageElision::FinishedTurns;
         let floor_changed = scratch.floor_edited && scratch.elision_floor != elision.floor;
         let policy_changed = scratch.elision_policy != elision.policy;
         let boundary_regressed = elision.finished_end < scratch.elision_boundary;
@@ -7103,6 +7115,7 @@ impl State {
             && !floor_changed
             && !policy_changed
             && !boundary_regressed
+            && (!track_sources || scratch.wire_sources.len() == scratch.sent.len())
             && scratch.sent.wire_stamp() == current_stamp
             && source_stamp.is_some()
             && scratch.source_stamp == source_stamp
@@ -7135,7 +7148,9 @@ impl State {
                 let placed = separated.as_ref().unwrap_or(message);
                 scratch.any_paged |= placed.paged_original().is_some();
                 let at = place_appended(&mut scratch.sent, placed.clone());
-                scratch.wire_sources.insert(at, message.wire());
+                if track_sources {
+                    scratch.wire_sources.insert(at, message.wire());
+                }
                 first_placed = first_placed.min(at);
             }
             self.wire_traits.put(traits);
@@ -7152,9 +7167,13 @@ impl State {
                 }
             }
             {
-                scratch.sent =
-                    policy.prepared_tracking(scratch.sent, Some(&mut scratch.wire_sources));
-                assert_eq!(scratch.sent.len(), scratch.wire_sources.len());
+                scratch.sent = policy.prepared_tracking(
+                    scratch.sent,
+                    track_sources.then_some(&mut scratch.wire_sources),
+                );
+                if track_sources {
+                    assert_eq!(scratch.sent.len(), scratch.wire_sources.len());
+                }
                 if scratch.any_paged {
                     #[cfg(not(nanocode_gates_only))]
                     let uncleared = scratch
@@ -7201,17 +7220,28 @@ impl State {
                 return Ok(scratch);
             }
         }
-        let mut elided_memo = scratch.elided_memo;
-        if !elided_memo.is_empty() && messages.len() < prev_source_len_before {
-            let live_ids: HashSet<u64> = messages.iter().map(HistoryMessage::wire).collect();
-            Arc::make_mut(&mut elided_memo).retain(|id, _| live_ids.contains(id));
-        }
+        let elided_memo = if track_sources {
+            scratch.elided_memo.map(|mut memo| {
+                if !memo.is_empty() {
+                    let live_ids: HashSet<u64> =
+                        messages.iter().map(HistoryMessage::wire).collect();
+                    Arc::make_mut(&mut memo).retain(|id, _| live_ids.contains(id));
+                }
+                memo
+            })
+        } else {
+            None
+        };
         let mut sent = scratch.sent.into_vec();
-        let mut wire_sources = scratch.wire_sources;
+        let mut wire_sources = if track_sources {
+            scratch.wire_sources
+        } else {
+            Vec::new()
+        };
         let mut traits = self.wire_traits.take().unwrap_or_default();
         wire_messages_into_tracked(
             &mut sent,
-            &mut wire_sources,
+            track_sources.then_some(&mut wire_sources),
             messages,
             suffix,
             effort_updates,
@@ -7233,8 +7263,11 @@ impl State {
         {
             sent_history.set_stamp(prepared_stamp);
         }
-        let mut sent = policy.prepared_tracking(sent_history, Some(&mut wire_sources));
-        assert_eq!(sent.len(), wire_sources.len());
+        let mut sent =
+            policy.prepared_tracking(sent_history, track_sources.then_some(&mut wire_sources));
+        if track_sources {
+            assert_eq!(sent.len(), wire_sources.len());
+        }
         let mut checks = self.wire_checks.take().unwrap_or_default();
         let known = checks.known_stamped(&sent);
         let uncleared = sent

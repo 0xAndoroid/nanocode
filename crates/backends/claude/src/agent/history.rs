@@ -3717,49 +3717,144 @@ pub(super) fn media_placeholders(messages: &mut [HistoryMessage]) {
     }
 }
 
-fn is_mid_turn_synthetic_user_message(message: &Message) -> bool {
+const MAX_SYNTHETIC_USER_JSON_LEN: usize =
+    super::THINKING_ONLY_OUTPUT_LIMIT_CONTINUATION.len() + 128;
+
+fn is_synthetic_continuation_text(text: &str) -> bool {
+    text == super::REFUSAL_RECOVERY
+        || text == super::REFUSAL_CONTINUATION
+        || text == super::OUTPUT_LIMIT_CONTINUATION
+        || text == super::THINKING_ONLY_OUTPUT_LIMIT_CONTINUATION
+}
+
+pub(crate) fn is_mid_turn_synthetic_user_message(message: &Message) -> bool {
     !message.content.is_empty()
         && message.content.iter().all(|block| match block {
             ContentBlock::Text { text, .. } => {
                 (text.starts_with(super::DEVELOPER_NOTICE_OPEN)
                     && text.ends_with(super::DEVELOPER_NOTICE_CLOSE))
-                    || text == super::REFUSAL_CONTINUATION
-                    || text == super::OUTPUT_LIMIT_CONTINUATION
-                    || text == super::THINKING_ONLY_OUTPUT_LIMIT_CONTINUATION
+                    || is_synthetic_continuation_text(text)
             }
             _ => false,
         })
 }
 
 fn is_mid_turn_synthetic_user(message: &HistoryMessage) -> bool {
+    let has_notice = message.mentions(super::DEVELOPER_NOTICE_OPEN);
+    if !has_notice && message.json_len() > MAX_SYNTHETIC_USER_JSON_LEN {
+        return false;
+    }
+    if message.is_unloaded() {
+        return has_notice;
+    }
     is_mid_turn_synthetic_user_message(&message.view())
 }
 
-pub(crate) fn classify_raw_message_for_elision(
-    message: &Message,
-) -> nanocode_image::ElisionMessageKind {
-    use nanocode_image::ElisionMessageKind;
-    match message.role {
-        Role::System => ElisionMessageKind::System,
-        Role::Assistant => {
-            if message
-                .content
-                .iter()
-                .any(|block| matches!(block, ContentBlock::ToolUse { .. }))
-            {
-                ElisionMessageKind::ToolUseReply
+pub(super) fn needs_load_for_elision(message: &HistoryMessage) -> bool {
+    if !message.is_unloaded() {
+        return false;
+    }
+    match message.role() {
+        Role::User => {
+            if message.user_turn_start() {
+                message.mentions(super::DEVELOPER_NOTICE_OPEN)
+                    || message.json_len() <= MAX_SYNTHETIC_USER_JSON_LEN
             } else {
-                ElisionMessageKind::FinalReply
+                message.mentions("image")
             }
         }
-        Role::User => {
-            if !crate::is_user_turn_start(message) {
-                ElisionMessageKind::ToolResults
-            } else if is_mid_turn_synthetic_user_message(message) {
-                ElisionMessageKind::MidTurnUser
+        Role::Assistant => message.mentions("tool_use"),
+        Role::System => false,
+    }
+}
+
+pub(crate) fn classify_elision_kind(
+    role: Role,
+    has_tool_use: bool,
+    is_turn_start: bool,
+    is_mid_turn_user: bool,
+) -> nanocode_image::ElisionMessageKind {
+    use nanocode_image::ElisionMessageKind;
+    match role {
+        Role::System => ElisionMessageKind::System,
+        Role::Assistant if has_tool_use => ElisionMessageKind::ToolUseReply,
+        Role::Assistant => ElisionMessageKind::FinalReply,
+        Role::User if !is_turn_start => {
+            if crate::sim::mutated(crate::sim::Mutation::ImageElisionMidTurnSteerMovesBoundary) {
+                ElisionMessageKind::FinalReply
             } else {
-                ElisionMessageKind::TurnStart
+                ElisionMessageKind::ToolResults
             }
+        }
+        Role::User if is_mid_turn_user => {
+            if crate::sim::mutated(crate::sim::Mutation::ImageElisionBlocksNoticeTurnStart) {
+                ElisionMessageKind::ToolResults
+            } else {
+                ElisionMessageKind::MidTurnUser
+            }
+        }
+        Role::User => ElisionMessageKind::TurnStart,
+    }
+}
+
+pub(crate) fn classify_packed_index_for_elision(
+    index: &[u8],
+    json_len: usize,
+) -> Option<nanocode_image::ElisionMessageKind> {
+    let mut reader = IndexReader(index);
+    let head = reader.head(u32::try_from(json_len).ok())?;
+    let words = u32::from(head.stored_words);
+    let has_tool_use = head.role == Role::Assistant && (words & (1 << 6)) != 0;
+    if head.role == Role::User
+        && head.turn_start
+        && ((words & (1 << NOTICE_AT)) != 0 || json_len <= MAX_SYNTHETIC_USER_JSON_LEN)
+    {
+        return None;
+    }
+    Some(classify_elision_kind(
+        head.role,
+        has_tool_use,
+        head.turn_start,
+        false,
+    ))
+}
+
+pub(crate) fn classify_json_for_elision(
+    json: &str,
+    words: u32,
+) -> nanocode_image::ElisionMessageKind {
+    let bytes = json.as_bytes();
+    let role = if memchr::memmem::find(bytes, br#""role":"assistant""#).is_some() {
+        Role::Assistant
+    } else if memchr::memmem::find(bytes, br#""role":"system""#).is_some() {
+        Role::System
+    } else {
+        Role::User
+    };
+    match role {
+        Role::System => classify_elision_kind(Role::System, false, false, false),
+        Role::Assistant => {
+            let has_tool_use = (words & (1 << 6)) != 0
+                && memchr::memmem::find(bytes, br#""type":"tool_use""#).is_some();
+            classify_elision_kind(Role::Assistant, has_tool_use, false, false)
+        }
+        Role::User => {
+            let has_tool_result = (words & (1 << 5)) != 0
+                && memchr::memmem::find(bytes, br#""type":"tool_result""#).is_some();
+            if has_tool_result {
+                if let Ok(message) = serde_json::from_str::<Message>(json) {
+                    let is_turn_start = crate::is_user_turn_start(&message);
+                    let is_mid_turn = is_turn_start && is_mid_turn_synthetic_user_message(&message);
+                    return classify_elision_kind(Role::User, false, is_turn_start, is_mid_turn);
+                }
+                return classify_elision_kind(Role::User, false, false, false);
+            }
+            let maybe_synthetic =
+                (words & (1 << NOTICE_AT)) != 0 || json.len() <= MAX_SYNTHETIC_USER_JSON_LEN;
+            let is_mid_turn = maybe_synthetic
+                && serde_json::from_str::<Message>(json)
+                    .is_ok_and(|message| is_mid_turn_synthetic_user_message(&message));
+            classify_elision_kind(Role::User, false, true, is_mid_turn)
         }
     }
 }
@@ -3767,65 +3862,33 @@ pub(crate) fn classify_raw_message_for_elision(
 pub(super) fn classify_message_for_elision(
     message: &HistoryMessage,
 ) -> nanocode_image::ElisionMessageKind {
-    use nanocode_image::ElisionMessageKind;
-    match message.role() {
-        Role::System => ElisionMessageKind::System,
+    let role = message.role();
+    match role {
+        Role::System => classify_elision_kind(Role::System, false, false, false),
         Role::Assistant => {
             let has_tool_use = message.mentions("tool_use")
                 && message.stored_tool_uses().map_or_else(
-                    || message.any_block(|block| matches!(block, ContentBlock::ToolUse { .. })),
+                    || {
+                        !message.is_unloaded()
+                            && message
+                                .any_block(|block| matches!(block, ContentBlock::ToolUse { .. }))
+                    },
                     |ids| !ids.is_empty(),
                 );
-            if has_tool_use {
-                ElisionMessageKind::ToolUseReply
-            } else {
-                ElisionMessageKind::FinalReply
-            }
+            classify_elision_kind(Role::Assistant, has_tool_use, false, false)
         }
         Role::User => {
-            if !message.user_turn_start() {
-                ElisionMessageKind::ToolResults
-            } else if is_mid_turn_synthetic_user(message) {
-                ElisionMessageKind::MidTurnUser
-            } else {
-                ElisionMessageKind::TurnStart
-            }
+            let is_turn_start = message.user_turn_start();
+            let is_mid_turn = is_turn_start && is_mid_turn_synthetic_user(message);
+            classify_elision_kind(Role::User, false, is_turn_start, is_mid_turn)
         }
     }
 }
 
-// Thinking retention follows the API's assistant-turn boundary, whereas image elision follows the task's finished-turn boundary.
 pub(super) fn finished_turns_end(messages: &[HistoryMessage]) -> usize {
-    if crate::sim::mutated(crate::sim::Mutation::ImageElisionMidTurnSteerMovesBoundary) {
-        return messages
-            .iter()
-            .rposition(|message| message.user_turn_start() && !is_mid_turn_synthetic_user(message))
-            .unwrap_or(0);
-    }
     let kinds: Vec<nanocode_image::ElisionMessageKind> =
         messages.iter().map(classify_message_for_elision).collect();
-    if crate::sim::mutated(crate::sim::Mutation::ImageElisionBlocksNoticeTurnStart) {
-        return finished_turns_end_skipping_system_only(&kinds);
-    }
     nanocode_image::finished_turns_end(&kinds)
-}
-
-fn finished_turns_end_skipping_system_only(kinds: &[nanocode_image::ElisionMessageKind]) -> usize {
-    use nanocode_image::ElisionMessageKind;
-    let mut index = kinds.len();
-    while index > 0 {
-        index -= 1;
-        if kinds[index] != ElisionMessageKind::FinalReply {
-            continue;
-        }
-        let next = kinds[index + 1..]
-            .iter()
-            .find(|kind| !matches!(kind, ElisionMessageKind::System));
-        if matches!(next, Some(ElisionMessageKind::TurnStart)) {
-            return index + 1;
-        }
-    }
-    0
 }
 
 pub(super) fn strip_closed_thinking(messages: &mut History, sources: Option<&mut Vec<u64>>) {
@@ -3876,7 +3939,7 @@ fn strip_thinking_before(messages: &mut History, end: usize, sources: Option<&mu
     }
     let messages = messages.vec_mut();
     let mut current = messages.split_off(end);
-    let mut kept_prefix = Vec::with_capacity(messages.len());
+    let mut kept_prefix = sources.as_ref().map(|_| Vec::with_capacity(messages.len()));
     messages.retain_mut(|message| {
         if message.mentions("thinking")
             && message.any_block(|block| {
@@ -3894,11 +3957,13 @@ fn strip_thinking_before(messages: &mut History, end: usize, sources: Option<&mu
             });
         }
         let keep = !message.view().content.is_empty() || message.is_effort_update();
-        kept_prefix.push(keep);
+        if let Some(kept) = &mut kept_prefix {
+            kept.push(keep);
+        }
         keep
     });
     messages.append(&mut current);
-    if let Some(sources) = sources {
+    if let (Some(sources), Some(kept_prefix)) = (sources, kept_prefix) {
         let mut tail = sources.split_off(end);
         let mut flags = kept_prefix.into_iter();
         sources.retain(|_| flags.next().unwrap_or(true));

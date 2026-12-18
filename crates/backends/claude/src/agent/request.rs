@@ -321,7 +321,28 @@ pub(super) fn request_response<'a>(
         } else {
             context.stored.unwrap_or(messages)
         };
-        let elision = images::plan_stored_elision(policy.image_elision, stored);
+        let elision = {
+            let need_load: Vec<HistoryMessage> = if policy.image_elision
+                == ImageElision::FinishedTurns
+                || crate::sim::mutated(crate::sim::Mutation::ImageElisionOffStillElides)
+            {
+                stored
+                    .iter()
+                    .filter(|message| history::needs_load_for_elision(message))
+                    .cloned()
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let loaded = if need_load.is_empty() {
+                Vec::new()
+            } else {
+                state.load_stored(&need_load).await?
+            };
+            let plan = images::plan_stored_elision(policy.image_elision, stored);
+            State::unload_stored(loaded);
+            plan
+        };
 
         let cleared = state
             .wire_cleared(
@@ -341,8 +362,10 @@ pub(super) fn request_response<'a>(
                 .map_or_else(|| client.wire_profile(), crate::FrozenWireProfile::view),
         );
         let prefix = context.compaction.map_or(Prefix::Live, Prefix::Compaction);
-        let (mut sent, mut wire, mut imaged) =
-            render.wire(&mut request, cleared, prefix, stored, &elision)?;
+        let wire_loaded = state.load_for_elision_wire(&cleared, &elision).await?;
+        let rendered = render.wire(&mut request, cleared, prefix, stored, &elision);
+        State::unload_stored(wire_loaded);
+        let (mut sent, mut wire, mut imaged) = rendered?;
         state.sync_wire_lineage(&sent);
         telemetry::record_prompt(
             &nanocode_trace::Span::current(),
@@ -467,13 +490,18 @@ pub(super) fn request_response<'a>(
                     &upgrade_elision,
                 )
                 .await?;
-            (sent, wire, imaged) = render.wire(
+            let wire_loaded = state
+                .load_for_elision_wire(&cleared, &upgrade_elision)
+                .await?;
+            let rendered = render.wire(
                 &mut request,
                 cleared,
                 Prefix::Upgrade,
                 upgrade_stored,
                 &upgrade_elision,
-            )?;
+            );
+            State::unload_stored(wire_loaded);
+            (sent, wire, imaged) = rendered?;
             state.sync_wire_lineage(&sent);
 
             recovery = Some(ServerRecovery {
@@ -1090,9 +1118,9 @@ impl ImageElision {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct RenderPolicy {
     pub(crate) model: String,
-    pub(crate) context_window_tokens: u64,
-    pub(crate) omit_custom_model_thinking: bool,
-    pub(crate) thinking: ThinkingRetention,
+    pub(super) context_window_tokens: u64,
+    pub(super) omit_custom_model_thinking: bool,
+    pub(super) thinking: ThinkingRetention,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) total_tokens_reminder: bool,
     #[serde(default, skip_serializing_if = "ImageElision::is_off")]
@@ -1154,11 +1182,14 @@ pub(crate) fn rendered_wire(
         .map(HistoryMessage::from)
         .collect::<Vec<_>>();
     let elision = images::plan_stored_elision(policy.image_elision, &messages);
+    let track = elision.policy == ImageElision::FinishedTurns;
     let cache = crate::WireCache::default();
     let (wire_list, mut wire_sources) =
-        wire_messages_tracked(&messages, &[], request.effort_updates);
-    let cleared =
-        policy.prepared_tracking(history::History::from(wire_list), Some(&mut wire_sources));
+        wire_messages_tracked(&messages, &[], request.effort_updates, track);
+    let cleared = policy.prepared_tracking(
+        history::History::from(wire_list),
+        track.then_some(&mut wire_sources),
+    );
     let (_, wire, _) = policy.render(&cache, profile.view()).wire(
         &mut request,
         WireScratch::from_history_with_sources(cleared, wire_sources),
@@ -1233,28 +1264,45 @@ impl Render<'_> {
                     wire_pos.entry(source_id).or_insert(wire_idx);
                 }
             }
+            let use_index = crate::sim::mutated(crate::sim::Mutation::ImageElisionUsesIndexLookup);
             for entry in &elision.elided {
                 if entry.stored_index < apply_from {
                     continue;
                 }
-                let Some(&wire_idx) = wire_pos.get(&entry.message_id) else {
-                    continue;
+                let wire_idx = if use_index {
+                    if entry.stored_index >= cleared.sent.len() {
+                        continue;
+                    }
+                    entry.stored_index
+                } else {
+                    let Some(&wire_idx) = wire_pos.get(&entry.message_id) else {
+                        continue;
+                    };
+                    wire_idx
                 };
-                let elided_msg = if let Some(cached) = cleared.elided_memo.get(&entry.message_id) {
+                let elided_msg = if let Some(cached) = cleared
+                    .elided_memo
+                    .as_ref()
+                    .and_then(|memo| memo.get(&entry.message_id))
+                {
                     cached.clone()
                 } else {
                     let source_msg = stored
                         .get(entry.stored_index)
                         .filter(|msg| {
-                            msg.wire() == entry.message_id && !msg.reaches_wire_uncleared()
+                            msg.wire() == entry.message_id
+                                && !msg.reaches_wire_uncleared()
+                                && !msg.is_unloaded()
                         })
                         .unwrap_or(&cleared.sent[wire_idx]);
                     let rewritten =
                         images::elide_tool_result_images(source_msg, &entry.placeholders);
                     let wire_msg = separated_result_companions(&rewritten);
                     wire_msg.mark_wire_cleared();
-                    Arc::make_mut(&mut cleared.elided_memo)
-                        .insert(entry.message_id, wire_msg.clone());
+                    let memo = cleared
+                        .elided_memo
+                        .get_or_insert_with(|| Arc::new(HashMap::new()));
+                    Arc::make_mut(memo).insert(entry.message_id, wire_msg.clone());
                     wire_msg
                 };
                 cleared.sent.replace_at(wire_idx, elided_msg);
@@ -1290,16 +1338,7 @@ impl Render<'_> {
             let wire = self.body(request, &cleared.sent, Some(cleared.sent.wire_stamp()))?;
             return Ok((cleared, wire, total > 0));
         }
-        let elision_floor_idx = if elision.policy == ImageElision::FinishedTurns {
-            elision.floor.and_then(|floor_id| {
-                cleared
-                    .wire_sources
-                    .iter()
-                    .position(|&source_id| source_id == floor_id)
-            })
-        } else {
-            None
-        };
+        let elision_floor_idx = resolve_elision_floor_idx(&cleared, elision);
         let floors = [elision_floor_idx, kept[0], kept[1]];
         if cleared.released_system {
             request.release_system_marker_for(subscription);
@@ -1412,6 +1451,73 @@ impl Render<'_> {
         self.profile
             .prepare_cached_wire_stamped(request, sent, true, Some(&fresh), None)
             .map_err(provider_error)
+    }
+}
+
+fn resolve_elision_floor_idx(
+    cleared: &WireScratch,
+    elision: &images::StoredElision,
+) -> Option<usize> {
+    if elision.policy != ImageElision::FinishedTurns {
+        return None;
+    }
+    if crate::sim::mutated(crate::sim::Mutation::ImageElisionUsesIndexLookup) {
+        elision
+            .floor_stored_index
+            .filter(|&idx| idx < cleared.sent.len())
+    } else {
+        elision.floor.and_then(|floor_id| {
+            cleared
+                .wire_sources
+                .iter()
+                .position(|&source_id| source_id == floor_id)
+        })
+    }
+}
+
+impl State {
+    async fn load_for_elision_wire(
+        &self,
+        cleared: &WireScratch,
+        elision: &images::StoredElision,
+    ) -> Result<Vec<HistoryMessage>> {
+        if elision.policy != ImageElision::FinishedTurns {
+            return Ok(Vec::new());
+        }
+        let mut indices = Vec::new();
+        let memo = cleared.elided_memo.as_ref();
+        for entry in &elision.elided {
+            if memo.is_some_and(|m| m.contains_key(&entry.message_id)) {
+                continue;
+            }
+            if let Some(wire_idx) = cleared
+                .wire_sources
+                .iter()
+                .position(|&source_id| source_id == entry.message_id)
+                && cleared.sent[wire_idx].is_unloaded()
+            {
+                indices.push(wire_idx);
+            }
+        }
+        if !cleared.released_system
+            && let Some(floor_idx) = resolve_elision_floor_idx(cleared, elision)
+        {
+            for (wire_idx, message) in cleared.sent[..floor_idx].iter().enumerate() {
+                if message.is_unloaded() {
+                    indices.push(wire_idx);
+                }
+            }
+        }
+        if indices.is_empty() {
+            return Ok(Vec::new());
+        }
+        indices.sort_unstable();
+        indices.dedup();
+        let need: Vec<HistoryMessage> = indices
+            .into_iter()
+            .map(|wire_idx| cleared.sent[wire_idx].clone())
+            .collect();
+        self.load_stored(&need).await
     }
 }
 

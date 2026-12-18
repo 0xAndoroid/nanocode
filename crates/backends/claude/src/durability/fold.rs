@@ -1988,6 +1988,67 @@ impl Kept {
         write(index)
     }
 
+    fn may_have_media(&self) -> bool {
+        match self {
+            Self::Message(boxed) => boxed
+                .1
+                .words
+                .is_none_or(crate::agent::images::may_have_media),
+            Self::Raw(raw) => crate::agent::images::may_have_media(raw.words),
+            Self::Cold(block, slot) => {
+                crate::agent::images::may_have_media(cold_raw(block, *slot).words())
+            }
+            Self::Indexed(_) => false,
+        }
+    }
+
+    fn elision_kind(&self) -> Option<nanocode_image::ElisionMessageKind> {
+        match self {
+            Self::Message(boxed) => {
+                let message = &boxed.0;
+                let has_tool_use = message.role == Role::Assistant
+                    && message
+                        .content
+                        .iter()
+                        .any(|block| matches!(block, ContentBlock::ToolUse { .. }));
+                let is_turn_start =
+                    message.role == Role::User && crate::is_user_turn_start(message);
+                let is_mid_turn =
+                    is_turn_start && crate::agent::is_mid_turn_synthetic_user_message(message);
+                Some(crate::agent::classify_elision_kind(
+                    message.role,
+                    has_tool_use,
+                    is_turn_start,
+                    is_mid_turn,
+                ))
+            }
+            Self::Raw(raw) => {
+                if let Some(index) = raw.index.as_deref().filter(|idx| !idx.is_empty())
+                    && let Some(kind) =
+                        crate::agent::classify_packed_index_for_elision(index, raw.json.len())
+                {
+                    return Some(kind);
+                }
+                Some(crate::agent::classify_json_for_elision(
+                    &raw.json, raw.words,
+                ))
+            }
+            Self::Cold(block, slot) => {
+                if let Some(index) = block.known_index(*slot)
+                    && let Some(kind) =
+                        crate::agent::classify_packed_index_for_elision(index, block.len_at(*slot))
+                {
+                    return Some(kind);
+                }
+                let words = cold_raw(block, *slot).words();
+                Some(block.with_json_at(*slot, |json| {
+                    crate::agent::classify_json_for_elision(json, words)
+                }))
+            }
+            Self::Indexed(_) => None,
+        }
+    }
+
     fn units(&self, model: &str, elide_tool_images: bool) -> Option<u64> {
         let (units, words) = match self {
             Self::Message(boxed) => {
@@ -4383,7 +4444,7 @@ impl ClaudeFold {
         self.pending.retain(|id, _| self.unplaced.contains_key(id));
     }
 
-    pub(crate) fn has_elidable_tool_image_with_turn_start(&self) -> bool {
+    pub(crate) fn has_tool_result_image_or_cold(&self) -> bool {
         self.messages.iter().any(|kept| {
             kept.message()
                 .is_none_or(|message| crate::agent::images::has_tool_result_image(message.as_ref()))
@@ -4394,15 +4455,14 @@ impl ClaudeFold {
         self.template.as_ref().map_or(0, |template| {
             let elide_end = if template.rendering.as_ref().is_some_and(|rendering| {
                 rendering.policy.image_elision == crate::ImageElision::FinishedTurns
-            }) {
+            }) && kept.iter().any(|k| k.may_have_media())
+            {
                 let mut indexed = Vec::with_capacity(kept.len());
                 let mut kinds = Vec::with_capacity(kept.len());
                 for (index, k) in kept.iter().enumerate() {
-                    if let Some(message) = k.message() {
+                    if let Some(kind) = k.elision_kind() {
                         indexed.push(index);
-                        kinds.push(crate::agent::classify_raw_message_for_elision(
-                            message.as_ref(),
-                        ));
+                        kinds.push(kind);
                     }
                 }
                 let end_pos = nanocode_image::finished_turns_end(&kinds);
@@ -5911,53 +5971,6 @@ pub fn media_fold_for_sim(mut request: MessagesRequest) -> Result<(u64, u64), St
         stop_details: None,
     });
     Ok((resumed, fold.context()))
-}
-
-#[doc(hidden)]
-pub fn media_fold_eliding_for_sim(
-    mut request: MessagesRequest,
-    elision: crate::ImageElision,
-    extra_after: Vec<Message>,
-) -> Result<(u64, u64), String> {
-    let mut fold = ClaudeFold::default();
-    let messages = std::mem::take(&mut request.messages);
-    let model = request.model.clone();
-    let decision = ClaudeDecision::Template {
-        request,
-        tool_result_tokens: crate::agent::TOOL_RESULT_TOKEN_LIMIT,
-        settings: None,
-    };
-    fold.apply(1, Fact::Decision(Decision::Backend(&decision)))
-        .map_err(|e| e.to_string())?;
-    if let Some(template) = &mut fold.template {
-        template.rendering = Some(Rendering {
-            policy: RenderPolicy {
-                model,
-                context_window_tokens: 200_000,
-                omit_custom_model_thinking: false,
-                total_tokens_reminder: false,
-                thinking: crate::ThinkingRetention::Session,
-                image_elision: elision,
-            },
-            wire_profile: FrozenWireProfile::for_sim(false, "sim-fold-elide".to_owned()),
-        });
-    }
-    for message in messages {
-        fold.push_kept(Kept::of(message));
-    }
-    fold.continuing = true;
-    let before = fold
-        .standing()
-        .active_context_tokens
-        .ok_or("missing before elision context")?;
-    for message in extra_after {
-        fold.push_kept(Kept::of(message));
-    }
-    let after = fold
-        .standing()
-        .active_context_tokens
-        .ok_or("missing after elision context")?;
-    Ok((before, after))
 }
 
 #[doc(hidden)]

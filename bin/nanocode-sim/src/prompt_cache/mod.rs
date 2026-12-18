@@ -54,6 +54,7 @@ pub enum PromptCacheMutation {
     ClaudeImageElisionSkipsSplicedDecline,
     ClaudeImageElisionOffStillElides,
     ClaudeImageElisionCountsElidedMedia,
+    ClaudeImageElisionUsesIndexLookup,
     CodexPromptCacheRetentionDropped,
     CodexPromptCacheTtlDropped,
     CodexUnsortedToolSchemaKeys,
@@ -136,6 +137,7 @@ impl PromptCacheMutation {
         Self::ClaudeImageElisionSkipsSplicedDecline,
         Self::ClaudeImageElisionOffStillElides,
         Self::ClaudeImageElisionCountsElidedMedia,
+        Self::ClaudeImageElisionUsesIndexLookup,
         Self::CodexPromptCacheRetentionDropped,
         Self::CodexPromptCacheTtlDropped,
         Self::CodexUnsortedToolSchemaKeys,
@@ -244,6 +246,7 @@ impl PromptCacheMutation {
             }
             Self::ClaudeImageElisionOffStillElides => "claude_image_elision_off_still_elides",
             Self::ClaudeImageElisionCountsElidedMedia => "claude_image_elision_counts_elided_media",
+            Self::ClaudeImageElisionUsesIndexLookup => "claude_image_elision_uses_index_lookup",
             Self::CodexPromptCacheRetentionDropped => "codex_prompt_cache_retention_dropped",
             Self::CodexPromptCacheTtlDropped => "codex_prompt_cache_ttl_dropped",
             Self::CodexUnsortedToolSchemaKeys => "codex_unsorted_tool_schema_keys",
@@ -491,6 +494,11 @@ impl PromptCacheMutation {
             Self::ClaudeImageElisionCountsElidedMedia => {
                 nanocode::claude::sim::mutate(
                     nanocode::claude::sim::Mutation::ImageElisionCountsElidedMedia,
+                );
+            }
+            Self::ClaudeImageElisionUsesIndexLookup => {
+                nanocode::claude::sim::mutate(
+                    nanocode::claude::sim::Mutation::ImageElisionUsesIndexLookup,
                 );
             }
             Self::CodexPromptCacheRetentionDropped => {

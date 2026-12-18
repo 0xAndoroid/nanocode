@@ -1135,66 +1135,55 @@ fn try_fast_spliced(
         return Ok(None);
     };
     let mut rendered = Vec::new();
-    let direct = crate::durability::ClaudeFold::render_spliced_snapshot(
-        &snapshot,
-        template.thinking_kept,
-        &mut rendered,
-    );
-    let mut elision_declined = false;
-    let fast_has_system = match direct {
-        Some(has_system) => {
-            if template.image_elision
-                && !crate::sim::mutated(crate::sim::Mutation::ImageElisionSkipsSplicedDecline)
-                && (memchr::memmem::find(&rendered, b"\"image\"").is_some()
-                    || memchr::memmem::find(&rendered, b"\"cache_control\"").is_some()
-                    || memchr::memmem::find(&rendered, b"omitted after its turn ended").is_some())
-            {
-                let opened =
-                    nanocode_durability_core::Folded::<crate::durability::ClaudeFold>::open(
-                        Some(snapshot),
-                        Vec::new(),
-                        |_| {
-                            Err(nanocode_durability_core::FoldError::Decode {
-                                seq: 0,
-                                reason: String::new(),
-                            })
-                        },
-                    )
-                    .ok();
-                elision_declined = opened.is_none_or(|(folded, _)| {
-                    folded.state().has_elidable_tool_image_with_turn_start()
-                });
-            }
-            Some(has_system)
+    let fast_has_system = if template.image_elision
+        && !crate::sim::mutated(crate::sim::Mutation::ImageElisionSkipsSplicedDecline)
+    {
+        let Ok((folded, _)) =
+            nanocode_durability_core::Folded::<crate::durability::ClaudeFold>::open(
+                Some(snapshot),
+                Vec::new(),
+                |_| {
+                    Err(nanocode_durability_core::FoldError::Decode {
+                        seq: 0,
+                        reason: String::new(),
+                    })
+                },
+            )
+        else {
+            return Ok(Some(Resumed::Declined(SHAPE)));
+        };
+        if folded.state().has_tool_result_image_or_cold() {
+            return Ok(Some(Resumed::Declined(SHAPE)));
         }
-        None => nanocode_durability_core::Folded::<crate::durability::ClaudeFold>::open(
-            Some(snapshot),
-            Vec::new(),
-            |_| {
-                Err(nanocode_durability_core::FoldError::Decode {
-                    seq: 0,
-                    reason: String::new(),
-                })
-            },
-        )
-        .ok()
-        .and_then(|(folded, _)| {
-            if template.image_elision
-                && !crate::sim::mutated(crate::sim::Mutation::ImageElisionSkipsSplicedDecline)
-                && folded.state().has_elidable_tool_image_with_turn_start()
-            {
-                elision_declined = true;
-                return None;
-            }
-            rendered.clear();
-            folded
-                .state()
-                .render_spliced(template.thinking_kept, &mut rendered)
-        }),
+        folded
+            .state()
+            .render_spliced(template.thinking_kept, &mut rendered)
+    } else {
+        match crate::durability::ClaudeFold::render_spliced_snapshot(
+            &snapshot,
+            template.thinking_kept,
+            &mut rendered,
+        ) {
+            Some(has_system) => Some(has_system),
+            None => nanocode_durability_core::Folded::<crate::durability::ClaudeFold>::open(
+                Some(snapshot),
+                Vec::new(),
+                |_| {
+                    Err(nanocode_durability_core::FoldError::Decode {
+                        seq: 0,
+                        reason: String::new(),
+                    })
+                },
+            )
+            .ok()
+            .and_then(|(folded, _)| {
+                rendered.clear();
+                folded
+                    .state()
+                    .render_spliced(template.thinking_kept, &mut rendered)
+            }),
+        }
     };
-    if elision_declined {
-        return Ok(Some(Resumed::Declined(SHAPE)));
-    }
     let Some(has_system) = fast_has_system else {
         return Ok(None);
     };

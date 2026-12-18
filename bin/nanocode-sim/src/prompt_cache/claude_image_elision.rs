@@ -7,7 +7,7 @@ use std::{
 };
 
 use nanocode::{
-    Claude, ClaudeClient, DurableAgentExt, PromptRequest,
+    Claude, ClaudeClient, DurableAgentExt, PromptRequest, Thinking,
     claude::{
         CacheControl, ClaudeToolReply, ClaudeToolSpec, ClaudeTools, ContentBlock, ImageElision,
         Message, MessageLayout, MessagesRequest, Role, ToolDefinition, ToolResultContent,
@@ -15,17 +15,17 @@ use nanocode::{
         sim as claude_sim,
         transport::{HttpError, HttpFuture, HttpRequest, HttpResponse, HttpTransport},
     },
-    durability::DurableSession,
+    durability::{DurableSession, SessionRecord},
 };
 use nanocode_durability::{
     FactLog,
-    facts::{Fact, Marker, Outcome as FactOutcome, TurnStatus},
+    facts::{Decision as FactDecision, Fact, Marker, Outcome as FactOutcome, TurnStatus},
 };
 use nanocode_gatelog::{
     AtRisk, Codec, GateStore, MemoryGates, Session, ThinkingRetention as GateThinkingRetention,
 };
 use nanocode_gates::{GateFactLog, GateStateStore, Policy, Window};
-use nanocode_sync::{Atom, future::join};
+use nanocode_sync::{Atom, Budget, future::join};
 use nanocode_types_core::{Prompt, UserInput};
 use serde_json::{Value, json};
 
@@ -926,9 +926,137 @@ fn check_floor_choice_and_subscription(
         ));
     }
 
+    let sub_clock = Clock::new();
+    let sub_wires = run_sync(seed, "image_elision_subscription_eviction", &sub_clock, {
+        let clock = Arc::clone(&sub_clock);
+        let png = tiny_png_b64().to_owned();
+        async move {
+            let transport = MockTransport::scripted(
+                &clock,
+                vec![
+                    ScriptedReply::Sse {
+                        status: 200,
+                        body: sse_tool_use(
+                            "msg_sub_1",
+                            MODEL_SONNET,
+                            None,
+                            "tu_sub_1",
+                            "Read",
+                            &json!({ "file_path": "/tmp/sub1.png" }),
+                        ),
+                    },
+                    ScriptedReply::Sse {
+                        status: 200,
+                        body: sse_tool_use(
+                            "msg_sub_2",
+                            MODEL_SONNET,
+                            None,
+                            "tu_sub_2",
+                            "burst",
+                            &json!({}),
+                        ),
+                    },
+                    ScriptedReply::Sse {
+                        status: 200,
+                        body: sse_text("msg_sub_3", MODEL_SONNET, "sub_evict_done", 240, 16),
+                    },
+                ],
+            );
+            let sub_client = sim_client(Arc::clone(&transport), "http://claude.sim")?
+                .subscription_compatibility();
+            let (agent, _events) = Claude::builder(sub_client, MODEL_SONNET)
+                .system_blocks(vec![
+                    json!({ "type": "text", "text": "sub custom prefix", "cache_control": { "type": "ephemeral" } }),
+                    json!({ "type": "text", "text": format!("sub core {seed}"), "cache_control": { "type": "ephemeral" } }),
+                ])
+                .image_elision(ImageElision::FinishedTurns)
+                .tools_factory(move |_| {
+                    let png_read = png.clone();
+                    let png_burst = png.clone();
+                    Ok(ClaudeTools::new()
+                        .tool_with_context(tool_def("Read", Some("file_path")), move |_input: Value, _inv| {
+                            let png = png_read.clone();
+                            async move {
+                                Ok(ClaudeToolReply::success(ToolResultContent::Blocks(vec![json!({
+                                    "type": "image",
+                                    "source": { "type": "base64", "media_type": "image/png", "data": png }
+                                })])))
+                            }
+                        })
+                        .tool_with_context(tool_def("burst", None), move |_input: Value, _inv| {
+                            let png = png_burst.clone();
+                            async move {
+                                let blocks = (0..100)
+                                    .map(|_| {
+                                        json!({
+                                            "type": "image",
+                                            "source": { "type": "base64", "media_type": "image/png", "data": png }
+                                        })
+                                    })
+                                    .collect();
+                                Ok(ClaudeToolReply::success(ToolResultContent::Blocks(blocks)))
+                            }
+                        }))
+                })
+                .build()
+                .map_err(|err| format!("build subscription eviction agent: {err}"))?;
+            run_prompt(&agent, PromptRequest::new(format!("sub-evict-{seed}"))).await?;
+            Ok(transport.captured())
+        }
+    })?;
+    if sub_wires.len() != 3 {
+        return Err(format!(
+            "image_elision_subscription_eviction: expected 3 requests, got {}",
+            sub_wires.len()
+        ));
+    }
+    let w_sub_r1 = parse_wire(&sub_wires[0].body, "sub_evict_r1")?;
+    let w_sub_r2 = parse_wire(&sub_wires[1].body, "sub_evict_r2")?;
+    let w_sub_r3 = parse_wire(&sub_wires[2].body, "sub_evict_r3")?;
+    let count_sys_marked = |wire: &Value| {
+        wire.get("system")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter(|b| b.get("cache_control").is_some())
+                    .count()
+            })
+            .unwrap_or(0)
+    };
+    let sys_r1 = count_sys_marked(&w_sub_r1);
+    if sys_r1 != 3 {
+        return Err(format!(
+            "image_elision_subscription_eviction: sub_r1 expected 3 system cache markers before floor release, got {sys_r1}"
+        ));
+    }
+    for (label, wire, expected_marked) in [
+        ("sub_r2", &w_sub_r2, [1usize, 2]),
+        ("sub_r3", &w_sub_r3, [1usize, 4]),
+    ] {
+        let sys_marked = count_sys_marked(wire);
+        if sys_marked != 2 {
+            return Err(format!(
+                "image_elision_subscription_eviction: {label} expected 2 remaining system cache markers (1 released from {sys_r1}, released_system gate), got {sys_marked}"
+            ));
+        }
+        if total_cache_breakpoints(wire) > 4 {
+            return Err(format!(
+                "image_elision_subscription_eviction: {label} exceeded 4 breakpoints: {}",
+                total_cache_breakpoints(wire)
+            ));
+        }
+        if message_floor_indices(wire) != expected_marked {
+            return Err(format!(
+                "image_elision_subscription_eviction: {label} expected elision floor + subscription tail at {expected_marked:?}, got {:?}",
+                message_floor_indices(wire)
+            ));
+        }
+    }
+    record_wires(digest, &sub_wires);
+
     record_wires(digest, &wires);
-    stats.claude_checks += 2;
-    stats.cache_hits += 2;
+    stats.claude_checks += 3;
+    stats.cache_hits += 3;
     Ok(())
 }
 
@@ -1371,6 +1499,22 @@ async fn close_gate_turn(log: &GateFactLog, turn_id: &str) -> Result<(), String>
     Ok(())
 }
 
+async fn append_continuation_id(log: &GateFactLog, id: &str) -> Result<(), String> {
+    let replay = log
+        .replay()
+        .await
+        .map_err(|err| format!("replay gate log before continuation id: {err}"))?;
+    let after = replay.facts.last().map_or(0, |(seq, _)| *seq);
+    let fact = Fact::Decision(FactDecision::Id { id: id.to_owned() });
+    log.append(after, Box::new(move |_, sink| sink.append(fact)))
+        .await
+        .map_err(|err| format!("append continuation id: {err}"))?;
+    log.ack()
+        .await
+        .map_err(|err| format!("ack gate log after continuation id: {err}"))?;
+    Ok(())
+}
+
 pub(crate) fn check_image_elision_spliced(seed: u64, digest: &mut u64) -> Result<(), String> {
     let clock = Clock::new();
     let png = tiny_png_b64().to_owned();
@@ -1721,7 +1865,7 @@ fn check_elision_estimates(
         tool_msg,
         Message::text(Role::Assistant, "turn1_done"),
     ];
-    let mut ended_messages = base_messages.clone();
+    let mut ended_messages = base_messages;
     ended_messages.push(Message::text(Role::User, format!("turn2-{seed}")));
 
     let req_ended = MessagesRequest {
@@ -1754,24 +1898,571 @@ fn check_elision_estimates(
         ));
     }
 
-    let req_before = MessagesRequest {
-        messages: base_messages,
-        ..req_ended
-    };
-    let (fold_before, fold_after) = claude_sim::media_fold_eliding_for_sim(
-        req_before,
-        ImageElision::FinishedTurns,
-        vec![Message::text(Role::User, format!("turn2-{seed}"))],
-    )?;
+    let fold_clock = Clock::new();
+    let (fold_before, fold_after) = run_sync(seed, "image_elision_fold_estimate", &fold_clock, {
+        let clock = Arc::clone(&fold_clock);
+        let session_id = format!("sim-ie-fold-est-{seed}");
+        async move {
+            let gates = Arc::new(MemoryGates::new());
+            let facts = gate_facts(&gates, vec!["Read".to_owned()]);
+            let transport = MockTransport::scripted(
+                &clock,
+                vec![
+                    ScriptedReply::Sse {
+                        status: 200,
+                        body: sse_tool_use(
+                            "msg_fest_1",
+                            MODEL_OPUS,
+                            None,
+                            "tu_fest_1",
+                            "Read",
+                            &json!({ "file_path": "/tmp/est.png" }),
+                        ),
+                    },
+                    ScriptedReply::Sse {
+                        status: 200,
+                        body: sse_text("msg_fest_2", MODEL_OPUS, "turn1_done", 240, 16),
+                    },
+                    ScriptedReply::Sse {
+                        status: 200,
+                        body: sse_text("msg_fest_3", MODEL_OPUS, "ok", 260, 12),
+                    },
+                ],
+            );
+            let build_est_agent = |facts: &Arc<nanocode_gates::GateFacts>,
+                                   transport: &Arc<MockTransport>,
+                                   session_id: &str,
+                                   png: String,
+                                   pdf: String| {
+                let facts = Arc::clone(facts);
+                let transport = Arc::clone(transport);
+                let session_id = session_id.to_owned();
+                async move {
+                    let state =
+                        DurableSession::open(GateStateStore::new(facts), session_id.clone())
+                            .await
+                            .map_err(|err| format!("open fold est session: {err}"))?;
+                    let (agent, _events) = Claude::builder(
+                        sim_client(transport, "http://claude.sim")?,
+                        MODEL_OPUS,
+                    )
+                    .session_id(session_id)
+                    .image_elision(ImageElision::FinishedTurns)
+                    .tools_factory(move |_| {
+                        let png = png.clone();
+                        let pdf = pdf.clone();
+                        Ok(ClaudeTools::new().tool_with_context(
+                            tool_def("Read", Some("file_path")),
+                            move |_input: Value, _inv| {
+                                let png = png.clone();
+                                let pdf = pdf.clone();
+                                async move {
+                                    Ok(ClaudeToolReply::success(ToolResultContent::Blocks(vec![
+                                        json!({"type": "text", "text": "x".repeat(4000)}),
+                                        json!({"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": png}}),
+                                        json!({"type": "document", "source": {"type": "base64", "media_type": "application/pdf", "data": pdf}}),
+                                    ])))
+                                }
+                            },
+                        ))
+                    })
+                    .durability(state)
+                    .await
+                    .map_err(|err| format!("fold est durability: {err}"))?
+                    .build()
+                    .map_err(|err| format!("build fold est agent: {err}"))?;
+                    Ok::<_, String>(agent)
+                }
+            };
+
+            let agent1 =
+                build_est_agent(&facts, &transport, &session_id, png.clone(), pdf.clone()).await?;
+            run_prompt(
+                &agent1,
+                PromptRequest::new(format!("fest-t1-{seed}")).request_id("fest-t1"),
+            )
+            .await?;
+            let gate_log = facts.log(&session_id);
+            close_gate_turn(&gate_log, "fest-t1").await?;
+            agent1
+                .shutdown()
+                .await
+                .map_err(|err| format!("shutdown fold est agent 1: {err}"))?;
+
+            append_continuation_id(&gate_log, "nanocode:continuation:est-before").await?;
+            let agent2 =
+                build_est_agent(&facts, &transport, &session_id, png.clone(), pdf.clone()).await?;
+            let before = agent2
+                .context_budget()
+                .await
+                .map_err(|err| format!("before context_budget: {err}"))?
+                .estimated_input;
+            run_prompt(
+                &agent2,
+                PromptRequest::new(format!("fest-t2-{seed}")).request_id("fest-t2"),
+            )
+            .await?;
+            close_gate_turn(&gate_log, "fest-t2").await?;
+            agent2
+                .shutdown()
+                .await
+                .map_err(|err| format!("shutdown fold est agent 2: {err}"))?;
+
+            append_continuation_id(&gate_log, "nanocode:continuation:est-after").await?;
+            let agent3 = build_est_agent(&facts, &transport, &session_id, png, pdf).await?;
+            let after = agent3
+                .context_budget()
+                .await
+                .map_err(|err| format!("after context_budget: {err}"))?
+                .estimated_input;
+            agent3
+                .shutdown()
+                .await
+                .map_err(|err| format!("shutdown fold est agent 3: {err}"))?;
+            Ok((before, after))
+        }
+    })?;
     if fold_after + 4000 > fold_before {
         return Err(format!(
-            "claude_image_elision_counts_elided_media: fold estimate reused memoized units across boundary move (before={fold_before}, after={fold_after})"
+            "claude_image_elision_counts_elided_media: fold estimate did not drop across boundary move (before={fold_before}, after={fold_after})"
         ));
     }
 
     *digest = fnv(*digest, &packed_elided.to_le_bytes());
     *digest = fnv(*digest, &fold_after.to_le_bytes());
     stats.claude_checks += 1;
+    Ok(())
+}
+
+fn check_identity_mapping_with_dropped_effort_update(
+    seed: u64,
+    stats: &mut PromptCacheStats,
+    digest: &mut u64,
+) -> Result<(), String> {
+    let clock = Clock::new();
+    let png = tiny_png_b64().to_owned();
+    let model = "claude-haiku-5-5";
+    let wires = run_sync(seed, "image_elision_identity_mapping", &clock, {
+        let clock = Arc::clone(&clock);
+        async move {
+            let transport = MockTransport::scripted(
+                &clock,
+                vec![
+                    ScriptedReply::Sse {
+                        status: 200,
+                        body: sse_text("msg_id_1", model, "t1_ok", 140, 12),
+                    },
+                    ScriptedReply::Sse {
+                        status: 200,
+                        body: sse_text("msg_id_2", model, "t2_ok", 160, 12),
+                    },
+                    ScriptedReply::Sse {
+                        status: 200,
+                        body: sse_tool_use(
+                            "msg_id_3",
+                            model,
+                            None,
+                            "tu_id_1",
+                            "Read",
+                            &json!({ "file_path": "/tmp/shifted.png" }),
+                        ),
+                    },
+                    ScriptedReply::Sse {
+                        status: 200,
+                        body: sse_text("msg_id_4", model, "t3_ok", 220, 12),
+                    },
+                    ScriptedReply::Sse {
+                        status: 200,
+                        body: sse_text("msg_id_5", model, "t4_ok", 240, 12),
+                    },
+                ],
+            );
+            let (agent, _events) = Claude::builder(
+                sim_client(Arc::clone(&transport), "http://claude.sim")?,
+                model,
+            )
+            .thinking(Thinking::High)
+            .map_err(|err| format!("thinking high: {err}"))?
+            .image_elision(ImageElision::FinishedTurns)
+            .tools_factory(move |_| {
+                let png = png.clone();
+                Ok(ClaudeTools::new().tool_with_context(
+                    tool_def("Read", Some("file_path")),
+                    move |_input: Value, _inv| {
+                        let png = png.clone();
+                        async move {
+                            Ok(ClaudeToolReply::success(ToolResultContent::Blocks(vec![
+                                json!({
+                                    "type": "image",
+                                    "source": { "type": "base64", "media_type": "image/png", "data": png }
+                                }),
+                            ])))
+                        }
+                    },
+                ))
+            })
+            .build()
+            .map_err(|err| format!("build identity agent: {err}"))?;
+
+            run_prompt(&agent, PromptRequest::new(format!("id-t1-{seed}"))).await?;
+            agent
+                .set_thinking(Thinking::Low)
+                .await
+                .map_err(|err| format!("set_thinking low: {err}"))?;
+            run_prompt(&agent, PromptRequest::new(format!("id-t2-{seed}"))).await?;
+            agent
+                .set_thinking(Thinking::None)
+                .await
+                .map_err(|err| format!("set_thinking none: {err}"))?;
+            run_prompt(&agent, PromptRequest::new(format!("id-t3-{seed}"))).await?;
+            run_prompt(&agent, PromptRequest::new(format!("id-t4-{seed}"))).await?;
+            Ok(transport.captured())
+        }
+    })?;
+
+    if wires.len() != 5 {
+        return Err(format!(
+            "image_elision_identity_mapping: expected 5 requests, got {}",
+            wires.len()
+        ));
+    }
+    let w_t3_r2 = parse_wire(&wires[3].body, "id_t3_r2")?;
+    let w_t4 = parse_wire(&wires[4].body, "id_t4")?;
+    let expected_floor = [5];
+    if message_floor_indices(&w_t3_r2) != expected_floor {
+        return Err(format!(
+            "claude_image_elision_uses_index_lookup: Turn 3 R2 after dropped effort update expected floor at {expected_floor:?}, got {:?}",
+            message_floor_indices(&w_t3_r2)
+        ));
+    }
+    let (_, tool_imgs_t4, _) = count_wire_media(&w_t4);
+    let placeholder = "[image omitted after its turn ended: /tmp/shifted.png (tool call tu_id_1); read the file again for its current contents]";
+    if tool_imgs_t4 != 0 || !messages_contain_text(&w_t4, placeholder) {
+        return Err(format!(
+            "claude_image_elision_uses_index_lookup: Turn 4 after dropped effort update did not elide tool image by identity (tool_imgs={tool_imgs_t4})"
+        ));
+    }
+    if message_floor_indices(&w_t4) != expected_floor {
+        return Err(format!(
+            "claude_image_elision_uses_index_lookup: Turn 4 expected floor at {expected_floor:?}, got {:?}",
+            message_floor_indices(&w_t4)
+        ));
+    }
+    record_wires(digest, &wires);
+    stats.claude_checks += 1;
+    stats.cache_hits += 1;
+    Ok(())
+}
+
+fn check_refusal_recovery_keeps_images(
+    seed: u64,
+    stats: &mut PromptCacheStats,
+    digest: &mut u64,
+) -> Result<(), String> {
+    let clock = Clock::new();
+    let png = tiny_png_b64().to_owned();
+    let sse_refusal = {
+        let start = json!({
+            "type": "message_start",
+            "message": {
+                "id": "msg_ref_2",
+                "type": "message",
+                "role": "assistant",
+                "model": MODEL_SONNET,
+                "content": [],
+                "stop_reason": null,
+                "stop_sequence": null,
+                "usage": { "input_tokens": 220, "output_tokens": 0 }
+            }
+        });
+        let bstart = json!({
+            "type": "content_block_start",
+            "index": 0,
+            "content_block": { "type": "text", "text": "" }
+        });
+        let delta = json!({
+            "type": "content_block_delta",
+            "index": 0,
+            "delta": { "type": "text_delta", "text": "partial kept reply" }
+        });
+        let bstop = json!({ "type": "content_block_stop", "index": 0 });
+        let mdelta = json!({
+            "type": "message_delta",
+            "delta": { "stop_reason": "refusal", "stop_sequence": null },
+            "usage": { "output_tokens": 12 }
+        });
+        let mstop = json!({ "type": "message_stop" });
+        format!(
+            "event: message_start\ndata: {start}\n\n\
+             event: content_block_start\ndata: {bstart}\n\n\
+             event: content_block_delta\ndata: {delta}\n\n\
+             event: content_block_stop\ndata: {bstop}\n\n\
+             event: message_delta\ndata: {mdelta}\n\n\
+             event: message_stop\ndata: {mstop}\n\n"
+        )
+    };
+
+    let wires = run_sync(seed, "image_elision_refusal_recovery", &clock, {
+        let clock = Arc::clone(&clock);
+        async move {
+            let transport = MockTransport::scripted(
+                &clock,
+                vec![
+                    ScriptedReply::Sse {
+                        status: 200,
+                        body: sse_tool_use(
+                            "msg_ref_1",
+                            MODEL_SONNET,
+                            None,
+                            "tu_ref_1",
+                            "Read",
+                            &json!({ "file_path": "/tmp/refusal.png" }),
+                        ),
+                    },
+                    ScriptedReply::Sse {
+                        status: 200,
+                        body: sse_refusal,
+                    },
+                    ScriptedReply::Sse {
+                        status: 200,
+                        body: sse_text("msg_ref_3", MODEL_SONNET, "recovered_reply", 260, 16),
+                    },
+                    ScriptedReply::Sse {
+                        status: 200,
+                        body: sse_text("msg_ref_4", MODEL_SONNET, "turn2_ok", 280, 16),
+                    },
+                ],
+            );
+            let (agent, _events) = Claude::builder(
+                sim_client(Arc::clone(&transport), "http://claude.sim")?,
+                MODEL_SONNET,
+            )
+            .refusal_continuations(2)
+            .image_elision(ImageElision::FinishedTurns)
+            .tools_factory(move |_| {
+                let png = png.clone();
+                Ok(ClaudeTools::new().tool_with_context(
+                    tool_def("Read", Some("file_path")),
+                    move |_input: Value, _inv| {
+                        let png = png.clone();
+                        async move {
+                            Ok(ClaudeToolReply::success(ToolResultContent::Blocks(vec![
+                                json!({
+                                    "type": "image",
+                                    "source": { "type": "base64", "media_type": "image/png", "data": png }
+                                }),
+                            ])))
+                        }
+                    },
+                ))
+            })
+            .build()
+            .map_err(|err| format!("build refusal agent: {err}"))?;
+
+            run_prompt(&agent, PromptRequest::new(format!("ref-t1-{seed}"))).await?;
+            run_prompt(&agent, PromptRequest::new(format!("ref-t2-{seed}"))).await?;
+            Ok(transport.captured())
+        }
+    })?;
+
+    if wires.len() != 4 {
+        return Err(format!(
+            "image_elision_refusal_recovery: expected 4 requests, got {}",
+            wires.len()
+        ));
+    }
+    let w_cont = parse_wire(&wires[2].body, "ref_cont")?;
+    let w_t2 = parse_wire(&wires[3].body, "ref_t2")?;
+    if count_wire_media(&w_cont).1 != 1 {
+        return Err(
+            "image_elision_refusal_recovery: refusal-recovery continuation prematurely elided running turn image"
+                .into(),
+        );
+    }
+    let placeholder = "[image omitted after its turn ended: /tmp/refusal.png (tool call tu_ref_1); read the file again for its current contents]";
+    if count_wire_media(&w_t2).1 != 0 || !messages_contain_text(&w_t2, placeholder) {
+        return Err(
+            "image_elision_refusal_recovery: Turn 2 after recovered refusal did not elide Turn 1 image"
+                .into(),
+        );
+    }
+    record_wires(digest, &wires);
+    stats.claude_checks += 1;
+    stats.cache_hits += 1;
+    Ok(())
+}
+
+fn check_index_only_non_resident_elision(
+    seed: u64,
+    stats: &mut PromptCacheStats,
+    digest: &mut u64,
+) -> Result<(), String> {
+    let clock = Clock::new();
+    let png = tiny_png_b64().to_owned();
+    let session_id = format!("sim-ie-index-only-{seed}");
+    let pad = "p".repeat(1200);
+
+    let wires = run_sync(seed, "image_elision_index_only", &clock, {
+        let clock = Arc::clone(&clock);
+        async move {
+            let kv = crate::sqlstore::SimSql::open(seed, &clock);
+            let sessions = nanocode::session_store(kv.store())
+                .map_err(|err| format!("session store: {err}"))?
+                .with_memory_budget(Budget::bounded(16_384));
+            sessions
+                .register_format(Arc::new(
+                    nanocode::claude::durability::ClaudeCheckpointFormat,
+                ))
+                .map_err(|err| format!("register claude format: {err}"))?;
+            let transport = MockTransport::scripted(
+                &clock,
+                vec![
+                    ScriptedReply::Sse {
+                        status: 200,
+                        body: sse_tool_use(
+                            "msg_io_1",
+                            MODEL_SONNET,
+                            None,
+                            "tu_io_1",
+                            "Read",
+                            &json!({ "file_path": "/tmp/index_only.png" }),
+                        ),
+                    },
+                    ScriptedReply::Sse {
+                        status: 200,
+                        body: sse_text("msg_io_2", MODEL_SONNET, &format!("r1-{pad}"), 200, 16),
+                    },
+                    ScriptedReply::Sse {
+                        status: 200,
+                        body: sse_text("msg_io_3", MODEL_SONNET, &format!("r2-{pad}"), 240, 16),
+                    },
+                    ScriptedReply::Sse {
+                        status: 200,
+                        body: sse_text("msg_io_4", MODEL_SONNET, &format!("r3-{pad}"), 280, 16),
+                    },
+                    ScriptedReply::Sse {
+                        status: 200,
+                        body: sse_text("msg_io_5", MODEL_SONNET, "r4_reopened", 320, 16),
+                    },
+                ],
+            );
+
+            {
+                let state = sessions
+                    .session(SessionRecord::root(
+                        session_id.clone(),
+                        nanocode::ModelSelection::Claude(nanocode::ClaudeModel::Sonnet46),
+                        None,
+                    ))
+                    .await
+                    .map_err(|err| format!("open index-only session 1: {err}"))?;
+                let (agent, _events) = Claude::builder(
+                    sim_client(Arc::clone(&transport), "http://claude.sim")?,
+                    MODEL_SONNET,
+                )
+                .session_id(session_id.clone())
+                .image_elision(ImageElision::FinishedTurns)
+                .tools_factory({
+                    let png = png.clone();
+                    move |_| {
+                        let png = png.clone();
+                        Ok(ClaudeTools::new().tool_with_context(
+                            tool_def("Read", Some("file_path")),
+                            move |_input: Value, _inv| {
+                                let png = png.clone();
+                                async move {
+                                    Ok(ClaudeToolReply::success(ToolResultContent::Blocks(vec![
+                                        json!({
+                                            "type": "image",
+                                            "source": { "type": "base64", "media_type": "image/png", "data": png }
+                                        }),
+                                    ])))
+                                }
+                            },
+                        ))
+                    }
+                })
+                .durability(state)
+                .await
+                .map_err(|err| format!("index-only durability 1: {err}"))?
+                .build()
+                .map_err(|err| format!("build index-only agent 1: {err}"))?;
+
+                run_prompt(&agent, PromptRequest::new(format!("io-t1-{pad}-{seed}"))).await?;
+                run_prompt(&agent, PromptRequest::new(format!("io-t2-{pad}-{seed}"))).await?;
+                run_prompt(&agent, PromptRequest::new(format!("io-t3-{pad}-{seed}"))).await?;
+                agent
+                    .shutdown()
+                    .await
+                    .map_err(|err| format!("shutdown index-only agent 1: {err}"))?;
+            }
+
+            {
+                let resumable = sessions
+                    .load_resumable_deferred(&session_id)
+                    .await
+                    .map_err(|err| format!("load resumable index-only session 2: {err}"))?;
+                let state = sessions
+                    .prepare_resume_resumable(&resumable)
+                    .await
+                    .map_err(|err| format!("open index-only session 2: {err}"))?;
+                let (agent, _events) = Claude::builder(
+                    sim_client(Arc::clone(&transport), "http://claude.sim")?,
+                    MODEL_SONNET,
+                )
+                .session_id(session_id)
+                .image_elision(ImageElision::FinishedTurns)
+                .tools_factory(move |_| {
+                    let png = png.clone();
+                    Ok(ClaudeTools::new().tool_with_context(
+                        tool_def("Read", Some("file_path")),
+                        move |_input: Value, _inv| {
+                            let png = png.clone();
+                            async move {
+                                Ok(ClaudeToolReply::success(ToolResultContent::Blocks(vec![
+                                    json!({
+                                        "type": "image",
+                                        "source": { "type": "base64", "media_type": "image/png", "data": png }
+                                    }),
+                                ])))
+                            }
+                        },
+                    ))
+                })
+                .durability(state)
+                .await
+                .map_err(|err| format!("index-only durability 2: {err}"))?
+                .build()
+                .map_err(|err| format!("build index-only agent 2: {err}"))?;
+
+                run_prompt(&agent, PromptRequest::new(format!("io-t4-{seed}"))).await?;
+                agent
+                    .shutdown()
+                    .await
+                    .map_err(|err| format!("shutdown index-only agent 2: {err}"))?;
+            }
+
+            Ok(transport.captured())
+        }
+    })?;
+
+    if wires.len() != 5 {
+        return Err(format!(
+            "image_elision_index_only: expected 5 requests, got {}",
+            wires.len()
+        ));
+    }
+    let w_t4 = parse_wire(&wires[4].body, "io_t4")?;
+    let placeholder = "[image omitted after its turn ended: /tmp/index_only.png (tool call tu_io_1); read the file again for its current contents]";
+    if count_wire_media(&w_t4).1 != 0 || !messages_contain_text(&w_t4, placeholder) {
+        return Err(
+            "image_elision_index_only: cold index-only restore with FinishedTurns failed to elide Turn 1 image"
+                .into(),
+        );
+    }
+    record_wires(digest, &wires);
+    stats.claude_checks += 1;
+    stats.cold_resumes += 1;
     Ok(())
 }
 
@@ -1784,5 +2475,8 @@ pub(super) fn run(seed: u64, stats: &mut PromptCacheStats, digest: &mut u64) -> 
     check_image_elision_spliced(seed, digest)?;
     stats.claude_checks += 1;
     check_elision_estimates(seed, stats, digest)?;
+    check_identity_mapping_with_dropped_effort_update(seed, stats, digest)?;
+    check_refusal_recovery_keeps_images(seed, stats, digest)?;
+    check_index_only_non_resident_elision(seed, stats, digest)?;
     Ok(())
 }

@@ -1,5 +1,5 @@
 pub use crate::agent::{media_history_eliding_for_sim, media_history_for_sim};
-pub use crate::durability::fold::{media_fold_eliding_for_sim, media_fold_for_sim};
+pub use crate::durability::fold::media_fold_for_sim;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -157,6 +157,7 @@ pub enum Mutation {
     ImageElisionSkipsSplicedDecline,
     ImageElisionOffStillElides,
     ImageElisionCountsElidedMedia,
+    ImageElisionUsesIndexLookup,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);
