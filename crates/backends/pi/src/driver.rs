@@ -495,6 +495,7 @@ fn run_started_payload(model: &str, provider: ProviderKind, thinking: Thinking) 
 pub struct DriverConfig {
     pub session_id: String,
     pub lineage: Lineage,
+    pub(crate) events: AgentEventPublisher,
     pub workspace: PathBuf,
     pub model: ModelSelection,
     pub thinking: Thinking,
@@ -1133,6 +1134,34 @@ async fn execute_routed_tool(
     }
 }
 
+fn compaction_completed_payload(
+    after_model_call_index: u32,
+    started: nanocode_platform::Instant,
+    status: &str,
+    usage: &PiUsage,
+    summary: Option<String>,
+) -> Value {
+    let mut payload = json!({
+        "after_model_call_index": after_model_call_index,
+        "attempt": 1,
+        "connection_generation": 0,
+        "status": status,
+        "duration_ns": u64::try_from(nanocode_platform::elapsed(started).as_nanos())
+            .unwrap_or(u64::MAX),
+        "time_to_first_event_ns": 0,
+        "time_to_first_output_ns": null,
+        "usage": if crate::sim::mutated(crate::sim::Mutation::CompactionUsageRaw) {
+            json!(usage)
+        } else {
+            usage.event_usage()
+        },
+    });
+    if let Some(summary) = summary {
+        payload["summary"] = Value::String(summary);
+    }
+    payload
+}
+
 fn emit_event(events: &AgentEventPublisher, kind: AgentEventKind, payload: Value) {
     if let Ok(encoded) = EventPayload::encode(&payload) {
         let _ = events.publish_next(kind, encoded);
@@ -1599,24 +1628,21 @@ impl Inner {
         } else {
             Ok(None)
         };
-        let mut payload = json!({
-            "after_model_call_index": after_model_call_index,
-            "attempt": 1,
-            "connection_generation": 0,
-            "status": if matches!(applied, Ok(Some(_))) { "completed" } else { "failed" },
-            "duration_ns": u64::try_from(nanocode_platform::elapsed(started).as_nanos()).unwrap_or(u64::MAX),
-            "time_to_first_event_ns": 0,
-            "time_to_first_output_ns": null,
-            "usage": if crate::sim::mutated(crate::sim::Mutation::CompactionUsageRaw) {
-                json!(usage)
-            } else {
-                usage.event_usage()
-            },
-        });
-        if let Some(summary) = summary {
-            payload["summary"] = Value::String(summary);
-        }
-        emit_event(events, AgentEventKind::ModelCompactionCompleted, payload);
+        emit_event(
+            events,
+            AgentEventKind::ModelCompactionCompleted,
+            compaction_completed_payload(
+                after_model_call_index,
+                started,
+                if matches!(applied, Ok(Some(_))) {
+                    "completed"
+                } else {
+                    "failed"
+                },
+                &usage,
+                summary,
+            ),
+        );
         applied
     }
 
@@ -3264,22 +3290,50 @@ impl LifecycleBackend for Driver {
             let Some(plan) = plan_compaction_split(&messages, DEFAULT_KEEP_RECENT_TOKENS) else {
                 return Ok(None);
             };
+            let after_model_call_index = inner.model_calls.load(Ordering::Acquire);
+            let started = nanocode_platform::now();
             let (private, _) = AgentEventPublisher::channel(inner.config.session_id.clone());
             let mut usage = PiUsage::default();
-            let summary = inner
-                .summarize(&messages, &plan, &mut usage, &private)
-                .await?;
-            let replacement = plan.replacement(&messages, &summary);
-            drop(
-                inner
-                    .commit_compaction("", None, &plan, &replacement)
-                    .await?,
-            );
-            inner.persist_checkpoint().await?;
-            Ok(Some(CompactionResult::plaintext(
-                usage.to_turn_usage(None),
-                summary,
-            )))
+            let outcome: Result<String> = async {
+                let summary = inner
+                    .summarize(&messages, &plan, &mut usage, &private)
+                    .await?;
+                let replacement = plan.replacement(&messages, &summary);
+                drop(
+                    inner
+                        .commit_compaction("", None, &plan, &replacement)
+                        .await?,
+                );
+                inner.persist_checkpoint().await?;
+                Ok(summary)
+            }
+            .await;
+            match outcome {
+                Ok(summary) => Ok(Some(CompactionResult::plaintext(
+                    usage.to_turn_usage(None),
+                    summary,
+                ))),
+                Err(error) => {
+                    if !usage.is_zero()
+                        && !crate::sim::mutated(
+                            crate::sim::Mutation::CompactionRejectedUsageDropped,
+                        )
+                    {
+                        emit_event(
+                            &inner.config.events,
+                            AgentEventKind::ModelCompactionCompleted,
+                            compaction_completed_payload(
+                                after_model_call_index,
+                                started,
+                                "failed",
+                                &usage,
+                                None,
+                            ),
+                        );
+                    }
+                    Err(error)
+                }
+            }
         })
     }
 

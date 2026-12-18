@@ -778,6 +778,7 @@ impl RuntimeBackend for PiHarness {
                 initial_completed,
                 session_id,
                 lineage,
+                events: backend_runtime.events(),
                 workspace: selected_tools.replacement_workspace().map_or_else(
                     || workspace.to_path_buf(),
                     |(directory, _)| PathBuf::from(directory),

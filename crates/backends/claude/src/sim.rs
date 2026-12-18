@@ -126,6 +126,7 @@ pub enum Mutation {
     CompactionCachesTail,
     CompactionDropsFallbackContext,
     CompactionUsageRaw,
+    CompactionRejectedUsageDropped,
     EndAfterToolsIgnored,
     EndAfterToolsKeepsSteers,
     EndAfterToolsNudgesSilentAnswer,

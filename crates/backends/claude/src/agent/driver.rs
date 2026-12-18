@@ -425,6 +425,7 @@ fn compact_held(
                 "auto_compact_token_limit": cursor.threshold,
             }),
         );
+        let mut usage = Usage::default();
         let result = state
             .compact_locked(
                 context,
@@ -432,25 +433,13 @@ fn compact_held(
                 CompactionMode::Manual,
                 &cursor,
                 "manual-compact",
+                &mut usage,
             )
             .await;
         if result.is_ok() {
             state.repin();
         }
-        let (kind, payload) = match &result {
-            Ok((usage, summary)) => (
-                AgentEventKind::ModelCompactionCompleted,
-                State::compacted_payload(0, compaction_started, usage, summary),
-            ),
-            Err(error) => (
-                AgentEventKind::ModelCompactionFailed,
-                json!({
-                    "after_model_call_index": 0,
-                    "duration_ns": u64::try_from(nanocode_platform::elapsed(compaction_started).as_nanos()).unwrap_or(u64::MAX),
-                    "error": error.to_string(),
-                }),
-            ),
-        };
+        let (kind, payload) = State::compaction_finished(0, compaction_started, &usage, &result);
         State::publish(&state.session_events, kind, &payload);
         state.publish_round_boundary(context).await;
         if let (Some(policy), Some(id)) = (&state.policy, operation) {
@@ -480,7 +469,7 @@ fn compact_held(
             }
         }
         result
-            .map(|(usage, summary)| Some(CompactionResult::plaintext(turn_usage(&usage), summary)))
+            .map(|summary| Some(CompactionResult::plaintext(turn_usage(&usage), summary)))
             .map_err(|error| match error.execution_policy_disposition() {
                 Some(nanocode_agent_core::ExecutionPolicyDisposition::Retry) => {
                     durable::recovery_error(error)

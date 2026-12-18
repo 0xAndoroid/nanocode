@@ -6746,18 +6746,27 @@ impl State {
         (supported && self.fast_mode.load(Ordering::SeqCst)).then_some(crate::Speed::Fast)
     }
 
+    const fn has_usage(usage: &Usage) -> bool {
+        usage.input_tokens > 0
+            || usage.cache_read_input_tokens > 0
+            || usage.cache_creation_input_tokens > 0
+            || usage.output_tokens > 0
+            || usage.reasoning_output_tokens > 0
+    }
+
     fn compacted_payload(
         after_model_call_index: u32,
-        started: Instant,
+        duration_ns: u64,
+        status: &str,
         usage: &Usage,
-        summary: &str,
+        summary: Option<&str>,
     ) -> Value {
-        json!({
+        let mut payload = json!({
             "after_model_call_index": after_model_call_index,
             "attempt": 1,
             "connection_generation": 0,
-            "status": "completed",
-            "duration_ns": u64::try_from(nanocode_platform::elapsed(started).as_nanos()).unwrap_or(u64::MAX),
+            "status": status,
+            "duration_ns": duration_ns,
             "time_to_first_event_ns": 0,
             "time_to_first_output_ns": null,
             "usage": if crate::sim::mutated(crate::sim::Mutation::CompactionUsageRaw) {
@@ -6765,8 +6774,58 @@ impl State {
             } else {
                 json!(event::ModelCallUsage::from(usage))
             },
-            "summary": summary,
-        })
+        });
+        if let Some(summary) = summary {
+            payload["summary"] = Value::String(summary.to_owned());
+        }
+        payload
+    }
+
+    fn compaction_finished(
+        after_model_call_index: u32,
+        started: Instant,
+        usage: &Usage,
+        result: &Result<String>,
+    ) -> (AgentEventKind, Value) {
+        let duration_ns =
+            u64::try_from(nanocode_platform::elapsed(started).as_nanos()).unwrap_or(u64::MAX);
+        match result {
+            Ok(summary) => (
+                AgentEventKind::ModelCompactionCompleted,
+                Self::compacted_payload(
+                    after_model_call_index,
+                    duration_ns,
+                    "completed",
+                    usage,
+                    Some(summary),
+                ),
+            ),
+            Err(_)
+                if Self::has_usage(usage)
+                    && !crate::sim::mutated(
+                        crate::sim::Mutation::CompactionRejectedUsageDropped,
+                    ) =>
+            {
+                (
+                    AgentEventKind::ModelCompactionCompleted,
+                    Self::compacted_payload(
+                        after_model_call_index,
+                        duration_ns,
+                        "failed",
+                        usage,
+                        None,
+                    ),
+                )
+            }
+            Err(error) => (
+                AgentEventKind::ModelCompactionFailed,
+                json!({
+                    "after_model_call_index": after_model_call_index,
+                    "duration_ns": duration_ns,
+                    "error": error.to_string(),
+                }),
+            ),
+        }
     }
 
     #[inline(never)]
@@ -6806,27 +6865,17 @@ impl State {
                 "auto_compact_token_limit": cursor.threshold,
             }),
         );
-        let result = Box::pin(self.compact_locked(conversation, cancel, mode, cursor, step)).await;
+        let mut usage = Usage::default();
+        let result =
+            Box::pin(self.compact_locked(conversation, cancel, mode, cursor, step, &mut usage))
+                .await;
         if result.is_ok() && self.repin() {
             self.repin_cursor(cursor);
         }
-        match &result {
-            Ok((usage, summary)) => self.emit(
-                events,
-                AgentEventKind::ModelCompactionCompleted,
-                Self::compacted_payload(after_model_call_index, started, usage, summary),
-            ),
-            Err(error) => self.emit(
-                events,
-                AgentEventKind::ModelCompactionFailed,
-                json!({
-                    "after_model_call_index": after_model_call_index,
-                    "duration_ns": u64::try_from(nanocode_platform::elapsed(started).as_nanos()).unwrap_or(u64::MAX),
-                    "error": error.to_string(),
-                }),
-            ),
-        }
-        result.map(|(usage, _)| usage)
+        let (kind, payload) =
+            Self::compaction_finished(after_model_call_index, started, &usage, &result);
+        self.emit(events, kind, payload);
+        result.map(|_| usage)
     }
     fn emit_run_started(&self, request: &BackendPrompt) -> (&'static str, String) {
         let (reasoning_mode, effort) = self.run_labels();
@@ -7889,7 +7938,8 @@ impl State {
         mode: CompactionMode,
         cursor: &Cursor,
         step: &str,
-    ) -> Result<(Usage, String)> {
+        usage: &mut Usage,
+    ) -> Result<String> {
         let span = telemetry::compaction_span(&telemetry::CompactionLabels {
             session_id: &self.session_id,
             model: &cursor.template.model,
@@ -7904,10 +7954,10 @@ impl State {
         });
         let started = nanocode_platform::now();
         let result = self
-            .summarize_locked(context, cancel, mode, cursor, step)
+            .summarize_locked(context, cancel, mode, cursor, step, usage)
             .instrument(span.clone())
             .await;
-        if let Ok((usage, _)) = &result {
+        if result.is_ok() {
             telemetry::record_compaction(&span, usage, context.active_context_tokens);
             if let Some(id) = &context.previous_message_id {
                 span.record("model.response.id", id.as_str());
@@ -7924,9 +7974,10 @@ impl State {
         mode: CompactionMode,
         cursor: &'a Cursor,
         step: &'a str,
-    ) -> AgentFuture<'a, Result<(Usage, String)>> {
+        usage: &'a mut Usage,
+    ) -> AgentFuture<'a, Result<String>> {
         Box::pin(turn::summarize_locked(
-            self, context, cancel, mode, cursor, step,
+            self, context, cancel, mode, cursor, step, usage,
         ))
     }
     #[allow(clippy::too_many_arguments)]

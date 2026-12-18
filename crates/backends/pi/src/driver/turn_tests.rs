@@ -51,6 +51,7 @@ fn config(reply: impl Fn(&Value) -> Option<String> + Send + Sync + 'static) -> D
     DriverConfig {
         session_id: "session".into(),
         lineage: Lineage::root("session"),
+        events: AgentEventPublisher::channel("session").0,
         workspace: PathBuf::from("/workspace"),
         handle: AgentHandle::new("session", model.clone(), Arc::new(CrossHarnessOnly)),
         model,
@@ -117,8 +118,9 @@ async fn open(mut cfg: DriverConfig, log: Arc<GateFactLog>) -> (Agent, GateTurns
     cfg.initial_template = folded.state().template.clone();
     cfg.initial_fold = Some(folded);
     cfg.fact_log = Some(log);
-    let agent = BackendRuntime::new("session")
-        .0
+    let (runtime, _) = BackendRuntime::new("session");
+    cfg.events = runtime.events();
+    let agent = runtime
         .bind(Driver::new(cfg))
         .with_durable_turns(Arc::new(turns.clone()));
     (agent, turns)
@@ -389,8 +391,9 @@ fn automatic_and_manual_summaries_are_not_answers() {
             let mut cfg =
                 config(|body| Some(answer(if summary(body) { "private" } else { "public" })));
             cfg.initial_messages = history();
-            let driver = Driver::new(cfg);
             let (runtime, mut events) = BackendRuntime::new("session");
+            cfg.events = runtime.events();
+            let driver = Driver::new(cfg);
             let agent = runtime.bind(driver.clone());
             if manual {
                 agent.compact().await.unwrap();

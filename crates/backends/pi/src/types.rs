@@ -194,6 +194,14 @@ impl PiUsage {
             .saturating_add(other.reasoning_output_tokens);
     }
 
+    pub(crate) const fn is_zero(&self) -> bool {
+        self.input_tokens == 0
+            && self.cached_input_tokens == 0
+            && self.cache_write_input_tokens == 0
+            && self.output_tokens == 0
+            && self.reasoning_output_tokens == 0
+    }
+
     pub(crate) const fn total_input_tokens(&self) -> u64 {
         self.input_tokens
             .saturating_add(self.cached_input_tokens)

@@ -395,7 +395,8 @@ pub(super) fn summarize_locked<'a>(
     mode: CompactionMode,
     cursor: &'a Cursor,
     step: &'a str,
-) -> AgentFuture<'a, Result<(Usage, String)>> {
+    usage: &'a mut Usage,
+) -> AgentFuture<'a, Result<String>> {
     Box::pin(async move {
         let summarized_notices = context.recovery_notices.len();
         state.load_all(&[&context.messages]).await?;
@@ -507,7 +508,6 @@ pub(super) fn summarize_locked<'a>(
                 config.effort = Some(crate::Effort::Low);
             }
         }
-        let mut usage = Usage::default();
         let served = if matches!(mode, CompactionMode::ContextRecovery)
             || state.summary_refused.load(Ordering::SeqCst)
             || state.holds_back_formats()
@@ -527,7 +527,7 @@ pub(super) fn summarize_locked<'a>(
             };
             state
                 .summarized_by_server(
-                    context, &messages, boundary, cancel, cursor, step, &template, &mut usage,
+                    context, &messages, boundary, cancel, cursor, step, &template, usage,
                 )
                 .await?
         };
@@ -639,7 +639,7 @@ pub(super) fn summarize_locked<'a>(
                     if let Some(upgrade) = outcome.upgrade {
                         context.recovery_notices.push(upgrade.notice);
                     }
-                    add_usage(&mut usage, &outcome.message.usage);
+                    add_usage(usage, &outcome.message.usage);
                     let calls_tools = outcome
                         .message
                         .content
@@ -763,7 +763,7 @@ pub(super) fn summarize_locked<'a>(
             )
             .await?;
         State::hook_context(context, &outcome);
-        Ok((usage, summary))
+        Ok(summary)
     })
 }
 

@@ -30,6 +30,7 @@ pub enum Mutation {
     UnrecordedRefused,
     ForkPointAtLastClose,
     CompactionUsageRaw,
+    CompactionRejectedUsageDropped,
     EndAfterToolsIgnored,
     EndAfterToolsKeepsSteers,
     TurnUsageExclusive,

@@ -235,6 +235,17 @@ fn sse_text_usage(
     usage: Value,
     output_tokens: u64,
 ) -> String {
+    sse_text_usage_stop(msg_id, model, text, usage, output_tokens, "end_turn")
+}
+
+fn sse_text_usage_stop(
+    msg_id: &str,
+    model: &str,
+    text: &str,
+    usage: Value,
+    output_tokens: u64,
+    stop_reason: &str,
+) -> String {
     let start = json!({
         "type": "message_start",
         "message": {
@@ -261,7 +272,7 @@ fn sse_text_usage(
     let block_stop = json!({ "type": "content_block_stop", "index": 0 });
     let msg_delta = json!({
         "type": "message_delta",
-        "delta": { "stop_reason": "end_turn", "stop_sequence": null },
+        "delta": { "stop_reason": stop_reason, "stop_sequence": null },
         "usage": { "output_tokens": output_tokens }
     });
     let msg_stop = json!({ "type": "message_stop" });
@@ -2336,6 +2347,91 @@ fn check_compaction_usage(
     Ok(())
 }
 
+fn check_manual_compaction_rejected_usage(
+    seed: u64,
+    stats: &mut PromptCacheStats,
+    digest: &mut u64,
+) -> Result<(), String> {
+    let clock = Clock::new();
+    let (wires, events) = run_sync(seed, "claude_manual_compaction_rejected_usage", &clock, {
+        let clock = Arc::clone(&clock);
+        async move {
+            let turn_idx = Arc::new(AtomicU64::new(0));
+            let transport = MockTransport::dynamic(&clock, move |idx, req| {
+                let parsed: Value = serde_json::from_str(&req.body).unwrap_or(Value::Null);
+                if parsed.get("compaction").is_some() {
+                    return ScriptedReply::Sse {
+                        status: 400,
+                        body: json!({
+                            "type": "error",
+                            "error": {
+                                "type": "invalid_request_error",
+                                "message": "compaction parameter is not supported"
+                            }
+                        })
+                        .to_string(),
+                    };
+                }
+                match turn_idx.fetch_add(1, Ordering::AcqRel) {
+                    0 => ScriptedReply::Sse {
+                        status: 200,
+                        body: sse_text("msg_cr_1", MODEL_OPUS, "t1_ok", 2_000, 32),
+                    },
+                    _ => ScriptedReply::Sse {
+                        status: 200,
+                        body: sse_text_usage_stop(
+                            &format!("msg_cr_{idx}"),
+                            MODEL_OPUS,
+                            "truncated summary",
+                            json!({
+                                "input_tokens": 1_200,
+                                "cache_read_input_tokens": 16_000,
+                                "cache_creation_input_tokens": 1_400,
+                                "output_tokens": 0
+                            }),
+                            40,
+                            "max_tokens",
+                        ),
+                    },
+                }
+            });
+            let (agent, _events) = Claude::builder(
+                sim_client(Arc::clone(&transport), "http://claude.sim")?,
+                MODEL_OPUS,
+            )
+            .build()
+            .map_err(|err| format!("build rejected compaction agent: {err}"))?;
+            run_prompt(&agent, PromptRequest::new(format!("cr1-{seed}"))).await?;
+            let mut sub = agent.subscribe();
+            let result = agent.compact_with_result().await;
+            let mut events = Vec::new();
+            while let Some(event) = sub.try_recv() {
+                events.push(event);
+            }
+            if result.is_ok() {
+                return Err(
+                    "a Claude manual compaction truncated by max_tokens was applied".to_owned(),
+                );
+            }
+            Ok((transport.captured(), events))
+        }
+    })?;
+    super::check_rejected_compaction_usage(
+        "claude_compaction_rejected_usage_dropped",
+        &events,
+        &super::CompactionTokens {
+            input: 18_600,
+            cached: 16_000,
+            cache_write: 1_400,
+            output: 40,
+        },
+    )?;
+    record_wires(digest, &wires);
+    stats.claude_checks += 1;
+    stats.compactions += 1;
+    Ok(())
+}
+
 // 14. claude_compaction_rewrites_cached_media (CompactionRewritesCachedMedia)
 fn check_compaction_cached_media(
     seed: u64,
@@ -3091,6 +3187,7 @@ pub fn run(
     check_compaction_effort_updates(seed, stats, digest)?;
     check_compaction_cached_media(seed, stats, digest)?;
     check_compaction_usage(seed, stats, digest)?;
+    check_manual_compaction_rejected_usage(seed, stats, digest)?;
     check_tool_schema_canonicalization(seed, stats, digest)?;
     check_blob_image_eviction(seed, stats, digest)?;
     check_subscription_default_one_hour_cache(seed, stats, digest)?;

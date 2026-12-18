@@ -43,6 +43,7 @@ pub enum PromptCacheMutation {
     ClaudeBlobImageSizeUsesUrlLen,
     ClaudeSubscriptionDropsDefaultOneHourCache,
     ClaudeCompactionUsageRaw,
+    ClaudeCompactionRejectedUsageDropped,
     CodexPromptCacheRetentionDropped,
     CodexPromptCacheTtlDropped,
     CodexUnsortedToolSchemaKeys,
@@ -82,6 +83,7 @@ pub enum PromptCacheMutation {
     PiGoogleRawThoughtsEchoed,
     PiGoogleSessionIdOmitted,
     PiCompactionUsageRaw,
+    PiCompactionRejectedUsageDropped,
 }
 
 impl PromptCacheMutation {
@@ -114,6 +116,7 @@ impl PromptCacheMutation {
         Self::ClaudeBlobImageSizeUsesUrlLen,
         Self::ClaudeSubscriptionDropsDefaultOneHourCache,
         Self::ClaudeCompactionUsageRaw,
+        Self::ClaudeCompactionRejectedUsageDropped,
         Self::CodexPromptCacheRetentionDropped,
         Self::CodexPromptCacheTtlDropped,
         Self::CodexUnsortedToolSchemaKeys,
@@ -153,6 +156,7 @@ impl PromptCacheMutation {
         Self::PiGoogleRawThoughtsEchoed,
         Self::PiGoogleSessionIdOmitted,
         Self::PiCompactionUsageRaw,
+        Self::PiCompactionRejectedUsageDropped,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -197,6 +201,9 @@ impl PromptCacheMutation {
                 "claude_subscription_drops_default_one_hour_cache"
             }
             Self::ClaudeCompactionUsageRaw => "claude_compaction_usage_raw",
+            Self::ClaudeCompactionRejectedUsageDropped => {
+                "claude_compaction_rejected_usage_dropped"
+            }
             Self::CodexPromptCacheRetentionDropped => "codex_prompt_cache_retention_dropped",
             Self::CodexPromptCacheTtlDropped => "codex_prompt_cache_ttl_dropped",
             Self::CodexUnsortedToolSchemaKeys => "codex_unsorted_tool_schema_keys",
@@ -248,6 +255,7 @@ impl PromptCacheMutation {
             Self::PiGoogleRawThoughtsEchoed => "pi_google_raw_thoughts_echoed",
             Self::PiGoogleSessionIdOmitted => "pi_google_session_id_omitted",
             Self::PiCompactionUsageRaw => "pi_compaction_usage_raw",
+            Self::PiCompactionRejectedUsageDropped => "pi_compaction_rejected_usage_dropped",
         }
     }
 
@@ -390,6 +398,11 @@ impl PromptCacheMutation {
             }
             Self::ClaudeCompactionUsageRaw => {
                 nanocode::claude::sim::mutate(nanocode::claude::sim::Mutation::CompactionUsageRaw);
+            }
+            Self::ClaudeCompactionRejectedUsageDropped => {
+                nanocode::claude::sim::mutate(
+                    nanocode::claude::sim::Mutation::CompactionRejectedUsageDropped,
+                );
             }
             Self::CodexPromptCacheRetentionDropped => {
                 nanocode_backend_codex::client::sim::mutate(
@@ -586,6 +599,11 @@ impl PromptCacheMutation {
                     nanocode_backend_pi::sim::Mutation::CompactionUsageRaw,
                 );
             }
+            Self::PiCompactionRejectedUsageDropped => {
+                nanocode_backend_pi::sim::mutate(
+                    nanocode_backend_pi::sim::Mutation::CompactionRejectedUsageDropped,
+                );
+            }
         }
     }
 
@@ -645,6 +663,31 @@ pub(crate) struct CompactionTokens {
     pub cached: u64,
     pub cache_write: u64,
     pub output: u64,
+}
+
+pub(crate) fn check_rejected_compaction_usage(
+    label: &str,
+    events: &[AgentEvent],
+    expected: &CompactionTokens,
+) -> Result<(), String> {
+    let mut receipts = Vec::new();
+    for event in events {
+        match event.data() {
+            Ok(AgentEventData::Context(ContextEvent::CompactionCompleted(compaction))) => {
+                receipts.push(compaction.status);
+            }
+            Ok(AgentEventData::Context(ContextEvent::CompactionFailed(_))) => {
+                receipts.push("failed without usage".to_owned());
+            }
+            _ => {}
+        }
+    }
+    if receipts != ["failed"] {
+        return Err(format!(
+            "{label}: a rejected manual compaction ended with {receipts:?}, not one failed receipt with its usage"
+        ));
+    }
+    check_compaction_usage(label, events, expected)
 }
 
 pub(crate) fn check_compaction_usage(
