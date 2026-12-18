@@ -240,6 +240,7 @@ impl State {
             return Err(NanocodeError::AgentStopped);
         }
         let transcript = self.side_transcript().await?;
+        let stored_transcript = transcript.clone();
         let (mut template, wire_profile) = self.side_template();
         let breakpoint = crate::cache_tail(&transcript);
         let mut messages = side_messages(transcript, &question);
@@ -282,6 +283,7 @@ impl State {
                     threaded: false,
                     preempt: None,
                     stamp: None,
+                    stored: Some(&stored_transcript),
                 },
             )
             .await

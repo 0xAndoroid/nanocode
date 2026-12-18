@@ -99,6 +99,7 @@ pub enum WireParityMutation {
     CodexAnthropicWindowDrift,
     CodexAnthropicCompactionCacheBust,
     CodexWsNonLiteHeaderLeak,
+    ClaudeImageElisionSkipsSplicedDecline,
 }
 
 impl WireParityMutation {
@@ -161,6 +162,7 @@ impl WireParityMutation {
         Self::CodexAnthropicWindowDrift,
         Self::CodexAnthropicCompactionCacheBust,
         Self::CodexWsNonLiteHeaderLeak,
+        Self::ClaudeImageElisionSkipsSplicedDecline,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -226,6 +228,9 @@ impl WireParityMutation {
                 Some(Self::CodexAnthropicCompactionCacheBust)
             }
             "codex_ws_non_lite_header_leak" => Some(Self::CodexWsNonLiteHeaderLeak),
+            "claude_image_elision_skips_spliced_decline" => {
+                Some(Self::ClaudeImageElisionSkipsSplicedDecline)
+            }
             _ => None,
         }
     }
@@ -291,6 +296,9 @@ impl WireParityMutation {
             Self::CodexAnthropicWindowDrift => "codex_anthropic_window_drift",
             Self::CodexAnthropicCompactionCacheBust => "codex_anthropic_compaction_cache_bust",
             Self::CodexWsNonLiteHeaderLeak => "codex_ws_non_lite_header_leak",
+            Self::ClaudeImageElisionSkipsSplicedDecline => {
+                "claude_image_elision_skips_spliced_decline"
+            }
         }
     }
 
@@ -993,9 +1001,13 @@ fn run_seed_inner(seed: u64, mutation: WireParityMutation) -> Outcome {
                 WireParityMutation::CompactUnreadToolImage => {
                     claude_sim::Mutation::CompactUnreadToolImage
                 }
+                WireParityMutation::ClaudeImageElisionSkipsSplicedDecline => {
+                    claude_sim::Mutation::ImageElisionSkipsSplicedDecline
+                }
                 _ => claude_sim::Mutation::None,
             });
-            let result = crate::prompt_cache::check_tool_media(seed, &mut digest);
+            let result = crate::prompt_cache::check_tool_media(seed, &mut digest)
+                .and_then(|()| crate::prompt_cache::check_image_elision_spliced(seed, &mut digest));
             claude_sim::mutate(claude_sim::Mutation::None);
             stats.compactions += 1;
             result

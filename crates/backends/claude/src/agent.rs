@@ -58,6 +58,7 @@ pub use durable::{
 };
 use durable::{Cursor, Effect, Journal, Snapshot};
 use history::HistoryMessage;
+pub(crate) use history::classify_raw_message_for_elision;
 use nanocode_http::layer::retry;
 use nanocode_platform::Instant;
 use nanocode_platform::sleep;
@@ -66,8 +67,7 @@ use nanocode_sync::{Notify, oneshot, watch};
 use nanocode_tool_host::image::{ImageHistory, ImageWindow};
 use nanocode_trace::Instrument as _;
 use owner::{Desk, Owner};
-pub use request::RenderPolicy;
-pub use request::ThinkingRetention;
+pub use request::{ImageElision, RenderPolicy, ThinkingRetention};
 pub(crate) use request::{rendered_body, rendered_wire};
 use std::{
     collections::{HashMap, HashSet},
@@ -268,6 +268,14 @@ fn tail_start(bytes: &[u8], side: usize) -> usize {
 }
 
 pub fn media_history_for_sim(request: &MessagesRequest) -> (u64, Option<usize>) {
+    media_history_eliding_for_sim(request, ImageElision::Off)
+}
+
+#[doc(hidden)]
+pub fn media_history_eliding_for_sim(
+    request: &MessagesRequest,
+    elision: ImageElision,
+) -> (u64, Option<usize>) {
     let history = request
         .messages
         .iter()
@@ -275,13 +283,14 @@ pub fn media_history_for_sim(request: &MessagesRequest) -> (u64, Option<usize>) 
         .map(HistoryMessage::from)
         .collect::<Vec<_>>();
     (
-        turn::packed_tokens(
+        turn::packed_tokens_with(
             &request.model,
             request.system.as_ref(),
             &request.tools,
             &history,
+            elision,
         ),
-        turn::auto_compact_retain_start(&history, &request.model),
+        turn::auto_compact_retain_start_with(&history, &request.model, elision),
     )
 }
 
@@ -289,16 +298,21 @@ pub(crate) fn estimate_text_tokens(text: &str) -> u64 {
     (utf16_units(text.as_bytes()) as u64).div_ceil(4)
 }
 
-fn message_tokens(model: &str, message: &HistoryMessage) -> u64 {
+fn message_tokens_eliding(model: &str, message: &HistoryMessage, elide_tool_images: bool) -> u64 {
     let units = message
         .with_json(|json| utf16_units(json.as_bytes()) as u64)
         .expect("a Claude message serializes");
-    adjust_media_units(model, units, message).div_ceil(4)
+    adjust_media_units_eliding(model, units, message, elide_tool_images).div_ceil(4)
 }
 
-fn adjust_media_units(model: &str, units: u64, message: &HistoryMessage) -> u64 {
+fn adjust_media_units_eliding(
+    model: &str,
+    units: u64,
+    message: &HistoryMessage,
+    elide_tool_images: bool,
+) -> u64 {
     if message.mentions("image") || message.mentions("document") {
-        images::media_units(model, &message.view(), units)
+        images::media_units(model, &message.view(), units, elide_tool_images)
     } else {
         units
     }
@@ -1143,6 +1157,7 @@ pub struct ClaudeBuilder {
     cache_one_hour_explicit: bool,
     keep_thinking: bool,
     thinking_retention: ThinkingRetention,
+    image_elision: ImageElision,
     fast_mode: bool,
     message_diagnostics: bool,
     tool_input_deltas: bool,
@@ -1217,6 +1232,7 @@ pub struct ClaudeBuilder {
     folded_route: Option<(String, Option<crate::Effort>)>,
     folded_wire_seed: Option<Arc<[u8]>>,
     folded_wire_body: Option<nanocode_sync::SectionBytes>,
+    folded_image_elision: ImageElision,
     folded_system: Option<Arc<Value>>,
     lineage: Option<Lineage>,
     conversation_id: Option<String>,
@@ -1265,6 +1281,7 @@ impl ClaudeBuilder {
             cache_one_hour_explicit: false,
             keep_thinking: true,
             thinking_retention: ThinkingRetention::Session,
+            image_elision: ImageElision::Off,
             fast_mode: false,
             message_diagnostics: false,
             tool_input_deltas: false,
@@ -1339,6 +1356,7 @@ impl ClaudeBuilder {
             folded_route: None,
             folded_wire_seed: None,
             folded_wire_body: None,
+            folded_image_elision: ImageElision::Off,
             folded_system: None,
             lineage: None,
             conversation_id: None,
@@ -1694,6 +1712,11 @@ impl ClaudeBuilder {
 
     pub const fn thinking_retention(mut self, retention: ThinkingRetention) -> Self {
         self.thinking_retention = retention;
+        self
+    }
+
+    pub const fn image_elision(mut self, elision: ImageElision) -> Self {
+        self.image_elision = elision;
         self
     }
 
@@ -3730,20 +3753,30 @@ fn tool_batches<'a>(
     batches.into_iter().map(|(range, _)| range).collect()
 }
 
-fn wire_messages(
+fn wire_messages_tracked(
     messages: &[HistoryMessage],
     suffix: &[HistoryMessage],
     effort_updates: bool,
-) -> Vec<HistoryMessage> {
+) -> (Vec<HistoryMessage>, Vec<u64>) {
     let mut sent = Vec::new();
-    wire_messages_into(
+    let mut sources = Vec::new();
+    wire_messages_into_tracked(
         &mut sent,
+        &mut sources,
         messages,
         suffix,
         effort_updates,
         &mut WireTraits::default(),
     );
-    sent
+    (sent, sources)
+}
+
+fn wire_messages(
+    messages: &[HistoryMessage],
+    suffix: &[HistoryMessage],
+    effort_updates: bool,
+) -> Vec<HistoryMessage> {
+    wire_messages_tracked(messages, suffix, effort_updates).0
 }
 
 #[derive(Default)]
@@ -3845,6 +3878,11 @@ impl WireTraits {
 #[derive(Clone, Default)]
 struct WireScratch {
     sent: history::History,
+    wire_sources: Vec<u64>,
+    elided_memo: Arc<HashMap<u64, HistoryMessage>>,
+    elision_policy: request::ImageElision,
+    elision_boundary: usize,
+    elision_floor: Option<u64>,
     source_stamp: Option<crate::WireStamp>,
     source_len: usize,
     effort_updates: bool,
@@ -3869,9 +3907,11 @@ struct WireLineage {
 }
 
 impl WireScratch {
-    fn from_history(sent: history::History) -> Self {
+    fn from_history_with_sources(sent: history::History, wire_sources: Vec<u64>) -> Self {
+        assert_eq!(sent.len(), wire_sources.len());
         Self {
             sent,
+            wire_sources,
             ..Self::default()
         }
     }
@@ -3911,8 +3951,9 @@ impl std::ops::Deref for WireScratch {
     }
 }
 
-fn wire_messages_into(
+fn wire_messages_into_tracked(
     sent: &mut Vec<HistoryMessage>,
+    wire_sources: &mut Vec<u64>,
     messages: &[HistoryMessage],
     suffix: &[HistoryMessage],
     effort_updates: bool,
@@ -3930,12 +3971,20 @@ fn wire_messages_into(
     if sent.capacity() < total {
         sent.reserve_exact(total - sent.len());
     }
+    if wire_sources.capacity() < total {
+        wire_sources.reserve_exact(total - wire_sources.len());
+    }
     for (idx, message) in messages.iter().chain(suffix).enumerate() {
         let kind = traits.at(idx);
         if !effort_updates && kind & WireTraits::EFFORT_UPDATE != 0 {
             continue;
         }
         changes_any |= kind & WireTraits::CHANGES != 0;
+        let source_id = if idx < messages.len() {
+            message.wire()
+        } else {
+            0
+        };
         let separated =
             (kind & WireTraits::COMPANIONS != 0).then(|| separated_result_companions(message));
         let message = separated.as_ref().unwrap_or(message);
@@ -3943,14 +3992,20 @@ fn wire_messages_into(
             Some(slot) => slot.clone_from(message),
             None => sent.push(message.clone()),
         }
+        match wire_sources.get_mut(placed) {
+            Some(slot) => *slot = source_id,
+            None => wire_sources.push(source_id),
+        }
         placed += 1;
     }
     sent.truncate(placed);
+    wire_sources.truncate(placed);
     assert_eq!(
         sent.len(),
         placed,
         "the wire list holds each placed message"
     );
+    assert_eq!(wire_sources.len(), placed);
     if !changes_any {
         return;
     }
@@ -3960,6 +4015,7 @@ fn wire_messages_into(
         let mut at = index;
         while at + 1 < sent.len() && changes(&sent[at]) && sent[at + 1].role() == Role::User {
             sent.swap(at, at + 1);
+            wire_sources.swap(at, at + 1);
             at += 1;
         }
     }
@@ -4436,6 +4492,7 @@ struct State {
     thinking_mode: AtomicThinkingMode,
     keep_thinking: bool,
     thinking_retention: ThinkingRetention,
+    image_elision: ImageElision,
     fast_mode: AtomicBool,
     message_diagnostics: bool,
     tool_input_deltas: bool,
@@ -5580,6 +5637,7 @@ struct ResponseContext<'a> {
     threaded: bool,
     preempt: Option<&'a mut watch::Receiver<u64>>,
     stamp: Option<crate::WireStamp>,
+    stored: Option<&'a [HistoryMessage]>,
 }
 const DEVELOPER_NOTICE_OPEN: &str = "<system-reminder>\n";
 const REFUSAL_RECOVERY: &str = "Your response above was stopped by a safety classifier \u{2014} this is not a tool or API error. The rest of it was withheld, and tool calls in it that had not finished did not run. Do not produce that content again, even reworded.";
@@ -7018,6 +7076,7 @@ impl State {
         suffix: &[HistoryMessage],
         effort_updates: bool,
         cache_control: Option<&crate::CacheControl>,
+        elision: &images::StoredElision,
     ) -> Result<WireScratch> {
         let policy = self.render_policy();
         let lineage = *self.wire_lineage.get();
@@ -7025,15 +7084,25 @@ impl State {
         let mut scratch = self.wire_scratch(current_stamp);
         let prev_floor_edit = scratch.floor_edit_at;
         let prev_sent_len_before = scratch.sent.len();
-        if scratch.floor_dirty {
+        let prev_source_len_before = scratch.source_len;
+        let floor_changed = scratch.floor_edited && scratch.elision_floor != elision.floor;
+        let policy_changed = scratch.elision_policy != elision.policy;
+        let boundary_regressed = elision.finished_end < scratch.elision_boundary;
+        if scratch.floor_dirty || floor_changed {
             crate::sim::wire_rebuilt();
         }
-        let prev_stamp_matched =
-            !scratch.dirty && !scratch.floor_dirty && scratch.sent.wire_stamp() == current_stamp;
-        let prev_floor_shareable =
-            !scratch.dirty && scratch.floor_dirty && scratch.sent.wire_stamp() == current_stamp;
+        let prev_stamp_matched = !scratch.dirty
+            && !scratch.floor_dirty
+            && !floor_changed
+            && scratch.sent.wire_stamp() == current_stamp;
+        let prev_floor_shareable = !scratch.dirty
+            && (scratch.floor_dirty || floor_changed)
+            && scratch.sent.wire_stamp() == current_stamp;
         let incremental = !scratch.dirty
             && !scratch.floor_dirty
+            && !floor_changed
+            && !policy_changed
+            && !boundary_regressed
             && scratch.sent.wire_stamp() == current_stamp
             && source_stamp.is_some()
             && scratch.source_stamp == source_stamp
@@ -7065,7 +7134,9 @@ impl State {
                     .then(|| separated_result_companions(message));
                 let placed = separated.as_ref().unwrap_or(message);
                 scratch.any_paged |= placed.paged_original().is_some();
-                first_placed = first_placed.min(place_appended(&mut scratch.sent, placed.clone()));
+                let at = place_appended(&mut scratch.sent, placed.clone());
+                scratch.wire_sources.insert(at, message.wire());
+                first_placed = first_placed.min(at);
             }
             self.wire_traits.put(traits);
             if crate::sim::request_bodies_verified() {
@@ -7081,7 +7152,9 @@ impl State {
                 }
             }
             {
-                scratch.sent = policy.prepared(scratch.sent);
+                scratch.sent =
+                    policy.prepared_tracking(scratch.sent, Some(&mut scratch.wire_sources));
+                assert_eq!(scratch.sent.len(), scratch.wire_sources.len());
                 if scratch.any_paged {
                     #[cfg(not(nanocode_gates_only))]
                     let uncleared = scratch
@@ -7128,9 +7201,22 @@ impl State {
                 return Ok(scratch);
             }
         }
+        let mut elided_memo = scratch.elided_memo;
+        if !elided_memo.is_empty() && messages.len() < prev_source_len_before {
+            let live_ids: HashSet<u64> = messages.iter().map(HistoryMessage::wire).collect();
+            Arc::make_mut(&mut elided_memo).retain(|id, _| live_ids.contains(id));
+        }
         let mut sent = scratch.sent.into_vec();
+        let mut wire_sources = scratch.wire_sources;
         let mut traits = self.wire_traits.take().unwrap_or_default();
-        wire_messages_into(&mut sent, messages, suffix, effort_updates, &mut traits);
+        wire_messages_into_tracked(
+            &mut sent,
+            &mut wire_sources,
+            messages,
+            suffix,
+            effort_updates,
+            &mut traits,
+        );
         self.wire_traits.put(traits);
         let changes_any = sent
             .iter()
@@ -7147,7 +7233,8 @@ impl State {
         {
             sent_history.set_stamp(prepared_stamp);
         }
-        let mut sent = policy.prepared(sent_history);
+        let mut sent = policy.prepared_tracking(sent_history, Some(&mut wire_sources));
+        assert_eq!(sent.len(), wire_sources.len());
         let mut checks = self.wire_checks.take().unwrap_or_default();
         let known = checks.known_stamped(&sent);
         let uncleared = sent
@@ -7226,6 +7313,11 @@ impl State {
         });
         let scratch = WireScratch {
             sent,
+            wire_sources,
+            elided_memo,
+            elision_policy: request::ImageElision::Off,
+            elision_boundary: 0,
+            elision_floor: None,
             source_stamp: reusable.then_some(source_stamp).flatten(),
             source_len: if reusable { messages.len() } else { 0 },
             effort_updates,
@@ -7312,6 +7404,7 @@ impl State {
             context_window_tokens: self.context_window_tokens,
             omit_custom_model_thinking: self.omit_custom_model_thinking,
             thinking: self.thinking_retention,
+            image_elision: self.image_elision,
         }
     }
     fn request_template(&self, speed: Option<crate::Speed>, pin: EffortPin) -> MessagesRequest {
@@ -7965,6 +8058,7 @@ impl State {
                     threaded: false,
                     preempt: None,
                     stamp: None,
+                    stored: None,
                 },
             )
             .await;
@@ -8107,11 +8201,12 @@ impl State {
             conversation.messages = messages;
             conversation.summary.clear();
             let template = self.request_template(None, EffortPin::Unpinned);
-            conversation.active_context_tokens = turn::packed_tokens(
+            conversation.active_context_tokens = turn::packed_tokens_with(
                 &template.model,
                 template.system.as_ref(),
                 &self.available_tools(),
                 &conversation.messages,
+                self.image_elision,
             );
         }
     }
@@ -9704,6 +9799,7 @@ pub fn check_claude_parity(timeout_float: f64) -> std::result::Result<ClaudePari
         answer: None,
         wire_seed: None,
         wire_body: None,
+        image_elision: ImageElision::Off,
         system: None,
         cache_one_hour: false,
         automatic_cache: false,

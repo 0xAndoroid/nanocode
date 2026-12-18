@@ -299,32 +299,358 @@ pub(super) fn prompt_tokens(model: &str, block: &ContentBlock) -> Option<u64> {
     }
 }
 
-pub(crate) fn media_units(model: &str, message: &crate::Message, mut units: u64) -> u64 {
+pub(crate) fn media_units(
+    model: &str,
+    message: &crate::Message,
+    mut units: u64,
+    elide_tool_images: bool,
+) -> u64 {
     if crate::sim::mutated(crate::sim::Mutation::MediaAsText) {
         return units;
     }
+    let elide = elide_tool_images
+        && !crate::sim::mutated(crate::sim::Mutation::ImageElisionCountsElidedMedia);
     for block in &message.content {
         let direct = match block {
-            ContentBlock::Image { source, .. } => Some((source, false)),
-            ContentBlock::Document { source, .. } => Some((source, true)),
+            ContentBlock::Image { source, .. } => Some((source, false, false)),
+            ContentBlock::Document { source, .. } => Some((source, true, false)),
             _ => None,
         };
         let nested = tool_blocks(block)
             .iter()
             .filter_map(|item| match item["type"].as_str()? {
-                "image" => Some((&item["source"], false)),
-                "document" => Some((&item["source"], true)),
+                "image" => Some((&item["source"], false, elide)),
+                "document" => Some((&item["source"], true, false)),
                 _ => None,
             });
-        for (source, document) in direct.into_iter().chain(nested) {
+        for (source, document, elided) in direct.into_iter().chain(nested) {
             if let Some((payload, tokens)) = visual_payload(model, source, document) {
-                units = units
-                    .saturating_sub(super::utf16_units(payload.as_bytes()) as u64)
-                    .saturating_add(4 * tokens);
+                units = units.saturating_sub(super::utf16_units(payload.as_bytes()) as u64);
+                if !elided {
+                    units = units.saturating_add(4 * tokens);
+                }
             }
         }
     }
     units
+}
+
+pub(crate) fn has_tool_result_image(message: &crate::Message) -> bool {
+    message.role == crate::Role::User
+        && message.content.iter().any(|block| {
+            tool_blocks(block)
+                .iter()
+                .any(|item| item["type"] == "image")
+        })
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct ElidedMessage {
+    pub(super) stored_index: usize,
+    pub(super) message_id: u64,
+    pub(super) placeholders: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(super) struct StoredElision {
+    pub(super) policy: super::request::ImageElision,
+    pub(super) finished_end: usize,
+    pub(super) floor: Option<u64>,
+    pub(super) elided: Vec<ElidedMessage>,
+}
+
+enum OwnedToolImageSource {
+    Path(String),
+    Tool(String),
+}
+
+impl OwnedToolImageSource {
+    fn as_ref(&self) -> nanocode_image::ToolImageSource<'_> {
+        match self {
+            Self::Path(path) => nanocode_image::ToolImageSource::Path(path),
+            Self::Tool(name) => nanocode_image::ToolImageSource::Tool(name),
+        }
+    }
+}
+
+struct FoundToolImage {
+    stored_index: usize,
+    message_id: u64,
+    source: OwnedToolImageSource,
+    tool_use_id: String,
+}
+
+fn paired_tool_source(
+    stored: &[HistoryMessage],
+    before_index: usize,
+    tool_use_id: &str,
+) -> OwnedToolImageSource {
+    for message in stored[..before_index].iter().rev() {
+        if message.role() != crate::Role::Assistant || !message.mentions("tool_use") {
+            continue;
+        }
+        let view = message.view();
+        for block in &view.content {
+            let ContentBlock::ToolUse {
+                id, name, input, ..
+            } = block
+            else {
+                continue;
+            };
+            if id != tool_use_id {
+                continue;
+            }
+            if name == "Read"
+                && let Some(path) = input
+                    .to_value()
+                    .get("file_path")
+                    .and_then(Value::as_str)
+                    .filter(|path| !path.is_empty())
+            {
+                return OwnedToolImageSource::Path(path.to_owned());
+            }
+            return OwnedToolImageSource::Tool(name.clone());
+        }
+    }
+    OwnedToolImageSource::Tool("tool".to_owned())
+}
+
+pub(super) fn history_has_tool_result_image(message: &HistoryMessage) -> bool {
+    if message.role() != crate::Role::User
+        || !message.mentions("image")
+        || message.user_turn_start()
+    {
+        return false;
+    }
+    message.view().content.iter().any(|block| {
+        matches!(
+            block,
+            ContentBlock::ToolResult {
+                content: ToolResultContent::Blocks(blocks),
+                ..
+            } if blocks.iter().any(|item| item["type"] == "image")
+        )
+    })
+}
+
+fn collect_stored_tool_images(stored: &[HistoryMessage]) -> Vec<FoundToolImage> {
+    let include_user = crate::sim::mutated(crate::sim::Mutation::ImageElisionElidesUserImages);
+    let mut found = Vec::new();
+    for (stored_index, message) in stored.iter().enumerate() {
+        if message.role() != crate::Role::User || !message.mentions("image") {
+            continue;
+        }
+        if !include_user && message.user_turn_start() {
+            continue;
+        }
+        let message_id = message.wire();
+        let view = message.view();
+        for block in &view.content {
+            match block {
+                ContentBlock::ToolResult {
+                    tool_use_id,
+                    content: ToolResultContent::Blocks(blocks),
+                    ..
+                } => {
+                    let count = blocks.iter().filter(|item| item["type"] == "image").count();
+                    if count == 0 {
+                        continue;
+                    }
+                    let source = paired_tool_source(stored, stored_index, tool_use_id);
+                    for _ in 0..count {
+                        let source_copy = match &source {
+                            OwnedToolImageSource::Path(path) => {
+                                OwnedToolImageSource::Path(path.clone())
+                            }
+                            OwnedToolImageSource::Tool(name) => {
+                                OwnedToolImageSource::Tool(name.clone())
+                            }
+                        };
+                        found.push(FoundToolImage {
+                            stored_index,
+                            message_id,
+                            source: source_copy,
+                            tool_use_id: tool_use_id.clone(),
+                        });
+                    }
+                }
+                ContentBlock::Image { .. } if include_user => {
+                    found.push(FoundToolImage {
+                        stored_index,
+                        message_id,
+                        source: OwnedToolImageSource::Tool("user".to_owned()),
+                        tool_use_id: "user".to_owned(),
+                    });
+                }
+                _ => {}
+            }
+        }
+    }
+    found
+}
+
+fn apply_sim_elision_mutations(
+    stored: &[HistoryMessage],
+    kinds: &[nanocode_image::ElisionMessageKind],
+    found: &[FoundToolImage],
+    plan: &mut nanocode_image::ElisionPlan<u64>,
+) {
+    if crate::sim::mutated(crate::sim::Mutation::ImageElisionMidTurnSteerMovesBoundary)
+        || crate::sim::mutated(crate::sim::Mutation::ImageElisionBlocksNoticeTurnStart)
+    {
+        let boundary = super::history::finished_turns_end(stored);
+        plan.finished_end = boundary;
+        plan.elided.clear();
+        let mut open_first: Option<usize> = None;
+        let mut finished_first: Option<usize> = None;
+        for (image_index, image) in found.iter().enumerate() {
+            if image.stored_index >= boundary {
+                open_first = Some(
+                    open_first.map_or(image.stored_index, |best| best.min(image.stored_index)),
+                );
+            } else {
+                finished_first = Some(
+                    finished_first.map_or(image.stored_index, |best| best.min(image.stored_index)),
+                );
+                plan.elided.push(nanocode_image::ElidedImage {
+                    message_id: image.message_id,
+                    image_index,
+                    placeholder: nanocode_image::elision_placeholder(
+                        &image.source.as_ref(),
+                        &image.tool_use_id,
+                    ),
+                });
+            }
+        }
+        plan.floor = open_first.or(finished_first).map(|idx| stored[idx].wire());
+    }
+    if crate::sim::mutated(crate::sim::Mutation::ImageElisionDropsFloor) {
+        plan.floor = None;
+    } else if crate::sim::mutated(crate::sim::Mutation::ImageElisionFloorStaysOnFinishedTurn) {
+        let prev = if plan.finished_end > 0 {
+            nanocode_image::finished_turns_end(&kinds[..plan.finished_end - 1])
+        } else {
+            0
+        };
+        let finished_first = found
+            .iter()
+            .filter(|image| image.stored_index >= prev && image.stored_index < plan.finished_end)
+            .map(|image| image.stored_index)
+            .min();
+        if let Some(idx) = finished_first {
+            plan.floor = Some(stored[idx].wire());
+        }
+    } else if crate::sim::mutated(crate::sim::Mutation::ImageElisionFloorSingleTurnOnly)
+        && plan.finished_end > 0
+        && found
+            .iter()
+            .all(|image| image.stored_index < plan.finished_end)
+    {
+        let last_turn_start = kinds[..plan.finished_end]
+            .iter()
+            .rposition(|kind| *kind == nanocode_image::ElisionMessageKind::TurnStart)
+            .unwrap_or(0);
+        let floor_idx = found
+            .iter()
+            .filter(|image| {
+                image.stored_index >= last_turn_start && image.stored_index < plan.finished_end
+            })
+            .map(|image| image.stored_index)
+            .min();
+        plan.floor = floor_idx.map(|idx| stored[idx].wire());
+    }
+}
+
+pub(super) fn plan_stored_elision(
+    policy: super::request::ImageElision,
+    stored: &[HistoryMessage],
+) -> StoredElision {
+    let active = policy == super::request::ImageElision::FinishedTurns
+        || crate::sim::mutated(crate::sim::Mutation::ImageElisionOffStillElides);
+    if !active {
+        return StoredElision::default();
+    }
+    let messages: Vec<nanocode_image::ElisionMessage<u64>> = stored
+        .iter()
+        .map(|message| nanocode_image::ElisionMessage {
+            id: message.wire(),
+            kind: super::history::classify_message_for_elision(message),
+        })
+        .collect();
+    let kinds: Vec<nanocode_image::ElisionMessageKind> =
+        messages.iter().map(|message| message.kind).collect();
+    let found = collect_stored_tool_images(stored);
+    let images: Vec<nanocode_image::ToolImage<'_, u64>> = found
+        .iter()
+        .map(|image| nanocode_image::ToolImage {
+            message_id: image.message_id,
+            source: image.source.as_ref(),
+            tool_use_id: &image.tool_use_id,
+        })
+        .collect();
+    let mut plan = nanocode_image::plan_elision(&messages, &images);
+    apply_sim_elision_mutations(stored, &kinds, &found, &mut plan);
+
+    let mut elided: Vec<ElidedMessage> = Vec::new();
+    for entry in plan.elided {
+        let stored_index = found[entry.image_index].stored_index;
+        if let Some(last) = elided
+            .last_mut()
+            .filter(|last| last.message_id == entry.message_id)
+        {
+            last.placeholders.push(entry.placeholder);
+        } else {
+            elided.push(ElidedMessage {
+                stored_index,
+                message_id: entry.message_id,
+                placeholders: vec![entry.placeholder],
+            });
+        }
+    }
+    StoredElision {
+        policy: super::request::ImageElision::FinishedTurns,
+        finished_end: plan.finished_end,
+        floor: plan.floor,
+        elided,
+    }
+}
+
+pub(super) fn elide_tool_result_images(
+    message: &HistoryMessage,
+    placeholders: &[String],
+) -> HistoryMessage {
+    let include_user = crate::sim::mutated(crate::sim::Mutation::ImageElisionElidesUserImages);
+    let mut rewritten = message.clone();
+    let mut next = placeholders.iter();
+    for block in &mut rewritten.make_mut().content {
+        match block {
+            ContentBlock::ToolResult {
+                content: ToolResultContent::Blocks(blocks),
+                ..
+            } => {
+                for item in blocks.iter_mut().filter(|item| item["type"] == "image") {
+                    if let Some(placeholder) = next.next() {
+                        let mut text = json!({"type": "text", "text": placeholder});
+                        if let Some(control) = item.get("cache_control") {
+                            text["cache_control"] = control.clone();
+                        }
+                        *item = text;
+                    }
+                }
+            }
+            ContentBlock::Image { extra, .. } if include_user => {
+                if let Some(placeholder) = next.next() {
+                    *block = ContentBlock::Text {
+                        text: placeholder.clone(),
+                        extra: std::mem::take(extra),
+                    };
+                }
+            }
+            _ => {}
+        }
+    }
+    crate::sim::record_elision_rewrite();
+    rewritten
 }
 
 fn image_sources(message: &crate::Message) -> impl Iterator<Item = &Value> {

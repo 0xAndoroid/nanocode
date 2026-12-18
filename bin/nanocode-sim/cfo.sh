@@ -1023,6 +1023,7 @@ default_table='
 1 canary_wire_parity_drop_images_on_frame_cut canary:8 --scenario wire_parity --mutation drop_images_on_frame_cut
 1 canary_wire_parity_subagent_inherits_fast_mode canary:8 --scenario wire_parity --mutation subagent_inherits_fast_mode
 1 canary_wire_parity_subagent_inherits_one_hour_cache canary:8 --scenario wire_parity --mutation subagent_inherits_one_hour_cache
+1 canary_wire_parity_claude_image_elision_skips_spliced_decline canary:8 --scenario wire_parity --mutation claude_image_elision_skips_spliced_decline
 4 harness_bisect pass --scenario harness_bisect
 1 harness_bisect_twice pass --scenario harness_bisect --twice
 1 canary_harness_bisect_drop_cold_thinking_max canary:8 --scenario harness_bisect --mutation drop_cold_thinking_max
@@ -1156,6 +1157,17 @@ default_table='
 1 canary_rewind_keeps_answered canary:4 --scenario rewind --mutation rewind_keeps_answered
 1 canary_prompt_cache_pi_google_raw_thoughts_echoed canary:8 --scenario prompt_cache --mutation pi_google_raw_thoughts_echoed
 1 canary_prompt_cache_pi_google_session_id_omitted canary:8 --scenario prompt_cache --mutation pi_google_session_id_omitted
+1 canary_prompt_cache_claude_image_elision_mid_turn_steer_moves_boundary canary:8 --scenario prompt_cache --mutation claude_image_elision_mid_turn_steer_moves_boundary
+1 canary_prompt_cache_claude_image_elision_includes_request_only canary:8 --scenario prompt_cache --mutation claude_image_elision_includes_request_only
+1 canary_prompt_cache_claude_image_elision_blocks_notice_turn_start canary:8 --scenario prompt_cache --mutation claude_image_elision_blocks_notice_turn_start
+1 canary_prompt_cache_claude_image_elision_drops_floor canary:8 --scenario prompt_cache --mutation claude_image_elision_drops_floor
+1 canary_prompt_cache_claude_image_elision_floor_stays_on_finished_turn canary:8 --scenario prompt_cache --mutation claude_image_elision_floor_stays_on_finished_turn
+1 canary_prompt_cache_claude_image_elision_floor_single_turn_only canary:8 --scenario prompt_cache --mutation claude_image_elision_floor_single_turn_only
+1 canary_prompt_cache_claude_image_elision_rebuilds_every_request canary:8 --scenario prompt_cache --mutation claude_image_elision_rebuilds_every_request
+1 canary_prompt_cache_claude_image_elision_elides_user_images canary:8 --scenario prompt_cache --mutation claude_image_elision_elides_user_images
+1 canary_prompt_cache_claude_image_elision_skips_spliced_decline canary:8 --scenario prompt_cache --mutation claude_image_elision_skips_spliced_decline
+1 canary_prompt_cache_claude_image_elision_off_still_elides canary:8 --scenario prompt_cache --mutation claude_image_elision_off_still_elides
+1 canary_prompt_cache_claude_image_elision_counts_elided_media canary:8 --scenario prompt_cache --mutation claude_image_elision_counts_elided_media
 # catalogs_decoded_per_load: OneLog-only: log_common::shared::shared_catalog, reached from OneLog and ThreadJournals in the OneLog thread scope; GateCells keeps no shared catalog.
 # model_out_uncounted: TurnLog-only (--policy turnlog); GateLog is the only durability design.
 # journal_loads_finished: OneLog-only: loading ThreadJournals in the OneLog thread scope; GateCells loads the whole cells row per session.

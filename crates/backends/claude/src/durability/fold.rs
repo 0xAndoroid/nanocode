@@ -1988,7 +1988,7 @@ impl Kept {
         write(index)
     }
 
-    fn units(&self, model: &str) -> Option<u64> {
+    fn units(&self, model: &str, elide_tool_images: bool) -> Option<u64> {
         let (units, words) = match self {
             Self::Message(boxed) => {
                 let (message, memo) = &**boxed;
@@ -1998,7 +1998,12 @@ impl Kept {
                         .expect("a Claude message serializes");
                     counted.0
                 });
-                return Some(crate::agent::images::media_units(model, message, units));
+                return Some(crate::agent::images::media_units(
+                    model,
+                    message,
+                    units,
+                    elide_tool_images,
+                ));
             }
             Self::Raw(raw) => (units(raw.json.as_bytes()), raw.words),
             Self::Cold(block, slot) => (
@@ -2012,6 +2017,7 @@ impl Kept {
                 model,
                 self.message()?.as_ref(),
                 units,
+                elide_tool_images,
             ))
         } else {
             Some(units)
@@ -2548,6 +2554,7 @@ pub(crate) struct Restored {
     pub(crate) answer: Option<(StopReason, Option<Value>)>,
     pub(crate) wire_seed: Option<Arc<[u8]>>,
     pub(crate) wire_body: Option<nanocode_sync::SectionBytes>,
+    pub(crate) image_elision: crate::ImageElision,
     pub(crate) system: Option<Arc<Value>>,
     pub(crate) cache_one_hour: bool,
     pub(crate) automatic_cache: bool,
@@ -4144,6 +4151,13 @@ impl ClaudeFold {
                 .and_then(|template| template.request.system.clone()),
             wire_seed: self.wire_seed.clone(),
             wire_body: self.wire_body.clone(),
+            image_elision: self
+                .template
+                .as_ref()
+                .and_then(|template| template.rendering.as_ref())
+                .map_or(crate::ImageElision::Off, |rendering| {
+                    rendering.policy.image_elision
+                }),
             messages,
             words,
             records,
@@ -4369,13 +4383,44 @@ impl ClaudeFold {
         self.pending.retain(|id, _| self.unplaced.contains_key(id));
     }
 
+    pub(crate) fn has_elidable_tool_image_with_turn_start(&self) -> bool {
+        self.messages.iter().any(|kept| {
+            kept.message()
+                .is_none_or(|message| crate::agent::images::has_tool_result_image(message.as_ref()))
+        })
+    }
+
     fn estimate(&self, kept: &FoldMessages) -> u64 {
         self.template.as_ref().map_or(0, |template| {
+            let elide_end = if template.rendering.as_ref().is_some_and(|rendering| {
+                rendering.policy.image_elision == crate::ImageElision::FinishedTurns
+            }) {
+                let mut indexed = Vec::with_capacity(kept.len());
+                let mut kinds = Vec::with_capacity(kept.len());
+                for (index, k) in kept.iter().enumerate() {
+                    if let Some(message) = k.message() {
+                        indexed.push(index);
+                        kinds.push(crate::agent::classify_raw_message_for_elision(
+                            message.as_ref(),
+                        ));
+                    }
+                }
+                let end_pos = nanocode_image::finished_turns_end(&kinds);
+                if end_pos == 0 {
+                    0
+                } else {
+                    indexed[end_pos - 1] + 1
+                }
+            } else {
+                0
+            };
             let mut sum = 0_u64;
             let mut count = 0_usize;
-            for u in kept.iter().filter_map(|k| k.units(&template.request.model)) {
-                sum += u;
-                count += 1;
+            for (index, k) in kept.iter().enumerate() {
+                if let Some(u) = k.units(&template.request.model, index < elide_end) {
+                    sum += u;
+                    count += 1;
+                }
             }
             let mut counted = Units(units(br#"{"messages":[],"system":,"tools":}"#));
             counted.0 += sum;
@@ -4398,7 +4443,7 @@ impl ClaudeFold {
                 let tokens = self
                     .messages
                     .last()
-                    .and_then(|message| message.units(model))
+                    .and_then(|message| message.units(model, false))
                     .unwrap_or_default()
                     .div_ceil(4);
                 answered.tokens.saturating_add(tokens)
@@ -5866,6 +5911,53 @@ pub fn media_fold_for_sim(mut request: MessagesRequest) -> Result<(u64, u64), St
         stop_details: None,
     });
     Ok((resumed, fold.context()))
+}
+
+#[doc(hidden)]
+pub fn media_fold_eliding_for_sim(
+    mut request: MessagesRequest,
+    elision: crate::ImageElision,
+    extra_after: Vec<Message>,
+) -> Result<(u64, u64), String> {
+    let mut fold = ClaudeFold::default();
+    let messages = std::mem::take(&mut request.messages);
+    let model = request.model.clone();
+    let decision = ClaudeDecision::Template {
+        request,
+        tool_result_tokens: crate::agent::TOOL_RESULT_TOKEN_LIMIT,
+        settings: None,
+    };
+    fold.apply(1, Fact::Decision(Decision::Backend(&decision)))
+        .map_err(|e| e.to_string())?;
+    if let Some(template) = &mut fold.template {
+        template.rendering = Some(Rendering {
+            policy: RenderPolicy {
+                model,
+                context_window_tokens: 200_000,
+                omit_custom_model_thinking: false,
+                total_tokens_reminder: false,
+                thinking: crate::ThinkingRetention::Session,
+                image_elision: elision,
+            },
+            wire_profile: FrozenWireProfile::for_sim(false, "sim-fold-elide".to_owned()),
+        });
+    }
+    for message in messages {
+        fold.push_kept(Kept::of(message));
+    }
+    fold.continuing = true;
+    let before = fold
+        .standing()
+        .active_context_tokens
+        .ok_or("missing before elision context")?;
+    for message in extra_after {
+        fold.push_kept(Kept::of(message));
+    }
+    let after = fold
+        .standing()
+        .active_context_tokens
+        .ok_or("missing after elision context")?;
+    Ok((before, after))
 }
 
 #[doc(hidden)]

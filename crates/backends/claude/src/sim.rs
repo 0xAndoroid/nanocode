@@ -1,5 +1,5 @@
-pub use crate::agent::media_history_for_sim;
-pub use crate::durability::fold::media_fold_for_sim;
+pub use crate::agent::{media_history_eliding_for_sim, media_history_for_sim};
+pub use crate::durability::fold::{media_fold_eliding_for_sim, media_fold_for_sim};
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -146,6 +146,17 @@ pub enum Mutation {
     TransientForkChangesCacheKey,
     SettingsChangeKeepsPin,
     CodeOnlyAnnouncesDirect,
+    ImageElisionMidTurnSteerMovesBoundary,
+    ImageElisionIncludesRequestOnly,
+    ImageElisionBlocksNoticeTurnStart,
+    ImageElisionDropsFloor,
+    ImageElisionFloorStaysOnFinishedTurn,
+    ImageElisionFloorSingleTurnOnly,
+    ImageElisionRebuildsEveryRequest,
+    ImageElisionElidesUserImages,
+    ImageElisionSkipsSplicedDecline,
+    ImageElisionOffStillElides,
+    ImageElisionCountsElidedMedia,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);
@@ -495,6 +506,17 @@ pub fn wire_rebuilds() -> u64 {
 
 pub(crate) fn wire_rebuilt() {
     WIRE_REBUILDS.fetch_add(1, Ordering::AcqRel);
+}
+
+static ELISION_REWRITES: AtomicU64 = AtomicU64::new(0);
+
+#[must_use]
+pub fn elision_rewrites() -> u64 {
+    ELISION_REWRITES.load(Ordering::Acquire)
+}
+
+pub(crate) fn record_elision_rewrite() {
+    ELISION_REWRITES.fetch_add(1, Ordering::AcqRel);
 }
 
 static ZSTD_DECOMPRESSED: AtomicU64 = AtomicU64::new(0);

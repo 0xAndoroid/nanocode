@@ -247,7 +247,6 @@ impl History {
         self.record_edit_at(at);
     }
 
-    #[cfg(not(nanocode_gates_only))]
     pub(super) fn replace_at(&mut self, index: usize, message: HistoryMessage) {
         self.messages.as_mut_slice()[index] = message;
         self.record_edit_at(index);
@@ -3718,10 +3717,9 @@ pub(super) fn media_placeholders(messages: &mut [HistoryMessage]) {
     }
 }
 
-fn is_mid_turn_synthetic_user(message: &HistoryMessage) -> bool {
-    let view = message.view();
-    !view.content.is_empty()
-        && view.content.iter().all(|block| match block {
+fn is_mid_turn_synthetic_user_message(message: &Message) -> bool {
+    !message.content.is_empty()
+        && message.content.iter().all(|block| match block {
             ContentBlock::Text { text, .. } => {
                 (text.starts_with(super::DEVELOPER_NOTICE_OPEN)
                     && text.ends_with(super::DEVELOPER_NOTICE_CLOSE))
@@ -3733,7 +3731,104 @@ fn is_mid_turn_synthetic_user(message: &HistoryMessage) -> bool {
         })
 }
 
-pub(super) fn strip_closed_thinking(messages: &mut History) {
+fn is_mid_turn_synthetic_user(message: &HistoryMessage) -> bool {
+    is_mid_turn_synthetic_user_message(&message.view())
+}
+
+pub(crate) fn classify_raw_message_for_elision(
+    message: &Message,
+) -> nanocode_image::ElisionMessageKind {
+    use nanocode_image::ElisionMessageKind;
+    match message.role {
+        Role::System => ElisionMessageKind::System,
+        Role::Assistant => {
+            if message
+                .content
+                .iter()
+                .any(|block| matches!(block, ContentBlock::ToolUse { .. }))
+            {
+                ElisionMessageKind::ToolUseReply
+            } else {
+                ElisionMessageKind::FinalReply
+            }
+        }
+        Role::User => {
+            if !crate::is_user_turn_start(message) {
+                ElisionMessageKind::ToolResults
+            } else if is_mid_turn_synthetic_user_message(message) {
+                ElisionMessageKind::MidTurnUser
+            } else {
+                ElisionMessageKind::TurnStart
+            }
+        }
+    }
+}
+
+pub(super) fn classify_message_for_elision(
+    message: &HistoryMessage,
+) -> nanocode_image::ElisionMessageKind {
+    use nanocode_image::ElisionMessageKind;
+    match message.role() {
+        Role::System => ElisionMessageKind::System,
+        Role::Assistant => {
+            let has_tool_use = message.mentions("tool_use")
+                && message.stored_tool_uses().map_or_else(
+                    || message.any_block(|block| matches!(block, ContentBlock::ToolUse { .. })),
+                    |ids| !ids.is_empty(),
+                );
+            if has_tool_use {
+                ElisionMessageKind::ToolUseReply
+            } else {
+                ElisionMessageKind::FinalReply
+            }
+        }
+        Role::User => {
+            if !message.user_turn_start() {
+                ElisionMessageKind::ToolResults
+            } else if is_mid_turn_synthetic_user(message) {
+                ElisionMessageKind::MidTurnUser
+            } else {
+                ElisionMessageKind::TurnStart
+            }
+        }
+    }
+}
+
+// Thinking retention follows the API's assistant-turn boundary, whereas image elision follows the task's finished-turn boundary.
+pub(super) fn finished_turns_end(messages: &[HistoryMessage]) -> usize {
+    if crate::sim::mutated(crate::sim::Mutation::ImageElisionMidTurnSteerMovesBoundary) {
+        return messages
+            .iter()
+            .rposition(|message| message.user_turn_start() && !is_mid_turn_synthetic_user(message))
+            .unwrap_or(0);
+    }
+    let kinds: Vec<nanocode_image::ElisionMessageKind> =
+        messages.iter().map(classify_message_for_elision).collect();
+    if crate::sim::mutated(crate::sim::Mutation::ImageElisionBlocksNoticeTurnStart) {
+        return finished_turns_end_skipping_system_only(&kinds);
+    }
+    nanocode_image::finished_turns_end(&kinds)
+}
+
+fn finished_turns_end_skipping_system_only(kinds: &[nanocode_image::ElisionMessageKind]) -> usize {
+    use nanocode_image::ElisionMessageKind;
+    let mut index = kinds.len();
+    while index > 0 {
+        index -= 1;
+        if kinds[index] != ElisionMessageKind::FinalReply {
+            continue;
+        }
+        let next = kinds[index + 1..]
+            .iter()
+            .find(|kind| !matches!(kind, ElisionMessageKind::System));
+        if matches!(next, Some(ElisionMessageKind::TurnStart)) {
+            return index + 1;
+        }
+    }
+    0
+}
+
+pub(super) fn strip_closed_thinking(messages: &mut History, sources: Option<&mut Vec<u64>>) {
     let old_heuristic = |message: &HistoryMessage| {
         message.role() == Role::User
             && message.any_block(|block| !matches!(block, ContentBlock::ToolResult { .. }))
@@ -3750,11 +3845,16 @@ pub(super) fn strip_closed_thinking(messages: &mut History) {
     let Some(open) = open else {
         return;
     };
-    strip_thinking_before(messages, open);
+    strip_thinking_before(messages, open, sources);
 }
 
 pub(super) fn strip_thinking(messages: &mut History) {
-    strip_thinking_before(messages, messages.len());
+    strip_thinking_tracking(messages, None);
+}
+
+pub(super) fn strip_thinking_tracking(messages: &mut History, sources: Option<&mut Vec<u64>>) {
+    let len = messages.len();
+    strip_thinking_before(messages, len, sources);
 }
 
 fn holds_thinking(message: &HistoryMessage) -> bool {
@@ -3767,7 +3867,7 @@ fn holds_thinking(message: &HistoryMessage) -> bool {
         })
 }
 
-fn strip_thinking_before(messages: &mut History, end: usize) {
+fn strip_thinking_before(messages: &mut History, end: usize, sources: Option<&mut Vec<u64>>) {
     if !messages[..end].iter().any(|message| {
         holds_thinking(message)
             || (message.view().content.is_empty() && !message.is_effort_update())
@@ -3776,6 +3876,7 @@ fn strip_thinking_before(messages: &mut History, end: usize) {
     }
     let messages = messages.vec_mut();
     let mut current = messages.split_off(end);
+    let mut kept_prefix = Vec::with_capacity(messages.len());
     messages.retain_mut(|message| {
         if message.mentions("thinking")
             && message.any_block(|block| {
@@ -3792,9 +3893,18 @@ fn strip_thinking_before(messages: &mut History, end: usize) {
                 )
             });
         }
-        !message.view().content.is_empty() || message.is_effort_update()
+        let keep = !message.view().content.is_empty() || message.is_effort_update();
+        kept_prefix.push(keep);
+        keep
     });
     messages.append(&mut current);
+    if let Some(sources) = sources {
+        let mut tail = sources.split_off(end);
+        let mut flags = kept_prefix.into_iter();
+        sources.retain(|_| flags.next().unwrap_or(true));
+        sources.append(&mut tail);
+        assert_eq!(sources.len(), messages.len());
+    }
 }
 
 struct IndexReader<'a>(&'a [u8]);
