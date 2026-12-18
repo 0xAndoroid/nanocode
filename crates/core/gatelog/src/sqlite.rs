@@ -66,28 +66,23 @@ pub(crate) async fn carry_roots<H: Sql + ?Sized>(host: &H) -> Result<(), StoreEr
 macro_rules! facing_records {
     () => {
         concat!(
-            "CASE WHEN digest >= CAST(x'00' || 'nanocode-session' || x'00' AS BLOB) ",
-            "AND digest < CAST(x'00' || 'nanocode-session' || x'01' AS BLOB) ",
-            "THEN CASE WHEN json_valid(CAST(body AS TEXT)) THEN ",
-            "json_type(CAST(body AS TEXT), '$.attributes') = 'object' ",
-            "AND json_type(CAST(body AS TEXT), '$.value') = 'text' ",
-            "AND json_type(CAST(body AS TEXT), '$.updated_at_ms') = 'integer' ",
-            "AND substr(CAST(body AS TEXT) -> '$.updated_at_ms', 1, 1) != '-' ",
-            "AND (length(CAST(body AS TEXT) -> '$.updated_at_ms'), ",
-            "CAST(body AS TEXT) -> '$.updated_at_ms') <= (20, '18446744073709551615') ",
-            "AND ((CAST(body AS TEXT) ->> '$.attributes.origin') IN ('root', 'fork', 'branch') ",
-            "OR (json_type(CAST(body AS TEXT), '$.attributes.origin') IS NULL ",
-            "AND (CAST(body AS TEXT) ->> '$.parent') IS NULL)) END END"
+            "CASE WHEN digest>=CAST(x'00'||'nanocode-session'||x'00' AS BLOB) ",
+            "AND digest<CAST(x'00'||'nanocode-session'||x'01' AS BLOB) ",
+            "THEN CASE WHEN json_valid(body||'') THEN ",
+            "json_type(body||'','$.attributes')='object' ",
+            "AND json_type(body||'','$.value')='text' ",
+            "AND json_type(body||'','$.updated_at_ms')='integer' ",
+            "AND body||''->'updated_at_ms'>='0' ",
+            "AND (length(body||''->'updated_at_ms'),body||''->'updated_at_ms')<=(20,'18446744073709551615') ",
+            "AND (body||''->>'$.attributes.origin' IN ('root','fork','branch') ",
+            "OR (body||''->'$.attributes.origin' IS NULL AND body||''->>'parent' IS NULL)) END END"
         )
     };
 }
 
 macro_rules! facing_order {
     () => {
-        concat!(
-            "length(CAST(body AS TEXT) -> '$.updated_at_ms') DESC, ",
-            "(CAST(body AS TEXT) -> '$.updated_at_ms') DESC, digest ASC"
-        )
+        "length(body||''->'updated_at_ms') DESC,body||''->'updated_at_ms' DESC,digest"
     };
 }
 
@@ -95,17 +90,27 @@ pub(crate) async fn sole_indexes<H: Sql + ?Sized>(host: &H) -> Result<(), StoreE
     let indexes = [
         "CREATE INDEX IF NOT EXISTS mws_root_slot ON mws_root(slot)",
         concat!(
-            "CREATE INDEX IF NOT EXISTS mws_newest_facing ON mws_template(",
+            "CREATE INDEX IF NOT EXISTS mws_facing ON mws_template(",
             facing_order!(),
             ") WHERE ",
             facing_records!()
         ),
-    ]
-    .map(|sql| SqlStatement {
+    ];
+    let probe = [SqlStatement {
+        sql: "SELECT name FROM sqlite_master WHERE type = 'index' AND name IN ('mws_root_slot', 'mws_facing')",
+        params: Vec::new(),
+    }];
+    let rows = host
+        .run(SqlAccess::Read, "mws_sole_indexes", &probe)
+        .await?;
+    if rows.first().is_some_and(|rows| rows.len() == indexes.len()) {
+        return Ok(());
+    }
+    let create = indexes.map(|sql| SqlStatement {
         sql,
         params: Vec::new(),
     });
-    host.run(SqlAccess::Autocommit, "mws_sole_indexes", &indexes)
+    host.run(SqlAccess::Schema, "mws_sole_indexes", &create)
         .await?;
     Ok(())
 }
