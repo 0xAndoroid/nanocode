@@ -300,6 +300,23 @@ impl PiFold {
             .or_else(|| self.cache_one_hour.then_some(CacheRetention::Long))
     }
 
+    fn tool_name_for_call(&self, call_id: &str) -> Option<&str> {
+        self.messages
+            .iter()
+            .rev()
+            .find_map(|message| match message {
+                PiMessage::Assistant { content, .. } => {
+                    content.iter().find_map(|block| match block {
+                        PiContent::ToolCall { id, name, .. } if id == call_id => {
+                            Some(name.as_str())
+                        }
+                        _ => None,
+                    })
+                }
+                _ => None,
+            })
+    }
+
     #[must_use]
     pub fn pending_tool_calls(&self) -> Vec<PiToolCall> {
         let mut answered = BTreeSet::new();
@@ -876,7 +893,9 @@ impl DurableFold for PiFold {
                 let tool_name = value
                     .get("tool_name")
                     .and_then(Value::as_str)
+                    .filter(|name| !name.is_empty())
                     .or(result.tool.as_deref())
+                    .or_else(|| self.tool_name_for_call(&result.call_id))
                     .unwrap_or_default()
                     .to_owned();
                 let content = value
