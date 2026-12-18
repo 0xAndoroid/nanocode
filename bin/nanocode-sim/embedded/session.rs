@@ -7,7 +7,7 @@ use std::{
 };
 
 use nanocode_cli::embedded::{
-    Cua, Hand, OpenOptions, PythonLease, PythonWorker, Session, SessionSettings,
+    Cua, Hand, OpenOptions, PolicyCommand, PythonLease, PythonWorker, Session, SessionSettings,
 };
 use nanocode_io::AsyncReadExt;
 use serde::Deserialize;
@@ -134,7 +134,13 @@ impl Case {
                 .map(|(k, v)| (k.into(), v.into()))
                 .collect();
             options.policy = Some(Arc::new(|command, _| {
-                if command.contains("blocked-probe") {
+                let blocked = match command {
+                    PolicyCommand::Script(script) => script.contains("blocked-probe"),
+                    PolicyCommand::Argv(argv) => {
+                        argv.iter().any(|arg| arg.contains("blocked-probe"))
+                    }
+                };
+                if blocked {
                     Err("probe refused".into())
                 } else {
                     Ok(())

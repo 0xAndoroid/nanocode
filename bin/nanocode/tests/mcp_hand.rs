@@ -444,7 +444,7 @@ fn local_cells_call_mcp_servers_through_the_dispatcher() {
                 executable,
                 lease: nanocode_home::PythonLease::Session,
             }),
-        policy: Some(Arc::new(|_: &str, _: &Path| Ok(()))),
+        policy: Some(Arc::new(|_, _| Ok(()))),
         ..fixture.options(&dispatch)
     };
     fixture.run(options, &dispatch);

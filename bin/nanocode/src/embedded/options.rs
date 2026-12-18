@@ -496,12 +496,7 @@ fn resolve_cache_ttl(
 
 #[cfg(test)]
 mod tests {
-    use std::{
-        future::Future,
-        path::{Path, PathBuf},
-        sync::Arc,
-        time::Duration,
-    };
+    use std::{future::Future, path::PathBuf, sync::Arc, time::Duration};
 
     use nanocode::{Model, codex::CyberAccessProgram};
     use nanocode_executor::{Builder, JoinHandle, TcpListener};
@@ -719,7 +714,7 @@ mod tests {
                 if replaced {
                     options.hand = Some(hand("ws://127.0.0.1:0".into()));
                 } else {
-                    options.policy = Some(Arc::new(|_: &str, _: &Path| Ok(())));
+                    options.policy = Some(Arc::new(|_, _| Ok(())));
                     options.environment = vec![("HOME".into(), native.clone().into())];
                 }
                 let Err(error) = Session::open(options).await else {
@@ -741,7 +736,7 @@ mod tests {
             home: temp.clone(),
             cwd: temp.display().to_string(),
             environment: vec![("HOME".into(), temp.clone().into_os_string())],
-            policy: Some(std::sync::Arc::new(|_: &str, _: &std::path::Path| Ok(()))),
+            policy: Some(std::sync::Arc::new(|_, _| Ok(()))),
             cua: super::Cua::Driver("relative/cua-driver".into()),
             ..OpenOptions::default()
         };
