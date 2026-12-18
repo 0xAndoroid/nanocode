@@ -1423,6 +1423,16 @@ impl MessageLayout {
     }
 
     #[must_use]
+    pub const fn has_cacheable_block(self) -> bool {
+        self.cache.last_eligible().is_some()
+    }
+
+    #[must_use]
+    pub const fn last_cacheable_unmarked(self) -> bool {
+        matches!(self.cache.last_eligible(), Some(None))
+    }
+
+    #[must_use]
     pub fn from_json(role: Role, json: &str) -> Option<Self> {
         let prefix_ok = match role {
             Role::User => json.starts_with("{\"role\":\"user\",\"content\":[{"),
@@ -1808,6 +1818,9 @@ pub fn cache_tail<M: WireMessage>(messages: &[M]) -> Option<(usize, usize)> {
         .enumerate()
         .rev()
         .find_map(|(index, message)| {
+            if !message.layout().has_cacheable_block() {
+                return None;
+            }
             message
                 .message()
                 .content
@@ -2082,7 +2095,7 @@ impl MessagesRequest {
         &mut self,
         layout: MessageLayout,
         messages: &mut [M],
-        floors: [Option<usize>; 2],
+        floors: impl IntoIterator<Item = Option<usize>>,
         subscription: bool,
         owned: impl Fn(&mut M) -> &mut Message,
     ) -> Result<(), ClaudeError> {
@@ -2096,7 +2109,7 @@ impl MessagesRequest {
         &mut self,
         layout: MessageLayout,
         messages: &mut [M],
-        floors: [Option<usize>; 2],
+        floors: impl IntoIterator<Item = Option<usize>>,
         subscription: bool,
         edit: impl Fn(
             &mut M,
@@ -2108,14 +2121,21 @@ impl MessagesRequest {
         };
         let mut blocks = Vec::new();
         for floor in floors.into_iter().flatten() {
-            if let Some(at) = cache_tail(&messages[..floor])
-                && !blocks.contains(&at)
-                && messages[at.0].message().content[at.1]
-                    .cache_slot()
-                    .0
-                    .is_none()
-            {
-                blocks.push(at);
+            let Some(landing) = messages[..floor]
+                .iter()
+                .rposition(|message| message.layout().has_cacheable_block())
+            else {
+                continue;
+            };
+            if !messages[landing].layout().last_cacheable_unmarked() {
+                continue;
+            }
+            let view = messages[landing].message();
+            if let Some(block) = view.content.iter().rposition(|block| block.cache_slot().1) {
+                let at = (landing, block);
+                if !blocks.contains(&at) && view.content[block].cache_slot().0.is_none() {
+                    blocks.push(at);
+                }
             }
         }
         let room = |request: &Self| {

@@ -537,6 +537,7 @@ impl HostConfig {
             direct_tools: self.direct_tools.clone(),
             codesign: self.codesign,
             skip_finish_check: self.skip_finish_check,
+            image_elision: nanocode::claude::ImageElision::Off,
             no_reasoning_replay: self.no_reasoning_replay,
             tool_output_token_limit: self.tool_output_token_limit,
             lean_tool_arguments: self.lean_tool_arguments,

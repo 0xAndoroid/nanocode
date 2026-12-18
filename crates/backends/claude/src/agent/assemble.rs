@@ -648,6 +648,7 @@ pub(super) fn build_inner(mut builder: ClaudeBuilder) -> Result<(Arc<State>, Age
         thinking_mode: AtomicThinkingMode::new(builder.thinking_mode),
         keep_thinking: builder.keep_thinking,
         thinking_retention: builder.thinking_retention,
+        image_elision: builder.image_elision,
         fast_mode: AtomicBool::new(builder.fast_mode),
         message_diagnostics: builder.message_diagnostics,
         tool_input_deltas: builder.tool_input_deltas,
@@ -685,7 +686,14 @@ pub(super) fn build_inner(mut builder: ClaudeBuilder) -> Result<(Arc<State>, Age
             if let Some(store) = &builder.wire_chunk_store {
                 cache.set_chunk_store(Arc::clone(store));
             }
-            if let Some(seed) = builder.folded_wire_seed.clone() {
+            let elision_rewrites_planted = (builder.image_elision != ImageElision::Off
+                || builder.folded_image_elision != ImageElision::Off)
+                && restored
+                    .conversation
+                    .messages
+                    .iter()
+                    .any(images::history_has_tool_result_image);
+            if !elision_rewrites_planted && let Some(seed) = builder.folded_wire_seed.clone() {
                 cache.plant_seed(
                     seed,
                     !crate::sim::mutated(crate::sim::Mutation::WireSeedUnverified),
@@ -726,6 +734,7 @@ pub(super) fn build_inner(mut builder: ClaudeBuilder) -> Result<(Arc<State>, Age
             false => builder.images,
         },
         blob_sizes: Atom::default(),
+        elided_memo: Atom::default(),
         session_id,
         session_context: Arc::clone(&context),
         lineage,

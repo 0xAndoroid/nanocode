@@ -45,6 +45,7 @@ impl ClaudeBuilder {
             answer,
             wire_seed,
             wire_body,
+            image_elision,
             system,
             cache_one_hour,
             automatic_cache,
@@ -57,6 +58,7 @@ impl ClaudeBuilder {
         this.folded_route = model.clone().map(|model| (model, effort));
         this.folded_wire_seed = wire_seed;
         this.folded_wire_body = wire_body;
+        this.folded_image_elision = image_elision;
         this.folded_system = system;
         this.automatic_cache |= automatic_cache;
         if !this.cache_one_hour_explicit && cache_one_hour {

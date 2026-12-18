@@ -352,11 +352,12 @@ impl std::io::Write for Utf16Counter {
     }
 }
 
-pub(super) fn packed_tokens(
+pub(super) fn packed_tokens_with(
     model: &str,
     system: Option<&Arc<Value>>,
     tools: &[ClaudeToolSpec],
     messages: &[HistoryMessage],
+    elision: ImageElision,
 ) -> u64 {
     let mut counter = Utf16Counter(0);
     serde_json::to_writer(
@@ -368,10 +369,15 @@ pub(super) fn packed_tokens(
         },
     )
     .expect("a packed context encodes");
+    let elide_end = match elision {
+        ImageElision::Off => 0,
+        ImageElision::FinishedTurns => history::finished_turns_end(messages),
+    };
     messages
         .iter()
-        .fold(counter.0, |units, message| {
-            adjust_media_units(model, units, message)
+        .enumerate()
+        .fold(counter.0, |units, (index, message)| {
+            adjust_media_units_eliding(model, units, message, index < elide_end)
         })
         .div_ceil(4)
 }
@@ -380,15 +386,33 @@ const AUTO_COMPACT_KEEP_RECENT_TOKENS: u64 = 20_000;
 const AUTO_COMPACT_MIN_SUMMARIZED_MESSAGES: usize = 4;
 
 pub(super) fn auto_compact_retain_start(messages: &[HistoryMessage], model: &str) -> Option<usize> {
+    auto_compact_retain_start_with(messages, model, ImageElision::Off)
+}
+
+pub(super) fn auto_compact_retain_start_with(
+    messages: &[HistoryMessage],
+    model: &str,
+    elision: ImageElision,
+) -> Option<usize> {
     if messages.len() <= AUTO_COMPACT_MIN_SUMMARIZED_MESSAGES {
         return None;
     }
+    let elide_end = match elision {
+        ImageElision::Off => 0,
+        ImageElision::FinishedTurns => history::finished_turns_end(messages),
+    };
     let mut kept_tokens = 0_u64;
     let mut assistant_best = None;
     for index in (AUTO_COMPACT_MIN_SUMMARIZED_MESSAGES..messages.len()).rev() {
         let message = &messages[index];
         kept_tokens = kept_tokens.saturating_add(
-            adjust_media_units(model, message.json_len() as u64, message).div_ceil(4),
+            adjust_media_units_eliding(
+                model,
+                message.json_len() as u64,
+                message,
+                index < elide_end,
+            )
+            .div_ceil(4),
         );
         if kept_tokens > AUTO_COMPACT_KEEP_RECENT_TOKENS {
             return assistant_best;
@@ -476,7 +500,7 @@ pub(super) fn summarize_locked<'a>(
                 .unwrap_or(messages.len());
             messages.vec_mut().split_off(start)
         } else if matches!(mode, CompactionMode::Automatic) {
-            auto_compact_retain_start(&messages, &cursor.template.model)
+            auto_compact_retain_start_with(&messages, &cursor.template.model, state.image_elision)
                 .map(|start| messages[start..].to_vec())
                 .unwrap_or_default()
         } else {
@@ -589,8 +613,10 @@ pub(super) fn summarize_locked<'a>(
                 {
                     history::media_placeholders(&mut messages);
                 }
+                let mut request_only_tail = 1usize;
                 if matches!(mode, CompactionMode::Automatic) && template.effort_updates {
                     messages.push(Message::effort(crate::Effort::Low).into());
+                    request_only_tail += 1;
                 }
                 let prompt = cursor.compact_instructions.as_ref().map_or_else(
                     || COMPACTION_INSTRUCTIONS.to_owned(),
@@ -612,6 +638,7 @@ pub(super) fn summarize_locked<'a>(
                                 effect.scoped(&format!("drop-{dropped_rounds}"))
                             }
                         });
+                        let stored_len = messages.len().saturating_sub(request_only_tail);
                         let outcome = state
                             .response(
                                 &messages,
@@ -647,6 +674,7 @@ pub(super) fn summarize_locked<'a>(
                                     threaded: false,
                                     preempt: None,
                                     stamp: None,
+                                    stored: Some(&messages[..stored_len]),
                                 },
                             )
                             .await;

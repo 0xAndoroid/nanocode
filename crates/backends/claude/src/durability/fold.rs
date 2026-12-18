@@ -2000,7 +2000,68 @@ impl Kept {
         write(index)
     }
 
-    fn units(&self, model: &str) -> Option<u64> {
+    fn may_have_media(&self) -> bool {
+        match self {
+            Self::Message(boxed) => boxed
+                .1
+                .words
+                .is_none_or(crate::agent::images::may_have_media),
+            Self::Raw(raw) => crate::agent::images::may_have_media(raw.words),
+            Self::Cold(block, slot) => {
+                crate::agent::images::may_have_media(cold_raw(block, *slot).words())
+            }
+            Self::Indexed(_) => false,
+        }
+    }
+
+    fn elision_kind(&self) -> Option<nanocode_image::ElisionMessageKind> {
+        match self {
+            Self::Message(boxed) => {
+                let message = &boxed.0;
+                let has_tool_use = message.role == Role::Assistant
+                    && message
+                        .content
+                        .iter()
+                        .any(|block| matches!(block, ContentBlock::ToolUse { .. }));
+                let is_turn_start =
+                    message.role == Role::User && crate::is_user_turn_start(message);
+                let is_mid_turn =
+                    is_turn_start && crate::agent::is_mid_turn_synthetic_user_message(message);
+                Some(crate::agent::classify_elision_kind(
+                    message.role,
+                    has_tool_use,
+                    is_turn_start,
+                    is_mid_turn,
+                ))
+            }
+            Self::Raw(raw) => {
+                if let Some(index) = raw.index.as_deref().filter(|idx| !idx.is_empty())
+                    && let Some(kind) =
+                        crate::agent::classify_packed_index_for_elision(index, raw.json.len())
+                {
+                    return Some(kind);
+                }
+                Some(crate::agent::classify_json_for_elision(
+                    &raw.json, raw.words,
+                ))
+            }
+            Self::Cold(block, slot) => {
+                if let Some(index) = block.known_index(*slot)
+                    && let Some(kind) =
+                        crate::agent::classify_packed_index_for_elision(index, block.len_at(*slot))
+                {
+                    return Some(kind);
+                }
+                let words = cold_raw(block, *slot).words();
+                Some(block.with_json_at(*slot, |json| {
+                    crate::agent::classify_json_for_elision(json, words)
+                }))
+            }
+            Self::Indexed(_) => None,
+        }
+    }
+
+    fn units(&self, model: &str, elide_tool_images: bool) -> Option<u64> {
         let (units, words) = match self {
             Self::Message(boxed) => {
                 let (message, memo) = &**boxed;
@@ -2010,7 +2071,12 @@ impl Kept {
                         .expect("a Claude message serializes");
                     counted.0
                 });
-                return Some(crate::agent::images::media_units(model, message, units));
+                return Some(crate::agent::images::media_units(
+                    model,
+                    message,
+                    units,
+                    elide_tool_images,
+                ));
             }
             Self::Raw(raw) => (units(raw.json.as_bytes()), raw.words),
             Self::Cold(block, slot) => (
@@ -2024,6 +2090,7 @@ impl Kept {
                 model,
                 self.message()?.as_ref(),
                 units,
+                elide_tool_images,
             ))
         } else {
             Some(units)
@@ -2560,6 +2627,7 @@ pub(crate) struct Restored {
     pub(crate) answer: Option<(StopReason, Option<Value>)>,
     pub(crate) wire_seed: Option<Arc<[u8]>>,
     pub(crate) wire_body: Option<nanocode_sync::SectionBytes>,
+    pub(crate) image_elision: crate::ImageElision,
     pub(crate) system: Option<Arc<Value>>,
     pub(crate) cache_one_hour: bool,
     pub(crate) automatic_cache: bool,
@@ -4178,6 +4246,13 @@ impl ClaudeFold {
                 .and_then(|template| template.request.system.clone()),
             wire_seed: self.wire_seed.clone(),
             wire_body: self.wire_body.clone(),
+            image_elision: self
+                .template
+                .as_ref()
+                .and_then(|template| template.rendering.as_ref())
+                .map_or(crate::ImageElision::Off, |rendering| {
+                    rendering.policy.image_elision
+                }),
             messages,
             words,
             records,
@@ -4405,13 +4480,43 @@ impl ClaudeFold {
         self.pending.retain(|id, _| self.unplaced.contains_key(id));
     }
 
+    pub(crate) fn has_tool_result_image_or_cold(&self) -> bool {
+        self.messages.iter().any(|kept| {
+            kept.message()
+                .is_none_or(|message| crate::agent::images::has_tool_result_image(message.as_ref()))
+        })
+    }
+
     fn estimate(&self, kept: &FoldMessages) -> u64 {
         self.template.as_ref().map_or(0, |template| {
+            let elide_end = if template.rendering.as_ref().is_some_and(|rendering| {
+                rendering.policy.image_elision == crate::ImageElision::FinishedTurns
+            }) && kept.iter().any(|k| k.may_have_media())
+            {
+                let mut indexed = Vec::with_capacity(kept.len());
+                let mut kinds = Vec::with_capacity(kept.len());
+                for (index, k) in kept.iter().enumerate() {
+                    if let Some(kind) = k.elision_kind() {
+                        indexed.push(index);
+                        kinds.push(kind);
+                    }
+                }
+                let end_pos = nanocode_image::finished_turns_end(&kinds);
+                if end_pos == 0 {
+                    0
+                } else {
+                    indexed[end_pos - 1] + 1
+                }
+            } else {
+                0
+            };
             let mut sum = 0_u64;
             let mut count = 0_usize;
-            for u in kept.iter().filter_map(|k| k.units(&template.request.model)) {
-                sum += u;
-                count += 1;
+            for (index, k) in kept.iter().enumerate() {
+                if let Some(u) = k.units(&template.request.model, index < elide_end) {
+                    sum += u;
+                    count += 1;
+                }
             }
             let mut counted = Units(units(br#"{"messages":[],"system":,"tools":}"#));
             counted.0 += sum;
@@ -4434,7 +4539,7 @@ impl ClaudeFold {
                 let tokens = self
                     .messages
                     .last()
-                    .and_then(|message| message.units(model))
+                    .and_then(|message| message.units(model, false))
                     .unwrap_or_default()
                     .div_ceil(4);
                 answered.tokens.saturating_add(tokens)

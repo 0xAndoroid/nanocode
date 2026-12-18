@@ -9,7 +9,7 @@ use std::{ops::Range, process::ExitCode};
 use nanocode_types_core::events::{AgentEvent, AgentEventData, AgentEventKind, ContextEvent};
 
 use crate::rng::FNV_OFFSET;
-pub(crate) use claude::check_tool_media;
+pub(crate) use claude::{check_image_elision_spliced, check_tool_media};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum PromptCacheMutation {
@@ -48,6 +48,19 @@ pub enum PromptCacheMutation {
     ClaudeSubscriptionDropsDefaultOneHourCache,
     ClaudeCompactionUsageRaw,
     ClaudeCompactionRejectedUsageDropped,
+    ClaudeImageElisionMidTurnSteerMovesBoundary,
+    ClaudeImageElisionIncludesRequestOnly,
+    ClaudeImageElisionBlocksNoticeTurnStart,
+    ClaudeImageElisionDropsFloor,
+    ClaudeImageElisionFloorStaysOnFinishedTurn,
+    ClaudeImageElisionFloorSingleTurnOnly,
+    ClaudeImageElisionRebuildsEveryRequest,
+    ClaudeImageElisionElidesUserImages,
+    ClaudeImageElisionSkipsSplicedDecline,
+    ClaudeImageElisionOffStillElides,
+    ClaudeImageElisionCountsElidedMedia,
+    ClaudeImageElisionUsesIndexLookup,
+    ClaudeImageElisionPlanLoadsAll,
     CodexPromptCacheRetentionDropped,
     CodexPromptCacheTtlDropped,
     CodexUnsortedToolSchemaKeys,
@@ -125,6 +138,19 @@ impl PromptCacheMutation {
         Self::ClaudeSubscriptionDropsDefaultOneHourCache,
         Self::ClaudeCompactionUsageRaw,
         Self::ClaudeCompactionRejectedUsageDropped,
+        Self::ClaudeImageElisionMidTurnSteerMovesBoundary,
+        Self::ClaudeImageElisionIncludesRequestOnly,
+        Self::ClaudeImageElisionBlocksNoticeTurnStart,
+        Self::ClaudeImageElisionDropsFloor,
+        Self::ClaudeImageElisionFloorStaysOnFinishedTurn,
+        Self::ClaudeImageElisionFloorSingleTurnOnly,
+        Self::ClaudeImageElisionRebuildsEveryRequest,
+        Self::ClaudeImageElisionElidesUserImages,
+        Self::ClaudeImageElisionSkipsSplicedDecline,
+        Self::ClaudeImageElisionOffStillElides,
+        Self::ClaudeImageElisionCountsElidedMedia,
+        Self::ClaudeImageElisionUsesIndexLookup,
+        Self::ClaudeImageElisionPlanLoadsAll,
         Self::CodexPromptCacheRetentionDropped,
         Self::CodexPromptCacheTtlDropped,
         Self::CodexUnsortedToolSchemaKeys,
@@ -216,6 +242,33 @@ impl PromptCacheMutation {
             Self::ClaudeCompactionRejectedUsageDropped => {
                 "claude_compaction_rejected_usage_dropped"
             }
+            Self::ClaudeImageElisionMidTurnSteerMovesBoundary => {
+                "claude_image_elision_mid_turn_steer_moves_boundary"
+            }
+            Self::ClaudeImageElisionIncludesRequestOnly => {
+                "claude_image_elision_includes_request_only"
+            }
+            Self::ClaudeImageElisionBlocksNoticeTurnStart => {
+                "claude_image_elision_blocks_notice_turn_start"
+            }
+            Self::ClaudeImageElisionDropsFloor => "claude_image_elision_drops_floor",
+            Self::ClaudeImageElisionFloorStaysOnFinishedTurn => {
+                "claude_image_elision_floor_stays_on_finished_turn"
+            }
+            Self::ClaudeImageElisionFloorSingleTurnOnly => {
+                "claude_image_elision_floor_single_turn_only"
+            }
+            Self::ClaudeImageElisionRebuildsEveryRequest => {
+                "claude_image_elision_rebuilds_every_request"
+            }
+            Self::ClaudeImageElisionElidesUserImages => "claude_image_elision_elides_user_images",
+            Self::ClaudeImageElisionSkipsSplicedDecline => {
+                "claude_image_elision_skips_spliced_decline"
+            }
+            Self::ClaudeImageElisionOffStillElides => "claude_image_elision_off_still_elides",
+            Self::ClaudeImageElisionCountsElidedMedia => "claude_image_elision_counts_elided_media",
+            Self::ClaudeImageElisionUsesIndexLookup => "claude_image_elision_uses_index_lookup",
+            Self::ClaudeImageElisionPlanLoadsAll => "claude_image_elision_plan_loads_all",
             Self::CodexPromptCacheRetentionDropped => "codex_prompt_cache_retention_dropped",
             Self::CodexPromptCacheTtlDropped => "codex_prompt_cache_ttl_dropped",
             Self::CodexUnsortedToolSchemaKeys => "codex_unsorted_tool_schema_keys",
@@ -430,6 +483,71 @@ impl PromptCacheMutation {
             Self::ClaudeCompactionRejectedUsageDropped => {
                 nanocode::claude::sim::mutate(
                     nanocode::claude::sim::Mutation::CompactionRejectedUsageDropped,
+                );
+            }
+            Self::ClaudeImageElisionMidTurnSteerMovesBoundary => {
+                nanocode::claude::sim::mutate(
+                    nanocode::claude::sim::Mutation::ImageElisionMidTurnSteerMovesBoundary,
+                );
+            }
+            Self::ClaudeImageElisionIncludesRequestOnly => {
+                nanocode::claude::sim::mutate(
+                    nanocode::claude::sim::Mutation::ImageElisionIncludesRequestOnly,
+                );
+            }
+            Self::ClaudeImageElisionBlocksNoticeTurnStart => {
+                nanocode::claude::sim::mutate(
+                    nanocode::claude::sim::Mutation::ImageElisionBlocksNoticeTurnStart,
+                );
+            }
+            Self::ClaudeImageElisionDropsFloor => {
+                nanocode::claude::sim::mutate(
+                    nanocode::claude::sim::Mutation::ImageElisionDropsFloor,
+                );
+            }
+            Self::ClaudeImageElisionFloorStaysOnFinishedTurn => {
+                nanocode::claude::sim::mutate(
+                    nanocode::claude::sim::Mutation::ImageElisionFloorStaysOnFinishedTurn,
+                );
+            }
+            Self::ClaudeImageElisionFloorSingleTurnOnly => {
+                nanocode::claude::sim::mutate(
+                    nanocode::claude::sim::Mutation::ImageElisionFloorSingleTurnOnly,
+                );
+            }
+            Self::ClaudeImageElisionRebuildsEveryRequest => {
+                nanocode::claude::sim::mutate(
+                    nanocode::claude::sim::Mutation::ImageElisionRebuildsEveryRequest,
+                );
+            }
+            Self::ClaudeImageElisionElidesUserImages => {
+                nanocode::claude::sim::mutate(
+                    nanocode::claude::sim::Mutation::ImageElisionElidesUserImages,
+                );
+            }
+            Self::ClaudeImageElisionSkipsSplicedDecline => {
+                nanocode::claude::sim::mutate(
+                    nanocode::claude::sim::Mutation::ImageElisionSkipsSplicedDecline,
+                );
+            }
+            Self::ClaudeImageElisionOffStillElides => {
+                nanocode::claude::sim::mutate(
+                    nanocode::claude::sim::Mutation::ImageElisionOffStillElides,
+                );
+            }
+            Self::ClaudeImageElisionCountsElidedMedia => {
+                nanocode::claude::sim::mutate(
+                    nanocode::claude::sim::Mutation::ImageElisionCountsElidedMedia,
+                );
+            }
+            Self::ClaudeImageElisionUsesIndexLookup => {
+                nanocode::claude::sim::mutate(
+                    nanocode::claude::sim::Mutation::ImageElisionUsesIndexLookup,
+                );
+            }
+            Self::ClaudeImageElisionPlanLoadsAll => {
+                nanocode::claude::sim::mutate(
+                    nanocode::claude::sim::Mutation::ImageElisionPlanLoadsAll,
                 );
             }
             Self::CodexPromptCacheRetentionDropped => {

@@ -188,6 +188,7 @@ struct Template<'a> {
     tool_output_max_chars: Option<usize>,
     tools: Option<Vec<u8>>,
     total_tokens_reminder: bool,
+    image_elision: bool,
 }
 
 fn template(body: &[u8]) -> Option<Template<'_>> {
@@ -298,6 +299,11 @@ fn template(body: &[u8]) -> Option<Template<'_>> {
         && !flag("omit_custom_model_thinking")?;
     let total_tokens_reminder =
         field(&policy, "total_tokens_reminder").is_some_and(|value| &body[value] == b"true");
+    let image_elision = match field(&policy, "image_elision").map(|value| &body[value]) {
+        None | Some(b"\"off\"") => false,
+        Some(b"\"finished_turns\"") => true,
+        Some(_) => return None,
+    };
     let profile = fields(body, field(&rendering, "wire_profile")?)?;
     if &body[field(&profile, "enabled")?] != b"false" {
         return None;
@@ -350,6 +356,7 @@ fn template(body: &[u8]) -> Option<Template<'_>> {
         tool_output_max_chars,
         tools,
         total_tokens_reminder,
+        image_elision,
     })
 }
 
@@ -1160,30 +1167,54 @@ fn try_fast_spliced(
         return Ok(None);
     };
     let mut rendered = Vec::new();
-    let direct = crate::durability::ClaudeFold::render_spliced_snapshot(
-        &snapshot,
-        template.thinking_kept,
-        &mut rendered,
-    );
-    let fast_has_system = match direct {
-        Some(has_system) => Some(has_system),
-        None => nanocode_durability_core::Folded::<crate::durability::ClaudeFold>::open(
-            Some(snapshot),
-            Vec::new(),
-            |_| {
-                Err(nanocode_durability_core::FoldError::Decode {
-                    seq: 0,
-                    reason: String::new(),
-                })
-            },
-        )
-        .ok()
-        .and_then(|(folded, _)| {
-            rendered.clear();
-            folded
-                .state()
-                .render_spliced(template.thinking_kept, &mut rendered)
-        }),
+    let fast_has_system = if template.image_elision
+        && !crate::sim::mutated(crate::sim::Mutation::ImageElisionSkipsSplicedDecline)
+    {
+        let Ok((folded, _)) =
+            nanocode_durability_core::Folded::<crate::durability::ClaudeFold>::open(
+                Some(snapshot),
+                Vec::new(),
+                |_| {
+                    Err(nanocode_durability_core::FoldError::Decode {
+                        seq: 0,
+                        reason: String::new(),
+                    })
+                },
+            )
+        else {
+            return Ok(Some(Resumed::Declined(SHAPE)));
+        };
+        if folded.state().has_tool_result_image_or_cold() {
+            return Ok(Some(Resumed::Declined(SHAPE)));
+        }
+        folded
+            .state()
+            .render_spliced(template.thinking_kept, &mut rendered)
+    } else {
+        match crate::durability::ClaudeFold::render_spliced_snapshot(
+            &snapshot,
+            template.thinking_kept,
+            &mut rendered,
+        ) {
+            Some(has_system) => Some(has_system),
+            None => nanocode_durability_core::Folded::<crate::durability::ClaudeFold>::open(
+                Some(snapshot),
+                Vec::new(),
+                |_| {
+                    Err(nanocode_durability_core::FoldError::Decode {
+                        seq: 0,
+                        reason: String::new(),
+                    })
+                },
+            )
+            .ok()
+            .and_then(|(folded, _)| {
+                rendered.clear();
+                folded
+                    .state()
+                    .render_spliced(template.thinking_kept, &mut rendered)
+            }),
+        }
     };
     let Some(has_system) = fast_has_system else {
         return Ok(None);

@@ -33,9 +33,9 @@ pub use agent::{
     Claude, ClaudeBuilder, ClaudeCheckpointView, ClaudeNestedToolUpdate, ClaudeToolInvocation,
     ClaudeToolProgress, ClaudeToolReply, ClaudeTools, DEFAULT_COMPACTION_RESERVED_TOKENS,
     DEFAULT_OUTPUT_CONTINUATIONS, DEFAULT_REFUSAL_CONTINUATIONS, Escalation, EscalationTrigger,
-    RefusalFallbackScope, ThinkingRetention, decode_checkpoint, decode_session_checkpoint,
-    default_auto_compact_token_limit, default_context_window_tokens, rewind_checkpoint,
-    session_checkpoint, web_search_tool,
+    ImageElision, RefusalFallbackScope, ThinkingRetention, decode_checkpoint,
+    decode_session_checkpoint, default_auto_compact_token_limit, default_context_window_tokens,
+    rewind_checkpoint, session_checkpoint, web_search_tool,
 };
 
 #[cfg(nanocode_gates_only)]

@@ -518,6 +518,7 @@ pub struct EmbedHostConfig {
     pub direct_tools: Vec<String>,
     pub codesign: bool,
     pub skip_finish_check: bool,
+    pub image_elision: nanocode::claude::ImageElision,
     pub no_reasoning_replay: bool,
     pub tool_output_token_limit: Option<usize>,
     pub lean_tool_arguments: bool,
@@ -1025,6 +1026,7 @@ impl EmbedHost {
                 Some(CacheTtlConfig::Claude(ttl)) => Some(ttl),
                 _ => None,
             };
+            let image_elision = config.image_elision;
             let hook_client = hooks.claude_client_for.clone();
             let hook_window = hooks.extra_context_window.clone();
             let default_max_tokens = hooks.default_claude_max_tokens;
@@ -1056,7 +1058,8 @@ impl EmbedHost {
             .configure(move |builder| {
                 let builder = builder
                     .hedging(Arc::clone(&hedging))
-                    .omit_custom_model_thinking(no_reasoning_replay);
+                    .omit_custom_model_thinking(no_reasoning_replay)
+                    .image_elision(image_elision);
                 let builder = match claude_cache_ttl {
                     Some(nanocode::claude::CacheTtl::OneHour) => builder.cache_one_hour(),
                     Some(nanocode::claude::CacheTtl::FiveMinutes) => builder.cache_five_minutes(),
