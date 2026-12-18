@@ -295,14 +295,17 @@ fn sessions(seed: u64, clock: &Arc<Clock>) -> Result<u64, String> {
         wrong.push(format!("unset session offered {names:?}"));
     }
     let mut calls = set_calls + unset_calls;
-    for harness in [
-        Harness::Claude,
-        Harness::Codex,
-        Harness::NativeSearch,
-        Harness::Pi,
-        Harness::Antigravity,
+    let checkpoint = || Storage::Checkpoint(SimSql::open(seed, clock));
+    let gates = || Storage::Facts(Arc::new(nanocode_gatelog::MemoryGates::new()));
+    for (harness, store) in [
+        (Harness::Claude, gates()),
+        (Harness::Claude, checkpoint()),
+        (Harness::Codex, checkpoint()),
+        (Harness::NativeSearch, checkpoint()),
+        (Harness::Pi, checkpoint()),
+        (Harness::Antigravity, gates()),
     ] {
-        match roundtrip(seed, clock, harness) {
+        match roundtrip(seed, clock, harness, &store) {
             Ok(count) => calls += count,
             Err(error) => wrong.push(format!("{harness:?}: {error}")),
         }
@@ -469,31 +472,35 @@ async fn turn(script: &wire::Script, store: &Storage, mode: Option<bool>) -> Res
     runtime.shutdown().await.map_err(|error| error.to_string())
 }
 
-fn roundtrip(seed: u64, clock: &Arc<Clock>, harness: Harness) -> Result<u64, String> {
+fn roundtrip(
+    seed: u64,
+    clock: &Arc<Clock>,
+    harness: Harness,
+    store: &Storage,
+) -> Result<u64, String> {
     let script = wire::Script {
         harness,
         bodies: Arc::default(),
     };
-    let store = match harness {
-        Harness::Antigravity => Storage::Facts(Arc::new(nanocode_gatelog::MemoryGates::new())),
-        _ => Storage::Checkpoint(SimSql::open(seed, clock)),
-    };
-    for mode in [None, Some(true), Some(false)] {
+    for mode in [None, Some(true), Some(true), Some(false)] {
         let label = format!("python-only {harness:?} {mode:?}");
         let (ended, result) = epoch(
             seed,
             clock,
             &label,
-            scope(mode, harness == Harness::NativeSearch).run(turn(&script, &store, mode)),
+            scope(mode, harness == Harness::NativeSearch).run(turn(&script, store, mode)),
         );
         match (ended, result) {
             (Ended::Finished, Some(Ok(()))) => {}
             (ended, result) => return Err(format!("{label}: {ended:?}, {result:?}")),
         }
     }
-    let bodies = script.bodies.get();
-    let [fresh, direct, switched, refused, result, restored] = bodies.as_slice() else {
-        return Err(format!("expected six model requests, saw {}", bodies.len()));
+    check_roundtrip(harness, &script.bodies.get())
+}
+
+fn check_roundtrip(harness: Harness, bodies: &[Arc<str>]) -> Result<u64, String> {
+    let [fresh, direct, switched, refused, result, reopened, restored] = bodies else {
+        return Err(format!("expected 7 model requests, saw {}", bodies.len()));
     };
     for body in [fresh, direct, restored] {
         let tools = definitions(body)?;
@@ -504,7 +511,7 @@ fn roundtrip(seed: u64, clock: &Arc<Clock>, harness: Harness) -> Result<u64, Str
             return Err(format!("missing direct tools: {:?}", names(&tools)));
         }
     }
-    for body in [switched, refused, result] {
+    for body in [switched, refused, result, reopened] {
         let tools = definitions(body)?;
         if tools.len() != 1 || names(&tools) != ["python"] {
             return Err(format!("python-only request offered {:?}", names(&tools)));
@@ -543,7 +550,7 @@ fn roundtrip(seed: u64, clock: &Arc<Clock>, harness: Harness) -> Result<u64, Str
     if !result.contains("iVBORw0KGgo") || !result.contains("image/png") {
         return Err("nested screenshot missing from Python result".into());
     }
-    Ok(6)
+    Ok(7)
 }
 
 pub(crate) fn names(tools: &[Value]) -> Vec<&str> {
@@ -572,6 +579,23 @@ pub(crate) fn definitions(body: &str) -> Result<Vec<Value>, String> {
                 tools.extend(declarations.iter().cloned());
             } else {
                 tools.push(tool.clone());
+            }
+        }
+    }
+    for message in request["messages"].as_array().into_iter().flatten() {
+        if message["role"] != "system" {
+            continue;
+        }
+        for block in message["content"].as_array().into_iter().flatten() {
+            let tool = &block["tool"];
+            match block["type"].as_str() {
+                Some("tool_addition") => {
+                    let definition = &tool["definition"];
+                    tools.retain(|old| old["name"] != definition["name"]);
+                    tools.push(definition.clone());
+                }
+                Some("tool_removal") => tools.retain(|old| old["name"] != tool["name"]),
+                _ => {}
             }
         }
     }

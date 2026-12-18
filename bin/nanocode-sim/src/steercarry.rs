@@ -113,6 +113,7 @@ pub enum CarryMutation {
     CodexFactsStaleFoldKept,
     ClaudeMaxTokensKeepsThinking,
     ClaudePythonOnlyOffersDirect,
+    ClaudeCodeOnlyAnnouncesDirect,
     PythonOnlyNativeSearch,
     PythonOnlyNoHint,
     PiPythonOnlyNoShared,
@@ -161,7 +162,7 @@ pub enum CarryMutation {
 }
 
 impl CarryMutation {
-    const ALL: [Self; 87] = [
+    const ALL: [Self; 88] = [
         Self::None,
         Self::CarryAsText,
         Self::IgnoresEarlierRead,
@@ -204,6 +205,7 @@ impl CarryMutation {
         Self::CodexFactsStaleFoldKept,
         Self::ClaudeMaxTokensKeepsThinking,
         Self::ClaudePythonOnlyOffersDirect,
+        Self::ClaudeCodeOnlyAnnouncesDirect,
         Self::PythonOnlyNativeSearch,
         Self::PythonOnlyNoHint,
         Self::PiPythonOnlyNoShared,
@@ -301,6 +303,7 @@ impl CarryMutation {
             Self::CodexFactsStaleFoldKept => "codex_facts_stale_fold_kept",
             Self::ClaudeMaxTokensKeepsThinking => "claude_max_tokens_keeps_thinking",
             Self::ClaudePythonOnlyOffersDirect => "claude_python_only_offers_direct",
+            Self::ClaudeCodeOnlyAnnouncesDirect => "claude_code_only_announces_direct",
             Self::PythonOnlyNativeSearch => "python_only_native_search",
             Self::PythonOnlyNoHint => "python_only_no_hint",
             Self::PiPythonOnlyNoShared => "pi_python_only_no_shared",
@@ -464,6 +467,7 @@ impl CarryMutation {
             | Self::CodexPythonOnlyShortOutput
             | Self::PiPythonOnlyNoImage
             | Self::AntigravityPythonOnlyStaleTools
+            | Self::ClaudeCodeOnlyAnnouncesDirect
             | Self::ClaudePythonOnlyOffersDirect => nanocode_durability::sim::Mutation::None,
         }
     }
@@ -529,6 +533,9 @@ impl CarryMutation {
             Self::ClaudeFoldedDateRefreshed => nanocode::claude::sim::Mutation::FoldedDateRefreshed,
             Self::ClaudeMaxTokensKeepsThinking => {
                 nanocode::claude::sim::Mutation::MaxTokensKeepsThinking
+            }
+            Self::ClaudeCodeOnlyAnnouncesDirect => {
+                nanocode::claude::sim::Mutation::CodeOnlyAnnouncesDirect
             }
             Self::ClaudePythonOnlyOffersDirect => {
                 nanocode::claude::sim::Mutation::PythonOnlyOffersDirect
@@ -1491,6 +1498,7 @@ async fn carry_turn(
         | CarryMutation::CodexPythonOnlyShortOutput
         | CarryMutation::PiPythonOnlyNoImage
         | CarryMutation::AntigravityPythonOnlyStaleTools
+        | CarryMutation::ClaudeCodeOnlyAnnouncesDirect
         | CarryMutation::ClaudePythonOnlyOffersDirect => {
             PromptRequest::new("NEXTTURN continue").carry_steer(STEER_ID, Prompt::new(STEER_TEXT))
         }
