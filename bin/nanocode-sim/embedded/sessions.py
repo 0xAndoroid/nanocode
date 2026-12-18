@@ -115,9 +115,9 @@ class Embedded(unittest.TestCase):
 
     @contextlib.contextmanager
     def session(self, harness="pi", *, model=None, prompt="first", turns=1, request_id=None,
-                resume=None, retire=True, tier=None, thinking=None, pass_env=(), hand=None,
-                home=None, cwd=None, mcp=None, fork=False, compact=False, compaction_trigger=None,
-                context_window=None, instructions=None, interrupt="cancel",
+                resume=None, retire=True, tier=None, thinking=None, auth_mode=None, cache_ttl=None,
+                pass_env=(), hand=None, home=None, cwd=None, mcp=None, fork=False, compact=False,
+                compaction_trigger=None, context_window=None, instructions=None, interrupt="cancel",
                 followups=None, retry=False, **settings):
         home = home or self.home
         home.mkdir(exist_ok=True)
@@ -130,15 +130,15 @@ class Embedded(unittest.TestCase):
             followups = [f"follow up {i}" for i in range(1, turns)]
         prompts.extend((self.request_id if retry else uuid.uuid4().hex, text) for text in followups)
         self.turns_left = len(followups)
-        if harness == "antigravity":
+        if harness == "antigravity" and auth_mode in (None, "plan"):
             path = home / "antigravity-subscription.json"
             path.touch(mode=0o600)
             path.write_text(json.dumps(dict(access_token="fixture-cached", refresh_token="fixture-refresh",
                                             expires_at=int(time.time()) + 3600, project="project-one")))
         config = dict(home=str(home), harness=harness, model=model or MODELS[harness], endpoint=self.url,
                       worker=shutil.which(os.environ.get("NANOCODE_PYREPL_BIN", "pyrepl")), settings=settings, resume=resume, tier=tier,
-                      thinking=thinking, prompts=prompts, retire=retire, pass_env=pass_env, hand=hand, mcp=mcp,
-                      fork=fork, compact=compact, compaction_trigger=compaction_trigger,
+                      thinking=thinking, auth_mode=auth_mode, cache_ttl=cache_ttl, prompts=prompts, retire=retire, pass_env=pass_env,
+                      hand=hand, mcp=mcp, fork=fork, compact=compact, compaction_trigger=compaction_trigger,
                       context_window=context_window, instructions=instructions, interrupt=interrupt)
         case = self.home / "case.json"
         case.write_text(json.dumps(config))
@@ -2400,11 +2400,88 @@ for line in sys.stdin:
                         with self.session("antigravity", model=model, resume=session, turns=0, fork=True):
                             session = self.fork_result()["Ok"]
 
+    def open_refusal(self, harness, *, model=None, auth_mode=None, cache_ttl=None):
+        home = self.home / f"refuse-{uuid.uuid4().hex}"
+        home.mkdir()
+        config = dict(
+            home=str(home), harness=harness, model=model or MODELS[harness], endpoint=self.url,
+            worker=shutil.which(os.environ.get("NANOCODE_PYREPL_BIN", "pyrepl")), settings={},
+            resume=None, tier=None, thinking=None, auth_mode=auth_mode, cache_ttl=cache_ttl,
+            prompts=[], retire=True, pass_env=[], hand=None, mcp=None, fork=False, compact=False,
+            compaction_trigger=None, context_window=None, instructions=None, interrupt="cancel",
+        )
+        case = home / "case.json"
+        case.write_text(json.dumps(config))
+        env = self.env | dict(HTTPS_PROXY=self.url.removesuffix("/v1"), SSL_CERT_FILE=str(self.cert))
+        proc = subprocess.run(
+            [SCENARIO, case, *MUTATION], cwd=self.home, env=env, stdin=subprocess.DEVNULL,
+            capture_output=True, text=True, timeout=15,
+        )
+        self.assertNotEqual(proc.returncode, 0, proc.stdout)
+        self.assertEqual(proc.stdout, "")
+        return proc.stderr
+
+    def test_codex_cache_ttl_12h(self):
+        with self.session("codex", auth_mode="api-key", cache_ttl="12h", retire=False) as session:
+            first = self.request()
+            self.assertEqual(self.body.get("prompt_cache_options"), dict(ttl="12h"))
+            self.assertNotIn("prompt_cache_retention", self.body)
+            self.reply(first, '{"error":{"message":"transient"}}', 500)
+            retry = self.request()
+            self.assertEqual(self.body.get("prompt_cache_options"), dict(ttl="12h"))
+            self.assertNotIn("prompt_cache_retention", self.body)
+            self.reply(retry, responses())
+            self.terminal()
+        with self.session("codex", auth_mode="api-key", resume=session, prompt="after reopen"):
+            reopened = self.request()
+            self.assertEqual(self.body.get("prompt_cache_options"), dict(ttl="12h"))
+            self.assertNotIn("prompt_cache_retention", self.body)
+            self.reply(reopened, responses())
+            self.terminal()
+
+    def test_codex_cache_ttl_omitted(self):
+        with self.session("codex", auth_mode="api-key"):
+            conn = self.request()
+            self.assertNotIn("prompt_cache_options", self.body)
+            self.assertNotIn("prompt_cache_retention", self.body)
+            self.reply(conn, responses())
+            self.terminal()
+
+    def test_cache_ttl_open_refusals(self):
+        cases = [
+            ("codex", None, "plan", "12h", "requires OpenAI API-key authentication"),
+            ("codex", None, "api-key", "1h", "supported cache TTLs: 30m, 12h"),
+            ("codex", "kimi-k3", "plan", "12h", "cache TTL is not supported for this model"),
+            ("codex", "gpt-daybreak-blue-latest", "api-key", "12h", "cache TTL is not supported for this model"),
+            ("pi", None, "api-key", "1h", "cache TTL is not supported for this model"),
+            ("antigravity", None, "plan", "1h", "cache TTL is not supported for this model"),
+            ("claude", None, "api-key", "12h", "supported cache TTLs: 5m, 1h"),
+            ("claude", None, "api-key", "1hr", "unknown cache_ttl"),
+            ("codex", None, "api-key", "24h", "unknown cache_ttl"),
+        ]
+        for harness, model, auth_mode, cache_ttl, expected in cases:
+            with self.subTest(harness=harness, model=model, auth_mode=auth_mode, cache_ttl=cache_ttl):
+                stderr = self.open_refusal(harness, model=model, auth_mode=auth_mode, cache_ttl=cache_ttl)
+                self.assertIn(expected, stderr)
+
+    def test_claude_cache_ttl_wire_unchanged(self):
+        for cache_ttl, expected in [
+            (None, dict(type="ephemeral", ttl="1h")),
+            ("1h", dict(type="ephemeral", ttl="1h")),
+            ("5m", dict(type="ephemeral")),
+        ]:
+            with self.subTest(cache_ttl=cache_ttl), self.session("claude", cache_ttl=cache_ttl):
+                conn = self.request()
+                self.assertEqual(self.body.get("cache_control"), expected)
+                self.assertNotIn("prompt_cache_options", self.body)
+                self.reply(conn, message("done"))
+                self.terminal()
+
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--seeds")
-    parser.add_argument("--mutation", choices=["cancel_after_tools", "no_deadline"])
+    parser.add_argument("--mutation", choices=["cancel_after_tools", "no_deadline", "drop_cache_ttl"])
     parser.add_argument("--case", choices=unittest.defaultTestLoader.getTestCaseNames(Embedded))
     args = parser.parse_args()
     MUTATION = [args.mutation] if args.mutation else []

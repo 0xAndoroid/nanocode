@@ -706,6 +706,12 @@ pub enum CuaMode {
     },
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CacheTtlConfig {
+    Claude(nanocode::claude::CacheTtl),
+    Codex(nanocode::codex::PromptCacheTtl),
+}
+
 #[derive(Clone)]
 pub struct HostConfig {
     pub workspace: PathBuf,
@@ -724,7 +730,7 @@ pub struct HostConfig {
     pub clients: ModelClients,
     pub headless: bool,
     pub cyber_access_program: Option<nanocode::codex::CyberAccessProgram>,
-    pub cache_ttl: Option<nanocode::claude::CacheTtl>,
+    pub cache_ttl: Option<CacheTtlConfig>,
     pub pi_endpoint: Option<PiEndpointConfig>,
     pub context_window: Option<u64>,
     pub max_output_tokens: Option<u32>,
@@ -1176,6 +1182,10 @@ impl Host {
             None
         };
         if !strict || family == nanocode::HarnessFamily::Codex {
+            let codex_cache_ttl = match config.cache_ttl {
+                Some(CacheTtlConfig::Codex(ttl)) => Some(ttl),
+                _ => None,
+            };
             let openai = match (&config.clients.openai, &config.gateway) {
                 (Some(openai), _) => openai(),
                 (None, Some(gateway)) => {
@@ -1186,6 +1196,7 @@ impl Host {
             }
             .raw_api_events(false)
             .cyber_access_program(config.cyber_access_program)
+            .prompt_cache_ttl(codex_cache_ttl)
             .hedging(std::sync::Arc::clone(&hedging))
             .build()?;
             let codex = CodexHarness::new(openai)
@@ -1261,7 +1272,10 @@ impl Host {
         if !strict || family == nanocode::HarnessFamily::Claude {
             let described = std::sync::Arc::clone(&hand);
             let listed = config.clients.listing_windows();
-            let claude_cache_ttl = config.cache_ttl;
+            let claude_cache_ttl = match config.cache_ttl {
+                Some(CacheTtlConfig::Claude(ttl)) => Some(ttl),
+                _ => None,
+            };
             let claude = ClaudeHarness::new(identified(
                 config
                     .clients

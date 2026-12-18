@@ -264,14 +264,6 @@ pub enum CacheTtlArg {
 impl CacheTtlArg {
     const ALL: [Self; 2] = [Self::FiveMinutes, Self::OneHour];
     const CHOICES: [Choice; 2] = [Choice::new("5m"), Choice::new("1h")];
-
-    pub fn parse(value: &str) -> Result<Self, String> {
-        match value.trim().to_ascii_lowercase().as_str() {
-            "5m" | "5min" | "five_minutes" => Ok(Self::FiveMinutes),
-            "1h" | "1hr" | "one_hour" => Ok(Self::OneHour),
-            other => Err(format!("unknown cache_ttl {other:?}; expected 5m or 1h")),
-        }
-    }
 }
 
 impl From<CacheTtlArg> for nanocode::claude::CacheTtl {

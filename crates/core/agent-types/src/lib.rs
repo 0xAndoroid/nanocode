@@ -9,8 +9,8 @@ pub use error::{
     Result,
 };
 pub use harness::{
-    ClaudeModel, HarnessFamily, ModelCapabilities, ModelInfo, ModelSelection, ModelTransport,
-    is_anthropic_model, is_openai_model, model_catalog,
+    CacheTtlOption, ClaudeModel, HarnessFamily, ModelCapabilities, ModelInfo, ModelSelection,
+    ModelTransport, is_anthropic_model, is_openai_model, model_catalog,
 };
 pub use pricing::{ClaudeTokens, GeminiTokens, estimate_gemini_cost};
 pub use usage::{
