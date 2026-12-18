@@ -166,6 +166,8 @@ struct ReplayedUsage {
     input_tokens: u64,
     cached_input_tokens: u64,
     cache_write_input_tokens: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cache_write_tokens_details: Option<crate::usage::CacheWriteTokenDetails>,
     output_tokens: u64,
     reasoning_output_tokens: u64,
     total_tokens: u64,
@@ -177,6 +179,7 @@ impl From<&TurnUsage> for ReplayedUsage {
             input_tokens: usage.input_tokens(),
             cached_input_tokens: usage.cached_input_tokens(),
             cache_write_input_tokens: usage.cache_write_input_tokens(),
+            cache_write_tokens_details: usage.cache_write_tokens_details(),
             output_tokens: usage.output_tokens(),
             reasoning_output_tokens: usage.reasoning_output_tokens(),
             total_tokens: usage.total_tokens(),
