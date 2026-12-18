@@ -84,6 +84,7 @@ pub enum Mutation {
     CompactionUsageRaw,
     CompactionCallPublished,
     CompactionUsageUncounted,
+    CompactionRejectedUsageDropped,
     EndAfterToolsIgnored,
     EndAfterToolsKeepsSteers,
     EndAfterToolsReminds,

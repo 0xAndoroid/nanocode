@@ -430,6 +430,7 @@ default_table='
 1 canary_antigravity_compaction_usage_raw canary:8 --scenario antigravity_durable --mutation antigravity_compaction_usage_raw
 1 canary_antigravity_compaction_call_published canary:8 --scenario antigravity_durable --mutation antigravity_compaction_call_published
 1 canary_antigravity_compaction_usage_uncounted canary:8 --scenario antigravity_durable --mutation antigravity_compaction_usage_uncounted
+1 canary_antigravity_compaction_rejected_usage_dropped canary:8 --scenario antigravity_durable --mutation antigravity_compaction_rejected_usage_dropped
 1 canary_antigravity_replay_reruns canary:8 --scenario antigravity_durable --mutation antigravity_replay_reruns
 1 canary_antigravity_close_ends_whole_shell canary:8 --scenario antigravity_durable --mutation antigravity_close_ends_whole_shell
 1 canary_antigravity_close_forgets_late_command canary:8 --scenario antigravity_durable --mutation antigravity_close_forgets_late_command

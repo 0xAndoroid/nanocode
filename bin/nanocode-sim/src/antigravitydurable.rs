@@ -134,6 +134,7 @@ pub enum AntigravityMutation {
     CompactionUsageRaw,
     CompactionCallPublished,
     CompactionUsageUncounted,
+    CompactionRejectedUsageDropped,
 }
 
 impl AntigravityMutation {
@@ -202,6 +203,7 @@ impl AntigravityMutation {
         Self::CompactionUsageRaw,
         Self::CompactionCallPublished,
         Self::CompactionUsageUncounted,
+        Self::CompactionRejectedUsageDropped,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -276,6 +278,7 @@ impl AntigravityMutation {
             Self::CompactionUsageRaw => "antigravity_compaction_usage_raw",
             Self::CompactionCallPublished => "antigravity_compaction_call_published",
             Self::CompactionUsageUncounted => "antigravity_compaction_usage_uncounted",
+            Self::CompactionRejectedUsageDropped => "antigravity_compaction_rejected_usage_dropped",
         }
     }
 
@@ -295,6 +298,7 @@ impl AntigravityMutation {
             Self::CompactionUsageRaw => Production::CompactionUsageRaw,
             Self::CompactionCallPublished => Production::CompactionCallPublished,
             Self::CompactionUsageUncounted => Production::CompactionUsageUncounted,
+            Self::CompactionRejectedUsageDropped => Production::CompactionRejectedUsageDropped,
             Self::XhighAsHigh => Production::XhighAsHigh,
             Self::HarnessDefaultsHigh => Production::HarnessDefaultsHigh,
             Self::SteerJoinsResponses => Production::SteerJoinsResponses,
@@ -449,7 +453,8 @@ impl AntigravityMutation {
             | Self::RoutedSessionIdDropped
             | Self::CompactionUsageRaw
             | Self::CompactionCallPublished
-            | Self::CompactionUsageUncounted => Types::None,
+            | Self::CompactionUsageUncounted
+            | Self::CompactionRejectedUsageDropped => Types::None,
         }
     }
 
@@ -1592,8 +1597,8 @@ fn simulate(seed: u64, mutation: AntigravityMutation) -> Outcome {
     digest = fnv(digest, &calls.to_le_bytes());
     wrong.extend(errors);
     let (calls, errors) = compact_overflow::simulate(seed);
-    stats.cases += 3;
-    stats.epochs += 3;
+    stats.cases += 4;
+    stats.epochs += 4;
     stats.model_calls += calls;
     digest = fnv(digest, &calls.to_le_bytes());
     wrong.extend(errors);
