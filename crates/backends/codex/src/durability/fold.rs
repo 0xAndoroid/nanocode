@@ -1234,6 +1234,12 @@ impl CodexFold {
         self.compaction_pre_turn = pre_turn;
         self.settings = settings;
         self.reasoning = reasoning;
+        if let Some(reasoning) = &mut self.reasoning
+            && reasoning.has_authored_override()
+            && !crate::sim::mutated(crate::sim::Mutation::CompactionKeepsReasoning)
+        {
+            reasoning.compacted();
+        }
         self.template = template;
         self.prefix = prefix;
         self.client_authored = client_authored;
