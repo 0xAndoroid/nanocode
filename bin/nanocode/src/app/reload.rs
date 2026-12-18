@@ -39,6 +39,8 @@ pub(crate) struct State {
     pub provider: Option<String>,
     #[serde(default)]
     pending_provider: Option<String>,
+    #[serde(default)]
+    vim: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -199,6 +201,7 @@ impl App {
                 .as_ref()
                 .and_then(|(_, _, _, route)| route.provider())
                 .map(str::to_owned),
+            vim: self.composer.editor_mode() == nanocode_tui::composer::EditorMode::Vim,
         }
     }
 
@@ -265,6 +268,10 @@ impl App {
                 .select(session, Some(selection));
         }
         self.reconnect_hands(state.hands);
+        if state.vim {
+            self.composer
+                .set_editor_mode(nanocode_tui::composer::EditorMode::Vim);
+        }
         self.composer.set_text(state.draft);
         self.attachments = state.attachments;
         self.next_local = state.next_local;

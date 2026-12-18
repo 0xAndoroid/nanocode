@@ -136,6 +136,8 @@ impl Default for StatusLine {
 pub struct Style {
     #[serde(default)]
     pub statusline: StatusLine,
+    #[serde(default)]
+    pub vim: bool,
     #[serde(flatten)]
     pub theme: Theme,
 }
@@ -430,6 +432,30 @@ impl App {
             NoticeLevel::Info,
             format!("nanocode {}", env!("CARGO_PKG_VERSION")),
         );
+    }
+
+    pub(crate) fn vim_command(&mut self, argument: &str) {
+        use nanocode_tui::composer::EditorMode;
+        let mode = match argument {
+            "" => match self.composer.editor_mode() {
+                EditorMode::Emacs => EditorMode::Vim,
+                EditorMode::Vim => EditorMode::Emacs,
+            },
+            "on" => EditorMode::Vim,
+            "off" => EditorMode::Emacs,
+            other => {
+                self.notice(
+                    NoticeLevel::Error,
+                    format!("unknown /vim argument {other:?}; use on or off"),
+                );
+                return;
+            }
+        };
+        self.composer.set_editor_mode(mode);
+        self.flash(match mode {
+            EditorMode::Vim => "vim mode on · esc enters normal mode · i returns to insert",
+            EditorMode::Emacs => "vim mode off",
+        });
     }
 
     pub(crate) fn sound(&mut self, argument: &str) {

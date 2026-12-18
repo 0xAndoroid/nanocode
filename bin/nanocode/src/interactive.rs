@@ -113,6 +113,7 @@ pub(super) fn interactive(
                 tab_notice: prepared.tab_notice,
                 last_session,
                 style: crate::slash::style(&prepared.home).await?,
+                vim: args.vim,
             },
             terminal,
         )

@@ -168,6 +168,10 @@ pub enum AppEvent {
     },
     Notice(NoticeLevel, String),
     Applied(std::result::Result<(ModelSelection, Thinking, ServiceTier, String), String>),
+    HostEditFinished {
+        id: u64,
+        outcome: crate::nvim::HostEditOutcome,
+    },
 }
 
 impl AppEvent {
@@ -205,6 +209,7 @@ impl AppEvent {
             Self::AgentsListed { .. } => "agents_listed",
             Self::Notice(..) => "notice",
             Self::Applied(_) => "applied",
+            Self::HostEditFinished { .. } => "host_edit_finished",
         }
     }
 }
@@ -252,6 +257,19 @@ pub(crate) enum Unseen {
     Nothing,
     Done(String),
     Failed(String),
+}
+
+struct HostEdit {
+    id: u64,
+    path: PathBuf,
+    original: String,
+    task: nanocode_executor::JoinHandle<()>,
+}
+
+impl Drop for HostEdit {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
 }
 
 pub enum PickerPurpose {
@@ -330,6 +348,7 @@ pub struct Launch {
     pub tab_notice: Option<String>,
     pub last_session: crate::slash::LastSession,
     pub style: crate::slash::Style,
+    pub vim: bool,
 }
 
 pub struct App {
@@ -400,6 +419,7 @@ pub struct App {
     esc_armed: Option<(Escape, Instant)>,
     pub(crate) shells: Vec<crate::extras::Shell>,
     stashed_draft: Option<String>,
+    host_edit: Option<HostEdit>,
     dragging: Option<bool>,
     autoscroll_at: Option<Instant>,
     pub(crate) clock_deadline: Option<Instant>,
@@ -1434,6 +1454,10 @@ impl App {
                 self.after_turn();
                 Redraw::Immediate
             }
+            AppEvent::HostEditFinished { id, outcome } => {
+                self.finish_host_edit(id, outcome);
+                Redraw::Immediate
+            }
         }
     }
 
@@ -1689,6 +1713,9 @@ impl App {
         }
         if event.kind == AgentEventKind::ToolResult {
             self.sync_listeners();
+            if crate::nvim::server().is_some() && may_mutate_files(event) {
+                crate::nvim::checktime();
+            }
         }
         let mapped = self.mapper.apply(&mut self.transcript, event, delta);
         let shown = self.focus.and_then(|id| self.views.get(&id)).is_none();
@@ -2418,6 +2445,34 @@ impl App {
         if self.command_popup_key(key) {
             return;
         }
+        let vim_normal = self.composer.vim_normal();
+        let vim_escape = self.composer.vim_captures_escape()
+            && (key.code == KeyCode::Esc || (control && key.code == KeyCode::Char('[')));
+        if vim_escape {
+            self.composer.handle_key(key);
+            self.update_finder();
+            return;
+        }
+        if vim_normal && control {
+            match key.code {
+                KeyCode::Char('u') => {
+                    let transcript = self.active_transcript();
+                    transcript.scroll_up((transcript.page() / 2).max(1));
+                    return;
+                }
+                KeyCode::Char('d') => {
+                    let transcript = self.active_transcript();
+                    transcript.scroll_down((transcript.page() / 2).max(1));
+                    return;
+                }
+                KeyCode::Char('r') => {
+                    self.composer.handle_key(key);
+                    self.update_finder();
+                    return;
+                }
+                _ => {}
+            }
+        }
         match key.code {
             KeyCode::Char('c')
                 if control && self.panes.side_active() && self.composer.is_empty() =>
@@ -2428,7 +2483,7 @@ impl App {
                 self.close_full_detail();
             }
             KeyCode::Char('c') if control => self.ctrl_c(busy),
-            KeyCode::Char('d') if control && self.composer.is_empty() && !busy => {
+            KeyCode::Char('d') if control && !vim_normal && self.composer.is_empty() && !busy => {
                 self.quit = true;
             }
             KeyCode::Char('z') if alt => self.restore_draft(),
@@ -2832,9 +2887,38 @@ impl App {
 
     fn edit_externally(&mut self, terminal: &mut TerminalSession) {
         let _span = nanocode_trace::info_span!(target: "nanocode", "nc.action", action.name = "edit_externally", session.id = self.agent.as_ref().map(|agent| agent.session_id())).entered();
-        let editor = std::env::var("VISUAL")
-            .or_else(|_| std::env::var("EDITOR"))
-            .unwrap_or_else(|_| "vi".to_owned());
+        if let Some(address) = crate::nvim::server() {
+            if self.host_edit.is_some() {
+                self.flash("draft already open in neovim");
+                return;
+            }
+            self.next_local = self.next_local.saturating_add(1);
+            let id = self.next_local;
+            let path = std::env::temp_dir()
+                .join(format!("nanocode-prompt-{}-{id}.md", std::process::id()));
+            let original = self.composer.text().to_owned();
+            if let Err(error) = std::fs::write(&path, &original) {
+                self.notice(
+                    NoticeLevel::Error,
+                    format!("could not write {}: {error}", path.display()),
+                );
+                return;
+            }
+            let tx = self.tx.clone();
+            let task_path = path.clone();
+            let task = nanocode_platform::spawn_task(async move {
+                let outcome = crate::nvim::edit_in_host(address, task_path).await;
+                drop(tx.send(AppEvent::HostEditFinished { id, outcome }));
+            });
+            self.host_edit = Some(HostEdit {
+                id,
+                path,
+                original,
+                task,
+            });
+            self.flash("editing draft in neovim");
+            return;
+        }
         let path = std::env::temp_dir().join(format!("nanocode-prompt-{}.md", std::process::id()));
         if let Err(error) = std::fs::write(&path, self.composer.text()) {
             self.notice(
@@ -2843,11 +2927,15 @@ impl App {
             );
             return;
         }
+        let editor = std::env::var("VISUAL")
+            .or_else(|_| std::env::var("EDITOR"))
+            .unwrap_or_else(|_| "vi".to_owned());
         let Some(words) = shlex_words(&editor).filter(|words| !words.is_empty()) else {
             self.notice(
                 NoticeLevel::Error,
                 format!("could not parse editor command {editor:?}"),
             );
+            drop(std::fs::remove_file(&path));
             return;
         };
         drop(terminal.suspend());
@@ -2871,6 +2959,83 @@ impl App {
             ),
         }
         drop(std::fs::remove_file(&path));
+    }
+
+    fn apply_host_edit(&mut self, edit: &HostEdit, text: &str) {
+        let edited = text.strip_suffix('\n').unwrap_or(text);
+        let current = self.composer.text();
+        if text != edit.original && edited != edit.original && edited != current {
+            if current != edit.original {
+                self.notice(
+                    NoticeLevel::Warning,
+                    format!(
+                        "draft changed in both editors. Kept this draft and saved Neovim edits at {}",
+                        edit.path.display()
+                    ),
+                );
+                return;
+            }
+            self.composer.set_text(edited);
+        }
+        drop(std::fs::remove_file(&edit.path));
+    }
+
+    fn finish_host_edit(&mut self, id: u64, outcome: crate::nvim::HostEditOutcome) {
+        let Some(edit) = self.host_edit.take() else {
+            return;
+        };
+        if edit.id != id {
+            self.host_edit = Some(edit);
+            return;
+        }
+        match outcome {
+            crate::nvim::HostEditOutcome::Closed(text) => self.apply_host_edit(&edit, &text),
+            crate::nvim::HostEditOutcome::Disconnected(reason) => {
+                match std::fs::read_to_string(&edit.path) {
+                    Ok(text) => {
+                        let saved = text.trim_end_matches('\n');
+                        if saved != edit.original {
+                            if self.composer.text() == edit.original {
+                                self.composer.set_text(saved);
+                                self.notice(
+                                    NoticeLevel::Warning,
+                                    format!(
+                                        "neovim host disconnected ({reason}); restored saved draft (file kept at {})",
+                                        edit.path.display()
+                                    ),
+                                );
+                            } else {
+                                self.notice(
+                                    NoticeLevel::Warning,
+                                    format!(
+                                        "neovim host disconnected ({reason}); kept current draft and saved file at {}",
+                                        edit.path.display()
+                                    ),
+                                );
+                            }
+                        } else {
+                            self.notice(
+                                NoticeLevel::Warning,
+                                format!(
+                                    "neovim host disconnected ({reason}); draft preserved at {}",
+                                    edit.path.display()
+                                ),
+                            );
+                        }
+                    }
+                    Err(_) => {
+                        self.notice(
+                            NoticeLevel::Warning,
+                            format!("neovim host disconnected ({reason}); draft preserved"),
+                        );
+                    }
+                }
+            }
+            crate::nvim::HostEditOutcome::Failed(reason) => {
+                drop(std::fs::remove_file(&edit.path));
+                self.notice(NoticeLevel::Error, format!("{reason}; draft unchanged"));
+            }
+        }
     }
 
     fn recallable(&self) -> Option<&QueuedPrompt> {
@@ -3181,6 +3346,7 @@ impl App {
             "images" => self.images(argument),
             "detach" => self.images("clear"),
             "mouse" => self.toggle_mouse = true,
+            "vim" => self.vim_command(argument),
             "help" => self.open_help(),
             "keys" | "?" => self.overlay = Some(Overlay::Help(0)),
             "quit" | "exit" | "q" => self.quit = true,
@@ -3475,8 +3641,10 @@ impl App {
                     KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q') | KeyCode::F(1) => {
                         self.overlay = None;
                     }
-                    KeyCode::Tab | KeyCode::Right => *section = (*section + 1) % sections,
-                    KeyCode::BackTab | KeyCode::Left => {
+                    KeyCode::Tab | KeyCode::Right | KeyCode::Char('l') => {
+                        *section = (*section + 1) % sections;
+                    }
+                    KeyCode::BackTab | KeyCode::Left | KeyCode::Char('h') => {
                         *section = (*section + sections - 1) % sections;
                     }
                     _ => {}
@@ -3821,4 +3989,26 @@ fn shlex_words(command: &str) -> Option<Vec<String>> {
         words.push(current);
     }
     Some(words)
+}
+
+fn may_mutate_files(event: &AgentEvent) -> bool {
+    let Ok(payload) = serde_json::from_str::<serde_json::Value>(event.payload.get()) else {
+        return false;
+    };
+    matches!(
+        payload["tool"].as_str(),
+        Some(
+            "Edit"
+                | "MultiEdit"
+                | "NotebookEdit"
+                | "Write"
+                | "apply_patch"
+                | "edit_file"
+                | "write_file"
+                | "exec"
+                | "Bash"
+                | "exec_command"
+                | "run_command"
+        )
+    )
 }

@@ -10,7 +10,12 @@ use nanocode_sync::SwapOption;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use crate::{format::normalize_line_endings, history::History, theme::Theme, unicode};
+use crate::{
+    format::normalize_line_endings, history::History, terminal::CursorStyle, theme::Theme, unicode,
+    vim::VimEngine,
+};
+
+pub use crate::vim::{EditorMode, VimMode};
 
 const PROMPT: &str = "› ";
 const CONTINUATION: &str = "  ";
@@ -36,6 +41,7 @@ pub struct Composer {
     undo: Vec<Edit>,
     redo: Vec<Edit>,
     killed: String,
+    vim: VimEngine,
     layout: SwapOption<(usize, Arc<[Row]>)>,
     width: AtomicUsize,
     view_rows: AtomicUsize,
@@ -71,6 +77,7 @@ impl Clone for Composer {
             undo: self.undo.clone(),
             redo: self.redo.clone(),
             killed: self.killed.clone(),
+            vim: self.vim.clone(),
             layout: SwapOption::new(self.layout.load_full()),
             width: AtomicUsize::new(self.width.load(Ordering::Relaxed)),
             view_rows: AtomicUsize::new(self.view_rows.load(Ordering::Relaxed)),
@@ -135,6 +142,37 @@ impl Composer {
         let text = text.into();
         self.replace(0, self.text.len(), &text, false);
         self.cursor = self.text.len();
+        self.vim.reset_to_insert();
+    }
+
+    #[must_use]
+    pub const fn editor_mode(&self) -> EditorMode {
+        self.vim.editor_mode()
+    }
+
+    pub const fn set_editor_mode(&mut self, mode: EditorMode) {
+        self.vim.set_editor_mode(mode);
+        self.anchor = None;
+    }
+
+    #[must_use]
+    pub const fn vim_mode(&self) -> Option<VimMode> {
+        self.vim.mode()
+    }
+
+    #[must_use]
+    pub const fn cursor_style(&self) -> CursorStyle {
+        self.vim.cursor_style()
+    }
+
+    #[must_use]
+    pub const fn vim_captures_escape(&self) -> bool {
+        self.vim.captures_escape()
+    }
+
+    #[must_use]
+    pub const fn vim_normal(&self) -> bool {
+        self.vim.is_normal()
     }
 
     pub fn take(&mut self) -> String {
@@ -144,6 +182,7 @@ impl Composer {
         self.preferred_column = None;
         self.undo.clear();
         self.redo.clear();
+        self.vim.reset_to_insert();
         self.scroll.store(0, Ordering::Relaxed);
         self.history.reset();
         std::mem::take(&mut self.text)
@@ -244,6 +283,9 @@ impl Composer {
     }
 
     pub fn handle_key(&mut self, key: KeyEvent) -> ComposerAction {
+        if let Some(action) = crate::vim::handle_key(self, key) {
+            return action;
+        }
         let control = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
         let shift = key.modifiers.contains(KeyModifiers::SHIFT);
@@ -370,6 +412,12 @@ impl Composer {
     }
 
     fn selection_range(&self) -> Option<(usize, usize)> {
+        if self.vim.is_visual_linewise() {
+            return crate::vim::visual_span(self, true);
+        }
+        if self.vim.is_visual_charwise() {
+            return crate::vim::visual_span(self, false);
+        }
         let anchor = self.anchor?;
         assert!(
             anchor <= self.text.len(),
@@ -380,6 +428,88 @@ impl Composer {
             std::cmp::Ordering::Greater => Some((self.cursor, anchor)),
             std::cmp::Ordering::Equal => None,
         }
+    }
+
+    pub(crate) const fn vim(&self) -> &VimEngine {
+        &self.vim
+    }
+
+    pub(crate) const fn vim_mut(&mut self) -> &mut VimEngine {
+        &mut self.vim
+    }
+
+    pub(crate) const fn anchor(&self) -> Option<usize> {
+        self.anchor
+    }
+
+    pub(crate) fn set_anchor(&mut self, anchor: Option<usize>) {
+        if let Some(offset) = anchor {
+            assert!(offset <= self.text.len());
+            assert!(self.text.is_char_boundary(offset));
+        }
+        self.anchor = anchor;
+    }
+
+    pub(crate) fn set_cursor(&mut self, offset: usize) {
+        assert!(offset <= self.text.len());
+        assert!(self.text.is_char_boundary(offset));
+        self.cursor = offset;
+    }
+
+    pub(crate) const fn preferred_column(&self) -> Option<usize> {
+        self.preferred_column
+    }
+
+    pub(crate) const fn set_preferred_column(&mut self, column: Option<usize>) {
+        self.preferred_column = column;
+    }
+
+    pub(crate) const fn clear_preferred_column(&mut self) {
+        self.preferred_column = None;
+    }
+
+    pub(crate) fn killed(&self) -> &str {
+        &self.killed
+    }
+
+    pub(crate) fn set_killed(&mut self, text: String) {
+        self.killed = text;
+    }
+
+    pub(crate) fn line_start_at_cursor(&self) -> usize {
+        self.line_start_offset()
+    }
+
+    pub(crate) fn line_end_at_cursor(&self) -> usize {
+        self.line_end_offset()
+    }
+
+    pub(crate) fn previous_grapheme(&self, offset: usize) -> usize {
+        self.previous_boundary(offset)
+    }
+
+    pub(crate) fn next_grapheme(&self, offset: usize) -> usize {
+        self.next_boundary(offset)
+    }
+
+    pub(crate) fn end_typing_group(&mut self) {
+        self.end_typing();
+    }
+
+    pub(crate) fn replace_range_edit(&mut self, start: usize, end: usize, inserted: &str) {
+        self.replace(start, end, inserted, false);
+    }
+
+    pub(crate) fn submit_draft(&mut self) -> ComposerAction {
+        self.enter()
+    }
+
+    pub(crate) fn previous_paragraph_from(&self, cursor: usize) -> usize {
+        previous_paragraph_start(&self.text, cursor)
+    }
+
+    pub(crate) fn next_paragraph_from(&self, cursor: usize) -> usize {
+        next_paragraph_start(&self.text, cursor)
     }
 
     fn replace(&mut self, start: usize, end: usize, inserted: &str, typing: bool) {

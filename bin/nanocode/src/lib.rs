@@ -24,6 +24,7 @@ mod login;
 mod mcp_config;
 mod models;
 mod naming;
+mod nvim;
 mod opencode_console;
 mod opencode_go;
 mod openrouter;

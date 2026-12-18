@@ -11,6 +11,7 @@ pub struct Split {
 }
 
 enum Backend {
+    Neovim(OsString),
     Rex(String),
     Tmux(Option<OsString>),
     Zellij,
@@ -71,6 +72,7 @@ impl Split {
     pub fn launch(
         &self,
         session: &str,
+        family: &nanocode::HarnessFamily,
         home: &Path,
         workspace: &Path,
     ) -> Result<&'static str, String> {
@@ -80,12 +82,19 @@ impl Split {
             home.as_os_str(),
             OsStr::new("-C"),
             workspace.as_os_str(),
+            OsStr::new("--harness"),
+            OsStr::new(family.as_str()),
             OsStr::new("resume"),
             OsStr::new(session),
         ]
         .map(OsString::from);
         let shell = || shell_command(&arguments);
         let (program, mut command, wait): (OsString, Vec<OsString>, bool) = match &self.backend {
+            Backend::Neovim(address) => (
+                "nvim".into(),
+                crate::nvim::split_arguments(address, &arguments)?,
+                true,
+            ),
             Backend::Rex(block) => {
                 if arguments.iter().any(|argument| argument.to_str().is_none()) {
                     return Err("Rex requires UTF-8 paths".to_owned());
@@ -162,7 +171,7 @@ impl Split {
         };
         if !matches!(
             self.backend,
-            Backend::Tmux(_) | Backend::Iterm | Backend::AppleTerminal
+            Backend::Neovim(_) | Backend::Tmux(_) | Backend::Iterm | Backend::AppleTerminal
         ) {
             command.extend(arguments);
         }
@@ -174,6 +183,7 @@ impl Split {
 impl Backend {
     const fn destination(&self) -> &'static str {
         match self {
+            Self::Neovim(_) => "a Neovim split on the right",
             Self::Rex(_) => "a Rex pane on the right",
             Self::Tmux(_) => "a tmux pane on the right",
             Self::Zellij => "a Zellij pane on the right",
@@ -189,6 +199,11 @@ impl Backend {
 
 fn detect() -> Result<Backend, String> {
     let set = |name: &str| env::var_os(name).filter(|value| !value.is_empty());
+    if let Some(address) = crate::nvim::server()
+        && available("nvim")
+    {
+        return Ok(Backend::Neovim(address));
+    }
     if set("TMUX").is_some() && available("tmux") {
         return Ok(Backend::Tmux(set("TMUX_PANE")));
     }

@@ -87,7 +87,14 @@ pub const SECTIONS: [Section; 8] = [
             key("!command", "run a shell command locally"),
             key("ctrl+v", "attach an image from the clipboard"),
             key("ctrl+r", "recent prompts"),
-            key("ctrl+g", "edit the prompt in $EDITOR"),
+            key(
+                "ctrl+g",
+                "edit the prompt in $EDITOR (or host split inside $NVIM)",
+            ),
+            key(
+                "/vim",
+                "toggle vim modal editing (normal/insert/visual, motions, text objects)",
+            ),
             key(
                 "esc esc",
                 "clear the draft while idle (the footer shows esc again to clear)",
@@ -219,7 +226,10 @@ pub const SECTIONS: [Section; 8] = [
     Section {
         title: "Transcript",
         bindings: &[
-            key("pgup / pgdn · wheel", "scroll the transcript"),
+            key(
+                "pgup / pgdn · wheel",
+                "scroll the transcript (ctrl+u / ctrl+d in vim normal mode)",
+            ),
             key(
                 "ctrl+home / ctrl+end on empty prompt",
                 "transcript top / follow",

@@ -1605,6 +1605,10 @@ pub(crate) async fn history_typed(
                                     arguments: String::from_utf8_lossy(bytes).into_owned(),
                                     parent_call_id: None,
                                 });
+                            } else if let Some(text) = extract.text(block)
+                                && !crate::sim::mutated(crate::sim::Mutation::HistoryRepliesDropped)
+                            {
+                                transcript.push(FactTranscriptItem::Assistant(text));
                             }
                         }
                         Block::Thinking { .. } | Block::Redacted(_) | Block::Retrieve(_) => {}
@@ -1821,6 +1825,13 @@ pub(crate) async fn history(
                                     "call_id": native.id,
                                     "name": native.tool,
                                     "arguments": String::from_utf8_lossy(bytes),
+                                }));
+                            } else if let Some(text) = extract.text(block)
+                                && !crate::sim::mutated(crate::sim::Mutation::HistoryRepliesDropped)
+                            {
+                                transcript.push(serde_json::json!({
+                                    "kind": "assistant",
+                                    "text": text,
                                 }));
                             }
                         }

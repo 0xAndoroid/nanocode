@@ -6,7 +6,7 @@ use std::{
 use nanocode_executor::AbortHandle;
 
 use nanocode::{
-    ForkRequest, PromptRequest, TurnControl,
+    PromptRequest, TurnControl,
     agent::{
         Agent,
         events::{AgentEvent, AgentEventKind},
@@ -454,7 +454,7 @@ impl App {
                     }
                     return;
                 }
-                match agent.fork(ForkRequest::latest().side_conversation()).await {
+                match host.fork_side(&agent).await {
                     Ok((side, mut events)) => {
                         if !send(SideUpdate::Forked(side.clone())) {
                             drop(side.shutdown().await);
@@ -978,6 +978,7 @@ impl App {
             }
         };
         let session = agent.session_id().to_owned();
+        let family = agent.harness_family();
         if self.host.config.store.is_none() {
             self.side_notice(
                 NoticeLevel::Warning,
@@ -1022,8 +1023,10 @@ impl App {
             }
             let launched = {
                 let session = session.clone();
-                nanocode_platform::spawn_blocking(move || split.launch(&session, &home, &workspace))
-                    .await
+                nanocode_platform::spawn_blocking(move || {
+                    split.launch(&session, &family, &home, &workspace)
+                })
+                .await
             };
             match launched {
                 Ok(Ok(destination)) => notice(

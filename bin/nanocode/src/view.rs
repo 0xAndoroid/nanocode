@@ -240,6 +240,7 @@ pub fn draw(app: &mut App, frame: &mut Canvas<'_>) {
     finder_popup(app, composer_area, transcript_area, frame);
     if let Some(cursor) = cursor {
         frame.set_cursor_position(cursor);
+        frame.set_cursor_style(app.composer.cursor_style());
     }
     match &mut app.overlay {
         Some(Overlay::Picker(_, picker)) => picker.render(area, frame.buffer_mut(), &theme),
@@ -813,6 +814,19 @@ fn footer(app: &App, width: u16) -> Line<'static> {
         .iter()
         .flat_map(|field| status_field(app, *field, false))
         .collect();
+    if let Some(mode) = app.composer.vim_mode() {
+        let style = match mode {
+            nanocode_tui::composer::VimMode::Insert => Style::default().fg(theme.muted()),
+            _ => Style::default()
+                .fg(theme.code_background())
+                .bg(theme.accent())
+                .add_modifier(Modifier::BOLD),
+        };
+        if !right.is_empty() {
+            right.push(Span::raw(" "));
+        }
+        right.push(Span::styled(format!(" {} ", mode.label()), style));
+    }
     for (side, lead) in [(&mut left, " "), (&mut right, "")] {
         if let Some(first) = side.first_mut()
             && let Some(rest) = first.content.strip_prefix(" · ")

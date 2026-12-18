@@ -255,6 +255,19 @@ pub const QUERY_PROGRAM_STATUS: &str = "\x1b]7501;?\x1b\\";
 pub const CLEAR_PROGRAM_STATUS: &str = "\x1b]7501;state=clear\x1b\\";
 pub const HIDE_CURSOR: &str = "\x1b[?25l";
 pub const SHOW_CURSOR: &str = "\x1b[?25h";
+pub const CURSOR_DEFAULT: &str = "\x1b[0 q";
+pub const CURSOR_BLOCK: &str = "\x1b[2 q";
+pub const CURSOR_UNDERLINE: &str = "\x1b[4 q";
+pub const CURSOR_BAR: &str = "\x1b[6 q";
+
+pub(crate) const fn cursor_style(style: super::CursorStyle) -> &'static str {
+    match style {
+        super::CursorStyle::Default => CURSOR_DEFAULT,
+        super::CursorStyle::Block => CURSOR_BLOCK,
+        super::CursorStyle::Underline => CURSOR_UNDERLINE,
+        super::CursorStyle::Bar => CURSOR_BAR,
+    }
+}
 pub const CLEAR_LINE: &str = "\x1b[2K";
 pub const CLEAR_BELOW: &str = "\x1b[J";
 pub const RESET_ATTRIBUTES: &str = "\x1b[0m";

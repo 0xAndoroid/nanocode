@@ -623,6 +623,7 @@ name = "nanocode-cli"
 version = "1.0.0"
 dependencies = [
  "nanocode",
+ "nanocode-agent",
  "nanocode-agent-host",
  "nanocode-arguments",
  "nanocode-compression",

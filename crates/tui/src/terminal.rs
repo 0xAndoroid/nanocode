@@ -35,6 +35,16 @@ static MODES: AtomicU8 = AtomicU8::new(0);
 static REPAINT: AtomicBool = AtomicBool::new(false);
 static PANIC_HOOK: Once = Once::new();
 pub(crate) static PROGRAM_STATUS: AtomicBool = AtomicBool::new(false);
+static CURSOR_STYLED: AtomicBool = AtomicBool::new(false);
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum CursorStyle {
+    #[default]
+    Default,
+    Block,
+    Underline,
+    Bar,
+}
 
 const MOUSE: u8 = 1;
 const KEYBOARD: u8 = 2;
@@ -73,6 +83,7 @@ pub struct Canvas<'a> {
     area: Rect,
     buffer: &'a mut Buffer,
     cursor: Option<Position>,
+    cursor_style: CursorStyle,
     regions: &'a mut Vec<Rect>,
     spinners: &'a mut Vec<Position>,
     scrollback: &'a mut Vec<Line<'static>>,
@@ -90,6 +101,10 @@ impl Canvas<'_> {
 
     pub fn set_cursor_position(&mut self, position: impl Into<Position>) {
         self.cursor = Some(position.into());
+    }
+
+    pub const fn set_cursor_style(&mut self, style: CursorStyle) {
+        self.cursor_style = style;
     }
 
     pub fn selectable(&mut self, area: Rect) {
@@ -169,6 +184,7 @@ pub struct TerminalSession {
     current: Buffer,
     stale: bool,
     cursor: Option<Position>,
+    cursor_style: CursorStyle,
     bytes: Vec<u8>,
     truecolor: bool,
     monochrome: bool,
@@ -209,6 +225,7 @@ impl TerminalSession {
             current: Buffer::empty(Rect::default()),
             stale: true,
             cursor: None,
+            cursor_style: CursorStyle::Default,
             bytes: Vec::new(),
             truecolor: truecolor(),
             monochrome: no_color(),
@@ -264,12 +281,17 @@ impl TerminalSession {
             area,
             buffer: &mut self.current,
             cursor: None,
+            cursor_style: CursorStyle::Default,
             regions: &mut self.regions,
             spinners: &mut self.spinners,
             scrollback: &mut self.scrollback,
         };
         render(&mut canvas);
         let cursor = canvas.cursor.filter(|position| area.contains(*position));
+        let cursor_style = canvas.cursor_style;
+        if cursor_style != CursorStyle::Default {
+            CURSOR_STYLED.store(true, Ordering::Release);
+        }
         let mut lead = Vec::new();
         if !self.scrollback.is_empty() {
             scroll_off(
@@ -306,6 +328,8 @@ impl TerminalSession {
             scroll,
             cursor,
             shown: self.cursor,
+            cursor_style,
+            shown_cursor_style: self.cursor_style,
             monochrome: self.monochrome,
         };
         let encoded = if self.stale {
@@ -340,6 +364,7 @@ impl TerminalSession {
         }
         self.stale = false;
         self.cursor = cursor;
+        self.cursor_style = cursor_style;
         std::mem::swap(&mut self.previous, &mut self.current);
         Ok(())
     }
@@ -453,6 +478,7 @@ impl TerminalSession {
             activate(&mut self.output, modes(self.options))?;
             self.stale = true;
             self.cursor = None;
+            self.cursor_style = CursorStyle::Default;
             self.phase = Phase::Active;
         }
         Ok(())
@@ -710,6 +736,7 @@ impl TerminalSession {
         if REPAINT.swap(false, Ordering::AcqRel) {
             self.stale = true;
             self.cursor = None;
+            self.cursor_style = CursorStyle::Default;
             self.status = None;
             self.status_children.clear();
             self.window_title = None;
@@ -742,6 +769,8 @@ struct Frame<'a> {
     scroll: Option<Scroll>,
     cursor: Option<Position>,
     shown: Option<Position>,
+    cursor_style: CursorStyle,
+    shown_cursor_style: CursorStyle,
     monochrome: bool,
 }
 
@@ -753,11 +782,14 @@ impl Frame<'_> {
         let mut changed_cells = 0;
         let mut updates = updates.inspect(|_| changed_cells += 1).peekable();
         let has_updates = updates.peek().is_some();
+        let style_changed = self.cursor_style != self.shown_cursor_style
+            || (self.stale && self.cursor_style != CursorStyle::Default);
         if !self.stale
             && self.lead.is_empty()
             && self.scroll.is_none()
             && !has_updates
             && self.cursor == self.shown
+            && !style_changed
         {
             return None;
         }
@@ -783,6 +815,10 @@ impl Frame<'_> {
             ansi::scroll(self.bytes, top, bottom, lines, up);
         }
         let rows = has_updates && ansi::draw(self.bytes, self.screen, updates, self.monochrome);
+        if style_changed {
+            self.bytes
+                .extend_from_slice(ansi::cursor_style(self.cursor_style).as_bytes());
+        }
         match self.cursor {
             Some(position) => {
                 ansi::move_to(self.bytes, position.x, position.y);
@@ -1173,6 +1209,9 @@ fn restore(output: &mut impl Write) {
     }
     if modes & ALTERNATE != 0 {
         bytes.extend_from_slice(ansi::LEAVE_ALTERNATE_SCREEN.as_bytes());
+    }
+    if CURSOR_STYLED.swap(false, Ordering::AcqRel) {
+        bytes.extend_from_slice(ansi::CURSOR_DEFAULT.as_bytes());
     }
     bytes.extend_from_slice(ansi::SHOW_CURSOR.as_bytes());
     drop(output.write_all(&bytes));

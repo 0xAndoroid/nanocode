@@ -441,6 +441,10 @@ const SESSION: Group = Group::new(&[
         .long("no-alt-screen")
         .env("NANOCODE_NO_ALT_SCREEN")
         .help("Draw on the main screen so transcript lines that scroll off the top stay in the terminal's scrollback, for tmux copy mode and terminal search"),
+    Argument::flag("vim")
+        .long("vim")
+        .env("NANOCODE_VIM")
+        .help("Enable vim modal editing in the composer"),
     Argument::value("notify", "METHOD", Parser::Choice(&NotifyArg::CHOICES))
         .long("notify")
         .env("NANOCODE_NOTIFY")
@@ -1021,6 +1025,7 @@ pub struct SessionArgs {
     pub home: Option<PathBuf>,
     pub no_mouse: bool,
     pub no_alt_screen: bool,
+    pub vim: bool,
     pub notify: Option<NotifyArg>,
     pub no_reasoning_replay: bool,
     pub tool_output_token_limit: Option<u64>,
@@ -1195,6 +1200,7 @@ impl SessionArgs {
             home: matches.path("home"),
             no_mouse: matches.flag("no_mouse"),
             no_alt_screen: matches.flag("no_alt_screen"),
+            vim: matches.flag("vim"),
             notify: matches.choice("notify").map(|index| NotifyArg::ALL[index]),
             no_reasoning_replay: matches.flag("no_reasoning_replay"),
             tool_output_token_limit: matches.u64("tool_output_token_limit"),
@@ -1246,6 +1252,7 @@ impl SessionArgs {
             home: self.home.or(root.home),
             no_mouse: self.no_mouse || root.no_mouse,
             no_alt_screen: self.no_alt_screen || root.no_alt_screen,
+            vim: self.vim || root.vim,
             notify: self.notify.or(root.notify),
             no_reasoning_replay: self.no_reasoning_replay || root.no_reasoning_replay,
             tool_output_token_limit: self
