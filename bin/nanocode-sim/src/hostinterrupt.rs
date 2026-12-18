@@ -43,6 +43,7 @@ mod moved;
 mod persist;
 mod pinned;
 mod retry;
+mod stall;
 
 use crate::{
     antigravitydurable::Gemini,
@@ -82,6 +83,7 @@ pub enum HostInterruptMutation {
     CodexNudgeReplyReplaces,
     SubmitKeepsTurn,
     TurnRateLimitUnclassified,
+    ModelProgressDeadlineDisabled,
     AntigravityFactsJournalOnStore,
     AntigravityFactsResumeExecutes,
     BlindRestart,
@@ -97,7 +99,7 @@ pub enum HostInterruptMutation {
 }
 
 impl HostInterruptMutation {
-    const ALL: [Self; 19] = [
+    const ALL: [Self; 20] = [
         Self::InterruptIgnored,
         Self::CodexIdentifiedRefused,
         Self::ClaudeIdentifiedRefused,
@@ -105,6 +107,7 @@ impl HostInterruptMutation {
         Self::CodexNudgeReplyReplaces,
         Self::SubmitKeepsTurn,
         Self::TurnRateLimitUnclassified,
+        Self::ModelProgressDeadlineDisabled,
         Self::AntigravityFactsJournalOnStore,
         Self::AntigravityFactsResumeExecutes,
         Self::BlindRestart,
@@ -129,6 +132,7 @@ impl HostInterruptMutation {
             Self::CodexNudgeReplyReplaces => "codex_nudge_reply_replaces",
             Self::SubmitKeepsTurn => "submit_keeps_turn",
             Self::TurnRateLimitUnclassified => "turn_rate_limit_unclassified",
+            Self::ModelProgressDeadlineDisabled => "model_progress_deadline_disabled",
             Self::AntigravityFactsJournalOnStore => "antigravity_facts_journal_on_store",
             Self::AntigravityFactsResumeExecutes => "antigravity_facts_resume_executes",
             Self::BlindRestart => "blind_restart",
@@ -170,6 +174,9 @@ impl HostInterruptMutation {
         });
         client::sim::mutate(match self {
             Self::TurnRateLimitUnclassified => client::sim::Mutation::TurnRateLimitUnclassified,
+            Self::ModelProgressDeadlineDisabled => {
+                client::sim::Mutation::ModelProgressDeadlineDisabled
+            }
             _ => client::sim::Mutation::None,
         });
         nanocode::claude::sim::mutate(match self {
@@ -1027,6 +1034,9 @@ fn simulate(seed: u64) -> Outcome {
     let mut digest = FNV_OFFSET;
     let mut wrong = Vec::new();
     if let Err(error) = retry::verify(seed) {
+        wrong.push(error);
+    }
+    if let Err(error) = stall::verify(seed) {
         wrong.push(error);
     }
     if let Err(error) = pinned::verify_boundaries(seed) {

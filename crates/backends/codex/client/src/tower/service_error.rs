@@ -208,7 +208,8 @@ impl From<ResponsesError> for ResponsesServiceError {
             ResponsesError::UnexpectedEnd
             | ResponsesError::Closed { .. }
             | ResponsesError::Receive { .. }
-            | ResponsesError::ReceiveTimeout { .. } => FailurePhase::Receive,
+            | ResponsesError::ReceiveTimeout { .. }
+            | ResponsesError::Stalled { .. } => FailurePhase::Receive,
             ResponsesError::HttpRequest { .. } | ResponsesError::InvalidSseUtf8 { .. } => {
                 FailurePhase::Receive
             }
