@@ -231,12 +231,96 @@ pub struct StateSummary {
     pub title: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preview: Option<String>,
+    #[serde(deserialize_with = "summary_attributes")]
     pub attributes: BTreeMap<String, String>,
     pub updated_at_ms: u64,
     pub value: String,
 }
 
+fn summary_attributes<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<BTreeMap<String, String>, D::Error> {
+    struct Attributes;
+    impl<'de> serde::de::Visitor<'de> for Attributes {
+        type Value = BTreeMap<String, String>;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("session attributes")
+        }
+
+        fn visit_map<M: serde::de::MapAccess<'de>>(
+            self,
+            mut map: M,
+        ) -> Result<Self::Value, M::Error> {
+            let mut attributes = BTreeMap::new();
+            while let Some((key, value)) = map.next_entry::<String, String>()? {
+                if key == "origin" && attributes.contains_key(&key) {
+                    return Err(serde::de::Error::duplicate_field("origin"));
+                }
+                attributes.insert(key, value);
+            }
+            Ok(attributes)
+        }
+    }
+    deserializer.deserialize_map(Attributes)
+}
+
+struct FirstMembers<const N: usize>([&'static str; N]);
+
+impl<'de, const N: usize> serde::de::Visitor<'de> for FirstMembers<N> {
+    type Value = [Option<&'de str>; N];
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("a JSON object")
+    }
+
+    fn visit_map<M: serde::de::MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
+        let mut fields = [None; N];
+        while let Some((key, value)) = map.next_entry::<String, &serde_json::value::RawValue>()? {
+            for (name, field) in self.0.iter().zip(&mut fields) {
+                if key == *name {
+                    field.get_or_insert(value.get());
+                    break;
+                }
+            }
+        }
+        Ok(fields)
+    }
+}
+
+impl<const N: usize> FirstMembers<N> {
+    fn read(self, body: &[u8]) -> Option<[Option<&str>; N]> {
+        use serde::Deserializer;
+        let mut json = serde_json::Deserializer::from_slice(body);
+        let fields = json.deserialize_map(self).ok()?;
+        json.end().ok()?;
+        Some(fields)
+    }
+}
+
 impl StateSummary {
+    #[must_use]
+    pub fn facing_time(body: &[u8]) -> Option<u64> {
+        let [attributes, value, at, parent] =
+            FirstMembers(["attributes", "value", "updated_at_ms", "parent"]).read(body)?;
+        if !value?.starts_with('"') {
+            return None;
+        }
+        let [origin] = FirstMembers(["origin"]).read(attributes?.as_bytes())?;
+        let facing = match origin {
+            Some(raw) => Self::facing_origin(&serde_json::from_str::<String>(raw).ok()?),
+            None => parent.is_none_or(|raw| raw == "null"),
+        };
+        if !facing {
+            return None;
+        }
+        at?.parse().ok()
+    }
+
+    fn facing_origin(origin: &str) -> bool {
+        matches!(origin, "root" | "fork" | "branch")
+    }
+
     pub fn from_record(body: &[u8]) -> Result<Option<Self>, StoreError> {
         serde_json::from_slice(body)
             .map_err(|error| StoreError::Backend(format!("a session record is invalid: {error}")))
@@ -245,7 +329,7 @@ impl StateSummary {
     #[must_use]
     pub fn facing(&self) -> bool {
         match self.attributes.get("origin") {
-            Some(origin) => matches!(origin.as_str(), "root" | "fork" | "branch"),
+            Some(origin) => Self::facing_origin(origin),
             None => self.parent.is_none(),
         }
     }

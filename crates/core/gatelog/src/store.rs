@@ -335,13 +335,6 @@ fn unkept() -> StoreError {
 
 type SessionRecord = (String, Vec<u8>);
 
-pub(crate) fn facing_time(body: &[u8]) -> Option<u64> {
-    StateSummary::from_record(body)
-        .ok()?
-        .filter(StateSummary::facing)
-        .map(|summary| summary.updated_at_ms)
-}
-
 pub trait GateStore: MaybeSend + MaybeSync {
     fn keeps_records(&self) -> bool {
         false
@@ -370,6 +363,21 @@ pub trait GateStore: MaybeSend + MaybeSync {
         self.put_record(session, body)
     }
 
+    fn compare_record<'a>(
+        &'a self,
+        session: &'a Session,
+        expected: Option<&'a [u8]>,
+        body: &'a [u8],
+    ) -> StoreFuture<'a, Result<bool, StoreError>> {
+        Box::pin(async move {
+            if self.record(session).await?.as_deref() != expected {
+                return Ok(false);
+            }
+            self.put_record(session, body).await?;
+            Ok(true)
+        })
+    }
+
     fn record<'a>(
         &'a self,
         session: &'a Session,
@@ -389,7 +397,7 @@ pub trait GateStore: MaybeSend + MaybeSync {
                 .records()
                 .await?
                 .into_iter()
-                .filter_map(|row| facing_time(&row.1).map(|at| (at, row)))
+                .filter_map(|row| StateSummary::facing_time(&row.1).map(|at| (at, row)))
                 .max_by(|(a, left), (b, right)| a.cmp(b).then_with(|| right.0.cmp(&left.0)))
                 .map(|(_, row)| row))
         })
@@ -874,6 +882,15 @@ impl<S: GateStore> GateStore for NotifyingGates<S> {
         body: &'a [u8],
     ) -> StoreFuture<'a, Result<(), StoreError>> {
         self.inner.put_record(session, body)
+    }
+
+    fn compare_record<'a>(
+        &'a self,
+        session: &'a Session,
+        expected: Option<&'a [u8]>,
+        body: &'a [u8],
+    ) -> StoreFuture<'a, Result<bool, StoreError>> {
+        self.inner.compare_record(session, expected, body)
     }
 
     fn record<'a>(

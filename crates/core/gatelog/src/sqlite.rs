@@ -205,6 +205,8 @@ pub(crate) struct Statements {
     live_tip: &'static str,
     put_template: &'static str,
     put_record: &'static str,
+    insert_record: &'static str,
+    replace_record: &'static str,
     put_snapshot: &'static str,
     drop_record: &'static str,
     drop_records: &'static str,
@@ -260,6 +262,8 @@ pub(crate) const HEX: Statements = Statements {
     ),
     put_template: "INSERT INTO mws_template (digest, body) VALUES (unhex(?1), unhex(?2)) ON CONFLICT (digest) DO NOTHING",
     put_record: "INSERT INTO mws_template (digest, body) VALUES (unhex(?1), unhex(?2)) ON CONFLICT (digest) DO UPDATE SET body = excluded.body",
+    insert_record: "INSERT INTO mws_template (digest, body) VALUES (unhex(?1), unhex(?2)) ON CONFLICT (digest) DO NOTHING RETURNING '1'",
+    replace_record: "UPDATE mws_template SET body = unhex(?2) WHERE digest = unhex(?1) AND body = unhex(?3) RETURNING '1'",
     put_snapshot: "INSERT OR REPLACE INTO mws_template (digest, body) VALUES (unhex(?1), unhex(?2))",
     drop_record: "DELETE FROM mws_template WHERE digest = unhex(?1)",
     drop_records: "DELETE FROM mws_template WHERE digest >= unhex(?1) AND digest < unhex(?2)",
@@ -319,6 +323,8 @@ pub(crate) const RAW: Statements = Statements {
     ),
     put_template: "INSERT INTO mws_template (digest, body) VALUES (?1, ?2) ON CONFLICT (digest) DO NOTHING",
     put_record: "INSERT INTO mws_template (digest, body) VALUES (?1, ?2) ON CONFLICT (digest) DO UPDATE SET body = excluded.body",
+    insert_record: "INSERT INTO mws_template (digest, body) VALUES (?1, ?2) ON CONFLICT (digest) DO NOTHING RETURNING '1'",
+    replace_record: "UPDATE mws_template SET body = ?2 WHERE digest = ?1 AND body = ?3 RETURNING '1'",
     put_snapshot: "INSERT OR REPLACE INTO mws_template (digest, body) VALUES (?1, ?2)",
     drop_record: "DELETE FROM mws_template WHERE digest = ?1",
     drop_records: "DELETE FROM mws_template WHERE digest >= ?1 AND digest < ?2",
@@ -2018,6 +2024,32 @@ impl<H: Sql + ?Sized> SqlGates<H> {
             &mut sink,
         )
         .await
+    }
+
+    pub(crate) async fn compare_record_sqlite(
+        &self,
+        session: &Session,
+        expected: Option<&[u8]>,
+        body: &[u8],
+    ) -> Result<bool, StoreError> {
+        let key = record_key(session);
+        let queries = statements(self.sqlite_rows());
+        let mut params = vec![SqlParam::Bytes(&key), SqlParam::Bytes(body)];
+        let sql = if let Some(previous) = expected {
+            params.push(SqlParam::Bytes(previous));
+            queries.replace_record
+        } else {
+            queries.insert_record
+        };
+        let mut written = false;
+        let mut sink = |_: usize, _: &[Option<&[u8]>]| {
+            written = true;
+            Ok(())
+        };
+        let query = [SqlQuery { sql, params }];
+        self.batch(SqlAccess::Write, "mws_put_record", &query, &mut sink)
+            .await?;
+        Ok(written)
     }
 
     pub(crate) async fn put_record_sqlite(

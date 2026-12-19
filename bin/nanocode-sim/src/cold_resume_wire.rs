@@ -254,6 +254,15 @@ impl GateStore for MeteredGates {
         self.inner.put_record(session, body)
     }
 
+    fn compare_record<'a>(
+        &'a self,
+        session: &'a Session,
+        expected: Option<&'a [u8]>,
+        body: &'a [u8],
+    ) -> StoreFuture<'a, Result<bool, StoreError>> {
+        self.inner.compare_record(session, expected, body)
+    }
+
     fn put_record_fenced<'a>(
         &'a self,
         session: &'a Session,

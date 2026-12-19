@@ -1,7 +1,7 @@
 use std::ops::ControlFlow;
 use std::sync::Arc;
 
-use nanocode_durability_core::{Append, Replay, Snapshot, StoredFact};
+use nanocode_durability_core::{Replay, Snapshot, StoredFact};
 use nanocode_gatelog::{
     Accepted, Block, Call, ChunkKey, ClientId, Committed, Entry, GateStore, Hash, Head, InputClass,
     Key, LiveContext, Outcome, Session, Status, ValueKind,
@@ -10,7 +10,7 @@ use nanocode_sync::{Actor, AtomMap};
 
 use crate::effects::{Tools, Workspace};
 use crate::extract::Extract;
-use crate::facts::Frontier;
+use crate::facts::{FactWrite, Frontier, Receipt};
 use crate::open::{Recovery, Unresolved};
 use crate::writer::{Batch, GateSession, GatesError, Policy, Resumable};
 
@@ -382,11 +382,11 @@ impl GateTask {
         &self,
         reader: Frontier,
         after: Option<u64>,
-        write: Append,
+        write: FactWrite,
         extract: Arc<dyn Extract>,
         tools: Arc<dyn Tools>,
         keys: Arc<AtomMap<String, Key>>,
-    ) -> Result<(u64, u64), GatesError> {
+    ) -> Result<Receipt, GatesError> {
         owned!(self, |session| session
             .appended(&reader, after, write, &*extract, &*tools, &keys)
             .await)

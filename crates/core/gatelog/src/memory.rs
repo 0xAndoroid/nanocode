@@ -3,12 +3,12 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 
-use nanocode_durability_core::{StoreError, StoreFuture};
+use nanocode_durability_core::{StateSummary, StoreError, StoreFuture};
 use nanocode_sync::{Atom, OrdMap, OrdSet};
 
 use crate::store::{
     ChunkKey, ChunkSink, GateError, GateStore, Head, LiveSink, Session, SnapshotRows, SnapshotSink,
-    Tip, check, facing_time,
+    Tip, check,
 };
 use crate::wire::{Encoded, FRAME_HASH, GateChunks, Hash};
 
@@ -73,17 +73,28 @@ pub struct MemoryGates {
     read_tips: AtomicU64,
 }
 
+enum RecordGuard<'a> {
+    Any,
+    Epoch(u64),
+    Matches(Option<&'a [u8]>),
+}
+
 impl MemoryGates {
     fn write_record(
         &self,
         session: &Session,
-        epoch: Option<u64>,
+        guard: RecordGuard<'_>,
         body: &[u8],
-    ) -> Result<(), StoreError> {
-        let at = facing_time(body);
+    ) -> Result<bool, StoreError> {
+        let at = StateSummary::facing_time(body);
         let body = Arc::from(body);
         self.memory.modify(|memory| {
-            if let Some(epoch) = epoch
+            if let RecordGuard::Matches(expected) = guard
+                && memory.records.get(session.id()).map(AsRef::as_ref) != expected
+            {
+                return Ok(false);
+            }
+            if let RecordGuard::Epoch(epoch) = guard
                 && let Some(tip) = memory.heads.get(&session.key())
                 && tip.head.epoch != 0
                 && tip.head.epoch != epoch
@@ -95,13 +106,13 @@ impl MemoryGates {
             }
             let id = session.id().to_owned();
             let old = memory.records.insert(id.clone(), Arc::clone(&body));
-            if let Some(previous) = old.as_deref().and_then(facing_time) {
+            if let Some(previous) = old.as_deref().and_then(StateSummary::facing_time) {
                 memory.facing.remove(&(Reverse(previous), id.clone()));
             }
             if let Some(at) = at {
                 memory.facing.insert((Reverse(at), id));
             }
-            Ok(())
+            Ok(true)
         })
     }
 
@@ -368,7 +379,7 @@ impl GateStore for MemoryGates {
         session: &'a Session,
         body: &'a [u8],
     ) -> StoreFuture<'a, Result<(), StoreError>> {
-        Box::pin(async move { self.write_record(session, None, body) })
+        Box::pin(async move { self.write_record(session, RecordGuard::Any, body).map(drop) })
     }
 
     fn put_record_fenced<'a>(
@@ -377,7 +388,19 @@ impl GateStore for MemoryGates {
         epoch: u64,
         body: &'a [u8],
     ) -> StoreFuture<'a, Result<(), StoreError>> {
-        Box::pin(async move { self.write_record(session, Some(epoch), body) })
+        Box::pin(async move {
+            self.write_record(session, RecordGuard::Epoch(epoch), body)
+                .map(drop)
+        })
+    }
+
+    fn compare_record<'a>(
+        &'a self,
+        session: &'a Session,
+        expected: Option<&'a [u8]>,
+        body: &'a [u8],
+    ) -> StoreFuture<'a, Result<bool, StoreError>> {
+        Box::pin(async move { self.write_record(session, RecordGuard::Matches(expected), body) })
     }
 
     fn record<'a>(

@@ -15,7 +15,7 @@ use nanocode_gatelog::{
     Block, Call, Committed, Content, Cursor, Effect, GateStore, Hash, Key, LiveContext, Outcome,
     Session, Status, ValueKind, hash,
 };
-use nanocode_sync::{Atom, AtomMap, OnceCell, OrdMap, Slot};
+use nanocode_sync::{Atom, AtomMap, OnceCell};
 use nanocode_workspace_fs::{Digest as WorkspaceDigest, Manifest};
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
@@ -32,7 +32,21 @@ use crate::waypoints::Waypoints;
 use crate::writer::{Batch, GateSession, GatesError, Policy};
 use nanocode_tool_host::effects::EffectClass;
 
+mod index;
+use index::SessionIndex;
+
 pub type SharedGates = Arc<dyn GateStore + Send + Sync>;
+
+pub(crate) struct FactWrite {
+    append: Append,
+    index: Option<Arc<SessionIndex>>,
+}
+
+pub(crate) struct Receipt {
+    seq: u64,
+    last: u64,
+    summary: Option<index::Settlement>,
+}
 
 pub(crate) type Frontier = Arc<AtomicU64>;
 
@@ -1639,11 +1653,11 @@ impl GateSession {
         &mut self,
         reader: &Frontier,
         after: Option<u64>,
-        write: Append,
+        write: FactWrite,
         extract: &dyn Extract,
         tools: &dyn Tools,
         keys: &AtomMap<String, Key>,
-    ) -> Result<(u64, u64), GatesError> {
+    ) -> Result<Receipt, GatesError> {
         if matches!(self.log.retained, Retained::Unread) {
             self.reopened(extract, tools, keys).await?;
         }
@@ -1678,7 +1692,7 @@ impl GateSession {
             facts: Vec::new(),
             blobs: Vec::new(),
         };
-        let seq = write(
+        let seq = (write.append)(
             Replay {
                 snapshot: None,
                 facts: unseen,
@@ -1688,6 +1702,13 @@ impl GateSession {
         )
         .map_err(StoreError::from)?;
         let Collect { next, facts, blobs } = sink;
+        let touch = if let Some(index) = write.index
+            && let Some(prompt) = first_prompt(&facts)
+        {
+            Some((index.reserve(self.session().id())?, prompt))
+        } else {
+            None
+        };
         self.log.tail.extend((first..).zip(facts.iter().cloned()));
         for (seq, fact) in (first..).zip(&facts) {
             self.log.waypoints.made(seq, fact);
@@ -1741,7 +1762,11 @@ impl GateSession {
             reader.store(self.log.last, Ordering::Release);
             self.log.trim();
         }
-        Ok((seq, self.log.last))
+        Ok(Receipt {
+            seq,
+            last: self.log.last,
+            summary: touch.map(|(turn, prompt)| turn.committed(prompt)),
+        })
     }
 
     fn compaction(&self, fact: &StoredFact, extract: &dyn Extract) -> bool {
@@ -2431,21 +2456,14 @@ impl GateFactLog {
         write: Append,
     ) -> Result<u64, StoreError> {
         let task = self.task_for_append(after).await.map_err(stored)?;
-        let prompted: Arc<Slot<Option<String>>> = Arc::new(Slot::default());
-        let seen = Arc::clone(&prompted);
-        let write: Append = Box::new(move |replay, sink| {
-            let mut observed = Prompted { sink, prompt: None };
-            let seq = write(replay, &mut observed)?;
-            if let Some(prompt) = observed.prompt {
-                seen.put(prompt);
-            }
-            Ok(seq)
-        });
-        let (seq, last) = task
+        let Receipt { seq, last, summary } = task
             .append(
                 Arc::clone(reader),
                 after,
-                write,
+                FactWrite {
+                    append: write,
+                    index: self.index.clone(),
+                },
                 self.extract(),
                 Arc::clone(&self.config.tools),
                 Arc::clone(&self.keys),
@@ -2453,8 +2471,10 @@ impl GateFactLog {
             .await
             .map_err(stored)?;
         self.last.store(last, Ordering::Release);
-        if let (Some(index), Some(prompt)) = (&self.index, prompted.take()) {
-            index.touch(self.session.id(), prompt).await?;
+        if let Some(receipt) = summary {
+            index::completed(receipt).await.map_err(|error| StoreError::Backend(format!(
+                "fact {seq} already appended; do not replay the input; summary update failed: {error}"
+            )))?;
         }
         Ok(seq)
     }
@@ -2617,10 +2637,7 @@ pub struct GateFacts {
 impl GateFacts {
     #[must_use]
     pub fn new(config: GateConfig) -> Self {
-        let index = Arc::new(SessionIndex {
-            gates: Arc::clone(&config.store),
-            sessions: Atom::default(),
-        });
+        let index = Arc::new(SessionIndex::new(Arc::clone(&config.store)));
         Self {
             #[cfg(not(nanocode_gates_only))]
             cells: config
@@ -2868,330 +2885,22 @@ fn final_text(extract: &dyn Extract, response: &RawValue) -> Option<String> {
     (!calls && !text.is_empty()).then_some(text)
 }
 
-enum LocalSummary {
-    Described(StateSummary),
-    Pending(Option<StateSummary>),
-    Elided { base: Hash, summary: StateSummary },
-}
-
-#[derive(Clone, Default)]
-struct Sessions {
-    local: OrdMap<String, Arc<LocalSummary>>,
-    last_write: Option<(u64, String)>,
-}
-
-pub(crate) struct SessionIndex {
-    gates: SharedGates,
-    sessions: Atom<Sessions>,
-}
-
-fn invalid(error: serde_json::Error) -> StoreError {
-    StoreError::Backend(format!("a session record is invalid: {error}"))
-}
-
-fn decoded(body: &[u8]) -> Result<Option<StateSummary>, StoreError> {
-    let summary = StateSummary::from_record(body)?;
-    if let Some(summary) = &summary {
-        serde_json::from_str::<serde_json::Value>(&summary.value).map_err(invalid)?;
-    }
-    Ok(summary)
-}
-
-fn stable(summary: Option<&StateSummary>) -> Result<String, StoreError> {
-    let Some(summary) = summary else {
-        return Ok(String::new());
-    };
-    let mut value: serde_json::Value = serde_json::from_str(&summary.value).map_err(invalid)?;
-    if let Some(record) = value.as_object_mut() {
-        record.remove("updated_at_ms");
-    }
-    let mut stable = summary.clone();
-    stable.updated_at_ms = 0;
-    stable.value = serde_json::to_string(&value).map_err(invalid)?;
-    serde_json::to_string(&stable).map_err(invalid)
-}
-
-fn touched(
-    summary: &StateSummary,
-    at: u64,
-    prompt: Option<String>,
-) -> Result<StateSummary, StoreError> {
-    let mut next = summary.clone();
-    next.updated_at_ms = summary.updated_at_ms.max(at);
-    let mut value: serde_json::Value = serde_json::from_str(&summary.value).map_err(invalid)?;
-    if let Some(record) = value.as_object_mut() {
-        record.insert("updated_at_ms".to_owned(), next.updated_at_ms.into());
-    }
-    next.value = serde_json::to_string(&value).map_err(invalid)?;
-    next.preview = if crate::sim::mutated(crate::sim::Mutation::PreviewForgotten) {
-        prompt.or(next.preview)
-    } else {
-        next.preview.or(prompt)
-    };
-    Ok(next)
-}
-
-impl SessionIndex {
-    async fn record(&self, state_id: &str) -> Result<Option<Vec<u8>>, StoreError> {
-        if !self.gates.keeps_records() {
-            return Ok(None);
-        }
-        self.gates.record(&Session::new(state_id)).await
-    }
-
-    async fn load(
-        &self,
-        state_id: &str,
-    ) -> Result<(Option<StateSummary>, Option<Hash>), StoreError> {
-        let body = self.record(state_id).await?;
-        let base = body.as_deref().map(hash);
-        let local = self
-            .sessions
-            .read(|sessions| sessions.local.get(state_id).cloned());
-        match local.as_deref() {
-            Some(LocalSummary::Pending(summary)) => Ok((summary.clone(), None)),
-            Some(LocalSummary::Described(summary)) if base.is_none() => {
-                Ok((Some(summary.clone()), None))
-            }
-            Some(LocalSummary::Elided {
-                base: kept,
-                summary,
-            }) if base == Some(*kept) => Ok((Some(summary.clone()), base)),
-            _ => Ok((body.as_deref().map(decoded).transpose()?.flatten(), base)),
-        }
-    }
-
-    async fn summary(&self, state_id: &str) -> Result<Option<StateSummary>, StoreError> {
-        Ok(self.load(state_id).await?.0)
-    }
-
-    async fn describe(&self, state_id: &str, summary: StateSummary) -> Result<(), StoreError> {
-        if let Some(body) = self.record(state_id).await? {
-            decoded(&body)?;
-            return Ok(());
-        }
-        self.sessions.update(|sessions| {
-            sessions
-                .local
-                .entry(state_id.to_owned())
-                .or_insert_with(|| Arc::new(LocalSummary::Described(summary.clone())));
-        });
-        Ok(())
-    }
-
-    async fn newest(&self) -> Result<Option<(u64, String)>, StoreError> {
-        if !self.gates.keeps_records() {
-            return Ok(None);
-        }
-        let Some((id, body)) = self.gates.newest_facing().await? else {
-            return Ok(None);
-        };
-        let Some(summary) = decoded(&body)?.filter(StateSummary::facing) else {
-            return Err(StoreError::Backend(
-                "the newest session is not facing".to_owned(),
-            ));
-        };
-        let at = summary.updated_at_ms;
-        if let Some((written, last)) = self.sessions.read(|sessions| sessions.last_write.clone())
-            && written == at
-            && last != id
-            && let Some(body) = self.record(&last).await?
-            && let Some(summary) = decoded(&body)?
-            && summary.facing()
-            && summary.updated_at_ms == at
-        {
-            return Ok(Some((at, last)));
-        }
-        Ok(Some((at, id)))
-    }
-
-    async fn remember(
-        &self,
-        state_id: &str,
-        mut summary: Option<StateSummary>,
-    ) -> Result<(), StoreError> {
-        let (known, base) = self.load(state_id).await?;
-        if let Some(summary) = &mut summary
-            && let Some(preview) = known.as_ref().and_then(|known| known.preview.as_ref())
-        {
-            summary.preview = Some(preview.clone());
-        }
-        let proposed = stable(summary.as_ref())?;
-        let changed = base.is_none() || proposed != stable(known.as_ref())?;
-        let behind = !changed
-            && summary.as_ref().is_some_and(StateSummary::facing)
-            && self.newest().await?.is_none_or(|(_, id)| id != state_id);
-        if !changed && !behind && summary == known {
-            return Ok(());
-        }
-        self.settle(state_id, summary, base.filter(|_| !changed && !behind))
-            .await
-    }
-
-    async fn touch(&self, state_id: &str, prompt: Option<String>) -> Result<(), StoreError> {
-        let (Some(known), base) = self.load(state_id).await? else {
-            return Ok(());
-        };
-        let newest = self.newest().await?;
-        let after = match &newest {
-            Some((at, id)) if id != state_id => at.checked_add(1).ok_or_else(|| {
-                StoreError::Backend("the session timestamp range is exhausted".to_owned())
-            })?,
-            Some(_) | None => 0,
-        };
-        let next = touched(&known, nanocode_platform::unix_millis().max(after), prompt)?;
-        let changed = next.preview != known.preview;
-        let behind = known.facing() && newest.is_none_or(|(_, id)| id != state_id);
-        self.settle(state_id, Some(next), base.filter(|_| !changed && !behind))
-            .await
-    }
-
-    async fn settle(
-        &self,
-        state_id: &str,
-        summary: Option<StateSummary>,
-        unchanged: Option<Hash>,
-    ) -> Result<(), StoreError> {
-        if let Some(base) = unchanged {
-            if let Some(summary) = summary {
-                let elided = Arc::new(LocalSummary::Elided { base, summary });
-                self.sessions.update(|sessions| {
-                    sessions
-                        .local
-                        .insert(state_id.to_owned(), Arc::clone(&elided));
-                });
-            }
-            return Ok(());
-        }
-        let at = summary
-            .as_ref()
-            .filter(|s| s.facing())
-            .map(|s| s.updated_at_ms);
-        let body = serde_json::to_vec(&summary).map_err(invalid)?;
-        let pending = Arc::new(LocalSummary::Pending(summary));
-        self.sessions.update(|sessions| {
-            if sessions
-                .last_write
-                .as_ref()
-                .is_some_and(|(_, id)| id == state_id)
-            {
-                sessions.last_write = None;
-            }
-            sessions
-                .local
-                .insert(state_id.to_owned(), Arc::clone(&pending));
-        });
-        if !self.gates.keeps_records()
-            || crate::sim::mutated(crate::sim::Mutation::SessionUnindexed)
-        {
-            return Ok(());
-        }
-        self.gates
-            .put_record(&Session::new(state_id), &body)
-            .await?;
-        self.sessions.update(|sessions| {
-            if sessions
-                .local
-                .get(state_id)
-                .is_some_and(|entry| Arc::ptr_eq(entry, &pending))
-            {
-                sessions.local.remove(state_id);
-                if let Some(at) = at {
-                    sessions.last_write = Some((at, state_id.to_owned()));
-                }
-            }
-        });
-        Ok(())
-    }
-
-    async fn listed(
-        &self,
-        scope: Option<&str>,
-        limit: usize,
-        keep: impl Fn(&str, &StateSummary) -> bool,
-    ) -> Result<Vec<(String, StateSummary)>, StoreError> {
-        let records = if self.gates.keeps_records() {
-            self.gates.records().await?
-        } else {
-            Vec::new()
-        };
-        let sessions = self.sessions.get();
-        let mut listed = Vec::new();
-        for (id, body) in records {
-            let summary = match sessions.local.get(&id).map(Arc::as_ref) {
-                Some(LocalSummary::Pending(_)) => continue,
-                Some(LocalSummary::Elided { base, summary }) if *base == hash(&body) => {
-                    Some(summary.clone())
-                }
-                _ => decoded(&body)?,
-            };
-            if let Some(summary) = summary {
-                listed.push((id, summary));
-            }
-        }
-        for (id, local) in &sessions.local {
-            if let LocalSummary::Pending(Some(summary)) = local.as_ref() {
-                listed.push((id.clone(), summary.clone()));
-            }
-        }
-        listed.retain(|(id, summary)| {
-            scope.is_none_or(|scope| summary.scope.as_deref() == Some(scope)) && keep(id, summary)
-        });
-        nanocode_sync::sort::sort_unstable_by(&mut listed, |(left_id, left), (right_id, right)| {
-            right
-                .updated_at_ms
-                .cmp(&left.updated_at_ms)
-                .then_with(|| right_id.cmp(left_id))
-        });
-        listed.truncate(limit);
-        Ok(listed)
-    }
-}
-
-struct Prompted<'a> {
-    sink: &'a mut dyn FactSink,
-    prompt: Option<Option<String>>,
-}
-
-impl FactSink for Prompted<'_> {
-    fn next(&self) -> u64 {
-        self.sink.next()
-    }
-
-    fn put_blob(&mut self, digest: &Digest, json: &RawValue) -> Result<(), FoldError> {
-        self.sink.put_blob(digest, json)
-    }
-
-    fn put_interned(&mut self, digest: &Digest, json: &RawValue) -> Result<(), FoldError> {
-        self.sink.put_interned(digest, json)
-    }
-
-    fn append(&mut self, fact: StoredFact) -> Result<u64, FoldError> {
-        if let Fact::Input(input) = &fact
+fn first_prompt(facts: &[StoredFact]) -> Option<Option<String>> {
+    let mut prompt = None;
+    for fact in facts {
+        if let Fact::Input(input) = fact
             && input.kind != InputKind::Harness
         {
-            let text = match &input.value {
-                Value::Inline(json) => serde_json::from_str::<serde_json::Value>(json.get())
-                    .ok()
-                    .and_then(|value| prompt_preview(&value)),
-                Value::Blob(_) => None,
-            };
-            self.prompt = Some(self.prompt.take().flatten().or(text));
+            prompt = Some(None);
+            if let Value::Inline(json) = &input.value
+                && let Ok(value) = serde_json::from_str(json.get())
+                && let Some(text) = prompt_preview(&value)
+            {
+                return Some(Some(text));
+            }
         }
-        self.sink.append(fact)
     }
-
-    fn cache_due(&self) -> bool {
-        self.sink.cache_due()
-    }
-
-    fn cache(&mut self, snapshot: &Snapshot) -> Result<Vec<(u64, StoredFact)>, FoldError> {
-        self.sink.cache(snapshot)
-    }
-
-    fn values(&self) -> Option<&Values> {
-        self.sink.values()
-    }
+    prompt
 }
 
 pub struct GateStateStore {

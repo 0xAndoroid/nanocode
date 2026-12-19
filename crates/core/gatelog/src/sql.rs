@@ -560,6 +560,18 @@ impl<H: Sql + ?Sized> GateStore for SqlGates<H> {
         })
     }
 
+    fn compare_record<'a>(
+        &'a self,
+        session: &'a Session,
+        expected: Option<&'a [u8]>,
+        body: &'a [u8],
+    ) -> StoreFuture<'a, Result<bool, StoreError>> {
+        Box::pin(async move {
+            self.require_records()?;
+            self.compare_record_sqlite(session, expected, body).await
+        })
+    }
+
     fn record<'a>(
         &'a self,
         session: &'a Session,
