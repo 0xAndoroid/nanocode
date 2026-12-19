@@ -3292,6 +3292,7 @@ impl App {
                 self.request_switch(self.model.clone(), self.thinking, tier, self.route);
             }
             "btw" => self.btw(argument.to_owned()),
+            "climb" => self.climb(argument),
             "rename" => self.rename(argument),
             "collapse" => self.collapse_side(),
             "split" => self.split_side(),

@@ -28,9 +28,8 @@ fn section(command: &str) -> &'static str {
         | "/compact" | "/reload" | "/quit" | "/exit" => SECTIONS[0],
         "/model" | "/harness" | "/thinking" | "/effort" | "/fast" | "/ultrafast" | "/default"
         | "/hands" => SECTIONS[1],
-        "/agents" | "/agent" | "/stop" | "/btw" | "/collapse" | "/split" | "/close" | "/zoom" => {
-            SECTIONS[2]
-        }
+        "/agents" | "/agent" | "/stop" | "/btw" | "/climb" | "/collapse" | "/split" | "/close"
+        | "/zoom" => SECTIONS[2],
         "/login" | "/provider" | "/fund" | "/account" | "/pass" => SECTIONS[5],
         "/image" | "/img" | "/images" | "/paste" | "/detach" | "/copy" | "/skills" | "/mcp" => {
             SECTIONS[4]

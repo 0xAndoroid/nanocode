@@ -7,6 +7,7 @@ mod arguments;
 mod attempts;
 mod cells;
 mod cli;
+mod climb;
 mod commands;
 #[cfg(unix)]
 mod cua;
@@ -295,6 +296,12 @@ fn start<const EXEC: bool>(clients: ModelClients) -> ExitCode {
     #[cfg(unix)]
     if let Some(code) = nanocode_process::read_outputs_if_requested() {
         return code;
+    }
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|first| first == "climb")
+    {
+        return climb::main();
     }
     let entered = std::time::Instant::now();
     let cli = Cli::parse();

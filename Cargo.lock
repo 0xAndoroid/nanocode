@@ -158,6 +158,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "nanoclimb"
+version = "0.4.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "nanocode"
 version = "1.0.0"
 dependencies = [
@@ -622,6 +630,7 @@ dependencies = [
 name = "nanocode-cli"
 version = "1.0.0"
 dependencies = [
+ "nanoclimb",
  "nanocode",
  "nanocode-agent",
  "nanocode-agent-host",
