@@ -333,17 +333,12 @@ impl OpenOptions {
         let cache_ttl = resolve_cache_ttl(requested_cache_ttl, model, auth_mode)?;
         let google = GoogleOptions::default();
         let (clients, google_override) = self.clients(auth_mode, model, &google)?;
-        let subagents = if settings.no_subagents == Some(true) {
-            Subagents::Off
-        } else {
-            Subagents::NativeModels
-        };
         Ok(EmbedHostConfig {
             workspace,
             session_context,
             store: Some(store),
             gates: Some(gates),
-            subagents,
+            subagents: Subagents::Off,
             replace: self.hand.is_some(),
             cua,
             runners: Vec::new(),
