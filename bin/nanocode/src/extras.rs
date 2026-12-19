@@ -420,14 +420,9 @@ impl App {
     }
 
     pub(crate) fn run_shell(&mut self, command: String) {
-        self.run_shell_titled(command.clone(), command, SHELL_TIMEOUT);
-    }
-
-    /// Runs `command` as `!command` does, in a cell that shows `title` and with its own limit.
-    pub(crate) fn run_shell_titled(&mut self, title: String, command: String, timeout: Duration) {
         let _span = nanocode_trace::info_span!(target: "nanocode", "nc.action", action.name = "run_shell", session.id = self.agent.as_ref().map(|agent| agent.session_id())).entered();
         let mut cell = ToolCell::new(self.local_id_pub("shell"), "shell");
-        cell.title = title;
+        cell.title = command.clone();
         cell.output_body = ToolBody::Text;
         let index = self.transcript.push(CellKind::Tool(cell));
         self.transcript.scroll_to_bottom();
@@ -444,7 +439,7 @@ impl App {
                 let outcome = nanocode_process::run_bash(
                     &workspace,
                     &command,
-                    timeout,
+                    SHELL_TIMEOUT,
                     SHELL_OUTPUT_BYTES,
                     SHELL_OUTPUT_BYTES,
                     None,

@@ -1,4 +1,4 @@
-pub const COMMANDS: [(&str, &str, &str); 57] = [
+pub const COMMANDS: [(&str, &str, &str); 56] = [
     (
         "/model",
         "[model]",
@@ -33,11 +33,6 @@ pub const COMMANDS: [(&str, &str, &str); 57] = [
         "/btw",
         "[question]",
         "open the side pane: a forked side thread that never interrupts the turn; /btw agent|stop #id for its subagents",
-    ),
-    (
-        "/climb",
-        "[init|run|status|eval ...]",
-        "run nanoclimb here: workers optimize one number in a loop and keep the best result; same arguments as nanocode climb",
     ),
     ("/resume", "", "resume a saved session"),
     (
