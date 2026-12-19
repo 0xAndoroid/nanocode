@@ -581,16 +581,19 @@ impl State {
         if let Some(facts) = self.facts() {
             let turn = cursor.operation.as_deref().unwrap_or_default();
             let missing = facts.read(ClaudeFold::unrendered).await?;
-            render_missing(facts, turn, missing, results).await?;
-            facts
-                .decide(
-                    turn,
-                    ClaudeDecision::ContextPrefix {
-                        call_id: id.to_owned(),
-                        header: header.clone(),
-                    },
-                )
-                .await?;
+            Box::pin(async {
+                render_missing(facts, turn, missing, results).await?;
+                facts
+                    .decide(
+                        turn,
+                        ClaudeDecision::ContextPrefix {
+                            call_id: id.to_owned(),
+                            header: header.clone(),
+                        },
+                    )
+                    .await
+            })
+            .await?;
         }
         prepend_context(&mut results[at], &header);
         conversation.context_step = header.step;
