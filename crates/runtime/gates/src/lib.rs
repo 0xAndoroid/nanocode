@@ -18,7 +18,7 @@ pub use compact::Window;
 pub use continuation::{Continuation, GateCut, History, HistoryFact, continuation_id};
 pub use effects::{GateEffects, Tools, Workspace};
 pub use extract::{Decided, Extract, Extracted, Intended, Messages, Summarized, Used, used};
-pub use facts::{GateConfig, GateFactLog, GateFacts, GateStateStore, SharedGates};
+pub use facts::{AppendReceipt, GateConfig, GateFactLog, GateFacts, GateStateStore, SharedGates};
 pub use input::{framed_turn, prompt_id, unframed, unframed_slices};
 pub use open::{Recovery, UNKNOWN_OUTCOME, Unresolved};
 pub use roots::GateRoots;

@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use nanocode_durability_core::{StateSummary, StoreError};
 use nanocode_gatelog::{Hash, Session, hash};
-use nanocode_sync::{Atom, OrdMap, Signal, future, oneshot};
+use nanocode_sync::{Atom, FutureExt, OrdMap, Signal, future, oneshot};
 
 use super::SharedGates;
 
@@ -102,7 +102,8 @@ impl Turn {
 
     fn start(mut self, change: Change) -> Settlement {
         let (mut reply, receipt) = oneshot::channel();
-        nanocode_platform::spawn(async move {
+        let immediate = matches!(change, Change::Remember(_));
+        let work = async move {
             self.enter().await;
             if let Change::Touch(Some(prompt)) = &change {
                 self.index.sessions.update(|sessions| {
@@ -127,7 +128,15 @@ impl Turn {
             };
             drop(self);
             drop(reply.send(result));
-        });
+        };
+        if immediate {
+            let mut work = Box::pin(work);
+            if work.as_mut().now_or_never().is_none() {
+                nanocode_platform::spawn(work);
+            }
+        } else {
+            nanocode_platform::spawn(work);
+        }
         receipt
     }
 }

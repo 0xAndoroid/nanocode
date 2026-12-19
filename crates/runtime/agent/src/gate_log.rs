@@ -15,7 +15,7 @@ use nanocode_agent_core::{
 use nanocode_gatelog::Block;
 #[cfg(not(nanocode_gates_only))]
 use nanocode_gates::cells::GateCells;
-use nanocode_gates::{Extract, GateFactLog, GatesError, TurnIndex, prompt_id};
+use nanocode_gates::{AppendReceipt, Extract, GateFactLog, GatesError, TurnIndex, prompt_id};
 use nanocode_sync::{Actor, OnceCell, Stopped};
 #[cfg(not(nanocode_gates_only))]
 use nanocode_tool_host::code_mode::{CellJournalSink, CellJournals};
@@ -40,6 +40,9 @@ use nanocode_sync::Slot;
 
 pub trait TurnFacts: Send + Sync + 'static {
     fn put<'a>(&'a self, fact: StoredFact) -> HostFuture<'a, Result<u64, StoreError>>;
+    fn put_input(&self, fact: StoredFact) -> HostFuture<'_, Result<AppendReceipt, StoreError>> {
+        Box::pin(async move { self.put(fact).await.map(AppendReceipt::settled) })
+    }
     fn seen(&self, id: [u8; 16]) -> HostFuture<'_, Result<bool, StoreError>>;
     fn resend_turns(&self) -> Option<u64>;
     fn running<'a>(&'a self, _turn: &'a str) -> HostFuture<'a, Result<bool, StoreError>> {
@@ -58,6 +61,13 @@ impl TurnFacts for GateFactBridge {
                 .append_at_tip(Box::new(move |_unseen, sink| sink.append(fact)))
                 .await
         })
+    }
+
+    fn put_input(&self, fact: StoredFact) -> HostFuture<'_, Result<AppendReceipt, StoreError>> {
+        Box::pin(
+            self.0
+                .append_at_tip_receipt(Box::new(move |_, sink| sink.append(fact))),
+        )
     }
 
     fn seen(&self, id: [u8; 16]) -> HostFuture<'_, Result<bool, StoreError>> {
@@ -191,6 +201,11 @@ struct Finished<'a> {
     fields: &'a Map<String, Json>,
 }
 
+struct Start {
+    started: Started,
+    receipt: Option<AppendReceipt>,
+}
+
 struct State {
     store: Arc<dyn TurnFacts>,
     turns: Vec<TurnRecord>,
@@ -222,6 +237,7 @@ struct Replacement<'a> {
 enum LogMode {
     Async,
     Sync,
+    SyncDurable,
 }
 
 pub struct GateLog {
@@ -493,7 +509,7 @@ impl State {
         )))))
     }
 
-    async fn started(&mut self, request_id: &str) -> Result<Option<Started>, StoreError> {
+    async fn started(&mut self, request_id: &str) -> Result<Option<Start>, StoreError> {
         let Some(index) = self.position(request_id) else {
             return Ok(None);
         };
@@ -501,7 +517,7 @@ impl State {
         if previous.is_terminal() {
             return Ok(None);
         }
-        if previous == TurnState::Queued {
+        let receipt = if previous == TurnState::Queued {
             let record = &self.turns[index];
             let prompt = record.prompt.as_ref().ok_or_else(|| {
                 StoreError::NotCommitted("a queued turn has no prompt".to_owned())
@@ -516,8 +532,10 @@ impl State {
                 session_id: None,
                 item_id: None,
             });
-            self.store.put(fact).await?;
-        }
+            Some(self.store.put_input(fact).await?)
+        } else {
+            None
+        };
         let seq = self.next();
         self.store.started(request_id);
         let record = &mut self.turns[index];
@@ -528,11 +546,12 @@ impl State {
             kind: "running",
             request_id,
         })?;
-        Ok(Some(Started {
+        let started = Started {
             previous,
             record: record.clone(),
             event: logged(seq, Some(request_id), now(), body),
-        }))
+        };
+        Ok(Some(Start { started, receipt }))
     }
 
     async fn closed(
@@ -738,28 +757,10 @@ impl GateLog {
         facts: Arc<GateFactLog>,
         session_id: &str,
     ) -> Result<Self, StoreError> {
-        let (turns, seq) = rebuilt(facts.turn_index().await?)?;
-        let store: Arc<dyn TurnFacts> = Arc::new(GateFactBridge(Arc::clone(&facts)));
-        for turn in turns.iter().filter(|turn| turn.state == TurnState::Running) {
-            store.started(&turn.request_id);
-        }
-        let state = State {
-            store,
-            turns,
-            seq,
-            edits: HashMap::new(),
-        };
-        Ok(Self {
-            mode: LogMode::Sync,
-            state: OnceCell::new(),
-            sync_state: Some(Arc::new(Slot::new(Some(state)))),
-            facts,
-            session_id: Arc::from(session_id),
-            resumed: false,
-            acknowledges: false,
-            #[cfg(not(nanocode_gates_only))]
-            cells: None,
-        })
+        let mut log = Self::open(facts, session_id).await?;
+        log.mode = LogMode::SyncDurable;
+        log.state().await?;
+        Ok(log)
     }
 
     async fn state(&self) -> Result<&Actor<State>, StoreError> {
@@ -871,21 +872,25 @@ impl GateLog {
 
     async fn started_unacked(&self, request_id: &str) -> Result<Option<Started>, StoreError> {
         let id = request_id.to_owned();
-        if self.mode == LogMode::Sync {
-            let slot = self
-                .sync_state
-                .as_ref()
-                .expect("sync mode has a sync_state");
-            let mut sh = slot.take().expect("the sync state is available");
-            let result = sh.started(&id).await;
-            slot.put(sh);
-            return result;
+        let start = if let Some(slot) = &self.sync_state {
+            let mut state = slot.take().expect("the sync state is available");
+            let result = state.started(&id).await;
+            slot.put(state);
+            result?
+        } else {
+            self.state()
+                .await?
+                .run_to_completion(move |state| Box::pin(async move { state.started(&id).await }))
+                .await
+                .map_err(stopped)??
+        };
+        let Some(Start { started, receipt }) = start else {
+            return Ok(None);
+        };
+        if let Some(receipt) = receipt {
+            receipt.settle().await?;
         }
-        self.state()
-            .await?
-            .run(move |state| Box::pin(async move { state.started(&id).await }))
-            .await
-            .map_err(stopped)?
+        Ok(Some(started))
     }
 
     pub async fn submit(&self, submission: &Submission) -> Result<Submitted, StoreError> {
@@ -925,7 +930,9 @@ impl GateLog {
         let note = note.to_owned();
         self.state()
             .await?
-            .run(move |state| Box::pin(async move { state.interrupted(&id, &note).await }))
+            .run_to_completion(move |state| {
+                Box::pin(async move { state.interrupted(&id, &note).await })
+            })
             .await
             .map_err(stopped)?
     }
@@ -2445,6 +2452,7 @@ impl TurnLog for GateLog {
                 .map_err(stopped)?;
             match held {
                 Some(record) => Ok(Some(record)),
+                None if self.mode == LogMode::SyncDurable => Ok(None),
                 None if sim::mutated(sim::Mutation::ArchivedTurnUnread) => Ok(None),
                 None => match self.archived(request_id).await? {
                     Some(record) => Ok(Some(record)),
@@ -2531,7 +2539,9 @@ impl TurnLog for GateLog {
             }
             self.state()
                 .await?
-                .run(move |held| Box::pin(async move { held.finished(&id, state, &fields).await }))
+                .run_to_completion(move |held| {
+                    Box::pin(async move { held.finished(&id, state, &fields).await })
+                })
                 .await
                 .map_err(stopped)?
         })

@@ -66,16 +66,16 @@ pub(crate) async fn carry_roots<H: Sql + ?Sized>(host: &H) -> Result<(), StoreEr
 macro_rules! facing_records {
     () => {
         concat!(
-            "CASE WHEN digest>=CAST(x'00'||'nanocode-session'||x'00' AS BLOB) ",
-            "AND digest<CAST(x'00'||'nanocode-session'||x'01' AS BLOB) ",
-            "THEN CASE WHEN json_valid(body||'') THEN ",
+            "CASE WHEN digest>=x'006e616e6f636f64652d73657373696f6e00' ",
+            "AND digest<x'006e616e6f636f64652d73657373696f6e01' ",
+            "THEN CASE WHEN instr(body,x'00')=0 AND json_valid(body||'') THEN ",
             "json_type(body||'','$.attributes')='object' ",
             "AND json_type(body||'','$.value')='text' ",
             "AND json_type(body||'','$.updated_at_ms')='integer' ",
             "AND body||''->'updated_at_ms'>='0' ",
-            "AND (length(body||''->'updated_at_ms'),body||''->'updated_at_ms')<=(20,'18446744073709551615') ",
-            "AND (body||''->>'$.attributes.origin' IN ('root','fork','branch') ",
-            "OR (body||''->'$.attributes.origin' IS NULL AND body||''->>'parent' IS NULL)) END END"
+            "AND(length(body||''->'updated_at_ms'),body||''->'updated_at_ms')<=(20,'18446744073709551615') ",
+            "AND(body||''->>'$.attributes.origin' IN('root','fork','branch') ",
+            "OR(body||''->'$.attributes.origin' IS NULL AND body||''->>'parent' IS NULL)) END END"
         )
     };
 }

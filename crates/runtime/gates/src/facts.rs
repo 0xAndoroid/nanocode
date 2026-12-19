@@ -40,12 +40,29 @@ pub type SharedGates = Arc<dyn GateStore + Send + Sync>;
 pub(crate) struct FactWrite {
     append: Append,
     index: Option<Arc<SessionIndex>>,
+    last: Arc<AtomicU64>,
 }
 
-pub(crate) struct Receipt {
+#[must_use]
+pub struct AppendReceipt {
     seq: u64,
-    last: u64,
     summary: Option<index::Settlement>,
+}
+
+impl AppendReceipt {
+    pub const fn settled(seq: u64) -> Self {
+        Self { seq, summary: None }
+    }
+
+    pub async fn settle(self) -> Result<u64, StoreError> {
+        let seq = self.seq;
+        if let Some(receipt) = self.summary {
+            index::completed(receipt).await.map_err(|error| StoreError::Backend(format!(
+                "fact {seq} already appended; do not replay the input; summary update failed: {error}"
+            )))?;
+        }
+        Ok(seq)
+    }
 }
 
 pub(crate) type Frontier = Arc<AtomicU64>;
@@ -1657,7 +1674,7 @@ impl GateSession {
         extract: &dyn Extract,
         tools: &dyn Tools,
         keys: &AtomMap<String, Key>,
-    ) -> Result<Receipt, GatesError> {
+    ) -> Result<AppendReceipt, GatesError> {
         if matches!(self.log.retained, Retained::Unread) {
             self.reopened(extract, tools, keys).await?;
         }
@@ -1762,9 +1779,9 @@ impl GateSession {
             reader.store(self.log.last, Ordering::Release);
             self.log.trim();
         }
-        Ok(Receipt {
+        write.last.store(self.log.last, Ordering::Release);
+        Ok(AppendReceipt {
             seq,
-            last: self.log.last,
             summary: touch.map(|(turn, prompt)| turn.committed(prompt)),
         })
     }
@@ -1938,7 +1955,7 @@ pub struct GateFactLog {
     pub(crate) config: Arc<GateConfig>,
     session: Session,
     task: OnceCell<GateTask>,
-    last: AtomicU64,
+    last: Arc<AtomicU64>,
     absent_at_replay: std::sync::atomic::AtomicBool,
     frontier: Frontier,
     pub(crate) keys: Arc<AtomMap<String, Key>>,
@@ -2002,7 +2019,7 @@ impl GateFactLog {
             config,
             session,
             task: OnceCell::new(),
-            last: AtomicU64::new(0),
+            last: Arc::new(AtomicU64::new(0)),
             absent_at_replay: std::sync::atomic::AtomicBool::new(false),
             frontier: frontier(),
             keys: Arc::new(AtomMap::new()),
@@ -2446,7 +2463,11 @@ impl GateFactLog {
     }
 
     pub async fn append_at_tip(&self, write: Append) -> Result<u64, StoreError> {
-        self.appended(&self.frontier, None, write).await
+        self.append_at_tip_receipt(write).await?.settle().await
+    }
+
+    pub async fn append_at_tip_receipt(&self, write: Append) -> Result<AppendReceipt, StoreError> {
+        self.accepted(&self.frontier, None, write).await
     }
 
     async fn appended(
@@ -2455,28 +2476,30 @@ impl GateFactLog {
         after: Option<u64>,
         write: Append,
     ) -> Result<u64, StoreError> {
+        self.accepted(reader, after, write).await?.settle().await
+    }
+
+    async fn accepted(
+        &self,
+        reader: &Frontier,
+        after: Option<u64>,
+        write: Append,
+    ) -> Result<AppendReceipt, StoreError> {
         let task = self.task_for_append(after).await.map_err(stored)?;
-        let Receipt { seq, last, summary } = task
-            .append(
-                Arc::clone(reader),
-                after,
-                FactWrite {
-                    append: write,
-                    index: self.index.clone(),
-                },
-                self.extract(),
-                Arc::clone(&self.config.tools),
-                Arc::clone(&self.keys),
-            )
-            .await
-            .map_err(stored)?;
-        self.last.store(last, Ordering::Release);
-        if let Some(receipt) = summary {
-            index::completed(receipt).await.map_err(|error| StoreError::Backend(format!(
-                "fact {seq} already appended; do not replay the input; summary update failed: {error}"
-            )))?;
-        }
-        Ok(seq)
+        task.append(
+            Arc::clone(reader),
+            after,
+            FactWrite {
+                append: write,
+                index: self.index.clone(),
+                last: Arc::clone(&self.last),
+            },
+            self.extract(),
+            Arc::clone(&self.config.tools),
+            Arc::clone(&self.keys),
+        )
+        .await
+        .map_err(stored)
     }
 }
 

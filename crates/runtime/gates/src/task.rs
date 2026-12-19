@@ -10,15 +10,18 @@ use nanocode_sync::{Actor, AtomMap};
 
 use crate::effects::{Tools, Workspace};
 use crate::extract::Extract;
-use crate::facts::{FactWrite, Frontier, Receipt};
+use crate::facts::{AppendReceipt, FactWrite, Frontier};
 use crate::open::{Recovery, Unresolved};
 use crate::writer::{Batch, GateSession, GatesError, Policy, Resumable};
 
 macro_rules! owned {
     ($task:expr, |$session:ident| $body:expr) => {
+        owned!($task, run, |$session| $body)
+    };
+    ($task:expr, $method:ident, |$session:ident| $body:expr) => {
         $task
             .actor
-            .run(move |$session: &mut GateSession| Box::pin(async move { $body }))
+            .$method(move |$session: &mut GateSession| Box::pin(async move { $body }))
             .await
             .map_err(|_| GatesError::Stopped)?
     };
@@ -147,7 +150,7 @@ impl GateTask {
     }
 
     pub async fn ack(&self) -> Result<Option<Committed>, GatesError> {
-        owned!(self, |session| session.ack().await)
+        owned!(self, run_to_completion, |session| session.ack().await)
     }
 
     pub(crate) async fn ack_input(
@@ -157,7 +160,7 @@ impl GateTask {
         keys: Arc<AtomMap<String, Key>>,
         rejected: Arc<nanocode_sync::Atom<Option<String>>>,
     ) -> Result<(), GatesError> {
-        owned!(self, |session| {
+        owned!(self, run_to_completion, |session| {
             let result = async {
                 session.drain(&*extract, &*tools, &keys).await?;
                 session.ack().await.map(drop)
@@ -258,7 +261,7 @@ impl GateTask {
         keys: Arc<AtomMap<String, Key>>,
         running: std::collections::HashSet<String>,
     ) -> Result<Option<Committed>, GatesError> {
-        owned!(self, |session| session
+        owned!(self, run_to_completion, |session| session
             .pinned(&*extract, &*tools, &keys, &running)
             .await)
     }
@@ -386,8 +389,8 @@ impl GateTask {
         extract: Arc<dyn Extract>,
         tools: Arc<dyn Tools>,
         keys: Arc<AtomMap<String, Key>>,
-    ) -> Result<Receipt, GatesError> {
-        owned!(self, |session| session
+    ) -> Result<AppendReceipt, GatesError> {
+        owned!(self, run_to_completion, |session| session
             .appended(&reader, after, write, &*extract, &*tools, &keys)
             .await)
     }
