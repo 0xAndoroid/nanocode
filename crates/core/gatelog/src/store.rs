@@ -1,4 +1,4 @@
-use nanocode_durability_core::{StoreError, StoreFuture};
+use nanocode_durability_core::{StateSummary, StoreError, StoreFuture};
 use nanocode_platform::{MaybeSend, MaybeSync};
 use nanocode_sync::Atom;
 use std::collections::BTreeSet;
@@ -333,6 +333,8 @@ fn unkept() -> StoreError {
     StoreError::Backend("this gate store keeps no session records".to_owned())
 }
 
+type SessionRecord = (String, Vec<u8>);
+
 pub trait GateStore: MaybeSend + MaybeSync {
     fn keeps_records(&self) -> bool {
         false
@@ -359,6 +361,46 @@ pub trait GateStore: MaybeSend + MaybeSync {
         body: &'a [u8],
     ) -> StoreFuture<'a, Result<(), StoreError>> {
         self.put_record(session, body)
+    }
+
+    fn compare_record<'a>(
+        &'a self,
+        session: &'a Session,
+        expected: Option<&'a [u8]>,
+        body: &'a [u8],
+    ) -> StoreFuture<'a, Result<bool, StoreError>> {
+        Box::pin(async move {
+            if self.record(session).await?.as_deref() != expected {
+                return Ok(false);
+            }
+            self.put_record(session, body).await?;
+            Ok(true)
+        })
+    }
+
+    fn record<'a>(
+        &'a self,
+        session: &'a Session,
+    ) -> StoreFuture<'a, Result<Option<Vec<u8>>, StoreError>> {
+        Box::pin(async move {
+            Ok(self
+                .records()
+                .await?
+                .into_iter()
+                .find_map(|(id, body)| (id == session.id()).then_some(body)))
+        })
+    }
+
+    fn newest_facing(&self) -> StoreFuture<'_, Result<Option<SessionRecord>, StoreError>> {
+        Box::pin(async move {
+            Ok(self
+                .records()
+                .await?
+                .into_iter()
+                .filter_map(|row| StateSummary::facing_time(&row.1).map(|at| (at, row)))
+                .max_by(|(a, left), (b, right)| a.cmp(b).then_with(|| right.0.cmp(&left.0)))
+                .map(|(_, row)| row))
+        })
     }
 
     fn records(&self) -> StoreFuture<'_, Result<Vec<(String, Vec<u8>)>, StoreError>> {
@@ -840,6 +882,26 @@ impl<S: GateStore> GateStore for NotifyingGates<S> {
         body: &'a [u8],
     ) -> StoreFuture<'a, Result<(), StoreError>> {
         self.inner.put_record(session, body)
+    }
+
+    fn compare_record<'a>(
+        &'a self,
+        session: &'a Session,
+        expected: Option<&'a [u8]>,
+        body: &'a [u8],
+    ) -> StoreFuture<'a, Result<bool, StoreError>> {
+        self.inner.compare_record(session, expected, body)
+    }
+
+    fn record<'a>(
+        &'a self,
+        session: &'a Session,
+    ) -> StoreFuture<'a, Result<Option<Vec<u8>>, StoreError>> {
+        self.inner.record(session)
+    }
+
+    fn newest_facing(&self) -> StoreFuture<'_, Result<Option<SessionRecord>, StoreError>> {
+        self.inner.newest_facing()
     }
 
     fn records(&self) -> StoreFuture<'_, Result<Vec<(String, Vec<u8>)>, StoreError>> {

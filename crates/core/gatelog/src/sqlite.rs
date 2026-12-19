@@ -2,7 +2,7 @@ use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use nanocode_durability_core::{
-    Settle, Sql, SqlAccess, SqlParam, SqlQuery, SqlSink, SqlStatement, StoreError,
+    Settle, Sql, SqlAccess, SqlParam, SqlQuery, SqlSink, SqlStatement, StateSummary, StoreError,
 };
 
 use crate::delta::{Undelta, Undone, is_delta, keyframe_floor, keyframed};
@@ -60,6 +60,58 @@ pub(crate) async fn carry_roots<H: Sql + ?Sized>(host: &H) -> Result<(), StoreEr
     {
         return Err(error);
     }
+    Ok(())
+}
+
+macro_rules! facing_records {
+    () => {
+        concat!(
+            "CASE WHEN digest>=x'006e616e6f636f64652d73657373696f6e00' ",
+            "AND digest<x'006e616e6f636f64652d73657373696f6e01' ",
+            "THEN CASE WHEN instr(body,x'00')=0 AND json_valid(body||'') THEN ",
+            "json_type(body||'','$.attributes')='object' ",
+            "AND json_type(body||'','$.value')='text' ",
+            "AND json_type(body||'','$.updated_at_ms')='integer' ",
+            "AND body||''->'updated_at_ms'>='0' ",
+            "AND(length(body||''->'updated_at_ms'),body||''->'updated_at_ms')<=(20,'18446744073709551615') ",
+            "AND(body||''->>'$.attributes.origin' IN('root','fork','branch') ",
+            "OR(body||''->'$.attributes.origin' IS NULL AND body||''->>'parent' IS NULL)) END END"
+        )
+    };
+}
+
+macro_rules! facing_order {
+    () => {
+        "length(body||''->'updated_at_ms') DESC,body||''->'updated_at_ms' DESC,digest"
+    };
+}
+
+pub(crate) async fn sole_indexes<H: Sql + ?Sized>(host: &H) -> Result<(), StoreError> {
+    let indexes = [
+        "CREATE INDEX IF NOT EXISTS mws_root_slot ON mws_root(slot)",
+        concat!(
+            "CREATE INDEX IF NOT EXISTS mws_facing ON mws_template(",
+            facing_order!(),
+            ") WHERE ",
+            facing_records!()
+        ),
+    ];
+    let probe = [SqlStatement {
+        sql: "SELECT name FROM sqlite_master WHERE type = 'index' AND name IN ('mws_root_slot', 'mws_facing')",
+        params: Vec::new(),
+    }];
+    let rows = host
+        .run(SqlAccess::Read, "mws_sole_indexes", &probe)
+        .await?;
+    if rows.first().is_some_and(|rows| rows.len() == indexes.len()) {
+        return Ok(());
+    }
+    let create = indexes.map(|sql| SqlStatement {
+        sql,
+        params: Vec::new(),
+    });
+    host.run(SqlAccess::Schema, "mws_sole_indexes", &create)
+        .await?;
     Ok(())
 }
 
@@ -153,6 +205,8 @@ pub(crate) struct Statements {
     live_tip: &'static str,
     put_template: &'static str,
     put_record: &'static str,
+    insert_record: &'static str,
+    replace_record: &'static str,
     put_snapshot: &'static str,
     drop_record: &'static str,
     drop_records: &'static str,
@@ -208,6 +262,8 @@ pub(crate) const HEX: Statements = Statements {
     ),
     put_template: "INSERT INTO mws_template (digest, body) VALUES (unhex(?1), unhex(?2)) ON CONFLICT (digest) DO NOTHING",
     put_record: "INSERT INTO mws_template (digest, body) VALUES (unhex(?1), unhex(?2)) ON CONFLICT (digest) DO UPDATE SET body = excluded.body",
+    insert_record: "INSERT INTO mws_template (digest, body) VALUES (unhex(?1), unhex(?2)) ON CONFLICT (digest) DO NOTHING RETURNING '1'",
+    replace_record: "UPDATE mws_template SET body = unhex(?2) WHERE digest = unhex(?1) AND body = unhex(?3) RETURNING '1'",
     put_snapshot: "INSERT OR REPLACE INTO mws_template (digest, body) VALUES (unhex(?1), unhex(?2))",
     drop_record: "DELETE FROM mws_template WHERE digest = unhex(?1)",
     drop_records: "DELETE FROM mws_template WHERE digest >= unhex(?1) AND digest < unhex(?2)",
@@ -267,6 +323,8 @@ pub(crate) const RAW: Statements = Statements {
     ),
     put_template: "INSERT INTO mws_template (digest, body) VALUES (?1, ?2) ON CONFLICT (digest) DO NOTHING",
     put_record: "INSERT INTO mws_template (digest, body) VALUES (?1, ?2) ON CONFLICT (digest) DO UPDATE SET body = excluded.body",
+    insert_record: "INSERT INTO mws_template (digest, body) VALUES (?1, ?2) ON CONFLICT (digest) DO NOTHING RETURNING '1'",
+    replace_record: "UPDATE mws_template SET body = ?2 WHERE digest = ?1 AND body = ?3 RETURNING '1'",
     put_snapshot: "INSERT OR REPLACE INTO mws_template (digest, body) VALUES (?1, ?2)",
     drop_record: "DELETE FROM mws_template WHERE digest = ?1",
     drop_records: "DELETE FROM mws_template WHERE digest >= ?1 AND digest < ?2",
@@ -1968,6 +2026,32 @@ impl<H: Sql + ?Sized> SqlGates<H> {
         .await
     }
 
+    pub(crate) async fn compare_record_sqlite(
+        &self,
+        session: &Session,
+        expected: Option<&[u8]>,
+        body: &[u8],
+    ) -> Result<bool, StoreError> {
+        let key = record_key(session);
+        let queries = statements(self.sqlite_rows());
+        let mut params = vec![SqlParam::Bytes(&key), SqlParam::Bytes(body)];
+        let sql = if let Some(previous) = expected {
+            params.push(SqlParam::Bytes(previous));
+            queries.replace_record
+        } else {
+            queries.insert_record
+        };
+        let mut written = false;
+        let mut sink = |_: usize, _: &[Option<&[u8]>]| {
+            written = true;
+            Ok(())
+        };
+        let query = [SqlQuery { sql, params }];
+        self.batch(SqlAccess::Write, "mws_put_record", &query, &mut sink)
+            .await?;
+        Ok(written)
+    }
+
     pub(crate) async fn put_record_sqlite(
         &self,
         session: &Session,
@@ -2442,6 +2526,114 @@ impl<H: Sql + ?Sized> SqlGates<H> {
             head: row.head(),
             check,
         }))
+    }
+
+    pub(crate) async fn newest_facing_sqlite(
+        &self,
+    ) -> Result<Option<(String, Vec<u8>)>, StoreError> {
+        const PAGE: usize = 16;
+        macro_rules! newest {
+            ($columns:literal) => {
+                concat!(
+                    "SELECT ",
+                    $columns,
+                    " FROM mws_template WHERE ",
+                    facing_records!(),
+                    " ORDER BY ",
+                    facing_order!(),
+                    " LIMIT 1"
+                )
+            };
+        }
+        macro_rules! newest_after {
+            ($columns:literal, $digest:literal) => {
+                concat!(
+                    "SELECT ",
+                    $columns,
+                    " FROM mws_template WHERE ",
+                    facing_records!(),
+                    " AND length(body||''->'updated_at_ms')<=length(?1)",
+                    " AND (length(body||''->'updated_at_ms')<length(?1)",
+                    " OR body||''->'updated_at_ms'<?1",
+                    " OR (body||''->'updated_at_ms'=?1 AND digest>",
+                    $digest,
+                    ")) ORDER BY ",
+                    facing_order!(),
+                    " LIMIT 16"
+                )
+            };
+        }
+        let rows = self.sqlite_rows();
+        let (initial, after) = match rows {
+            Rows::Binary => (
+                newest!("digest, body, body||''->'updated_at_ms'"),
+                newest_after!("digest, body, body||''->'updated_at_ms'", "?2"),
+            ),
+            Rows::Text => (
+                newest!("hex(digest), hex(body), body||''->'updated_at_ms'"),
+                newest_after!(
+                    "hex(digest), hex(body), body||''->'updated_at_ms'",
+                    "unhex(?2)"
+                ),
+            ),
+        };
+        let mut newest = None;
+        let mut cursor: Option<(String, Vec<u8>)> = None;
+        let statements = [SqlQuery {
+            sql: initial,
+            params: Vec::new(),
+        }];
+        let mut sink = |_: usize, columns: &[Option<&[u8]>]| {
+            let digest = blob(rows, columns, 0)?;
+            let body = blob(rows, columns, 1)?;
+            if StateSummary::facing_time(&body).is_some() {
+                newest = Some((record_id(&digest)?, body.into_owned()));
+            } else {
+                let at = std::str::from_utf8(present(columns, 2)?)
+                    .map_err(|_| invalid("a facing timestamp is not UTF-8"))?
+                    .to_owned();
+                cursor = Some((at, digest.into_owned()));
+            }
+            Ok(())
+        };
+        self.batch(SqlAccess::Read, "mws_newest_facing", &statements, &mut sink)
+            .await?;
+        if newest.is_some() {
+            return Ok(newest);
+        }
+        while let Some((at, digest)) = cursor.take() {
+            let mut seen = 0_usize;
+            let statements = [SqlQuery {
+                sql: after,
+                params: vec![SqlParam::Text(&at), SqlParam::Bytes(&digest)],
+            }];
+            let mut sink = |_: usize, columns: &[Option<&[u8]>]| {
+                seen += 1;
+                if newest.is_some() {
+                    return Ok(());
+                }
+                let digest = blob(rows, columns, 0)?;
+                let body = blob(rows, columns, 1)?;
+                if StateSummary::facing_time(&body).is_some() {
+                    newest = Some((record_id(&digest)?, body.into_owned()));
+                } else {
+                    let at = std::str::from_utf8(present(columns, 2)?)
+                        .map_err(|_| invalid("a facing timestamp is not UTF-8"))?
+                        .to_owned();
+                    cursor = Some((at, digest.into_owned()));
+                }
+                Ok(())
+            };
+            self.batch(SqlAccess::Read, "mws_newest_facing", &statements, &mut sink)
+                .await?;
+            if newest.is_some() {
+                return Ok(newest);
+            }
+            if seen < PAGE {
+                return Ok(None);
+            }
+        }
+        Ok(None)
     }
 
     pub(crate) async fn records_sqlite(&self) -> Result<Vec<(String, Vec<u8>)>, StoreError> {

@@ -75,9 +75,8 @@ impl GateHolds {
     ) -> Result<Self, StoreError> {
         let hold_session = hold_session(session_id);
         let state = if store.keeps_records() {
-            let records = store.records().await?;
-            match records.into_iter().find(|(id, _)| id == hold_session.id()) {
-                Some((_, body)) => serde_json::from_slice::<HoldState>(&body).map_err(|error| {
+            match store.record(&hold_session).await? {
+                Some(body) => serde_json::from_slice::<HoldState>(&body).map_err(|error| {
                     StoreError::Backend(format!(
                         "corrupt gate hold record for {}: {error}",
                         hold_session.id()

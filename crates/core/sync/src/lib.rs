@@ -438,10 +438,11 @@ impl<T: Clone> SingleFlight<T> {
 }
 
 #[cfg(not(target_family = "wasm"))]
-type Job<S> =
-    Box<dyn for<'a> FnOnce(&'a mut S) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> + Send>;
+type ActorFuture<'a, R> = future::BoxFuture<'a, R>;
 #[cfg(target_family = "wasm")]
-type Job<S> = Box<dyn for<'a> FnOnce(&'a mut S) -> Pin<Box<dyn Future<Output = ()> + 'a>> + Send>;
+type ActorFuture<'a, R> = future::LocalBoxFuture<'a, R>;
+
+type Job<S> = Box<dyn for<'a> FnOnce(&'a mut S) -> ActorFuture<'a, ()> + Send>;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Stopped;
@@ -491,6 +492,26 @@ impl<S: 'static> Actor<S> {
                 job(&mut state).await;
             }
         }
+    }
+
+    pub fn run_to_completion<R, F>(
+        &self,
+        job: F,
+    ) -> impl Future<Output = Result<R, Stopped>> + Send + use<R, F, S>
+    where
+        R: Send + 'static,
+        F: for<'a> FnOnce(&'a mut S) -> ActorFuture<'a, R> + Send + 'static,
+    {
+        let (sender, receiver) = oneshot::channel();
+        let job: Job<S> = Box::new(move |state| {
+            if sender.is_closed() {
+                return Box::pin(async {});
+            }
+            let work = job(state);
+            Box::pin(async move { drop(sender.send(work.await)) })
+        });
+        drop(self.jobs.send(job));
+        async move { receiver.await.map_err(|_| Stopped) }
     }
 
     #[cfg(not(target_family = "wasm"))]

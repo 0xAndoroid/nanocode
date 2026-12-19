@@ -15,7 +15,7 @@ use nanocode_gatelog::{
     Block, Call, Committed, Content, Cursor, Effect, GateStore, Hash, Key, LiveContext, Outcome,
     Session, Status, ValueKind, hash,
 };
-use nanocode_sync::{Atom, AtomMap, OnceCell, OrdMap, Slot};
+use nanocode_sync::{Atom, AtomMap, OnceCell};
 use nanocode_workspace_fs::{Digest as WorkspaceDigest, Manifest};
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
@@ -36,7 +36,37 @@ use nanocode_tool_host::effects::EffectClass;
 const ABANDONED: &str = "Tool execution interrupted; outcome unknown. Do not assume it did not run or automatically repeat it.";
 const NOT_RUN: &str = "Tool not run: the turn was cancelled before it started.";
 
+mod index;
+use index::SessionIndex;
+
 pub type SharedGates = Arc<dyn GateStore + Send + Sync>;
+
+pub(crate) struct FactWrite {
+    append: Append,
+    index: Option<Arc<SessionIndex>>,
+}
+
+#[must_use]
+pub struct AppendReceipt {
+    seq: u64,
+    summary: Option<index::Settlement>,
+}
+
+impl AppendReceipt {
+    pub const fn settled(seq: u64) -> Self {
+        Self { seq, summary: None }
+    }
+
+    pub async fn settle(self) -> Result<u64, StoreError> {
+        let seq = self.seq;
+        if let Some(receipt) = self.summary {
+            index::completed(receipt).await.map_err(|error| StoreError::Backend(format!(
+                "fact {seq} already appended; do not replay the input; summary update failed: {error}"
+            )))?;
+        }
+        Ok(seq)
+    }
+}
 
 pub(crate) type Frontier = Arc<AtomicU64>;
 
@@ -1676,11 +1706,11 @@ impl GateSession {
         &mut self,
         reader: &Frontier,
         after: Option<u64>,
-        write: Append,
+        write: FactWrite,
         extract: &dyn Extract,
         tools: &dyn Tools,
         keys: &AtomMap<String, Key>,
-    ) -> Result<(u64, u64), GatesError> {
+    ) -> Result<(AppendReceipt, u64), GatesError> {
         if matches!(self.log.retained, Retained::Unread) {
             self.reopened(extract, tools, keys).await?;
         }
@@ -1715,7 +1745,7 @@ impl GateSession {
             facts: Vec::new(),
             blobs: Vec::new(),
         };
-        let seq = write(
+        let seq = (write.append)(
             Replay {
                 snapshot: None,
                 facts: unseen,
@@ -1725,6 +1755,13 @@ impl GateSession {
         )
         .map_err(StoreError::from)?;
         let Collect { next, facts, blobs } = sink;
+        let touch = if let Some(index) = write.index
+            && let Some(prompt) = first_prompt(&facts)
+        {
+            Some((index.reserve(self.session().id())?, prompt))
+        } else {
+            None
+        };
         self.log.tail.extend((first..).zip(facts.iter().cloned()));
         for (seq, fact) in (first..).zip(&facts) {
             self.log.waypoints.made(seq, fact);
@@ -1778,7 +1815,11 @@ impl GateSession {
             reader.store(self.log.last, Ordering::Release);
             self.log.trim();
         }
-        Ok((seq, self.log.last))
+        let receipt = AppendReceipt {
+            seq,
+            summary: touch.map(|(turn, prompt)| turn.committed(prompt)),
+        };
+        Ok((receipt, next - 1))
     }
 
     fn compaction(&self, fact: &StoredFact, extract: &dyn Extract) -> bool {
@@ -1846,17 +1887,17 @@ impl GateSession {
 
     pub(crate) fn abandon_call(
         &mut self,
-        id: String,
+        id: &str,
         extract: &dyn Extract,
         keys: &AtomMap<String, Key>,
     ) -> Result<Option<(u64, &'static str)>, GatesError> {
-        if !keys.contains_key(&id) || crate::sim::mutated(crate::sim::Mutation::AbandonSkipped) {
+        if !keys.contains_key(id) || crate::sim::mutated(crate::sim::Mutation::AbandonSkipped) {
             return Ok(None);
         }
-        let &(call, block) = self.facts.uses.get(&id).ok_or_else(|| {
+        let &(call, block) = self.facts.uses.get(id).ok_or_else(|| {
             GatesError::Facts(format!("call {id} has no tool use in the open turn"))
         })?;
-        let (status, message) = if self.facts.queued.contains_key(&id) {
+        let (status, message) = if self.facts.queued.contains_key(id) {
             (Status::NotRun, NOT_RUN)
         } else {
             (Status::Unknown, ABANDONED)
@@ -1865,11 +1906,11 @@ impl GateSession {
         let (_, bytes) = extract.result_bytes(&output).map_err(GatesError::Facts)?;
         self.result(call, block, status, &bytes)?;
         self.facts.resulted.insert((call, block));
-        keys.remove_if(&id, |_| true);
-        if let Some((target, tool)) = self.facts.queued.remove(&id) {
+        keys.remove_if(id, |_| true);
+        if let Some((target, tool)) = self.facts.queued.remove(id) {
             let intent = Fact::Intent(Intent {
                 turn: Some(self.facts.turn.clone()),
-                call_id: id.clone(),
+                call_id: id.to_owned(),
                 tool,
                 target: IntentTarget::ToolUse(target),
                 cell: false,
@@ -1877,7 +1918,7 @@ impl GateSession {
             self.log.push(intent);
         }
         let fact = Fact::EffectResult(EffectResult {
-            call_id: id,
+            call_id: id.to_owned(),
             output: Value::Inline(output),
             duration_ns: None,
             status: None,
@@ -1995,7 +2036,7 @@ pub struct GateFactLog {
     pub(crate) config: Arc<GateConfig>,
     session: Session,
     task: OnceCell<GateTask>,
-    last: AtomicU64,
+    owners: Option<Arc<AtomMap<String, String>>>,
     absent_at_replay: std::sync::atomic::AtomicBool,
     frontier: Frontier,
     pub(crate) keys: Arc<AtomMap<String, Key>>,
@@ -2059,7 +2100,7 @@ impl GateFactLog {
             config,
             session,
             task: OnceCell::new(),
-            last: AtomicU64::new(0),
+            owners: None,
             absent_at_replay: std::sync::atomic::AtomicBool::new(false),
             frontier: frontier(),
             keys: Arc::new(AtomMap::new()),
@@ -2110,7 +2151,7 @@ impl GateFactLog {
 
     #[must_use]
     pub fn last(&self) -> u64 {
-        self.last.load(Ordering::Acquire)
+        self.task.get().map_or(0, GateTask::last)
     }
 
     async fn held(&self, input: &InputKind) -> Result<bool, StoreError> {
@@ -2283,19 +2324,16 @@ impl GateFactLog {
 
     pub(crate) async fn abandon(&self, id: &str) -> Result<Option<ToolOutput>, String> {
         let task = self.task().await.map_err(|error| error.to_string())?;
-        let seq = task
-            .abandon(
-                self.extract(),
-                Arc::clone(&self.config.tools),
-                Arc::clone(&self.keys),
-                id.to_owned(),
-            )
-            .await
-            .map_err(|error| error.to_string())?;
-        Ok(seq.map(|(seq, message)| {
-            self.last.fetch_max(seq, Ordering::Release);
-            ToolOutput::error(message)
-        }))
+        task.abandon(
+            self.extract(),
+            Arc::clone(&self.config.tools),
+            Arc::clone(&self.keys),
+            id.to_owned(),
+            self.owners.clone(),
+        )
+        .await
+        .map(|message| message.map(ToolOutput::error))
+        .map_err(|error| error.to_string())
     }
 
     pub async fn sync(&self) -> Result<(), GatesError> {
@@ -2360,8 +2398,6 @@ impl GateFactLog {
                 {
                     None if self.task.get().is_none() => {
                         self.absent_at_replay.store(true, Ordering::Release);
-                        reader.store(0, Ordering::Release);
-                        self.last.store(0, Ordering::Release);
                         return Ok((
                             Replay {
                                 snapshot: None,
@@ -2393,18 +2429,15 @@ impl GateFactLog {
         } else {
             self.task().await.map_err(stored)?
         };
-        let (replay, last) = task
-            .replay(
-                Arc::clone(reader),
-                wanted.map(|(family, format)| (family.to_owned(), format)),
-                self.extract(),
-                Arc::clone(&self.config.tools),
-                Arc::clone(&self.keys),
-            )
-            .await
-            .map_err(stored)?;
-        self.last.store(last, Ordering::Release);
-        Ok((replay, last))
+        task.replay(
+            Arc::clone(reader),
+            wanted.map(|(family, format)| (family.to_owned(), format)),
+            self.extract(),
+            Arc::clone(&self.config.tools),
+            Arc::clone(&self.keys),
+        )
+        .await
+        .map_err(stored)
     }
 
     pub async fn visit<R: Send + 'static>(
@@ -2412,17 +2445,15 @@ impl GateFactLog {
         visit: impl FnOnce(&mut dyn Iterator<Item = &StoredFact>) -> R + Send + 'static,
     ) -> Result<R, StoreError> {
         let task = self.task().await.map_err(stored)?;
-        let (visited, last) = task
-            .visit(
-                self.extract(),
-                Arc::clone(&self.config.tools),
-                Arc::clone(&self.keys),
-                visit,
-            )
-            .await
-            .map_err(stored)?;
-        self.last.store(last, Ordering::Release);
-        Ok(visited)
+        task.visit(
+            self.extract(),
+            Arc::clone(&self.config.tools),
+            Arc::clone(&self.keys),
+            visit,
+        )
+        .await
+        .map(|(visited, _)| visited)
+        .map_err(stored)
     }
 
     pub async fn visit_sequenced<R: Send + 'static>(
@@ -2430,18 +2461,16 @@ impl GateFactLog {
         visit: impl FnOnce(&mut dyn Iterator<Item = (u64, &StoredFact)>) -> R + Send + 'static,
     ) -> Result<R, StoreError> {
         let task = self.task().await.map_err(stored)?;
-        let (visited, last) = task
-            .visit_sequenced(
-                Arc::clone(&self.frontier),
-                self.extract(),
-                Arc::clone(&self.config.tools),
-                Arc::clone(&self.keys),
-                visit,
-            )
-            .await
-            .map_err(stored)?;
-        self.last.store(last, Ordering::Release);
-        Ok(visited)
+        task.visit_sequenced(
+            Arc::clone(&self.frontier),
+            self.extract(),
+            Arc::clone(&self.config.tools),
+            Arc::clone(&self.keys),
+            visit,
+        )
+        .await
+        .map(|(visited, _)| visited)
+        .map_err(stored)
     }
 
     pub async fn visit_from<S: Send + 'static>(
@@ -2452,37 +2481,33 @@ impl GateFactLog {
         visit: impl FnMut(&mut S, u64, &StoredFact) -> ControlFlow<()> + Send + 'static,
     ) -> Result<S, StoreError> {
         let task = self.task().await.map_err(stored)?;
-        let (state, last) = task
-            .visit_from(
-                through,
-                turn.map(str::to_owned),
-                self.extract(),
-                Arc::clone(&self.config.tools),
-                Arc::clone(&self.keys),
-                state,
-                visit,
-            )
-            .await
-            .map_err(stored)?;
-        self.last.store(last, Ordering::Release);
-        Ok(state)
+        task.visit_from(
+            through,
+            turn.map(str::to_owned),
+            self.extract(),
+            Arc::clone(&self.config.tools),
+            Arc::clone(&self.keys),
+            state,
+            visit,
+        )
+        .await
+        .map(|(state, _)| state)
+        .map_err(stored)
     }
 
     /// The turns this session's facts name, folded with its resend window: from a fold snapshot's
     /// turn index when it still covers the live gates, otherwise by folding every turn fact.
     pub async fn turn_index(&self) -> Result<TurnIndex, StoreError> {
         let task = self.task().await.map_err(stored)?;
-        let (index, last) = task
-            .turn_index(
-                Arc::clone(&self.frontier),
-                self.extract(),
-                Arc::clone(&self.config.tools),
-                Arc::clone(&self.keys),
-            )
-            .await
-            .map_err(stored)?;
-        self.last.store(last, Ordering::Release);
-        Ok(index)
+        task.turn_index(
+            Arc::clone(&self.frontier),
+            self.extract(),
+            Arc::clone(&self.config.tools),
+            Arc::clone(&self.keys),
+        )
+        .await
+        .map(|(index, _)| index)
+        .map_err(stored)
     }
 
     /// Folds every fact that names a turn into state, one at a time and in log order.
@@ -2492,18 +2517,16 @@ impl GateFactLog {
         fold: impl FnMut(&mut S, &StoredFact) + Send + 'static,
     ) -> Result<S, StoreError> {
         let task = self.task().await.map_err(stored)?;
-        let (state, last) = task
-            .fold_turns(
-                self.extract(),
-                Arc::clone(&self.config.tools),
-                Arc::clone(&self.keys),
-                state,
-                fold,
-            )
-            .await
-            .map_err(stored)?;
-        self.last.store(last, Ordering::Release);
-        Ok(state)
+        task.fold_turns(
+            self.extract(),
+            Arc::clone(&self.config.tools),
+            Arc::clone(&self.keys),
+            state,
+            fold,
+        )
+        .await
+        .map(|(state, _)| state)
+        .map_err(stored)
     }
 
     async fn persisted(&self, snapshot: Snapshot) -> Result<(), StoreError> {
@@ -2520,7 +2543,11 @@ impl GateFactLog {
     }
 
     pub async fn append_at_tip(&self, write: Append) -> Result<u64, StoreError> {
-        self.appended(&self.frontier, None, write).await
+        self.append_at_tip_receipt(write).await?.settle().await
+    }
+
+    pub async fn append_at_tip_receipt(&self, write: Append) -> Result<AppendReceipt, StoreError> {
+        self.accepted(&self.frontier, None, write).await
     }
 
     async fn appended(
@@ -2529,33 +2556,29 @@ impl GateFactLog {
         after: Option<u64>,
         write: Append,
     ) -> Result<u64, StoreError> {
+        self.accepted(reader, after, write).await?.settle().await
+    }
+
+    async fn accepted(
+        &self,
+        reader: &Frontier,
+        after: Option<u64>,
+        write: Append,
+    ) -> Result<AppendReceipt, StoreError> {
         let task = self.task_for_append(after).await.map_err(stored)?;
-        let prompted: Arc<Slot<Option<String>>> = Arc::new(Slot::default());
-        let seen = Arc::clone(&prompted);
-        let write: Append = Box::new(move |replay, sink| {
-            let mut observed = Prompted { sink, prompt: None };
-            let seq = write(replay, &mut observed)?;
-            if let Some(prompt) = observed.prompt {
-                seen.put(prompt);
-            }
-            Ok(seq)
-        });
-        let (seq, last) = task
-            .append(
-                Arc::clone(reader),
-                after,
-                write,
-                self.extract(),
-                Arc::clone(&self.config.tools),
-                Arc::clone(&self.keys),
-            )
-            .await
-            .map_err(stored)?;
-        self.last.store(last, Ordering::Release);
-        if let (Some(index), Some(prompt)) = (&self.index, prompted.take()) {
-            index.touch(self.session.id(), prompt).await?;
-        }
-        Ok(seq)
+        task.append(
+            Arc::clone(reader),
+            after,
+            FactWrite {
+                append: write,
+                index: self.index.clone(),
+            },
+            self.extract(),
+            Arc::clone(&self.config.tools),
+            Arc::clone(&self.keys),
+        )
+        .await
+        .map_err(stored)
     }
 }
 
@@ -2707,7 +2730,7 @@ pub struct GateFacts {
     config: Arc<GateConfig>,
     logs: AtomMap<String, Arc<GateFactLog>>,
     index: Arc<SessionIndex>,
-    pub(crate) calls: AtomMap<String, String>,
+    pub(crate) calls: Arc<AtomMap<String, String>>,
     pins: bool,
     #[cfg(not(nanocode_gates_only))]
     cells: Option<Arc<crate::cells::GateCells>>,
@@ -2716,10 +2739,7 @@ pub struct GateFacts {
 impl GateFacts {
     #[must_use]
     pub fn new(config: GateConfig) -> Self {
-        let index = Arc::new(SessionIndex {
-            gates: Arc::clone(&config.store),
-            sessions: OnceCell::new(),
-        });
+        let index = Arc::new(SessionIndex::new(Arc::clone(&config.store)));
         Self {
             #[cfg(not(nanocode_gates_only))]
             cells: config
@@ -2729,7 +2749,7 @@ impl GateFacts {
             config: Arc::new(config),
             logs: AtomMap::new(),
             index,
-            calls: AtomMap::new(),
+            calls: Arc::default(),
             pins: false,
         }
     }
@@ -2752,9 +2772,7 @@ impl GateFacts {
         let Some(log) = log else {
             return Ok(None);
         };
-        let result = log.abandon(id).await?;
-        self.calls.remove_if(id, |owner| owner == log.session.id());
-        Ok(result)
+        log.abandon(id).await
     }
 
     pub(crate) fn config(&self) -> &GateConfig {
@@ -2818,6 +2836,7 @@ impl GateFacts {
         }
         let mut made = GateFactLog::new(Arc::clone(&self.config), Session::new(state));
         made.index = Some(Arc::clone(&self.index));
+        made.owners = Some(Arc::clone(&self.calls));
         made.pins = self.pins;
         let made = Arc::new(made);
         self.logs.update(|logs| {
@@ -2984,309 +3003,22 @@ fn final_text(extract: &dyn Extract, response: &RawValue) -> Option<String> {
     (!calls && !text.is_empty()).then_some(text)
 }
 
-#[derive(Clone)]
-struct Indexed {
-    summary: Option<StateSummary>,
-    kept: Option<String>,
-    listed: bool,
-}
-
-#[derive(Clone, Default)]
-struct Sessions {
-    known: OrdMap<String, Indexed>,
-    newest: Option<(u64, String)>,
-}
-
-pub(crate) struct SessionIndex {
-    gates: SharedGates,
-    sessions: OnceCell<Atom<Sessions>>,
-}
-
-fn invalid(error: serde_json::Error) -> StoreError {
-    StoreError::Backend(format!("a session record is invalid: {error}"))
-}
-
-const FACING: [&str; 3] = ["root", "fork", "branch"];
-
-fn facing(summary: &StateSummary) -> bool {
-    match summary.attributes.get("origin") {
-        Some(origin) => FACING.contains(&origin.as_str()),
-        None => summary.parent.is_none(),
-    }
-}
-
-fn stable(summary: Option<&StateSummary>) -> Result<String, StoreError> {
-    let Some(summary) = summary else {
-        return Ok(String::new());
-    };
-    let mut value: serde_json::Value = serde_json::from_str(&summary.value).map_err(invalid)?;
-    if let Some(record) = value.as_object_mut() {
-        record.remove("updated_at_ms");
-    }
-    let mut stable = summary.clone();
-    stable.updated_at_ms = 0;
-    stable.value = serde_json::to_string(&value).map_err(invalid)?;
-    serde_json::to_string(&stable).map_err(invalid)
-}
-
-fn touched(
-    summary: &StateSummary,
-    at: u64,
-    prompt: Option<String>,
-) -> Result<StateSummary, StoreError> {
-    let mut next = summary.clone();
-    next.updated_at_ms = summary.updated_at_ms.max(at);
-    let mut value: serde_json::Value = serde_json::from_str(&summary.value).map_err(invalid)?;
-    if let Some(record) = value.as_object_mut() {
-        record.insert("updated_at_ms".to_owned(), next.updated_at_ms.into());
-    }
-    next.value = serde_json::to_string(&value).map_err(invalid)?;
-    next.preview = if crate::sim::mutated(crate::sim::Mutation::PreviewForgotten) {
-        prompt.or(next.preview)
-    } else {
-        next.preview.or(prompt)
-    };
-    Ok(next)
-}
-
-impl SessionIndex {
-    #[inline(never)]
-    fn sessions<'a>(&'a self) -> crate::GateFuture<'a, Result<&'a Atom<Sessions>, StoreError>> {
-        Box::pin(self.sessions_inner())
-    }
-
-    async fn sessions_inner(&self) -> Result<&Atom<Sessions>, StoreError> {
-        self.sessions
-            .get_or_try_init(|| async {
-                let mut sessions = Sessions::default();
-                if self.gates.keeps_records() {
-                    for (state_id, body) in self.gates.records().await? {
-                        let summary: Option<StateSummary> =
-                            serde_json::from_slice(&body).map_err(invalid)?;
-                        let kept = Some(stable(summary.as_ref())?);
-                        if let Some(summary) = summary.as_ref().filter(|summary| facing(summary))
-                            && sessions
-                                .newest
-                                .as_ref()
-                                .is_none_or(|(at, _)| summary.updated_at_ms > *at)
-                        {
-                            sessions.newest = Some((summary.updated_at_ms, state_id.clone()));
-                        }
-                        sessions.known.insert(
-                            state_id,
-                            Indexed {
-                                summary,
-                                kept,
-                                listed: true,
-                            },
-                        );
-                    }
-                }
-                Ok::<_, StoreError>(Atom::new(sessions))
-            })
-            .await
-    }
-
-    async fn summary(&self, state_id: &str) -> Result<Option<StateSummary>, StoreError> {
-        Ok(self.sessions().await?.read(|sessions| {
-            sessions
-                .known
-                .get(state_id)
-                .and_then(|known| known.summary.clone())
-        }))
-    }
-
-    async fn remember(
-        &self,
-        state_id: &str,
-        summary: Option<StateSummary>,
-    ) -> Result<(), StoreError> {
-        let known = self.summary(state_id).await?;
-        let summary = summary.map(|mut summary| {
-            summary.preview = known
-                .as_ref()
-                .and_then(|known| known.preview.clone())
-                .or(summary.preview);
-            summary
-        });
-        self.settle(state_id, summary, true).await
-    }
-
-    async fn describe(&self, state_id: &str, summary: StateSummary) -> Result<(), StoreError> {
-        self.sessions().await?.update(|sessions| {
-            if !sessions.known.contains_key(state_id) {
-                sessions.known.insert(
-                    state_id.to_owned(),
-                    Indexed {
-                        summary: Some(summary.clone()),
-                        kept: None,
-                        listed: false,
-                    },
-                );
-            }
-        });
-        Ok(())
-    }
-
-    async fn touch(&self, state_id: &str, prompt: Option<String>) -> Result<(), StoreError> {
-        let Some(known) = self.summary(state_id).await? else {
-            return Ok(());
-        };
-        let after = self
-            .sessions()
-            .await?
-            .read(|sessions| match &sessions.newest {
-                Some((at, newest)) if newest != state_id => at + 1,
-                Some(_) | None => 0,
-            });
-        let next = touched(&known, nanocode_platform::unix_millis().max(after), prompt)?;
-        self.settle(state_id, Some(next), true).await
-    }
-
-    async fn settle(
-        &self,
-        state_id: &str,
-        summary: Option<StateSummary>,
-        listed: bool,
-    ) -> Result<(), StoreError> {
-        let atom = self.sessions().await?;
-        let kept = stable(summary.as_ref())?;
-        let keeps = self.gates.keeps_records()
-            && !crate::sim::mutated(crate::sim::Mutation::SessionUnindexed);
-        let root = summary
-            .as_ref()
-            .filter(|summary| facing(summary))
-            .map(|summary| summary.updated_at_ms);
-        let write = atom.update(|sessions| {
-            let previous = sessions
-                .known
-                .get(state_id)
-                .and_then(|known| known.kept.clone());
-            let changed = previous.as_deref() != Some(kept.as_str());
-            let behind = root.is_some()
-                && sessions
-                    .newest
-                    .as_ref()
-                    .is_none_or(|(_, newest)| newest != state_id);
-            let write = keeps && listed && (changed || behind);
-            if write {
-                match root {
-                    Some(at) => sessions.newest = Some((at, state_id.to_owned())),
-                    None if sessions
-                        .newest
-                        .as_ref()
-                        .is_some_and(|(_, newest)| newest == state_id) =>
-                    {
-                        sessions.newest = None;
-                    }
-                    None => {}
-                }
-            }
-            sessions.known.insert(
-                state_id.to_owned(),
-                Indexed {
-                    summary: summary.clone(),
-                    kept: if write { Some(kept.clone()) } else { previous },
-                    listed,
-                },
-            );
-            write
-        });
-        if !write {
-            return Ok(());
-        }
-        let body = serde_json::to_vec(&summary).map_err(invalid)?;
-        let written = self.gates.put_record(&Session::new(state_id), &body).await;
-        if written.is_err() {
-            atom.update(|sessions| {
-                if let Some(known) = sessions.known.get_mut(state_id) {
-                    known.kept = None;
-                }
-                if sessions
-                    .newest
-                    .as_ref()
-                    .is_some_and(|(_, newest)| newest == state_id)
-                {
-                    sessions.newest = None;
-                }
-            });
-        }
-        written
-    }
-
-    async fn listed(
-        &self,
-        scope: Option<&str>,
-        limit: usize,
-        keep: impl Fn(&str, &StateSummary) -> bool,
-    ) -> Result<Vec<(String, StateSummary)>, StoreError> {
-        let mut listed: Vec<(String, StateSummary)> = self.sessions().await?.read(|sessions| {
-            sessions
-                .known
-                .iter()
-                .filter_map(|(state_id, known)| {
-                    let summary = known.summary.as_ref().filter(|_| known.listed)?;
-                    (scope.is_none_or(|scope| summary.scope.as_deref() == Some(scope))
-                        && keep(state_id, summary))
-                    .then(|| (state_id.clone(), summary.clone()))
-                })
-                .collect()
-        });
-        nanocode_sync::sort::sort_unstable_by(&mut listed, |(left_id, left), (right_id, right)| {
-            right
-                .updated_at_ms
-                .cmp(&left.updated_at_ms)
-                .then_with(|| right_id.cmp(left_id))
-        });
-        listed.truncate(limit);
-        Ok(listed)
-    }
-}
-
-struct Prompted<'a> {
-    sink: &'a mut dyn FactSink,
-    prompt: Option<Option<String>>,
-}
-
-impl FactSink for Prompted<'_> {
-    fn next(&self) -> u64 {
-        self.sink.next()
-    }
-
-    fn put_blob(&mut self, digest: &Digest, json: &RawValue) -> Result<(), FoldError> {
-        self.sink.put_blob(digest, json)
-    }
-
-    fn put_interned(&mut self, digest: &Digest, json: &RawValue) -> Result<(), FoldError> {
-        self.sink.put_interned(digest, json)
-    }
-
-    fn append(&mut self, fact: StoredFact) -> Result<u64, FoldError> {
-        if let Fact::Input(input) = &fact
+fn first_prompt(facts: &[StoredFact]) -> Option<Option<String>> {
+    let mut prompt = None;
+    for fact in facts {
+        if let Fact::Input(input) = fact
             && input.kind != InputKind::Harness
         {
-            let text = match &input.value {
-                Value::Inline(json) => serde_json::from_str::<serde_json::Value>(json.get())
-                    .ok()
-                    .and_then(|value| prompt_preview(&value)),
-                Value::Blob(_) => None,
-            };
-            self.prompt = Some(self.prompt.take().flatten().or(text));
+            prompt = Some(None);
+            if let Value::Inline(json) = &input.value
+                && let Ok(value) = serde_json::from_str(json.get())
+                && let Some(text) = prompt_preview(&value)
+            {
+                return Some(Some(text));
+            }
         }
-        self.sink.append(fact)
     }
-
-    fn cache_due(&self) -> bool {
-        self.sink.cache_due()
-    }
-
-    fn cache(&mut self, snapshot: &Snapshot) -> Result<Vec<(u64, StoredFact)>, FoldError> {
-        self.sink.cache(snapshot)
-    }
-
-    fn values(&self) -> Option<&Values> {
-        self.sink.values()
-    }
+    prompt
 }
 
 pub struct GateStateStore {
@@ -3365,7 +3097,7 @@ impl StateStore for GateStateStore {
                 .facts
                 .index
                 .listed(scope.as_deref(), limit, |state_id, summary| {
-                    keep(state_id) && facing(summary)
+                    keep(state_id) && summary.facing()
                 })
                 .await?;
             Ok(Some(

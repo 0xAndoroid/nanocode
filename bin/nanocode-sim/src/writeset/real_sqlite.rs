@@ -232,6 +232,7 @@ struct GateRow {
 #[derive(Clone, Default)]
 struct Tables {
     formats: BTreeMap<String, String>,
+    indexes: BTreeSet<&'static str>,
     roots: BTreeMap<i64, Root>,
     gates: BTreeMap<i64, GateRow>,
     spill: BTreeMap<(i64, i64), Arc<[u8]>>,
@@ -357,6 +358,8 @@ impl Params<'_> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Statement {
     Create,
+    CreateIndex(&'static str),
+    Indexes,
     CreateSpill,
     SpillPresent,
     RootPresent,
@@ -390,7 +393,7 @@ enum Statement {
 }
 
 impl Statement {
-    fn of(sql: &str) -> Self {
+    fn of(sql: &'static str) -> Self {
         let kind = if sql.starts_with("DELETE FROM mws_gate WHERE id IN (SELECT s.gate FROM mws_spill") {
             Self::RetireSpilledBelow
         } else if sql.starts_with("DELETE FROM mws_gate WHERE id IN") {
@@ -407,6 +410,10 @@ impl Statement {
             Self::CreateSpill
         } else if sql.starts_with("CREATE TABLE") {
             Self::Create
+        } else if let Some(index) = sql.strip_prefix("CREATE INDEX IF NOT EXISTS ") {
+            Self::CreateIndex(index.split_once(" ON ").expect("index names its table").0)
+        } else if sql.starts_with("SELECT name FROM sqlite_master WHERE type = 'index'") {
+            Self::Indexes
         } else if sql.contains("FROM sqlite_master") && sql.contains("'mws_gate'") {
             Self::RootPresent
         } else if sql.starts_with("ALTER TABLE mws_gate ADD COLUMN root") {
@@ -608,6 +615,15 @@ impl Tables {
         };
         match kind {
             Statement::Create => Ok(Vec::new()),
+            Statement::CreateIndex(name) => {
+                self.indexes.insert(name);
+                Ok(Vec::new())
+            }
+            Statement::Indexes => Ok(self
+                .indexes
+                .iter()
+                .map(|name| vec![Cell::Text((*name).to_owned())])
+                .collect()),
             Statement::CreateSpill => {
                 self.spill_table = true;
                 Ok(Vec::new())

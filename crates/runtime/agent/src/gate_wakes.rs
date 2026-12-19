@@ -129,9 +129,8 @@ impl GateWakes {
     ) -> Result<Self, StoreError> {
         let wake_session = wake_session(session_id);
         let state = if store.keeps_records() {
-            let records = store.records().await?;
-            match records.into_iter().find(|(id, _)| id == wake_session.id()) {
-                Some((_, body)) => serde_json::from_slice::<WakeState>(&body).map_err(|error| {
+            match store.record(&wake_session).await? {
+                Some(body) => serde_json::from_slice::<WakeState>(&body).map_err(|error| {
                     StoreError::Backend(format!(
                         "corrupt gate wake record for {}: {error}",
                         wake_session.id()
