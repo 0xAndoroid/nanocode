@@ -157,7 +157,9 @@ pub(super) fn prepare<'a>(
             &home,
             &std::env::vars().collect::<Vec<_>>(),
         )?;
-        let (clients, google_override) = auth_mode::apply(resolved_auth, &home, clients)?;
+        let mut clients = clients;
+        let (embed, google_override) = auth_mode::apply(resolved_auth, &home, clients.embed)?;
+        clients.embed = embed;
         let defaulted = requested_model.is_none()
             && requested_harness.is_none()
             && clients.codex_models().is_none();

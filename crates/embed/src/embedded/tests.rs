@@ -22,7 +22,7 @@ use nanocode::{
 use serde_json::{Value, json, value::RawValue};
 
 use super::{Cua, OpenOptions, Session};
-use crate::host::ModelClients;
+use crate::host::EmbedClients;
 
 const MOCK_CUA_DRIVER: &str = r#"#!/usr/bin/env python3
 import json, os, sys
@@ -192,7 +192,8 @@ fn claude_options(root: &Path) -> OpenOptions {
     }
 }
 
-fn mock_claude_clients(workdir: String) -> (ModelClients, mpsc::Receiver<Value>) {
+#[cfg(feature = "cua")]
+fn mock_claude_clients(workdir: String) -> (EmbedClients, mpsc::Receiver<Value>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let endpoint = format!("http://{}/v1/messages", listener.local_addr().unwrap());
     let (bodies, requests) = mpsc::channel();
@@ -206,7 +207,7 @@ fn mock_claude_clients(workdir: String) -> (ModelClients, mpsc::Receiver<Value>)
             bodies.send(serde_json::from_slice(&body).unwrap()).unwrap();
         })
     });
-    let clients = ModelClients::default().claude(move || {
+    let clients = EmbedClients::default().claude(move || {
         ClaudeClient::new(
             ClaudeClient::http_client(),
             endpoint.clone(),
@@ -216,6 +217,7 @@ fn mock_claude_clients(workdir: String) -> (ModelClients, mpsc::Receiver<Value>)
     (clients, requests)
 }
 
+#[cfg(feature = "cua")]
 #[test]
 fn embedded_claude_session_runs_configured_cua_driver_with_mcp_not_current_exe() {
     let dir = TempDir::new();
@@ -290,6 +292,7 @@ fn embedded_claude_session_runs_configured_cua_driver_with_mcp_not_current_exe()
     );
 }
 
+#[cfg(feature = "cua")]
 #[test]
 fn embedded_claude_session_marks_cua_unavailable_on_config_error_and_tool_reports_cause() {
     let dir = TempDir::new();
@@ -458,7 +461,7 @@ fn embedded_claude_and_codex_cache_python_while_the_dispatcher_changes() {
             options.harness = "codex".into();
             options.model = "gpt-6-astra".into();
             options.env = HashMap::from([("OPENAI_API_KEY".into(), "local-fixture".into())]);
-            ModelClients::default().openai(move || {
+            EmbedClients::default().openai(move || {
                 OpenAi::builder(OpenAiAuth::api_key("local-fixture"))
                     .api_base_url(url.clone())
                     .transport(ResponsesTransport::Https)
@@ -467,7 +470,7 @@ fn embedded_claude_and_codex_cache_python_while_the_dispatcher_changes() {
                     .websocket_warmup(false)
             })
         } else {
-            ModelClients::default().claude(move || {
+            EmbedClients::default().claude(move || {
                 ClaudeClient::new(
                     ClaudeClient::http_client(),
                     format!("{url}/messages"),

@@ -653,8 +653,10 @@ impl AgentFactory for RoutedFactory {
                         None => (checkpoint, None),
                     };
                     #[cfg(nanocode_gates_only)]
-                    let (checkpoint, provider): (SessionCheckpoint, Option<String>) =
-                        (checkpoint, None);
+                    let (checkpoint, provider): (
+                        SessionCheckpoint,
+                        Option<String>,
+                    ) = (checkpoint, None);
                     if provider.is_none() && checkpoint.family() == parent.harness_family() {
                         return parent
                             .restore_native_runtime(checkpoint, host_context)

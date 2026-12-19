@@ -15,12 +15,12 @@ use nanocode_tool_host::embedded::HostFuture;
 use serde::{Serialize, Serializer, ser::SerializeMap};
 use serde_json::{Map, Value};
 
+#[cfg(feature = "full")]
+use crate::SubagentUpdates;
 use crate::{
     AgentEvents,
     events::{AgentEvent, AgentEventKind, AgentEventTiming, monotonic_now_ns},
 };
-#[cfg(feature = "full")]
-use crate::SubagentUpdates;
 
 const MERGED_FIELDS: [&str; 6] = [
     "item_id",
@@ -318,11 +318,15 @@ fn coalesce(batch: Vec<SessionEvent>) -> Vec<SessionEvent> {
 }
 
 impl Sources {
-    fn subagents_done(&self) -> bool {
+    const fn subagents_done(&self) -> bool {
         #[cfg(feature = "full")]
-        { self.subagents.is_none() }
+        {
+            self.subagents.is_none()
+        }
         #[cfg(not(feature = "full"))]
-        { true }
+        {
+            true
+        }
     }
 
     fn poll_batch(&mut self, context: &mut Context<'_>) -> Poll<Option<Vec<SessionEvent>>> {
@@ -394,9 +398,7 @@ impl SessionEvents {
     ) -> (Self, HostFuture<'static, ()>) {
         let (requests, drains) = mpsc::unbounded_channel();
         let outcome = Arc::new(OnceLock::new());
-        let sources = Sources {
-            agent: Some(agent),
-        };
+        let sources = Sources { agent: Some(agent) };
         let pump = Box::pin(run(sources, drains, Arc::clone(&outcome), window, sink));
         (Self { requests, outcome }, pump)
     }
@@ -467,7 +469,8 @@ async fn run(
                 Poll::Pending => {}
             }
             if let Some(period) = period {
-                let (_, timer) = tick.get_or_insert_with(|| (period, Box::pin(nanocode_platform::sleep(period))));
+                let (_, timer) = tick
+                    .get_or_insert_with(|| (period, Box::pin(nanocode_platform::sleep(period))));
                 if timer.as_mut().poll(context).is_ready() {
                     tick = None;
                     return Poll::Ready(Polled::Tick);

@@ -121,30 +121,7 @@ pub fn image_path(text: &str, workspace: &Path) -> Option<PathBuf> {
     (IMAGE_EXTENSIONS.contains(&extension.as_str()) && path.is_file()).then_some(path)
 }
 
-pub(crate) fn over_ssh() -> bool {
-    ["SSH_TTY", "SSH_CONNECTION", "SSH_CLIENT"]
-        .into_iter()
-        .any(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()))
-}
-
-pub fn open_url(url: &str) -> bool {
-    let mut command = if cfg!(target_os = "macos") {
-        nanocode_executor::process::Command::new("open")
-    } else if cfg!(windows) {
-        let mut command = nanocode_executor::process::Command::new("rundll32");
-        command.arg("url.dll,FileProtocolHandler");
-        command
-    } else {
-        nanocode_executor::process::Command::new("xdg-open")
-    };
-    command
-        .arg(url)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .is_ok()
-}
+pub use nanocode_embed::login::{open_url, over_ssh};
 
 fn workspace_files(workspace: &Path) -> Result<Vec<String>, String> {
     let output = std::process::Command::new("git")

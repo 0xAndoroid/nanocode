@@ -1,0 +1,45 @@
+[package]
+name = "nanocode-embed"
+autotests = false
+autobenches = false
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+description = "Headless embedded Nanocode session host, continuation, quota, and login runtime"
+
+[lib]
+name = "nanocode_embed"
+path = "src/lib.rs"
+test = true
+bench = false
+doctest = false
+
+[features]
+default = []
+cua = ["dep:nanocode-computer-repl", "dep:nanocode-computer", "nanocode-agent-host/cua"]
+
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+nanocode = { path = "../nanocode", version = "1.0.0", default-features = false, features = ["antigravity", "code-mode", "codex", "pi"] }
+nanocode-agent.workspace = true
+nanocode-agent-host = { path = "../integrations/agent-host", version = "1.0.0", default-features = false }
+nanocode-computer = { path = "../integrations/computer", version = "1.0.0", optional = true }
+nanocode-computer-repl = { path = "../integrations/computer-repl", version = "1.0.0", optional = true }
+nanocode-executor.workspace = true
+nanocode-home.workspace = true
+nanocode-http.workspace = true
+nanocode-platform.workspace = true
+nanocode-store-sqlite.workspace = true
+nanocode-sync.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[target.'cfg(not(target_family = "wasm"))'.dev-dependencies]
+nanocode-compression.workspace = true
+nanocode-process.workspace = true
+nanocode-websocket.workspace = true
+
+[lints]
+workspace = true

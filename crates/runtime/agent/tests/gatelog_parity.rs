@@ -11,13 +11,13 @@
 use std::sync::Arc;
 
 use nanocode_agent::gate_log::{GateLog, SyncTurnFacts, TurnFacts};
-use nanocode_agent::{Submission, Submitted, TurnState};
 use nanocode_agent::input::Prompt;
 use nanocode_agent::turn_log::TurnLog;
-use nanocode_gatelog::{Codec, MemoryGates, Session, ThinkingRetention, AtRisk};
+use nanocode_agent::{Submission, Submitted, TurnState};
+use nanocode_gatelog::{AtRisk, Codec, MemoryGates, Session, ThinkingRetention};
 use nanocode_gates::{
-    Extract, Extracted, GateConfig, GateFactLog, GateFacts, Intended, Policy, SharedGates,
-    Tools, Window,
+    Extract, Extracted, GateConfig, GateFactLog, GateFacts, Intended, Policy, SharedGates, Tools,
+    Window,
 };
 use nanocode_tool_host::effects::EffectClass;
 use serde_json::{Map, json, value::RawValue};
@@ -27,17 +27,25 @@ use serde_json::{Map, json, value::RawValue};
 struct MinimalExtract;
 impl Extract for MinimalExtract {
     fn blocks(&self, _: &RawValue) -> Result<Extracted, String> {
-        Ok(Extracted { blocks: Vec::new(), cost: 0, retrievable: false })
+        Ok(Extracted {
+            blocks: Vec::new(),
+            cost: 0,
+            retrievable: false,
+        })
     }
     fn response(&self, _: &[nanocode_gatelog::Block]) -> Result<Box<RawValue>, String> {
         serde_json::value::to_raw_value(&json!({})).map_err(|e| e.to_string())
     }
-    fn intended(&self, _: &[nanocode_gatelog::Block], _: usize) -> Option<Intended> { None }
+    fn intended(&self, _: &[nanocode_gatelog::Block], _: usize) -> Option<Intended> {
+        None
+    }
 }
 
 struct MinimalTools;
 impl Tools for MinimalTools {
-    fn effect(&self, _: &str) -> EffectClass { EffectClass::None }
+    fn effect(&self, _: &str) -> EffectClass {
+        EffectClass::None
+    }
 }
 
 const SESSION_ID: &str = "parity-test";
@@ -99,19 +107,26 @@ fn open_sync(store: &Arc<MemoryGates>) -> (GateLog, Arc<SyncTurnFacts>) {
 }
 
 /// Assert two optional turn records agree on request_id and state.
-fn assert_turn_eq(prod: &Option<nanocode_agent::session_log::TurnRecord>,
-                  sync: &Option<nanocode_agent::session_log::TurnRecord>,
-                  label: &str) {
+fn assert_turn_eq(
+    prod: &Option<nanocode_agent::session_log::TurnRecord>,
+    sync: &Option<nanocode_agent::session_log::TurnRecord>,
+    label: &str,
+) {
     match (prod, sync) {
         (Some(p), Some(s)) => {
             assert_eq!(p.request_id, s.request_id, "{label}: request_id mismatch");
-            assert_eq!(p.state, s.state,
-                "{label}: state mismatch (prod={:?}, sync={:?})", p.state, s.state);
+            assert_eq!(
+                p.state, s.state,
+                "{label}: state mismatch (prod={:?}, sync={:?})",
+                p.state, s.state
+            );
         }
         (None, None) => {}
-        _ => panic!("{label}: prod returned {:?} but sync returned {:?}",
+        _ => panic!(
+            "{label}: prod returned {:?} but sync returned {:?}",
             prod.as_ref().map(|r| &r.request_id),
-            sync.as_ref().map(|r| &r.request_id)),
+            sync.as_ref().map(|r| &r.request_id)
+        ),
     }
 }
 
@@ -126,10 +141,20 @@ async fn compare_all(prod: &GateLog, sync: &GateLog, ids: &[&str], phase: &str) 
 
 /// Compare pending sets across both logs.
 async fn compare_pending(prod: &GateLog, sync: &GateLog, phase: &str) {
-    let mut pp: Vec<String> = prod.pending().await.expect("prod pending")
-        .iter().map(|r| r.request_id.clone()).collect();
-    let mut sp: Vec<String> = sync.pending().await.expect("sync pending")
-        .iter().map(|r| r.request_id.clone()).collect();
+    let mut pp: Vec<String> = prod
+        .pending()
+        .await
+        .expect("prod pending")
+        .iter()
+        .map(|r| r.request_id.clone())
+        .collect();
+    let mut sp: Vec<String> = sync
+        .pending()
+        .await
+        .expect("sync pending")
+        .iter()
+        .map(|r| r.request_id.clone())
+        .collect();
     pp.sort();
     sp.sort();
     assert_eq!(pp, sp, "{phase}: pending sets differ");
@@ -234,7 +259,9 @@ fn gatelog_crash_durability() {
             // t1: submit → start → finish(Completed)
             log.submit(&submission("t1")).await.expect("submit t1");
             log.start("t1").await.expect("start t1");
-            log.finish("t1", TurnState::Completed, &Map::new()).await.expect("finish t1");
+            log.finish("t1", TurnState::Completed, &Map::new())
+                .await
+                .expect("finish t1");
 
             // t2: submit → start (leave Running), ack so the Input fact flushes
             log.submit(&submission("t2")).await.expect("submit t2");
@@ -281,17 +308,21 @@ fn gatelog_crash_durability() {
 
         // e41c068dd semantics: re-submit of finished t1 → Existing
         let re = log.submit(&submission("t1")).await.expect("re-submit t1");
-        assert!(matches!(re, Submitted::Existing(_)),
-            "re-submit of finished t1 returns Existing after crash");
+        assert!(
+            matches!(re, Submitted::Existing(_)),
+            "re-submit of finished t1 returns Existing after crash"
+        );
 
         // new request is accepted
-        let fresh = log.submit(&submission("t_new")).await.expect("submit t_new");
+        let fresh = log
+            .submit(&submission("t_new"))
+            .await
+            .expect("submit t_new");
         assert!(matches!(fresh, Submitted::Accepted { .. }));
 
         println!("gatelog_crash_durability: passed — pending, results and re-submit survive");
     });
 }
-
 
 // ─────────────────────────────────────────────────────────────────
 // 3. Divergence detection: show that injecting a different operation
@@ -318,14 +349,19 @@ fn gatelog_divergence_detected() {
         sync.start("d1").await.expect("sync start");
 
         // Now diverge: finish on prod only (not sync)
-        prod.finish("d1", TurnState::Completed, &Map::new()).await.expect("prod finish");
+        prod.finish("d1", TurnState::Completed, &Map::new())
+            .await
+            .expect("prod finish");
         // sync stays at Running
 
         let p = prod.turn("d1").await.expect("prod").expect("exists");
         let s = sync.turn("d1").await.expect("sync").expect("exists");
 
-        assert_ne!(p.state, s.state,
-            "injected divergence: prod={:?}, sync={:?}", p.state, s.state);
+        assert_ne!(
+            p.state, s.state,
+            "injected divergence: prod={:?}, sync={:?}",
+            p.state, s.state
+        );
         assert_eq!(p.state, TurnState::Completed);
         assert_eq!(s.state, TurnState::Running);
 
@@ -334,7 +370,10 @@ fn gatelog_divergence_detected() {
             // This can't be async easily; check manually
             assert_eq!(p.state, s.state, "parity check");
         }));
-        assert!(result.is_err(), "the parity assertion fires on divergent state");
+        assert!(
+            result.is_err(),
+            "the parity assertion fires on divergent state"
+        );
 
         println!("gatelog_divergence_detected: injected divergence correctly detected");
     });
@@ -357,7 +396,9 @@ fn sync_reopen_state_survives() {
 
             log.submit(&submission("s1")).await.expect("submit s1");
             log.start("s1").await.expect("start s1");
-            log.finish("s1", TurnState::Completed, &Map::new()).await.expect("finish s1");
+            log.finish("s1", TurnState::Completed, &Map::new())
+                .await
+                .expect("finish s1");
 
             log.submit(&submission("s2")).await.expect("submit s2");
             log.start("s2").await.expect("start s2");
@@ -381,7 +422,10 @@ fn sync_reopen_state_survives() {
         let s3 = reopened.turn("s3").await.expect("s3");
         assert!(s3.is_none(), "s3 (Queued, no fact) is lost");
 
-        let re = reopened.submit(&submission("s1")).await.expect("re-submit s1");
+        let re = reopened
+            .submit(&submission("s1"))
+            .await
+            .expect("re-submit s1");
         assert!(matches!(re, Submitted::Existing(_)));
 
         println!("sync_reopen_state_survives: passed");
@@ -434,25 +478,29 @@ fn acknowledged_started_turn_survives_reopen() {
 
         let reopened = open_sync_durable(&store).await;
         let t1 = reopened.turn("t1").await.expect("t1");
-        assert!(t1.is_some(), "an acknowledging log's started turn must survive reopen");
-        assert_eq!(t1.unwrap().state, TurnState::Running,
-            "an acknowledged started turn must still be Running after reopen");
+        assert!(
+            t1.is_some(),
+            "an acknowledging log's started turn must survive reopen"
+        );
+        assert_eq!(
+            t1.unwrap().state,
+            TurnState::Running,
+            "an acknowledged started turn must still be Running after reopen"
+        );
     });
 }
-
-
 
 // 7. ContextNotice events recorded through EventLog::record persist across reopen
 // in GateLog and derive context.notice with after_model_call_index mapped from the
 // 1-based model call ordinal to the matching model.call.completed call_index.
 #[test]
 fn context_notice_persists_and_aligns_after_model_call_index() {
+    use nanocode_agent::SessionEvent;
     use nanocode_agent::durability::facts::{Fact, ModelOut, Value};
     use nanocode_agent::events::{
         AGENT_EVENT_PROTOCOL_VERSION, AgentEvent, AgentEventKind, AgentEventTiming, EventPayload,
     };
     use nanocode_agent::turn_log::{EventLog, Recording};
-    use nanocode_agent::SessionEvent;
     use nanocode_gatelog::Block;
 
     struct TextExtract;
@@ -460,7 +508,10 @@ fn context_notice_persists_and_aligns_after_model_call_index() {
         fn blocks(&self, body: &RawValue) -> Result<Extracted, String> {
             let parsed: serde_json::Value =
                 serde_json::from_str(body.get()).map_err(|e| e.to_string())?;
-            let text = parsed["content"][0]["text"].as_str().unwrap_or("").to_owned();
+            let text = parsed["content"][0]["text"]
+                .as_str()
+                .unwrap_or("")
+                .to_owned();
             Ok(Extracted {
                 blocks: vec![Block::Text(text)],
                 cost: 0,
@@ -560,7 +611,10 @@ fn context_notice_persists_and_aligns_after_model_call_index() {
                     kind: AgentEventKind::ContextNotice,
                     payload: notice_payload,
                 },
-                timing: AgentEventTiming { emitted_ns: 0, source_received_ns: None },
+                timing: AgentEventTiming {
+                    emitted_ns: 0,
+                    source_received_ns: None,
+                },
                 received_ns: 0,
             };
             let annotation = Map::new();
@@ -587,10 +641,7 @@ fn context_notice_persists_and_aligns_after_model_call_index() {
         let reopened = GateLog::new_sync_durable(make_log(&store), SESSION_ID)
             .await
             .expect("reopen sync durable");
-        let page = reopened
-            .page(0, 100)
-            .await
-            .expect("page");
+        let page = reopened.page(0, 100).await.expect("page");
 
         let mut model_call_indices = Vec::new();
         let mut notices = Vec::new();
@@ -609,8 +660,16 @@ fn context_notice_persists_and_aligns_after_model_call_index() {
             }
         }
 
-        assert_eq!(model_call_indices.len(), 2, "expected 2 model calls: {model_call_indices:?}");
-        assert_eq!(notices.len(), 1, "expected 1 persisted context.notice: {notices:?}");
+        assert_eq!(
+            model_call_indices.len(),
+            2,
+            "expected 2 model calls: {model_call_indices:?}"
+        );
+        assert_eq!(
+            notices.len(),
+            1,
+            "expected 1 persisted context.notice: {notices:?}"
+        );
         assert_eq!(notices[0]["role"], "user");
         assert_eq!(notices[0]["text"], "finish check");
         assert_eq!(
@@ -791,7 +850,10 @@ fn nested_code_mode_calls_derived_from_effect_result_metadata() {
         assert!(
             tool_calls.contains(&"toolu_exec_1/code-1".to_owned()),
             "missing nested tool.call: {tool_calls:?}, events={:?}",
-            page.events.iter().map(|e| (e.seq, e.event.get())).collect::<Vec<_>>()
+            page.events
+                .iter()
+                .map(|e| (e.seq, e.event.get()))
+                .collect::<Vec<_>>()
         );
         assert_eq!(tool_results, vec!["toolu_exec_1/code-1", "toolu_exec_1"]);
 
@@ -868,7 +930,9 @@ fn fallback_cost_derived_from_model_out_when_turn_cost_absent() {
             .expect("open sync durable");
 
         // 1. Failed Claude turn with one real ModelOut + one replayed ModelOut (replayed must not double-count).
-        log.submit(&submission("t-claude-fail")).await.expect("submit");
+        log.submit(&submission("t-claude-fail"))
+            .await
+            .expect("submit");
         log.start("t-claude-fail").await.expect("start");
         let claude_resp = serde_json::value::to_raw_value(&json!({
             "model": "claude-sonnet-4-6",
@@ -1016,7 +1080,10 @@ fn fallback_cost_derived_from_model_out_when_turn_cost_absent() {
 
         let (ty, cost) = by_turn.get("t-claude-fail").expect("t-claude-fail event");
         assert_eq!(ty, "run.failed");
-        assert!((cost.expect("claude fallback cost") - 0.000084).abs() < 1e-12, "got {cost:?}");
+        assert!(
+            (cost.expect("claude fallback cost") - 0.000084).abs() < 1e-12,
+            "got {cost:?}"
+        );
 
         let (ty, cost) = by_turn.get("t-unpriced").expect("t-unpriced event");
         assert_eq!(ty, "run.completed");
@@ -1047,7 +1114,10 @@ fn fallback_cost_derived_from_model_out_when_turn_cost_absent() {
 
         let (ty, cost) = by_turn.get("t-hedged").expect("t-hedged event");
         assert_eq!(ty, "run.completed");
-        assert!((cost.expect("hedged fallback cost") - 0.000108).abs() < 1e-12, "got {cost:?}");
+        assert!(
+            (cost.expect("hedged fallback cost") - 0.000108).abs() < 1e-12,
+            "got {cost:?}"
+        );
     });
 }
 
@@ -1118,7 +1188,9 @@ fn claude_gatelog_preserves_cache_and_output_usage() {
                 .expect("append model_out");
             let mut outcome = Map::new();
             outcome.insert("ok".to_owned(), json!("done"));
-            log.finish("t1", TurnState::Completed, &outcome).await.expect("finish");
+            log.finish("t1", TurnState::Completed, &outcome)
+                .await
+                .expect("finish");
         }
         let reopened = GateLog::new_sync_durable(make_log(&store), SESSION_ID)
             .await

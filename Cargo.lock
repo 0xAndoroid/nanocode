@@ -692,6 +692,7 @@ dependencies = [
  "nanocode-compression",
  "nanocode-computer",
  "nanocode-computer-repl",
+ "nanocode-embed",
  "nanocode-executor",
  "nanocode-home",
  "nanocode-http",
@@ -909,6 +910,28 @@ dependencies = [
  "nanocode-platform",
  "nanocode-sync",
  "nanocode-sys",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "nanocode-embed"
+version = "1.0.0"
+dependencies = [
+ "nanocode",
+ "nanocode-agent",
+ "nanocode-agent-host",
+ "nanocode-compression",
+ "nanocode-computer",
+ "nanocode-computer-repl",
+ "nanocode-executor",
+ "nanocode-home",
+ "nanocode-http",
+ "nanocode-platform",
+ "nanocode-process",
+ "nanocode-store-sqlite",
+ "nanocode-sync",
+ "nanocode-websocket",
  "serde",
  "serde_json",
 ]

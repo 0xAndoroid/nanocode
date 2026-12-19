@@ -18,8 +18,8 @@ use nanocode_agent_host::GateLogs;
 use super::{CommandPolicy, SessionContext, SessionSettings};
 use crate::{
     auth_mode,
-    cli::{AuthModeArg, CyberAccessProgramArg, GoogleArgs, HarnessArg},
-    host::{self, HostConfig, ModelClients, PiEndpointConfig, Result, Subagents},
+    config::{AuthMode, CyberAccessProgram, GoogleOptions, Harness},
+    host::{self, EmbedClients, EmbedHostConfig, PiEndpointConfig, Result, Subagents},
 };
 
 pub struct Hand {
@@ -69,7 +69,7 @@ pub struct OpenOptions {
 }
 
 pub(super) struct Plan {
-    pub(super) config: HostConfig,
+    pub(super) config: EmbedHostConfig,
     pub(super) model: ModelSelection,
     pub(super) launch: Launch,
 }
@@ -218,17 +218,17 @@ impl OpenOptions {
     }
 
     pub(super) fn selection(&self) -> Result<ModelSelection> {
-        let harness = HarnessArg::named(&self.harness).ok_or("unknown session harness")?;
+        let harness = Harness::named(&self.harness).ok_or("unknown session harness")?;
         let model = self.model.trim();
         if model.is_empty() {
             return Err("a session requires a non-empty model".into());
         }
         let selected = match harness {
-            HarnessArg::Pi => PiHarness::selection(model),
-            HarnessArg::Antigravity => nanocode::antigravity::AntigravityHarness::selection(model),
-            HarnessArg::Claude | HarnessArg::Codex => host::parse_model(model)?,
+            Harness::Pi => PiHarness::selection(model),
+            Harness::Antigravity => nanocode::antigravity::AntigravityHarness::selection(model),
+            Harness::Claude | Harness::Codex => host::parse_model(model)?,
         };
-        if selected.family() != crate::family(harness) {
+        if selected.family() != harness.family() {
             return Err(format!(
                 "model {model} does not belong to the {} harness",
                 self.harness
@@ -321,24 +321,24 @@ impl OpenOptions {
         store: SessionStore,
         gates: GateLogs,
         cua: host::CuaMode,
-    ) -> Result<HostConfig> {
+    ) -> Result<EmbedHostConfig> {
         let settings = &session_context.settings;
         let system_prompt = self.instructions(settings)?;
         let requested_cache_ttl = self.cache_ttl.as_deref().map(parse_cache_ttl).transpose()?;
         let auth_mode = match self.auth_mode.as_deref() {
-            Some("api-key" | "api_key") => AuthModeArg::ApiKey,
-            Some("plan") => AuthModeArg::Plan,
+            Some("api-key" | "api_key") => AuthMode::ApiKey,
+            Some("plan") => AuthMode::Plan,
             _ => return Err("select plan or api-key authentication".into()),
         };
         let cache_ttl = resolve_cache_ttl(requested_cache_ttl, model, auth_mode)?;
-        let google = GoogleArgs::default();
+        let google = GoogleOptions::default();
         let (clients, google_override) = self.clients(auth_mode, model, &google)?;
         let subagents = if settings.no_subagents == Some(true) {
             Subagents::Off
         } else {
             Subagents::NativeModels
         };
-        Ok(HostConfig {
+        Ok(EmbedHostConfig {
             workspace,
             session_context,
             store: Some(store),
@@ -358,7 +358,7 @@ impl OpenOptions {
             cyber_access_program: self
                 .cyber_access_program
                 .as_deref()
-                .map(CyberAccessProgramArg::parse)
+                .map(CyberAccessProgram::parse)
                 .transpose()?
                 .map(Into::into),
             cache_ttl,
@@ -380,18 +380,18 @@ impl OpenOptions {
 
     fn clients(
         &self,
-        mode: AuthModeArg,
+        mode: AuthMode,
         model: &ModelSelection,
-        google: &GoogleArgs,
-    ) -> Result<(ModelClients, Option<nanocode::antigravity::GoogleConfig>)> {
+        google: &GoogleOptions,
+    ) -> Result<(EmbedClients, Option<nanocode::antigravity::GoogleConfig>)> {
         let antigravity = model.family().as_str() == nanocode::antigravity::FAMILY;
-        if self.max_model_requests.is_some() && !(antigravity && mode == AuthModeArg::ApiKey) {
+        if self.max_model_requests.is_some() && !(antigravity && mode == AuthMode::ApiKey) {
             return Err(
                 "max_model_requests requires antigravity with api-key authentication".into(),
             );
         }
         let pi = model.family().as_str() == nanocode::pi::FAMILY;
-        if self.base_url.is_some() && (!pi || mode == AuthModeArg::Plan) {
+        if self.base_url.is_some() && (!pi || mode == AuthMode::Plan) {
             return Err(
                 "a custom base URL requires the Pi harness and API key authentication".into(),
             );
@@ -411,7 +411,7 @@ impl OpenOptions {
             &self.home,
             &env,
         )?;
-        let mut clients = ModelClients::default();
+        let mut clients = EmbedClients::default();
         if pi {
             let provider = match &self.provider {
                 Some(name) if name.trim().is_empty() => return Err("empty Pi provider".into()),
@@ -477,7 +477,7 @@ const fn codex_cache_ttl(ttl: CacheTtlOption) -> Option<nanocode::codex::PromptC
 fn resolve_cache_ttl(
     requested: Option<CacheTtlOption>,
     model: &ModelSelection,
-    auth_mode: AuthModeArg,
+    auth_mode: AuthMode,
 ) -> Result<Option<host::CacheTtlConfig>> {
     let Some(ttl) = requested else {
         return Ok(
@@ -490,7 +490,7 @@ fn resolve_cache_ttl(
         .capabilities(ModelTransport::Native)
         .check_cache_ttl(ttl)?;
     if model.family() == nanocode::HarnessFamily::Codex {
-        if auth_mode == AuthModeArg::Plan {
+        if auth_mode == AuthMode::Plan {
             return Err(
                 "cache_ttl for Codex requires OpenAI API-key authentication and is not supported with plan auth"
                     .into(),
@@ -515,7 +515,7 @@ mod tests {
     use nanocode_websocket::{Message, server::Request};
     use serde_json::json;
 
-    use super::{Cua, CyberAccessProgramArg, Hand, OpenOptions, Result};
+    use super::{Cua, CyberAccessProgram as CyberAccessProgramConfig, Hand, OpenOptions, Result};
     use crate::embedded::Session;
 
     const UNIX: &str = "/remote/work space";
@@ -610,7 +610,7 @@ mod tests {
             Some("gpt-6-sol")
         );
         assert_eq!(
-            CyberAccessProgramArg::parse("daybreakBlue").map(CyberAccessProgram::from),
+            CyberAccessProgramConfig::parse("daybreakBlue").map(CyberAccessProgram::from),
             Ok(CyberAccessProgram::DaybreakBlue)
         );
         Ok(())

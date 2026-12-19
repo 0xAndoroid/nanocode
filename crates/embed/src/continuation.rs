@@ -12,12 +12,12 @@ use nanocode_agent_host::gate_sessions;
 use nanocode_store_sqlite::ForkWrite;
 use serde::{Deserialize, Serialize};
 
-use crate::host::{Host, Result};
+use crate::host::{EmbedHost, Result};
 
 #[derive(Clone, Copy)]
 pub struct Home<'a> {
     pub path: &'a Path,
-    pub host: &'a Host,
+    pub host: &'a EmbedHost,
     pub model: &'a ModelSelection,
 }
 

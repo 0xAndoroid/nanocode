@@ -106,14 +106,6 @@ pub(crate) fn login_config(mut config: GoogleConfig) -> GoogleConfig {
     config
 }
 
-pub(crate) async fn terminal_subscription(
-    home: &std::path::Path,
-    account: Option<&str>,
-) -> Result<()> {
-    subscription::login(&mut Report::Terminal, false, home, account).await?;
-    Ok(())
-}
-
 pub(crate) async fn login(
     home: &std::path::Path,
     google_args: GoogleArgs,

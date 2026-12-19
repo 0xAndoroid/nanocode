@@ -5,16 +5,16 @@ mod app;
 #[cfg(target_os = "linux")]
 mod arguments;
 mod attempts;
-mod auth_mode;
+pub(crate) use nanocode_embed::auth_mode;
 mod cells;
 mod cli;
 mod commands;
-mod continuation;
+pub use nanocode_embed::continuation;
 #[cfg(unix)]
 mod cua;
 mod custom_endpoint;
 mod defaults;
-pub mod embedded;
+pub use nanocode_embed::embedded;
 mod events;
 mod exec;
 mod extras;
@@ -34,7 +34,7 @@ mod openrouter;
 mod patch;
 mod prepare;
 mod python;
-pub mod quota;
+pub use nanocode_embed::quota;
 mod rewind;
 mod rex;
 mod rex_mentions;
@@ -752,12 +752,7 @@ fn runner_failure(event: &nanocode::RunnerEvent) -> Option<String> {
 }
 
 fn family(harness: HarnessArg) -> nanocode::HarnessFamily {
-    match harness {
-        HarnessArg::Codex => nanocode::HarnessFamily::Codex,
-        HarnessArg::Claude => nanocode::HarnessFamily::Claude,
-        HarnessArg::Antigravity => nanocode::HarnessFamily::new(nanocode::antigravity::FAMILY),
-        HarnessArg::Pi => nanocode::HarnessFamily::new(nanocode::pi::FAMILY),
-    }
+    harness.family()
 }
 
 async fn interactive(args: SessionArgs, clients: ModelClients) -> Result<()> {
@@ -1597,5 +1592,120 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn strict_hosts_reject_unconfigured_families_and_pin_child_admission() {
+        use nanocode::HarnessFamily;
+        use nanocode::claude::ANTHROPIC_MESSAGES_URL;
+
+        let home = std::env::temp_dir().join(format!(
+            "nanocode-auth-mode-strict-host-{}",
+            nanocode_platform::uuid_v4()
+        ));
+        std::fs::create_dir_all(&home).expect("temp home");
+        let payload = serde_json::json!({
+            "version": 1,
+            "binding": "test",
+            "state": {
+                "kind": "Ready",
+                "token": {
+                    "access": "fixture",
+                    "refresh": "refresh-fixture",
+                    "expires_at": 9_999_999_999_000u64,
+                    "scopes": ["user:inference"]
+                },
+                "identity": {
+                    "account": "acct-1",
+                    "organization": "org-1"
+                }
+            }
+        })
+        .to_string();
+        let entries = serde_json::json!({
+            "claude/work": {"revision": 1, "payload": payload}
+        });
+        std::fs::write(
+            home.join("claude.json"),
+            serde_json::to_vec(&entries).unwrap(),
+        )
+        .unwrap();
+        crate::prepare::choose_test_shell();
+        let rt = nanocode_executor::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let args = SessionArgs {
+                home: Some(home.clone()),
+                workspace: Some(home.clone()),
+                ephemeral: true,
+                account: Some("work".into()),
+                harness: Some(HarnessArg::Claude),
+                auth_mode: Some(AuthModeArg::Plan),
+                model: Some("claude-sonnet-4-6".into()),
+                ..SessionArgs::default()
+            };
+            let mut prepared =
+                crate::prepare(&args, ModelClients::default(), &mut |_| Ok(()), true)
+                    .await
+                    .unwrap();
+            for mode in [AuthModeArg::Plan, AuthModeArg::ApiKey] {
+                if mode == AuthModeArg::ApiKey {
+                    let mut config = prepared.host.config.clone();
+                    config.auth_mode = mode;
+                    let (embed, google_override) = auth_mode::apply(
+                        auth_mode::ResolvedAuth::ClaudeApiKey {
+                            api_key: "fixture".into(),
+                            endpoint: ANTHROPIC_MESSAGES_URL,
+                        },
+                        &home,
+                        nanocode_embed::host::EmbedClients::default(),
+                    )
+                    .unwrap();
+                    config.clients = ModelClients::default();
+                    config.clients.embed = embed;
+                    config.google_override = google_override;
+                    prepared.host = Host::build(config, &prepared.model, prepared.thinking)
+                        .await
+                        .unwrap();
+                }
+                let runtime = &prepared.host.runtime;
+                let policy = runtime.subagents().unwrap().spawn_policy();
+                assert!(policy.admit_model(&prepared.model).is_ok());
+                let (parent, _) = runtime
+                    .spawn()
+                    .harness_model(prepared.model.clone())
+                    .build()
+                    .await
+                    .unwrap();
+                let (child, _) = parent.spawn().await.unwrap();
+                let (grandchild, _) = child.spawn().await.unwrap();
+                assert_eq!(grandchild.settings().await.unwrap().0, prepared.model);
+                for other in [
+                    HarnessFamily::Codex.default_model(),
+                    nanocode::pi::PiHarness::selection("gpt-5.4"),
+                    HarnessFamily::new(nanocode::antigravity::FAMILY).default_model(),
+                ] {
+                    assert!(
+                        runtime
+                            .spawn()
+                            .harness_model(other.clone())
+                            .build()
+                            .await
+                            .is_err(),
+                        "{mode:?}: {other}"
+                    );
+                    assert!(policy.admit_model(&other).is_err(), "{mode:?}: {other}");
+                    let options = nanocode::agent::SpawnOptions::new().harness_model(other.clone());
+                    assert!(
+                        grandchild.spawn_with(options).await.is_err(),
+                        "{mode:?}: {other}"
+                    );
+                }
+                runtime.shutdown().await.unwrap();
+            }
+        });
+        std::fs::remove_dir_all(home).unwrap();
     }
 }

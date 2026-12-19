@@ -484,7 +484,7 @@ impl Requests {
     fn record_run_costs(&mut self, events: &[SessionEvent], request_ids: &[Option<String>]) {
         for (event, request_id) in events.iter().zip(request_ids) {
             #[allow(irrefutable_let_patterns)]
-        let SessionEvent::Agent { event, .. } = event else {
+            let SessionEvent::Agent { event, .. } = event else {
                 continue;
             };
             if !matches!(
@@ -1338,8 +1338,7 @@ impl<L: EventLog + ?Sized> TurnInbox<L> {
         let (events, pump) =
             SessionEvents::start(events, subagents, window, LogSink(Arc::clone(&shared)));
         #[cfg(not(feature = "full"))]
-        let (events, pump) =
-            SessionEvents::start(events, window, LogSink(Arc::clone(&shared)));
+        let (events, pump) = SessionEvents::start(events, window, LogSink(Arc::clone(&shared)));
         (
             Self {
                 shared,
@@ -2098,7 +2097,9 @@ impl<L: TurnLog + ?Sized> TurnInbox<L> {
                 .await
             {
                 DurableOutcome::Completed(text) => DurableOutcome::Completed(text),
-                DurableOutcome::Waiting | DurableOutcome::Interrupted => DurableOutcome::Interrupted,
+                DurableOutcome::Waiting | DurableOutcome::Interrupted => {
+                    DurableOutcome::Interrupted
+                }
                 _ => DurableOutcome::Completed(message),
             }
         }

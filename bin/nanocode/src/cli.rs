@@ -1,3 +1,8 @@
+pub use nanocode_embed::config::{
+    AuthMode as AuthModeArg, CyberAccessProgram as CyberAccessProgramArg,
+    GatewayKind as GatewayArg, GoogleAuth as GoogleAuthArg, GoogleOptions as GoogleArgs,
+    Harness as HarnessArg, RemoteOptions as RemoteArgs, RunnerMode as RunnerModeArg,
+};
 use std::{
     ffi::OsStr,
     io::Write,
@@ -115,7 +120,7 @@ impl LoginArgs {
             },
             "opencode" => LoginCommand::OpenCode,
             "google" | "antigravity" | "google-ai-plan" | "vertex" => {
-                let mut google = GoogleArgs::from_matches(matches);
+                let mut google = google_args_from_matches(matches);
                 match name {
                     "google" => {}
                     "antigravity" => google.auth = Some(GoogleAuthArg::Antigravity),
@@ -155,7 +160,7 @@ impl SetupArgs {
         let (name, matches) = matches.subcommand().expect("setup requires a subcommand");
         let command = match name {
             "google" => SetupCommand::Google {
-                google: GoogleArgs::from_matches(matches),
+                google: google_args_from_matches(matches),
                 model: matches.text("setup_model"),
                 check: matches.flag("check"),
                 no_browser: matches.flag("no_browser"),
@@ -189,73 +194,22 @@ pub enum CuaCommand {
     },
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum HarnessArg {
-    Codex,
-    Claude,
-    Antigravity,
-    Pi,
-}
+const HARNESS_CHOICES: [Choice; 4] = [
+    Choice::new("codex").help("OpenAI Codex models (ChatGPT login)"),
+    Choice::new("claude").help("Anthropic Claude models (Claude Code login)"),
+    Choice::new("antigravity").help(
+        "Google Antigravity's engine on Gemini models (nanocode login google for a subscription, GEMINI_API_KEY, AGY_LLM_GATEWAY_URL, or Vertex AI after nanocode setup google)",
+    ),
+    Choice::new("pi").help(
+        "Pi 1.8.0 prompt and tool harness running on Claude or OpenAI/GPT models",
+    ),
+];
 
-impl HarnessArg {
-    const ALL: [Self; 4] = [Self::Codex, Self::Claude, Self::Antigravity, Self::Pi];
-
-    pub fn named(value: &str) -> Option<Self> {
-        match value.trim().to_ascii_lowercase().as_str() {
-            "codex" | "openai" | "chatgpt" => Some(Self::Codex),
-            "claude" | "anthropic" => Some(Self::Claude),
-            "antigravity" | "google" | "gemini" => Some(Self::Antigravity),
-            "pi" => Some(Self::Pi),
-            _ => None,
-        }
-    }
-
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Codex => "codex",
-            Self::Claude => "claude",
-            Self::Antigravity => "antigravity",
-            Self::Pi => "pi",
-        }
-    }
-    const CHOICES: [Choice; 4] = [
-        Choice::new("codex").help("OpenAI Codex models (ChatGPT login)"),
-        Choice::new("claude").help("Anthropic Claude models (Claude Code login)"),
-        Choice::new("antigravity").help(
-            "Google Antigravity's engine on Gemini models (nanocode login google for a subscription, GEMINI_API_KEY, AGY_LLM_GATEWAY_URL, or Vertex AI after nanocode setup google)",
-        ),
-        Choice::new("pi").help(
-            "Pi 1.8.0 prompt and tool harness running on Claude or OpenAI/GPT models",
-        ),
-    ];
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum CyberAccessProgramArg {
-    Standard,
-    DaybreakBlue,
-    DaybreakRed,
-}
-
-impl CyberAccessProgramArg {
-    const ALL: [Self; 3] = [Self::Standard, Self::DaybreakBlue, Self::DaybreakRed];
-    const CHOICES: [Choice; 3] = [
-        Choice::new("standard"),
-        Choice::new("daybreak_blue"),
-        Choice::new("daybreak_red"),
-    ];
-
-    pub fn parse(value: &str) -> Result<Self, String> {
-        match value.trim().to_ascii_lowercase().as_str() {
-            "standard" => Ok(Self::Standard),
-            "daybreak_blue" | "daybreak-blue" | "daybreakblue" => Ok(Self::DaybreakBlue),
-            "daybreak_red" | "daybreak-red" | "daybreakred" => Ok(Self::DaybreakRed),
-            other => Err(format!(
-                "unknown cyber_access_program {other:?}; expected standard, daybreak_blue, or daybreak_red"
-            )),
-        }
-    }
-}
+const CYBER_ACCESS_PROGRAM_CHOICES: [Choice; 3] = [
+    Choice::new("standard"),
+    Choice::new("daybreak_blue"),
+    Choice::new("daybreak_red"),
+];
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CacheTtlArg {
@@ -273,16 +227,6 @@ impl From<CacheTtlArg> for nanocode::claude::CacheTtl {
         match ttl {
             CacheTtlArg::FiveMinutes => Self::FiveMinutes,
             CacheTtlArg::OneHour => Self::OneHour,
-        }
-    }
-}
-
-impl From<CyberAccessProgramArg> for nanocode::codex::CyberAccessProgram {
-    fn from(program: CyberAccessProgramArg) -> Self {
-        match program {
-            CyberAccessProgramArg::Standard => Self::Standard,
-            CyberAccessProgramArg::DaybreakBlue => Self::DaybreakBlue,
-            CyberAccessProgramArg::DaybreakRed => Self::DaybreakRed,
         }
     }
 }
@@ -338,113 +282,41 @@ impl AttemptPickArg {
     ];
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum GatewayArg {
-    Openrouter,
-    Vercel,
-    Cloudflare,
-    CloudflareGateway,
-}
+const GATEWAY_CHOICES: [Choice; 4] = [
+    Choice::new("openrouter").help("OpenRouter Responses API; key from OPENROUTER_API_KEY"),
+    Choice::new("vercel").help("Vercel AI Gateway; key from AI_GATEWAY_API_KEY or VERCEL_OIDC_TOKEN"),
+    Choice::new("cloudflare")
+        .help("Cloudflare unified API; token from CLOUDFLARE_API_TOKEN, needs --cloudflare-account"),
+    Choice::new("cloudflare-gateway").help(
+        "Cloudflare AI Gateway OpenAI proxy; OPENAI_API_KEY, CF_AIG_TOKEN for stored keys, or CLOUDFLARE_API_TOKEN for Unified Billing; needs --cloudflare-account and --cloudflare-gateway",
+    ),
+];
 
-impl GatewayArg {
-    const ALL: [Self; 4] = [
-        Self::Openrouter,
-        Self::Vercel,
-        Self::Cloudflare,
-        Self::CloudflareGateway,
-    ];
-    const CHOICES: [Choice; 4] = [
-        Choice::new("openrouter").help("OpenRouter Responses API; key from OPENROUTER_API_KEY"),
-        Choice::new("vercel").help("Vercel AI Gateway; key from AI_GATEWAY_API_KEY or VERCEL_OIDC_TOKEN"),
-        Choice::new("cloudflare")
-            .help("Cloudflare unified API; token from CLOUDFLARE_API_TOKEN, needs --cloudflare-account"),
-        Choice::new("cloudflare-gateway").help(
-            "Cloudflare AI Gateway OpenAI proxy; OPENAI_API_KEY, CF_AIG_TOKEN for stored keys, or CLOUDFLARE_API_TOKEN for Unified Billing; needs --cloudflare-account and --cloudflare-gateway",
-        ),
-    ];
-}
+const GOOGLE_AUTH_CHOICES: [Choice; 7] = [
+    Choice::new("auto").help(
+        "Pick the first that is configured: AGY_LLM_GATEWAY_URL, GOOGLE_GENAI_USE_VERTEXAI, GEMINI_API_KEY or GOOGLE_API_KEY, then a saved Google AI plan sign-in, then a saved Antigravity subscription, then Application Default Credentials for Vertex AI; explicit Google Cloud project, location or credential paths keep Vertex AI",
+    ),
+    Choice::new("antigravity").help("Opt in to unsupported Google consumer subscription access; third-party use can restrict your Antigravity or Gemini CLI access"),
+    Choice::new("google-ai-plan").help("Your Google AI plan's quota through the Interactions API, after nanocode login google-ai-plan with a Google-approved OAuth client"),
+    Choice::new("api-key").help("Gemini API with GEMINI_API_KEY or GOOGLE_API_KEY"),
+    Choice::new("vertex").help(
+        "Vertex AI with Application Default Credentials (GOOGLE_APPLICATION_CREDENTIALS, gcloud auth application-default login, the metadata server or gcloud)",
+    ),
+    Choice::new("vertex-express").help("Vertex AI express mode with a GOOGLE_API_KEY express key"),
+    Choice::new("gateway").help("An Antigravity LLM gateway at AGY_LLM_GATEWAY_URL"),
+];
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum GoogleAuthArg {
-    Auto,
-    Antigravity,
-    GoogleAiPlan,
-    ApiKey,
-    Vertex,
-    VertexExpress,
-    Gateway,
-}
+const AUTH_MODE_CHOICES: [Choice; 3] = [
+    Choice::new("auto").help("Default upstream credential resolution"),
+    Choice::new("plan").help("Strict subscription-only mode: use $NANOCODE_HOME subscription logins only; never fall back to API keys, ~/.claude, or Keychain"),
+    Choice::new("api-key").help("Claude/Codex: strict first-party ZDR API keys only; refuses base URL/token/cloud env vars and saved subscription credentials. Antigravity: first-party Gemini via GEMINI_API_KEY only, no base URL overrides. Pi: provider API keys, including custom base_url endpoints"),
+];
 
-impl GoogleAuthArg {
-    const ALL: [Self; 7] = [
-        Self::Auto,
-        Self::Antigravity,
-        Self::GoogleAiPlan,
-        Self::ApiKey,
-        Self::Vertex,
-        Self::VertexExpress,
-        Self::Gateway,
-    ];
-    const CHOICES: [Choice; 7] = [
-        Choice::new("auto").help(
-            "Pick the first that is configured: AGY_LLM_GATEWAY_URL, GOOGLE_GENAI_USE_VERTEXAI, GEMINI_API_KEY or GOOGLE_API_KEY, then a saved Google AI plan sign-in, then a saved Antigravity subscription, then Application Default Credentials for Vertex AI; explicit Google Cloud project, location or credential paths keep Vertex AI",
-        ),
-        Choice::new("antigravity").help("Opt in to unsupported Google consumer subscription access; third-party use can restrict your Antigravity or Gemini CLI access"),
-        Choice::new("google-ai-plan").help("Your Google AI plan's quota through the Interactions API, after nanocode login google-ai-plan with a Google-approved OAuth client"),
-        Choice::new("api-key").help("Gemini API with GEMINI_API_KEY or GOOGLE_API_KEY"),
-        Choice::new("vertex").help(
-            "Vertex AI with Application Default Credentials (GOOGLE_APPLICATION_CREDENTIALS, gcloud auth application-default login, the metadata server or gcloud)",
-        ),
-        Choice::new("vertex-express").help("Vertex AI express mode with a GOOGLE_API_KEY express key"),
-        Choice::new("gateway").help("An Antigravity LLM gateway at AGY_LLM_GATEWAY_URL"),
-    ];
-
-    pub const fn method(self) -> Option<nanocode::antigravity::AuthMethod> {
-        use nanocode::antigravity::AuthMethod;
-        match self {
-            Self::Auto => None,
-            Self::Antigravity => Some(AuthMethod::Antigravity),
-            Self::GoogleAiPlan => Some(AuthMethod::GoogleAiPlan),
-            Self::ApiKey => Some(AuthMethod::ApiKey),
-            Self::Vertex => Some(AuthMethod::Vertex),
-            Self::VertexExpress => Some(AuthMethod::VertexExpress),
-            Self::Gateway => Some(AuthMethod::Gateway),
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub enum AuthModeArg {
-    #[default]
-    Auto,
-    Plan,
-    ApiKey,
-}
-
-impl AuthModeArg {
-    const ALL: [Self; 3] = [Self::Auto, Self::Plan, Self::ApiKey];
-    const CHOICES: [Choice; 3] = [
-        Choice::new("auto").help("Default upstream credential resolution"),
-        Choice::new("plan").help("Strict subscription-only mode: use $NANOCODE_HOME subscription logins only; never fall back to API keys, ~/.claude, or Keychain"),
-        Choice::new("api-key").help("Claude/Codex: strict first-party ZDR API keys only; refuses base URL/token/cloud env vars and saved subscription credentials. Antigravity: first-party Gemini via GEMINI_API_KEY only, no base URL overrides. Pi: provider API keys, including custom base_url endpoints"),
-    ];
-}
-
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub enum RunnerModeArg {
-    #[default]
-    Alongside,
-    Replace,
-}
-
-impl RunnerModeArg {
-    const ALL: [Self; 2] = [Self::Alongside, Self::Replace];
-    const CHOICES: [Choice; 2] = [
-        Choice::new("alongside")
-            .help("Keep local tools; the runner's workspace is reachable under /<runner-name>"),
-        Choice::new("replace").help("Run every tool on the runner instead of this machine"),
-    ];
-}
+const RUNNER_MODE_CHOICES: [Choice; 2] = [
+    Choice::new("alongside")
+        .help("Keep local tools; the runner's workspace is reachable under /<runner-name>"),
+    Choice::new("replace").help("Run every tool on the runner instead of this machine"),
+];
 
 const TIERS: [Choice; 3] = [
     Choice::new("standard"),
@@ -463,7 +335,7 @@ const SESSION: Group = Group::new(&[
         .help(
             "Model id or alias (see 'nanocode models'); tempo/<model> runs it on the Tempo gateway, paid from your Tempo ID account; defaults to claude-opus-5-5 at xhigh thinking, or to what nc default saved",
         ),
-    Argument::value("harness", "HARNESS", Parser::Choice(&HarnessArg::CHOICES))
+    Argument::value("harness", "HARNESS", Parser::Choice(&HARNESS_CHOICES))
         .long("harness")
         .help(
             "Harness to run on: its default model when --model is not given, and the harness for a tempo/ model that is not a Codex or Claude model (Codex unless set)",
@@ -515,7 +387,7 @@ const SESSION: Group = Group::new(&[
         .long("hedge-window")
         .env("NANOCODE_HEDGE_WINDOW")
         .help("Recent requests per model that set the first-byte p90 and the duplicate request cap (defaults to 100)"),
-    Argument::value("cyber_access_program", "PROGRAM", Parser::Choice(&CyberAccessProgramArg::CHOICES))
+    Argument::value("cyber_access_program", "PROGRAM", Parser::Choice(&CYBER_ACCESS_PROGRAM_CHOICES))
         .long("cyber-access-program")
         .help(
             "Request an experimental Cyber access program on Codex models (OpenAI only, not with --gateway), as Codex's --cyber-access-program; omit to use server defaults",
@@ -614,7 +486,7 @@ const SESSION: Group = Group::new(&[
     Argument::repeated("pass_env", "NAME", Parser::NonEmptyText)
         .long("pass-env")
         .help("Forward the named environment variable from nc's environment to tool subprocesses while keeping its value redacted from tool output (repeatable)"),
-    Argument::value("auth_mode", "MODE", Parser::Choice(&AuthModeArg::CHOICES))
+    Argument::value("auth_mode", "MODE", Parser::Choice(&AUTH_MODE_CHOICES))
         .long("auth-mode")
         .env("NANOCODE_AUTH_MODE")
         .help("Credential selection mode: auto (default), plan (strict $NANOCODE_HOME subscription only), or api-key (strict first-party Claude/Codex/Antigravity, or Pi provider keys with optional custom base_url)"),
@@ -668,7 +540,7 @@ const EXEC_OUTPUT: Group = Group::named(
 const GATEWAY: Group = Group::named(
     "GatewayArgs",
     &[
-        Argument::value("gateway", "GATEWAY", Parser::Choice(&GatewayArg::CHOICES))
+        Argument::value("gateway", "GATEWAY", Parser::Choice(&GATEWAY_CHOICES))
             .long("gateway")
             .env("NANOCODE_GATEWAY")
             .help(
@@ -761,7 +633,7 @@ const GATEWAY: Group = Group::named(
 const GOOGLE: Group = Group::named(
     "GoogleArgs",
     &[
-        Argument::value("google_auth", "METHOD", Parser::Choice(&GoogleAuthArg::CHOICES))
+        Argument::value("google_auth", "METHOD", Parser::Choice(&GOOGLE_AUTH_CHOICES))
             .long("google-auth")
             .env("NANOCODE_GOOGLE_AUTH")
             .help(
@@ -803,7 +675,7 @@ const REMOTE: Group = Group::named(
         Argument::value("runner_workspace", "PATH", Parser::Path)
             .long("runner-workspace")
             .help("Override the physical workspace advertised by the runner"),
-        Argument::value("runner_mode", "RUNNER_MODE", Parser::Choice(&RunnerModeArg::CHOICES))
+        Argument::value("runner_mode", "RUNNER_MODE", Parser::Choice(&RUNNER_MODE_CHOICES))
             .long("runner-mode")
             .help("Use the runner alongside local tools or instead of them"),
         Argument::value("runner_call_timeout_ms", "MS", Parser::U64)
@@ -1302,102 +1174,13 @@ pub struct SessionArgs {
     pub remote: RemoteArgs,
 }
 
-#[derive(Clone, Debug, Default)]
-pub struct GoogleArgs {
-    pub auth: Option<GoogleAuthArg>,
-    pub project: Option<String>,
-    pub location: Option<String>,
-}
-
-impl GoogleArgs {
-    fn from_matches(matches: &Matches) -> Self {
-        Self {
-            auth: matches
-                .choice("google_auth")
-                .map(|index| GoogleAuthArg::ALL[index]),
-            project: matches.text("google_project"),
-            location: matches.text("google_location"),
-        }
-    }
-
-    pub(crate) fn or(self, root: Self) -> Self {
-        Self {
-            auth: self.auth.or(root.auth),
-            project: self.project.or(root.project),
-            location: self.location.or(root.location),
-        }
-    }
-
-    pub async fn resolved_config(
-        &self,
-        home: &Path,
-    ) -> Result<nanocode::antigravity::GoogleConfig, String> {
-        let mut config = self.config();
-        let lookup = |name: &str| {
-            std::env::var(name)
-                .ok()
-                .map(|value| value.trim().to_owned())
-                .filter(|value| !value.is_empty())
-        };
-        if config.method.is_some()
-            || config.project.is_some()
-            || config.location.is_some()
-            || [
-                "AGY_LLM_GATEWAY_URL",
-                "GEMINI_API_KEY",
-                "GOOGLE_API_KEY",
-                "GOOGLE_CLOUD_PROJECT",
-                "GOOGLE_CLOUD_LOCATION",
-                "GOOGLE_APPLICATION_CREDENTIALS",
-                "GOOGLE_OAUTH_ACCESS_TOKEN",
-            ]
-            .iter()
-            .any(|name| lookup(name).is_some())
-            || lookup("GOOGLE_GENAI_USE_VERTEXAI").is_some_and(|value| {
-                matches!(value.to_ascii_lowercase().as_str(), "1" | "true" | "yes")
-            })
-        {
-            return Ok(config);
-        }
-        let plan = home.join(nanocode::antigravity::PLAN_STATE_FILE);
-        match nanocode_platform::spawn_blocking(move || std::fs::symlink_metadata(plan))
-            .await
-            .map_err(|error| format!("could not check the saved Google AI plan sign-in: {error}"))?
-        {
-            Ok(_) => {
-                config.method = Some(nanocode::antigravity::AuthMethod::GoogleAiPlan);
-                return Ok(config);
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => {
-                return Err(format!(
-                    "could not check the saved Google AI plan sign-in: {error}"
-                ));
-            }
-        }
-        let path = home.join(nanocode::antigravity::SUBSCRIPTION_STATE_FILE);
-        match nanocode_platform::spawn_blocking(move || std::fs::symlink_metadata(path))
-            .await
-            .map_err(|error| format!("could not check saved Antigravity subscription: {error}"))?
-        {
-            Ok(_) => config.method = Some(nanocode::antigravity::AuthMethod::Antigravity),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => {
-                return Err(format!(
-                    "could not check saved Antigravity subscription: {error}"
-                ));
-            }
-        }
-        Ok(config)
-    }
-
-    pub fn config(&self) -> nanocode::antigravity::GoogleConfig {
-        nanocode::antigravity::GoogleConfig {
-            method: self.auth.and_then(GoogleAuthArg::method),
-            project: self.project.clone(),
-            location: self.location.clone(),
-            state: None,
-        }
+fn google_args_from_matches(matches: &Matches) -> GoogleArgs {
+    GoogleArgs {
+        auth: matches
+            .choice("google_auth")
+            .map(|index| GoogleAuthArg::ALL[index]),
+        project: matches.text("google_project"),
+        location: matches.text("google_location"),
     }
 }
 
@@ -1487,8 +1270,8 @@ impl SessionArgs {
                 .map(|index| AuthModeArg::ALL[index]),
             account: matches.text("account"),
             gateway: GatewayArgs::from_matches(matches),
-            google: GoogleArgs::from_matches(matches),
-            remote: RemoteArgs::from_matches(matches),
+            google: google_args_from_matches(matches),
+            remote: remote_args_from_matches(matches),
         }
     }
 
@@ -1667,38 +1450,19 @@ fn listed(matches: &Matches, id: &str) -> Vec<String> {
         .collect()
 }
 
-#[derive(Clone, Debug, Default)]
-pub struct RemoteArgs {
-    pub runner_connect: Option<String>,
-    pub runner_host: Option<SocketAddr>,
-    pub runner_token: Option<String>,
-    pub runner_name: Option<String>,
-    pub runner_workspace: Option<PathBuf>,
-    pub runner_mode: Option<RunnerModeArg>,
-    pub runner_call_timeout_ms: Option<u64>,
-    pub runner_connect_timeout_ms: Option<u64>,
-    pub tab: bool,
-}
-
-impl RemoteArgs {
-    pub(crate) fn replaces_workspace(&self) -> bool {
-        self.tab || self.runner_mode == Some(RunnerModeArg::Replace)
-    }
-
-    fn from_matches(matches: &Matches) -> Self {
-        Self {
-            runner_connect: matches.text("runner_connect"),
-            runner_host: matches.address("runner_host"),
-            runner_token: matches.text("runner_token"),
-            runner_name: matches.text("runner_name"),
-            runner_workspace: matches.path("runner_workspace"),
-            runner_mode: matches
-                .choice("runner_mode")
-                .map(|index| RunnerModeArg::ALL[index]),
-            runner_call_timeout_ms: matches.u64("runner_call_timeout_ms"),
-            runner_connect_timeout_ms: matches.u64("runner_connect_timeout_ms"),
-            tab: matches.flag("tab"),
-        }
+fn remote_args_from_matches(matches: &Matches) -> RemoteArgs {
+    RemoteArgs {
+        runner_connect: matches.text("runner_connect"),
+        runner_host: matches.address("runner_host"),
+        runner_token: matches.text("runner_token"),
+        runner_name: matches.text("runner_name"),
+        runner_workspace: matches.path("runner_workspace"),
+        runner_mode: matches
+            .choice("runner_mode")
+            .map(|index| RunnerModeArg::ALL[index]),
+        runner_call_timeout_ms: matches.u64("runner_call_timeout_ms"),
+        runner_connect_timeout_ms: matches.u64("runner_connect_timeout_ms"),
+        tab: matches.flag("tab"),
     }
 }
 

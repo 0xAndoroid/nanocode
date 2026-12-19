@@ -13,7 +13,7 @@ use nanocode_sync::{Atom, Signal};
 use serde_json::{Value, json};
 
 use super::{Cua, CutAttestation, OpenOptions, Session, SessionSettings};
-use crate::host::ModelClients;
+use crate::host::EmbedClients;
 
 pub(super) type Outcome<T = ()> = std::result::Result<T, String>;
 
@@ -241,7 +241,7 @@ impl Home {
         )
         .map_err(|e| e.to_string())?
         .with_transport(Transport(Arc::clone(&self.script)));
-        let clients = ModelClients::default().claude(move || client.clone());
+        let clients = EmbedClients::default().claude(move || client.clone());
         Session::open_with_clients(options, Cua::Disabled, clients)
             .await
             .map_err(|e| e.to_string())

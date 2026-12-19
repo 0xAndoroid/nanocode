@@ -58,6 +58,7 @@ psh.workspace = true
 psh-engine.workspace = true
 nanocode-computer = { path = "../../crates/integrations/computer", version = "1.0.0" }
 nanocode-computer-repl = { path = "../../crates/integrations/computer-repl", version = "1.0.0" }
+nanocode-embed = { workspace = true, features = ["cua"] }
 nanocode-home = { path = "../../crates/core/home", version = "1.0.0" }
 nanocode-mpp.workspace = true
 nanocode-observability = { path = "../../crates/integrations/observability", version = "1.0.0" }

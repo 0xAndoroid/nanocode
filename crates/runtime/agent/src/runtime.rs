@@ -290,6 +290,12 @@ impl<B, D: RuntimeDefaults> RuntimeBuilder<B, D> {
         self
     }
 
+    #[must_use]
+    #[cfg(not(feature = "full"))]
+    pub const fn without_subagents(self) -> Self {
+        self
+    }
+
     #[cfg(feature = "full")]
     #[must_use]
     pub const fn without_subagent_continuation(mut self) -> Self {

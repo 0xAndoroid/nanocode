@@ -129,7 +129,7 @@ mod tests {
     use super::{Rewind, RewindError, rewind, turns};
     use crate::{
         embedded::{Cua, Error, OpenOptions, Session, SessionSettings},
-        host::ModelClients,
+        host::EmbedClients,
     };
 
     type Outcome<T = ()> = Result<T, String>;
@@ -207,7 +207,7 @@ mod tests {
         }
 
         async fn open(&self, resume: Option<&str>) -> Outcome<Session> {
-            let mut clients = ModelClients::default();
+            let mut clients = EmbedClients::default();
             clients.pi = Some(
                 PiHarness::new()
                     .provider_kind(ProviderKind::OpenAi)

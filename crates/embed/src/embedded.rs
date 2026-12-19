@@ -26,9 +26,8 @@ pub use rewind::{PromptTurn, Refusal, Rewind, RewindError, Rewound, Trigger, rew
 
 pub use crate::continuation::CutAttestation;
 use crate::{
-    app,
     continuation::{self, Bound, Home, Receipt},
-    host::{self, Host, Route},
+    host::{self, EmbedHost, apply_tier},
 };
 
 #[derive(Debug)]
@@ -91,7 +90,7 @@ pub struct Carried {
 
 pub struct Session {
     context: Arc<SessionContext>,
-    host: Host,
+    host: EmbedHost,
     agent: Agent,
     model: ModelSelection,
     settings: host::TurnSettings,
@@ -121,7 +120,7 @@ impl Session {
     async fn open_with_clients(
         mut options: OpenOptions,
         cua: Cua,
-        clients: host::ModelClients,
+        clients: host::EmbedClients,
     ) -> Result<Self, Error> {
         let (context, cua) = options.take_context(cua)?;
         Self::open_in(context, options, cua, Some(clients)).await
@@ -131,7 +130,7 @@ impl Session {
         context: Arc<SessionContext>,
         options: OpenOptions,
         cua: host::CuaMode,
-        #[cfg(test)] clients_override: Option<host::ModelClients>,
+        #[cfg(test)] clients_override: Option<host::EmbedClients>,
     ) -> Result<Self, Error> {
         let model = options.selection()?;
         let (store, gates) = host::open_gate_store(&options.home, &model, true).await?;
@@ -157,7 +156,7 @@ impl Session {
             }
             plan
         };
-        let host = Host::build(plan.config, &plan.model, plan.launch.thinking)
+        let host = EmbedHost::build(plan.config, &plan.model, plan.launch.thinking)
             .boxed()
             .await?;
         let settings = host::TurnSettings {
@@ -308,7 +307,7 @@ impl Session {
         let (agent, events) = self.agent.fork(ForkRequest::latest().transient()).await?;
         drop(events);
         let configured: host::Result<()> = async {
-            app::apply_tier(&agent, &self.model, self.settings.tier).await?;
+            apply_tier(&agent, &self.model, self.settings.tier).await?;
             if let Some(trigger) = self.settings.compaction_trigger {
                 agent.set_auto_compact_token_limit(Some(trigger)).await?;
             }
@@ -473,7 +472,7 @@ impl Session {
     }
 }
 
-async fn save(host: &Host, agent: &Agent) -> host::Result<()> {
+async fn save(host: &EmbedHost, agent: &Agent) -> host::Result<()> {
     agent.flush().await?;
     if let Some(gates) = &host.config.gates {
         gates.facts().log(agent.session_id()).ack().await?;
@@ -482,7 +481,7 @@ async fn save(host: &Host, agent: &Agent) -> host::Result<()> {
 }
 
 async fn open_agent(
-    host: &Host,
+    host: &EmbedHost,
     model: &ModelSelection,
     launch: options::Launch,
 ) -> host::Result<Agent> {
@@ -503,15 +502,11 @@ async fn open_agent(
     }
     let (agent, events) = match &launch.resume {
         Some(id) => {
-            host.reopen_gates(id, model, launch.thinking, Route::Native)
+            host.reopen_gates(id, model, launch.thinking)
                 .boxed()
                 .await?
         }
-        None => {
-            host.start(model, launch.thinking, Route::Native)
-                .boxed()
-                .await?
-        }
+        None => host.start(model, launch.thinking).boxed().await?,
     };
     drop(events);
     agent.leave_interrupted_turns_to_host();
@@ -523,7 +518,7 @@ async fn open_agent(
         } else if let Some(gates) = &host.config.gates {
             gates.facts().log(agent.session_id()).claim().await?;
         }
-        app::apply_tier(&agent, model, launch.tier).await?;
+        apply_tier(&agent, model, launch.tier).await?;
         if let Some(trigger) = launch.compaction_trigger {
             agent.set_auto_compact_token_limit(Some(trigger)).await?;
         }

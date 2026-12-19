@@ -11,8 +11,8 @@ use nanocode::{
 };
 
 use crate::{
-    cli::{AuthModeArg, GoogleArgs, GoogleAuthArg},
-    host::{ModelClients, Result},
+    config::{AuthMode, GoogleAuth, GoogleOptions},
+    host::{EmbedClients, Result},
 };
 
 pub const OPENAI_FIRST_PARTY_BASE_URL: &str = "https://api.openai.com/v1";
@@ -83,16 +83,16 @@ pub(crate) fn validate_plan_route(model: &ModelSelection, direct_native: bool) -
 }
 
 pub fn validate_and_resolve(
-    mode: AuthModeArg,
+    mode: AuthMode,
     model: &ModelSelection,
     direct_native: bool,
     account: Option<&str>,
-    google: &GoogleArgs,
+    google: &GoogleOptions,
     home: &Path,
     env: &[(String, String)],
 ) -> Result<ResolvedAuth> {
     match mode {
-        AuthModeArg::Auto => {
+        AuthMode::Auto => {
             if let Some(name) = account {
                 let family = model.family();
                 if family == HarnessFamily::Claude {
@@ -135,7 +135,7 @@ pub fn validate_and_resolve(
             }
             Ok(ResolvedAuth::Auto)
         }
-        AuthModeArg::ApiKey => {
+        AuthMode::ApiKey => {
             if !direct_native {
                 return Err(
                     "--auth-mode api-key forbids gateways and non-native routes; use first-party endpoints only"
@@ -233,7 +233,7 @@ pub fn validate_and_resolve(
             )
             .into())
         }
-        AuthModeArg::Plan => {
+        AuthMode::Plan => {
             validate_plan_route(model, direct_native)?;
             let family = model.family();
             if family == HarnessFamily::Claude {
@@ -277,14 +277,14 @@ pub fn validate_and_resolve(
             }
             if family.as_str() == nanocode::antigravity::FAMILY {
                 if let Some(name) = account {
-                    if matches!(google.auth, Some(GoogleAuthArg::GoogleAiPlan)) {
+                    if matches!(google.auth, Some(GoogleAuth::GoogleAiPlan)) {
                         return Err(
                             "--account is only supported for Antigravity subscription logins, not google-ai-plan"
                                 .into(),
                         );
                     }
                     if let Some(other) = google.auth
-                        && !matches!(other, GoogleAuthArg::Auto | GoogleAuthArg::Antigravity)
+                        && !matches!(other, GoogleAuth::Auto | GoogleAuth::Antigravity)
                     {
                         return Err(format!(
                             "--auth-mode plan forbids --google-auth {other:?}; use $NANOCODE_HOME subscription credentials only"
@@ -312,7 +312,7 @@ pub fn validate_and_resolve(
                     antigravity_account_file_in(home, Some(&name)).ok()
                 };
                 let (method, state) = match google.auth {
-                    Some(GoogleAuthArg::GoogleAiPlan) => {
+                    Some(GoogleAuth::GoogleAiPlan) => {
                         if !plan_path.is_file() {
                             return Err(format!(
                                 "--auth-mode plan: no Google AI plan login found at {}; run `nc login google-ai-plan`",
@@ -322,7 +322,7 @@ pub fn validate_and_resolve(
                         }
                         (AuthMethod::GoogleAiPlan, plan_path)
                     }
-                    Some(GoogleAuthArg::Antigravity) => {
+                    Some(GoogleAuth::Antigravity) => {
                         if sub_path.is_file() {
                             (AuthMethod::Antigravity, sub_path)
                         } else if let Some(named) = first_named_sub() {
@@ -335,7 +335,7 @@ pub fn validate_and_resolve(
                             .into());
                         }
                     }
-                    None | Some(GoogleAuthArg::Auto) => {
+                    None | Some(GoogleAuth::Auto) => {
                         if plan_path.is_file() {
                             (AuthMethod::GoogleAiPlan, plan_path)
                         } else if sub_path.is_file() {
@@ -372,8 +372,8 @@ pub fn validate_and_resolve(
 pub fn apply(
     resolved: ResolvedAuth,
     home: &Path,
-    mut clients: ModelClients,
-) -> Result<(ModelClients, Option<GoogleConfig>)> {
+    mut clients: EmbedClients,
+) -> Result<(EmbedClients, Option<GoogleConfig>)> {
     match resolved {
         ResolvedAuth::Auto => Ok((clients, None)),
         ResolvedAuth::ClaudeApiKey { api_key, endpoint } => {
@@ -480,11 +480,11 @@ mod tests {
         let codex = HarnessFamily::Codex.default_model();
         let agy = nanocode::antigravity::AntigravityHarness::selection("gemini-4-neon");
         let pi = nanocode::pi::PiHarness::selection("claude-sonnet-4-6");
-        let google = GoogleArgs::default();
+        let google = GoogleOptions::default();
 
         assert!(matches!(
             validate_and_resolve(
-                AuthModeArg::ApiKey,
+                AuthMode::ApiKey,
                 &agy,
                 true,
                 None,
@@ -497,7 +497,7 @@ mod tests {
 
         assert!(
             validate_and_resolve(
-                AuthModeArg::ApiKey,
+                AuthMode::ApiKey,
                 &pi,
                 true,
                 None,
@@ -509,16 +509,8 @@ mod tests {
         );
 
         assert!(
-            validate_and_resolve(
-                AuthModeArg::ApiKey,
-                &claude,
-                true,
-                None,
-                &google,
-                &home,
-                &[],
-            )
-            .is_err()
+            validate_and_resolve(AuthMode::ApiKey, &claude, true, None, &google, &home, &[],)
+                .is_err()
         );
 
         for forbidden in [
@@ -529,7 +521,7 @@ mod tests {
             ("CLAUDE_CODE_USE_BEDROCK", "1"),
         ] {
             let res = validate_and_resolve(
-                AuthModeArg::ApiKey,
+                AuthMode::ApiKey,
                 &claude,
                 true,
                 None,
@@ -541,7 +533,7 @@ mod tests {
         }
 
         let resolved_claude = validate_and_resolve(
-            AuthModeArg::ApiKey,
+            AuthMode::ApiKey,
             &claude,
             true,
             None,
@@ -564,7 +556,7 @@ mod tests {
             ("NANOCODE_GATEWAY", "openrouter"),
         ] {
             let res = validate_and_resolve(
-                AuthModeArg::ApiKey,
+                AuthMode::ApiKey,
                 &codex,
                 true,
                 None,
@@ -576,7 +568,7 @@ mod tests {
         }
 
         let resolved_codex = validate_and_resolve(
-            AuthModeArg::ApiKey,
+            AuthMode::ApiKey,
             &codex,
             true,
             None,
@@ -603,7 +595,7 @@ mod tests {
         let codex = HarnessFamily::Codex.default_model();
         let agy = nanocode::antigravity::AntigravityHarness::selection("gemini-4-neon");
         let pi = nanocode::pi::PiHarness::selection("claude-sonnet-4-6");
-        let google = GoogleArgs::default();
+        let google = GoogleOptions::default();
 
         let keys_env = env_of(&[
             ("ANTHROPIC_API_KEY", "sk-ant-test"),
@@ -613,7 +605,7 @@ mod tests {
 
         assert!(
             validate_and_resolve(
-                AuthModeArg::Plan,
+                AuthMode::Plan,
                 &claude,
                 true,
                 None,
@@ -626,7 +618,7 @@ mod tests {
 
         assert!(
             validate_and_resolve(
-                AuthModeArg::Plan,
+                AuthMode::Plan,
                 &codex,
                 true,
                 None,
@@ -638,35 +630,19 @@ mod tests {
         );
 
         assert!(
-            validate_and_resolve(
-                AuthModeArg::Plan,
-                &agy,
-                true,
-                None,
-                &google,
-                &home,
-                &keys_env,
-            )
-            .is_err()
+            validate_and_resolve(AuthMode::Plan, &agy, true, None, &google, &home, &keys_env,)
+                .is_err()
         );
 
         assert!(
-            validate_and_resolve(
-                AuthModeArg::Plan,
-                &pi,
-                true,
-                None,
-                &google,
-                &home,
-                &keys_env,
-            )
-            .is_err()
+            validate_and_resolve(AuthMode::Plan, &pi, true, None, &google, &home, &keys_env,)
+                .is_err()
         );
 
         write_claude_home(&home, &["claude", "claude/work"], "secret-token-value");
         assert_eq!(
             validate_and_resolve(
-                AuthModeArg::Plan,
+                AuthMode::Plan,
                 &claude,
                 true,
                 Some("work"),
@@ -681,7 +657,7 @@ mod tests {
         );
         assert!(
             validate_and_resolve(
-                AuthModeArg::Plan,
+                AuthMode::Plan,
                 &claude,
                 true,
                 Some("missing"),
@@ -693,16 +669,9 @@ mod tests {
         );
 
         std::fs::write(home.join(SUBSCRIPTION_STATE_FILE), b"{}").expect("write sub file");
-        let resolved_agy = validate_and_resolve(
-            AuthModeArg::Plan,
-            &agy,
-            true,
-            None,
-            &google,
-            &home,
-            &keys_env,
-        )
-        .expect("antigravity subscription");
+        let resolved_agy =
+            validate_and_resolve(AuthMode::Plan, &agy, true, None, &google, &home, &keys_env)
+                .expect("antigravity subscription");
         assert_eq!(
             resolved_agy,
             ResolvedAuth::AntigravityPlan {
@@ -711,13 +680,13 @@ mod tests {
             }
         );
 
-        let api_key_google = GoogleArgs {
-            auth: Some(GoogleAuthArg::ApiKey),
-            ..GoogleArgs::default()
+        let api_key_google = GoogleOptions {
+            auth: Some(GoogleAuth::ApiKey),
+            ..GoogleOptions::default()
         };
         assert!(
             validate_and_resolve(
-                AuthModeArg::Plan,
+                AuthMode::Plan,
                 &agy,
                 true,
                 None,
@@ -735,7 +704,7 @@ mod tests {
     fn antigravity_named_accounts_resolve_in_plan_and_auto_and_fail_in_api_key() {
         let home = temp_home("agy-multi");
         let agy = nanocode::antigravity::AntigravityHarness::selection("gemini-4-neon");
-        let google = GoogleArgs::default();
+        let google = GoogleOptions::default();
         let accounts_dir = home.join(nanocode::antigravity::SUBSCRIPTION_ACCOUNTS_DIR);
         std::fs::create_dir_all(&accounts_dir).expect("create accounts dir");
 
@@ -754,7 +723,7 @@ mod tests {
         }
 
         let resolved_plan = validate_and_resolve(
-            AuthModeArg::Plan,
+            AuthMode::Plan,
             &agy,
             true,
             Some("gemini2"),
@@ -772,7 +741,7 @@ mod tests {
         );
 
         let resolved_auto = validate_and_resolve(
-            AuthModeArg::Auto,
+            AuthMode::Auto,
             &agy,
             true,
             Some("gemini0"),
@@ -791,7 +760,7 @@ mod tests {
 
         assert!(
             validate_and_resolve(
-                AuthModeArg::Plan,
+                AuthMode::Plan,
                 &agy,
                 true,
                 Some("gemini9"),
@@ -804,7 +773,7 @@ mod tests {
 
         assert!(
             validate_and_resolve(
-                AuthModeArg::ApiKey,
+                AuthMode::ApiKey,
                 &agy,
                 true,
                 Some("gemini0"),
@@ -816,89 +785,5 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&home);
-    }
-
-    #[test]
-    fn strict_hosts_reject_unconfigured_families_and_pin_child_admission() {
-        use crate::{
-            cli::{HarnessArg, SessionArgs},
-            host::Host,
-        };
-        let home = temp_home("strict-host");
-        write_claude_home(&home, &["claude/work"], "fixture");
-        crate::prepare::choose_test_shell();
-        let rt = nanocode_executor::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        rt.block_on(async {
-            let args = SessionArgs {
-                home: Some(home.clone()),
-                workspace: Some(home.clone()),
-                ephemeral: true,
-                account: Some("work".into()),
-                harness: Some(HarnessArg::Claude),
-                auth_mode: Some(AuthModeArg::Plan),
-                model: Some("claude-sonnet-4-6".into()),
-                ..SessionArgs::default()
-            };
-            let mut prepared =
-                crate::prepare(&args, ModelClients::default(), &mut |_| Ok(()), true)
-                    .await
-                    .unwrap();
-            for mode in [AuthModeArg::Plan, AuthModeArg::ApiKey] {
-                if mode == AuthModeArg::ApiKey {
-                    let mut config = prepared.host.config.clone();
-                    config.auth_mode = mode;
-                    (config.clients, config.google_override) = apply(
-                        ResolvedAuth::ClaudeApiKey {
-                            api_key: "fixture".into(),
-                            endpoint: ANTHROPIC_MESSAGES_URL,
-                        },
-                        &home,
-                        ModelClients::default(),
-                    )
-                    .unwrap();
-                    prepared.host = Host::build(config, &prepared.model, prepared.thinking)
-                        .await
-                        .unwrap();
-                }
-                let runtime = &prepared.host.runtime;
-                let policy = runtime.subagents().unwrap().spawn_policy();
-                assert!(policy.admit_model(&prepared.model).is_ok());
-                let (parent, _) = runtime
-                    .spawn()
-                    .harness_model(prepared.model.clone())
-                    .build()
-                    .await
-                    .unwrap();
-                let (child, _) = parent.spawn().await.unwrap();
-                let (grandchild, _) = child.spawn().await.unwrap();
-                assert_eq!(grandchild.settings().await.unwrap().0, prepared.model);
-                for other in [
-                    HarnessFamily::Codex.default_model(),
-                    nanocode::pi::PiHarness::selection("gpt-5.4"),
-                    HarnessFamily::new(nanocode::antigravity::FAMILY).default_model(),
-                ] {
-                    assert!(
-                        runtime
-                            .spawn()
-                            .harness_model(other.clone())
-                            .build()
-                            .await
-                            .is_err(),
-                        "{mode:?}: {other}"
-                    );
-                    assert!(policy.admit_model(&other).is_err(), "{mode:?}: {other}");
-                    let options = nanocode::agent::SpawnOptions::new().harness_model(other.clone());
-                    assert!(
-                        grandchild.spawn_with(options).await.is_err(),
-                        "{mode:?}: {other}"
-                    );
-                }
-                runtime.shutdown().await.unwrap();
-            }
-        });
-        std::fs::remove_dir_all(home).unwrap();
     }
 }
