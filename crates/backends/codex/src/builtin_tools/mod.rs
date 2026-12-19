@@ -42,6 +42,71 @@ pub use apply_patch::check_patch_parity_for_sim;
 
 const CODE_MODE_OUTPUT_TOKENS: usize = 10_000;
 
+#[derive(Clone, Copy, Eq, PartialEq, serde::Serialize)]
+pub(crate) enum CodexWebMode {
+    Disabled,
+    NativeResponsesSearch,
+    StandaloneCommand,
+    StandaloneNative,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum NativeWebRoute {
+    Standalone,
+    Responses,
+}
+
+pub const fn native_web_route(
+    model: crate::Model,
+    gateway: bool,
+) -> Result<NativeWebRoute, &'static str> {
+    if gateway {
+        Err("Codex custom Responses or Chat Completions gateways do not support native web tools")
+    } else if model.uses_responses_lite() {
+        Ok(NativeWebRoute::Standalone)
+    } else {
+        Ok(NativeWebRoute::Responses)
+    }
+}
+
+pub(crate) fn codex_web_mode(
+    enabled: bool,
+    config: &crate::client::ModelConfig,
+    model: crate::Model,
+    settings: &nanocode_home::SessionSettings,
+) -> CodexWebMode {
+    let python_only = settings.python_only == Some(true);
+    let search = settings.web_search_command.as_deref();
+    let fetch = settings.web_fetch_command.as_deref();
+    let gateway = config.responses_gateway.is_some() || config.chat_gateway.is_some();
+    let route = native_web_route(model, gateway);
+    if python_only {
+        use crate::sim::{Mutation, mutated};
+        return match route {
+            Ok(NativeWebRoute::Standalone) if search.is_none() || fetch.is_none() => {
+                CodexWebMode::StandaloneNative
+            }
+            Ok(NativeWebRoute::Responses)
+                if search.is_none() && !mutated(Mutation::PythonOnlyNativeSearch) =>
+            {
+                CodexWebMode::NativeResponsesSearch
+            }
+            _ => CodexWebMode::Disabled,
+        };
+    }
+    if !enabled {
+        CodexWebMode::Disabled
+    } else if route == Ok(NativeWebRoute::Responses) && search.is_none() && fetch.is_none() {
+        CodexWebMode::NativeResponsesSearch
+    } else if (model.uses_responses_lite() || search.is_some() || fetch.is_some())
+        && (search != Some(&[]) || fetch.is_some_and(|argv| !argv.is_empty()))
+    {
+        CodexWebMode::StandaloneCommand
+    } else {
+        CodexWebMode::Disabled
+    }
+}
+
 pub fn tool_runtime(
     workspace: impl AsRef<std::path::Path>,
     config: &crate::client::tower::ResponsesServiceConfig,
@@ -63,7 +128,9 @@ pub fn tool_runtime(
         .with_output_budget(CODE_MODE_OUTPUT_TOKENS);
     let tools = tools.with_full_exec_description();
     let up_next = up_next::offered(config.model);
-    if tools.has_code_mode_host() {
+    let web_mode = codex_web_mode(tools.web_search_enabled(), config, config.model, settings);
+    let hosted = tools.has_code_mode_host();
+    if hosted && web_mode != CodexWebMode::StandaloneNative {
         return nanocode_tool_host::runtime::ToolRuntime::new_with_tools(
             workspace,
             up_next::handlers(up_next),
@@ -73,7 +140,7 @@ pub fn tool_runtime(
     }
     #[cfg(not(target_family = "wasm"))]
     {
-        let tools = if tools.workspace_enabled() && tools.workspace_source().is_none() {
+        let tools = if !hosted && tools.workspace_enabled() && tools.workspace_source().is_none() {
             let source = match tools.background_jobs_enabled() {
                 true => {
                     WorkspaceTools::with_jobs(workspace, std::sync::Arc::clone(&session_context))
@@ -84,16 +151,12 @@ pub fn tool_runtime(
         } else {
             tools
         };
-        let standalone_search = tools.web_search_enabled()
-            && (config.model.uses_responses_lite()
-                || settings.web_search_command.is_some()
-                || settings.web_fetch_command.is_some())
-            && (settings.web_search_command.as_deref() != Some(&[])
-                || settings
-                    .web_fetch_command
-                    .as_ref()
-                    .is_some_and(|argv| !argv.is_empty()));
-        let mut handlers = if standalone_search || tools.image_generation_enabled() {
+        let standalone_search = matches!(
+            web_mode,
+            CodexWebMode::StandaloneNative | CodexWebMode::StandaloneCommand
+        );
+        let image = !hosted && tools.image_generation_enabled();
+        let mut handlers = if standalone_search || image {
             nanocode_tls::install_default_rustls_crypto_provider();
             handlers(
                 standalone_search.then(|| WebSearchConfig {
@@ -101,14 +164,12 @@ pub fn tool_runtime(
                     auth: config.auth.clone(),
                     http_layer: config.http_layer.clone(),
                 }),
-                tools
-                    .image_generation_enabled()
-                    .then(|| ImageGenerationConfig {
-                        api_base_url: config.api_base_url.clone(),
-                        auth: config.auth.clone(),
-                        save_root: workspace.to_path_buf(),
-                        http_layer: config.http_layer.clone(),
-                    }),
+                image.then(|| ImageGenerationConfig {
+                    api_base_url: config.api_base_url.clone(),
+                    auth: config.auth.clone(),
+                    save_root: workspace.to_path_buf(),
+                    http_layer: config.http_layer.clone(),
+                }),
                 tools
                     .remote_http_client()
                     .unwrap_or_else(nanocode_http::client),

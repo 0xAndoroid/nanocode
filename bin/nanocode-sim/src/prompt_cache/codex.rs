@@ -65,6 +65,7 @@ pub fn run(
     check_continuation_restored_after_image_rewrite(seed, digest, stats)?;
     check_tail_splice_discontinues(seed, digest, stats)?;
     check_legacy_restore_splices_live_tools(seed, digest, stats)?;
+    check_web_reopen(seed, stats)?;
     check_chat_compaction_rewrites_system(seed, digest, stats)?;
     check_chat_drops_prompt_cache_key(seed, digest, stats)?;
     check_anthropic_single_message_breakpoint(seed, digest, stats)?;
@@ -1676,25 +1677,172 @@ fn legacy_tools(desc: &str, switching: bool) -> Tools {
         .code_mode_host(host)
 }
 
+fn check_web_reopen(seed: u64, stats: &mut PromptCacheStats) -> Result<(), String> {
+    use nanocode_backend_codex::client::transport::ResponsesGateway;
+    let clock = Clock::new();
+    let wire = SimWire::new(Arc::clone(&clock));
+    let model = Model::Custom(nanocode::CustomModel::new("sim-custom"));
+    let expected = [
+        (true, false),
+        (false, false),
+        (true, false),
+        (true, false),
+        (true, false),
+    ];
+    for index in 0..expected.len() {
+        wire.push_http(HttpPlan::ResponsesText {
+            response_id: format!("resp_web_{seed}_{index}"),
+            text: "ok".into(),
+        });
+    }
+    let target = Arc::clone(&wire);
+    run_to_completion(seed, &clock, async move {
+        let builder = |gateway| {
+            let mut openai = OpenAi::builder(OpenAiAuth::api_key("sk-sim"))
+                .model(model)
+                .transport(ResponsesTransport::Https)
+                .store(false)
+                .websocket_warmup(false);
+            if gateway {
+                openai = openai.responses_gateway(ResponsesGateway::openrouter());
+            }
+            let client = openai
+                .api_base_url(API_BASE)
+                .host_transport(ArcSimWire(Arc::clone(&target)))
+                .build()
+                .map_err(|e| e.to_string())?;
+            Ok::<_, String>(
+                CodexBuilder::new(client, super::runtime::python_context(Some(true)))
+                    .workspace(sim_workspace())
+                    .tools(legacy_tools("web fixture", true)),
+            )
+        };
+        let (root, _events) = builder(false)?.build().map_err(|e| e.to_string())?;
+        run_turn(&root, "native", "web-native").await?;
+        let checkpoint = root.checkpoint().await.map_err(|e| e.to_string())?;
+        drop(root);
+        let (gateway, _events) = builder(true)?
+            .resume(checkpoint)
+            .and_then(|builder| builder.build())
+            .map_err(|e| e.to_string())?;
+        run_turn(&gateway, "gateway", "web-gateway").await?;
+        let checkpoint = gateway.checkpoint().await.map_err(|e| e.to_string())?;
+        drop(gateway);
+        let gateway_pin = checkpoint.clone();
+        let mut legacy = serde_json::to_value(&checkpoint).map_err(|e| e.to_string())?;
+        legacy["payload"]["conversation"]["request_prefix_settings"] =
+            json!(nanocode_agent_core::pinned_settings(
+                &super::runtime::python_context(Some(true)).settings
+            ));
+        for (name, saved) in [
+            ("reopen", checkpoint),
+            (
+                "legacy",
+                serde_json::from_value(legacy).map_err(|e| e.to_string())?,
+            ),
+        ] {
+            let (agent, _events) = builder(false)?
+                .resume(saved)
+                .and_then(|builder| builder.build())
+                .map_err(|e| e.to_string())?;
+            run_turn(&agent, name, name).await?;
+            if name == "legacy" {
+                let (child, _events) = agent
+                    .fork(ForkRequest::at(gateway_pin.clone()))
+                    .await
+                    .map_err(|e| e.to_string())?;
+                run_turn(&child, "fork", "web-fork").await?;
+            }
+        }
+        Ok(())
+    })?;
+    let requests = wire.http_requests();
+    if requests.len() != expected.len() {
+        return Err(format!(
+            "wrong web reopen request count: {}",
+            requests.len()
+        ));
+    }
+    for (index, (request, route)) in requests.iter().zip(expected).enumerate() {
+        let tools = crate::pythononly::definitions(&request.body)?;
+        let actual = (
+            tools.iter().any(|tool| tool["type"] == "web_search"),
+            tools.iter().any(|tool| {
+                tool["description"]
+                    .as_str()
+                    .is_some_and(|desc| desc.contains("tools.web__run("))
+            }),
+        );
+        if actual != route || !request.json["previous_response_id"].is_null() {
+            return Err(format!(
+                "web reopen {index} expected {route:?}, got {actual:?}"
+            ));
+        }
+    }
+    stats.codex_checks += 1;
+    Ok(())
+}
+
 fn check_legacy_restore_splices_live_tools(
     seed: u64,
     digest: &mut u64,
     stats: &mut PromptCacheStats,
 ) -> Result<(), String> {
-    for python_only in [None, Some(true), Some(false)] {
-        legacy_restore(seed, digest, stats, python_only)?;
+    legacy_restore(seed, digest, stats, LegacyChange::Preserve)?;
+    legacy_restore(seed, digest, stats, LegacyChange::FetchRecovery)?;
+    for enabled in [true, false] {
+        legacy_restore(seed, digest, stats, LegacyChange::PythonOnly(enabled))?;
+        legacy_restore(seed, digest, stats, LegacyChange::NativeSearch(enabled))?;
+        legacy_restore(seed, digest, stats, LegacyChange::Standalone(enabled))?;
     }
     Ok(())
+}
+
+#[derive(Clone, Copy)]
+enum LegacyChange {
+    Preserve,
+    FetchRecovery,
+    PythonOnly(bool),
+    NativeSearch(bool),
+    Standalone(bool),
 }
 
 fn legacy_restore(
     seed: u64,
     digest: &mut u64,
     stats: &mut PromptCacheStats,
-    python_only: Option<bool>,
+    change: LegacyChange,
 ) -> Result<(), String> {
-    let saved_context = super::runtime::python_context(python_only.map(|only| !only));
-    let resumed_context = super::runtime::python_context(python_only);
+    let context = move |resuming: bool| {
+        let only = match change {
+            LegacyChange::Preserve => None,
+            LegacyChange::PythonOnly(enabled) => Some(enabled == resuming),
+            LegacyChange::NativeSearch(_)
+            | LegacyChange::Standalone(_)
+            | LegacyChange::FetchRecovery => Some(true),
+        };
+        let mut context = super::runtime::python_context(only);
+        if let LegacyChange::NativeSearch(enabled) | LegacyChange::Standalone(enabled) = change {
+            let settings = &mut Arc::get_mut(&mut context).expect("fresh context").settings;
+            settings.web_search_command = (enabled != resuming).then(Vec::new);
+            settings.web_fetch_command = Some(Vec::new());
+        } else if matches!(change, LegacyChange::FetchRecovery) {
+            Arc::get_mut(&mut context)
+                .expect("fresh context")
+                .settings
+                .web_search_command = Some(Vec::new());
+        }
+        context
+    };
+    let saved_context = context(false);
+    let resumed_context = context(true);
+    let switching = !matches!(change, LegacyChange::Preserve);
+    let saved_model = match change {
+        LegacyChange::NativeSearch(_) | LegacyChange::FetchRecovery => {
+            Model::Custom(nanocode::CustomModel::new("sim-custom"))
+        }
+        _ => Model::Sol62,
+    };
     let mut rng = Rng::derive(seed, "codex-check-8");
     let clock = Clock::new();
     let sql = SimSql::open(seed ^ 0x8008, &clock);
@@ -1734,13 +1882,13 @@ fn legacy_restore(
         async move {
             let store1 =
                 SharedStore::new(sql_store1).map_err(|err| format!("sql store1: {err}"))?;
-            let openai = base_openai_https(&wire1, Model::Sol62, false)?;
+            let openai = base_openai_https(&wire1, saved_model, false)?;
             let durable = DurableSession::open_shared(store1, state1, None)
                 .await
                 .map_err(|err| format!("legacy open1: {err}"))?;
             let (agent, _events) = CodexBuilder::new(openai, saved_context)
                 .workspace(sim_workspace())
-                .tools(legacy_tools(&v1_desc, python_only.is_some()))
+                .tools(legacy_tools(&v1_desc, switching))
                 .before_tool_call(Arc::new(LegacyCrashBeforeTool {
                     clock: clock1,
                     park_before_crash: true,
@@ -1787,7 +1935,7 @@ fn legacy_restore(
             .map_err(|err| format!("legacy open2: {err}"))?;
         let (agent, _events) = CodexBuilder::new(openai, resumed_context)
             .workspace(sim_workspace())
-            .tools(legacy_tools(&v2_desc, python_only.is_some()))
+            .tools(legacy_tools(&v2_desc, switching))
             .before_tool_call(Arc::new(LegacyCrashBeforeTool {
                 clock: Arc::clone(&clock2),
                 park_before_crash: false,
@@ -1799,6 +1947,39 @@ fn legacy_restore(
             .build()
             .map_err(|err| format!("legacy agent2 build: {err}"))?;
         let _ = run_turn(&agent, &prompt_text, &op_id).await?;
+        if matches!(change, LegacyChange::FetchRecovery) {
+            let checkpoint = agent.checkpoint().await.map_err(|e| e.to_string())?;
+            drop(agent);
+            let snapshot = serde_json::to_value(&checkpoint).map_err(|e| e.to_string())?;
+            if !snapshot["payload"]["conversation"]["request_prefix"]
+                .to_string()
+                .contains("tools.web__run(")
+            {
+                return Err(
+                    "configured Sol62 checkpoint lost native fetch after Custom recovery".into(),
+                );
+            }
+            wire2.push_http(HttpPlan::ResponsesText {
+                response_id: format!("resp_gateway_{seed}"),
+                text: "gateway-ok".into(),
+            });
+            let gateway = OpenAi::builder(OpenAiAuth::api_key("sk-sim"))
+                .model(Model::Sol62)
+                .responses_gateway(
+                    nanocode_backend_codex::client::transport::ResponsesGateway::openrouter(),
+                )
+                .api_base_url(API_BASE)
+                .host_transport(ArcSimWire(Arc::clone(&wire2)))
+                .build()
+                .map_err(|e| e.to_string())?;
+            let (agent, _events) = CodexBuilder::new(gateway, context(true))
+                .workspace(sim_workspace())
+                .tools(legacy_tools(&v2_desc, true))
+                .resume(checkpoint)
+                .and_then(|builder| builder.build())
+                .map_err(|e| e.to_string())?;
+            run_turn(&agent, "gateway", "after-recovery").await?;
+        }
         Ok(())
     };
     run_to_completion(seed ^ 0x8008_0020, &clock, resume)
@@ -1819,7 +2000,50 @@ fn legacy_restore(
                 .to_owned(),
         );
     }
-    if let Some(only) = python_only {
+    if matches!(change, LegacyChange::FetchRecovery) {
+        if reqs.len() != 3
+            || crate::pythononly::definitions(&req2.body)?
+                .iter()
+                .any(|tool| {
+                    tool["type"] == "web_search"
+                        || tool["description"]
+                            .as_str()
+                            .is_some_and(|desc| desc.contains("tools.web__run("))
+                })
+            || !req2.json["previous_response_id"].is_null()
+        {
+            return Err(
+                "gateway inherited native web tools or continuation after Custom -> Sol62 recovery"
+                    .into(),
+            );
+        }
+    } else if let LegacyChange::NativeSearch(enabled) | LegacyChange::Standalone(enabled) = change {
+        for (request, search) in [(req1, !enabled), (req2, enabled)] {
+            let tools = crate::pythononly::definitions(&request.body)?;
+            let standalone = matches!(change, LegacyChange::Standalone(_));
+            if tools.iter().any(|tool| {
+                tool["description"]
+                    .as_str()
+                    .is_some_and(|desc| desc.contains("tools.web__run("))
+            }) != (standalone && search)
+            {
+                return Err(format!(
+                    "wrong nested web__run after resume: standalone={standalone} search={search}"
+                ));
+            }
+            let expected: &[&str] = if search && !standalone {
+                &["python", "web_search"]
+            } else {
+                &["python"]
+            };
+            if crate::pythononly::names(&tools) != expected {
+                return Err(format!(
+                    "native search resume expected {expected:?}, got {:?}",
+                    crate::pythononly::names(&tools)
+                ));
+            }
+        }
+    } else if let LegacyChange::PythonOnly(only) = change {
         for (request, expected_only) in [(req1, !only), (req2, only)] {
             let tools = crate::pythononly::definitions(&request.body)?;
             let mut names = crate::pythononly::names(&tools);
@@ -1846,7 +2070,7 @@ fn legacy_restore(
     feed_bytes(digest, req2.body.as_bytes());
     stats.codex_checks += 1;
     stats.cold_resumes += 1;
-    stats.cache_hits += u64::from(python_only.is_none());
+    stats.cache_hits += u64::from(!switching);
     Ok(())
 }
 

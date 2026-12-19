@@ -17,7 +17,6 @@ pub enum Mutation {
     CodeModePinsSkipped,
     PythonOnlyIgnored,
     PythonOnlyDropsMcp,
-    PythonOnlyNativeSearch,
     PythonOnlyNoHint,
     PythonOnlyKeepsBudget,
     PreemptLatchKept,

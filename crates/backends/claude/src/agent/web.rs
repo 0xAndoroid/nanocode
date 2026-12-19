@@ -31,6 +31,24 @@ pub(super) struct Side {
     pub(super) output_config: Option<crate::OutputConfig>,
 }
 
+impl nanocode_tool_host::FunctionHandler for Side {
+    fn call<'a>(
+        &'a self,
+        name: &'a str,
+        input: Value,
+        context: nanocode_tool_host::ToolContext<'a>,
+    ) -> nanocode_tool_host::embedded::HostFuture<'a, Result<Value, String>> {
+        Box::pin(async move {
+            match name {
+                "WebSearch" => self.search(input, context.session_id()).await,
+                "WebFetch" => self.fetch(input, context.session_id()).await,
+                _ => return Err(format!("unknown web tool: {name}")),
+            }
+            .map(Value::String)
+        })
+    }
+}
+
 impl Side {
     fn ask<'a>(
         &'a self,

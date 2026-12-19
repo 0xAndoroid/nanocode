@@ -71,10 +71,34 @@ impl WebSearchHandler {
                 }
             }
         };
-        let workspace = context
-            .directory()
-            .unwrap_or_else(|| std::path::Path::new("."));
-        if let Some(result) = command_web(&self.session_context, workspace, &commands).await {
+        let settings = &self.session_context.settings;
+        if settings.python_only == Some(true) {
+            if settings.web_search_command.is_some()
+                && (commands.search_query.is_some() || commands.image_query.is_some())
+            {
+                return ToolOutput::error(
+                    "web__run search_query and image_query are disabled for this session",
+                );
+            }
+            if settings.web_fetch_command.is_some()
+                && (commands.open.is_some()
+                    || commands.click.is_some()
+                    || commands.find.is_some()
+                    || commands.screenshot.is_some())
+            {
+                return ToolOutput::error(
+                    "web__run open, click, find and screenshot are disabled for this session",
+                );
+            }
+        } else if let Some(result) = command_web(
+            &self.session_context,
+            context
+                .directory()
+                .unwrap_or_else(|| std::path::Path::new(".")),
+            &commands,
+        )
+        .await
+        {
             return match result {
                 Ok(text) => ToolOutput::text(text),
                 Err(error) => ToolOutput::error(error),
@@ -236,6 +260,10 @@ fn auth_failure(error: &OpenAiAuthError) -> RequestFailure {
 }
 
 impl Tool for WebSearchHandler {
+    fn brain_owned(&self) -> bool {
+        self.session_context.settings.python_only == Some(true)
+    }
+
     fn definition(&self) -> ToolDefinition {
         static DEFINITION: std::sync::LazyLock<ToolDefinition> = std::sync::LazyLock::new(|| {
             ToolDefinition::function("web__run", DESCRIPTION, commands_schema())

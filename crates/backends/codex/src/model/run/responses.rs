@@ -951,12 +951,9 @@ fn append_web_search(
     settings: &nanocode_home::SessionSettings,
     tool_specs: &mut Vec<ToolDefinition>,
 ) {
-    if tools.web_search_enabled()
-        && settings.web_search_command.is_none()
-        && settings.web_fetch_command.is_none()
-        && !model.uses_responses_lite()
-        && config.responses_gateway.is_none()
-        && config.chat_gateway.is_none()
+    use crate::builtin_tools::{CodexWebMode, codex_web_mode};
+    if codex_web_mode(tools.web_search_enabled(), config, model, settings)
+        == CodexWebMode::NativeResponsesSearch
     {
         tool_specs.push(ToolDefinition::web_search(true));
     }

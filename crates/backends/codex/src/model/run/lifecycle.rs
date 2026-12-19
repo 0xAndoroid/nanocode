@@ -286,7 +286,10 @@ impl ModelRun {
         )?
         .shared_prefix();
         *factory = factory.with_prefix(live);
-        *settings = super::live_prefix_settings(&self.context_source.session_context().settings);
+        *settings = super::live_prefix_settings(
+            &self.config,
+            &self.context_source.session_context().settings,
+        );
         Ok(())
     }
 

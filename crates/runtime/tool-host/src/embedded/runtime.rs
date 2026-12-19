@@ -128,6 +128,9 @@ impl EmbeddedToolRuntime {
     pub(crate) fn with_tools(mut self, tools: &Tools, python_only: bool) -> Self {
         self.host.clone_from(&tools.embedded_host);
         self.session_id.clone_from(&tools.embedded_session_id);
+        if let (Some(host), Some(id)) = (self.host(), &self.session_id) {
+            host.bind_brain_web(id, python_only);
+        }
         self.policies = tools.code_mode_policies();
         self.recovery = tools.recovery();
         self.effect_gate = tools.effect_gate();

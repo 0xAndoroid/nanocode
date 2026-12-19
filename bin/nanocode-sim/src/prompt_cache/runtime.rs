@@ -931,7 +931,11 @@ fn check_tool_host_python_only(
             offered(&host)
         ));
     }
-    check_python_only_budget(python_context(Some(true)))?;
+    let mut budget = python_context(Some(true));
+    let settings = &mut Arc::get_mut(&mut budget).expect("fresh context").settings;
+    settings.web_search_command = Some(Vec::new());
+    settings.web_fetch_command = Some(Vec::new());
+    check_python_only_budget(budget)?;
     let bytes = serde_json::to_vec(&set)
         .map_err(|error| format!("serialize python-only specs: {error}"))?;
     *digest = fnv(*digest, &bytes);

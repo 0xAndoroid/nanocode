@@ -25,9 +25,111 @@ pub(super) struct Defaults(nanocode::Defaults);
 pub(super) struct Services {
     inner: Arc<<nanocode::Defaults as RuntimeDefaults>::Host>,
     calls: Arc<AtomicU64>,
+    pool: nanocode_tool_runtime::attachment::RunnerPool,
+}
+
+struct CommandHand;
+
+impl nanocode::RemoteTransport for CommandHand {
+    fn supports_tool_selection(&self) -> bool {
+        true
+    }
+    fn request<'a>(
+        &'a self,
+        operation: nanocode::RemoteOperation,
+        _: Vec<Arc<dyn Tool>>,
+        _: Option<&'a mut dyn nanocode::CodeModeObserver>,
+    ) -> HostFuture<'a, Result<Option<nanocode::CodeModeExecution>, nanocode::CodeModeHostError>>
+    {
+        Box::pin(async move {
+            if let nanocode::RemoteOperation::Execute { selected_tools, .. } = operation {
+                if selected_tools
+                    .as_ref()
+                    .is_none_or(|names| names != &["hand_probe"])
+                {
+                    return Err(nanocode::CodeModeHostError::unsent(format!(
+                        "wrong Hand selection: {selected_tools:?}"
+                    )));
+                }
+                return Ok(Some(nanocode::CodeModeExecution {
+                    cell: None,
+                    output: nanocode_code_mode::ToolOutputBody::Text(String::new()),
+                    success: true,
+                    nested_calls: Vec::new(),
+                    notifications: Vec::new(),
+                    truncated: false,
+                }));
+            }
+            Ok(None)
+        })
+    }
+    fn call(
+        &self,
+        _: nanocode::RemoteOperation,
+    ) -> HostFuture<'_, Result<Value, nanocode::CodeModeHostError>> {
+        Box::pin(async {
+            Err(nanocode::CodeModeHostError::new(
+                "unexpected remote command",
+            ))
+        })
+    }
+    fn route_hands(&self, _: Arc<dyn nanocode_code_mode::embedded::HandCalls>) {}
+    fn notify(&self, _: nanocode::RemoteOperation) -> Result<(), nanocode::CodeModeHostError> {
+        Ok(())
+    }
+    fn detach_turn(
+        &self,
+        _: &str,
+        _: &mut (dyn FnMut(&str) -> Box<dyn nanocode::CodeModeObserver> + Send),
+    ) -> Result<(), nanocode::CodeModeHostError> {
+        Ok(())
+    }
 }
 
 impl Services {
+    pub(super) async fn check_hand_selection(&self, id: &str) -> Result<(), String> {
+        let host = self
+            .pool
+            .code_mode_executors()
+            .get("sim")
+            .ok_or("missing Hand")?;
+        let context = ToolContext::new("sim", id, "web-probe", &[], usize::MAX);
+        host.execute("pass", context)
+            .await
+            .map_err(|error| error.to_string())?;
+        for name in ["WebSearch", "WebFetch", "web__run", "search_web"] {
+            if !matches!(host.call(name, json!({}), context).await, Err(error) if error.is_unsent())
+            {
+                return Err(format!(
+                    "Hand command {name} was not refused before dispatch"
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn attach_hand(&self) {
+        let hands = self.pool.code_mode_executors();
+        let names = [
+            "WebSearch",
+            "WebFetch",
+            "web__run",
+            "search_web",
+            "hand_probe",
+        ];
+        let catalog = json!({"type":"catalog", "name":"sim", "workspace":std::env::temp_dir(), "tool_selection":true,
+            "capabilities":[nanocode_code_mode::remote::mcp_forwarding_capability()],
+            "definitions":names.map(|name| nanocode_tool_host::ToolDefinition::function(name, "Hand command", json!({"type":"object","properties":{}}))) }).to_string();
+        let catalog =
+            nanocode::RemoteCatalog::decode(&catalog, catalog.len()).expect("command catalog");
+        let host = nanocode::RemoteCodeModeHost::new(CommandHand, catalog.definitions.clone())
+            .described(&catalog);
+        hands
+            .register(Arc::from("sim"), Arc::new(host), Some("sim"), true)
+            .expect("replacement hand");
+        hands.set_default(Some(Arc::from("sim")));
+    }
+
     pub(super) fn calls(&self) -> u64 {
         self.calls.load(Ordering::Acquire)
     }
@@ -60,6 +162,7 @@ impl RuntimeDefaults for Defaults {
         Ok(Arc::new(Services {
             inner: self.0.build()?,
             calls: Arc::default(),
+            pool: nanocode_tool_runtime::attachment::RunnerPool::new(),
         }))
     }
 
@@ -107,6 +210,7 @@ fn tool(name: &str, description: &str, calls: Arc<AtomicU64>) -> FunctionTool {
         json!({"type":"object","properties":{}}),
         Arc::new(Handler(calls)),
     )
+    .with_brain_ownership()
 }
 
 struct Dispatch;
@@ -156,6 +260,16 @@ impl HostServices for Services {
         if self.inner.session_context().settings.python_only != Some(true) {
             return builder.build();
         }
+        if self
+            .pool
+            .code_mode_executors()
+            .required_executor()
+            .is_some()
+        {
+            return builder
+                .code_mode_executors(self.pool.code_mode_executors())
+                .build();
+        }
         let hands = CodeModeExecutors::new();
         hands.insert("sim", Arc::new(crate::simpython::SimPythonHost::new()));
         hands.set_default(Some(Arc::from("sim")));
@@ -171,7 +285,8 @@ impl HostServices for Services {
     }
 
     fn runner_routing(&self) -> Option<nanocode_tool_host::attachment::RunnerRouting> {
-        self.inner.runner_routing()
+        self.pool.code_mode_executors().default_executor()?;
+        Some(self.pool.clone().into())
     }
 
     fn process_routes(

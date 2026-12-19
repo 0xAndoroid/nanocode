@@ -84,7 +84,7 @@ fn build(
             continue;
         }
         let declaration = crate::session_declaration(name, settings.shell_commands);
-        builder = builder.tool(AgyTool::new(name, declaration, engine.clone())?);
+        builder = builder.tool(AgyTool::new(name, declaration, engine.clone(), settings)?);
     }
     Ok(builder
         .build()?
@@ -92,6 +92,7 @@ fn build(
 }
 
 struct AgyTool {
+    brain_owned: bool,
     name: &'static str,
     definition: ToolDefinition,
     engine: Engine,
@@ -102,6 +103,7 @@ impl AgyTool {
         name: &'static str,
         declaration: Option<&'static str>,
         engine: Engine,
+        settings: &nanocode_home::SessionSettings,
     ) -> Result<Self, ToolsBuildError> {
         let unreadable = |reason: String| {
             ToolsBuildError::HostInitialization(format!(
@@ -113,6 +115,9 @@ impl AgyTool {
             .map_err(|error| unreadable(format!("is invalid: {error}")))?;
         let description = parsed["description"].as_str().unwrap_or_default();
         Ok(Self {
+            brain_owned: name == "search_web"
+                && settings.python_only == Some(true)
+                && settings.web_search_command.is_none(),
             name,
             definition: ToolDefinition::function(
                 name,
@@ -125,6 +130,10 @@ impl AgyTool {
 }
 
 impl Tool for AgyTool {
+    fn brain_owned(&self) -> bool {
+        self.brain_owned
+    }
+
     fn definition(&self) -> ToolDefinition {
         self.definition.clone()
     }

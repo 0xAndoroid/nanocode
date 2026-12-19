@@ -692,6 +692,7 @@ impl ModelRun {
                 tools,
                 factory,
                 prefix_settings: super::live_prefix_settings(
+                    &self.config,
                     &self.context_source.session_context().settings,
                 ),
                 conversation,
@@ -827,6 +828,7 @@ impl ModelRun {
     }
 
     pub(super) fn commit_checkpoint(&mut self) -> Result<ModelCheckpoint> {
+        let policy = self.continuation_policy();
         let session = self
             .session
             .as_mut()
@@ -837,6 +839,9 @@ impl ModelRun {
             session.conversation.commit()?;
         } else {
             session.conversation.commit_tail();
+        }
+        if self.context_source.session_context().settings.python_only == Some(true) {
+            session.conversation.prepare_request_policy(policy);
         }
         Ok(Self::checkpoint_from_session(
             session,

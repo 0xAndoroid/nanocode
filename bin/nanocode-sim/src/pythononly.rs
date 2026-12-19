@@ -218,13 +218,9 @@ pub fn check(
 ) -> Result<u64, String> {
     use crate::steercarry::CarryMutation;
     let reset: fn() = match mutation {
-        CarryMutation::PythonOnlyNativeSearch | CarryMutation::PythonOnlyNoHint => {
+        CarryMutation::PythonOnlyNoHint => {
             use nanocode_tool_host::sim;
-            sim::mutate(if mutation == CarryMutation::PythonOnlyNativeSearch {
-                sim::Mutation::PythonOnlyNativeSearch
-            } else {
-                sim::Mutation::PythonOnlyNoHint
-            });
+            sim::mutate(sim::Mutation::PythonOnlyNoHint);
             || sim::mutate(sim::Mutation::None)
         }
         CarryMutation::PiPythonOnlyNoShared | CarryMutation::PiPythonOnlyNoImage => {
@@ -236,9 +232,13 @@ pub fn check(
             });
             || sim::mutate(sim::Mutation::None)
         }
-        CarryMutation::CodexPythonOnlyShortOutput => {
+        CarryMutation::CodexPythonOnlyShortOutput | CarryMutation::PythonOnlyNativeSearch => {
             use nanocode_backend_codex::sim;
-            sim::mutate(sim::Mutation::PythonOnlyShortOutput);
+            sim::mutate(if mutation == CarryMutation::PythonOnlyNativeSearch {
+                sim::Mutation::PythonOnlyNativeSearch
+            } else {
+                sim::Mutation::PythonOnlyShortOutput
+            });
             || sim::mutate(sim::Mutation::None)
         }
         CarryMutation::AntigravityPythonOnlyStaleTools => {
@@ -352,7 +352,7 @@ impl Harness {
         if self == Self::NativeSearch {
             nanocode::codex::Model::Custom(nanocode::CustomModel::new("sim-custom"))
         } else {
-            nanocode::codex::Model::Luna
+            nanocode::codex::Model::Astra63
         }
     }
 }
@@ -430,9 +430,13 @@ async fn turn(
     script: &wire::Script,
     store: &Storage,
     mode: Option<bool>,
+    hand: bool,
     context: Arc<nanocode_home::SessionContext>,
 ) -> Result<(), String> {
     let runtime = build(script, store, context)?;
+    if hand {
+        runtime.host().attach_hand();
+    }
     let (agent, _events) = if mode.is_none() {
         let spawn = runtime.spawn().session_id(SESSION_SET);
         match script.harness {
@@ -485,6 +489,12 @@ async fn turn(
             runtime.host().calls()
         ));
     }
+    if hand {
+        runtime
+            .host()
+            .check_hand_selection(agent.session_id())
+            .await?;
+    }
     agent.requests_settled().await;
     drop(agent);
     runtime.shutdown().await.map_err(|error| error.to_string())
@@ -500,30 +510,67 @@ fn roundtrip(
         harness,
         bodies: Arc::default(),
     };
-    for mode in [None, Some(true), Some(true), Some(false)] {
+    let web = [(true, true), (false, false), (true, false), (false, true)];
+    let python = [false, true]
+        .into_iter()
+        .flat_map(|hand| web.map(|pair| (Some(true), hand, Some(pair))));
+    let initial = [
+        (None, false, None),
+        (Some(true), false, None),
+        (Some(true), false, None),
+    ];
+    for (mode, hand, backend) in
+        initial
+            .into_iter()
+            .chain(python)
+            .chain([(Some(false), false, None)])
+    {
+        let start = script.bodies.get().len();
+        let mut context = context(mode, backend.is_some() || harness == Harness::NativeSearch);
+        if let Some((search, fetch)) = backend {
+            let settings = &mut Arc::get_mut(&mut context).expect("fresh context").settings;
+            settings.web_search_command = (!search).then(Vec::new);
+            settings.web_fetch_command = (!fetch).then(Vec::new);
+        }
         let label = format!("python-only {harness:?} {mode:?}");
         let (ended, result) = epoch(
             seed,
             clock,
             &label,
-            turn(
-                &script,
-                store,
-                mode,
-                context(mode, harness == Harness::NativeSearch),
-            ),
+            turn(&script, store, mode, hand, context),
         );
         match (ended, result) {
             (Ended::Finished, Some(Ok(()))) => {}
             (ended, result) => return Err(format!("{label}: {ended:?}, {result:?}")),
+        }
+        let requests = script.bodies.get();
+        let expected = match start {
+            0 => 2,
+            2 => 3,
+            _ => 1,
+        };
+        if requests.len() - start != expected {
+            return Err(format!(
+                "{label}: expected {expected} requests, got {}",
+                requests.len() - start
+            ));
+        }
+        if mode == Some(true) {
+            let (search, fetch) = backend.unwrap_or((
+                harness == Harness::NativeSearch || harness == Harness::Antigravity,
+                false,
+            ));
+            for body in &requests[start..] {
+                check_python_catalog(harness, body, search, fetch)?;
+            }
         }
     }
     check_roundtrip(harness, &script.bodies.get())
 }
 
 fn check_roundtrip(harness: Harness, bodies: &[Arc<str>]) -> Result<u64, String> {
-    let [fresh, direct, switched, refused, result, reopened, restored] = bodies else {
-        return Err(format!("expected 7 model requests, saw {}", bodies.len()));
+    let [fresh, direct, switched, refused, result, .., restored] = bodies else {
+        return Err(format!("missing model requests, saw {}", bodies.len()));
     };
     for body in [fresh, direct, restored] {
         let tools = definitions(body)?;
@@ -532,19 +579,6 @@ fn check_roundtrip(harness: Harness, bodies: &[Arc<str>]) -> Result<u64, String>
                 && !tools.iter().any(|tool| tool["type"] == "web_search"))
         {
             return Err(format!("missing direct tools: {:?}", names(&tools)));
-        }
-    }
-    for body in [switched, refused, result, reopened] {
-        let tools = definitions(body)?;
-        if tools.len() != 1 || names(&tools) != ["python"] {
-            return Err(format!("python-only request offered {:?}", names(&tools)));
-        }
-        let description = tools
-            .first()
-            .and_then(|tool| tool["description"].as_str())
-            .unwrap_or_default();
-        if !description.contains(SERVERS) || !description.contains(COMPUTER) {
-            return Err("missing computer use or MCP server in Python catalog".into());
         }
     }
     let stale = if harness == Harness::NativeSearch {
@@ -573,7 +607,44 @@ fn check_roundtrip(harness: Harness, bodies: &[Arc<str>]) -> Result<u64, String>
     if !result.contains("iVBORw0KGgo") || !result.contains("image/png") {
         return Err("nested screenshot missing from Python result".into());
     }
-    Ok(7)
+    Ok(bodies.len() as u64)
+}
+
+fn check_python_catalog(
+    harness: Harness,
+    body: &str,
+    search: bool,
+    fetch: bool,
+) -> Result<(), String> {
+    let mut tools = definitions(body)?;
+    if harness == Harness::NativeSearch && search {
+        let index = tools
+            .iter()
+            .position(|tool| tool["type"] == "web_search" && tool["external_web_access"] == true)
+            .ok_or("missing native Responses web_search")?;
+        tools.remove(index);
+    }
+    if tools.len() != 1 || names(&tools) != ["python"] {
+        return Err(format!("python-only request offered {:?}", names(&tools)));
+    }
+    let description = tools
+        .first()
+        .and_then(|tool| tool["description"].as_str())
+        .unwrap_or_default();
+    for (name, expected) in [
+        ("WebSearch", harness == Harness::Claude && search),
+        ("WebFetch", harness == Harness::Claude && fetch),
+        ("search_web", harness == Harness::Antigravity && search),
+        ("web__run", harness == Harness::Codex && (search || fetch)),
+    ] {
+        if description.contains(&format!("tools.{name}(")) != expected {
+            return Err(format!("{harness:?} nested {name} expected {expected}"));
+        }
+    }
+    if !description.contains(SERVERS) || !description.contains(COMPUTER) {
+        return Err("missing computer use or MCP server in Python catalog".into());
+    }
+    Ok(())
 }
 
 pub(crate) fn names(tools: &[Value]) -> Vec<&str> {

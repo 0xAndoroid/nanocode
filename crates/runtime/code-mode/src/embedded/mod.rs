@@ -408,6 +408,7 @@ pub trait CodeModeHost: Send + Sync + 'static {
     }
 
     fn bind_session(&self, _session_id: &str, _backend: &str) {}
+    fn bind_brain_web(&self, _session_id: &str, _enabled: bool) {}
 
     fn link_session(&self, _session_id: &str, _root_session_id: &str) {}
 
@@ -603,6 +604,9 @@ impl<T: CodeModeHost + ?Sized> CodeModeHost for std::sync::Arc<T> {
         operation: crate::remote::PeerOperation,
     ) -> HostFuture<'_, Result<Value, CodeModeHostError>> {
         (**self).peer(operation)
+    }
+    fn bind_brain_web(&self, session_id: &str, enabled: bool) {
+        (**self).bind_brain_web(session_id, enabled);
     }
     fn bind_session(&self, session_id: &str, backend: &str) {
         (**self).bind_session(session_id, backend);

@@ -570,6 +570,10 @@ pub trait RemoteTransport: Send + Sync + 'static {
     ) -> Result<(), CodeModeHostError>;
 }
 
+fn web_tool(name: &str) -> bool {
+    matches!(name, "web__run" | "WebSearch" | "WebFetch" | "search_web")
+}
+
 pub trait HandToolSelection: Send + Sync + 'static {
     fn allows(&self, session_id: &str, backend: &str, name: &str) -> bool;
 }
@@ -580,6 +584,7 @@ pub struct RemoteCodeModeHost {
     hand: Atom<Option<String>>,
     selection: Option<Arc<dyn HandToolSelection>>,
     backends: Atom<HashMap<String, String>>,
+    brain_web: Atom<std::collections::HashSet<String>>,
     description: Option<HandDescription>,
     job_notices: bool,
     forwards_mcp: bool,
@@ -594,6 +599,7 @@ impl RemoteCodeModeHost {
             hand: Atom::default(),
             selection: None,
             backends: Atom::default(),
+            brain_web: Atom::default(),
             description: None,
             job_notices: false,
             forwards_mcp: false,
@@ -674,21 +680,36 @@ impl RemoteCodeModeHost {
     }
 
     fn selected_tools(&self, session_id: &str) -> Result<Option<Vec<String>>, CodeModeHostError> {
-        let Some(selection) = &self.selection else {
+        let brain_web = self
+            .brain_web
+            .read(|sessions| sessions.contains(session_id));
+        if !brain_web && self.selection.is_none() {
             return Ok(None);
+        }
+        let policy = match &self.selection {
+            None => None,
+            Some(selection) => {
+                let backend = self
+                    .backends
+                    .read(|backends| backends.get(session_id).cloned())
+                    .ok_or_else(|| {
+                        CodeModeHostError::unsent(
+                            "the session has no registered backend; nothing was dispatched",
+                        )
+                    })?;
+                Some((selection, backend))
+            }
         };
-        let backend = self
-            .backends
-            .read(|backends| backends.get(session_id).cloned())
-            .ok_or_else(|| {
-                CodeModeHostError::unsent(
-                    "the session has no registered backend; nothing was dispatched",
-                )
-            })?;
         let selected: Vec<String> = self
             .definitions
             .iter()
-            .filter(|definition| selection.allows(session_id, &backend, definition.name()))
+            .filter(|definition| {
+                let name = definition.name();
+                !(brain_web && web_tool(name))
+                    && policy.as_ref().is_none_or(|(selection, backend)| {
+                        selection.allows(session_id, backend, name)
+                    })
+            })
             .map(|definition| definition.name().to_owned())
             .collect();
         if selected.len() == self.definitions.len() {
@@ -842,6 +863,21 @@ impl CodeModeHost for RemoteCodeModeHost {
     }
     fn supports_cells(&self) -> bool {
         true
+    }
+    fn bind_brain_web(&self, session_id: &str, enabled: bool) {
+        if self
+            .brain_web
+            .read(|sessions| sessions.contains(session_id))
+            != enabled
+        {
+            self.brain_web.update(|sessions| {
+                if enabled {
+                    sessions.insert(session_id.to_owned());
+                } else {
+                    sessions.remove(session_id);
+                }
+            });
+        }
     }
     fn bind_session(&self, session_id: &str, backend: &str) {
         self.backends.update(|backends| {

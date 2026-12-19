@@ -2213,14 +2213,8 @@ impl ClaudeBuilder {
     }
 
     #[cfg(not(target_family = "wasm"))]
-    pub(crate) fn web_tools(mut self, native: bool) -> Self {
-        let session_context = Arc::clone(&self.claude.context);
-        let settings = &session_context.settings;
-        if !native && settings.web_search_command.is_none() && settings.web_fetch_command.is_none()
-        {
-            return self;
-        }
-        let side = Arc::new(web::Side {
+    fn web_side(&self) -> Arc<web::Side> {
+        Arc::new(web::Side {
             client: self.claude.client.clone(),
             model: self.claude.model.clone(),
             max_tokens: self.max_tokens,
@@ -2228,7 +2222,43 @@ impl ClaudeBuilder {
                 effort: Some(effort),
                 format: None,
             }),
-        });
+        })
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) fn native_web_tools(&self) -> Vec<Arc<dyn nanocode_tool_host::Tool>> {
+        let settings = &self.claude.context.settings;
+        let side = self.web_side();
+        [
+            ("WebSearch", &settings.web_search_command),
+            ("WebFetch", &settings.web_fetch_command),
+        ]
+        .into_iter()
+        .filter(|(_, command)| command.is_none())
+        .map(|(name, _)| {
+            let upstream = crate::upstream::tool_definition(name).expect("upstream web definition");
+            Arc::new(
+                nanocode_tool_host::FunctionTool::new(
+                    name,
+                    upstream.description.to_string(),
+                    upstream.input_schema.clone(),
+                    side.clone(),
+                )
+                .with_brain_ownership(),
+            ) as Arc<dyn nanocode_tool_host::Tool>
+        })
+        .collect()
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) fn web_tools(mut self, native: bool) -> Self {
+        let session_context = Arc::clone(&self.claude.context);
+        let settings = &session_context.settings;
+        if !native && settings.web_search_command.is_none() && settings.web_fetch_command.is_none()
+        {
+            return self;
+        }
+        let side = self.web_side();
         for (name, argv) in [
             ("WebSearch", &settings.web_search_command),
             ("WebFetch", &settings.web_fetch_command),

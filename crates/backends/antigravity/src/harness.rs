@@ -581,6 +581,12 @@ impl AntigravityHarness {
         let brain = app_data.join("brain").join(&session);
         #[cfg(not(target_family = "wasm"))]
         let hand_search = services.runner_routing().and_then(|pool| {
+            let settings = &session_context.settings;
+            if settings.python_only == Some(true)
+                && matches!(settings.web_search_command.as_deref(), None | Some([]))
+            {
+                return None;
+            }
             let executors = pool.code_mode_executors()?;
             let name = executors.default_executor()?;
             Some(

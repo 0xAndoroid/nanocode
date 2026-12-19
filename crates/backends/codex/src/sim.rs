@@ -62,6 +62,7 @@ pub enum Mutation {
     TransientForkChangesCacheKey,
     SettingsChangeKeepsPin,
     PythonOnlyShortOutput,
+    PythonOnlyNativeSearch,
     LegacyPythonOnlyStaleTools,
     CacheWriteDetailsDropped,
 }

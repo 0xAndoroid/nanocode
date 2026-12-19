@@ -262,10 +262,15 @@ impl RuntimeBackend for ClaudeHarness {
                             ))
                         });
                     }
-                    for tool in ["WebFetch", "WebSearch"] {
-                        if advertised
-                            .as_ref()
-                            .is_some_and(|hand| hand.tools.iter().any(|t| t == tool))
+                    let context = services.session_context();
+                    for (tool, command) in [
+                        ("WebFetch", &context.settings.web_fetch_command),
+                        ("WebSearch", &context.settings.web_search_command),
+                    ] {
+                        if (!python_only || command.as_ref().is_some_and(|argv| !argv.is_empty()))
+                            && advertised
+                                .as_ref()
+                                .is_some_and(|hand| hand.tools.iter().any(|t| t == tool))
                             && let Some(definition) = crate::upstream::tool_definition(tool)
                         {
                             let name = name.clone();
@@ -311,6 +316,8 @@ impl RuntimeBackend for ClaudeHarness {
                         .unwrap_or_else(|| fallback.clone())
                 });
             }
+            #[cfg(not(target_family = "wasm"))]
+            let native_web = python_only.then(|| builder.native_web_tools());
             let tools = settings.tools;
             #[cfg(not(target_family = "wasm"))]
             let providers = settings.providers;
@@ -350,6 +357,9 @@ impl RuntimeBackend for ClaudeHarness {
                 }
                 #[cfg(not(target_family = "wasm"))]
                 {
+                    if let Some(web) = &native_web {
+                        additive.extend(web.iter().cloned());
+                    }
                     crate::defaults::install_default_tools_with_providers(
                         root.clone(),
                         &handle,

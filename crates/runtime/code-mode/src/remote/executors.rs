@@ -251,6 +251,7 @@ impl SessionSelection {
 
 #[derive(Clone, Default)]
 struct Session {
+    brain_web: bool,
     root: Option<Box<str>>,
     backend: Option<Box<str>>,
     touched: Vec<Arc<str>>,
@@ -276,6 +277,12 @@ impl State {
 
     fn root(&self, session_id: &str) -> Option<&str> {
         self.sessions.get(session_id)?.root.as_deref()
+    }
+
+    fn brain_web(&self, session_id: &str) -> bool {
+        self.sessions
+            .get(session_id)
+            .is_some_and(|session| session.brain_web)
     }
 
     fn backend(&self, session_id: &str) -> Option<Box<str>> {
@@ -685,10 +692,18 @@ impl HandInventory {
 async fn hand_inventory(
     executors: &BTreeMap<Arc<str>, Arc<dyn CodeModeHost>>,
     here: Value,
+    brain_web: bool,
 ) -> Value {
     let described =
         nanocode_sync::future::join_all(executors.iter().map(|(name, host)| async move {
-            (name.to_string(), HandInventory::describe(&**host).await)
+            let mut inventory = HandInventory::describe(&**host).await;
+            if brain_web && let Some(item) = &mut inventory {
+                item.description.tools.retain(|name| !super::web_tool(name));
+                for capability in &mut item.description.capabilities {
+                    capability.tools.retain(|name| !super::web_tool(name));
+                }
+            }
+            (name.to_string(), inventory)
         }))
         .await;
     let described = described
@@ -764,10 +779,13 @@ impl Tool for HandsTool {
             ExecutorSelection::Executor(name) => Value::String(name.to_string()),
             ExecutorSelection::Local => Value::Null,
         };
-        let (executors, authorizer) = self
-            .0
-            .state
-            .read(|state| (state.executors.clone(), state.authorizer.clone()));
+        let (executors, authorizer, brain_web) = self.0.state.read(|state| {
+            (
+                state.executors.clone(),
+                state.authorizer.clone(),
+                state.brain_web(context.session_id()),
+            )
+        });
         let session_id = context.session_id().to_owned();
         let input = match &input {
             ToolInput::Function(raw) => serde_json::from_str::<Value>(raw.get()).ok(),
@@ -805,7 +823,7 @@ impl Tool for HandsTool {
                     json!({"hand": hand, "capability": capability, "permission": permission});
                 return Ok(ToolOutput::json(&result).with_structured_result(result));
             }
-            let result = hand_inventory(&executors, here).await;
+            let result = hand_inventory(&executors, here, brain_web).await;
             Ok(ToolOutput::json(&result).with_structured_result(result))
         })
     }
@@ -1065,6 +1083,10 @@ impl CodeModeExecutors {
                 ));
             }
         };
+        host.bind_brain_web(
+            session_id,
+            self.read(session_id, |state| state.brain_web(session_id)),
+        );
         if let Some(backend) = self.read(session_id, |state| state.backend(session_id)) {
             host.bind_session(session_id, &backend);
         }
@@ -1167,15 +1189,21 @@ impl CodeModeExecutors {
 
     #[must_use]
     pub fn placement(&self, session_id: &str) -> Placement {
-        let (placement, backend) = self.read(session_id, |state| {
-            (state.placement(session_id), state.backend(session_id))
+        let (placement, backend, brain_web) = self.read(session_id, |state| {
+            (
+                state.placement(session_id),
+                state.backend(session_id),
+                state.brain_web(session_id),
+            )
         });
         if let Placement::Hand(HandRoute {
             host: Some(host), ..
         }) = &placement
-            && let Some(backend) = backend
         {
-            host.bind_session(session_id, &backend);
+            host.bind_brain_web(session_id, brain_web);
+            if let Some(backend) = backend {
+                host.bind_session(session_id, &backend);
+            }
         }
         placement
     }
@@ -1750,6 +1778,17 @@ impl CodeModeHost for CodeModeExecutors {
         })
     }
 
+    fn bind_brain_web(&self, session_id: &str, enabled: bool) {
+        if self.state.read(|state| state.brain_web(session_id)) != enabled {
+            self.state.update(|state| {
+                state
+                    .sessions
+                    .entry(session_id.into())
+                    .or_default()
+                    .brain_web = enabled
+            });
+        }
+    }
     fn bind_session(&self, session_id: &str, backend: &str) {
         self.state.update(|state| {
             state.sessions.entry(session_id.into()).or_default().backend = Some(backend.into());

@@ -452,9 +452,6 @@ impl Tools {
         if !crate::sim::mutated(crate::sim::Mutation::PythonOnlyKeepsBudget) {
             self.output_budget = None;
         }
-        if !crate::sim::mutated(crate::sim::Mutation::PythonOnlyNativeSearch) {
-            self.web_search = false;
-        }
         if crate::sim::mutated(crate::sim::Mutation::PythonOnlyDropsMcp) {
             self.provider_code.clear();
         }

@@ -832,7 +832,10 @@ impl ModelRun {
             workspace,
             tools,
             factory,
-            prefix_settings: live_prefix_settings(&self.context_source.session_context().settings),
+            prefix_settings: live_prefix_settings(
+                &self.config,
+                &self.context_source.session_context().settings,
+            ),
             conversation: ConversationState::empty(canonical_context),
             context,
             preserve_inherited_delta: false,
@@ -863,8 +866,21 @@ impl ModelRun {
     }
 }
 
-pub(super) fn live_prefix_settings(settings: &nanocode_home::SessionSettings) -> Option<Arc<str>> {
-    nanocode_agent_core::pinned_settings(settings).map(Arc::from)
+pub(super) fn live_prefix_settings(
+    config: &ModelConfig,
+    settings: &nanocode_home::SessionSettings,
+) -> Option<Arc<str>> {
+    use crate::builtin_tools::codex_web_mode;
+    let pinned = nanocode_agent_core::pinned_settings(settings)?;
+    if settings.python_only != Some(true) {
+        return Some(pinned.into());
+    }
+    let web = codex_web_mode(true, config, config.model, settings);
+    Some(
+        serde_json::to_string(&(pinned, web))
+            .expect("settings and web mode serialize")
+            .into(),
+    )
 }
 
 pub(crate) fn spawned_tool_output_tokens(model: Model) -> usize {
@@ -955,7 +971,7 @@ pub(crate) fn prepare_resumed_checkpoint(
     if replaced && let ContextBaseline::Known(snapshot) = &mut checkpoint.context_baseline {
         snapshot.environment = None;
     }
-    let live_settings = live_prefix_settings(&context_source.session_context().settings);
+    let live_settings = live_prefix_settings(config, &context_source.session_context().settings);
     let repin = !crate::sim::mutated(crate::sim::Mutation::SettingsChangeKeepsPin)
         && nanocode_agent_core::settings_repin(
             checkpoint.prefix_settings.as_deref(),
@@ -1098,6 +1114,7 @@ pub(crate) fn prepare_history_checkpoint(
         context_step,
     )?;
     checkpoint.restore_prefix_settings(live_prefix_settings(
+        config,
         &context_source.session_context().settings,
     ));
     checkpoint.restore_reasoning(reasoning);

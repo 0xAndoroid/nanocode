@@ -1,10 +1,13 @@
 use super::*;
+use crate::builtin_tools::{CodexWebMode, codex_web_mode};
 use crate::client::responses::DEFAULT_FUNCTION_NAMESPACE;
 use crate::model::telemetry::UsageCost;
 
 #[derive(Deserialize, Serialize)]
 struct CurrentExecution {
     phase: ExecutionPhase,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    standalone_native: bool,
     #[serde(default)]
     instruction_revision: Option<u64>,
     workspace: String,
@@ -226,25 +229,40 @@ impl ModelRun {
             ));
         }
         saved.reasoning.validate(&history)?;
-        let mut session = self.empty_session(Some(&saved.workspace))?;
-        session.validate_workspace(requested_workspace)?;
         let restored_model = saved
             .model
             .parse::<crate::Model>()
             .map_err(NanocodeError::InvalidExecutionPolicy)?;
+        if self.context_source.session_context().settings.python_only == Some(true) {
+            self.model = restored_model;
+            Arc::make_mut(&mut self.config).model = restored_model;
+        }
+        let mut session = self.empty_session(Some(&saved.workspace))?;
+        session.validate_workspace(requested_workspace)?;
         let mut prefix_changed = false;
         let mut history_changed = false;
+        let context = self.context_source.session_context();
+        let settings = &context.settings;
         let mode_changed = !crate::sim::mutated(crate::sim::Mutation::LegacyPythonOnlyStaleTools)
-            && self
-                .context_source
-                .session_context()
-                .settings
-                .python_only
-                .is_some_and(|only| {
-                    only != prefix_tools(&prefix)
-                        .map(ToolDefinition::name)
-                        .eq(["python"])
-                });
+            && settings.python_only.is_some_and(|only| {
+                let is_search =
+                    |tool: &ToolDefinition| matches!(tool, ToolDefinition::WebSearch { .. });
+                let saved_only = prefix_tools(&prefix)
+                    .filter(|tool| !is_search(tool))
+                    .map(ToolDefinition::name)
+                    .eq(["python"]);
+                let mode = codex_web_mode(
+                    session.tools.web_search_enabled(),
+                    &self.config,
+                    restored_model,
+                    settings,
+                );
+                let search_changed = prefix_tools(&prefix).any(is_search)
+                    != (mode == CodexWebMode::NativeResponsesSearch);
+                let standalone_changed =
+                    saved.standalone_native != (mode == CodexWebMode::StandaloneNative);
+                only != saved_only || (only && (search_changed || standalone_changed))
+            });
         let (history, mut prefix) = if session.tools.is_code_only() || mode_changed {
             let mut history = history;
             history_changed = session.tools.is_code_only() && clear_code_only_schemas(&mut history);
@@ -276,7 +294,7 @@ impl ModelRun {
                             &self.config,
                             restored_model,
                             &self.provider_session_id,
-                            &self.context_source.session_context().settings,
+                            settings,
                         );
                         request_profile(
                             &self.provider_session_id,
@@ -405,6 +423,8 @@ impl ModelRun {
         logical_turn: u64,
     ) -> Result<()> {
         let recovered_settings = !Arc::ptr_eq(&self.config, &configured.0);
+        let rebind = self.context_source.session_context().settings.python_only == Some(true)
+            && self.model.uses_responses_lite() != configured.1.uses_responses_lite();
         self.config = configured.0;
         self.model = configured.1;
         if !recovered_settings {
@@ -412,7 +432,15 @@ impl ModelRun {
         }
 
         if let Some(mut session) = self.session.take() {
-            let current = self.attempt_factory(&session.tools)?;
+            let current = if rebind {
+                let (tools, factory) = self.session_tools(&session.workspace)?;
+                self.active_tools = Some(tools.control());
+                session.tools = tools;
+                session.preserve_inherited_delta = false;
+                factory
+            } else {
+                self.attempt_factory(&session.tools)?
+            };
             session.factory = session
                 .factory
                 .with_request_content(
@@ -423,6 +451,10 @@ impl ModelRun {
                     self.config.store_responses,
                 )
                 .for_logical_turn(logical_turn);
+            session.prefix_settings = live_prefix_settings(
+                &self.config,
+                &self.context_source.session_context().settings,
+            );
             self.session = Some(session);
         }
         Ok(())
@@ -471,6 +503,12 @@ impl ModelRun {
         let steps = self.execution_steps.as_ref().expect("durable execution");
         let saved = CurrentExecution {
             phase,
+            standalone_native: codex_web_mode(
+                session.tools.web_search_enabled(),
+                &self.config,
+                self.model,
+                &self.context_source.session_context().settings,
+            ) == CodexWebMode::StandaloneNative,
             instruction_revision: self.instruction_revision,
             workspace: session.workspace.clone(),
             canonical_context: (*session.conversation.canonical_context).clone(),

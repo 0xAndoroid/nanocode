@@ -701,6 +701,7 @@ impl ToolRuntimeControl {
 }
 
 struct NativeToolRuntime {
+    brain_web: bool,
     pub(super) registry: Arc<ToolRegistry>,
     exposure: Option<ToolExposure>,
     deferred_tools_guidance_enabled: bool,
@@ -773,6 +774,7 @@ impl NativeToolRuntime {
         let current_turn = Arc::new(AtomicU64::new(0));
         let default_shell_name = Arc::from(nanocode_home::shell::default_shell_name());
         let working_directory = Arc::from(workspace.to_string_lossy().into_owned());
+        let brain_web = context.settings.python_only == Some(true);
         let code_mode =
             code_mode::CodeModeRuntime::new_with_turn(Arc::clone(&current_turn), context);
         #[cfg(not(target_family = "wasm"))]
@@ -782,6 +784,7 @@ impl NativeToolRuntime {
             .map_or_else(Vec::new, |workspace| workspace.tools());
         handlers.extend(builtin_tools);
         Self {
+            brain_web,
             registry: Arc::new(ToolRegistry::from_ordered(handlers)),
             exposure: None,
             deferred_tools_guidance_enabled: false,
@@ -899,6 +902,9 @@ impl NativeToolRuntime {
 
     fn track(&self, session_id: &str) {
         if !self.sessions.read(|sessions| sessions.contains(session_id)) {
+            if let Some(executors) = &self.executors {
+                executors.bind_brain_web(session_id, self.brain_web);
+            }
             self.sessions.update(|sessions| {
                 if !sessions.contains(session_id) {
                     sessions.insert(Arc::from(session_id));

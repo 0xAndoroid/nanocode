@@ -102,6 +102,7 @@ pub struct FunctionTool {
     parameters: nanocode_types_core::responses::JsonSchema,
     handler: Handler,
     parallel: bool,
+    brain_owned: bool,
     content_results: bool,
     json_strings: bool,
     output_schema: Option<nanocode_types_core::responses::JsonSchema>,
@@ -130,6 +131,7 @@ impl FunctionTool {
             parameters: parameters.into(),
             handler,
             parallel: false,
+            brain_owned: false,
             content_results: false,
             json_strings: false,
             output_schema: None,
@@ -162,6 +164,12 @@ impl FunctionTool {
     {
         let handler = Handler::Typed(Arc::new(Typed(handler, PhantomData)));
         Self::with_handler(name, description, parameters, handler)
+    }
+
+    #[must_use]
+    pub const fn with_brain_ownership(mut self) -> Self {
+        self.brain_owned = true;
+        self
     }
 
     #[must_use]
@@ -282,6 +290,10 @@ fn media_block(kind: &str, url: &str) -> Value {
 }
 
 impl Tool for FunctionTool {
+    fn brain_owned(&self) -> bool {
+        self.brain_owned
+    }
+
     fn definition(&self) -> ToolDefinition {
         let definition = ToolDefinition::function(
             self.name.as_str(),
