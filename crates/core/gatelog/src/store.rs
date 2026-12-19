@@ -292,6 +292,13 @@ pub const SNAPSHOT_PREFIX: &[u8] = b"\0nanocode-snapshot\0";
 
 pub const CELLS_PREFIX: &[u8] = b"\0nanocode-cells\0";
 
+pub const FORK_CUT_PREFIX: &[u8] = b"\0nanocode-fork-cut\0";
+
+#[must_use]
+pub fn fork_cut_key(id: &str) -> Vec<u8> {
+    [FORK_CUT_PREFIX, id.as_bytes()].concat()
+}
+
 #[must_use]
 pub fn cells_key(session: &Session) -> Vec<u8> {
     [CELLS_PREFIX, session.id().as_bytes()].concat()
@@ -331,6 +338,14 @@ pub(crate) fn record_id(key: &[u8]) -> Result<String, StoreError> {
 
 fn unkept() -> StoreError {
     StoreError::Backend("this gate store keeps no session records".to_owned())
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PruneOutcome {
+    pub deleted: bool,
+    pub gates_deleted: u64,
+    pub spills_deleted: u64,
+    pub templates_deleted: u64,
 }
 
 type SessionRecord = (String, Vec<u8>);
@@ -404,6 +419,13 @@ pub trait GateStore: MaybeSend + MaybeSync {
     }
 
     fn records(&self) -> StoreFuture<'_, Result<Vec<(String, Vec<u8>)>, StoreError>> {
+        Box::pin(async { Err(unkept()) })
+    }
+
+    fn prune_session<'a>(
+        &'a self,
+        _session: &'a Session,
+    ) -> StoreFuture<'a, Result<PruneOutcome, StoreError>> {
         Box::pin(async { Err(unkept()) })
     }
 
@@ -906,6 +928,13 @@ impl<S: GateStore> GateStore for NotifyingGates<S> {
 
     fn records(&self) -> StoreFuture<'_, Result<Vec<(String, Vec<u8>)>, StoreError>> {
         self.inner.records()
+    }
+
+    fn prune_session<'a>(
+        &'a self,
+        session: &'a Session,
+    ) -> StoreFuture<'a, Result<PruneOutcome, StoreError>> {
+        self.inner.prune_session(session)
     }
 
     fn keeps_snapshots(&self) -> bool {

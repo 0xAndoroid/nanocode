@@ -14,8 +14,8 @@ use crate::formats::FAMILY;
 #[cfg(not(nanocode_gates_only))]
 use crate::formats::LOG_FAMILY;
 use crate::store::{
-    ChunkKey, ChunkSink, GateError, GateStore, Head, LiveSink, Opened, OpenedLive, Session,
-    SnapshotRows, SnapshotSink, Tip, cells_key, record_key,
+    ChunkKey, ChunkSink, GateError, GateStore, Head, LiveSink, Opened, OpenedLive, PruneOutcome,
+    Session, SnapshotRows, SnapshotSink, Tip, cells_key, record_key,
 };
 use crate::wire::{Encoded, Hash};
 
@@ -593,6 +593,20 @@ impl<H: Sql + ?Sized> GateStore for SqlGates<H> {
         Box::pin(async move {
             self.require_records()?;
             self.records_sqlite().await
+        })
+    }
+
+    fn prune_session<'a>(
+        &'a self,
+        session: &'a Session,
+    ) -> StoreFuture<'a, Result<PruneOutcome, StoreError>> {
+        Box::pin(async move {
+            if !self.sole_writer() {
+                return Err(invalid(
+                    "pruning a session runs only in the sole writer's gate layout",
+                ));
+            }
+            self.prune_session_sqlite(session).await
         })
     }
 

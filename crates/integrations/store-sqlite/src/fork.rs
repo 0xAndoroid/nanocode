@@ -1,7 +1,7 @@
 use std::{path::Path, sync::Arc};
 
 use nanocode_durability_core::{Sql, SqlAccess, SqlStatement, StoreError};
-use nanocode_gatelog::{GateStore, SqlGates};
+use nanocode_gatelog::{GateStore, SqlGates, fork_cut_key};
 
 use crate::{BEGIN_WRITE, COMMIT, GATES, HOME_BUSY, Sqlite, Synchronous};
 
@@ -19,12 +19,12 @@ async fn connect(home: &Path) -> Result<Arc<Sqlite>, StoreError> {
     .map_err(|error| StoreError::Backend(error.to_string()))?
 }
 
-fn key(child: &str) -> String {
-    format!("\0nanocode-fork-cut\0{child}")
+fn key(child: &str) -> Result<String, StoreError> {
+    String::from_utf8(fork_cut_key(child)).map_err(|error| StoreError::Backend(error.to_string()))
 }
 
 async fn receipt(db: &Sqlite, child: &str) -> Result<Option<String>, StoreError> {
-    let key = key(child);
+    let key = key(child)?;
     let query = SqlStatement {
         sql: "SELECT body FROM mws_template WHERE digest = CAST(?1 AS BLOB)",
         params: vec![&key],
@@ -82,7 +82,7 @@ impl ForkWrite {
     }
 
     pub async fn commit(self, child: &str, receipt: &str) -> Result<(), StoreError> {
-        let key = key(child);
+        let key = key(child)?;
         let save = SqlStatement {
             sql: "INSERT OR REPLACE INTO mws_template(digest, body) \
                   VALUES (CAST(?1 AS BLOB), CAST(?2 AS BLOB))",

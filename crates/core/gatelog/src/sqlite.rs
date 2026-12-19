@@ -9,9 +9,10 @@ use crate::delta::{Undelta, Undone, is_delta, keyframe_floor, keyframed};
 use crate::dictionary::Level;
 use crate::sql::{Rows, SqlGates, invalid, present, signed, unhex, unsigned};
 use crate::store::{
-    ChunkKey, ChunkSink, GateError, Head, LiveSink, OpenedLive, RECORD_END, RECORD_PREFIX,
-    Resolution, Session, SnapshotRows, SnapshotSink, Tip, check, record_id, record_key, resolve,
-    snapshot_chunks_range, snapshot_key, snapshot_rows_range,
+    ChunkKey, ChunkSink, GateError, Head, LiveSink, OpenedLive, PruneOutcome, RECORD_END,
+    RECORD_PREFIX, Resolution, Session, SnapshotRows, SnapshotSink, Tip, cells_key, check,
+    fork_cut_key, record_id, record_key, resolve, snapshot_chunks_range, snapshot_key,
+    snapshot_rows_range,
 };
 use crate::wire::{
     CHECK_BYTES, Encoded, GateChunks, Hash, Kind, open_template, pack_chunks, seal_template,
@@ -28,6 +29,14 @@ pub(crate) const CREATE_SPILL: &str = "CREATE TABLE IF NOT EXISTS mws_spill (gat
 
 const SPILL_PRESENT: &str =
     "SELECT CAST(count(*) AS TEXT) FROM sqlite_master WHERE type = 'table' AND name = 'mws_spill'";
+
+const PRUNE_SPILL: &str = "DELETE FROM mws_spill WHERE gate >= (SELECT slot * CAST(?3 AS INTEGER) FROM mws_root WHERE session = CAST(?1 AS INTEGER) AND id = ?2) AND gate < (SELECT (slot + 1) * CAST(?3 AS INTEGER) FROM mws_root WHERE session = CAST(?1 AS INTEGER) AND id = ?2)";
+
+const PRUNE_GATES: &str = "DELETE FROM mws_gate WHERE id >= (SELECT slot * CAST(?3 AS INTEGER) FROM mws_root WHERE session = CAST(?1 AS INTEGER) AND id = ?2) AND id < (SELECT (slot + 1) * CAST(?3 AS INTEGER) FROM mws_root WHERE session = CAST(?1 AS INTEGER) AND id = ?2)";
+
+const PRUNE_ROOT: &str = "DELETE FROM mws_root WHERE session = CAST(?1 AS INTEGER) AND id = ?2";
+
+const CHANGES: &str = "SELECT CAST(changes() AS TEXT)";
 
 const ROOT_PRESENT: &str = "SELECT CAST(count(*) AS TEXT) FROM sqlite_master WHERE type = 'table' AND name = 'mws_gate' AND instr(sql, ' root INTEGER') > 0";
 
@@ -2653,5 +2662,164 @@ impl<H: Sql + ?Sized> SqlGates<H> {
         self.batch(SqlAccess::Read, "mws_records", &statements, &mut sink)
             .await?;
         Ok(records)
+    }
+
+    async fn has_spill(&self) -> Result<bool, StoreError> {
+        if self.spill.load(std::sync::atomic::Ordering::Acquire) {
+            return Ok(true);
+        }
+        let probe = [SqlQuery {
+            sql: SPILL_PRESENT,
+            params: Vec::new(),
+        }];
+        let mut present = false;
+        let mut sink = |_: usize, columns: &[Option<&[u8]>]| {
+            present = int(columns, 0)? > 0;
+            Ok(())
+        };
+        self.batch(SqlAccess::Read, "mws_spill_present", &probe, &mut sink)
+            .await?;
+        if present {
+            self.spill.store(true, std::sync::atomic::Ordering::Release);
+        }
+        Ok(present)
+    }
+
+    pub(crate) async fn prune_session_sqlite(
+        &self,
+        session: &Session,
+    ) -> Result<PruneOutcome, StoreError> {
+        let has_spill = self.has_spill().await?;
+        let sql = statements(self.sqlite_rows());
+        let key = signed(session.key());
+        let id = session.id();
+        let record_k = record_key(session);
+        let cells_k = cells_key(session);
+        let fork_cut_k = fork_cut_key(id);
+        let (snap_start, snap_end) = snapshot_rows_range(session);
+
+        let mut queries = Vec::with_capacity(if has_spill { 14 } else { 12 });
+        let spill_changes_idx = if has_spill {
+            queries.push(SqlQuery {
+                sql: PRUNE_SPILL,
+                params: vec![SqlParam::Int(key), SqlParam::Text(id), SqlParam::Int(SPAN)],
+            });
+            let idx = queries.len();
+            queries.push(SqlQuery {
+                sql: CHANGES,
+                params: Vec::new(),
+            });
+            Some(idx)
+        } else {
+            None
+        };
+
+        queries.push(SqlQuery {
+            sql: PRUNE_GATES,
+            params: vec![SqlParam::Int(key), SqlParam::Text(id), SqlParam::Int(SPAN)],
+        });
+        let gate_changes_idx = queries.len();
+        queries.push(SqlQuery {
+            sql: CHANGES,
+            params: Vec::new(),
+        });
+
+        queries.push(SqlQuery {
+            sql: PRUNE_ROOT,
+            params: vec![SqlParam::Int(key), SqlParam::Text(id)],
+        });
+        let root_changes_idx = queries.len();
+        queries.push(SqlQuery {
+            sql: CHANGES,
+            params: Vec::new(),
+        });
+
+        queries.push(SqlQuery {
+            sql: sql.drop_record,
+            params: vec![SqlParam::Bytes(&record_k)],
+        });
+        let record_changes_idx = queries.len();
+        queries.push(SqlQuery {
+            sql: CHANGES,
+            params: Vec::new(),
+        });
+
+        queries.push(SqlQuery {
+            sql: sql.drop_record,
+            params: vec![SqlParam::Bytes(&cells_k)],
+        });
+        let cells_changes_idx = queries.len();
+        queries.push(SqlQuery {
+            sql: CHANGES,
+            params: Vec::new(),
+        });
+
+        queries.push(SqlQuery {
+            sql: sql.drop_record,
+            params: vec![SqlParam::Bytes(&fork_cut_k)],
+        });
+        let fork_cut_changes_idx = queries.len();
+        queries.push(SqlQuery {
+            sql: CHANGES,
+            params: Vec::new(),
+        });
+
+        queries.push(SqlQuery {
+            sql: sql.drop_records,
+            params: vec![SqlParam::Bytes(&snap_start), SqlParam::Bytes(&snap_end)],
+        });
+        let snap_changes_idx = queries.len();
+        queries.push(SqlQuery {
+            sql: CHANGES,
+            params: Vec::new(),
+        });
+
+        let mut spills_deleted = 0u64;
+        let mut gates_deleted = 0u64;
+        let mut root_deleted = false;
+        let mut templates_deleted = 0u64;
+
+        let mut sink = |statement: usize, columns: &[Option<&[u8]>]| {
+            let count = u64::try_from(int(columns, 0)?.max(0)).unwrap_or(0);
+            if Some(statement) == spill_changes_idx {
+                spills_deleted = count;
+            } else if statement == gate_changes_idx {
+                gates_deleted = count;
+            } else if statement == root_changes_idx {
+                root_deleted = count > 0;
+            } else if statement == record_changes_idx
+                || statement == cells_changes_idx
+                || statement == fork_cut_changes_idx
+                || statement == snap_changes_idx
+            {
+                templates_deleted = templates_deleted.saturating_add(count);
+            }
+            Ok(())
+        };
+
+        self.batch(SqlAccess::Write, "mws_prune_session", &queries, &mut sink)
+            .await?;
+
+        let session_key = session.key();
+        self.slots.remove_if(&session_key, |_| true);
+        self.deltas.remove_if(&session_key, |_| true);
+        self.last_stored.remove_if(&session_key, |_| true);
+
+        if crate::sim::retires_rows() {
+            if let Some(global) = nanocode_sync::row_source() {
+                global.retire_prefix(&snap_start);
+            }
+            #[cfg(not(target_family = "wasm"))]
+            if let Some(local) = &self.row_reader {
+                local.retire_prefix(&snap_start);
+            }
+        }
+
+        Ok(PruneOutcome {
+            deleted: root_deleted || templates_deleted > 0,
+            gates_deleted,
+            spills_deleted,
+            templates_deleted,
+        })
     }
 }

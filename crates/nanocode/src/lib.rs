@@ -108,7 +108,8 @@ pub type HarnessBuilder = nanocode_agent::HarnessBuilder<Defaults>;
 pub mod runners {
     pub use nanocode_agent_host::*;
     pub use nanocode_store_sqlite::{
-        DumpOptions, DumpStats, GATES, dump_jsonl, home_gates, resolve_db_and_session,
+        DumpOptions, DumpStats, GATES, VacuumOutcome, dump_jsonl, home_gates,
+        resolve_db_and_session,
     };
 }
 #[cfg(all(feature = "codex", not(nanocode_claude_only)))]
@@ -540,9 +541,10 @@ pub mod gates {
     ))]
     pub use nanocode_backend_pi::{PiExtract, PiFold};
     pub use nanocode_gatelog as log;
+    pub use nanocode_gatelog::PruneOutcome;
     pub use nanocode_gates::*;
     #[cfg(not(target_family = "wasm"))]
-    pub use nanocode_store_sqlite::home_gates;
+    pub use nanocode_store_sqlite::{VacuumOutcome, home_gates};
 }
 
 pub mod session_host {

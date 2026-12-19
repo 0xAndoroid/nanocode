@@ -41,6 +41,8 @@ const PAGE_SIZE: &str = "PRAGMA page_size = 512";
 
 const LARGE_PAGE_SIZE: &str = "PRAGMA page_size = 4096";
 
+const AUTO_VACUUM_INCREMENTAL: &str = "PRAGMA auto_vacuum = INCREMENTAL";
+
 const CACHE_LIMIT: &str = "PRAGMA cache_size = -256; PRAGMA mmap_size = 0;";
 
 const COLD_OPEN_NORMAL: &str = "PRAGMA cache_size = -256; PRAGMA mmap_size = 0; PRAGMA synchronous = NORMAL; PRAGMA wal_autocheckpoint = 0;";
@@ -58,6 +60,8 @@ const WAL: &str = "PRAGMA journal_mode = WAL";
 const WAL_AUTOCHECKPOINT_OFF: &str = "PRAGMA wal_autocheckpoint = 0";
 
 const CHECKPOINT_PASSIVE: &str = "PRAGMA wal_checkpoint(PASSIVE)";
+
+const CHECKPOINT_TRUNCATE: &str = "PRAGMA wal_checkpoint(TRUNCATE)";
 
 const UNSYNCED: &str = "PRAGMA synchronous = OFF";
 
@@ -81,6 +85,13 @@ const BEGIN_WRITE: &str = "BEGIN IMMEDIATE";
 const COMMIT: &str = "COMMIT";
 
 const ROLLBACK: &str = "ROLLBACK";
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct VacuumOutcome {
+    pub auto_vacuum_enabled: bool,
+    pub pages_freed: u64,
+    pub remaining_freelist: u64,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Synchronous {
@@ -203,6 +214,10 @@ struct Job {
 
 enum Request {
     Run(Job),
+    IncrementalVacuum {
+        max_pages: u32,
+        reply: oneshot::Sender<Result<VacuumOutcome, StoreError>>,
+    },
     Close(oneshot::Sender<Result<(), StoreError>>),
 }
 
@@ -333,6 +348,14 @@ impl Sqlite {
         })
     }
 
+    pub async fn incremental_vacuum(&self, max_pages: u32) -> Result<VacuumOutcome, StoreError> {
+        let (reply, done) = oneshot::channel();
+        self.jobs
+            .send(Request::IncrementalVacuum { max_pages, reply })
+            .map_err(|_| stopped())?;
+        done.await.map_err(|_| stopped())?
+    }
+
     pub async fn close(&self) -> Result<(), StoreError> {
         let (reply, closed) = oneshot::channel();
         self.jobs
@@ -387,6 +410,9 @@ fn configure_connection(
                 PAGE_SIZE
             };
             connection.execute_batch(page_size).map_err(backend)?;
+            connection
+                .execute_batch(AUTO_VACUUM_INCREMENTAL)
+                .map_err(backend)?;
         }
         connection.query_row(WAL, [], |_| Ok(())).map_err(backend)?;
         connection
@@ -440,6 +466,116 @@ fn checkpoint_passive(connection: &Connection) -> Result<(i64, i64, i64), StoreE
             Ok((row.get(0)?, row.get(1)?, row.get(2)?))
         })
         .map_err(backend)
+}
+
+fn checkpoint_truncate(connection: &Connection) -> Result<(i64, i64, i64), StoreError> {
+    connection
+        .query_row(CHECKPOINT_TRUNCATE, [], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        })
+        .map_err(backend)
+}
+
+fn truncate_checkpoint(
+    connection: &Connection,
+    path: &Path,
+    current: &mut Level,
+    synchronous: Synchronous,
+    wal_unsynced: bool,
+) -> Result<bool, StoreError> {
+    if synchronous == Synchronous::Full && !wal_unsynced {
+        settled(connection, current, Level::Off)?;
+        let (busy, log, checkpointed) = checkpoint_truncate(connection)?;
+        if checkpointed > 0 {
+            sync_data(path)?;
+        }
+        let _ = connection.execute_batch(SHRINK_MEMORY);
+        return Ok(busy == 0 && log == checkpointed);
+    }
+    settled(connection, current, synchronous.committed())?;
+    let (busy, log, checkpointed) = checkpoint_truncate(connection)?;
+    let _ = connection.execute_batch(SHRINK_MEMORY);
+    Ok(busy == 0 && log == checkpointed)
+}
+
+fn run_incremental_vacuum(
+    connection: &Connection,
+    path: &Path,
+    max_pages: u32,
+    synchronous: Synchronous,
+    current: &mut Level,
+    wal_unsynced: &mut bool,
+    unsynced_header: &mut bool,
+) -> Result<VacuumOutcome, StoreError> {
+    if !connection.is_autocommit() {
+        return Err(StoreError::Backend(
+            "incremental_vacuum cannot run inside an active transaction".to_owned(),
+        ));
+    }
+    let auto_vacuum: i64 = connection
+        .query_row("PRAGMA auto_vacuum", [], |row| row.get(0))
+        .map_err(backend)?;
+    let freelist_before = u64::try_from(
+        connection
+            .query_row("PRAGMA freelist_count", [], |row| row.get::<_, i64>(0))
+            .map_err(backend)?,
+    )
+    .unwrap_or(0);
+    if auto_vacuum != 2 {
+        return Ok(VacuumOutcome {
+            auto_vacuum_enabled: false,
+            pages_freed: 0,
+            remaining_freelist: freelist_before,
+        });
+    }
+    if synchronous == Synchronous::Full && *unsynced_header {
+        sync_header(path)?;
+        *unsynced_header = false;
+    }
+    let wanted = match synchronous {
+        Synchronous::Full => Level::Full,
+        Synchronous::Normal => Level::Off,
+    };
+    settled(connection, current, wanted)?;
+    let commits = WAL_COMMITS.get();
+    // PRAGMA incremental_vacuum(N) returns 0 columns with up to N SQLITE_ROW steps,
+    // so raw_query().next() must drain to SQLITE_DONE rather than execute().
+    let pragma = format!("PRAGMA incremental_vacuum({max_pages})");
+    let mut statement = connection.prepare(&pragma).map_err(backend)?;
+    let mut rows = statement.raw_query();
+    while rows.next().map_err(backend)?.is_some() {}
+    drop(rows);
+    drop(statement);
+    if synchronous == Synchronous::Full {
+        if WAL_COMMITS.get() != commits {
+            *wal_unsynced = false;
+        }
+    } else if WAL_COMMITS.get() != commits {
+        *wal_unsynced = true;
+    }
+    let remaining_freelist = u64::try_from(
+        connection
+            .query_row("PRAGMA freelist_count", [], |row| row.get::<_, i64>(0))
+            .map_err(backend)?,
+    )
+    .unwrap_or(0);
+    let pages_freed = freelist_before.saturating_sub(remaining_freelist);
+    if pages_freed > 0
+        && matches!(
+            truncate_checkpoint(connection, path, current, synchronous, *wal_unsynced),
+            Ok(true)
+        )
+    {
+        WAL_FRAMES.set(0);
+        if synchronous == Synchronous::Full {
+            *wal_unsynced = false;
+        }
+    }
+    Ok(VacuumOutcome {
+        auto_vacuum_enabled: true,
+        pages_freed,
+        remaining_freelist,
+    })
 }
 
 fn sync_data(path: &Path) -> Result<(), StoreError> {
@@ -622,6 +758,18 @@ fn serve(
                         let _ = reply.send(answer);
                     }
                 }
+            }
+            Request::IncrementalVacuum { max_pages, reply } => {
+                let outcome = run_incremental_vacuum(
+                    &connection,
+                    &path,
+                    max_pages,
+                    synchronous,
+                    &mut current,
+                    &mut wal_unsynced,
+                    &mut unsynced_header,
+                );
+                let _ = reply.send(outcome);
             }
             Request::Close(reply) => {
                 let closed = close(

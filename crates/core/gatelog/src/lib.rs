@@ -42,10 +42,10 @@ pub use memory::{Fault, MemoryGates, Meter, Reads};
 pub use shard::{Flushed, PackStore, ShardGates, ShardPolicy, Spilled};
 pub use sql::SqlGates;
 pub use store::{
-    CELLS_PREFIX, ChunkKey, ChunkSink, GateError, GateStore, Head, LiveSink, NotifyingGates,
-    Opened, OpenedLive, RECORD_PREFIX, Resolution, Session, SnapshotBytes, SnapshotRows,
-    SnapshotSink, Tip, cells_key, check, record_key, resolve, snapshot_chunks_range, snapshot_key,
-    snapshot_rows_range,
+    CELLS_PREFIX, ChunkKey, ChunkSink, FORK_CUT_PREFIX, GateError, GateStore, Head, LiveSink,
+    NotifyingGates, Opened, OpenedLive, PruneOutcome, RECORD_PREFIX, Resolution, Session,
+    SnapshotBytes, SnapshotRows, SnapshotSink, Tip, cells_key, check, fork_cut_key, record_key,
+    resolve, snapshot_chunks_range, snapshot_key, snapshot_rows_range,
 };
 pub use wire::{
     Block, CHECK_BYTES, CHUNK_ENVELOPE, ChunkRef, ChunkRow, ClientId, Content, Decoded,

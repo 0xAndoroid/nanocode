@@ -27,3 +27,6 @@ workspace = true
 test = false
 doctest = false
 bench = false
+
+[[test]]
+name = "prune_and_vacuum"
