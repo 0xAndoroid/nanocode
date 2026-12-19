@@ -5,8 +5,8 @@ mod schedule;
 pub mod sim;
 mod validate;
 
-pub use engine::{Engine, Outcome, WebSearch, WebSearchFuture};
-pub use files::LocalFiles;
+pub use engine::{Engine, Outcome, RunOutput, WebSearch, WebSearchFuture};
+pub use files::{LocalFiles, MAX_IMAGE_BYTES};
 pub use format::{
     REMINDER, TRUNCATE_LIMIT, local_timestamp, system_message, timestamp, truncate,
     truncate_output, with_header,

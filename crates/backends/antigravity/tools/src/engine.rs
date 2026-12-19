@@ -28,8 +28,19 @@ pub trait WebSearch: Send + Sync {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Outcome {
     Output(String),
+    Image { mime: &'static str, bytes: Vec<u8> },
     Background(String),
     Error(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RunOutput {
+    Text(String),
+    Image {
+        text: String,
+        mime: &'static str,
+        bytes: Vec<u8>,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -415,6 +426,19 @@ impl Engine {
         name: &str,
         args: &Value,
     ) -> Result<String, String> {
+        self.run_output(environment, name, args)
+            .await
+            .map(|output| match output {
+                RunOutput::Text(text) | RunOutput::Image { text, .. } => text,
+            })
+    }
+
+    pub async fn run_output(
+        &self,
+        environment: &SessionEnvironment,
+        name: &str,
+        args: &Value,
+    ) -> Result<RunOutput, String> {
         let session = self.session(environment.session_id());
         let step = next_step();
         let created = now();
@@ -424,9 +448,16 @@ impl Engine {
         {
             Outcome::Output(body) => {
                 let full = with_header(created, now(), &body);
-                Ok(self.finish_output(&session, name, step, full).await)
+                Ok(RunOutput::Text(
+                    self.finish_output(&session, name, step, full).await,
+                ))
             }
-            Outcome::Background(text) => Ok(text),
+            Outcome::Image { mime, bytes } => {
+                let body = format!("Showing binary file of type {mime}");
+                let text = with_header(created, now(), &body);
+                Ok(RunOutput::Image { text, mime, bytes })
+            }
+            Outcome::Background(text) => Ok(RunOutput::Text(text)),
             Outcome::Error(error) => Err(error),
         }
     }
@@ -470,7 +501,10 @@ impl Engine {
                 integer(args, "ByteOffset"),
             )
             .await
-            .map(Outcome::Output),
+            .map(|content| match content {
+                files::FileContent::Text(text) => Outcome::Output(text),
+                files::FileContent::Image { mime, bytes } => Outcome::Image { mime, bytes },
+            }),
             "write_file" => files::write_file(
                 self.inner.files.as_ref(),
                 text(args, "Path").unwrap_or_default(),

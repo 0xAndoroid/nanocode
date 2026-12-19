@@ -234,7 +234,9 @@ pub fn exec_description_with(
         );
     }
     let reader = definitions.iter().find_map(|definition| {
-        image_reader(definition.name()).map(|field| (definition.name(), field))
+        image_reader(definition.name())
+            .filter(|field| schema_has_property(definition.parameters(), field))
+            .map(|field| (definition.name(), field))
     });
     if let Some((name, field)) = reader {
         let _ = write!(
@@ -408,8 +410,19 @@ pub fn image_reader(name: &str) -> Option<&'static str> {
     match name {
         "Read" => Some("file_path"),
         "view_image" => Some("path"),
+        "read_file" => Some("Path"),
         _ => None,
     }
+}
+
+fn schema_has_property(schema: Option<&JsonSchema>, field: &str) -> bool {
+    let Some(properties) = schema
+        .and_then(|schema| schema.as_value().get("properties"))
+        .and_then(Value::as_object)
+    else {
+        return true;
+    };
+    properties.contains_key(field)
 }
 
 pub fn normalize_identifier(name: &str) -> String {

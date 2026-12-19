@@ -11,7 +11,16 @@ fn reader(tool: &Value) -> Option<(&str, &'static str)> {
         .get("tool_name")
         .or_else(|| tool.get("name"))
         .and_then(Value::as_str)?;
-    image_reader(name).map(|field| (name, field))
+    let field = image_reader(name)?;
+    if let Some(properties) = tool
+        .get("input_schema")
+        .and_then(|schema| schema.get("properties"))
+        .and_then(Value::as_object)
+        && !properties.contains_key(field)
+    {
+        return None;
+    }
+    Some((name, field))
 }
 
 pub(super) fn with_reader(metadata: &[Arc<Value>]) -> Vec<Arc<Value>> {

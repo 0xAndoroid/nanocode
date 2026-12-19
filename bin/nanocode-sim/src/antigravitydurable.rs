@@ -12,6 +12,7 @@ mod placement;
 mod prefix;
 mod priority;
 mod providers;
+mod read_image;
 mod retry;
 mod steers;
 mod streak;
@@ -137,10 +138,12 @@ pub enum AntigravityMutation {
     UserRulesDropped,
     UserRulesDedupeDropped,
     WebSearchUsesAgent,
+    ReadImageDropped,
+    ReadImageStructuredDropped,
 }
 
 impl AntigravityMutation {
-    const ALL: [Self; 65] = [
+    const ALL: [Self; 67] = [
         Self::None,
         Self::MovedForgetsResults,
         Self::ReplayReruns,
@@ -206,6 +209,8 @@ impl AntigravityMutation {
         Self::UserRulesDropped,
         Self::UserRulesDedupeDropped,
         Self::WebSearchUsesAgent,
+        Self::ReadImageDropped,
+        Self::ReadImageStructuredDropped,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -281,6 +286,8 @@ impl AntigravityMutation {
             Self::UserRulesDropped => "antigravity_user_rules_dropped",
             Self::UserRulesDedupeDropped => "antigravity_user_rules_dedupe_dropped",
             Self::WebSearchUsesAgent => "antigravity_web_search_uses_agent",
+            Self::ReadImageDropped => "antigravity_read_image_dropped",
+            Self::ReadImageStructuredDropped => "antigravity_read_image_structured_dropped",
         }
     }
 
@@ -332,6 +339,8 @@ impl AntigravityMutation {
             Self::CancelAdmissionSkipsAttempt => Production::CancelAdmissionSkipsAttempt,
             Self::UserRulesDropped => Production::UserRulesDropped,
             Self::UserRulesDedupeDropped => Production::UserRulesDedupeDropped,
+            Self::ReadImageDropped => Production::ReadImageDropped,
+            Self::ReadImageStructuredDropped => Production::ReadImageStructuredDropped,
             Self::RoutedSessionIdDropped
             | Self::NeonAliasUnresolved
             | Self::RetryHintKept
@@ -459,7 +468,9 @@ impl AntigravityMutation {
             | Self::RoutedSessionIdDropped
             | Self::UserRulesDropped
             | Self::UserRulesDedupeDropped
-            | Self::WebSearchUsesAgent => Types::None,
+            | Self::WebSearchUsesAgent
+            | Self::ReadImageDropped
+            | Self::ReadImageStructuredDropped => Types::None,
         }
     }
 
@@ -1622,6 +1633,12 @@ fn simulate(seed: u64, mutation: AntigravityMutation) -> Outcome {
     stats.cases += 1;
     stats.epochs += 1;
     wrong.extend(environment::simulate(seed));
+    let (calls, errors) = read_image::simulate(seed);
+    stats.cases += 2;
+    stats.epochs += 1;
+    stats.model_calls += calls;
+    digest = fnv(digest, &calls.to_le_bytes());
+    wrong.extend(errors);
     wrong.extend(check_pricing());
     wrong.extend(subscription::simulate(seed));
     wrong.extend(providers::simulate(

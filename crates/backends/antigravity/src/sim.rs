@@ -83,6 +83,8 @@ pub enum Mutation {
     GatewayTrajectorySourceOmitted,
     UserRulesDropped,
     UserRulesDedupeDropped,
+    ReadImageDropped,
+    ReadImageStructuredDropped,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);

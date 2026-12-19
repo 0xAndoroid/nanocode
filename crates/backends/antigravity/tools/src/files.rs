@@ -4,6 +4,76 @@ use std::path::Path;
 
 pub const MAX_LINES: usize = 800;
 pub const MAX_BYTES: usize = 46_080;
+pub const MAX_IMAGE_BYTES: usize = 20 * 1024 * 1024;
+const BMP_HEADER_BYTES: usize = 14;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum FileContent {
+    Text(String),
+    Image { mime: &'static str, bytes: Vec<u8> },
+}
+
+enum Classified {
+    Image(FileContent),
+    Text(Vec<u8>),
+}
+
+fn is_binary(bytes: &[u8]) -> bool {
+    bytes.contains(&0) || std::str::from_utf8(bytes).is_err()
+}
+
+fn image_mime(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return Some("image/png");
+    }
+    if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        return Some("image/jpeg");
+    }
+    if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        return Some("image/gif");
+    }
+    if bytes.get(..4) == Some(b"RIFF".as_slice()) && bytes.get(8..12) == Some(b"WEBP".as_slice()) {
+        return Some("image/webp");
+    }
+    if bytes.len() >= BMP_HEADER_BYTES && bytes.starts_with(b"BM") {
+        return Some("image/bmp");
+    }
+    None
+}
+
+fn has_extension(path: &Path, candidates: &[&str]) -> bool {
+    let Some(extension) = path.extension().and_then(|ext| ext.to_str()) else {
+        return false;
+    };
+    candidates
+        .iter()
+        .any(|candidate| extension.eq_ignore_ascii_case(candidate))
+}
+
+fn classify_image(path: &Path, bytes: Vec<u8>) -> Result<Classified, String> {
+    assert!(!bytes.is_empty());
+    if !is_binary(&bytes) {
+        return Ok(Classified::Text(bytes));
+    }
+    let Some(mime) = image_mime(&bytes) else {
+        if has_extension(path, &["png", "jpg", "jpeg", "gif", "webp", "bmp"]) {
+            return Err(format!(
+                "file {:?} ({} bytes) cannot be read: unsupported or corrupt image",
+                path.display(),
+                bytes.len()
+            ));
+        }
+        return Ok(Classified::Text(bytes));
+    };
+    if bytes.len() > MAX_IMAGE_BYTES {
+        return Err(format!(
+            "cannot read {:?}: file size ({} bytes) exceeds the {MAX_IMAGE_BYTES}-byte image limit",
+            path.display(),
+            bytes.len()
+        ));
+    }
+    Ok(Classified::Image(FileContent::Image { mime, bytes }))
+}
 
 fn absolute(path: &str) -> Result<&Path, String> {
     let candidate = Path::new(path);
@@ -15,13 +85,13 @@ fn absolute(path: &str) -> Result<&Path, String> {
     }
 }
 
-pub async fn read_file(
+pub(crate) async fn read_file(
     files: &dyn FileHost,
     path: &str,
     start: Option<i64>,
     end: Option<i64>,
     offset: Option<i64>,
-) -> Result<String, String> {
+) -> Result<FileContent, String> {
     let file = absolute(path)?;
     if let Some(start) = start
         && start < 1
@@ -40,14 +110,27 @@ pub async fn read_file(
             "invalid line range: StartLine {start} is greater than EndLine {end}"
         ));
     }
+    if let Some(offset) = offset
+        && offset < 0
+    {
+        return Err(format!("invalid ByteOffset {offset}: must be non-negative"));
+    }
     let bytes = files
         .read_bytes(file)
         .await?
         .ok_or_else(|| "file does not exist".to_owned())?;
     if bytes.is_empty() {
-        return Ok("File is empty".to_owned());
+        return Ok(FileContent::Text("File is empty".to_owned()));
     }
-    let text = String::from_utf8_lossy(&bytes);
+    let bytes = match classify_image(file, bytes)? {
+        Classified::Image(image) => return Ok(image),
+        Classified::Text(bytes) => bytes,
+    };
+    Ok(FileContent::Text(render_text(&bytes, start, end, offset)))
+}
+
+fn render_text(bytes: &[u8], start: Option<i64>, end: Option<i64>, offset: Option<i64>) -> String {
+    let text = String::from_utf8_lossy(bytes);
     let trailing = text.ends_with('\n');
     let mut lines = text.split('\n').collect::<Vec<_>>();
     if trailing {
@@ -70,7 +153,7 @@ pub async fn read_file(
         if !trailing && last == total {
             out.push_str("\n(no newline at end of file)");
         }
-        return Ok(out);
+        return out;
     }
     let size = rendered.len();
     let from = floor(&rendered, skip.min(size));
@@ -85,7 +168,7 @@ pub async fn read_file(
     }
     out.push_str(".\n");
     out.push_str(&rendered[from..to]);
-    Ok(out)
+    out
 }
 
 const fn floor(text: &str, mut index: usize) -> usize {
