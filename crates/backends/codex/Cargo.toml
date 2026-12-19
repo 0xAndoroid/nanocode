@@ -19,6 +19,7 @@ nanocode-http.workspace = true
 nanocode-agent-config.workspace = true
 nanocode-agent-core.workspace = true
 nanocode-backend-codex-client.workspace = true
+nanocode-backend-codex-tools.workspace = true
 nanocode-code-mode.workspace = true
 nanocode-durability.workspace = true
 nanocode-durability-core.workspace = true

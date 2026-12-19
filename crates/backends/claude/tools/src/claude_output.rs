@@ -2,12 +2,12 @@ use nanocode_tool_host::{ToolOutput, contract::ToolOutputContent};
 use nanocode_types::responses::JsonSchema;
 use serde_json::{Value, json};
 
-pub(super) fn media(content: Vec<ToolOutputContent>) -> ToolOutput {
+pub fn media(content: Vec<ToolOutputContent>) -> ToolOutput {
     let value = json!({ "content": &content });
     ToolOutput::content(content).with_structured_result(value)
 }
 
-pub(super) fn schema(name: &str) -> JsonSchema {
+pub fn schema(name: &str) -> JsonSchema {
     match name {
         "Read" => {
             nanocode_tools::lazy_json_schema!(read(json!({"type": "array", "items": {"oneOf": [
@@ -38,7 +38,7 @@ pub(super) fn schema(name: &str) -> JsonSchema {
     }
 }
 
-pub(super) fn host_schema(name: &str) -> JsonSchema {
+pub fn host_schema(name: &str) -> JsonSchema {
     match name {
         "Read" => nanocode_tools::lazy_json_schema!(read(
             json!({"type": "array", "items": image(), "minItems": 1, "maxItems": 1})

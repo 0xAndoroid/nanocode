@@ -1,7 +1,35 @@
-use nanocode_agent_core::{AgentHandle, NanocodeError, Origin, Result};
-use nanocode_tool_host::{Tool, Tools};
+use nanocode_agent_core::{AgentHandle, NanocodeError, Origin, PromptRequest, Result, WeakAgent};
+pub use nanocode_backend_claude_tools::HandFiles;
+use nanocode_tool_host::{Tool, Tools, embedded::HostFuture};
 use nanocode_tools::ToolCollection as _;
 use std::{path::PathBuf, sync::Arc};
+
+struct AgentJobSink {
+    agent: WeakAgent,
+    steer: crate::agent::Steer,
+}
+
+impl crate::claude_bash::JobSink for AgentJobSink {
+    fn steer(&self, text: String) -> HostFuture<'static, bool> {
+        (self.steer)(text)
+    }
+
+    fn prompt(&self, task_id: String, text: String) -> HostFuture<'static, bool> {
+        let agent = self.agent.clone();
+        Box::pin(async move {
+            match agent.upgrade() {
+                Some(agent) => match agent.route_prompt_request(PromptRequest::new(text)).await {
+                    Ok(_) => true,
+                    Err(error) => {
+                        nanocode_trace::warn!(%error, %task_id, "background Bash notification did not reach the agent");
+                        false
+                    }
+                },
+                None => false,
+            }
+        })
+    }
+}
 
 pub fn install_default_tools(
     workspace: PathBuf,
@@ -36,8 +64,8 @@ pub fn runner_tools(
     workspace: PathBuf,
     context: Arc<nanocode_home::SessionContext>,
 ) -> Result<Tools> {
-    let executor = Arc::new(nanocode_process::NativeForeground(Arc::clone(&context)));
-    runner_tools_with_executor(workspace, executor, context)
+    nanocode_backend_claude_tools::runner_tools(workspace, context)
+        .map_err(|error| NanocodeError::InvalidRequest(error.to_string()))
 }
 
 pub fn runner_tools_with_executor(
@@ -45,31 +73,8 @@ pub fn runner_tools_with_executor(
     executor: Arc<dyn nanocode_process_contracts::ForegroundExecutor>,
     context: Arc<nanocode_home::SessionContext>,
 ) -> Result<Tools> {
-    let files = crate::tools::ClaudeWorkspaceFiles::new(&workspace, Arc::clone(&context)).map_err(
-        |error| {
-            NanocodeError::InvalidRequest(format!(
-                "Claude file tools require the runner workspace {}: {error}",
-                workspace.display()
-            ))
-        },
-    )?;
-    crate::claude_files::selection(
-        &Arc::new(files),
-        workspace.clone(),
-        Arc::new(nanocode_sync::Atom::new(workspace)),
-        None,
-        Arc::new(crate::claude_bash::Jobs::default()),
-        executor,
-        context,
-    )
-    .map_err(|error| NanocodeError::InvalidRequest(error.to_string()))
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum HandFiles {
-    #[default]
-    Machine,
-    Confined,
+    nanocode_backend_claude_tools::runner_tools_with_executor(workspace, executor, context)
+        .map_err(|error| NanocodeError::InvalidRequest(error.to_string()))
 }
 
 pub fn hand_tools(
@@ -84,86 +89,8 @@ pub fn hand_tools_with(
     files: HandFiles,
     context: Arc<nanocode_home::SessionContext>,
 ) -> Result<Tools> {
-    let files = match files {
-        HandFiles::Machine => {
-            crate::tools::ClaudeWorkspaceFiles::machine(&directory, Arc::clone(&context))
-        }
-        HandFiles::Confined => {
-            crate::tools::ClaudeWorkspaceFiles::confined(&directory, Arc::clone(&context))
-        }
-    }
-    .map_err(|error| {
-        NanocodeError::InvalidRequest(format!(
-            "Claude file tools require the hand directory {}: {error}",
-            directory.display()
-        ))
-    })?;
-    let tools = crate::claude_files::selection(
-        &Arc::new(files),
-        directory.clone(),
-        Arc::new(nanocode_sync::Atom::new(directory.clone())),
-        None,
-        Arc::new(crate::claude_bash::Jobs::default()),
-        Arc::new(nanocode_process::NativeForeground(Arc::clone(&context))),
-        Arc::clone(&context),
-    )
-    .map_err(|error| NanocodeError::InvalidRequest(error.to_string()))?;
-    let mut builder = tools.into_builder();
-    let settings = &context.settings;
-    for (name, command) in [
-        ("WebFetch", &settings.web_fetch_command),
-        ("WebSearch", &settings.web_search_command),
-    ] {
-        if let Some(argv) = command.as_ref().filter(|argv| !argv.is_empty()) {
-            let upstream = nanocode_backend_claude_tools::upstream::tool(name);
-            builder = builder.tool(nanocode_tool_host::FunctionTool::new(
-                name,
-                upstream.description.to_string(),
-                upstream.input_schema(),
-                Arc::new(CommandWeb {
-                    directory: directory.clone(),
-                    argv: argv.clone(),
-                    context: Arc::clone(&context),
-                }),
-            ));
-        }
-    }
-    builder
-        .build()
+    nanocode_backend_claude_tools::hand_tools_with(directory, files, context)
         .map_err(|error| NanocodeError::InvalidRequest(error.to_string()))
-}
-
-struct CommandWeb {
-    directory: PathBuf,
-    argv: Vec<String>,
-    context: Arc<nanocode_home::SessionContext>,
-}
-
-impl nanocode_tool_host::FunctionHandler for CommandWeb {
-    fn call<'a>(
-        &'a self,
-        name: &'a str,
-        input: serde_json::Value,
-        _: nanocode_tool_host::ToolContext<'a>,
-    ) -> nanocode_tool_host::embedded::HostFuture<'a, std::result::Result<serde_json::Value, String>>
-    {
-        Box::pin(async move {
-            let supported: &[&str] = match name {
-                "WebSearch" => &["query"],
-                "WebFetch" => &["url", "prompt"],
-                _ => return Err(format!("unsupported Hand web tool {name}")),
-            };
-            if let Some(key) = input
-                .as_object()
-                .and_then(|args| args.keys().find(|key| !supported.contains(&key.as_str())))
-            {
-                return Err(format!("unsupported {name} option: {key}"));
-            }
-            crate::agent::command_web(&self.directory, &self.argv, name, &input, &self.context)
-                .await
-                .map(serde_json::Value::String)
-        })
-    }
 }
 
 pub fn install_default_tools_with_runner_pool(
@@ -285,7 +212,15 @@ pub(crate) fn install_default_tools_with_providers(
             jobs.shutdown().await;
         }
     })
-    .agent_bound(move |agent, steer| bound.bind(agent, steer, delivery));
+    .agent_bound(move |agent, steer| {
+        bound.bind(
+            Arc::new(AgentJobSink {
+                agent: agent.downgrade(),
+                steer: Arc::clone(steer),
+            }),
+            delivery,
+        );
+    });
     let tools = match cwd {
         Some(cwd) => tools.working_directory(cwd),
         None => tools,

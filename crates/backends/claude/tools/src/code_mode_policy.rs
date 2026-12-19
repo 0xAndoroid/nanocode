@@ -9,7 +9,7 @@ pub const HAND_TOOLS: [&str; 6] = ["Bash", "Edit", "Read", "TaskOutput", "TaskSt
 
 static POLICY: LazyLock<Arc<dyn CodeModeToolPolicy>> = LazyLock::new(|| Arc::new(ClaudeToolPolicy));
 
-pub(crate) fn claude_tool_policy() -> Arc<dyn CodeModeToolPolicy> {
+pub fn claude_tool_policy() -> Arc<dyn CodeModeToolPolicy> {
     Arc::clone(&POLICY)
 }
 

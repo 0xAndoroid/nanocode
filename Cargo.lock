@@ -195,6 +195,7 @@ dependencies = [
  "nanocode-executor",
  "nanocode-gatelog",
  "nanocode-gates",
+ "nanocode-hand",
  "nanocode-home",
  "nanocode-io",
  "nanocode-log-query-runtime",
@@ -372,12 +373,16 @@ dependencies = [
 name = "nanocode-backend-antigravity-tools"
 version = "1.0.0"
 dependencies = [
+ "nanocode-home",
+ "nanocode-http",
  "nanocode-image",
  "nanocode-platform",
  "nanocode-process",
  "nanocode-process-contracts",
  "nanocode-sync",
  "nanocode-sys",
+ "nanocode-tool-contracts",
+ "nanocode-tool-host",
  "nanocode-types-core",
  "serde_json",
 ]
@@ -447,13 +452,19 @@ dependencies = [
 name = "nanocode-backend-claude-tools"
 version = "1.0.0"
 dependencies = [
+ "nanocode-executor",
  "nanocode-home",
  "nanocode-image",
+ "nanocode-io",
  "nanocode-platform",
  "nanocode-process",
+ "nanocode-process-contracts",
  "nanocode-sync",
  "nanocode-sys",
+ "nanocode-tool-host",
  "nanocode-tools",
+ "nanocode-trace",
+ "nanocode-types",
  "nanocode-types-core",
  "serde",
  "serde_json",
@@ -466,6 +477,7 @@ dependencies = [
  "nanocode-agent-config",
  "nanocode-agent-core",
  "nanocode-backend-codex-client",
+ "nanocode-backend-codex-tools",
  "nanocode-code-mode",
  "nanocode-digest",
  "nanocode-durability",
@@ -522,6 +534,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "nanocode-backend-codex-tools"
+version = "1.0.0"
+dependencies = [
+ "nanocode-code-mode",
+ "nanocode-executor",
+ "nanocode-home",
+ "nanocode-image",
+ "nanocode-io",
+ "nanocode-platform",
+ "nanocode-process",
+ "nanocode-process-contracts",
+ "nanocode-sync",
+ "nanocode-tool-host",
+ "nanocode-tools",
+ "nanocode-types",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "nanocode-backend-pi"
 version = "1.0.0"
 dependencies = [
@@ -553,6 +585,9 @@ dependencies = [
  "nanocode-platform",
  "nanocode-process",
  "nanocode-process-contracts",
+ "nanocode-tool-contracts",
+ "nanocode-tool-host",
+ "nanocode-types",
  "serde_json",
 ]
 
@@ -953,6 +988,27 @@ dependencies = [
  "nanocode-sync",
  "nanocode-sys",
  "nanocode-url",
+ "serde_json",
+]
+
+[[package]]
+name = "nanocode-hand"
+version = "1.0.0"
+dependencies = [
+ "nanocode-backend-antigravity-tools",
+ "nanocode-backend-claude-tools",
+ "nanocode-backend-codex-tools",
+ "nanocode-backend-pi-tools",
+ "nanocode-code-mode",
+ "nanocode-executor",
+ "nanocode-home",
+ "nanocode-platform",
+ "nanocode-process",
+ "nanocode-sync",
+ "nanocode-sys",
+ "nanocode-tool-runtime",
+ "nanocode-tools",
+ "nanocode-types-core",
  "serde_json",
 ]
 

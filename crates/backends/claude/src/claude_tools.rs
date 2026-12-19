@@ -33,10 +33,7 @@ pub(crate) fn calling_session(
     fixed: Option<&SessionEnvironment>,
     context: ToolContext<'_>,
 ) -> Option<SessionEnvironment> {
-    fixed.cloned().or_else(|| {
-        (!crate::sim::mutated(crate::sim::Mutation::HandEnvironmentIgnored))
-            .then(|| SessionEnvironment::new(context.session_id(), context.root_session_id()))
-    })
+    nanocode_backend_claude_tools::sim::calling_session(fixed, context)
 }
 
 pub fn install_shared_tools(

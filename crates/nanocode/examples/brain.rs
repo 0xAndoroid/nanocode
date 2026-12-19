@@ -8,8 +8,7 @@ mod native {
 
     use nanocode::{
         Claude, ClaudeClient, ClaudeHarness, ClaudeModel, Codex, CodexHarness, HarnessFamily,
-        Model, ModelSelection, Nanocode, PromptRequest, RuntimeDefaults, Thinking,
-        Tools,
+        Model, ModelSelection, Nanocode, PromptRequest, RuntimeDefaults, Thinking, Tools,
         agent::ExecutionEnvironment,
         claude::ClaudeEnvironment,
         durability::{SessionStore, TurnStatus},

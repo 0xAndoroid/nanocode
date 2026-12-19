@@ -8,25 +8,18 @@ pub mod contract {
 }
 pub use nanocode_image as image;
 
-pub mod apply_patch;
-mod code_mode_policy;
+pub use nanocode_backend_codex_tools::{
+    CODE_MODE_ONLY_TOOLS, StandardTool, apply_patch, code_mode_policy, host_file_tools, host_tools,
+    jobs, standard,
+};
+#[cfg(not(target_family = "wasm"))]
+pub use nanocode_backend_codex_tools::{WorkspaceTools, workspace_runtime};
 pub mod extensions;
-pub mod standard;
-pub use standard::StandardTool;
 #[cfg(not(target_family = "wasm"))]
 mod gateway_unsupported;
-mod host;
-pub mod jobs;
-pub use host::{host_file_tools, host_tools};
-mod shell;
-mod up_next;
-mod view_image;
-#[cfg(not(target_family = "wasm"))]
-pub mod workspace_runtime;
-#[cfg(not(target_family = "wasm"))]
-pub use workspace_runtime::WorkspaceTools;
 #[cfg(unix)]
 pub mod served;
+mod up_next;
 
 mod runtime_config;
 
@@ -48,7 +41,6 @@ pub use nanocode_tools::__private;
 pub use apply_patch::check_patch_parity_for_sim;
 
 const CODE_MODE_OUTPUT_TOKENS: usize = 10_000;
-pub(crate) const CODE_MODE_ONLY_TOOLS: &[&str] = &["image_gen__imagegen", "web__run"];
 
 pub fn tool_runtime(
     workspace: impl AsRef<std::path::Path>,
@@ -88,7 +80,7 @@ pub fn tool_runtime(
                 }
                 false => WorkspaceTools::new(workspace, std::sync::Arc::clone(&session_context)),
             };
-            tools.with_workspace_source(source.source)
+            tools.with_workspace_source(source.into_source())
         } else {
             tools
         };

@@ -2258,7 +2258,7 @@ impl State {
                         name,
                         &self.session_context.settings,
                     )
-                        .unwrap_or_else(|| unavailable(name, &cursor.template.tools)),
+                    .unwrap_or_else(|| unavailable(name, &cursor.template.tools)),
                 ),
                 true,
             )

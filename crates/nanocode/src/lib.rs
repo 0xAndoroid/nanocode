@@ -165,22 +165,25 @@ pub mod hand {
 
     #[cfg(feature = "antigravity")]
     mod configured;
-    pub use crate::claude::HandFiles;
     #[cfg(feature = "antigravity")]
     pub use configured::{
         CommandPolicy, HandConfig, HandWorkspace, PolicyCommand, configured_tools,
         listen_configured,
     };
-    pub use nanocode_tool_runtime::remote::{
-        Hand, HandCapabilities, HandEndpoint, HandEvent, HandPricing, PricedOperation,
+    pub use nanocode_hand::{
+        Hand, HandCapabilities, HandEndpoint, HandEvent, HandFiles, HandPricing, PricedOperation,
         SocketPolicy, local_host_info,
     };
+
+    fn invalid(error: nanocode_hand::HandError) -> crate::NanocodeError {
+        crate::NanocodeError::InvalidRequest(error.to_string())
+    }
 
     pub fn tools(
         directory: impl Into<PathBuf>,
         context: std::sync::Arc<nanocode_home::SessionContext>,
     ) -> Result<crate::Tools, crate::NanocodeError> {
-        tools_with(directory, HandFiles::Machine, context)
+        nanocode_hand::tools(directory, context).map_err(invalid)
     }
 
     pub fn tools_with(
@@ -188,33 +191,7 @@ pub mod hand {
         files: HandFiles,
         context: std::sync::Arc<nanocode_home::SessionContext>,
     ) -> Result<crate::Tools, crate::NanocodeError> {
-        let directory = directory.into();
-        let pi_tools = crate::pi::local_tools(
-            directory.clone(),
-            std::sync::Arc::new(nanocode_process::ShellSessions::with_environment(
-                std::sync::Arc::clone(&context),
-                std::sync::Arc::new(Vec::new()),
-            )),
-            std::sync::Arc::clone(&context),
-        )
-        .map_err(|error| crate::NanocodeError::InvalidRequest(error.to_string()))?;
-        let base = crate::claude::hand_tools_with(
-            directory.clone(),
-            files,
-            std::sync::Arc::clone(&context),
-        )?
-        .into_builder()
-        .add(crate::tools::WorkspaceTools::with_jobs(directory, context))
-        .build()
-        .map_err(|error| crate::NanocodeError::InvalidRequest(error.to_string()))?;
-        use nanocode_tools::ToolCollection;
-        let mut combined = base;
-        for tool in pi_tools.registered_tools() {
-            combined = combined
-                .add_shared_tool(std::sync::Arc::clone(tool))
-                .map_err(|error| crate::NanocodeError::InvalidRequest(error.to_string()))?;
-        }
-        Ok(combined)
+        nanocode_hand::tools_with(directory, files, context).map_err(invalid)
     }
 
     pub fn connect(
@@ -223,7 +200,7 @@ pub mod hand {
         directory: impl Into<PathBuf>,
         context: std::sync::Arc<nanocode_home::SessionContext>,
     ) -> Result<Hand, crate::NanocodeError> {
-        connect_with(url, token, directory, HandFiles::Machine, context)
+        nanocode_hand::connect(url, token, directory, context).map_err(invalid)
     }
 
     pub fn connect_with(
@@ -233,11 +210,7 @@ pub mod hand {
         files: HandFiles,
         context: std::sync::Arc<nanocode_home::SessionContext>,
     ) -> Result<Hand, crate::NanocodeError> {
-        let directory = directory.into();
-        let tools = tools_with(directory.clone(), files, std::sync::Arc::clone(&context))?;
-        Ok(Hand::connect(url, token, tools, context)
-            .raise_open_file_limit()
-            .directory(directory))
+        nanocode_hand::connect_with(url, token, directory, files, context).map_err(invalid)
     }
 
     pub fn listen(
@@ -246,7 +219,7 @@ pub mod hand {
         directory: impl Into<PathBuf>,
         context: std::sync::Arc<nanocode_home::SessionContext>,
     ) -> Result<Hand, crate::NanocodeError> {
-        listen_with(address, token, directory, HandFiles::Machine, context)
+        nanocode_hand::listen(address, token, directory, context).map_err(invalid)
     }
 
     pub fn listen_with(
@@ -256,11 +229,7 @@ pub mod hand {
         files: HandFiles,
         context: std::sync::Arc<nanocode_home::SessionContext>,
     ) -> Result<Hand, crate::NanocodeError> {
-        let directory = directory.into();
-        let tools = tools_with(directory.clone(), files, std::sync::Arc::clone(&context))?;
-        Ok(Hand::listen(address, token, tools, context)
-            .raise_open_file_limit()
-            .directory(directory))
+        nanocode_hand::listen_with(address, token, directory, files, context).map_err(invalid)
     }
 }
 
@@ -578,15 +547,15 @@ pub mod gates {
 
 pub mod session_host {
     pub use nanocode_agent::Guarded;
-    #[cfg(not(nanocode_gates_only))]
-    pub use nanocode_agent::{
-        Base, Missing, ResumeError, Settled, Unresumable, base_checkpoint, settle_pending,
-    };
     pub use nanocode_agent::{
         Attach, Delivery, Dispatch, Driven, EventLog, Halt, ImportedTurn, InboxError, InboxHost,
         LogEntry, LogPage, LoggedEvent, MovedQueued, Next, PassEnd, Recording, Replaced,
         SessionLog, Started, Submission, Submitted, TurnInbox, TurnLog, TurnRecord, TurnRetry,
         TurnState, Verdict, Wake, inbox_sim, submission_digest,
+    };
+    #[cfg(not(nanocode_gates_only))]
+    pub use nanocode_agent::{
+        Base, Missing, ResumeError, Settled, Unresumable, base_checkpoint, settle_pending,
     };
 }
 

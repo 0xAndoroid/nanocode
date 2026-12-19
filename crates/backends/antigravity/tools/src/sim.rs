@@ -25,3 +25,13 @@ pub fn mutate(mutation: Mutation) {
 pub fn mutated(mutation: Mutation) -> bool {
     MUTATION.load(Ordering::Relaxed) == mutation as u8
 }
+
+static NOTICES_DROPPED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_notices_dropped(dropped: bool) {
+    NOTICES_DROPPED.store(dropped, Ordering::SeqCst);
+}
+
+pub fn notices_dropped() -> bool {
+    NOTICES_DROPPED.load(Ordering::Relaxed)
+}

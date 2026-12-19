@@ -235,6 +235,9 @@ pub fn claude_fold_compacted_state_for_sim(
 
 pub fn mutate(mutation: Mutation) {
     MUTATION.store(mutation as u8, Ordering::SeqCst);
+    nanocode_backend_claude_tools::sim::set_hand_environment_ignored(
+        mutation == Mutation::HandEnvironmentIgnored,
+    );
 }
 
 pub fn mutated(mutation: Mutation) -> bool {

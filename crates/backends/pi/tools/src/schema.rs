@@ -107,7 +107,9 @@ pub fn prompt_snippet(name: &str) -> Option<&'static str> {
     match name {
         "read" => Some("Read file contents"),
         "bash" => Some("Execute bash commands (ls, grep, find, etc.)"),
-        "edit" => Some("Make precise file edits with exact text replacement, including multiple disjoint edits in one call"),
+        "edit" => Some(
+            "Make precise file edits with exact text replacement, including multiple disjoint edits in one call",
+        ),
         "write" => Some("Create or overwrite files"),
         _ => None,
     }
@@ -117,7 +119,9 @@ pub fn prompt_snippet(name: &str) -> Option<&'static str> {
 pub fn prompt_guidelines(name: &str) -> &'static [&'static str] {
     match name {
         "read" => &["Use read to examine files instead of cat or sed."],
-        "bash" => &["You can inspect PI_* environment variables for current model and session details."],
+        "bash" => {
+            &["You can inspect PI_* environment variables for current model and session details."]
+        }
         "edit" => &[
             "Use edit for targeted changes. Batch changes to one file in a single call.",
             "Each edits[].oldText must exactly and uniquely match the original file. Keep matches short and non-overlapping; merge nearby changes without including large unchanged regions.",

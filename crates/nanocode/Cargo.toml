@@ -30,6 +30,7 @@ nanocode-agent-core.workspace = true
 nanocode-code-mode = { path = "../runtime/code-mode", version = "1.0.0", optional = true }
 
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
+nanocode-hand.workspace = true
 nanocode-process.workspace = true
 nanocode-home.workspace = true
 nanocode-store-sqlite.workspace = true

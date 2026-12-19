@@ -20,13 +20,13 @@ use super::{StandardTool, jobs::JobTool};
 static POLICY: LazyLock<Arc<dyn CodeModeToolPolicy>> =
     LazyLock::new(|| Arc::new(StandardToolPolicy));
 
-pub(crate) fn standard_tool_policy() -> Arc<dyn CodeModeToolPolicy> {
+pub fn standard_tool_policy() -> Arc<dyn CodeModeToolPolicy> {
     Arc::clone(&POLICY)
 }
 
 static JOBS_HIDDEN: LazyLock<Arc<dyn CodeModeToolPolicy>> = LazyLock::new(|| Arc::new(JobsHidden));
 
-pub(crate) fn jobs_hidden_policy() -> Arc<dyn CodeModeToolPolicy> {
+pub fn jobs_hidden_policy() -> Arc<dyn CodeModeToolPolicy> {
     Arc::clone(&JOBS_HIDDEN)
 }
 

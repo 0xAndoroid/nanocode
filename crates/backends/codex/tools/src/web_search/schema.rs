@@ -1,9 +1,9 @@
 use nanocode_tools::SchemaSettings;
 use serde_json::{Map, Value};
 
-use super::wire::SearchCommands;
+use super::SearchCommands;
 
-pub(crate) fn commands_schema() -> nanocode_types::responses::JsonSchema {
+pub fn commands_schema() -> nanocode_types::responses::JsonSchema {
     nanocode_tools::lazy_json_schema!(generate_commands_schema())
 }
 

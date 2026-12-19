@@ -2431,27 +2431,7 @@ pub(crate) async fn command_web(
     input: &Value,
     session_context: &nanocode_home::SessionContext,
 ) -> std::result::Result<String, String> {
-    let key = if name == "WebFetch" { "url" } else { "query" };
-    let arg = input[key]
-        .as_str()
-        .ok_or_else(|| format!("{name} requires {key}"))?;
-    let question = if name == "WebFetch" {
-        input["prompt"]
-            .as_str()
-            .or_else(|| input["question"].as_str())
-    } else {
-        None
-    };
-    nanocode_process::run_web_commands(
-        session_context,
-        workspace,
-        &[nanocode_process::WebCommand {
-            argv,
-            input: arg,
-            question,
-        }],
-    )
-    .await
+    nanocode_backend_claude_tools::command_web(workspace, argv, name, input, session_context).await
 }
 
 #[must_use]

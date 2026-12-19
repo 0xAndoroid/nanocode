@@ -1,14 +1,10 @@
-use crate::{
-    agent::Steer,
-    tools::{
-        BashExecution, BashExecutor, BashRequest, BashResult, ClaudeBash,
-        bash::{
-            DEFAULT_BACKGROUND_TIMEOUT_MS, KILLED_LINE, MAX_BACKGROUND_TIMEOUT_MS, MAX_TIMEOUT_MS,
-            exited_line,
-        },
+use crate::tools::{
+    BashExecution, BashExecutor, BashRequest, BashResult, ClaudeBash,
+    bash::{
+        DEFAULT_BACKGROUND_TIMEOUT_MS, KILLED_LINE, MAX_BACKGROUND_TIMEOUT_MS, MAX_TIMEOUT_MS,
+        exited_line,
     },
 };
-use nanocode_agent_core::{Agent, PromptRequest, WeakAgent};
 use nanocode_io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use nanocode_process_contracts::{ForegroundExecutor, LastActivity, OutputSink};
 use nanocode_sync::{Atom, Signal, Slot};
@@ -540,20 +536,28 @@ struct Entries {
     jobs: BTreeMap<String, Arc<Job>>,
 }
 #[derive(Clone, Copy)]
-pub(super) enum Delivery {
+pub enum Delivery {
     Prompted,
     Held,
     Merged,
     EndsWithTurn,
 }
+pub trait JobSink: Send + Sync {
+    fn steer(&self, text: String) -> nanocode_tool_host::embedded::HostFuture<'static, bool>;
+    fn prompt(
+        &self,
+        task_id: String,
+        text: String,
+    ) -> nanocode_tool_host::embedded::HostFuture<'static, bool>;
+}
+
 #[derive(Clone)]
 struct Binding {
-    agent: WeakAgent,
-    steer: Steer,
+    sink: Arc<dyn JobSink>,
     delivery: Delivery,
 }
 #[derive(Default)]
-pub(super) struct Jobs {
+pub struct Jobs {
     entries: Atom<Entries>,
     round: Atom<Vec<String>>,
     agent: Atom<Option<Binding>>,
@@ -582,7 +586,7 @@ impl Jobs {
         })
     }
 
-    pub(super) fn with_subagents(tools: &[Arc<dyn Tool>]) -> Self {
+    pub fn with_subagents(tools: &[Arc<dyn Tool>]) -> Self {
         let named = |name: &str| {
             tools
                 .iter()
@@ -596,15 +600,11 @@ impl Jobs {
             ..Self::default()
         }
     }
-    pub(super) fn bind(&self, agent: &Agent, steer: &Steer, delivery: Delivery) {
-        let binding = Binding {
-            agent: agent.downgrade(),
-            steer: Arc::clone(steer),
-            delivery,
-        };
+    pub fn bind(&self, sink: Arc<dyn JobSink>, delivery: Delivery) {
+        let binding = Binding { sink, delivery };
         self.agent.update(|bound| *bound = Some(binding.clone()));
     }
-    pub(super) fn reap(&self) {
+    pub fn reap(&self) {
         let jobs = self
             .entries
             .read(|entries| entries.jobs.values().cloned().collect::<Vec<_>>());
@@ -614,7 +614,7 @@ impl Jobs {
             }
         }
     }
-    pub(super) fn hold(self: &Arc<Self>) -> impl Future<Output = ()> + Send + use<> {
+    pub fn hold(self: &Arc<Self>) -> impl Future<Output = ()> + Send + use<> {
         let mut ended = self.ended.subscribe();
         let delivered = self.delivered.load(Ordering::SeqCst);
         let jobs = Arc::clone(self);
@@ -625,7 +625,11 @@ impl Jobs {
                 if !notices.is_empty() {
                     if let Some(binding) = jobs.agent.read(Clone::clone) {
                         for notice in notices {
-                            if !(binding.steer)(crate::notification::reminder(&notice)).await {
+                            if !binding
+                                .sink
+                                .steer(crate::notification::reminder(&notice))
+                                .await
+                            {
                                 nanocode_trace::debug!(
                                     "background Bash notification found no running turn"
                                 );
@@ -643,7 +647,7 @@ impl Jobs {
             }
         }
     }
-    pub(super) fn round_notices(&self) -> Vec<String> {
+    pub fn round_notices(&self) -> Vec<String> {
         self.round.update(std::mem::take)
     }
     fn busy(&self) -> bool {
@@ -656,22 +660,18 @@ impl Jobs {
     }
     async fn deliver(&self, binding: &Binding, id: &str, text: String) -> bool {
         let delivered = match binding.delivery {
-            Delivery::EndsWithTurn => (binding.steer)(text).await,
-            Delivery::Held => (binding.steer)(crate::notification::reminder(&text)).await,
+            Delivery::EndsWithTurn => binding.sink.steer(text).await,
+            Delivery::Held => {
+                binding
+                    .sink
+                    .steer(crate::notification::reminder(&text))
+                    .await
+            }
             Delivery::Merged => {
                 self.round.update(|notices| notices.push(text.clone()));
                 true
             }
-            Delivery::Prompted => match binding.agent.upgrade() {
-                Some(agent) => match agent.route_prompt_request(PromptRequest::new(text)).await {
-                    Ok(_) => true,
-                    Err(error) => {
-                        nanocode_trace::warn!(%error, task_id = %id, "background Bash notification did not reach the agent");
-                        false
-                    }
-                },
-                None => false,
-            },
+            Delivery::Prompted => binding.sink.prompt(id.to_owned(), text).await,
         };
         if !delivered && !matches!(binding.delivery, Delivery::Prompted) {
             nanocode_trace::debug!(task_id = %id, "background Bash notification found no running turn");
@@ -806,7 +806,7 @@ impl Jobs {
             entries.jobs.remove(id);
         });
     }
-    pub(super) async fn shutdown(&self) {
+    pub async fn shutdown(&self) {
         let jobs = self.entries.update(|entries| {
             entries.closed = true;
             entries.jobs.values().cloned().collect::<Vec<_>>()
@@ -1207,7 +1207,7 @@ async fn settled(mut receiver: watch::Receiver<Option<Outcome>>) -> Outcome {
     }
 }
 
-pub(super) fn install(
+pub fn install(
     mut tools: ToolsBuilder,
     workspace: PathBuf,
     cwd: Arc<Atom<PathBuf>>,
@@ -1249,7 +1249,7 @@ struct BashTool {
 }
 impl Tool for BashTool {
     fn definition(&self) -> ToolDefinition {
-        let upstream = nanocode_backend_claude_tools::upstream::tool("Bash");
+        let upstream = crate::upstream::tool("Bash");
         if background_disabled(&self.session_context) {
             let mut input = upstream.input_schema().as_value().clone();
             if let Some(fields) = input["properties"].as_object_mut() {
@@ -1311,7 +1311,7 @@ impl Tool for BashTool {
                         .execute_call_in(
                             "Bash",
                             input,
-                            crate::claude_tools::calling_session(self.session.as_ref(), context),
+                            crate::sim::calling_session(self.session.as_ref(), context),
                             Some(context.call_id()),
                             context.directory(),
                         )
@@ -1411,7 +1411,7 @@ impl Drop for Owned<'_> {
         });
     }
 }
-pub(super) struct JobNotices(pub(super) Arc<Jobs>);
+pub struct JobNotices(pub Arc<Jobs>);
 impl nanocode_tool_host::CodeModeToolPolicy for JobNotices {
     fn session_notices(&self, session_id: &str) -> Vec<String> {
         self.0.notices(session_id)
@@ -1447,7 +1447,7 @@ struct TaskStopTool {
 }
 impl Tool for TaskStopTool {
     fn definition(&self) -> ToolDefinition {
-        let upstream = nanocode_backend_claude_tools::upstream::tool("TaskStop");
+        let upstream = crate::upstream::tool("TaskStop");
         ToolDefinition::function(
             "TaskStop",
             upstream.description.clone(),

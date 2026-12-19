@@ -1,14 +1,14 @@
 use std::{path::PathBuf, sync::Arc};
 
 use crate::tools::{ClaudeWorkspaceFiles, ImageSource, ToolContent, ToolResultBlock};
-use nanocode_agent_core::input::ImageDetail;
 use nanocode_tool_host::{
     SessionEnvironment, Tool, ToolContext, ToolDefinition, ToolInput, ToolOutput, ToolResult,
     Tools, ToolsBuildError, contract::ToolOutputContent,
 };
+use nanocode_types::ImageDetail;
 use serde_json::Value;
 
-pub(super) fn selection(
+pub fn selection(
     files: &Arc<ClaudeWorkspaceFiles>,
     workspace: PathBuf,
     cwd: Arc<nanocode_sync::Atom<PathBuf>>,
@@ -19,7 +19,7 @@ pub(super) fn selection(
 ) -> Result<Tools, ToolsBuildError> {
     let mut tools = Tools::builder().without_defaults();
     for name in ["Read", "Edit", "Write"] {
-        let upstream = nanocode_backend_claude_tools::upstream::tool(name);
+        let upstream = crate::upstream::tool(name);
         let name = name.to_owned();
         tools = tools.tool(ClaudeFileTool {
             definition: ToolDefinition::function(
@@ -85,7 +85,7 @@ impl Tool for ClaudeFileTool {
                     .execute_output_in_session(
                         &self.name,
                         input,
-                        crate::claude_tools::calling_session(self.session.as_ref(), context),
+                        crate::sim::calling_session(self.session.as_ref(), context),
                     )
                     .await
                 {

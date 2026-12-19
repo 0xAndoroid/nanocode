@@ -49,6 +49,7 @@ members = [
     "crates/backends/claude/tools",
     "crates/backends/codex",
     "crates/backends/codex/client",
+    "crates/backends/codex/tools",
     "crates/core/home",
     "crates/core/http",
     "crates/core/google-auth",
@@ -94,6 +95,7 @@ members = [
     "crates/core/macro-support",
     "crates/core/serde-derive",
     "crates/core/types",
+    "crates/integrations/hand",
     "crates/integrations/tool-runtime",
     "crates/integrations/process",
     "crates/integrations/psh",
@@ -155,6 +157,7 @@ nanocode-agent = { version = "1.0.0", path = "crates/runtime/agent", default-fea
 nanocode-agent-host = { version = "1.0.0", path = "crates/integrations/agent-host" }
 nanocode-backend-codex = { version = "1.0.0", path = "crates/backends/codex" }
 nanocode-backend-codex-client = { version = "1.0.0", path = "crates/backends/codex/client" }
+nanocode-backend-codex-tools = { version = "1.0.0", path = "crates/backends/codex/tools" }
 nanocode-agent-core = { version = "1.0.0", path = "crates/core/agent" }
 nanocode-tool-host = { version = "1.0.0", path = "crates/runtime/tool-host" }
 nanocode-image = { version = "1.0.0", path = "crates/core/image" }
@@ -219,6 +222,7 @@ nanocode-scope = { version = "1.0.0", path = "crates/runtime/scope" }
 nanocode-hands = { version = "1.0.0", path = "crates/runtime/hands" }
 nanocode-code-mode = { version = "1.0.0", path = "crates/runtime/code-mode"  }
 nanocode-workspace = { version = "1.0.0", path = "crates/runtime/workspace" }
+nanocode-hand = { version = "1.0.0", path = "crates/integrations/hand" }
 nanocode-tool-runtime = { version = "1.0.0", path = "crates/integrations/tool-runtime" }
 nanocode-tool-provider = { version = "1.0.0", path = "crates/core/tool-provider" }
 nanocode-process = { version = "1.0.0", path = "crates/integrations/process" }

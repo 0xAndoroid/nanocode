@@ -26,7 +26,7 @@ pub use nanocode_agent_core::ClaudeModel;
 
 mod deadline;
 pub use deadline::Deadline;
-mod notification;
+pub(crate) use nanocode_backend_claude_tools::notification;
 
 mod agent;
 pub use agent::{
@@ -56,14 +56,11 @@ pub mod sim;
 pub mod execution;
 
 #[cfg(not(target_family = "wasm"))]
-mod claude_bash;
-#[cfg(not(target_family = "wasm"))]
-mod claude_files;
-mod claude_output;
+pub(crate) use nanocode_backend_claude_tools::{claude_bash, claude_files};
+pub(crate) use nanocode_backend_claude_tools::{claude_output, code_mode_policy};
 mod claude_tools;
 pub use claude_tools::install_shared_tools;
-mod code_mode_policy;
-pub use code_mode_policy::HAND_TOOLS;
+pub use nanocode_backend_claude_tools::HAND_TOOLS;
 mod host_tools;
 pub use host_tools::{host_file_tools, host_tools};
 #[cfg(not(target_family = "wasm"))]

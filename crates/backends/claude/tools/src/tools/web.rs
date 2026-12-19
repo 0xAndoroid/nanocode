@@ -127,18 +127,19 @@ impl<P: ApprovedWebProvider> ClaudeWeb<P> {
             }
             _ => unreachable!(),
         };
-        result.map(|text| {
-            if text.len() <= MAX_WEB_OUTPUT_BYTES {
-                text
-            } else {
-                let capped = cap_utf8(&text, MAX_WEB_OUTPUT_BYTES);
-                format!(
-                    "{capped}\n\n[web output truncated at {} of {} bytes]",
-                    capped.len(),
-                    text.len()
-                )
-            }
-        })
+        result
+            .map(|text| {
+                if text.len() <= MAX_WEB_OUTPUT_BYTES {
+                    text
+                } else {
+                    let capped = cap_utf8(&text, MAX_WEB_OUTPUT_BYTES);
+                    format!(
+                        "{capped}\n\n[web output truncated at {} of {} bytes]",
+                        capped.len(),
+                        text.len()
+                    )
+                }
+            })
             .map_err(|error| format!("approved web provider: {}", cap_utf8(&error, 1024)))
     }
 }

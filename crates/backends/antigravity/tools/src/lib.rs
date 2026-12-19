@@ -1,6 +1,7 @@
 mod engine;
 mod files;
 mod format;
+mod host;
 mod schedule;
 pub mod sim;
 mod validate;
@@ -13,6 +14,7 @@ pub use format::{
     REMINDER, TRUNCATE_LIMIT, local_timestamp, system_message, timestamp, truncate,
     truncate_output, with_header,
 };
+pub use host::{HOST_TOOLS, default_tools, host_tools, normalize_schema};
 pub use validate::validate;
 
 enum Execution {
