@@ -384,6 +384,7 @@ default_table='
 1 canary_host_interrupt_fenced_log_reused canary:8 --scenario host_interrupt --mutation fenced_log_reused
 4 antigravity_durable pass --scenario antigravity_durable
 2 antigravity_durable_twice pass --scenario antigravity_durable --twice
+1 canary_configured_providers_missing canary:8 --scenario antigravity_durable --mutation configured_providers_missing
 1 canary_antigravity_moved_forgets_results canary:8 --scenario antigravity_durable --mutation antigravity_moved_forgets_results
 1 canary_antigravity_revision_missing canary:8 --scenario antigravity_durable --mutation antigravity_revision_missing
 1 canary_antigravity_host_context_missing canary:8 --scenario antigravity_durable --mutation antigravity_host_context_missing

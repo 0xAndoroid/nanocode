@@ -546,6 +546,21 @@ impl AntigravityHarness {
                 .map_err(|error| invalid(error.to_string()))?,
             false => selected,
         };
+        #[cfg(not(target_family = "wasm"))]
+        let selected = if settings.providers.is_empty()
+            || crate::sim::mutated(crate::sim::Mutation::ConfiguredProvidersMissing)
+        {
+            selected
+        } else {
+            settings
+                .providers
+                .iter()
+                .fold(selected.into_builder(), |builder, provider| {
+                    builder.shared_provider(Arc::clone(provider))
+                })
+                .build()
+                .map_err(|error| invalid(error.to_string()))?
+        };
         let selected = selected
             .add_shared_tools(additive)?
             .for_session(&handle.session_environment())

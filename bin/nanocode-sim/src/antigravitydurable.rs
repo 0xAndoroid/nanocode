@@ -11,6 +11,7 @@ mod output;
 mod placement;
 mod prefix;
 mod priority;
+mod providers;
 mod retry;
 mod steers;
 mod streak;
@@ -101,6 +102,7 @@ pub enum AntigravityMutation {
     NestedResultUnparented,
     BusyIgnored,
     DefaultToolsMissing,
+    ConfiguredProvidersMissing,
     CloseSkipped,
     StepsRepeat,
     SteerBoundaryPerProcess,
@@ -137,7 +139,7 @@ pub enum AntigravityMutation {
 }
 
 impl AntigravityMutation {
-    const ALL: [Self; 63] = [
+    const ALL: [Self; 64] = [
         Self::None,
         Self::MovedForgetsResults,
         Self::ReplayReruns,
@@ -168,6 +170,7 @@ impl AntigravityMutation {
         Self::NestedResultUnparented,
         Self::BusyIgnored,
         Self::DefaultToolsMissing,
+        Self::ConfiguredProvidersMissing,
         Self::CloseSkipped,
         Self::StepsRepeat,
         Self::SteerBoundaryPerProcess,
@@ -241,6 +244,7 @@ impl AntigravityMutation {
             Self::NestedResultUnparented => "antigravity_nested_result_unparented",
             Self::BusyIgnored => "antigravity_busy_ignored",
             Self::DefaultToolsMissing => "antigravity_default_tools_missing",
+            Self::ConfiguredProvidersMissing => "configured_providers_missing",
             Self::CloseSkipped => "antigravity_close_skipped",
             Self::StepsRepeat => "antigravity_steps_repeat",
             Self::SteerBoundaryPerProcess => "antigravity_steer_boundary_per_process",
@@ -299,6 +303,7 @@ impl AntigravityMutation {
             Self::IgnoreWorkspaceOverride => Production::IgnoreWorkspaceOverride,
             Self::BusyIgnored => Production::BusyIgnored,
             Self::DefaultToolsMissing => Production::DefaultToolsMissing,
+            Self::ConfiguredProvidersMissing => Production::ConfiguredProvidersMissing,
             Self::CloseSkipped => Production::CloseSkipped,
             Self::SteerBoundaryPerProcess => Production::SteerBoundaryPerProcess,
             Self::RunSteeredMissing => Production::RunSteeredMissing,
@@ -413,6 +418,7 @@ impl AntigravityMutation {
             | Self::NestedResultUnparented
             | Self::BusyIgnored
             | Self::DefaultToolsMissing
+            | Self::ConfiguredProvidersMissing
             | Self::CloseSkipped
             | Self::StepsRepeat
             | Self::SteerBoundaryPerProcess
@@ -1591,6 +1597,10 @@ fn simulate(seed: u64, mutation: AntigravityMutation) -> Outcome {
     wrong.extend(environment::simulate(seed));
     wrong.extend(check_pricing());
     wrong.extend(subscription::simulate(seed));
+    wrong.extend(providers::simulate(
+        seed,
+        mutation == AntigravityMutation::ConfiguredProvidersMissing,
+    ));
     nanocode_backend_antigravity::sim::mutate(Production::None);
     nanocode_backend_antigravity_client::sim::mutate(
         nanocode_backend_antigravity_client::sim::Mutation::None,

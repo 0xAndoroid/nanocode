@@ -4,6 +4,8 @@ use nanocode_backend_antigravity_tools::READ_FILE_CLAUDE;
 use nanocode_tool_host::contract::{ToolOutputBody, ToolOutputContent};
 use nanocode_tool_host::embedded::{CodeModeObserver, CodeModeUpdate, OwnedToolContext};
 use nanocode_tool_host::runtime::ToolRuntime;
+#[cfg(not(target_family = "wasm"))]
+use nanocode_tool_host::runtime::{DynamicToolProvider, ToolExposure};
 use nanocode_tool_host::{CodeModeToolPolicy, ToolContext, ToolDefinition, ToolInput, Tools};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -16,6 +18,8 @@ pub struct NanoTools {
     runtime: ToolRuntime,
     session: String,
     routes: BTreeMap<String, Route>,
+    #[cfg(not(target_family = "wasm"))]
+    direct_providers: Vec<Arc<dyn DynamicToolProvider>>,
     builtins: BTreeSet<String>,
     policies: Vec<Arc<dyn CodeModeToolPolicy>>,
     hold: Duration,
@@ -384,6 +388,12 @@ impl NanoTools {
             runtime,
             session: session.to_owned(),
             routes,
+            #[cfg(not(target_family = "wasm"))]
+            direct_providers: if tools.exposure() == ToolExposure::DirectOnly {
+                tools.providers().to_vec()
+            } else {
+                Vec::new()
+            },
             builtins,
             policies: tools.code_mode_policies(),
             hold: tools
@@ -395,7 +405,19 @@ impl NanoTools {
     }
 
     pub fn handles(&self, name: &str) -> bool {
-        self.routes.contains_key(name)
+        self.routes.contains_key(name) || self.provider_handles(name)
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    fn provider_handles(&self, name: &str) -> bool {
+        self.direct_providers
+            .iter()
+            .any(|provider| provider.contains(name))
+    }
+
+    #[cfg(target_family = "wasm")]
+    const fn provider_handles(&self, _name: &str) -> bool {
+        false
     }
 
     pub(crate) fn is_cell(&self, name: &str) -> bool {
@@ -423,6 +445,10 @@ impl NanoTools {
             .routes
             .get(name)
             .cloned()
+            .or_else(|| {
+                self.provider_handles(name)
+                    .then(|| Route::Function(name.to_owned()))
+            })
             .ok_or_else(|| ToolCallOutput::error(format!("unknown tool {name:?}")))?;
         let mut observer = Observer {
             events,
@@ -638,6 +664,17 @@ fn flatten(definitions: Vec<ToolDefinition>) -> Vec<ToolDefinition> {
                     }
                     flat.push(tool);
                 }
+            }
+            ToolDefinition::ToolSearch {
+                description,
+                parameters,
+                ..
+            } => {
+                flat.push(ToolDefinition::function(
+                    "tool_search",
+                    description,
+                    parameters,
+                ));
             }
             definition => flat.push(definition),
         }

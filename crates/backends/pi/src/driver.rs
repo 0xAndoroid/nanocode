@@ -724,26 +724,31 @@ fn collect_tool_specs(
         .try_model_specs(session_id)
         .map_err(NanocodeError::InvalidRequest)?;
     for def in defs {
-        if let ToolDefinition::Function {
-            name,
-            description,
-            parameters,
-            ..
-        } = def
-        {
-            let name_str = name.to_string();
-            if name_str == "hands" {
-                continue;
-            }
-            let schema = serde_json::to_value(&parameters)
-                .unwrap_or_else(|_| json!({ "type": "object", "properties": {} }));
-            names.insert(name_str.clone());
-            raw.push(PiToolSpec {
-                name: name_str,
-                description: description.to_string(),
-                parameters: schema,
-            });
+        let (name, description, parameters) = match def {
+            ToolDefinition::Function {
+                name,
+                description,
+                parameters,
+                ..
+            } => (name, description, parameters),
+            ToolDefinition::ToolSearch {
+                description,
+                parameters,
+                ..
+            } => ("tool_search".into(), description, parameters),
+            _ => continue,
+        };
+        if name.as_ref() == "hands" {
+            continue;
         }
+        let schema = serde_json::to_value(&parameters)
+            .unwrap_or_else(|_| json!({ "type": "object", "properties": {} }));
+        names.insert(name.to_string());
+        raw.push(PiToolSpec {
+            name: name.into(),
+            description: description.to_string(),
+            parameters: schema,
+        });
     }
 
     let mut specs = Vec::new();
