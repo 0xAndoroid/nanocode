@@ -48,6 +48,54 @@ pub fn session_information(app_data: &Path, conversation: &str) -> String {
     )
 }
 
+#[cfg(not(target_family = "wasm"))]
+const USER_RULES_HEAD: &str = concat!(
+    "<user_rules>\n",
+    "The following are user-defined rules that you MUST ALWAYS FOLLOW WITHOUT ANY EXCEPTION.\n",
+);
+#[cfg(not(target_family = "wasm"))]
+const USER_RULES_TAIL: &str = "</user_rules>";
+#[cfg(not(target_family = "wasm"))]
+const RULE_GLOBAL_OPEN: &str = "<RULE[user_global]>\n";
+#[cfg(not(target_family = "wasm"))]
+const RULE_GLOBAL_CLOSE: &str = "\n</RULE[user_global]>\n";
+#[cfg(not(target_family = "wasm"))]
+const RULE_WORKSPACE_OPEN: &str = "<RULE[workspace]>\n";
+#[cfg(not(target_family = "wasm"))]
+const RULE_WORKSPACE_CLOSE: &str = "\n</RULE[workspace]>\n";
+
+#[cfg(not(target_family = "wasm"))]
+pub(crate) fn user_rules(global: Option<&str>, project: Option<&str>) -> Option<String> {
+    let global = global
+        .map(str::trim_end)
+        .filter(|text| !text.trim().is_empty());
+    let project = project
+        .map(str::trim_end)
+        .filter(|text| !text.trim().is_empty())
+        .filter(|text| {
+            crate::sim::mutated(crate::sim::Mutation::UserRulesDedupeDropped)
+                || global != Some(*text)
+        });
+    if global.is_none() && project.is_none() {
+        return None;
+    }
+    let mut out = String::from(USER_RULES_HEAD);
+    if let Some(text) = global {
+        out.push_str(RULE_GLOBAL_OPEN);
+        out.push_str(text);
+        out.push_str(RULE_GLOBAL_CLOSE);
+    }
+    if let Some(text) = project {
+        out.push_str(RULE_WORKSPACE_OPEN);
+        out.push_str(text);
+        out.push_str(RULE_WORKSPACE_CLOSE);
+    }
+    out.push_str(USER_RULES_TAIL);
+    assert!(out.starts_with(USER_RULES_HEAD));
+    assert!(out.ends_with(USER_RULES_TAIL));
+    Some(out)
+}
+
 const REQUEST_HEAD: &str = "<USER_REQUEST>\n";
 const REQUEST_TIME: &str = "\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nThe current local time is: ";
 const REQUEST_TAIL: &str = ".\n</ADDITIONAL_METADATA>";

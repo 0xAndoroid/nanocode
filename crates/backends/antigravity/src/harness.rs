@@ -47,6 +47,7 @@ pub struct AntigravityHarness {
     model: Option<String>,
     workspace: Option<Arc<Path>>,
     app_data: Option<std::path::PathBuf>,
+    nanocode_home: Option<PathBuf>,
     sender: Option<Arc<dyn Sender>>,
     direct_tools_for: Option<Direct>,
     direct_subagents: bool,
@@ -116,6 +117,12 @@ impl AntigravityHarness {
     #[must_use]
     pub fn app_data(mut self, path: impl Into<std::path::PathBuf>) -> Self {
         self.app_data = Some(path.into());
+        self
+    }
+
+    #[must_use]
+    pub fn nanocode_home(mut self, path: impl Into<PathBuf>) -> Self {
+        self.nanocode_home = Some(path.into());
         self
     }
 
@@ -563,6 +570,12 @@ impl AntigravityHarness {
             system.push('\n');
             system.push_str(&crate::prompts::session_information(&app_data, &session));
         }
+        if !crate::sim::mutated(crate::sim::Mutation::UserRulesDropped)
+            && let Some(rules) = user_rules(self.nanocode_home.as_deref(), &workspace)
+        {
+            system.push('\n');
+            system.push_str(&rules);
+        }
         if let Some(extra) = extra {
             system.push('\n');
             system.push_str(extra);
@@ -891,6 +904,50 @@ fn default_shell(
 #[cfg(target_family = "wasm")]
 fn home(workspace: &std::path::Path) -> std::path::PathBuf {
     workspace.to_path_buf()
+}
+
+#[cfg(target_family = "wasm")]
+const fn user_rules(_nanocode_home: Option<&Path>, _workspace: &Path) -> Option<String> {
+    None
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn user_rules(nanocode_home: Option<&Path>, workspace: &Path) -> Option<String> {
+    assert!(!workspace.as_os_str().is_empty());
+    let global = match nanocode_home {
+        Some(path) => {
+            assert!(!path.as_os_str().is_empty());
+            Some(nanocode_home::global_instructions_cached(path))
+        }
+        None => nanocode_home::AgentHome::from_env()
+            .ok()
+            .map(|home| home.global_instructions_cached()),
+    };
+    let project = nanocode_home::project_instructions_cached(workspace);
+    report_instruction_diagnostics(
+        global
+            .iter()
+            .flat_map(|instructions| instructions.diagnostics.iter())
+            .chain(project.diagnostics.iter()),
+    );
+    let global_text = global.and_then(|instructions| instructions.combined());
+    let project_text = project.combined();
+    crate::prompts::user_rules(global_text.as_deref(), project_text.as_deref())
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn report_instruction_diagnostics<'a>(
+    diagnostics: impl Iterator<Item = &'a nanocode_home::Diagnostic>,
+) {
+    for diagnostic in diagnostics {
+        if matches!(diagnostic.level, nanocode_home::Level::Warning) {
+            nanocode_trace::warn!(
+                path = %diagnostic.path.display(),
+                message = %diagnostic.message,
+                "instruction file skipped"
+            );
+        }
+    }
 }
 
 #[cfg(target_family = "wasm")]
