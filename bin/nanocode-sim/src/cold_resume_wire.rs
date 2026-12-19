@@ -14,10 +14,10 @@ use nanocode::{
     pi::{AnthropicEndpoint, OpenAiEndpoint, PiBuilder, PiExtract, PiHarness, host_tools},
 };
 use nanocode_backend_pi::GoogleEndpoint;
-use nanocode_durability_core::{StoreError, StoreFuture};
+use nanocode_durability_core::{FactLogs, StoreError, StoreFuture};
 use nanocode_gatelog::{
     ChunkKey, ChunkSink, Codec, Encoded, GateError, GateStore, Hash, Head, LiveSink, MemoryGates,
-    OpenedLive, Session, SnapshotRows, SnapshotSink, ThinkingRetention, Tip,
+    OpenedLive, Resume, Session, SnapshotRows, SnapshotSink, ThinkingRetention, Tip,
 };
 use nanocode_gates::{GateConfig, GateFacts, Policy, SharedGates, Window};
 use nanocode_http::{
@@ -59,6 +59,7 @@ pub enum ColdResumeWireMutation {
     CodexFactsCacheKeyUnrestored,
     CodexCheckpointMissingNoFallback,
     PiCacheStateUnrestored,
+    PreloadedToolsUnbound,
 }
 
 impl ColdResumeWireMutation {
@@ -72,6 +73,7 @@ impl ColdResumeWireMutation {
             "codex_facts_cache_key_unrestored" => Some(Self::CodexFactsCacheKeyUnrestored),
             "codex_checkpoint_missing_no_fallback" => Some(Self::CodexCheckpointMissingNoFallback),
             "pi_cache_state_unrestored" => Some(Self::PiCacheStateUnrestored),
+            "gates_preloaded_tools_unbound" => Some(Self::PreloadedToolsUnbound),
             _ => None,
         }
     }
@@ -86,11 +88,18 @@ impl ColdResumeWireMutation {
             Self::CodexFactsCacheKeyUnrestored => "codex_facts_cache_key_unrestored",
             Self::CodexCheckpointMissingNoFallback => "codex_checkpoint_missing_no_fallback",
             Self::PiCacheStateUnrestored => "pi_cache_state_unrestored",
+            Self::PreloadedToolsUnbound => "gates_preloaded_tools_unbound",
         }
     }
 
     pub fn names() -> String {
-        "none|claude_folded_cache_one_hour_dropped|claude_folded_date_refreshed|codex_store_false_keeps_continuation|codex_continuation_unrestored|codex_facts_cache_key_unrestored|codex_checkpoint_missing_no_fallback|pi_cache_state_unrestored".to_owned()
+        concat!(
+            "none|claude_folded_cache_one_hour_dropped|claude_folded_date_refreshed|",
+            "codex_store_false_keeps_continuation|codex_continuation_unrestored|",
+            "codex_facts_cache_key_unrestored|codex_checkpoint_missing_no_fallback|",
+            "pi_cache_state_unrestored|gates_preloaded_tools_unbound"
+        )
+        .to_owned()
     }
 }
 
@@ -118,6 +127,12 @@ impl ColdResumeWireStats {
 }
 
 fn apply_mutation(mutation: ColdResumeWireMutation) {
+    nanocode_gates::sim::mutate(match mutation {
+        ColdResumeWireMutation::PreloadedToolsUnbound => {
+            nanocode_gates::sim::Mutation::PreloadedToolsUnbound
+        }
+        _ => nanocode_gates::sim::Mutation::None,
+    });
     nanocode::claude::sim::mutate(match mutation {
         ColdResumeWireMutation::ClaudeFoldedCacheOneHourDropped => {
             nanocode::claude::sim::Mutation::FoldedCacheTtlDropped
@@ -580,9 +595,7 @@ async fn build_claude_agent(
     message_threads: bool,
     compact_window: Option<u64>,
 ) -> Result<Agent, String> {
-    let extract = Arc::new(nanocode::claude::durability::ClaudeExtract::new(vec![
-        TOOL_NAME.to_owned(),
-    ]));
+    let extract = Arc::new(nanocode::claude::durability::ClaudeExtract::new(Vec::new()));
     let facts = open_gate_facts(gates, extract);
     let client = ClaudeClient::messages_api(
         BASE_URL,
@@ -608,8 +621,8 @@ async fn build_claude_agent(
         });
     let runtime = nanocode::Nanocode::builder()
         .runner_management(false)
-        .gates(facts)
-        .tools_factory(move |_| Ok(direct_tools(seed)))
+        .gates(Arc::clone(&facts))
+        .tools(direct_tools(seed))
         .claude(harness)
         .build()
         .map_err(|e| format!("claude runtime: {e}"))?;
@@ -623,6 +636,11 @@ async fn build_claude_agent(
             .await
             .map_err(|e| format!("claude spawn: {e}"))?
     } else {
+        facts
+            .typed_history(session_id.to_owned())
+            .await
+            .map_err(|e| format!("claude read history: {e}"))?
+            .ok_or("missing Claude session history")?;
         runtime
             .open_session(session_id)
             .await
@@ -938,6 +956,63 @@ async fn check_claude(seed: u64, stats: &mut ColdResumeWireStats) -> Result<u64,
     digest = fnv(digest, post_cmp_1_json.as_bytes());
 
     Ok(digest)
+}
+
+async fn check_claude_resumed_compaction(seed: u64) -> Result<u64, String> {
+    let session = format!("0190f5a2-7c1e-7000-8004-{seed:012x}");
+    let gates = MeteredGates::new();
+    let summary = format!("resumed-compaction-summary-{seed}");
+    let mock = ClaudeMock::new(0, 0, summary.clone());
+    let fresh = build_claude_agent(
+        seed, &session, true, true, &gates, &mock, false, false, None,
+    )
+    .await?;
+    run_prompt(&fresh, "initial", "start the ledger session").await?;
+    drop(fresh);
+
+    let resumed = build_claude_agent(
+        seed, &session, false, true, &gates, &mock, false, false, None,
+    )
+    .await?;
+    resumed
+        .compact()
+        .await
+        .map_err(|e| format!("compact resumed Claude: {e}"))?;
+    mock.tool_on_call
+        .store(mock.calls.load(Ordering::Acquire) + 1, Ordering::Release);
+    run_prompt(&resumed, "ledger", "read the ledger").await?;
+    drop(resumed);
+
+    let wire = mock
+        .bodies()
+        .pop()
+        .ok_or_else(|| "missing post-compaction Claude request".to_owned())?;
+    let body = canonical_json(&wire);
+    if !body.contains(&summary) {
+        return Err("post-compaction Claude request lacks the summary".to_owned());
+    }
+    if !body.contains(&format!("spilled-ledger-{seed}-")) {
+        return Err("post-compaction Claude request lacks the tool result".to_owned());
+    }
+    let reopened = build_claude_agent(
+        seed, &session, false, true, &gates, &mock, false, false, None,
+    )
+    .await?;
+    run_prompt(&reopened, "read-again", "continue the ledger session").await?;
+    let session = Session::new(session);
+    let mut resume = Resume::new(session.key());
+    let head = gates
+        .live(&session, &mut resume)
+        .await
+        .map_err(|e| e.to_string())?;
+    let live = resume.finish(head).map_err(|e| e.to_string())?;
+    if !live
+        .tools()
+        .is_some_and(|tools| tools.iter().any(|tool| tool == TOOL_NAME))
+    {
+        return Err("post-compaction gate log lacks the bound ledger tool".to_owned());
+    }
+    Ok(fnv(FNV_OFFSET, body.as_bytes()))
 }
 
 fn strip_cache_control(value: &mut Value) {
@@ -2051,6 +2126,8 @@ fn run_seed(
             let mut digest = fnv(FNV_OFFSET, &seed.to_le_bytes());
             let run: Result<(), String> = async {
                 nanocode_platform::sleep(Duration::from_secs(seed % 86_400)).await;
+                let resumed = check_claude_resumed_compaction(seed).await?;
+                digest = fnv(digest, &resumed.to_le_bytes());
                 let d1 = check_claude(seed, &mut stats).await?;
                 digest = fnv(digest, &d1.to_le_bytes());
                 let d2 = check_codex_stateless(seed, &mut stats).await?;
@@ -2127,9 +2204,16 @@ pub fn report(
         seeds.end,
         mutation.name()
     );
-    if failed == 0 {
-        ExitCode::SUCCESS
-    } else {
-        ExitCode::FAILURE
+    match mutation {
+        ColdResumeWireMutation::None if failed == 0 => ExitCode::SUCCESS,
+        ColdResumeWireMutation::None => ExitCode::FAILURE,
+        _ if failed > 0 => {
+            println!("MUTATION {} caught by {failed} seeds", mutation.name());
+            ExitCode::SUCCESS
+        }
+        _ => {
+            println!("MUTATION {} NOT caught", mutation.name());
+            ExitCode::FAILURE
+        }
     }
 }

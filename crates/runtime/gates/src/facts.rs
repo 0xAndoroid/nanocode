@@ -2156,7 +2156,9 @@ impl GateFactLog {
                         .await?;
                         session.decoded_chunks = pre.decoded_chunks;
                         let task = GateTask::from_session(session, workspace)?;
-                        task.tool_uses(self.extract()).await?;
+                        if !crate::sim::mutated(crate::sim::Mutation::PreloadedToolsUnbound) {
+                            task.tool_uses(self.extract()).await?;
+                        }
                         Ok(task)
                     })
                     .await
