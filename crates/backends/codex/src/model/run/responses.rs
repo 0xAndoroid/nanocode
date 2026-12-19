@@ -112,10 +112,12 @@ impl ModelRun {
             thinking,
             self.config.supports_reasoning_effort_updates(model),
         );
+        let host_recovery = self.execution_steps.is_some();
         let build = |history: &RequestHistory| {
             factory
                 .generation(call_index, history, model, effort, service_tier)
                 .with_model_call_started_at(started_at)
+                .with_host_recovery(host_recovery)
         };
         let span = model_call_span(
             &self.provider_session_id,

@@ -19,6 +19,7 @@ use nanocode::{
         send_http,
     },
     durability::{SessionRecord, SessionStore},
+    hedge::{HedgePolicy, Hedging},
     http::{BoxFuture, Error, Request, Response, Sender},
     session_host::{
         Delivery, Driven, InboxHost, LoggedEvent, Next, PassEnd, Submission, TurnInbox,
@@ -82,6 +83,8 @@ pub enum HostInterruptMutation {
     CodexNudgeReplyReplaces,
     SubmitKeepsTurn,
     TurnRateLimitUnclassified,
+    GenerationEofRetried,
+    GenerationEofBeforeSelection,
     AntigravityFactsJournalOnStore,
     AntigravityFactsResumeExecutes,
     BlindRestart,
@@ -95,7 +98,7 @@ pub enum HostInterruptMutation {
 }
 
 impl HostInterruptMutation {
-    const ALL: [Self; 17] = [
+    const ALL: [Self; 19] = [
         Self::InterruptIgnored,
         Self::CodexIdentifiedRefused,
         Self::ClaudeIdentifiedRefused,
@@ -103,6 +106,8 @@ impl HostInterruptMutation {
         Self::CodexNudgeReplyReplaces,
         Self::SubmitKeepsTurn,
         Self::TurnRateLimitUnclassified,
+        Self::GenerationEofRetried,
+        Self::GenerationEofBeforeSelection,
         Self::AntigravityFactsJournalOnStore,
         Self::AntigravityFactsResumeExecutes,
         Self::BlindRestart,
@@ -125,6 +130,8 @@ impl HostInterruptMutation {
             Self::CodexNudgeReplyReplaces => "codex_nudge_reply_replaces",
             Self::SubmitKeepsTurn => "submit_keeps_turn",
             Self::TurnRateLimitUnclassified => "turn_rate_limit_unclassified",
+            Self::GenerationEofRetried => "generation_eof_retried",
+            Self::GenerationEofBeforeSelection => "generation_eof_before_selection",
             Self::AntigravityFactsJournalOnStore => "antigravity_facts_journal_on_store",
             Self::AntigravityFactsResumeExecutes => "antigravity_facts_resume_executes",
             Self::BlindRestart => "blind_restart",
@@ -164,6 +171,10 @@ impl HostInterruptMutation {
         });
         client::sim::mutate(match self {
             Self::TurnRateLimitUnclassified => client::sim::Mutation::TurnRateLimitUnclassified,
+            Self::GenerationEofRetried => client::sim::Mutation::GenerationEofRetried,
+            Self::GenerationEofBeforeSelection => {
+                client::sim::Mutation::GenerationEofBeforeSelection
+            }
             _ => client::sim::Mutation::None,
         });
         nanocode::claude::sim::mutate(match self {
@@ -311,6 +322,9 @@ impl Backend {
 enum Step {
     Fail,
     Interrupt,
+    RetryEof,
+    CutAfterOutput,
+    LosingEof,
     Call,
     Answer,
     Spawn,
@@ -319,11 +333,18 @@ enum Step {
     Finish,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Pause {
+    BeforeHeaders,
+    BodyError,
+    PrematureEnd,
+}
+
 #[derive(Clone, Copy, Debug)]
 struct Case {
     backend: Backend,
     delegated: bool,
-    streamed: bool,
+    pause: Pause,
     tool_first: bool,
     failures: u64,
     again: bool,
@@ -344,7 +365,11 @@ impl Case {
         Self {
             backend,
             delegated,
-            streamed: rng.chance(500_000),
+            pause: if rng.chance(500_000) {
+                Pause::BodyError
+            } else {
+                Pause::BeforeHeaders
+            },
             tool_first: !delegated && rng.chance(500_000),
             failures: rng.range(0, FAILURES_MAX),
             again: !delegated && rng.chance(250_000),
@@ -362,9 +387,19 @@ impl Case {
             steps.push_back(Step::Call);
         }
         steps.extend((0..self.failures).map(|_| Step::Fail));
+        if self.backend == Backend::Codex && self.pause != Pause::PrematureEnd {
+            steps.push_back(Step::RetryEof);
+        }
         steps.push_back(Step::Interrupt);
         if self.again {
-            steps.push_back(Step::Interrupt);
+            steps.push_back(if self.pause == Pause::PrematureEnd {
+                Step::CutAfterOutput
+            } else {
+                Step::Interrupt
+            });
+        }
+        if self.pause == Pause::PrematureEnd {
+            steps.push_back(Step::LosingEof);
         }
         steps.push_back(Step::Answer);
         steps
@@ -378,13 +413,16 @@ impl Case {
 struct Wire {
     backend: Backend,
     delegated: bool,
-    streamed: bool,
+    pause: Pause,
     script: Atom<VecDeque<Step>>,
     failing: AtomicU64,
     paused: AtomicBool,
     cut: AtomicBool,
     sent: Atom<Vec<(Step, String)>>,
     lookups: AtomicU64,
+    interruptions: AtomicU64,
+    session_id: Atom<String>,
+    hedging: Arc<Hedging>,
 }
 
 enum Reply {
@@ -447,7 +485,12 @@ impl Wire {
                     .retryable(true)
                     .unsent(true));
             }
-            Step::Interrupt if self.streamed => return Ok(self.cut_stream(number)),
+            Step::RetryEof | Step::LosingEof => return Ok(premature_end(false)),
+            Step::CutAfterOutput => return Ok(premature_end(true)),
+            Step::Interrupt if self.pause == Pause::PrematureEnd => {
+                return Ok(premature_end(false));
+            }
+            Step::Interrupt if self.pause == Pause::BodyError => return Ok(self.cut_stream(number)),
             Step::Interrupt => {
                 return Err(Error::new("the host is pausing this run").interrupted(true));
             }
@@ -466,7 +509,7 @@ impl Wire {
         };
         let body = match self.backend {
             Backend::Claude => claude_events(number, &reply),
-            Backend::Codex => codex_events(number, &reply),
+            Backend::Codex => codex_events(number, &reply).trim_end().to_owned(),
             Backend::Gemini => gemini_events(&reply),
         };
         Ok(Response::new(
@@ -519,6 +562,21 @@ fn claude_events(number: usize, reply: &Reply) -> String {
         &block,
         Some(delta),
         stop,
+    )
+}
+
+fn premature_end(after_output: bool) -> Response {
+    let mut body =
+        b"data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_cut\"}}\n\n".to_vec();
+    if after_output {
+        body.extend_from_slice(
+            b"data: {\"type\":\"response.output_text.delta\",\"delta\":\"partial\"}\n\n",
+        );
+    }
+    Response::new(
+        nanocode_http::types::StatusCode::OK,
+        event_stream(),
+        Box::pin(nanocode_sync::stream::once(async move { Ok(body) })),
     )
 }
 
@@ -590,6 +648,10 @@ impl Sender for Model {
                 sent.push((step, body.clone()));
                 sent.len()
             });
+            if self.0.pause == Pause::PrematureEnd && matches!(step, Step::LosingEof | Step::Answer)
+            {
+                nanocode_platform::sleep(self.0.hedging.policy().floor).await;
+            }
             self.0.reply(step, number)
         })
     }
@@ -608,7 +670,21 @@ impl HostTransport for Model {
         request: HostConnectRequest<'a>,
         body: &'a str,
     ) -> HostFuture<'a, Result<HostHttpResponse, HostError>> {
+        self.0
+            .session_id
+            .update(|id| request.session_id().clone_into(id));
         Box::pin(send_http(self, request, body))
+    }
+
+    fn interrupt_on_premature_generation_end(&self, session_id: &str) -> bool {
+        if self.0.pause != Pause::PrematureEnd {
+            return false;
+        }
+        if !self.0.session_id.read(|id| id == session_id) {
+            return false;
+        }
+        self.0.interruptions.fetch_add(1, Ordering::AcqRel);
+        true
     }
 
     fn sleep<'a>(&'a self, _session_id: &'a str, duration: Duration) -> HostFuture<'a, ()> {
@@ -663,17 +739,14 @@ impl nanocode_gates::Tools for NoEffects {
     }
 }
 
-fn assembled_gatelog<M>(
+fn assembled_gatelog(
     backend: Backend,
     delegated: bool,
-    model: M,
+    model: Model,
     lookup: Arc<dyn nanocode::FunctionHandler>,
     store: SessionStore,
     facts: Arc<GateFacts>,
-) -> Result<Nanocode, String>
-where
-    M: Sender + HostTransport + Clone + 'static,
-{
+) -> Result<Nanocode, String> {
     let tools = Tools::builder()
         .without_defaults()
         .tool(nanocode::FunctionTool::new(
@@ -706,9 +779,14 @@ where
                 .build()
         }
         Backend::Codex => {
-            let openai = nanocode::OpenAi::builder(nanocode::codex::OpenAiAuth::api_key("sk-sim"))
-                .api_base_url(BASE_URL)
-                .transport(nanocode::codex::transport::ResponsesTransport::Https)
+            let mut openai =
+                nanocode::OpenAi::builder(nanocode::codex::OpenAiAuth::api_key("sk-sim"))
+                    .api_base_url(BASE_URL)
+                    .transport(nanocode::codex::transport::ResponsesTransport::Https);
+            if model.0.pause == Pause::PrematureEnd {
+                openai = openai.hedging(Arc::clone(&model.0.hedging));
+            }
+            let openai = openai
                 .host_transport(model)
                 .model(nanocode::codex::Model::Luna)
                 .build()
@@ -870,13 +948,20 @@ fn simulate_case(seed: u64, case: Case) -> (Run, u64) {
     let wire = Arc::new(Wire {
         backend: case.backend,
         delegated: case.delegated,
-        streamed: case.streamed,
+        pause: case.pause,
         script: Atom::new(case.script()),
         failing: AtomicU64::new(case.failures),
         paused: AtomicBool::new(false),
         cut: AtomicBool::new(false),
         sent: Atom::new(Vec::new()),
         lookups: AtomicU64::new(0),
+        interruptions: AtomicU64::new(0),
+        session_id: Atom::new(String::new()),
+        hedging: Arc::new(Hedging::new(HedgePolicy {
+            quantile_percent: 100,
+            cap_percent: 100,
+            ..HedgePolicy::DEFAULT
+        })),
     });
     let mut run = Run::default();
     let mut record = None;
@@ -974,6 +1059,14 @@ fn simulate_case(seed: u64, case: Case) -> (Run, u64) {
         run.wrong
             .push("the root answered without the interrupted child's result".to_owned());
     }
+    if case.pause == Pause::PrematureEnd {
+        let callbacks = wire.interruptions.load(Ordering::Acquire);
+        if callbacks != interrupts {
+            run.wrong.push(format!(
+                "the host received {callbacks} callbacks for {interrupts} interruptions"
+            ));
+        }
+    }
     let lookups = wire.lookups.load(Ordering::Acquire);
     let expected = u64::from(case.tool_first);
     if lookups != expected {
@@ -1021,7 +1114,19 @@ fn simulate(seed: u64) -> Outcome {
     let cases = BACKENDS
         .map(|backend| Case::of(seed, backend, false))
         .into_iter()
-        .chain([Case::of(seed, Backend::Gemini, true)]);
+        .chain([
+            Case::of(seed, Backend::Gemini, true),
+            Case {
+                backend: Backend::Codex,
+                delegated: false,
+                pause: Pause::PrematureEnd,
+                tool_first: true,
+                failures: 0,
+                again: true,
+                reopen: true,
+                facts_only: false,
+            },
+        ]);
     for case in cases {
         let (run, calls) = simulate_case(seed, case);
         stats.cases += 1;

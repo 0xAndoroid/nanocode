@@ -173,6 +173,7 @@ pub struct ResponsesAttempt {
     pub(crate) stalled: bool,
     pub(crate) logical_turn: u64,
     session_transport: Arc<SessionTransport>,
+    pub(crate) host_recovery: bool,
     pub(crate) model_call_started_at: Option<Instant>,
     first_attempt_at: Instant,
     input_trace: Option<InputTrace>,
@@ -228,6 +229,7 @@ impl ResponsesAttempt {
             stalled: false,
             logical_turn: 0,
             session_transport,
+            host_recovery: false,
             model_call_started_at: None,
             first_attempt_at: Instant::now(),
             input_trace: None,
@@ -266,6 +268,7 @@ impl ResponsesAttempt {
             stalled: false,
             logical_turn: 0,
             session_transport,
+            host_recovery: false,
             model_call_started_at: None,
             first_attempt_at: Instant::now(),
             input_trace: None,
@@ -305,11 +308,18 @@ impl ResponsesAttempt {
             stalled: false,
             logical_turn: 0,
             session_transport,
+            host_recovery: false,
             model_call_started_at: None,
             first_attempt_at: Instant::now(),
             input_trace: None,
             origin: nanocode_http::layer::origin::captured(),
         }
+    }
+
+    #[must_use]
+    pub const fn with_host_recovery(mut self, enabled: bool) -> Self {
+        self.host_recovery = enabled;
+        self
     }
 
     #[must_use]

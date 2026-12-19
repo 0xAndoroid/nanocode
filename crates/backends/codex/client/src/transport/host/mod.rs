@@ -46,6 +46,10 @@ pub trait HostTransport: Send + Sync + 'static {
         })
     }
 
+    fn interrupt_on_premature_generation_end(&self, _session_id: &str) -> bool {
+        false
+    }
+
     fn sleep<'a>(&'a self, session_id: &'a str, duration: Duration) -> HostFuture<'a, ()>;
 }
 
