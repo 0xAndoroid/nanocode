@@ -71,7 +71,7 @@ impl WebSearch for GoogleSearch {
             .encode();
             let reply = self
                 .client
-                .generate(&self.model, &body)
+                .generate_web_search(&self.model, &body)
                 .await
                 .map_err(|error| error.to_string())?;
             let summary = reply

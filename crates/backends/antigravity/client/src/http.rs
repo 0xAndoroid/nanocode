@@ -1,8 +1,9 @@
 use crate::body::ContentsBody;
 use crate::plan::{self, PLAN_LOGIN_COMMAND, PlanAuth};
 use crate::project::{Projects, Saved, Store};
+use crate::sim::{Mutation, mutated};
 use crate::sse::SseDecoder;
-use crate::subscription::SubscriptionAuth;
+use crate::subscription::{SearchModelError, SubscriptionAuth};
 use crate::wire::{GenerateResponse, Part, Reply, merge_parts};
 use nanocode_google_auth::GoogleAuth;
 use nanocode_http::Method;
@@ -887,6 +888,12 @@ pub struct Client {
     subscription_session: Option<String>,
 }
 
+#[derive(Clone, Copy)]
+enum GenerateKind {
+    Agent,
+    WebSearch,
+}
+
 #[cfg(not(target_family = "wasm"))]
 struct NativeSender(nanocode_http::Client);
 
@@ -1105,7 +1112,12 @@ impl Client {
             && self.endpoint.base_url.trim_end_matches('/') == DEFAULT_BASE_URL
     }
 
-    fn request_body<'a>(&self, model: &str, body: &'a str) -> Result<Cow<'a, str>, ClientError> {
+    fn request_body<'a>(
+        &self,
+        model: &str,
+        body: &'a str,
+        kind: GenerateKind,
+    ) -> Result<Cow<'a, str>, ClientError> {
         let project = match &self.endpoint.route {
             Route::Antigravity { project } => project,
             Route::GoogleAiPlan => return plan::request(model, body).map(Cow::Owned),
@@ -1134,6 +1146,17 @@ impl Client {
                 return Ok(Cow::Borrowed(body));
             }
         };
+        self.subscription_body(model, body, project, kind)
+            .map(Cow::Owned)
+    }
+
+    fn subscription_body(
+        &self,
+        model: &str,
+        body: &str,
+        project: &str,
+        kind: GenerateKind,
+    ) -> Result<String, ClientError> {
         subscription_model(model)?;
         let mut request: serde_json::Map<String, Value> = serde_json::from_str(body)
             .map_err(|error| ClientError::InvalidRequest(error.to_string()))?;
@@ -1167,32 +1190,8 @@ impl Client {
         request
             .entry("sessionId")
             .or_insert_with(|| Value::String(session));
-        let labels = request.get("labels");
-        let trajectory = labels
-            .and_then(|labels| labels.get("trajectory_id"))
-            .and_then(Value::as_str)
-            .filter(|id| !id.is_empty());
-        let request_id = if let Some(trajectory) = trajectory {
-            let step = labels
-                .and_then(|labels| labels.get("last_step_index"))
-                .and_then(Value::as_str)
-                .and_then(|index| index.parse::<i32>().ok())
-                .and_then(|index| index.checked_add(1))
-                .filter(|index| *index >= 0)
-                .ok_or_else(invalid_step)?;
-            let millis = nanocode_platform::unix_millis();
-            match labels
-                .and_then(|labels| labels.get("cascade_id"))
-                .and_then(Value::as_str)
-                .filter(|id| !id.is_empty())
-            {
-                Some(conversation) => format!("agent/{conversation}/{millis}/{trajectory}/{step}"),
-                None => format!("agent/{millis}/{trajectory}/{step}"),
-            }
-        } else {
-            format!("agent/{}", nanocode_platform::uuid_v4())
-        };
-        let model = if is_neon_alias(model) {
+        let request_id = subscription_request_id(request.get("labels"))?;
+        let model = if matches!(kind, GenerateKind::Agent) && is_neon_alias(model) {
             neon_variant(request.get("generationConfig"))?
         } else {
             model
@@ -1201,20 +1200,53 @@ impl Client {
             "model": model,
             "request": request,
             "userAgent": "antigravity",
-            "requestType": "agent",
+            "requestType": match kind {
+                GenerateKind::Agent => "agent",
+                GenerateKind::WebSearch => "web_search",
+            },
             "requestId": request_id,
         });
         if !project.is_empty() {
-            body["project"] = Value::String(project.clone());
+            body["project"] = Value::String(project.to_owned());
         }
-        Ok(Cow::Owned(body.to_string()))
+        Ok(body.to_string())
     }
 
     pub async fn generate(&self, model: &str, body: &str) -> Result<Reply, ClientError> {
+        self.generate_kind(model, body, GenerateKind::Agent).await
+    }
+
+    pub async fn generate_web_search(&self, model: &str, body: &str) -> Result<Reply, ClientError> {
+        if !matches!(self.endpoint.route, Route::Antigravity { .. })
+            || mutated(Mutation::WebSearchUsesAgent)
+        {
+            return self.generate(model, body).await;
+        }
+        let Auth::Subscription(auth) = &self.endpoint.auth else {
+            return Err(ClientError::InvalidRequest(
+                "Antigravity web search requires subscription authentication".to_owned(),
+            ));
+        };
+        let model = auth.web_search_model().await.map_err(|error| match error {
+            SearchModelError::Fetch(detail) => ClientError::SubscriptionAuth(detail),
+            SearchModelError::Missing => {
+                ClientError::Decode("Antigravity model catalog has no web search model".to_owned())
+            }
+        })?;
+        self.generate_kind(model, body, GenerateKind::WebSearch)
+            .await
+    }
+
+    async fn generate_kind(
+        &self,
+        model: &str,
+        body: &str,
+        kind: GenerateKind,
+    ) -> Result<Reply, ClientError> {
         if self.endpoint.route == Route::GoogleAiPlan {
             return self.stream(model, body, &mut |_| {}).await;
         }
-        let body = self.request_body(model, body)?;
+        let body = self.request_body(model, body, kind)?;
         let value = self
             .json(
                 Method::POST,
@@ -1241,7 +1273,8 @@ impl Client {
         body: &str,
         on_part: &mut (dyn FnMut(&Part) + Send),
     ) -> Result<Reply, ClientError> {
-        let body = RequestBody::from(self.request_body(model, body)?.into_owned());
+        let body = self.request_body(model, body, GenerateKind::Agent)?;
+        let body = RequestBody::from(body.into_owned());
         self.stream_request(model, &body, &mut |event| {
             if let StreamEvent::Part(part) = event {
                 on_part(part);
@@ -1741,6 +1774,34 @@ struct Wrap {
     prefix: String,
     field: String,
     suffix: String,
+}
+
+fn subscription_request_id(labels: Option<&Value>) -> Result<String, ClientError> {
+    let trajectory = labels
+        .and_then(|labels| labels.get("trajectory_id"))
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty());
+    let request_id = if let Some(trajectory) = trajectory {
+        let step = labels
+            .and_then(|labels| labels.get("last_step_index"))
+            .and_then(Value::as_str)
+            .and_then(|index| index.parse::<i32>().ok())
+            .and_then(|index| index.checked_add(1))
+            .filter(|index| *index >= 0)
+            .ok_or_else(invalid_step)?;
+        let millis = nanocode_platform::unix_millis();
+        match labels
+            .and_then(|labels| labels.get("cascade_id"))
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
+        {
+            Some(conversation) => format!("agent/{conversation}/{millis}/{trajectory}/{step}"),
+            None => format!("agent/{millis}/{trajectory}/{step}"),
+        }
+    } else {
+        format!("agent/{}", nanocode_platform::uuid_v4())
+    };
+    Ok(request_id)
 }
 
 fn is_neon_alias(model: &str) -> bool {

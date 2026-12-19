@@ -136,10 +136,11 @@ pub enum AntigravityMutation {
     RoutedSessionIdDropped,
     UserRulesDropped,
     UserRulesDedupeDropped,
+    WebSearchUsesAgent,
 }
 
 impl AntigravityMutation {
-    const ALL: [Self; 64] = [
+    const ALL: [Self; 65] = [
         Self::None,
         Self::MovedForgetsResults,
         Self::ReplayReruns,
@@ -204,6 +205,7 @@ impl AntigravityMutation {
         Self::RoutedSessionIdDropped,
         Self::UserRulesDropped,
         Self::UserRulesDedupeDropped,
+        Self::WebSearchUsesAgent,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -278,6 +280,7 @@ impl AntigravityMutation {
             Self::RoutedSessionIdDropped => "antigravity_routed_session_id_dropped",
             Self::UserRulesDropped => "antigravity_user_rules_dropped",
             Self::UserRulesDedupeDropped => "antigravity_user_rules_dedupe_dropped",
+            Self::WebSearchUsesAgent => "antigravity_web_search_uses_agent",
         }
     }
 
@@ -346,7 +349,8 @@ impl AntigravityMutation {
             | Self::StepsRepeat
             | Self::EnvironmentDropped
             | Self::RedispatchOnResume
-            | Self::RecoverSkipped => Production::None,
+            | Self::RecoverSkipped
+            | Self::WebSearchUsesAgent => Production::None,
         }
     }
 
@@ -372,6 +376,9 @@ impl AntigravityMutation {
             }
             Self::NeonAliasUnresolved => {
                 nanocode_backend_antigravity_client::sim::Mutation::NeonAliasUnresolved
+            }
+            Self::WebSearchUsesAgent => {
+                nanocode_backend_antigravity_client::sim::Mutation::WebSearchUsesAgent
             }
             _ => nanocode_backend_antigravity_client::sim::Mutation::None,
         }
@@ -451,7 +458,8 @@ impl AntigravityMutation {
             | Self::NeonAliasUnresolved
             | Self::RoutedSessionIdDropped
             | Self::UserRulesDropped
-            | Self::UserRulesDedupeDropped => Types::None,
+            | Self::UserRulesDedupeDropped
+            | Self::WebSearchUsesAgent => Types::None,
         }
     }
 
@@ -711,11 +719,28 @@ impl nanocode_http::layer::Sender for LevelSender {
 }
 
 fn model_response(parts: Vec<Value>, streaming: bool) -> nanocode_http::layer::Response {
+    model_response_for(parts, streaming, false)
+}
+
+fn model_response_for(
+    parts: Vec<Value>,
+    streaming: bool,
+    subscription: bool,
+) -> nanocode_http::layer::Response {
     let chunk = json!({
         "candidates": [{"content": {"role": "model", "parts": parts}, "finishReason": "STOP"}],
         "usageMetadata": {"promptTokenCount": 1, "candidatesTokenCount": 1, "totalTokenCount": 2},
         "modelVersion": MODEL,
     });
+    let chunk = if subscription {
+        json!({"response": chunk})
+    } else {
+        chunk
+    };
+    chunk_response(chunk, streaming)
+}
+
+fn chunk_response(chunk: Value, streaming: bool) -> nanocode_http::layer::Response {
     let (body, headers) = match streaming {
         true => (format!("data: {chunk}\n\n"), event_stream()),
         false => (chunk.to_string(), nanocode_http::types::HeaderMap::new()),
@@ -1534,12 +1559,14 @@ fn simulate(seed: u64, mutation: AntigravityMutation) -> Outcome {
     stats.model_calls += calls;
     digest = fnv(digest, &calls.to_le_bytes());
     wrong.extend(errors);
-    let (calls, errors) = defaults::simulate(seed);
-    stats.cases += 1;
-    stats.epochs += 1;
-    stats.model_calls += calls;
-    digest = fnv(digest, &calls.to_le_bytes());
-    wrong.extend(errors);
+    for subscription in [false, true] {
+        let (calls, errors) = defaults::simulate(seed, subscription);
+        stats.cases += 1;
+        stats.epochs += 1;
+        stats.model_calls += calls;
+        digest = fnv(digest, &calls.to_le_bytes());
+        wrong.extend(errors);
+    }
     let (calls, errors) = streak::simulate(seed);
     stats.cases += 4;
     stats.epochs += 4;

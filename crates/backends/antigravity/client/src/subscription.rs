@@ -5,7 +5,7 @@ pub use storage::{SubscriptionStorage, SubscriptionStore};
 
 use nanocode_digest::Sha256;
 use nanocode_http::layer::Sender;
-use nanocode_sync::{Atom, SingleFlight};
+use nanocode_sync::{Atom, OnceCell, SingleFlight};
 use nanocode_sys::base64::URL_SAFE_NO_PAD;
 use nanocode_url::Url;
 use serde::{Deserialize, Serialize};
@@ -218,11 +218,17 @@ enum TokenState {
     Failed(String),
 }
 
+pub(crate) enum SearchModelError {
+    Fetch(String),
+    Missing,
+}
+
 struct Inner {
     project: String,
     state: Atom<TokenState>,
     sender: Arc<dyn Sender>,
     flight: SingleFlight<Result<String, String>>,
+    search_model: OnceCell<String>,
     store: Atom<Option<SubscriptionStore>>,
 }
 
@@ -255,6 +261,7 @@ impl SubscriptionAuth {
                 state: Atom::new(TokenState::Ready(credentials)),
                 sender,
                 flight: SingleFlight::default(),
+                search_model: OnceCell::new(),
                 store: Atom::new(None),
             }),
         }
@@ -282,6 +289,27 @@ impl SubscriptionAuth {
     pub async fn available_models(&self) -> Result<serde_json::Value, String> {
         let token = self.token().await?;
         wire::available_models(self.inner.sender.as_ref(), &token, self.project()).await
+    }
+
+    pub(crate) async fn web_search_model(&self) -> Result<&str, SearchModelError> {
+        let model = self
+            .inner
+            .search_model
+            .get_or_try_init(|| async {
+                let catalog = self
+                    .available_models()
+                    .await
+                    .map_err(SearchModelError::Fetch)?;
+                catalog
+                    .get("webSearchModelIds")
+                    .and_then(|ids| ids.get(0))
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|id| !id.trim().is_empty())
+                    .map(str::to_owned)
+                    .ok_or(SearchModelError::Missing)
+            })
+            .await?;
+        Ok(model.as_str())
     }
 
     pub async fn token(&self) -> Result<String, String> {
