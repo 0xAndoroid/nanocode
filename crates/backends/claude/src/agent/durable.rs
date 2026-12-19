@@ -400,7 +400,7 @@ pub(super) struct SystemContext {
     pub(super) build: Option<String>,
     #[serde(default, skip_serializing)]
     pub(super) template: Option<String>,
-    #[serde(skip)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) prefix: Option<Arc<crate::durability::Prefix>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) settings: Option<String>,
@@ -512,9 +512,20 @@ struct Loaded {
     selected: HashSet<String>,
 }
 
+#[derive(Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum SizeRetry {
+    Compacted,
+    WithoutMedia,
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Cursor {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) host_binding: Option<nanocode_agent_core::backend::StagedToolDescription>,
+    #[serde(skip)]
+    pub(super) compact_instructions: Option<String>,
     #[serde(skip)]
     pub(super) recovered_code_index: Option<u32>,
     #[serde(skip)]
@@ -563,6 +574,8 @@ pub(super) struct Cursor {
 
     #[serde(default)]
     pub(super) context_recovery_attempted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) size_retry: Option<SizeRetry>,
     #[serde(default)]
     pub(super) output_continuations: u32,
     #[serde(default)]
@@ -1120,9 +1133,10 @@ impl State {
             .filter(is_code_tool)
             .collect()
     }
-    pub(super) fn classify_code_only_tools(&self, cursor: &mut Cursor) {
+    pub(super) fn classify_code_only_tools(&self, cursor: &mut Cursor) -> Result<()> {
         cursor.dynamic_tool_names = self
-            .dynamic_catalog()
+            .pinned_dynamic_catalog(cursor)?
+            .tools
             .into_iter()
             .filter_map(|(definition, _)| {
                 cursor.template.tools.iter().any(|tool| {
@@ -1130,20 +1144,25 @@ impl State {
                 }).then_some(definition.name)
             })
             .collect();
+        Ok(())
     }
-    fn rebind_code_only_tools(&self, cursor: &mut Cursor, messages: &mut history::History) {
+    fn rebind_code_only_tools(
+        &self,
+        cursor: &mut Cursor,
+        messages: &mut history::History,
+    ) -> Result<()> {
         if !self.code_only
             || !cursor.dynamic_tool_names.is_empty()
             || !is_code_only_catalog(&cursor.template.tools)
             || crate::sim::mutated(crate::sim::Mutation::CodeOnlyToolsStayStatic)
         {
-            return;
+            return Ok(());
         }
         let mutate_in_place =
             crate::sim::mutated(crate::sim::Mutation::CodeOnlyRebindMutatesTemplate)
                 || crate::openai_responses::is_openai_model(&cursor.template.model);
         let mut additions = Vec::new();
-        for (definition, _) in self.dynamic_catalog() {
+        for (definition, _) in self.pinned_dynamic_catalog(cursor)?.tools {
             let admitted = cursor
                 .template
                 .tools
@@ -1187,6 +1206,7 @@ impl State {
                 );
             }
         }
+        Ok(())
     }
     #[cfg_attr(not(not(target_family = "wasm")), allow(clippy::missing_const_for_fn))]
     fn task_snapshot(&self) -> Result<Option<Value>> {
@@ -1369,12 +1389,24 @@ impl State {
         }
 
         let mut conversation = Conversation::default();
+        let context = cursor.snapshot.context.take();
         self.restore_snapshot(&mut conversation, std::mem::take(&mut cursor.snapshot))
             .await
             .map_err(recovery_error)?;
         self.merge_developer_notices(policy, operation, &mut cursor.developer_notice_ids)
             .await?;
-        self.rebind_code_only_tools(&mut cursor, &mut conversation.messages);
+        if let Some(kept) = &context
+            && let Some(prefix) = &kept.prefix
+            && !nanocode_agent_core::settings_repin(
+                kept.settings.as_deref(),
+                self.live_settings.as_deref(),
+            )
+        {
+            self.requested_at.store(kept.requested, Ordering::SeqCst);
+            self.install_compacted_prefix(Arc::clone(prefix), self.resolve_context(Some(kept)));
+        }
+        cursor.snapshot.context = context;
+        self.rebind_code_only_tools(&mut cursor, &mut conversation.messages)?;
         *restored = Some(conversation);
         Ok(cursor)
     }
@@ -1434,6 +1466,7 @@ impl State {
             true => HashSet::new(),
             false => self
                 .dynamic_catalog()
+                .tools
                 .into_iter()
                 .map(|(definition, _)| definition.name)
                 .collect(),
@@ -1469,6 +1502,8 @@ impl State {
             .freeze_wire_profile(template.cache_control.is_some());
         #[cfg_attr(target_family = "wasm", allow(unused_mut))]
         let mut cursor = Cursor {
+            host_binding: self.host_binding(),
+            compact_instructions: None,
             recovered_code_index: None,
             unresolved: None,
             lifecycle_turn_id: candidate_id("lifecycle"),
@@ -1503,6 +1538,7 @@ impl State {
             model_step_offset: 1,
             model_receipt_start: Some(0),
             context_recovery_attempted: false,
+            size_retry: None,
             output_continuations: 0,
             thinking_only_nudged: false,
             refusal_recovered: false,
@@ -1606,6 +1642,7 @@ impl State {
             self.policy
                 .as_ref()
                 .is_none_or(|policy| policy.journals_continuation())
+                || self.facts().is_none_or(|facts| !facts.facts_only())
         }
     }
 
@@ -1650,7 +1687,7 @@ impl State {
     ) -> Result<()> {
         if self.code_only && !is_code_only_catalog(&cursor.template.tools) {
             cursor.template.tools = self.code_only_tools();
-            self.classify_code_only_tools(cursor);
+            self.classify_code_only_tools(cursor)?;
             cursor.tool_search = false;
         }
         if self.persists(cursor) && !self.journals_continuation() {
@@ -1702,7 +1739,7 @@ impl State {
     ) -> Result<()> {
         if self.code_only && !is_code_only_catalog(&cursor.template.tools) {
             cursor.template.tools = self.code_only_tools();
-            self.classify_code_only_tools(cursor);
+            self.classify_code_only_tools(cursor)?;
             cursor.tool_search = false;
         }
 
@@ -1745,8 +1782,9 @@ impl State {
         } else if self.persists(cursor) {
             #[cfg(not(nanocode_gates_only))]
             {
-                cursor.snapshot = self.snapshot(&Conversation::default()).await?;
-                cursor.snapshot.context = None;
+                let mut snapshot = self.snapshot(&Conversation::default()).await?;
+                snapshot.context = cursor.snapshot.context.take();
+                cursor.snapshot = snapshot;
                 cursor.snapshot.conversation = std::mem::take(conversation);
                 let mut paging = self.paging.take().unwrap_or_default();
                 paging.stored(self.policy.as_deref());
@@ -1754,7 +1792,9 @@ impl State {
                 let encoded =
                     pooled.and_then(|()| encode_cursor(cursor, self.pages_messages(), &mut paging));
                 self.paging.put(paging);
-                *conversation = std::mem::take(&mut cursor.snapshot).conversation;
+                let snapshot = std::mem::take(&mut cursor.snapshot);
+                *conversation = snapshot.conversation;
+                cursor.snapshot.context = snapshot.context;
                 journal.operation.clone_from(&cursor.operation);
                 journal.advance(encoded?);
             }
@@ -1775,6 +1815,7 @@ impl State {
             return Ok(());
         };
         let prompt = TemplatePrompt {
+            host_binding: cursor.host_binding.as_ref(),
             system: cursor.template.system.as_ref(),
             tools: &cursor.template.tools,
         };
@@ -1862,6 +1903,48 @@ impl State {
             self.paging.put(paging);
         }
     }
+    pub(super) async fn commit_compaction_cursor(
+        &self,
+        conversation: &mut Conversation,
+        cursor: &mut Cursor,
+        manual: bool,
+        context: SystemContext,
+    ) -> Result<()> {
+        let (Some(policy), Some(id)) = (&self.policy, &cursor.operation) else {
+            return Ok(());
+        };
+        if manual {
+            #[cfg(not(nanocode_gates_only))]
+            {
+                let mut snapshot = self.snapshot(conversation).await?;
+                snapshot.context = Some(context);
+                let mut paging = self.paging.take().unwrap_or_default();
+                paging.stored(Some(&**policy));
+                let checkpoint =
+                    encode_snapshot(&mut snapshot, policy.pages_messages(), &mut paging);
+                self.paging.put(paging);
+                policy
+                    .settle_encoded(
+                        id.clone(),
+                        checkpoint?,
+                        Settlement::Complete(serde_json::value::RawValue::NULL.to_owned()),
+                    )
+                    .await?;
+            }
+            #[cfg(nanocode_gates_only)]
+            {
+                let _ = (policy, id, context);
+            }
+        } else {
+            cursor.snapshot.context = Some(context);
+            let mut journal = Journal::default();
+            self.defer_cursor(cursor, conversation, &mut journal)
+                .await?;
+            self.flush_journal(&mut journal).await?;
+        }
+        Ok(())
+    }
+
     pub(super) async fn settle(
         &self,
         conversation: &mut Conversation,
@@ -1933,7 +2016,7 @@ impl State {
         policy: &Arc<dyn ClaudeExecutionPolicy>,
         result: &Result<TurnResult>,
     ) -> Result<(EncodedState, Settlement)> {
-        if !policy.journals_continuation() {
+        if !self.journals_continuation() {
             let settlement = settlement_of(result, None)?;
             if !matches!(settlement, Settlement::FailAttempt(_)) {
                 if let Some(held) = self.held.take() {
@@ -3050,6 +3133,8 @@ mod legacy_paging {
     #[derive(Serialize)]
     pub(super) struct TemplatePrompt<'a> {
         #[serde(skip_serializing_if = "Option::is_none")]
+        pub(super) host_binding: Option<&'a nanocode_agent_core::backend::StagedToolDescription>,
+        #[serde(skip_serializing_if = "Option::is_none")]
         pub(super) system: Option<&'a Arc<Value>>,
         #[serde(skip_serializing_if = "<[_]>::is_empty")]
         pub(super) tools: &'a [ClaudeToolSpec],
@@ -3616,6 +3701,7 @@ mod legacy_paging {
     }
 
     struct EncodedTemplate {
+        host_binding: Option<nanocode_agent_core::backend::StagedToolDescription>,
         system: Option<Arc<Value>>,
         tools: Vec<ClaudeToolSpec>,
         record: EncodedPayload,
@@ -3627,7 +3713,9 @@ mod legacy_paging {
                 (Some(kept), Some(system)) => Arc::ptr_eq(kept, system) || kept == system,
                 (kept, system) => kept.is_none() && system.is_none(),
             };
-            system && self.tools.as_slice() == prompt.tools
+            system
+                && self.tools.as_slice() == prompt.tools
+                && self.host_binding.as_ref() == prompt.host_binding
         }
     }
 
@@ -3646,6 +3734,7 @@ mod legacy_paging {
             Some(last) => last,
             None => {
                 let template = Arc::new(EncodedTemplate {
+                    host_binding: prompt.host_binding.cloned(),
                     system: prompt.system.cloned(),
                     tools: prompt.tools.to_vec(),
                     record: EncodedPayload::encode(prompt).map_err(provider_error)?,
@@ -3679,7 +3768,7 @@ mod legacy_paging {
     }
 
     fn paged_snapshot(
-        snapshot: &Snapshot,
+        snapshot: &mut Snapshot,
         detached: &mut Detached,
         paging: &mut Paging,
     ) -> Result<EncodedState> {
@@ -3705,6 +3794,7 @@ mod legacy_paging {
             .map(|prefix| {
                 let template = template_record(
                     &TemplatePrompt {
+                        host_binding: prefix.host_binding.as_ref(),
                         system: prefix.system.as_ref(),
                         tools: &prefix.tools,
                     },
@@ -3714,7 +3804,15 @@ mod legacy_paging {
                 Ok::<_, NanocodeError>(template)
             })
             .transpose()?;
-        let inner = serde_json::value::to_raw_value(snapshot).map_err(provider_error)?;
+        let prefix = snapshot
+            .context
+            .as_mut()
+            .and_then(|context| context.prefix.take());
+        let inner = serde_json::value::to_raw_value(&*snapshot);
+        if let Some(context) = &mut snapshot.context {
+            context.prefix = prefix;
+        }
+        let inner = inner.map_err(provider_error)?;
         let json = serde_json::value::to_raw_value(&PagedSnapshot {
             provider: &snapshot.provider,
             version: PAGED_VERSION,
@@ -3794,6 +3892,7 @@ mod legacy_paging {
             let system = cursor.template.system.take();
             let tools = std::mem::take(&mut cursor.template.tools);
             let prompt = TemplatePrompt {
+                host_binding: cursor.host_binding.as_ref(),
                 system: system.as_ref(),
                 tools: &tools,
             };

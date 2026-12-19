@@ -569,6 +569,28 @@ impl ToolRegistry {
             .collect()
     }
 
+    pub(super) fn render_nested(
+        &self,
+        nested: &[ToolDefinition],
+        lines: Option<&str>,
+    ) -> Vec<ToolDefinition> {
+        nested
+            .iter()
+            .map(|definition| {
+                if definition.name() == nanocode_tools::MCP_DISPATCH_TOOL
+                    && let Some((_, original)) = self.get(definition.name())
+                {
+                    crate::policy::code_mode_definition(
+                        &self.policies,
+                        crate::description_override(original.clone(), lines),
+                    )
+                } else {
+                    definition.clone()
+                }
+            })
+            .collect()
+    }
+
     pub(super) fn hand_catalog(&self, definitions: Vec<ToolDefinition>) -> Arc<Catalog> {
         let definitions = definitions
             .into_iter()

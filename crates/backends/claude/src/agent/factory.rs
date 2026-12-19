@@ -103,6 +103,7 @@ pub(super) fn fork(
     Box::pin(async move {
         let state = state?;
         let requested = request.requested_session_id().map(str::to_owned);
+        recipe.transient = request.is_transient();
         let stored = !request.is_transient()
             || crate::sim::mutated(crate::sim::Mutation::TransientForkPersists);
         let (point, origin) = request.into_parts();

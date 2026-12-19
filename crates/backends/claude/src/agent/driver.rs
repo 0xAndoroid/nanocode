@@ -1,7 +1,10 @@
 use super::*;
 use serde_json::json;
 
-pub(super) fn compact(this: &Driver) -> BackendFuture<Result<Option<CompactionResult>>> {
+pub(super) fn compact(
+    this: &Driver,
+    instructions: Option<String>,
+) -> BackendFuture<Result<Option<CompactionResult>>> {
     let state = this.state.clone();
     Box::pin(async move {
         let (accepted, receipt) = oneshot::channel();
@@ -32,7 +35,13 @@ pub(super) fn compact(this: &Driver) -> BackendFuture<Result<Option<CompactionRe
                             notified.await;
                         }
                         let mut conversation = state.lend_conversation().await?;
-                        compact_held(Arc::clone(&state), &mut conversation, cancellation).await
+                        compact_held(
+                            Arc::clone(&state),
+                            &mut conversation,
+                            cancellation,
+                            instructions,
+                        )
+                        .await
                     })
                 })
                 .await
@@ -372,6 +381,7 @@ fn compact_held(
     state: Arc<State>,
     context: &mut Conversation,
     cancellation: Arc<Cancellation>,
+    instructions: Option<String>,
 ) -> AgentFuture<'_, Result<Option<CompactionResult>>> {
     Box::pin(async move {
         let mut operation = None;
@@ -415,6 +425,7 @@ fn compact_held(
             .stage_cursor(&mut cursor, context, &mut journal)
             .await?;
         state.flush_journal(&mut journal).await?;
+        cursor.compact_instructions = instructions;
         let compaction_started = nanocode_platform::now();
         State::publish(
             &state.session_events,
@@ -431,31 +442,25 @@ fn compact_held(
                 context,
                 &cancellation,
                 CompactionMode::Manual,
-                &cursor,
+                &mut cursor,
                 "manual-compact",
                 &mut usage,
             )
             .await;
-        if result.is_ok() {
-            state.repin();
-        }
         let (kind, payload) = State::compaction_finished(0, compaction_started, &usage, &result);
         State::publish(&state.session_events, kind, &payload);
         state.publish_round_boundary(context).await;
-        if let (Some(policy), Some(id)) = (&state.policy, operation) {
-            if result
-                .as_ref()
-                .err()
-                .is_some_and(|error| error.execution_policy_disposition().is_some())
-            {
+        if let Err(error) = &result
+            && let (Some(policy), Some(id)) = (&state.policy, operation)
+        {
+            if error.execution_policy_disposition().is_some() {
                 state.life.stop();
             } else {
                 let checkpoint =
                     serde_json::to_value(state.snapshot(context).await?).map_err(provider_error)?;
-                let settled = match &result {
-                    Ok(_) => policy.complete(id, checkpoint, Value::Null).await,
-                    Err(NanocodeError::TurnCancelled) => policy.cancel(id, checkpoint).await,
-                    Err(error) => policy.fail(id, checkpoint, error.to_string()).await,
+                let settled = match error {
+                    NanocodeError::TurnCancelled => policy.cancel(id, checkpoint).await,
+                    error => policy.fail(id, checkpoint, error.to_string()).await,
                 };
                 if settled.is_err() {
                     state.life.stop();
@@ -469,7 +474,14 @@ fn compact_held(
             }
         }
         result
-            .map(|summary| Some(CompactionResult::plaintext(turn_usage(&usage), summary)))
+            .map(|(summary, staged)| {
+                Some(CompactionResult::plaintext(
+                    turn_usage(&usage),
+                    summary,
+                    staged,
+                ))
+            })
+            .map_err(|error| CompactionStatus::settlement_error(error, turn_usage(&usage)))
             .map_err(|error| match error.execution_policy_disposition() {
                 Some(nanocode_agent_core::ExecutionPolicyDisposition::Retry) => {
                     durable::recovery_error(error)

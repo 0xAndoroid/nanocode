@@ -1501,6 +1501,76 @@ async fn home_gates(home: &Path) -> Result<nanocode::gates::SharedGates> {
     Ok(nanocode_store_sqlite::home_gates(home).await?)
 }
 
+pub async fn read_committed_host_binding(
+    home: &Path,
+    session_id: &str,
+) -> Result<Option<crate::StagedToolDescription>> {
+    use nanocode::durability::facts::fold_facts;
+    use nanocode::gates::{AntigravityFold, ClaudeFold, CodexFold, PiFold};
+    let store = home_gates(home).await?;
+    let (_, gates) = nanocode_agent_host::gate_sessions(
+        store,
+        Arc::new(nanocode::gates::ClaudeExtract::new(Vec::new())),
+    );
+    let Some(family) = gates
+        .facts()
+        .identify_template(session_id, |decision| {
+            let decision = decision.get("compacting").unwrap_or(decision);
+            if decision.get("rendering").is_some() {
+                return Some(HarnessFamily::Claude);
+            }
+            if decision.get("render").is_some() {
+                return Some(HarnessFamily::Codex);
+            }
+            let template = decision.get("template")?;
+            if template.get("tool_output_tokens").is_some() {
+                Some(HarnessFamily::Codex)
+            } else if template.get("tool_result_tokens").is_some() {
+                Some(HarnessFamily::Claude)
+            } else if template.get("system_prompt").is_some() {
+                Some(HarnessFamily::new(nanocode::pi::FAMILY))
+            } else if template.get("declarations").is_some() {
+                Some(HarnessFamily::new(FAMILY))
+            } else {
+                None
+            }
+        })
+        .await?
+    else {
+        return Ok(None);
+    };
+    let extract = family_extract(&family).ok_or_else(|| format!("no gate decoder for {family}"))?;
+    gates.facts().bind(session_id, &extract)?;
+    let log = gates.facts().log(session_id);
+    let binding = if family == HarnessFamily::Claude {
+        fold_facts::<ClaudeFold>(&*log)
+            .await?
+            .state()
+            .host_binding()
+            .cloned()
+    } else if family == HarnessFamily::Codex {
+        fold_facts::<CodexFold>(&*log)
+            .await?
+            .state()
+            .host_binding()
+            .cloned()
+    } else if family.as_str() == nanocode::pi::FAMILY {
+        fold_facts::<PiFold>(&*log)
+            .await?
+            .state()
+            .template
+            .as_ref()
+            .and_then(|pin| pin.host_binding.clone())
+    } else {
+        fold_facts::<AntigravityFold>(&*log)
+            .await?
+            .state()
+            .template()
+            .and_then(|pin| pin.host_binding.clone())
+    };
+    Ok(binding)
+}
+
 pub async fn open_gate_listing(
     home: &Path,
     model: Option<&ModelSelection>,

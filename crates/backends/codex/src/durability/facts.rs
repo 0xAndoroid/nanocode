@@ -267,6 +267,33 @@ impl CodexFacts {
         self.run(move |owner| Box::pin(owner.commit(fact))).await?
     }
 
+    pub(crate) async fn compaction(
+        &self,
+        cut: CodexDecision,
+        output: OwnedFact<CodexDecision>,
+    ) -> Result<()> {
+        self.run(move |owner| {
+            Box::pin(async move {
+                let current = owner.taken().await?;
+                let updated = current
+                    .commit_cut(
+                        &*owner.log,
+                        vec![
+                            nanocode_durability::facts::Fact::Decision(
+                                nanocode_durability::facts::Decision::Backend(cut),
+                            ),
+                            output,
+                        ],
+                    )
+                    .await
+                    .map_err(store_error)?;
+                owner.folded = Some(updated);
+                Ok(())
+            })
+        })
+        .await?
+    }
+
     pub(crate) async fn seed(&self, snapshot: crate::session::SessionSnapshot) -> Result<()> {
         let turn = nanocode_platform::uuid_v7().to_string();
         let seed = snapshot

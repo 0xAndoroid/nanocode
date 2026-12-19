@@ -139,6 +139,14 @@ impl AgentDriver {
                     .commit_initial_checkpoint(
                         latest_fork_checkpoint.as_deref(),
                         crate::execution::InitialSettings {
+                            #[cfg(not(target_family = "wasm"))]
+                            host_binding: self
+                                .tools
+                                .providers()
+                                .iter()
+                                .find_map(|provider| provider.current_host_binding(&session_id)),
+                            #[cfg(target_family = "wasm")]
+                            host_binding: None,
                             model: thread_model,
                             thinking: default_thinking,
                             service_tier: default_service_tier,
@@ -333,8 +341,12 @@ impl AgentDriver {
                     }
                 }
 
-                if let Some((parent, result)) = pending_compact.take() {
-                    break Command::Compact { parent, result };
+                if let Some((instructions, parent, result)) = pending_compact.take() {
+                    break Command::Compact {
+                        instructions,
+                        parent,
+                        result,
+                    };
                 }
 
                 if developer_checkpoint_ready && !pending_developer_messages.is_empty() {
@@ -665,7 +677,12 @@ impl AgentDriver {
                     }
                     continue;
                 }
-                if let Command::Compact { parent, result } = command {
+                if let Command::Compact {
+                    instructions,
+                    parent,
+                    result,
+                } = command
+                {
                     let compaction: ExecutionFuture<'_, ()> = Box::pin(async {
                         logical_turn_index = logical_turn_index.saturating_add(1);
                         let span = agent_compact_span(
@@ -778,8 +795,10 @@ impl AgentDriver {
                         let mut compact_replaced = false;
                         let (cancel_compaction, mut cancel_compaction_rx) = oneshot::channel();
                         let mut cancel_compaction = Some(cancel_compaction);
+                        model.compact_instructions = instructions;
                         model.set_compaction_thinking(self.spawner.config.compaction_thinking);
                         model.set_compaction_trigger(self.spawner.config.auto_compact_token_limit);
+                        model.transient = self.spawner.transient;
                         model.set_defaults(crate::durability::Settings::new(
                             default_thinking,
                             default_service_tier,
@@ -917,9 +936,9 @@ impl AgentDriver {
                                                 result,
                                             ));
                                         }
-                                        Some(Command::Compact { parent, result }) => {
+                                        Some(Command::Compact { instructions, parent, result }) => {
                                             compact_replaced = true;
-                                            pending_compact = Some((parent, result));
+                                            pending_compact = Some((instructions, parent, result));
                                             if let Some(cancel) = cancel_compaction.take() {
                                                 let _ = cancel.send(());
                                             }
@@ -1098,8 +1117,7 @@ impl AgentDriver {
                         let mut compact_checkpoint_committed = false;
                         let mut usage = None;
                         let outcome = match completed {
-                            Ok(ModelCompactOutcome::Completed(checkpoint, spent)) => {
-                                usage = Some(spent);
+                            Ok(ModelCompactOutcome::Completed(checkpoint, pending)) => {
                                 let checkpoint = Arc::new(CommittedSession::new(
                                     Arc::clone(&self.spawner.lineage_id),
                                     thread_model,
@@ -1115,11 +1133,15 @@ impl AgentDriver {
                                         execution_turn.completed_without_message(),
                                     )
                                     .await;
-                                if persisted.is_ok() {
-                                    compact_checkpoint_committed = true;
-                                    latest_fork_checkpoint = Some(checkpoint);
+                                match model.settle_manual(pending, persisted).await {
+                                    Ok(receipt) => {
+                                        usage = Some(receipt);
+                                        compact_checkpoint_committed = true;
+                                        latest_fork_checkpoint = Some(checkpoint);
+                                        Ok(())
+                                    }
+                                    Err(error) => Err(error),
                                 }
-                                persisted
                             }
                             Ok(ModelCompactOutcome::Cancelled(checkpoint)) => {
                                 let checkpoint = Arc::new(CommittedSession::new(
@@ -1197,7 +1219,10 @@ impl AgentDriver {
                             .execution
                             .recover_failure(compaction_operation_id.as_deref(), outcome)
                             .await;
-                        if !compact_checkpoint_committed && outcome.is_err() {
+                        if !compact_checkpoint_committed
+                            && outcome.is_err()
+                            && !matches!(outcome, Err(NanocodeError::UnresolvedCompaction { .. }))
+                        {
                             latest_fork_checkpoint = compact_base_checkpoint;
                             *model = model_from_checkpoint(
                                 &self.events,
@@ -1445,6 +1470,7 @@ impl AgentDriver {
             model.set_events(events);
             model.set_compaction_thinking(self.spawner.config.compaction_thinking);
             model.set_compaction_trigger(self.spawner.config.auto_compact_token_limit);
+            model.transient = self.spawner.transient;
             model.set_defaults(crate::durability::Settings::new(
                 default_thinking,
                 default_service_tier,
@@ -1963,8 +1989,8 @@ impl AgentDriver {
                                     estimated_input,
                                 ))));
                             }
-                            Some(Command::Compact { parent, result }) => {
-                                pending_compact = Some((parent, result));
+                            Some(Command::Compact { instructions, parent, result }) => {
+                                pending_compact = Some((instructions, parent, result));
                                 if let Some(cancel) = cancel.take() {
                                     let _ = cancel.send(());
                                 }

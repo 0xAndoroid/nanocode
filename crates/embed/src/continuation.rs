@@ -126,10 +126,8 @@ pub async fn compact(
     instructions: Option<&str>,
 ) -> Result<(Option<CompactionResult>, Result<CutAttestation>)> {
     let cut = Receipt::before_compact(home, agent).await?;
-    if let Some(instructions) = instructions.map(str::trim).filter(|text| !text.is_empty()) {
-        agent.append_developer_message(instructions).await?;
-    }
-    let compacted = agent.compact_with_result().await?;
+    let instructions = instructions.map(str::trim).filter(|text| !text.is_empty());
+    let compacted = agent.compact_with_result(instructions).await?;
     let attested = match cut {
         None => Ok(CutAttestation::NoCut),
         Some(_) if compacted.is_none() => Ok(CutAttestation::Pending),

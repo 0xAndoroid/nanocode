@@ -99,6 +99,7 @@ pub(super) enum Command {
         result: oneshot::Sender<Result<()>>,
     },
     Compact {
+        instructions: Option<String>,
         parent: Option<nanocode_trace::Span>,
         result: oneshot::Sender<Result<Option<CompactionResult>>>,
     },

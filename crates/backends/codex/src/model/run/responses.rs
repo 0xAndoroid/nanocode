@@ -99,14 +99,26 @@ pub(super) struct ModelCallOutcome {
 }
 
 impl ModelRun {
+    pub(super) fn fact_tool_tokens(&self) -> usize {
+        history_tool_output_tokens(
+            self.model,
+            tool_output_tokens(self.model, self.config.custom_tool_output_tokens),
+            self.context_source
+                .session_context()
+                .settings
+                .tool_output_max_chars,
+        )
+    }
+
     pub(super) async fn perform_model_call(
         &mut self,
         call_index: u32,
-        (workspace, conversation, factory, prefix_settings): (
+        (workspace, conversation, factory, prefix_settings, host_binding): (
             &str,
             &ConversationState,
             &ResponsesAttemptFactory,
             Option<&str>,
+            Option<&StagedToolDescription>,
         ),
         admitted: Option<crate::agent::ExecutionStep<RecordedModelStep>>,
         refusal_nudged: &mut bool,
@@ -160,14 +172,7 @@ impl ModelRun {
         let trace = trace_content_enabled().then(|| span.clone());
         let execution_steps = self.execution_steps.clone();
         let facts = execution_steps.as_ref().and_then(ExecutionSteps::facts);
-        let history_tokens = history_tool_output_tokens(
-            model,
-            tool_output_tokens(model, self.config.custom_tool_output_tokens),
-            self.context_source
-                .session_context()
-                .settings
-                .tool_output_max_chars,
-        );
+        let history_tokens = self.fact_tool_tokens();
         if let Some(facts) = facts.filter(|facts| !facts.replays()) {
             let mut template = serde_json::Map::new();
             template.insert("model".into(), Value::from(model.as_str()));
@@ -175,6 +180,7 @@ impl ModelRun {
             super::facts::sync_facts(
                 facts,
                 super::facts::FactRequest {
+                    host_binding: host_binding.cloned(),
                     template,
                     tool_output_tokens: history_tokens,
                     prefix: factory.profile().shared_prefix(),
@@ -944,7 +950,7 @@ pub(super) fn try_model_tools(
     Ok(tool_specs)
 }
 
-fn append_web_search(
+pub(super) fn append_web_search(
     tools: &ToolRuntime,
     config: &ModelConfig,
     model: Model,

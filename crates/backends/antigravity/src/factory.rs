@@ -271,7 +271,11 @@ impl AgentFactory for AntigravityFactory {
                 ));
             }
             let mut payload = Self::fork_payload(&inner, point)?;
+            let inherit = !crate::sim::mutated(crate::sim::Mutation::ForkPrefixDiverges);
             if let Some(map) = payload.as_object_mut() {
+                if !inherit {
+                    map.remove("pinned_template");
+                }
                 map.insert("operation".to_owned(), Value::Null);
                 map.insert("progress".to_owned(), Value::Null);
             }
@@ -291,8 +295,7 @@ impl AgentFactory for AntigravityFactory {
                 true,
                 payload,
             );
-            let parent_template = (!crate::sim::mutated(crate::sim::Mutation::ForkPrefixDiverges))
-                .then(|| inner.pinned.get().template.clone());
+            let parent_template = inherit.then(|| inner.pinned.get().template.clone());
             let transient = transient.then(|| crate::harness::Transient {
                 cascade: match crate::sim::mutated(
                     crate::sim::Mutation::TransientForkChangesCacheKey,

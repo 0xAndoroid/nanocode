@@ -32,6 +32,10 @@ use crate::{
 
 #[derive(Debug)]
 pub enum Error {
+    UnresolvedCompaction {
+        usage: Box<nanocode_agent::TurnUsage>,
+        source: Box<nanocode_agent::NanocodeError>,
+    },
     SessionNotFound,
     Host(host::Error),
     Rewind(RewindError),
@@ -40,6 +44,9 @@ pub enum Error {
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::UnresolvedCompaction { source, .. } => {
+                write!(f, "compaction persistence unresolved: {source}")
+            }
             Self::SessionNotFound => f.write_str("session not found"),
             Self::Host(error) => error.fmt(f),
             Self::Rewind(error) => error.fmt(f),
@@ -50,6 +57,7 @@ impl fmt::Display for Error {
 impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
+            Self::UnresolvedCompaction { source, .. } => Some(source),
             Self::SessionNotFound => None,
             Self::Host(error) => Some(error.as_ref()),
             Self::Rewind(error) => Some(error),
@@ -385,7 +393,17 @@ impl Session {
     pub async fn compact(&mut self, instructions: Option<String>) -> Result<Compaction, Error> {
         self.compact_saved(instructions.as_deref())
             .await
-            .map_err(Error::Host)
+            .map_err(
+                |error| match error.downcast::<nanocode_agent::NanocodeError>() {
+                    Ok(error) => match *error {
+                        nanocode_agent::NanocodeError::UnresolvedCompaction { usage, source } => {
+                            Error::UnresolvedCompaction { usage, source }
+                        }
+                        other => Error::Host(Box::new(other)),
+                    },
+                    Err(other) => Error::Host(other),
+                },
+            )
     }
 
     async fn compact_saved(&self, instructions: Option<&str>) -> host::Result<Compaction> {

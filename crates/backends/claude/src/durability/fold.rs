@@ -118,6 +118,8 @@ fn check_wire_chunk_roles(
 #[serde(rename_all = "snake_case")]
 pub enum ClaudeDecision {
     Template {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        host_binding: Option<nanocode_agent_core::backend::StagedToolDescription>,
         request: MessagesRequest,
         tool_result_tokens: u64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -126,6 +128,8 @@ pub enum ClaudeDecision {
         settings: Option<String>,
     },
     Rendering {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        host_binding: Option<nanocode_agent_core::backend::StagedToolDescription>,
         request: MessagesRequest,
         tool_result_tokens: u64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2574,6 +2578,8 @@ struct Queued {
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 struct Template {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    host_binding: Option<nanocode_agent_core::backend::StagedToolDescription>,
     request: MessagesRequest,
     tool_result_tokens: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -3373,6 +3379,7 @@ impl ClaudeFold {
                 policy,
                 wire_profile,
             }) => ClaudeDecision::Rendering {
+                host_binding: template.host_binding.clone(),
                 request,
                 tool_result_tokens,
                 tool_output_max_chars,
@@ -3381,6 +3388,7 @@ impl ClaudeFold {
                 settings,
             },
             None => ClaudeDecision::Template {
+                host_binding: template.host_binding.clone(),
                 request,
                 tool_result_tokens,
                 tool_output_max_chars,
@@ -3474,6 +3482,10 @@ impl ClaudeFold {
 
     pub(crate) fn rendering(&self) -> Option<&Rendering> {
         self.template.as_ref()?.rendering.as_ref()
+    }
+
+    pub fn host_binding(&self) -> Option<&nanocode_agent_core::backend::StagedToolDescription> {
+        self.template.as_ref()?.host_binding.as_ref()
     }
 
     pub(crate) fn prefix_settings(&self) -> Option<&str> {
@@ -4255,6 +4267,7 @@ impl ClaudeFold {
             } else {
                 self.template.as_ref().map(|template| {
                     Arc::new(crate::durability::Prefix {
+                        host_binding: template.host_binding.clone(),
                         system: template.request.system.clone(),
                         tools: template.request.tools.clone(),
                     })
@@ -4551,6 +4564,7 @@ impl ClaudeFold {
         self.template = legacy.template.map(|mut request| {
             request.messages.clear();
             Template {
+                host_binding: None,
                 request,
                 tool_result_tokens: crate::agent::TOOL_RESULT_TOKEN_LIMIT,
                 tool_output_max_chars: None,
@@ -5089,6 +5103,7 @@ impl ClaudeFold {
         match (decision, &self.phase) {
             (
                 ClaudeDecision::Template {
+                    host_binding,
                     request,
                     tool_result_tokens,
                     tool_output_max_chars,
@@ -5100,6 +5115,7 @@ impl ClaudeFold {
                     return Err(rejected(seq, "a Claude template carries messages"));
                 }
                 self.template = Some(Template {
+                    host_binding: host_binding.clone(),
                     request: request.clone(),
                     tool_result_tokens: *tool_result_tokens,
                     tool_output_max_chars: *tool_output_max_chars,
@@ -5110,6 +5126,7 @@ impl ClaudeFold {
             }
             (
                 ClaudeDecision::Rendering {
+                    host_binding,
                     request,
                     tool_result_tokens,
                     tool_output_max_chars,
@@ -5133,6 +5150,7 @@ impl ClaudeFold {
                     }
                 }
                 self.template = Some(Template {
+                    host_binding: host_binding.clone(),
                     request,
                     tool_result_tokens: *tool_result_tokens,
                     tool_output_max_chars: *tool_output_max_chars,
@@ -5917,6 +5935,7 @@ pub fn media_fold_for_sim(mut request: MessagesRequest) -> Result<(u64, u64), St
     let mut fold = ClaudeFold::default();
     let messages = std::mem::take(&mut request.messages);
     let decision = ClaudeDecision::Template {
+        host_binding: None,
         request,
         tool_result_tokens: crate::agent::TOOL_RESULT_TOKEN_LIMIT,
         tool_output_max_chars: None,
@@ -5972,6 +5991,7 @@ pub fn check_compaction_fold_for_sim(seed: u64) -> std::result::Result<(bool, bo
         effort_updates: false,
     };
     let decision = ClaudeDecision::Template {
+        host_binding: None,
         request: template,
         tool_result_tokens: 10_000,
         tool_output_max_chars: None,

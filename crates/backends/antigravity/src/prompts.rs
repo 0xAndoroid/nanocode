@@ -14,6 +14,14 @@ pub struct Environment<'a> {
     pub messaging: bool,
 }
 
+pub(crate) fn relocate(system: &mut String, prior: &str, workspace: &str) {
+    let location =
+        |path: &str| format!("Active Workspaces:\n- {path}\nCommand Working Directory: {path}\n");
+    if let Some((before, after)) = system.split_once(&location(prior)) {
+        *system = format!("{before}{}{after}", location(workspace));
+    }
+}
+
 pub fn system(environment: &Environment<'_>) -> String {
     assert!(!environment.os.is_empty());
     assert!(!environment.workspace.as_os_str().is_empty());

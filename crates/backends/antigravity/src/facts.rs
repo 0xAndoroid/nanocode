@@ -251,6 +251,30 @@ impl AntigravityFacts {
         replied.await.map_err(|_| stopped())
     }
 
+    pub(crate) async fn compaction(
+        &self,
+        facts: Vec<OwnedFact<AntigravityDecision>>,
+    ) -> Result<()> {
+        let (reply, replied) = oneshot::channel();
+        let job: Job = Box::new(move |owner| {
+            Box::pin(async move {
+                let result = async {
+                    let current = owner.taken().await?;
+                    let updated = current
+                        .commit_cut(&*owner.log, facts)
+                        .await
+                        .map_err(store_error)?;
+                    owner.folded = Some(updated);
+                    Ok(())
+                }
+                .await;
+                drop(reply.send(result));
+            })
+        });
+        self.jobs.send(job).map_err(|_| stopped())?;
+        replied.await.map_err(|_| stopped())?
+    }
+
     pub(crate) async fn read<R: Send + 'static>(
         &self,
         read: impl FnOnce(&AntigravityFold) -> R + Send + 'static,

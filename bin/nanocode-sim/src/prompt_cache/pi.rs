@@ -1091,7 +1091,7 @@ fn check_manual_compaction_rejected_usage(
                 .map_err(|e| e.to_string())?;
         }
         let mut sub = agent.subscribe();
-        let result = agent.compact_with_result().await;
+        let result = agent.compact_with_result(None).await;
         let mut events = Vec::new();
         while let Some(event) = sub.try_recv() {
             events.push(event);

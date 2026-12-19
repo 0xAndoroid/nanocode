@@ -321,6 +321,7 @@ impl State {
                 let decision = match rendering {
                     Some(rendering) => ClaudeDecision::Rendering {
                         request: template,
+                        host_binding: self.host_binding(),
                         tool_result_tokens: tokens,
                         tool_output_max_chars: output_max_chars,
                         policy: rendering.policy,
@@ -329,6 +330,7 @@ impl State {
                     },
                     None => ClaudeDecision::Template {
                         request: template,
+                        host_binding: self.host_binding(),
                         tool_result_tokens: tokens,
                         tool_output_max_chars: output_max_chars,
                         settings,
@@ -494,6 +496,7 @@ impl State {
                 })?;
                 ClaudeDecision::Rendering {
                     request: folded,
+                    host_binding: self.host_binding(),
                     tool_result_tokens: tokens,
                     tool_output_max_chars: output_max_chars,
                     policy,
@@ -503,6 +506,7 @@ impl State {
             }
             false => ClaudeDecision::Template {
                 request: folded,
+                host_binding: self.host_binding(),
                 tool_result_tokens: tokens,
                 tool_output_max_chars: output_max_chars,
                 settings: self.prefix_settings(),
@@ -933,42 +937,31 @@ impl State {
         facts.commit(fact).await.map(drop)
     }
 
-    pub(super) async fn fact_compaction(
-        &self,
-        turn: &str,
-        retained: usize,
-        response: &crate::MessageResponse,
-    ) -> Result<()> {
-        let Some(facts) = self.facts().filter(|facts| !facts.facts_only()) else {
-            return Ok(());
-        };
-        let retained =
-            u32::try_from(retained).map_err(|_| provider_error("a compaction outgrows u32"))?;
-        facts
-            .decide(turn, ClaudeDecision::Compacting { retained })
-            .await?;
-        let fact = Fact::ModelOut(ModelOut {
-            turn: turn.to_owned(),
-            response: raw(response)?,
-            content: None,
-            duration_ns: None,
-            attempt: None,
-            time_to_first_event_ns: None,
-            time_to_first_output_ns: None,
-            replayed: false,
-        });
-        facts.commit(fact).await.map(drop)
-    }
-
     pub(super) async fn fact_compacted(
         &self,
-        turn: &str,
+        cursor: &Cursor,
         response: &crate::MessageResponse,
-        replacement: &[HistoryMessage],
-        (container, rapid, course): (Option<&str>, u8, crate::durability::ClaudeCourse),
+        context: &Conversation,
     ) -> Result<()> {
-        let Some(facts) = self.facts().filter(|facts| facts.facts_only()) else {
+        let Some(facts) = self.facts() else {
             return Ok(());
+        };
+        let turn = cursor.operation.as_deref().unwrap_or_default();
+        let replacement = context.packed_messages();
+        let rapid = context.rapid_compactions;
+        let course = self.course(context);
+        let container = context.container.as_deref();
+        let head = ClaudeDecision::Rendering {
+            request: folded_template(&cursor.template),
+            tool_result_tokens: self.tool_result_tokens_bound(),
+            tool_output_max_chars: self.recorded_output_limit(),
+            policy: self.render_policy(),
+            wire_profile: cursor
+                .wire_profile
+                .clone()
+                .ok_or_else(|| provider_error("missing compaction wire profile"))?,
+            settings: self.live_settings.clone(),
+            host_binding: cursor.host_binding.clone(),
         };
         let tasks = self.standing_tasks()?;
         let mut lasting = facts
@@ -976,11 +969,10 @@ impl State {
             .await?;
         lasting.turn = (!turn.is_empty()).then(|| turn.to_owned());
         let decision = ClaudeDecision::Compacted {
-            messages: self.typed_messages(replacement).await?,
+            messages: self.typed_messages(&replacement).await?,
             container: container.map(str::to_owned),
             lasting: Box::new(lasting),
         };
-        facts.decide(turn, decision).await?;
         let fact = Fact::ModelOut(ModelOut {
             turn: turn.to_owned(),
             response: raw(response)?,
@@ -991,10 +983,18 @@ impl State {
             time_to_first_output_ns: None,
             replayed: false,
         });
-        facts.commit(fact).await?;
         facts
-            .put_synced(None, replacement.iter().map(HistoryMessage::wire).collect())
-            .await
+            .compaction(
+                turn,
+                head,
+                decision,
+                fact,
+                replacement.iter().map(HistoryMessage::wire).collect(),
+            )
+            .await?;
+        drop(self.facts_head.take());
+        self.facts_held.store(0, Ordering::Release);
+        Ok(())
     }
 
     pub(super) async fn interrupted_result(

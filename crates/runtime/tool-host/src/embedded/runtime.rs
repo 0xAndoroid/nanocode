@@ -11,6 +11,8 @@ use super::{
 use crate::{ToolExposure, Tools};
 
 pub struct EmbeddedToolRuntime {
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) providers: Vec<Arc<dyn nanocode_tool_provider::DynamicToolProvider>>,
     working_directory: Arc<str>,
     host: Option<Arc<dyn CodeModeHost>>,
     session_id: Option<Arc<str>>,
@@ -72,6 +74,8 @@ impl EmbeddedToolRuntime {
     pub fn new(workspace: impl Into<PathBuf>, builtin_tools: Vec<Arc<dyn Tool>>) -> Self {
         let workspace = workspace.into();
         Self {
+            #[cfg(not(target_family = "wasm"))]
+            providers: Vec::new(),
             working_directory: Arc::from(workspace.to_string_lossy().into_owned()),
             host: None,
             session_id: None,
@@ -126,6 +130,8 @@ impl EmbeddedToolRuntime {
     }
 
     pub(crate) fn with_tools(mut self, tools: &Tools, python_only: bool) -> Self {
+        #[cfg(not(target_family = "wasm"))]
+        self.providers.clone_from(&tools.providers);
         self.host.clone_from(&tools.embedded_host);
         self.session_id.clone_from(&tools.embedded_session_id);
         if let (Some(host), Some(id)) = (self.host(), &self.session_id) {
@@ -237,6 +243,16 @@ impl EmbeddedToolRuntime {
             .map(|(definitions, _)| definitions)
     }
 
+    #[cfg(target_family = "wasm")]
+    pub fn render_specs(
+        &self,
+        session_id: &str,
+        mcp_description_override: Option<&str>,
+    ) -> Result<Vec<ToolDefinition>, String> {
+        self.render_contract(session_id, mcp_description_override)
+            .map(|(specs, _)| specs)
+    }
+
     pub(crate) fn model_contract(
         &self,
         session_id: &str,
@@ -254,13 +270,45 @@ impl EmbeddedToolRuntime {
                         Vec::new()
                     }
                 });
-        self.assemble_model_contract(session_id, definitions)
+        self.assemble_model_contract(
+            session_id,
+            definitions,
+            self.current_host_binding(session_id)
+                .as_ref()
+                .map(|v| v.lines.as_str()),
+        )
+    }
+
+    pub fn current_host_binding(&self, session_id: &str) -> Option<crate::StagedToolDescription> {
+        #[cfg(not(target_family = "wasm"))]
+        return self
+            .providers
+            .iter()
+            .find_map(|p| p.current_host_binding(session_id));
+        #[cfg(target_family = "wasm")]
+        {
+            let _ = session_id;
+            None
+        }
     }
 
     pub(crate) fn try_model_contract(
         &self,
         session_id: &str,
-    ) -> Result<(Vec<ToolDefinition>, Vec<(String, String)>), String> {
+    ) -> Result<crate::ModelContract, String> {
+        self.render_contract(
+            session_id,
+            self.current_host_binding(session_id)
+                .as_ref()
+                .map(|v| v.lines.as_str()),
+        )
+    }
+
+    pub(crate) fn render_contract(
+        &self,
+        session_id: &str,
+        mcp_description_override: Option<&str>,
+    ) -> Result<crate::ModelContract, String> {
         let mode = self.tool_mode();
         let definitions = match self.host() {
             Some(host) => host
@@ -268,7 +316,8 @@ impl EmbeddedToolRuntime {
                 .map_err(|error| error.to_string())?,
             None => Vec::new(),
         };
-        let (specs, nested) = self.assemble_model_contract(session_id, definitions);
+        let (specs, nested) =
+            self.assemble_model_contract(session_id, definitions, mcp_description_override);
         if mode == EmbeddedToolMode::Direct
             && specs.is_empty()
             && self
@@ -287,6 +336,7 @@ impl EmbeddedToolRuntime {
         &self,
         session_id: &str,
         mut definitions: Vec<ToolDefinition>,
+        mcp_description_override: Option<&str>,
     ) -> (Vec<ToolDefinition>, Vec<(String, String)>) {
         let mode = self.tool_mode();
         definitions.retain(|definition| {
@@ -348,10 +398,9 @@ impl EmbeddedToolRuntime {
                 ToolExposure::Hidden => {}
             }
         }
-        code_mode_definitions.extend(
-            self.nested_locals(session_id)
-                .map(|tool| tool.handler.definition()),
-        );
+        code_mode_definitions.extend(self.nested_locals(session_id).map(|tool| {
+            crate::description_override(tool.handler.definition(), mcp_description_override)
+        }));
         crate::code_mode_order::sort_definitions(&mut code_mode_definitions);
         let has_deferred_tools = direct_definitions
             .iter()
@@ -443,7 +492,7 @@ impl EmbeddedToolRuntime {
                 pins.as_ref(),
                 &mut model_definitions,
                 &(
-                    &code_mode_tool_names,
+                    &visible_definitions,
                     has_deferred_tools,
                     mode == EmbeddedToolMode::CodeOnly,
                 ),

@@ -2124,9 +2124,12 @@ impl ClaudeExecutionPolicy for ClaudeExecution {
                             .complete_step_deferred_encoded(id.clone(), step_id, output)
                             .await
                     }
-                    OwnerWrite::BeginStep { .. } => Err(nanocode_durability::Error::InvalidState(
-                        "a deferred journal write cannot begin a step".to_owned(),
-                    )),
+                    OwnerWrite::ReplacePendingContinuation { .. }
+                    | OwnerWrite::BeginStep { .. } => {
+                        Err(nanocode_durability::Error::InvalidState(
+                            "a deferred journal write cannot begin a step".to_owned(),
+                        ))
+                    }
                 }
                 .map_err(agent_error)?;
             }

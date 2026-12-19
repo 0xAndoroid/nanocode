@@ -113,6 +113,7 @@ pub(super) fn build_inner(mut builder: ClaudeBuilder) -> Result<(Arc<State>, Age
     let mut turn_hold = Vec::new();
     let mut round_notices = Vec::new();
     let mut working_directory = None;
+    let mut tool_runtime = None;
     let mut nested_tools = None;
     let mut recovery = None;
     let mut abandon = None;
@@ -125,6 +126,7 @@ pub(super) fn build_inner(mut builder: ClaudeBuilder) -> Result<(Arc<State>, Age
         {
             builder.code_only = true;
         }
+        tool_runtime = native.tool_runtime;
         nested_tools = native.nested_tools;
         recovery = native.recovery;
         abandon = native.abandon;
@@ -352,6 +354,7 @@ pub(super) fn build_inner(mut builder: ClaudeBuilder) -> Result<(Arc<State>, Age
             nested_tools: nested_tools.clone(),
             recovery: recovery.clone(),
             abandon: abandon.clone(),
+            tool_runtime: tool_runtime.clone(),
             shared_catalog: None,
             shared_tool_names: HashSet::new(),
             shared_shutdown: None,
@@ -843,7 +846,8 @@ pub(super) fn build_inner(mut builder: ClaudeBuilder) -> Result<(Arc<State>, Age
         folded_system: builder.folded_system,
         kept_prefix: Atom::new(kept_prefix),
         sent_prefix: Atom::default(),
-        offered: std::sync::OnceLock::new(),
+        transient: builder.transient,
+        tool_runtime,
         boundary_stale: AtomicBool::new(false),
         summary_refused: AtomicBool::new(summary_refused),
         policy: builder.policy,

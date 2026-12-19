@@ -141,6 +141,10 @@ impl From<StoredBeginStep> for BeginStep {
 }
 
 pub enum OwnerWrite {
+    ReplacePendingContinuation {
+        step_id: String,
+        continuation: EncodedPayload,
+    },
     Advance {
         continuation: EncodedPayload,
     },
@@ -2666,6 +2670,25 @@ impl Driver {
         let mut completed = Vec::new();
         for write in writes {
             let outcome = match write {
+                OwnerWrite::ReplacePendingContinuation {
+                    step_id,
+                    continuation,
+                } => {
+                    match self
+                        .require_claimed(caller, &operation_id)
+                        .and_then(|()| self.require_running(&operation_id))
+                    {
+                        Ok(()) => self
+                            .apply(Transition::ReplacePendingContinuation {
+                                operation_id: operation_id.clone(),
+                                step_id,
+                                continuation,
+                            })
+                            .await
+                            .map(|()| WriteOutcome::Advanced),
+                        Err(error) => Err(error),
+                    }
+                }
                 OwnerWrite::Advance { continuation } => {
                     match self
                         .require_claimed(caller, &operation_id)

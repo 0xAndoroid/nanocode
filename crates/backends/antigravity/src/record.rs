@@ -354,6 +354,7 @@ impl Inner {
     pub(crate) async fn fact_summary(
         &self,
         turn: &str,
+        template: crate::fold::PinnedTemplate,
         (text, counters): (String, Counters),
         requests: Vec<String>,
         within: bool,
@@ -361,8 +362,7 @@ impl Inner {
         let Some(facts) = &self.config.facts else {
             return Ok(());
         };
-        self.sync_template(facts, turn).await?;
-        self.sync_settings(facts, turn).await?;
+        let head = decided(facts, turn, AntigravityDecision::Template(template))?;
         let open = turn.to_owned();
         let (call, placed_steers) = facts
             .read(move |fold| {
@@ -381,7 +381,7 @@ impl Inner {
             placed_steers,
         );
         let decision = AntigravityDecision::Compacting(compaction);
-        facts.commit(decided(facts, turn, decision)?).await?;
+        let cut = decided(facts, turn, decision)?;
         let summary = Summary {
             text,
             counters: Some(counters),
@@ -396,7 +396,7 @@ impl Inner {
             time_to_first_output_ns: None,
             replayed: false,
         });
-        facts.commit(fact).await.map(drop)
+        facts.compaction(vec![head, cut, fact]).await
     }
 
     async fn sync_template(&self, facts: &AntigravityFacts, turn: &str) -> Result<()> {

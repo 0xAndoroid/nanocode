@@ -60,7 +60,7 @@ pub use config::{
     McpStderrSink, McpToolExposure,
 };
 #[cfg(not(target_family = "wasm"))]
-pub use dispatch::{McpCatalogObserver, McpDispatch};
+pub use dispatch::{CommitDescriptionFn, CompactionDescriptionFn, McpCatalogObserver, McpDispatch};
 pub use embedded::McpEmbeddedTransport;
 #[cfg(not(target_family = "wasm"))]
 pub use nanocode_mcp_http::oauth::{McpOAuthCredentials, McpOAuthRefreshGuard, McpOAuthStore};
@@ -1868,3 +1868,5 @@ fn tools_list_entry(name: &str, definition: &ToolDefinition, read_only: bool) ->
     }
     listed
 }
+
+pub use nanocode_types::StagedToolDescription;

@@ -17,8 +17,14 @@ use std::time::Duration;
 
 const HAND_RETRY: Duration = Duration::from_secs(2);
 
+pub(crate) struct Catalog {
+    routes: BTreeMap<String, Route>,
+    builtins: BTreeSet<String>,
+    pub(crate) declarations: Vec<String>,
+}
+
 pub struct NanoTools {
-    runtime: ToolRuntime,
+    pub(crate) runtime: ToolRuntime,
     session: String,
     routes: BTreeMap<String, Route>,
     builtins: BTreeSet<String>,
@@ -339,6 +345,26 @@ impl NanoTools {
         claude_read_file: bool,
         commands: nanocode_home::ShellCommands,
     ) -> Self {
+        let catalog = Self::from_specs(runtime.model_specs(session), claude_read_file, commands);
+        Self {
+            runtime,
+            session: session.to_owned(),
+            routes: catalog.routes,
+            builtins: catalog.builtins,
+            policies: tools.code_mode_policies(),
+            hold: tools
+                .cell_yield()
+                .filter(|hold| !hold.is_zero())
+                .unwrap_or(nanocode_tool_host::code_mode_spec::DEFAULT_YIELD),
+            declarations: catalog.declarations,
+        }
+    }
+
+    pub(crate) fn from_specs(
+        specs: Vec<ToolDefinition>,
+        claude_read_file: bool,
+        commands: nanocode_home::ShellCommands,
+    ) -> Catalog {
         let mut routes = BTreeMap::new();
         let mut builtins = BTreeSet::new();
         let mut builtin_declarations = Vec::new();
@@ -358,7 +384,7 @@ impl NanoTools {
             }
             routes.insert(name, route);
         };
-        for definition in flatten(runtime.model_specs(session)) {
+        for definition in flatten(specs) {
             match definition {
                 ToolDefinition::Function {
                     name,
@@ -419,16 +445,9 @@ impl NanoTools {
                 .extend(extra_declarations.into_iter().map(|(_, declared)| declared));
             builtin_declarations
         };
-        Self {
-            runtime,
-            session: session.to_owned(),
+        Catalog {
             routes,
             builtins,
-            policies: tools.code_mode_policies(),
-            hold: tools
-                .cell_yield()
-                .filter(|hold| !hold.is_zero())
-                .unwrap_or(nanocode_tool_host::code_mode_spec::DEFAULT_YIELD),
             declarations,
         }
     }
@@ -765,6 +784,7 @@ mod python_tool_tests {
         let old = json!({"name": "spawn_agent", "description": "", "parametersJsonSchema": schema});
         let other = declaration("other", "", schema.clone());
         let pinned = PinnedTemplate {
+            host_binding: None,
             system: "pinned".into(),
             declarations: vec![old.to_string(), other.clone()],
             clearing: None,

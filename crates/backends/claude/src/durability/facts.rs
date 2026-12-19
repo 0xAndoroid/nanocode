@@ -600,6 +600,38 @@ impl ClaudeFacts {
         self.reconciles
     }
 
+    pub(crate) async fn compaction(
+        &self,
+        turn: &str,
+        head: super::ClaudeDecision,
+        cut: super::ClaudeDecision,
+        out: OwnedFact<super::ClaudeDecision>,
+        synced: Vec<u64>,
+    ) -> Result<()> {
+        let batch = vec![
+            decided(self.facts_only, turn, head)?,
+            decided(self.facts_only, turn, cut)?,
+            out,
+        ];
+        self.run(move |owner| {
+            Box::pin(async move {
+                let folded = owner.taken().await?;
+                let folded = folded
+                    .commit_cut(&*owner.log, batch)
+                    .await
+                    .map_err(store_error)?;
+                owner.folded = Some(folded);
+                owner.synced.replace(synced);
+                owner.synced_stamp = None;
+                owner
+                    .generation
+                    .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                Ok(())
+            })
+        })
+        .await?
+    }
+
     pub(crate) async fn decide(&self, turn: &str, decision: super::ClaudeDecision) -> Result<u64> {
         self.commit(decided(self.facts_only, turn, decision)?).await
     }

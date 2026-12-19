@@ -248,7 +248,7 @@ pub(super) fn request_response<'a>(
     cancel: &'a Cancellation,
     events: Option<&'a AgentEventPublisher>,
     index: u32,
-    context: ResponseContext<'a>,
+    mut context: ResponseContext<'a>,
 ) -> AgentFuture<'a, std::result::Result<ResponseOutcome, ResponseFailure>> {
     Box::pin(async move {
         let started = nanocode_platform::now();
@@ -380,7 +380,11 @@ pub(super) fn request_response<'a>(
                     .map_err(durable::recovery_error)?,
             ),
             Step::Replay(value) => {
-                let response = serde_json::from_value(value).map_err(durable::recovery_error)?;
+                let response: crate::MessageResponse =
+                    serde_json::from_value(value).map_err(durable::recovery_error)?;
+                if let Some(paid) = context.paid.as_deref_mut() {
+                    add_usage(paid, &response.usage);
+                }
                 let carried = intact_tool_results(&sent);
                 completed(
                     &response,
@@ -450,7 +454,11 @@ pub(super) fn request_response<'a>(
             if let Some(effect) = &replacement_effect
                 && let Step::Replay(value) = effect.begin_model(&wire, Vec::new()).await?
             {
-                let response = serde_json::from_value(value).map_err(durable::recovery_error)?;
+                let response: crate::MessageResponse =
+                    serde_json::from_value(value).map_err(durable::recovery_error)?;
+                if let Some(paid) = context.paid.as_deref_mut() {
+                    add_usage(paid, &response.usage);
+                }
                 let carried = intact_tool_results(&sent);
                 completed(
                     &response,
@@ -789,6 +797,9 @@ pub(super) fn request_response<'a>(
             );
             let error = match result {
                 Ok(mut response) => {
+                    if let Some(paid) = context.paid.as_deref_mut() {
+                        add_usage(paid, &response.usage);
+                    }
                     telemetry::complete_attempt(&attempt_span);
                     if let Some(reach) = keep_reach
                         && events.is_some()

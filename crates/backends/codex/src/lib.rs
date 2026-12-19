@@ -124,7 +124,7 @@ pub mod tools {
 pub mod __private {
     pub use nanocode_tool_host::__private::*;
 
-    fn sort_definitions(definitions: &mut [nanocode_tools::ToolDefinition]) {
+    pub(crate) fn sort_definitions(definitions: &mut [nanocode_tools::ToolDefinition]) {
         definitions.sort_by_key(|definition| match definition.name() {
             "python" | "exec" | "wait" => 0,
             "exec_command" => 1,

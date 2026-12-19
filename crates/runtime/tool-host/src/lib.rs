@@ -112,7 +112,68 @@ pub mod __private {
     pub fn try_model_contract(
         runtime: &crate::runtime::ToolRuntime,
         session_id: &str,
-    ) -> Result<(Vec<crate::ToolDefinition>, Vec<(String, String)>), String> {
+    ) -> Result<crate::ModelContract, String> {
         runtime.try_model_contract(session_id)
+    }
+}
+
+pub use nanocode_types_core::StagedToolDescription;
+
+pub type ModelContract = (Vec<ToolDefinition>, Vec<(String, String)>);
+
+pub struct CompactionModelSpecs {
+    pub specs: Vec<ToolDefinition>,
+    pub staged: Option<StagedToolDescription>,
+}
+
+fn description_override(definition: ToolDefinition, lines: Option<&str>) -> ToolDefinition {
+    if let Some(lines) = lines
+        && definition.name() == nanocode_tools::MCP_DISPATCH_TOOL
+    {
+        definition.with_description(lines.to_owned())
+    } else {
+        definition
+    }
+}
+
+impl runtime::ToolRuntime {
+    pub async fn compaction_model_specs(
+        &self,
+        session_id: &str,
+        transient: bool,
+    ) -> Result<CompactionModelSpecs, String> {
+        #[cfg(not(target_family = "wasm"))]
+        if !transient
+            && let Some(stage) = self
+                .providers()
+                .iter()
+                .find_map(|p| p.stage_compaction_description(session_id))
+        {
+            let staged = stage.await?;
+            let specs = self.render_specs(session_id, Some(&staged.lines))?;
+            return Ok(CompactionModelSpecs {
+                specs,
+                staged: Some(staged),
+            });
+        }
+        #[cfg(target_family = "wasm")]
+        let _ = transient;
+        Ok(CompactionModelSpecs {
+            specs: self.try_model_specs(session_id)?,
+            staged: None,
+        })
+    }
+
+    pub fn commit_compaction_mcp_description(
+        &self,
+        session_id: &str,
+        staged: &StagedToolDescription,
+    ) {
+        #[cfg(not(target_family = "wasm"))]
+        for provider in self.providers() {
+            provider.commit_compaction_description(session_id, staged);
+        }
+        #[cfg(target_family = "wasm")]
+        let _ = (session_id, staged);
     }
 }

@@ -732,6 +732,42 @@ where
         Ok((folded, dropped))
     }
 
+    pub async fn commit_cut(
+        self,
+        log: &dyn FactLog,
+        facts: Vec<OwnedFact<F::Decision>>,
+    ) -> Result<Self, StoreError>
+    where
+        F::Decision: Sync,
+    {
+        let at = self.seq();
+        let facts = std::sync::Arc::new(facts);
+        let write = move |mut folded: Self, sink: &mut Forward<'_>| {
+            for fact in facts.iter() {
+                folded = folded.commit(sink, fact)?.0;
+            }
+            let seq = folded.seq();
+            Ok((folded, Some(seq)))
+        };
+        let (admit, mut admitted) = nanocode_sync::oneshot::channel();
+        let first = write.clone();
+        let result = append(log, self, move |folded, sink| {
+            let _ = admit.send(());
+            first(folded, sink)
+        })
+        .await;
+        match result {
+            Err(error @ StoreError::NotCommitted(_)) if admitted.try_recv().is_err() => {
+                let current = fold_facts::<F>(log).await?;
+                if current.seq() == at {
+                    return Err(error);
+                }
+                append(log, current, write).await.map(|(folded, _)| folded)
+            }
+            result => result.map(|(folded, _)| folded),
+        }
+    }
+
     pub async fn commit_batch(
         self,
         log: &dyn FactLog,

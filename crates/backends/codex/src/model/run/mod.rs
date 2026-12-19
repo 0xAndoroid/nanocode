@@ -55,7 +55,7 @@ use super::{
     ModelCallFailed, ModelCallStarted, ModelCallTiming, RunError, RunStarted, RunStats, RunSteered,
     ToolCallArguments, ToolCallEvent, ToolNotificationEvent, ToolResultEvent, WarmupCompleted,
     WarmupFailed, WarmupStarted,
-    context::{ContextBaseline, ContextSnapshot, ContextState},
+    context::{ContextBaseline, ContextState},
     display_endpoint, elapsed_ns,
     input::{
         BudgetPhase, context_notice, custom_tool_notification, custom_tool_output,
@@ -72,7 +72,8 @@ use crate::{
     usage::TurnUsage,
 };
 use nanocode_agent_core::backend::{
-    CompactionContent, CompactionResult, ContextBudget, EncryptedCompaction,
+    CompactionContent, CompactionResult, CompactionStatus, ContextBudget, EncryptedCompaction,
+    StagedToolDescription,
 };
 use nanocode_code_mode::contract::{HistorySource, SharedHistory};
 use nanocode_tool_host::{
@@ -83,7 +84,18 @@ use nanocode_tool_host::{
     runtime::{OwnedToolContext, ToolRuntime, ToolRuntimeControl},
 };
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Interrupt {
+    #[default]
+    Enabled,
+    Settling,
+    Latched,
+}
+
 pub(crate) struct ModelRun {
+    pub(crate) transient: bool,
+    pub(crate) compact_instructions: Option<String>,
+    interrupt: Arc<nanocode_sync::Atom<Interrupt>>,
     events: EventSink,
     provider_session_id: Arc<str>,
     config: Arc<ModelConfig>,
@@ -154,7 +166,7 @@ pub(crate) enum ModelTurnOutcome {
 }
 
 pub(crate) enum ModelCompactOutcome {
-    Completed(ModelCheckpoint, CompactionResult),
+    Completed(ModelCheckpoint, PendingCompact),
     Cancelled(ModelCheckpoint),
     Failed {
         error: NanocodeError,
@@ -170,6 +182,7 @@ pub(crate) struct CompletedModelTurn {
 
 #[derive(Clone)]
 pub(crate) struct ModelCheckpoint {
+    pub(crate) host_binding: Option<StagedToolDescription>,
     workspace: String,
     provider_session_id: Arc<str>,
     conversation: ConversationState,
@@ -318,6 +331,7 @@ impl ModelCheckpoint {
             provider_session_id,
             conversation,
             request_prefix,
+            host_binding: None,
             prefix_settings: None,
             prompt_cache_key,
             preserve_inherited_delta: false,
@@ -362,6 +376,7 @@ impl ModelCheckpoint {
             provider_session_id,
             conversation,
             request_prefix,
+            host_binding: None,
             prefix_settings: None,
             prompt_cache_key,
             preserve_inherited_delta: false,
@@ -427,6 +442,9 @@ impl ModelRun {
             deadline: None,
             finish_check: false,
             root: false,
+            transient: false,
+            compact_instructions: None,
+            interrupt: Arc::default(),
             images: ImageHistory::default(),
             compaction_thinking: None,
             defaults: None,
@@ -492,7 +510,8 @@ impl ModelRun {
             transport_baseline: TransportStatsSnapshot::default(),
             session: Some(ModelSessionState {
                 workspace: checkpoint.workspace,
-                tools: runtime,
+                tools: Arc::new(runtime),
+                host_binding: checkpoint.host_binding,
                 factory,
                 prefix_settings: checkpoint.prefix_settings,
                 conversation: checkpoint.conversation,
@@ -519,6 +538,9 @@ impl ModelRun {
             deadline: None,
             finish_check: false,
             root: false,
+            transient: false,
+            compact_instructions: None,
+            interrupt: Arc::default(),
             images: ImageHistory::default(),
             compaction_thinking: None,
             defaults: None,
@@ -691,6 +713,7 @@ impl ModelRun {
             provider_session_id: Arc::from(session.factory.profile().session_id()),
             conversation: session.conversation.clone(),
             request_prefix: session.factory.profile().shared_prefix(),
+            host_binding: session.host_binding.clone(),
             prefix_settings: session.prefix_settings.clone(),
             prompt_cache_key: Arc::from(session.factory.profile().prompt_cache_key()),
             preserve_inherited_delta: true,
@@ -794,6 +817,7 @@ impl ModelRun {
             provider_session_id: Arc::from(session.factory.profile().session_id()),
             conversation: session.conversation.clone(),
             request_prefix: session.factory.profile().shared_prefix(),
+            host_binding: session.host_binding.clone(),
             prefix_settings: session.prefix_settings.clone(),
             prompt_cache_key: Arc::from(session.factory.profile().prompt_cache_key()),
             preserve_inherited_delta: true,
@@ -830,7 +854,8 @@ impl ModelRun {
             .full_item();
         Ok(ModelSessionState {
             workspace,
-            tools,
+            host_binding: tools.current_host_binding(self.events.request_id()),
+            tools: Arc::new(tools),
             factory,
             prefix_settings: live_prefix_settings(
                 &self.config,

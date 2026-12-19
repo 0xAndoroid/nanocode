@@ -55,6 +55,7 @@ impl Inner {
         let counters = resumed.counters.filter(|_| !unseeded).unwrap_or_default();
         let settings_sent = counters.settings_sent || sent(&resumed.contents);
         let mut state = State {
+            pinned_template: Some(self.pinned.get().template.clone()),
             transcript: self.config.logs.is_some().then(|| resumed.contents.clone()),
             contents: Arc::new(resumed.contents),
             step: counters.step,
@@ -163,7 +164,7 @@ impl Inner {
         state: &State,
         within: bool,
     ) -> Result<()> {
-        if !self.facts_only() {
+        if self.config.facts.is_none() {
             return Ok(());
         }
         let keep = self.profile.get().max_user_requests;
@@ -195,7 +196,12 @@ impl Inner {
             call_cost: None,
             instruction_revision: state.progress.instruction_revision,
         };
-        self.fact_summary(turn, (summary, counters), kept.to_vec(), within)
+        let template = state.pinned_template.clone().ok_or_else(|| {
+            nanocode_agent_core::NanocodeError::InvalidCheckpoint(
+                "missing compaction template".into(),
+            )
+        })?;
+        self.fact_summary(turn, template, (summary, counters), kept.to_vec(), within)
             .await
     }
 

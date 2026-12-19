@@ -31,7 +31,19 @@ impl ToolExposure {
 }
 
 #[cfg(not(target_family = "wasm"))]
+pub type DescriptionFuture<'a> =
+    std::pin::Pin<Box<dyn Future<Output = Result<StagedToolDescription, String>> + Send + 'a>>;
+
+#[cfg(not(target_family = "wasm"))]
 pub trait DynamicToolProvider: Send + Sync {
+    fn stage_compaction_description(&self, _session_id: &str) -> Option<DescriptionFuture<'_>> {
+        None
+    }
+    fn commit_compaction_description(&self, _session_id: &str, _staged: &StagedToolDescription) {}
+    fn current_host_binding(&self, _session_id: &str) -> Option<StagedToolDescription> {
+        None
+    }
+
     fn start(&self) {}
 
     fn bind_session(&self, _session: &crate::SessionEnvironment) {}
@@ -143,3 +155,5 @@ pub trait DynamicToolProvider: Send + Sync {
         })
     }
 }
+
+pub use nanocode_tool_contracts::StagedToolDescription;

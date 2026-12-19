@@ -270,6 +270,7 @@ impl State {
                 None,
                 0,
                 ResponseContext {
+                    paid: None,
                     origin: self.host_context.clone(),
                     compaction: None,
                     force_text: false,

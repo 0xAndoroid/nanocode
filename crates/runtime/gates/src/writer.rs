@@ -783,6 +783,15 @@ impl GateSession {
         }
     }
 
+    pub(crate) fn invalidate(&mut self) -> GatesError {
+        let head = match &self.lane {
+            Lane::Reading(writer) | Lane::Writing(writer) => writer.live().head(),
+            Lane::Fenced(head) => *head,
+        };
+        self.lane = Lane::Fenced(head);
+        GatesError::Fenced(head)
+    }
+
     pub const fn writer(&self) -> Result<&Writer, GatesError> {
         match &self.lane {
             Lane::Reading(writer) | Lane::Writing(writer) => Ok(writer),
@@ -1255,10 +1264,14 @@ impl GateSession {
     }
     #[inline(never)]
     pub fn flush<'a>(&'a mut self) -> crate::GateFuture<'a, Result<Committed, GatesError>> {
-        Box::pin(self.flush_inner())
+        Box::pin(self.flush_inner(false))
     }
 
-    async fn flush_inner(&mut self) -> Result<Committed, GatesError> {
+    pub(crate) fn flush_cut(&mut self) -> crate::GateFuture<'_, Result<Committed, GatesError>> {
+        Box::pin(self.flush_inner(true))
+    }
+
+    async fn flush_inner(&mut self, cut: bool) -> Result<Committed, GatesError> {
         let combined = match &self.lane {
             Lane::Reading(writer) if writer.sending().is_some() => {
                 if !crate::sim::mutated(crate::sim::Mutation::StaleClaimed)
@@ -1320,13 +1333,16 @@ impl GateSession {
                 Ok(head) => Resolution::Committed(head),
                 Err(GateError::Fenced { head }) => Resolution::Fenced(head),
                 Err(GateError::Backend(StoreError::NotCommitted(_))) => Resolution::Retry,
+                Err(GateError::Backend(StoreError::Fenced)) => Resolution::Fenced(before),
                 Err(GateError::Uncertain | GateError::Backend(_)) => {
-                    let Some(tip) = self.store.tip(&self.session).await? else {
-                        return Err(GatesError::Store(StoreError::NotCommitted(
-                            "the session has no head".to_owned(),
-                        )));
-                    };
-                    resolve(gate, before, tip)
+                    match self.store.tip(&self.session).await {
+                        Ok(Some(tip)) => resolve(gate, before, tip),
+                        Ok(None) if !cut => Resolution::Retry,
+                        Err(error) if !cut && !matches!(error, StoreError::Fenced) => {
+                            return Err(GatesError::Store(error));
+                        }
+                        Ok(None) | Err(_) => Resolution::Fenced(before),
+                    }
                 }
             };
             (resolution, templates, kind, gate_len, gate_check)

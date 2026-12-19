@@ -36,6 +36,35 @@ enum RuntimeControl {
 }
 
 impl ToolRuntime {
+    pub(crate) fn providers(&self) -> &[Arc<dyn DynamicToolProvider>] {
+        match &self.inner {
+            Runtime::Native(runtime) => &runtime.registry.providers,
+            Runtime::Host(runtime) => &runtime.providers,
+        }
+    }
+
+    pub fn current_host_binding(&self, session_id: &str) -> Option<crate::StagedToolDescription> {
+        self.providers()
+            .iter()
+            .find_map(|provider| provider.current_host_binding(session_id))
+    }
+
+    pub fn render_specs(
+        &self,
+        session_id: &str,
+        mcp_description_override: Option<&str>,
+    ) -> Result<Vec<ToolDefinition>, String> {
+        match &self.inner {
+            Runtime::Native(runtime) => Ok(runtime.specs_for(
+                runtime.hand_catalog(session_id).as_deref(),
+                mcp_description_override,
+            )),
+            Runtime::Host(runtime) => runtime
+                .render_contract(session_id, mcp_description_override)
+                .map(|(specs, _)| specs),
+        }
+    }
+
     pub async fn abandon(&self, call_id: &str) -> Result<Option<ToolOutput>, String> {
         match &self.effect_gate {
             Some(gate) => gate.abandon(call_id).await,
@@ -262,7 +291,7 @@ impl ToolRuntime {
     pub(crate) fn try_model_contract(
         &self,
         session_id: &str,
-    ) -> Result<(Vec<ToolDefinition>, Vec<(String, String)>), String> {
+    ) -> Result<crate::ModelContract, String> {
         match &self.inner {
             Runtime::Native(runtime) => Ok(runtime.model_contract(session_id)),
             Runtime::Host(runtime) => runtime.try_model_contract(session_id),
@@ -1076,10 +1105,24 @@ impl NativeToolRuntime {
 
     #[must_use]
     pub fn model_specs(&self, session_id: &str) -> Vec<ToolDefinition> {
-        self.specs_for(self.hand_catalog(session_id).as_deref())
+        self.specs_for(
+            self.hand_catalog(session_id).as_deref(),
+            self.binding(session_id).as_ref().map(|v| v.lines.as_str()),
+        )
     }
 
-    fn specs_for(&self, hand: Option<&Catalog>) -> Vec<ToolDefinition> {
+    fn binding(&self, session_id: &str) -> Option<crate::StagedToolDescription> {
+        self.registry
+            .providers
+            .iter()
+            .find_map(|p| p.current_host_binding(session_id))
+    }
+
+    fn specs_for(
+        &self,
+        hand: Option<&Catalog>,
+        mcp_description_override: Option<&str>,
+    ) -> Vec<ToolDefinition> {
         let (catalog, provider_summaries) = match hand {
             Some(catalog) => (catalog, Vec::new()),
             None => (
@@ -1087,7 +1130,15 @@ impl NativeToolRuntime {
                 self.registry.code_mode_tool_summaries(),
             ),
         };
-        let nested = &catalog.ordered;
+        let overridden;
+        let nested = if mcp_description_override.is_some() {
+            overridden = self
+                .registry
+                .render_nested(&catalog.ordered, mcp_description_override);
+            &overridden[..]
+        } else {
+            &catalog.ordered[..]
+        };
         let exposure = self.exposure.unwrap_or_default();
         let mut native = if exposure.is_available_in_code_mode() {
             vec![code_mode::python_spec_with(
@@ -1147,7 +1198,10 @@ impl NativeToolRuntime {
     ) -> (Vec<ToolDefinition>, Vec<(String, String)>) {
         let hand = self.hand_catalog(session_id);
         (
-            self.specs_for(hand.as_deref()),
+            self.specs_for(
+                hand.as_deref(),
+                self.binding(session_id).as_ref().map(|v| v.lines.as_str()),
+            ),
             self.registry.code_mode_tool_names(hand.as_deref()),
         )
     }

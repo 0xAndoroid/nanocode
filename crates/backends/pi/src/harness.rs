@@ -61,7 +61,7 @@ impl AgentFactory for PiFactory {
 
     fn fork(&self, parent: AgentHandle, request: ForkRequest) -> BackendFuture<AgentResult> {
         let owner = self.owner.get().and_then(std::sync::Weak::upgrade);
-        let harness = self.harness.clone();
+        let mut harness = self.harness.clone();
         let settings = self.settings.clone();
         let services = Arc::clone(&self.services);
         let workspace = Arc::clone(&self.workspace);
@@ -80,6 +80,7 @@ impl AgentFactory for PiFactory {
                 }
             };
             let transient = request.is_transient();
+            harness.transient = transient;
             let snapshot = owner
                 .ok_or(NanocodeError::AgentStopped)?
                 .fork_point(policy, transient)
@@ -243,6 +244,7 @@ fn default_shell(
 
 #[derive(Clone, Default)]
 pub struct PiHarness {
+    transient: bool,
     explicit_credentials: bool,
     anthropic: Option<AnthropicEndpoint>,
     anthropic_sender: Option<Arc<dyn Sender>>,
@@ -785,6 +787,7 @@ impl RuntimeBackend for PiHarness {
                 .filter(|_| fact_log.is_none())
                 .and_then(|payload| payload.completed);
             let driver = Driver::new(DriverConfig {
+                transient: harness.transient,
                 session_context,
                 initial_completed,
                 initial_steps,

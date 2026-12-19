@@ -12,7 +12,8 @@ pub(super) struct PreparedSession {
 
 pub(super) struct ModelSessionState {
     pub(super) workspace: String,
-    pub(super) tools: ToolRuntime,
+    pub(super) host_binding: Option<StagedToolDescription>,
+    pub(super) tools: Arc<ToolRuntime>,
     pub(super) factory: ResponsesAttemptFactory,
     pub(super) prefix_settings: Option<Arc<str>>,
     pub(super) conversation: ConversationState,
@@ -225,8 +226,7 @@ impl ConversationState {
         request_prefix: &[ResponseItem],
     ) {
         self.managed.install_compaction(item, [], request_prefix);
-        self.context_step = 0;
-        self.reasoning.compacted();
+        self.reset_compaction_context();
     }
 
     pub(super) fn install_mid_turn_compaction(
@@ -240,8 +240,14 @@ impl ConversationState {
         let initial_context = [canonical_developer_context, canonical_context];
         self.managed
             .install_compaction(item, initial_context, request_prefix);
+        self.reset_compaction_context();
+    }
+
+    fn reset_compaction_context(&mut self) {
         self.context_step = 0;
-        self.reasoning.compacted();
+        if !crate::sim::mutated(crate::sim::Mutation::CompactionKeepsReasoning) {
+            self.reasoning.compacted();
+        }
     }
 
     pub(super) fn append_canonical_context(

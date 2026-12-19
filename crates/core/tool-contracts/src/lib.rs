@@ -653,3 +653,5 @@ impl std::fmt::Display for ToolsBuildError {
 }
 
 impl std::error::Error for ToolsBuildError {}
+
+pub use nanocode_types_core::StagedToolDescription;

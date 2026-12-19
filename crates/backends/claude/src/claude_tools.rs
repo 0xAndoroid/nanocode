@@ -159,6 +159,7 @@ pub(super) fn install(
             subagent_hold,
         );
     }
+    native.tool_runtime = Some(runtime);
     native.shared_catalog = Some((tools, workspace, handle.clone(), mode, context));
     Ok(native)
 }

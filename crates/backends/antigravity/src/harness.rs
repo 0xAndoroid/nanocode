@@ -735,10 +735,25 @@ impl AntigravityHarness {
             lineage.origin,
             nanocode_agent_core::Origin::Fork | nanocode_agent_core::Origin::SideConversation
         );
-        let resumed_pinned = folded_template
-            .filter(|_| !crate::sim::mutated(crate::sim::Mutation::ResumeRebuildsPrefix));
+        let payload = stored.as_ref().or(imported.as_ref());
+        let workspace = workspace.to_string_lossy().into_owned();
+        let mut restored = payload
+            .map(|payload| {
+                crate::driver::State::restored_in(payload, &session_context.settings, &workspace)
+            })
+            .transpose()?;
+        let checkpoint_pin = restored
+            .as_mut()
+            .and_then(|state| state.pinned_template.take());
+        let resumed_pinned = if only {
+            folded_template.or(checkpoint_pin)
+        } else {
+            checkpoint_pin.or(folded_template)
+        }
+        .filter(|_| !crate::sim::mutated(crate::sim::Mutation::ResumeRebuildsPrefix));
         let fork_pinned = parent_template
             .filter(|_| is_fork && !crate::sim::mutated(crate::sim::Mutation::ForkPrefixDiverges));
+        let is_transient = transient.is_some();
         let (cascade, source) = match transient {
             Some(transient) => (
                 Some(transient.cascade),
@@ -751,6 +766,7 @@ impl AntigravityHarness {
             Some((live, notice)) => (live, Some(notice)),
             None => (
                 crate::fold::PinnedTemplate {
+                    host_binding: nano.runtime.current_host_binding(&session),
                     system,
                     declarations: nano.declarations.clone(),
                     clearing: self.tool_result_clearing,
@@ -761,14 +777,8 @@ impl AntigravityHarness {
         };
         let (pinned_template, pending_system_notice) = if let Some(pinned) =
             resumed_pinned.or(fork_pinned)
-            && !(crate::sim::mutated(crate::sim::Mutation::PinDropsOnSettings)
-                && session_context.settings.overrides_prefix())
-            && (crate::sim::mutated(crate::sim::Mutation::SettingsChangeKeepsPin)
-                || crate::sim::mutated(crate::sim::Mutation::PythonOnlyStaleTools)
-                || !nanocode_agent_core::settings_repin(
-                    pinned.settings.as_deref(),
-                    live.settings.as_deref(),
-                )) {
+            && pinned.matches_settings(&live, &session_context.settings)
+        {
             let notice = source_notice.unwrap_or_else(|| {
                 nanocode_agent_core::instructions_changed(&pinned.system, &live.system)
             });
@@ -798,6 +808,7 @@ impl AntigravityHarness {
             images = images.inlined();
         }
         let driver = Driver::new(Config {
+            transient: is_transient,
             client,
             profile,
             ids,
@@ -810,7 +821,7 @@ impl AntigravityHarness {
             notice,
             durable: owner,
             lineage,
-            workspace: workspace.to_string_lossy().into_owned(),
+            workspace,
             events: runtime.events(),
             keep,
             handle,
@@ -830,18 +841,16 @@ impl AntigravityHarness {
             Some(folded) => driver.restore_facts(folded.resumed),
             None => driver,
         };
-        let driver = match (stored, imported) {
-            (Some(stored), _) => {
-                let driver = driver.restore_payload(&stored)?;
+        let driver = if let Some((payload, state)) = payload.zip(restored) {
+            let driver = driver.restore_payload(payload, state)?;
+            if stored.is_some() {
                 driver.inner.keep_pages(pages);
-                driver
-            }
-            (None, Some(imported)) => {
-                let driver = driver.restore_payload(&imported)?;
+            } else {
                 driver.import().await?;
-                driver
             }
-            (None, None) => driver,
+            driver
+        } else {
+            driver
         };
         let Some(text) = initial_notice else {
             return Ok((runtime.bind(driver), events));

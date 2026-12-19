@@ -11,6 +11,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub struct PinnedTemplate {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_binding: Option<nanocode_agent_core::backend::StagedToolDescription>,
     pub system: String,
     pub declarations: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -275,6 +277,7 @@ struct Call {
 }
 
 pub(crate) struct Seed {
+    pub(crate) template: Option<PinnedTemplate>,
     pub(crate) fast_mode: bool,
     pub(crate) settings: Option<(ModelSelection, Thinking)>,
     pub(crate) requests: Vec<String>,
@@ -293,6 +296,8 @@ pub(crate) struct Reply {
 
 #[derive(Deserialize)]
 struct Checkpoint {
+    #[serde(default)]
+    pinned_template: Option<PinnedTemplate>,
     #[serde(default)]
     fast_mode: bool,
     #[serde(default)]
@@ -442,7 +447,7 @@ impl AntigravityFold {
         &self.contents
     }
 
-    pub(crate) const fn template(&self) -> Option<&PinnedTemplate> {
+    pub const fn template(&self) -> Option<&PinnedTemplate> {
         self.template.as_ref()
     }
 
@@ -631,6 +636,7 @@ impl AntigravityFold {
             call_cost: None,
             instruction_revision: None,
         });
+        self.template = checkpoint.pinned_template;
         self.contents = checkpoint.contents;
         self.requests = checkpoint.requests;
         Ok(())
@@ -703,6 +709,7 @@ impl AntigravityFold {
         assert!(fold.steers.is_empty(), "a based fold holds no steer");
         assert!(fold.ready(), "a based fold opens no round");
         Ok(Seed {
+            template: fold.template,
             settings: fold.settings,
             fast_mode: fold.fast_mode,
             requests: fold.requests,

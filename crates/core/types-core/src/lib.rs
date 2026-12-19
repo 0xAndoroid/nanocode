@@ -14,6 +14,13 @@ pub mod sim;
 pub mod tools;
 pub use responses::{ContentItem, FunctionOutputContent, ResponseEvent, ResponseItem};
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StagedToolDescription {
+    pub lines: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binding: Option<String>,
+}
+
 pub const MODEL: &str = Model::Astra62.as_str();
 
 const UNKNOWN_MODEL_TOOL_OUTPUT_BYTES: usize = 10_000;

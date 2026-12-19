@@ -300,6 +300,7 @@ impl Inner {
             cancel.fire();
         }
         let turn = Arc::new(Turn {
+            settling_compaction: AtomicBool::new(false),
             key: request.key.0,
             id: id.clone(),
             host_context: self
@@ -513,7 +514,7 @@ impl Inner {
                 )
                 .await
                 .map_err(agent_error)?;
-                let state = State::restored(&payload)?;
+                let state = self.restore_state(&payload)?;
                 self.keep_pages(pages);
                 Ok(state)
             }
@@ -547,9 +548,28 @@ impl Inner {
             Box::pin(turn.stop.wait()),
         ));
         match select(work, signals).await {
+            Either::Left((Err(NanocodeError::TurnCancelled), _))
+                if turn.stop.is_fired() || self.life() != OPEN =>
+            {
+                Ended::Stopped
+            }
+            Either::Left((Err(NanocodeError::TurnCancelled), _)) if turn.cancel.is_fired() => {
+                Ended::Cancelled
+            }
             Either::Left((result, _)) => Ended::Finished(result),
-            Either::Right((Either::Left(_), _)) if self.life() == OPEN => Ended::Cancelled,
-            Either::Right(_) => Ended::Stopped,
+            Either::Right((signal, work)) => {
+                if turn.settling_compaction.load(Ordering::Acquire)
+                    && let Err(error) = work.await
+                    && !matches!(error, NanocodeError::TurnCancelled)
+                {
+                    return Ended::Finished(Err(error));
+                }
+                if matches!(signal, Either::Left(_)) && self.life() == OPEN {
+                    Ended::Cancelled
+                } else {
+                    Ended::Stopped
+                }
+            }
         }
     }
 
@@ -1379,18 +1399,24 @@ impl Inner {
         owner.discard_unused().await.map_err(agent_error)
     }
 
-    pub(crate) async fn queue_compaction(self: &Arc<Self>) -> Result<Option<CompactionResult>> {
+    pub(crate) async fn queue_compaction(
+        self: &Arc<Self>,
+        instructions: Option<String>,
+    ) -> Result<Option<CompactionResult>> {
         let (sender, receiver) = nanocode_sync::oneshot::channel();
         let inner = Arc::clone(self);
-        let job: crate::driver::Job =
-            Box::new(move || Box::pin(async move { drop(sender.send(inner.compaction().await)) }));
+        let job: crate::driver::Job = Box::new(move || {
+            Box::pin(
+                async move { drop(sender.send(inner.compaction(instructions.as_deref()).await)) },
+            )
+        });
         if self.jobs.send(job).is_err() {
             return Err(stopped());
         }
         receiver.await.unwrap_or(Err(NanocodeError::TurnStopped))
     }
 
-    async fn compaction(&self) -> Result<Option<CompactionResult>> {
+    async fn compaction(&self, instructions: Option<&str>) -> Result<Option<CompactionResult>> {
         if self.life() != OPEN {
             return Err(stopped());
         }
@@ -1402,7 +1428,14 @@ impl Inner {
         let Some(owner) = &self.config.durable else {
             let result = self
                 .compaction_origin(None)
-                .scope(self.compact(&mut state, &events))
+                .scope(self.compact(
+                    &mut state,
+                    &events,
+                    crate::turn::Cut::Manual {
+                        id: None,
+                        instructions,
+                    },
+                ))
                 .await?;
             self.save(&state);
             self.settled.set(state);
@@ -1430,38 +1463,28 @@ impl Inner {
         }
         let result = self
             .compaction_origin(Some(Arc::from(id.as_str())))
-            .scope(self.compact(&mut state, &events))
+            .scope(self.compact(
+                &mut state,
+                &events,
+                crate::turn::Cut::Manual {
+                    id: Some(&id),
+                    instructions,
+                },
+            ))
             .await;
-        if result.is_ok()
-            && let Err(error) = self.fact_compacted(&id, &state, false).await
-        {
-            self.stop();
-            return Err(recovery_error(error));
-        }
-        let written = match &result {
-            Err(error) if error.execution_policy_disposition().is_some() => {
+        if let Err(error) = &result {
+            if error.execution_policy_disposition().is_some() {
                 self.stop();
-                return result.map(Some).map_err(reopen);
+                return result.map(Some);
             }
-            Ok(_) => {
-                self.write(&state, |payload| {
-                    owner.complete(id.clone(), payload, &Value::Null)
-                })
+            let message = error.to_string();
+            let settled = self.settled_state();
+            if let Err(error) = self
+                .write(&settled, |payload| owner.fail(id.clone(), payload, message))
                 .await?
+            {
+                return Err(self.recover_failure(owner, id, agent_error(error)).await);
             }
-            Err(error) => {
-                let message = error.to_string();
-                let settled = self.settled_state();
-                self.write(&settled, |payload| owner.fail(id.clone(), payload, message))
-                    .await?
-            }
-        };
-        if let Err(error) = written {
-            return Err(self.recover_failure(owner, id, agent_error(error)).await);
-        }
-        if result.is_ok() {
-            self.save(&state);
-            self.settled.set(state);
         }
         result.map(Some)
     }

@@ -104,6 +104,7 @@ struct Synced {
 }
 
 pub(super) struct FactRequest {
+    pub(super) host_binding: Option<StagedToolDescription>,
     pub(super) template: serde_json::Map<String, Value>,
     pub(super) tool_output_tokens: usize,
     pub(super) prefix: Arc<[ResponseItem]>,
@@ -119,6 +120,7 @@ pub(super) struct FactRequest {
 
 pub(super) async fn sync_facts(facts: &CodexFacts, request: FactRequest) -> Result<()> {
     let FactRequest {
+        host_binding,
         template,
         tool_output_tokens,
         prefix,
@@ -134,6 +136,7 @@ pub(super) async fn sync_facts(facts: &CodexFacts, request: FactRequest) -> Resu
     let render = render
         .map(|(template, turn)| raw(&template).map(|encoded| (template, encoded, turn)))
         .transpose()?;
+    let checked_binding = host_binding.clone();
     let (synced, template, prefix, prefix_settings, sent, render, context, reasoning, continued) =
         facts
             .read(move |fold| {
@@ -143,7 +146,8 @@ pub(super) async fn sync_facts(facts: &CodexFacts, request: FactRequest) -> Resu
                     template: fold.template() != Some((&template, tool_output_tokens)),
                     prefix: !same_all(fold.prefix(), &prefix),
                     held: !fold.prefix().is_empty(),
-                    pinned: fold.prefix_settings() != prefix_settings.as_deref(),
+                    pinned: fold.prefix_settings() != prefix_settings.as_deref()
+                        || fold.host_binding() != checked_binding.as_ref(),
                     render: render
                         .as_ref()
                         .map_or((false, false), |(_, encoded, turn)| {
@@ -183,6 +187,7 @@ pub(super) async fn sync_facts(facts: &CodexFacts, request: FactRequest) -> Resu
             .await?;
     let pinned_template = |settings: Option<&str>| -> Result<CodexDecision> {
         Ok(CodexDecision::Template {
+            host_binding: host_binding.clone(),
             request: raw(&template)?,
             tool_output_tokens,
             settings: settings.map(str::to_owned),
@@ -295,6 +300,7 @@ pub(super) async fn fact_compaction(
     settings: Option<Settings>,
     history: &RequestHistory,
     pre_turn: bool,
+    candidate: crate::durability::CutTemplate,
 ) -> Result<()> {
     let Some(steps) = steps else {
         return Ok(());
@@ -302,29 +308,12 @@ pub(super) async fn fact_compaction(
     let Some(facts) = steps.facts() else {
         return Ok(());
     };
-    if !facts.keeps_only_facts() {
-        if facts.read(|fold| fold.context_step != 0).await? {
-            facts
-                .commit(decided(
-                    facts,
-                    steps.operation_id(),
-                    CodexDecision::ContextStep(0),
-                )?)
-                .await?;
-        }
-        return Ok(());
-    }
     let turn = steps.operation_id().to_owned();
     let compacting = facts
         .read({
             let turn = turn.clone();
-            move |fold| fold.compaction(logical_turn, &turn, settings, pre_turn)
+            move |fold| fold.staged_cut(candidate, logical_turn, turn, settings, pre_turn)
         })
-        .await?;
-    facts
-        .commit(Fact::Decision(Decision::Backend(
-            CodexDecision::Compacting(Box::new(compacting)),
-        )))
         .await?;
     let output = history.full().iter().collect::<Vec<_>>();
     let fact = Fact::ModelOut(ModelOut {
@@ -337,7 +326,9 @@ pub(super) async fn fact_compaction(
         time_to_first_output_ns: None,
         replayed: false,
     });
-    facts.commit(fact).await.map(drop)
+    facts
+        .compaction(CodexDecision::Compacting(Box::new(compacting)), fact)
+        .await
 }
 
 #[allow(clippy::too_many_arguments)]

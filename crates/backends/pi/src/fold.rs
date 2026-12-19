@@ -9,6 +9,8 @@ use nanocode_durability::facts::{
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PiPinnedTemplate {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_binding: Option<nanocode_agent_core::backend::StagedToolDescription>,
     #[serde(default)]
     pub system_prompt: String,
     #[serde(default)]
@@ -507,6 +509,19 @@ impl nanocode_gates::Continuation for PiFold {
             .collect()
     }
 
+    fn committed_template(
+        &self,
+    ) -> Result<Option<nanocode_gates::HistoryFact>, nanocode_gates::GatesError> {
+        self.template
+            .clone()
+            .map(|template| {
+                serde_json::value::to_raw_value(&PiDecision::Template(template))
+                    .map(|value| Fact::Decision(Decision::Backend(value)))
+                    .map_err(|error| nanocode_gates::GatesError::Facts(error.to_string()))
+            })
+            .transpose()
+    }
+
     fn prepare(
         &self,
         target: &Self,
@@ -630,7 +645,7 @@ impl PiFold {
     ) -> Result<(), nanocode_gates::GatesError> {
         use nanocode_gates::GatesError;
         let mut decisions = Vec::new();
-        if self.template != target.template {
+        if !suffix.is_empty() && self.template != target.template {
             let template = self
                 .template
                 .clone()

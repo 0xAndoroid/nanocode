@@ -696,7 +696,7 @@ impl Harness<'_> {
             Compaction::No => format!("turn {index}"),
             Compaction::Manual => {
                 agent
-                    .compact_with_result()
+                    .compact_with_result(None)
                     .await
                     .map_err(|error| format!("compact before turn {index}: {error}"))?
                     .ok_or_else(|| {

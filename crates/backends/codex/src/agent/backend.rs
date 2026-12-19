@@ -432,17 +432,22 @@ impl LifecycleBackend for LocalLifecycle {
     }
 
     fn compact(&self) -> BackendFuture<Result<()>> {
-        let task = self.compact_with_result();
+        let task = self.compact_with_result(None);
         Box::pin(async move { task.await.map(drop) })
     }
 
-    fn compact_with_result(&self) -> BackendFuture<Result<Option<CompactionResult>>> {
+    fn compact_with_result(
+        &self,
+        instructions: Option<&str>,
+    ) -> BackendFuture<Result<Option<CompactionResult>>> {
+        let instructions = instructions.map(str::to_owned);
         let commands = self.commands.clone();
         let shutdown = self.shutdown.clone();
         Box::pin(async move {
             let parent = nanocode_trace::Span::current();
             let parent = (!parent.is_disabled()).then_some(parent);
             request_command(&commands, &shutdown, |result| Command::Compact {
+                instructions,
                 parent,
                 result,
             })

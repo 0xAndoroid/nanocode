@@ -405,15 +405,14 @@ pub(super) fn auto_compact_retain_start(messages: &[HistoryMessage], model: &str
 
 pub(super) fn summarize_locked<'a>(
     state: &'a State,
-    context: &'a mut Conversation,
+    context: &'a Conversation,
     cancel: &'a Cancellation,
     mode: CompactionMode,
     cursor: &'a Cursor,
     step: &'a str,
     usage: &'a mut Usage,
-) -> AgentFuture<'a, Result<String>> {
+) -> AgentFuture<'a, Result<(Conversation, String, crate::MessageResponse)>> {
     Box::pin(async move {
-        let summarized_notices = context.recovery_notices.len();
         state.load_all(&[&context.messages]).await?;
         let mut messages = context.packed_messages();
         if messages.is_empty() {
@@ -451,12 +450,11 @@ pub(super) fn summarize_locked<'a>(
                 &format!("{step}-pre"),
                 crate::ClaudeLifecycleEvent::PreCompact {
                     trigger: trigger.into(),
-                    custom_instructions: String::new(),
+                    custom_instructions: cursor.compact_instructions.clone().unwrap_or_default(),
                 },
             )
             .await?;
-        State::hook_context(context, &outcome);
-        match outcome.decision {
+        match &outcome.decision {
             crate::ClaudeLifecycleDecision::Block(reason)
             | crate::ClaudeLifecycleDecision::Stop(reason) => {
                 return Err(unsupported(&format!(
@@ -485,7 +483,8 @@ pub(super) fn summarize_locked<'a>(
             Vec::new()
         };
         let retained_count = retained.len();
-        let tools = cursor.template.tools.clone();
+        let mut notices = Vec::new();
+        let mut stripped_thinking = false;
         let mut template = cursor.template.clone();
         if matches!(mode, CompactionMode::ContextRecovery) {
             template.effort_updates = false;
@@ -523,7 +522,8 @@ pub(super) fn summarize_locked<'a>(
                 config.effort = Some(crate::Effort::Low);
             }
         }
-        let served = if matches!(mode, CompactionMode::ContextRecovery)
+        let served = if cursor.compact_instructions.is_some()
+            || matches!(mode, CompactionMode::ContextRecovery)
             || state.summary_refused.load(Ordering::SeqCst)
             || state.holds_back_formats()
             || template
@@ -542,14 +542,22 @@ pub(super) fn summarize_locked<'a>(
             };
             state
                 .summarized_by_server(
-                    context, &messages, boundary, cancel, cursor, step, &template, usage,
+                    context,
+                    &messages,
+                    boundary,
+                    cancel,
+                    cursor,
+                    step,
+                    &template,
+                    usage,
+                    &mut notices,
                 )
                 .await?
         };
-        if state.summary_refused.load(Ordering::SeqCst) {
+        let plain = state.summary_refused.load(Ordering::SeqCst);
+        if plain {
             plain_summaries(&mut messages);
             plain_summaries(&mut retained);
-            plain_summaries(&mut context.messages);
         }
         let (response, kept, continued, summary) = match served {
             Some((response, block)) => {
@@ -584,10 +592,13 @@ pub(super) fn summarize_locked<'a>(
                 if matches!(mode, CompactionMode::Automatic) && template.effort_updates {
                     messages.push(Message::effort(crate::Effort::Low).into());
                 }
-                messages.push(Message::text(Role::User, COMPACTION_INSTRUCTIONS).into());
+                let prompt = cursor.compact_instructions.as_ref().map_or_else(
+                    || COMPACTION_INSTRUCTIONS.to_owned(),
+                    |text| format!("{COMPACTION_INSTRUCTIONS}\n\n{text}"),
+                );
+                messages.push(Message::text(Role::User, prompt).into());
                 let forced = format!("{step}-text");
                 let mut response = None;
-                let mut stripped_thinking = false;
                 let mut stripped_binding = false;
                 let mut dropped_rounds = 0_u64;
                 for (force_text, step) in [(false, step), (true, forced.as_str())] {
@@ -604,11 +615,12 @@ pub(super) fn summarize_locked<'a>(
                         let outcome = state
                             .response(
                                 &messages,
-                                Some(tools.clone()),
+                                None,
                                 cancel,
                                 None,
                                 0,
                                 ResponseContext {
+                                    paid: Some(usage),
                                     origin: cursor.host_context(state),
                                     compaction: Some(if split_round {
                                         CompactionBoundary::BeforeInstructions
@@ -647,7 +659,6 @@ pub(super) fn summarize_locked<'a>(
                                     history::History::from(std::mem::take(&mut retained));
                                 history::strip_thinking(&mut held);
                                 retained = held.into_vec();
-                                history::strip_thinking(&mut context.messages);
                                 stripped_thinking = true;
                             }
                             Err(failure)
@@ -678,9 +689,8 @@ pub(super) fn summarize_locked<'a>(
                         }
                     };
                     if let Some(upgrade) = outcome.upgrade {
-                        context.recovery_notices.push(upgrade.notice);
+                        notices.push(upgrade.notice);
                     }
-                    add_usage(usage, &outcome.message.usage);
                     let calls_tools = outcome
                         .message
                         .content
@@ -716,13 +726,6 @@ pub(super) fn summarize_locked<'a>(
                 if summary.trim().is_empty() {
                     return Err(provider_error("compaction returned empty summary"));
                 }
-                state
-                    .fact_compaction(
-                        cursor.operation.as_deref().unwrap_or_default(),
-                        retained.len(),
-                        &response,
-                    )
-                    .await?;
                 let mut continued = format!(
                     "{COMPACT_TOOLS_OPEN}{}{COMPACT_TOOLS_CLOSE}\n{}",
                     tools_used(&messages),
@@ -740,72 +743,43 @@ pub(super) fn summarize_locked<'a>(
             }
         };
 
-        if cursor.tool_search {
-            let references = client_discovered_tools(&kept);
-            state
-                .discovered
-                .update(|discovered| discovered.retain(|name| references.contains(name.as_str())));
-        }
-
-        state.kept.set(None);
-        state.kept_changed.notify_waiters();
-        let replaced = std::mem::replace(&mut context.messages, kept.into());
+        drop(messages);
+        let mut next = context.clone();
+        State::hook_context(&mut next, &outcome);
+        next.recovery_notices
+            .drain(..context.recovery_notices.len());
+        next.recovery_notices.extend(notices);
+        let mut replaced = std::mem::replace(&mut next.messages, kept.into());
         if state.archives_compacted() {
+            if plain {
+                plain_summaries(&mut replaced);
+            }
+            if stripped_thinking {
+                history::strip_thinking(&mut replaced);
+            }
             let dropped = replaced.len().saturating_sub(retained_count);
-            context.compacted.extend(
+            next.compacted.extend(
                 replaced
                     .into_iter()
                     .take(dropped)
                     .filter(|message| !summary_message(message)),
             );
         } else {
-            context.admitted_tool_ids = context.admitted_tool_ids.listed(&context.messages);
+            next.admitted_tool_ids = next.admitted_tool_ids.listed(&next.messages);
         }
-        context.previous_message_id = Some(response.id.clone());
-        context.summary = continued;
-        context.context_step = 0;
-        context.recovery_notices.drain(..summarized_notices);
-        context.rapid_compactions = match mode {
-            CompactionMode::Automatic if context.rounds_since_compaction < 3 => {
-                context.rapid_compactions.saturating_add(1)
+        next.previous_message_id = Some(response.id.clone());
+        next.summary = continued;
+        next.context_step = 0;
+        next.rapid_compactions = match mode {
+            CompactionMode::Automatic if next.rounds_since_compaction < 3 => {
+                next.rapid_compactions.saturating_add(1)
             }
             CompactionMode::Automatic | CompactionMode::ContextRecovery => 1,
             CompactionMode::Manual => 0,
         };
-        context.rounds_since_compaction = 0;
-        state
-            .fact_compacted(
-                cursor.operation.as_deref().unwrap_or_default(),
-                &response,
-                &context.packed_messages(),
-                (
-                    context.container.as_deref(),
-                    context.rapid_compactions,
-                    state.course(context),
-                ),
-            )
-            .await?;
-
-        context.active_context_tokens = packed_tokens(
-            &cursor.template.model,
-            cursor.template.system.as_ref(),
-            &tools,
-            &context.packed_messages(),
-        );
-        context.auto_compaction_suppressed = true;
-        let outcome = state
-            .lifecycle(
-                cursor,
-                cancel,
-                &format!("{step}-post"),
-                crate::ClaudeLifecycleEvent::PostCompact {
-                    trigger: trigger.into(),
-                    compact_summary: summary.clone(),
-                },
-            )
-            .await?;
-        State::hook_context(context, &outcome);
-        Ok(summary)
+        next.rounds_since_compaction = 0;
+        next.auto_compaction_suppressed = true;
+        Ok((next, summary, response))
     })
 }
 

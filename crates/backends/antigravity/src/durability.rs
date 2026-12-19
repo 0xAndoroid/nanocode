@@ -293,6 +293,9 @@ impl CheckpointFormat for AntigravityCheckpointFormat {
         })?;
         let decided = |decision| decided(turn, decision);
         let mut facts = Vec::new();
+        if let Some(template) = seed.template {
+            facts.push(decided(AntigravityDecision::Template(template))?);
+        }
         if let Some((model, thinking)) = seed.settings {
             facts.push(decided(AntigravityDecision::Settings {
                 model,

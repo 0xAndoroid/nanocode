@@ -49,6 +49,7 @@ fn summary(body: &Value) -> bool {
 fn config(reply: impl Fn(&Value) -> Option<String> + Send + Sync + 'static) -> DriverConfig {
     let model = PiHarness::selection("gpt-6.2");
     DriverConfig {
+        transient: false,
         session_id: "session".into(),
         lineage: Lineage::root("session"),
         events: AgentEventPublisher::channel("session").0,

@@ -34,6 +34,23 @@ struct Gated {
 
 #[cfg(not(target_family = "wasm"))]
 impl DynamicToolProvider for Gated {
+    fn stage_compaction_description(
+        &self,
+        session_id: &str,
+    ) -> Option<nanocode_tool_provider::DescriptionFuture<'_>> {
+        self.inner.stage_compaction_description(session_id)
+    }
+    fn commit_compaction_description(
+        &self,
+        session_id: &str,
+        staged: &crate::StagedToolDescription,
+    ) {
+        self.inner.commit_compaction_description(session_id, staged);
+    }
+    fn current_host_binding(&self, session_id: &str) -> Option<crate::StagedToolDescription> {
+        self.inner.current_host_binding(session_id)
+    }
+
     fn start(&self) {
         self.inner.start();
     }

@@ -165,12 +165,14 @@ pub(super) struct ModelCallFailed<'a> {
 pub(super) struct CompactionStarted<'a> {
     pub(super) after_model_call_index: u32,
     pub(super) active_context_tokens: u64,
-    pub(super) auto_compact_token_limit: u64,
+    pub(super) auto_compact_token_limit: Option<u64>,
     pub(super) previous_response_id: Option<&'a str>,
 }
 
 #[derive(Serialize)]
 pub(super) struct CompactionCompleted<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) host_binding: Option<&'a nanocode_agent_core::backend::StagedToolDescription>,
     #[serde(flatten)]
     pub(super) content: &'a CompactionContent,
     pub(super) after_model_call_index: u32,

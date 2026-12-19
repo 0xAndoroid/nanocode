@@ -2,6 +2,30 @@ use super::*;
 use crate::agent::execution::ExecutionFuture;
 use crate::client::transport::layer::origin;
 
+async fn interruptible<T>(
+    cancel: &mut nanocode_sync::oneshot::Receiver<()>,
+    interrupt: Arc<nanocode_sync::Atom<Interrupt>>,
+    work: impl Future<Output = Result<T>>,
+) -> Option<Result<T>> {
+    let mut work = std::pin::pin!(work);
+    let result = std::future::poll_fn(|cx| {
+        let phase = *interrupt.get();
+        if phase != Interrupt::Latched && std::pin::Pin::new(&mut *cancel).poll(cx).is_ready() {
+            if phase == Interrupt::Enabled {
+                return std::task::Poll::Ready(None);
+            }
+            interrupt.set(Interrupt::Latched);
+        }
+        work.as_mut().poll(cx).map(Some)
+    })
+    .await;
+    let phase = interrupt.set(Interrupt::Enabled);
+    match result {
+        Some(Err(NanocodeError::TurnCancelled)) if *phase == Interrupt::Latched => None,
+        other => other,
+    }
+}
+
 impl ModelRun {
     fn start_timing(&mut self) {
         self.started_at = Instant::now();
@@ -86,24 +110,19 @@ impl ModelRun {
                 .await?;
         }
         let active_context_tokens = session.conversation.active_context_tokens();
-        let auto_compact_token_limit = self
-            .auto_compact_token_limit()
-            .unwrap_or(self.config.context_window_tokens);
-        let compacted = {
-            let compaction = self.perform_compaction(
+        let compacted = interruptible(
+            cancel,
+            Arc::clone(&self.interrupt),
+            self.perform_compaction(
                 self.stats.model_calls,
                 session.conversation.managed.compaction_request(),
                 active_context_tokens,
-                auto_compact_token_limit,
+                self.auto_compact_token_limit(),
                 &session.factory,
                 self.compaction_effort(&session.conversation.reasoning),
-            );
-            let mut compaction = std::pin::pin!(compaction);
-            nanocode_sync::select! {
-                _ = &mut *cancel => None,
-                outcome = &mut compaction => Some(outcome),
-            }
-        };
+            ),
+        )
+        .await;
         let Some(compacted) = compacted else {
             session.conversation.reset_for_full_request();
             let checkpoint =
@@ -111,8 +130,9 @@ impl ModelRun {
             self.session = Some(session);
             return Ok(ModelCompactOutcome::Cancelled(checkpoint));
         };
-        let (item, content, server_reasoning_included) = match compacted {
+        let receipt = match compacted {
             Ok(compacted) => compacted,
+            Err(error @ NanocodeError::UnresolvedCompaction { .. }) => return Err(error),
             Err(error) => {
                 session
                     .conversation
@@ -128,41 +148,20 @@ impl ModelRun {
                 return Ok(ModelCompactOutcome::Failed { error, checkpoint });
             }
         };
-        self.repin(
-            &mut session.factory,
-            &session.tools,
-            &mut session.prefix_settings,
-        )?;
-        session
-            .conversation
-            .observe_server_reasoning(server_reasoning_included);
-        session
-            .conversation
-            .install_pre_turn_compaction(item, session.factory.profile().prefix());
-        super::facts::fact_compaction(
-            self.execution_steps.as_ref(),
-            logical_turn,
-            self.defaults,
-            &sent_history(
-                &session.conversation.managed.generation_request(),
-                self.model,
-                &self.config,
-            ),
-            false,
-        )
-        .await?;
-        session.conversation.commit_tail();
-        session.context.require_full_reinjection();
-        session.preserve_inherited_delta = false;
-        self.force_compaction = false;
+        let candidate = self.prepare_cut(&session, &receipt, None, false).await;
+        self.session = Some(session);
+        let (session, staged) = match candidate {
+            Ok(candidate) => candidate,
+            Err(error) => return Err(receipt.reject(&self.events, error)),
+        };
         let checkpoint =
             Self::checkpoint_from_session(&session, false, self.global_instructions.clone());
-        self.session = Some(session);
         Ok(ModelCompactOutcome::Completed(
             checkpoint,
-            CompactionResult {
-                usage: self.stats.turn_usage(),
-                content,
+            PendingCompact {
+                session,
+                staged,
+                receipt,
             },
         ))
     }
@@ -489,24 +488,18 @@ impl ModelRun {
         task: &Prompt,
         cancel: &mut nanocode_sync::oneshot::Receiver<()>,
     ) -> Result<bool> {
-        let compacted = {
-            let compaction = self.maybe_compact(
+        let compacted = interruptible(
+            cancel,
+            Arc::clone(&self.interrupt),
+            self.maybe_compact(
                 self.stats.model_calls,
-                &mut session.conversation,
-                &mut session.factory,
-                CompactionContext {
-                    snapshot: session.context.snapshot(),
-                    phase: CompactionPhase::PreTurn,
-                    tools: &session.tools,
-                    settings: &mut session.prefix_settings,
-                },
-            );
-            let mut compaction = std::pin::pin!(compaction);
-            nanocode_sync::select! {
-                _ = &mut *cancel => None,
-                outcome = &mut compaction => Some(outcome?),
-            }
-        };
+                session,
+                CompactionPhase::PreTurn,
+                false,
+            ),
+        )
+        .await
+        .transpose()?;
         let Some(compacted) = compacted else {
             let user_content = self
                 .images
@@ -689,7 +682,8 @@ impl ModelRun {
                 .restore_client_authored(client_authored);
             let mut session = ModelSessionState {
                 workspace,
-                tools,
+                host_binding: tools.current_host_binding(self.events.request_id()),
+                tools: Arc::new(tools),
                 factory,
                 prefix_settings: super::live_prefix_settings(
                     &self.config,
@@ -798,19 +792,17 @@ impl ModelRun {
             }
         }
 
-        let outcome = {
-            let task = self.drive_session(
+        let outcome = interruptible(
+            cancel,
+            Arc::clone(&self.interrupt),
+            self.drive_session(
                 &mut session,
                 steering,
                 resumed && phase == ExecutionPhase::Generate,
                 fork_snapshots,
-            );
-            let mut task = std::pin::pin!(task);
-            nanocode_sync::select! {
-                _ = &mut *cancel => None,
-                outcome = &mut task => Some(outcome),
-            }
-        };
+            ),
+        )
+        .await;
         self.session = Some(session);
         match outcome {
             Some(outcome) => outcome.map(ModelTaskOutcome::Completed),
@@ -936,7 +928,7 @@ impl ModelRun {
         let Some(steps) = self.execution_steps.clone() else {
             return Ok(HashMap::new());
         };
-        let tools = self.session.as_ref().map(|session| &session.tools);
+        let tools = self.session.as_ref().map(|session| session.tools.as_ref());
         super::facts::settled_aborts(&steps, tools, open).await
     }
 
@@ -950,6 +942,7 @@ impl ModelRun {
             provider_session_id: Arc::from(session.factory.profile().session_id()),
             conversation: session.conversation.clone(),
             request_prefix: session.factory.profile().shared_prefix(),
+            host_binding: session.host_binding.clone(),
             prefix_settings: session.prefix_settings.clone(),
             prompt_cache_key: Arc::from(session.factory.profile().prompt_cache_key()),
             preserve_inherited_delta,
@@ -976,6 +969,7 @@ impl ModelRun {
             provider_session_id: Arc::from(session.factory.profile().session_id()),
             conversation: session.conversation.clone(),
             request_prefix: session.factory.profile().shared_prefix(),
+            host_binding: session.host_binding.clone(),
             prefix_settings: session.prefix_settings.clone(),
             prompt_cache_key: Arc::from(session.factory.profile().prompt_cache_key()),
             preserve_inherited_delta: true,
@@ -1116,6 +1110,7 @@ impl ModelRun {
                         &session.conversation,
                         &session.factory,
                         session.prefix_settings.as_deref(),
+                        session.host_binding.as_ref(),
                     ),
                     admitted,
                     &mut refusal_nudged,
@@ -1150,19 +1145,8 @@ impl ModelRun {
                         attempt = mid_turn_overflow_recoveries,
                         "model call exceeded context window mid-turn; compacting and retrying"
                     );
-                    self.force_compaction = true;
-                    self.maybe_compact(
-                        call_index,
-                        &mut session.conversation,
-                        &mut session.factory,
-                        CompactionContext {
-                            snapshot: session.context.snapshot(),
-                            phase: CompactionPhase::MidTurn,
-                            tools: &session.tools,
-                            settings: &mut session.prefix_settings,
-                        },
-                    )
-                    .await?;
+                    self.maybe_compact(call_index, session, CompactionPhase::MidTurn, true)
+                        .await?;
                     continue;
                 }
                 Err(error) => return Err(error),
@@ -1254,18 +1238,8 @@ impl ModelRun {
                 }
                 if end_turn == Some(false) {
                     session.conversation.clear_delta();
-                    self.maybe_compact(
-                        call_index,
-                        &mut session.conversation,
-                        &mut session.factory,
-                        CompactionContext {
-                            snapshot: session.context.snapshot(),
-                            phase: CompactionPhase::MidTurn,
-                            tools: &session.tools,
-                            settings: &mut session.prefix_settings,
-                        },
-                    )
-                    .await?;
+                    self.maybe_compact(call_index, session, CompactionPhase::MidTurn, false)
+                        .await?;
                     continue;
                 }
                 loop {
@@ -1286,18 +1260,8 @@ impl ModelRun {
                 if !pending_steers.is_empty() {
                     persistence_final = None;
                     session.conversation.clear_delta();
-                    self.maybe_compact(
-                        call_index,
-                        &mut session.conversation,
-                        &mut session.factory,
-                        CompactionContext {
-                            snapshot: session.context.snapshot(),
-                            phase: CompactionPhase::MidTurn,
-                            tools: &session.tools,
-                            settings: &mut session.prefix_settings,
-                        },
-                    )
-                    .await?;
+                    self.maybe_compact(call_index, session, CompactionPhase::MidTurn, false)
+                        .await?;
                     continue;
                 }
                 let message = final_message.filter(|message| !message.trim().is_empty());
@@ -1541,18 +1505,8 @@ impl ModelRun {
             {
                 self.append_notice(&mut session.conversation, call_index, &notice)?;
             }
-            self.maybe_compact(
-                call_index,
-                &mut session.conversation,
-                &mut session.factory,
-                CompactionContext {
-                    snapshot: session.context.snapshot(),
-                    phase: CompactionPhase::MidTurn,
-                    tools: &session.tools,
-                    settings: &mut session.prefix_settings,
-                },
-            )
-            .await?;
+            self.maybe_compact(call_index, session, CompactionPhase::MidTurn, false)
+                .await?;
         }
     }
 

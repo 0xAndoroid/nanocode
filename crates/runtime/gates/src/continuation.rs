@@ -32,6 +32,7 @@ pub trait Continuation: DurableFold + Clone + Send + Sync {
     fn closed_history(&self) -> Result<Vec<Hash>> {
         self.history()
     }
+    fn committed_template(&self) -> Result<Option<HistoryFact>>;
     fn prepare(&self, target: &Self, suffix: &mut Vec<HistoryFact>) -> Result<()>;
 }
 
@@ -404,6 +405,9 @@ impl History {
             let Some(Fact::Marker(Marker::Status { .. })) = suffix.last() else {
                 return Err(invalid("a continuation must finish at a turn boundary"));
             };
+            if let Some(template) = target.committed_template()? {
+                suffix.insert(suffix.len() - 1, template);
+            }
             let id = format!("{CONTINUATION}{}", self.session.session().id());
             suffix.insert(suffix.len() - 1, Fact::Decision(Decision::Id { id }));
             rebase(&mut suffix, self.facts.len() as u64)?;

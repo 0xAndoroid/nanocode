@@ -26,7 +26,8 @@ use nanocode_agent_core::{
     SpawnOptions, SteerPriority, Thinking, TurnResult,
     backend::{
         BackendFuture, BackendPrompt, BackendPromptRoute, BackendTurn, BackendTurnKey,
-        CompactionResult, ContextBudget, LifecycleBackend, SteerReceiptStatus,
+        CompactionResult, CompactionStatus, ContextBudget, LifecycleBackend, StagedToolDescription,
+        SteerReceiptStatus,
     },
     events::{AgentEventKind, AgentEventPublisher, AgentEvents, OpenToolCalls},
     input::{Prompt, PromptInput, PromptMessage, UserInput},
@@ -495,6 +496,7 @@ fn run_started_payload(model: &str, provider: ProviderKind, thinking: Thinking) 
 }
 
 pub struct DriverConfig {
+    pub transient: bool,
     pub session_id: String,
     pub lineage: Lineage,
     pub(crate) events: AgentEventPublisher,
@@ -790,13 +792,22 @@ fn collect_tool_specs(
     Vec<PiToolSpec>,
     std::collections::HashMap<String, ToolRoute>,
 )> {
-    let mut raw = Vec::new();
-    let mut names = std::collections::HashSet::new();
-    let defs = flatten_pi_defs(
+    Ok(pi_tool_specs(
         runtime
             .try_model_specs(session_id)
             .map_err(NanocodeError::InvalidRequest)?,
-    );
+    ))
+}
+
+fn pi_tool_specs(
+    definitions: Vec<ToolDefinition>,
+) -> (
+    Vec<PiToolSpec>,
+    std::collections::HashMap<String, ToolRoute>,
+) {
+    let mut raw = Vec::new();
+    let mut names = std::collections::HashSet::new();
+    let defs = flatten_pi_defs(definitions);
     for def in defs {
         if let ToolDefinition::Function {
             name,
@@ -893,7 +904,7 @@ fn collect_tool_specs(
         specs.extend(extra_specs);
     }
 
-    Ok((specs, routes))
+    (specs, routes)
 }
 
 async fn run_one_tool(
@@ -1151,8 +1162,9 @@ async fn execute_routed_tool(
 fn compaction_completed_payload(
     after_model_call_index: u32,
     started: nanocode_platform::Instant,
-    status: &str,
+    status: CompactionStatus,
     usage: &PiUsage,
+    staged: Option<&StagedToolDescription>,
     summary: Option<String>,
 ) -> Value {
     let mut payload = json!({
@@ -1170,6 +1182,9 @@ fn compaction_completed_payload(
             usage.event_usage()
         },
     });
+    if let Some(staged) = staged {
+        payload["host_binding"] = json!(staged);
+    }
     if let Some(summary) = summary {
         payload["summary"] = Value::String(summary);
     }
@@ -1597,72 +1612,141 @@ impl Inner {
     async fn auto_compact(
         &self,
         messages: &mut Vec<PiMessage>,
-        before: u64,
         turn: &str,
         events: &AgentEventPublisher,
         cancel: &Signal,
         total_usage: &mut PiUsage,
     ) -> Result<Option<PiPinnedTemplate>> {
+        let mut usage = PiUsage::default();
+        let result = self
+            .compact_messages(
+                messages,
+                Some(turn),
+                events,
+                cancel.wait(),
+                None,
+                &mut usage,
+            )
+            .await;
+        total_usage.accumulate(&usage);
+        match result? {
+            Some((pinned, _)) => {
+                messages.clone_from(&self.messages.get());
+                Ok(Some(pinned))
+            }
+            None => Ok(None),
+        }
+    }
+
+    async fn compact_messages(
+        &self,
+        messages: &[PiMessage],
+        turn: Option<&str>,
+        events: &AgentEventPublisher,
+        cancel: impl Future<Output = ()>,
+        instructions: Option<&str>,
+        usage: &mut PiUsage,
+    ) -> Result<Option<(PiPinnedTemplate, CompactionResult)>> {
         let Some(plan) = plan_compaction_split(messages, DEFAULT_KEEP_RECENT_TOKENS) else {
             return Ok(None);
         };
-        let after_model_call_index = self.model_calls.load(Ordering::Acquire);
+        let before = estimate_messages_tokens(messages);
+        let index = self.model_calls.load(Ordering::Acquire);
         let started = nanocode_platform::now();
         emit_event(
             events,
             AgentEventKind::ModelCompactionStarted,
             json!({
-                "after_model_call_index": after_model_call_index,
-                "active_context_tokens": calibrated_tokens(
-                    before,
-                    self.last_input_tokens.load(Ordering::Acquire),
-                    self.last_est_tokens.load(Ordering::Acquire),
-                ),
+                "after_model_call_index": index,
+                "active_context_tokens": calibrated_tokens(before, self.last_input_tokens.load(Ordering::Acquire), self.last_est_tokens.load(Ordering::Acquire)),
                 "auto_compact_token_limit": self.compaction_trigger(),
             }),
         );
         let (private, _) = AgentEventPublisher::channel(events.request_id().to_owned());
-        let mut usage = PiUsage::default();
-        let summary = {
-            let summary = self.summarize(messages, &plan, &mut usage, &private);
-            match select(pin!(cancel.wait()), pin!(summary)).await {
-                Either::Right((result, _)) => result.ok(),
-                Either::Left(_) => None,
+        let generated = {
+            let generation = self.summarize(messages, &plan, usage, &private, instructions);
+            match select(pin!(cancel), pin!(generation)).await {
+                Either::Right((result, cancel)) => {
+                    if nanocode_sync::FutureExt::now_or_never(cancel).is_some() {
+                        Err(NanocodeError::TurnCancelled)
+                    } else {
+                        result
+                    }
+                }
+                Either::Left(_) => Err(NanocodeError::TurnCancelled),
             }
         };
-        total_usage.accumulate(&usage);
-        let replacement = summary
-            .as_ref()
-            .map(|text| plan.replacement(messages, text));
-        let applied = if let Some(replacement) = replacement
-            && estimate_messages_tokens(&replacement) < before
-            && !cancel.is_fired()
-        {
-            self.commit_compaction(turn, Some(turn.to_owned()), &plan, &replacement)
-                .await
-                .map(|pinned| {
-                    *messages = replacement;
-                    Some(pinned)
-                })
-        } else {
-            Ok(None)
-        };
-        emit_event(
-            events,
-            AgentEventKind::ModelCompactionCompleted,
-            compaction_completed_payload(
-                after_model_call_index,
-                started,
-                if matches!(applied, Ok(Some(_))) {
-                    "completed"
+        let generated = generated.and_then(|summary| {
+            let replacement = plan.replacement(messages, &summary);
+            if turn.is_some() && estimate_messages_tokens(&replacement) >= before {
+                return Err(NanocodeError::InvalidRequest(
+                    "Pi summary did not reduce the context".into(),
+                ));
+            }
+            Ok((summary, replacement))
+        });
+        let generation_failed = generated.is_err();
+        let outcome = async {
+            let (summary, replacement) = generated?;
+            let (pinned, staged) = self
+                .commit_compaction(
+                    turn.unwrap_or_default(),
+                    turn.map(str::to_owned),
+                    &plan,
+                    &replacement,
+                )
+                .await?;
+            Ok((pinned, summary, staged))
+        }
+        .await;
+        match outcome {
+            Ok((pinned, summary, staged)) => {
+                emit_event(
+                    events,
+                    AgentEventKind::ModelCompactionCompleted,
+                    compaction_completed_payload(
+                        index,
+                        started,
+                        CompactionStatus::Completed,
+                        usage,
+                        staged.as_ref(),
+                        Some(summary.clone()),
+                    ),
+                );
+                Ok(Some((
+                    pinned,
+                    CompactionResult::plaintext(usage.to_turn_usage(None), summary, staged),
+                )))
+            }
+            Err(error) => {
+                let status = CompactionStatus::failure(&error);
+                if status == CompactionStatus::Unresolved
+                    || (!usage.is_zero()
+                        && !crate::sim::mutated(
+                            crate::sim::Mutation::CompactionRejectedUsageDropped,
+                        ))
+                {
+                    emit_event(
+                        events,
+                        AgentEventKind::ModelCompactionCompleted,
+                        compaction_completed_payload(index, started, status, usage, None, None),
+                    );
                 } else {
-                    "failed"
-                },
-                &usage,
-                summary,
-            ),
-        );
-        applied
+                    emit_event(
+                        events,
+                        AgentEventKind::ModelCompactionFailed,
+                        json!({"after_model_call_index":index,"duration_ns":nanocode_platform::elapsed(started).as_nanos(), "error":error.to_string()}),
+                    );
+                }
+                if turn.is_some() && generation_failed && status != CompactionStatus::Unresolved {
+                    return Ok(None);
+                }
+                Err(CompactionStatus::settlement_error(
+                    error,
+                    usage.to_turn_usage(None),
+                ))
+            }
+        }
     }
 
     async fn summarize(
@@ -1671,8 +1755,13 @@ impl Inner {
         plan: &CompactionPlan,
         usage: &mut PiUsage,
         private: &AgentEventPublisher,
+        instructions: Option<&str>,
     ) -> Result<String> {
-        let mut generate = async |prompt: String, label: &str| {
+        let mut generate = async |mut prompt: String, label: &str| {
+            if let Some(text) = instructions {
+                prompt.push_str("\n\n");
+                prompt.push_str(text);
+            }
             let response = self
                 .call_model(
                     ModelRequest {
@@ -1830,7 +1919,7 @@ impl Inner {
         active_turn: Option<String>,
         plan: &CompactionPlan,
         messages: &[PiMessage],
-    ) -> Result<PiPinnedTemplate> {
+    ) -> Result<(PiPinnedTemplate, Option<StagedToolDescription>)> {
         let previous = self.messages.get();
         let before = |boundary: &Option<ForkBoundary>| match boundary {
             Some(ForkBoundary::Prefix(len)) if *len == previous.len() && active_turn.is_none() => {
@@ -1842,11 +1931,29 @@ impl Inner {
             None => None,
         };
         let today = utc_date_ymd(nanocode_platform::unix_millis());
+        let candidate = self
+            .config
+            .runtime
+            .compaction_model_specs(&self.config.session_id, self.config.transient)
+            .await
+            .map_err(NanocodeError::InvalidRequest)?;
+        let staged = candidate.staged;
         let live = if crate::sim::mutated(crate::sim::Mutation::CompactionKeepsPin) {
             None
         } else {
-            let (specs, _) = collect_tool_specs(&self.config.runtime, &self.config.session_id)?;
+            let (specs, _) = pi_tool_specs(candidate.specs);
             Some(PiPinnedTemplate {
+                host_binding: staged
+                    .clone()
+                    .or_else(|| {
+                        self.pinned_template
+                            .read(|p| p.as_ref().and_then(|t| t.host_binding.clone()))
+                    })
+                    .or_else(|| {
+                        self.config
+                            .runtime
+                            .current_host_binding(&self.config.session_id)
+                    }),
                 system_prompt: self.system_prompt(&specs),
                 tools: specs,
                 provider: Some(self.provider_kind()),
@@ -1858,7 +1965,8 @@ impl Inner {
             })
         };
         if let Some(log) = &self.config.fact_log {
-            let current = self.folded.update(Option::take).ok_or_else(|| {
+            let current = self.folded.get();
+            let current = current.as_ref().as_ref().ok_or_else(|| {
                 NanocodeError::InvalidCheckpoint("Pi compaction needs a current fold".into())
             })?;
             let state = current.state();
@@ -1891,15 +1999,30 @@ impl Inner {
             let facts =
                 self.compaction_facts(state, turn, active_turn, live.as_ref(), &compacted)?;
             let updated = current
-                .commit_batch(log.as_ref(), facts, None)
+                .clone()
+                .commit_cut(log.as_ref(), facts)
                 .await
                 .map_err(|error| agent_error(error.into()))?;
             self.steps.set(updated.state().steps);
             self.folded.set(Some(updated));
         } else {
             let completed = self.local_completed.read(before);
-            self.steps
-                .set(compacted_steps(&completed, *self.steps.get()));
+            let steps = compacted_steps(&completed, *self.steps.get());
+            if let Some(durable) = &self.config.durable {
+                let mut payload = self.checkpoint_payload().await?;
+                payload.completed.clone_from(&completed);
+                payload.steps = steps;
+                payload.messages = messages.to_vec();
+                payload.template = live.clone().or(payload.template);
+                payload.last_input_tokens = 0;
+                payload.last_est_tokens = 0;
+                let encoded = EncodedPayload::encode(&payload.to_value()).map_err(agent_error)?;
+                durable
+                    .commit_checkpoint(encoded)
+                    .await
+                    .map_err(agent_error)?;
+            }
+            self.steps.set(steps);
             self.local_completed.set(completed);
         }
         self.messages.set(messages.to_vec());
@@ -1910,9 +2033,26 @@ impl Inner {
                 self.pinned_template.set(Some(live.clone()));
                 self.last_announced_date.set(Some(today));
                 self.template_drift_checked.store(true, Ordering::Release);
-                Ok(live)
+                if let Some(staged) = &staged {
+                    self.config
+                        .runtime
+                        .commit_compaction_mcp_description(&self.config.session_id, staged);
+                }
+                if self.config.fact_log.is_some()
+                    && let Err(error) = self.persist_checkpoint().await
+                {
+                    emit_event(
+                        &self.config.events,
+                        AgentEventKind::ContextNotice,
+                        json!({"role":"system", "after_model_call_index": self.model_calls.load(Ordering::Acquire), "text":format!("Pi derivative checkpoint failed: {error}")}),
+                    );
+                }
+                Ok((live, staged))
             }
-            None => Ok((*self.pinned_template.get()).clone().unwrap_or_default()),
+            None => Ok((
+                (*self.pinned_template.get()).clone().unwrap_or_default(),
+                None,
+            )),
         }
     }
 
@@ -2284,6 +2424,10 @@ impl Inner {
             } else {
                 let live_prompt = self.system_prompt(&live_specs);
                 let pinned = PiPinnedTemplate {
+                    host_binding: self
+                        .config
+                        .runtime
+                        .current_host_binding(&self.config.session_id),
                     system_prompt: live_prompt.clone(),
                     tools: live_specs.clone(),
                     provider: Some(provider),
@@ -2366,7 +2510,6 @@ impl Inner {
                 && let Some(pinned) = self
                     .auto_compact(
                         &mut messages,
-                        est_now,
                         &request_id_str,
                         &events,
                         &cancel,
@@ -2381,6 +2524,9 @@ impl Inner {
                 pinned_cache_key = pinned.prompt_cache_key;
             }
 
+            if cancel.is_fired() {
+                break Err(NanocodeError::TurnCancelled);
+            }
             let thinking = self.thinking();
             let model_started = nanocode_platform::now();
             let model_result = {
@@ -2416,11 +2562,9 @@ impl Inner {
                         && overflow_recoveries < MAX_OVERFLOW_COMPACTION_RECOVERIES
                     {
                         overflow_recoveries += 1;
-                        let before_est = estimate_messages_tokens(&messages);
                         if self
                             .auto_compact(
                                 &mut messages,
-                                before_est,
                                 &request_id_str,
                                 &events,
                                 &cancel,
@@ -3336,62 +3480,43 @@ impl LifecycleBackend for Driver {
     }
 
     fn compact(&self) -> BackendFuture<Result<()>> {
-        let task = self.compact_with_result();
+        let task = self.compact_with_result(None);
         Box::pin(async move { task.await.map(drop) })
     }
 
-    fn compact_with_result(&self) -> BackendFuture<Result<Option<CompactionResult>>> {
+    fn compact_with_result(
+        &self,
+        instructions: Option<&str>,
+    ) -> BackendFuture<Result<Option<CompactionResult>>> {
         let inner = Arc::clone(&self.inner);
+        let instructions = instructions.map(str::to_owned);
         Box::pin(async move {
-            inner.refresh_history().await?;
-            let messages = inner.messages.get();
-            let Some(plan) = plan_compaction_split(&messages, DEFAULT_KEEP_RECENT_TOKENS) else {
-                return Ok(None);
-            };
-            let after_model_call_index = inner.model_calls.load(Ordering::Acquire);
-            let started = nanocode_platform::now();
-            let (private, _) = AgentEventPublisher::channel(inner.config.session_id.clone());
-            let mut usage = PiUsage::default();
-            let outcome: Result<String> = async {
-                let summary = inner
-                    .summarize(&messages, &plan, &mut usage, &private)
-                    .await?;
-                let replacement = plan.replacement(&messages, &summary);
-                drop(
+            let (mut finished, outcome) = nanocode_sync::oneshot::channel();
+            if inner.busy.swap(true, Ordering::AcqRel) {
+                return Err(NanocodeError::InvalidRequest(
+                    "another Pi turn is already running".into(),
+                ));
+            }
+            nanocode_platform::spawn(async move {
+                let result = async {
+                    inner.refresh_history().await?;
                     inner
-                        .commit_compaction("", None, &plan, &replacement)
-                        .await?,
-                );
-                inner.persist_checkpoint().await?;
-                Ok(summary)
-            }
-            .await;
-            match outcome {
-                Ok(summary) => Ok(Some(CompactionResult::plaintext(
-                    usage.to_turn_usage(None),
-                    summary,
-                ))),
-                Err(error) => {
-                    if !usage.is_zero()
-                        && !crate::sim::mutated(
-                            crate::sim::Mutation::CompactionRejectedUsageDropped,
-                        )
-                    {
-                        emit_event(
+                        .compact_messages(
+                            &inner.messages.get(),
+                            None,
                             &inner.config.events,
-                            AgentEventKind::ModelCompactionCompleted,
-                            compaction_completed_payload(
-                                after_model_call_index,
-                                started,
-                                "failed",
-                                &usage,
-                                None,
-                            ),
-                        );
-                    }
-                    Err(error)
+                            finished.closed(),
+                            instructions.as_deref(),
+                            &mut PiUsage::default(),
+                        )
+                        .await
+                        .map(|result| result.map(|(_, receipt)| receipt))
                 }
-            }
+                .await;
+                inner.busy.store(false, Ordering::Release);
+                let _ = finished.send(result);
+            });
+            outcome.await.unwrap_or(Err(NanocodeError::AgentStopped))
         })
     }
 

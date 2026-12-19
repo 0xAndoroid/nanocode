@@ -198,6 +198,7 @@ fn resumed(fold: &CodexFold, state_id: &str) -> AgentResult<Option<Resumed>> {
             fold.reasoning().cloned().unwrap_or_default(),
             fold.context_step,
         )
+        .with_cut(fold.host_binding().cloned(), fold.baseline.clone())
         .continuing(
             continuation
                 .filter(|_| !crate::sim::mutated(crate::sim::Mutation::ContinuationUnrestored)),
@@ -530,6 +531,7 @@ impl ExecutionPolicy for FactsExecution {
                 template.insert("prompt_cache_key".into(), Value::from(prompt_cache_key));
             }
             let decision = super::CodexDecision::Template {
+                host_binding: settings.host_binding,
                 request: serde_json::value::to_raw_value(&template).map_err(|error| {
                     invalid(&format!(
                         "holds a request template that does not encode: {error}"
@@ -751,6 +753,7 @@ impl ExecutionPolicy for FactsExecution {
         _history: ResponseHistory,
         _prefix: Arc<[ResponseItem]>,
         _next_step: Option<(String, String, String)>,
+        _rejected_model: Option<String>,
     ) -> ExecutionFuture<'a, AgentResult<Option<ExecutionStepAdmission>>> {
         Box::pin(async { Ok(None) })
     }

@@ -17,3 +17,5 @@ pub use usage::{
     AgentUsage, CostStatus, EstimatedUsdCost, ReportedTurnUsage, ServiceTier, TurnUsage,
     UsageRecord, UsdAmount,
 };
+
+pub use nanocode_types_core::StagedToolDescription;

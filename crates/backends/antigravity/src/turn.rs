@@ -6,7 +6,7 @@ use crate::request::Request;
 use nanocode_agent_core::{
     BackendError, BackendFailure, CostStatus, GeminiTokens, NanocodeError, ReportedTurnUsage,
     Result, SideAnswer, TurnResult, TurnUsage,
-    backend::CompactionResult,
+    backend::{CompactionResult, CompactionStatus},
     events::{AgentEventKind, AgentEventPublisher, AgentOutput, OpenToolCalls},
     input::{Prompt, PromptMessageRole},
 };
@@ -66,6 +66,24 @@ fn sync_transcript(path: &std::path::Path, body: &[u8]) -> std::io::Result<()> {
 }
 
 const MODEL_STEP: &str = "model_call";
+
+pub(crate) enum Cut<'a> {
+    Manual {
+        id: Option<&'a str>,
+        instructions: Option<&'a str>,
+    },
+    Turn {
+        turn: &'a Turn,
+        step: CutStep,
+    },
+}
+
+pub(crate) enum CutStep {
+    Clear,
+    Pending,
+    Overflow,
+}
+
 pub(crate) const MOVED: &str = "The session moved to another server while this call ran, so its outcome is unknown. Check what it changed before you run it again.";
 const RUNNING: &str =
     "This tool call is still running in the main conversation; its result is not available yet.";
@@ -980,6 +998,7 @@ impl Inner {
         &self,
         state: &mut State,
         events: &AgentEventPublisher,
+        cut: Cut<'_>,
     ) -> Result<CompactionResult> {
         let after_model_call_index = state.calls;
         let started = nanocode_platform::now();
@@ -1004,7 +1023,14 @@ impl Inner {
             }),
         );
         self.write_transcript(state).await;
-        let extra = Content::user(vec![Part::text(prompts::COMPACTION)]);
+        let prompt = match &cut {
+            Cut::Manual {
+                instructions: Some(text),
+                ..
+            } => format!("{}\n\n{text}", prompts::COMPACTION),
+            _ => prompts::COMPACTION.to_owned(),
+        };
+        let extra = Content::user(vec![Part::text(prompt)]);
         let (reply, next_calls, priority) = match self.compact_reply(state, &extra, events).await {
             Ok(outcome) => outcome,
             Err(NanocodeError::TurnCancelled) => return Err(NanocodeError::TurnCancelled),
@@ -1025,7 +1051,7 @@ impl Inner {
                     "after_model_call_index": after_model_call_index,
                     "attempt": 1,
                     "connection_generation": 0,
-                    "status": "failed",
+                    "status": CompactionStatus::failure(error),
                     "duration_ns": elapsed_ns(started),
                     "time_to_first_event_ns": 0,
                     "time_to_first_output_ns": null,
@@ -1037,7 +1063,6 @@ impl Inner {
             rejected(&error);
             return Err(error);
         }
-        state.calls = next_calls;
         let has_tool_call = reply.parts.iter().any(|part| part.function_call.is_some());
         let summary = visible(&reply.parts);
         if has_tool_call || summary.trim().is_empty() {
@@ -1047,6 +1072,12 @@ impl Inner {
             rejected(&error);
             return Err(error);
         }
+        if let Cut::Turn { turn, .. } = &cut {
+            turn.settling_compaction.store(true, Ordering::Release);
+        }
+        let usage = reply_usage(&self.profile.get().model, &reply, priority);
+        let mut next = state.clone();
+        next.calls = next_calls;
         let keep = self.profile.get().max_user_requests;
         let requests = state.requests[state.requests.len().saturating_sub(keep)..].to_vec();
         let text = prompts::context_summary(
@@ -1055,20 +1086,37 @@ impl Inner {
             summary.trim(),
             self.config.logs.is_some(),
         );
-        state.contents = Arc::new(vec![Content::user(vec![Part::text(text.clone())])]);
-        if let Some(transcript) = state.transcript.as_mut() {
+        next.contents = Arc::new(vec![Content::user(vec![Part::text(text.clone())])]);
+        if let Some(transcript) = next.transcript.as_mut() {
             transcript.push(Content::user(vec![Part::text(text)]));
         }
-        state.step += 1;
-        state.prompt_tokens = 0;
-        state.context_step = 0;
-        state.streak = 0;
-        if !crate::sim::mutated(crate::sim::Mutation::CompactionKeepsPin) {
-            self.pinned
-                .set(crate::driver::Pinned::new(self.config.live.clone()));
-            self.pending_system_notice.set(None);
+        next.step += 1;
+        next.prompt_tokens = 0;
+        next.context_step = 0;
+        next.streak = 0;
+        let staged = match self.settle_compaction(&mut next, &cut, &usage).await {
+            Ok(staged) => staged,
+            Err(error) => {
+                rejected(&error);
+                if CompactionStatus::failure(&error) == CompactionStatus::Unresolved {
+                    self.stop();
+                }
+                return Err(CompactionStatus::settlement_error(error, usage));
+            }
+        };
+        *state = next;
+        self.restore_pin(state);
+        self.pending_system_notice.set(None);
+        self.save(state);
+        if matches!(cut, Cut::Manual { .. }) {
+            self.settled.set(state.clone());
         }
-        let usage = reply_usage(&self.profile.get().model, &reply, priority);
+        if let Some(staged) = &staged {
+            self.config
+                .nano
+                .runtime
+                .commit_compaction_mcp_description(&self.config.session, staged);
+        }
         emit(
             events,
             AgentEventKind::ModelCompactionCompleted,
@@ -1081,6 +1129,7 @@ impl Inner {
                 "time_to_first_event_ns": 0,
                 "time_to_first_output_ns": null,
                 "summary": summary,
+                "host_binding": staged,
                 "usage": if crate::sim::mutated(crate::sim::Mutation::CompactionUsageRaw) {
                     json!(usage)
                 } else {
@@ -1088,7 +1137,7 @@ impl Inner {
                 },
             }),
         );
-        Ok(CompactionResult::plaintext(usage, summary))
+        Ok(CompactionResult::plaintext(usage, summary, staged))
     }
 
     fn context<'a>(
@@ -1357,25 +1406,166 @@ impl Inner {
         })
     }
 
-    async fn run_compaction(&self, state: &mut State, turn: &Turn, advance: bool) -> Result<()> {
-        let compacted = self.compact(state, &turn.events).await?;
-        if !crate::sim::mutated(crate::sim::Mutation::CompactionUsageUncounted) {
-            let usage = &mut state.progress.usage;
-            usage.input += compacted.usage.input_tokens();
-            usage.cached += compacted.usage.cached_input_tokens();
-            usage.output += compacted.usage.output_tokens();
-            usage.reasoning += compacted.usage.reasoning_output_tokens();
-            usage.total += compacted.usage.total_tokens();
+    async fn settle_compaction(
+        &self,
+        state: &mut State,
+        cut: &Cut<'_>,
+        usage: &TurnUsage,
+    ) -> Result<Option<nanocode_agent_core::backend::StagedToolDescription>> {
+        let candidate = self
+            .config
+            .nano
+            .runtime
+            .compaction_model_specs(&self.config.session, self.config.transient)
+            .await
+            .map_err(NanocodeError::InvalidRequest)?;
+        if !crate::sim::mutated(crate::sim::Mutation::CompactionKeepsPin) {
+            let catalog = crate::nanotools::NanoTools::from_specs(
+                candidate.specs,
+                self.profile.get().claude_read_file,
+                self.config.session_context.settings.shell_commands,
+            );
+            state.pinned_template = Some(crate::fold::PinnedTemplate {
+                host_binding: candidate
+                    .staged
+                    .clone()
+                    .or_else(|| self.pinned.get().template.host_binding.clone()),
+                system: self.config.live.system.clone(),
+                declarations: catalog.declarations,
+                settings: self.config.live.settings.clone(),
+                clearing: self.config.live.clearing,
+            });
         }
-        self.fact_compacted(&turn.id, state, true).await?;
-        assert!(state.prompt_tokens == 0);
-        assert!(state.contents.len() == 1);
-        if advance || crate::sim::mutated(crate::sim::Mutation::CompactionAdvancesOnResume) {
-            self.persist(state).await?;
-        } else {
-            self.save(state);
+        let (id, within) = match cut {
+            Cut::Manual { id, .. } => (id.unwrap_or_default(), false),
+            Cut::Turn { turn, step } => {
+                if !crate::sim::mutated(crate::sim::Mutation::CompactionUsageUncounted) {
+                    let total = &mut state.progress.usage;
+                    total.input += usage.input_tokens();
+                    total.cached += usage.cached_input_tokens();
+                    total.output += usage.output_tokens();
+                    total.reasoning += usage.reasoning_output_tokens();
+                    total.total += usage.total_tokens();
+                }
+                if matches!(step, CutStep::Overflow) {
+                    state.progress.calls += 1;
+                }
+                (turn.id.as_str(), true)
+            }
+        };
+        if self.facts_only() {
+            if matches!(
+                cut,
+                Cut::Turn {
+                    step: CutStep::Overflow,
+                    ..
+                }
+            ) && let Some(owner) = &self.config.durable
+            {
+                owner
+                    .complete_step(
+                        id.to_owned(),
+                        format!("model-{}", state.progress.calls),
+                        &json!({"refused":"context overflow"}),
+                    )
+                    .await
+                    .map_err(agent_error)?;
+            }
+            self.fact_compacted(id, state, within).await?;
+            if !within && let Some(owner) = &self.config.durable {
+                let result = self
+                    .write(state, |payload| {
+                        owner.complete(id.to_owned(), payload, &Value::Null)
+                    })
+                    .await;
+                if !matches!(result, Ok(Ok(_))) {
+                    self.stop();
+                }
+            }
+        } else if let Some(owner) = &self.config.durable {
+            match cut {
+                Cut::Manual { .. } => {
+                    self.write(state, |payload| {
+                        owner.complete(id.to_owned(), payload, &Value::Null)
+                    })
+                    .await?
+                    .map_err(agent_error)?;
+                }
+                Cut::Turn { step, .. } => {
+                    let failure = if matches!(step, CutStep::Overflow) {
+                        Some(
+                            EncodedPayload::encode(&json!({"refused":"context overflow"}))
+                                .map_err(agent_error)?,
+                        )
+                    } else {
+                        None
+                    };
+                    self.write(state, |continuation| {
+                        let writes = if let Some(output) = failure {
+                            vec![
+                                OwnerWrite::CompleteStep {
+                                    step_id: format!("model-{}", state.progress.calls),
+                                    output,
+                                },
+                                OwnerWrite::Advance { continuation },
+                            ]
+                        } else if matches!(step, CutStep::Pending)
+                            && !crate::sim::mutated(
+                                crate::sim::Mutation::CompactionAdvancesOnResume,
+                            )
+                        {
+                            vec![OwnerWrite::ReplacePendingContinuation {
+                                step_id: format!("model-{}", state.progress.calls + 1),
+                                continuation,
+                            }]
+                        } else {
+                            vec![OwnerWrite::Advance { continuation }]
+                        };
+                        owner.commit_writes(id.to_owned(), writes)
+                    })
+                    .await?
+                    .map_err(agent_error)?;
+                }
+            }
+            if let Err(error) = self.fact_compacted(id, state, within).await {
+                nanocode_trace::warn!(%error, "Antigravity derivative fact write failed");
+            }
+        }
+        Ok(candidate.staged)
+    }
+
+    async fn run_compaction(&self, state: &mut State, turn: &Turn, step: CutStep) -> Result<()> {
+        let result = self
+            .compact(state, &turn.events, Cut::Turn { turn, step })
+            .await;
+        turn.settling_compaction.store(false, Ordering::Release);
+        result?;
+        if turn.cancel.is_fired() || turn.stop.is_fired() {
+            return Err(NanocodeError::TurnCancelled);
         }
         Ok(())
+    }
+
+    async fn cut_step(&self, state: &State, turn: &Turn) -> Result<Option<CutStep>> {
+        if !self.facts_only()
+            && turn.pending
+            && let Some(session) = &self.config.keep
+        {
+            let operation = session
+                .operation(turn.id.clone())
+                .await
+                .map_err(agent_error)?;
+            if let Some(step) = operation
+                .as_ref()
+                .and_then(|op| op.steps.get(&format!("model-{}", state.progress.calls + 1)))
+            {
+                return Ok(match step.status {
+                    nanocode_durability::StepStatus::Completed(_) => None,
+                    nanocode_durability::StepStatus::EffectPending => Some(CutStep::Pending),
+                });
+            }
+        }
+        Ok(Some(CutStep::Clear))
     }
 
     async fn rounds(&self, state: &mut State, turn: &Turn, mut recovering: bool) -> Result<()> {
@@ -1404,8 +1594,9 @@ impl Inner {
                 if self
                     .compaction_trigger()
                     .is_some_and(|trigger| state.prompt_tokens >= trigger)
+                    && let Some(step) = self.cut_step(state, turn).await?
                 {
-                    self.run_compaction(state, turn, advance).await?;
+                    self.run_compaction(state, turn, step).await?;
                 }
                 let outcome = match self.reply(state, turn, advance).await {
                     Ok(outcome) => outcome,
@@ -1417,7 +1608,7 @@ impl Inner {
                                 crate::sim::Mutation::OverflowCompactionSkipped,
                             ) =>
                     {
-                        self.run_compaction(state, turn, false).await?;
+                        self.run_compaction(state, turn, CutStep::Overflow).await?;
                         self.reply(state, turn, false).await?
                     }
                     Err(error) => return Err(error),

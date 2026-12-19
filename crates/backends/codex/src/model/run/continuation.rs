@@ -5,6 +5,10 @@ use crate::model::telemetry::UsageCost;
 
 #[derive(Deserialize, Serialize)]
 struct CurrentExecution {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    host_binding: Option<StagedToolDescription>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    prefix_settings: Option<Arc<str>>,
     phase: ExecutionPhase,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     standalone_native: bool,
@@ -329,6 +333,8 @@ impl ModelRun {
         config.model_id_prefix = saved.model_id_prefix.clone().map(Arc::from);
         config.store_responses = saved.store_responses;
         config.context_window_tokens = saved.context_window_tokens;
+        session.host_binding = saved.host_binding;
+        session.prefix_settings = saved.prefix_settings;
         self.force_compaction = saved.force_compaction;
         self.instruction_revision = saved.instruction_revision;
         let restored_continuation =
@@ -435,7 +441,7 @@ impl ModelRun {
             let current = if rebind {
                 let (tools, factory) = self.session_tools(&session.workspace)?;
                 self.active_tools = Some(tools.control());
-                session.tools = tools;
+                session.tools = Arc::new(tools);
                 session.preserve_inherited_delta = false;
                 factory
             } else {
@@ -471,7 +477,7 @@ impl ModelRun {
         session: &mut ModelSessionState,
         phase: ExecutionPhase,
     ) -> Result<()> {
-        self.retain_then_begin::<()>(session, phase, None)
+        self.retain_then_begin::<()>(session, phase, None, None)
             .await
             .map(drop)
     }
@@ -485,8 +491,20 @@ impl ModelRun {
             session,
             ExecutionPhase::Generate,
             Some((model_step_id(call_index), "model_call")),
+            None,
         )
         .await
+    }
+
+    pub(super) async fn retain_cut(
+        &mut self,
+        session: &mut ModelSessionState,
+        phase: ExecutionPhase,
+        rejected_model: Option<String>,
+    ) -> Result<()> {
+        self.retain_then_begin::<()>(session, phase, None, Some(rejected_model))
+            .await
+            .map(drop)
     }
 
     async fn retain_then_begin<O: serde::de::DeserializeOwned>(
@@ -494,6 +512,7 @@ impl ModelRun {
         session: &mut ModelSessionState,
         phase: ExecutionPhase,
         next_step: Option<(String, &str)>,
+        cut: Option<Option<String>>,
     ) -> Result<Option<crate::agent::ExecutionStep<O>>> {
         session.conversation.commit_tail();
         if self.execution_steps.is_none() {
@@ -502,6 +521,8 @@ impl ModelRun {
         self.record_transport();
         let steps = self.execution_steps.as_ref().expect("durable execution");
         let saved = CurrentExecution {
+            host_binding: session.host_binding.clone(),
+            prefix_settings: session.prefix_settings.clone(),
             phase,
             standalone_native: codex_web_mode(
                 session.tools.web_search_enabled(),
@@ -533,7 +554,7 @@ impl ModelRun {
             warmup_reported: self.stats.warmup_usage.cost.reported(),
             warmup_cost: self.stats.warmup_usage.cost.estimated().cloned(),
             context_window_tokens: self.config.context_window_tokens,
-            force_compaction: self.force_compaction,
+            force_compaction: cut.is_none() && self.force_compaction,
             tool_call_indices: self.tool_call_indices.clone(),
             previous_response_id: session
                 .conversation
@@ -542,7 +563,7 @@ impl ModelRun {
                 .map(str::to_owned),
             delta_start: session.conversation.managed.delta_start(),
         };
-        if phase == ExecutionPhase::PrepareTurn && next_step.is_none() {
+        if cut.is_none() && phase == ExecutionPhase::PrepareTurn && next_step.is_none() {
             steps
                 .advance_deferred(
                     &saved,
@@ -558,6 +579,7 @@ impl ModelRun {
                 session.conversation.shared_history(),
                 session.factory.profile().shared_prefix(),
                 next_step.map(|(step_id, kind)| (step_id, kind, &())),
+                cut.flatten(),
             )
             .await
     }

@@ -2,7 +2,7 @@
 mod executable;
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
     fmt::Write as _,
     sync::{
         Arc, Weak,
@@ -16,7 +16,7 @@ use nanocode_mcp::{
     protocol::{CLIENT_CAPABILITIES_META_KEY, JsonObject, TASKS_EXTENSION},
 };
 use nanocode_sync::{Atom, FutureExt, Mailbox, Signal, future::Shared, join_in_order, oneshot};
-use nanocode_tool_provider::DynamicToolProvider;
+use nanocode_tool_provider::{DescriptionFuture, DynamicToolProvider, StagedToolDescription};
 use nanocode_tools::{
     MCP_DISPATCH_TOOL, Tool, ToolContext, ToolDefinition, ToolInput, ToolOutput, ToolResult,
 };
@@ -40,9 +40,11 @@ pub trait McpCatalogObserver: Send + Sync {
 
 #[derive(Clone)]
 pub struct McpDispatch {
-    definition: ToolDefinition,
     shared: Arc<Live>,
 }
+
+pub type CompactionDescriptionFn = Arc<dyn Fn(String) -> DescriptionFuture<'static> + Send + Sync>;
+pub type CommitDescriptionFn = Arc<dyn Fn(&str, &StagedToolDescription) + Send + Sync>;
 
 struct Live {
     state: Arc<Atom<State>>,
@@ -51,6 +53,11 @@ struct Live {
 
 #[derive(Clone)]
 struct State {
+    active: StagedToolDescription,
+    owner: Option<String>,
+    session_active: HashMap<String, StagedToolDescription>,
+    compaction_description: Option<CompactionDescriptionFn>,
+    on_commit: Option<CommitDescriptionFn>,
     routes: Arc<Routes>,
     servers: BTreeMap<String, ServerState>,
     observer: Option<Arc<dyn McpCatalogObserver>>,
@@ -290,7 +297,6 @@ impl McpDispatch {
                 config,
             });
         }
-        let definition = dispatch_definition(&named);
         let routes = Routes {
             servers: named.into(),
             withheld,
@@ -298,9 +304,8 @@ impl McpDispatch {
             start_wait,
             oauth_metadata: Arc::default(),
         };
-        let state = Arc::new(Atom::new(State::new(routes, None)));
+        let state = Arc::new(Atom::new(State::new(routes)));
         Ok(Self {
-            definition,
             shared: Arc::new(Live {
                 catalogs: Mailbox::new(Arc::clone(&state)),
                 state,
@@ -309,13 +314,39 @@ impl McpDispatch {
     }
 
     #[must_use]
-    pub fn description(&self) -> &str {
-        self.definition.description()
+    pub fn description(&self) -> String {
+        self.shared.state.read(|state| state.active.lines.clone())
     }
 
     #[must_use]
-    pub fn with_description(mut self, lines: String) -> Self {
-        self.definition = self.definition.with_description(lines);
+    pub fn with_description(self, lines: String) -> Self {
+        self.shared
+            .state
+            .update(|state| state.active.lines.clone_from(&lines));
+        self
+    }
+
+    #[must_use]
+    pub fn with_host_binding(self, binding: Option<String>) -> Self {
+        self.shared
+            .state
+            .update(|state| state.active.binding.clone_from(&binding));
+        self
+    }
+
+    #[must_use]
+    pub fn with_compaction_description(self, f: CompactionDescriptionFn) -> Self {
+        self.shared
+            .state
+            .update(|state| state.compaction_description = Some(Arc::clone(&f)));
+        self
+    }
+
+    #[must_use]
+    pub fn with_on_commit(self, f: CommitDescriptionFn) -> Self {
+        self.shared
+            .state
+            .update(|state| state.on_commit = Some(Arc::clone(&f)));
         self
     }
 
@@ -331,12 +362,29 @@ impl McpDispatch {
         if Arc::ptr_eq(&self.shared, &next.shared) {
             return;
         }
-        let routes = next
-            .shared
-            .state
-            .read(|state| State::new(state.routes.fresh(), state.observer.clone()));
-        let old = self.shared.state.set(routes);
-        for server in old.servers.values() {
+        let replacement = next.shared.state.get();
+        let routes = Arc::new(replacement.routes.fresh());
+        let old = self.shared.state.update(|state| {
+            state.routes = Arc::clone(&routes);
+            state.observer.clone_from(&replacement.observer);
+            if replacement.compaction_description.is_some() {
+                state
+                    .compaction_description
+                    .clone_from(&replacement.compaction_description);
+            }
+            if replacement.on_commit.is_some() {
+                state.on_commit.clone_from(&replacement.on_commit);
+            }
+            std::mem::replace(
+                &mut state.servers,
+                routes
+                    .servers
+                    .iter()
+                    .map(|s| (s.name.clone(), ServerState::default()))
+                    .collect(),
+            )
+        });
+        for server in old.values() {
             server.stop();
         }
     }
@@ -377,6 +425,54 @@ impl McpDispatch {
 }
 
 impl DynamicToolProvider for McpDispatch {
+    fn bind_session(&self, session: &crate::SessionEnvironment) {
+        self.shared.state.update(|state| {
+            state
+                .owner
+                .get_or_insert_with(|| session.session_id().to_owned());
+            if state.owner.as_deref() != Some(session.session_id()) {
+                state
+                    .session_active
+                    .entry(session.session_id().to_owned())
+                    .or_insert_with(|| state.active.clone());
+            }
+        });
+    }
+
+    fn stage_compaction_description(&self, session_id: &str) -> Option<DescriptionFuture<'_>> {
+        let stage = self
+            .shared
+            .state
+            .read(|state| state.compaction_description.clone())?;
+        Some(stage(session_id.to_owned()))
+    }
+
+    fn current_host_binding(&self, session_id: &str) -> Option<StagedToolDescription> {
+        Some(self.shared.state.read(|state| {
+            state
+                .session_active
+                .get(session_id)
+                .unwrap_or(&state.active)
+                .clone()
+        }))
+    }
+
+    fn commit_compaction_description(&self, session_id: &str, staged: &StagedToolDescription) {
+        let notify = self.shared.state.update(|state| {
+            if state.owner.get_or_insert_with(|| session_id.to_owned()) == session_id {
+                state.active.clone_from(staged);
+            } else {
+                state
+                    .session_active
+                    .insert(session_id.to_owned(), staged.clone());
+            }
+            state.on_commit.clone()
+        });
+        if let Some(notify) = notify {
+            notify(session_id, staged);
+        }
+    }
+
     fn code_mode_tools(&self) -> Vec<Arc<dyn Tool>> {
         vec![Arc::new(DispatchTool(self.clone()))]
     }
@@ -386,7 +482,7 @@ impl DynamicToolProvider for McpDispatch {
     }
 }
 
-fn dispatch_definition(servers: &[NamedServer]) -> ToolDefinition {
+fn dispatch_lines(servers: &[NamedServer]) -> String {
     let mut lines = String::new();
     for server in servers {
         if !lines.is_empty() {
@@ -404,6 +500,10 @@ fn dispatch_definition(servers: &[NamedServer]) -> ToolDefinition {
             let _ = write!(lines, ": {description}");
         }
     }
+    lines
+}
+
+fn dispatch_definition(lines: String) -> ToolDefinition {
     ToolDefinition::function(
         MCP_DISPATCH_TOOL,
         lines,
@@ -436,16 +536,24 @@ impl State {
                 .is_some_and(|current| Arc::ptr_eq(current, connection))
     }
 
-    fn new(routes: Routes, observer: Option<Arc<dyn McpCatalogObserver>>) -> Self {
+    fn new(routes: Routes) -> Self {
         let servers = routes
             .servers
             .iter()
             .map(|server| (server.name.clone(), ServerState::default()))
             .collect();
         Self {
+            active: StagedToolDescription {
+                lines: dispatch_lines(&routes.servers),
+                binding: None,
+            },
+            owner: None,
+            session_active: HashMap::new(),
+            compaction_description: None,
+            on_commit: None,
             routes: Arc::new(routes),
             servers,
-            observer,
+            observer: None,
         }
     }
 }
@@ -1015,7 +1123,7 @@ fn still_starting(name: &str) -> String {
 
 impl Tool for DispatchTool {
     fn definition(&self) -> ToolDefinition {
-        self.0.definition.clone()
+        dispatch_definition(self.0.description())
     }
 
     fn brain_owned(&self) -> bool {
@@ -1832,7 +1940,7 @@ server.serve_forever()
             .build_dispatch()
             .unwrap()
             .with_catalog_observer(Arc::new(Catalog(send)));
-        let before = dispatch.description().to_owned();
+        let before = dispatch.description();
         runtime().block_on(async {
             assert!(
                 call(&dispatch, "mcp__remote__echo", json!({"text":"one"}))

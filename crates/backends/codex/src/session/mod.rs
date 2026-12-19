@@ -159,6 +159,7 @@ impl CommittedSession {
             workspace: self.model.workspace().to_owned(),
             base_instructions: None,
             request_prefix: Some(Arc::clone(self.model.shared_request_prefix())),
+            host_binding: self.model.host_binding.clone(),
             request_prefix_settings: self.model.prefix_settings().map(str::to_owned),
             canonical_context: self.model.canonical_context().clone(),
             history: self.model.history(),
@@ -187,6 +188,8 @@ pub(crate) struct ContextUsage {
 
 #[derive(Clone, serde::Deserialize, serde::Serialize)]
 pub struct SessionSnapshot {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) host_binding: Option<nanocode_agent_core::backend::StagedToolDescription>,
     version: u32,
     model: String,
     lineage_id: String,
@@ -403,6 +406,7 @@ impl SessionSnapshot {
             base_instructions: None,
             request_prefix,
             request_prefix_settings,
+            host_binding: None,
             canonical_context,
             history,
             client_authored,
@@ -416,6 +420,16 @@ impl SessionSnapshot {
             continuation: None,
             continuation_policy: None,
         }
+    }
+
+    pub(crate) fn with_cut(
+        mut self,
+        binding: Option<nanocode_agent_core::backend::StagedToolDescription>,
+        baseline: Option<ContextBaseline>,
+    ) -> Self {
+        self.host_binding = binding;
+        self.context_snapshot = baseline;
+        self
     }
 
     pub(crate) fn continuing(mut self, continuation: Option<(String, usize)>) -> Self {
@@ -439,6 +453,7 @@ impl SessionSnapshot {
         use crate::durability::CodexDecision;
         let mut seeded = vec![
             CodexDecision::Template {
+                host_binding: self.host_binding.clone(),
                 request: serde_json::value::to_raw_value(&serde_json::json!({
                     "model": self.model,
                     "prompt_cache_key": self.prompt_cache_key,
@@ -644,6 +659,7 @@ impl SessionSnapshot {
                     self.continuation_policy,
                     self.context_step,
                 )?;
+                checkpoint.host_binding.clone_from(&self.host_binding);
                 checkpoint.restore_reasoning(self.reasoning.clone());
                 checkpoint.restore_prefix_settings(
                     self.request_prefix_settings.as_deref().map(Arc::from),

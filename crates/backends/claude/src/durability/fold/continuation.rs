@@ -40,6 +40,10 @@ impl Continuation for ClaudeFold {
             .collect()
     }
 
+    fn committed_template(&self) -> Result<Option<HistoryFact>> {
+        self.rendering_head(&[])
+    }
+
     fn prepare(&self, target: &Self, suffix: &mut Vec<HistoryFact>) -> Result<()> {
         let cut = u32::try_from(self.messages.len()).map_err(invalid)?;
         let base = u32::try_from(target.messages.len()).map_err(invalid)?;
@@ -120,6 +124,7 @@ impl ClaudeFold {
             .as_ref()
             .ok_or_else(|| invalid("missing render policy"))?;
         let head = ClaudeDecision::Rendering {
+            host_binding: template.host_binding.clone(),
             request: template.request.clone(),
             tool_result_tokens: template.tool_result_tokens,
             tool_output_max_chars: template.tool_output_max_chars,

@@ -511,14 +511,53 @@ impl ContextBudget {
     }
 }
 
+pub use nanocode_types::StagedToolDescription;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CompactionStatus {
+    Completed,
+    Failed,
+    Unresolved,
+}
+
+impl CompactionStatus {
+    pub fn failure(error: &NanocodeError) -> Self {
+        if error.execution_policy_disposition() == Some(crate::ExecutionPolicyDisposition::Reopen) {
+            Self::Unresolved
+        } else {
+            Self::Failed
+        }
+    }
+
+    pub fn settlement_error(error: NanocodeError, usage: TurnUsage) -> NanocodeError {
+        if Self::failure(&error) == Self::Unresolved {
+            NanocodeError::UnresolvedCompaction {
+                usage: Box::new(usage),
+                source: Box::new(error),
+            }
+        } else {
+            error
+        }
+    }
+}
+
 pub struct CompactionResult {
+    pub status: CompactionStatus,
+    pub host_binding: Option<StagedToolDescription>,
     pub usage: TurnUsage,
     pub content: CompactionContent,
 }
 
 impl CompactionResult {
-    pub const fn plaintext(usage: TurnUsage, summary: String) -> Self {
+    pub const fn plaintext(
+        usage: TurnUsage,
+        summary: String,
+        host_binding: Option<StagedToolDescription>,
+    ) -> Self {
         Self {
+            status: CompactionStatus::Completed,
+            host_binding,
             usage,
             content: CompactionContent::Summary(Some(summary)),
         }
@@ -666,11 +705,14 @@ pub trait LifecycleBackend: Send + Sync + 'static {
     fn compact(&self) -> BackendFuture<Result<()>>;
 
     fn compact_with_usage(&self) -> BackendFuture<Result<Option<TurnUsage>>> {
-        let task = self.compact_with_result();
+        let task = self.compact_with_result(None);
         Box::pin(async move { Ok(task.await?.map(|result| result.usage)) })
     }
 
-    fn compact_with_result(&self) -> BackendFuture<Result<Option<CompactionResult>>> {
+    fn compact_with_result(
+        &self,
+        _instructions: Option<&str>,
+    ) -> BackendFuture<Result<Option<CompactionResult>>> {
         let task = self.compact();
         Box::pin(async move { task.await.map(|()| None) })
     }

@@ -683,11 +683,14 @@ pub struct CompactionStarted {
 
     pub active_context_tokens: u64,
 
-    pub auto_compact_token_limit: u64,
+    #[serde(default)]
+    pub auto_compact_token_limit: Option<u64>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
 pub struct CompactionCompleted {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_binding: Option<crate::StagedToolDescription>,
     pub after_model_call_index: u32,
 
     pub attempt: u32,

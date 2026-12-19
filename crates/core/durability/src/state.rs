@@ -54,6 +54,11 @@ const INDEX_PROBES: u64 = 11;
 #[derive(Clone, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Transition {
+    ReplacePendingContinuation {
+        operation_id: String,
+        step_id: String,
+        continuation: EncodedPayload,
+    },
     ExecutionAdvanced {
         operation_id: String,
 
@@ -1868,6 +1873,21 @@ impl JournalState {
             ensure_nonempty(operation_id, "operation ID")?;
         }
         match entry {
+            Transition::ReplacePendingContinuation {
+                operation_id,
+                step_id,
+                ..
+            } => {
+                self.ensure_prior_operations_terminal(operation_id)?;
+                let operation = self.pending_operation(operation_id)?;
+                if !operation.steps.get(step_id).is_some_and(|step| {
+                    step.kind == "model_call" && matches!(step.status, StepStatus::EffectPending)
+                }) {
+                    return Err(Error::InvalidState(format!(
+                        "operation `{operation_id}` has no pending model step `{step_id}`"
+                    )));
+                }
+            }
             Transition::ExecutionAdvanced { operation_id, .. } => {
                 self.ensure_prior_operations_terminal(operation_id)?;
                 let operation = self.pending_operation(operation_id)?;
@@ -2110,6 +2130,13 @@ impl JournalState {
 
     fn apply(&mut self, revision: u64, entry: Transition) -> Result<()> {
         match entry {
+            Transition::ReplacePendingContinuation {
+                operation_id,
+                continuation,
+                ..
+            } => {
+                self.pending_operation_mut(&operation_id)?.continuation = Some(continuation);
+            }
             Transition::ExecutionAdvanced {
                 operation_id,
                 continuation,
@@ -2473,7 +2500,8 @@ fn ensure_completed_steers_consumed(operation_id: &str, operation: &OperationSta
 impl Transition {
     fn operation_id(&self) -> Option<&str> {
         match self {
-            Self::ExecutionAdvanced { operation_id, .. }
+            Self::ReplacePendingContinuation { operation_id, .. }
+            | Self::ExecutionAdvanced { operation_id, .. }
             | Self::OperationAccepted { operation_id, .. }
             | Self::StepStarted { operation_id, .. }
             | Self::StepCompleted { operation_id, .. }

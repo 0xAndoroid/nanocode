@@ -9,7 +9,8 @@ pub mod login;
 pub mod models;
 pub mod quota;
 
-pub use host::apply_tier;
+pub use host::{apply_tier, read_committed_host_binding};
+pub use nanocode::backend::{CompactionResult, CompactionStatus, StagedToolDescription};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NativeWebSupport {

@@ -1783,11 +1783,15 @@ impl GateSession {
                 })
             )
         });
-        let standalone =
-            facts.iter().any(|fact| self.compaction(fact, extract)) && self.between(&facts);
+        let has_compaction = facts.iter().any(|fact| self.compaction(fact, extract));
+        let standalone = has_compaction && self.between(&facts);
+        let completes_compaction = (has_compaction || self.facts.compacting.is_some())
+            && facts.iter().any(|fact| matches!(fact, Fact::ModelOut(_)))
+            && !crate::sim::mutated(crate::sim::Mutation::CompactionBuffered);
         let gate = (closes && !crate::sim::mutated(crate::sim::Mutation::ReplyBeforeGate))
             || facts.iter().any(|fact| gates(fact, at_risk, tools))
-            || standalone;
+            || standalone
+            || completes_compaction;
         let opens = facts
             .iter()
             .any(|fact| matches!(fact, Fact::Intent(intent) if intent.cell));
@@ -1799,7 +1803,16 @@ impl GateSession {
         if (gate || opens)
             && let Err(error) = self.drain(extract, tools, keys).await
         {
-            if closes || standalone {
+            if matches!(
+                error,
+                GatesError::Fenced(_)
+                    | GatesError::Store(
+                        StoreError::Fenced | StoreError::Backend(_) | StoreError::Unanswered { .. }
+                    )
+            ) {
+                return Err(self.invalidate());
+            }
+            if closes || standalone || completes_compaction {
                 self.rollback(extract, tools, keys).await?;
             }
             return Err(error);
@@ -2796,6 +2809,41 @@ impl GateFacts {
             }
         }
         Ok(())
+    }
+
+    pub async fn identify_template<T>(
+        &self,
+        state: &str,
+        identify: impl Fn(&serde_json::Value) -> Option<T>,
+    ) -> Result<Option<T>, GatesError> {
+        let Some(mut session) = GateSession::open_if_present(
+            self.config.store.clone(),
+            Session::new(state),
+            self.config.policy,
+        )
+        .await?
+        else {
+            return Ok(None);
+        };
+        for key in session.live()?.templates().to_vec() {
+            let bytes = session.template_body(&key).await?;
+            let decision = serde_json::from_slice(&bytes)
+                .map_err(|error| GatesError::Facts(error.to_string()))?;
+            if let Some(value) = identify(&decision) {
+                return Ok(Some(value));
+            }
+        }
+        for entry in session.live()?.iter() {
+            if let nanocode_gatelog::Entry::Summary(content) = &entry.entry {
+                let bytes = session.bytes(content).await?;
+                let (decision, _): (serde_json::Value, &RawValue) = serde_json::from_slice(&bytes)
+                    .map_err(|error| GatesError::Facts(error.to_string()))?;
+                if let Some(value) = identify(&decision) {
+                    return Ok(Some(value));
+                }
+            }
+        }
+        Ok(None)
     }
 
     pub async fn holds(&self, state: &str) -> Result<bool, StoreError> {

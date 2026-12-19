@@ -196,7 +196,7 @@ pub(super) fn run_rounds<'a>(
                 );
                 state.load_all(&[&conversation.messages]).await?;
                 pending = conversation.packed_messages();
-                pending.extend(state.tool_changes(&pending));
+                pending.extend(state.tool_changes(&pending)?);
                 previous_message_id = conversation.previous_message_id.clone();
                 state.retain_pending(&mut cursor, &pending);
                 cursor.usage = usage.clone();
@@ -252,7 +252,6 @@ pub(super) fn run_rounds<'a>(
             let mut plain_summary = false;
             let mut stripped_binding = false;
             let mut fresh_tools = false;
-            let mut size_retry = None;
             let mut attempted_scope = String::new();
             let response = loop {
                 if let Some((_, message)) =
@@ -292,7 +291,10 @@ pub(super) fn run_rounds<'a>(
                     stripped_binding.then_some("no-thinking-binding"),
                     plain_summary.then_some("plain-summary"),
                     fresh_tools.then_some("fresh-tools"),
-                    size_retry,
+                    cursor.size_retry.map(|retry| match retry {
+                        durable::SizeRetry::Compacted => "request-too-large",
+                        durable::SizeRetry::WithoutMedia => "request-too-large-without-media",
+                    }),
                 ]
                 .into_iter()
                 .flatten()
@@ -310,6 +312,7 @@ pub(super) fn run_rounds<'a>(
                         Some(&request.events),
                         index,
                         ResponseContext {
+                            paid: None,
                             origin: cursor.host_context(state),
                             compaction: None,
                             force_text: false,
@@ -367,7 +370,6 @@ pub(super) fn run_rounds<'a>(
                             usage,
                         )
                         .await?;
-                        size_retry = Some("request-too-large");
                     }
                     Err(failure)
                         if cursor.context_recovery_attempted
@@ -376,6 +378,7 @@ pub(super) fn run_rounds<'a>(
                             && images::unread_tool_image(&pending)
                             && !crate::sim::mutated(crate::sim::Mutation::ReplayRejectedMedia) =>
                     {
+                        cursor.size_retry = Some(durable::SizeRetry::WithoutMedia);
                         omit_rejected_tool_media(
                             state,
                             request,
@@ -386,11 +389,11 @@ pub(super) fn run_rounds<'a>(
                             journal,
                         )
                         .await?;
-                        size_retry = Some("request-too-large-without-media");
                     }
                     response => break response,
                 }
             };
+            cursor.size_retry = None;
             let response = match response {
                 Ok(response) => {
                     cursor.context_recovery_attempted = false;
@@ -446,7 +449,7 @@ pub(super) fn run_rounds<'a>(
             }
             if let Some(upgrade) = response.upgrade {
                 cursor.template.tools = upgrade.code_only_tools;
-                state.classify_code_only_tools(&mut cursor);
+                state.classify_code_only_tools(&mut cursor)?;
                 cursor.tool_search = false;
                 pending.push(Message::text(Role::User, &upgrade.notice).into());
                 conversation.recovery_notices.push(upgrade.notice);
@@ -667,8 +670,8 @@ pub(super) fn run_rounds<'a>(
                     .is_some_and(|profile| profile.enabled),
             );
             let admitted_tools = effective_admitted_tools(&cursor.template.tools, &pending);
-            let (dynamic_catalog, dynamic_cells) = state.dynamic_cells();
-            let dynamic_handlers = dynamic_catalog.into_iter()
+            let dynamic_catalog = state.pinned_dynamic_catalog(&cursor)?;
+            let dynamic_handlers = dynamic_catalog.tools.into_iter()
                 .map(|(definition, handler)| {
                     let admitted = admitted_tools.get(&definition.name);
 
@@ -758,7 +761,7 @@ pub(super) fn run_rounds<'a>(
                             };
                             let cell = handler.is_some()
                                 && if cursor.dynamic_tool_names.contains(name) {
-                                    dynamic_cells.contains(name)
+                                    dynamic_catalog.cells.contains(name)
                                 } else {
                                     state.cells.contains(name)
                                 };
@@ -1107,7 +1110,7 @@ pub(super) fn run_rounds<'a>(
                 if interrupted {
                     return Err(NanocodeError::TurnCancelled);
                 }
-                if state.refresh_dynamic_tools(&mut cursor, &mut pending) {
+                if state.refresh_dynamic_tools(&mut cursor, &mut pending)? {
                     conversation.messages.clone_from(&pending);
                 }
                 cursor.index = index + 1;
@@ -1457,7 +1460,7 @@ fn prepare_turn_prompt<'a>(
                 .into(),
             );
         }
-        pending.extend(state.tool_changes(pending));
+        pending.extend(state.tool_changes(pending)?);
         cursor.prepared = true;
         state.retain_pending(cursor, pending);
         cursor.usage = usage.clone();
@@ -1541,7 +1544,7 @@ fn handle_non_tool_stop<'a>(
                 && (images::omit_images(pending) | images::omit_documents(pending))
             {
                 push_user_continuation(pending, continuation);
-                state.refresh_dynamic_tools(cursor, pending);
+                state.refresh_dynamic_tools(cursor, pending)?;
                 conversation.messages.clone_from(pending);
                 cursor.index = index + 1;
                 state.retain_pending(cursor, pending);
@@ -1560,7 +1563,7 @@ fn handle_non_tool_stop<'a>(
                 images::omit_images(pending);
             }
             push_user_continuation(pending, continuation);
-            state.refresh_dynamic_tools(cursor, pending);
+            state.refresh_dynamic_tools(cursor, pending)?;
 
             conversation.messages.clone_from(pending);
             cursor.index = index + 1;
@@ -1580,6 +1583,7 @@ fn handle_non_tool_stop<'a>(
                 return Err(provider_error("context window exhausted after recovery"));
             }
             cursor.context_recovery_attempted = true;
+            cursor.usage = usage.clone();
             state.flush_journal(journal).await?;
             add_usage(
                 usage,
@@ -1594,19 +1598,8 @@ fn handle_non_tool_stop<'a>(
                     .await?,
             );
 
-            conversation.messages.push(
-                    Message::text(
-                        Role::User,
-                        "Continue the current task from the interrupted response. The context window was exhausted. Do not repeat completed tool actions.",
-                    )
-                    .into(),
-                );
             *pending = conversation.packed_messages();
             *previous_message_id = conversation.previous_message_id.clone();
-            cursor.index = index + 1;
-            state.retain_pending(cursor, pending);
-            cursor.usage = usage.clone();
-            state.defer_cursor(cursor, conversation, journal).await?;
             return Ok(NonToolStop::Continue);
         }
         if response.stop_reason == Some(StopReason::EndTurn)
@@ -1757,7 +1750,7 @@ fn finish_turn_round<'a>(
                 );
             }
             pending.extend(brief.into_iter().map(HistoryMessage::from));
-            pending.extend(state.tool_changes(pending));
+            pending.extend(state.tool_changes(pending)?);
             if cursor.tool_search {
                 let references = state.discovered_tools(pending);
                 state.discovered.update(|discovered| {
@@ -2143,6 +2136,7 @@ fn compact_request_too_large<'a>(
             "Claude refused the request as larger than the Messages API accepts; compacting earlier context and retrying"
         );
         cursor.context_recovery_attempted = true;
+        cursor.size_retry = Some(durable::SizeRetry::Compacted);
         conversation.messages.clone_from(pending);
         conversation.pending_continuation = false;
         state.flush_journal(journal).await?;

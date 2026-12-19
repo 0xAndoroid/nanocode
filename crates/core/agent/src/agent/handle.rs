@@ -1465,8 +1465,11 @@ impl Agent {
         self.backend.compact().await
     }
 
-    pub async fn compact_with_result(&self) -> Result<Option<backend::CompactionResult>> {
-        self.backend.compact_with_result().await
+    pub async fn compact_with_result(
+        &self,
+        instructions: Option<&str>,
+    ) -> Result<Option<backend::CompactionResult>> {
+        self.backend.compact_with_result(instructions).await
     }
 
     pub async fn compact_with_usage(&self) -> Result<Option<TurnUsage>> {

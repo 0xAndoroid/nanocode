@@ -18,6 +18,8 @@ use crate::client::{
 #[serde(rename_all = "snake_case")]
 pub enum CodexDecision {
     Template {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        host_binding: Option<nanocode_agent_core::backend::StagedToolDescription>,
         request: Box<RawValue>,
         tool_output_tokens: usize,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -78,8 +80,17 @@ impl Settings {
     }
 }
 
+pub(crate) struct CutTemplate {
+    pub(crate) snapshot: crate::model::run::ModelCheckpoint,
+    pub(crate) render: RenderTemplate,
+    pub(crate) request: Map<String, Value>,
+    pub(crate) tool_output_tokens: usize,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Compacting {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) baseline: Option<crate::session::ContextBaseline>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     template: Option<Template>,
     prefix: Vec<ResponseItem>,
@@ -101,6 +112,8 @@ pub struct Compacting {
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct CodexFold {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) baseline: Option<crate::session::ContextBaseline>,
     #[serde(
         default,
         skip_serializing_if = "nanocode_tool_host::context_steps::is_initial"
@@ -174,6 +187,8 @@ struct Rendered {
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 struct Template {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    host_binding: Option<nanocode_agent_core::backend::StagedToolDescription>,
     request: Map<String, Value>,
     tool_output_tokens: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -492,6 +507,10 @@ impl CodexFold {
             .map(|template| (&template.request, template.tool_output_tokens))
     }
 
+    pub fn host_binding(&self) -> Option<&nanocode_agent_core::backend::StagedToolDescription> {
+        self.template.as_ref()?.host_binding.as_ref()
+    }
+
     pub(crate) fn prefix_settings(&self) -> Option<&str> {
         self.template
             .as_ref()
@@ -722,6 +741,7 @@ impl CodexFold {
             .filter_map(|(index, item)| folded_item(item, tokens, &format!("{name}:{index}")))
             .collect();
         if !recorded.is_empty() {
+            self.baseline = None;
             self.compaction_pre_turn = None;
         }
         match self.phase {
@@ -989,6 +1009,7 @@ impl CodexFold {
     fn backend(&mut self, seq: u64, decision: &CodexDecision) -> Result<(), FoldError> {
         match decision {
             CodexDecision::Template {
+                host_binding,
                 request,
                 tool_output_tokens,
                 settings,
@@ -998,6 +1019,7 @@ impl CodexFold {
                     return Err(rejected(seq, "a Codex template carries input"));
                 }
                 self.template = Some(Template {
+                    host_binding: host_binding.clone(),
                     request,
                     tool_output_tokens: *tool_output_tokens,
                     settings: settings.clone(),
@@ -1217,6 +1239,7 @@ impl CodexFold {
         pre_turn: bool,
     ) -> Compacting {
         Compacting {
+            baseline: None,
             settings: settings.or(self.settings),
             reasoning: self.reasoning.clone(),
             template: self.template.clone(),
@@ -1239,6 +1262,54 @@ impl CodexFold {
         }
     }
 
+    pub(crate) fn staged_cut(
+        &self,
+        candidate: CutTemplate,
+        logical_turn: u64,
+        owner: String,
+        settings: Option<Settings>,
+        pre_turn: bool,
+    ) -> Compacting {
+        let CutTemplate {
+            snapshot,
+            render,
+            request,
+            tool_output_tokens,
+        } = candidate;
+        let logical_turn = if crate::sim::mutated(crate::sim::Mutation::CompactionTurnUncounted) {
+            self.render
+                .as_ref()
+                .map_or(logical_turn, |render| render.logical_turn)
+        } else {
+            logical_turn
+        };
+        Compacting {
+            baseline: Some(snapshot.context_baseline().clone()),
+            settings: settings.or(self.settings),
+            reasoning: Some(snapshot.reasoning().clone()),
+            template: Some(Template {
+                request,
+                tool_output_tokens,
+                settings: snapshot.prefix_settings().map(str::to_owned),
+                host_binding: snapshot.host_binding.clone(),
+            }),
+            prefix: snapshot.shared_request_prefix().to_vec(),
+            client_authored: snapshot.client_authored().clone(),
+            context: Some(Context {
+                workspace: snapshot.workspace().to_owned(),
+                item: snapshot.canonical_context().clone(),
+            }),
+            render: Some(Rendered {
+                template: Box::new(render),
+                logical_turn,
+                sent: None,
+                owner: Some(owner),
+            }),
+            placed_steers: self.steers.keys().cloned().collect(),
+            pre_turn: Some(pre_turn),
+        }
+    }
+
     fn install(
         &mut self,
         seq: u64,
@@ -1250,6 +1321,7 @@ impl CodexFold {
         }
         let response: Replaced = decode(seq, "compacted history", out.response)?;
         let Compacting {
+            baseline,
             template,
             prefix,
             client_authored,
@@ -1264,6 +1336,7 @@ impl CodexFold {
             self.phase = Phase::Ready;
             self.prompted = false;
         }
+        self.baseline = baseline;
         self.compaction_pre_turn = pre_turn;
         self.settings = settings;
         self.reasoning = reasoning;
@@ -1322,6 +1395,7 @@ impl CodexFold {
             );
         }
         self.queued.clear();
+        self.baseline = None;
         self.compaction_pre_turn = None;
         self.history.splice(from..to, items.iter().cloned());
         let touches_sent = self

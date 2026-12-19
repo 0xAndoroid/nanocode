@@ -541,8 +541,11 @@ impl LifecycleBackend for Owned {
     fn compact(&self) -> BackendFuture<Result<()>> {
         self.0.backend().compact()
     }
-    fn compact_with_result(&self) -> BackendFuture<Result<Option<backend::CompactionResult>>> {
-        self.0.backend().compact_with_result()
+    fn compact_with_result(
+        &self,
+        instructions: Option<&str>,
+    ) -> BackendFuture<Result<Option<backend::CompactionResult>>> {
+        self.0.backend().compact_with_result(instructions)
     }
     fn compact_with_usage(&self) -> BackendFuture<Result<Option<TurnUsage>>> {
         self.0.backend().compact_with_usage()

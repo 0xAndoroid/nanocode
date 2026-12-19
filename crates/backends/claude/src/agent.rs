@@ -12,8 +12,8 @@ use nanocode_agent_core::{
     SteerReceiptStatus, Thinking, TurnResult, TurnUsage, UsdAmount,
     backend::{
         AgentFactory, BackendFuture, BackendPrompt, BackendPromptRoute, BackendRuntime,
-        BackendTurn, BackendTurnKey, BuilderBackend, CompactionResult, ContextBudget,
-        LifecycleBackend, TurnBoundary,
+        BackendTurn, BackendTurnKey, BuilderBackend, CompactionResult, CompactionStatus,
+        ContextBudget, LifecycleBackend, StagedToolDescription, TurnBoundary,
     },
     events::{AgentEventKind, AgentEventPublisher, AgentOutput, EventPayload, TextDeltaRef},
     hedge::HedgeOutcome,
@@ -468,6 +468,10 @@ pub(crate) type AgentFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>
 pub(crate) type AgentFuture<'a, T> = Pin<Box<dyn Future<Output = T> + 'a>>;
 type ToolResultFuture = AgentFuture<'static, std::result::Result<ClaudeToolReply, String>>;
 type Handler = Arc<dyn Fn(Value, ClaudeToolInvocation) -> ToolResultFuture + Send + Sync>;
+struct DynamicCatalog {
+    tools: Vec<(ToolDefinition, Handler)>,
+    cells: HashSet<String>,
+}
 type ToolCleanup = Arc<dyn Fn() -> BackendFuture<()> + Send + Sync>;
 type TurnHold = Arc<dyn Fn(watch::Receiver<u64>) -> BackendFuture<()> + Send + Sync>;
 type RoundNotices = Arc<dyn Fn() -> Vec<String> + Send + Sync>;
@@ -597,6 +601,7 @@ impl ClaudeToolReply {
 
 #[derive(Clone, Default)]
 pub struct ClaudeTools {
+    pub(crate) tool_runtime: Option<Arc<nanocode_tool_host::runtime::ToolRuntime>>,
     tools: Vec<(ToolDefinition, Handler)>,
     dynamic: Vec<DynamicToolsFactory>,
     pub(crate) tools_ready: Vec<Arc<dyn Fn() -> Result<()> + Send + Sync>>,
@@ -666,6 +671,7 @@ impl nanocode_tools::ToolCollection for ClaudeTools {
             self.nested_tools = replacement.nested_tools;
             self.recovery = replacement.recovery;
             self.abandon = replacement.abandon;
+            self.tool_runtime = replacement.tool_runtime;
             self.shared_catalog = replacement.shared_catalog;
             return Ok(self);
         }
@@ -1140,6 +1146,7 @@ type ChildWorkspaceInit = Arc<dyn Fn(&str, &str) -> Result<()> + Send + Sync>;
 
 #[derive(Clone)]
 pub struct ClaudeBuilder {
+    transient: bool,
     subagent_type: Option<String>,
     subagent_type_resolver: Option<SubagentTypeResolver>,
     claude: Claude,
@@ -1346,6 +1353,7 @@ impl ClaudeBuilder {
             upstream_context: false,
             code_only: false,
             policy: None,
+            transient: false,
             restored: None,
             folded_route: None,
             folded_wire_seed: None,
@@ -4426,6 +4434,8 @@ impl SentPrefix {
 }
 
 struct State {
+    transient: bool,
+    tool_runtime: Option<Arc<nanocode_tool_host::runtime::ToolRuntime>>,
     adapter_cleanup: Vec<ToolCleanup>,
     adapter_shutdown: Vec<ToolCleanup>,
     code_turn_cleanup: Vec<CodeTurnCleanup>,
@@ -4565,7 +4575,6 @@ struct State {
     folded_system: Option<Arc<Value>>,
     kept_prefix: Atom<Option<Arc<crate::durability::Prefix>>>,
     sent_prefix: Atom<SentPrefix>,
-    offered: std::sync::OnceLock<std::collections::BTreeMap<String, Value>>,
 
     boundary_stale: AtomicBool,
     summary_refused: AtomicBool,
@@ -5628,6 +5637,7 @@ enum CompactionBoundary {
 }
 
 struct ResponseContext<'a> {
+    paid: Option<&'a mut Usage>,
     origin: Option<Arc<str>>,
     compaction: Option<CompactionBoundary>,
     force_text: bool,
@@ -6123,43 +6133,105 @@ impl State {
             return resolved;
         }
         let resolved = Arc::new(Resolved {
-            text: self.resolve_context(),
+            text: self.resolve_context(self.kept_context.as_ref()),
             system: std::sync::OnceLock::new(),
         });
         self.context
             .update(|context| Arc::clone(context.get_or_insert_with(|| Arc::clone(&resolved))))
     }
-    pub(super) fn repin(&self) -> bool {
-        if crate::sim::mutated(crate::sim::Mutation::CompactionKeepsPin) {
-            return false;
+    fn host_binding(&self) -> Option<StagedToolDescription> {
+        self.kept_prefix
+            .read(|p| p.as_ref().and_then(|p| p.host_binding.clone()))
+            .or_else(|| {
+                self.tool_runtime
+                    .as_ref()?
+                    .current_host_binding(&self.session_id)
+            })
+    }
+
+    fn install_compacted_prefix(&self, prefix: Arc<crate::durability::Prefix>, text: SystemText) {
+        self.kept.set(None);
+        self.kept_changed.notify_waiters();
+        let system = std::sync::OnceLock::from(prefix.system.clone());
+        self.kept_prefix.set(Some(prefix));
+        self.sent_prefix.update(SentPrefix::clear);
+        self.context.set(Some(Arc::new(Resolved { text, system })));
+    }
+
+    fn python_tool(tools: &mut [ClaudeToolSpec]) -> Option<&mut ToolDefinition> {
+        tools.iter_mut().find_map(|tool| match tool {
+            ClaudeToolSpec::Client(tool)
+                if tool.name == nanocode_tool_host::code_mode::PYTHON_TOOL_NAME =>
+            {
+                Some(tool)
+            }
+            _ => None,
+        })
+    }
+
+    fn render_python(tool: &mut ToolDefinition, specs: &[nanocode_tool_host::ToolDefinition]) {
+        if let Some(spec) = specs.iter().find(|spec| spec.name() == tool.name) {
+            tool.description = spec.description().to_owned().into();
         }
+    }
+
+    fn pin_python(
+        &self,
+        tool: Option<&mut ToolDefinition>,
+        binding: Option<&StagedToolDescription>,
+    ) -> Result<()> {
+        if let (Some(tool), Some(binding), Some(runtime)) = (tool, binding, &self.tool_runtime) {
+            let specs = runtime
+                .render_specs(&self.session_id, Some(&binding.lines))
+                .map_err(NanocodeError::InvalidRequest)?;
+            Self::render_python(tool, &specs);
+        }
+        Ok(())
+    }
+
+    async fn stage_prefix(
+        &self,
+        cursor: &mut Cursor,
+    ) -> Result<(SystemText, Option<StagedToolDescription>)> {
         let text = self.fresh_context();
-        let system = self
+        if crate::sim::mutated(crate::sim::Mutation::CompactionKeepsPin) {
+            return Ok((text, None));
+        }
+        let code_only = durable::is_code_only_catalog(&cursor.template.tools);
+        cursor.template.system = self
             .build_system_from(&text.environment, text.instructions.as_deref())
             .map(Arc::new);
-        if system == self.current_system() && self.fresh_tools() == self.available_tools() {
-            return false;
+        cursor.template.tools = self.fresh_tools();
+        if code_only {
+            cursor.template.tools.retain(durable::is_code_tool);
         }
-        self.kept_prefix.set(None);
-        self.sent_prefix.update(SentPrefix::clear);
-        self.context.set(Some(Arc::new(Resolved {
-            text,
-            system: std::sync::OnceLock::from(system),
-        })));
-        true
-    }
-    pub(super) fn repin_cursor(&self, cursor: &mut Cursor) {
-        cursor.template.system = self.current_system();
-        if durable::is_code_only_catalog(&cursor.template.tools) {
-            cursor.template.tools = self.code_only_tools();
-            self.classify_code_only_tools(cursor);
-        } else {
-            self.offer_current_tools(cursor);
+        let mut staged = None;
+        if let Some(runtime) = &self.tool_runtime {
+            let candidate = runtime
+                .compaction_model_specs(&self.session_id, self.transient)
+                .await
+                .map_err(NanocodeError::InvalidRequest)?;
+            staged = candidate.staged;
+            cursor.host_binding = staged
+                .clone()
+                .or_else(|| runtime.current_host_binding(&self.session_id));
+            if let Some(tool) = Self::python_tool(&mut cursor.template.tools) {
+                if staged.is_none() && cursor.host_binding.is_some() {
+                    self.pin_python(Some(tool), cursor.host_binding.as_ref())?;
+                } else {
+                    Self::render_python(tool, &candidate.specs);
+                }
+            }
         }
+        self.classify_offered(cursor);
         cursor.template.apply_cache_ttl();
+        Ok((text, staged))
     }
     pub(super) fn offer_current_tools(&self, cursor: &mut Cursor) {
         cursor.template.tools = self.available_tools();
+        self.classify_offered(cursor);
+    }
+    fn classify_offered(&self, cursor: &mut Cursor) {
         cursor.dynamic_tool_names = cursor
             .template
             .tools
@@ -6197,9 +6269,9 @@ impl State {
         }
         crate::environment::git_status(self.workspace(), Arc::clone(&self.session_context)).await
     }
-    fn resolve_context(&self) -> SystemText {
+    fn resolve_context(&self, kept: Option<&durable::SystemContext>) -> SystemText {
         let current = self.fresh_context();
-        let Some(kept) = self.kept_context.as_ref().filter(|kept| {
+        let Some(kept) = kept.filter(|kept| {
             self.kept_prefix.read(Option::is_some) || self.cache_holds(kept.requested)
         }) else {
             return self.folded_date(current);
@@ -6423,13 +6495,15 @@ impl State {
         })
     }
     pub(super) fn prefix_settings(&self) -> Option<String> {
-        match self.kept_prefix.read(Option::is_some) {
-            true => self
-                .kept_context
-                .as_ref()
-                .and_then(|kept| kept.settings.clone()),
-            false => self.live_settings.clone(),
+        if let Some(kept) = &self.kept_context
+            && let Some(restored) = &kept.prefix
+            && self
+                .kept_prefix
+                .read(|current| current.as_ref().is_some_and(|p| Arc::ptr_eq(p, restored)))
+        {
+            return kept.settings.clone();
         }
+        self.live_settings.clone()
     }
     fn sent_prefix(&self) -> Arc<crate::durability::Prefix> {
         if let Some(kept) = Option::clone(&self.kept_prefix.get()) {
@@ -6443,6 +6517,7 @@ impl State {
         }
         let template = self.request_template(None, EffortPin::Unpinned);
         let built = Arc::new(crate::durability::Prefix {
+            host_binding: self.host_binding(),
             system: template.system,
             tools: template.tools,
         });
@@ -6455,16 +6530,19 @@ impl State {
             None => Arc::clone(&built),
         })
     }
-    fn tool_changes(&self, messages: &[HistoryMessage]) -> Option<HistoryMessage> {
-        let kept = Option::clone(&self.kept_prefix.get())?;
-        let fresh = self.offered.get_or_init(|| {
+    fn tool_changes(&self, messages: &[HistoryMessage]) -> Result<Option<HistoryMessage>> {
+        let Some(kept) = Option::clone(&self.kept_prefix.get()) else {
+            return Ok(None);
+        };
+        let fresh = {
             let mut tools = self.fresh_tools();
+            self.pin_python(Self::python_tool(&mut tools), kept.host_binding.as_ref())?;
             if self.code_only && !crate::sim::mutated(crate::sim::Mutation::CodeOnlyAnnouncesDirect)
             {
                 tools.retain(durable::is_code_tool);
             }
             offered_tools(&tools)
-        });
+        };
         let mut offered = offered_tools(&kept.tools);
         let views = messages
             .iter()
@@ -6503,14 +6581,14 @@ impl State {
                     }),
             )
             .collect::<Vec<_>>();
-        (!content.is_empty()).then(|| {
+        Ok((!content.is_empty()).then(|| {
             Message {
                 role: Role::System,
                 content,
                 output_config: None,
             }
             .into()
-        })
+        }))
     }
     fn share_system_context(&self, recipe: &mut ClaudeBuilder) {
         let workspace = match (&recipe.workspace_resolver, &recipe.session_id) {
@@ -6822,9 +6900,10 @@ impl State {
     fn compacted_payload(
         after_model_call_index: u32,
         duration_ns: u64,
-        status: &str,
+        status: CompactionStatus,
         usage: &Usage,
         summary: Option<&str>,
+        staged: Option<&StagedToolDescription>,
     ) -> Value {
         let mut payload = json!({
             "after_model_call_index": after_model_call_index,
@@ -6840,6 +6919,9 @@ impl State {
                 json!(event::ModelCallUsage::from(usage))
             },
         });
+        if let Some(staged) = staged {
+            payload["host_binding"] = json!(staged);
+        }
         if let Some(summary) = summary {
             payload["summary"] = Value::String(summary.to_owned());
         }
@@ -6850,34 +6932,37 @@ impl State {
         after_model_call_index: u32,
         started: Instant,
         usage: &Usage,
-        result: &Result<String>,
+        result: &Result<(String, Option<StagedToolDescription>)>,
     ) -> (AgentEventKind, Value) {
         let duration_ns =
             u64::try_from(nanocode_platform::elapsed(started).as_nanos()).unwrap_or(u64::MAX);
         match result {
-            Ok(summary) => (
+            Ok((summary, staged)) => (
                 AgentEventKind::ModelCompactionCompleted,
                 Self::compacted_payload(
                     after_model_call_index,
                     duration_ns,
-                    "completed",
+                    CompactionStatus::Completed,
                     usage,
                     Some(summary),
+                    staged.as_ref(),
                 ),
             ),
-            Err(_)
-                if Self::has_usage(usage)
-                    && !crate::sim::mutated(
-                        crate::sim::Mutation::CompactionRejectedUsageDropped,
-                    ) =>
+            Err(error)
+                if CompactionStatus::failure(error) == CompactionStatus::Unresolved
+                    || Self::has_usage(usage)
+                        && !crate::sim::mutated(
+                            crate::sim::Mutation::CompactionRejectedUsageDropped,
+                        ) =>
             {
                 (
                     AgentEventKind::ModelCompactionCompleted,
                     Self::compacted_payload(
                         after_model_call_index,
                         duration_ns,
-                        "failed",
+                        CompactionStatus::failure(error),
                         usage,
+                        None,
                         None,
                     ),
                 )
@@ -6934,13 +7019,12 @@ impl State {
         let result =
             Box::pin(self.compact_locked(conversation, cancel, mode, cursor, step, &mut usage))
                 .await;
-        if result.is_ok() && self.repin() {
-            self.repin_cursor(cursor);
-        }
         let (kind, payload) =
             Self::compaction_finished(after_model_call_index, started, &usage, &result);
         self.emit(events, kind, payload);
-        result.map(|_| usage)
+        result
+            .map(|_| usage.clone())
+            .map_err(|e| CompactionStatus::settlement_error(e, turn_usage(&usage)))
     }
     fn emit_run_started(&self, request: &BackendPrompt) -> (&'static str, String) {
         let (reasoning_mode, effort) = self.run_labels();
@@ -7500,6 +7584,12 @@ impl State {
         context: ResponseContext<'_>,
     ) -> std::result::Result<ResponseOutcome, ResponseFailure> {
         let template = context.template;
+        let paid = context.paid;
+        let mut decoded = Usage::default();
+        let context = ResponseContext {
+            paid: paid.as_ref().map(|_| &mut decoded),
+            ..context
+        };
         let origin = nanocode_http::layer::origin::Origin {
             context: context.origin.clone(),
             session: Some(Arc::from(self.session_id.as_str())),
@@ -7532,6 +7622,16 @@ impl State {
             } else {
                 estimate
             };
+        }
+        if let Some(paid) = paid {
+            match &outcome {
+                Ok(response) => add_usage(paid, &response.message.usage),
+                Err(_) if decoded != Usage::default() => {
+                    decoded.estimated_cost = self.estimate_cost(template, &decoded);
+                    add_usage(paid, &decoded);
+                }
+                Err(_) => {}
+            }
         }
         outcome
     }
@@ -7848,6 +7948,7 @@ impl State {
             .cloned()
             .chain(
                 self.dynamic_catalog()
+                    .tools
                     .into_iter()
                     .map(|(definition, _)| definition),
             )
@@ -7860,7 +7961,22 @@ impl State {
             )
             .collect()
     }
-    fn refresh_dynamic_tools(&self, cursor: &mut Cursor, pending: &mut history::History) -> bool {
+    fn pinned_dynamic_catalog(&self, cursor: &Cursor) -> Result<DynamicCatalog> {
+        let mut catalog = self.dynamic_catalog();
+        let python = catalog
+            .tools
+            .iter_mut()
+            .map(|(tool, _)| tool)
+            .find(|tool| tool.name == nanocode_tool_host::code_mode::PYTHON_TOOL_NAME);
+        self.pin_python(python, cursor.host_binding.as_ref())?;
+        Ok(catalog)
+    }
+    fn refresh_dynamic_tools(
+        &self,
+        cursor: &mut Cursor,
+        pending: &mut history::History,
+    ) -> Result<bool> {
+        let catalog = self.pinned_dynamic_catalog(cursor)?.tools;
         let mutate_in_place = crate::sim::mutated(crate::sim::Mutation::DynamicToolsMutateTemplate)
             || crate::openai_responses::is_openai_model(&cursor.template.model);
         if mutate_in_place {
@@ -7879,7 +7995,7 @@ impl State {
                 .collect::<HashSet<_>>();
             cursor.dynamic_tool_names.clear();
             let mut dynamic = Vec::new();
-            for (definition, _) in self.dynamic_catalog() {
+            for (definition, _) in catalog {
                 if names.insert(definition.name.clone()) {
                     cursor.dynamic_tool_names.insert(definition.name.clone());
                     dynamic.push(ClaudeToolSpec::Client(definition));
@@ -7892,7 +8008,7 @@ impl State {
                 .position(|tool| matches!(tool, ClaudeToolSpec::Server(_)))
                 .unwrap_or(cursor.template.tools.len());
             cursor.template.tools.splice(at..at, dynamic);
-            return false;
+            return Ok(false);
         }
         let prev_dynamic = std::mem::take(&mut cursor.dynamic_tool_names);
         let static_names = self
@@ -7902,7 +8018,7 @@ impl State {
             .chain(self.server_tools.iter().map(|tool| tool.name.as_str()))
             .collect::<HashSet<_>>();
         let mut current = std::collections::BTreeMap::new();
-        for (definition, _) in self.dynamic_catalog() {
+        for (definition, _) in catalog {
             if static_names.contains(definition.name.as_str()) {
                 continue;
             }
@@ -7934,7 +8050,7 @@ impl State {
             });
         }
         if content.is_empty() {
-            return false;
+            return Ok(false);
         }
         pending.push(
             Message {
@@ -7944,12 +8060,9 @@ impl State {
             }
             .into(),
         );
-        true
+        Ok(true)
     }
-    fn dynamic_catalog(&self) -> Vec<(ToolDefinition, Handler)> {
-        self.dynamic_cells().0
-    }
-    fn dynamic_cells(&self) -> (Vec<(ToolDefinition, Handler)>, HashSet<String>) {
+    fn dynamic_catalog(&self) -> DynamicCatalog {
         let mut names = self
             .tools
             .iter()
@@ -7979,7 +8092,7 @@ impl State {
                 tools.push((definition, handler));
             }
         }
-        (tools, cells)
+        DynamicCatalog { tools, cells }
     }
     fn compaction_threshold(&self) -> u64 {
         let model = self.model();
@@ -8001,10 +8114,10 @@ impl State {
         context: &mut Conversation,
         cancel: &Cancellation,
         mode: CompactionMode,
-        cursor: &Cursor,
+        cursor: &mut Cursor,
         step: &str,
         usage: &mut Usage,
-    ) -> Result<String> {
+    ) -> Result<(String, Option<StagedToolDescription>)> {
         let span = telemetry::compaction_span(&telemetry::CompactionLabels {
             session_id: &self.session_id,
             model: &cursor.template.model,
@@ -8018,10 +8131,13 @@ impl State {
             threshold: cursor.threshold,
         });
         let started = nanocode_platform::now();
-        let result = self
-            .summarize_locked(context, cancel, mode, cursor, step, usage)
-            .instrument(span.clone())
-            .await;
+        let result = async {
+            let generated =
+                turn::summarize_locked(self, context, cancel, mode, cursor, step, usage).await?;
+            Box::pin(self.settle_compaction(context, cursor, generated, mode, step, usage)).await
+        }
+        .instrument(span.clone())
+        .await;
         if result.is_ok() {
             telemetry::record_compaction(&span, usage, context.active_context_tokens);
             if let Some(id) = &context.previous_message_id {
@@ -8031,24 +8147,105 @@ impl State {
         telemetry::finish_compaction(&span, telemetry::elapsed_ns(started), result.as_ref().err());
         result
     }
-    #[inline(never)]
-    fn summarize_locked<'a>(
-        &'a self,
-        context: &'a mut Conversation,
-        cancel: &'a Cancellation,
+    async fn settle_compaction(
+        &self,
+        context: &mut Conversation,
+        cursor: &mut Cursor,
+        (mut next, summary, response): (Conversation, String, crate::MessageResponse),
         mode: CompactionMode,
-        cursor: &'a Cursor,
-        step: &'a str,
-        usage: &'a mut Usage,
-    ) -> AgentFuture<'a, Result<String>> {
-        Box::pin(turn::summarize_locked(
-            self, context, cancel, mode, cursor, step, usage,
-        ))
+        step: &str,
+        usage: &Usage,
+    ) -> Result<(String, Option<StagedToolDescription>)> {
+        let mut candidate = cursor.clone();
+        let (text, staged) = self.stage_prefix(&mut candidate).await?;
+        if matches!(mode, CompactionMode::ContextRecovery) && candidate.size_retry.is_none() {
+            candidate.index += 1;
+            next.messages.push(Message::text(
+                Role::User,
+                "Continue the current task from the interrupted response. The context window was exhausted. Do not repeat completed tool actions.",
+            ).into());
+        }
+        let packed = next.packed_messages();
+        next.active_context_tokens = turn::packed_tokens(
+            &candidate.template.model,
+            candidate.template.system.as_ref(),
+            &candidate.template.tools,
+            &packed,
+        );
+        self.retain_pending(&mut candidate, &packed);
+        drop(packed);
+        add_usage(&mut candidate.usage, usage);
+        let prefix = Arc::new(crate::durability::Prefix {
+            system: candidate.template.system.clone(),
+            tools: candidate.template.tools.clone(),
+            host_binding: candidate.host_binding.clone(),
+        });
+        let manual = matches!(mode, CompactionMode::Manual);
+        if self.facts().is_some_and(|f| f.facts_only()) {
+            self.fact_compacted(&candidate, &response, &next).await?;
+            if manual {
+                if let (Some(policy), Some(id)) = (&self.policy, &candidate.operation)
+                    && let Err(error) = policy.complete(id.clone(), Value::Null, Value::Null).await
+                {
+                    next.recovery_notices.push(error.to_string());
+                }
+            } else if let Err(error) = self
+                .defer_cursor(&mut candidate, &mut next, &mut Journal::default())
+                .await
+            {
+                drop(self.held.take());
+                next.recovery_notices.push(error.to_string());
+            }
+        } else {
+            let persisted = durable::SystemContext {
+                date: text.date.clone(),
+                instructions: text.key.clone(),
+                text: text.instructions.clone(),
+                requested: self.requested_at.load(Ordering::SeqCst),
+                build: crate::environment::build(),
+                template: None,
+                prefix: Some(Arc::clone(&prefix)),
+                settings: self.live_settings.clone(),
+            };
+            Box::pin(self.commit_compaction_cursor(&mut next, &mut candidate, manual, persisted))
+                .await?;
+            if let Err(error) = self.fact_compacted(&candidate, &response, &next).await {
+                next.recovery_notices.push(error.to_string());
+            }
+        }
+        if candidate.tool_search {
+            let references = client_discovered_tools(&next.messages);
+            self.discovered
+                .update(|d| d.retain(|name| references.contains(name.as_str())));
+        }
+        self.install_compacted_prefix(prefix, text);
+        *context = next;
+        *cursor = candidate;
+        if let (Some(staged), Some(runtime)) = (&staged, &self.tool_runtime) {
+            runtime.commit_compaction_mcp_description(&self.session_id, staged);
+        }
+        let event = crate::ClaudeLifecycleEvent::PostCompact {
+            trigger: if manual { "manual" } else { "auto" }.into(),
+            compact_summary: summary.clone(),
+        };
+        match self
+            .lifecycle(
+                cursor,
+                &Cancellation::default(),
+                &format!("{step}-post"),
+                event,
+            )
+            .await
+        {
+            Ok(outcome) => Self::hook_context(context, &outcome),
+            Err(error) => context.recovery_notices.push(error.to_string()),
+        }
+        Ok((summary, staged))
     }
     #[allow(clippy::too_many_arguments)]
     async fn summarized_by_server(
         &self,
-        context: &mut Conversation,
+        context: &Conversation,
         messages: &[HistoryMessage],
         boundary: CompactionBoundary,
         cancel: &Cancellation,
@@ -8056,6 +8253,7 @@ impl State {
         step: &str,
         template: &MessagesRequest,
         usage: &mut Usage,
+        notices: &mut Vec<String>,
     ) -> Result<Option<(crate::MessageResponse, ContentBlock)>> {
         let mut template = template.clone();
         template.compaction = Some(json!({"type":"summarize"}));
@@ -8064,11 +8262,12 @@ impl State {
         let outcome = self
             .response(
                 messages,
-                Some(template.tools.clone()),
+                None,
                 cancel,
                 None,
                 0,
                 ResponseContext {
+                    paid: Some(usage),
                     origin: cursor.host_context(self),
                     compaction: Some(boundary),
                     force_text: false,
@@ -8101,9 +8300,8 @@ impl State {
             Err(failure) => return Err(failure.error),
         };
         if let Some(upgrade) = outcome.upgrade {
-            context.recovery_notices.push(upgrade.notice);
+            notices.push(upgrade.notice);
         }
-        add_usage(usage, &outcome.message.usage);
         let block = outcome
             .message
             .content
@@ -8682,6 +8880,12 @@ impl State {
             instruction_revision: cursor.instruction_revision,
             event,
         };
+        if matches!(
+            invocation.event,
+            crate::ClaudeLifecycleEvent::PostCompact { .. }
+        ) {
+            return crate::hooks::run_lifecycle_hooks(&self.tool_hooks, &invocation, None).await;
+        }
         nanocode_sync::select! {
             result = crate::hooks::run_lifecycle_hooks(&self.tool_hooks, &invocation, self.policy.as_deref()) => result,
             () = cancel.cancelled() => Err(NanocodeError::TurnCancelled),
@@ -9140,12 +9344,15 @@ impl LifecycleBackend for Driver {
     }
 
     fn compact(&self) -> BackendFuture<Result<()>> {
-        let task = self.compact_with_result();
+        let task = self.compact_with_result(None);
         Box::pin(async move { task.await.map(drop) })
     }
 
-    fn compact_with_result(&self) -> BackendFuture<Result<Option<CompactionResult>>> {
-        driver::compact(self)
+    fn compact_with_result(
+        &self,
+        instructions: Option<&str>,
+    ) -> BackendFuture<Result<Option<CompactionResult>>> {
+        driver::compact(self, instructions.map(str::to_owned))
     }
     fn append_developer_message(&self, text: String) -> BackendFuture<Result<AgentSessionContext>> {
         let state = self.state.clone();

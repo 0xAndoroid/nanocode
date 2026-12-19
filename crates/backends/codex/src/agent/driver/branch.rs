@@ -8,6 +8,7 @@ pub(in crate::agent) enum PromptCacheKeyMode {
 }
 
 pub(in crate::agent) struct BranchSpawner {
+    pub(in crate::agent) transient: bool,
     pub(in crate::agent) config: Arc<ModelConfig>,
     pub(in crate::agent) tools: ToolsConfiguration,
     pub(in crate::agent) spawn_factory: Option<Arc<dyn backend::AgentFactory>>,
@@ -96,6 +97,7 @@ impl BranchSpawner {
             restored_snapshot: None,
             host_context: self.host_context.as_ref().map(Arc::clone),
             service_factory: Arc::clone(&self.service_factory),
+            transient: false,
             initial_developer_messages: Vec::new(),
         }
     }
@@ -243,6 +245,7 @@ impl BranchSpawner {
         if let Some(store) = &store {
             initial = self.at_fork_boundary(store, latest_from, initial).await?;
         }
+        self.transient = true;
         if crate::sim::mutated(crate::sim::Mutation::TransientForkChangesCacheKey) {
             initial = initial.rekeyed(Arc::from(session_id.to_string()));
         }
@@ -549,6 +552,7 @@ impl BranchSpawner {
             restored_snapshot: None,
             host_context,
             service_factory: Arc::clone(&self.service_factory),
+            transient: false,
             initial_developer_messages: Vec::new(),
         };
         Ok((spawner, session_id))

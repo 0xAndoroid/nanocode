@@ -136,6 +136,7 @@ pub(super) fn build_agent(
     let provider_session_id = Arc::clone(&lineage_id);
     spawn_agent_driver(
         BranchSpawner {
+            transient: false,
             config,
             tools,
             spawn_factory: codex.spawn_factory,
