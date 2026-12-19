@@ -2797,6 +2797,21 @@ impl<H: Sql + ?Sized> SqlGates<H> {
             Ok(())
         };
 
+        if crate::sim::retires_rows() {
+            let chunks_prefix = snapshot_chunks_range(session).0;
+            let retire_one = |source: &nanocode_sync::Rows| {
+                source.retire(&snap_start);
+                source.retire_prefix(&chunks_prefix);
+            };
+            if let Some(global) = nanocode_sync::row_source() {
+                retire_one(global);
+            }
+            #[cfg(not(target_family = "wasm"))]
+            if let Some(local) = &self.row_reader {
+                retire_one(local);
+            }
+        }
+
         self.batch(SqlAccess::Write, "mws_prune_session", &queries, &mut sink)
             .await?;
 
@@ -2804,16 +2819,6 @@ impl<H: Sql + ?Sized> SqlGates<H> {
         self.slots.remove_if(&session_key, |_| true);
         self.deltas.remove_if(&session_key, |_| true);
         self.last_stored.remove_if(&session_key, |_| true);
-
-        if crate::sim::retires_rows() {
-            if let Some(global) = nanocode_sync::row_source() {
-                global.retire_prefix(&snap_start);
-            }
-            #[cfg(not(target_family = "wasm"))]
-            if let Some(local) = &self.row_reader {
-                local.retire_prefix(&snap_start);
-            }
-        }
 
         Ok(PruneOutcome {
             deleted: root_deleted || templates_deleted > 0,

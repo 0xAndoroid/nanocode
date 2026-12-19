@@ -478,20 +478,9 @@ fn checkpoint_truncate(connection: &Connection) -> Result<(i64, i64, i64), Store
 
 fn truncate_checkpoint(
     connection: &Connection,
-    path: &Path,
     current: &mut Level,
     synchronous: Synchronous,
-    wal_unsynced: bool,
 ) -> Result<bool, StoreError> {
-    if synchronous == Synchronous::Full && !wal_unsynced {
-        settled(connection, current, Level::Off)?;
-        let (busy, log, checkpointed) = checkpoint_truncate(connection)?;
-        if checkpointed > 0 {
-            sync_data(path)?;
-        }
-        let _ = connection.execute_batch(SHRINK_MEMORY);
-        return Ok(busy == 0 && log == checkpointed);
-    }
     settled(connection, current, synchronous.committed())?;
     let (busy, log, checkpointed) = checkpoint_truncate(connection)?;
     let _ = connection.execute_batch(SHRINK_MEMORY);
@@ -562,7 +551,7 @@ fn run_incremental_vacuum(
     let pages_freed = freelist_before.saturating_sub(remaining_freelist);
     if pages_freed > 0
         && matches!(
-            truncate_checkpoint(connection, path, current, synchronous, *wal_unsynced),
+            truncate_checkpoint(connection, current, synchronous),
             Ok(true)
         )
     {

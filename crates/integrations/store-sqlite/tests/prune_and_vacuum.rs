@@ -104,7 +104,7 @@ fn prune_session_without_spill_preserves_other_sessions_and_shared_templates_and
         let db = Arc::new(Sqlite::open(&db_path, Synchronous::Full).expect("open sqlite"));
         let store = SqlGates::sole(Arc::clone(&db)).await.expect("sole store");
 
-        let keep = Session::new("session-keep");
+        let keep = Session::new("session-target-2");
         let target = Session::new("session-target");
 
         let keep_head = store.claim(&keep).await.expect("claim keep");
@@ -120,10 +120,22 @@ fn prune_session_without_spill_preserves_other_sessions_and_shared_templates_and
             .put_cells(&keep, b"keep-cells")
             .await
             .expect("put keep cells");
+        let keep_snap_rows = [(
+            b"\x00k".to_vec(),
+            SnapshotBytes::from_vec(b"keep-row".to_vec()),
+        )];
         store
-            .put_snapshot(&keep, b"keep-snap")
+            .put_snapshot_rows(
+                &keep,
+                SnapshotRows {
+                    head: b"keep-snap",
+                    rows: &keep_snap_rows,
+                    dropped: &[],
+                    cleared: false,
+                },
+            )
             .await
-            .expect("put keep snapshot");
+            .expect("put keep snapshot rows");
 
         let target_head = store.claim(&target).await.expect("claim target");
         let g1 = encode_gate(&target, 1, b"target-gate-1");
