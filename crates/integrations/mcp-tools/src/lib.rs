@@ -860,7 +860,6 @@ impl McpHandle {
         .await;
         match result {
             Ok(connected) => {
-                let count = connected.tools.len();
                 let entries = ToolEntry::new_many(
                     server_name,
                     &server.model_namespace,
@@ -868,6 +867,7 @@ impl McpHandle {
                     Arc::clone(&connected.client),
                     &server.config,
                 );
+                let count = entries.len();
                 self.state.complete_server(
                     server_name,
                     generation,

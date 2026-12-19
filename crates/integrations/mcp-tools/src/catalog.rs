@@ -541,6 +541,7 @@ impl ToolEntry {
         let mut names = normalized_tool_names(namespace, tools_by_name.keys().map(String::as_str));
         tools_by_name
             .into_iter()
+            .filter(|(remote_name, _)| config.includes_tool(remote_name))
             .filter_map(|(remote_name, tool)| {
                 let model_name = names.remove(&remote_name)?;
                 Some(Self::new(

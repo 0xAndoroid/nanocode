@@ -40,6 +40,8 @@ impl McpToolExposure {
     }
 }
 
+pub(crate) type ToolFilter = Arc<dyn Fn(&str) -> bool + Send + Sync>;
+
 #[derive(Clone)]
 pub struct McpServer {
     pub(crate) transport: McpTransport,
@@ -51,6 +53,7 @@ pub struct McpServer {
     pub(crate) tool_exposure: McpToolExposure,
     pub(crate) enabled_tools: Option<Vec<String>>,
     pub(crate) disabled_tools: Vec<String>,
+    pub(crate) tool_filter: Option<ToolFilter>,
     pub(crate) payment: Option<Arc<dyn McpPaymentProvider>>,
     pub(crate) unsupported_option: Option<&'static str>,
     pub(crate) http: nanocode_mcp_http::streamable_http::HttpOptions,
@@ -182,6 +185,7 @@ impl McpServer {
             tool_exposure: McpToolExposure::default(),
             enabled_tools: None,
             disabled_tools: Vec::new(),
+            tool_filter: None,
             payment: None,
             unsupported_option: None,
             http: nanocode_mcp_http::streamable_http::HttpOptions::default(),
@@ -293,6 +297,12 @@ impl McpServer {
     #[must_use]
     pub fn disabled_tools(mut self, tools: impl IntoIterator<Item = impl Into<String>>) -> Self {
         self.disabled_tools = tools.into_iter().map(Into::into).collect();
+        self
+    }
+
+    #[must_use]
+    pub fn tool_filter(mut self, filter: Arc<dyn Fn(&str) -> bool + Send + Sync>) -> Self {
+        self.tool_filter = Some(filter);
         self
     }
 
@@ -552,5 +562,6 @@ impl McpServer {
                 .disabled_tools
                 .iter()
                 .any(|candidate| candidate == name)
+            && self.tool_filter.as_ref().is_none_or(|filter| filter(name))
     }
 }

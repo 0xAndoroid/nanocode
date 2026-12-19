@@ -948,15 +948,6 @@ pub(super) async fn list_tools(
             .list_all_tools(listing)
             .instrument(span.clone())
             .await
-            .map(|(revision, tools)| {
-                (
-                    revision,
-                    tools
-                        .into_iter()
-                        .filter(|tool| server.includes_tool(&tool.name))
-                        .collect::<Vec<_>>(),
-                )
-            })
             .map_err(|error| McpServerError {
                 message: format!("MCP tools/list failed: {}", error.message),
                 refused: error.refused,
@@ -968,7 +959,13 @@ pub(super) async fn list_tools(
         if tools.is_ok() { "OK" } else { "ERROR" },
     );
     if let Ok((_, tools)) = &tools {
-        span.record("tool.count", tools.len());
+        span.record(
+            "tool.count",
+            tools
+                .iter()
+                .filter(|tool| server.includes_tool(&tool.name))
+                .count(),
+        );
     }
     let (revision, tools) = tools?;
     Ok(ConnectedServer {

@@ -2071,4 +2071,117 @@ server.serve_forever()
             Some("build:start_wait".to_owned())
         );
     }
+
+    #[test]
+    fn tool_filter_combines_with_enabled_and_disabled_tools() {
+        let scratch = Scratch::new("tool-filter");
+        let server = scratch
+            .server("filtered")
+            .enabled_tools(["echo", "environment", "crash"])
+            .disabled_tools(["crash"])
+            .tool_filter(Arc::new(|name| name.starts_with("ec")));
+        let dispatch = Mcp::builder()
+            .server("alpha", server)
+            .secrets(Arc::new(Secrets))
+            .build_dispatch()
+            .unwrap();
+        runtime().block_on(async {
+            let listed = run(&dispatch, json!({"op": "list", "server": "alpha"})).await;
+            assert!(listed.success, "{}", text(&listed));
+            let listed_value = listed.structured_result();
+            let tools = listed_value.as_array().unwrap();
+            let names: Vec<&str> = tools
+                .iter()
+                .filter_map(|tool| tool["name"].as_str())
+                .collect();
+            assert_eq!(names, vec!["mcp__alpha__echo"]);
+
+            let allowed = call(&dispatch, "mcp__alpha__echo", json!({"text": "ok"})).await;
+            assert!(allowed.success, "{}", text(&allowed));
+            assert_eq!(text(&allowed), "ok");
+
+            let blocked = call(&dispatch, "mcp__alpha__environment", json!({})).await;
+            assert!(!blocked.success);
+            assert!(text(&blocked).contains("has no tool"));
+        });
+    }
+
+    #[test]
+    fn canonical_names_stay_distinct_across_policy_swaps() {
+        let scratch = Scratch::new("collision-filter");
+        let script = scratch.0.join("collision_server.py");
+        fs::write(
+            &script,
+            r#"
+import json, sys
+TOOLS = [
+    {"name": "foo-bar", "description": "hyphen tool", "inputSchema": {"type": "object", "properties": {}}},
+    {"name": "foo_bar", "description": "underscore tool", "inputSchema": {"type": "object", "properties": {}}},
+]
+for line in sys.stdin:
+    req = json.loads(line)
+    if "id" not in req:
+        continue
+    method = req["method"]
+    params = req.get("params") or {}
+    if method == "initialize":
+        result = {"protocolVersion": params.get("protocolVersion"), "capabilities": {"tools": {}}, "serverInfo": {"name": "collision", "version": "1"}}
+    elif method == "tools/list":
+        result = {"tools": TOOLS}
+    elif method == "tools/call":
+        result = {"content": [{"type": "text", "text": "called:" + params["name"]}]}
+    else:
+        print(json.dumps({"jsonrpc": "2.0", "id": req["id"], "error": {"code": -32601, "message": method}}), flush=True)
+        continue
+    print(json.dumps({"jsonrpc": "2.0", "id": req["id"], "result": result}), flush=True)
+"#,
+        )
+        .unwrap();
+        let make_server = |allowed: &'static str| {
+            McpServer::stdio("python3")
+                .arg(script.to_string_lossy().into_owned())
+                .tool_filter(Arc::new(move |name| name == allowed))
+        };
+        let dispatch = Mcp::builder()
+            .server("s", make_server("foo-bar"))
+            .build_dispatch()
+            .unwrap();
+        runtime().block_on(async {
+            let first_list = run(&dispatch, json!({"op": "list", "server": "s"})).await;
+            assert!(first_list.success, "{}", text(&first_list));
+            let first_value = first_list.structured_result();
+            let first_tools = first_value.as_array().unwrap();
+            assert_eq!(first_tools.len(), 1);
+            let hyphen_canonical = first_tools[0]["name"].as_str().unwrap().to_owned();
+            assert_ne!(hyphen_canonical, "mcp__s__foo_bar");
+
+            let called_hyphen = call(&dispatch, &hyphen_canonical, json!({})).await;
+            assert!(called_hyphen.success, "{}", text(&called_hyphen));
+            assert_eq!(text(&called_hyphen), "called:foo-bar");
+
+            dispatch.replace(
+                Mcp::builder()
+                    .server("s", make_server("foo_bar"))
+                    .build_dispatch()
+                    .unwrap(),
+            );
+
+            let second_list = run(&dispatch, json!({"op": "list", "server": "s"})).await;
+            assert!(second_list.success, "{}", text(&second_list));
+            let second_value = second_list.structured_result();
+            let second_tools = second_value.as_array().unwrap();
+            assert_eq!(second_tools.len(), 1);
+            let underscore_canonical = second_tools[0]["name"].as_str().unwrap().to_owned();
+            assert_ne!(underscore_canonical, hyphen_canonical);
+            assert_ne!(underscore_canonical, "mcp__s__foo_bar");
+
+            let stale_call = call(&dispatch, &hyphen_canonical, json!({})).await;
+            assert!(!stale_call.success);
+            assert!(text(&stale_call).contains("has no tool"));
+
+            let called_underscore = call(&dispatch, &underscore_canonical, json!({})).await;
+            assert!(called_underscore.success, "{}", text(&called_underscore));
+            assert_eq!(text(&called_underscore), "called:foo_bar");
+        });
+    }
 }
