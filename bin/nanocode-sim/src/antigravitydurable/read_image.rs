@@ -450,6 +450,7 @@ image("/sim/valid.png");
 const res = await tools.read_file({ Path: "/sim/noext" });
 image(res);
 image(res.content[0]);
+await tools.read_file({ Path: "/sim/doc.pdf" });
 "#;
     let sender = ScriptedSender::new(vec![
         finish_chunk(
@@ -510,13 +511,19 @@ fn verify_code_mode_bodies(bodies: &[Value], fixtures: &Fixtures) -> Result<(), 
         .and_then(|body| body.pointer("/contents/2/parts/0/functionResponse/parts"))
         .and_then(Value::as_array)
         .ok_or("agy cm img missing functionResponse.parts")?;
-    if fr_parts.len() != 3 {
+    if fr_parts.len() != 4 {
         return Err(format!(
-            "agy cm img expected 3 parts, got {}",
+            "agy cm img expected 3 images and a nested pdf (antigravity_nested_pdf_hidden), got {} parts",
             fr_parts.len()
         ));
     }
-    for (idx, part) in fr_parts.iter().enumerate() {
+    let pdf = &fr_parts[3]["inlineData"];
+    if pdf["mimeType"].as_str() != Some("application/pdf")
+        || pdf["data"].as_str() != Some(fixtures.pdf_b64.as_str())
+    {
+        return Err(format!("agy cm nested pdf mismatch: {}", fr_parts[3]));
+    }
+    for (idx, part) in fr_parts[..3].iter().enumerate() {
         let inline = &part["inlineData"];
         if inline["mimeType"].as_str() != Some("image/png")
             || inline["data"].as_str() != Some(fixtures.png_b64.as_str())

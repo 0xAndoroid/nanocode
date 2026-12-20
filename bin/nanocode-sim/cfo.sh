@@ -455,6 +455,7 @@ default_table='
 1 canary_antigravity_read_image_dropped canary:8 --scenario antigravity_durable --mutation antigravity_read_image_dropped
 1 canary_antigravity_read_image_structured_dropped canary:8 --scenario antigravity_durable --mutation antigravity_read_image_structured_dropped
 1 canary_antigravity_read_pdf_dropped canary:8 --scenario antigravity_durable --mutation antigravity_read_pdf_dropped
+1 canary_antigravity_nested_pdf_hidden canary:8 --scenario antigravity_durable --mutation antigravity_nested_pdf_hidden
 4 antigravity_durable_gatelog pass --scenario antigravity_durable --policy gatelog
 2 antigravity_durable_gatelog_twice pass --scenario antigravity_durable --policy gatelog --twice
 4 inbox_stress pass --scenario inbox_stress
@@ -984,6 +985,7 @@ default_table='
 1 canary_prompt_cache_codex_anthropic_file_dropped canary:8 --scenario prompt_cache --mutation codex_anthropic_file_dropped
 1 canary_prompt_cache_codex_file_estimated_by_length canary:8 --scenario prompt_cache --mutation codex_file_estimated_by_length
 1 canary_prompt_cache_codex_retained_file_uncharged canary:8 --scenario prompt_cache --mutation codex_retained_file_uncharged
+1 canary_prompt_cache_codex_nested_pdf_hidden canary:8 --scenario prompt_cache --mutation codex_nested_pdf_hidden
 1 canary_prompt_cache_agy_resume_rebuilds_prefix canary:8 --scenario prompt_cache --mutation agy_resume_rebuilds_prefix
 1 canary_prompt_cache_agy_fork_prefix_diverges canary:8 --scenario prompt_cache --mutation agy_fork_prefix_diverges
 1 canary_prompt_cache_agy_subscription_session_constant canary:8 --scenario prompt_cache --mutation agy_subscription_session_constant

@@ -5,8 +5,9 @@ use nanocode_tool_contracts::Tool;
 use nanocode_tool_host::contract::ToolOutputContent;
 use nanocode_tool_host::embedded::HostFuture;
 use nanocode_tool_host::{
-    CodeModeToolPolicy, FileAccess, SessionEnvironment, ToolContext, ToolDefinition, ToolInput,
-    ToolOutput, ToolResult, Tools, ToolsBuildError, WorkspaceToolRouting,
+    CodeModeToolObservation, CodeModeToolPolicy, FileAccess, SessionEnvironment, ToolContext,
+    ToolDefinition, ToolInput, ToolOutput, ToolResult, Tools, ToolsBuildError,
+    WorkspaceToolRouting,
 };
 use nanocode_types::ImageDetail;
 use serde_json::{Value, json};
@@ -221,6 +222,16 @@ impl CodeModeToolPolicy for Notices {
             "read_file" => vec![FileAccess::Read(path)],
             "write_file" | "edit_file" => vec![FileAccess::Write(path)],
             _ => Vec::new(),
+        }
+    }
+
+    fn append_observation_content(
+        &self,
+        calls: &[CodeModeToolObservation<'_>],
+        content: &mut Vec<ToolOutputContent>,
+    ) {
+        if !crate::sim::mutated(crate::sim::Mutation::NestedPdfHidden) {
+            nanocode_tool_host::append_nested_files(calls, "read_file", content);
         }
     }
 

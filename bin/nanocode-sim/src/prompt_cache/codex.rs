@@ -79,6 +79,7 @@ pub fn run(
     check_stored_ws_renewal_drops_continuation(seed, digest, stats)?;
     check_pdf_input_file(seed, digest, stats)?;
     check_anthropic_pdf_document(seed, digest, stats)?;
+    check_code_mode_view_pdf(seed, digest, stats)?;
     check_pdf_compaction_budget(seed, digest, stats)?;
     Ok(())
 }
@@ -2431,13 +2432,14 @@ fn check_prompt_cache_ttl_dropped(
 }
 
 struct PdfTool {
+    name: &'static str,
     file_data: String,
 }
 
 impl Tool for PdfTool {
     fn definition(&self) -> nanocode_tool_runtime::ToolDefinition {
         nanocode_tool_runtime::ToolDefinition::function(
-            "fetch_pdf",
+            self.name,
             "Return a PDF document",
             json!({ "type": "object", "properties": {} }),
         )
@@ -2538,6 +2540,7 @@ fn check_pdf_input_file(
             .without_defaults()
             .exposure(nanocode_tool_host::ToolExposure::DirectOnly)
             .tool(PdfTool {
+                name: "fetch_pdf",
                 file_data: tool_data,
             })
             .build()
@@ -2807,6 +2810,91 @@ fn check_pdf_compaction_budget(
         }
     }
     feed_bytes(digest, long.as_bytes());
+    stats.codex_checks += 1;
+    Ok(())
+}
+
+fn check_code_mode_view_pdf(
+    seed: u64,
+    digest: &mut u64,
+    stats: &mut PromptCacheStats,
+) -> Result<(), String> {
+    let mut rng = Rng::derive(seed, "codex-check-code-mode-pdf");
+    let clock = Clock::new();
+    let state_id = format!("codex-cm-pdf-{seed}-{:x}", rng.draw());
+    let pdf = format!("data:application/pdf;base64,JVBERi0z{:x}", rng.draw());
+    let call_id = format!("call_cm_pdf_{seed}");
+    let wire = SimWire::new(Arc::clone(&clock));
+    wire.push_http(HttpPlan::ResponsesCustomToolCall {
+        response_id: format!("resp_cm_pdf1_{seed}"),
+        call_id: call_id.clone(),
+        tool_name: "exec".to_owned(),
+        input: "await tools.view_image({ path: \"doc.pdf\" }); text(\"viewed\")".to_owned(),
+    });
+    wire.push_http(HttpPlan::ResponsesText {
+        response_id: format!("resp_cm_pdf2_{seed}"),
+        text: "cm-pdf-done".to_owned(),
+    });
+    let wire_run = Arc::clone(&wire);
+    let file_data = pdf.clone();
+    run_to_completion(seed ^ 0xc0df, &clock, async move {
+        let env = SimGateEnv::new(&state_id)?;
+        let openai = base_openai_https(&wire_run, Model::Sol62, true)?;
+        let durable = env.open_durable(&state_id).await?;
+        let tools = Tools::builder()
+            .without_defaults()
+            .exposure(nanocode_tool_host::ToolExposure::CodeModeOnly)
+            .tool(PdfTool {
+                name: "view_image",
+                file_data,
+            })
+            .build()
+            .map_err(|err| format!("code mode pdf tools build: {err}"))?
+            .with_code_mode_policy(nanocode_backend_codex::sim::standard_tool_policy());
+        let (agent, _events) = openai
+            .into_builder()
+            .workspace(sim_workspace())
+            .tools(tools)
+            .durability(durable)
+            .await
+            .map_err(|err| format!("code mode pdf durability: {err}"))?
+            .build()
+            .map_err(|err| format!("code mode pdf agent build: {err}"))?;
+        agent
+            .prompt(PromptRequest::new("view doc.pdf").request_id("cm-pdf-t1"))
+            .await
+            .map_err(|err| format!("prompt cm-pdf-t1: {err}"))?
+            .result()
+            .await
+            .map_err(|err| format!("turn cm-pdf-t1 result: {err}"))?;
+        Ok(())
+    })?;
+    let reqs = wire.http_requests();
+    let [_, second] = reqs.as_slice() else {
+        return Err(format!(
+            "check code mode pdf: expected 2 HTTP requests, got {}",
+            reqs.len()
+        ));
+    };
+    let output = input_items(second)
+        .iter()
+        .find(|item| item.get("call_id").and_then(Value::as_str) == Some(call_id.as_str()))
+        .and_then(|item| item.get("output"));
+    let surfaced = if nanocode_backend_codex::sim::input_files_released() {
+        has_input_file(output, &pdf, "tool.pdf")
+    } else {
+        has_text(
+            output,
+            "[document omitted: Codex function call outputs carry text and images]",
+        )
+    };
+    if !surfaced {
+        return Err(format!(
+            "check code mode pdf (codex_nested_pdf_hidden): a PDF from a nested view_image never reached the exec output: {}",
+            second.body
+        ));
+    }
+    feed_bytes(digest, second.body.as_bytes());
     stats.codex_checks += 1;
     Ok(())
 }

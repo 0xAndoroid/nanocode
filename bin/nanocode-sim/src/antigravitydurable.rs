@@ -141,10 +141,11 @@ pub enum AntigravityMutation {
     ReadImageDropped,
     ReadImageStructuredDropped,
     ReadPdfDropped,
+    NestedPdfHidden,
 }
 
 impl AntigravityMutation {
-    const ALL: [Self; 68] = [
+    const ALL: [Self; 69] = [
         Self::None,
         Self::MovedForgetsResults,
         Self::ReplayReruns,
@@ -213,6 +214,7 @@ impl AntigravityMutation {
         Self::ReadImageDropped,
         Self::ReadImageStructuredDropped,
         Self::ReadPdfDropped,
+        Self::NestedPdfHidden,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -291,6 +293,7 @@ impl AntigravityMutation {
             Self::ReadImageDropped => "antigravity_read_image_dropped",
             Self::ReadImageStructuredDropped => "antigravity_read_image_structured_dropped",
             Self::ReadPdfDropped => "antigravity_read_pdf_dropped",
+            Self::NestedPdfHidden => "antigravity_nested_pdf_hidden",
         }
     }
 
@@ -345,6 +348,7 @@ impl AntigravityMutation {
             Self::ReadImageDropped => Production::ReadImageDropped,
             Self::ReadImageStructuredDropped => Production::ReadImageStructuredDropped,
             Self::ReadPdfDropped => Production::ReadPdfDropped,
+            Self::NestedPdfHidden => Production::NestedPdfHidden,
             Self::RoutedSessionIdDropped
             | Self::NeonAliasUnresolved
             | Self::RetryHintKept
@@ -475,7 +479,8 @@ impl AntigravityMutation {
             | Self::WebSearchUsesAgent
             | Self::ReadImageDropped
             | Self::ReadImageStructuredDropped
-            | Self::ReadPdfDropped => Types::None,
+            | Self::ReadPdfDropped
+            | Self::NestedPdfHidden => Types::None,
         }
     }
 
