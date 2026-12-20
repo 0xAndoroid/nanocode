@@ -90,7 +90,33 @@ pub(crate) fn detail(detail: Option<&str>) -> Result<ImageDetail, ToolOutput> {
     }
 }
 
+const MAX_PDF_BYTES: usize = 50 * 1000 * 1000;
+
+fn pdf_output(path: &Path, bytes: &[u8]) -> ToolOutput {
+    if bytes.len() > MAX_PDF_BYTES {
+        return ToolOutput::error(format!(
+            "PDF at `{}` is {} bytes, over the {MAX_PDF_BYTES}-byte limit for a file sent to the model",
+            path.display(),
+            bytes.len()
+        ));
+    }
+    ToolOutput::content(vec![ToolOutputContent::InputFile {
+        file_data: format!(
+            "data:application/pdf;base64,{}",
+            nanocode_sys::base64::STANDARD.encode(bytes)
+        ),
+        filename: path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned()),
+    }])
+}
+
 pub(crate) fn output(path: &Path, bytes: Vec<u8>, detail: ImageDetail) -> ToolOutput {
+    if bytes.starts_with(b"%PDF-")
+        && !crate::sim::mutated(crate::sim::Mutation::ViewPdfDecodedAsImage)
+    {
+        return pdf_output(path, &bytes);
+    }
     let image_url = match nanocode_image::load_for_prompt_data_url(path, bytes, detail) {
         Ok(image_url) => image_url,
         Err(error) => {

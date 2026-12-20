@@ -202,13 +202,13 @@ fn update_plan_definition(name: &'static str) -> ToolDefinition {
 fn view_image_definition(name: &'static str) -> ToolDefinition {
     ToolDefinition::function(
         name,
-        "View a local image file from the filesystem when visual inspection is needed. Use this for images already available on disk.",
+        "View a local image or PDF from the filesystem. PDFs are sent to the model whole, with their text and page images. Use it instead of converting a PDF in the shell.",
         nanocode_tools::json_schema!({
             "type": "object",
             "properties": {
                 "path": {
                     "type": "string",
-                    "description": "Local filesystem path to an image file."
+                    "description": "Local filesystem path to an image or PDF file."
                 },
                 "detail": {
                     "type": "string",

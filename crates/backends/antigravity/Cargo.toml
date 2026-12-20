@@ -23,6 +23,7 @@ nanocode-http.workspace = true
 nanocode-platform.workspace = true
 nanocode-process-contracts.workspace = true
 nanocode-sync.workspace = true
+nanocode-sys.workspace = true
 nanocode-tool-contracts.workspace = true
 nanocode-tool-host.workspace = true
 nanocode-tools.workspace = true

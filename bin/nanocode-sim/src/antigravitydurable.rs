@@ -140,10 +140,11 @@ pub enum AntigravityMutation {
     WebSearchUsesAgent,
     ReadImageDropped,
     ReadImageStructuredDropped,
+    ReadPdfDropped,
 }
 
 impl AntigravityMutation {
-    const ALL: [Self; 67] = [
+    const ALL: [Self; 68] = [
         Self::None,
         Self::MovedForgetsResults,
         Self::ReplayReruns,
@@ -211,6 +212,7 @@ impl AntigravityMutation {
         Self::WebSearchUsesAgent,
         Self::ReadImageDropped,
         Self::ReadImageStructuredDropped,
+        Self::ReadPdfDropped,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -288,6 +290,7 @@ impl AntigravityMutation {
             Self::WebSearchUsesAgent => "antigravity_web_search_uses_agent",
             Self::ReadImageDropped => "antigravity_read_image_dropped",
             Self::ReadImageStructuredDropped => "antigravity_read_image_structured_dropped",
+            Self::ReadPdfDropped => "antigravity_read_pdf_dropped",
         }
     }
 
@@ -341,6 +344,7 @@ impl AntigravityMutation {
             Self::UserRulesDedupeDropped => Production::UserRulesDedupeDropped,
             Self::ReadImageDropped => Production::ReadImageDropped,
             Self::ReadImageStructuredDropped => Production::ReadImageStructuredDropped,
+            Self::ReadPdfDropped => Production::ReadPdfDropped,
             Self::RoutedSessionIdDropped
             | Self::NeonAliasUnresolved
             | Self::RetryHintKept
@@ -470,7 +474,8 @@ impl AntigravityMutation {
             | Self::UserRulesDedupeDropped
             | Self::WebSearchUsesAgent
             | Self::ReadImageDropped
-            | Self::ReadImageStructuredDropped => Types::None,
+            | Self::ReadImageStructuredDropped
+            | Self::ReadPdfDropped => Types::None,
         }
     }
 

@@ -105,6 +105,7 @@ pub enum Mutation {
     ToolSchemaKeysUncanonicalized,
     BlobImageSizeUsesUrlLen,
     SubscriptionDropsDefaultOneHourCache,
+    HostReadPdfDropped,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);

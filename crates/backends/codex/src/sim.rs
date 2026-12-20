@@ -50,6 +50,7 @@ pub enum Mutation {
     ServedTierIgnored,
     ToolFileOmitted,
     InputFileUngated,
+    ViewPdfDecodedAsImage,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);

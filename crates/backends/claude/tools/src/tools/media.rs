@@ -16,7 +16,6 @@ const MAX_IMAGE: usize = 5 * 1024 * 1024;
 const MAX_IMAGE_EDGE: u32 = 2576;
 const TARGET_RAW_IMAGE: usize = MAX_IMAGE / 4 * 3;
 const MAX_MEDIA: usize = 20 * 1024 * 1024;
-const MAX_PDF: u64 = 20 * 1024 * 1024;
 const PDF_PAGES_AT_ONCE: u32 = 10;
 const PDF_PAGES_PER_READ: u32 = 20;
 const PDFINFO_TIMEOUT: Duration = Duration::from_secs(10);
@@ -242,32 +241,12 @@ fn read_whole_pdf(
     let mut bytes = Vec::new();
     File::open(path)
         .map_err(|e| format!("read: {e}"))?
-        .take(MAX_PDF + 1)
+        .take(super::text_files::MAX_PDF_BYTES + 1)
         .read_to_end(&mut bytes)
         .map_err(|e| format!("read: {e}"))?;
-    if bytes.is_empty() {
-        return Err(format!("PDF file is empty: {}", path.display()));
-    }
-    if bytes.len() as u64 > MAX_PDF {
-        return Err(format!(
-            "PDF file exceeds maximum allowed size of {}.",
-            super::text_files::size_text(MAX_PDF)
-        ));
-    }
-    if !bytes.starts_with(b"%PDF-") {
-        return Err(format!(
-            "File is not a valid PDF (missing %PDF- header): {}",
-            path.display()
-        ));
-    }
+    let text = super::text_files::pdf_read(path, &bytes)?;
     Ok(ToolOutput::content(vec![
-        ToolResultBlock::Text {
-            text: format!(
-                "PDF file read: {} ({})",
-                path.display(),
-                super::text_files::size_text(bytes.len() as u64)
-            ),
-        },
+        ToolResultBlock::Text { text },
         ToolResultBlock::Document {
             file_data: format!("data:application/pdf;base64,{}", STANDARD.encode(&bytes)),
         },

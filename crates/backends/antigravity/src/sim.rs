@@ -85,6 +85,7 @@ pub enum Mutation {
     UserRulesDedupeDropped,
     ReadImageDropped,
     ReadImageStructuredDropped,
+    ReadPdfDropped,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);
