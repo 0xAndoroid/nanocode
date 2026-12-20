@@ -143,6 +143,7 @@ default_table='
 1 canary_sync_ring_off_by_one canary --scenario sync --mutation ring_off_by_one
 1 canary_sync_fill_keeps_abandoned canary --scenario sync --mutation fill_keeps_abandoned
 1 canary_sync_acquire_ignores_deadline canary --scenario sync --mutation acquire_ignores_deadline
+1 canary_sync_discard_reserved canary --scenario sync --mutation discard_reserved
 # turns_turnlog_events: TurnLog-only (--policy turnlog); GateLog is the only durability design.
 # turns_turnlog_snapshots: TurnLog-only (--policy turnlog); GateLog is the only durability design.
 # turns_turnlog_takeover: TurnLog-only (--policy turnlog); GateLog is the only durability design.

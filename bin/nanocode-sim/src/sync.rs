@@ -13,10 +13,10 @@ use std::{
 };
 
 use nanocode_sync::{
-    AcquireError, Notify, OnceCell, Semaphore, SemaphorePermit,
+    AcquireError, Notify, OnceCell, Semaphore, SemaphorePermit, Stream,
     broadcast::{self, error::RecvError},
     mpsc::{self, error::TrySendError},
-    watch,
+    sim, unbounded, watch,
 };
 
 use crate::{
@@ -65,10 +65,11 @@ pub enum SyncMutation {
     WatchResendsStale,
     FillKeepsAbandoned,
     AcquireIgnoresDeadline,
+    DiscardReserved,
 }
 
 impl SyncMutation {
-    const ALL: [Self; 16] = [
+    const ALL: [Self; 17] = [
         Self::None,
         Self::SkipNotify,
         Self::LeakPermit,
@@ -85,6 +86,7 @@ impl SyncMutation {
         Self::WatchResendsStale,
         Self::FillKeepsAbandoned,
         Self::AcquireIgnoresDeadline,
+        Self::DiscardReserved,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -111,6 +113,7 @@ impl SyncMutation {
             Self::WatchResendsStale => "watch_resends_stale",
             Self::FillKeepsAbandoned => "fill_keeps_abandoned",
             Self::AcquireIgnoresDeadline => "acquire_ignores_deadline",
+            Self::DiscardReserved => "discard_reserved",
         }
     }
 
@@ -868,6 +871,83 @@ impl Mail<'_> {
     }
 }
 
+fn shutdown(mutation: SyncMutation) {
+    let mut cx = Context::from_waker(Waker::noop());
+    let (tx, mut rx) = mpsc::channel(1);
+    let permit = tx.clone().try_reserve_owned().expect("one free slot");
+    rx.close();
+    assert_eq!(tx.try_send(()), Err(TrySendError::Closed(())));
+    sim::send_after_message_count(move || {
+        if mutation != SyncMutation::DiscardReserved {
+            permit.send(());
+        }
+    });
+    assert_eq!(rx.try_recv(), Err(mpsc::error::TryRecvError::Empty));
+    assert_eq!(rx.try_recv(), Ok(()));
+    assert_eq!(rx.try_recv(), Err(mpsc::error::TryRecvError::Disconnected));
+
+    for close in [false, true] {
+        let (tx, mut stream) = unbounded::channel();
+        sim::send_after_message_count(move || {
+            tx.send(()).expect("the stream is open");
+            if close {
+                tx.close();
+                assert!(tx.send(()).is_err());
+            }
+        });
+        let mut stream = Pin::new(&mut stream);
+        assert_eq!(stream.as_mut().poll_next(&mut cx), Poll::Pending);
+        assert_eq!(stream.as_mut().poll_next(&mut cx), Poll::Ready(Some(())));
+        assert_eq!(stream.poll_next(&mut cx), Poll::Ready(None));
+    }
+}
+
+enum Reservation {
+    Held,
+    Partial,
+    Granted,
+}
+
+fn cancel_reservation(reservation: Reservation) {
+    let (tx, mut rx) = mpsc::channel::<()>(2);
+    let held = tx.try_reserve().expect("one free slot");
+    let woke = Arc::new(AtomicBool::new(false));
+    let waker = Waker::from(Arc::new(Woke {
+        granted: Arc::clone(&woke),
+        waker: Waker::noop().clone(),
+    }));
+    let mut cx = Context::from_waker(&waker);
+    match reservation {
+        Reservation::Held => {
+            assert_eq!(rx.poll_recv(&mut cx), Poll::Pending);
+            rx.close();
+            drop(held);
+        }
+        Reservation::Partial | Reservation::Granted => {
+            let mut waiting = pin!(tx.reserve_many(2));
+            assert!(
+                waiting
+                    .as_mut()
+                    .poll(&mut Context::from_waker(Waker::noop()))
+                    .is_pending()
+            );
+            if matches!(reservation, Reservation::Granted) {
+                drop(held);
+                rx.close();
+            } else {
+                rx.close();
+                drop(held);
+            }
+            assert_eq!(rx.poll_recv(&mut cx), Poll::Pending);
+        }
+    }
+    assert!(
+        woke.load(Ordering::Acquire),
+        "cancelled reservation stranded the receiver"
+    );
+    assert_eq!(rx.poll_recv(&mut cx), Poll::Ready(None));
+}
+
 async fn mpsc_scenario(world: &World, script: &Script, seed: u64) {
     let (channel, mut receiver) = mpsc::channel::<(usize, u64)>(count(script.capacity));
     let sent = RefCell::new(vec![Vec::new(); script.senders.len()]);
@@ -1099,6 +1179,10 @@ pub struct SyncOutcome {
 }
 
 fn simulate(seed: u64, mutation: SyncMutation) -> SyncOutcome {
+    shutdown(mutation);
+    cancel_reservation(Reservation::Held);
+    cancel_reservation(Reservation::Partial);
+    cancel_reservation(Reservation::Granted);
     let script = Script::of(seed);
     let shape = script.describe();
     let clock = Clock::new();

@@ -121,7 +121,10 @@ impl<T> Chan<T> {
     }
 
     fn is_closed(&self) -> bool {
-        self.messages.load(Ordering::Acquire) & RECEIVER_CLOSED != 0
+        match &self.bound {
+            Some((semaphore, _)) => semaphore.is_closed(),
+            None => self.messages.load(Ordering::Acquire) & RECEIVER_CLOSED != 0,
+        }
     }
 
     fn push(&self, value: T) {
@@ -155,15 +158,6 @@ impl<T> Chan<T> {
         if let Some((semaphore, _)) = &self.bound {
             semaphore.release(permits);
         }
-        if self.is_closed() {
-            self.receiver.wake();
-        }
-    }
-
-    fn idle(&self) -> bool {
-        self.bound.as_ref().is_none_or(|(semaphore, capacity)| {
-            semaphore.available_permits() + self.queued() >= *capacity
-        })
     }
 
     fn queued(&self) -> usize {
@@ -171,21 +165,27 @@ impl<T> Chan<T> {
     }
 
     fn finished(&self) -> bool {
+        let disconnected = self.senders.load(Ordering::Acquire) == 0;
         let messages = self.messages.load(Ordering::Acquire);
+        crate::sim::after_message_count();
         if messages / MESSAGE != 0 {
             return false;
         }
-        if self.senders.load(Ordering::Acquire) == 0 {
+        if disconnected {
             return true;
         }
-        messages & RECEIVER_CLOSED != 0 && self.idle()
+        messages & RECEIVER_CLOSED != 0
+            && self
+                .bound
+                .as_ref()
+                .is_none_or(|(semaphore, capacity)| semaphore.available_permits() == *capacity)
     }
 
     fn close(&self) {
-        let previous = self.messages.fetch_or(RECEIVER_CLOSED, Ordering::AcqRel);
         if let Some((semaphore, _)) = &self.bound {
             semaphore.close();
         }
+        let previous = self.messages.fetch_or(RECEIVER_CLOSED, Ordering::AcqRel);
         if previous & RECEIVER_CLOSED == 0 {
             self.closed.wake_all();
         }
@@ -302,6 +302,9 @@ impl<T> Rx<T> {
             return Poll::Ready(Some(value));
         }
         self.chan.receiver.register(context.waker());
+        if let Some((semaphore, _)) = &self.chan.bound {
+            semaphore.returned.register(context.waker());
+        }
         match self.pop() {
             Popped::Value(value) => Poll::Ready(Some(value)),
             Popped::Pushing => Poll::Pending,
@@ -583,6 +586,11 @@ receiver_common!(Receiver);
 receiver_common!(UnboundedReceiver);
 
 impl<T> UnboundedSender<T> {
+    pub(crate) fn close(&self) {
+        self.chan.close();
+        self.chan.receiver.wake();
+    }
+
     pub fn send(&self, message: T) -> Result<(), SendError<T>> {
         self.chan.push_open(message)
     }
