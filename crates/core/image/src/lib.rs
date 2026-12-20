@@ -11,6 +11,7 @@ mod codec;
 mod decode;
 mod metadata;
 mod pam;
+mod pdf;
 mod pixels;
 mod pnm;
 mod resample;
@@ -22,6 +23,7 @@ pub use decode::{
     DEFAULT_ALLOC_BYTES_MAX, DecodeError, Decoded, Decoder, Format, Header, Limits, dimensions,
     guess_format,
 };
+pub use pdf::{PDF_PAGE_TEXT_TOKENS, pdf_pages};
 pub use pixels::{Image, Pixels, RgbLayout};
 pub use resample::lanczos3;
 pub use thumbnail::thumbnail;

@@ -44,6 +44,20 @@ pub(crate) fn prompt_messages(
         };
         ResponseItem::message(role, [content])
     }));
+    let user_content = if crate::formats::input_files_written() {
+        user_content
+    } else {
+        user_content
+            .into_iter()
+            .map(|item| match item {
+                ContentItem::InputFile { filename, .. } => ContentItem::input_text(format!(
+                    "Codex does not support inline document input yet; document {} was not sent to the model.",
+                    filename.as_deref().unwrap_or("attachment")
+                )),
+                item => item,
+            })
+            .collect()
+    };
     input.push(ResponseItem::message(MessageRole::User, user_content));
     input
 }
@@ -442,6 +456,14 @@ pub(crate) fn function_output(output: ToolOutputBody) -> FunctionOutputBody {
                         text: "[audio omitted: Codex function call outputs carry text and images]"
                             .into(),
                     },
+                    ToolOutputContent::InputFile { .. }
+                        if !crate::formats::input_files_written() =>
+                    {
+                        FunctionOutputContent::InputText {
+                            text: "[document omitted: Codex function call outputs carry text and images]"
+                                .into(),
+                        }
+                    }
                     ToolOutputContent::InputFile { .. }
                         if crate::sim::mutated(crate::sim::Mutation::ToolFileOmitted) =>
                     {

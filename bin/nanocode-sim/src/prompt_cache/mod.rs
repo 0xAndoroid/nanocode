@@ -53,6 +53,10 @@ pub enum PromptCacheMutation {
     CodexChildInheritsParentSessionCacheKey,
     CodexStoredWsRenewalDropsContinuation,
     CodexToolFileOmitted,
+    CodexInputFileUngated,
+    CodexAnthropicFileDropped,
+    CodexFileEstimatedByLength,
+    CodexRetainedFileUncharged,
     AgyResumeRebuildsPrefix,
     AgyForkPrefixDiverges,
     AgySubscriptionSessionConstant,
@@ -121,6 +125,10 @@ impl PromptCacheMutation {
         Self::CodexChildInheritsParentSessionCacheKey,
         Self::CodexStoredWsRenewalDropsContinuation,
         Self::CodexToolFileOmitted,
+        Self::CodexInputFileUngated,
+        Self::CodexAnthropicFileDropped,
+        Self::CodexFileEstimatedByLength,
+        Self::CodexRetainedFileUncharged,
         Self::AgyResumeRebuildsPrefix,
         Self::AgyForkPrefixDiverges,
         Self::AgySubscriptionSessionConstant,
@@ -211,6 +219,10 @@ impl PromptCacheMutation {
                 "codex_stored_ws_renewal_drops_continuation"
             }
             Self::CodexToolFileOmitted => "codex_tool_file_omitted",
+            Self::CodexInputFileUngated => "codex_input_file_ungated",
+            Self::CodexAnthropicFileDropped => "codex_anthropic_file_dropped",
+            Self::CodexFileEstimatedByLength => "codex_file_estimated_by_length",
+            Self::CodexRetainedFileUncharged => "codex_retained_file_uncharged",
             Self::AgyResumeRebuildsPrefix => "agy_resume_rebuilds_prefix",
             Self::AgyForkPrefixDiverges => "agy_fork_prefix_diverges",
             Self::AgySubscriptionSessionConstant => "agy_subscription_session_constant",
@@ -444,6 +456,26 @@ impl PromptCacheMutation {
             Self::CodexToolFileOmitted => {
                 nanocode_backend_codex::sim::mutate(
                     nanocode_backend_codex::sim::Mutation::ToolFileOmitted,
+                );
+            }
+            Self::CodexInputFileUngated => {
+                nanocode_backend_codex::sim::mutate(
+                    nanocode_backend_codex::sim::Mutation::InputFileUngated,
+                );
+            }
+            Self::CodexAnthropicFileDropped => {
+                nanocode_backend_codex::client::sim::mutate(
+                    nanocode_backend_codex::client::sim::Mutation::AnthropicFileDropped,
+                );
+            }
+            Self::CodexFileEstimatedByLength => {
+                nanocode_backend_codex::client::sim::mutate(
+                    nanocode_backend_codex::client::sim::Mutation::FileEstimatedByLength,
+                );
+            }
+            Self::CodexRetainedFileUncharged => {
+                nanocode_backend_codex::client::sim::mutate(
+                    nanocode_backend_codex::client::sim::Mutation::RetainedFileUncharged,
                 );
             }
             Self::AgyResumeRebuildsPrefix => {

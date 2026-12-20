@@ -161,6 +161,7 @@ pub mod client;
 
 pub mod builtin_tools;
 pub mod durability;
+pub mod formats;
 pub use error::ErrorExt;
 
 pub use agent::checkpoint::CodexCheckpointExt;

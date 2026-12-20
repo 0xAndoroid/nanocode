@@ -18,6 +18,9 @@ pub enum Mutation {
     StoredWsRenewalDropsContinuation,
     GenerationEofRetried,
     GenerationEofBeforeSelection,
+    AnthropicFileDropped,
+    FileEstimatedByLength,
+    RetainedFileUncharged,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);
