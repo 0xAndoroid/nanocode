@@ -942,6 +942,7 @@ default_table='
 1 canary_prompt_cache_tool_host_nested_tools_unsorted canary:8 --scenario prompt_cache --mutation tool_host_nested_tools_unsorted
 1 canary_prompt_cache_tool_host_direct_tools_unsorted canary:8 --scenario prompt_cache --mutation tool_host_direct_tools_unsorted
 1 canary_prompt_cache_tool_host_code_mode_pins_skipped canary:8 --scenario prompt_cache --mutation tool_host_code_mode_pins_skipped
+1 canary_prompt_cache_tool_host_prompt_file_omitted canary:8 --scenario prompt_cache --mutation tool_host_prompt_file_omitted
 1 canary_prompt_cache_code_mode_exec_desc_platform_drift canary:8 --scenario prompt_cache --mutation code_mode_exec_desc_platform_drift
 1 canary_prompt_cache_code_mode_replay_wall_time_resets canary:8 --scenario prompt_cache --mutation code_mode_replay_wall_time_resets
 1 canary_prompt_cache_subagents_id_before_preamble canary:8 --scenario prompt_cache --mutation subagents_id_before_preamble
@@ -974,6 +975,7 @@ default_table='
 1 canary_prompt_cache_codex_anthropic_single_message_breakpoint canary:8 --scenario prompt_cache --mutation codex_anthropic_single_message_breakpoint
 1 canary_prompt_cache_codex_child_inherits_parent_session_cache_key canary:8 --scenario prompt_cache --mutation codex_child_inherits_parent_session_cache_key
 1 canary_prompt_cache_codex_stored_ws_renewal_drops_continuation canary:8 --scenario prompt_cache --mutation codex_stored_ws_renewal_drops_continuation
+1 canary_prompt_cache_codex_tool_file_omitted canary:8 --scenario prompt_cache --mutation codex_tool_file_omitted
 1 canary_prompt_cache_agy_resume_rebuilds_prefix canary:8 --scenario prompt_cache --mutation agy_resume_rebuilds_prefix
 1 canary_prompt_cache_agy_fork_prefix_diverges canary:8 --scenario prompt_cache --mutation agy_fork_prefix_diverges
 1 canary_prompt_cache_agy_subscription_session_constant canary:8 --scenario prompt_cache --mutation agy_subscription_session_constant

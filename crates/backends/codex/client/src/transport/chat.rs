@@ -1428,7 +1428,7 @@ fn omitted_tool_content(kind: &str, part: &Value, model: Model, supports_vision:
             format!("[Audio omitted: {name} does not support audio tool output.]")
         }
         "input_file" => {
-            format!("[File omitted: {name} does not support file tool output.]")
+            format!("[File omitted: {name} does not support file input.]")
         }
         _ => {
             format!("[Unsupported content omitted: {name} does not support {kind:?} tool output.]")
@@ -1483,7 +1483,7 @@ fn text_content(
                     ("input_text" | "output_text" | "text", Some(text)) => {
                         texts.push(text.to_owned())
                     }
-                    _ if tool_output => {
+                    _ if tool_output || kind == "input_file" => {
                         texts.push(omitted_tool_content(kind, part, model, false));
                     }
                     _ => return Err(unsupported_content(model)),
@@ -1545,7 +1545,7 @@ fn vision_content(
         let valid_detail =
             detail.is_none_or(|detail| matches!(detail, "auto" | "low" | "high" | "original"));
         let Some(url) = normalized.filter(|_| valid_detail) else {
-            if tool_output {
+            if tool_output || kind == "input_file" {
                 let notice = omitted_tool_content(kind, part, model, true);
                 out.push(json!({ "type": "text", "text": notice }));
                 continue;

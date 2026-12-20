@@ -17,6 +17,7 @@ pub enum PromptCacheMutation {
     ToolHostNestedToolsUnsorted,
     ToolHostDirectToolsUnsorted,
     ToolHostCodeModePinsSkipped,
+    ToolHostPromptFileOmitted,
     CodeModeExecDescPlatformDrift,
     CodeModeReplayWallTimeResets,
     SubagentsIdBeforePreamble,
@@ -51,6 +52,7 @@ pub enum PromptCacheMutation {
     CodexAnthropicSingleMessageBreakpoint,
     CodexChildInheritsParentSessionCacheKey,
     CodexStoredWsRenewalDropsContinuation,
+    CodexToolFileOmitted,
     AgyResumeRebuildsPrefix,
     AgyForkPrefixDiverges,
     AgySubscriptionSessionConstant,
@@ -83,6 +85,7 @@ impl PromptCacheMutation {
         Self::ToolHostNestedToolsUnsorted,
         Self::ToolHostDirectToolsUnsorted,
         Self::ToolHostCodeModePinsSkipped,
+        Self::ToolHostPromptFileOmitted,
         Self::CodeModeExecDescPlatformDrift,
         Self::CodeModeReplayWallTimeResets,
         Self::SubagentsIdBeforePreamble,
@@ -117,6 +120,7 @@ impl PromptCacheMutation {
         Self::CodexAnthropicSingleMessageBreakpoint,
         Self::CodexChildInheritsParentSessionCacheKey,
         Self::CodexStoredWsRenewalDropsContinuation,
+        Self::CodexToolFileOmitted,
         Self::AgyResumeRebuildsPrefix,
         Self::AgyForkPrefixDiverges,
         Self::AgySubscriptionSessionConstant,
@@ -157,6 +161,7 @@ impl PromptCacheMutation {
             Self::ToolHostNestedToolsUnsorted => "tool_host_nested_tools_unsorted",
             Self::ToolHostDirectToolsUnsorted => "tool_host_direct_tools_unsorted",
             Self::ToolHostCodeModePinsSkipped => "tool_host_code_mode_pins_skipped",
+            Self::ToolHostPromptFileOmitted => "tool_host_prompt_file_omitted",
             Self::CodeModeExecDescPlatformDrift => "code_mode_exec_desc_platform_drift",
             Self::CodeModeReplayWallTimeResets => "code_mode_replay_wall_time_resets",
             Self::SubagentsIdBeforePreamble => "subagents_id_before_preamble",
@@ -205,6 +210,7 @@ impl PromptCacheMutation {
             Self::CodexStoredWsRenewalDropsContinuation => {
                 "codex_stored_ws_renewal_drops_continuation"
             }
+            Self::CodexToolFileOmitted => "codex_tool_file_omitted",
             Self::AgyResumeRebuildsPrefix => "agy_resume_rebuilds_prefix",
             Self::AgyForkPrefixDiverges => "agy_fork_prefix_diverges",
             Self::AgySubscriptionSessionConstant => "agy_subscription_session_constant",
@@ -260,6 +266,11 @@ impl PromptCacheMutation {
             Self::ToolHostCodeModePinsSkipped => {
                 nanocode_tool_host::sim::mutate(
                     nanocode_tool_host::sim::Mutation::CodeModePinsSkipped,
+                );
+            }
+            Self::ToolHostPromptFileOmitted => {
+                nanocode_tool_host::sim::mutate(
+                    nanocode_tool_host::sim::Mutation::PromptFileOmitted,
                 );
             }
             Self::CodeModeExecDescPlatformDrift => {
@@ -428,6 +439,11 @@ impl PromptCacheMutation {
             Self::CodexStoredWsRenewalDropsContinuation => {
                 nanocode_backend_codex::client::sim::mutate(
                     nanocode_backend_codex::client::sim::Mutation::StoredWsRenewalDropsContinuation,
+                );
+            }
+            Self::CodexToolFileOmitted => {
+                nanocode_backend_codex::sim::mutate(
+                    nanocode_backend_codex::sim::Mutation::ToolFileOmitted,
                 );
             }
             Self::AgyResumeRebuildsPrefix => {

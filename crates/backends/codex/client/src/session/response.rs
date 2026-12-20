@@ -908,7 +908,8 @@ pub(super) fn output_text(items: &[ResponseItem]) -> String {
                 ContentItem::InputText { .. }
                 | ContentItem::InputImage { .. }
                 | ContentItem::InputImageFile { .. }
-                | ContentItem::InputAudio { .. } => None,
+                | ContentItem::InputAudio { .. }
+                | ContentItem::InputFile { .. } => None,
             }))
         })
         .flatten()

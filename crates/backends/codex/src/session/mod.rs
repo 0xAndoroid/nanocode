@@ -236,6 +236,7 @@ fn content_text(content: &[crate::client::ContentItem]) -> String {
             crate::client::ContentItem::InputImage { .. }
             | crate::client::ContentItem::InputImageFile { .. } => "[image]".to_owned(),
             crate::client::ContentItem::InputAudio { .. } => "[audio]".to_owned(),
+            crate::client::ContentItem::InputFile { .. } => "[document]".to_owned(),
         })
         .collect::<Vec<_>>()
         .join("\n")
@@ -253,6 +254,7 @@ fn output_text(output: &crate::client::FunctionOutputBody) -> String {
                     "[image]".to_owned()
                 }
                 crate::client::FunctionOutputContent::InputAudio { .. } => "[audio]".to_owned(),
+                crate::client::FunctionOutputContent::InputFile { .. } => "[document]".to_owned(),
                 crate::client::FunctionOutputContent::EncryptedContent { .. } => {
                     "[encrypted content]".to_owned()
                 }

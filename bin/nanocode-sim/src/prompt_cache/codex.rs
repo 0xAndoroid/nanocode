@@ -1,6 +1,8 @@
 use std::{
     collections::VecDeque,
+    future::Future,
     path::PathBuf,
+    pin::Pin,
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -38,6 +40,11 @@ use nanocode_durability::{
 use nanocode_gatelog::{AtRisk, Codec, MemoryGates, ThinkingRetention};
 use nanocode_gates::{GateConfig, GateFacts, GateStateStore, Policy, SharedGates, Window};
 use nanocode_sync::Slot;
+use nanocode_tool_runtime::{
+    Tool, ToolContext, ToolInput, ToolOutput, ToolResult,
+    contract::{ToolOutputBody, ToolOutputContent},
+};
+use nanocode_types_core::{Prompt, UserInput};
 use serde_json::{Map, Value, json, value::RawValue};
 
 use crate::{
@@ -70,6 +77,7 @@ pub fn run(
     check_anthropic_single_message_breakpoint(seed, digest, stats)?;
     check_child_inherits_parent_session_cache_key(seed, digest, stats)?;
     check_stored_ws_renewal_drops_continuation(seed, digest, stats)?;
+    check_pdf_input_file(seed, digest, stats)?;
     Ok(())
 }
 
@@ -206,6 +214,11 @@ enum HttpPlan {
         call_id: String,
         tool_name: String,
         input: String,
+    },
+    ResponsesFunctionCall {
+        response_id: String,
+        call_id: String,
+        tool_name: String,
     },
     ChatText {
         id: String,
@@ -511,6 +524,20 @@ impl HostTransport for ArcSimWire {
                         "call_id": call_id,
                         "name": tool_name,
                         "input": input
+                    });
+                    responses_sse(&response_id, item)
+                }
+                Some(HttpPlan::ResponsesFunctionCall {
+                    response_id,
+                    call_id,
+                    tool_name,
+                }) => {
+                    let item = json!({
+                        "type": "function_call",
+                        "id": format!("fc_{call_id}"),
+                        "call_id": call_id,
+                        "name": tool_name,
+                        "arguments": "{}"
                     });
                     responses_sse(&response_id, item)
                 }
@@ -2398,5 +2425,162 @@ fn check_prompt_cache_ttl_dropped(
     stats.codex_checks += 1;
     stats.cold_resumes += 1;
     stats.cache_hits += 1;
+    Ok(())
+}
+
+struct PdfTool {
+    file_data: String,
+}
+
+impl Tool for PdfTool {
+    fn definition(&self) -> nanocode_tool_runtime::ToolDefinition {
+        nanocode_tool_runtime::ToolDefinition::function(
+            "fetch_pdf",
+            "Return a PDF document",
+            json!({ "type": "object", "properties": {} }),
+        )
+    }
+
+    fn execute<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        _input: ToolInput,
+        _context: ToolContext<'life1>,
+    ) -> Pin<Box<dyn Future<Output = ToolResult> + Send + 'async_trait>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        let file_data = self.file_data.clone();
+        Box::pin(async move {
+            let mut output = ToolOutput::text("");
+            output.output = ToolOutputBody::Content(vec![
+                ToolOutputContent::InputText {
+                    text: "fetched".to_owned(),
+                },
+                ToolOutputContent::InputFile {
+                    file_data,
+                    filename: Some("tool.pdf".to_owned()),
+                },
+            ]);
+            Ok(output)
+        })
+    }
+}
+
+fn has_input_file(parts: Option<&Value>, file_data: &str, filename: &str) -> bool {
+    parts.and_then(Value::as_array).is_some_and(|parts| {
+        parts.iter().any(|part| {
+            part.get("type").and_then(Value::as_str) == Some("input_file")
+                && part.get("file_data").and_then(Value::as_str) == Some(file_data)
+                && part.get("filename").and_then(Value::as_str) == Some(filename)
+        })
+    })
+}
+
+fn input_items(request: &RecordedHttpRequest) -> &[Value] {
+    request
+        .json
+        .get("input")
+        .and_then(Value::as_array)
+        .map_or(&[], Vec::as_slice)
+}
+
+fn check_pdf_input_file(
+    seed: u64,
+    digest: &mut u64,
+    stats: &mut PromptCacheStats,
+) -> Result<(), String> {
+    let mut rng = Rng::derive(seed, "codex-check-pdf");
+    let clock = Clock::new();
+    let state_id = format!("codex-pdf-{seed}-{:x}", rng.draw());
+    let prompt_pdf = format!("data:application/pdf;base64,JVBERi0x{:x}", rng.draw());
+    let tool_pdf = format!("data:application/pdf;base64,JVBERi0y{:x}", rng.draw());
+    let call_id = format!("call_pdf_{seed}");
+
+    let wire = SimWire::new(Arc::clone(&clock));
+    wire.push_http(HttpPlan::ResponsesFunctionCall {
+        response_id: format!("resp_pdf1_{seed}"),
+        call_id: call_id.clone(),
+        tool_name: "fetch_pdf".to_owned(),
+    });
+    wire.push_http(HttpPlan::ResponsesText {
+        response_id: format!("resp_pdf2_{seed}"),
+        text: "pdf-done".to_owned(),
+    });
+
+    let wire_run = Arc::clone(&wire);
+    let prompt = Prompt::content([
+        UserInput::Text {
+            text: "read both documents".to_owned(),
+        },
+        UserInput::File {
+            file_data: prompt_pdf.clone(),
+            filename: Some("prompt.pdf".to_owned()),
+        },
+    ]);
+    let tool_data = tool_pdf.clone();
+    run_to_completion(seed ^ 0xbdf1, &clock, async move {
+        let env = SimGateEnv::new(&state_id)?;
+        let openai = base_openai_https(&wire_run, Model::Sol62, true)?;
+        let durable = env.open_durable(&state_id).await?;
+        let tools = Tools::builder()
+            .without_defaults()
+            .exposure(nanocode_tool_host::ToolExposure::DirectOnly)
+            .tool(PdfTool {
+                file_data: tool_data,
+            })
+            .build()
+            .map_err(|err| format!("pdf tools build: {err}"))?;
+        let (agent, _events) = openai
+            .into_builder()
+            .workspace(sim_workspace())
+            .tools(tools)
+            .durability(durable)
+            .await
+            .map_err(|err| format!("pdf durability: {err}"))?
+            .build()
+            .map_err(|err| format!("pdf agent build: {err}"))?;
+        let turn = agent
+            .prompt(PromptRequest::new(prompt).request_id("pdf-t1"))
+            .await
+            .map_err(|err| format!("prompt pdf-t1: {err}"))?;
+        turn.result()
+            .await
+            .map_err(|err| format!("turn pdf-t1 result: {err}"))?;
+        Ok(())
+    })?;
+
+    let reqs = wire.http_requests();
+    let [first, second] = reqs.as_slice() else {
+        return Err(format!(
+            "check pdf: expected 2 HTTP requests, got {}",
+            reqs.len()
+        ));
+    };
+    let prompt_sent = input_items(first).iter().any(|item| {
+        item.get("role").and_then(Value::as_str) == Some("user")
+            && has_input_file(item.get("content"), &prompt_pdf, "prompt.pdf")
+    });
+    if !prompt_sent {
+        return Err(format!(
+            "check pdf (tool_host_prompt_file_omitted): prompt PDF missing as input_file: {}",
+            first.body
+        ));
+    }
+    let output_sent = input_items(second).iter().any(|item| {
+        item.get("type").and_then(Value::as_str) == Some("function_call_output")
+            && item.get("call_id").and_then(Value::as_str) == Some(call_id.as_str())
+            && has_input_file(item.get("output"), &tool_pdf, "tool.pdf")
+    });
+    if !output_sent {
+        return Err(format!(
+            "check pdf (codex_tool_file_omitted): tool PDF missing from function_call_output: {}",
+            second.body
+        ));
+    }
+    feed_bytes(digest, first.body.as_bytes());
+    feed_bytes(digest, second.body.as_bytes());
+    stats.codex_checks += 1;
     Ok(())
 }

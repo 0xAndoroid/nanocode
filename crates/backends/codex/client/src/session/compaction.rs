@@ -547,7 +547,8 @@ fn content_text(content: &ContentItem) -> Option<&str> {
         | ContentItem::Refusal { refusal: text } => Some(text),
         ContentItem::InputImage { .. }
         | ContentItem::InputImageFile { .. }
-        | ContentItem::InputAudio { .. } => None,
+        | ContentItem::InputAudio { .. }
+        | ContentItem::InputFile { .. } => None,
     }
 }
 
@@ -601,7 +602,9 @@ fn truncate_message_text(mut item: ResponseItem, max_tokens: usize) -> Option<Re
                     truncated.push(content_item);
                 }
             }
-            ContentItem::InputImage { .. } | ContentItem::InputImageFile { .. } => {
+            ContentItem::InputImage { .. }
+            | ContentItem::InputImageFile { .. }
+            | ContentItem::InputFile { .. } => {
                 truncated.push(content_item);
             }
             ContentItem::InputAudio { audio_url } => {
@@ -962,6 +965,7 @@ mod tests {
                             ContentItem::InputImage { .. }
                                 | ContentItem::InputImageFile { .. }
                                 | ContentItem::InputAudio { .. }
+                                | ContentItem::InputFile { .. }
                         ),
                         "local compaction must strip media parts"
                     );

@@ -64,6 +64,7 @@ fn is_context_item(item: &ContentItem) -> bool {
         ContentItem::InputImage { .. }
         | ContentItem::InputImageFile { .. }
         | ContentItem::InputAudio { .. }
+        | ContentItem::InputFile { .. }
         | ContentItem::OutputText { .. }
         | ContentItem::Refusal { .. } => false,
     }

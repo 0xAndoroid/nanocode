@@ -122,6 +122,9 @@ pub enum ToolOutputContent {
 
     InputFile {
         file_data: String,
+
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        filename: Option<String>,
     },
 
     EncryptedContent {
@@ -430,6 +433,7 @@ impl ToolOutputContent {
             }),
             "input_file" => Ok(Self::InputFile {
                 file_data: fields.take("file_data")?,
+                filename: fields.optional("filename")?,
             }),
             "encrypted_content" => Ok(Self::EncryptedContent {
                 encrypted_content: fields.take("encrypted_content")?,

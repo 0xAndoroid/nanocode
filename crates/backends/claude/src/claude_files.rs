@@ -122,7 +122,10 @@ fn item(block: ToolResultBlock) -> ToolOutputContent {
             image_url: url,
             detail: ImageDetail::Auto,
         },
-        ToolResultBlock::Document { file_data } => ToolOutputContent::InputFile { file_data },
+        ToolResultBlock::Document { file_data } => ToolOutputContent::InputFile {
+            file_data,
+            filename: None,
+        },
         ToolResultBlock::UnsupportedMedia { media_type } => ToolOutputContent::InputText {
             text: format!("[unsupported media omitted: {media_type}]"),
         },

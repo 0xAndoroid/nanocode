@@ -491,12 +491,13 @@ fn prepare_user_content_for_host(input: Vec<UserInput>, embedded: bool) -> Vec<C
                     content.push(input_text("Codex does not support local audio input yet."));
                 }
             }
-            UserInput::File { filename, .. } => {
-                content.push(input_text(format!(
-                    "Codex does not support inline document input yet; document {} was not sent to the model.",
-                    filename.as_deref().unwrap_or("attachment")
-                )));
-            }
+            UserInput::File {
+                file_data,
+                filename,
+            } => content.push(ContentItem::InputFile {
+                file_data: file_data.into_boxed_str(),
+                filename: filename.map(String::into_boxed_str),
+            }),
         }
     }
     content

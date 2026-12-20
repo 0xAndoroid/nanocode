@@ -10,6 +10,7 @@ pub(super) fn model_visible_len(item: &ResponseItem) -> usize {
                 ContentItem::InputImage { image_url, detail } => image_bytes(image_url, *detail),
                 ContentItem::InputImageFile { detail, .. } => image_file_bytes(*detail),
                 ContentItem::InputAudio { audio_url } => audio_bytes(audio_url),
+                ContentItem::InputFile { file_data, .. } => file_data.len(),
             })
             .fold(0, usize::saturating_add),
         ResponseItem::AgentMessage {
@@ -125,6 +126,7 @@ fn output_bytes(output: &FunctionOutputBody) -> usize {
                 }
                 FunctionOutputContent::InputImageFile { detail, .. } => image_file_bytes(*detail),
                 FunctionOutputContent::InputAudio { audio_url } => audio_bytes(audio_url),
+                FunctionOutputContent::InputFile { file_data, .. } => file_data.len(),
                 FunctionOutputContent::EncryptedContent { encrypted_content } => {
                     encrypted_content.len().saturating_mul(9).div_ceil(16)
                 }

@@ -126,6 +126,11 @@ impl ImageHistory {
             {
                 *image_url = blob.into_boxed_str();
             }
+            if matches!(item, ContentItem::InputFile { .. })
+                && crate::sim::mutated(crate::sim::Mutation::PromptFileOmitted)
+            {
+                *item = ContentItem::input_text("[document omitted]");
+            }
         }
         Ok(content)
     }

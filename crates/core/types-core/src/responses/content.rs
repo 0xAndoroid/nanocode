@@ -65,6 +65,12 @@ pub enum ContentItem {
         audio_url: Box<str>,
     },
 
+    InputFile {
+        file_data: Box<str>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        filename: Option<Box<str>>,
+    },
+
     OutputText {
         text: Box<str>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -289,6 +295,12 @@ pub enum FunctionOutputContent {
         audio_url: Box<str>,
     },
 
+    InputFile {
+        file_data: Box<str>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        filename: Option<Box<str>>,
+    },
+
     EncryptedContent {
         encrypted_content: Box<str>,
     },
@@ -309,6 +321,12 @@ enum ContentItemFields {
 
     InputAudio {
         audio_url: Box<str>,
+    },
+
+    InputFile {
+        file_data: Box<str>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        filename: Option<Box<str>>,
     },
 
     OutputText {
@@ -378,6 +396,12 @@ enum FunctionOutputContentFields {
 
     InputAudio {
         audio_url: Box<str>,
+    },
+
+    InputFile {
+        file_data: Box<str>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        filename: Option<Box<str>>,
     },
 
     EncryptedContent {
