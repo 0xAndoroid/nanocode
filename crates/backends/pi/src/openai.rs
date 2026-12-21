@@ -1,4 +1,7 @@
-use crate::types::{CacheRetention, PiContent, PiMessage, PiModelResponse, PiToolSpec, PiUsage};
+use crate::types::{
+    CacheRetention, PDF_MIME_TYPE, PiContent, PiMessage, PiModelResponse, PiToolSpec, PiUsage,
+    file_notice,
+};
 use nanocode_agent_core::events::{AgentEventKind, AgentEventPublisher};
 use nanocode_agent_core::{NanocodeError, Result, Thinking};
 use nanocode_http::Method;
@@ -115,6 +118,22 @@ fn supports_verbosity(model: &str) -> bool {
     let lower = model.to_ascii_lowercase();
     let tail = lower.rsplit('/').next().unwrap_or(lower.as_str());
     tail.starts_with("gpt-5") || tail.starts_with("gpt-6") || tail.starts_with("gpt-daybreak")
+}
+
+fn file_part(mime_type: &str, data: &str, filename: Option<&str>) -> Value {
+    if mime_type != PDF_MIME_TYPE {
+        return json!({ "type": "input_text", "text": file_notice(mime_type, filename) });
+    }
+    let mut part = json!({
+        "type": "input_file",
+        "file_data": format!("data:{mime_type};base64,{data}"),
+    });
+    if let Some(name) = filename
+        && let Some(object) = part.as_object_mut()
+    {
+        object.insert("filename".to_owned(), Value::String(name.to_owned()));
+    }
+    part
 }
 
 fn image_detail_for_model(model: &str) -> &'static str {
@@ -284,6 +303,11 @@ pub fn build_request_body_with_retention(
                             "detail": image_detail_for_model(model),
                             "image_url": format!("data:{mime_type};base64,{data}"),
                         })),
+                        PiContent::File {
+                            mime_type,
+                            data,
+                            filename,
+                        } => Some(file_part(mime_type, data, filename.as_deref())),
                         _ => None,
                     })
                     .collect();
@@ -378,10 +402,10 @@ pub fn build_request_body_with_retention(
                     })
                     .collect::<Vec<_>>()
                     .join("\n");
-                let has_images = content
+                let has_media = content
                     .iter()
-                    .any(|block| matches!(block, PiContent::Image { .. }));
-                let output_val = if !has_images {
+                    .any(|block| matches!(block, PiContent::Image { .. } | PiContent::File { .. }));
+                let output_val = if !has_media {
                     Value::String(if text.is_empty() {
                         "(no output)".to_owned()
                     } else {
@@ -393,12 +417,18 @@ pub fn build_request_body_with_retention(
                         parts.push(json!({ "type": "input_text", "text": text }));
                     }
                     for block in content {
-                        if let PiContent::Image { mime_type, data } = block {
-                            parts.push(json!({
+                        match block {
+                            PiContent::Image { mime_type, data } => parts.push(json!({
                                 "type": "input_image",
                                 "detail": image_detail_for_model(model),
                                 "image_url": format!("data:{mime_type};base64,{data}"),
-                            }));
+                            })),
+                            PiContent::File {
+                                mime_type,
+                                data,
+                                filename,
+                            } => parts.push(file_part(mime_type, data, filename.as_deref())),
+                            _ => {}
                         }
                     }
                     Value::Array(parts)

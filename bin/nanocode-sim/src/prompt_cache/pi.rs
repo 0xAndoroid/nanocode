@@ -30,6 +30,8 @@ use crate::{
 
 use super::{PromptCacheMutation, PromptCacheStats};
 
+mod pdf;
+
 const CLAUDE_MODEL: &str = "claude-opus-5-5";
 const GEMINI_ALIAS_MODEL: &str = "gemini-3.1-pro-preview";
 const GEMINI_DATED_MODEL: &str = "gemini-3.1-pro-preview-05-20";
@@ -1987,5 +1989,7 @@ pub fn run(
     check_resume_drops_developer_message(seed, stats, digest)?;
     check_upstream_pi_defaults_and_wire(seed, stats, digest)?;
     check_pi_google_upstream_alignment(seed, stats, digest)?;
+    pdf::check_pdf_reaches_wire(seed, stats, digest)?;
+    pdf::check_pdf_estimate(seed, stats, digest)?;
     Ok(())
 }

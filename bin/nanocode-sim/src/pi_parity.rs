@@ -113,12 +113,12 @@ impl PiParityStats {
     }
 }
 
-struct MemFiles {
+pub(crate) struct MemFiles {
     files: Atom<BTreeMap<PathBuf, Vec<u8>>>,
 }
 
 impl MemFiles {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             files: Atom::new(BTreeMap::new()),
         }
@@ -193,7 +193,7 @@ impl FileHost for MemFiles {
     }
 }
 
-struct MockShell;
+pub(crate) struct MockShell;
 
 impl ShellExecutor for MockShell {
     fn execute<'a>(
@@ -864,7 +864,7 @@ fn run_checks_inner(
             .await?;
             let text = match read_back {
                 ReadOutput::Text(t) => t,
-                ReadOutput::Image { text, .. } => text,
+                ReadOutput::Image { text, .. } | ReadOutput::Pdf { text, .. } => text,
             };
             let _ = agent.shutdown().await;
             Ok::<_, String>((result.final_message, text, sender.captured().len()))

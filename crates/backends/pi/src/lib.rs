@@ -42,5 +42,5 @@ pub use tools::{HAND_TOOLS, builtin_tool_specs, host_tools, local_tools};
 pub use types::{
     CacheRetention, PiContent, PiMessage, PiModelResponse, PiToolCall, PiToolSpec, PiUsage,
     ProviderKind, default_context_window, default_max_output_tokens, default_thinking_for_model,
-    estimate_messages_tokens, has_preservable_reasoning,
+    estimate_messages_tokens, estimate_model_messages_tokens, has_preservable_reasoning,
 };

@@ -20,6 +20,11 @@ pub enum Mutation {
     OpenAiFunctionCallOmitsStatus,
     GoogleRawThoughtsEchoed,
     GoogleSessionIdOmitted,
+    PromptFileDropped,
+    ToolFileDropped,
+    GemmaFileSent,
+    GemmaFileEstimated,
+    FileEstimatedByLength,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);

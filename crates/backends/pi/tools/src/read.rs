@@ -12,6 +12,11 @@ pub enum ReadOutput {
         mime: &'static str,
         data_base64: String,
     },
+    Pdf {
+        text: String,
+        data_base64: String,
+        filename: Option<String>,
+    },
 }
 
 fn image_mime_from_bytes(bytes: &[u8]) -> Option<&'static str> {
@@ -84,6 +89,16 @@ pub async fn run(files: &dyn FileHost, cwd: &Path, args: &Value) -> Result<ReadO
         .read_bytes(&absolute_path)
         .await?
         .ok_or_else(|| format!("ENOENT: no such file or directory, open '{}'", absolute_path.display()))?;
+
+    if bytes.starts_with(b"%PDF-") {
+        return Ok(ReadOutput::Pdf {
+            text: "Read PDF file [application/pdf]".to_owned(),
+            data_base64: encode_base64(&bytes),
+            filename: absolute_path
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned()),
+        });
+    }
 
     if let Some(mime) = image_mime_from_bytes(&bytes) {
         return Ok(ReadOutput::Image {

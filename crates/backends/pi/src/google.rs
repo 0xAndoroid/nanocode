@@ -1,4 +1,7 @@
-use crate::types::{PiContent, PiMessage, PiModelResponse, PiToolSpec, PiUsage, ProviderKind};
+use crate::types::{
+    PDF_MIME_TYPE, PiContent, PiMessage, PiModelResponse, PiToolSpec, PiUsage, ProviderKind,
+    file_notice,
+};
 use nanocode_agent_core::events::{AgentEventKind, AgentEventPublisher};
 use nanocode_agent_core::{NanocodeError, Result, Thinking};
 use nanocode_http::Method;
@@ -100,6 +103,35 @@ pub fn requires_tool_call_id(model: &str) -> bool {
     lower.starts_with("claude-")
         || lower.starts_with("gpt-oss-")
         || gemini_major_version(&lower).is_some_and(|v| v >= 3)
+}
+
+enum FilePart {
+    Inline(Value),
+    Notice(String),
+}
+
+fn inline_data(mime_type: &str, data: &str) -> Value {
+    json!({
+        "inlineData": {
+            "mimeType": mime_type,
+            "data": data,
+        }
+    })
+}
+
+pub(crate) fn reads_pdf(model: &str) -> bool {
+    !normalize_model_id(model)
+        .to_ascii_lowercase()
+        .starts_with("gemma")
+        || crate::sim::mutated(crate::sim::Mutation::GemmaFileSent)
+}
+
+fn file_part(model: &str, mime_type: &str, data: &str, filename: Option<&str>) -> FilePart {
+    if mime_type == PDF_MIME_TYPE && reads_pdf(model) {
+        FilePart::Inline(inline_data(mime_type, data))
+    } else {
+        FilePart::Notice(file_notice(mime_type, filename))
+    }
 }
 
 fn supports_multimodal_function_response(model: &str) -> bool {
@@ -277,13 +309,16 @@ pub fn build_request_body(
                             parts.push(json!({ "text": text }));
                         }
                         PiContent::Image { mime_type, data } => {
-                            parts.push(json!({
-                                "inlineData": {
-                                    "mimeType": mime_type,
-                                    "data": data,
-                                }
-                            }));
+                            parts.push(inline_data(mime_type, data));
                         }
+                        PiContent::File {
+                            mime_type,
+                            data,
+                            filename,
+                        } => match file_part(options.model, mime_type, data, filename.as_deref()) {
+                            FilePart::Inline(part) => parts.push(part),
+                            FilePart::Notice(text) => parts.push(json!({ "text": text })),
+                        },
                         _ => {}
                     }
                 }
@@ -399,6 +434,7 @@ pub fn build_request_body(
                         }
                         PiContent::GoogleThoughtSignature { .. }
                         | PiContent::Image { .. }
+                        | PiContent::File { .. }
                         | PiContent::RedactedThinking { .. }
                         | PiContent::ReasoningItem { .. } => {}
                     }
@@ -416,32 +452,37 @@ pub fn build_request_body(
                 content,
                 is_error,
             } => {
-                let text_result = content
-                    .iter()
-                    .filter_map(|b| match b {
-                        PiContent::Text { text } => Some(text.as_str()),
-                        _ => None,
-                    })
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                let image_parts: Vec<Value> = content
-                    .iter()
-                    .filter_map(|b| match b {
-                        PiContent::Image { mime_type, data } => Some(json!({
-                            "inlineData": {
-                                "mimeType": mime_type,
-                                "data": data,
+                let mut texts: Vec<String> = Vec::new();
+                let mut media_parts: Vec<Value> = Vec::new();
+                let mut has_file = false;
+                for block in content {
+                    match block {
+                        PiContent::Text { text } => texts.push(text.clone()),
+                        PiContent::Image { mime_type, data } => {
+                            media_parts.push(inline_data(mime_type, data));
+                        }
+                        PiContent::File {
+                            mime_type,
+                            data,
+                            filename,
+                        } => match file_part(options.model, mime_type, data, filename.as_deref()) {
+                            FilePart::Inline(part) => {
+                                has_file = true;
+                                media_parts.push(part);
                             }
-                        })),
-                        _ => None,
-                    })
-                    .collect();
+                            FilePart::Notice(text) => texts.push(text),
+                        },
+                        _ => {}
+                    }
+                }
+                let text_result = texts.join("\n");
+                let media_label = if has_file { "file" } else { "image" };
                 let has_text = !text_result.trim().is_empty();
-                let has_images = !image_parts.is_empty();
+                let has_media = !media_parts.is_empty();
                 let response_value = if has_text {
                     text_result
-                } else if has_images {
-                    "(see attached image)".to_owned()
+                } else if has_media {
+                    format!("(see attached {media_label})")
                 } else {
                     String::new()
                 };
@@ -459,8 +500,8 @@ pub fn build_request_body(
                         Value::String(normalize_tool_call_id(options.model, tool_call_id)),
                     );
                 }
-                if has_images && multimodal_fr {
-                    fr.insert("parts".to_owned(), Value::Array(image_parts.clone()));
+                if has_media && multimodal_fr {
+                    fr.insert("parts".to_owned(), Value::Array(media_parts.clone()));
                 }
                 let fr_part = json!({ "functionResponse": Value::Object(fr) });
                 let merged = if let Some(last) = contents.last_mut()
@@ -483,9 +524,9 @@ pub fn build_request_body(
                         "parts": [fr_part],
                     }));
                 }
-                if has_images && !multimodal_fr {
-                    let mut extra = vec![json!({ "text": "Tool result image:" })];
-                    extra.extend(image_parts);
+                if has_media && !multimodal_fr {
+                    let mut extra = vec![json!({ "text": format!("Tool result {media_label}:") })];
+                    extra.extend(media_parts);
                     contents.push(json!({ "role": "user", "parts": extra }));
                 }
             }

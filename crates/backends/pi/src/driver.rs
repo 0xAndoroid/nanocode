@@ -12,7 +12,7 @@ use crate::tools::tool_output_to_pi_content;
 use crate::types::{
     CacheRetention, PiContent, PiMessage, PiModelResponse, PiToolSpec, PiUsage, ProviderKind,
     default_context_window, default_max_output_tokens, estimate_messages_tokens,
-    has_preservable_reasoning,
+    estimate_model_messages_tokens, has_preservable_reasoning,
 };
 use nanocode_agent_core::{
     Agent, AgentHandle, AgentSessionContext, Capabilities, ForkRequest, HarnessFamily, Lineage,
@@ -622,6 +622,14 @@ fn prompt_to_contents(prompt: &Prompt) -> Vec<PiContent> {
                                 mime_type: mime.to_owned(),
                                 data: data.to_owned(),
                             });
+                        }
+                    }
+                    UserInput::File {
+                        file_data,
+                        filename,
+                    } => {
+                        if !crate::sim::mutated(crate::sim::Mutation::PromptFileDropped) {
+                            blocks.push(PiContent::from_file_data(file_data, filename.as_deref()));
                         }
                     }
                     _ => {}
@@ -1949,13 +1957,13 @@ impl Inner {
                     .await;
             }
 
-            let mut est_now = estimate_messages_tokens(&messages);
+            let mut est_now = estimate_model_messages_tokens(self.model_name(), &messages);
             let est_tokens = calibrated_tokens(est_now, last_input_tokens, last_est_tokens);
             if context_window > DEFAULT_RESERVE_TOKENS
                 && est_tokens > context_window.saturating_sub(DEFAULT_RESERVE_TOKENS)
             {
                 let _ = self.compact_messages(&mut messages, &events).await;
-                let after_est = estimate_messages_tokens(&messages);
+                let after_est = estimate_model_messages_tokens(self.model_name(), &messages);
                 if after_est < est_now {
                     est_now = after_est;
                     last_input_tokens = 0;
@@ -1997,9 +2005,11 @@ impl Inner {
                         && overflow_recoveries < MAX_OVERFLOW_COMPACTION_RECOVERIES
                     {
                         overflow_recoveries += 1;
-                        let before_est = estimate_messages_tokens(&messages);
+                        let before_est =
+                            estimate_model_messages_tokens(self.model_name(), &messages);
                         if self.compact_messages(&mut messages, &events).await.is_ok()
-                            && estimate_messages_tokens(&messages) < before_est
+                            && estimate_model_messages_tokens(self.model_name(), &messages)
+                                < before_est
                         {
                             last_input_tokens = 0;
                             last_est_tokens = 0;
@@ -2081,7 +2091,7 @@ impl Inner {
             let reported_context = response.usage.context_tokens();
             if reported_context > 0 {
                 last_input_tokens = reported_context;
-                last_est_tokens = estimate_messages_tokens(&messages);
+                last_est_tokens = estimate_model_messages_tokens(self.model_name(), &messages);
                 self.last_input_tokens
                     .store(last_input_tokens, Ordering::Release);
                 self.last_est_tokens

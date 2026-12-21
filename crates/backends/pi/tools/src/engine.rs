@@ -12,6 +12,11 @@ pub enum ToolRunOutput {
         mime: &'static str,
         data_base64: String,
     },
+    Pdf {
+        text: String,
+        data_base64: String,
+        filename: Option<String>,
+    },
 }
 
 #[derive(Clone)]
@@ -58,6 +63,15 @@ impl Engine {
                     text,
                     mime,
                     data_base64,
+                }),
+                ReadOutput::Pdf {
+                    text,
+                    data_base64,
+                    filename,
+                } => Ok(ToolRunOutput::Pdf {
+                    text,
+                    data_base64,
+                    filename,
                 }),
             },
             "write" => crate::write::run(self.files.as_ref(), &self.workspace, args)

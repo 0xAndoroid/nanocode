@@ -305,6 +305,7 @@ impl DurableFold for PiFold {
                         &response.content,
                         crate::types::ProviderKind::Google,
                     );
+                let estimated_model = response.reported_model.clone();
                 if !response.content.is_empty() && (has_visible || has_reasoning) {
                     self.messages.push(PiMessage::Assistant {
                         content: response.content,
@@ -315,7 +316,12 @@ impl DurableFold for PiFold {
                 }
                 if reported_context > 0 {
                     self.last_input_tokens = reported_context;
-                    self.last_est_tokens = crate::types::estimate_messages_tokens(&self.messages);
+                    self.last_est_tokens = match estimated_model.as_deref() {
+                        Some(model) => {
+                            crate::types::estimate_model_messages_tokens(model, &self.messages)
+                        }
+                        None => crate::types::estimate_messages_tokens(&self.messages),
+                    };
                 }
             }
             Fact::EffectResult(result) => {

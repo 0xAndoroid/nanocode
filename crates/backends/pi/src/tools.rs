@@ -100,6 +100,17 @@ impl PiTool {
                     detail: ImageDetail::Auto,
                 },
             ])),
+            Ok(ToolRunOutput::Pdf {
+                text,
+                data_base64,
+                filename,
+            }) => Ok(ToolOutput::content(vec![
+                ToolOutputContent::InputText { text },
+                ToolOutputContent::InputFile {
+                    file_data: format!("data:application/pdf;base64,{data_base64}"),
+                    filename,
+                },
+            ])),
             Err(error) => Ok(ToolOutput::error(error)),
         }
     }
@@ -163,6 +174,14 @@ pub fn tool_output_to_pi_content(output: &ToolOutput) -> (Vec<PiContent>, bool) 
                                 mime_type: mime_part.to_owned(),
                                 data: data.to_owned(),
                             });
+                        }
+                    }
+                    ToolOutputContent::InputFile {
+                        file_data,
+                        filename,
+                    } => {
+                        if !crate::sim::mutated(crate::sim::Mutation::ToolFileDropped) {
+                            content.push(PiContent::from_file_data(file_data, filename.as_deref()));
                         }
                     }
                     _ => {}

@@ -1,4 +1,7 @@
-use crate::types::{CacheRetention, PiContent, PiMessage, PiModelResponse, PiToolSpec, PiUsage};
+use crate::types::{
+    CacheRetention, PDF_MIME_TYPE, PiContent, PiMessage, PiModelResponse, PiToolSpec, PiUsage,
+    file_notice,
+};
 use nanocode_agent_core::events::{AgentEventKind, AgentEventPublisher};
 use nanocode_agent_core::{NanocodeError, Result, Thinking};
 use nanocode_http::Method;
@@ -514,10 +517,35 @@ fn convert_user_blocks(content: &[PiContent]) -> Vec<Value> {
                     }
                 }));
             }
+            PiContent::File {
+                mime_type,
+                data,
+                filename,
+            } => blocks.push(file_block(mime_type, data, filename.as_deref())),
             _ => {}
         }
     }
     blocks
+}
+
+fn file_block(mime_type: &str, data: &str, filename: Option<&str>) -> Value {
+    if mime_type != PDF_MIME_TYPE {
+        return json!({ "type": "text", "text": file_notice(mime_type, filename) });
+    }
+    let mut block = json!({
+        "type": "document",
+        "source": {
+            "type": "base64",
+            "media_type": mime_type,
+            "data": data,
+        }
+    });
+    if let Some(name) = filename
+        && let Some(object) = block.as_object_mut()
+    {
+        object.insert("title".to_owned(), Value::String(name.to_owned()));
+    }
+    block
 }
 
 fn convert_assistant_blocks(content: &[PiContent], is_subscription: bool) -> Vec<Value> {
@@ -576,8 +604,10 @@ fn convert_assistant_blocks(content: &[PiContent], is_subscription: bool) -> Vec
 }
 
 fn convert_tool_result_content(content: &[PiContent]) -> Value {
-    let has_image = content.iter().any(|c| matches!(c, PiContent::Image { .. }));
-    if !has_image {
+    let has_media = content
+        .iter()
+        .any(|c| matches!(c, PiContent::Image { .. } | PiContent::File { .. }));
+    if !has_media {
         let joined = content
             .iter()
             .filter_map(|c| match c {
@@ -600,6 +630,11 @@ fn convert_tool_result_content(content: &[PiContent]) -> Value {
                     "data": data,
                 }
             })),
+            PiContent::File {
+                mime_type,
+                data,
+                filename,
+            } => Some(file_block(mime_type, data, filename.as_deref())),
             _ => None,
         })
         .collect();
