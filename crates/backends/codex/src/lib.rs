@@ -131,7 +131,8 @@ pub mod __private {
             "write_stdin" => 2,
             "apply_patch" => 4,
             "view_image" => 5,
-            _ => 6,
+            "view_audio" => 6,
+            _ => 7,
         });
     }
 

@@ -34,6 +34,23 @@ pub enum ItemStatus {
     Failed,
 }
 
+#[derive(Clone, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
+pub struct InputAudioFormat {
+    #[serde(rename = "type")]
+    pub media_type: Box<str>,
+    pub sample_rate: u32,
+}
+
+impl InputAudioFormat {
+    #[must_use]
+    pub fn pcm(sample_rate: u32) -> Self {
+        Self {
+            media_type: "audio/pcm".into(),
+            sample_rate,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct InternalMessageMetadata {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -63,6 +80,8 @@ pub enum ContentItem {
 
     InputAudio {
         audio_url: Box<str>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        format: Option<InputAudioFormat>,
     },
 
     OutputText {
@@ -104,6 +123,18 @@ impl ContentItem {
     pub fn input_audio(audio_url: impl Into<Box<str>>) -> Self {
         Self::InputAudio {
             audio_url: audio_url.into(),
+            format: None,
+        }
+    }
+
+    #[must_use]
+    pub fn input_audio_with_format(
+        audio_url: impl Into<Box<str>>,
+        format: Option<InputAudioFormat>,
+    ) -> Self {
+        Self::InputAudio {
+            audio_url: audio_url.into(),
+            format,
         }
     }
 
@@ -287,6 +318,8 @@ pub enum FunctionOutputContent {
 
     InputAudio {
         audio_url: Box<str>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        format: Option<InputAudioFormat>,
     },
 
     EncryptedContent {
@@ -309,6 +342,8 @@ enum ContentItemFields {
 
     InputAudio {
         audio_url: Box<str>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        format: Option<InputAudioFormat>,
     },
 
     OutputText {
@@ -378,6 +413,8 @@ enum FunctionOutputContentFields {
 
     InputAudio {
         audio_url: Box<str>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        format: Option<InputAudioFormat>,
     },
 
     EncryptedContent {

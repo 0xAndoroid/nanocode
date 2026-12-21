@@ -827,12 +827,12 @@ fn extract_body_text_and_attachments(
                 match item {
                     ToolOutputContent::InputText { text } => texts.push(text.as_str()),
                     ToolOutputContent::InputImage { .. }
-                    | ToolOutputContent::InputImageFile { .. } => attachments.push(item.clone()),
+                    | ToolOutputContent::InputImageFile { .. }
+                    | ToolOutputContent::InputAudio { .. } => attachments.push(item.clone()),
                     ToolOutputContent::InputFile { .. } if forward_files => {
                         attachments.push(item.clone());
                     }
                     ToolOutputContent::InputFile { .. }
-                    | ToolOutputContent::InputAudio { .. }
                     | ToolOutputContent::EncryptedContent { .. } => {}
                 }
             }

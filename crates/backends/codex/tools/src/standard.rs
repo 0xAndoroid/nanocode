@@ -16,6 +16,8 @@ pub enum StandardTool {
     ApplyPatch,
 
     ViewImage,
+
+    ViewAudio,
 }
 
 impl StandardTool {
@@ -26,13 +28,14 @@ impl StandardTool {
             Self::WriteStdin => "write_stdin",
             Self::ApplyPatch => "apply_patch",
             Self::ViewImage => "view_image",
+            Self::ViewAudio => "view_audio",
         }
     }
 
     #[must_use]
     pub fn definition(self) -> ToolDefinition {
-        static DEFINITIONS: [std::sync::OnceLock<ToolDefinition>; 4] =
-            [const { std::sync::OnceLock::new() }; 4];
+        static DEFINITIONS: [std::sync::OnceLock<ToolDefinition>; 5] =
+            [const { std::sync::OnceLock::new() }; 5];
         DEFINITIONS[self as usize]
             .get_or_init(|| self.build_definition())
             .clone()
@@ -69,6 +72,7 @@ impl StandardTool {
                 CustomToolFormat::grammar("lark", APPLY_PATCH_GRAMMAR),
             ),
             Self::ViewImage => view_image_definition(self.name()),
+            Self::ViewAudio => view_audio_definition(self.name()),
         }
     }
 }
@@ -193,6 +197,61 @@ fn view_image_definition(name: &'static str) -> ToolDefinition {
             }
         },
         "required": ["image_url", "detail"],
+        "additionalProperties": false
+    }))
+}
+
+fn view_audio_definition(name: &'static str) -> ToolDefinition {
+    ToolDefinition::function(
+        name,
+        "Listen to a local audio file from the filesystem when audio inspection is needed. Supports .wav, .mp3, .m4a, .webm, .ogg, and raw mono 16-bit signed little-endian .pcm (with sample_rate). Reads only local paths this session is authorized to access.",
+        nanocode_tools::json_schema!({
+            "type": "object",
+            "properties": {
+                "path": {
+                    "type": "string",
+                    "description": "Local filesystem path to an audio file."
+                },
+                "sample_rate": {
+                    "type": "integer",
+                    "minimum": 8000,
+                    "maximum": 48000,
+                    "description": "Sample rate in Hz (8000-48000). Required for raw mono s16le .pcm files; omit for container formats (.wav, .mp3, .m4a, .webm, .ogg)."
+                }
+            },
+            "required": ["path"],
+            "additionalProperties": false
+        }),
+    )
+    .with_output_schema(nanocode_tools::json_schema!({
+        "type": "object",
+        "properties": {
+            "media_type": {
+                "type": "string",
+                "description": "Canonical MIME type of the loaded audio."
+            },
+            "duration_seconds": {
+                "type": "number",
+                "description": "Duration of the audio clip in seconds."
+            },
+            "sample_rate": {
+                "type": "integer",
+                "description": "Detected or declared sample rate in Hz, when available."
+            },
+            "channels": {
+                "type": "integer",
+                "description": "Detected or declared channel count, when available."
+            },
+            "raw_bytes": {
+                "type": "integer",
+                "description": "Encoded file size in bytes."
+            },
+            "decoded_bytes": {
+                "type": "integer",
+                "description": "Estimated decoded PCM size in bytes counted toward the per-request audio budget."
+            }
+        },
+        "required": ["media_type", "duration_seconds", "raw_bytes", "decoded_bytes"],
         "additionalProperties": false
     }))
 }

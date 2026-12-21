@@ -7,6 +7,7 @@ use super::{
     apply_patch::{HostApplyPatchHandler, Patches},
     code_mode_policy::standard_tool_policy,
     shell::{ExecCommandHandler, WriteStdinHandler},
+    view_audio::HostViewAudioHandler,
     view_image::HostViewImageHandler,
 };
 
@@ -23,6 +24,10 @@ pub fn host_tools(
             Arc::clone(&files),
         ))
         .tool(HostViewImageHandler::new(
+            workspace.clone(),
+            Arc::clone(&files),
+        ))
+        .tool(HostViewAudioHandler::new(
             workspace.clone(),
             Arc::clone(&files),
         ))
@@ -51,7 +56,11 @@ pub fn host_file_tools(
             workspace.clone(),
             Arc::clone(&files),
         ))
-        .tool(HostViewImageHandler::new(workspace, files))
+        .tool(HostViewImageHandler::new(
+            workspace.clone(),
+            Arc::clone(&files),
+        ))
+        .tool(HostViewAudioHandler::new(workspace, files))
         .build()
         .map(|tools| tools.with_code_mode_policy(standard_tool_policy()))
 }

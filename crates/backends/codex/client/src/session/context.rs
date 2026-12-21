@@ -337,6 +337,63 @@ impl ContextManager {
         replaced
     }
 
+    pub fn replace_rejected_audio(&mut self) -> usize {
+        let has_audio = self.items.iter().any(|item| match item {
+            ResponseItem::Message { content, .. } => content
+                .iter()
+                .any(|part| matches!(part, ContentItem::InputAudio { .. })),
+            ResponseItem::FunctionCallOutput {
+                output: FunctionOutputBody::Content(content),
+                ..
+            }
+            | ResponseItem::CustomToolCallOutput {
+                output: FunctionOutputBody::Content(content),
+                ..
+            } => content
+                .iter()
+                .any(|part| matches!(part, FunctionOutputContent::InputAudio { .. })),
+            _ => false,
+        });
+        if !has_audio {
+            return 0;
+        }
+        let mut replaced = 0;
+        let mut items = self.flattened_items();
+        for item in &mut items {
+            match item {
+                ResponseItem::Message { content, .. } => {
+                    for content in content {
+                        if matches!(content, ContentItem::InputAudio { .. }) {
+                            *content = ContentItem::input_text(
+                                "[audio omitted after the provider rejected its data]",
+                            );
+                            replaced += 1;
+                        }
+                    }
+                }
+                ResponseItem::FunctionCallOutput { output, .. }
+                | ResponseItem::CustomToolCallOutput { output, .. } => {
+                    let FunctionOutputBody::Content(content) = output else {
+                        continue;
+                    };
+                    for content in content {
+                        if matches!(content, FunctionOutputContent::InputAudio { .. }) {
+                            *content = FunctionOutputContent::InputText {
+                                text: "[audio omitted after the provider rejected its data]".into(),
+                            };
+                            replaced += 1;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if replaced > 0 {
+            self.replace_and_recompute(items, &[]);
+        }
+        replaced
+    }
+
     pub fn remove_tool_definition(&mut self, definition: &serde_json::Value) -> usize {
         let has_search_outputs = self.items.iter().any(|item| {
             matches!(item, ResponseItem::ToolSearchOutput { tools, .. } if !tools.is_empty())
@@ -962,9 +1019,9 @@ fn item_needs_truncation(item: &ResponseItem, token_limit: usize) -> bool {
                         }
                         remaining -= tokens;
                     }
-                    FunctionOutputContent::InputAudio { .. } => return true,
                     FunctionOutputContent::InputImage { .. }
                     | FunctionOutputContent::InputImageFile { .. }
+                    | FunctionOutputContent::InputAudio { .. }
                     | FunctionOutputContent::EncryptedContent { .. } => {}
                 }
             }
@@ -1065,8 +1122,8 @@ fn truncate_output_content(items: &mut Vec<FunctionOutputContent>, token_limit: 
             }
             FunctionOutputContent::InputImage { .. }
             | FunctionOutputContent::InputImageFile { .. }
+            | FunctionOutputContent::InputAudio { .. }
             | FunctionOutputContent::EncryptedContent { .. } => output.push(item),
-            FunctionOutputContent::InputAudio { .. } => truncated = true,
         }
     }
     let omitted = earlier + omitted_text_items;
@@ -1077,4 +1134,31 @@ fn truncate_output_content(items: &mut Vec<FunctionOutputContent>, token_limit: 
     }
     *items = output;
     truncated || omitted_text_items > 0
+}
+
+#[cfg(test)]
+mod audio_truncation_tests {
+    use super::*;
+
+    #[test]
+    fn truncated_output_preserves_input_audio() {
+        let output = FunctionOutputBody::Content(vec![
+            FunctionOutputContent::InputText {
+                text: "x".repeat(400).into_boxed_str(),
+            },
+            FunctionOutputContent::InputAudio {
+                audio_url: "data:audio/wav;base64,AAAA".into(),
+                format: None,
+            },
+        ]);
+        let trimmed = truncated_output(&output, 10).expect("long text should truncate");
+        let FunctionOutputBody::Content(parts) = trimmed else {
+            panic!("expected content output");
+        };
+        assert!(
+            parts
+                .iter()
+                .any(|part| matches!(part, FunctionOutputContent::InputAudio { .. }))
+        );
+    }
 }

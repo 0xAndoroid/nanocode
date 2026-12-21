@@ -197,9 +197,12 @@ fn restorable_output(output: &ToolOutputBody, primary: &FunctionOutputBody) -> b
                             FunctionOutputContent::InputText { text: primary },
                         ) => text == &**primary,
                         (
-                            ToolOutputContent::InputAudio { audio_url },
-                            FunctionOutputContent::InputAudio { audio_url: primary },
-                        ) => audio_url == &**primary,
+                            ToolOutputContent::InputAudio { audio_url, format },
+                            FunctionOutputContent::InputAudio {
+                                audio_url: primary,
+                                format: primary_format,
+                            },
+                        ) => audio_url == &**primary && format == primary_format,
                         (
                             ToolOutputContent::EncryptedContent { encrypted_content },
                             FunctionOutputContent::EncryptedContent {
@@ -222,9 +225,10 @@ fn restored_output(primary: &FunctionOutputBody) -> Option<ToolOutputBody> {
                 FunctionOutputContent::InputText { text } => Some(ToolOutputContent::InputText {
                     text: text.to_string(),
                 }),
-                FunctionOutputContent::InputAudio { audio_url } => {
+                FunctionOutputContent::InputAudio { audio_url, format } => {
                     Some(ToolOutputContent::InputAudio {
                         audio_url: audio_url.to_string(),
+                        format: format.clone(),
                     })
                 }
                 FunctionOutputContent::EncryptedContent { encrypted_content } => {

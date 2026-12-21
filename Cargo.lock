@@ -323,6 +323,7 @@ dependencies = [
  "nanocode-sync",
  "nanocode-sys",
  "nanocode-trace",
+ "nanocode-types-core",
 ]
 
 [[package]]
@@ -476,6 +477,7 @@ version = "1.0.0"
 dependencies = [
  "nanocode-agent-config",
  "nanocode-agent-core",
+ "nanocode-audio",
  "nanocode-backend-codex-client",
  "nanocode-backend-codex-tools",
  "nanocode-code-mode",
@@ -537,6 +539,7 @@ dependencies = [
 name = "nanocode-backend-codex-tools"
 version = "1.0.0"
 dependencies = [
+ "nanocode-audio",
  "nanocode-code-mode",
  "nanocode-executor",
  "nanocode-home",
@@ -745,6 +748,7 @@ dependencies = [
 name = "nanocode-code-mode-engine"
 version = "1.0.0"
 dependencies = [
+ "nanocode-audio",
  "nanocode-cell-journal",
  "nanocode-compression",
  "nanocode-digest",
@@ -1092,6 +1096,7 @@ name = "nanocode-image"
 version = "1.0.0"
 dependencies = [
  "memchr",
+ "nanocode-audio",
  "nanocode-compression",
  "nanocode-digest",
  "nanocode-gif",

@@ -1,5 +1,6 @@
 use crate::__private::model_contract as model_tool_contract;
 use crate::__private::try_model_contract as try_model_tool_contract;
+mod audio;
 mod continuation;
 pub(crate) mod facts;
 mod images;
@@ -10,6 +11,7 @@ mod state;
 mod tool_calls;
 mod turn;
 
+use audio::*;
 use continuation::ExecutionPhase;
 use images::*;
 use lifecycle::*;

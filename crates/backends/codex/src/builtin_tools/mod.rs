@@ -115,6 +115,7 @@ pub fn tool_runtime(
 ) -> nanocode_tool_host::runtime::ToolRuntime {
     let workspace = workspace.as_ref();
     let settings = &session_context.settings;
+    let audio_enabled = config.supports_audio_input();
     let tools = match tools.background_jobs_enabled()
         && settings.disable_background_tasks_tool != Some(true)
     {
@@ -122,6 +123,10 @@ pub fn tool_runtime(
         false => tools
             .clone()
             .with_code_mode_policy(code_mode_policy::jobs_hidden_policy()),
+    };
+    let tools = match audio_enabled {
+        true => tools,
+        false => tools.with_code_mode_policy(code_mode_policy::audio_hidden_policy()),
     };
     let tools = tools
         .with_code_mode_policy(code_mode_policy::standard_tool_policy())
@@ -141,12 +146,12 @@ pub fn tool_runtime(
     #[cfg(not(target_family = "wasm"))]
     {
         let tools = if !hosted && tools.workspace_enabled() && tools.workspace_source().is_none() {
-            let source = match tools.background_jobs_enabled() {
-                true => {
-                    WorkspaceTools::with_jobs(workspace, std::sync::Arc::clone(&session_context))
-                }
-                false => WorkspaceTools::new(workspace, std::sync::Arc::clone(&session_context)),
-            };
+            let source = WorkspaceTools::with_options(
+                workspace,
+                tools.background_jobs_enabled(),
+                audio_enabled,
+                std::sync::Arc::clone(&session_context),
+            );
             tools.with_workspace_source(source.into_source())
         } else {
             tools
@@ -240,6 +245,7 @@ pub(crate) fn validate_tool_selection(
         (tools.workspace_enabled(), StandardTool::WriteStdin.name()),
         (tools.workspace_enabled(), StandardTool::ApplyPatch.name()),
         (tools.workspace_enabled(), StandardTool::ViewImage.name()),
+        (tools.workspace_enabled(), StandardTool::ViewAudio.name()),
         (tools.web_search_enabled(), "web__run"),
         (tools.image_generation_enabled(), "image_gen__imagegen"),
     ];

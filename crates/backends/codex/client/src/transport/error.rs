@@ -109,6 +109,10 @@ pub enum ResponsesError {
         event: String,
     },
 
+    InvalidAudioRequest {
+        event: String,
+    },
+
     InvalidToolSchema {
         source: Box<Self>,
 
@@ -247,6 +251,10 @@ impl std::fmt::Display for ResponsesError {
             Self::InvalidImageRequest { event } => write!(
                 formatter,
                 "Responses API rejected invalid image data: {event}"
+            ),
+            Self::InvalidAudioRequest { event } => write!(
+                formatter,
+                "Responses API rejected invalid audio data: {event}"
             ),
             Self::InvalidToolSchema { source, .. } => write!(formatter, "{source}"),
             Self::HttpRequest { detail, .. } => {
@@ -507,6 +515,7 @@ impl ResponsesError {
             Self::Api { .. } => "api",
             Self::ContextWindowExceeded { .. } => "context_window_exceeded",
             Self::InvalidImageRequest { .. } => "invalid_image_request",
+            Self::InvalidAudioRequest { .. } => "invalid_audio_request",
             Self::InvalidToolSchema { .. } => "invalid_tool_schema",
             Self::HttpRequest { detail, .. } if invalid_provider_stream(detail) => {
                 "invalid_provider_stream"
@@ -688,7 +697,9 @@ impl ResponsesError {
             let classified = Self::api_event(body.clone());
             if matches!(
                 classified,
-                Self::InvalidImageRequest { .. } | Self::ContextWindowExceeded { .. }
+                Self::InvalidImageRequest { .. }
+                    | Self::InvalidAudioRequest { .. }
+                    | Self::ContextWindowExceeded { .. }
             ) {
                 return classified;
             }
@@ -722,30 +733,59 @@ impl ResponsesError {
             };
         }
 
-        let invalid_image_url = serde_json::from_str::<serde_json::Value>(&event)
-            .ok()
-            .is_some_and(|event| {
-                let error = event
-                    .get("error")
-                    .or_else(|| event.pointer("/response/error"));
-                error.is_some_and(|error| {
-                    error.get("type").and_then(serde_json::Value::as_str)
-                        == Some("invalid_request_error")
-                        && error.get("code").and_then(serde_json::Value::as_str)
-                            == Some("invalid_value")
-                        && error
-                            .get("param")
-                            .and_then(serde_json::Value::as_str)
-                            .is_some_and(|param| {
-                                param.starts_with("input[") && param.ends_with(".image_url")
-                            })
-                })
-            });
+        let parsed_event = serde_json::from_str::<serde_json::Value>(&event).ok();
+        let error_obj = parsed_event.as_ref().and_then(|event| {
+            event
+                .get("error")
+                .or_else(|| event.pointer("/response/error"))
+        });
+        let invalid_image_url = error_obj.is_some_and(|error| {
+            error.get("type").and_then(serde_json::Value::as_str) == Some("invalid_request_error")
+                && error.get("code").and_then(serde_json::Value::as_str) == Some("invalid_value")
+                && error
+                    .get("param")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|param| {
+                        param.starts_with("input[") && param.ends_with(".image_url")
+                    })
+        });
+        let invalid_audio_request = error_obj.is_some_and(|error| {
+            let is_invalid_req = error.get("type").and_then(serde_json::Value::as_str)
+                == Some("invalid_request_error");
+            let code = error.get("code").and_then(serde_json::Value::as_str);
+            let param = error.get("param").and_then(serde_json::Value::as_str);
+            let message = error.get("message").and_then(serde_json::Value::as_str);
+            let audio_code = matches!(
+                code,
+                Some("audio_too_large" | "invalid_audio" | "unsupported_audio_format")
+            );
+            let audio_param = is_invalid_req
+                && param.is_some_and(|param| {
+                    param.starts_with("input[")
+                        && (param.ends_with(".audio_url")
+                            || param.ends_with(".format")
+                            || param.contains(".format.")
+                            || param.contains("input_audio"))
+                });
+            let audio_message = is_invalid_req
+                && message.is_some_and(|msg| {
+                    let lower = msg.to_ascii_lowercase();
+                    lower.contains("input_audio")
+                        || lower.contains("audio_url")
+                        || lower.contains("audio_too_large")
+                });
+            audio_code || audio_param || audio_message
+        });
         if invalid_image_url
             || api_error_has_code(&event, "invalid_image")
             || event.contains(INVALID_IMAGE_ERROR)
         {
             Self::InvalidImageRequest { event }
+        } else if invalid_audio_request
+            || api_error_has_code(&event, "audio_too_large")
+            || api_error_has_code(&event, "invalid_audio")
+        {
+            Self::InvalidAudioRequest { event }
         } else if api_error_has_code(&event, "context_length_exceeded") {
             Self::ContextWindowExceeded { event }
         } else {
@@ -817,7 +857,8 @@ impl ResponsesError {
             Self::InvalidPayload { event, .. }
             | Self::Api { event, .. }
             | Self::ContextWindowExceeded { event }
-            | Self::InvalidImageRequest { event } => credentials.redact_in_place(event),
+            | Self::InvalidImageRequest { event }
+            | Self::InvalidAudioRequest { event } => credentials.redact_in_place(event),
             Self::InvalidToolSchema { source, .. } => source.redact(credentials),
             Self::Stalled {
                 last_ignored_type: Some(kind),

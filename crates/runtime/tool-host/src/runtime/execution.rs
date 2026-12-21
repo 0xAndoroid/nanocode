@@ -776,7 +776,7 @@ impl NativeToolRuntime {
         builtin_tools: Vec<Arc<dyn Tool>>,
         context: Arc<nanocode_home::SessionContext>,
     ) -> Self {
-        Self::new_inner(workspace.into(), builtin_tools, None, context)
+        Self::new_inner(workspace.into(), builtin_tools, None, &[], context)
     }
 
     pub fn new_with_tools(
@@ -791,13 +791,15 @@ impl NativeToolRuntime {
         let root = source.map_or_else(|| workspace.into(), |source| source.root().to_owned());
         let executor =
             source.map(|source| source.create(tools.process_environment().as_ref().clone(), None));
-        Self::new_inner(root, builtin_tools, executor, context).with_tools(tools)
+        let policies = tools.code_mode_policies();
+        Self::new_inner(root, builtin_tools, executor, &policies, context).with_tools(tools)
     }
 
     fn new_inner(
         workspace: PathBuf,
         builtin_tools: Vec<Arc<dyn Tool>>,
         executor: Option<Arc<dyn crate::workspace_runtime::WorkspaceExecutor>>,
+        policies: &[Arc<dyn crate::CodeModeToolPolicy>],
         context: Arc<nanocode_home::SessionContext>,
     ) -> Self {
         let current_turn = Arc::new(AtomicU64::new(0));
@@ -808,9 +810,17 @@ impl NativeToolRuntime {
             code_mode::CodeModeRuntime::new_with_turn(Arc::clone(&current_turn), context);
         #[cfg(not(target_family = "wasm"))]
         code_mode.set_working_directory(workspace);
-        let mut handlers = executor
-            .as_ref()
-            .map_or_else(Vec::new, |workspace| workspace.tools());
+        let mut handlers = executor.as_ref().map_or_else(Vec::new, |workspace| {
+            workspace
+                .tools()
+                .into_iter()
+                .filter(|tool| {
+                    let definition = tool.definition();
+                    let name = definition.name();
+                    !policies.iter().any(|policy| policy.hidden_host_tool(name))
+                })
+                .collect()
+        });
         handlers.extend(builtin_tools);
         Self {
             brain_web,

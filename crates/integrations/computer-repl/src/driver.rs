@@ -887,6 +887,7 @@ fn output(value: Value) -> ToolResult {
                 STANDARD.decode(data.as_bytes()).map_err(|_| BASE64_ERROR)?;
                 content.push(ToolOutputContent::InputAudio {
                     audio_url: format!("data:{mime};base64,{data}"),
+                    format: None,
                 });
             }
             _ => return Err("Unsupported CUA output content".into()),

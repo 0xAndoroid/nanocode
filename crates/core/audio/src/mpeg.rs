@@ -55,7 +55,7 @@ enum Tag {
     Vbri { frames: u32 },
 }
 
-pub fn duration_seconds(data: &[u8]) -> Option<f64> {
+pub fn metadata(data: &[u8]) -> Option<crate::AudioMetadata> {
     let start = skip_id3v2(data)?;
     let (first_pos, first) = first_frame(data, start)?;
     let first_frame = data.get(first_pos..first_pos.checked_add(first.frame_len)?)?;
@@ -75,7 +75,12 @@ pub fn duration_seconds(data: &[u8]) -> Option<f64> {
         Some(Tag::Vbri { frames: tagged }) => u64::from(tagged) * samples_per_frame,
         Some(Tag::Xing { frames: None, .. }) | None => frames()?.checked_mul(samples_per_frame)?,
     };
-    crate::ticks_to_seconds(samples, 1, u64::from(first.sample_rate))
+    Some(crate::AudioMetadata {
+        duration_seconds: crate::ticks_to_seconds(samples, 1, u64::from(first.sample_rate))?,
+        sample_rate: Some(first.sample_rate),
+        channels: Some(if first.mono { 1 } else { 2 }),
+        wav_decoded_bytes: None,
+    })
 }
 
 fn skip_id3v2(data: &[u8]) -> Option<usize> {

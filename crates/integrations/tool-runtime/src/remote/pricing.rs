@@ -403,6 +403,7 @@ const READING: &[&str] = &[
     "grep_files",
     "list_dir",
     "read_file",
+    "view_audio",
     "view_image",
 ];
 

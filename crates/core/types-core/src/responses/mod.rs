@@ -8,7 +8,7 @@ mod item;
 mod tool;
 
 pub use content::{
-    AgentMessageContent, ContentItem, FunctionOutputBody, FunctionOutputContent,
+    AgentMessageContent, ContentItem, FunctionOutputBody, FunctionOutputContent, InputAudioFormat,
     InternalMessageMetadata, ItemStatus, LocalShellAction, LocalShellExecAction, LocalShellStatus,
     MessagePhase, MessageRole, OutputTextAnnotation, OutputTextLogprob, OutputTextTopLogprob,
     ReasoningContent, ReasoningSummary, ToolCaller, WebSearchAction,

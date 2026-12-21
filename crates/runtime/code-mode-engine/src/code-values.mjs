@@ -110,8 +110,12 @@ function createValueHelpers() {
     normalizeAudio(value) {
       const expected = "audio expects a non-empty audio URL string, an object with audio_url, or a raw MCP audio block";
       let url;
+      let format;
       if (typeof value === "string") url = value;
       else if (value !== null && typeof value === "object" && !Array.isArray(value)) {
+        if (value.format && typeof value.format === "object" && !Array.isArray(value.format)) {
+          format = value.format;
+        }
         if (value.audio_url !== undefined) {
           url = value.audio_url;
           if (typeof url !== "string") throw expected;
@@ -131,7 +135,7 @@ function createValueHelpers() {
       if (duration !== undefined && duration < 0.025) return {
         type: "input_text", text: "Audio output omitted because the clip is shorter than 25 ms; use a longer clip.",
       };
-      return { type: "input_audio", audio_url: url };
+      return format ? { type: "input_audio", audio_url: url, format } : { type: "input_audio", audio_url: url };
     },
 
     generatedImageItems(value) {

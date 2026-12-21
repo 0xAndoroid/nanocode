@@ -1630,6 +1630,7 @@ fn direct_mcp_content(
                 has_typed_content = true;
                 ToolOutputContent::InputAudio {
                     audio_url: media_data_url(data, mime_type),
+                    format: None,
                 }
             }
             _ => ToolOutputContent::InputText {

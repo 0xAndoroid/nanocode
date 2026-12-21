@@ -216,6 +216,8 @@ struct HistoryTotals {
     reasoning_tokens: u64,
     images: usize,
     first_image: Option<usize>,
+    audio: usize,
+    first_audio: Option<usize>,
 }
 
 impl HistoryTotals {
@@ -236,6 +238,11 @@ impl HistoryTotals {
             if images > 0 {
                 self.images += images;
                 self.first_image.get_or_insert(offset + index);
+            }
+            let audio = audio_count(item);
+            if audio > 0 {
+                self.audio += audio;
+                self.first_audio.get_or_insert(offset + index);
             }
         }
         self
@@ -410,6 +417,12 @@ impl ResponseHistory {
     pub fn images_before(&self, end: usize) -> (usize, Option<usize>) {
         let totals = self.totals_before(end);
         (totals.images, totals.first_image)
+    }
+
+    #[must_use]
+    pub fn audio_before(&self, end: usize) -> (usize, Option<usize>) {
+        let totals = self.totals_before(end);
+        (totals.audio, totals.first_audio)
     }
 
     pub(crate) fn reasoning_tokens_before(&self, end: usize) -> u64 {
@@ -960,6 +973,27 @@ fn image_count(item: &ResponseItem) -> usize {
                         | FunctionOutputContent::InputImageFile { .. }
                 )
             })
+            .count(),
+        _ => 0,
+    }
+}
+
+fn audio_count(item: &ResponseItem) -> usize {
+    match item {
+        ResponseItem::Message { content, .. } => content
+            .iter()
+            .filter(|part| matches!(part, ContentItem::InputAudio { .. }))
+            .count(),
+        ResponseItem::FunctionCallOutput {
+            output: FunctionOutputBody::Content(content),
+            ..
+        }
+        | ResponseItem::CustomToolCallOutput {
+            output: FunctionOutputBody::Content(content),
+            ..
+        } => content
+            .iter()
+            .filter(|part| matches!(part, FunctionOutputContent::InputAudio { .. }))
             .count(),
         _ => 0,
     }

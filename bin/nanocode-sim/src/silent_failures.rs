@@ -163,6 +163,7 @@ impl Tool for MultimodalTool {
                 },
                 ToolOutputContent::InputAudio {
                     audio_url: "data:audio/wav;base64,UklGRg==".to_owned(),
+                    format: None,
                 },
                 ToolOutputContent::EncryptedContent {
                     encrypted_content: "enc".to_owned(),

@@ -13,6 +13,7 @@ description = "Codex workspace and command web tools independent of the Response
 [dependencies]
 nanocode-code-mode.workspace = true
 nanocode-home.workspace = true
+nanocode-audio.workspace = true
 nanocode-image.workspace = true
 nanocode-platform.workspace = true
 nanocode-process-contracts.workspace = true

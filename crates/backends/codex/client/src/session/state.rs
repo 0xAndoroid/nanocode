@@ -478,6 +478,9 @@ impl ManagedSessionState {
         if repair.replace_images {
             changed += self.context.replace_rejected_images();
         }
+        if repair.replace_audio {
+            changed += self.context.replace_rejected_audio();
+        }
         if let Some(definition) = repair.tool_definition {
             changed += self.context.remove_tool_definition(definition);
         }
@@ -608,6 +611,8 @@ impl RequestHistory {
 pub struct RejectedRequestRepair<'a> {
     pub replace_images: bool,
 
+    pub replace_audio: bool,
+
     pub tool_definition: Option<&'a serde_json::Value>,
 }
 
@@ -616,6 +621,7 @@ impl<'a> RejectedRequestRepair<'a> {
     pub fn for_error(error: &'a ResponsesError) -> Self {
         Self {
             replace_images: matches!(error, ResponsesError::InvalidImageRequest { .. }),
+            replace_audio: matches!(error, ResponsesError::InvalidAudioRequest { .. }),
             tool_definition: error.invalid_tool_schema(),
         }
     }

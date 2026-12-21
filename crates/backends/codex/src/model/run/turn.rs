@@ -1125,6 +1125,7 @@ impl ModelRun {
                 transport_continuation_valid,
                 server_reasoning_included,
                 images_omitted,
+                audio_omitted,
             } = match called {
                 Ok(Some(outcome)) => {
                     mid_turn_overflow_recoveries = 0;
@@ -1151,10 +1152,11 @@ impl ModelRun {
                 }
                 Err(error) => return Err(error),
             };
-            if images_omitted {
+            if images_omitted || audio_omitted {
                 session.conversation.managed.repair_rejected_request(
                     crate::client::__private::RejectedRequestRepair {
-                        replace_images: true,
+                        replace_images: images_omitted,
+                        replace_audio: audio_omitted,
                         tool_definition: None,
                     },
                 );

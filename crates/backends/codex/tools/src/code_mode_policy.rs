@@ -38,6 +38,21 @@ impl CodeModeToolPolicy for JobsHidden {
     }
 }
 
+static AUDIO_HIDDEN: LazyLock<Arc<dyn CodeModeToolPolicy>> =
+    LazyLock::new(|| Arc::new(AudioHidden));
+
+pub fn audio_hidden_policy() -> Arc<dyn CodeModeToolPolicy> {
+    Arc::clone(&AUDIO_HIDDEN)
+}
+
+struct AudioHidden;
+
+impl CodeModeToolPolicy for AudioHidden {
+    fn hidden_host_tool(&self, name: &str) -> bool {
+        name == StandardTool::ViewAudio.name()
+    }
+}
+
 struct StandardToolPolicy;
 
 impl CodeModeToolPolicy for StandardToolPolicy {
@@ -53,6 +68,7 @@ impl CodeModeToolPolicy for StandardToolPolicy {
             ),
             (StandardTool::WriteStdin, WorkspaceToolRouting::ProcessInput),
             (StandardTool::ViewImage, WorkspaceToolRouting::Path),
+            (StandardTool::ViewAudio, WorkspaceToolRouting::Path),
             (StandardTool::ApplyPatch, WorkspaceToolRouting::Patch),
         ]
         .into_iter()
@@ -122,6 +138,7 @@ impl CodeModeToolPolicy for StandardToolPolicy {
             StandardTool::WriteStdin,
             StandardTool::ApplyPatch,
             StandardTool::ViewImage,
+            StandardTool::ViewAudio,
         ]
         .into_iter()
         .any(|tool| tool.name() == name)

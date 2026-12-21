@@ -441,10 +441,12 @@ pub(crate) fn function_output(output: ToolOutputBody) -> FunctionOutputBody {
                             detail: Some(detail),
                         }
                     }
-                    ToolOutputContent::InputAudio { .. } => FunctionOutputContent::InputText {
-                        text: "[audio omitted: Codex function call outputs carry text and images]"
-                            .into(),
-                    },
+                    ToolOutputContent::InputAudio { audio_url, format } => {
+                        FunctionOutputContent::InputAudio {
+                            audio_url: audio_url.into_boxed_str(),
+                            format,
+                        }
+                    }
                     ToolOutputContent::InputFile { .. } => FunctionOutputContent::InputText {
                         text:
                             "[document omitted: Codex function call outputs carry text and images]"

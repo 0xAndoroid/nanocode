@@ -11,7 +11,7 @@ use serde_json::{
 
 pub use crate::{json_schema, lazy_json_schema, responses::ToolDefinition};
 
-use crate::ImageDetail;
+use crate::{ImageDetail, responses::InputAudioFormat};
 
 pub const DEFAULT_TOOL_OUTPUT_TOKENS: usize = usize::MAX;
 
@@ -118,6 +118,8 @@ pub enum ToolOutputContent {
 
     InputAudio {
         audio_url: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        format: Option<InputAudioFormat>,
     },
 
     InputFile {
@@ -443,6 +445,7 @@ impl ToolOutputContent {
             }),
             "input_audio" => Ok(Self::InputAudio {
                 audio_url: fields.take("audio_url")?,
+                format: fields.optional("format")?,
             }),
             "input_file" => Ok(Self::InputFile {
                 file_data: fields.take("file_data")?,

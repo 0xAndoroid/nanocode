@@ -605,8 +605,8 @@ fn truncate_message_text(mut item: ResponseItem, max_tokens: usize) -> Option<Re
             ContentItem::InputImage { .. } | ContentItem::InputImageFile { .. } => {
                 truncated.push(content_item);
             }
-            ContentItem::InputAudio { audio_url } => {
-                let tokens = approx_tokens(estimate::audio_bytes(audio_url));
+            ContentItem::InputAudio { audio_url, format } => {
+                let tokens = approx_tokens(estimate::audio_bytes(audio_url, format.as_ref()));
                 if tokens <= remaining {
                     remaining = remaining.saturating_sub(tokens);
                     truncated.push(content_item);
@@ -930,6 +930,7 @@ mod tests {
                 },
                 ContentItem::InputAudio {
                     audio_url: "data:audio/wav;base64,AAAA".into(),
+                    format: None,
                 },
             ],
         );

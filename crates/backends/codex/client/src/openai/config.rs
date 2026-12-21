@@ -500,6 +500,11 @@ impl ModelConfig {
         }
     }
 
+    #[must_use]
+    pub const fn supports_audio_input(&self) -> bool {
+        self.model.supports_audio_input() && self.chat_gateway.is_none()
+    }
+
     pub(crate) fn effective_prompt_cache_retention(
         &self,
         model: Model,

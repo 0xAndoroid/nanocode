@@ -382,10 +382,15 @@ pub async fn prepare_user_input(input: &PromptInput) -> Vec<ContentItem> {
         prepare_user_content(input)
     }
     #[cfg(not(target_family = "wasm"))]
-    if !input
-        .iter()
-        .any(|item| matches!(item, UserInput::Image { .. } | UserInput::LocalImage { .. }))
-    {
+    if !input.iter().any(|item| {
+        matches!(
+            item,
+            UserInput::Image { .. }
+                | UserInput::LocalImage { .. }
+                | UserInput::Audio { .. }
+                | UserInput::LocalAudio { .. }
+        )
+    }) {
         return prepare_user_content(input);
     }
     #[cfg(not(target_family = "wasm"))]
@@ -419,6 +424,8 @@ fn prepare_user_content(input: Vec<UserInput>) -> Vec<ContentItem> {
 }
 
 fn prepare_user_content_for_host(input: Vec<UserInput>, embedded: bool) -> Vec<ContentItem> {
+    #[cfg(target_family = "wasm")]
+    let _ = embedded;
     let mut content = Vec::with_capacity(input.len());
     #[cfg(not(target_family = "wasm"))]
     let mut image_index = 0;
@@ -482,23 +489,25 @@ fn prepare_user_content_for_host(input: Vec<UserInput>, embedded: bool) -> Vec<C
                 }
             }
             UserInput::Audio { audio_url } => {
-                if embedded {
-                    content.push(ContentItem::InputAudio {
-                        audio_url: audio_url.into_boxed_str(),
-                    });
-                } else {
-                    content.push(input_text("Codex does not support audio input yet."));
-                }
+                content.push(prepare_user_audio(audio_url));
             }
+            #[cfg(target_family = "wasm")]
+            UserInput::LocalAudio { path } => {
+                content.push(input_text(format!(
+                    "Local audio paths are unavailable in browser WASM: {}",
+                    path.display()
+                )));
+            }
+            #[cfg(not(target_family = "wasm"))]
             UserInput::LocalAudio { path } => {
                 if embedded {
                     content.push(input_text(format!(
                         "Local audio paths are unavailable in browser WASM: {}",
                         path.display()
                     )));
-                } else {
-                    content.push(input_text("Codex does not support local audio input yet."));
+                    continue;
                 }
+                content.push(prepare_local_user_audio(&path));
             }
             UserInput::File { filename, .. } => {
                 content.push(input_text(format!(
@@ -509,6 +518,83 @@ fn prepare_user_content_for_host(input: Vec<UserInput>, embedded: bool) -> Vec<C
         }
     }
     content
+}
+
+fn prepare_user_audio(audio_url: String) -> ContentItem {
+    match nanocode_audio::validate_audio_data_url(&audio_url, None) {
+        Ok(info) => {
+            let url = nanocode_audio::canonicalize_audio_data_url(&audio_url, info.media_type)
+                .unwrap_or(audio_url);
+            ContentItem::InputAudio {
+                audio_url: url.into_boxed_str(),
+                format: None,
+            }
+        }
+        Err(error) => {
+            nanocode_trace::warn!(%error, "failed to prepare message audio");
+            input_text(format!("[audio omitted: {error}]"))
+        }
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn prepare_local_user_audio(path: &Path) -> ContentItem {
+    use std::io::Read as _;
+    let max_raw = nanocode_audio::MAX_AUDIO_RAW_BYTES as u64;
+    let file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(error) => {
+            return input_text(format!(
+                "Codex could not read the local audio at `{}`: {error}",
+                path.display()
+            ));
+        }
+    };
+    let metadata = match file.metadata() {
+        Ok(metadata) if metadata.is_file() => metadata,
+        Ok(_) => {
+            return input_text(format!(
+                "Codex could not read the local audio at `{}`: path is not a file",
+                path.display()
+            ));
+        }
+        Err(error) => {
+            return input_text(format!(
+                "Codex could not read the local audio at `{}`: {error}",
+                path.display()
+            ));
+        }
+    };
+    if metadata.len() > max_raw {
+        return input_text(format!(
+            "[audio omitted: local audio `{}` is {} bytes, exceeding the {max_raw}-byte inline limit]",
+            path.display(),
+            metadata.len()
+        ));
+    }
+    let mut bytes = Vec::new();
+    if let Err(error) = file.take(max_raw.saturating_add(1)).read_to_end(&mut bytes) {
+        return input_text(format!(
+            "Codex could not read the local audio at `{}`: {error}",
+            path.display()
+        ));
+    }
+    if bytes.len() as u64 > max_raw {
+        return input_text(format!(
+            "[audio omitted: local audio `{}` exceeded the {max_raw}-byte inline limit while reading]",
+            path.display()
+        ));
+    }
+    match nanocode_audio::load_audio_for_prompt(path, &bytes, None) {
+        Ok(loaded) => ContentItem::InputAudio {
+            audio_url: loaded.audio_url.into_boxed_str(),
+            format: loaded.format,
+        },
+        Err(error) => {
+            nanocode_trace::warn!(%error, path = %path.display(), "failed to prepare local message audio");
+            input_text(format!("[audio omitted: {error}]"))
+        }
+    }
 }
 
 fn prepare_user_image(mut image_url: String, detail: ImageDetail) -> ContentItem {

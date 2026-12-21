@@ -11,6 +11,7 @@ use super::{
     apply_patch::{ApplyPatchHandler, Patches},
     jobs::{JobHandler, JobTool},
     shell::{ExecCommandHandler, WriteStdinHandler},
+    view_audio::ViewAudioHandler,
     view_image::ViewImageHandler,
 };
 
@@ -18,6 +19,7 @@ pub struct WorkspaceToolRuntime {
     apply_patch: Arc<ApplyPatchHandler>,
     exec_command: Arc<ExecCommandHandler>,
     view_image: Arc<ViewImageHandler>,
+    view_audio: Option<Arc<ViewAudioHandler>>,
     write_stdin: Arc<WriteStdinHandler>,
     jobs: Vec<Arc<JobHandler>>,
     workspace: PathBuf,
@@ -45,15 +47,7 @@ impl WorkspaceTools {
         workspace: impl Into<PathBuf>,
         session_context: Arc<nanocode_home::SessionContext>,
     ) -> Self {
-        Self {
-            source: nanocode_tool_host::WorkspaceTools::with_factory(
-                workspace,
-                CodexWorkspaceFactory {
-                    jobs: false,
-                    session_context,
-                },
-            ),
-        }
+        Self::with_options(workspace, false, true, session_context)
     }
 
     #[must_use]
@@ -61,11 +55,22 @@ impl WorkspaceTools {
         workspace: impl Into<PathBuf>,
         session_context: Arc<nanocode_home::SessionContext>,
     ) -> Self {
+        Self::with_options(workspace, true, true, session_context)
+    }
+
+    #[must_use]
+    pub fn with_options(
+        workspace: impl Into<PathBuf>,
+        jobs: bool,
+        audio: bool,
+        session_context: Arc<nanocode_home::SessionContext>,
+    ) -> Self {
         Self {
             source: nanocode_tool_host::WorkspaceTools::with_factory(
                 workspace,
                 CodexWorkspaceFactory {
-                    jobs: true,
+                    jobs,
+                    audio,
                     session_context,
                 },
             ),
@@ -109,6 +114,7 @@ impl nanocode_tool_host::ToolSource for WorkspaceTools {
 
 struct CodexWorkspaceFactory {
     jobs: bool,
+    audio: bool,
     session_context: Arc<nanocode_home::SessionContext>,
 }
 
@@ -153,6 +159,11 @@ impl WorkspaceToolFactory for CodexWorkspaceFactory {
             Arc::new(environment),
             Arc::clone(&self.session_context),
         );
+        let runtime = if self.audio {
+            runtime
+        } else {
+            runtime.without_audio_tool()
+        };
         Arc::new(match self.jobs {
             true => runtime.with_job_tools(),
             false => runtime,
@@ -172,6 +183,9 @@ impl WorkspaceExecutor for WorkspaceToolRuntime {
             self.view_image.clone(),
             self.write_stdin.clone(),
         ];
+        if let Some(view_audio) = &self.view_audio {
+            tools.push(Arc::clone(view_audio) as Arc<dyn Tool>);
+        }
         tools.extend(self.jobs.iter().map(|job| Arc::clone(job) as Arc<dyn Tool>));
         tools
     }
@@ -279,6 +293,12 @@ impl WorkspaceToolRuntime {
                     ViewImageHandler::with_wire_limit(workspace.clone(), max_wire_bytes)
                 },
             )),
+            view_audio: Some(Arc::new(max_wire_bytes.map_or_else(
+                || ViewAudioHandler::new(workspace.clone()),
+                |max_wire_bytes| {
+                    ViewAudioHandler::with_wire_limit(workspace.clone(), max_wire_bytes)
+                },
+            ))),
             write_stdin: Arc::new(WriteStdinHandler::new(
                 Arc::clone(&sessions),
                 Arc::clone(&session_context),
@@ -288,6 +308,12 @@ impl WorkspaceToolRuntime {
             sessions,
             session_context,
         }
+    }
+
+    #[must_use]
+    pub fn without_audio_tool(mut self) -> Self {
+        self.view_audio = None;
+        self
     }
 
     #[must_use]
@@ -316,6 +342,9 @@ impl WorkspaceToolRuntime {
             name if name == StandardTool::ApplyPatch.name() => Some(self.apply_patch.as_ref()),
             name if name == StandardTool::ExecCommand.name() => Some(self.exec_command.as_ref()),
             name if name == StandardTool::ViewImage.name() => Some(self.view_image.as_ref()),
+            name if name == StandardTool::ViewAudio.name() => {
+                self.view_audio.as_deref().map(|tool| tool as &dyn Tool)
+            }
             name if name == StandardTool::WriteStdin.name() => Some(self.write_stdin.as_ref()),
             name => JobTool::named(name).and_then(|kind| {
                 self.jobs

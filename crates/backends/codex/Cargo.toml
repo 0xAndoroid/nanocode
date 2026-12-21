@@ -26,6 +26,7 @@ nanocode-durability-core.workspace = true
 nanocode-gatelog.workspace = true
 nanocode-gates.workspace = true
 nanocode-home.workspace = true
+nanocode-audio.workspace = true
 nanocode-image.workspace = true
 nanocode-platform.workspace = true
 nanocode-process-contracts.workspace = true

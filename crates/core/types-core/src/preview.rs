@@ -69,6 +69,19 @@ impl<'a> EventOutput<'a> {
                                 "encoded_bytes": bytes,
                             })
                         }
+                        ToolOutputContent::InputAudio { audio_url, format }
+                            if let Some((url, bytes)) = audio_preview(audio_url) =>
+                        {
+                            let mut item = json!({
+                                "type": "input_audio",
+                                "audio_url": url,
+                                "encoded_bytes": bytes,
+                            });
+                            if let Some(format) = format {
+                                item["format"] = json!(format);
+                            }
+                            item
+                        }
                         _ => json!(item),
                     })
                     .collect();
@@ -131,6 +144,15 @@ fn image_preview(url: &str, provider_only: bool) -> Option<(String, usize)> {
     if !provider_only && bytes <= 256 {
         return None;
     }
+    Some((
+        format!("{prefix};base64,[omitted base64: {bytes} bytes]"),
+        bytes,
+    ))
+}
+
+fn audio_preview(url: &str) -> Option<(String, usize)> {
+    let (prefix, data) = split_image(url)?;
+    let bytes = data.len();
     Some((
         format!("{prefix};base64,[omitted base64: {bytes} bytes]"),
         bytes,
@@ -203,6 +225,10 @@ pub fn event_value(value: &Value, provider_only: bool) -> Cow<'_, Value> {
                 .and_then(|url| image_preview(url, provider_only))
             {
                 result.to_mut()["image_url"] = Value::String(url);
+                result.to_mut()["encoded_bytes"] = json!(bytes);
+            }
+            if let Some((url, bytes)) = value["audio_url"].as_str().and_then(audio_preview) {
+                result.to_mut()["audio_url"] = Value::String(url);
                 result.to_mut()["encoded_bytes"] = json!(bytes);
             }
             for (key, child) in fields {

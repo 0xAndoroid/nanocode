@@ -9,6 +9,7 @@ mod host;
 pub mod jobs;
 mod shell;
 pub mod standard;
+mod view_audio;
 mod view_image;
 pub mod web_search;
 #[cfg(not(target_family = "wasm"))]

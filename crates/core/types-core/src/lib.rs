@@ -12,7 +12,9 @@ pub mod responses;
 #[doc(hidden)]
 pub mod sim;
 pub mod tools;
-pub use responses::{ContentItem, FunctionOutputContent, ResponseEvent, ResponseItem};
+pub use responses::{
+    ContentItem, FunctionOutputContent, InputAudioFormat, ResponseEvent, ResponseItem,
+};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StagedToolDescription {
@@ -267,6 +269,11 @@ impl Model {
     #[must_use]
     pub const fn supports_verbosity(self) -> bool {
         !matches!(self, Self::Custom(_))
+    }
+
+    #[must_use]
+    pub const fn supports_audio_input(self) -> bool {
+        matches!(self, Self::Astra63)
     }
 
     #[must_use]

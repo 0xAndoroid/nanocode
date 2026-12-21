@@ -260,7 +260,9 @@ fn call_tool_result(content: &[ToolOutputContent], structured: Option<Value>) ->
                 }
                 Some(block)
             }
-            ToolOutputContent::InputAudio { audio_url } => Some(media_block("audio", audio_url)),
+            ToolOutputContent::InputAudio { audio_url, .. } => {
+                Some(media_block("audio", audio_url))
+            }
             ToolOutputContent::InputImageFile { file_id, detail } => {
                 Some(json!({"type": "input_image", "file_id": file_id, "detail": detail}))
             }
