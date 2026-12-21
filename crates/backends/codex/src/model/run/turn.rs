@@ -1645,7 +1645,7 @@ async fn withdraw_unread(
     steps: Option<&ExecutionSteps>,
     pending: &mut VecDeque<crate::agent::execution::QueuedSteer>,
 ) -> Result<()> {
-    for steer in pending.drain(..) {
+    for steer in pending.drain(..).rev() {
         match steps {
             Some(steps) => steps.withdraw_unread(&steer).await?,
             None => steer.delivery.withdraw_local(),
