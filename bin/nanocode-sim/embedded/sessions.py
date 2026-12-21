@@ -114,6 +114,16 @@ class Embedded(unittest.TestCase):
                         UV_PYTHON_INSTALL_DIR=os.environ.get("UV_PYTHON_INSTALL_DIR", str(Path.home() / ".local/share/uv/python")))
 
     @contextlib.contextmanager
+    def proxy_env(self):
+        with contextlib.ExitStack() as self.tunnels:
+            url = self.url.removesuffix("/v1")
+            if self.harness in HOSTS:
+                self.proxy = self.tunnels.enter_context(socket.create_server(("127.0.0.1", 0)))
+                self.proxy.settimeout(10)
+                url = f"http://127.0.0.1:{self.proxy.getsockname()[1]}"
+            yield self.env | dict(HTTPS_PROXY=url, SSL_CERT_FILE=str(self.cert))
+
+    @contextlib.contextmanager
     def session(self, harness="pi", *, model=None, prompt="first", turns=1, request_id=None,
                 resume=None, retire=True, tier=None, thinking=None, auth_mode=None, cache_ttl=None,
                 pass_env=(), hand=None, home=None, cwd=None, mcp=None, fork=False, compact=False,
@@ -142,8 +152,7 @@ class Embedded(unittest.TestCase):
                       context_window=context_window, instructions=instructions, interrupt=interrupt)
         case = self.home / "case.json"
         case.write_text(json.dumps(config))
-        env = self.env | dict(HTTPS_PROXY=self.url.removesuffix("/v1"), SSL_CERT_FILE=str(self.cert))
-        with tempfile.TemporaryFile() as stderr, subprocess.Popen(
+        with self.proxy_env() as env, tempfile.TemporaryFile() as stderr, subprocess.Popen(
                 [SCENARIO, case, *MUTATION], cwd=cwd or self.home, env=env, stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE, stderr=stderr, bufsize=0) as proc:
             self.proc = proc
@@ -165,8 +174,6 @@ class Embedded(unittest.TestCase):
                 if proc.poll() is None:
                     proc.kill()
                     proc.wait(timeout=10)
-                for sock in self.idle:
-                    sock.close()
 
     def finish(self):
         self.proc.stdin.write(b"x")
@@ -225,8 +232,9 @@ class Embedded(unittest.TestCase):
             self.assertEqual(self.line(), b"started")
             self.next_turn = False
             self.turns_left -= 1
+        listener = self.proxy if self.harness in HOSTS else self.listener
         while True:
-            watched = [self.listener, *self.idle]
+            watched = [listener, *self.idle]
             if self.harness != "exec":
                 watched.append(self.proc.stdout)
             sockets, _, _ = select.select(watched, [], [], 10)
@@ -235,20 +243,21 @@ class Embedded(unittest.TestCase):
             conn = sockets[0]
             if self.harness != "exec" and conn is self.proc.stdout:
                 self.fail(f"expected model request, received {self.line()[-500:]}")
-            if conn is self.listener:
-                conn, _ = self.listener.accept()
-                self.addCleanup(conn.close)
+            if conn is listener:
+                conn, _ = listener.accept()
                 conn.settimeout(10)
                 if self.harness in HOSTS:
+                    self.tunnels.enter_context(conn)
                     with conn.makefile("rb") as reader:
                         self.assertEqual(reader.readline().split()[:2],
                                          [b"CONNECT", f"{HOSTS[self.harness]}:443".encode()])
                         http.client.parse_headers(reader)
                     conn.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
                     conn = self.tls.wrap_socket(conn, server_side=True)
-                    self.addCleanup(conn.close)
+                    self.tunnels.enter_context(conn)
                     self.idle.append(conn)
                     continue
+                self.addCleanup(conn.close)
             else:
                 self.idle.remove(conn)
             with conn.makefile("rb") as reader:
@@ -2393,7 +2402,7 @@ print('x' * 9000)
             self.reply(self.request(), message("verified conversation summary"))
             self.assertIn("remember compact source", str(self.body["messages"]))
             calls = 1
-            while self.listener in select.select([self.listener, self.proc.stdout], [], [], 10)[0]:
+            while self.proxy in select.select([self.proxy, self.proc.stdout], [], [], 10)[0]:
                 self.reply(self.request(), message("<summary>verified conversation summary</summary>"))
                 calls += 1
             usage, content = json.loads(self.line())["Ok"]
