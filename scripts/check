@@ -59,11 +59,11 @@ if [ -z "${CARGO_BUILD_JOBS:-}" ] && command -v nc-build >/dev/null 2>&1 &&
 fi
 # The engine builds in the worktree's own target dir, like everything the check builds.
 mkdir -p output
-if ! "${prefix[@]}" cargo build --locked --profile fast -p nc-build >output/check-engine.log 2>&1; then
+if ! ${prefix[@]+"${prefix[@]}"} cargo build --locked --profile fast -p nc-build >output/check-engine.log 2>&1; then
   printf 'FAIL engine     building nc-build failed (output/check-engine.log)\n'
   { grep -E '^error' -A5 output/check-engine.log | head -20; tail -3 output/check-engine.log; } | sed 's/^/     | /'
   printf 'RED   nanocode (engine)\n'
   exit 1
 fi
 target=$(cargo metadata --format-version 1 --no-deps --offline 2>/dev/null | python3 -I -c 'import json, sys; print(json.load(sys.stdin)["target_directory"])') || target=${CARGO_TARGET_DIR:-$root/target}
-"${prefix[@]}" "$target/fast/nc-build" check "$@"
+${prefix[@]+"${prefix[@]}"} "$target/fast/nc-build" check "$@"
