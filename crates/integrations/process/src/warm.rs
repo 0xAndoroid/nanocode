@@ -18,6 +18,12 @@ use super::{SessionEnvironment, process, selection::Shell};
 
 static POOL: OnceLock<Pool> = OnceLock::new();
 
+extern "C" fn shutdown_pool() {
+    if let Some(pool) = POOL.get() {
+        pool.shutdown();
+    }
+}
+
 pub(super) async fn spawn(
     script: &str,
     workdir: &Path,
@@ -40,7 +46,13 @@ pub(super) async fn spawn(
     }
     input.push(0);
     input.extend_from_slice(script.as_bytes());
-    let pool = POOL.get_or_init(Pool::new);
+    let pool = POOL.get_or_init(|| {
+        let _ = nanocode_sys::unix::on_exit(shutdown_pool);
+        Pool::new()
+    });
+    if pool.closed.load(Ordering::SeqCst) {
+        return None;
+    }
     let (lane, evicted) = pool.lane(shell, login, workdir, &base);
     let (taken, discarded) = lane.take(pool);
     let fill = lane.count.load(Ordering::Relaxed) < lane.depth.load(Ordering::Relaxed)
@@ -225,6 +237,7 @@ impl Lane {
             .current_dir(&self.workdir)
             .env_clear()
             .envs(self.environment.iter().cloned())
+            .env("PSH_WARM_PPID", std::process::id().to_string())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -268,6 +281,7 @@ struct Pool {
     total: AtomicUsize,
     limit: usize,
     epoch: Instant,
+    closed: AtomicBool,
 }
 
 impl Pool {
@@ -277,6 +291,15 @@ impl Pool {
             total: AtomicUsize::new(0),
             limit: std::thread::available_parallelism().map_or(1, usize::from),
             epoch: Instant::now(),
+            closed: AtomicBool::new(false),
+        }
+    }
+
+    fn shutdown(&self) {
+        self.closed.store(true, Ordering::SeqCst);
+        let lanes = self.lanes.update(std::mem::take);
+        for lane in lanes {
+            lane.drain(self).into_iter().for_each(Idle::kill);
         }
     }
 
@@ -340,6 +363,9 @@ impl Pool {
 
     fn fill(&self, lane: &Arc<Lane>) {
         loop {
+            if self.closed.load(Ordering::SeqCst) {
+                return;
+            }
             let depth = lane.depth.load(Ordering::Relaxed);
             if lane
                 .count
@@ -368,9 +394,10 @@ impl Pool {
                     return;
                 }
             }
-            if !self
-                .lanes
-                .read(|lanes| lanes.iter().any(|listed| Arc::ptr_eq(listed, lane)))
+            if self.closed.load(Ordering::SeqCst)
+                || !self
+                    .lanes
+                    .read(|lanes| lanes.iter().any(|listed| Arc::ptr_eq(listed, lane)))
             {
                 lane.drain(self).into_iter().for_each(Idle::kill);
                 return;
@@ -404,5 +431,64 @@ impl Pool {
         victim.count.fetch_sub(1, Ordering::Relaxed);
         idle.kill();
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn shutdown_kills_idle_workers_and_blocks_refill() {
+        let dir =
+            std::env::temp_dir().join(format!("nanocode-warm-shutdown-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let script_path = dir.join("fake-warm.sh");
+        std::fs::write(&script_path, "#!/bin/sh\nprintf '\\0'\ncat >/dev/null\n").unwrap();
+        let mut perms = std::fs::metadata(&script_path).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&script_path, perms).unwrap();
+
+        let pool = Pool::new();
+        let shell = Shell::psh(script_path, Vec::new());
+        let (lane, _) = pool.lane(&shell, false, &dir, &[]);
+        lane.depth.store(2, Ordering::Relaxed);
+        pool.fill(&lane);
+        assert_eq!(lane.count.load(Ordering::Relaxed), 2);
+        assert_eq!(pool.total.load(Ordering::Relaxed), 2);
+
+        let mut pids = Vec::new();
+        let mut entries = Vec::new();
+        for entry in lane.idle.drain() {
+            if let Some(idle) = entry.take() {
+                pids.push(idle.child.id());
+                entries.push(idle);
+            }
+        }
+        assert_eq!(pids.len(), 2);
+        for idle in entries {
+            lane.idle.push(Arc::new(Slot::new(Some(idle))));
+        }
+
+        pool.shutdown();
+        assert_eq!(lane.count.load(Ordering::Relaxed), 0);
+        assert_eq!(pool.total.load(Ordering::Relaxed), 0);
+        for pid in pids {
+            let pid = i32::try_from(pid).unwrap();
+            let err = nanocode_sys::unix::signal_process(pid, 0).unwrap_err();
+            assert_eq!(
+                err.raw_os_error(),
+                Some(nanocode_sys::libc::ESRCH),
+                "idle warm worker {pid} survived pool shutdown"
+            );
+        }
+
+        pool.fill(&lane);
+        assert_eq!(lane.count.load(Ordering::Relaxed), 0);
+        assert_eq!(pool.total.load(Ordering::Relaxed), 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

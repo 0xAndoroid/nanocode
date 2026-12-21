@@ -402,3 +402,11 @@ pub fn receive_descriptor(socket: impl AsFd) -> io::Result<Option<OwnedFd>> {
     }
     Ok(found)
 }
+
+pub fn on_exit(handler: extern "C" fn()) -> io::Result<()> {
+    if unsafe { libc::atexit(handler) } == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::other("atexit failed"))
+    }
+}

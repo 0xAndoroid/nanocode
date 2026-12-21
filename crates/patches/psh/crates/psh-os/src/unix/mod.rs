@@ -103,6 +103,111 @@ pub fn adopt_inherited(fd: libc::c_int) -> io::Result<UnixFile> {
     Ok(file)
 }
 
+pub fn warm_parent_alive(expected_ppid: Option<u32>) -> bool {
+    // SAFETY: getppid is always safe and cannot fail.
+    let current = u32::try_from(unsafe { libc::getppid() }).unwrap_or(0);
+    match expected_ppid {
+        Some(parent) => parent > 0 && current == parent,
+        None => current > 0,
+    }
+}
+
+pub fn read_warm_request(expected_ppid: Option<u32>) -> io::Result<Option<Vec<u8>>> {
+    let parent_pid = match expected_ppid {
+        Some(parent) => {
+            if !warm_parent_alive(Some(parent)) {
+                return Ok(None);
+            }
+            Some(parent)
+        }
+        None => {
+            // SAFETY: getppid is always safe and cannot fail.
+            let current = u32::try_from(unsafe { libc::getppid() }).unwrap_or(0);
+            (current > 1).then_some(current)
+        }
+    };
+    let watch_fd: Option<std::os::fd::OwnedFd> = match parent_pid {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        Some(pid) => match nanocode_sys::unix::signal::pidfd_open(pid) {
+            Ok(fd) => {
+                if !warm_parent_alive(Some(pid)) {
+                    return Ok(None);
+                }
+                Some(fd)
+            }
+            Err(error) if error.raw_os_error() == Some(libc::ESRCH) => return Ok(None),
+            Err(_) => None,
+        },
+        #[cfg(target_vendor = "apple")]
+        Some(pid) => match nanocode_sys::unix::signal::proc_exit_fd(pid) {
+            Ok(fd) => {
+                if !warm_parent_alive(Some(pid)) {
+                    return Ok(None);
+                }
+                Some(fd)
+            }
+            Err(error) if error.raw_os_error() == Some(libc::ESRCH) => return Ok(None),
+            Err(_) => None,
+        },
+        #[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple")))]
+        Some(_) => None,
+        None => None,
+    };
+
+    let watch_raw = {
+        use std::os::fd::AsRawFd;
+        watch_fd.as_ref().map_or(-1, AsRawFd::as_raw_fd)
+    };
+    let mut bytes = Vec::new();
+    let mut buf = [0_u8; 4096];
+    let mut fds = [
+        libc::pollfd {
+            fd: libc::STDIN_FILENO,
+            events: libc::POLLIN,
+            revents: 0,
+        },
+        libc::pollfd {
+            fd: watch_raw,
+            events: libc::POLLIN,
+            revents: 0,
+        },
+    ];
+    let nfds: libc::nfds_t = if watch_fd.is_some() { 2 } else { 1 };
+
+    loop {
+        fds[0].revents = 0;
+        fds[1].revents = 0;
+        // SAFETY: `fds` holds at least `nfds` valid `pollfd` entries.
+        let ready = unsafe { libc::poll(fds.as_mut_ptr(), nfds, -1) };
+        if ready < 0 {
+            let error = io::Error::last_os_error();
+            if error.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(error);
+        }
+        if fds[0].revents != 0 {
+            // SAFETY: `buf` is a valid writable buffer of length `buf.len()`.
+            let n = unsafe { libc::read(libc::STDIN_FILENO, buf.as_mut_ptr().cast(), buf.len()) };
+            if n < 0 {
+                let error = io::Error::last_os_error();
+                if error.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(error);
+            }
+            if n == 0 {
+                return Ok((!bytes.is_empty()).then_some(bytes));
+            }
+            bytes.extend_from_slice(&buf[..n as usize]);
+            continue;
+        }
+        if watch_fd.is_some() && fds[1].revents != 0 {
+            return Ok(None);
+        }
+    }
+}
+
 use spawn::Shared;
 
 /// Settings of a [`UnixHost`].
@@ -618,8 +723,9 @@ impl Host for UnixHost {
     }
 
     fn prepare_fork(&self) -> Option<Box<dyn psh_engine::host::PreparedFork>> {
-        self.fork_jobs
-            .then(|| Box::new(spawn::prepare(&self.shared)) as Box<dyn psh_engine::host::PreparedFork>)
+        self.fork_jobs.then(|| {
+            Box::new(spawn::prepare(&self.shared)) as Box<dyn psh_engine::host::PreparedFork>
+        })
     }
 
     fn forks(&self) -> bool {

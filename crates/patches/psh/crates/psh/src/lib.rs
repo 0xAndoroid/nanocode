@@ -288,23 +288,40 @@ fn warm(args: Vec<Vec<u8>>) -> ExitCode {
     }
 }
 
+#[cfg(unix)]
+const WARM_PPID_VAR: &str = "PSH_WARM_PPID";
+
+#[cfg(unix)]
+fn take_warm_ppid(env: &mut Vec<(Vec<u8>, Vec<u8>)>) -> Option<u32> {
+    let index = env
+        .iter()
+        .position(|(k, _)| k == WARM_PPID_VAR.as_bytes())?;
+    let value = env.remove(index).1;
+    std::str::from_utf8(&value).ok()?.parse().ok()
+}
+
 /// The warm shell, all of it on the engine thread: the command passes through no other
 /// thread on its way in or out (two more thread switches were most of what a busy
 /// machine added to a short command), and the process ends from here.
 #[cfg(unix)]
 fn warm_shell(mut args: Vec<Vec<u8>>) -> ExitCode {
     let mut cfg = shell_config();
-    let mut bytes = Vec::new();
+    let expected_ppid = take_warm_ppid(&mut cfg.env);
+    if !psh_os::unix::warm_parent_alive(expected_ppid) {
+        return ExitCode::SUCCESS;
+    }
     let ready = {
         let mut stdout = std::io::stdout().lock();
         stdout.write_all(b"\0").and_then(|()| stdout.flush())
     };
-    if ready.is_err() || std::io::stdin().lock().read_to_end(&mut bytes).is_err() {
+    if ready.is_err() {
         return ExitCode::from(2);
     }
-    if bytes.is_empty() {
-        return ExitCode::SUCCESS;
-    }
+    let bytes = match psh_os::unix::read_warm_request(expected_ppid) {
+        Ok(Some(bytes)) => bytes,
+        Ok(None) => return ExitCode::SUCCESS,
+        Err(_) => return ExitCode::from(2),
+    };
     let mut rest = bytes.as_slice();
     let source = loop {
         let Some(end) = rest.iter().position(|&b| b == 0) else {
