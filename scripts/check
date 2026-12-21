@@ -29,6 +29,10 @@ bash -n bin/nanocode-sim/cfo.sh || exit 1
 export SHIPPY_REMOTE_BUILD=0 CARGO_TERM_COLOR=never
 # python-capi's wasm32 libc++ needs clang 22 (as scripts/pin-rebuild.sh sets); an explicit NANOCODE_CC wins.
 if [ -z "${NANOCODE_CC:-}" ] && [ -x /usr/lib/llvm-22/bin/clang ]; then export NANOCODE_CC=/usr/lib/llvm-22/bin/clang PATH=/usr/lib/llvm-22/bin:$PATH; fi
+if [[ $OSTYPE == darwin* && -z ${NANOCODE_CC:-} && -z ${CC_wasm32_unknown_unknown:-} ]]; then
+  wasm_clang=${HOMEBREW_PREFIX:-/opt/homebrew}/opt/llvm@22/bin/clang
+  if [[ -x $wasm_clang ]]; then export CC_wasm32_unknown_unknown="$wasm_clang"; fi
+fi
 prefix=()
 lease=""
 give() { [ -z "$lease" ] || nc-build slots give "$lease" >/dev/null 2>&1; lease=""; }
