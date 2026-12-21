@@ -117,8 +117,8 @@ pub(crate) fn normalize_model(model: &str) -> String {
         trimmed
     };
     match stripped.to_ascii_lowercase().as_str() {
-        "opus" => "claude-opus-5-5".to_owned(),
-        "sonnet" => "claude-sonnet-5-5".to_owned(),
+        "opus" => "claude-opus-5-6".to_owned(),
+        "sonnet" => "claude-sonnet-5-6".to_owned(),
         "fable" => "claude-fable-5-2".to_owned(),
         "haiku" => "claude-haiku-5-5".to_owned(),
         _ => stripped.to_owned(),

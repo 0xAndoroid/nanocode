@@ -651,6 +651,8 @@ fn check_claude_openai_wire(
         }
     }
     for negative in [
+        "claude-opus-5-6",
+        "claude-sonnet-5-6",
         "claude-opus-5-5",
         "claude-sonnet-5-5",
         "claude-fable-5-2",
@@ -1780,6 +1782,8 @@ fn check_codex_anthropic_wire(
     stats: &mut CrossProviderParityStats,
 ) -> Result<(), String> {
     for positive in [
+        "claude-opus-5-6",
+        "claude-sonnet-5-6",
         "claude-opus-5-5",
         "claude-sonnet-5-5",
         "claude-fable-5-2",
@@ -1828,7 +1832,26 @@ fn check_codex_anthropic_wire(
     });
     let encrypted_thinking = format!("nc_anthropic_thinking:{thinking_blob}");
 
-    for model in ["claude-opus-5-5", "claude-sonnet-5-5", "claude-fable-5-2"] {
+    for model in [
+        "opus",
+        "sonnet",
+        "claude-opus-5-6",
+        "claude-sonnet-5-6",
+        "claude-opus-5-5",
+        "claude-sonnet-5-5",
+        "claude-fable-5-2",
+    ] {
+        let expected_model = match model {
+            "opus" => "claude-opus-5-6",
+            "sonnet" => "claude-sonnet-5-6",
+            id => id,
+        };
+        let selection = model.parse::<ModelSelection>().map_err(str::to_owned)?;
+        if selection.family() != HarnessFamily::Claude || selection.as_str() != expected_model {
+            return Err(format!(
+                "expected {model} to select Claude {expected_model}, got {selection:?}"
+            ));
+        }
         let req_payload = json!({
             "model": model,
             "instructions": "You are a deterministic code agent.",
@@ -1913,8 +1936,10 @@ fn check_codex_anthropic_wire(
                 freeform_names.clear();
             }
 
-            if body.get("model").and_then(Value::as_str) != Some(model) {
-                return Err(format!("translated model mismatch: {body}"));
+            if body.get("model").and_then(Value::as_str) != Some(expected_model) {
+                return Err(format!(
+                    "expected {model} to translate to {expected_model}: {body}"
+                ));
             }
             if body.pointer("/thinking/type").and_then(Value::as_str) != Some("adaptive")
                 || body
@@ -3120,6 +3145,8 @@ fn check_model_selection_matrix(
     let models = [
         "gpt-6.2-astra",
         "gpt-6.2-sol",
+        "claude-opus-5-6",
+        "claude-sonnet-5-6",
         "claude-opus-5-5",
         "claude-sonnet-5-5",
         "claude-fable-5-2",

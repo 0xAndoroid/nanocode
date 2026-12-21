@@ -531,7 +531,13 @@ fn run_checks_inner(
             "Anthropic adaptive thinking parity failed: {anthropic_json}"
         ));
     }
-    for model in ["claude-opus-5-5", "claude-sonnet-5-5", "claude-fable-5-2"] {
+    for model in [
+        "claude-opus-5-6",
+        "claude-sonnet-5-6",
+        "claude-opus-5-5",
+        "claude-sonnet-5-5",
+        "claude-fable-5-2",
+    ] {
         let cap = nanocode_backend_pi::types::default_max_output_tokens(model);
         if cap != 128_000 {
             return Err(format!(
@@ -1477,6 +1483,8 @@ src/a.rs",
 
         let harness_default = PiHarness::new().default_thinking();
         if harness_default.is_some()
+            || default_thinking_for_model("claude-opus-5-6") != Thinking::Medium
+            || default_thinking_for_model("claude-sonnet-5-6") != Thinking::Medium
             || default_thinking_for_model("claude-opus-5-5") != Thinking::Medium
             || default_thinking_for_model("claude-fable-5-2") != Thinking::Medium
             || default_thinking_for_model("claude-sonnet-5-5") != Thinking::Medium

@@ -377,7 +377,11 @@ pub fn default_thinking_for_model(model: &str) -> Thinking {
     let lower = model.trim().to_ascii_lowercase();
     if lower.contains("haiku-4-5") || lower.contains("haiku-4.5") {
         Thinking::None
-    } else if lower.contains("opus-5-5")
+    } else if lower.contains("opus-5-6")
+        || lower.contains("opus-5.6")
+        || lower.contains("sonnet-5-6")
+        || lower.contains("sonnet-5.6")
+        || lower.contains("opus-5-5")
         || lower.contains("opus-5.5")
         || lower.contains("sonnet-5-5")
         || lower.contains("sonnet-5.5")

@@ -1355,7 +1355,10 @@ fn check_extended_parity(
         probe.cold_max_thinking_wire_ok
     };
     if !cold_max_ok {
-        return Err("cold headless Claude Opus/Sonnet 5.5 Thinking::Max lost adaptive/max effort or effort beta header".to_owned());
+        return Err(
+            "cold headless Opus/Sonnet 5.5 or 5.6 lost adaptive thinking, max effort, beta headers or recovery mode"
+                .to_owned(),
+        );
     }
     let docs_read_img = if mutation == WireParityMutation::MissingCodeModeImageDoc {
         false
@@ -1738,7 +1741,9 @@ fn check_codex_harness_parity(
             custom_opus46.default_context_window_tokens(),
         ));
     }
-    if nanocode::claude::default_auto_compact_token_limit("claude-opus-5-5") != 859_000
+    if nanocode::claude::default_auto_compact_token_limit("claude-opus-5-6") != 859_000
+        || nanocode::claude::default_auto_compact_token_limit("claude-sonnet-5-6") != 859_000
+        || nanocode::claude::default_auto_compact_token_limit("claude-opus-5-5") != 859_000
         || nanocode::claude::default_auto_compact_token_limit("claude-opus-4-6") != 167_000
     {
         return Err("claude::default_auto_compact_token_limit drifted".to_owned());
@@ -1751,6 +1756,8 @@ fn check_codex_harness_parity(
         return Err("antigravity route UA or profile context_window drifted".to_owned());
     }
     for model in [
+        nanocode::ClaudeModel::Opus56,
+        nanocode::ClaudeModel::Sonnet56,
         nanocode::ClaudeModel::Opus55,
         nanocode::ClaudeModel::Sonnet55,
         nanocode::ClaudeModel::Fable52,
@@ -2193,6 +2200,8 @@ fn check_codex_harness_parity(
     check_full_exec_description_for_sim(true)?;
 
     for (model_name, expected_window, expected_max_tokens) in [
+        ("claude-opus-5-6", 1_000_000_u64, 128_000_u64),
+        ("claude-sonnet-5-6", 1_000_000_u64, 128_000_u64),
         ("claude-opus-5-5", 1_000_000_u64, 128_000_u64),
         ("claude-opus-4-8", 1_000_000_u64, 128_000_u64),
         ("claude-opus-4-7", 1_000_000_u64, 128_000_u64),

@@ -91,9 +91,9 @@ impl ClaudeModel {
             }
             (Self::Fable52 | Self::Mythos52, false) => rates(8_000, 40_000, 10_000, 16_000, 200),
             (Self::Fable52 | Self::Mythos52, true) => rates(16_000, 80_000, 20_000, 32_000, 400),
-            (Self::Opus55, false) => rates(4_000, 20_000, 5_000, 8_000, 200),
+            (Self::Opus56 | Self::Opus55, false) => rates(4_000, 20_000, 5_000, 8_000, 200),
             (Self::Opus55, true) => rates(8_000, 40_000, 10_000, 16_000, 400),
-            (Self::Sonnet55, false) => rates(2_000, 10_000, 2_500, 4_000, 100),
+            (Self::Sonnet56 | Self::Sonnet55, false) => rates(2_000, 10_000, 2_500, 4_000, 100),
             (Self::Haiku55, false) if prompt_tokens > HAIKU_55_STANDARD_PROMPT_TOKENS => {
                 rates(500, 2_500, 625, 1_000, 50)
             }

@@ -138,6 +138,8 @@ pub(crate) fn finishing_work_prompt(model: &str, codesign: bool) -> bool {
         && registry_model(
             model,
             &[
+                "claude-opus-5-6",
+                "claude-sonnet-5-6",
                 "claude-opus-5-5",
                 "claude-sonnet-5-5",
                 "claude-fable-5-2",

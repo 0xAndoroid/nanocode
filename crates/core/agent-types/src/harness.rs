@@ -35,7 +35,7 @@ impl HarnessFamily {
         if *self == Self::Codex {
             ModelSelection::Codex(Model::Sol62)
         } else if *self == Self::Claude {
-            ModelSelection::Claude(ClaudeModel::Opus55)
+            ModelSelection::Claude(ClaudeModel::Opus56)
         } else {
             ModelSelection::new(self.clone(), "default")
         }
@@ -65,6 +65,10 @@ impl FromStr for HarnessFamily {
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum ClaudeModel {
+    Opus56,
+
+    Sonnet56,
+
     Opus55,
 
     Sonnet55,
@@ -89,7 +93,9 @@ pub enum ClaudeModel {
 }
 
 impl ClaudeModel {
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 13] = [
+        Self::Opus56,
+        Self::Sonnet56,
         Self::Opus55,
         Self::Sonnet55,
         Self::Haiku55,
@@ -105,6 +111,8 @@ impl ClaudeModel {
 
     pub const fn as_str(self) -> &'static str {
         match self {
+            Self::Opus56 => "claude-opus-5-6",
+            Self::Sonnet56 => "claude-sonnet-5-6",
             Self::Opus55 => "claude-opus-5-5",
             Self::Sonnet55 => "claude-sonnet-5-5",
             Self::Haiku55 => "claude-haiku-5-5",
@@ -134,7 +142,9 @@ impl ClaudeModel {
     pub const fn supports_effort_updates(self) -> bool {
         matches!(
             self,
-            Self::Opus55
+            Self::Opus56
+                | Self::Sonnet56
+                | Self::Opus55
                 | Self::Sonnet55
                 | Self::Haiku55
                 | Self::Fable55
@@ -157,8 +167,10 @@ impl FromStr for ClaudeModel {
 
     fn from_str(value: &str) -> Result<Self, Self::Err> {
         match value {
-            "claude-opus-5-5" | "opus" => Ok(Self::Opus55),
-            "claude-sonnet-5-5" | "sonnet" => Ok(Self::Sonnet55),
+            "claude-opus-5-6" | "opus" => Ok(Self::Opus56),
+            "claude-sonnet-5-6" | "sonnet" => Ok(Self::Sonnet56),
+            "claude-opus-5-5" => Ok(Self::Opus55),
+            "claude-sonnet-5-5" => Ok(Self::Sonnet55),
             "claude-haiku-5-5" | "haiku" => Ok(Self::Haiku55),
             "claude-fable-5-5" => Ok(Self::Fable55),
             "claude-fable-5-2" | "fable" => Ok(Self::Fable52),
@@ -320,7 +332,9 @@ impl ModelSelection {
                         _ => set(&[Low, Medium, High, Xhigh, Max]),
                     },
                     match model {
-                        ClaudeModel::Opus55
+                        ClaudeModel::Opus56
+                        | ClaudeModel::Sonnet56
+                        | ClaudeModel::Opus55
                         | ClaudeModel::Sonnet55
                         | ClaudeModel::Fable52
                         | ClaudeModel::Haiku55 => Medium,
@@ -704,6 +718,8 @@ fn display_name(model: &ModelSelection) -> &'static str {
         (Some(Model::Kimi), _, _) => "Kimi K3",
         (Some(Model::Mimo), _, _) => "MiMo V2.6 Pro",
         (Some(Model::DaybreakBlue), _, _) => "GPT Daybreak Blue",
+        (_, Some(ClaudeModel::Opus56), _) => "Claude Opus 5.6",
+        (_, Some(ClaudeModel::Sonnet56), _) => "Claude Sonnet 5.6",
         (_, Some(ClaudeModel::Opus55), _) => "Claude Opus 5.5",
         (_, Some(ClaudeModel::Sonnet55), _) => "Claude Sonnet 5.5",
         (_, Some(ClaudeModel::Haiku55), _) => "Claude Haiku 5.5",
