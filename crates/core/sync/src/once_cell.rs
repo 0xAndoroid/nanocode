@@ -100,7 +100,7 @@ enum Claim<'cell, T> {
 
 impl<T> OnceCell<T> {
     #[must_use]
-    pub fn new() -> Self {
+    pub const fn new() -> Self {
         Self {
             value: OnceLock::new(),
             filling: SwapOption::empty(),

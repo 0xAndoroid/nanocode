@@ -86,7 +86,9 @@ pub fn row_loads() -> u64 {
     ROW_LOADS.load(Ordering::Relaxed)
 }
 
-fn cached(rows: u64, key: &[u8]) -> Option<(Arc<Vec<u8>>, Option<(u64, u64)>)> {
+type CachedRow = (Arc<Vec<u8>>, Option<(u64, u64)>);
+
+fn cached(rows: u64, key: &[u8]) -> Option<CachedRow> {
     row_cache().update(|cache| {
         let at = cache
             .iter()
@@ -233,7 +235,7 @@ impl Rows {
         Some(body)
     }
 
-    pub(crate) fn id(&self) -> u64 {
+    pub(crate) const fn id(&self) -> u64 {
         self.id
     }
 
@@ -345,7 +347,7 @@ impl RowPart {
         self.kept.get().is_some()
     }
 
-    pub(crate) fn rows_ref(&self) -> &Arc<Rows> {
+    pub(crate) const fn rows_ref(&self) -> &Arc<Rows> {
         &self.rows
     }
 

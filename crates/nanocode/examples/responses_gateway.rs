@@ -3,6 +3,9 @@
 mod stream;
 #[cfg(not(target_family = "wasm"))]
 mod support;
+#[cfg(not(target_family = "wasm"))]
+#[path = "support/tools.rs"]
+mod tools;
 
 #[cfg(not(target_family = "wasm"))]
 const HELP: &str = "cargo run --locked -p nanocode --example responses_gateway -- GATEWAY [PROMPT...]
@@ -135,7 +138,7 @@ async fn run() -> support::Result<()> {
     };
     let runtime = Nanocode::builder(support::context()?)
         .openai(openai)
-        .tools(support::tools()?)
+        .tools(tools::tools()?)
         .without_cua()
         .runner_management(false)
         .thinking(Thinking::Low)

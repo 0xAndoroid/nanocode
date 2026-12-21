@@ -261,7 +261,8 @@ pub struct BuiltinExtraFormats;
 
 impl nanocode_agent_config::configuration::BuiltinFormats for BuiltinExtraFormats {
     fn builtin_formats() -> Vec<std::sync::Arc<dyn durability::CheckpointFormat>> {
-        let formats: &[fn() -> Vec<std::sync::Arc<dyn durability::CheckpointFormat>>] = &[
+        type FormatsFn = fn() -> Vec<std::sync::Arc<dyn durability::CheckpointFormat>>;
+        let formats: &[FormatsFn] = &[
             #[cfg(all(
                 feature = "antigravity",
                 not(any(nanocode_claude_only, nanocode_claude_codex_only))
@@ -277,7 +278,8 @@ impl nanocode_agent_config::configuration::BuiltinFormats for BuiltinExtraFormat
     }
 
     fn gate_extracts() -> Vec<(BackendId, std::sync::Arc<dyn nanocode_gates::Extract>)> {
-        let extracts: &[fn() -> Vec<(BackendId, std::sync::Arc<dyn nanocode_gates::Extract>)>] = &[
+        type ExtractsFn = fn() -> Vec<(BackendId, std::sync::Arc<dyn nanocode_gates::Extract>)>;
+        let extracts: &[ExtractsFn] = &[
             #[cfg(all(
                 feature = "antigravity",
                 not(any(nanocode_claude_only, nanocode_claude_codex_only))

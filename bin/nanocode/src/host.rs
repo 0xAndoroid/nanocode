@@ -349,7 +349,7 @@ impl ModelClients {
         self.openrouter.as_ref()
     }
 
-    pub(crate) fn serves_route(&self, route: Route) -> bool {
+    pub(crate) const fn serves_route(&self, route: Route) -> bool {
         match route {
             Route::Native => true,
             Route::Tempo | Route::Boundless => self.tempo.is_some(),
