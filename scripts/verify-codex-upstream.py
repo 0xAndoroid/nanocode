@@ -81,13 +81,20 @@ if args.serialize:
     (probe / 'Cargo.toml').write_text(
         '[package]\nname = "codex-upstream-serializer"\nversion = "0.0.0"\n'
         'edition = "2024"\n[workspace]\n[dependencies]\n'
+        'jsonptr = { version = "0.7.1", default-features = false }\n'
         'serde = { version = "1", features = ["derive"] }\nserde_json = "1"\n'
         '[[bin]]\nname = "codex-upstream-serializer"\npath = "main.rs"\n'
     )
     api_source = sources['codex-rs/tools/src/responses_api.rs'].decode()
     items = []
-    for name in ['FreeformTool', 'FreeformToolFormat', 'ResponsesApiTool']:
-        start = api_source.index(f'pub struct {name} {{')
+    for decl in [
+        'pub struct FreeformTool {',
+        'pub struct FreeformToolFormat {',
+        'pub struct ResponsesApiTool {',
+        'pub struct ResponsesApiNamespace {',
+        'pub enum ResponsesApiNamespaceTool {',
+    ]:
+        start = api_source.index(decl)
         start = api_source.rfind('#[derive(', 0, start)
         end = api_source.index('\n}', start) + 2
         items.append(api_source[start:end])
@@ -108,19 +115,36 @@ if args.serialize:
         'extern crate self as codex_tools;\nextern crate self as codex_protocol;\n'
         'use serde::{Serialize, Deserialize};\npub use schema::JsonSchema;\n'
         'type ToolOutputSchema = serde_json::Value;\n'
+        'pub const LEGACY_ENVIRONMENT_ID_DESCRIPTION: &str = '
+        '"Environment id from <environment_context>. Omit to use the primary environment.";\n'
+        'pub const ENVIRONMENT_ID_DESCRIPTION: &str = '
+        '"ID from <environment_context>. Required when more than one environment is attached.";\n'
         'pub mod models { pub const VIEW_IMAGE_TOOL_NAME: &str = "view_image"; }\n'
+        'mod unified_exec {\n'
+        '#[derive(Clone, Copy, Default)]\n'
+        'pub struct ExecCommandHandlerOptions {\n'
+        'pub exec_permission_approvals_enabled: bool,\n'
+        'pub environment_id_description: Option<&\'static str>,\n'
+        'pub include_windows_shell_guidance: bool,\n'
+        'pub has_powershell: bool,\n'
+        '}\n}\n'
         + '\n'.join(items)
         + '\n#[derive(Serialize)]\n#[serde(tag = "type")]\n'
         'pub enum ToolSpec { #[serde(rename = "function")] Function(ResponsesApiTool), '
+        '#[serde(rename = "namespace")] Namespace(ResponsesApiNamespace), '
         '#[serde(rename = "custom")] Freeform(FreeformTool) }\n'
         + '\n'.join(modules) + '\nmod patch;\n'
         'fn main() {\nlet tools = ['
-        'shell::create_exec_command_tool_with_environment_id('
-        'shell::CommandToolOptions {exec_permission_approvals_enabled:false},false,false),'
-        'shell::create_write_stdin_tool(),plan::create_update_plan_tool(),'
+        'shell::create_exec_command_tool('
+        'unified_exec::ExecCommandHandlerOptions {'
+        'exec_permission_approvals_enabled:false,environment_id_description:None,'
+        'include_windows_shell_guidance:false,has_powershell:false},'
+        'shell::ShellToolContext::Direct),'
+        'shell::create_write_stdin_tool(shell::ShellToolContext::Direct),'
+        'plan::create_update_plan_tool(),'
         'patch::create_apply_patch_freeform_tool(false),'
         'view::create_view_image_tool(view::ViewImageToolOptions {'
-        'can_request_original_image_detail:true,unified_image_budget:false,include_environment_id:false})];\n'
+        'can_request_original_image_detail:true,unified_image_budget:false,environment_id_description:None})];\n'
         'println!("{}",serde_json::to_string_pretty(&tools).unwrap());\n}\n'
     )
     (probe / 'main.rs').write_text(code)
@@ -134,10 +158,11 @@ if args.serialize:
     (output / 'upstream-tools.json').write_text(json.dumps(serialized, indent=2) + '\n')
     report['upstream_builders_executed'] = [tool['name'] for tool in serialized]
     report['serializer_scope'] = (
-        'Pinned upstream handler bodies and JsonSchema types execute unchanged. '
-        'The harness extracts the upstream ResponsesApiTool/FreeformTool structs and uses '
-        'their two selected ToolSpec serde variants; unused namespace/server-tool variants '
-        'and unrelated host dependencies are omitted.'
+        'Pinned upstream handler bodies and JsonSchema types execute unchanged with '
+        'the pinned jsonptr dependency. The harness extracts the upstream '
+        'ResponsesApiTool/FreeformTool/ResponsesApiNamespace types and uses their '
+        'selected ToolSpec serde variants; unused server-tool variants and unrelated '
+        'host dependencies are omitted.'
     )
     if args.consumer_dump:
         consumer = json.loads(args.consumer_dump.read_text())['codex_standard']

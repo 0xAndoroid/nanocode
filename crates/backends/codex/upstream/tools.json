@@ -69,7 +69,7 @@
     },
     {
       "path": "src/model/run/turn.rs",
-      "sha256": "e167190d1d0dda55d8883a0025d9dfd0b6752b515b435da1495f5a741e6a975f"
+      "sha256": "a12ca041d1236eae4672b21cfa301ac75a4cfb37b06fa7b223db24c79e951592"
     },
     {
       "path": "src/model/run/lifecycle.rs",
@@ -88,8 +88,10 @@
       "sha256": "2efda9ad82058d185a738ecf131d86db66e3da11bd5538bb3df5d157d4b8a5d7"
     }
   ],
-  "scope": "Reviewed StandardTool definitions only, before host routing or Code Mode exposure. Tool source and implementation hashes certify the reviewed artifacts; they are not an automatic Rust semantic equivalence proof. Input names, descriptions, schemas, strict=false and apply_patch grammar match the selected upstream profile. Output schemas remain host metadata and are skipped on the Responses wire, as upstream does. Host handlers, availability, Code Mode, remote routing, permission policy, output budgets and result rendering are SDK behavior.",
+  "scope": "Reviewed StandardTool definitions only, before host routing or Code Mode exposure. Tool source and implementation hashes certify the reviewed artifacts; they are not an automatic Rust semantic equivalence proof. For exec_command, write_stdin, update_plan and apply_patch, input names, descriptions, schemas, strict=false and apply_patch grammar match the selected upstream profile. For view_image, only the tool and detail parameter descriptions differ: the SDK documents the 1,568 px longest-side limit for high detail and original for full resolution up to model and transport limits. Output schemas remain host metadata and are skipped on the Responses wire, as upstream does. Host handlers, availability, Code Mode, remote routing, permission policy, output budgets and result rendering are SDK behavior.",
   "extensions": {
+    "view_audio": "SDK-only StandardTool extension for local audio inspection, outside the pinned upstream Codex profile.",
+    "view_pdf": "SDK-only StandardTool extension for local PDF inspection, outside the pinned upstream Codex profile.",
     "web.run": "Local function adapter to the search endpoint, not the upstream provider server tool type web_search.",
     "image_gen.imagegen": "Local function adapter to image HTTP endpoints, not a claim of upstream provider server tool parity.",
     "extensions/specs.json": "SDK attachment and agent extensions, with caller-controlled lifecycle contracts; not upstream Codex tool parity."
