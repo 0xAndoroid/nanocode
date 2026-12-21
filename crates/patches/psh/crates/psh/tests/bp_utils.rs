@@ -12,6 +12,8 @@ fn sh(src: &str) -> (String, i32) {
     let out = Command::new(env!("CARGO_BIN_EXE_nanocode-psh-shell"))
         .arg("-c")
         .arg(src)
+        .env("PSH_UTILS_FORCE", "all")
+        .env_remove("PSH_UTILS_OFF")
         .current_dir(&dir)
         .output()
         .unwrap();
