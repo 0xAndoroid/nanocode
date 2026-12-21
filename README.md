@@ -87,6 +87,10 @@ Nanocode supports **Code Mode** out of the box. Every tool is exposed as an asyn
   <img alt="Code Mode versus direct tool calling on 20 service logs: direct calls dump ~321k raw tokens into context while one embedded JavaScript cell reduces locally and emits ~172 tokens" src="assets/code-mode.svg" width="100%" />
 </p>
 
+Rust embedders can use `ClaudeHarness::direct_tools_with_code_fallback_for(|_| true)` to offer
+native Claude tools first. Code Mode stays available for provider tools, delegation, and scripts
+that group multiple tool calls.
+
 ## Lazy sandboxes: zero containers by default
 
 Most agent turns do not need a Linux container: searching repos, editing files, querying databases, calling APIs, or analyzing spreadsheets should not pay a multi-second container cold start or leave an idle VM burning money while the model thinks.

@@ -41,12 +41,14 @@ pub(crate) fn pin_code_mode(
     pins: &dyn TextPins,
     specs: &mut [ToolDefinition],
     inputs: &impl Serialize,
+    prefer_direct: bool,
 ) {
     if crate::sim::mutated(crate::sim::Mutation::CodeModePinsSkipped) {
         return;
     }
     for spec in specs {
         let contract = match spec.name() {
+            "exec" if prefer_direct => digest(&(contract(spec), inputs, "direct-fallback")),
             "exec" => digest(&(contract(spec), inputs)),
             "wait" => contract(spec),
             _ => continue,

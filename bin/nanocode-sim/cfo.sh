@@ -953,6 +953,7 @@ default_table='
 1 canary_prompt_cache_tool_host_nested_tools_unsorted canary:8 --scenario prompt_cache --mutation tool_host_nested_tools_unsorted
 1 canary_prompt_cache_tool_host_direct_tools_unsorted canary:8 --scenario prompt_cache --mutation tool_host_direct_tools_unsorted
 1 canary_prompt_cache_tool_host_code_mode_pins_skipped canary:8 --scenario prompt_cache --mutation tool_host_code_mode_pins_skipped
+1 canary_prompt_cache_tool_host_direct_fallback_disabled canary:8 --scenario prompt_cache --mutation tool_host_direct_fallback_disabled
 1 canary_prompt_cache_tool_host_prompt_file_omitted canary:8 --scenario prompt_cache --codex-input-files --mutation tool_host_prompt_file_omitted
 1 canary_prompt_cache_code_mode_exec_desc_platform_drift canary:8 --scenario prompt_cache --mutation code_mode_exec_desc_platform_drift
 1 canary_prompt_cache_code_mode_replay_wall_time_resets canary:8 --scenario prompt_cache --mutation code_mode_replay_wall_time_resets

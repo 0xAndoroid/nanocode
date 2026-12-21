@@ -1,3 +1,4 @@
+use crate::claude_tools::ToolSurface;
 use nanocode_agent_core::{AgentHandle, NanocodeError, Origin, Result};
 use nanocode_tool_host::{Tool, Tools};
 use nanocode_tools::ToolCollection as _;
@@ -126,7 +127,7 @@ pub fn install_default_tools_with_executor(
         executor,
         &[],
         crate::claude_tools::InstallMode::default(),
-        false,
+        ToolSurface::CodeMode,
     )
 }
 
@@ -142,7 +143,7 @@ pub(crate) fn install_default_tools_with_providers(
     executor: Arc<dyn nanocode_process_contracts::ForegroundExecutor>,
     providers: &[Arc<dyn nanocode_tool_host::runtime::DynamicToolProvider>],
     mode: crate::claude_tools::InstallMode,
-    direct: bool,
+    surface: ToolSurface,
 ) -> Result<crate::ClaudeTools> {
     let headless = mode.headless;
     let jobs = Arc::new(crate::claude_bash::Jobs::with_subagents(&additive));
@@ -181,12 +182,7 @@ pub(crate) fn install_default_tools_with_providers(
             None => selected,
         }
     };
-    let builder = match direct {
-        true => selected
-            .into_builder()
-            .exposure(nanocode_tool_host::ToolExposure::DirectOnly),
-        false => selected.into_builder(),
-    };
+    let builder = surface.configure_tools(selected);
     let mut selected = providers
         .iter()
         .fold(builder, |builder, provider| {
@@ -196,7 +192,12 @@ pub(crate) fn install_default_tools_with_providers(
         .map_err(|error| NanocodeError::InvalidRequest(error.to_string()))?;
     selected = selected.add_shared_tools(additive)?;
     let remote_host = selected.has_code_mode_host();
-    let delivery = match (handle.origin() == Origin::Subagent, headless, direct) {
+    let interactive_tools = surface != ToolSurface::CodeMode;
+    let delivery = match (
+        handle.origin() == Origin::Subagent,
+        headless,
+        interactive_tools,
+    ) {
         (true, _, _) => crate::claude_bash::Delivery::EndsWithTurn,
         (false, true, true) => crate::claude_bash::Delivery::Merged,
         (false, true, false) => crate::claude_bash::Delivery::Held,

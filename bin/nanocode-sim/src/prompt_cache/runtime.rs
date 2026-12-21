@@ -55,6 +55,68 @@ use crate::{
 
 use super::{PromptCacheMutation, PromptCacheStats};
 
+fn check_direct_tools_with_fallback() -> Result<(), String> {
+    let bash = StubTool::new("Bash", "Run a shell command", "command");
+    let lookup = StubTool::new("provider_lookup", "Find an item", "query");
+    let tools = Tools::builder()
+        .without_defaults()
+        .tool(bash.clone())
+        .tool(lookup.clone())
+        .build()
+        .map_err(|error| error.to_string())?
+        .with_direct_code_fallback(["Bash".into()]);
+    let workspace = PathBuf::from("/sim-workspace");
+    let runtime = ToolRuntime::new_with_tools(&workspace, Vec::new(), &tools);
+    assert_direct_fallback_specs(&runtime.model_specs("direct-tools-with-fallback"))?;
+
+    let tools = Tools::builder()
+        .without_defaults()
+        .code_mode_host(StubEmbeddedCodeHost {
+            definitions: vec![bash.definition(), lookup.definition()],
+            mode: EmbeddedToolMode::Code,
+        })
+        .build()
+        .map_err(|error| error.to_string())?
+        .with_direct_code_fallback(["Bash".into()]);
+    let embedded = EmbeddedToolRuntime::new_with_tools(&workspace, Vec::new(), &tools);
+    assert_direct_fallback_specs(&embedded.model_specs("embedded-direct-fallback"))?;
+
+    let tools = Tools::builder()
+        .without_defaults()
+        .tool_with_exposure(bash.clone(), ToolExposure::DirectOnly)
+        .build()
+        .map_err(|error| error.to_string())?
+        .with_direct_code_fallback([]);
+    let runtime = ToolRuntime::new_with_tools(workspace, Vec::new(), &tools);
+    if runtime.model_specs("empty-code-catalog").as_slice() != [bash.definition()] {
+        return Err("exec and wait were exposed without nested tools".into());
+    }
+    Ok(())
+}
+
+fn assert_direct_fallback_specs(specs: &[ToolDefinition]) -> Result<(), String> {
+    let [bash, exec, wait] = specs else {
+        return Err("expected three tools in direct fallback mode".into());
+    };
+    let names = [bash.name(), exec.name(), wait.name()];
+    if names != ["Bash", "exec", "wait"] {
+        return Err(format!(
+            "expected direct tools before Code Mode, got {names:?}"
+        ));
+    }
+    if bash.description() != "Run a shell command" {
+        return Err("direct Bash description changed".into());
+    }
+    if !exec.description().contains("provider_lookup")
+        || !exec
+            .description()
+            .contains("Use a direct tool for individual calls")
+    {
+        return Err("exec does not describe Code Mode as a fallback".into());
+    }
+    Ok(())
+}
+
 const OBSERVER_SPINS_MAX: usize = 512;
 
 pub fn run(
@@ -65,6 +127,7 @@ pub fn run(
 ) -> Result<(), String> {
     check_gates_compaction_context_notice(seed, stats, digest)?;
     check_gatelog_reply_cancel_thinking(seed, stats, digest)?;
+    check_direct_tools_with_fallback()?;
     check_tool_host_nested_tools_sorted(seed, stats, digest)?;
     check_tool_host_direct_tools_sorted(seed, stats, digest)?;
     check_tool_host_code_mode_pins(seed, stats, digest)?;
@@ -722,11 +785,12 @@ impl TextPins for RecordingCodeModePins {
 
 struct StubEmbeddedCodeHost {
     definitions: Vec<ToolDefinition>,
+    mode: EmbeddedToolMode,
 }
 
 impl CodeModeHost for StubEmbeddedCodeHost {
     fn tool_mode(&self) -> EmbeddedToolMode {
-        EmbeddedToolMode::CodeOnly
+        self.mode
     }
 
     fn supports_cells(&self) -> bool {
@@ -815,6 +879,7 @@ fn check_tool_host_code_mode_pins(
             .without_defaults()
             .text_pins(Arc::clone(&emb_pins) as Arc<dyn TextPins>)
             .code_mode_host(StubEmbeddedCodeHost {
+                mode: EmbeddedToolMode::CodeOnly,
                 definitions: host_defs,
             })
             .build()

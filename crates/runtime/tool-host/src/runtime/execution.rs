@@ -627,6 +627,7 @@ impl ToolRuntimeControl {
 struct NativeToolRuntime {
     pub(super) registry: Arc<ToolRegistry>,
     exposure: Option<ToolExposure>,
+    prefer_direct: bool,
     deferred_tools_guidance_enabled: bool,
     code_mode: code_mode::CodeModeRuntime,
     workspace: Option<Arc<dyn crate::workspace_runtime::WorkspaceExecutor>>,
@@ -693,6 +694,7 @@ impl NativeToolRuntime {
         Self {
             registry: Arc::new(ToolRegistry::from_ordered(handlers)),
             exposure: None,
+            prefer_direct: false,
             deferred_tools_guidance_enabled: false,
             code_mode: code_mode::CodeModeRuntime::new_with_turn(Arc::clone(&current_turn)),
             workspace: executor,
@@ -712,6 +714,7 @@ impl NativeToolRuntime {
     fn with_tools(mut self, tools: &Tools) -> Self {
         tools.start_providers();
         self.text_pins.clone_from(&tools.text_pins);
+        self.prefer_direct |= tools.prefers_direct();
         self.layout.clone_from(&tools.code_tools_layout);
         let registry = Arc::make_mut(&mut self.registry);
         registry.exclude_code_tools(&tools.excluded_code_tools);
@@ -937,22 +940,38 @@ impl NativeToolRuntime {
 
     #[must_use]
     pub fn is_code_only(&self) -> bool {
-        self.exposure.unwrap_or_default() == ToolExposure::CodeModeOnly
+        !self.prefer_direct && self.exposure.unwrap_or_default() == ToolExposure::CodeModeOnly
     }
 
-    #[must_use]
-    pub fn model_specs(&self, _session_id: &str) -> Vec<ToolDefinition> {
+    fn code_mode_specs(&self) -> Vec<ToolDefinition> {
+        let exposure = self.exposure.unwrap_or_default();
+        if exposure == ToolExposure::DirectOnly {
+            return Vec::new();
+        }
         let catalog = self.registry.catalog();
         let nested = &catalog.ordered;
         let provider_summaries = self.registry.code_mode_tool_summaries();
-        let exec = code_mode::exec_spec_with(
-            nested,
-            &provider_summaries,
-            self.deferred_tools_guidance_enabled,
-            self.exposure.unwrap_or_default() == ToolExposure::CodeModeOnly,
-            false,
-            &self.layout,
-        );
+        let exec = if self.prefer_direct {
+            if nested.is_empty() && self.registry.providers.is_empty() && self.executors.is_none() {
+                return Vec::new();
+            }
+            crate::code_mode_spec::exec_spec_for_fallback(
+                nested,
+                &provider_summaries,
+                self.deferred_tools_guidance_enabled,
+                false,
+                &self.layout,
+            )
+        } else {
+            code_mode::exec_spec_with(
+                nested,
+                &provider_summaries,
+                self.deferred_tools_guidance_enabled,
+                exposure == ToolExposure::CodeModeOnly,
+                false,
+                &self.layout,
+            )
+        };
         let mut native = vec![
             {
                 let exec = match self.exec_yield {
@@ -973,17 +992,20 @@ impl NativeToolRuntime {
         if let Some(pins) = &self.text_pins
             && !crate::sim::mutated(crate::sim::Mutation::CodeModePinsSkipped)
         {
-            crate::pins::pin_code_mode(
-                pins.as_ref(),
-                &mut native,
-                &(
-                    nested,
-                    &provider_summaries,
-                    self.deferred_tools_guidance_enabled,
-                    self.exposure.unwrap_or_default() == ToolExposure::CodeModeOnly,
-                ),
+            let contract = (
+                nested,
+                &provider_summaries,
+                self.deferred_tools_guidance_enabled,
+                exposure == ToolExposure::CodeModeOnly,
             );
+            crate::pins::pin_code_mode(pins.as_ref(), &mut native, &contract, self.prefer_direct);
         }
+        native
+    }
+
+    #[must_use]
+    pub fn model_specs(&self, _session_id: &str) -> Vec<ToolDefinition> {
+        let mut native = self.code_mode_specs();
         if self.is_code_only() && self.registry.direct_definitions().next().is_none() {
             return native;
         }
@@ -998,15 +1020,12 @@ impl NativeToolRuntime {
         }
         let mut direct = group_direct_code_mode_definitions(
             direct_definitions,
-            &catalog.names,
+            &self.registry.catalog().names,
             &self.registry.policies,
+            self.prefer_direct,
         );
-        if self.exposure.unwrap_or_default() == ToolExposure::DirectOnly {
-            native.clear();
-        }
-        native.append(&mut direct);
-        if !self.is_code_only() {
-            native.extend(
+        if self.exposure.unwrap_or_default() != ToolExposure::CodeModeOnly {
+            direct.extend(
                 self.registry
                     .definitions()
                     .iter()
@@ -1014,6 +1033,11 @@ impl NativeToolRuntime {
                     .cloned(),
             );
         }
+        if self.prefer_direct {
+            direct.append(&mut native);
+            return direct;
+        }
+        native.append(&mut direct);
         native
     }
 
@@ -1232,7 +1256,12 @@ impl NativeToolRuntime {
                 && let Placement::Hand(hand) = self.placement(context.session_id())
             {
                 if let Some(executors) = &self.executors
-                    && self.exposure.unwrap_or_default() == ToolExposure::DirectOnly
+                    && (self.exposure.unwrap_or_default() == ToolExposure::DirectOnly
+                        || (self.prefer_direct
+                            && self
+                                .registry
+                                .direct_definitions()
+                                .any(|tool| tool.name() == name)))
                 {
                     return Ok(match crate::embedded::runtime::hand_input(name, input) {
                         Ok(input) => executors.call_on(&hand.name, name, input, context).await,
@@ -1263,11 +1292,12 @@ fn group_direct_code_mode_definitions(
     definitions: Vec<ToolDefinition>,
     code_mode_names: &HashSet<String>,
     policies: &[Arc<dyn crate::CodeModeToolPolicy>],
+    prefer_direct: bool,
 ) -> Vec<ToolDefinition> {
     let mut grouped = Vec::<ToolDefinition>::new();
     for definition in definitions {
         let canonical_name = definition.name().to_owned();
-        let mut definition = if code_mode_names.contains(&canonical_name) {
+        let mut definition = if !prefer_direct && code_mode_names.contains(&canonical_name) {
             crate::policy::augment_direct_definition(policies, definition)
         } else {
             definition

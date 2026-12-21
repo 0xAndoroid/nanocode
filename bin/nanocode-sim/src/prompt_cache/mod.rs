@@ -17,6 +17,7 @@ pub enum PromptCacheMutation {
     ToolHostNestedToolsUnsorted,
     ToolHostDirectToolsUnsorted,
     ToolHostCodeModePinsSkipped,
+    ToolHostDirectFallbackDisabled,
     ToolHostPromptFileOmitted,
     CodeModeExecDescPlatformDrift,
     CodeModeReplayWallTimeResets,
@@ -95,6 +96,7 @@ impl PromptCacheMutation {
         Self::ToolHostNestedToolsUnsorted,
         Self::ToolHostDirectToolsUnsorted,
         Self::ToolHostCodeModePinsSkipped,
+        Self::ToolHostDirectFallbackDisabled,
         Self::ToolHostPromptFileOmitted,
         Self::CodeModeExecDescPlatformDrift,
         Self::CodeModeReplayWallTimeResets,
@@ -181,6 +183,7 @@ impl PromptCacheMutation {
             Self::ToolHostNestedToolsUnsorted => "tool_host_nested_tools_unsorted",
             Self::ToolHostDirectToolsUnsorted => "tool_host_direct_tools_unsorted",
             Self::ToolHostCodeModePinsSkipped => "tool_host_code_mode_pins_skipped",
+            Self::ToolHostDirectFallbackDisabled => "tool_host_direct_fallback_disabled",
             Self::ToolHostPromptFileOmitted => "tool_host_prompt_file_omitted",
             Self::CodeModeExecDescPlatformDrift => "code_mode_exec_desc_platform_drift",
             Self::CodeModeReplayWallTimeResets => "code_mode_replay_wall_time_resets",
@@ -291,6 +294,11 @@ impl PromptCacheMutation {
             Self::ToolHostDirectToolsUnsorted => {
                 nanocode_tool_host::sim::mutate(
                     nanocode_tool_host::sim::Mutation::DirectToolsUnsorted,
+                );
+            }
+            Self::ToolHostDirectFallbackDisabled => {
+                nanocode_tool_host::sim::mutate(
+                    nanocode_tool_host::sim::Mutation::DirectFallbackDisabled,
                 );
             }
             Self::ToolHostCodeModePinsSkipped => {

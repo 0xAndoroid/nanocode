@@ -144,6 +144,8 @@ const EXEC_DESCRIPTION_COMPACT_HEADLESS: &str = r#"Run JavaScript to orchestrate
 - Cells run in a strict-mode JavaScript engine with a subset of Node's built-in modules and no npm: `require` and `import()` load `node:path`, `node:crypto`, `node:zlib`, `node:util`, `node:url`, `node:events` and `node:os`, among others, and any module they do not have throws. `child_process` cannot start processes, and `node:fs` is an in-memory tree that ends with the cell unless the host connects its workspace. Assigning to an undeclared name throws. `WebAssembly` exports run synchronously when provided.
 - Globals: `text(value)` (process results unescaped; other non-strings JSON); `image(urlOrItem, detail?)` (`data:` URL, `{ image_url }`, `{ file_id }`, or `ImageContent`); `store(k, v)`/`load(k)`; `copy(from, to)`; `exit()`; `setTimeout`/`clearTimeout`; `ALL_TOOLS`."#;
 
+pub const DIRECT_TOOL_GUIDANCE: &str = "- Use a direct tool for individual calls when available. Use `exec` for nested-only tools and for scripts that combine multiple calls.";
+
 const MCP_TYPESCRIPT_COMPACT: &str = r#"type ImageContent = { type: "image"; data: string; mimeType: string };
 type ContentBlock = { type: "text"; text: string } | ImageContent | { type: "audio"; data: string; mimeType: string } | { type: "resource_link"; uri: string; name: string } | { type: "resource"; resource: { uri: string; text?: string; blob?: string } };
 type CallToolResult<TStructured = { [key: string]: unknown }> = { content: ContentBlock[]; isError?: boolean; structuredContent?: TStructured; [key: string]: unknown };"#;
@@ -185,6 +187,26 @@ pub fn exec_description_with(
     compact: bool,
     layout: &ExecLayout,
 ) -> String {
+    exec_description_for(
+        definitions,
+        provider_summaries,
+        has_deferred_tools,
+        code_mode_only,
+        compact,
+        layout,
+        false,
+    )
+}
+
+pub(super) fn exec_description_for(
+    definitions: &[ToolDefinition],
+    provider_summaries: &[(String, String)],
+    has_deferred_tools: bool,
+    code_mode_only: bool,
+    compact: bool,
+    layout: &ExecLayout,
+    prefer_direct: bool,
+) -> String {
     let base = match (compact, layout.headless) {
         (true, true) => EXEC_DESCRIPTION_COMPACT_HEADLESS,
         (true, false) => EXEC_DESCRIPTION_COMPACT,
@@ -214,7 +236,15 @@ pub fn exec_description_with(
             .replace("; `copy(from, to)` (`\"hand:path\"` direct tunnel)", "")
             .replace("; `copy(from, to)`", "");
     }
-    if code_mode_only {
+    if prefer_direct {
+        if let Some(line) = base
+            .lines()
+            .find(|line| line.starts_with("- Batch independent work"))
+        {
+            description = description.replacen(line, DIRECT_TOOL_GUIDANCE, 1);
+        }
+        description.push_str("\n- `ALL_TOOLS` lists the tools callable inside `exec`.");
+    } else if code_mode_only {
         description.push_str("\n- `ALL_TOOLS` is the catalog of callable nested tools for this execution. All tools must be called through `tools` inside `exec`; only `exec` and `wait` are top-level entrypoints.");
     } else {
         description.push_str("\n- `ALL_TOOLS` is the catalog of callable nested tools for this execution. A tool exposed separately by the host is not necessarily callable through `tools`; use its direct tool entry when it is absent from this catalog.");

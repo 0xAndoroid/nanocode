@@ -23,6 +23,27 @@ const SURFACED_IMAGES: usize = 20;
 const HELD_POLL: std::time::Duration = std::time::Duration::from_secs(2);
 const MAX_HELD_ERRORS: u32 = 15;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ToolSurface {
+    CodeMode,
+    Direct,
+    DirectWithCodeFallback,
+}
+
+impl ToolSurface {
+    pub(crate) fn configure_tools(self, tools: Tools) -> nanocode_tool_host::ToolsBuilder {
+        match self {
+            Self::Direct => tools
+                .into_builder()
+                .exposure(nanocode_tool_host::ToolExposure::DirectOnly),
+            Self::DirectWithCodeFallback => tools
+                .with_direct_code_fallback(crate::code_mode_policy::HAND_TOOLS.map(str::to_owned))
+                .into_builder(),
+            Self::CodeMode => tools.into_builder(),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct InstallMode {
     pub(crate) headless: bool,

@@ -17,7 +17,7 @@ SOURCE: /[\s\S]+/
 struct ExecSpec {
     definitions: Vec<ToolDefinition>,
     provider_summaries: Vec<(String, String)>,
-    flags: (bool, bool, bool, bool),
+    flags: (bool, bool, bool, bool, bool),
     layout: description::ExecLayout,
     spec: ToolDefinition,
 }
@@ -47,6 +47,44 @@ pub fn exec_spec_with(
     compact: bool,
     layout: &description::ExecLayout,
 ) -> ToolDefinition {
+    exec_spec_for(
+        definitions,
+        provider_summaries,
+        has_deferred_tools,
+        code_mode_only,
+        compact,
+        layout,
+        false,
+    )
+}
+
+pub fn exec_spec_for_fallback(
+    definitions: &[ToolDefinition],
+    provider_summaries: &[(String, String)],
+    has_deferred_tools: bool,
+    compact: bool,
+    layout: &description::ExecLayout,
+) -> ToolDefinition {
+    exec_spec_for(
+        definitions,
+        provider_summaries,
+        has_deferred_tools,
+        true,
+        compact,
+        layout,
+        true,
+    )
+}
+
+fn exec_spec_for(
+    definitions: &[ToolDefinition],
+    provider_summaries: &[(String, String)],
+    has_deferred_tools: bool,
+    code_mode_only: bool,
+    compact: bool,
+    layout: &description::ExecLayout,
+    prefer_direct: bool,
+) -> ToolDefinition {
     static LAST: std::sync::OnceLock<nanocode_sync::Atom<Option<std::sync::Arc<ExecSpec>>>> =
         std::sync::OnceLock::new();
     let last = LAST.get_or_init(nanocode_sync::Atom::default);
@@ -55,6 +93,7 @@ pub fn exec_spec_with(
         code_mode_only,
         compact,
         description::has_node_builtins(),
+        prefer_direct,
     );
     if let Some(spec) = last.read(|last| {
         last.as_ref()
@@ -70,13 +109,14 @@ pub fn exec_spec_with(
     }
     let spec = ToolDefinition::custom(
         "exec",
-        description::exec_description_with(
+        description::exec_description_for(
             definitions,
             provider_summaries,
             has_deferred_tools,
             code_mode_only,
             compact,
             layout,
+            prefer_direct,
         ),
         CustomToolFormat::grammar("lark", GRAMMAR),
     );

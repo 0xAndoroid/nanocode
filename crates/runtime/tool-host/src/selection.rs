@@ -259,6 +259,8 @@ pub struct Tools {
 
     pub(crate) direct_code_tools: Arc<[String]>,
 
+    prefer_direct: bool,
+
     pub(crate) code_tools_layout: crate::code_mode_description::ExecLayout,
 
     pub(crate) text_pins: Option<Arc<dyn crate::TextPins>>,
@@ -335,6 +337,7 @@ impl Default for Tools {
             brief_code_tools: Arc::from([]),
             full_code_tools: None,
             direct_code_tools: Arc::from([]),
+            prefer_direct: false,
             code_tools_layout: crate::code_mode_description::ExecLayout::default(),
             text_pins: None,
         }
@@ -728,6 +731,22 @@ impl Tools {
     pub fn direct_code_tools(mut self, names: impl IntoIterator<Item = String>) -> Self {
         self.direct_code_tools = names.into_iter().collect();
         self
+    }
+
+    #[must_use]
+    pub fn with_direct_code_fallback(mut self, names: impl IntoIterator<Item = String>) -> Self {
+        self.direct_code_tools = self
+            .direct_code_tools
+            .iter()
+            .cloned()
+            .chain(names)
+            .collect();
+        self.prefer_direct = true;
+        self
+    }
+
+    pub(crate) fn prefers_direct(&self) -> bool {
+        self.prefer_direct && !crate::sim::mutated(crate::sim::Mutation::DirectFallbackDisabled)
     }
 
     #[must_use]

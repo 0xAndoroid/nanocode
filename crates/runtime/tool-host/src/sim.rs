@@ -15,6 +15,7 @@ pub enum Mutation {
     NestedToolsUnsorted,
     DirectToolsUnsorted,
     CodeModePinsSkipped,
+    DirectFallbackDisabled,
     PromptFileOmitted,
 }
 

@@ -21,6 +21,20 @@ const EXEC_DESCRIPTION: &str = r"Run JavaScript in the embedded host.
 - JavaScript runs inside the Node or browser host supplied by the embedding application.";
 const DEFERRED_TOOLS_DESCRIPTION: &str = r"Some deferred nested tools are omitted from this description. They remain available on the global `tools` object and are listed in `ALL_TOOLS`. Use `tool_search` to discover remote tools before calling them.";
 
+fn order_model_specs(
+    mut direct: Vec<ToolDefinition>,
+    mut code: Vec<ToolDefinition>,
+    prefer_direct: bool,
+) -> Vec<ToolDefinition> {
+    if prefer_direct {
+        direct.append(&mut code);
+        direct
+    } else {
+        code.append(&mut direct);
+        code
+    }
+}
+
 pub struct EmbeddedToolRuntime {
     working_directory: Arc<str>,
     host: Option<Arc<dyn CodeModeHost>>,
@@ -40,6 +54,7 @@ pub struct EmbeddedToolRuntime {
     output_budget: Option<usize>,
     full_exec_description: bool,
     direct: bool,
+    prefer_direct: bool,
     tool_settings: nanocode_tool_contracts::ToolSettings,
     web_search: bool,
 }
@@ -93,6 +108,7 @@ impl EmbeddedToolRuntime {
             output_budget: None,
             full_exec_description: true,
             direct: false,
+            prefer_direct: false,
             tool_settings: nanocode_tool_contracts::ToolSettings::DEFAULT,
             web_search: false,
         }
@@ -136,6 +152,7 @@ impl EmbeddedToolRuntime {
         self.output_budget = tools.output_budget();
         self.full_exec_description = tools.full_exec_description;
         self.direct = tools.exposure() == ToolExposure::DirectOnly;
+        self.prefer_direct = tools.prefers_direct();
         self.tool_settings = tools.tool_settings();
         self.web_search = tools.web_search_enabled();
         self.local
@@ -359,10 +376,15 @@ impl EmbeddedToolRuntime {
             .into_iter()
             .map(|definition| crate::policy::code_mode_definition(&self.policies, definition))
             .collect::<Vec<_>>();
-        direct_definitions = direct_definitions
-            .into_iter()
-            .map(|definition| crate::policy::augment_direct_definition(&self.policies, definition))
-            .collect();
+        let prefer_direct = self.prefer_direct && mode != EmbeddedToolMode::CodeOnly;
+        if !prefer_direct {
+            direct_definitions = direct_definitions
+                .into_iter()
+                .map(|definition| {
+                    crate::policy::augment_direct_definition(&self.policies, definition)
+                })
+                .collect();
+        }
         direct_definitions.extend(
             self.local
                 .iter()
@@ -387,6 +409,9 @@ impl EmbeddedToolRuntime {
                 )
             })
             .collect();
+        if prefer_direct && code_mode_definitions.is_empty() && !has_deferred_tools {
+            return (direct_definitions, code_mode_tool_names);
+        }
         let resumable = self.host().is_some_and(|host| host.supports_cells());
         if resumable {
             let visible_definitions = code_mode_definitions
@@ -414,14 +439,26 @@ impl EmbeddedToolRuntime {
                     None => self.brief.iter().any(|name| name == definition.name()),
                 });
             let summaries = brief.iter().map(summary).collect::<Vec<_>>();
-            let mut exec = crate::code_mode_spec::exec_spec_with(
-                &visible_definitions,
-                &summaries,
-                has_deferred_tools || !deferred.is_empty(),
-                true,
-                !self.full_exec_description,
-                &self.layout,
-            );
+            let has_deferred = has_deferred_tools || !deferred.is_empty();
+            let compact = !self.full_exec_description;
+            let mut exec = if prefer_direct {
+                crate::code_mode_spec::exec_spec_for_fallback(
+                    &visible_definitions,
+                    &summaries,
+                    has_deferred,
+                    compact,
+                    &self.layout,
+                )
+            } else {
+                crate::code_mode_spec::exec_spec_with(
+                    &visible_definitions,
+                    &summaries,
+                    has_deferred,
+                    true,
+                    compact,
+                    &self.layout,
+                )
+            };
             if let ToolDefinition::Custom { description, .. } = &mut exec {
                 if !deferred.is_empty() {
                     let names = deferred
@@ -467,23 +504,32 @@ impl EmbeddedToolRuntime {
             if let Some(pins) = &self.text_pins
                 && !crate::sim::mutated(crate::sim::Mutation::CodeModePinsSkipped)
             {
+                let contract = (
+                    &visible_definitions,
+                    &summaries,
+                    &deferred,
+                    has_deferred_tools,
+                    mode == EmbeddedToolMode::CodeOnly,
+                    self.full_exec_description,
+                );
                 crate::pins::pin_code_mode(
                     pins.as_ref(),
                     &mut model_definitions,
-                    &(
-                        &visible_definitions,
-                        &summaries,
-                        &deferred,
-                        has_deferred_tools,
-                        mode == EmbeddedToolMode::CodeOnly,
-                        self.full_exec_description,
-                    ),
+                    &contract,
+                    prefer_direct,
                 );
             }
-            model_definitions.extend(direct_definitions);
-            return (model_definitions, code_mode_tool_names);
+            let specs = order_model_specs(direct_definitions, model_definitions, prefer_direct);
+            return (specs, code_mode_tool_names);
         }
-        let mut description = EXEC_DESCRIPTION.to_owned();
+        let mut description = if prefer_direct {
+            format!(
+                "{EXEC_DESCRIPTION}\n{}",
+                crate::code_mode_description::DIRECT_TOOL_GUIDANCE
+            )
+        } else {
+            EXEC_DESCRIPTION.to_owned()
+        };
         for definition in code_mode_definitions {
             if matches!(
                 definition,
@@ -519,18 +565,20 @@ impl EmbeddedToolRuntime {
         if let Some(pins) = &self.text_pins
             && !crate::sim::mutated(crate::sim::Mutation::CodeModePinsSkipped)
         {
+            let contract = (
+                &code_mode_tool_names,
+                has_deferred_tools,
+                mode == EmbeddedToolMode::CodeOnly,
+            );
             crate::pins::pin_code_mode(
                 pins.as_ref(),
                 &mut model_definitions,
-                &(
-                    &code_mode_tool_names,
-                    has_deferred_tools,
-                    mode == EmbeddedToolMode::CodeOnly,
-                ),
+                &contract,
+                prefer_direct,
             );
         }
-        model_definitions.extend(direct_definitions);
-        (model_definitions, code_mode_tool_names)
+        let specs = order_model_specs(direct_definitions, model_definitions, prefer_direct);
+        (specs, code_mode_tool_names)
     }
 
     #[cfg(not(target_family = "wasm"))]

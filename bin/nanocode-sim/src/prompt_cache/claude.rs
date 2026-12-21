@@ -10,8 +10,8 @@ use std::{
 };
 
 use nanocode::{
-    Agent, Claude, ClaudeClient, DurableAgentExt, ForkRequest, PromptRequest, SessionCheckpoint,
-    Thinking,
+    Agent, Claude, ClaudeClient, ClaudeHarness, DurableAgentExt, ForkRequest, HarnessFamily,
+    ModelSelection, Nanocode, PromptRequest, SessionCheckpoint, Thinking,
     claude::{
         ClaudeToolReply, ClaudeTools, ThinkingRetention as ClaudeThinkingRetention, ToolDefinition,
         ToolResultContent,
@@ -2534,12 +2534,84 @@ fn check_blob_image_eviction(
     Ok(())
 }
 
+struct FallbackProvider;
+
+impl nanocode_tool_host::runtime::DynamicToolProvider for FallbackProvider {
+    fn code_mode_tool_summaries(&self) -> Vec<(String, String)> {
+        vec![("provider_lookup".into(), "Find an item.".into())]
+    }
+}
+
+fn check_direct_fallback_wire(seed: u64) -> Result<(), String> {
+    let clock = Clock::new();
+    let requests = run_sync(seed, "claude_direct_fallback", &clock, async {
+        let transport = MockTransport::scripted(
+            &clock,
+            vec![ScriptedReply::Sse {
+                status: 200,
+                body: sse_text("msg_direct_fallback", MODEL_SONNET, "done", 100, 10),
+            }],
+        );
+        let client = sim_client(Arc::clone(&transport), "http://claude.sim")?;
+        let runtime = Nanocode::builder()
+            .workspace(std::env::temp_dir())
+            .runner_management(false)
+            .without_cua()
+            .gates(gate_facts(&Arc::new(MemoryGates::new()), Vec::new()))
+            .tool_provider(FallbackProvider)
+            .claude(ClaudeHarness::new(client).direct_tools_with_code_fallback_for(|_| true))
+            .build()
+            .map_err(|error| error.to_string())?;
+        let (agent, events) = runtime
+            .spawn()
+            .harness_model(ModelSelection::new(HarnessFamily::Claude, MODEL_SONNET))
+            .build()
+            .await
+            .map_err(|error| error.to_string())?;
+        drop(events);
+        let _ = run_prompt(&agent, PromptRequest::new("Inspect the workspace.")).await?;
+        agent.shutdown().await.map_err(|error| error.to_string())?;
+        Ok(transport.captured())
+    })?;
+    let [request] = requests.as_slice() else {
+        return Err(format!(
+            "expected one fallback request, got {}",
+            requests.len()
+        ));
+    };
+    let wire = parse_wire(&request.body, "claude direct fallback")?;
+    let tools = wire["tools"]
+        .as_array()
+        .ok_or_else(|| "missing tools".to_owned())?;
+    let names = tools
+        .iter()
+        .filter_map(|tool| tool["name"].as_str())
+        .collect::<Vec<_>>();
+    let exec = names.iter().position(|name| *name == "exec");
+    if ["Bash", "Read", "Edit", "Write", "WebSearch", "WebFetch"]
+        .iter()
+        .any(|native| {
+            names
+                .iter()
+                .position(|name| name == native)
+                .zip(exec)
+                .is_none_or(|(direct, exec)| direct >= exec)
+        })
+        || !names.contains(&"wait")
+        || names.contains(&"provider_lookup")
+    {
+        return Err(format!("incorrect Claude fallback catalog: {names:?}"));
+    }
+    Ok(())
+}
+
 pub fn run(
     seed: u64,
     _mutation: PromptCacheMutation,
     stats: &mut PromptCacheStats,
     digest: &mut u64,
 ) -> Result<(), String> {
+    check_direct_fallback_wire(seed)?;
     check_folded_cache_ttl(seed, stats, digest)?;
     check_folded_requested_at(seed, stats, digest)?;
     check_folded_prefix(seed, stats, digest)?;
