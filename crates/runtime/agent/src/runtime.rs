@@ -569,7 +569,9 @@ fn assemble(
     }
     #[cfg(feature = "full")]
     let (subagents, subagent_updates) = {
-        let enabled = use_subagents && !data.subagents_disabled;
+        let enabled = use_subagents
+            && !data.subagents_disabled
+            && services.session_context().settings.no_subagents != Some(true);
         if enabled {
             let (delegates, updates) = crate::delegates::open(crate::delegates::Wiring {
                 continuation: !data.subagent_continuation_disabled,
