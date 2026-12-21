@@ -1045,7 +1045,8 @@ mod tests {
         assert!(
             !installed
                 .iter()
-                .any(|item| json_vec(&[item.clone()]) == json_vec(&[older_user.clone()])),
+                .any(|item| json_vec(std::slice::from_ref(item))
+                    == json_vec(std::slice::from_ref(&older_user))),
             "overflowing newer agent message must stop recency walk rather than retaining older messages out of order"
         );
         assert!(
@@ -1058,7 +1059,7 @@ mod tests {
         );
         let ctx_pos = installed
             .iter()
-            .position(|item| json_vec(&[item.clone()]) == json_vec(&initial_context))
+            .position(|item| json_vec(std::slice::from_ref(item)) == json_vec(&initial_context))
             .expect("initial_context present");
         assert_eq!(
             ctx_pos + 2,

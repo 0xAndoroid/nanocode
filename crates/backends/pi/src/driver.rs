@@ -3852,17 +3852,15 @@ mod tests {
                 )
             })
             .collect());
-        let (specs, routes) = collect_tool_specs(&runtime, "sess-pi")
-            .ok()
-            .expect("reconnected hand must expose tools");
+        let (specs, routes) =
+            collect_tool_specs(&runtime, "sess-pi").expect("reconnected hand must expose tools");
         let names: Vec<&str> = specs.iter().map(|spec| spec.name.as_str()).collect();
         assert_eq!(names, vec!["read", "bash", "edit", "write"]);
         assert_eq!(routes.len(), 4);
 
         // 4. Local/unpinned session (no pinned hand) still permits empty tool specs.
-        let (local_specs, _) = collect_tool_specs(&runtime, "sess-local")
-            .ok()
-            .expect("unpinned session may have no tools");
+        let (local_specs, _) =
+            collect_tool_specs(&runtime, "sess-local").expect("unpinned session may have no tools");
         assert!(local_specs.is_empty());
     }
 
