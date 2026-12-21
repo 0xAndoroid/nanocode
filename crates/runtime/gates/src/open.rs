@@ -20,7 +20,7 @@ use crate::effects::Tools;
 use crate::extract::{Decided, Extract, Summarized, used};
 use crate::facts::FactState;
 use crate::input::unframed;
-use crate::turns::TurnCursor;
+use crate::turns::{TurnCursor, TurnFact};
 use crate::waypoints::{Ungated, Waypoint, Waypoints};
 use crate::writer::{GateSession, GatesError};
 
@@ -499,7 +499,7 @@ impl GateSession {
         &self,
         entries: usize,
         extract: &dyn Extract,
-        each: &mut (dyn FnMut(OwnedFact<Box<RawValue>>) + Send),
+        each: &mut (dyn FnMut(TurnFact<'_>) -> Result<(), GatesError> + Send),
     ) -> Result<(), GatesError> {
         let mut cursor = TurnCursor::default();
         self.turn_facts_between(&mut cursor, 0, entries, extract, each)
@@ -515,7 +515,7 @@ impl GateSession {
         from: usize,
         to: usize,
         extract: &dyn Extract,
-        each: &mut (dyn FnMut(OwnedFact<Box<RawValue>>) + Send),
+        each: &mut (dyn FnMut(TurnFact<'_>) -> Result<(), GatesError> + Send),
     ) -> Result<(), GatesError> {
         let writer = self.writer()?;
         let held = writer.live().len();
@@ -546,7 +546,7 @@ impl GateSession {
         cursor: &'a mut TurnCursor,
         entry: &'a Entry,
         extract: &'a dyn Extract,
-        each: &'a mut (dyn FnMut(OwnedFact<Box<RawValue>>) + Send),
+        each: &'a mut (dyn FnMut(TurnFact<'_>) -> Result<(), GatesError> + Send),
     ) -> crate::GateFuture<'a, Result<(), GatesError>> {
         Box::pin(self.turn_fact_inner(cursor, entry, extract, each))
     }
@@ -556,7 +556,7 @@ impl GateSession {
         cursor: &mut TurnCursor,
         entry: &Entry,
         extract: &dyn Extract,
-        each: &mut (dyn FnMut(OwnedFact<Box<RawValue>>) + Send),
+        each: &mut (dyn FnMut(TurnFact<'_>) -> Result<(), GatesError> + Send),
     ) -> Result<(), GatesError> {
         if cursor.summarized
             && !matches!(
@@ -578,7 +578,7 @@ impl GateSession {
                 if input.kind == InputKind::Prompt {
                     cursor.started = Some(input.turn.clone());
                 }
-                each(Fact::Input(input));
+                each(TurnFact::Fact(&crate::facts::inlined(Fact::Input(input))))?;
             }
             Entry::Summary(content) => {
                 let bytes = match self.inline_bytes(content)? {
@@ -593,10 +593,20 @@ impl GateSession {
                     .started
                     .take()
                     .unwrap_or_else(|| std::mem::take(&mut cursor.turn));
-                each(closed(closing, *outcome, 0, None));
+                each(TurnFact::Fact(&crate::facts::inlined(closed(
+                    closing, *outcome, 0, None,
+                ))))?;
                 cursor.turn.clear();
             }
             Entry::Seen(_) => cursor.summarized = false,
+            Entry::Output { blocks, .. }
+                if !crate::sim::mutated(crate::sim::Mutation::TurnOutputSkipped) =>
+            {
+                each(TurnFact::Output {
+                    turn: &cursor.turn,
+                    blocks,
+                })?;
+            }
             Entry::Output { .. }
             | Entry::Result { .. }
             | Entry::Template(_)

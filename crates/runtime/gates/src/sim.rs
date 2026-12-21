@@ -50,6 +50,7 @@ pub enum Mutation {
     TurnStartPast,
     CloseByPrompt,
     TurnIndexStale,
+    TurnOutputSkipped,
     SnapshotHeadMisread,
     StaleClaimed,
     SteerOpenUnread,
@@ -66,7 +67,7 @@ pub enum Mutation {
 }
 
 impl Mutation {
-    pub const ALL: [Self; 56] = [
+    pub const ALL: [Self; 57] = [
         Self::None,
         Self::ReplyBeforeGate,
         Self::RedispatchOnResume,
@@ -110,6 +111,7 @@ impl Mutation {
         Self::TurnStartPast,
         Self::CloseByPrompt,
         Self::TurnIndexStale,
+        Self::TurnOutputSkipped,
         Self::SnapshotHeadMisread,
         Self::StaleClaimed,
         Self::SteerOpenUnread,
@@ -170,6 +172,7 @@ impl Mutation {
             Self::TurnStartPast => "gates_turn_start_past",
             Self::CloseByPrompt => "gates_close_by_prompt",
             Self::TurnIndexStale => "gates_turn_index_stale",
+            Self::TurnOutputSkipped => "gates_turn_output_skipped",
             Self::SnapshotHeadMisread => "gates_snapshot_head_misread",
             Self::StaleClaimed => "gates_stale_claimed",
             Self::SteerOpenUnread => "gates_steer_open_unread",

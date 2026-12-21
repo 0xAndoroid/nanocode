@@ -12,6 +12,7 @@ use nanocode_durability_core::{
     Fact, Input, InputKind, Marker, Outcome as FactOutcome, StoredFact, TurnStatus, Value,
     moved_after, pending_after,
 };
+use nanocode_gatelog::Block;
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 
@@ -59,7 +60,19 @@ pub struct TurnIndex {
     pub steers: Vec<IndexedSteer>,
 }
 
+pub(crate) enum TurnFact<'a> {
+    Fact(&'a StoredFact),
+    Output { turn: &'a str, blocks: &'a [Block] },
+}
+
 impl TurnIndex {
+    pub(crate) fn apply_turn(&mut self, fact: TurnFact<'_>, window: Option<u64>) {
+        match fact {
+            TurnFact::Fact(fact) => self.apply(fact, window),
+            TurnFact::Output { .. } => self.read(window),
+        }
+    }
+
     /// Folds one fact in. A prompt opens a turn once (a prompt for a turn it holds is ignored); a
     /// finished status closes it and retires the oldest closed turns past window; an interrupted
     /// status notes it. Every other fact leaves the index as it is.
@@ -262,6 +275,8 @@ pub(crate) struct TurnCursor {
 /// A turn index through the first entries of a live context, as a fold snapshot carries it.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub(crate) struct SnapshotTurns {
+    #[serde(default)]
+    pub(crate) includes_outputs: bool,
     /// The window the index retired closed turns by.
     pub(crate) window: Option<u64>,
     /// The sequence of the live context's first gate: a compaction starts a new one.

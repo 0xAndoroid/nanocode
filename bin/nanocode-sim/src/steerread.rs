@@ -15,20 +15,24 @@ use nanocode::{
     claude::transport::{HttpError, HttpFuture, HttpRequest, HttpResponse, HttpTransport},
     durability::{SessionRecord, SessionStore},
     session_host::{
-        Delivery, InboxHost, LoggedEvent, Next, PassEnd, SessionLog, TurnInbox, TurnLog, Wake,
+        Delivery, InboxHost, LoggedEvent, Next, PassEnd, SessionLog, TurnInbox, TurnLog, TurnState,
+        Wake,
     },
 };
 use nanocode_agent::GateLog;
+use nanocode_durability_core::{
+    Fact, Input, InputKind, Marker, ModelOut, Outcome, StoredFact, TurnStatus, Value,
+};
 use nanocode_gatelog::{Codec, MemoryGates};
-use nanocode_gates::{GateConfig, GateFacts, GateStateStore, SharedGates, Window};
+use nanocode_gates::{GateConfig, GateFactLog, GateFacts, GateStateStore, SharedGates, Window};
 use nanocode_sync::Atom;
-use serde_json::json;
+use serde_json::{json, value::to_raw_value};
 
 use crate::{
     executor::{Clock, Ended},
     rng::{FNV_OFFSET, fnv},
-    steercarry::{epoch, event_stream},
     sqlstore::SimSql,
+    steercarry::{epoch, event_stream},
 };
 
 const SESSION: &str = "0190f5a2-7c1e-7000-8000-00000057ee14";
@@ -313,12 +317,8 @@ impl nanocode_gates::Tools for NoEffects {
     }
 }
 
-async fn gate_log(
-    gates: &SharedGates,
-    wire: &Arc<Wire>,
-    host: &Arc<Host>,
-) -> Result<Turned, String> {
-    let facts = Arc::new(
+fn gate_facts(gates: &SharedGates) -> Arc<GateFacts> {
+    Arc::new(
         GateFacts::new(GateConfig {
             store: Arc::clone(gates),
             policy: nanocode_gates::Policy {
@@ -332,7 +332,15 @@ async fn gate_log(
             workspace: None,
         })
         .pin_model_boundaries(),
-    );
+    )
+}
+
+async fn gate_log(
+    gates: &SharedGates,
+    wire: &Arc<Wire>,
+    host: &Arc<Host>,
+) -> Result<Turned, String> {
+    let facts = gate_facts(gates);
     let store = nanocode::session_store(GateStateStore::new(Arc::clone(&facts)))
         .map_err(|error| format!("session store: {error}"))?;
     let log = GateLog::open(facts.log(SESSION), SESSION)
@@ -436,7 +444,132 @@ fn case(seed: u64, log: Log, crash: Crash) -> Result<u64, String> {
     Err(format!("{label}: still open after {EPOCHS_MAX} epochs"))
 }
 
+fn turn_inputs() -> Result<Vec<StoredFact>, String> {
+    let input = |kind, text, metadata: serde_json::Value| {
+        Ok(Fact::Input(Input {
+            turn: REQUEST.to_owned(),
+            kind,
+            value: Value::Inline(to_raw_value(&Prompt::new(text))?),
+            metadata: Value::Inline(to_raw_value(&metadata)?),
+            hand: None,
+            first: None,
+            session_id: None,
+            item_id: None,
+        }))
+    };
+    let steer = || InputKind::Steer {
+        message_id: Some(STEER_ID.to_owned()),
+    };
+    [
+        input(InputKind::Prompt, PROMPT, json!({})),
+        input(
+            steer(),
+            STEER_TEXT,
+            json!({"accepted_after_model_call_index": 0, "moved": true}),
+        ),
+        input(steer(), STEER_TEXT, json!({})),
+    ]
+    .into_iter()
+    .collect::<Result<_, serde_json::Error>>()
+    .map_err(|error| error.to_string())
+}
+
+async fn write_turn(log: &GateFactLog, outcome: Outcome, read: bool) -> Result<(), String> {
+    let mut facts = turn_inputs()?;
+    if read {
+        let response = json!({
+            "id": "answer", "type": "message", "role": "assistant", "model": MODEL,
+            "stop_reason": "end_turn", "usage": {"input_tokens": 10, "output_tokens": 10},
+            "content": [{"type": "text", "text": "answer with the steer"}]
+        });
+        facts.push(Fact::ModelOut(ModelOut {
+            turn: REQUEST.to_owned(),
+            response: Value::Inline(to_raw_value(&response).map_err(|error| error.to_string())?),
+            content: None,
+            duration_ns: None,
+            attempt: None,
+            time_to_first_event_ns: None,
+            time_to_first_output_ns: None,
+            replayed: false,
+        }));
+    }
+    facts.push(Fact::Marker(Marker::Status {
+        turn: REQUEST.to_owned(),
+        status: TurnStatus::Finished {
+            last: 0,
+            outcome,
+            result: to_raw_value(&json!({})).map_err(|error| error.to_string())?,
+            cost_usd: None,
+        },
+    }));
+    for fact in facts {
+        log.append_at_tip(Box::new(move |_, sink| sink.append(fact)))
+            .await
+            .map_err(|error| format!("record the turn: {error}"))?;
+    }
+    log.ack()
+        .await
+        .map(drop)
+        .map_err(|error| format!("commit the turn: {error}"))
+}
+
+async fn reopened_turn(outcome: Outcome, read: bool) -> Result<(), String> {
+    let gates: SharedGates = Arc::new(MemoryGates::new());
+    let log = gate_facts(&gates).log(SESSION);
+    write_turn(&log, outcome, read).await?;
+    drop(log);
+    let reopened = GateLog::open(gate_facts(&gates).log(SESSION), SESSION)
+        .await
+        .map_err(|error| format!("reopen the turn log: {error}"))?;
+    let steer = reopened
+        .turn(STEER_ID)
+        .await
+        .map_err(|error| error.to_string())?
+        .ok_or("the reopened log lost the steer")?;
+    let pending = reopened
+        .pending()
+        .await
+        .map_err(|error| error.to_string())?;
+    let queued = pending.iter().any(|turn| turn.request_id == STEER_ID);
+    let state = if read {
+        TurnState::Cancelled
+    } else {
+        TurnState::Queued
+    };
+    let result = steer
+        .result
+        .as_ref()
+        .map(|raw| serde_json::from_str::<serde_json::Value>(raw.get()))
+        .transpose()
+        .map_err(|error| error.to_string())?;
+    let steered = result
+        .as_ref()
+        .is_some_and(|result| result["steered"] == true);
+    if steer.state != state || queued == read || steered != read {
+        return Err(format!(
+            "reopen after {outcome:?} with read={read}: steer {:?}, pending={queued}, steered={steered}",
+            steer.state
+        ));
+    }
+    Ok(())
+}
+
+fn reopened_turns(seed: u64) -> Result<(), String> {
+    let clock = Clock::new();
+    crate::host::enter(seed, &clock);
+    let (_, result) = epoch(seed, &clock, "reopen steered turns", async {
+        for outcome in [Outcome::Failed, Outcome::Cancelled] {
+            for read in [false, true] {
+                reopened_turn(outcome, read).await?;
+            }
+        }
+        Ok(())
+    });
+    result.ok_or("reopen steered turns did not finish")?
+}
+
 pub(crate) fn check(seed: u64) -> Result<(u64, u64), String> {
+    reopened_turns(seed)?;
     let mut calls = 0;
     let mut digest = FNV_OFFSET;
     let mut wrong = Vec::new();

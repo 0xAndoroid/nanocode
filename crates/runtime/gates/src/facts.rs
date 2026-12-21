@@ -27,7 +27,7 @@ use crate::input::{framed, keyed_id};
 use crate::kept::Kept;
 use crate::open::Walk;
 use crate::task::GateTask;
-use crate::turns::{SnapshotTurns, TurnCursor, TurnIndex};
+use crate::turns::{SnapshotTurns, TurnCursor, TurnFact, TurnIndex};
 use crate::waypoints::Waypoints;
 use crate::writer::{Batch, GateSession, GatesError, Policy};
 use nanocode_tool_host::effects::EffectClass;
@@ -350,7 +350,7 @@ impl FactSeq {
     }
 }
 
-fn inlined(fact: OwnedFact<Box<RawValue>>) -> StoredFact {
+pub(crate) fn inlined(fact: OwnedFact<Box<RawValue>>) -> StoredFact {
     match fact {
         Fact::Base(base) => Fact::Base(Base {
             state: base.state,
@@ -404,7 +404,10 @@ fn inlined(fact: OwnedFact<Box<RawValue>>) -> StoredFact {
 }
 
 const fn names_turn(fact: &StoredFact) -> bool {
-    matches!(fact, Fact::Input(_) | Fact::Marker(Marker::Status { .. }))
+    matches!(
+        fact,
+        Fact::Input(_) | Fact::ModelOut(_) | Fact::Marker(Marker::Status { .. })
+    )
 }
 
 fn first_gate(live: &LiveContext) -> u64 {
@@ -431,7 +434,8 @@ fn covers(
     let Ok(covered) = usize::try_from(turns.entries) else {
         return false;
     };
-    turns.window == window
+    turns.includes_outputs
+        && turns.window == window
         && covered <= entries
         && first_gate(live) == turns.first
         && last_entry(live, covered) == turns.last
@@ -1183,11 +1187,13 @@ impl GateSession {
             },
         );
         self.turn_facts_between(&mut cursor, from, entries, extract, &mut |fact| {
-            index.apply(&inlined(fact), window);
+            index.apply_turn(fact, window);
+            Ok(())
         })
         .await?;
         let live = self.writer()?.live();
         Ok(SnapshotTurns {
+            includes_outputs: true,
             window,
             first: first_gate(live),
             entries: entries as u64,
@@ -1244,7 +1250,8 @@ impl GateSession {
             from as usize
         };
         self.turn_facts_between(&mut cursor, from, entries, extract, &mut |fact| {
-            index.apply(&inlined(fact), window);
+            index.apply_turn(fact, window);
+            Ok(())
         })
         .await?;
         if tail {
@@ -1263,16 +1270,19 @@ impl GateSession {
         keys: &AtomMap<String, Key>,
     ) -> Result<(TurnIndex, u64), GatesError> {
         let window = self.turn_window();
-        let fold = move |index: &mut TurnIndex, fact: &StoredFact| index.apply(fact, window);
+        let fold = move |index: &mut TurnIndex, fact: TurnFact<'_>| {
+            index.apply_turn(fact, window);
+            Ok(())
+        };
         let Some((index, last)) = self.indexed_turns(extract).await? else {
             return self
-                .turns_folded(TurnIndex::default(), extract, tools, keys, fold)
+                .turn_evidence_folded(TurnIndex::default(), extract, tools, keys, fold)
                 .await;
         };
         crate::sim::turn_index_used();
         if crate::sim::turn_index_verified() {
             let (folded, _) = self
-                .turns_folded(TurnIndex::default(), extract, tools, keys, fold)
+                .turn_evidence_folded(TurnIndex::default(), extract, tools, keys, fold)
                 .await?;
             if folded.digest() != index.digest() {
                 return Err(GatesError::Facts(format!(
@@ -1403,16 +1413,52 @@ impl GateSession {
     /// turns never holds them all.
     pub(crate) async fn turns_folded<S: Send>(
         &mut self,
-        mut state: S,
+        state: S,
         extract: &dyn Extract,
         tools: &dyn Tools,
         keys: &AtomMap<String, Key>,
         mut fold: impl FnMut(&mut S, &StoredFact) + Send,
     ) -> Result<(S, u64), GatesError> {
-        let mut each = |state: &mut S, fact: &StoredFact| {
-            if names_turn(fact) {
-                fold(state, fact);
+        self.turn_evidence_folded(state, extract, tools, keys, |state, fact| {
+            match fact {
+                TurnFact::Fact(fact) => fold(state, fact),
+                TurnFact::Output { turn, blocks } => {
+                    let response = extract.response(blocks).map_err(GatesError::Facts)?;
+                    fold(
+                        state,
+                        &Fact::ModelOut(ModelOut {
+                            turn: turn.to_owned(),
+                            response: Value::Inline(response),
+                            content: None,
+                            duration_ns: None,
+                            attempt: None,
+                            time_to_first_event_ns: None,
+                            time_to_first_output_ns: None,
+                            replayed: false,
+                        }),
+                    );
+                }
             }
+            Ok(())
+        })
+        .await
+    }
+
+    async fn turn_evidence_folded<S: Send>(
+        &mut self,
+        mut state: S,
+        extract: &dyn Extract,
+        tools: &dyn Tools,
+        keys: &AtomMap<String, Key>,
+        mut fold: impl FnMut(&mut S, TurnFact<'_>) -> Result<(), GatesError> + Send,
+    ) -> Result<(S, u64), GatesError> {
+        let mut each = |state: &mut S, fact: TurnFact<'_>| {
+            if let TurnFact::Fact(fact) = fact
+                && !names_turn(fact)
+            {
+                return Ok(());
+            }
+            fold(state, fact)
         };
         if matches!(self.log.retained, Retained::Unread)
             && self.log.trimmed.is_none()
@@ -1424,10 +1470,8 @@ impl GateSession {
                 && self.held_entries.0 == self.held_entries.1
                 && self.held_entries.1 == entries;
             if held_matches || !crate::sim::mutated(crate::sim::Mutation::ReplyWhenOpen) {
-                self.turn_facts(entries, extract, &mut |fact| {
-                    each(&mut state, &inlined(fact));
-                })
-                .await?;
+                self.turn_facts(entries, extract, &mut |fact| each(&mut state, fact))
+                    .await?;
                 let last = if held_matches {
                     self.held
                         .as_ref()
@@ -1456,12 +1500,10 @@ impl GateSession {
             None
         };
         if let Some(entries) = turn_entries {
-            self.turn_facts(entries, extract, &mut |fact| {
-                each(&mut state, &inlined(fact));
-            })
-            .await?;
+            self.turn_facts(entries, extract, &mut |fact| each(&mut state, fact))
+                .await?;
             for (_, fact) in &self.log.tail {
-                each(&mut state, fact);
+                each(&mut state, TurnFact::Fact(fact))?;
             }
             return Ok((state, self.log.last));
         }
@@ -1480,24 +1522,22 @@ impl GateSession {
             _ => None,
         };
         if let Some(entries) = held_entries {
-            self.turn_facts(entries, extract, &mut |fact| {
-                each(&mut state, &inlined(fact));
-            })
-            .await?;
+            self.turn_facts(entries, extract, &mut |fact| each(&mut state, fact))
+                .await?;
         } else if let Some(released) = self.log.released {
             for fact in self
                 .rebuild_prefix(released.base, released.entries, extract, tools)
                 .await?
             {
-                each(&mut state, &inlined(fact));
+                each(&mut state, TurnFact::Fact(&inlined(fact)))?;
             }
         } else {
             for (_, fact) in &self.log.prefix {
-                each(&mut state, fact);
+                each(&mut state, TurnFact::Fact(fact))?;
             }
         }
         for (_, fact) in &self.log.tail {
-            each(&mut state, fact);
+            each(&mut state, TurnFact::Fact(fact))?;
         }
         Ok((state, self.log.last))
     }
