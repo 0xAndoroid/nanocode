@@ -367,6 +367,11 @@ impl nanocode_agent_types::BackendFailure for ResponseError {
         self.responses_error()
             .is_some_and(|source| source.retry_advice().is_some())
     }
+    fn rejected(&self) -> bool {
+        self.responses_error()
+            .is_some_and(crate::client::ResponsesError::rejected)
+            && !crate::sim::mutated(crate::sim::Mutation::RejectedRetried)
+    }
     fn as_any(&self) -> &dyn std::any::Any {
         self
     }

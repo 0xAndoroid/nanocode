@@ -68,6 +68,10 @@ pub(super) fn retryable_api_error_received(
     Some((class, server_delay))
 }
 
+pub(super) fn api_error_status(event: &str) -> Option<u16> {
+    serde_json::from_str::<ApiErrorEnvelope>(event).ok()?.status
+}
+
 pub(super) fn api_error_has_code(event: &str, expected: &str) -> bool {
     let Ok(event) = serde_json::from_str::<ApiErrorEnvelope>(event) else {
         return false;
