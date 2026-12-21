@@ -9,7 +9,7 @@ fn sh(name: &str, src: &str) -> String {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("f"), "one\ntwo\nthree\nfour\n").unwrap();
-    let out = Command::new(env!("CARGO_BIN_EXE_psh"))
+    let out = Command::new(env!("CARGO_BIN_EXE_nanocode-psh-shell"))
         .arg("-c")
         .arg(src)
         .current_dir(&dir)
@@ -64,7 +64,7 @@ fn a_subshell_and_a_background_job_see_the_offset() {
 #[test]
 fn the_offset_after_the_shell_ends_is_past_its_lines() {
     // The shell reads one line of the file the outer command shares with it.
-    let psh = env!("CARGO_BIN_EXE_psh");
+    let psh = env!("CARGO_BIN_EXE_nanocode-psh-shell");
     let src = format!("{{ {psh} -c 'read a; echo \"$a\"'; cat; }} < f");
     assert_eq!(sh("exit", &src), "one\ntwo\nthree\nfour\n");
 }

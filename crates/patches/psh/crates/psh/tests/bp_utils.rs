@@ -9,7 +9,7 @@ fn sh(src: &str) -> (String, i32) {
         src.len() * 31 + src.bytes().map(usize::from).sum::<usize>()
     ));
     std::fs::create_dir_all(&dir).unwrap();
-    let out = Command::new(env!("CARGO_BIN_EXE_psh"))
+    let out = Command::new(env!("CARGO_BIN_EXE_nanocode-psh-shell"))
         .arg("-c")
         .arg(src)
         .current_dir(&dir)

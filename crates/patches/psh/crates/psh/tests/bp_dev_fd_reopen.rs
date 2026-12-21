@@ -9,7 +9,7 @@ fn sh(name: &str, src: &str) -> String {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("f"), "one\ntwo\nthree\nfour\n").unwrap();
-    let out = Command::new(env!("CARGO_BIN_EXE_psh"))
+    let out = Command::new(env!("CARGO_BIN_EXE_nanocode-psh-shell"))
         .arg("-c")
         .arg(src)
         .current_dir(&dir)

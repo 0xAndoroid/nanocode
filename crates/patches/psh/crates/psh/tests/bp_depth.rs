@@ -5,7 +5,7 @@
 use std::process::Command;
 
 fn sh(src: &str) -> (String, String, Option<i32>) {
-    let out = Command::new(env!("CARGO_BIN_EXE_psh"))
+    let out = Command::new(env!("CARGO_BIN_EXE_nanocode-psh-shell"))
         .arg("-c")
         .arg(src)
         .env_remove("FUNCNEST")
