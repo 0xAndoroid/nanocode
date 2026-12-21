@@ -44,48 +44,50 @@
   ],
   "local_artifacts": [
     {
-      "path": "src/builtin_tools/standard.rs",
-      "sha256": "2625e5d5a74f9b2d786dfed393891599f90b94f975b8e5ec110e2580dc814540"
+      "path": "tools/src/standard.rs",
+      "sha256": "92e89064fc87945cdc8ede792b9e58ebe60e56eac8760cde5c93652d96cbc093"
     },
     {
-      "path": "src/builtin_tools/apply_patch/apply_patch.lark",
+      "path": "tools/src/apply_patch/apply_patch.lark",
       "sha256": "d6367f4826ed608c424b0a308f3d6163527df63c22513d089b91863552f8bfeb"
     },
     {
       "path": "client/src/openai/config.rs",
-      "sha256": "503c577b0872803425795d6688303ceda76fd27b3932368847268422cfd5f224"
+      "sha256": "098576ee8618dae68755e2ae287253fa6b0c326fccb185b0bbd4fb9a76380570"
     },
     {
       "path": "src/model/input.rs",
-      "sha256": "67f2c540b2b42e47b817ac09e8393766478479a632ef996a9b97f7ae266ffc30"
+      "sha256": "cd3a59643b5c4d4a03905ae655439b2a9e15f31f5a452e1efe335a13bd371183"
     },
     {
       "path": "src/model/run/mod.rs",
-      "sha256": "562bf84e1d6b780f3b407ba891dd862ae987057b558972b8ee329444bdad94d2"
+      "sha256": "578724b3f134f45a957253bb9f4bbdca33b93ec6241eca41e2d79fa42e605e22"
     },
     {
       "path": "src/model/run/turn.rs",
-      "sha256": "5a17397c3088b690e49c3c27218356223d74fd4397cea3d940a8498ca8d01b8e"
+      "sha256": "a12ca041d1236eae4672b21cfa301ac75a4cfb37b06fa7b223db24c79e951592"
     },
     {
       "path": "src/model/run/lifecycle.rs",
-      "sha256": "c017640f37b96b4fa9fbad8637803658138bd1b8a0c68dbf5aee115b6cf56558"
+      "sha256": "36b509fee7e1032b28e1dd6c53da4ae8fbd4b3da6a3039bb4387d7fbd64fc3a7"
     },
     {
       "path": "src/model/run/responses.rs",
-      "sha256": "ae257e023df2cfd08532c31645572c8bbc1b4a268930107b2a92467b9ad976f1"
+      "sha256": "51be8e016aac80a3727d148d15a77ca1be5b057980ac2b73d07f98b0c47f2282"
     },
     {
       "path": "src/model/run/tool_calls.rs",
-      "sha256": "e2e006ca319609e54827fc8e71477fe1a2fcc26076aa23ded341add07da21f7a"
+      "sha256": "89a9b0645b0b6ff9f274adc19c69a91610170fe0da5da5d56fe2884de0611b91"
     },
     {
       "path": "src/model/run/continuation.rs",
-      "sha256": "253e2928e66308114e7bf76168a57628a5fd78ced4269e5889ef36a435b86e42"
+      "sha256": "2efda9ad82058d185a738ecf131d86db66e3da11bd5538bb3df5d157d4b8a5d7"
     }
   ],
-  "scope": "Reviewed StandardTool definitions only, before host routing or Code Mode exposure. Tool source and implementation hashes certify the reviewed artifacts; they are not an automatic Rust semantic equivalence proof. Input names, descriptions, schemas, strict=false and apply_patch grammar match the selected upstream profile. Output schemas remain host metadata and are skipped on the Responses wire, as upstream does. Host handlers, availability, Code Mode, remote routing, permission policy, output budgets and result rendering are SDK behavior.",
+  "scope": "Reviewed StandardTool definitions only, before host routing or Code Mode exposure. Tool source and implementation hashes certify the reviewed artifacts; they are not an automatic Rust semantic equivalence proof. For exec_command, write_stdin and apply_patch, input names, descriptions, schemas, strict=false and apply_patch grammar match the selected upstream profile. For view_image, the input name, parameter names, types, enum values, required fields, strict=false and additionalProperties=false match the selected upstream profile, with two intentional SDK description deviations introduced in b638e3f9f: both the top-level view_image description and the detail parameter description document the SDK default 1,568 px longest-side downscaling for high detail and original for full resolution up to model and transport limits. StandardTool::ViewAudio (view_audio) and StandardTool::ViewPdf (view_pdf) are SDK-only extensions not present in the pinned upstream Codex profile. Output schemas remain host metadata and are skipped on the Responses wire, as upstream does. Host handlers, availability, Code Mode, remote routing, permission policy, output budgets and result rendering are SDK behavior.",
   "extensions": {
+    "view_audio": "SDK-only StandardTool extension for local audio inspection (added in 07dc2595c); not present in the pinned upstream Codex profile.",
+    "view_pdf": "SDK-only StandardTool extension for local PDF inspection (added in 501204eb3); not present in the pinned upstream Codex profile.",
     "web.run": "Local function adapter to the search endpoint, not the upstream provider server tool type web_search.",
     "image_gen.imagegen": "Local function adapter to image HTTP endpoints, not a claim of upstream provider server tool parity.",
     "extensions/specs.json": "SDK attachment and agent extensions, with caller-controlled lifecycle contracts; not upstream Codex tool parity."
