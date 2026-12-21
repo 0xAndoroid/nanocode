@@ -597,6 +597,39 @@ impl Shared {
         self.client.send(method, &self.url, headers, body).await
     }
 
+    async fn send_post(
+        &self,
+        state: Option<&SessionState>,
+        body: &[u8],
+    ) -> Result<Reply, PostError> {
+        let headers = state.map_or_else(HeaderMap::new, session_headers);
+        let response = self
+            .send(&Method::POST, post_headers(headers), body)
+            .await
+            .map_err(PostError::Failed)?;
+        let status = response.status;
+        let source = matches!(self.auth, HttpAuth::Source(_));
+        if !source && let Some(error) = challenge_error(&response) {
+            return Err(PostError::Failed(error));
+        }
+        if status == StatusCode::NOT_FOUND && state.is_some_and(|state| state.id.is_some()) {
+            return Err(PostError::SessionExpired);
+        }
+        if source && !status.is_success() {
+            let message = match status {
+                StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
+                    "authorization refused; login required".to_owned()
+                }
+                _ => format!("unexpected server response: HTTP {}", status.as_u16()),
+            };
+            return Err(PostError::Failed(
+                TransportError::with_status(message, status.as_u16())
+                    .with_retry_after(nanocode_http::layer::retry::retry_after(&response.headers)),
+            ));
+        }
+        Ok(response)
+    }
+
     async fn send(
         &self,
         method: &Method,
@@ -661,12 +694,7 @@ impl Shared {
         let body = initialize
             .to_vec()
             .map_err(|error| TransportError::unsent(format!("Deserialize error: {error}")))?;
-        let mut response = self
-            .send(&Method::POST, post_headers(HeaderMap::new()), &body)
-            .await?;
-        if let Some(error) = challenge_error(&response) {
-            return Err(error);
-        }
+        let mut response = self.send_post(None, &body).await?;
         let status = response.status;
         if matches!(status, StatusCode::ACCEPTED | StatusCode::NO_CONTENT) {
             return Err("unexpected server response: expect initialized, accepted".into());
@@ -819,19 +847,10 @@ impl Shared {
                 "Deserialize error: {error}"
             )))
         })?;
-        let response = self
-            .send(&Method::POST, post_headers(session_headers(state)), &body)
-            .await
-            .map_err(PostError::Failed)?;
-        if let Some(error) = challenge_error(&response) {
-            return Err(PostError::Failed(error));
-        }
+        let response = self.send_post(Some(state), &body).await?;
         let status = response.status;
         if matches!(status, StatusCode::ACCEPTED | StatusCode::NO_CONTENT) {
             return Ok(());
-        }
-        if status == StatusCode::NOT_FOUND && state.id.is_some() {
-            return Err(PostError::SessionExpired);
         }
         let content_type = content_type(&response);
         let empty = response

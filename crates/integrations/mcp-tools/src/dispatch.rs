@@ -1278,9 +1278,28 @@ class Handler(BaseHTTPRequestHandler):
         self.empty(200)
     def do_POST(self):
         body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
+        request = json.loads(body)
+        if len(sys.argv) > 2 and request["method"] == sys.argv[2]:
+            token = self.headers.get("Authorization", "")
+            with open(sys.argv[3], "a") as log:
+                print(token, file=log)
+            status = int(sys.argv[4] if token == expected else sys.argv[5])
+            data = json.dumps({"jsonrpc": "2.0", "id": request["id"],
+                               "error": {"code": -32000, "message": "body-sentinel " + token}}).encode()
+            self.send_response(status)
+            if status == 401:
+                self.send_header("WWW-Authenticate", "challenge-sentinel " + token)
+            elif status == 400:
+                self.send_header("WWW-Authenticate", 'Bearer error="invalid_request"')
+            if status >= 500:
+                data = ("plain-sentinel " + token).encode()
+            self.send_header("Content-Type", "text/plain" if status >= 500 else "application/json")
+            self.send_header("Retry-After", "7")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            return self.wfile.write(data)
         if self.headers.get("Authorization") != expected:
             return self.empty(401)
-        request = json.loads(body)
         if "id" not in request:
             return self.empty(202)
         method = request["method"]
@@ -1336,6 +1355,8 @@ server.serve_forever()
 
     #[derive(Default)]
     struct Flaky {
+        rotate: bool,
+        rejections: AtomicUsize,
         failures: AtomicUsize,
         listed: std::sync::atomic::AtomicBool,
     }
@@ -1378,7 +1399,14 @@ server.serve_forever()
             'life1: 'async_trait,
             Self: 'async_trait,
         {
-            Box::pin(async move { Err("the fixture token never changes".to_owned()) })
+            Box::pin(async move {
+                self.rejections.fetch_add(1, Ordering::SeqCst);
+                if self.rotate {
+                    Ok("rotated-sentinel".to_owned())
+                } else {
+                    Err("the fixture token never changes".to_owned())
+                }
+            })
         }
     }
 
@@ -1445,8 +1473,13 @@ server.serve_forever()
 
     impl HttpServer {
         fn spawn() -> Self {
+            Self::with_args(&[])
+        }
+
+        fn with_args(args: &[&str]) -> Self {
             let mut child = Command::new("python3")
                 .args(["-I", "-c", HTTP_SERVER, SECRET])
+                .args(args)
                 .stdout(Stdio::piped())
                 .spawn()
                 .expect("spawn HTTP fixture");
@@ -2073,6 +2106,82 @@ server.serve_forever()
             assert_eq!(scratch.starts("alpha"), 2);
             assert_eq!(scratch.calls("alpha", "flood"), 1);
         });
+    }
+
+    fn source_refusals(method: &str) {
+        let scratch = Scratch::new(method.replace('/', "-").as_str());
+        for (first, next, rotate, rejected) in [
+            ("401", "401", false, 1),
+            ("403", "403", true, 0),
+            ("401", "401", true, 2),
+            ("401", "403", true, 1),
+            ("401", "400", true, 1),
+            ("400", "400", true, 0),
+            ("404", "404", true, 0),
+            ("405", "405", true, 0),
+            ("307", "307", true, 0),
+            ("401", "503", true, 1),
+            ("500", "500", true, 0),
+        ] {
+            let log = format!("{first}-{next}-{rotate}");
+            let path = scratch.0.join(&log);
+            let http = HttpServer::with_args(&[method, &path.to_string_lossy(), first, next]);
+            let source = Arc::new(Flaky {
+                rotate,
+                ..Flaky::default()
+            });
+            let dispatch = Mcp::builder()
+                .server(
+                    "remote",
+                    McpServer::http(format!("http://127.0.0.1:{}/mcp", http.1))
+                        .bearer_source(source.clone()),
+                )
+                .build_dispatch()
+                .expect("dispatcher");
+            let message = runtime().block_on(async {
+                if method == "tools/call" {
+                    let output = call(&dispatch, "mcp__remote__echo", json!({"text":"test"})).await;
+                    assert!(!output.success);
+                    text(&output)
+                } else {
+                    let output = run(&dispatch, json!({"op":"search","query":"echo"})).await;
+                    output.structured_result()["failed"]["remote"]
+                        .as_str()
+                        .expect("failed discovery")
+                        .to_owned()
+                }
+            });
+            assert!(
+                !message.contains(SECRET) && !message.contains("sentinel"),
+                "response text reached {method} on {first} -> {next}"
+            );
+            if method == "tools/call" && next.starts_with('4') && next != "401" {
+                assert_eq!(
+                    message,
+                    format!("MCP server `remote` refused `mcp__remote__echo`: HTTP {next}")
+                );
+            } else if matches!(next, "401" | "403") {
+                assert!(message.contains("authorization refused; login required"));
+            } else {
+                assert!(message.contains(&format!("HTTP {next}")), "{message}");
+            }
+            let mut expected = vec![format!("Bearer {SECRET}")];
+            if first == "401" && rotate {
+                expected.push("Bearer rotated-sentinel".to_owned());
+            }
+            assert_eq!(scratch.notes(&log), expected);
+            assert_eq!(source.rejections.load(Ordering::SeqCst), rejected);
+        }
+    }
+
+    #[test]
+    fn source_refusals_are_bounded_in_discovery() {
+        source_refusals("initialize");
+    }
+
+    #[test]
+    fn source_refusals_are_bounded_in_direct_calls() {
+        source_refusals("tools/call");
     }
 
     #[test]
