@@ -712,6 +712,20 @@ impl<'a> ResponsesInput<'a> {
         }
     }
 
+    pub(crate) fn contains_file(self) -> bool {
+        self.first
+            .iter()
+            .chain(self.second)
+            .chain(self.tail)
+            .any(|item| file_count(item) > 0)
+            || self.history.is_some_and(|history| {
+                let (files, _) = history.files_before(history.len());
+                files > 0
+                    && (self.history_start == 0
+                        || files > history.files_before(self.history_start).0)
+            })
+    }
+
     #[must_use]
     pub fn iter(self) -> ResponsesInputIter<'a> {
         ResponsesInputIter {

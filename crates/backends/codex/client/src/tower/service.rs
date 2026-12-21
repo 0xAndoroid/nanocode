@@ -1516,6 +1516,14 @@ impl ResponsesService {
                 {
                     request.force_full_replay();
                 }
+                if matches!(transport, ResponsesTransport::WebSocket)
+                    && request.input().contains_file()
+                {
+                    if connection.socket.is_some() {
+                        connection.invalidate(ConnectionPurpose::Reconnect);
+                    }
+                    request.force_full_replay();
+                }
                 nanocode_trace::Span::current().record("replay.mode", request.replay_mode());
                 nanocode_trace::Span::current()
                     .record("model.input.item_count", request.input_item_count());
