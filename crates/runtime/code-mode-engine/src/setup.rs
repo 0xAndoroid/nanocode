@@ -77,7 +77,7 @@ pub(crate) fn node(builder: Builder) -> Builder {
 }
 
 #[cfg(not(feature = "builtins"))]
-pub(crate) fn node(builder: Builder) -> Builder {
+pub(crate) const fn node(builder: Builder) -> Builder {
     builder
 }
 

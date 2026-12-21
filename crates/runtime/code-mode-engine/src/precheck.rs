@@ -132,12 +132,12 @@ fn tools_is_shadowed(bytes: &[u8]) -> bool {
 }
 
 #[inline]
-fn is_ident_start(b: u8) -> bool {
+const fn is_ident_start(b: u8) -> bool {
     b.is_ascii_alphabetic() || b == b'_' || b == b'$'
 }
 
 #[inline]
-fn is_ident_continue(b: u8) -> bool {
+const fn is_ident_continue(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_' || b == b'$'
 }
 
@@ -241,7 +241,7 @@ struct Scanner<'a> {
 }
 
 impl<'a> Scanner<'a> {
-    fn new(bytes: &'a [u8]) -> Self {
+    const fn new(bytes: &'a [u8]) -> Self {
         Self { bytes, pos: 0 }
     }
 
@@ -256,7 +256,7 @@ impl<'a> Scanner<'a> {
     }
 
     #[inline]
-    fn advance(&mut self) {
+    const fn advance(&mut self) {
         if self.pos < self.bytes.len() {
             self.pos += 1;
         }
@@ -271,7 +271,7 @@ impl<'a> Scanner<'a> {
         }
     }
 
-    fn skip_block_comment(&mut self) {
+    const fn skip_block_comment(&mut self) {
         self.pos += 2;
         while self.pos + 1 < self.bytes.len() {
             if self.bytes[self.pos] == b'*' && self.bytes[self.pos + 1] == b'/' {
