@@ -1025,6 +1025,14 @@ impl State {
     }
 
     pub(super) async fn abandoned(&self, id: &str) -> Result<Option<ContentBlock>> {
+        self.abandoned_with_reason(id, None).await
+    }
+
+    pub(super) async fn abandoned_with_reason(
+        &self,
+        id: &str,
+        reason: Option<String>,
+    ) -> Result<Option<ContentBlock>> {
         let Some(facts) = self.facts() else {
             return Ok(None);
         };
@@ -1042,7 +1050,7 @@ impl State {
             return facts.read(result_of(id)).await;
         }
         let settled = match &self.abandon {
-            Some(abandon) => abandon(id.to_owned())
+            Some(abandon) => abandon(id.to_owned(), reason)
                 .await
                 .map_err(durable::recovery_error)?
                 .is_some(),

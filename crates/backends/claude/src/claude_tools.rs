@@ -94,9 +94,9 @@ pub(super) fn install(
         Box::pin(async move { Call::recover(&runtime, &name, &invocation).await })
     }));
     let abandon = Arc::clone(&runtime);
-    native.abandon = Some(Arc::new(move |call_id| {
+    native.abandon = Some(Arc::new(move |call_id, reason| {
         let runtime = Arc::clone(&abandon);
-        Box::pin(async move { runtime.abandon(&call_id).await })
+        Box::pin(async move { runtime.abandon_with_reason(&call_id, reason).await })
     }));
     let preempt = Arc::clone(&guard);
     native.code_turn_preempt.push(Arc::new(move || {

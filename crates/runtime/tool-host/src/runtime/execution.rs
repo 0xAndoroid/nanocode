@@ -66,10 +66,15 @@ impl ToolRuntime {
     }
 
     pub async fn abandon(&self, call_id: &str) -> Result<Option<ToolOutput>, String> {
-        match &self.effect_gate {
-            Some(gate) => gate.abandon(call_id).await,
-            None => Ok(None),
-        }
+        self.abandon_with_reason(call_id, None).await
+    }
+
+    pub async fn abandon_with_reason(
+        &self,
+        call_id: &str,
+        reason: Option<String>,
+    ) -> Result<Option<ToolOutput>, String> {
+        crate::effects::abandon(self.effect_gate.as_deref(), call_id, reason).await
     }
 
     async fn barrier(&self) -> Result<(), CodeModeHostError> {

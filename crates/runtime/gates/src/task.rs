@@ -273,14 +273,15 @@ impl GateTask {
         tools: Arc<dyn Tools>,
         keys: Arc<AtomMap<String, Key>>,
         call: String,
+        reason: String,
         owners: Option<Arc<AtomMap<String, String>>>,
-    ) -> Result<Option<&'static str>, GatesError> {
+    ) -> Result<Option<String>, GatesError> {
         let tip = Arc::clone(&self.tip);
         owned!(self, |session| {
             if !crate::sim::mutated(crate::sim::Mutation::AbandonUndrained) {
                 session.drain(&*extract, &*tools, &keys).await?;
             }
-            let result = session.abandon_call(&call, &*extract, &keys)?;
+            let result = session.abandon_call(&call, &*extract, &keys, reason)?;
             if let Some(owners) = owners {
                 owners.remove_if(&call, |owner| owner == session.session().id());
             }

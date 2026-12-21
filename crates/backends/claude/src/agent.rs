@@ -499,6 +499,7 @@ type ToolRecovery = Arc<dyn Fn(&str, ClaudeToolInvocation) -> ToolResultFuture +
 type ToolAbandon = Arc<
     dyn Fn(
             String,
+            Option<String>,
         )
             -> BackendFuture<std::result::Result<Option<nanocode_tool_host::ToolOutput>, String>>
         + Send
