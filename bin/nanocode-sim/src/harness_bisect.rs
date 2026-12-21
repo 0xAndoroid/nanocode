@@ -1,3 +1,5 @@
+mod direct_tools;
+
 use std::{ops::Range, process::ExitCode, sync::Arc};
 
 use nanocode::claude::{
@@ -36,6 +38,7 @@ pub enum HarnessBisectMutation {
     ResetPersistentBudget,
     AllowUltraForPersistent,
     CodexLiteParallelToolCalls,
+    CodexDirectWebRunOffered,
 }
 
 impl HarnessBisectMutation {
@@ -48,6 +51,7 @@ impl HarnessBisectMutation {
         Self::ResetPersistentBudget,
         Self::AllowUltraForPersistent,
         Self::CodexLiteParallelToolCalls,
+        Self::CodexDirectWebRunOffered,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -61,6 +65,7 @@ impl HarnessBisectMutation {
             "reset_persistent_budget" => Some(Self::ResetPersistentBudget),
             "allow_ultra_for_persistent" => Some(Self::AllowUltraForPersistent),
             "codex_lite_parallel_tool_calls" => Some(Self::CodexLiteParallelToolCalls),
+            "codex_direct_web_run_offered" => Some(Self::CodexDirectWebRunOffered),
             _ => None,
         }
     }
@@ -76,6 +81,7 @@ impl HarnessBisectMutation {
             Self::ResetPersistentBudget => "reset_persistent_budget",
             Self::AllowUltraForPersistent => "allow_ultra_for_persistent",
             Self::CodexLiteParallelToolCalls => "codex_lite_parallel_tool_calls",
+            Self::CodexDirectWebRunOffered => "codex_direct_web_run_offered",
         }
     }
 
@@ -864,6 +870,7 @@ fn run_seed_inner(seed: u64, mutation: HarnessBisectMutation) -> Outcome {
         })
         .and_then(|()| check_code_mode_image_forwarding(seed, mutation, &mut stats, &mut digest))
         .and_then(|()| check_codex_refusal_surface(seed, mutation, &mut stats, &mut digest))
+        .and_then(|()| direct_tools::verify(seed, mutation))
         .and_then(|()| check_early_stop_guard(seed, mutation, &mut stats, &mut digest))
         .err();
 

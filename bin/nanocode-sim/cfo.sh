@@ -913,6 +913,7 @@ default_table='
 1 canary_harness_bisect_reset_persistent_budget canary:8 --scenario harness_bisect --mutation reset_persistent_budget
 1 canary_harness_bisect_allow_ultra_for_persistent canary:8 --scenario harness_bisect --mutation allow_ultra_for_persistent
 1 canary_harness_bisect_codex_lite_parallel_tool_calls canary:8 --scenario harness_bisect --mutation codex_lite_parallel_tool_calls
+1 canary_harness_bisect_codex_direct_web_run_offered canary:8 --scenario harness_bisect --mutation codex_direct_web_run_offered
 4 audit_parity pass --scenario audit_parity
 1 audit_parity_twice pass --scenario audit_parity --twice
 1 canary_audit_parity_schema_order_variance canary:8 --scenario audit_parity --mutation schema_order_variance
