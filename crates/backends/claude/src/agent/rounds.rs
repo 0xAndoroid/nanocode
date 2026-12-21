@@ -750,9 +750,9 @@ pub(super) fn run_rounds<'a>(
                                     "Claude used deferred tool before discovery",
                                 ));
                             }
-                            let handler = if (definition.is_none()
-                                && !super::async_tools::is_wait(state, name))
-                                || (state.code_only && name != "python")
+                            let handler = if super::async_tools::is_wait(state, name) {
+                                state.handlers.get(name)
+                            } else if definition.is_none() || (state.code_only && name != "python")
                             {
                                 None
                             } else if cursor.dynamic_tool_names.contains(name) {
