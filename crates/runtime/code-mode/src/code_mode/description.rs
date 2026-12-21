@@ -546,8 +546,7 @@ pub fn python_description_with(
     let mcp_servers = definitions
         .iter()
         .find(|spec| spec.name() == MCP_DISPATCH_TOOL)
-        .map(|spec| spec.description().trim())
-        .filter(|servers| !servers.is_empty());
+        .map(|spec| spec.description().trim());
     let definitions = definitions
         .iter()
         .filter(|spec| spec.name() != MCP_DISPATCH_TOOL)
@@ -611,10 +610,14 @@ pub fn python_description_with(
         }
     }
     if let Some(servers) = mcp_servers {
-        let _ = write!(
-            description,
-            "\n\n{PYTHON_MCP_SERVERS}\n{servers}\n{PYTHON_MCP_GUIDANCE}"
-        );
+        if servers.is_empty() {
+            let _ = write!(description, "\n\n{PYTHON_MCP_GUIDANCE}");
+        } else {
+            let _ = write!(
+                description,
+                "\n\n{PYTHON_MCP_SERVERS}\n{servers}\n{PYTHON_MCP_GUIDANCE}"
+            );
+        }
     }
     if has_deferred_tools {
         description.push_str(
