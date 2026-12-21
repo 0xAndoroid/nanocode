@@ -974,11 +974,17 @@ impl Inner {
         let Some(turn) = self.turns.get().get(&key).cloned() else {
             return Ok(false);
         };
-        let removed = turn.steers.update(|steers| {
-            let found = steers
+        let removed = turn.steers.try_update(|steers| {
+            let position = steers
                 .iter()
-                .position(|steer| steer.id.as_deref() == Some(id));
-            found.map(|position| steers.remove(position))
+                .position(|steer| steer.id.as_deref() == Some(id))?;
+            let steer = &steers[position];
+            if steer.bound.is_some()
+                || (steer.index.is_some() && steers.iter().any(|other| other.index > steer.index))
+            {
+                return None;
+            }
+            Some(steers.remove(position))
         });
         let Some(steer) = removed else {
             return Ok(false);
@@ -1315,8 +1321,24 @@ impl Inner {
         turn: &Turn,
         batched: bool,
     ) -> Result<()> {
-        for steer in turn.steers.update(std::mem::take) {
-            if let (Some(owner), Some(index)) = (&self.config.durable, steer.index) {
+        let active = self
+            .turns
+            .get()
+            .get(&turn.key)
+            .cloned()
+            .ok_or_else(stopped)?;
+        let (sender, receiver) = nanocode_sync::oneshot::channel();
+        let job: crate::driver::Job = Box::new(move || {
+            Box::pin(async move {
+                drop(sender.send(active.steers.set(Vec::new())));
+            })
+        });
+        self.steer_jobs.send(job).map_err(|_| stopped())?;
+        let pending = receiver.await.map_err(|_| stopped())?;
+        if let Some(owner) = &self.config.durable {
+            let mut indices: Vec<_> = pending.iter().filter_map(|steer| steer.index).collect();
+            indices.sort_unstable();
+            for index in indices.into_iter().rev() {
                 owner
                     .withdraw_steer(turn.id.clone(), index)
                     .await

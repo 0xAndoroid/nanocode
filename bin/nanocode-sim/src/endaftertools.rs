@@ -32,8 +32,10 @@ const PROMPT: &str = "ENDTURN check the ledger";
 const REQUEST: &str = "turn-end";
 const NEXT_PROMPT: &str = "NEXTTURN what changed";
 const NEXT_REQUEST: &str = "turn-after-end";
-const STEER_ID: &str = "steer-unread";
-const STEER_TEXT: &str = "UNREADMARK use the second ledger";
+const UNREAD: [(&str, &str); 2] = [
+    ("steer-unread", "UNREADMARK use the second ledger"),
+    ("steer-queued", "UNREADMARK reconcile both ledgers"),
+];
 const STEER_MARK: &str = "UNREADMARK";
 const LATE_ID: &str = "steer-late";
 const LATE_TEXT: &str = "LATEMARK use the third ledger";
@@ -274,7 +276,7 @@ fn tools(wire: &Arc<Wire>) -> Result<Tools, String> {
         .map_err(|error| format!("tools: {error}"))
 }
 
-async fn open(backend: Backend, wire: &Arc<Wire>, kv: &SimSql) -> Result<nanocode::Agent, String> {
+fn runtime(backend: Backend, wire: &Arc<Wire>, kv: &SimSql) -> Result<Nanocode, String> {
     let store =
         nanocode::session_store(kv.store()).map_err(|error| format!("session store: {error}"))?;
     let builder = Nanocode::builder(crate::context())
@@ -282,7 +284,7 @@ async fn open(backend: Backend, wire: &Arc<Wire>, kv: &SimSql) -> Result<nanocod
         .thinking(Thinking::Low)
         .workspace(std::env::temp_dir())
         .durability(store);
-    let runtime = match backend {
+    match backend {
         Backend::Claude => {
             let client = ClaudeClient::messages_api(
                 BASE_URL,
@@ -350,7 +352,11 @@ async fn open(backend: Backend, wire: &Arc<Wire>, kv: &SimSql) -> Result<nanocod
             .model(CLAUDE_MODEL.to_owned())
             .build(),
     }
-    .map_err(|error| format!("runtime build: {error}"))?;
+    .map_err(|error| format!("runtime build: {error}"))
+}
+
+async fn open(backend: Backend, wire: &Arc<Wire>, kv: &SimSql) -> Result<nanocode::Agent, String> {
+    let runtime = runtime(backend, wire, kv)?;
     let spawn = runtime.spawn().session_id(SESSION);
     let opened = match backend {
         Backend::Claude => {
@@ -381,11 +387,25 @@ async fn open(backend: Backend, wire: &Arc<Wire>, kv: &SimSql) -> Result<nanocod
     Ok(agent)
 }
 
+async fn check_withdrawn(agent: &nanocode::Agent) -> Result<(), String> {
+    for (id, text) in UNREAD {
+        let receipt = agent
+            .steer_receipt(id.to_owned(), Prompt::new(text))
+            .await
+            .map_err(|error| format!("steer receipt {id}: {error}"))?;
+        if receipt != SteerReceiptStatus::Withdrawn {
+            return Err(format!(
+                "the receipt for {id} was {receipt:?}, not Withdrawn"
+            ));
+        }
+    }
+    Ok(())
+}
+
 struct Seen {
     first: nanocode::TurnResult,
     late: Result<(), NanocodeError>,
     requests: usize,
-    receipt: SteerReceiptStatus,
     next: nanocode::TurnResult,
 }
 
@@ -398,9 +418,21 @@ async fn turns(backend: Backend, wire: &Arc<Wire>, kv: &SimSql) -> Result<Seen, 
     while !wire.held.load(Ordering::Acquire) {
         nanocode_platform::sleep(POLL).await;
     }
-    turn.steer_with_id(STEER_ID.to_owned(), Prompt::new(STEER_TEXT))
-        .await
-        .map_err(|error| format!("steer: {error}"))?;
+    for (id, text) in UNREAD {
+        turn.steer_with_id(id.to_owned(), Prompt::new(text))
+            .await
+            .map_err(|error| format!("steer {id}: {error}"))?;
+    }
+    if wire.arrival == Arrival::Answer && backend != Backend::Pi {
+        let (first, _) = UNREAD[0];
+        if turn
+            .withdraw_steer(first.to_owned())
+            .await
+            .map_err(|error| format!("withdraw non-tail steer: {error}"))?
+        {
+            return Err("withdrew the older of two pending steers".to_owned());
+        }
+    }
     turn.control()
         .end_after_tools()
         .await
@@ -414,10 +446,7 @@ async fn turns(backend: Backend, wire: &Arc<Wire>, kv: &SimSql) -> Result<Seen, 
         .await
         .map_err(|error| format!("ended turn: {error}"))?;
     let requests = wire.bodies.get().len();
-    let receipt = agent
-        .steer_receipt(STEER_ID.to_owned(), Prompt::new(STEER_TEXT))
-        .await
-        .map_err(|error| format!("steer receipt: {error}"))?;
+    check_withdrawn(&agent).await?;
     let next = agent
         .prompt(PromptRequest::new(NEXT_PROMPT).request_id(NEXT_REQUEST))
         .await
@@ -429,7 +458,6 @@ async fn turns(backend: Backend, wire: &Arc<Wire>, kv: &SimSql) -> Result<Seen, 
         first,
         late,
         requests,
-        receipt,
         next,
     })
 }
@@ -465,12 +493,6 @@ fn judged(wire: &Wire, arrival: Arrival, seen: &Seen) -> Vec<String> {
             seen.late.as_ref().map_err(ToString::to_string)
         ));
     }
-    if seen.receipt != SteerReceiptStatus::Withdrawn {
-        wrong.push(format!(
-            "the unread steer's receipt was {:?}, not Withdrawn",
-            seen.receipt
-        ));
-    }
     if seen.next.final_message() != DONE {
         wrong.push(format!(
             "the next turn's final message was {:?}",
@@ -498,6 +520,47 @@ fn judged(wire: &Wire, arrival: Arrival, seen: &Seen) -> Vec<String> {
     wrong
 }
 
+async fn recover(backend: Backend, wire: &Arc<Wire>, kv: &SimSql) -> Result<(), String> {
+    let (agent, events) = runtime(backend, wire, kv)?
+        .open_session(SESSION)
+        .await
+        .map_err(|error| format!("reopen: {error}"))?;
+    drop(events);
+    check_withdrawn(&agent).await?;
+    let before = wire.bodies.get().len();
+    let mut wake = PromptRequest::new("Resume the ledger").request_id("turn-wake");
+    for (id, text) in UNREAD {
+        wake = wake.carry_steer(id, Prompt::new(text));
+    }
+    agent
+        .prompt(wake)
+        .await
+        .map_err(|error| format!("wake: {error}"))?
+        .result()
+        .await
+        .map_err(|error| format!("wake result: {error}"))?;
+    let store = nanocode::session_store(kv.store()).map_err(|error| format!("store: {error}"))?;
+    let bodies = wire.bodies.get();
+    let [body] = &bodies[before..] else {
+        return Err("wake did not make exactly one model request".to_owned());
+    };
+    let mut rest = body.as_str();
+    for (id, text) in UNREAD {
+        let read = store
+            .steer_read(SESSION, id)
+            .await
+            .map_err(|error| format!("steer_read {id}: {error}"))?;
+        if read != Some(true) || body.matches(text).count() != 1 {
+            return Err(format!("wake did not carry {id} exactly once"));
+        }
+        let Some((_, tail)) = rest.split_once(text) else {
+            return Err(format!("wake carried {id} out of order"));
+        };
+        rest = tail;
+    }
+    Ok(())
+}
+
 fn case(seed: u64, clock: &Arc<Clock>, backend: Backend, arrival: Arrival) -> Result<u64, String> {
     let wire = Arc::new(Wire {
         arrival,
@@ -514,11 +577,17 @@ fn case(seed: u64, clock: &Arc<Clock>, backend: Backend, arrival: Arrival) -> Re
         (ended, _) => return Err(format!("{label}: ended {ended:?} without a result")),
     };
     let wrong = judged(&wire, arrival, &seen);
-    if wrong.is_empty() {
-        Ok(wire.calls.load(Ordering::Acquire))
-    } else {
-        Err(format!("{label}: {}", wrong.join("; ")))
+    if !wrong.is_empty() {
+        return Err(format!("{label}: {}", wrong.join("; ")));
     }
+    if arrival == Arrival::Tools && backend != Backend::Pi {
+        match epoch(seed, clock, &label, recover(backend, &wire, &kv)) {
+            (Ended::Finished, Some(Ok(()))) => {}
+            (Ended::Finished, Some(Err(error))) => return Err(format!("{label}: {error}")),
+            (ended, _) => return Err(format!("{label}: wake ended {ended:?} without a result")),
+        }
+    }
+    Ok(wire.calls.load(Ordering::Acquire))
 }
 
 pub fn check(seed: u64, clock: &Arc<Clock>) -> Result<u64, String> {

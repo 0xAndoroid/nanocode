@@ -8801,7 +8801,7 @@ impl State {
                     if crate::sim::mutated(crate::sim::Mutation::EndAfterToolsKeepsSteers) {
                         return Ok(true);
                     }
-                    while let Some(steer) = turn.pending.pop_front() {
+                    while let Some(steer) = turn.pending.pop_back() {
                         if steer.durable
                             && let (Some(policy), Some(operation)) =
                                 (&state.policy, &turn.operation)
