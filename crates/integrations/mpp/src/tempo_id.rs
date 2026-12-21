@@ -362,11 +362,21 @@ impl DeviceLogin {
                 "key_authorization names another key or chain".to_owned(),
             ));
         }
-        let account = match (signed.authorization.account, grant.account.as_deref()) {
-            (Some(account), _) => account,
-            (None, Some(account)) => account
-                .parse()
-                .map_err(|_| TempoIdError::Invalid(format!("account {account}")))?,
+        let grant_account = grant
+            .account
+            .map(|account| {
+                account
+                    .parse()
+                    .map_err(|_| TempoIdError::Invalid(format!("account {account}")))
+            })
+            .transpose()?;
+        let account = match (signed.authorization.account, grant_account) {
+            (Some(signed), Some(granted)) if signed != granted => {
+                return Err(TempoIdError::Invalid(
+                    "key_authorization names another account".to_owned(),
+                ));
+            }
+            (Some(account), _) | (None, Some(account)) => account,
             (None, None) => keys::recover_signer(&signed).ok_or_else(|| {
                 TempoIdError::Invalid("key_authorization names no account".to_owned())
             })?,

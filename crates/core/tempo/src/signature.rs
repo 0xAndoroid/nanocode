@@ -21,6 +21,7 @@ const WEBAUTHN_GET: &str = "webauthn.get";
 pub const TYPE_P256: u8 = 0x01;
 pub const TYPE_WEBAUTHN: u8 = 0x02;
 pub const TYPE_KEYCHAIN_V2: u8 = 0x04;
+const TYPE_CONFIGURABLE_ACCOUNT: u8 = 0x05;
 const SECP256K1_LENGTH: usize = 65;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -489,9 +490,68 @@ fn decode_scopes(reader: &mut rlp::Reader<'_>) -> Result<Vec<CallScope>, Error> 
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConfigurableAccountSignature {
+    account: Address,
+    rlp: Vec<u8>,
+}
+
+impl ConfigurableAccountSignature {
+    pub fn from_rlp(rlp: Vec<u8>) -> Result<Self, Error> {
+        let mut reader = rlp::Reader::new(&rlp);
+        let mut fields = reader.list()?;
+        reader.finish()?;
+        let account = Address(fields.fixed()?);
+        let config = fields.list()?;
+        let approvals = fields.list()?;
+        fields.finish()?;
+        if account.is_zero() || config.is_empty() || approvals.is_empty() {
+            return Err(Error::InvalidSignature);
+        }
+        Ok(Self { account, rlp })
+    }
+
+    pub const fn account(&self) -> Address {
+        self.account
+    }
+
+    pub fn rlp(&self) -> &[u8] {
+        &self.rlp
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AccountSignature {
+    Primitive(PrimitiveSignature),
+    Configurable(ConfigurableAccountSignature),
+}
+
+impl AccountSignature {
+    fn from_bytes(bytes: &[u8]) -> Result<Self, Error> {
+        if bytes.len() != SECP256K1_LENGTH
+            && let Some(rlp) = bytes.strip_prefix(&[TYPE_CONFIGURABLE_ACCOUNT])
+        {
+            return ConfigurableAccountSignature::from_rlp(rlp.to_vec()).map(Self::Configurable);
+        }
+        PrimitiveSignature::from_bytes(bytes).map(Self::Primitive)
+    }
+
+    fn to_bytes(&self) -> Vec<u8> {
+        match self {
+            Self::Primitive(signature) => signature.to_bytes(),
+            Self::Configurable(signature) => {
+                let mut bytes = Vec::with_capacity(1 + signature.rlp().len());
+                bytes.push(TYPE_CONFIGURABLE_ACCOUNT);
+                bytes.extend_from_slice(signature.rlp());
+                bytes
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SignedKeyAuthorization {
     pub authorization: KeyAuthorization,
-    pub signature: PrimitiveSignature,
+    pub signature: AccountSignature,
 }
 
 impl SignedKeyAuthorization {
@@ -507,7 +567,7 @@ impl SignedKeyAuthorization {
         let mut fields = reader.list()?;
         reader.finish()?;
         let authorization = KeyAuthorization::decode(&mut fields)?;
-        let signature = PrimitiveSignature::from_bytes(fields.bytes()?)?;
+        let signature = AccountSignature::from_bytes(fields.bytes()?)?;
         fields.finish()?;
         Ok(Self {
             authorization,
@@ -516,6 +576,11 @@ impl SignedKeyAuthorization {
     }
 
     pub fn recover_signer(&self) -> Result<Address, Error> {
-        self.signature.recover(&self.authorization.signature_hash())
+        match &self.signature {
+            AccountSignature::Primitive(signature) => {
+                signature.recover(&self.authorization.signature_hash())
+            }
+            AccountSignature::Configurable(_) => Err(Error::InvalidSignature),
+        }
     }
 }

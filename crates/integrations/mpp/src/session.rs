@@ -727,9 +727,15 @@ impl SessionProvider {
         let Some(config) = &self.autoswap else {
             return Ok((Vec::new(), None));
         };
-        let route =
-            resolve_autoswap_route(&self.rpc, payer, currency, U256::from_u128(amount), config)
-                .await?;
+        let route = resolve_autoswap_route(
+            &self.rpc,
+            payer,
+            currency,
+            U256::from_u128(amount),
+            config,
+            self.signing_mode.call_scopes(),
+        )
+        .await?;
         let calls = route
             .as_ref()
             .map(|route| route.calls.clone())

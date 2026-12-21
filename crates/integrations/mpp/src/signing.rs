@@ -1,10 +1,10 @@
 use nanocode_tempo::{
-    Address, KeychainSignature, PrimitiveSignature, SignatureType, SignedKeyAuthorization,
-    TempoSignature, TempoTransaction, U256,
+    Address, CallScope, KeychainSignature, PrimitiveSignature, SignatureType,
+    SignedKeyAuthorization, TempoSignature, TempoTransaction, U256,
 };
 
 use super::error::Fault;
-use super::keys::{AccessKey, KeyError, KeySigner, SignedTransaction, unix_now};
+use super::keys::{AccessKey, KeyError, KeySigner, SignedTransaction, calls_allowed, unix_now};
 use super::rpc::Rpc;
 use super::tx::{self, KeyInfo};
 
@@ -33,6 +33,16 @@ impl TempoSigningMode {
         match self {
             Self::Direct => signer_address,
             Self::Keychain { wallet, .. } => *wallet,
+        }
+    }
+
+    pub(crate) fn call_scopes(&self) -> Option<&[CallScope]> {
+        match self {
+            Self::Keychain {
+                key_authorization: Some(authorization),
+                ..
+            } => authorization.authorization.allowed_calls.as_deref(),
+            _ => None,
         }
     }
 }
@@ -117,6 +127,11 @@ fn signed(
     signer: &PrimitiveSigner,
     mode: &TempoSigningMode,
 ) -> Result<TempoSignature, Fault> {
+    if !calls_allowed(mode.call_scopes(), &transaction.calls) {
+        return Err(Fault::config(
+            "a payment transaction call is outside the Tempo ID access key's scopes",
+        ));
+    }
     let hash = effective_signing_hash(transaction.signature_hash(), mode);
     let signature = signer
         .sign_hash(&hash)

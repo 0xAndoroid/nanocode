@@ -1,8 +1,8 @@
 use std::fmt;
 
 use nanocode_tempo::{
-    Address, Call, PrimitiveSignature, Signature, SignatureType, SignedKeyAuthorization,
-    TempoTransaction, U256,
+    AccountSignature, Address, Call, PrimitiveSignature, Signature, SignatureType,
+    SignedKeyAuthorization, TempoTransaction, U256,
     abi::{self, Token},
     hex,
 };
@@ -275,7 +275,10 @@ pub(crate) fn key_authorization_json(signed: &SignedKeyAuthorization) -> Value {
     );
     map.insert(
         "signature".into(),
-        primitive_signature_json(&signed.signature),
+        match &signed.signature {
+            AccountSignature::Primitive(signature) => primitive_signature_json(signature),
+            AccountSignature::Configurable(signature) => bytes_json(signature.rlp()),
+        },
     );
     Value::Object(map)
 }

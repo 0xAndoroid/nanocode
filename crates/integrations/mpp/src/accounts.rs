@@ -269,12 +269,14 @@ enum RpcPrimitiveSignature {
     Unsupported,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum PersistedKeyError {
     UnsupportedKeyType,
     InvalidPrivateKey,
     P256(super::keys::P256SignerError),
     UnsupportedAuthorizationSignature,
+    InvalidConfigurableSignature(nanocode_tempo::Error),
+    ConfigurableAccountMismatch,
     ZeroAuthorizationExpiry,
     InvalidCallScope,
     InvalidRecipientConstraint,
@@ -289,6 +291,12 @@ impl fmt::Display for PersistedKeyError {
             Self::P256(error) => return write!(f, "invalid P-256 key: {error}"),
             Self::UnsupportedAuthorizationSignature => {
                 "unsupported key-authorization signature type"
+            }
+            Self::InvalidConfigurableSignature(error) => {
+                return write!(f, "invalid configurable-account signature: {error}");
+            }
+            Self::ConfigurableAccountMismatch => {
+                "configurable-account signature does not match the key-authorization account"
             }
             Self::ZeroAuthorizationExpiry => "key-authorization expiry must be non-zero",
             Self::InvalidCallScope => "call-scope targets and selectors must be unique and nonzero",

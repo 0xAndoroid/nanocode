@@ -1,11 +1,11 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use nanocode_tempo::{Address, Call, U256, hex, keccak256};
+use nanocode_tempo::{Address, Call, CallScope, U256, hex, keccak256};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::error::Fault;
-use super::keys::{Accounts, AuthorizationReservation};
+use super::keys::{Accounts, AuthorizationReservation, calls_allowed};
 use super::protocol::{Challenge, Credential, INTENT_CHARGE, INTENT_SESSION, METHOD_NAME};
 use super::rpc::{Rpc, RpcFault};
 use super::signing::{
@@ -585,6 +585,7 @@ pub(crate) async fn resolve_autoswap_route(
     currency: Address,
     amount: U256,
     config: &AutoswapConfig,
+    scopes: Option<&[CallScope]>,
 ) -> Result<Option<AutoswapRoute>, Fault> {
     if config.slippage_bps > MAX_SLIPPAGE_BPS {
         return Err(Fault::config(format!(
@@ -609,8 +610,10 @@ pub(crate) async fn resolve_autoswap_route(
     let single = candidates.len() == 1;
     for token_in in candidates {
         match swap_from(rpc, owner, token_in, currency, amount_out, config, single).await {
-            Ok(Some(calls)) => return Ok(Some(AutoswapRoute { token_in, calls })),
-            Ok(None) => continue,
+            Ok(Some(calls)) if calls_allowed(scopes, &calls) => {
+                return Ok(Some(AutoswapRoute { token_in, calls }));
+            }
+            Ok(_) => continue,
             Err(error) if single => return Err(error),
             Err(_) => continue,
         }
@@ -1216,7 +1219,8 @@ pub(crate) async fn fund(
     let mut funding = currency;
     let mut fee_token = None;
     if let Some(config) = autoswap {
-        let route = resolve_autoswap_route(rpc, from, currency, charge.amount, config).await?;
+        let route =
+            resolve_autoswap_route(rpc, from, currency, charge.amount, config, None).await?;
         fee_token = config.fee_token_for(route.as_ref(), currency);
         if let Some(route) = route {
             funding = route.token_in;

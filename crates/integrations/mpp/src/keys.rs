@@ -10,9 +10,10 @@ use std::{
 
 use nanocode_sync::Atom;
 use nanocode_tempo::{
-    Address, CallScope, ClientData, KeyAuthorization, KeychainSignature, P256Signature,
-    PrimitiveSignature, SelectorRule, SignatureType, SignedKeyAuthorization, SigningKey,
-    TempoSignature, TempoTransaction, sha256,
+    AccountSignature, Address, Call, CallScope, ClientData, ConfigurableAccountSignature,
+    KeyAuthorization, KeychainSignature, P256Signature, PrimitiveSignature, SelectorRule,
+    SignatureType, SignedKeyAuthorization, SigningKey, TempoSignature, TempoTransaction, hex,
+    sha256,
 };
 use serde::Deserialize;
 
@@ -788,7 +789,7 @@ impl Accounts {
                     account,
                     chain_id,
                     (None, None),
-                    None,
+                    CallIntent::Unspecified,
                     unix_now(),
                     &self.reservations,
                 )
@@ -826,7 +827,7 @@ impl Accounts {
                     account,
                     chain_id,
                     (request.key_id, request.key_type),
-                    calls.as_deref(),
+                    CallIntent::Transaction(calls.as_deref()),
                     unix_now(),
                     &self.reservations,
                 )
@@ -1038,7 +1039,12 @@ pub(crate) fn recover_primitive(
 }
 
 pub(crate) fn recover_signer(signed: &SignedKeyAuthorization) -> Option<Address> {
-    recover_primitive(&signed.signature, &signed.authorization.signature_hash())
+    match &signed.signature {
+        AccountSignature::Primitive(signature) => {
+            recover_primitive(signature, &signed.authorization.signature_hash())
+        }
+        AccountSignature::Configurable(_) => None,
+    }
 }
 
 pub(crate) fn unix_now() -> u64 {
@@ -1051,6 +1057,11 @@ pub(crate) fn unix_now() -> u64 {
 struct IntentCall<'a> {
     to: Option<Address>,
     input: &'a [u8],
+}
+
+enum CallIntent<'a> {
+    Unspecified,
+    Transaction(Option<&'a [IntentCall<'a>]>),
 }
 
 fn request_calls(request: &TempoTransactionRequest) -> Option<Vec<IntentCall<'_>>> {
@@ -1100,6 +1111,12 @@ pub(crate) fn call_scopes_allow(
         Some(rule.recipients.contains(&recipient))
     })()
     .unwrap_or(false)
+}
+
+pub(crate) fn calls_allowed(scopes: Option<&[CallScope]>, calls: &[Call]) -> bool {
+    calls
+        .iter()
+        .all(|call| call_scopes_allow(scopes, &call.to, &call.input))
 }
 
 fn scopes_match(scopes: Option<&[CallScope]>, calls: Option<&[IntentCall<'_>]>) -> bool {
@@ -1190,9 +1207,21 @@ pub(crate) fn rpc_authorization(
         is_admin: false,
         account: value.account.map(|account| account.0),
     };
+    let signature = match value.signature.as_str() {
+        Some(rlp) => {
+            let signature = hex::decode(rlp)
+                .and_then(ConfigurableAccountSignature::from_rlp)
+                .map_err(PersistedKeyError::InvalidConfigurableSignature)?;
+            if authorization.account != Some(signature.account()) {
+                return Err(PersistedKeyError::ConfigurableAccountMismatch);
+            }
+            AccountSignature::Configurable(signature)
+        }
+        None => AccountSignature::Primitive(accounts::rpc_signature(&value.signature)?),
+    };
     Ok(SignedKeyAuthorization {
         authorization,
-        signature: accounts::rpc_signature(&value.signature)?,
+        signature,
     })
 }
 
@@ -1213,7 +1242,7 @@ fn select_access_key(
     account: Address,
     chain_id: u64,
     requested_key: (Option<Address>, Option<SignatureType>),
-    calls: Option<&[IntentCall<'_>]>,
+    intent: CallIntent<'_>,
     now: u64,
     reservations: &Reservations,
 ) -> Result<AccessKey, AccountsError> {
@@ -1242,8 +1271,10 @@ fn select_access_key(
     {
         return Err(missing);
     }
-    let should_match_scopes = preferred.is_none() || calls.is_some();
-    if should_match_scopes && !scopes_match(authorization.allowed_calls.as_deref(), calls) {
+    if let CallIntent::Transaction(calls) = intent
+        && (preferred.is_none() || calls.is_some())
+        && !scopes_match(authorization.allowed_calls.as_deref(), calls)
+    {
         return Err(missing);
     }
     Ok(AccessKey {
