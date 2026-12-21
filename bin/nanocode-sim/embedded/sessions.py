@@ -1863,12 +1863,15 @@ print('x' * 9000)
     def test_no_subagents_on_resume(self):
         for harness in ("claude", "codex", "antigravity"):
             session = None
-            for disabled in (False, True):
-                with self.subTest(harness=harness, disabled=disabled), self.session(harness, resume=session, no_subagents=disabled) as session:
+            for disabled in (False, True, False):
+                with (
+                    self.subTest(harness=harness, disabled=disabled, resume=session is not None),
+                    self.session(harness, resume=session, no_subagents=disabled) as session,
+                ):
                     self.reply(self.request(), self.done_reply(harness))
                     self.terminal()
                     tools = self.body["input"][0]["tools"] if harness == "codex" else self.body["tools"]
-                    self.assertEqual("spawn_agent" in str(tools), not disabled)
+                    self.assertNotIn("spawn_agent", str(tools))
 
     def test_archive_compacted_gap(self):
         data = random.Random(33).randbytes(16000).hex()
@@ -1904,8 +1907,11 @@ print('x' * 9000)
                 request = self.request()
                 if case == "cancelled":
                     self.interrupt()
-                    self.terminal("run.failed")
-                    self.assertEqual(self.auto_compaction()["status"], "failed")
+                    self.assertEqual(self.terminal("run.failed")["status"], "cancelled")
+                    self.event_payload("model.compaction.started")
+                    failed = self.event_payload("model.compaction.failed")
+                    self.assertIn("cancelled", failed["error"])
+                    self.assertNotIn("model.compaction.completed", [e["type"] for e in self.events])
                     continue
                 summary = {"empty": "", "expanded": "EXPANDED" * 2400}.get(case, "prior summary")
                 status = "incomplete" if case == "incomplete" else "completed"
@@ -1919,7 +1925,7 @@ print('x' * 9000)
                 compact = self.auto_compaction()
                 self.assertEqual("ORIGINAL-HISTORY" in str(self.body["input"]), case != "completed")
                 self.assertEqual(compact["status"], "completed" if case == "completed" else "failed")
-                if case in ("completed", "expanded"):
+                if case == "completed":
                     self.assertIn(summary, compact["summary"])
                 else:
                     self.assertNotIn("summary", compact)
@@ -2480,20 +2486,22 @@ print('x' * 9000)
                             self.reply(self.request(), self.done_reply("antigravity"))
                             self.terminal()
                             self.assertEqual(self.requested_model, model)
+                            self.assertNotIn("spawn_agent", str(self.body["tools"]))
                     else:
                         session = self.gateway_turn(model, turn, session)
+                        spawn, = [d for t in self.body["tools"] for d in t["functionDeclarations"]
+                                  if d["name"] == "spawn_agent"]
+                        schema = spawn["parametersJsonSchema"]
+                        self.assertNotIn("$defs", schema)
+                        self.assertNotIn("$ref", json.dumps(schema))
+                        variants = schema["properties"]["output_contract"]["anyOf"][0]["anyOf"]
+                        array = next(v for v in variants
+                                     if v["properties"]["kind"].get("const") == "array")
+                        self.assertEqual(array["required"], ["kind", "items"])
+                        self.assertEqual(array["properties"]["items"], {"type": "object"})
                     if turn == "fork":
                         self.assertTrue(any("<USER_REQUEST>\nresume" in part.get("text", "")
                                             for content in self.body["contents"] for part in content["parts"]))
-                    spawn = next(d for t in self.body["tools"] for d in t["functionDeclarations"]
-                                 if d["name"] == "spawn_agent")
-                    schema = spawn["parametersJsonSchema"]
-                    self.assertNotIn("$defs", schema)
-                    self.assertNotIn("$ref", json.dumps(schema))
-                    variants = schema["properties"]["output_contract"]["anyOf"][0]["anyOf"]
-                    array = next(v for v in variants if v["properties"]["kind"].get("const") == "array")
-                    self.assertEqual(array["required"], ["kind", "items"])
-                    self.assertEqual(array["properties"]["items"], {"type": "object"})
                     if turn == "resume":
                         with self.session("antigravity", model=model, resume=session, turns=0, fork=True):
                             session = self.fork_result()["Ok"]
