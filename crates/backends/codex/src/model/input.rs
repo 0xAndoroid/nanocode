@@ -447,10 +447,14 @@ pub(crate) fn function_output(output: ToolOutputBody) -> FunctionOutputBody {
                             format,
                         }
                     }
-                    ToolOutputContent::InputFile { .. } => FunctionOutputContent::InputText {
-                        text:
-                            "[document omitted: Codex function call outputs carry text and images]"
-                                .into(),
+                    ToolOutputContent::InputFile {
+                        file_data,
+                        filename,
+                        detail,
+                    } => FunctionOutputContent::InputFile {
+                        file_data: file_data.into_boxed_str(),
+                        filename: filename.map(String::into_boxed_str),
+                        detail,
                     },
                     ToolOutputContent::EncryptedContent { encrypted_content } => {
                         FunctionOutputContent::EncryptedContent {

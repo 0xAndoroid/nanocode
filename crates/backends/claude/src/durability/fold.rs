@@ -5607,6 +5607,8 @@ fn tool_output_block(block: &Value) -> ToolOutputContent {
                 Some("base64") => match (source["media_type"].as_str(), source["data"].as_str()) {
                     (Some(media_type), Some(data)) => ToolOutputContent::InputFile {
                         file_data: format!("data:{media_type};base64,{data}"),
+                        filename: None,
+                        detail: None,
                     },
                     _ => ToolOutputContent::InputText {
                         text: Value::to_string(block),
@@ -5615,6 +5617,8 @@ fn tool_output_block(block: &Value) -> ToolOutputContent {
                 Some("url") => match source["url"].as_str() {
                     Some(url) => ToolOutputContent::InputFile {
                         file_data: url.to_owned(),
+                        filename: None,
+                        detail: None,
                     },
                     None => ToolOutputContent::InputText {
                         text: Value::to_string(block),
@@ -5662,8 +5666,8 @@ pub fn check_multimodal_tool_output_for_sim() -> Result<(), String> {
         || !matches!(&items[0], ToolOutputContent::InputText { text } if text == "caption")
         || !matches!(&items[1], ToolOutputContent::InputImage { image_url, .. } if image_url == "data:image/png;base64,iVBORw0KGgo=")
         || !matches!(&items[2], ToolOutputContent::InputImage { image_url, .. } if image_url == "blob://sha256/abc123")
-        || !matches!(&items[3], ToolOutputContent::InputFile { file_data } if file_data == "data:application/pdf;base64,JVBERi0=")
-        || !matches!(&items[4], ToolOutputContent::InputFile { file_data } if file_data == "https://example.invalid/doc.pdf")
+        || !matches!(&items[3], ToolOutputContent::InputFile { file_data, .. } if file_data == "data:application/pdf;base64,JVBERi0=")
+        || !matches!(&items[4], ToolOutputContent::InputFile { file_data, .. } if file_data == "https://example.invalid/doc.pdf")
     {
         return Err(format!("multimodal tool_output corrupted items: {items:?}"));
     }

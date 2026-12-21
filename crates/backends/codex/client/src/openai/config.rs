@@ -505,6 +505,11 @@ impl ModelConfig {
         self.model.supports_audio_input() && self.chat_gateway.is_none()
     }
 
+    #[must_use]
+    pub const fn supports_pdf_input(&self) -> bool {
+        self.model.supports_pdf_input() && self.chat_gateway.is_none()
+    }
+
     pub(crate) fn effective_prompt_cache_retention(
         &self,
         model: Model,

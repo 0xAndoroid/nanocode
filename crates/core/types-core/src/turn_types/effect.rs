@@ -51,6 +51,7 @@ impl Effects {
             "ToolSearch",
             "view_audio",
             "view_image",
+            "view_pdf",
             "wait_agent",
             "web_search",
             "WebFetch",

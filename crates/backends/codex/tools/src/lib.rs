@@ -11,6 +11,7 @@ mod shell;
 pub mod standard;
 mod view_audio;
 mod view_image;
+mod view_pdf;
 pub mod web_search;
 #[cfg(not(target_family = "wasm"))]
 pub mod workspace_runtime;

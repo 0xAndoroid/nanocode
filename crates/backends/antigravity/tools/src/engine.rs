@@ -51,7 +51,11 @@ fn media_output(created: SystemTime, mime: &str, bytes: &[u8]) -> ToolOutput {
             detail: ImageDetail::Original,
         }
     } else {
-        ToolOutputContent::InputFile { file_data: url }
+        ToolOutputContent::InputFile {
+            file_data: url,
+            filename: None,
+            detail: None,
+        }
     };
     let mut output = ToolOutput::content(vec![
         ToolOutputContent::InputText { text: text.clone() },

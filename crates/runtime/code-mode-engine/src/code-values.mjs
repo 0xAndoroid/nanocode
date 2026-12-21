@@ -130,12 +130,73 @@ function createValueHelpers() {
         }
       } else throw expected;
       if (!url) throw expected;
+      if (/^https?:/i.test(url)) throw "Tool call failed: remote audio URLs are not supported in tool outputs. Pass a base64 data URI instead";
       if (!/^data:/i.test(url)) throw "Tool call failed: invalid audio output. Pass a base64 data URI instead";
       const duration = helpers.wavDuration(url);
       if (duration !== undefined && duration < 0.025) return {
         type: "input_text", text: "Audio output omitted because the clip is shorter than 25 ms; use a longer clip.",
       };
       return format ? { type: "input_audio", audio_url: url, format } : { type: "input_audio", audio_url: url };
+    },
+
+    normalizeFile(value, detail) {
+      const expected = "file expects a non-empty base64 data URL string, an object with file_data (and optional filename/detail), a file/document block, or an array of these";
+      if (detail != null && typeof detail !== "string") throw "file detail must be a string when provided";
+      let url;
+      let filename;
+      let embedded;
+      if (typeof value === "string") url = value;
+      else if (value !== null && typeof value === "object" && !Array.isArray(value)) {
+        if (value.file_data !== undefined) {
+          url = value.file_data;
+          if (typeof url !== "string") throw expected;
+          if (value.filename != null) {
+            if (typeof value.filename !== "string") throw "file filename must be a string when provided";
+            filename = value.filename;
+          }
+          embedded = value.detail;
+          if (embedded != null && typeof embedded !== "string") throw "file detail must be a string when provided";
+        } else {
+          const block = JSON.parse(JSON.stringify(value));
+          if (typeof block?.type !== "string") throw expected;
+          if (block.type === "resource" && block.resource && typeof block.resource === "object" && typeof block.resource.blob === "string" && block.resource.blob) {
+            const mime = block.resource.mimeType ?? block.resource.mime_type;
+            url = /^data:/i.test(block.resource.blob) ? block.resource.blob
+              : `data:${typeof mime === "string" && mime ? mime : "application/pdf"};base64,${block.resource.blob}`;
+            if (typeof block.resource.uri === "string" && block.resource.uri) {
+              const tail = block.resource.uri.split("/").pop();
+              if (tail) filename = tail;
+            }
+          } else if (["file", "document", "input_file"].includes(block.type)) {
+            if (typeof block.data !== "string" || !block.data) throw "file expected base64 file data";
+            const mime = block.mimeType ?? block.mime_type;
+            url = /^data:/i.test(block.data) ? block.data
+              : `data:${typeof mime === "string" && mime ? mime : "application/pdf"};base64,${block.data}`;
+            if (typeof block.filename === "string" && block.filename) filename = block.filename;
+            if (block.detail != null) {
+              if (typeof block.detail !== "string") throw "file detail must be a string when provided";
+              embedded = block.detail;
+            }
+          } else {
+            throw `file only accepts file/document/resource blocks, got "${block.type}"`;
+          }
+        }
+      } else throw expected;
+      if (!url) throw expected;
+      if (/^https?:/i.test(url)) throw "Tool call failed: remote file URLs are not supported in tool outputs. Pass a base64 data URI instead";
+      if (!/^data:/i.test(url)) throw "Tool call failed: invalid file output. Pass a base64 data URI instead";
+      const rawDetail = detail ?? embedded;
+      let selected;
+      if (rawDetail != null) {
+        selected = rawDetail.replace(/[A-Z]/g, (c) => c.toLowerCase());
+        if (!["auto", "low", "high"].includes(selected)) throw "file detail must be one of: auto, low, high";
+      }
+      return {
+        type: "input_file",
+        file_data: url,
+        filename: filename || "document.pdf",
+        ...(selected ? { detail: selected } : {}),
+      };
     },
 
     generatedImageItems(value) {
@@ -202,8 +263,8 @@ function createValueHelpers() {
   return helpers;
 }
 
-export const { stringify, storeSnapshot, normalizeImage, normalizeAudio, generatedImageItems, decodeAudio, wavDuration } = createValueHelpers();
+export const { stringify, storeSnapshot, normalizeImage, normalizeAudio, normalizeFile, generatedImageItems, decodeAudio, wavDuration } = createValueHelpers();
 
 export function guestValueHelpers() {
-  return `const { stringify, storeSnapshot, normalizeImage, normalizeAudio, generatedImageItems, decodeAudio, wavDuration } = (${createValueHelpers.toString()})();`;
+  return `const { stringify, storeSnapshot, normalizeImage, normalizeAudio, normalizeFile, generatedImageItems, decodeAudio, wavDuration } = (${createValueHelpers.toString()})();`;
 }

@@ -125,7 +125,11 @@ impl Tool for PdfTool {
                 ToolOutputContent::InputText {
                     text: format!("pdf-{n}"),
                 },
-                ToolOutputContent::InputFile { file_data },
+                ToolOutputContent::InputFile {
+                    file_data,
+                    filename: None,
+                    detail: None,
+                },
             ]);
             Ok(output)
         })

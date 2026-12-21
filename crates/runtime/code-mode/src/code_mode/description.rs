@@ -242,6 +242,24 @@ pub fn exec_description_with(
             "\n- Nanocode extension: `image` takes an image file's path, which it reads with `tools.{name}({{ {field} }})`, so to show a chart, have the script save it to a file (with matplotlib, `savefig` rather than `show`) and pass that path to `image`. It also takes an array of image items, or a tool result whose `content` is one. Do not base64-encode it through a shell, whose output is cut off."
         );
     }
+    if !layout.headless {
+        if definitions
+            .iter()
+            .any(|definition| definition.name() == "view_audio")
+        {
+            description.push_str(
+                "\n- Nanocode extension: `audio` accepts a base64 `data:` URL, `{ audio_url, format? }`, an MCP audio block, an array of these, or a tool result whose `content` contains them.",
+            );
+        }
+        if definitions
+            .iter()
+            .any(|definition| definition.name() == "view_pdf")
+        {
+            description.push_str(
+                "\n- Nanocode extension: `file(value, detail?)` attaches a PDF from a base64 `data:` URL, `{ file_data, filename?, detail? }`, an MCP file/document/resource block, an array of these, or a tool result whose `content` contains them (`detail`: `\"auto\"|\"low\"|\"high\"`).",
+            );
+        }
+    }
     if !provider_summaries.is_empty() {
         description.push_str("\n\nAdditional runtime-provided nested tools:");
         for (name, summary) in provider_summaries {
@@ -679,5 +697,56 @@ mod tests {
         let without = python_description_with(&[read], &[], false, true);
         assert!(!without.contains("MCP servers"));
         assert!(!without.contains("third-party data"));
+    }
+
+    #[test]
+    fn exec_description_adds_audio_and_file_reader_notes_only_when_non_headless() {
+        let defs = vec![
+            ToolDefinition::function(
+                "view_image",
+                "View an image",
+                serde_json::json!({"type": "object", "properties": {"path": {"type": "string"}}}),
+            ),
+            ToolDefinition::function(
+                "view_audio",
+                "Listen to audio",
+                serde_json::json!({"type": "object", "properties": {"path": {"type": "string"}}}),
+            ),
+            ToolDefinition::function(
+                "view_pdf",
+                "Read a PDF",
+                serde_json::json!({"type": "object", "properties": {"path": {"type": "string"}}}),
+            ),
+        ];
+        let normal = exec_description_with(&defs, &[], false, true, false, &ExecLayout::default());
+        assert!(normal.contains("tools.view_image({ path })"), "{normal}");
+        assert!(
+            normal.contains("`audio` accepts a base64 `data:` URL"),
+            "{normal}"
+        );
+        assert!(
+            normal.contains("`file(value, detail?)` attaches a PDF"),
+            "{normal}"
+        );
+        assert!(!normal.contains("tools.view_audio({ path })"), "{normal}");
+        assert!(!normal.contains("tools.view_pdf({ path })"), "{normal}");
+
+        let headless = exec_description_with(
+            &defs,
+            &[],
+            false,
+            true,
+            false,
+            &ExecLayout {
+                headless: true,
+                ..ExecLayout::default()
+            },
+        );
+        assert!(
+            headless.contains("tools.view_image({ path })"),
+            "{headless}"
+        );
+        assert!(!headless.contains("`audio("), "{headless}");
+        assert!(!headless.contains("`file("), "{headless}");
     }
 }

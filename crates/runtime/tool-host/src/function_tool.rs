@@ -253,22 +253,36 @@ fn call_tool_result(content: &[ToolOutputContent], structured: Option<Value>) ->
             ToolOutputContent::InputImage { image_url, detail } => {
                 let mut block = media_block("image", image_url);
                 if let Value::Object(map) = &mut block {
-                    map.insert(
-                        "_meta".to_owned(),
-                        json!({"codex/imageDetail": detail}),
-                    );
+                    map.insert("_meta".to_owned(), json!({"codex/imageDetail": detail}));
                 }
                 Some(block)
             }
-            ToolOutputContent::InputAudio { audio_url, .. } => {
-                Some(media_block("audio", audio_url))
+            ToolOutputContent::InputAudio { audio_url, format } => {
+                let mut block = media_block("audio", audio_url);
+                if let (Some(format), Value::Object(map)) = (format, &mut block) {
+                    map.insert("format".to_owned(), json!(format));
+                }
+                Some(block)
             }
             ToolOutputContent::InputImageFile { file_id, detail } => {
                 Some(json!({"type": "input_image", "file_id": file_id, "detail": detail}))
             }
-            ToolOutputContent::InputFile { .. } => Some(
-                json!({"type": "text", "text": "[document omitted: function tool results carry text, images and audio]"}),
-            ),
+            ToolOutputContent::InputFile {
+                file_data,
+                filename,
+                detail,
+            } => {
+                let mut block = json!({"type": "input_file", "file_data": file_data});
+                if let Value::Object(map) = &mut block {
+                    if let Some(filename) = filename {
+                        map.insert("filename".to_owned(), json!(filename));
+                    }
+                    if let Some(detail) = detail {
+                        map.insert("detail".to_owned(), json!(detail));
+                    }
+                }
+                Some(block)
+            }
             ToolOutputContent::EncryptedContent { .. } => None,
         })
         .collect::<Vec<_>>();

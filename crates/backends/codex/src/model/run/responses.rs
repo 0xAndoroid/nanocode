@@ -97,6 +97,7 @@ pub(super) struct ModelCallOutcome {
     pub(super) server_reasoning_included: bool,
     pub(super) images_omitted: bool,
     pub(super) audio_omitted: bool,
+    pub(super) files_omitted: bool,
 }
 
 impl ModelRun {
@@ -273,6 +274,7 @@ impl ModelRun {
         let replayed = recovered.is_some();
         let mut images_omitted = false;
         let mut audio_omitted = false;
+        let mut files_omitted = false;
         let (recorded_result, transport_continuation_valid, carried_results) = if let Some(output) =
             recovered
         {
@@ -298,6 +300,7 @@ impl ModelRun {
                         max_empty_retries,
                         &mut images_omitted,
                         &mut audio_omitted,
+                        &mut files_omitted,
                     )
                 {
                     let request = build(&inline_images(&self.images, current.clone()).await?)
@@ -349,6 +352,7 @@ impl ModelRun {
                 }
                 images_omitted &= outcome.is_ok();
                 audio_omitted &= outcome.is_ok();
+                files_omitted &= outcome.is_ok();
                 Ok::<_, NanocodeError>((current, cut, preparation_ns, outcome))
             };
             let raced = if cuttable {
@@ -495,6 +499,7 @@ impl ModelRun {
             server_reasoning_included,
             images_omitted,
             audio_omitted,
+            files_omitted,
         }))
     }
 
@@ -906,6 +911,7 @@ pub(super) fn sent_history(
 ) -> RequestHistory {
     let sent = evict_images(history, model);
     let sent = evict_audio(&sent, config);
+    let sent = evict_files(&sent, config);
     if config.omit_custom_model_reasoning && matches!(model, Model::Custom(_)) {
         omit_reasoning(&sent)
     } else {
@@ -1109,6 +1115,7 @@ fn advance_empty_incomplete_retry(
     max_empty_retries: u32,
     images_omitted: &mut bool,
     audio_omitted: &mut bool,
+    files_omitted: &mut bool,
 ) -> bool {
     if *empty_retries == 0 && *empty_retries < max_empty_retries {
         *empty_retries += 1;
@@ -1123,6 +1130,11 @@ fn advance_empty_incomplete_retry(
     if !*audio_omitted && let Some(omitted) = omit_audio(current) {
         *current = omitted;
         *audio_omitted = true;
+        return true;
+    }
+    if !*files_omitted && let Some(omitted) = omit_files(current) {
+        *current = omitted;
+        *files_omitted = true;
         return true;
     }
     if *empty_retries < max_empty_retries {
@@ -1188,6 +1200,7 @@ mod tests {
         let mut retries = 0;
         let mut images_omitted = false;
         let mut audio_omitted = false;
+        let mut files_omitted = false;
         let max_retries = STREAM_MAX_RETRIES.min(2);
 
         assert!(advance_empty_incomplete_retry(
@@ -1196,10 +1209,12 @@ mod tests {
             max_retries,
             &mut images_omitted,
             &mut audio_omitted,
+            &mut files_omitted,
         ));
         assert_eq!(retries, 1);
         assert!(!images_omitted);
         assert!(!audio_omitted);
+        assert!(!files_omitted);
         assert_eq!(current.previous_response_id(), None);
         assert_eq!(current.incremental_start(), 0);
 
@@ -1209,6 +1224,7 @@ mod tests {
             max_retries,
             &mut images_omitted,
             &mut audio_omitted,
+            &mut files_omitted,
         ));
         assert_eq!(retries, 2);
 
@@ -1218,6 +1234,7 @@ mod tests {
             max_retries,
             &mut images_omitted,
             &mut audio_omitted,
+            &mut files_omitted,
         ));
         assert_eq!(retries, 2);
     }
@@ -1231,6 +1248,7 @@ mod tests {
         let mut retries = 0;
         let mut images_omitted = false;
         let mut audio_omitted = false;
+        let mut files_omitted = false;
         let max_retries = STREAM_MAX_RETRIES.min(2);
 
         assert!(advance_empty_incomplete_retry(
@@ -1239,6 +1257,7 @@ mod tests {
             max_retries,
             &mut images_omitted,
             &mut audio_omitted,
+            &mut files_omitted,
         ));
         assert!(!images_omitted);
         assert_eq!(retries, 1);
@@ -1251,6 +1270,7 @@ mod tests {
             max_retries,
             &mut images_omitted,
             &mut audio_omitted,
+            &mut files_omitted,
         ));
         assert!(images_omitted);
         assert_eq!(retries, 1);

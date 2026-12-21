@@ -18,6 +18,8 @@ pub enum StandardTool {
     ViewImage,
 
     ViewAudio,
+
+    ViewPdf,
 }
 
 impl StandardTool {
@@ -29,13 +31,14 @@ impl StandardTool {
             Self::ApplyPatch => "apply_patch",
             Self::ViewImage => "view_image",
             Self::ViewAudio => "view_audio",
+            Self::ViewPdf => "view_pdf",
         }
     }
 
     #[must_use]
     pub fn definition(self) -> ToolDefinition {
-        static DEFINITIONS: [std::sync::OnceLock<ToolDefinition>; 5] =
-            [const { std::sync::OnceLock::new() }; 5];
+        static DEFINITIONS: [std::sync::OnceLock<ToolDefinition>; 6] =
+            [const { std::sync::OnceLock::new() }; 6];
         DEFINITIONS[self as usize]
             .get_or_init(|| self.build_definition())
             .clone()
@@ -73,6 +76,7 @@ impl StandardTool {
             ),
             Self::ViewImage => view_image_definition(self.name()),
             Self::ViewAudio => view_audio_definition(self.name()),
+            Self::ViewPdf => view_pdf_definition(self.name()),
         }
     }
 }
@@ -252,6 +256,57 @@ fn view_audio_definition(name: &'static str) -> ToolDefinition {
             }
         },
         "required": ["media_type", "duration_seconds", "raw_bytes", "decoded_bytes"],
+        "additionalProperties": false
+    }))
+}
+
+fn view_pdf_definition(name: &'static str) -> ToolDefinition {
+    ToolDefinition::function(
+        name,
+        "Read a local PDF file from the filesystem so the model can inspect both its text and rendered pages natively. Reads only local paths this session is authorized to access.",
+        nanocode_tools::json_schema!({
+            "type": "object",
+            "properties": {
+                "path": {
+                    "type": "string",
+                    "description": "Local filesystem path to a PDF file."
+                },
+                "detail": {
+                    "type": "string",
+                    "enum": ["auto", "low", "high"],
+                    "description": "Visual detail for PDF page images (`auto`, `low`, or `high`). Defaults to `auto`."
+                }
+            },
+            "required": ["path"],
+            "additionalProperties": false
+        }),
+    )
+    .with_output_schema(nanocode_tools::json_schema!({
+        "type": "object",
+        "properties": {
+            "filename": {
+                "type": "string",
+                "description": "Sanitized PDF filename."
+            },
+            "media_type": {
+                "type": "string",
+                "description": "Canonical MIME type (`application/pdf`)."
+            },
+            "raw_bytes": {
+                "type": "integer",
+                "description": "Raw PDF file size in bytes."
+            },
+            "estimated_pages": {
+                "type": "integer",
+                "description": "Best-effort estimated page count, when detectable."
+            },
+            "detail": {
+                "type": "string",
+                "enum": ["auto", "low", "high"],
+                "description": "Visual detail requested for PDF page images."
+            }
+        },
+        "required": ["filename", "media_type", "raw_bytes", "detail"],
         "additionalProperties": false
     }))
 }

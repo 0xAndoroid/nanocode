@@ -70,7 +70,7 @@ impl<'a> EventOutput<'a> {
                             })
                         }
                         ToolOutputContent::InputAudio { audio_url, format }
-                            if let Some((url, bytes)) = audio_preview(audio_url) =>
+                            if let Some((url, bytes)) = data_url_preview(audio_url) =>
                         {
                             let mut item = json!({
                                 "type": "input_audio",
@@ -79,6 +79,24 @@ impl<'a> EventOutput<'a> {
                             });
                             if let Some(format) = format {
                                 item["format"] = json!(format);
+                            }
+                            item
+                        }
+                        ToolOutputContent::InputFile {
+                            file_data,
+                            filename,
+                            detail,
+                        } if let Some((url, bytes)) = data_url_preview(file_data) => {
+                            let mut item = json!({
+                                "type": "input_file",
+                                "file_data": url,
+                                "encoded_bytes": bytes,
+                            });
+                            if let Some(filename) = filename {
+                                item["filename"] = json!(filename);
+                            }
+                            if let Some(detail) = detail {
+                                item["detail"] = json!(detail);
                             }
                             item
                         }
@@ -150,7 +168,7 @@ fn image_preview(url: &str, provider_only: bool) -> Option<(String, usize)> {
     ))
 }
 
-fn audio_preview(url: &str) -> Option<(String, usize)> {
+fn data_url_preview(url: &str) -> Option<(String, usize)> {
     let (prefix, data) = split_image(url)?;
     let bytes = data.len();
     Some((
@@ -227,8 +245,12 @@ pub fn event_value(value: &Value, provider_only: bool) -> Cow<'_, Value> {
                 result.to_mut()["image_url"] = Value::String(url);
                 result.to_mut()["encoded_bytes"] = json!(bytes);
             }
-            if let Some((url, bytes)) = value["audio_url"].as_str().and_then(audio_preview) {
+            if let Some((url, bytes)) = value["audio_url"].as_str().and_then(data_url_preview) {
                 result.to_mut()["audio_url"] = Value::String(url);
+                result.to_mut()["encoded_bytes"] = json!(bytes);
+            }
+            if let Some((url, bytes)) = value["file_data"].as_str().and_then(data_url_preview) {
+                result.to_mut()["file_data"] = Value::String(url);
                 result.to_mut()["encoded_bytes"] = json!(bytes);
             }
             for (key, child) in fields {

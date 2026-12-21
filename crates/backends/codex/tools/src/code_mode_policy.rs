@@ -53,6 +53,20 @@ impl CodeModeToolPolicy for AudioHidden {
     }
 }
 
+static PDF_HIDDEN: LazyLock<Arc<dyn CodeModeToolPolicy>> = LazyLock::new(|| Arc::new(PdfHidden));
+
+pub fn pdf_hidden_policy() -> Arc<dyn CodeModeToolPolicy> {
+    Arc::clone(&PDF_HIDDEN)
+}
+
+struct PdfHidden;
+
+impl CodeModeToolPolicy for PdfHidden {
+    fn hidden_host_tool(&self, name: &str) -> bool {
+        name == StandardTool::ViewPdf.name()
+    }
+}
+
 struct StandardToolPolicy;
 
 impl CodeModeToolPolicy for StandardToolPolicy {
@@ -69,6 +83,7 @@ impl CodeModeToolPolicy for StandardToolPolicy {
             (StandardTool::WriteStdin, WorkspaceToolRouting::ProcessInput),
             (StandardTool::ViewImage, WorkspaceToolRouting::Path),
             (StandardTool::ViewAudio, WorkspaceToolRouting::Path),
+            (StandardTool::ViewPdf, WorkspaceToolRouting::Path),
             (StandardTool::ApplyPatch, WorkspaceToolRouting::Patch),
         ]
         .into_iter()
@@ -139,6 +154,7 @@ impl CodeModeToolPolicy for StandardToolPolicy {
             StandardTool::ApplyPatch,
             StandardTool::ViewImage,
             StandardTool::ViewAudio,
+            StandardTool::ViewPdf,
         ]
         .into_iter()
         .any(|tool| tool.name() == name)

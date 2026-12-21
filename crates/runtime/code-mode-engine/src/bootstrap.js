@@ -1,5 +1,5 @@
 ((createCodeTools, valueHelpers, installWebGlobals) => {
-  const { stringify, storeSnapshot, normalizeImage, normalizeAudio, generatedImageItems } = valueHelpers;
+  const { stringify, storeSnapshot, normalizeImage, normalizeAudio, normalizeFile, generatedImageItems } = valueHelpers;
   const native = (name) => {
     const value = globalThis[name];
     delete globalThis[name];
@@ -497,6 +497,7 @@
       }
       return reader;
     };
+
     const stored = new Map();
     let ended = false;
     let threw = false;
@@ -659,8 +660,44 @@
       for (let i = 0; i < items.length; i++) nativeContent(jsonStringify(items[i]));
     }
 
+    function expandAudioInput(value) {
+      if (Array.isArray(value?.content)) value = value.content;
+      if (Array.isArray(value)) {
+        const items = [];
+        for (let i = 0; i < value.length; i++) {
+          const expanded = expandAudioInput(value[i]);
+          for (let j = 0; j < expanded.length; j++) items.push(expanded[j]);
+        }
+        return items;
+      }
+      return [normalizeAudio(value)];
+    }
+
     function audio(value) {
-      nativeContent(jsonStringify(normalizeAudio(value)));
+      if (Array.isArray(value) && !value.length) throw "audio expects at least one audio item in an array";
+      const items = expandAudioInput(value);
+      if (!items.length) throw "audio expects at least one audio item in an array";
+      for (let i = 0; i < items.length; i++) nativeContent(jsonStringify(items[i]));
+    }
+
+    function expandFileInput(value, detail) {
+      if (Array.isArray(value?.content)) value = value.content;
+      if (Array.isArray(value)) {
+        const items = [];
+        for (let i = 0; i < value.length; i++) {
+          const expanded = expandFileInput(value[i], detail);
+          for (let j = 0; j < expanded.length; j++) items.push(expanded[j]);
+        }
+        return items;
+      }
+      return [normalizeFile(value, detail)];
+    }
+
+    function file(value, detail) {
+      if (Array.isArray(value) && !value.length) throw "file expects at least one file item in an array";
+      const items = expandFileInput(value, detail);
+      if (!items.length) throw "file expects at least one file item in an array";
+      for (let i = 0; i < items.length; i++) nativeContent(jsonStringify(items[i]));
     }
 
     function generatedImage(value) {
@@ -765,6 +802,7 @@
       text,
       image,
       audio,
+      file,
       generatedImage,
       notify,
       store,

@@ -12,6 +12,9 @@ pub(super) fn model_visible_len(item: &ResponseItem) -> usize {
                 ContentItem::InputAudio { audio_url, format } => {
                     audio_bytes(audio_url, format.as_ref())
                 }
+                ContentItem::InputFile {
+                    file_data, detail, ..
+                } => file_bytes(file_data, *detail),
             })
             .fold(0, usize::saturating_add),
         ResponseItem::AgentMessage {
@@ -129,6 +132,9 @@ fn output_bytes(output: &FunctionOutputBody) -> usize {
                 FunctionOutputContent::InputAudio { audio_url, format } => {
                     audio_bytes(audio_url, format.as_ref())
                 }
+                FunctionOutputContent::InputFile {
+                    file_data, detail, ..
+                } => file_bytes(file_data, *detail),
                 FunctionOutputContent::EncryptedContent { encrypted_content } => {
                     encrypted_content.len().saturating_mul(9).div_ceil(16)
                 }
@@ -150,4 +156,9 @@ pub(super) fn audio_bytes(
     format: Option<&crate::client::responses::InputAudioFormat>,
 ) -> usize {
     nanocode_audio::estimate_audio_token_count(url, format).saturating_mul(APPROX_BYTES_PER_TOKEN)
+}
+
+pub(super) fn file_bytes(file_data: &str, detail: Option<nanocode_image::FileDetail>) -> usize {
+    nanocode_image::pdf::estimate_pdf_token_count(file_data, detail)
+        .saturating_mul(APPROX_BYTES_PER_TOKEN)
 }

@@ -277,6 +277,11 @@ impl Model {
     }
 
     #[must_use]
+    pub const fn supports_pdf_input(self) -> bool {
+        matches!(self, Self::Astra63)
+    }
+
+    #[must_use]
     pub const fn requests_reasoning_summary(self) -> bool {
         !matches!(
             self,
@@ -708,6 +713,28 @@ pub enum ImageDetail {
     High,
 
     Original,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, Hash, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FileDetail {
+    #[default]
+    Auto,
+
+    Low,
+
+    High,
+}
+
+impl FileDetail {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Low => "low",
+            Self::High => "high",
+        }
+    }
 }
 
 impl UserInput {

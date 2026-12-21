@@ -9,6 +9,7 @@ use super::{
     shell::{ExecCommandHandler, WriteStdinHandler},
     view_audio::HostViewAudioHandler,
     view_image::HostViewImageHandler,
+    view_pdf::HostViewPdfHandler,
 };
 
 pub fn host_tools(
@@ -28,6 +29,10 @@ pub fn host_tools(
             Arc::clone(&files),
         ))
         .tool(HostViewAudioHandler::new(
+            workspace.clone(),
+            Arc::clone(&files),
+        ))
+        .tool(HostViewPdfHandler::new(
             workspace.clone(),
             Arc::clone(&files),
         ))
@@ -60,7 +65,11 @@ pub fn host_file_tools(
             workspace.clone(),
             Arc::clone(&files),
         ))
-        .tool(HostViewAudioHandler::new(workspace, files))
+        .tool(HostViewAudioHandler::new(
+            workspace.clone(),
+            Arc::clone(&files),
+        ))
+        .tool(HostViewPdfHandler::new(workspace, files))
         .build()
         .map(|tools| tools.with_code_mode_policy(standard_tool_policy()))
 }

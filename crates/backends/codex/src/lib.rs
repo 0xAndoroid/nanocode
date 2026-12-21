@@ -132,7 +132,8 @@ pub mod __private {
             "apply_patch" => 4,
             "view_image" => 5,
             "view_audio" => 6,
-            _ => 7,
+            "view_pdf" => 7,
+            _ => 8,
         });
     }
 

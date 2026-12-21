@@ -1410,4 +1410,47 @@ print(json.dumps({"deterministic": deterministic, "count": len(parallel), "first
             assert_eq!(bridge.calls(), 32);
         });
     }
+
+    #[test]
+    fn extract_body_forwards_input_audio_and_flagged_input_file_attachments() {
+        let body = ToolOutputBody::Content(vec![
+            ToolOutputContent::InputText {
+                text: "loaded media".to_owned(),
+            },
+            ToolOutputContent::InputAudio {
+                audio_url: "data:audio/pcm;base64,AAAA".to_owned(),
+                format: Some(nanocode_types_core::responses::InputAudioFormat::pcm(
+                    16_000,
+                )),
+            },
+            ToolOutputContent::InputFile {
+                file_data: "data:application/pdf;base64,JVBERi0=".to_owned(),
+                filename: Some("spec.pdf".to_owned()),
+                detail: Some(nanocode_types_core::FileDetail::High),
+            },
+        ]);
+
+        let (text, attachments) = extract_body_text_and_attachments(&body, true);
+        assert_eq!(text, "loaded media");
+        assert_eq!(attachments.len(), 2);
+        assert!(matches!(
+            &attachments[0],
+            ToolOutputContent::InputAudio { format: Some(fmt), .. } if fmt.sample_rate == 16_000
+        ));
+        assert!(matches!(
+            &attachments[1],
+            ToolOutputContent::InputFile {
+                filename: Some(name),
+                detail: Some(nanocode_types_core::FileDetail::High),
+                ..
+            } if name == "spec.pdf"
+        ));
+
+        let (_, without_files) = extract_body_text_and_attachments(&body, false);
+        assert_eq!(without_files.len(), 1);
+        assert!(matches!(
+            &without_files[0],
+            ToolOutputContent::InputAudio { .. }
+        ));
+    }
 }

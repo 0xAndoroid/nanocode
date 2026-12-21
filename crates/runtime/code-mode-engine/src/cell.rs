@@ -1163,6 +1163,8 @@ fn without_data_urls(text: String) -> String {
             "pass the value to image() to see it"
         } else if kind.starts_with("audio/") {
             "pass the value to audio() to hear it"
+        } else if kind == "application/pdf" {
+            "pass the value to file() to read it"
         } else {
             "write it to a file to use it"
         };

@@ -113,6 +113,10 @@ pub enum ResponsesError {
         event: String,
     },
 
+    InvalidFileRequest {
+        event: String,
+    },
+
     InvalidToolSchema {
         source: Box<Self>,
 
@@ -255,6 +259,10 @@ impl std::fmt::Display for ResponsesError {
             Self::InvalidAudioRequest { event } => write!(
                 formatter,
                 "Responses API rejected invalid audio data: {event}"
+            ),
+            Self::InvalidFileRequest { event } => write!(
+                formatter,
+                "Responses API rejected invalid file data: {event}"
             ),
             Self::InvalidToolSchema { source, .. } => write!(formatter, "{source}"),
             Self::HttpRequest { detail, .. } => {
@@ -516,6 +524,7 @@ impl ResponsesError {
             Self::ContextWindowExceeded { .. } => "context_window_exceeded",
             Self::InvalidImageRequest { .. } => "invalid_image_request",
             Self::InvalidAudioRequest { .. } => "invalid_audio_request",
+            Self::InvalidFileRequest { .. } => "invalid_file_request",
             Self::InvalidToolSchema { .. } => "invalid_tool_schema",
             Self::HttpRequest { detail, .. } if invalid_provider_stream(detail) => {
                 "invalid_provider_stream"
@@ -699,6 +708,7 @@ impl ResponsesError {
                 classified,
                 Self::InvalidImageRequest { .. }
                     | Self::InvalidAudioRequest { .. }
+                    | Self::InvalidFileRequest { .. }
                     | Self::ContextWindowExceeded { .. }
             ) {
                 return classified;
@@ -776,6 +786,37 @@ impl ResponsesError {
                 });
             audio_code || audio_param || audio_message
         });
+        let invalid_file_request = error_obj.is_some_and(|error| {
+            let is_invalid_req = error.get("type").and_then(serde_json::Value::as_str)
+                == Some("invalid_request_error");
+            let code = error.get("code").and_then(serde_json::Value::as_str);
+            let param = error.get("param").and_then(serde_json::Value::as_str);
+            let message = error.get("message").and_then(serde_json::Value::as_str);
+            let file_code = matches!(
+                code,
+                Some(
+                    "file_too_large"
+                        | "invalid_file"
+                        | "unsupported_file_type"
+                        | "invalid_file_data"
+                )
+            );
+            let file_param = is_invalid_req
+                && param.is_some_and(|param| {
+                    param.starts_with("input[")
+                        && (param.ends_with(".file_data")
+                            || param.ends_with(".filename")
+                            || param.contains("input_file"))
+                });
+            let file_message = is_invalid_req
+                && message.is_some_and(|msg| {
+                    let lower = msg.to_ascii_lowercase();
+                    lower.contains("input_file")
+                        || lower.contains("file_data")
+                        || lower.contains("file_too_large")
+                });
+            file_code || file_param || file_message
+        });
         if invalid_image_url
             || api_error_has_code(&event, "invalid_image")
             || event.contains(INVALID_IMAGE_ERROR)
@@ -786,6 +827,11 @@ impl ResponsesError {
             || api_error_has_code(&event, "invalid_audio")
         {
             Self::InvalidAudioRequest { event }
+        } else if invalid_file_request
+            || api_error_has_code(&event, "file_too_large")
+            || api_error_has_code(&event, "invalid_file")
+        {
+            Self::InvalidFileRequest { event }
         } else if api_error_has_code(&event, "context_length_exceeded") {
             Self::ContextWindowExceeded { event }
         } else {
@@ -858,7 +904,8 @@ impl ResponsesError {
             | Self::Api { event, .. }
             | Self::ContextWindowExceeded { event }
             | Self::InvalidImageRequest { event }
-            | Self::InvalidAudioRequest { event } => credentials.redact_in_place(event),
+            | Self::InvalidAudioRequest { event }
+            | Self::InvalidFileRequest { event } => credentials.redact_in_place(event),
             Self::InvalidToolSchema { source, .. } => source.redact(credentials),
             Self::Stalled {
                 last_ignored_type: Some(kind),

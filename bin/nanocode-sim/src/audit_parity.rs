@@ -537,7 +537,7 @@ async fn check_read_media() -> Result<(), String> {
                 ToolOutputContent::InputImage { image_url, .. } => {
                     mime.starts_with("image/") && image_url == &expected
                 }
-                ToolOutputContent::InputFile { file_data } => {
+                ToolOutputContent::InputFile { file_data, .. } => {
                     mime == "application/pdf" && file_data == &expected
                 }
                 _ => false,

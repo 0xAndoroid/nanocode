@@ -548,7 +548,8 @@ fn content_text(content: &ContentItem) -> Option<&str> {
         | ContentItem::Refusal { refusal: text } => Some(text),
         ContentItem::InputImage { .. }
         | ContentItem::InputImageFile { .. }
-        | ContentItem::InputAudio { .. } => None,
+        | ContentItem::InputAudio { .. }
+        | ContentItem::InputFile { .. } => None,
     }
 }
 
@@ -607,6 +608,15 @@ fn truncate_message_text(mut item: ResponseItem, max_tokens: usize) -> Option<Re
             }
             ContentItem::InputAudio { audio_url, format } => {
                 let tokens = approx_tokens(estimate::audio_bytes(audio_url, format.as_ref()));
+                if tokens <= remaining {
+                    remaining = remaining.saturating_sub(tokens);
+                    truncated.push(content_item);
+                }
+            }
+            ContentItem::InputFile {
+                file_data, detail, ..
+            } => {
+                let tokens = approx_tokens(estimate::file_bytes(file_data, *detail));
                 if tokens <= remaining {
                     remaining = remaining.saturating_sub(tokens);
                     truncated.push(content_item);

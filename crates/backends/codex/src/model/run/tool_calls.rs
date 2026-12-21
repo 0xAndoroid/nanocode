@@ -204,6 +204,22 @@ fn restorable_output(output: &ToolOutputBody, primary: &FunctionOutputBody) -> b
                             },
                         ) => audio_url == &**primary && format == primary_format,
                         (
+                            ToolOutputContent::InputFile {
+                                file_data,
+                                filename,
+                                detail,
+                            },
+                            FunctionOutputContent::InputFile {
+                                file_data: primary,
+                                filename: primary_filename,
+                                detail: primary_detail,
+                            },
+                        ) => {
+                            file_data == &**primary
+                                && filename.as_deref() == primary_filename.as_deref()
+                                && detail == primary_detail
+                        }
+                        (
                             ToolOutputContent::EncryptedContent { encrypted_content },
                             FunctionOutputContent::EncryptedContent {
                                 encrypted_content: primary,
@@ -231,6 +247,15 @@ fn restored_output(primary: &FunctionOutputBody) -> Option<ToolOutputBody> {
                         format: format.clone(),
                     })
                 }
+                FunctionOutputContent::InputFile {
+                    file_data,
+                    filename,
+                    detail,
+                } => Some(ToolOutputContent::InputFile {
+                    file_data: file_data.to_string(),
+                    filename: filename.as_deref().map(str::to_owned),
+                    detail: *detail,
+                }),
                 FunctionOutputContent::EncryptedContent { encrypted_content } => {
                     Some(ToolOutputContent::EncryptedContent {
                         encrypted_content: encrypted_content.to_string(),

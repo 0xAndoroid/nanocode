@@ -394,6 +394,64 @@ impl ContextManager {
         replaced
     }
 
+    pub fn replace_rejected_files(&mut self) -> usize {
+        let has_files = self.items.iter().any(|item| match item {
+            ResponseItem::Message { content, .. } => content
+                .iter()
+                .any(|part| matches!(part, ContentItem::InputFile { .. })),
+            ResponseItem::FunctionCallOutput {
+                output: FunctionOutputBody::Content(content),
+                ..
+            }
+            | ResponseItem::CustomToolCallOutput {
+                output: FunctionOutputBody::Content(content),
+                ..
+            } => content
+                .iter()
+                .any(|part| matches!(part, FunctionOutputContent::InputFile { .. })),
+            _ => false,
+        });
+        if !has_files {
+            return 0;
+        }
+        let mut replaced = 0;
+        let mut items = self.flattened_items();
+        for item in &mut items {
+            match item {
+                ResponseItem::Message { content, .. } => {
+                    for content in content {
+                        if matches!(content, ContentItem::InputFile { .. }) {
+                            *content = ContentItem::input_text(
+                                "[document omitted after the provider rejected its data]",
+                            );
+                            replaced += 1;
+                        }
+                    }
+                }
+                ResponseItem::FunctionCallOutput { output, .. }
+                | ResponseItem::CustomToolCallOutput { output, .. } => {
+                    let FunctionOutputBody::Content(content) = output else {
+                        continue;
+                    };
+                    for content in content {
+                        if matches!(content, FunctionOutputContent::InputFile { .. }) {
+                            *content = FunctionOutputContent::InputText {
+                                text: "[document omitted after the provider rejected its data]"
+                                    .into(),
+                            };
+                            replaced += 1;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if replaced > 0 {
+            self.replace_and_recompute(items, &[]);
+        }
+        replaced
+    }
+
     pub fn remove_tool_definition(&mut self, definition: &serde_json::Value) -> usize {
         let has_search_outputs = self.items.iter().any(|item| {
             matches!(item, ResponseItem::ToolSearchOutput { tools, .. } if !tools.is_empty())
@@ -1022,6 +1080,7 @@ fn item_needs_truncation(item: &ResponseItem, token_limit: usize) -> bool {
                     FunctionOutputContent::InputImage { .. }
                     | FunctionOutputContent::InputImageFile { .. }
                     | FunctionOutputContent::InputAudio { .. }
+                    | FunctionOutputContent::InputFile { .. }
                     | FunctionOutputContent::EncryptedContent { .. } => {}
                 }
             }
@@ -1123,6 +1182,7 @@ fn truncate_output_content(items: &mut Vec<FunctionOutputContent>, token_limit: 
             FunctionOutputContent::InputImage { .. }
             | FunctionOutputContent::InputImageFile { .. }
             | FunctionOutputContent::InputAudio { .. }
+            | FunctionOutputContent::InputFile { .. }
             | FunctionOutputContent::EncryptedContent { .. } => output.push(item),
         }
     }

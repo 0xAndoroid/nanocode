@@ -405,6 +405,7 @@ const READING: &[&str] = &[
     "read_file",
     "view_audio",
     "view_image",
+    "view_pdf",
 ];
 
 const RUNNING: &[&str] = &[

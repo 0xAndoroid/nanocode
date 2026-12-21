@@ -12,6 +12,7 @@ mod decode;
 mod elision;
 mod metadata;
 mod pam;
+pub mod pdf;
 mod pixels;
 mod pnm;
 mod resample;
@@ -35,7 +36,7 @@ pub use tool_text::{omit_image_data, omit_image_data_from_text};
 pub use window::ImageWindow;
 
 use nanocode_digest::Sha1;
-pub use nanocode_types_core::ImageDetail;
+pub use nanocode_types_core::{FileDetail, ImageDetail};
 use nanocode_types_core::{PromptInput, UserInput, responses::ContentItem};
 
 use nanocode_types_core::tools::{ToolOutputBody, ToolOutputContent};
@@ -389,6 +390,7 @@ pub async fn prepare_user_input(input: &PromptInput) -> Vec<ContentItem> {
                 | UserInput::LocalImage { .. }
                 | UserInput::Audio { .. }
                 | UserInput::LocalAudio { .. }
+                | UserInput::File { .. }
         )
     }) {
         return prepare_user_content(input);
@@ -509,15 +511,41 @@ fn prepare_user_content_for_host(input: Vec<UserInput>, embedded: bool) -> Vec<C
                 }
                 content.push(prepare_local_user_audio(&path));
             }
-            UserInput::File { filename, .. } => {
-                content.push(input_text(format!(
-                    "Codex does not support inline document input yet; document {} was not sent to the model.",
-                    filename.as_deref().unwrap_or("attachment")
-                )));
+            UserInput::File {
+                file_data,
+                filename,
+            } => {
+                content.push(prepare_user_file(file_data, filename));
             }
         }
     }
     content
+}
+
+fn prepare_user_file(file_data: String, filename: Option<String>) -> ContentItem {
+    match pdf::validate_pdf_data_url(&file_data) {
+        Ok(_) => {
+            let file_data = pdf::canonicalize_pdf_data_url(&file_data).unwrap_or(file_data);
+            let filename = Some(
+                filename
+                    .as_deref()
+                    .map_or_else(
+                        || pdf::DEFAULT_PDF_FILENAME.to_owned(),
+                        pdf::sanitize_pdf_filename,
+                    )
+                    .into_boxed_str(),
+            );
+            ContentItem::InputFile {
+                file_data: file_data.into_boxed_str(),
+                filename,
+                detail: None,
+            }
+        }
+        Err(error) => {
+            nanocode_trace::warn!(%error, "failed to prepare message file");
+            input_text(format!("[document omitted: {error}]"))
+        }
+    }
 }
 
 fn prepare_user_audio(audio_url: String) -> ContentItem {

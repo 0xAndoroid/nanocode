@@ -254,7 +254,11 @@ fn tool_output(key: &str, text: &str, parts: &[Part]) -> ToolOutput {
                     detail: ImageDetail::Auto,
                 });
             } else {
-                items.push(ToolOutputContent::InputFile { file_data: url });
+                items.push(ToolOutputContent::InputFile {
+                    file_data: url,
+                    filename: None,
+                    detail: None,
+                });
             }
         }
     }

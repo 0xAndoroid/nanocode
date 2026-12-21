@@ -16,7 +16,12 @@ pub(super) fn content_tokens(item: &ContentItem) -> usize {
             })
         }
         ContentItem::InputImageFile { .. } => approx_tokens(RESIZED_IMAGE_BYTES_ESTIMATE),
-        ContentItem::InputAudio { .. } => 0,
+        ContentItem::InputAudio { audio_url, format } => {
+            approx_tokens(super::estimate::audio_bytes(audio_url, format.as_ref()))
+        }
+        ContentItem::InputFile {
+            file_data, detail, ..
+        } => approx_tokens(super::estimate::file_bytes(file_data, *detail)),
     }
 }
 
@@ -83,7 +88,15 @@ pub(super) fn truncate_message(mut item: ResponseItem, max_tokens: usize) -> Opt
                     retained.push(part);
                 }
             }
-            ContentItem::InputAudio { .. } => retained.push(part),
+            ContentItem::InputAudio { .. } | ContentItem::InputFile { .. } => {
+                let tokens = content_tokens(&part);
+                if tokens <= remaining {
+                    remaining -= tokens;
+                    retained.push(part);
+                } else {
+                    remaining = 0;
+                }
+            }
             ContentItem::InputImage { .. } | ContentItem::InputImageFile { .. } => {
                 unreachable!("images handled atomically above")
             }
