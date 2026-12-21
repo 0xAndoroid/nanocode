@@ -824,6 +824,8 @@ fn check_tool_host_python_only(
     digest: &mut u64,
 ) -> Result<(), String> {
     use nanocode::tool_contract::ToolCollection as _;
+    use nanocode_tool_host::SessionEnvironment;
+    const SESSION: &str = "pc-python-only";
     let mut rng = Rng::derive(seed, "runtime:tool-host-python-only");
     let workspace = ["Bash", "Edit", "Read", "Write"];
     let names = ["Bash", "Edit", "Read", "Write", "mcp__cua_stub__js"];
@@ -879,7 +881,7 @@ fn check_tool_host_python_only(
             context,
         );
         (
-            runtime.model_specs("pc-python-only"),
+            runtime.model_specs(SESSION),
             ["update_plan", "TodoWrite"]
                 .iter()
                 .any(|name| runtime.contains(name) || runtime.can_call_direct(name)),
@@ -943,6 +945,7 @@ fn check_tool_host_python_only(
             StubTool::new("TodoWrite", "Hand list", "todos").definition(),
         ],
     });
+    let embedded = embedded.for_session(&SessionEnvironment::root(SESSION));
     let (host, leaked, _, _, dispatcher_nested) = specs(Some(true), &embedded);
     if leaked
         || offered(&host) != ["python"]
