@@ -154,7 +154,7 @@ impl Part {
         name: impl Into<String>,
         key: &str,
         body: impl Into<String>,
-        parts: Vec<Part>,
+        parts: Vec<Self>,
     ) -> Self {
         Self {
             function_response: Some(FunctionResponse {

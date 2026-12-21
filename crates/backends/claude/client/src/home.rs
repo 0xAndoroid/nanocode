@@ -271,7 +271,7 @@ impl ClaudeHomeLogin {
         login::start(ClaudeSubscription::home_account(home, name)?, true).await
     }
 
-    pub fn requires_paste(&self) -> bool {
+    pub const fn requires_paste(&self) -> bool {
         self.callback.is_none()
     }
 

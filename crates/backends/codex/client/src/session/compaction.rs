@@ -109,7 +109,7 @@ pub const fn context_window_compact_token_limit(context_window_tokens: u64) -> u
 }
 
 #[must_use]
-pub fn default_auto_compact_token_limit(_model: &str, context_window_tokens: u64) -> u64 {
+pub const fn default_auto_compact_token_limit(_model: &str, context_window_tokens: u64) -> u64 {
     context_window_compact_token_limit(context_window_tokens)
 }
 

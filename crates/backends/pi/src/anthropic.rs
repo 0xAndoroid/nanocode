@@ -841,7 +841,7 @@ impl StreamAccumulator {
                                     publish_json(
                                         events,
                                         AgentEventKind::ReasoningSummaryDelta,
-                                        crate::types::delta_payload(model_call_index, &chunk),
+                                        crate::types::delta_payload(model_call_index, chunk),
                                     );
                                 }
                                 text.push_str(chunk);
