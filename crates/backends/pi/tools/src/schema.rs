@@ -2,7 +2,7 @@ use serde_json::{Value, json};
 
 pub const NAMES: [&str; 4] = ["read", "bash", "edit", "write"];
 
-pub const READ_DESCRIPTION: &str = "Read the contents of a file. Supports text files and images (jpg, png, gif, webp, bmp). Images are sent as attachments. For text files, output is truncated to 2000 lines or 50KB (whichever is hit first). Use offset/limit for large files. When you need the full file, continue with offset until complete.";
+pub const READ_DESCRIPTION: &str = "Read the contents of a file. Supports text files and images (jpg, png, gif, webp, bmp). Images are sent as attachments. Image detail defaults to `high` (at most 1,568 px on the longest side). Use `original` for full resolution up to model and transport limits. For text files, output is truncated to 2000 lines or 50KB (whichever is hit first). Use offset/limit for large files. When you need the full file, continue with offset until complete.";
 
 pub const BASH_DESCRIPTION: &str = "Execute a bash command in the current working directory. Returns stdout and stderr. Output is truncated to last 2000 lines or 50KB (whichever is hit first). If truncated, full output is saved to a temp file. Optionally provide a timeout in seconds.";
 
@@ -30,6 +30,10 @@ pub fn parameters(name: &str) -> Option<Value> {
                 "path": {
                     "type": "string",
                     "description": "Path to the file to read (relative or absolute)"
+                },
+                "detail": {
+                    "type": "string", "enum": ["high", "original"],
+                    "description": "Images only. Defaults to `high` (downscaled to at most 1,568 px on the longest side). Use `original` for full resolution up to model and transport limits."
                 },
                 "offset": {
                     "type": "number",

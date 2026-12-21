@@ -66,7 +66,7 @@ impl Tool for HostViewImageHandler {
                         )));
                     }
                 };
-                Ok(output(&path, bytes, detail))
+                Ok(output(&path, bytes, detail).await)
             };
             output
         })
@@ -81,18 +81,12 @@ pub(crate) struct ViewImageArguments {
 }
 
 pub(crate) fn detail(detail: Option<&str>) -> Result<ImageDetail, ToolOutput> {
-    match detail {
-        None | Some("high") => Ok(ImageDetail::High),
-        Some("original") => Ok(ImageDetail::Original),
-        Some(detail) => Err(ToolOutput::error(format!(
-            "view_image.detail only supports `high` or `original`; omit `detail` for default high resized behavior, got `{detail}`"
-        ))),
-    }
+    nanocode_image::parse_image_detail(detail).map_err(ToolOutput::error)
 }
 
-pub(crate) fn output(path: &Path, bytes: Vec<u8>, detail: ImageDetail) -> ToolOutput {
-    let image_url = match nanocode_image::load_for_prompt_data_url(path, bytes, detail) {
-        Ok(image_url) => image_url,
+pub(crate) async fn output(path: &Path, bytes: Vec<u8>, detail: ImageDetail) -> ToolOutput {
+    let image_url = match nanocode_image::prepare_file(path, bytes, detail, None).await {
+        Ok(image) => image.into_data_url(),
         Err(error) => {
             return ToolOutput::error(format!(
                 "unable to process image at `{}`: {error}",

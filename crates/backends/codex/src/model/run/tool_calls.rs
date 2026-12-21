@@ -1555,6 +1555,7 @@ impl ModelRun {
                 unreachable!("native tool_search returned through Code Mode")
             }
         };
+        execution.prepare_nested_images().await;
         let agent_outputs = execution.agent_outputs();
         let calls = execution
             .nested_calls

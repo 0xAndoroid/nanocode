@@ -20,7 +20,6 @@ use std::{
 };
 
 const BASE64_ERROR: &str = "Base64Error";
-const IMAGE_SIGNATURE_BYTES: usize = 12;
 const PROVIDER_STARTUP_TIMEOUT: Duration = Duration::from_secs(120);
 const INTERRUPTED: &str = "CUA session interrupted by caller cancellation or transport failure. Upstream/native input may still be running and effects are uncertain; do not replay uncertain input. Call cua_repl.js_reset, then inspect the surface before continuing. Reset does not prove earlier input stopped.";
 const CUA_DRIVER_PROVIDER: &str = include_str!("cua_driver.mjs");
@@ -593,7 +592,9 @@ async fn run_session(
                     return Err(Failure::Unknown(Box::new(unknown)));
                 }
             };
-            let output = output(value).map_err(Failure::Unknown)?;
+            let output = output(&mut process, value)
+                .await
+                .map_err(Failure::Unknown)?;
             Ok::<_, Failure>((process, output))
         };
         let outcome = nanocode_sync::select! {
@@ -846,10 +847,11 @@ fn validate_catalog(catalog: &[ProviderTool]) -> Result<(), ToolError> {
     Ok(())
 }
 
-fn output(value: Value) -> ToolResult {
+async fn output(process: &mut Process, mut value: Value) -> ToolResult {
+    let mut images = Vec::new();
     let mut content = Vec::new();
     for item in value["content"]
-        .as_array()
+        .as_array_mut()
         .ok_or("Invalid CUA tool output")?
     {
         match item["type"].as_str() {
@@ -863,19 +865,31 @@ fn output(value: Value) -> ToolResult {
                 }
                 let data = item["data"].as_str().ok_or("Invalid CUA image")?;
                 let decoded = STANDARD.decode(data.as_bytes()).map_err(|_| BASE64_ERROR)?;
-                let bytes = &decoded[..decoded.len().min(IMAGE_SIGNATURE_BYTES)];
-                let mime = if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
-                    "image/png"
-                } else if bytes.starts_with(&[0xff, 0xd8, 0xff]) {
-                    "image/jpeg"
-                } else if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP") {
-                    "image/webp"
-                } else {
+                use nanocode_image::Format;
+                if !matches!(
+                    nanocode_image::guess_format(&decoded),
+                    Some(Format::Png | Format::Jpeg | Format::WebP)
+                ) {
                     return Err("Invalid CUA image bytes".into());
-                };
+                }
+                let source =
+                    nanocode_image::dimensions(&decoded).ok_or("Invalid CUA image dimensions")?;
+                let detail = ImageDetail::High;
+                let image = nanocode_image::prepare_file(
+                    std::path::Path::new("<screenshot>"),
+                    decoded,
+                    detail,
+                    None,
+                )
+                .await?;
+                let sent = nanocode_image::dimensions(&image.bytes)
+                    .ok_or("Invalid prepared CUA image dimensions")?;
+                images.push(json!({"source":source, "sent":sent}));
+                item["mimeType"] = image.mime.into();
+                item["data"] = STANDARD.encode(&image.bytes).into();
                 content.push(ToolOutputContent::InputImage {
-                    image_url: format!("data:{mime};base64,{data}"),
-                    detail: ImageDetail::Original,
+                    image_url: image.into_data_url(),
+                    detail,
                 });
             }
             Some("audio") => {
@@ -892,6 +906,9 @@ fn output(value: Value) -> ToolResult {
             }
             _ => return Err("Unsupported CUA output content".into()),
         }
+    }
+    if !images.is_empty() {
+        process.send(json!({"jsonrpc":"2.0", "method":"notifications/imageSizes", "params":{"images":images}})).await?;
     }
     let success = value["isError"] != true;
     let metadata = value.get("_meta").cloned();

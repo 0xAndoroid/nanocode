@@ -1213,7 +1213,7 @@ async fn execute_mcp_entry(
     context: ToolContext<'_>,
 ) -> ToolOutput {
     match call_mcp_entry_outcome(entry, input, timeout, &context, false).await {
-        Ok(CallToolOutcome::Complete(result)) => result_output(entry, result),
+        Ok(CallToolOutcome::Complete(result)) => result_output(entry, result).await,
         Ok(CallToolOutcome::Task(task)) => handle_mcp_task(entry, task, timeout, &context).await,
         Err(output) => output,
     }
@@ -1230,7 +1230,7 @@ async fn resume_mcp_entry(
         .ok()?;
     match outcome {
         CallToolOutcome::Complete(result) => match result.resumption() {
-            Resumption::Answered => Some(result_output(entry, result)),
+            Resumption::Answered => Some(result_output(entry, result).await),
             Resumption::NotSeen => Some(execute_mcp_entry(entry, input, timeout, context).await),
             Resumption::Unknown => None,
         },
@@ -1304,7 +1304,7 @@ async fn handle_mcp_task(
             Err(_) => break,
         }
     }
-    task_to_output(entry, &tracker)
+    task_to_output(entry, &tracker).await
 }
 
 async fn emit_task_event(
@@ -1347,11 +1347,11 @@ async fn emit_task_event(
     }
 }
 
-fn task_to_output(entry: &ToolEntry, tracker: &TaskTracker) -> ToolOutput {
+async fn task_to_output(entry: &ToolEntry, tracker: &TaskTracker) -> ToolOutput {
     let task = tracker.task();
     match task {
         DetailedTask::Completed { .. } => match task.call_tool_result() {
-            Ok(Some(result)) => result_output(entry, result),
+            Ok(Some(result)) => result_output(entry, result).await,
             Ok(None) | Err(_) => {
                 let value = serde_json::to_value(task).unwrap_or(Value::Null);
                 ToolOutput::from_json(value.clone(), true)
@@ -1404,7 +1404,21 @@ fn task_to_output(entry: &ToolEntry, tracker: &TaskTracker) -> ToolOutput {
     }
 }
 
-fn result_output(entry: &ToolEntry, result: CallToolResult) -> ToolOutput {
+async fn result_output(entry: &ToolEntry, result: CallToolResult) -> ToolOutput {
+    #[cfg(not(target_family = "wasm"))]
+    if result
+        .content
+        .iter()
+        .any(|item| matches!(item.kind(), ContentKind::Image { .. }))
+    {
+        let server = entry.server_name.clone();
+        let remote = entry.remote_name.clone();
+        return nanocode_platform::spawn_blocking(move || tool_output(result, &server, &remote))
+            .await
+            .map_err(|error| error.to_string())
+            .and_then(|output| output.map_err(|error| error.to_string()))
+            .unwrap_or_else(ToolOutput::error);
+    }
     tool_output(result, &entry.server_name, &entry.remote_name).unwrap_or_else(|error| {
         ToolOutput::error(format!("failed to encode MCP tool result: {error}"))
     })
@@ -1516,7 +1530,7 @@ pub fn tool_output(
         project_blocks(meta.values_mut());
     }
     let mut output = if let Some(content) = direct_mcp_content(&mut result.content)? {
-        ToolOutput::content(content)
+        ToolOutput::content(nanocode_image::prepare_content(content))
     } else {
         let body = match &result.structured_content {
             Some(value) if !value.is_null() => value.clone(),

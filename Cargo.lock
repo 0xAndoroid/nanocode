@@ -339,6 +339,7 @@ dependencies = [
  "nanocode-gates",
  "nanocode-home",
  "nanocode-http",
+ "nanocode-image",
  "nanocode-platform",
  "nanocode-process-contracts",
  "nanocode-sync",
@@ -570,6 +571,7 @@ dependencies = [
  "nanocode-gates",
  "nanocode-home",
  "nanocode-http",
+ "nanocode-image",
  "nanocode-platform",
  "nanocode-process-contracts",
  "nanocode-sync",
@@ -585,12 +587,13 @@ dependencies = [
 name = "nanocode-backend-pi-tools"
 version = "1.0.0"
 dependencies = [
+ "nanocode-image",
  "nanocode-platform",
  "nanocode-process",
  "nanocode-process-contracts",
+ "nanocode-sys",
  "nanocode-tool-contracts",
  "nanocode-tool-host",
- "nanocode-types",
  "serde_json",
 ]
 
@@ -791,6 +794,7 @@ name = "nanocode-computer-repl"
 version = "1.0.0"
 dependencies = [
  "nanocode-executor",
+ "nanocode-image",
  "nanocode-io",
  "nanocode-platform",
  "nanocode-sync",
@@ -1254,6 +1258,7 @@ dependencies = [
  "nanocode-executor",
  "nanocode-home",
  "nanocode-http",
+ "nanocode-image",
  "nanocode-io",
  "nanocode-mcp",
  "nanocode-mcp-events",

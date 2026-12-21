@@ -13,6 +13,7 @@ include = ["src/**", "Cargo.toml"]
 
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
 nanocode-io.workspace = true
+nanocode-image.workspace = true
 nanocode-platform.workspace = true
 nanocode-sync.workspace = true
 nanocode-sys.workspace = true

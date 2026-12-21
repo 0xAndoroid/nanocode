@@ -466,6 +466,12 @@ pub(crate) async fn freeze(
                 },
                 _ => continue,
             };
+            let mut resolution = resolution;
+            if detail != Some(nanocode_image::ImageDetail::Original) {
+                resolution.max_edge = resolution
+                    .max_edge
+                    .min(nanocode_image::HIGH_DETAIL_MAX_EDGE);
+            }
             *item = match prepare_image(image_url, resolution).await {
                 Ok(image_url) => {
                     total += image_source(&image_url)?.1;

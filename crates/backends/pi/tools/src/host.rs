@@ -4,7 +4,6 @@ use nanocode_tool_contracts::{
     Tool, ToolContext, ToolDefinition, ToolInput, ToolOutput, ToolOutputContent, ToolResult,
 };
 use nanocode_tool_host::{Tools, ToolsBuildError};
-use nanocode_types::ImageDetail;
 use serde_json::Value;
 use std::future::Future;
 use std::path::PathBuf;
@@ -89,11 +88,12 @@ impl PiTool {
                 text,
                 mime,
                 data_base64,
+                detail,
             }) => Ok(ToolOutput::content(vec![
                 ToolOutputContent::InputText { text },
                 ToolOutputContent::InputImage {
                     image_url: format!("data:{mime};base64,{data_base64}"),
-                    detail: ImageDetail::Auto,
+                    detail,
                 },
             ])),
             Err(error) => Ok(ToolOutput::error(error)),

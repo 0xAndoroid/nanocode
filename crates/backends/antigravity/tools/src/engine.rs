@@ -37,7 +37,7 @@ pub enum Outcome {
 
 const MEDIA_REQUIRES_CONTENT: &str = "media reads require Engine::run_with_content";
 
-fn media_output(created: SystemTime, mime: &str, bytes: &[u8]) -> ToolOutput {
+fn media_output(created: SystemTime, mime: &str, bytes: &[u8], detail: ImageDetail) -> ToolOutput {
     let text = with_header(
         created,
         now(),
@@ -48,7 +48,7 @@ fn media_output(created: SystemTime, mime: &str, bytes: &[u8]) -> ToolOutput {
     let attachment = if mime.starts_with("image/") {
         ToolOutputContent::InputImage {
             image_url: url,
-            detail: ImageDetail::Original,
+            detail,
         }
     } else {
         ToolOutputContent::InputFile {
@@ -487,7 +487,11 @@ impl Engine {
             .outcome(&session, Some(environment), name, args, step)
             .await
         {
-            Execution::Media { mime, bytes } => Ok(media_output(created, mime, &bytes)),
+            Execution::Media {
+                mime,
+                bytes,
+                detail,
+            } => Ok(media_output(created, mime, &bytes, detail)),
             Execution::Text(Outcome::Output(body)) => {
                 let full = with_header(created, now(), &body);
                 let (text, full) = self.finish_output(&session, name, step, full).await;
@@ -551,6 +555,7 @@ impl Engine {
                 integer(args, "StartLine"),
                 integer(args, "EndLine"),
                 integer(args, "ByteOffset"),
+                text(args, "Detail"),
             )
             .await
             .unwrap_or_else(failed);

@@ -169,7 +169,7 @@ fn write_stdin_definition(name: &'static str) -> ToolDefinition {
 fn view_image_definition(name: &'static str) -> ToolDefinition {
     ToolDefinition::function(
         name,
-        "View a local image file from the filesystem when visual inspection is needed. Use this for images already available on disk.",
+        "View a local image file from the filesystem when visual inspection is needed. Use this for images already available on disk. Image detail defaults to `high` (at most 1,568 px on the longest side). Use `original` for full resolution up to model and transport limits.",
         nanocode_tools::json_schema!({
             "type": "object",
             "properties": {
@@ -180,7 +180,7 @@ fn view_image_definition(name: &'static str) -> ToolDefinition {
                 "detail": {
                     "type": "string",
                     "enum": ["high", "original"],
-                    "description": "Image detail level. Defaults to `high`; use `original` to preserve exact resolution."
+                    "description": "Images only. Defaults to `high` (downscaled to at most 1,568 px on the longest side). Use `original` for full resolution up to model and transport limits."
                 }
             },
             "required": ["path"],

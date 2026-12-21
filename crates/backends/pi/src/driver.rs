@@ -640,7 +640,8 @@ impl Driver {
     }
 }
 
-fn prompt_to_contents(prompt: &Prompt) -> Vec<PiContent> {
+async fn prompt_to_contents(prompt: &mut Prompt) -> Vec<PiContent> {
+    nanocode_image::prepare_prompt_images(&mut prompt.instruction).await;
     let mut blocks = Vec::new();
     match &prompt.instruction {
         PromptInput::Text(text) => {
@@ -920,7 +921,10 @@ async fn run_one_tool(
         .execute_tool(target, ToolInput::Function(raw_args), call_ctx)
         .await
     {
-        Ok(output) => Ok(tool_output_to_pi_content(&output)),
+        Ok(mut output) => {
+            nanocode_image::prepare_output_images(&mut output.output).await;
+            Ok(tool_output_to_pi_content(&output))
+        }
         Err(error) => Ok((
             vec![PiContent::Text {
                 text: error.to_string(),
@@ -1038,6 +1042,7 @@ async fn execute_routed_tool(
                     let mut output = nanocode_tool_contracts::ToolOutput::text("");
                     output.output = execution.output;
                     output.success = execution.success;
+                    nanocode_image::prepare_output_images(&mut output.output).await;
                     Ok(tool_output_to_pi_content(&output))
                 }
                 Err(error) => Ok((
@@ -1086,6 +1091,9 @@ async fn execute_routed_tool(
             }
             if let Some(limit) = arguments.get("limit") {
                 mapped.insert("limit".to_owned(), limit.clone());
+            }
+            if let Some(detail) = arguments.get("detail") {
+                mapped.insert("detail".to_owned(), detail.clone());
             }
             run_one_tool(runtime, "Read", &Value::Object(mapped), ctx).await
         }
@@ -2197,7 +2205,7 @@ impl Inner {
 
     async fn run_turn(
         self: Arc<Self>,
-        prompt: BackendPrompt,
+        mut prompt: BackendPrompt,
         cancel: Arc<Signal>,
     ) -> Result<TurnResult> {
         let turn_num = self.turn_counter.fetch_add(1, Ordering::Relaxed) + 1;
@@ -2245,7 +2253,10 @@ impl Inner {
 
         let accepted_turn_id = events.turn_id().unwrap_or(events.request_id()).to_owned();
         let mut steer_index: u64 = 0;
-        if !resuming_turn {
+        let prompt_content = if resuming_turn {
+            None
+        } else {
+            let content = prompt_to_contents(&mut prompt.prompt).await;
             emit_event(
                 &events,
                 AgentEventKind::InputAccepted,
@@ -2258,7 +2269,8 @@ impl Inner {
                     "input": prompt.prompt.instruction,
                 }),
             );
-        }
+            Some(content)
+        };
         emit_event(
             &events,
             AgentEventKind::RunStarted,
@@ -2266,13 +2278,11 @@ impl Inner {
         );
 
         let mut messages = (*self.messages.get()).clone();
-        if !resuming_turn {
-            let prompt_content = prompt_to_contents(&prompt.prompt);
-            let steer_contents: Vec<Vec<PiContent>> = prompt
-                .carried_steers
-                .iter()
-                .map(|(_, steer_prompt)| prompt_to_contents(steer_prompt))
-                .collect();
+        if let Some(prompt_content) = prompt_content {
+            let mut steer_contents = Vec::with_capacity(prompt.carried_steers.len());
+            for (_, steer) in &mut prompt.carried_steers {
+                steer_contents.push(prompt_to_contents(steer).await);
+            }
             messages.push(PiMessage::User {
                 content: prompt_content.clone(),
             });
@@ -2467,11 +2477,11 @@ impl Inner {
             if !pending_steers.is_empty() {
                 self.config.runtime.control().settle_preempt();
             }
-            for steer in pending_steers {
+            for mut steer in pending_steers {
                 if cancel.is_fired() {
                     return Err(NanocodeError::TurnCancelled);
                 }
-                let content = prompt_to_contents(&steer.prompt);
+                let content = prompt_to_contents(&mut steer.prompt).await;
                 self.commit_input(
                     PiDecision::UserMessage {
                         content: content.clone(),

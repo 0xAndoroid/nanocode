@@ -283,9 +283,10 @@ impl RuntimeBackend for ClaudeHarness {
                                     async move {
                                         let context =
                                             crate::claude_tools::tool_context(&invocation);
-                                        crate::claude_tools::tool_reply(
+                                        crate::claude_tools::prepared_tool_reply(
                                             executors.call_on(&name, tool, input, context).await,
                                         )
+                                        .await
                                     }
                                 },
                             );

@@ -440,13 +440,16 @@ impl GateSession {
                 unknown
             } else if tools.effect(&tool).needs_row() {
                 match tools.recover(&tool, &open.key).await {
-                    Ok(Recovered::Output(output)) => extract
-                        .recovered(&output)
-                        .and_then(|json| extract.result(&json).ok())
-                        .map_or(unknown, |(status, bytes)| Recovery::Recovered {
-                            status,
-                            bytes,
-                        }),
+                    Ok(Recovered::Output(mut output)) => {
+                        nanocode_tool_host::image::prepare_output_images(&mut output.output).await;
+                        extract
+                            .recovered(&output)
+                            .and_then(|json| extract.result(&json).ok())
+                            .map_or(unknown, |(status, bytes)| Recovery::Recovered {
+                                status,
+                                bytes,
+                            })
+                    }
                     Ok(Recovered::NotDispatched) => Recovery::NotDispatched,
                     Ok(Recovered::Unknown) | Err(_) => unknown,
                 }

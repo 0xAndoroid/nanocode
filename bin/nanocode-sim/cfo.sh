@@ -1074,6 +1074,7 @@ default_table='
 1 canary_audit_parity_code_mode_wait_nulls canary:8 --scenario audit_parity --mutation code_mode_wait_nulls
 1 canary_audit_parity_arc_quiet_and_image_detail canary:8 --scenario audit_parity --mutation arc_quiet_and_image_detail
 1 canary_audit_parity_agy_gemini2_thinking_budget canary:8 --scenario audit_parity --mutation agy_gemini2_thinking_budget
+1 canary_audit_parity_original_by_default canary:8 --scenario audit_parity --mutation original_by_default
 1 canary_audit_parity_agy_read_media_as_text canary:8 --scenario audit_parity --mutation agy_read_media_as_text
 1 canary_audit_parity_uncapped_read canary:8 --scenario audit_parity --mutation uncapped_read
 1 canary_audit_parity_raw_command_output canary:8 --scenario audit_parity --mutation raw_command_output

@@ -424,7 +424,7 @@ async fn start_monitor(
         .await
         .map_err(|error| error.to_string())?;
     if !output.success {
-        return tool_reply(output);
+        return prepared_tool_reply(output).await;
     }
     let started = output.take_structured_result();
     let (Some(id), Some(file)) = (
@@ -777,14 +777,14 @@ impl Call {
                     .execute_tool(&name, input, context)
                     .await
                     .map_err(|error| error.to_string())?;
-                return tool_reply(output);
+                return prepared_tool_reply(output).await;
             }
         }
         .map_err(|error| error.to_string())?;
         if let Some(progress) = &invocation.progress {
             progress.settled(&execution);
         }
-        Ok(code_reply(execution, &invocation.call_id))
+        Ok(code_reply(execution, &invocation.call_id).await)
     }
 
     async fn recover(
@@ -795,14 +795,14 @@ impl Call {
         let context = tool_context(invocation);
         if name == nanocode_tool_host::code_mode::PYTHON_TOOL_NAME {
             return match runtime.recover_code(context).await {
-                Ok(Some(execution)) => Ok(code_reply(execution, &invocation.call_id)),
+                Ok(Some(execution)) => Ok(code_reply(execution, &invocation.call_id).await),
                 Ok(None) => Err("not recovered".into()),
                 Err(error) if error.is_unsent() => Err(crate::agent::NOT_DISPATCHED.into()),
                 Err(error) => Err(error.to_string()),
             };
         }
         match runtime.recover_tool(name, context).await {
-            Some(output) => tool_reply(output),
+            Some(output) => prepared_tool_reply(output).await,
             None => Err("not recovered".into()),
         }
     }
@@ -824,6 +824,13 @@ fn tool_context_as<'a>(invocation: &'a ClaudeToolInvocation, call_id: &'a str) -
     .with_turn_id(Some(&invocation.turn_id))
     .with_host_context(invocation.host_context.as_deref())
     .with_instruction_revision(invocation.instruction_revision)
+}
+
+pub(crate) async fn prepared_tool_reply(
+    mut output: ToolOutput,
+) -> std::result::Result<ClaudeToolReply, String> {
+    nanocode_image::prepare_output_images(&mut output.output).await;
+    tool_reply(output)
 }
 
 pub(crate) fn tool_reply(mut output: ToolOutput) -> std::result::Result<ClaudeToolReply, String> {
@@ -902,7 +909,9 @@ fn nested_call(call: &NestedToolCall, input: Value, structured_result: Value) ->
     Value::Object(fields)
 }
 
-fn code_reply(mut execution: CodeModeExecution, call_id: &str) -> ClaudeToolReply {
+async fn code_reply(mut execution: CodeModeExecution, call_id: &str) -> ClaudeToolReply {
+    nanocode_image::prepare_output_images(&mut execution.output).await;
+    execution.prepare_nested_images().await;
     let emitted_images = match &execution.output {
         ToolOutputBody::Content(items) => items
             .iter()

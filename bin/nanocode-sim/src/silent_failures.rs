@@ -40,8 +40,11 @@ use nanocode_tool_host::{
 };
 use serde_json::{Value, json};
 
+use nanocode_sys::base64::STANDARD;
+
 use crate::{
     antigravitydurable::{Gemini, agy_tools},
+    audit_parity::images::png,
     executor::{Clock, Ended},
     rng::fnv,
     sqlstore::SimSql,
@@ -154,7 +157,7 @@ impl Tool for MultimodalTool {
                     text: "tool caption".to_owned(),
                 },
                 ToolOutputContent::InputImage {
-                    image_url: "DATA:IMAGE/PNG;BASE64,iVBORw0KGgo=".to_owned(),
+                    image_url: format!("DATA:IMAGE/PNG;BASE64,{}", STANDARD.encode(png(1600))),
                     detail: ImageDetail::Auto,
                 },
                 ToolOutputContent::InputImageFile {
@@ -444,7 +447,7 @@ async fn check_antigravity_multimodal(kv: SimSql) -> Result<(), String> {
             text: "inspect this".to_owned(),
         },
         UserInput::Image {
-            image_url: "DATA:IMAGE/PNG;BASE64,iVBORw0KGgo=".to_owned(),
+            image_url: format!("DATA:IMAGE/PNG;BASE64,{}", STANDARD.encode(png(1600))),
             detail: None,
         },
         UserInput::ImageFile {
@@ -524,7 +527,8 @@ async fn check_antigravity_blob_images(kv: SimSql) -> Result<(), String> {
         .map_err(|error| format!("store prompt blob: {error}"))?
         .ok_or("store prompt blob returned None")?
         .to_string();
-    let inline_prompt_b64 = "AQIDBA==";
+    let source = STANDARD.encode(png(1600));
+    let inline_prompt_b64 = STANDARD.encode(png(1568));
 
     // 1. Durable store + BlobStore: offloads inline data URLs and hydrates both
     // pre-stored blob URLs and offloaded tool images across cold resume.
@@ -570,7 +574,7 @@ async fn check_antigravity_blob_images(kv: SimSql) -> Result<(), String> {
             detail: None,
         },
         UserInput::Image {
-            image_url: format!("DATA:IMAGE/PNG;BASE64,{inline_prompt_b64}"),
+            image_url: format!("DATA:IMAGE/PNG;BASE64,{source}"),
             detail: None,
         },
     ]);
@@ -597,7 +601,7 @@ async fn check_antigravity_blob_images(kv: SimSql) -> Result<(), String> {
     if !checkpoint_json.contains("nanocode-blob:") {
         return Err("NC-M2: checkpoint did not persist nanocode-blob reference".to_owned());
     }
-    if checkpoint_json.contains("iVBORw0KGgo=") || checkpoint_json.contains(inline_prompt_b64) {
+    if checkpoint_json.contains("iVBORw0KGgo=") || checkpoint_json.contains(&inline_prompt_b64) {
         return Err(
             "NC-M2: checkpoint inlined base64 image data instead of offloading to blob store"
                 .to_owned(),
@@ -626,7 +630,7 @@ async fn check_antigravity_blob_images(kv: SimSql) -> Result<(), String> {
         if first_inline["mimeType"].as_str() != Some("image/png")
             || first_inline["data"].as_str() != Some("iVBORw0KGgo=")
             || second_inline["mimeType"].as_str() != Some("image/png")
-            || second_inline["data"].as_str() != Some(inline_prompt_b64)
+            || second_inline["data"].as_str() != Some(inline_prompt_b64.as_str())
         {
             return Err(format!(
                 "NC-M2: request {idx} did not hydrate prompt blob inlineData: {body}"
@@ -637,7 +641,7 @@ async fn check_antigravity_blob_images(kv: SimSql) -> Result<(), String> {
         let fr_inline =
             &bodies[idx]["contents"][2]["parts"][0]["functionResponse"]["parts"][0]["inlineData"];
         if fr_inline["mimeType"].as_str() != Some("image/png")
-            || fr_inline["data"].as_str() != Some("iVBORw0KGgo=")
+            || fr_inline["data"].as_str() != Some(inline_prompt_b64.as_str())
         {
             return Err(format!(
                 "NC-M2: request {idx} did not hydrate tool functionResponse blob inlineData: {}",
@@ -706,7 +710,7 @@ async fn check_antigravity_blob_images(kv: SimSql) -> Result<(), String> {
             detail: None,
         },
         UserInput::Image {
-            image_url: format!("data:image/png;base64,{inline_prompt_b64}"),
+            image_url: format!("data:image/png;base64,{source}"),
             detail: None,
         },
     ]);
@@ -729,9 +733,10 @@ async fn check_antigravity_blob_images(kv: SimSql) -> Result<(), String> {
         .map_err(|error| format!("facts checkpoint: {error}"))?;
     let facts_checkpoint_json = serde_json::to_string(&facts_checkpoint)
         .map_err(|error| format!("serialize facts checkpoint: {error}"))?;
-    if facts_checkpoint_json.contains("nanocode-blob:")
+    if facts_checkpoint_json.contains(&source)
+        || facts_checkpoint_json.contains("nanocode-blob:")
         || !facts_checkpoint_json.contains("iVBORw0KGgo=")
-        || !facts_checkpoint_json.contains(inline_prompt_b64)
+        || !facts_checkpoint_json.contains(&inline_prompt_b64)
     {
         return Err(
             "NC-M2: facts-only checkpoint referenced a host blob URL instead of holding inline base64"
@@ -976,6 +981,113 @@ impl nanocode_gates::Tools for NoGateTools {
     }
 }
 
+async fn check_image_gates(config: &GateConfig) -> Result<(), String> {
+    use nanocode::gates::{ClaudeExtract, CodexExtract, Extract, GateLog, PiExtract};
+    use nanocode_agent::{Submission, Submitted, TurnLog};
+
+    let heic = "data:image/heic;base64,AAAAGGZ0eXBoZWlj";
+    let svg = "data:image/svg+xml;base64,PHN2Zy8+";
+    let large = format!("data:image/png;base64,{}", STANDARD.encode(png(1600)));
+    let small = format!("data:image/png;base64,{}", STANDARD.encode(png(1568)));
+    let mut execution: nanocode_code_mode::embedded::CodeModeExecution = serde_json::from_value(json!({
+        "success": true, "output": "", "nested_calls": [{
+            "call_id":"read", "name":"Read", "input":{}, "success":true, "started_after_ns":0, "duration_ns":1,
+            "output":[{"type":"input_image", "image_url":large, "detail":"high"}],
+            "structured_result":{"content":[{"image_url":large}]}
+        }]
+    })).map_err(|e|e.to_string())?;
+    execution.prepare_nested_images().await;
+    let nested = nanocode_code_mode::remote::nested(&execution.nested_calls[0]);
+    if nested["output"][0]["image_url"] != small
+        || nested["structured_result"]["content"][0]["image_url"] != small
+    {
+        return Err("nested tool metadata retained the source image".into());
+    }
+    let adapters: [Arc<dyn Extract>; 4] = [
+        Arc::new(ClaudeExtract::new(vec![])),
+        Arc::new(CodexExtract::new(false, vec![])),
+        Arc::new(PiExtract::new(vec![])),
+        Arc::clone(&config.extract),
+    ];
+    for (index, extract) in adapters.into_iter().enumerate() {
+        let session = format!("image-{index}");
+        let config = Arc::new(GateConfig {
+            extract,
+            ..config.clone()
+        });
+        let open = || {
+            let facts = GateFactLog::new(config.clone(), Session::new(&session));
+            GateLog::open(Arc::new(facts), &session)
+        };
+        let mut request = Submission {
+            request_id: "image".to_owned(),
+            prompt: Prompt::content([
+                UserInput::Image {
+                    image_url: large.clone(),
+                    detail: None,
+                },
+                UserInput::Image {
+                    image_url: heic.into(),
+                    detail: None,
+                },
+                UserInput::File {
+                    file_data: svg.into(),
+                    filename: None,
+                },
+                UserInput::File {
+                    file_data: large.clone(),
+                    filename: None,
+                },
+                UserInput::File {
+                    file_data: "data:application/pdf;base64,JVBERi0=".into(),
+                    filename: None,
+                },
+            ]),
+            metadata: serde_json::value::to_raw_value(&nested).map_err(|e| e.to_string())?,
+            hand: None,
+        };
+        let log = open().await.map_err(|e| e.to_string())?.acknowledging(true);
+        let Submitted::Accepted { record, .. } =
+            log.submit(&request).await.map_err(|e| e.to_string())?
+        else {
+            return Err("image prompt not accepted".into());
+        };
+        let stored = serde_json::to_string(&record.prompt).map_err(|e| e.to_string())?;
+        if stored.contains(&large)
+            || stored.matches(&small).count() != 2
+            || !stored.contains(heic)
+            || !stored.contains(svg)
+            || !stored.contains("JVBERi0=")
+        {
+            return Err("gate missed a resize or changed unsupported media".into());
+        }
+        log.start("image").await.map_err(|e| e.to_string())?;
+        drop(log);
+        let log = open().await.map_err(|e| e.to_string())?;
+        let Submitted::Existing(held) = log.submit(&request).await.map_err(|e| e.to_string())?
+        else {
+            return Err("image retry lost identity".into());
+        };
+        if held.digest != record.digest
+            || held.metadata.get() != request.metadata.get()
+            || serde_json::to_string(&held.prompt).map_err(|e| e.to_string())? != stored
+        {
+            return Err("gate changed image prompt on reopen".into());
+        }
+        request.prompt = Prompt::content([UserInput::Image {
+            image_url: large.clone(),
+            detail: Some(ImageDetail::Original),
+        }]);
+        if !matches!(
+            log.submit(&request).await.map_err(|e| e.to_string())?,
+            Submitted::Conflict(_)
+        ) {
+            return Err("gate accepted a changed image retry".into());
+        }
+    }
+    Ok(())
+}
+
 async fn check_corrupt_gate_records() -> Result<(), String> {
     let gates = Arc::new(MemoryGates::new());
     let shared: SharedGates = Arc::clone(&gates) as SharedGates;
@@ -991,6 +1103,7 @@ async fn check_corrupt_gate_records() -> Result<(), String> {
         tools: Arc::new(NoGateTools),
         workspace: None,
     });
+    check_image_gates(&config).await?;
     let facts = Arc::new(GateFactLog::new(config, Session::new("sess-corrupt")));
 
     GateHolds::open(Arc::clone(&facts), Arc::clone(&shared), "sess-missing")

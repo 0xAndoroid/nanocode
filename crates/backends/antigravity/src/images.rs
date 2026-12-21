@@ -85,8 +85,9 @@ pub(crate) fn prompt_text(input: &PromptInput) -> String {
 }
 
 /// Offloads inline base64 images and files in a prompt to the blob store before
-/// durable admission. No-op when no blob store is configured or history is inlined.
+/// durable admission after preparing images even for inline history.
 pub(crate) async fn store_prompt_images(images: &ImageHistory, prompt: &mut Prompt) -> Result<()> {
+    nanocode_image::prepare_prompt_images(&mut prompt.instruction).await;
     if !images.has_blob_store() || images.is_inlined() {
         return Ok(());
     }

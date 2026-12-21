@@ -2,6 +2,7 @@ use crate::path::{home_dir, resolve_to_cwd};
 use crate::truncate::{
     DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, TruncatedBy, format_size, truncate_head,
 };
+use nanocode_image::Format;
 use nanocode_process_contracts::{FileHost, SessionContext};
 use serde_json::Value;
 use std::path::Path;
@@ -13,50 +14,8 @@ pub enum ReadOutput {
         text: String,
         mime: &'static str,
         data_base64: String,
+        detail: nanocode_image::ImageDetail,
     },
-}
-
-fn image_mime_from_bytes(bytes: &[u8]) -> Option<&'static str> {
-    if bytes.len() >= 8 && bytes[..8] == [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A] {
-        return Some("image/png");
-    }
-    if bytes.len() >= 3 && bytes[..3] == [0xFF, 0xD8, 0xFF] {
-        return Some("image/jpeg");
-    }
-    if bytes.len() >= 6 && (&bytes[..6] == b"GIF87a" || &bytes[..6] == b"GIF89a") {
-        return Some("image/gif");
-    }
-    if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
-        return Some("image/webp");
-    }
-    if bytes.len() >= 2 && &bytes[..2] == b"BM" {
-        return Some("image/bmp");
-    }
-    None
-}
-
-fn encode_base64(input: &[u8]) -> String {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
-    for chunk in input.chunks(3) {
-        let b0 = u32::from(chunk[0]);
-        let b1 = chunk.get(1).copied().map_or(0, u32::from);
-        let b2 = chunk.get(2).copied().map_or(0, u32::from);
-        let triple = (b0 << 16) | (b1 << 8) | b2;
-        out.push(TABLE[((triple >> 18) & 0x3F) as usize] as char);
-        out.push(TABLE[((triple >> 12) & 0x3F) as usize] as char);
-        if chunk.len() > 1 {
-            out.push(TABLE[((triple >> 6) & 0x3F) as usize] as char);
-        } else {
-            out.push('=');
-        }
-        if chunk.len() > 2 {
-            out.push(TABLE[(triple & 0x3F) as usize] as char);
-        } else {
-            out.push('=');
-        }
-    }
-    out
 }
 
 fn number_arg(args: &Value, key: &str) -> Option<usize> {
@@ -96,12 +55,25 @@ pub async fn run(
         )
     })?;
 
-    if let Some(mime) = image_mime_from_bytes(&bytes) {
+    if matches!(
+        nanocode_image::guess_format(&bytes),
+        Some(Format::Png | Format::Jpeg | Format::Gif | Format::WebP | Format::Bmp)
+    ) {
+        let detail = args
+            .get("detail")
+            .map(|value| value.as_str().ok_or("detail must be a string"))
+            .transpose()?;
+        let detail = nanocode_image::parse_image_detail(detail)?;
+        let image = nanocode_image::prepare_file(&absolute_path, bytes, detail, None).await?;
         return Ok(ReadOutput::Image {
-            text: format!("Read image file [{mime}]"),
-            mime,
-            data_base64: encode_base64(&bytes),
+            text: format!("Read image file [{}]", image.mime),
+            mime: image.mime,
+            data_base64: nanocode_sys::base64::STANDARD.encode(image.bytes),
+            detail,
         });
+    }
+    if args.get("detail").is_some() {
+        return Err("detail is only applicable to image files".into());
     }
 
     let text_content = String::from_utf8_lossy(&bytes);

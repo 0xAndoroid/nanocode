@@ -199,7 +199,7 @@ impl FunctionTool {
         self
     }
 
-    fn output(&self, output: Value) -> ToolOutput {
+    async fn output(&self, output: Value) -> ToolOutput {
         if !self.content_results {
             return match output {
                 Value::String(output) if !self.json_strings => ToolOutput::text(output),
@@ -218,8 +218,13 @@ impl FunctionTool {
                 }
                 match serde_json::from_value::<Vec<ToolOutputContent>>(content) {
                     Ok(content) => {
-                        let result = call_tool_result(&content, structured);
-                        ToolOutput::content(content).with_structured_result(result)
+                        let mut output = ToolOutput::content(content);
+                        nanocode_image::prepare_image_attachments(&mut output.output).await;
+                        let crate::contract::ToolOutputBody::Content(parts) = &output.output else {
+                            return output;
+                        };
+                        let result = call_tool_result(parts, structured);
+                        output.with_structured_result(result)
                     }
                     Err(error) => ToolOutput::error(format!(
                         "{} returned an invalid content result: {error}",
@@ -367,7 +372,7 @@ impl Tool for FunctionTool {
                 }
             };
             Ok(match result {
-                Ok(output) => self.output(output),
+                Ok(output) => self.output(output).await,
                 Err(error) => ToolOutput::error(error),
             })
         })

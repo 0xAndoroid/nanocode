@@ -36,6 +36,7 @@ pub(crate) async fn read_file(
     start: Option<i64>,
     end: Option<i64>,
     offset: Option<i64>,
+    detail: Option<&str>,
 ) -> Result<Execution, String> {
     let file = absolute(path)?;
     if let Some(start) = start
@@ -59,13 +60,28 @@ pub(crate) async fn read_file(
         .read_bytes(file)
         .await?
         .ok_or_else(|| "file does not exist".to_owned())?;
-    if let Some(mime) = media_type(&bytes)
+    let mime = media_type(&bytes);
+    if detail.is_some() && !mime.is_some_and(|mime| mime.starts_with("image/")) {
+        return Err("Detail is only applicable to image files".into());
+    }
+    if let Some(mime) = mime
         && !crate::sim::mutated(crate::sim::Mutation::ReadMediaAsText)
     {
         if start.is_some() || end.is_some() || offset.is_some() {
             return Err("StartLine, EndLine and ByteOffset only apply to text files".to_owned());
         }
-        return Ok(Execution::Media { mime, bytes });
+        let detail = nanocode_image::parse_image_detail(detail)?;
+        let (mime, bytes) = if mime.starts_with("image/") {
+            let image = nanocode_image::prepare_file(file, bytes, detail, None).await?;
+            (image.mime, image.bytes)
+        } else {
+            (mime, bytes.into())
+        };
+        return Ok(Execution::Media {
+            mime,
+            bytes,
+            detail,
+        });
     }
     Ok(Execution::Text(Outcome::Output(render_text(
         context, &bytes, start, end, offset,

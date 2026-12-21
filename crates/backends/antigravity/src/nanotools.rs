@@ -48,7 +48,8 @@ pub(crate) struct ToolCallOutput {
 }
 
 impl ToolCallOutput {
-    fn direct(name: &str, mut output: ToolOutput) -> std::result::Result<Self, Self> {
+    async fn direct(name: &str, mut output: ToolOutput) -> std::result::Result<Self, Self> {
+        nanocode_image::prepare_output_images(&mut output.output).await;
         let agent_outputs = if matches!(name, "wait_agent" | "list_agents") {
             AgentOutput::reported(name, &output.take_structured_result()).collect()
         } else {
@@ -503,7 +504,7 @@ impl NanoTools {
                     )
                     .await
                     .map_err(|error| ToolCallOutput::error(error.to_string()))?;
-                rendered(execution)
+                rendered(execution).await
             }
             Route::Freeform(target) => {
                 let Some(input) = args.get("input").and_then(Value::as_str) else {
@@ -516,7 +517,7 @@ impl NanoTools {
                     .execute_tool(&target, ToolInput::Freeform(input.to_owned()), context)
                     .await
                     .map_err(|error| ToolCallOutput::error(error.to_string()))?;
-                ToolCallOutput::direct(&target, output)
+                ToolCallOutput::direct(&target, output).await
             }
             Route::Function(target) => {
                 let raw = serde_json::value::to_raw_value(args)
@@ -526,7 +527,7 @@ impl NanoTools {
                     .execute_tool(&target, ToolInput::Function(raw), context)
                     .await
                     .map_err(|error| ToolCallOutput::error(error.to_string()))?;
-                ToolCallOutput::direct(&target, output)
+                ToolCallOutput::direct(&target, output).await
             }
         }
     }
@@ -626,11 +627,11 @@ impl NanoTools {
         match self.routes.get(name)? {
             Route::Python => {
                 let execution = self.runtime.recover_code(context).await.ok()??;
-                Some(rendered(execution))
+                Some(rendered(execution).await)
             }
             Route::Function(target) | Route::Freeform(target) => {
                 let output = self.runtime.recover_tool(target, context).await?;
-                Some(ToolCallOutput::direct(target, output))
+                Some(ToolCallOutput::direct(target, output).await)
             }
         }
     }
@@ -662,9 +663,10 @@ fn flatten(definitions: Vec<ToolDefinition>) -> Vec<ToolDefinition> {
     flat
 }
 
-fn rendered(
-    execution: nanocode_tool_host::embedded::CodeModeExecution,
+async fn rendered(
+    mut execution: nanocode_tool_host::embedded::CodeModeExecution,
 ) -> std::result::Result<ToolCallOutput, ToolCallOutput> {
+    nanocode_image::prepare_output_images(&mut execution.output).await;
     let agent_outputs = execution.agent_outputs();
     let truncated = execution.truncated;
     let (body, parts) = body_parts(&execution.output);

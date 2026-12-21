@@ -19,15 +19,11 @@ pub fn selection(
 ) -> Result<Tools, ToolsBuildError> {
     let mut tools = Tools::builder().without_defaults();
     for name in ["Read", "Edit", "Write"] {
-        let upstream = crate::upstream::tool(name);
+        let (description, schema) = crate::tools::text_files::definition(name);
         let name = name.to_owned();
         tools = tools.tool(ClaudeFileTool {
-            definition: ToolDefinition::function(
-                name.clone(),
-                upstream.description.clone(),
-                upstream.input_schema(),
-            )
-            .with_output_schema(super::claude_output::schema(&name)),
+            definition: ToolDefinition::function(name.clone(), description, schema)
+                .with_output_schema(super::claude_output::schema(&name)),
             name,
             files: Arc::clone(files),
             session: session.clone(),
@@ -76,6 +72,10 @@ impl Tool for ClaudeFileTool {
         Box::pin(async move {
             let output: ToolResult = {
                 let input: Value = input.decode_json()?;
+                let detail = match crate::tools::text_files::image_detail(&input) {
+                    Ok(detail) => detail,
+                    Err(error) => return Ok(ToolOutput::error(error)),
+                };
                 let output = match self
                     .files
                     .as_ref()
@@ -102,9 +102,12 @@ impl Tool for ClaudeFileTool {
                 let result = match output.content {
                     ToolContent::Text(text) if output.is_error => ToolOutput::error(text),
                     ToolContent::Text(text) => ToolOutput::text(text),
-                    ToolContent::Blocks(blocks) => {
-                        super::claude_output::media(blocks.into_iter().map(item).collect())
-                    }
+                    ToolContent::Blocks(blocks) => super::claude_output::media(
+                        blocks
+                            .into_iter()
+                            .map(|block| item(block, detail))
+                            .collect(),
+                    ),
                 };
                 Ok(match output.metadata {
                     Some(metadata) => result.with_metadata(metadata),
@@ -116,20 +119,20 @@ impl Tool for ClaudeFileTool {
     }
 }
 
-fn item(block: ToolResultBlock) -> ToolOutputContent {
+fn item(block: ToolResultBlock, detail: ImageDetail) -> ToolOutputContent {
     match block {
         ToolResultBlock::Text { text } => ToolOutputContent::InputText { text },
         ToolResultBlock::Image {
             source: ImageSource::Base64 { media_type, data },
         } => ToolOutputContent::InputImage {
             image_url: format!("data:{media_type};base64,{data}"),
-            detail: ImageDetail::Auto,
+            detail,
         },
         ToolResultBlock::Image {
             source: ImageSource::Url { url },
         } => ToolOutputContent::InputImage {
             image_url: url,
-            detail: ImageDetail::Auto,
+            detail,
         },
         ToolResultBlock::Document { file_data } => ToolOutputContent::InputFile {
             file_data,

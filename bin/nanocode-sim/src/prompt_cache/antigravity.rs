@@ -898,9 +898,14 @@ fn check_tools_order_shuffled(
             let mut tb = Tools::builder()
                 .without_defaults()
                 .exposure(nanocode_tool_host::ToolExposure::DirectOnly);
+            let read: Value = serde_json::from_str(
+                nanocode_backend_antigravity_tools::declaration("read_file")
+                    .ok_or("missing read_file")?,
+            )
+            .map_err(|error| error.to_string())?;
             tb = tb.tool(FunctionTool::new(
                 "read_file",
-                "Read the contents of a text, image, pdf, video, or audio file. Each read returns at most 800 lines or 46080 bytes.",
+                read["description"].as_str().ok_or("missing read_file description")?.to_owned(),
                 json!({"type": "object", "properties": {"Path": {"type": "string"}}, "required": ["Path"]}),
                 Arc::new(DummyHandler),
             ));

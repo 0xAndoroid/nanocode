@@ -19,7 +19,11 @@ pub use validate::validate;
 
 enum Execution {
     Text(Outcome),
-    Media { mime: &'static str, bytes: Vec<u8> },
+    Media {
+        mime: &'static str,
+        bytes: std::sync::Arc<[u8]>,
+        detail: nanocode_image::ImageDetail,
+    },
 }
 
 pub const DECLARATIONS: &str = include_str!("tools.jsonl");

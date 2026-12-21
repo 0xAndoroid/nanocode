@@ -13,11 +13,9 @@ use crate::tools::{
     host::{HostTool, MAX_TASK_OUTPUT_TIMEOUT_MS},
     text_files,
 };
-use nanocode_agent_core::input::ImageDetail;
 use nanocode_process_contracts::{FileHost, ForegroundCommand, ForegroundExecutor};
 use nanocode_sync::future::{AbortHandle, abortable};
 use nanocode_sync::{Atom, Signal};
-use nanocode_sys::base64::STANDARD;
 use nanocode_tool_host::{
     Tool, ToolContext, ToolDefinition, ToolInput, ToolOutput, ToolResult, Tools, ToolsBuildError,
     contract::ToolOutputContent, embedded::HostFuture,
@@ -86,15 +84,11 @@ fn file_tools(
 ) -> nanocode_tool_host::ToolsBuilder {
     let mut tools = Tools::builder().without_defaults();
     for name in ["Read", "Edit", "Write"] {
-        let upstream = nanocode_backend_claude_tools::upstream::tool(name);
+        let (description, schema) = text_files::definition(name);
         let name = name.to_owned();
         tools = tools.tool(HostFileTool {
-            definition: ToolDefinition::function(
-                name.clone(),
-                upstream.description.clone(),
-                upstream.input_schema(),
-            )
-            .with_output_schema(crate::claude_output::host_schema(&name)),
+            definition: ToolDefinition::function(name.clone(), description, schema)
+                .with_output_schema(crate::claude_output::host_schema(&name)),
             name,
             workspace: Arc::clone(&workspace),
             files: Arc::clone(&files),
@@ -128,6 +122,9 @@ impl HostFileTool {
                 }
                 if input.get("pages").is_some() {
                     return Err("pages is only applicable to PDF files".into());
+                }
+                if input.get("detail").is_some() {
+                    return Err("detail is only applicable to image files".into());
                 }
                 let content = self.existing(&path).await?;
                 text_files::read(
@@ -206,30 +203,21 @@ impl HostFileTool {
             .read_bytes(path)
             .await?
             .ok_or_else(|| self.missing())?;
-        let format = nanocode_image::guess_format(&bytes).ok_or_else(|| {
-            format!(
-                "invalid image: {}",
-                nanocode_image::DecodeError::UnknownFormat
-            )
-        })?;
-        let (media_type, encoded) = match crate::tools::image::media_type(format)? {
-            Some(media_type) => (media_type, STANDARD.encode(&bytes)),
-            #[cfg(nanocode_gates_only)]
-            None => return Err("unsupported image format; use PNG, JPEG, GIF or WebP".into()),
-            #[cfg(not(nanocode_gates_only))]
-            None => (
-                "image/png",
-                STANDARD.encode(nanocode_image::encode_png(&crate::tools::image::decode(
-                    &bytes, format,
-                )?)),
-            ),
-        };
+        let detail = text_files::image_detail(input)?;
+        let size = bytes.len();
+        let image = nanocode_image::prepare_file(
+            path,
+            bytes,
+            detail,
+            Some(crate::tools::image::READ_BOUNDS),
+        )
+        .await?;
         Ok(
             crate::claude_output::media(vec![ToolOutputContent::InputImage {
-                image_url: format!("data:{media_type};base64,{encoded}"),
-                detail: ImageDetail::Auto,
+                image_url: image.into_data_url(),
+                detail,
             }])
-            .with_metadata(json!({"kind": "image", "bytes": bytes.len()})),
+            .with_metadata(json!({"kind": "image", "bytes": size})),
         )
     }
 

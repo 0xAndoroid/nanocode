@@ -64,7 +64,7 @@ fn read(blocks: Value) -> Value {
 
 fn image() -> Value {
     json!({"type": "object", "properties": {
-        "type": {"const": "input_image"}, "image_url": {"type": "string"}, "detail": {"const": "auto"}
+        "type": {"const": "input_image"}, "image_url": {"type": "string"}, "detail": {"enum": ["high", "original"]}
     }, "required": ["type", "image_url", "detail"], "additionalProperties": false})
 }
 

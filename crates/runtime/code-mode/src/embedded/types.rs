@@ -185,6 +185,43 @@ pub struct CodeModeExecution {
 }
 
 impl CodeModeExecution {
+    pub async fn prepare_nested_images(&mut self) {
+        use crate::ToolOutputContent::InputImage;
+        for call in &mut self.nested_calls {
+            let ToolOutputBody::Content(parts) = &call.output else {
+                continue;
+            };
+            if !parts.iter().any(|part| matches!(part, InputImage { .. })) {
+                continue;
+            }
+            let mut mirrors = Vec::new();
+            let mut pending = vec![&mut call.structured_result];
+            while let Some(value) = pending.pop() {
+                match value {
+                    Value::Array(items) => pending.extend(items),
+                    Value::Object(fields) => pending.extend(fields.values_mut()),
+                    Value::String(url) => {
+                        if let Some(index) = parts.iter().position(
+                            |part| matches!(part, InputImage {image_url, ..} if image_url == url),
+                        ) {
+                            mirrors.push((index, url));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            nanocode_image::prepare_output_images(&mut call.output).await;
+            if let ToolOutputBody::Content(parts) = &call.output {
+                for (index, url) in mirrors {
+                    match parts.get(index) {
+                        Some(InputImage { image_url, .. }) => url.clone_from(image_url),
+                        _ => *url = nanocode_image::IMAGE_PROCESSING_ERROR_PLACEHOLDER.to_owned(),
+                    }
+                }
+            }
+        }
+    }
+
     #[must_use]
     pub fn agent_outputs(&self) -> Vec<AgentOutput> {
         if !self.success || self.truncated || self.cell.as_ref().is_some_and(|cell| cell.running) {

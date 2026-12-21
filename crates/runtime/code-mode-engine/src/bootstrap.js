@@ -611,7 +611,7 @@
 
     function readImagePath(imgReader, path, detail) {
       const readerArgs = { [imgReader.image_reader]: path };
-      if (imgReader.tool_name === "view_image" && typeof detail === "string") {
+      if ((imgReader.tool_name === "view_image" || imgReader.tool_name === "Read") && typeof detail === "string") {
         const normalized = detail.toLowerCase();
         if (normalized === "high" || normalized === "original") {
           readerArgs.detail = normalized;

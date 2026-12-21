@@ -268,16 +268,48 @@ pub fn binary(file_path: &str) -> Option<String> {
     })
 }
 
+pub fn definition(name: &str) -> (std::sync::Arc<str>, nanocode_types::responses::JsonSchema) {
+    let tool = crate::upstream::tool(name);
+    let schema = tool.input_schema();
+    if name != "Read" {
+        return (tool.description.clone(), schema);
+    }
+    let mut schema = schema.as_value().clone();
+    schema["properties"]["detail"] = serde_json::json!({
+        "type": "string", "enum": ["high", "original"],
+        "description": "Images only. Defaults to `high` (downscaled to at most 1,568 px on the longest side). Use `original` for full resolution up to model and transport limits."
+    });
+    (format!("{}\n\nSDK: Image detail defaults to `high` (at most 1,568 px on the longest side). Use `detail: \"original\"` for full resolution up to model and transport limits.", tool.description).into(), schema.into())
+}
+
+pub fn image_detail(input: &Value) -> Result<nanocode_image::ImageDetail, String> {
+    let detail = input
+        .get("detail")
+        .map(|value| value.as_str().ok_or("detail must be a string"))
+        .transpose()?;
+    nanocode_image::parse_image_detail(detail)
+}
+
 pub fn definitions() -> Vec<Value> {
     ["Read", "Edit", "Write"]
         .into_iter()
-        .map(crate::upstream::tool_value)
+        .map(|name| {
+            let (description, schema) = definition(name);
+            serde_json::json!({"name": name, "description": &*description, "input_schema": schema.as_value()})
+        })
         .collect()
 }
 
 pub fn check(name: &str, input: &Value) -> Result<(), String> {
     let allowed: &[&str] = match name {
-        "Read" => &["file_path", "offset", "limit", "pages", "allow_large"],
+        "Read" => &[
+            "file_path",
+            "offset",
+            "limit",
+            "pages",
+            "allow_large",
+            "detail",
+        ],
         "Write" => &["file_path", "content"],
         "Edit" => &["file_path", "old_string", "new_string", "replace_all"],
         _ => return Err(format!("unknown workspace tool: {name}")),

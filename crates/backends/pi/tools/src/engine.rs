@@ -11,6 +11,7 @@ pub enum ToolRunOutput {
         text: String,
         mime: &'static str,
         data_base64: String,
+        detail: nanocode_image::ImageDetail,
     },
 }
 
@@ -60,10 +61,12 @@ impl Engine {
                         text,
                         mime,
                         data_base64,
+                        detail,
                     } => Ok(ToolRunOutput::Image {
                         text,
                         mime,
                         data_base64,
+                        detail,
                     }),
                 }
             }

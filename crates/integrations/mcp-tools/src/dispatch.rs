@@ -923,7 +923,7 @@ impl Dispatch {
                     continue;
                 }
                 Ok(Some(CallToolOutcome::Complete(result))) => {
-                    return result_output(&entry, result);
+                    return result_output(&entry, result).await;
                 }
                 Ok(Some(CallToolOutcome::Task(task))) => {
                     return handle_mcp_task(&entry, task, budget.remaining(), context).await;

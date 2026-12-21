@@ -157,7 +157,7 @@ const DOCS = {
     '',
     '## Notes',
     '',
-    '- Prefer element indexes over coordinates. Coordinates are pixels of the target\'s latest screenshot. Use screenshots when the accessibility tree misses what you need.',
+    '- Prefer element indexes over coordinates. Points and pixel distances refer to the target\'s latest screenshot shown to you, which may be resized. Use screenshots when the accessibility tree misses what you need.',
     '- \`cua.getApp()\` takes a display name, bundle identifier or app path (or \`{ windowId }\` from \`cua.listWindows()\`) and launches a missing app in the background. A name several apps share is an error naming their bundle identifiers.',
     '- \`performSecondaryAction()\` invokes an action the element lists (such as AXShowMenu, AXPick, AXConfirm, AXCancel, AXOpen); do not guess names.',
     '- \`pressKey()\` takes xdotool-style keys and chords: \`"Return"\`, \`"Tab"\`, \`"Up"\`, \`"Page_Down"\`, \`"super+c"\` (super is Command on macOS), \`"ctrl+shift+z"\`, \`"KP_0"\`.',
@@ -173,7 +173,7 @@ DOCS.browser = [
   '',
   'Browsers are the user\'s own Chromium browsers running the nanocode extension. \`cua.getState()\` lists them with ids ("1", "2", ...) and names ("Chrome", "Brave", "Edge"); \`createBrowserTab\` and \`getBrowser\` take either, and "chrome" means the connected Chrome (or the only browser). There is no in-app browser: "iab" and "mcpapps" are refused. Tabs open in the background in a tab group named after \`sessionName\` (pass a short, emoji-prefixed name when starting a task) and never take focus.',
   '',
-  '- A tab\'s \`getAXState()\` is its accessibility tree with \`[N]\` element indexes that stay with the same element across later states; coordinates are CSS pixels of the viewport screenshot.',
+  '- A tab\'s \`getAXState()\` is its accessibility tree with \`[N]\` element indexes that stay with the same element across later states; \`click\`, \`drag\` and \`scroll\` map shown viewport screenshot pixels to CSS pixels. Playwright mouse coordinates are already CSS pixels.',
   '- \`tab.playwright\` offers Playwright locators that act through trusted input at the element\'s center after scrolling it into view, waiting until it is visible, enabled and receives pointer events (default timeout 5000 ms, \`timeoutMs\` to change). Single-element actions on a locator that matches several elements fail with a strict-mode error listing them: narrow it with \`exact: true\`, \`.filter()\`, \`.first()\` or \`.nth()\`.',
   '- \`tab.playwright.domSnapshot()\` is a compact YAML outline of the page (roles, accessible names, states, link URLs, text, iframe content), the ground truth for locators.',
   '- The tabs a turn opened close when the turn ends. Call \`tab.markDeliverable()\` (a result the user should see) or \`tab.markHandoff()\` (the user or a later turn continues there) to leave them open. Claimed user tabs are never closed for you.',
@@ -354,12 +354,18 @@ const imageBytes = async image => {
   }
   throw new TypeError('emitImage expects PNG, JPEG or WebP bytes, a data: or file: URL, or { bytes, mimeType }');
 };
+const screenshots = new WeakMap();
+const screenshotFiles = new Map();
+let pendingScreenshots = [];
+const scaledPoint = (scale, point) => scale ? point.map((p, i) => Math.round(p * scale[i])) : point;
+const scaledPixels = (scale, dir, pixels) => pixels * (scale?.[dir === 'up' || dir === 'down' ? 1 : 0] ?? 1);
 const emitImageItem = async image => {
   const bytes = await imageBytes(image);
   const mimeType = sniff(bytes);
   if (!mimeType) throw new TypeError('emitImage accepts PNG, JPEG or WebP images only');
   const cell = cells.getStore();
-  if (cell && !cell.done) cell.items.push({ type: 'image', data: bytes.toString('base64'), mimeType });
+  const onShown = screenshots.get(image?.bytes ?? image) ?? screenshotFiles.get(image?.url ?? image);
+  if (cell && !cell.done) cell.items.push({ type: 'image', data: bytes.toString('base64'), mimeType, onShown });
 };
 const callIdentity = () => {
   const turn = currentMeta?.['x-codex-turn-metadata'] ?? {};
@@ -621,6 +627,7 @@ const AX_ACTIONS = { axpress: 'press', press: 'press', axshowmenu: 'show_menu', 
 const emitState = (text, options) => { if (options?.emit !== false && text) writeText(text); };
 const emitScreenshot = async (bytes, options) => { if (options?.emit !== false && bytes) await emitImageItem(bytes); };
 
+const windowScales = new Map();
 class NativeApp {
   #info;
   #window = null;
@@ -713,7 +720,16 @@ class NativeApp {
       if (state.degraded_reason) notes.push('(' + state.degraded_reason + ')');
       text = [header, body, ...notes].join('\n');
     }
-    return { text, screenshot: imageOf(result) };
+    const bytes = imageOf(result);
+    if (bytes) {
+      const key = this.pid + ':' + window.window_id;
+      screenshots.set(bytes, ({ source, sent }) => windowScales.set(key, [source[0] / sent[0], source[1] / sent[1]]));
+    }
+    return { text, screenshot: bytes };
+  }
+
+  get #scale() {
+    return windowScales.get(this.pid + ':' + this.#window?.window_id);
   }
 
   #token(value) {
@@ -756,7 +772,8 @@ class NativeApp {
     const count = options?.clickCount ?? 1;
     const modifiers = options?.key ? nativeKey(options.key + '+a').modifiers : undefined;
     if (isPoint(target)) {
-      await this.#act('click', { x: target[0], y: target[1], button: which, count, ...(modifiers?.length ? { modifiers } : {}) });
+      const [x, y] = scaledPoint(this.#scale, target);
+      await this.#act('click', { x, y, button: which, count, ...(modifiers?.length ? { modifiers } : {}) });
       return;
     }
     const element_token = this.#token(target);
@@ -767,7 +784,9 @@ class NativeApp {
 
   async drag(start, end) {
     if (!isPoint(start) || !isPoint(end)) throw new TypeError('drag expects two [x, y] points');
-    await this.#act('drag', { from_x: start[0], from_y: start[1], to_x: end[0], to_y: end[1] });
+    const [from_x, from_y] = scaledPoint(this.#scale, start);
+    const [to_x, to_y] = scaledPoint(this.#scale, end);
+    await this.#act('drag', { from_x, from_y, to_x, to_y });
   }
 
   async pressKey(key, options) {
@@ -777,9 +796,11 @@ class NativeApp {
   }
 
   async scroll(target, dir, distance = 1) {
-    const where = isPoint(target) ? { x: target[0], y: target[1] } : { element_token: this.#token(target) };
+    const resolved = direction(dir);
+    const [x, y] = isPoint(target) ? scaledPoint(this.#scale, target) : [];
+    const where = x === undefined ? { element_token: this.#token(target) } : { x, y };
     const pixels = distance && typeof distance === 'object' && Number.isFinite(distance.pixels);
-    await this.#act('scroll', { ...where, direction: direction(dir), ...(pixels ? { by: 'pixel', amount: Math.max(1, Math.round(distance.pixels)) } : { by: 'page', amount: Math.max(1, Math.round(distance)) }) });
+    await this.#act('scroll', { ...where, direction: resolved, ...(pixels ? { by: 'pixel', amount: Math.max(1, Math.round(scaledPixels(this.#scale, resolved, distance.pixels))) } : { by: 'page', amount: Math.max(1, Math.round(distance)) }) });
   }
 
   async selectText(elementIndex, text, options) {
@@ -2330,6 +2351,7 @@ function setValueInPage(value) {
 }
 
 class BrowserTab {
+  #scale;
   #connection;
   #tab;
   #refs = new Map();
@@ -2591,7 +2613,11 @@ class BrowserTab {
     else area = { x: viewport.pageX, y: viewport.pageY, width: viewport.clientWidth, height: viewport.clientHeight, scale: 1 };
     const type = options.type === 'jpeg' ? 'jpeg' : 'png';
     const shot = await this.#capture({ format: type, ...(type === 'jpeg' ? { quality: options.quality ?? 80 } : {}), captureBeyondViewport: true, clip: area });
-    return Buffer.from(shot.data, 'base64');
+    const bytes = Buffer.from(shot.data, 'base64');
+    if (!options.clip && !options.fullPage) {
+      screenshots.set(bytes, ({ sent }) => { this.#scale = [area.width / sent[0], area.height / sent[1]]; });
+    }
+    return bytes;
   }
 
   async #capture(params) {
@@ -2636,9 +2662,13 @@ class BrowserTab {
   }
 
   async click(target, options) {
+    const point = isPoint(target) ? scaledPoint(this.#scale, target) : await this.#center(target);
+    await this.clickAt(point, options);
+  }
+
+  async clickAt([x, y], options) {
     const which = button(options?.mouseButton);
     const count = options?.clickCount ?? 1;
-    const [x, y] = isPoint(target) ? target : await this.#center(target);
     const modifiers = options?.key ? parseChord(options.key + '+a').modifiers.reduce((sum, modifier) => sum | CDP_MODIFIERS[modifier], 0) : 0;
     const commands = [];
     for (let click = 1; click <= count; click++) {
@@ -2658,6 +2688,8 @@ class BrowserTab {
 
   async drag(start, end) {
     if (!isPoint(start) || !isPoint(end)) throw new TypeError('drag expects two [x, y] points');
+    start = scaledPoint(this.#scale, start);
+    end = scaledPoint(this.#scale, end);
     const moves = Array.from({ length: DRAG_STEPS }, (_, step) => {
       const t = (step + 1) / DRAG_STEPS;
       return ['Input.dispatchMouseEvent', { type: 'mouseMoved', x: start[0] + (end[0] - start[0]) * t, y: start[1] + (end[1] - start[1]) * t, button: 'left', buttons: 1 }];
@@ -2688,10 +2720,10 @@ class BrowserTab {
   async scroll(target, dir, pages = 1) {
     const resolved = direction(dir);
     const viewport = await this.#viewport();
-    const [x, y] = isPoint(target) ? target : target === undefined || target === null ? [viewport.clientWidth / 2, viewport.clientHeight / 2] : await this.#center(target);
+    const [x, y] = isPoint(target) ? scaledPoint(this.#scale, target) : target === undefined || target === null ? [viewport.clientWidth / 2, viewport.clientHeight / 2] : await this.#center(target);
     const vertical = resolved === 'up' || resolved === 'down';
     const sign = resolved === 'up' || resolved === 'left' ? -1 : 1;
-    const amount = pages && typeof pages === 'object' && Number.isFinite(pages.pixels) ? pages.pixels : pages * CHROME_PAGE_STEP_FRACTION * (vertical ? viewport.clientHeight : viewport.clientWidth);
+    const amount = pages && typeof pages === 'object' && Number.isFinite(pages.pixels) ? scaledPixels(this.#scale, resolved, pages.pixels) : pages * CHROME_PAGE_STEP_FRACTION * (vertical ? viewport.clientHeight : viewport.clientWidth);
     const distance = sign * amount;
     await this.cdp([['Input.dispatchMouseEvent', { type: 'mouseWheel', x, y, deltaX: vertical ? 0 : distance, deltaY: vertical ? distance : 0 }]], { after: ACTION_SETTLE });
   }
@@ -2964,8 +2996,8 @@ const playwrightApi = tab => {
       insertText: async text => { await tab.cdp([['Input.insertText', { text: String(text) }]], { after: ACTION_SETTLE }); },
     }),
     mouse: Object.freeze({
-      click: async (x, y, options) => { await tab.click([x, y], { mouseButton: options?.button, clickCount: options?.clickCount }); },
-      dblclick: async (x, y) => { await tab.click([x, y], { clickCount: 2 }); },
+      click: async (x, y, options) => { await tab.clickAt([x, y], { mouseButton: options?.button, clickCount: options?.clickCount }); },
+      dblclick: async (x, y) => { await tab.clickAt([x, y], { clickCount: 2 }); },
       move: async (x, y) => { await tab.cdp([['Input.dispatchMouseEvent', { type: 'mouseMoved', x, y }]]); },
       wheel: async (deltaX, deltaY) => { await tab.cdp([['Input.dispatchMouseEvent', { type: 'mouseWheel', x: 10, y: 10, deltaX, deltaY }]], { after: ACTION_SETTLE }); },
     }),
@@ -3206,6 +3238,7 @@ const createCua = () => {
         const file = path.join(os.tmpdir(), 'cua-' + process.pid + '-' + Date.now() + '.png');
         fs.writeFileSync(file, screenshot);
         url = pathToFileURL(file).href;
+        screenshotFiles.set(url, screenshots.get(screenshot));
       }
       return { app: bound.id, text, ...(url ? { screenshot: url } : {}) };
     },
@@ -3322,6 +3355,7 @@ const installGlobals = () => {
   Object.defineProperty(globalThis, '__cua_import', { value: moduleImport, configurable: true, writable: false, enumerable: false });
 };
 const resetKernel = () => {
+  screenshotFiles.clear();
   for (const key of Reflect.ownKeys(globalThis)) {
     if (!baseline.has(key)) { try { delete globalThis[key]; } catch {} }
   }
@@ -3345,6 +3379,7 @@ const compose = (items, error) => {
   if (error) return { content: [{ type: 'text', text: describeError(error) + (text ? '\n' + text : '') }], isError: true };
   const content = [];
   if (text) content.push({ type: 'text', text });
+  pendingScreenshots = images.map(image => image.onShown);
   content.push(...images);
   return { content, isError: false };
 };
@@ -3407,6 +3442,11 @@ const callTool = async (name, args = {}, meta = {}) => {
 
 const handle = async message => {
   const { id, method, params } = message;
+  if (method === 'notifications/imageSizes') {
+    pendingScreenshots.forEach((onShown, i) => onShown?.(params.images[i]));
+    pendingScreenshots = [];
+    return;
+  }
   if (id === undefined || id === null) return;
   switch (method) {
     case 'initialize':

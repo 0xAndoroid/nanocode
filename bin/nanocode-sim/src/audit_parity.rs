@@ -62,6 +62,7 @@ pub enum AuditParityMutation {
     PiBashFailedSpill,
     CodeModeWaitNulls,
     ArcQuietAndImageDetail,
+    OriginalByDefault,
     AgyReadMediaAsText,
     RawCommandOutput,
     UncappedRead,
@@ -91,6 +92,7 @@ impl AuditParityMutation {
         Self::PiBashFailedSpill,
         Self::CodeModeWaitNulls,
         Self::ArcQuietAndImageDetail,
+        Self::OriginalByDefault,
         Self::AgyReadMediaAsText,
         Self::RawCommandOutput,
         Self::UncappedRead,
@@ -121,6 +123,7 @@ impl AuditParityMutation {
             "pi_bash_failed_spill" => Some(Self::PiBashFailedSpill),
             "code_mode_wait_nulls" => Some(Self::CodeModeWaitNulls),
             "arc_quiet_and_image_detail" => Some(Self::ArcQuietAndImageDetail),
+            "original_by_default" => Some(Self::OriginalByDefault),
             "agy_read_media_as_text" => Some(Self::AgyReadMediaAsText),
             "raw_command_output" => Some(Self::RawCommandOutput),
             "uncapped_read" => Some(Self::UncappedRead),
@@ -155,6 +158,7 @@ impl AuditParityMutation {
             Self::PiBashFailedSpill => "pi_bash_failed_spill",
             Self::CodeModeWaitNulls => "code_mode_wait_nulls",
             Self::ArcQuietAndImageDetail => "arc_quiet_and_image_detail",
+            Self::OriginalByDefault => "original_by_default",
             Self::AgyReadMediaAsText => "agy_read_media_as_text",
             Self::RawCommandOutput => "raw_command_output",
             Self::UncappedRead => "uncapped_read",
@@ -277,6 +281,8 @@ const MEDIA: [(&str, &str, &str); 3] = [
     ("/document.pdf", "application/pdf", "JVBERi0xLjcKJSVFT0YK"),
 ];
 
+pub(crate) mod images;
+
 struct ReadOnlyFiles;
 
 impl FileHost for ReadOnlyFiles {
@@ -310,6 +316,7 @@ impl FileHost for ReadOnlyFiles {
     ) -> ProcessFuture<'a, Result<Option<Vec<u8>>, String>> {
         Box::pin(async move {
             match path.to_str() {
+                Some("/wide.png") => return Ok(Some(images::png(1600))),
                 Some("/wide") => return Ok(Some("é".repeat(30_000).into_bytes())),
                 Some("/tall") => return Ok(Some("x\n".repeat(2001).into_bytes())),
                 Some("/literal") => return Ok(Some(b"a\rb\x1b[0m".to_vec())),
@@ -600,9 +607,11 @@ impl FunctionHandler for ParallelImageHandler {
                 "content": [
                     {
                         "type": "input_image",
-                        "image_url": "data:image/png;base64,iVBORw0KGgo=",
+                        "image_url": crate::steercarry::HELD_IMAGE,
                         "detail": "original"
-                    }
+                    },
+                    {"type":"input_text", "text":images::inline_text()},
+                    {"type":"input_image", "image_url":images::url(1600), "detail":"high"}
                 ]
             }))
         })
@@ -1566,6 +1575,8 @@ fn run_checks_inner(
             }
 
 
+            images::check_nested(tool).await?;
+            images::check(seed, mutation == AuditParityMutation::OriginalByDefault).await?;
             check_read_media().await?;
             check_output_limits(mutation).await?;
             let g2_profile = AgyProfile::for_model("gemini-2.5-pro");

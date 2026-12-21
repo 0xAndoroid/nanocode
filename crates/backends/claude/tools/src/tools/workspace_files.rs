@@ -210,12 +210,7 @@ impl ClaudeWorkspaceFiles {
         nanocode_platform::spawn_blocking(move || {
             let mut media = None;
             if name == "Read" {
-                let fields = input.as_object().ok_or("Read input must be an object")?;
-                if let Some(key) = fields.keys().find(|k| {
-                    !["file_path", "offset", "limit", "pages", "allow_large"].contains(&k.as_str())
-                }) {
-                    return Err(format!("unsupported Read option: {key}"));
-                }
+                super::text_files::check(&name, &input)?;
                 if input.get("allow_large").is_some_and(|v| !v.is_boolean()) {
                     return Err("allow_large must be a boolean".into());
                 }

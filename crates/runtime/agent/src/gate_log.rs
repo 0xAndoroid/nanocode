@@ -409,22 +409,28 @@ impl State {
             .position(|record| record.request_id == request_id)
     }
 
-    async fn submitted(&mut self, submission: &Submission) -> Result<Submitted, StoreError> {
-        let digest = submission_digest(&submission.prompt, submission.hand.as_deref())?;
+    async fn submitted(
+        &mut self,
+        submission: Submission,
+        original_digest: Option<String>,
+    ) -> Result<Submitted, StoreError> {
         if let Some(index) = self.position(&submission.request_id) {
             let record = self.turns[index].clone();
-            return Ok(if record.digest == digest {
-                Submitted::Existing(record)
-            } else {
-                Submitted::Conflict(record)
-            });
+            let digest = submission_digest(&submission.prompt, submission.hand.as_deref())?;
+            return Ok(
+                if record.digest == digest || original_digest.as_ref() == Some(&record.digest) {
+                    Submitted::Existing(record)
+                } else {
+                    Submitted::Conflict(record)
+                },
+            );
         }
         let seq = self.next();
         let mut record = queued(
             submission.request_id.clone(),
-            submission.prompt.clone(),
-            submission.hand.clone(),
-            submission.metadata.clone(),
+            submission.prompt,
+            submission.hand,
+            submission.metadata,
             seq,
         )?;
         if self.store.seen(prompt_id(&submission.request_id)).await? {
@@ -894,21 +900,28 @@ impl GateLog {
     }
 
     pub async fn submit(&self, submission: &Submission) -> Result<Submitted, StoreError> {
+        let mut prepared = submission.clone();
+        let had_inline_images =
+            nanocode_tool_host::image::prepare_prompt_images(&mut prepared.prompt.instruction)
+                .await;
+        let original_digest = had_inline_images
+            .then(|| submission_digest(&submission.prompt, submission.hand.as_deref()))
+            .transpose()?;
         if self.mode == LogMode::Sync {
             let slot = self
                 .sync_state
                 .as_ref()
                 .expect("sync mode has a sync_state");
             let mut state = slot.take().expect("the sync state is available");
-            let submission = submission.clone();
-            let result = state.submitted(&submission).await;
+            let result = state.submitted(prepared, original_digest).await;
             slot.put(state);
             return result;
         }
-        let submission = submission.clone();
         self.state()
             .await?
-            .run(move |state| Box::pin(async move { state.submitted(&submission).await }))
+            .run(move |state| {
+                Box::pin(async move { state.submitted(prepared, original_digest).await })
+            })
             .await
             .map_err(stopped)?
     }

@@ -459,7 +459,8 @@ impl ToolRegistry {
             Ok(execution) => execution,
             Err(payload) => panicked_tool_output(&span, payload),
         };
-        let execution = with_written(execution, written);
+        let mut execution = with_written(execution, written);
+        nanocode_image::prepare_image_attachments(&mut execution.output).await;
         let output_content = trace_content
             .then(|| serde_json::to_string(&execution.output).ok())
             .flatten();
