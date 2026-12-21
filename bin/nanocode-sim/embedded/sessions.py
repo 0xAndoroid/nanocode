@@ -1728,6 +1728,7 @@ print('x' * 9000)
             self.reply(self.request(), responses(tool="bash", command="echo first", usage=first))
             self.reply(self.request(), responses(usage=dict(input_tokens=11, output_tokens=2)))
             usage = self.terminal()["usage"]
+            self.assertEqual(usage["cost_status"], "unpriced")
             reported = {key: value for key, value in usage.items() if key not in ("estimated_cost", "cost_status")}
             self.assertEqual(reported, dict(input_tokens=28, cached_input_tokens=5, cache_write_input_tokens=0,
                                             output_tokens=11, reasoning_output_tokens=3, total_tokens=39))

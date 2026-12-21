@@ -2075,6 +2075,12 @@ fn check_pi_terminal_usage(
             let usage = first
                 .usage
                 .ok_or_else(|| "Pi turn result carried no usage".to_owned())?;
+            if usage.cost_status() != nanocode_agent_core::CostStatus::Unpriced {
+                return Err(format!(
+                    "Pi turn result cost_status = {:?}, expected Unpriced",
+                    usage.cost_status()
+                ));
+            }
             inclusive_usage(
                 "turn result",
                 (
@@ -2097,6 +2103,12 @@ fn check_pi_terminal_usage(
             }
             let terminal =
                 terminal.ok_or_else(|| "Pi turn published no run.completed".to_owned())?;
+            if terminal["usage"]["cost_status"].as_str() != Some("unpriced") {
+                return Err(format!(
+                    "Pi run.completed cost_status = {:?}, expected unpriced",
+                    terminal["usage"]["cost_status"]
+                ));
+            }
             let field = |name: &str| terminal["usage"][name].as_u64().unwrap_or(u64::MAX);
             inclusive_usage(
                 "run.completed",
@@ -2121,6 +2133,12 @@ fn check_pi_terminal_usage(
                 .await
                 .map_err(|e| e.to_string())?
                 .ok_or_else(|| "Pi manual compaction found nothing to compact".to_owned())?;
+            if compacted.cost_status() != nanocode_agent_core::CostStatus::Unpriced {
+                return Err(format!(
+                    "Pi manual compaction cost_status = {:?}, expected Unpriced",
+                    compacted.cost_status()
+                ));
+            }
             inclusive_usage(
                 "manual compaction",
                 (
@@ -2132,6 +2150,23 @@ fn check_pi_terminal_usage(
                 ),
                 (900, 600, 11),
             )?;
+            if PiUsage::default().to_turn_usage(None).cost_status()
+                != nanocode_agent_core::CostStatus::UsageNotReported
+            {
+                return Err("zero PiUsage without cost must report UsageNotReported".to_owned());
+            }
+            if (PiUsage {
+                reasoning_output_tokens: 1,
+                ..PiUsage::default()
+            })
+            .to_turn_usage(None)
+            .cost_status()
+                != nanocode_agent_core::CostStatus::Unpriced
+            {
+                return Err(
+                    "non-zero reasoning-only PiUsage without cost must report Unpriced".to_owned(),
+                );
+            }
             if sender.captured().len() != 3 {
                 return Err(format!(
                     "Pi terminal usage check made {} model calls, expected 3",

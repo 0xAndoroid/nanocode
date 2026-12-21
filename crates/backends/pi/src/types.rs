@@ -228,10 +228,10 @@ impl PiUsage {
 
     #[must_use]
     pub fn to_turn_usage(&self, estimated_cost: Option<EstimatedUsdCost>) -> TurnUsage {
-        let cost_status = if estimated_cost.is_some() {
-            CostStatus::EstimatedFromUsage
-        } else {
-            CostStatus::UsageNotReported
+        let cost_status = match (&estimated_cost, self.is_zero()) {
+            (Some(_), _) => CostStatus::EstimatedFromUsage,
+            (None, true) => CostStatus::UsageNotReported,
+            (None, false) => CostStatus::Unpriced,
         };
         TurnUsage::from_reported(ReportedTurnUsage {
             input_tokens: if crate::sim::mutated(crate::sim::Mutation::TurnUsageExclusive) {
