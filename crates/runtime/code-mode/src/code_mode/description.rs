@@ -515,8 +515,7 @@ pub fn python_description_with(
     let mcp_servers = definitions
         .iter()
         .find(|spec| spec.name() == MCP_DISPATCH_TOOL)
-        .map(|spec| spec.description().trim())
-        .filter(|servers| !servers.is_empty());
+        .map(|spec| spec.description().trim());
     let definitions = definitions
         .iter()
         .filter(|spec| spec.name() != MCP_DISPATCH_TOOL)
@@ -580,10 +579,14 @@ pub fn python_description_with(
         }
     }
     if let Some(servers) = mcp_servers {
-        let _ = write!(
-            description,
-            "\n\n{PYTHON_MCP_SERVERS}\n{servers}\n{PYTHON_MCP_GUIDANCE}"
-        );
+        if servers.is_empty() {
+            let _ = write!(description, "\n\n{PYTHON_MCP_GUIDANCE}");
+        } else {
+            let _ = write!(
+                description,
+                "\n\n{PYTHON_MCP_SERVERS}\n{servers}\n{PYTHON_MCP_GUIDANCE}"
+            );
+        }
     }
     if has_deferred_tools {
         description.push_str(
@@ -679,5 +682,33 @@ mod tests {
         let without = python_description_with(&[read], &[], false, true);
         assert!(!without.contains("MCP servers"));
         assert!(!without.contains("third-party data"));
+    }
+
+    #[test]
+    fn python_description_keeps_mcp_guidance_when_dispatcher_has_no_server_lines() {
+        let read = ToolDefinition::function(
+            "Read",
+            "Read a file",
+            serde_json::json!({"type": "object", "properties": {"file_path": {"type": "string"}}}),
+        );
+        for servers in ["", " \n\t "] {
+            let dispatcher = ToolDefinition::function(
+                MCP_DISPATCH_TOOL,
+                servers,
+                serde_json::json!({"type": "object", "properties": {"op": {"type": "string"}}}),
+            );
+            let rendered = python_description_with(&[read.clone(), dispatcher], &[], false, true);
+            assert!(
+                rendered.contains(&format!("\n\n{PYTHON_MCP_GUIDANCE}")),
+                "servers={servers:?}\n{rendered}"
+            );
+            assert!(
+                !rendered.contains(PYTHON_MCP_SERVERS),
+                "servers={servers:?}\n{rendered}"
+            );
+            assert!(!rendered.contains(MCP_DISPATCH_TOOL));
+            assert!(!rendered.contains("\"op\""));
+            assert!(rendered.contains("- `tools.Read(file_path"));
+        }
     }
 }
