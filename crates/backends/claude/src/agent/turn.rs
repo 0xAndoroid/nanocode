@@ -674,7 +674,7 @@ pub(super) fn summarize_locked<'a>(
                                     journal: None,
                                     threaded: false,
                                     preempt: None,
-                                    stamp: None,
+                                    scope: WireScope::Main(None),
                                     stored: Some(&messages[..stored_len]),
                                 },
                             )

@@ -156,6 +156,22 @@ pub(super) fn fork(
                 .await?;
         }
 
+        if !stored {
+            let conversation = &mut snapshot.conversation;
+            for message in conversation
+                .messages
+                .iter_mut()
+                .chain(&mut conversation.compacted)
+            {
+                *message = message.snapshot();
+                if message.is_unloaded() {
+                    return Err(NanocodeError::InvalidRequest(
+                        "a transient fork cannot inherit unloaded messages without a record source"
+                            .into(),
+                    ));
+                }
+            }
+        }
         snapshot.tasks = None;
         snapshot.conversation.pending_continuation = false;
         snapshot.conversation.previous_message_id = None;

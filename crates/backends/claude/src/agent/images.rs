@@ -783,6 +783,9 @@ enum Rewrite {
 }
 
 fn rewrite(message: &mut HistoryMessage, mut replace: impl FnMut(&Value) -> Option<Rewrite>) {
+    if message.image_count(image_total) == 0 {
+        return;
+    }
     let view = message.view();
     let replacements: Vec<_> = image_sources(&view).map(&mut replace).collect();
     drop(view);

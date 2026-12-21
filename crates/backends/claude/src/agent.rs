@@ -3685,7 +3685,16 @@ impl Conversation {
         self.packed_into(history::History::default())
     }
 
-    fn packed_into(&self, mut messages: history::History) -> history::History {
+    fn packed_into(&self, messages: history::History) -> history::History {
+        let mut messages = self.with_summary(messages);
+        if !self.summary.is_empty() {
+            history::strip_thinking(&mut messages);
+        }
+        self.append_recovery_notices(&mut messages);
+        messages
+    }
+
+    fn with_summary(&self, mut messages: history::History) -> history::History {
         if self.summary.is_empty() {
             messages.refill(&self.messages);
         } else {
@@ -3696,9 +3705,10 @@ impl Conversation {
             )));
             messages.extend(self.messages.iter().cloned());
         }
-        if !self.summary.is_empty() {
-            history::strip_thinking(&mut messages);
-        }
+        messages
+    }
+
+    fn append_recovery_notices(&self, messages: &mut history::History) {
         for notice in &self.recovery_notices {
             if !messages.iter().any(|message| {
                 !message.is_stored()
@@ -3709,7 +3719,6 @@ impl Conversation {
                 messages.push(Message::text(Role::User, notice).into());
             }
         }
-        messages
     }
 
     fn recover_unfinished_server_turn(&mut self, messages: &mut history::History) -> bool {
@@ -4011,7 +4020,7 @@ fn wire_messages_into_tracked(
     suffix: &[HistoryMessage],
     effort_updates: bool,
     traits: &mut WireTraits,
-) {
+) -> bool {
     let count = traits.read(messages.iter().chain(suffix));
     assert_eq!(
         count,
@@ -4020,6 +4029,7 @@ fn wire_messages_into_tracked(
     );
     let mut placed = 0;
     let mut changes_any = false;
+    let mut companions = false;
     let total = messages.len() + suffix.len();
     if sent.capacity() < total {
         sent.reserve_exact(total - sent.len());
@@ -4035,12 +4045,10 @@ fn wire_messages_into_tracked(
             continue;
         }
         changes_any |= kind & WireTraits::CHANGES != 0;
-        let separated =
-            (kind & WireTraits::COMPANIONS != 0).then(|| separated_result_companions(message));
-        let placed_msg = separated.as_ref().unwrap_or(message);
+        companions |= kind & WireTraits::COMPANIONS != 0;
         match sent.get_mut(placed) {
-            Some(slot) => slot.clone_from(placed_msg),
-            None => sent.push(placed_msg.clone()),
+            Some(slot) => slot.clone_from(message),
+            None => sent.push(message.clone()),
         }
         if let Some(sources) = wire_sources.as_deref_mut() {
             let source_id = if idx < messages.len() {
@@ -4066,7 +4074,7 @@ fn wire_messages_into_tracked(
         "the wire list holds each placed message"
     );
     if !changes_any {
-        return;
+        return companions;
     }
     let changes =
         |message: &HistoryMessage| message.role() == Role::System && !message.is_effort_update();
@@ -4080,6 +4088,7 @@ fn wire_messages_into_tracked(
             at += 1;
         }
     }
+    companions
 }
 
 fn place_appended(sent: &mut history::History, message: HistoryMessage) -> usize {
@@ -5709,6 +5718,27 @@ enum CompactionBoundary {
     End,
 }
 
+struct SideRender {
+    cache: crate::WireCache,
+    blob_sizes: Atom<HashMap<String, usize>>,
+    elided_memo: Atom<HashMap<u64, HistoryMessage>>,
+}
+
+#[derive(Clone, Copy)]
+enum WireScope<'a> {
+    Main(Option<crate::WireStamp>),
+    Side(&'a SideRender),
+}
+
+impl WireScope<'_> {
+    const fn without_stamp(self) -> Self {
+        match self {
+            Self::Main(_) => Self::Main(None),
+            Self::Side(_) => self,
+        }
+    }
+}
+
 struct ResponseContext<'a> {
     paid: Option<&'a mut Usage>,
     origin: Option<Arc<str>>,
@@ -5722,7 +5752,7 @@ struct ResponseContext<'a> {
     journal: Option<&'a mut Journal>,
     threaded: bool,
     preempt: Option<&'a mut watch::Receiver<u64>>,
-    stamp: Option<crate::WireStamp>,
+    scope: WireScope<'a>,
     stored: Option<&'a [HistoryMessage]>,
 }
 const DEVELOPER_NOTICE_OPEN: &str = "<system-reminder>\n";
@@ -7283,19 +7313,36 @@ impl State {
             template.max_tokens = cap;
         }
     }
+
+    async fn wire_companions(&self, message: &HistoryMessage) -> Result<HistoryMessage> {
+        let read = message.snapshot();
+        let loaded = self.load_stored(std::slice::from_ref(&read)).await?;
+        let separated = separated_result_companions(&read);
+        Self::unload_stored(loaded);
+        Ok(separated)
+    }
+
     async fn wire_cleared(
         &self,
         messages: &[HistoryMessage],
-        source_stamp: Option<crate::WireStamp>,
+        scope: WireScope<'_>,
         suffix: &[HistoryMessage],
         effort_updates: bool,
         cache_control: Option<&crate::CacheControl>,
         elision: &images::StoredElision,
     ) -> Result<WireScratch> {
         let policy = self.render_policy();
-        let lineage = *self.wire_lineage.get();
+        let (source_stamp, lineage) = match scope {
+            WireScope::Main(stamp) => (stamp, *self.wire_lineage.get()),
+            WireScope::Side(_) => (None, WireLineage::default()),
+        };
         let current_stamp = crate::WireStamp::new(lineage.list, lineage.edits);
-        let mut scratch = self.wire_scratch(current_stamp);
+        let main = matches!(scope, WireScope::Main(_));
+        let mut scratch = if main {
+            self.wire_scratch(current_stamp)
+        } else {
+            WireScratch::default()
+        };
         let prev_floor_edit = scratch.floor_edit_at;
         let prev_sent_len_before = scratch.sent.len();
         let track_sources = elision.policy == request::ImageElision::FinishedTurns;
@@ -7305,14 +7352,16 @@ impl State {
         if scratch.floor_dirty || floor_changed {
             crate::sim::wire_rebuilt();
         }
-        let prev_stamp_matched = !scratch.dirty
+        let prev_stamp_matched = main
+            && !scratch.dirty
             && !scratch.floor_dirty
             && !floor_changed
             && scratch.sent.wire_stamp() == current_stamp;
         let prev_floor_shareable = !scratch.dirty
             && (scratch.floor_dirty || floor_changed)
             && scratch.sent.wire_stamp() == current_stamp;
-        let incremental = !scratch.dirty
+        let incremental = main
+            && !scratch.dirty
             && !scratch.floor_dirty
             && !floor_changed
             && !policy_changed
@@ -7345,11 +7394,13 @@ impl State {
                 if !effort_updates && kind & WireTraits::EFFORT_UPDATE != 0 {
                     continue;
                 }
-                let separated = (kind & WireTraits::COMPANIONS != 0)
-                    .then(|| separated_result_companions(message));
-                let placed = separated.as_ref().unwrap_or(message);
+                let placed = if kind & WireTraits::COMPANIONS != 0 {
+                    self.wire_companions(message).await?
+                } else {
+                    message.clone()
+                };
                 scratch.any_paged |= placed.paged_original().is_some();
-                let at = place_appended(&mut scratch.sent, placed.clone());
+                let at = place_appended(&mut scratch.sent, placed);
                 if track_sources {
                     scratch.wire_sources.insert(at, message.wire());
                 }
@@ -7428,8 +7479,12 @@ impl State {
         } else {
             Vec::new()
         };
-        let mut traits = self.wire_traits.take().unwrap_or_default();
-        wire_messages_into_tracked(
+        let mut traits = if main {
+            self.wire_traits.take().unwrap_or_default()
+        } else {
+            WireTraits::default()
+        };
+        let companions = wire_messages_into_tracked(
             &mut sent,
             track_sources.then_some(&mut wire_sources),
             messages,
@@ -7437,7 +7492,16 @@ impl State {
             effort_updates,
             &mut traits,
         );
-        self.wire_traits.put(traits);
+        if main {
+            self.wire_traits.put(traits);
+        }
+        if companions {
+            for message in &mut sent {
+                if message.has_companions(has_result_companions) {
+                    *message = self.wire_companions(message).await?;
+                }
+            }
+        }
         let changes_any = sent
             .iter()
             .any(|message| message.role() == Role::System && !message.is_effort_update());
@@ -7453,12 +7517,20 @@ impl State {
         {
             sent_history.set_stamp(prepared_stamp);
         }
-        let mut sent =
-            policy.prepared_tracking(sent_history, track_sources.then_some(&mut wire_sources));
+        let mut sent = sent_history;
+        let end = policy.thinking_end(&sent);
+        if end != 0 {
+            self.strip_stored_thinking(&mut sent, end, track_sources.then_some(&mut wire_sources))
+                .await?;
+        }
         if track_sources {
             assert_eq!(sent.len(), wire_sources.len());
         }
-        let mut checks = self.wire_checks.take().unwrap_or_default();
+        let mut checks = if main {
+            self.wire_checks.take().unwrap_or_default()
+        } else {
+            history::WireChecks::default()
+        };
         let known = checks.known_stamped(&sent);
         let uncleared = sent
             .iter()
@@ -7483,6 +7555,9 @@ impl State {
         }
         for message in &sent[known..] {
             message.mark_wire_cleared();
+        }
+        if !main {
+            return Ok(WireScratch::from_history_with_sources(sent, wire_sources));
         }
         checks.checked_stamped(&sent, clean);
         self.wire_checks.put(checks);
@@ -8397,7 +8472,7 @@ impl State {
                     journal: None,
                     threaded: false,
                     preempt: None,
-                    stamp: None,
+                    scope: WireScope::Main(None),
                     stored: None,
                 },
             )

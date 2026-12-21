@@ -2188,6 +2188,10 @@ impl WireCache {
         self.planning.get().is_some()
     }
 
+    pub fn has_record_source(&self) -> bool {
+        self.planning.get().is_some_and(Option::is_some)
+    }
+
     pub(crate) fn record_source(&self) -> Option<Arc<dyn RecordSource>> {
         self.planning.get().cloned().flatten()
     }

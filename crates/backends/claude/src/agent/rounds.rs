@@ -328,7 +328,7 @@ pub(super) fn run_rounds<'a>(
                             journal: Some(&mut *journal),
                             threaded: true,
                             preempt: preempt.as_mut(),
-                            stamp: Some(pending.wire_stamp()),
+                            scope: WireScope::Main(Some(pending.wire_stamp())),
                             stored: None,
                         },
                     )
