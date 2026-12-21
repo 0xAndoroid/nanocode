@@ -364,7 +364,7 @@ fn workdir(seed: u64) -> PathBuf {
 const N1_PAGE_SIZE: i64 = 512;
 const N1_CACHE_SIZE: i64 = -256;
 const N1_MMAP_SIZE: i64 = 0;
-const N1_DISK_MAX: u64 = 5632;
+const N1_DISK_MAX: u64 = 6144;
 const N1_SYNCED_WRITES_MAX: u64 = 1;
 const N1_GATE_ROWS_MAX: i64 = 1;
 
