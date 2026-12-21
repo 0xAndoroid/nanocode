@@ -505,11 +505,21 @@ async fn session(wire: &Arc<Wire>) -> Result<Vec<String>, String> {
     Ok(wrong)
 }
 
+struct CaseGuard;
+
+impl Drop for CaseGuard {
+    fn drop(&mut self) {
+        nanocode_gatelog::sim::release_pi_unlisted(false);
+        PiUnlistedToolsMutation::None.apply();
+    }
+}
+
 fn run_case(
     seed: u64,
     case: Case,
     mutation: PiUnlistedToolsMutation,
 ) -> Result<PiUnlistedToolsStats, String> {
+    let _guard = CaseGuard;
     mutation.apply();
     nanocode_gatelog::sim::release_pi_unlisted(true);
     let clock = Clock::new();
@@ -525,8 +535,7 @@ fn run_case(
             wire.calls()
         )),
     };
-    nanocode_gatelog::sim::release_pi_unlisted(false);
-    PiUnlistedToolsMutation::None.apply();
+    drop(_guard);
     outcome?;
     Ok(PiUnlistedToolsStats {
         cases: 1,
