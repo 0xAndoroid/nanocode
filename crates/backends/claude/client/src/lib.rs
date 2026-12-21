@@ -1477,7 +1477,7 @@ impl MessageLayout {
         if self.cache.invalid_message().is_some() {
             return None;
         }
-        let breakpoints = u32::try_from(self.cache.breakpoints).ok()?;
+        let breakpoints = u32::from(self.cache.breakpoints);
         let last = match self.cache.last_eligible() {
             None => 0,
             Some(None) => 1,
@@ -4297,7 +4297,7 @@ struct Joined {
 }
 
 impl Joined {
-    fn len(&self) -> usize {
+    const fn len(&self) -> usize {
         self.head.len() + self.messages_len + self.tail.len()
     }
 
@@ -4429,7 +4429,7 @@ struct JoinedParts {
 type PartPoll =
     std::task::Poll<Option<Result<transport::layer::BodyPart, transport::layer::Error>>>;
 
-fn ready_part(bytes: nanocode_bytes::Bytes, cache_id: Option<u64>) -> PartPoll {
+const fn ready_part(bytes: nanocode_bytes::Bytes, cache_id: Option<u64>) -> PartPoll {
     std::task::Poll::Ready(Some(Ok(transport::layer::BodyPart { bytes, cache_id })))
 }
 
@@ -4592,8 +4592,7 @@ fn spawn_joined_pipeline(
             let workers = std::thread::available_parallelism()
                 .map(std::num::NonZeroUsize::get)
                 .unwrap_or(1)
-                .min(12)
-                .max(1);
+                .clamp(1, 12);
             let batch_limit = 64_usize;
             let (batch_tx, mut batch_rx) = nanocode_sync::mpsc::channel::<PrefetchItem>(1);
             let reader_joined = Arc::clone(&joined);
