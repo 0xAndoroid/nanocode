@@ -164,9 +164,15 @@ impl Session {
             }
             plan
         };
-        let host = EmbedHost::build(plan.config, &plan.model, plan.launch.thinking)
-            .boxed()
-            .await?;
+        let host = EmbedHost::build_inner(
+            plan.config,
+            &plan.model,
+            plan.launch.thinking,
+            host::EmbedHooks::default(),
+            true,
+        )
+        .boxed()
+        .await?;
         let settings = host::TurnSettings {
             thinking: plan.launch.thinking,
             tier: plan.launch.tier,
@@ -264,11 +270,6 @@ impl Session {
             .agent
             .prompt(PromptRequest::new(prompt).request_id(request_id))
             .await?;
-        if let Err(error) = self.agent.acknowledge().await {
-            let _ = turn.control().cancel().await;
-            let _ = turn.await;
-            return Err(error.into());
-        }
         Ok(turn)
     }
 

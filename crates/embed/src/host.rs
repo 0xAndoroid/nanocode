@@ -844,7 +844,7 @@ impl EmbedHost {
         model: &ModelSelection,
         thinking: Thinking,
     ) -> Result<Self> {
-        Self::build_with_hooks(config, model, thinking, EmbedHooks::default()).await
+        Self::build_inner(config, model, thinking, EmbedHooks::default(), false).await
     }
 
     pub async fn build_with_hooks(
@@ -852,6 +852,16 @@ impl EmbedHost {
         model: &ModelSelection,
         thinking: Thinking,
         hooks: EmbedHooks,
+    ) -> Result<Self> {
+        Self::build_inner(config, model, thinking, hooks, false).await
+    }
+
+    pub(crate) async fn build_inner(
+        config: EmbedHostConfig,
+        model: &ModelSelection,
+        thinking: Thinking,
+        hooks: EmbedHooks,
+        acknowledge_started_turns: bool,
     ) -> Result<Self> {
         let hedging = Arc::new(nanocode::hedge::Hedging::new(config.hedge));
         let strict = config.auth_mode != AuthMode::Auto;
@@ -1234,6 +1244,9 @@ impl EmbedHost {
         };
         if let Some(gates) = &config.gates {
             builder = builder.gate_turns(Arc::clone(gates.facts()));
+            if acknowledge_started_turns {
+                builder = builder.acknowledge_started_turns();
+            }
         }
         if config.subagents == Subagents::Off {
             builder = builder.without_subagents();

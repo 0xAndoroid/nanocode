@@ -49,6 +49,7 @@ pub trait TurnFacts: Send + Sync + 'static {
         Box::pin(async { Ok(false) })
     }
     fn started(&self, _turn: &str) {}
+    fn unstarted(&self, _turn: &str) {}
     fn closed(&self, _turn: &str) {}
 }
 
@@ -92,6 +93,10 @@ impl TurnFacts for GateFactBridge {
 
     fn started(&self, turn: &str) {
         self.0.note_running(turn);
+    }
+
+    fn unstarted(&self, turn: &str) {
+        self.0.note_unstarted(turn);
     }
 
     fn closed(&self, turn: &str) {
@@ -560,6 +565,17 @@ impl State {
         Ok(Some(Start { started, receipt }))
     }
 
+    fn unstarted(&mut self, request_id: &str) {
+        let Some(index) = self.position(request_id) else {
+            return;
+        };
+        let record = &mut self.turns[index];
+        if record.state == TurnState::Running {
+            record.state = TurnState::Queued;
+            self.store.unstarted(request_id);
+        }
+    }
+
     async fn closed(
         &mut self,
         index: usize,
@@ -820,18 +836,52 @@ impl GateLog {
         &self,
         started: &Result<Option<Started>, StoreError>,
     ) -> Result<(), StoreError> {
-        match started {
-            Ok(Some(started)) => self.acknowledged(&started.record.request_id).await,
-            _ => Ok(()),
+        let Ok(Some(started)) = started else {
+            return Ok(());
+        };
+        let rollback = started.previous == TurnState::Queued;
+        if let Err(error) = self
+            .acknowledged(&started.record.request_id, rollback)
+            .await
+        {
+            if rollback {
+                self.unstart(&started.record.request_id).await;
+            }
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    async fn unstart(&self, request_id: &str) {
+        let id = request_id.to_owned();
+        if let Some(slot) = &self.sync_state {
+            if let Some(mut state) = slot.take() {
+                state.unstarted(&id);
+                slot.put(state);
+            }
+            return;
+        }
+        if let Ok(actor) = self.state().await {
+            let _ = actor
+                .run_to_completion(move |state| {
+                    Box::pin(async move {
+                        state.unstarted(&id);
+                    })
+                })
+                .await;
         }
     }
 
-    async fn acknowledged(&self, request_id: &str) -> Result<(), StoreError> {
+    async fn acknowledged(&self, request_id: &str, rollback: bool) -> Result<(), StoreError> {
         if !self.acknowledges {
             return Ok(());
         }
         if !sim::mutated(sim::Mutation::PromptUnacked) {
-            self.facts.ack().await.map_err(refused)?;
+            if rollback {
+                self.facts.acknowledge_input().await?;
+            } else {
+                self.facts.ack().await.map_err(refused)?;
+            }
             self.facts.note_acked(request_id);
         }
         let window = sim::crash_window_ms();
@@ -2528,7 +2578,7 @@ impl TurnLog for GateLog {
     }
 
     fn acknowledge_start<'a>(&'a self, request_id: &'a str) -> Logged<'a, ()> {
-        Box::pin(self.acknowledged(request_id))
+        Box::pin(self.acknowledged(request_id, false))
     }
 
     fn finish<'a>(

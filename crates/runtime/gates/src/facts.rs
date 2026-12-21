@@ -2092,6 +2092,12 @@ impl GateFactLog {
         }
     }
 
+    pub fn note_unstarted(&self, turn: &str) {
+        if self.running.read(|running| running.contains(turn)) {
+            self.running.update(|running| running.remove(turn));
+        }
+    }
+
     pub fn note_closed(&self, turn: &str) {
         self.clear_rejection(turn);
         if self.acked.read(|acked| acked.contains(turn)) {

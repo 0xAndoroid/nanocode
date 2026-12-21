@@ -490,6 +490,218 @@ fn acknowledged_started_turn_survives_reopen() {
     });
 }
 
+#[test]
+fn failed_start_ack_rolls_back_and_supports_retry() {
+    use nanocode_agent::{GateTurns, backend::DurableTurns};
+    use nanocode_gatelog::Fault;
+
+    let rt = nanocode_executor::Builder::new_multi_thread()
+        .worker_threads(2)
+        .build()
+        .expect("a tokio runtime");
+
+    rt.block_on(async {
+        let store = make_store();
+        let config = make_config(Arc::clone(&store) as SharedGates);
+        let facts = Arc::new(GateFacts::new(config));
+        let log = facts.log(SESSION_ID);
+        log.claim().await.expect("claim");
+        let turns = GateTurns::open(Arc::clone(&log), SESSION_ID)
+            .await
+            .expect("open")
+            .acknowledging(true);
+
+        store.fault_next(Fault::Before);
+        assert!(
+            turns
+                .begin("t1".into(), Prompt::new("rejected"))
+                .await
+                .is_err()
+        );
+        assert!(log.ack().await.expect("ack after rollback").is_none());
+        assert_eq!(log.rejected_input().as_deref(), Some("t1"));
+        assert!(!log.acked_open("t1"));
+        assert!(turns.interrupted().await.expect("interrupted").is_empty());
+        assert_eq!(
+            turns
+                .log()
+                .turn("t1")
+                .await
+                .expect("t1")
+                .expect("queued")
+                .state,
+            TurnState::Queued
+        );
+
+        turns
+            .begin("t1".into(), Prompt::new("rejected"))
+            .await
+            .expect("retry succeeds");
+        assert!(log.rejected_input().is_none());
+        assert!(log.acked_open("t1"));
+        drop(turns);
+
+        let reopened = open_sync_durable(&store).await;
+        assert_eq!(
+            reopened
+                .turn("t1")
+                .await
+                .expect("reopen")
+                .expect("present")
+                .state,
+            TurnState::Running
+        );
+    });
+}
+
+#[test]
+fn failed_start_ack_followed_by_new_prompt_discards_rejected_turn() {
+    use nanocode_agent::{GateTurns, backend::DurableTurns};
+    use nanocode_gatelog::Fault;
+
+    let rt = nanocode_executor::Builder::new_multi_thread()
+        .worker_threads(2)
+        .build()
+        .expect("a tokio runtime");
+
+    rt.block_on(async {
+        let store = make_store();
+        let config = make_config(Arc::clone(&store) as SharedGates);
+        let facts = Arc::new(GateFacts::new(config));
+        let log = facts.log(SESSION_ID);
+        log.claim().await.expect("claim");
+        let turns = GateTurns::open(Arc::clone(&log), SESSION_ID)
+            .await
+            .expect("open")
+            .acknowledging(true);
+
+        store.fault_next(Fault::Before);
+        assert!(
+            turns
+                .begin("t1".into(), Prompt::new("rejected"))
+                .await
+                .is_err()
+        );
+        assert_eq!(log.rejected_input().as_deref(), Some("t1"));
+
+        turns
+            .begin("t2".into(), Prompt::new("new prompt"))
+            .await
+            .expect("next prompt succeeds");
+        assert!(log.rejected_input().is_none());
+        assert_eq!(
+            turns
+                .log()
+                .turn("t1")
+                .await
+                .expect("t1")
+                .expect("settled")
+                .state,
+            TurnState::Failed
+        );
+        drop(turns);
+
+        let reopened = open_sync_durable(&store).await;
+        assert!(reopened.turn("t1").await.expect("t1").is_none());
+        assert_eq!(
+            reopened.turn("t2").await.expect("t2").expect("t2").state,
+            TurnState::Running
+        );
+    });
+}
+
+#[test]
+fn failed_ack_on_already_running_turn_stays_running() {
+    use nanocode_gatelog::Fault;
+
+    let rt = nanocode_executor::Builder::new_multi_thread()
+        .worker_threads(2)
+        .build()
+        .expect("a tokio runtime");
+
+    rt.block_on(async {
+        let store = make_store();
+        let log = open_sync_durable(&store).await.acknowledging(true);
+        log.submit(&submission("t1")).await.expect("submit");
+        log.start_unacked("t1").await.expect("start_unacked");
+        assert_eq!(
+            log.turn("t1").await.expect("t1").expect("running").state,
+            TurnState::Running
+        );
+
+        store.fault_next(Fault::Before);
+        assert!(log.start("t1").await.is_err());
+        assert!(log.facts().rejected_input().is_none());
+        assert!(!log.facts().acked_open("t1"));
+        assert_eq!(
+            log.turn("t1")
+                .await
+                .expect("t1")
+                .expect("still running")
+                .state,
+            TurnState::Running
+        );
+
+        log.start("t1").await.expect("retry commits buffered input");
+        assert!(log.facts().acked_open("t1"));
+        drop(log);
+
+        let reopened = open_sync_durable(&store).await;
+        assert_eq!(
+            reopened
+                .turn("t1")
+                .await
+                .expect("reopen")
+                .expect("present")
+                .state,
+            TurnState::Running
+        );
+    });
+}
+
+#[test]
+fn failed_acknowledge_start_preserves_pending_input_for_retry() {
+    use nanocode_gatelog::Fault;
+
+    let rt = nanocode_executor::Builder::new_multi_thread()
+        .worker_threads(2)
+        .build()
+        .expect("a tokio runtime");
+
+    rt.block_on(async {
+        let store = make_store();
+        let log = open_sync_durable(&store).await.acknowledging(true);
+        log.submit(&submission("t1")).await.expect("submit");
+        log.start_unacked("t1").await.expect("start_unacked");
+
+        store.fault_next(Fault::Before);
+        assert!(log.acknowledge_start("t1").await.is_err());
+        assert!(log.facts().rejected_input().is_none());
+        assert!(!log.facts().acked_open("t1"));
+        assert_eq!(
+            log.turn("t1").await.expect("t1").expect("running").state,
+            TurnState::Running
+        );
+
+        log.acknowledge_start("t1")
+            .await
+            .expect("retry commits buffered input");
+        assert!(log.facts().acked_open("t1"));
+        drop(log);
+
+        let reopened = open_sync_durable(&store).await;
+        assert_eq!(
+            reopened
+                .turn("t1")
+                .await
+                .expect("reopen")
+                .expect("present")
+                .state,
+            TurnState::Running
+        );
+    });
+}
+
 // 7. ContextNotice events recorded through EventLog::record persist across reopen
 // in GateLog and derive context.notice with after_model_call_index mapped from the
 // 1-based model call ordinal to the matching model.call.completed call_index.
