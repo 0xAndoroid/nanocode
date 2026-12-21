@@ -1585,6 +1585,7 @@ dependencies = [
  "nanocode-backend-antigravity-client",
  "nanocode-backend-antigravity-tools",
  "nanocode-backend-claude-client",
+ "nanocode-backend-claude-tools",
  "nanocode-backend-codex",
  "nanocode-backend-pi",
  "nanocode-backend-pi-tools",

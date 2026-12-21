@@ -85,7 +85,7 @@ impl Tool for ClaudeFileTool {
                     .execute_output_in_session(
                         &self.name,
                         input,
-                        crate::sim::calling_session(self.session.as_ref(), context),
+                        crate::calling_session(self.session.as_ref(), context),
                     )
                     .await
                 {

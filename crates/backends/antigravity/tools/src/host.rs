@@ -193,7 +193,7 @@ impl CodeModeToolPolicy for Notices {
 
     fn session_notices(&self, session_id: &str) -> Vec<String> {
         let notices = self.0.take_notices(session_id);
-        match crate::sim::notices_dropped() {
+        match crate::sim::mutated(crate::sim::Mutation::NoticesDropped) {
             true => Vec::new(),
             false => notices,
         }
