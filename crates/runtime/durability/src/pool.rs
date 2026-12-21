@@ -25,7 +25,7 @@ pub(crate) struct Pool {
 }
 
 struct Ensure {
-    store: SharedStore,
+    store: Box<dyn StateStore + Send>,
     fresh: Vec<StoreRecord>,
     reply: oneshot::Sender<Result<Vec<StoreRecord>, StoreError>>,
 }
@@ -250,7 +250,7 @@ impl Pool {
         let (reply, written) = oneshot::channel();
         writer
             .send(Ensure {
-                store: store.clone(),
+                store: Box::new(store.clone()),
                 fresh,
                 reply,
             })
@@ -283,7 +283,7 @@ async fn write(
             continue;
         }
         let written = {
-            let work = std::pin::pin!(commit(&state, &cached, &mut writer, &mut store, &fresh));
+            let work = std::pin::pin!(commit(&state, &cached, &mut writer, store.as_mut(), &fresh));
             let abandoned = std::pin::pin!(reply.closed());
             match future::select(work, abandoned).await {
                 future::Either::Left((written, _)) => Some(written),
@@ -300,7 +300,7 @@ async fn commit(
     state: &str,
     cached: &Atom<Option<Arc<BTreeSet<String>>>>,
     writer: &mut Writer,
-    store: &mut SharedStore,
+    store: &mut dyn StateStore,
     fresh: &[StoreRecord],
 ) -> Result<(), StoreError> {
     let mut fenced = false;

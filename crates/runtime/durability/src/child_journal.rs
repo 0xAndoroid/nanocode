@@ -43,7 +43,8 @@ pub struct JournalSeed(Option<Arc<SwapOption<Seed>>>);
 impl JournalSeed {
     #[must_use]
     pub fn claim(&self) -> JournalClaim {
-        JournalClaim(self.0.as_ref().map_or_else(Weak::new, Arc::downgrade))
+        let slot = self.0.as_ref().map_or_else(Weak::new, Arc::downgrade);
+        JournalClaim(slot)
     }
 
     pub(crate) fn adopt(&self, root_state_id: &str, store: &SharedStore) -> bool {
@@ -62,12 +63,22 @@ impl JournalSeed {
     }
 }
 
+trait SeedSlot: Send + Sync {
+    fn take(&self) -> Option<Seed>;
+}
+
+impl SeedSlot for SwapOption<Seed> {
+    fn take(&self) -> Option<Seed> {
+        Arc::try_unwrap(self.swap(None)?).ok()
+    }
+}
+
 #[derive(Clone)]
-pub struct JournalClaim(Weak<SwapOption<Seed>>);
+pub struct JournalClaim(Weak<dyn SeedSlot>);
 
 impl JournalClaim {
     pub(crate) fn take(&self) -> Option<Seed> {
-        Arc::try_unwrap(self.0.upgrade()?.swap(None)?).ok()
+        self.0.upgrade()?.take()
     }
 }
 
