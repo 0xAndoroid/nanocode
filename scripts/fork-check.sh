@@ -179,11 +179,121 @@ def check_rustfmt_changed(sources, added_files, changed_lines):
         raise SystemExit("rustfmt check failed on changed lines")
 
 
-def run_clippy(scope_args, changed_lines):
+REPO_ROOT = os.path.realpath(".")
+
+
+def diagnostic_relpath(file_name, workspace_root):
+    resolved = os.path.realpath(os.path.join(workspace_root, file_name))
+    return Path(os.path.relpath(resolved, REPO_ROOT)).as_posix()
+
+
+def nearest_manifest(path):
+    for directory in path.parents:
+        candidate = (directory / "Cargo.toml") if directory != Path(".") else Path("Cargo.toml")
+        if candidate.is_file():
+            return candidate
+    return Path("Cargo.toml")
+
+
+ROOT_MANIFEST_REAL = os.path.realpath("Cargo.toml")
+
+
+def load_root_graph_packages():
+    proc = subprocess.run(
+        ["cargo", "metadata", "--locked", "--format-version", "1"],
+        capture_output=True,
+        text=True,
+    )
+    if proc.returncode != 0:
+        if proc.stderr:
+            sys.stderr.write(proc.stderr)
+        raise SystemExit(proc.returncode)
+    meta = json.loads(proc.stdout)
+    ws_members = set(meta["workspace_members"])
+    name_counts = {}
+    for pkg in meta["packages"]:
+        name_counts[pkg["name"]] = name_counts.get(pkg["name"], 0) + 1
+    by_manifest = {}
+    for pkg in meta["packages"]:
+        spec = pkg["name"] if name_counts[pkg["name"]] == 1 else pkg["id"]
+        by_manifest[os.path.realpath(pkg["manifest_path"])] = (spec, pkg["id"] in ws_members)
+    return by_manifest
+
+
+def resolve_clippy_targets(rust_inputs):
+    manifest_cache = {}
+    root_graph = None
+    targets = {}
+    for path in rust_inputs:
+        manifest = nearest_manifest(path)
+        manifest_real = os.path.realpath(manifest)
+        cached = manifest_cache.get(manifest_real)
+        if cached is None:
+            proc = subprocess.run(
+                ["cargo", "metadata", "--no-deps", "--format-version", "1", "--manifest-path", manifest.as_posix()],
+                capture_output=True,
+                text=True,
+            )
+            if proc.returncode != 0:
+                if proc.stderr:
+                    sys.stderr.write(proc.stderr)
+                raise SystemExit(proc.returncode)
+            meta = json.loads(proc.stdout)
+            ws_root_real = os.path.realpath(meta["workspace_root"])
+            ws_manifest_real = os.path.realpath(os.path.join(ws_root_real, "Cargo.toml"))
+            pkg_by_manifest = {os.path.realpath(pkg["manifest_path"]): pkg["name"] for pkg in meta["packages"]}
+            cached = (ws_root_real, ws_manifest_real, pkg_by_manifest)
+            manifest_cache[manifest_real] = cached
+            manifest_cache[ws_manifest_real] = cached
+            for pkg_manifest_real in pkg_by_manifest:
+                manifest_cache[pkg_manifest_real] = cached
+        ws_root_real, ws_manifest_real, pkg_by_manifest = cached
+        has_own_lock = os.path.isfile(os.path.join(ws_root_real, "Cargo.lock"))
+        if ws_manifest_real != ROOT_MANIFEST_REAL and not has_own_lock:
+            if root_graph is None:
+                root_graph = load_root_graph_packages()
+            root_match = root_graph.get(manifest_real)
+            root_specs = []
+            if root_match is not None and not root_match[1]:
+                root_specs = [root_match[0]]
+            elif manifest_real == ws_manifest_real or manifest_real not in pkg_by_manifest:
+                root_specs = [
+                    root_graph[pm][0]
+                    for pm in pkg_by_manifest
+                    if pm in root_graph and not root_graph[pm][1]
+                ]
+            if root_specs:
+                entry = targets.setdefault(
+                    "Cargo.toml",
+                    {"workspace_root": REPO_ROOT, "all": False, "packages": set(), "extra_packages": set()},
+                )
+                entry["extra_packages"].update(root_specs)
+                continue
+        ws_manifest_rel = Path(os.path.relpath(ws_manifest_real, REPO_ROOT)).as_posix()
+        entry = targets.setdefault(
+            ws_manifest_rel,
+            {"workspace_root": ws_root_real, "all": False, "packages": set(), "extra_packages": set()},
+        )
+        pkg_name = pkg_by_manifest.get(manifest_real)
+        if (
+            is_workspace_clippy_input(path)
+            or (path.name == "Cargo.toml" and manifest_real == ws_manifest_real)
+            or pkg_name is None
+        ):
+            entry["all"] = True
+        else:
+            entry["packages"].add(pkg_name)
+    return targets
+
+
+def run_clippy(manifest_path, workspace_root, scope_args, changed_lines):
     command = [
         "cargo", "clippy", "-q", "--locked", "--message-format=json", "-j", jobs,
-        "--all-targets", "--no-deps", *scope_args,
+        "--all-targets", "--no-deps",
     ]
+    if manifest_path != "Cargo.toml":
+        command.extend(["--manifest-path", manifest_path])
+    command.extend(scope_args)
     found_issue = False
     with subprocess.Popen(command, stdout=subprocess.PIPE, text=True) as cargo:
         for line in cargo.stdout:
@@ -193,7 +303,9 @@ def run_clippy(scope_args, changed_lines):
             message = event["message"]
             if message["level"] == "error" or (
                 message["level"] == "warning" and any(
-                    span["is_primary"] and changed_lines.get(os.path.relpath(span["file_name"]), set()).intersection(
+                    span["is_primary"] and changed_lines.get(
+                        diagnostic_relpath(span["file_name"], workspace_root), set()
+                    ).intersection(
                         range(span["line_start"], span["line_end"] + 1)
                     ) for span in message["spans"]
                 )
@@ -217,14 +329,13 @@ else:
     print(f"Checking against {base} at {fork}", flush=True)
     raw = git_bytes("diff", "--no-ext-diff", "--raw", "-z", "--no-abbrev", "--find-renames", fork, "--")
 
-packages = set()
+rust_inputs = []
 sources = {}
 lines = {}
 added_files = set()
 staged_rust_paths = []
 deleted_rust_paths = []
 has_rust_input = False
-clippy_workspace = False
 failed = False
 
 records = iter(raw.split(b"\0"))
@@ -238,26 +349,12 @@ for header in records:
     path = Path(name)
     if is_rust_input(path):
         has_rust_input = True
+        rust_inputs.append(path)
         if args.staged:
             if status[0] == "D":
                 deleted_rust_paths.append(name)
             else:
                 staged_rust_paths.append(name)
-        if is_workspace_clippy_input(path):
-            clippy_workspace = True
-        owner = None
-        for directory in path.parents:
-            manifest = (directory / "Cargo.toml").as_posix() if directory != Path(".") else "Cargo.toml"
-            data = read_toml(manifest)
-            if data:
-                package = data.get("package")
-                if isinstance(package, dict) and isinstance(package.get("name"), str):
-                    owner = package["name"]
-                break
-        if owner is None:
-            clippy_workspace = True
-        else:
-            packages.add(owner)
     if status[0] == "D" or not new_mode.startswith(b"100") or path.suffix != ".rs":
         continue
     source = read_text(name)
@@ -301,33 +398,36 @@ if args.staged and has_rust_input:
             "(stage or stash them): " + ", ".join(sorted(set(dirty)))
         )
 
-if has_rust_input and (clippy_workspace or packages):
+if has_rust_input:
     if subprocess.run(["cargo", "clippy", "--version"], capture_output=True).returncode != 0:
         raise SystemExit(
             "cargo clippy is not available on the active toolchain; "
             "install the clippy component or set RUSTUP_TOOLCHAIN to a toolchain with clippy."
         )
-    if clippy_workspace:
-        metadata = json.loads(subprocess.check_output(["cargo", "metadata", "--no-deps", "--format-version", "1"], text=True))
-        ws_names = {pkg["name"] for pkg in metadata["packages"]}
-        extra = sorted(packages - ws_names)
-        label = "--workspace" + (f" + {', '.join(extra)}" if extra else "")
-        print(f"Clippy: {label}", flush=True)
-        if run_clippy(["--workspace"], lines):
-            failed = True
+    targets = resolve_clippy_targets(rust_inputs)
+    for ws_manifest_rel in sorted(targets, key=lambda m: (m != "Cargo.toml", m)):
+        entry = targets[ws_manifest_rel]
+        prefix = "" if ws_manifest_rel == "Cargo.toml" else f"{ws_manifest_rel}: "
+        if entry["all"]:
+            print(f"Clippy: {prefix}--workspace", flush=True)
+            if run_clippy(ws_manifest_rel, entry["workspace_root"], ["--workspace"], lines):
+                failed = True
+        elif entry["packages"]:
+            pkgs = sorted(entry["packages"])
+            print(f"Clippy: {prefix}{', '.join(pkgs)}", flush=True)
+            scope_args = []
+            for package in pkgs:
+                scope_args.extend(["-p", package])
+            if run_clippy(ws_manifest_rel, entry["workspace_root"], scope_args, lines):
+                failed = True
+        extra = sorted(entry["extra_packages"])
         if extra:
+            print(f"Clippy: {prefix}{', '.join(extra)}", flush=True)
             extra_args = []
             for package in extra:
                 extra_args.extend(["-p", package])
-            if run_clippy(extra_args, lines):
+            if run_clippy(ws_manifest_rel, entry["workspace_root"], extra_args, lines):
                 failed = True
-    else:
-        print(f"Clippy: {', '.join(sorted(packages))}", flush=True)
-        pkg_args = []
-        for package in sorted(packages):
-            pkg_args.extend(["-p", package])
-        if run_clippy(pkg_args, lines):
-            failed = True
 if failed:
     raise SystemExit("Fork lint checks failed")
 if has_rust_input:

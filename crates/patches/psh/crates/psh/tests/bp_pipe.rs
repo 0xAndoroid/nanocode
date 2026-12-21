@@ -7,7 +7,7 @@ fn sh(name: &str, src: &str) -> (String, i32) {
     let dir = std::env::temp_dir().join(format!("psh-bp-pipe-{}-{name}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    let out = Command::new(env!("CARGO_BIN_EXE_psh"))
+    let out = Command::new(env!("CARGO_BIN_EXE_nanocode-psh-shell"))
         .arg("-c")
         .arg(src)
         .current_dir(&dir)
