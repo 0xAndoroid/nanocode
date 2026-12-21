@@ -1775,13 +1775,41 @@ mod pyrepl_tests {
         }
     }
 
-    fn temp_dir(tag: &str) -> PathBuf {
+    struct TempDir(PathBuf);
+
+    impl std::ops::Deref for TempDir {
+        type Target = std::path::Path;
+
+        fn deref(&self) -> &Self::Target {
+            &self.0
+        }
+    }
+
+    impl AsRef<std::path::Path> for TempDir {
+        fn as_ref(&self) -> &std::path::Path {
+            &self.0
+        }
+    }
+
+    impl AsRef<std::ffi::OsStr> for TempDir {
+        fn as_ref(&self) -> &std::ffi::OsStr {
+            self.0.as_os_str()
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn temp_dir(tag: &str) -> TempDir {
         let dir = std::env::temp_dir().join(format!(
             "nanocode-pyrepl-{tag}-{}",
             nanocode_platform::uuid_v4()
         ));
         std::fs::create_dir_all(&dir).expect("temp dir");
-        dir
+        TempDir(dir)
     }
 
     fn test_pyrepl_scope(
@@ -1850,8 +1878,6 @@ mod pyrepl_tests {
                 text_of(&no_policy.output)
             );
         });
-
-        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]
@@ -1894,7 +1920,6 @@ mod pyrepl_tests {
             std::fs::remove_file(&lease).unwrap();
             assert_missing().await;
         }));
-        std::fs::remove_dir_all(home).unwrap();
     }
 
     #[test]
@@ -2026,8 +2051,6 @@ mod pyrepl_tests {
             );
             assert!(text_of(&restarted.output).contains("False"));
         }));
-
-        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[derive(Default)]
@@ -2114,7 +2137,6 @@ mod pyrepl_tests {
                 );
             }
         }));
-        std::fs::remove_dir_all(home).unwrap();
     }
 
     #[test]
@@ -2160,7 +2182,6 @@ mod pyrepl_tests {
             }
             calls
         }));
-        std::fs::remove_dir_all(home).unwrap();
         let expected = [(1, true), (0, false), (0, false), (0, false), (0, false)];
         assert_eq!(calls, expected.repeat(2));
     }
@@ -2270,8 +2291,6 @@ print(json.dumps({"a": a, "b": b, "c": c, "names": names}))
             assert_eq!(obs.completed[2].1, "mcp__demo__add");
             assert!(obs.completed.iter().all(|(_, _, ok)| *ok));
         }));
-
-        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]
@@ -2325,8 +2344,38 @@ print(json.dumps({"a": a, "b": b, "c": c, "names": names}))
                 "expected [REDACTED] in output: {allowed_text}"
             );
         }));
+    }
 
-        let _ = std::fs::remove_dir_all(&home);
+    #[test]
+    fn pyrepl_temp_dir_retires_session_lease_on_unwind() {
+        let session_id = format!("pyrepl-unwind-{}", nanocode_platform::uuid_v4());
+        let mut home_path = PathBuf::new();
+        let mut lease_path = PathBuf::new();
+
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let home = temp_dir("unwind");
+            home_path = home.to_path_buf();
+            lease_path = home.join("pyrepl").join(format!("{session_id}.lease"));
+            let scope = test_pyrepl_scope(&home, Some(Arc::new(|_, _| Ok(()))));
+            run_async(scope.run(async {
+                let tools = Tools::builder().without_defaults().build().unwrap();
+                let runtime = ToolRuntime::new_with_tools(&home, Vec::new(), &tools);
+                let result = runtime
+                    .execute_code_owned(
+                        "x = 1",
+                        OwnedToolContext::new("test", &session_id, "call-1", Arc::default(), 4096),
+                    )
+                    .await
+                    .unwrap();
+                assert!(result.success, "{}", text_of(&result.output));
+                assert!(lease_path.is_file());
+                panic!("simulated failure");
+            }));
+        }));
+
+        assert!(outcome.is_err());
+        assert!(!lease_path.exists());
+        assert!(!home_path.exists());
     }
 }
 
