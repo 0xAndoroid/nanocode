@@ -38,7 +38,10 @@ mod platform {
     use nanocode_executor::UnixStream;
     use nanocode_io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
     use nanocode_platform::timeout_at;
-    use nanocode_sys::{libc, unix::signal};
+    use nanocode_sys::{
+        libc,
+        unix::{UNIX_SUN_PATH_MAX, signal},
+    };
     use std::{io, path::PathBuf};
 
     pub(in crate::code_mode::pyrepl) struct Worker {
@@ -61,7 +64,24 @@ mod platform {
     impl Worker {
         pub(in crate::code_mode::pyrepl) async fn connect(directory: PathBuf) -> io::Result<Self> {
             nanocode_platform::spawn_blocking(move || {
-                let socket = std::os::unix::net::UnixStream::connect(directory.join("sock"))?;
+                let socket_path = directory.join("sock");
+                if socket_path.as_os_str().as_encoded_bytes().len() > UNIX_SUN_PATH_MAX {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!(
+                            "pyrepl worker socket path {} exceeds AF_UNIX limit ({UNIX_SUN_PATH_MAX} bytes)",
+                            socket_path.display()
+                        ),
+                    ));
+                }
+                let socket = std::os::unix::net::UnixStream::connect(&socket_path).map_err(
+                    |error| {
+                        io::Error::new(
+                            error.kind(),
+                            format!("connect pyrepl worker socket {}: {error}", socket_path.display()),
+                        )
+                    },
+                )?;
                 let pid = signal::peer_pid(&socket)?;
                 #[cfg(target_os = "linux")]
                 let process = nanocode_executor::Source::new(signal::pidfd_open(pid)?)?;

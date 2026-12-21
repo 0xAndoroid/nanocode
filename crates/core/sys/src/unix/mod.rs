@@ -48,6 +48,63 @@ pub fn read(fd: impl AsFd, buffer: &mut [u8]) -> io::Result<usize> {
     Ok(read)
 }
 
+pub fn euid() -> u32 {
+    unsafe { libc::geteuid() }
+}
+
+pub const UNIX_SUN_PATH_MAX: usize = if cfg!(target_vendor = "apple") {
+    103
+} else {
+    107
+};
+
+#[repr(C)]
+struct SockaddrUn {
+    #[cfg(target_vendor = "apple")]
+    sun_len: u8,
+    sun_family: libc::sa_family_t,
+    sun_path: [u8; UNIX_SUN_PATH_MAX + 1],
+}
+
+pub struct BoundUnixSocket {
+    fd: OwnedFd,
+}
+
+impl BoundUnixSocket {
+    pub fn bind(path: &std::path::Path) -> io::Result<Self> {
+        use std::os::unix::ffi::OsStrExt as _;
+
+        let bytes = path.as_os_str().as_bytes();
+        if bytes.is_empty() || bytes.contains(&0) || bytes.len() > UNIX_SUN_PATH_MAX {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid Unix socket pathname",
+            ));
+        }
+        let length = std::mem::offset_of!(SockaddrUn, sun_path) + bytes.len() + 1;
+        let mut addr = SockaddrUn {
+            #[cfg(target_vendor = "apple")]
+            sun_len: u8::try_from(length).expect("sockaddr_un is short"),
+            sun_family: libc::sa_family_t::try_from(libc::AF_UNIX).expect("AF_UNIX fits"),
+            sun_path: [0; UNIX_SUN_PATH_MAX + 1],
+        };
+        addr.sun_path[..bytes.len()].copy_from_slice(bytes);
+        let length = libc::socklen_t::try_from(length).expect("sockaddr_un is short");
+        let fd = poll::stream_socket(libc::AF_UNIX)?;
+        checked(unsafe { libc::bind(fd.as_raw_fd(), (&raw const addr).cast(), length) })?;
+        Ok(Self { fd })
+    }
+
+    pub fn listen(self) -> io::Result<std::os::unix::net::UnixListener> {
+        #[cfg(target_os = "android")]
+        const BACKLOG: libc::c_int = 128;
+        #[cfg(not(target_os = "android"))]
+        const BACKLOG: libc::c_int = -1;
+        checked(unsafe { libc::listen(self.fd.as_raw_fd(), BACKLOG) })?;
+        Ok(std::os::unix::net::UnixListener::from(self.fd))
+    }
+}
+
 pub fn set_close_on_exec(fd: impl AsFd, close: bool) -> io::Result<()> {
     let flags = if close { libc::FD_CLOEXEC } else { 0 };
     checked(unsafe { libc::fcntl(raw(&fd), libc::F_SETFD, flags) }).map(drop)
