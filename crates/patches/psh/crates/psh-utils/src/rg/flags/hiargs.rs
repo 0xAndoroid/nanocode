@@ -155,6 +155,10 @@ impl HiArgs {
         let types = types(&low)?;
         globs(&state, &low)?;
         let mut walk = walk_options(&low, types.clone());
+        walk.force_virtual = paths
+            .paths
+            .iter()
+            .any(|p| ctx.native_path(&os_bytes(p.as_os_str())).is_none());
         let native = Walker::new(&*ctx, walk.clone())?.is_native();
 
         let color = match low.color {
