@@ -383,7 +383,7 @@ default_table='
 1 canary_antigravity_folded_settings_override canary:16 --scenario steer_carry --mutation antigravity_folded_settings_override
 1 canary_antigravity_facts_stale_fold_kept canary:16 --scenario steer_carry --mutation antigravity_facts_stale_fold_kept
 4 steer_carry_gatelog pass --scenario steer_carry --policy gatelog
-2 steer_carry_gatelog_twice pass --scenario steer_carry --policy gatelog --twice
+2 steer_carry_gatelog_twice pass:0:2 --scenario steer_carry --policy gatelog --twice
 4 request_close pass --scenario request_close
 2 request_close_twice pass --scenario request_close --twice
 1 canary_request_close_owned_request_held canary:8 --scenario request_close --mutation owned_request_held
