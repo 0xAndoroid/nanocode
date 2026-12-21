@@ -46,14 +46,23 @@ const DATA_URL_PREFIX: &str = "data:";
 const JPEG_QUALITY: u8 = 85;
 const BASE64_ERROR: &str = "Base64Error";
 const PROMPT_IMAGE_PATCH_SIZE: u32 = 32;
-const MAX_PROMPT_IMAGE_INPUT_BYTES: usize = 1024 * 1024 * 1024;
+const WASM_INPUT_COPIES: u64 = 4;
+const MAX_PROMPT_IMAGE_INPUT_BYTES: usize = if cfg!(target_family = "wasm") {
+    (MAX_PROMPT_IMAGE_DECODE_BYTES / WASM_INPUT_COPIES).div_ceil(3) as usize * 4
+} else {
+    1024 * 1024 * 1024
+};
 
 #[cfg(target_family = "wasm")]
 const MAX_PROMPT_IMAGE_DECODE_BYTES: u64 = 40 * 1024 * 1024;
 #[cfg(not(target_family = "wasm"))]
 const MAX_PROMPT_IMAGE_DECODE_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_IMAGE_CACHE_ENTRIES: usize = 32;
-const MAX_IMAGE_CACHE_BYTES: usize = 64 * 1024 * 1024;
+const MAX_IMAGE_CACHE_BYTES: usize = if cfg!(target_family = "wasm") {
+    2 * 1024 * 1024
+} else {
+    64 * 1024 * 1024
+};
 
 const HIGH_DETAIL_LIMITS: PromptImageResizeLimits = PromptImageResizeLimits {
     max_dimension: 2048,
@@ -620,6 +629,52 @@ pub(crate) fn bound_base64(
         })
 }
 
+fn check_prompt_memory(
+    (width, height): (u32, u32),
+    decoded: u64,
+    encoded: usize,
+) -> Result<(), ImagePreparationError> {
+    let (representation, size) = if cfg!(target_family = "wasm") {
+        let pixels = u64::from(width) * u64::from(height);
+        let rgba_and_rgb =
+            pixels.saturating_mul((size_of::<[u8; 4]>() + size_of::<[u8; 3]>()) as u64);
+        let scratch = decoded.max(rgba_and_rgb);
+        let staging = (encoded as u64).saturating_mul(WASM_INPUT_COPIES);
+        (
+            "working memory",
+            decoded.saturating_add(scratch).saturating_add(staging),
+        )
+    } else {
+        ("decoded pixels", decoded)
+    };
+    if size > MAX_PROMPT_IMAGE_DECODE_BYTES {
+        return Err(ImagePreparationError::ImageTooLarge {
+            representation,
+            size: usize::try_from(size).unwrap_or(usize::MAX),
+            max: MAX_PROMPT_IMAGE_DECODE_BYTES as usize,
+        });
+    }
+    Ok(())
+}
+
+fn decode_prompt(
+    bytes: &[u8],
+    format: Format,
+    decode_error: impl Fn(DecodeError) -> ImagePreparationError,
+) -> Result<Decoded, ImagePreparationError> {
+    let limits = Limits {
+        alloc_bytes_max: if cfg!(target_family = "wasm") && format == Format::Png {
+            MAX_PROMPT_IMAGE_DECODE_BYTES / WASM_INPUT_COPIES
+        } else {
+            MAX_PROMPT_IMAGE_DECODE_BYTES
+        },
+        dimension_max: resample::MAX_PROMPT_AXIS,
+    };
+    let decoder = Decoder::new(bytes, format, limits).map_err(&decode_error)?;
+    check_prompt_memory(decoder.dimensions(), decoder.total_bytes(), bytes.len())?;
+    decoder.decode().map_err(decode_error)
+}
+
 fn bound_bytes(bytes: Vec<u8>, max_bytes: usize) -> Result<EncodedImage, ImagePreparationError> {
     let key = ImageCacheKey {
         digest: Sha1::digest(&bytes),
@@ -633,14 +688,7 @@ fn bound_bytes(bytes: Vec<u8>, max_bytes: usize) -> Result<EncodedImage, ImagePr
         ImagePreparationError::Processing(format!("unable to decode image: {error}"))
     };
     let format = guess_format(&bytes).ok_or_else(|| decode_error(DecodeError::UnknownFormat))?;
-    let limits = Limits {
-        alloc_bytes_max: MAX_PROMPT_IMAGE_DECODE_BYTES,
-        dimension_max: None,
-    };
-    let source = Decoder::new(&bytes, format, limits)
-        .and_then(Decoder::decode)
-        .map_err(decode_error)?
-        .image;
+    let source = decode_prompt(&bytes, format, decode_error)?.image;
     let (mut width, mut height) = (source.width(), source.height());
     loop {
         let resized = ((width, height) != (source.width(), source.height()))
@@ -785,25 +833,11 @@ fn load_for_prompt_bytes(
                 path.display()
             ))
         };
-        let decode_limits = Limits {
-            alloc_bytes_max: MAX_PROMPT_IMAGE_DECODE_BYTES,
-            dimension_max: None,
-        };
-        let decoder =
-            Decoder::new(&file_bytes, guessed_format, decode_limits).map_err(decode_error)?;
-        let pixel_bytes = decoder.total_bytes();
-        if pixel_bytes > MAX_PROMPT_IMAGE_DECODE_BYTES {
-            return Err(ImagePreparationError::ImageTooLarge {
-                representation: "decoded pixels",
-                size: usize::try_from(pixel_bytes).unwrap_or(usize::MAX),
-                max: usize::try_from(MAX_PROMPT_IMAGE_DECODE_BYTES).unwrap_or(usize::MAX),
-            });
-        }
         let Decoded {
             image,
             icc_profile,
             exif,
-        } = decoder.decode().map_err(decode_error)?;
+        } = decode_prompt(&file_bytes, guessed_format, decode_error)?;
         let metadata = ImageMetadata {
             icc_profile: icc_profile
                 .or(gif_icc_profile)
@@ -973,14 +1007,11 @@ pub fn fit_data_url(url: &str, max_bytes: usize) -> Result<String, String> {
     let bytes =
         decode_data_url(url, MAX_PROMPT_IMAGE_INPUT_BYTES).map_err(|error| error.to_string())?;
     let format = guess_format(&bytes).ok_or_else(|| DecodeError::UnknownFormat.to_string())?;
-    let limits = Limits {
-        alloc_bytes_max: MAX_PROMPT_IMAGE_DECODE_BYTES,
-        dimension_max: None,
-    };
-    let image = Decoder::new(&bytes, format, limits)
-        .and_then(Decoder::decode)
-        .map_err(|error| error.to_string())?
-        .image;
+    let image = decode_prompt(&bytes, format, |error| {
+        ImagePreparationError::Processing(error.to_string())
+    })
+    .map_err(|error| error.to_string())?
+    .image;
     drop(bytes);
     let rgb: Vec<u8> = image
         .to_rgba8()

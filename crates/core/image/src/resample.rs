@@ -4,6 +4,12 @@ use crate::pixels::{Image, Pixels};
 
 const BAND_BYTES: usize = 2 << 20;
 
+pub(crate) const MAX_PROMPT_AXIS: Option<u32> = if cfg!(target_family = "wasm") {
+    Some((BAND_BYTES / size_of::<[f32; 4]>()) as u32)
+} else {
+    None
+};
+
 struct Taps {
     spans: Vec<(usize, Range<usize>)>,
     weights: Vec<f32>,

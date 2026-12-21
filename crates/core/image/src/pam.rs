@@ -1,4 +1,4 @@
-use super::{Image, ImagePreparationError, MAX_PROMPT_IMAGE_DECODE_BYTES, Pixels};
+use super::{Image, ImagePreparationError, Pixels, check_prompt_memory};
 
 pub(super) fn decode_alpha(bytes: &[u8]) -> Result<Option<Image>, ImagePreparationError> {
     if !bytes.starts_with(b"P7\n") && !bytes.starts_with(b"P7\r\n") {
@@ -61,13 +61,14 @@ pub(super) fn decode_alpha(bytes: &[u8]) -> Result<Option<Image>, ImagePreparati
     let size = size
         .checked_mul(u64::from(channels) * sample_bytes)
         .ok_or_else(invalid)?;
-    if size > MAX_PROMPT_IMAGE_DECODE_BYTES {
-        return Err(ImagePreparationError::ImageTooLarge {
-            representation: "decoded pixels",
-            size: usize::try_from(size).unwrap_or(usize::MAX),
-            max: MAX_PROMPT_IMAGE_DECODE_BYTES as usize,
-        });
+    if let Some(max) = super::resample::MAX_PROMPT_AXIS
+        && (width > max || height > max)
+    {
+        return Err(ImagePreparationError::Processing(
+            super::DecodeError::DimensionsTooLarge { width, height }.to_string(),
+        ));
     }
+    check_prompt_memory((width, height), size, bytes.len())?;
     let pixels = bytes
         .get(offset..offset.checked_add(size as usize).ok_or_else(invalid)?)
         .ok_or_else(invalid)?;

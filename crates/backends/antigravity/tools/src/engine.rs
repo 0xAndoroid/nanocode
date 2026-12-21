@@ -507,6 +507,7 @@ impl Engine {
         let result = match name {
             "read_file" => files::read_file(
                 self.inner.files.as_ref(),
+                &self.inner.workspace,
                 text(args, "Path").unwrap_or_default(),
                 integer(args, "StartLine"),
                 integer(args, "EndLine"),

@@ -100,12 +100,14 @@ fn absolute(path: &str) -> Result<&Path, String> {
 
 pub(crate) async fn read_file(
     files: &dyn FileHost,
+    workspace: &Path,
     path: &str,
     start: Option<i64>,
     end: Option<i64>,
     offset: Option<i64>,
 ) -> Result<FileContent, String> {
-    let file = absolute(path)?;
+    let resolved = workspace.join(path);
+    let file = resolved.as_path();
     if let Some(start) = start
         && start < 1
     {

@@ -158,7 +158,11 @@ fn pdf_output(path: &Path, text: String, bytes: &[u8]) -> ToolOutput {
         .with_structured_result(structured)
 }
 
-const MAX_IMAGE_DATA_URL_BYTES: usize = 5 * 1024 * 1024;
+const MAX_IMAGE_DATA_URL_BYTES: usize = if cfg!(target_family = "wasm") {
+    2 * 1024 * 1024
+} else {
+    5 * 1024 * 1024
+};
 
 fn data_url_mime(url: &str) -> Option<&str> {
     url.strip_prefix("data:")
@@ -176,13 +180,16 @@ fn image_output(path: &Path, text: String, source_mime: &str, bytes: Vec<u8>) ->
                 return ToolOutput::error(format!("Encountered error in tool execution: {error}"));
             }
         };
-    let image_url =
+    let image_url = if prepared.len() <= MAX_IMAGE_DATA_URL_BYTES {
+        prepared
+    } else {
         match nanocode_tool_host::image::fit_data_url(&prepared, MAX_IMAGE_DATA_URL_BYTES) {
             Ok(url) => url,
             Err(error) => {
                 return ToolOutput::error(format!("Encountered error in tool execution: {error}"));
             }
-        };
+        }
+    };
     let text = match data_url_mime(&image_url) {
         Some(final_mime) if final_mime != source_mime => text.replace(
             &format!("Showing binary file of type {source_mime}"),
