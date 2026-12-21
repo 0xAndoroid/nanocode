@@ -1864,8 +1864,11 @@ print('x' * 9000)
                 request = self.request()
                 if case == "cancelled":
                     self.interrupt()
-                    self.terminal("run.failed")
-                    self.assertEqual(self.auto_compaction()["status"], "failed")
+                    self.assertEqual(self.terminal("run.failed")["status"], "cancelled")
+                    self.event_payload("model.compaction.started")
+                    failed = self.event_payload("model.compaction.failed")
+                    self.assertIn("cancelled", failed["error"])
+                    self.assertNotIn("model.compaction.completed", [e["type"] for e in self.events])
                     continue
                 summary = {"empty": "", "expanded": "EXPANDED" * 2400}.get(case, "prior summary")
                 status = "incomplete" if case == "incomplete" else "completed"
@@ -1879,7 +1882,7 @@ print('x' * 9000)
                 compact = self.auto_compaction()
                 self.assertEqual("ORIGINAL-HISTORY" in str(self.body["input"]), case != "completed")
                 self.assertEqual(compact["status"], "completed" if case == "completed" else "failed")
-                if case in ("completed", "expanded"):
+                if case == "completed":
                     self.assertIn(summary, compact["summary"])
                 else:
                     self.assertNotIn("summary", compact)
