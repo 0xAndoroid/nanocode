@@ -44,6 +44,31 @@ pub(crate) fn size_text(bytes: u64) -> String {
     format!("{}GB", trimmed(megabytes / 1024.0))
 }
 
+pub const MAX_PDF_BYTES: u64 = 20 * 1024 * 1024;
+
+pub fn pdf_read(path: &std::path::Path, bytes: &[u8]) -> Result<String, String> {
+    if bytes.is_empty() {
+        return Err(format!("PDF file is empty: {}", path.display()));
+    }
+    if bytes.len() as u64 > MAX_PDF_BYTES {
+        return Err(format!(
+            "PDF file exceeds maximum allowed size of {}.",
+            size_text(MAX_PDF_BYTES)
+        ));
+    }
+    if !bytes.starts_with(b"%PDF-") {
+        return Err(format!(
+            "File is not a valid PDF (missing %PDF- header): {}",
+            path.display()
+        ));
+    }
+    Ok(format!(
+        "PDF file read: {} ({})",
+        path.display(),
+        size_text(bytes.len() as u64)
+    ))
+}
+
 pub fn read<I: Iterator<Item = Result<String, String>>>(
     file_path: &str,
     size: u64,

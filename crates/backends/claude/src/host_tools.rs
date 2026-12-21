@@ -155,18 +155,57 @@ impl HostFileTool {
         }
     }
 
-    async fn image(&self, input: &Value) -> Option<Result<ToolOutput, String>> {
+    async fn media(&self, input: &Value) -> Option<Result<ToolOutput, String>> {
         let file_path = input.get("file_path").and_then(Value::as_str)?;
         let path = self.workspace.join(file_path);
         let extension = path.extension().and_then(|extension| extension.to_str())?;
-        if self.name != "Read"
-            || !IMAGE_EXTENSIONS
-                .iter()
-                .any(|known| extension.eq_ignore_ascii_case(known))
+        if self.name != "Read" {
+            return None;
+        }
+        if extension.eq_ignore_ascii_case("pdf") {
+            return Some(self.read_pdf(input, &path).await);
+        }
+        if !IMAGE_EXTENSIONS
+            .iter()
+            .any(|known| extension.eq_ignore_ascii_case(known))
         {
             return None;
         }
         Some(self.read_image(input, &path).await)
+    }
+
+    async fn read_pdf(&self, input: &Value, path: &Path) -> Result<ToolOutput, String> {
+        text_files::check(&self.name, input)?;
+        if input.get("pages").is_some() {
+            return Err(
+                "pages needs PDF page rendering, which this host does not provide; omit pages to read the whole PDF"
+                    .into(),
+            );
+        }
+        if input.get("offset").is_some() || input.get("limit").is_some() {
+            return Err(
+                "offset and limit apply to text lines or notebook cells; use pages for PDF files"
+                    .into(),
+            );
+        }
+        let bytes = self
+            .files
+            .read_bytes(path)
+            .await?
+            .ok_or_else(|| self.missing())?;
+        let text = text_files::pdf_read(path, &bytes)?;
+        let content = match crate::sim::mutated(crate::sim::Mutation::HostReadPdfDropped) {
+            true => vec![ToolOutputContent::InputText { text }],
+            false => vec![
+                ToolOutputContent::InputText { text },
+                ToolOutputContent::InputFile {
+                    file_data: format!("data:application/pdf;base64,{}", STANDARD.encode(&bytes)),
+                    filename: None,
+                },
+            ],
+        };
+        Ok(crate::claude_output::media(content)
+            .with_metadata(json!({"kind": "pdf", "bytes": bytes.len()})))
     }
 
     async fn read_image(&self, input: &Value, path: &Path) -> Result<ToolOutput, String> {
@@ -255,8 +294,8 @@ impl Tool for HostFileTool {
     {
         Box::pin(async move {
             let input: Value = input.decode_json()?;
-            if let Some(image) = self.image(&input).await {
-                return Ok(image.unwrap_or_else(ToolOutput::error));
+            if let Some(media) = self.media(&input).await {
+                return Ok(media.unwrap_or_else(ToolOutput::error));
             }
             Ok(
                 match self.run(&input, context.output_token_budget()).await {

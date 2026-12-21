@@ -117,6 +117,7 @@ struct Fixtures {
     png_b64: String,
     jpeg_b64: String,
     webp_b64: String,
+    pdf_b64: String,
     files: Arc<ImageFiles>,
 }
 
@@ -179,10 +180,13 @@ fn build_fixtures() -> Result<Fixtures, String> {
         header.copy_from_slice(b"\x89PNG\r\n\x1a\n");
     }
     entries.insert(PathBuf::from("/sim/oversized.png"), oversized);
+    let pdf = b"%PDF-1.4\n1 0 obj << /Type /Catalog >> endobj\ntrailer << /Root 1 0 R >>\n%%EOF\n";
+    entries.insert(PathBuf::from("/sim/doc.pdf"), pdf.to_vec());
     Ok(Fixtures {
         png_b64: nanocode_sys::base64::STANDARD.encode(&png),
         jpeg_b64: nanocode_sys::base64::STANDARD.encode(&jpeg),
         webp_b64: nanocode_sys::base64::STANDARD.encode(&webp),
+        pdf_b64: nanocode_sys::base64::STANDARD.encode(pdf),
         files: Arc::new(ImageFiles { entries }),
     })
 }
@@ -225,6 +229,7 @@ fn direct_tool_calls() -> Vec<Value> {
         read_file_call(json!({"Path": "/sim/corrupt.png"})),
         read_file_call(json!({"Path": "/sim/junk.png"})),
         read_file_call(json!({"Path": "/sim/oversized.png"})),
+        read_file_call(json!({"Path": "/sim/doc.pdf"})),
     ]
 }
 
@@ -324,10 +329,11 @@ async fn verify_direct_checkpoint_and_resume(
 }
 
 fn verify_direct_parts(parts: &[Value], fixtures: &Fixtures) -> Result<(), String> {
-    if parts.len() != 14 {
-        return Err(format!("expected 14 tool responses, got {}", parts.len()));
+    if parts.len() != 15 {
+        return Err(format!("expected 15 tool responses, got {}", parts.len()));
     }
     verify_direct_image_parts(parts, fixtures)?;
+    verify_direct_pdf_part(parts, fixtures)?;
     verify_direct_text_and_error_parts(parts)
 }
 
@@ -371,6 +377,20 @@ fn verify_direct_image_parts(parts: &[Value], fixtures: &Fixtures) -> Result<(),
                 "direct transcoded response[{idx}] mismatch: {part}"
             ));
         }
+    }
+    Ok(())
+}
+
+fn verify_direct_pdf_part(parts: &[Value], fixtures: &Fixtures) -> Result<(), String> {
+    let part = parts.get(14).ok_or("missing direct pdf response")?;
+    let fr = &part["functionResponse"];
+    let out = fr["response"]["output"].as_str().unwrap_or_default();
+    let inline = fr.pointer("/parts/0/inlineData");
+    if !out.contains("Showing binary file of type application/pdf")
+        || inline.and_then(|v| v["mimeType"].as_str()) != Some("application/pdf")
+        || inline.and_then(|v| v["data"].as_str()) != Some(fixtures.pdf_b64.as_str())
+    {
+        return Err(format!("direct pdf response mismatch: {part}"));
     }
     Ok(())
 }
@@ -430,6 +450,7 @@ image("/sim/valid.png");
 const res = await tools.read_file({ Path: "/sim/noext" });
 image(res);
 image(res.content[0]);
+await tools.read_file({ Path: "/sim/doc.pdf" });
 "#;
     let sender = ScriptedSender::new(vec![
         finish_chunk(
@@ -490,13 +511,19 @@ fn verify_code_mode_bodies(bodies: &[Value], fixtures: &Fixtures) -> Result<(), 
         .and_then(|body| body.pointer("/contents/2/parts/0/functionResponse/parts"))
         .and_then(Value::as_array)
         .ok_or("agy cm img missing functionResponse.parts")?;
-    if fr_parts.len() != 3 {
+    if fr_parts.len() != 4 {
         return Err(format!(
-            "agy cm img expected 3 parts, got {}",
+            "agy cm img expected 3 images and a nested pdf (antigravity_nested_pdf_hidden), got {} parts",
             fr_parts.len()
         ));
     }
-    for (idx, part) in fr_parts.iter().enumerate() {
+    let pdf = &fr_parts[3]["inlineData"];
+    if pdf["mimeType"].as_str() != Some("application/pdf")
+        || pdf["data"].as_str() != Some(fixtures.pdf_b64.as_str())
+    {
+        return Err(format!("agy cm nested pdf mismatch: {}", fr_parts[3]));
+    }
+    for (idx, part) in fr_parts[..3].iter().enumerate() {
         let inline = &part["inlineData"];
         if inline["mimeType"].as_str() != Some("image/png")
             || inline["data"].as_str() != Some(fixtures.png_b64.as_str())

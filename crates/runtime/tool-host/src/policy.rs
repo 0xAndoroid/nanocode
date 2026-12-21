@@ -139,3 +139,26 @@ pub(crate) fn augment_direct_definition(
     }
     definition
 }
+
+pub fn append_nested_files(
+    calls: &[CodeModeToolObservation<'_>],
+    tool: &str,
+    content: &mut Vec<ToolOutputContent>,
+) {
+    for observed in calls.iter().filter(|observed| observed.call.name == tool) {
+        let nanocode_tools::ToolOutputBody::Content(items) = &observed.call.output else {
+            continue;
+        };
+        for item in items {
+            let ToolOutputContent::InputFile { file_data, .. } = item else {
+                continue;
+            };
+            let shown = content.iter().any(|shown| {
+                matches!(shown, ToolOutputContent::InputFile { file_data: shown, .. } if shown == file_data)
+            });
+            if !shown {
+                content.push(item.clone());
+            }
+        }
+    }
+}

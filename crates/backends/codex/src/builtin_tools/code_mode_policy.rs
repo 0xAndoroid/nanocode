@@ -140,6 +140,9 @@ impl CodeModeToolPolicy for StandardToolPolicy {
         calls: &[CodeModeToolObservation<'_>],
         content: &mut Vec<ToolOutputContent>,
     ) {
+        if !crate::sim::mutated(crate::sim::Mutation::NestedPdfHidden) {
+            nanocode_tool_host::append_nested_files(calls, StandardTool::ViewImage.name(), content);
+        }
         let exec_command = StandardTool::ExecCommand.name();
         let write_stdin = StandardTool::WriteStdin.name();
         let mut running = BTreeSet::new();

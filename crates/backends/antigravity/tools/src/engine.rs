@@ -29,6 +29,7 @@ pub trait WebSearch: Send + Sync {
 pub enum Outcome {
     Output(String),
     Image { mime: &'static str, bytes: Vec<u8> },
+    Pdf(Vec<u8>),
     Background(String),
     Error(String),
 }
@@ -39,6 +40,10 @@ pub enum RunOutput {
     Image {
         text: String,
         mime: &'static str,
+        bytes: Vec<u8>,
+    },
+    Pdf {
+        text: String,
         bytes: Vec<u8>,
     },
 }
@@ -429,7 +434,9 @@ impl Engine {
         self.run_output(environment, name, args)
             .await
             .map(|output| match output {
-                RunOutput::Text(text) | RunOutput::Image { text, .. } => text,
+                RunOutput::Text(text)
+                | RunOutput::Image { text, .. }
+                | RunOutput::Pdf { text, .. } => text,
             })
     }
 
@@ -456,6 +463,11 @@ impl Engine {
                 let body = format!("Showing binary file of type {mime}");
                 let text = with_header(created, now(), &body);
                 Ok(RunOutput::Image { text, mime, bytes })
+            }
+            Outcome::Pdf(bytes) => {
+                let body = "Showing binary file of type application/pdf";
+                let text = with_header(created, now(), body);
+                Ok(RunOutput::Pdf { text, bytes })
             }
             Outcome::Background(text) => Ok(RunOutput::Text(text)),
             Outcome::Error(error) => Err(error),
@@ -504,6 +516,7 @@ impl Engine {
             .map(|content| match content {
                 files::FileContent::Text(text) => Outcome::Output(text),
                 files::FileContent::Image { mime, bytes } => Outcome::Image { mime, bytes },
+                files::FileContent::Pdf(bytes) => Outcome::Pdf(bytes),
             }),
             "write_file" => files::write_file(
                 self.inner.files.as_ref(),

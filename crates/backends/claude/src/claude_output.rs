@@ -40,9 +40,6 @@ pub(super) fn schema(name: &str) -> JsonSchema {
 
 pub(super) fn host_schema(name: &str) -> JsonSchema {
     match name {
-        "Read" => nanocode_tools::lazy_json_schema!(read(
-            json!({"type": "array", "items": image(), "minItems": 1, "maxItems": 1})
-        )),
         "Bash" => nanocode_tools::lazy_json_schema!(bash(
             "the last line says so in brackets.",
             json!({"type": "null"}),

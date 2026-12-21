@@ -5,8 +5,9 @@ use nanocode_tool_contracts::Tool;
 use nanocode_tool_host::contract::ToolOutputContent;
 use nanocode_tool_host::embedded::HostFuture;
 use nanocode_tool_host::{
-    CodeModeToolPolicy, FileAccess, SessionEnvironment, ToolContext, ToolDefinition, ToolInput,
-    ToolOutput, ToolResult, Tools, ToolsBuildError, WorkspaceToolRouting,
+    CodeModeToolObservation, CodeModeToolPolicy, FileAccess, SessionEnvironment, ToolContext,
+    ToolDefinition, ToolInput, ToolOutput, ToolResult, Tools, ToolsBuildError,
+    WorkspaceToolRouting,
 };
 use nanocode_types::ImageDetail;
 use serde_json::{Value, json};
@@ -112,27 +113,49 @@ impl Tool for AgyTool {
             };
             let output = scope
                 .scope(async {
-                    match self.engine.run_output(&environment, self.name, &args).await {
-                        Ok(RunOutput::Text(text)) => ToolOutput::text(text),
-                        Ok(RunOutput::Image { text, mime, bytes }) => {
-                            match crate::sim::mutated(crate::sim::Mutation::ReadImageDropped) {
-                                true => ToolOutput::text(text),
-                                false => {
-                                    let path = args
-                                        .get("Path")
-                                        .and_then(Value::as_str)
-                                        .unwrap_or_default();
-                                    image_output(Path::new(path), text, mime, bytes)
-                                }
-                            }
-                        }
-                        Err(error) => ToolOutput::error(error),
-                    }
+                    let ran = self.engine.run_output(&environment, self.name, &args).await;
+                    let path = args.get("Path").and_then(Value::as_str).unwrap_or_default();
+                    run_output(Path::new(path), ran)
                 })
                 .await;
             Ok(output)
         })
     }
+}
+
+fn run_output(path: &Path, ran: Result<RunOutput, String>) -> ToolOutput {
+    match ran {
+        Ok(RunOutput::Text(text)) => ToolOutput::text(text),
+        Ok(RunOutput::Image { text, .. })
+            if crate::sim::mutated(crate::sim::Mutation::ReadImageDropped) =>
+        {
+            ToolOutput::text(text)
+        }
+        Ok(RunOutput::Image { text, mime, bytes }) => image_output(path, text, mime, bytes),
+        Ok(RunOutput::Pdf { text, .. })
+            if crate::sim::mutated(crate::sim::Mutation::ReadPdfDropped) =>
+        {
+            ToolOutput::text(text)
+        }
+        Ok(RunOutput::Pdf { text, bytes }) => pdf_output(path, text, &bytes),
+        Err(error) => ToolOutput::error(error),
+    }
+}
+
+fn pdf_output(path: &Path, text: String, bytes: &[u8]) -> ToolOutput {
+    assert!(!bytes.is_empty());
+    let file = ToolOutputContent::InputFile {
+        file_data: format!(
+            "data:application/pdf;base64,{}",
+            nanocode_sys::base64::STANDARD.encode(bytes)
+        ),
+        filename: path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned()),
+    };
+    let structured = json!({ "content": [&file] });
+    ToolOutput::content(vec![ToolOutputContent::InputText { text }, file])
+        .with_structured_result(structured)
 }
 
 const MAX_IMAGE_DATA_URL_BYTES: usize = 5 * 1024 * 1024;
@@ -199,6 +222,16 @@ impl CodeModeToolPolicy for Notices {
             "read_file" => vec![FileAccess::Read(path)],
             "write_file" | "edit_file" => vec![FileAccess::Write(path)],
             _ => Vec::new(),
+        }
+    }
+
+    fn append_observation_content(
+        &self,
+        calls: &[CodeModeToolObservation<'_>],
+        content: &mut Vec<ToolOutputContent>,
+    ) {
+        if !crate::sim::mutated(crate::sim::Mutation::NestedPdfHidden) {
+            nanocode_tool_host::append_nested_files(calls, "read_file", content);
         }
     }
 

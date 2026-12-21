@@ -5,12 +5,14 @@ use std::path::Path;
 pub const MAX_LINES: usize = 800;
 pub const MAX_BYTES: usize = 46_080;
 pub const MAX_IMAGE_BYTES: usize = 20 * 1024 * 1024;
+pub const MAX_PDF_BYTES: usize = 20 * 1024 * 1024;
 const BMP_HEADER_BYTES: usize = 14;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum FileContent {
     Text(String),
     Image { mime: &'static str, bytes: Vec<u8> },
+    Pdf(Vec<u8>),
 }
 
 enum Classified {
@@ -75,6 +77,17 @@ fn classify_image(path: &Path, bytes: Vec<u8>) -> Result<Classified, String> {
     Ok(Classified::Image(FileContent::Image { mime, bytes }))
 }
 
+fn pdf(path: &Path, bytes: Vec<u8>) -> Result<FileContent, String> {
+    if bytes.len() > MAX_PDF_BYTES {
+        return Err(format!(
+            "cannot read {:?}: file size ({} bytes) exceeds the {MAX_PDF_BYTES}-byte PDF limit",
+            path.display(),
+            bytes.len()
+        ));
+    }
+    Ok(FileContent::Pdf(bytes))
+}
+
 fn absolute(path: &str) -> Result<&Path, String> {
     let candidate = Path::new(path);
     match candidate.has_root() {
@@ -121,6 +134,9 @@ pub(crate) async fn read_file(
         .ok_or_else(|| "file does not exist".to_owned())?;
     if bytes.is_empty() {
         return Ok(FileContent::Text("File is empty".to_owned()));
+    }
+    if bytes.starts_with(b"%PDF-") {
+        return pdf(file, bytes);
     }
     let bytes = match classify_image(file, bytes)? {
         Classified::Image(image) => return Ok(image),

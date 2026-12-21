@@ -13,13 +13,14 @@ use std::{
 };
 
 use nanocode_code_mode::embedded::HandCalls;
-use nanocode_code_mode::{ToolContext, ToolOutput, ToolOutputBody};
+use nanocode_code_mode::{ToolContext, ToolOutput, ToolOutputBody, ToolOutputContent};
 use nanocode_hands::{ChunkError, Chunks, HostFuture, Sha256Digest, Workspace as HandWorkspace};
 use nanocode_process_contracts::{ExecCommand, SessionEnvironment, ShellExecutor};
 use nanocode_shell::{
     Commands, FileSystem, HostInfo, Identity, Limits, Machine, MemFs, NoCommands,
 };
 use nanocode_sync::block_on;
+use nanocode_sys::base64::STANDARD;
 use nanocode_workspace::{
     Command, Config, Workspace, WorkspaceHost,
     sim::{self as workspace_sim, Mutation as Rule},
@@ -49,10 +50,12 @@ pub enum WorkspaceHostMutation {
     WriteSkipsParents,
     HandEnvironmentIgnored,
     ShellEnvironmentDropped,
+    ReadPdfDropped,
+    ViewPdfDecoded,
 }
 
 impl WorkspaceHostMutation {
-    const ALL: [Self; 7] = [
+    const ALL: [Self; 9] = [
         Self::None,
         Self::ReadTruncates,
         Self::RunsTwice,
@@ -60,6 +63,8 @@ impl WorkspaceHostMutation {
         Self::WriteSkipsParents,
         Self::HandEnvironmentIgnored,
         Self::ShellEnvironmentDropped,
+        Self::ReadPdfDropped,
+        Self::ViewPdfDecoded,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -77,6 +82,8 @@ impl WorkspaceHostMutation {
             Self::WriteSkipsParents => "write_skips_parents",
             Self::HandEnvironmentIgnored => "hand_environment_ignored",
             Self::ShellEnvironmentDropped => "shell_environment_dropped",
+            Self::ReadPdfDropped => "read_pdf_dropped",
+            Self::ViewPdfDecoded => "view_pdf_decoded",
         }
     }
 
@@ -98,13 +105,22 @@ impl WorkspaceHostMutation {
             Self::WriteSkipsParents => Rule::WriteSkipsParents,
             Self::HandEnvironmentIgnored => Rule::None,
             Self::ShellEnvironmentDropped => Rule::ShellEnvironmentDropped,
+            Self::ReadPdfDropped | Self::ViewPdfDecoded => Rule::None,
         }
     }
 
     const fn claude(self) -> nanocode::claude::sim::Mutation {
         match self {
             Self::HandEnvironmentIgnored => nanocode::claude::sim::Mutation::HandEnvironmentIgnored,
+            Self::ReadPdfDropped => nanocode::claude::sim::Mutation::HostReadPdfDropped,
             _ => nanocode::claude::sim::Mutation::None,
+        }
+    }
+
+    const fn codex(self) -> nanocode_backend_codex::sim::Mutation {
+        match self {
+            Self::ViewPdfDecoded => nanocode_backend_codex::sim::Mutation::ViewPdfDecodedAsImage,
+            _ => nanocode_backend_codex::sim::Mutation::None,
         }
     }
 }
@@ -191,6 +207,65 @@ fn text(output: &ToolOutput) -> String {
         ToolOutputBody::Text(text) => text.clone(),
         body => serde_json::to_string(body).unwrap_or_default(),
     }
+}
+
+const PDF: &[u8] =
+    b"%PDF-1.4\n1 0 obj << /Type /Catalog >> endobj\ntrailer << /Root 1 0 R >>\n%%EOF\n";
+
+fn attaches_pdf(output: &ToolOutput, filename: Option<&str>) -> bool {
+    let expected = format!("data:application/pdf;base64,{}", STANDARD.encode(PDF));
+    let ToolOutputBody::Content(content) = &output.output else {
+        return false;
+    };
+    output.success
+        && content.iter().any(|item| {
+            matches!(item, ToolOutputContent::InputFile { file_data, filename: named }
+                if *file_data == expected && named.as_deref() == filename)
+        })
+}
+
+async fn read_pdf(files: &Workspace, host: &WorkspaceHost) -> Result<(), String> {
+    files
+        .write(b"/w/doc.pdf", PDF)
+        .await
+        .map_err(|error| format!("setup: {error}"))?;
+    let context = ToolContext::new("", SESSION, "read-pdf", &[], usize::MAX);
+    let output = host
+        .call("Read", json!({"file_path": absolute("doc.pdf")}), context)
+        .await;
+    if !attaches_pdf(&output, None) {
+        return Err(format!(
+            "read_pdf: Read of a PDF returned {}, not the PDF bytes as a document",
+            text(&output)
+        ));
+    }
+    Ok(())
+}
+
+async fn view_pdf(files: &Workspace, bytes_max: u64) -> Result<(), String> {
+    let built = nanocode_backend_codex::builtin_tools::host_file_tools(
+        PathBuf::from(ROOT),
+        Arc::new(files.clone()),
+    )
+    .map_err(|error| format!("codex host tools: {error:?}"))?;
+    let host = WorkspaceHost::new(
+        HAND,
+        ROOT,
+        files.clone(),
+        bytes_max,
+        built.registered_tools().cloned(),
+    );
+    let context = ToolContext::new("", SESSION, "view-pdf", &[], usize::MAX);
+    let output = host
+        .call("view_image", json!({"path": "doc.pdf"}), context)
+        .await;
+    if !attaches_pdf(&output, Some("doc.pdf")) {
+        return Err(format!(
+            "view_pdf: view_image of a PDF returned {}, not the PDF bytes as an input_file",
+            text(&output)
+        ));
+    }
+    Ok(())
 }
 
 fn absolute(path: &str) -> String {
@@ -290,6 +365,7 @@ fn simulate(seed: u64, mutation: WorkspaceHostMutation) -> WorkspaceHostOutcome 
         );
         workspace_sim::mutate(mutation.rule());
         nanocode::claude::sim::mutate(mutation.claude());
+        nanocode_backend_codex::sim::mutate(mutation.codex());
         let calling = ToolContext::new("", SESSION, "environment", &[], usize::MAX)
             .with_root_session_id(Some(ROOT_SESSION));
         let environment = host
@@ -326,6 +402,8 @@ fn simulate(seed: u64, mutation: WorkspaceHostMutation) -> WorkspaceHostOutcome 
             ));
         }
         digest = fnv(digest, expected.as_bytes());
+        read_pdf(&files, &host).await?;
+        view_pdf(&files, bytes_max).await?;
         let mut model: BTreeMap<&'static str, String> = BTreeMap::new();
         for op in 0..ops {
             let step = format!("step-{op}");

@@ -35,7 +35,7 @@ pub mod sim;
 pub use escalation::ESCALATION_INPUTS;
 pub use nanocode_code_mode::CodeModeToolObservation;
 pub use pins::TextPins;
-pub use policy::{CodeModeToolPolicy, FileAccess, WorkspaceToolRouting};
+pub use policy::{CodeModeToolPolicy, FileAccess, WorkspaceToolRouting, append_nested_files};
 #[cfg(not(target_family = "wasm"))]
 pub use selection::{AttachTarget, RemoteRunnerTools};
 pub use selection::{ToolExposure, ToolSource, Tools, ToolsBuildError, ToolsBuilder};

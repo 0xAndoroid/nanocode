@@ -9,7 +9,7 @@ pub mod contract {
 pub use nanocode_image as image;
 
 pub mod apply_patch;
-mod code_mode_policy;
+pub(crate) mod code_mode_policy;
 pub mod extensions;
 pub mod standard;
 pub use standard::StandardTool;

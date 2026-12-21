@@ -50,6 +50,8 @@ pub enum Mutation {
     ServedTierIgnored,
     ToolFileOmitted,
     InputFileUngated,
+    ViewPdfDecodedAsImage,
+    NestedPdfHidden,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);
@@ -115,4 +117,9 @@ pub fn release_input_files(released: bool) {
 
 pub fn input_files_released() -> bool {
     INPUT_FILES_RELEASED.load(Ordering::Relaxed)
+}
+
+#[doc(hidden)]
+pub fn standard_tool_policy() -> std::sync::Arc<dyn nanocode_tool_host::CodeModeToolPolicy> {
+    crate::builtin_tools::code_mode_policy::standard_tool_policy()
 }
