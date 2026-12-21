@@ -9,6 +9,8 @@ use nanocode_workspace_fs::{Manifest, Store};
 use crate::facts::{GateFactLog, GateFacts};
 use crate::roots::GateRoots;
 
+const ABANDONED: &str = "Tool execution interrupted; outcome unknown. Do not assume it did not run or automatically repeat it.";
+
 pub trait Tools: Send + Sync {
     fn effect(&self, tool: &str) -> EffectClass;
 
@@ -89,7 +91,15 @@ impl EffectGate for GateEffects {
         &'a self,
         call_id: &'a str,
     ) -> HostFuture<'a, Result<Option<ToolOutput>, String>> {
-        Box::pin(self.log.abandon(call_id))
+        self.abandon_with_reason(call_id, ABANDONED.to_owned())
+    }
+
+    fn abandon_with_reason<'a>(
+        &'a self,
+        call_id: &'a str,
+        reason: String,
+    ) -> HostFuture<'a, Result<Option<ToolOutput>, String>> {
+        Box::pin(self.log.abandon_call(call_id, reason))
     }
 
     fn after<'a>(&'a self, _call_id: &'a str, _output: &'a ToolOutput) -> HostFuture<'a, ()> {
@@ -139,7 +149,15 @@ impl EffectGate for GateFacts {
         &'a self,
         call_id: &'a str,
     ) -> HostFuture<'a, Result<Option<ToolOutput>, String>> {
-        Box::pin(self.abandon(call_id))
+        self.abandon_with_reason(call_id, ABANDONED.to_owned())
+    }
+
+    fn abandon_with_reason<'a>(
+        &'a self,
+        call_id: &'a str,
+        reason: String,
+    ) -> HostFuture<'a, Result<Option<ToolOutput>, String>> {
+        Box::pin(self.abandon_call(call_id, reason))
     }
 
     fn after<'a>(&'a self, call_id: &'a str, _output: &'a ToolOutput) -> HostFuture<'a, ()> {

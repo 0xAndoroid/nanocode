@@ -153,13 +153,25 @@ pub(super) fn call_tool<'a>(
                         text.push_str(" Output before it stopped:\n");
                         text.push_str(&partial[index].1);
                     }
-                    Ok(ClaudeToolReply::success(ToolResultContent::Text(text)))
+                    let reason = dispatch.then(|| text.clone());
+                    let (content, is_error) = match state.abandoned_with_reason(id, reason).await? {
+                        Some(ContentBlock::ToolResult {
+                            content, is_error, ..
+                        }) => (content, is_error.unwrap_or(false)),
+                        _ => (ToolResultContent::Text(text), true),
+                    };
+                    Ok(ClaudeToolReply {
+                        content,
+                        is_error,
+                        metadata: None,
+                        structured_result: None,
+                    })
                 }
             }
         } else {
             handler(input, invocation).await
         };
-        let (mut content, mut is_error, metadata, structured_result) = match outcome {
+        let (mut content, is_error, metadata, structured_result) = match outcome {
             Ok(reply) => (
                 reply.content,
                 reply.is_error,
@@ -177,16 +189,6 @@ pub(super) fn call_tool<'a>(
                 (ToolResultContent::Text(reason), true, None, None)
             }
         };
-        if stopped
-            && let Some(ContentBlock::ToolResult {
-                content: settled,
-                is_error: settled_error,
-                ..
-            }) = state.abandoned(id).await?
-        {
-            content = settled;
-            is_error = settled_error.unwrap_or(false);
-        }
         let tool_duration_ns = u64::try_from(nanocode_platform::elapsed(began).as_nanos()).ok();
         images::prepare_tool_images_tracking(
             &mut content,
@@ -211,7 +213,6 @@ pub(super) fn call_tool<'a>(
             .await?;
 
         started.open = false;
-        let is_error = is_error || stopped;
 
         if matches!(name, "python" | "exec" | "wait")
             && let Some(code) = metadata

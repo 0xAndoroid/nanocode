@@ -33,7 +33,6 @@ use crate::writer::{Batch, GateSession, GatesError, Policy};
 use nanocode_tool_contracts::ToolOutput;
 use nanocode_tool_host::effects::EffectClass;
 
-const ABANDONED: &str = "Tool execution interrupted; outcome unknown. Do not assume it did not run or automatically repeat it.";
 const NOT_RUN: &str = "Tool not run: the turn was cancelled before it started.";
 
 mod index;
@@ -1903,7 +1902,8 @@ impl GateSession {
         id: &str,
         extract: &dyn Extract,
         keys: &AtomMap<String, Key>,
-    ) -> Result<Option<(u64, &'static str)>, GatesError> {
+        reason: String,
+    ) -> Result<Option<(u64, String)>, GatesError> {
         if !keys.contains_key(id) || crate::sim::mutated(crate::sim::Mutation::AbandonSkipped) {
             return Ok(None);
         }
@@ -1911,11 +1911,11 @@ impl GateSession {
             GatesError::Facts(format!("call {id} has no tool use in the open turn"))
         })?;
         let (status, message) = if self.facts.queued.contains_key(id) {
-            (Status::NotRun, NOT_RUN)
+            (Status::NotRun, NOT_RUN.to_owned())
         } else {
-            (Status::Unknown, ABANDONED)
+            (Status::Unknown, reason)
         };
-        let output = extract.failed(message).map_err(GatesError::Facts)?;
+        let output = extract.failed(&message).map_err(GatesError::Facts)?;
         let (_, bytes) = extract.result_bytes(&output).map_err(GatesError::Facts)?;
         self.result(call, block, status, &bytes)?;
         self.facts.resulted.insert((call, block));
@@ -2341,13 +2341,18 @@ impl GateFactLog {
         .await
     }
 
-    pub(crate) async fn abandon(&self, id: &str) -> Result<Option<ToolOutput>, String> {
+    pub(crate) async fn abandon_call(
+        &self,
+        id: &str,
+        reason: String,
+    ) -> Result<Option<ToolOutput>, String> {
         let task = self.task().await.map_err(|error| error.to_string())?;
         task.abandon(
             self.extract(),
             Arc::clone(&self.config.tools),
             Arc::clone(&self.keys),
             id.to_owned(),
+            reason,
             self.owners.clone(),
         )
         .await
@@ -2779,7 +2784,11 @@ impl GateFacts {
         self.cells.clone()
     }
 
-    pub(crate) async fn abandon(&self, id: &str) -> Result<Option<ToolOutput>, String> {
+    pub(crate) async fn abandon_call(
+        &self,
+        id: &str,
+        reason: String,
+    ) -> Result<Option<ToolOutput>, String> {
         let log = self.logs.update(|logs| {
             let mut matching = logs.values().filter(|log| log.keys.contains_key(id));
             let log = matching.next().cloned();
@@ -2791,7 +2800,7 @@ impl GateFacts {
         let Some(log) = log else {
             return Ok(None);
         };
-        log.abandon(id).await
+        log.abandon_call(id, reason).await
     }
 
     pub(crate) fn config(&self) -> &GateConfig {
