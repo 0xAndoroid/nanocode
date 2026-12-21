@@ -312,7 +312,6 @@ impl AntigravityMutation {
             Self::HarnessDefaultsHigh => Production::HarnessDefaultsHigh,
             Self::SteerJoinsResponses => Production::SteerJoinsResponses,
             Self::DirectToolsIgnored => Production::DirectToolsIgnored,
-            Self::NoticesDropped => Production::NoticesDropped,
             Self::NestedResultUnparented => Production::NestedResultUnparented,
             Self::IgnoreWorkspaceOverride => Production::IgnoreWorkspaceOverride,
             Self::BusyIgnored => Production::BusyIgnored,
@@ -356,6 +355,7 @@ impl AntigravityMutation {
             | Self::LogRewritten
             | Self::StepsRepeat
             | Self::EnvironmentDropped
+            | Self::NoticesDropped
             | Self::RedispatchOnResume
             | Self::RecoverSkipped => Production::None,
         }
@@ -480,6 +480,7 @@ impl AntigravityMutation {
             Self::LogRewritten => ToolsMutation::LogRewritten,
             Self::StepsRepeat => ToolsMutation::StepsRepeat,
             Self::EnvironmentDropped => ToolsMutation::EnvironmentDropped,
+            Self::NoticesDropped => ToolsMutation::NoticesDropped,
             _ => ToolsMutation::None,
         }
     }

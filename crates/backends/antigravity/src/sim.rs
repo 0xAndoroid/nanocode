@@ -20,7 +20,6 @@ pub enum Mutation {
     IgnoreWorkspaceOverride,
     DirectToolsIgnored,
     NestedResultUnparented,
-    NoticesDropped,
     BusyIgnored,
     DefaultToolsMissing,
     CloseSkipped,
@@ -111,9 +110,6 @@ static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);
 
 pub fn mutate(mutation: Mutation) {
     MUTATION.store(mutation as u8, Ordering::SeqCst);
-    nanocode_backend_antigravity_tools::sim::set_notices_dropped(
-        mutation == Mutation::NoticesDropped,
-    );
 }
 
 pub fn mutated(mutation: Mutation) -> bool {

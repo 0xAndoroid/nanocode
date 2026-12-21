@@ -75,6 +75,7 @@ nanocode-board.workspace = true
 nanocode-cost-fold.workspace = true
 nanocode-credential-pool.workspace = true
 nanocode-backend-claude-client.workspace = true
+nanocode-backend-claude-tools.workspace = true
 nanocode-hands.workspace = true
 nanocode-workspace.workspace = true
 nanocode-python.workspace = true
