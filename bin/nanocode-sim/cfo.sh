@@ -1835,8 +1835,9 @@ END {
 }'
 
 prepare_upload() {
-  local offset size lines consumed boundary
-  size=$(stat -c %s "$results") || return 1
+  local stat_out file_id offset size lines consumed boundary
+  stat_out=$(stat -c '%d:%i %s' "$results") || return 1
+  read -r file_id size <<<"$stat_out"
   if [ -e "$root/state/uploaded" ]; then
     offset=$(cat "$root/state/uploaded") || return 1
     [[ $offset =~ ^(0|[1-9][0-9]*)$ ]] || return 1
@@ -1859,29 +1860,140 @@ prepare_upload() {
     fi
   fi
   rm -f "$root/tmp/upload.raw" || return 1
-  echo $(( offset + consumed )) >"$root/state/uploaded.tmp"
+  upload_file_id=$file_id
+  upload_start=$offset
+  upload_end=$(( offset + consumed ))
+  upload_consumed=$consumed
 }
 
-upload() {
-  local db=$root/db try name file updated current push
-  mkdir -p "$root/state" "$root/tmp" || return 1
-  prepare_upload || return 1
+ensure_db() {
+  local db=$1
   if [ ! -d "$db/.git" ]; then
     rm -rf "$db" || return 1
     git clone -q "$db_remote" "$db" || return 1
   fi
+}
+
+record_pending() {
+  local file_id=$1 start=$2 end=$3 commit=$4
+  local tmp=$root/state/upload.pending.tmp
+  if [ -e "$root/state/upload.pending" ]; then
+    cp "$root/state/upload.pending" "$tmp" || return 1
+    printf '%s\n' "$commit" >>"$tmp" || return 1
+  else
+    printf '%s %s %s\n%s\n' "$file_id" "$start" "$end" "$commit" >"$tmp" || return 1
+  fi
+  mv "$tmp" "$root/state/upload.pending" || return 1
+}
+
+pending_landed() {
+  local db=$1 header extra commit status
+  local commits=()
+  {
+    IFS= read -r header || return 2
+    read -r pending_file_id pending_start pending_end extra <<<"$header"
+    [ -z "$extra" ] || return 2
+    [[ $pending_file_id =~ ^[0-9]+:[0-9]+$ ]] || return 2
+    [[ $pending_start =~ ^(0|[1-9][0-9]*)$ ]] || return 2
+    [[ $pending_end =~ ^(0|[1-9][0-9]*)$ ]] || return 2
+    [ "$pending_end" -ge "$pending_start" ] || return 2
+    while IFS= read -r commit; do
+      [[ $commit =~ ^[0-9a-f]{40,64}$ ]] || return 2
+      commits+=("$commit")
+    done
+  } <"$root/state/upload.pending"
+  [ "${#commits[@]}" -gt 0 ] || return 2
+  status=0
+  git -C "$db" rev-parse -q --verify origin/data >/dev/null || status=$?
+  if [ "$status" -eq 1 ]; then
+    return 1
+  elif [ "$status" -ne 0 ]; then
+    return 2
+  fi
+  for commit in "${commits[@]}"; do
+    git -C "$db" cat-file -e "${commit}^{commit}" 2>/dev/null || continue
+    status=0
+    git -C "$db" merge-base --is-ancestor "$commit" origin/data || status=$?
+    if [ "$status" -eq 0 ]; then
+      return 0
+    elif [ "$status" -ne 1 ]; then
+      return 2
+    fi
+  done
+  return 1
+}
+
+ack_upload() {
+  local target_file_id=$1 target_end=$2 cur_file_id cur_uploaded
+  if [ -e "$results" ]; then
+    cur_file_id=$(stat -c '%d:%i' "$results") || return 1
+    if [ "$cur_file_id" = "$target_file_id" ]; then
+      cur_uploaded=0
+      if [ -e "$root/state/uploaded" ]; then
+        cur_uploaded=$(cat "$root/state/uploaded") || return 1
+        [[ $cur_uploaded =~ ^(0|[1-9][0-9]*)$ ]] || return 1
+      fi
+      if [ "$target_end" -gt "$cur_uploaded" ] || [ ! -e "$root/state/uploaded" ]; then
+        printf '%s\n' "$target_end" >"$root/state/uploaded.tmp" || return 1
+        mv "$root/state/uploaded.tmp" "$root/state/uploaded" || return 1
+      fi
+    fi
+  fi
+  rm -f "$root/state/upload.pending" "$root/state/upload.pending.tmp" || return 1
+}
+
+reconcile_pending() {
+  local db=$1 status=0
+  git -C "$db" fetch -q origin || return 1
+  pending_landed "$db" || status=$?
+  if [ "$status" -eq 0 ]; then
+    ack_upload "$pending_file_id" "$pending_end" || return 1
+    upload_acknowledged=true
+    return 0
+  elif [ "$status" -eq 1 ]; then
+    rm -f "$root/state/upload.pending" "$root/state/upload.pending.tmp" || return 1
+    return 0
+  fi
+  return 1
+}
+
+upload() {
+  local db=$root/db try name file updated push commit status
+  local upload_file_id="" upload_start=0 upload_end=0 upload_consumed=0 upload_acknowledged=false
+  local pending_file_id="" pending_start=0 pending_end=0
+  mkdir -p "$root/state" "$root/tmp" || return 1
+  if [ -e "$root/state/upload.pending" ]; then
+    ensure_db "$db" || return 1
+    reconcile_pending "$db" || return 1
+    if [ "$upload_acknowledged" = true ] && [ ! -e "$results" ]; then
+      return 0
+    fi
+  fi
+  prepare_upload || return 1
+  if [ "$upload_acknowledged" = true ] && [ "$upload_consumed" -eq 0 ]; then
+    return 0
+  fi
+  ensure_db "$db" || return 1
   for ((try = 0; try < upload_tries; try++)); do
     git -C "$db" fetch -q origin || return 1
+    if [ -e "$root/state/upload.pending" ]; then
+      status=0
+      pending_landed "$db" || status=$?
+      if [ "$status" -eq 0 ]; then
+        ack_upload "$pending_file_id" "$pending_end" || return 1
+        return 0
+      elif [ "$status" -ne 1 ]; then
+        return 1
+      fi
+    fi
     if git -C "$db" rev-parse -q --verify origin/data >/dev/null; then
       git -C "$db" checkout -q -B data origin/data || return 1
       git -C "$db" reset -q --hard origin/data || return 1
       push=false
     else
       [ "$?" -eq 1 ] || return 1
-      current=$(git -C "$db" branch --show-current) || return 1
-      if [ "$current" != data ]; then
-        git -C "$db" checkout -q --orphan data || return 1
-      fi
+      git -C "$db" symbolic-ref HEAD refs/heads/data || return 1
+      git -C "$db" update-ref -d refs/heads/data || return 1
       git -C "$db" rm -rfq --ignore-unmatch . || return 1
       push=true
     fi
@@ -1920,9 +2032,11 @@ upload() {
       push=true
     }
     if [ "$push" = true ]; then
+      commit=$(git -C "$db" rev-parse HEAD) || return 1
+      record_pending "$upload_file_id" "$upload_start" "$upload_end" "$commit" || return 1
       git -C "$db" push -q origin data || continue
     fi
-    mv "$root/state/uploaded.tmp" "$root/state/uploaded" || return 1
+    ack_upload "$upload_file_id" "$upload_end" || return 1
     return 0
   done
   return 1
@@ -1981,7 +2095,7 @@ housekeep() {
   find "$logs" -name '*.log' -mtime +"$log_days" -delete 2>/dev/null
   size=$(stat -c %s "$results" 2>/dev/null || echo 0)
   uploaded=$(cat "$root/state/uploaded" 2>/dev/null || echo 0)
-  if [ "$size" -gt "$results_bytes_max" ] && [ "$uploaded" -ge "$size" ]; then
+  if [ "$size" -gt "$results_bytes_max" ] && [ "$uploaded" -ge "$size" ] && [ ! -e "$root/state/upload.pending" ]; then
     mv "$results" "$results.1"
     echo 0 >"$root/state/uploaded"
   fi
