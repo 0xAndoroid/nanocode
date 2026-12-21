@@ -183,6 +183,7 @@ async fn run(shell: Arc<Flood>, ledger: Arc<Ledger>) -> Result<Replies, String> 
         PathBuf::from("/sim/work"),
         PathBuf::from(APP_DATA),
         None,
+        crate::context(),
     );
     let command = json!({"CommandLine": "flood", "toolSummary": "flood", "WaitMsBeforeAsync": 500});
     let Outcome::Background(start) = engine.call(CONVERSATION, "run_command", &command).await

@@ -308,13 +308,14 @@ fn runtime_for(
         .http_layer(CodexModel(Arc::clone(&model)))
         .build()
         .map_err(|error| error.to_string())?;
-    let builder = Nanocode::builder()
+    let builder = Nanocode::builder(crate::context())
         .tools_factory(move |handle| {
             nanocode::antigravity::host_tools(
                 tools_placement.directory(handle.session_id()),
                 PathBuf::from("/nanocode-sim/placement/log"),
                 Arc::new(NoFiles),
                 Arc::new(ProbeShell(Arc::clone(&writes))),
+                crate::context(),
             )
         })
         .runner_management(false)

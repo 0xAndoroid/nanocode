@@ -235,6 +235,7 @@ async fn run_direct(kv: &SimSql, fixtures: &Fixtures) -> Result<u64, String> {
         std::env::temp_dir().join("nanocode-sim-agy-img"),
         Arc::clone(&fixtures.files) as Arc<dyn FileHost>,
         Arc::new(NoShell),
+        crate::context(),
     )
     .map_err(|e| format!("agy img host_tools: {e}"))?;
     let store = nanocode::session_store(kv.store()).map_err(|e| format!("session store: {e}"))?;
@@ -243,7 +244,7 @@ async fn run_direct(kv: &SimSql, fixtures: &Fixtures) -> Result<u64, String> {
         stop_chunk("inspected direct images"),
         stop_chunk("resumed direct images"),
     ]);
-    let runtime = Nanocode::builder()
+    let runtime = Nanocode::builder(crate::context())
         .tools(tools)
         .durability(store)
         .images(ImageHistory::default().with_blob_store(Arc::clone(&blobs) as _))
@@ -422,24 +423,22 @@ async fn run_code_mode(kv: &SimSql, fixtures: &Fixtures) -> Result<u64, String> 
         std::env::temp_dir().join("nanocode-sim-agy-cm-img"),
         Arc::clone(&fixtures.files) as Arc<dyn FileHost>,
         Arc::new(NoShell),
+        crate::context(),
     )
     .map_err(|e| format!("agy cm img host_tools: {e}"))?;
     let store = nanocode::session_store(kv.store()).map_err(|e| format!("session store: {e}"))?;
-    let code = r#"
-image("/sim/valid.png");
-const res = await tools.read_file({ Path: "/sim/noext" });
-image(res);
-image(res.content[0]);
-"#;
+    let code = r#"print(tools.read_file(Path="/sim/valid.png"))
+print(tools.read_file(Path="/sim/noext"))
+print(tools.read_file(Path="/sim/valid.png", Detail="original"))"#;
     let sender = ScriptedSender::new(vec![
         finish_chunk(
-            vec![json!({"functionCall": {"name": "exec", "args": {"code": code}}})],
+            vec![json!({"functionCall": {"name": "python", "args": {"code": code}}})],
             Some("STOP"),
         ),
         stop_chunk("saw code mode images"),
     ]);
-    let runtime = Nanocode::builder()
-        .tools(tools)
+    let runtime = Nanocode::builder(crate::context())
+        .tools(tools.code_mode_host(crate::simpython::SimPythonHost::code_only()))
         .durability(store)
         .runner_management(false)
         .workspace(std::env::temp_dir())
@@ -454,7 +453,7 @@ image(res.content[0]);
         .await
         .map_err(|e| format!("agy cm img spawn: {e}"))?;
     agent
-        .prompt(PromptRequest::new("show images via exec"))
+        .prompt(PromptRequest::new("show images via python"))
         .await
         .map_err(|e| format!("agy cm img admit: {e}"))?
         .result()
@@ -473,17 +472,25 @@ fn verify_code_mode_bodies(bodies: &[Value], fixtures: &Fixtures) -> Result<(), 
             bodies.len()
         ));
     }
-    let exec_desc = bodies
+    let python_desc = bodies
         .first()
         .and_then(|body| body["tools"].as_array())
         .into_iter()
         .flatten()
         .flat_map(|t| t["functionDeclarations"].as_array().into_iter().flatten())
-        .find(|decl| decl["name"].as_str() == Some("exec"))
+        .find(|decl| decl["name"].as_str() == Some("python"))
         .and_then(|decl| decl["description"].as_str())
         .unwrap_or_default();
-    if !exec_desc.contains("tools.read_file({ Path })") {
-        return Err("agy exec description missing tools.read_file({ Path })".to_owned());
+    if !python_desc.contains("read_file") {
+        return Err("agy python description missing read_file".to_owned());
+    }
+    let text = bodies
+        .get(1)
+        .and_then(|body| body.pointer("/contents/2/parts/0/functionResponse/response/output"))
+        .and_then(Value::as_str)
+        .ok_or("agy cm img missing output")?;
+    if !text.contains("image/png") || text.contains(&fixtures.png_b64) {
+        return Err("nested image reads must return a summary without base64".into());
     }
     let fr_parts = bodies
         .get(1)
@@ -508,6 +515,21 @@ fn verify_code_mode_bodies(bodies: &[Value], fixtures: &Fixtures) -> Result<(), 
 }
 
 fn verify_custom_read_schema() -> Result<(), String> {
+    let agy_read = ToolDefinition::function(
+        "read_file",
+        "Read an image",
+        json!({"type":"object", "properties":{"Path":{"type":"string"}}}),
+    );
+    let desc = nanocode_code_mode::code_mode_description::exec_description(
+        &[agy_read],
+        &[],
+        false,
+        true,
+        false,
+    );
+    if !desc.contains("tools.read_file({ Path })") {
+        return Err("agy exec description missing tools.read_file({ Path })".into());
+    }
     let custom_read = ToolDefinition::function(
         "read_file",
         "Custom lowercase path reader",

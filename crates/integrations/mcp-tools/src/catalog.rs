@@ -19,7 +19,7 @@ use super::{
     search::{SearchEngine, tokenize},
 };
 
-const DEFAULT_SEARCH_LIMIT: usize = 8;
+pub(crate) const DEFAULT_SEARCH_LIMIT: usize = 8;
 const MAX_MODEL_TOOL_NAME_BYTES: usize = 128;
 const NAME_HASH_BYTES: usize = 12;
 const NAME_HASH_SUFFIX_BYTES: usize = NAME_HASH_BYTES + 1;
@@ -58,7 +58,7 @@ pub(crate) struct ConnectedCatalog {
     pub entries: Vec<ToolEntry>,
 }
 
-struct SearchIndex {
+pub(crate) struct SearchIndex {
     entries: Vec<Arc<ToolEntry>>,
     engine: SearchEngine,
 }
@@ -507,13 +507,13 @@ fn same_entries(
 }
 
 impl SearchIndex {
-    fn new(entries: impl IntoIterator<Item = Arc<ToolEntry>>) -> Self {
+    pub(crate) fn new(entries: impl IntoIterator<Item = Arc<ToolEntry>>) -> Self {
         let entries = entries.into_iter().collect::<Vec<_>>();
         let engine = SearchEngine::new(entries.iter().map(|entry| tokenize(&entry.search_text)));
         Self { entries, engine }
     }
 
-    fn search(&self, query: &str, limit: usize) -> Vec<Arc<ToolEntry>> {
+    pub(crate) fn search(&self, query: &str, limit: usize) -> Vec<Arc<ToolEntry>> {
         self.engine
             .search(&tokenize(query), limit)
             .into_iter()
@@ -541,6 +541,7 @@ impl ToolEntry {
         let mut names = normalized_tool_names(namespace, tools_by_name.keys().map(String::as_str));
         tools_by_name
             .into_iter()
+            .filter(|(remote_name, _)| config.includes_tool(remote_name))
             .filter_map(|(remote_name, tool)| {
                 let model_name = names.remove(&remote_name)?;
                 Some(Self::new(

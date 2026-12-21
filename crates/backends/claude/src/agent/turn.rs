@@ -19,9 +19,8 @@ pub(super) fn call_tool<'a>(
             tool: name,
             arguments,
             model_call_index: index,
+            mcp_dispatch: false,
             parent_call_id: None,
-            truncated: None,
-            original_bytes: None,
         };
         // A recorded input's bytes already lie in the response record, so the event shares them
         // rather than encoding a second copy of a large call's arguments.
@@ -62,6 +61,7 @@ pub(super) fn call_tool<'a>(
             unknown: Vec::new(),
         };
         let mut stopped = false;
+        let mut agent_outputs = Vec::new();
         if recovered.is_none() {
             state
                 .fact_intent(cursor.operation.as_deref(), id, cell)
@@ -69,11 +69,17 @@ pub(super) fn call_tool<'a>(
         }
         let outcome = if let Some(reply) = recovered {
             Ok(reply)
-        } else if matches!(name, "exec" | "wait") {
+        } else if matches!(name, "python" | "exec" | "wait") {
+            let dispatch = name == "python"
+                && state
+                    .nested_tools
+                    .as_ref()
+                    .is_none_or(|has| has(nanocode_tools::MCP_DISPATCH_TOOL));
             let (sender, mut updates) = nanocode_sync::mpsc::unbounded_channel();
             let stopper = sender.clone();
             let mut invocation = invocation;
-            invocation.progress = Some(ClaudeToolProgress(sender));
+            let settled = Arc::default();
+            invocation.progress = Some(ClaudeToolProgress(sender, Some(Arc::clone(&settled))));
             let mut call = handler(input, invocation);
             let outcome = loop {
                 nanocode_sync::select! {
@@ -83,7 +89,11 @@ pub(super) fn call_tool<'a>(
                         if cancel.stopped() {
                             return Ok(ContentBlock::tool_result_content(
                                 id,
-                                ToolResultContent::Text(StartedToolCall::session_stopped(nanocode_platform::elapsed(began))),
+                                ToolResultContent::Text(if dispatch {
+                                    StartedToolCall::stopped_dispatch()
+                                } else {
+                                    StartedToolCall::session_stopped(nanocode_platform::elapsed(began))
+                                }),
                                 true,
                             ));
                         }
@@ -95,7 +105,10 @@ pub(super) fn call_tool<'a>(
                 live.publish(update);
             }
             match outcome {
-                Some(outcome) => outcome,
+                Some(outcome) => {
+                    agent_outputs = settled.take().unwrap_or_default();
+                    outcome
+                }
                 None => {
                     drop(call);
                     stopped = true;
@@ -112,24 +125,26 @@ pub(super) fn call_tool<'a>(
                     loop {
                         nanocode_sync::select! {
                             Some(update) = updates.recv() => {
-                                stopped_unknown |= update.outcome_unknown();
-                                collect(&update);
+                                stopped_unknown |= update.0.outcome_unknown();
+                                collect(&update.0);
                                 live.publish(update);
                             }
                             () = &mut stop => break,
                         }
                     }
                     while let Ok(update) = updates.try_recv() {
-                        stopped_unknown |= update.outcome_unknown();
-                        collect(&update);
+                        stopped_unknown |= update.0.outcome_unknown();
+                        collect(&update.0);
                         live.publish(update);
                     }
                     stopped_unknown |= !live.open.is_empty();
-                    let mut text = String::from(if stopped_unknown {
-                        StartedToolCall::STOPPED_UNKNOWN
+                    let mut text = if dispatch {
+                        StartedToolCall::stopped_dispatch()
+                    } else if stopped_unknown {
+                        StartedToolCall::STOPPED_UNKNOWN.to_owned()
                     } else {
-                        StartedToolCall::STOPPED
-                    });
+                        StartedToolCall::STOPPED.to_owned()
+                    };
                     let own = partial
                         .iter()
                         .position(|(origin, _)| origin == id)
@@ -198,7 +213,7 @@ pub(super) fn call_tool<'a>(
         started.open = false;
         let is_error = is_error || stopped;
 
-        if matches!(name, "exec" | "wait")
+        if matches!(name, "python" | "exec" | "wait")
             && let Some(code) = metadata
                 .as_ref()
                 .and_then(|value| value.get("_nanocode_code"))
@@ -225,7 +240,7 @@ pub(super) fn call_tool<'a>(
             live.release_running();
         }
         live.settle_unknown();
-        if matches!(name, "exec" | "wait") {
+        if matches!(name, "python" | "exec" | "wait") {
             let mut calls = metadata
                 .as_ref()
                 .and_then(|value| value.get("_nanocode_code"))
@@ -245,47 +260,57 @@ pub(super) fn call_tool<'a>(
                 });
             }
         }
-        let (content, original_bytes) = match name {
-            "Read" => (content, None),
-            "exec" | "wait" => bound_tool_result(
-                content,
-                state
-                    .tool_result_tokens
-                    .map_or(TOOL_RESULT_TOKEN_LIMIT, std::num::NonZeroU64::get),
-            ),
-            _ => bound_tool_result(content, DIRECT_TOOL_RESULT_TOKEN_LIMIT),
-        };
         let code_truncated = metadata
             .as_ref()
             .and_then(|value| value.get("_nanocode_code"))
             .and_then(|code| code.get("truncated"))
             .and_then(Value::as_bool)
             .unwrap_or(false);
-        state.emit(
-            events,
-            AgentEventKind::ToolResult,
-            event::ToolResult::new(
-                event::Call {
-                    call_id: id,
-                    tool: name,
-                    status: if stopped {
-                        "cancelled"
-                    } else if is_error {
-                        "failed"
-                    } else {
-                        "completed"
-                    },
-                    duration_ns: nanocode_platform::elapsed(began)
-                        .as_nanos()
-                        .min(u128::from(u64::MAX)) as u64,
+        if let Some(report) = &structured_result {
+            agent_outputs.extend(AgentOutput::reported(name, report));
+        }
+        let result = event::ToolResult::new(
+            event::Call {
+                call_id: id,
+                tool: name,
+                status: if stopped {
+                    "cancelled"
+                } else if is_error {
+                    "failed"
+                } else {
+                    "completed"
                 },
-                &content,
-                original_bytes,
-                code_truncated,
-                structured_result.as_ref(),
-                metadata.as_ref(),
-            ),
+                duration_ns: nanocode_platform::elapsed(began)
+                    .as_nanos()
+                    .min(u128::from(u64::MAX)) as u64,
+            },
+            &content,
+            code_truncated,
+            structured_result.as_ref(),
+            metadata.as_ref(),
         );
+        let payload = nanocode_agent_core::events::exact_raw_value(&event::InTurn {
+            payload: result,
+            turn_id: events.turn_id().unwrap_or(events.request_id()),
+        });
+        let code_tokens = state
+            .tool_result_tokens
+            .map_or(TOOL_RESULT_TOKEN_LIMIT, std::num::NonZeroU64::get);
+        let (content, cut) = match tool_result_limit(
+            name,
+            code_tokens,
+            state.session_context.settings.tool_output_max_chars,
+        ) {
+            None => (content, None),
+            Some(limit) => bound_tool_result(content, limit),
+        };
+        if let Ok(raw) = payload {
+            if cut.is_some() {
+                agent_outputs.clear();
+            }
+            let payload = EventPayload::with_agent_outputs(raw, agent_outputs);
+            let _ = events.publish_next(AgentEventKind::ToolResult, payload);
+        }
         let content = match super::async_tools::result(
             state,
             (events, cursor),
@@ -327,10 +352,12 @@ impl std::io::Write for Utf16Counter {
     }
 }
 
-pub(super) fn packed_tokens(
+pub(super) fn packed_tokens_with(
+    model: &str,
     system: Option<&Arc<Value>>,
     tools: &[ClaudeToolSpec],
     messages: &[HistoryMessage],
+    elision: ImageElision,
 ) -> u64 {
     let mut counter = Utf16Counter(0);
     serde_json::to_writer(
@@ -342,21 +369,51 @@ pub(super) fn packed_tokens(
         },
     )
     .expect("a packed context encodes");
-    counter.0.div_ceil(4)
+    let elide_end = match elision {
+        ImageElision::Off => 0,
+        ImageElision::FinishedTurns => history::finished_turns_end(messages),
+    };
+    messages
+        .iter()
+        .enumerate()
+        .fold(counter.0, |units, (index, message)| {
+            adjust_media_units_eliding(model, units, message, index < elide_end)
+        })
+        .div_ceil(4)
 }
 
 const AUTO_COMPACT_KEEP_RECENT_TOKENS: u64 = 20_000;
 const AUTO_COMPACT_MIN_SUMMARIZED_MESSAGES: usize = 4;
 
-pub(super) fn auto_compact_retain_start(messages: &[HistoryMessage]) -> Option<usize> {
+pub(super) fn auto_compact_retain_start(messages: &[HistoryMessage], model: &str) -> Option<usize> {
+    auto_compact_retain_start_with(messages, model, ImageElision::Off)
+}
+
+pub(super) fn auto_compact_retain_start_with(
+    messages: &[HistoryMessage],
+    model: &str,
+    elision: ImageElision,
+) -> Option<usize> {
     if messages.len() <= AUTO_COMPACT_MIN_SUMMARIZED_MESSAGES {
         return None;
     }
+    let elide_end = match elision {
+        ImageElision::Off => 0,
+        ImageElision::FinishedTurns => history::finished_turns_end(messages),
+    };
     let mut kept_tokens = 0_u64;
     let mut assistant_best = None;
     for index in (AUTO_COMPACT_MIN_SUMMARIZED_MESSAGES..messages.len()).rev() {
         let message = &messages[index];
-        kept_tokens = kept_tokens.saturating_add((message.json_len() as u64).div_ceil(4));
+        kept_tokens = kept_tokens.saturating_add(
+            adjust_media_units_eliding(
+                model,
+                message.json_len() as u64,
+                message,
+                index < elide_end,
+            )
+            .div_ceil(4),
+        );
         if kept_tokens > AUTO_COMPACT_KEEP_RECENT_TOKENS {
             return assistant_best;
         }
@@ -372,23 +429,39 @@ pub(super) fn auto_compact_retain_start(messages: &[HistoryMessage]) -> Option<u
 
 pub(super) fn summarize_locked<'a>(
     state: &'a State,
-    context: &'a mut Conversation,
+    context: &'a Conversation,
     cancel: &'a Cancellation,
     mode: CompactionMode,
     cursor: &'a Cursor,
     step: &'a str,
-) -> AgentFuture<'a, Result<Usage>> {
+    usage: &'a mut Usage,
+) -> AgentFuture<'a, Result<(Conversation, String, crate::MessageResponse)>> {
     Box::pin(async move {
-        let summarized_notices = context.recovery_notices.len();
         state.load_all(&[&context.messages]).await?;
         let mut messages = context.packed_messages();
         if messages.is_empty() {
             return Err(unsupported("Claude cannot compact empty history"));
         }
-        if !crate::sim::mutated(crate::sim::Mutation::CompactionUnrendered) {
+        let operation = cursor.operation.as_deref().unwrap_or_default();
+        if let Some(facts) = state.facts()
+            && facts.read(|fold| fold.template().is_none()).await?
+        {
             state
-                .render_round(cursor.operation.as_deref().unwrap_or_default(), &messages)
+                .sync_facts(
+                    operation,
+                    (&cursor.template, cursor.wire_profile.as_ref()),
+                    (
+                        context.container.as_deref(),
+                        context.previous_message_id.as_deref(),
+                    ),
+                    &messages,
+                    context,
+                )
                 .await?;
+            state.pin_facts().await?;
+        }
+        if !crate::sim::mutated(crate::sim::Mutation::CompactionUnrendered) {
+            state.render_round(operation, &messages).await?;
         }
         let trigger = match mode {
             CompactionMode::Manual => "manual",
@@ -401,12 +474,11 @@ pub(super) fn summarize_locked<'a>(
                 &format!("{step}-pre"),
                 crate::ClaudeLifecycleEvent::PreCompact {
                     trigger: trigger.into(),
-                    custom_instructions: String::new(),
+                    custom_instructions: cursor.compact_instructions.clone().unwrap_or_default(),
                 },
             )
             .await?;
-        State::hook_context(context, &outcome);
-        match outcome.decision {
+        match &outcome.decision {
             crate::ClaudeLifecycleDecision::Block(reason)
             | crate::ClaudeLifecycleDecision::Stop(reason) => {
                 return Err(unsupported(&format!(
@@ -416,7 +488,8 @@ pub(super) fn summarize_locked<'a>(
             crate::ClaudeLifecycleDecision::Continue => {}
         }
 
-        let mut retained = if context.pending_continuation {
+        let split_round = context.pending_continuation || images::unread_tool_image(&messages);
+        let mut retained = if split_round {
             let start = unfinished_server_turn_start(&messages)
                 .or_else(|| current_server_turn_start(&messages))
                 .or_else(|| {
@@ -427,16 +500,16 @@ pub(super) fn summarize_locked<'a>(
                 .unwrap_or(messages.len());
             messages.vec_mut().split_off(start)
         } else if matches!(mode, CompactionMode::Automatic) {
-            auto_compact_retain_start(&messages)
+            auto_compact_retain_start_with(&messages, &cursor.template.model, state.image_elision)
                 .map(|start| messages[start..].to_vec())
                 .unwrap_or_default()
         } else {
             Vec::new()
         };
         let retained_count = retained.len();
-        let tools = cursor.template.tools.clone();
+        let mut notices = Vec::new();
+        let mut stripped_thinking = false;
         let mut template = cursor.template.clone();
-        let mut inline_effort_low = false;
         if matches!(mode, CompactionMode::ContextRecovery) {
             template.effort_updates = false;
             match recovery_thinking(&template.model) {
@@ -463,26 +536,18 @@ pub(super) fn summarize_locked<'a>(
                 }
             }
         } else if matches!(mode, CompactionMode::Automatic) {
-            if template.effort_updates
-                && !crate::sim::mutated(crate::sim::Mutation::CompactionDropsEffortUpdates)
-            {
-                inline_effort_low = true;
-            } else {
+            if crate::sim::mutated(crate::sim::Mutation::CompactionDropsEffortUpdates) {
                 template.effort_updates = false;
-                if let Some(output_config) = &mut template.output_config {
-                    output_config.effort = Some(crate::Effort::Low);
-                } else if !matches!(
-                    recovery_thinking(&template.model),
-                    RecoveryThinking::Disabled
-                ) {
-                    template.output_config = Some(crate::OutputConfig {
-                        effort: Some(crate::Effort::Low),
-                        format: None,
-                    });
-                }
+            }
+            if !template.effort_updates
+                && crate::sim::mutated(crate::sim::Mutation::CompactionLowersEffort)
+                && let Some(config) = &mut template.output_config
+            {
+                config.effort = Some(crate::Effort::Low);
             }
         }
-        let served = if matches!(mode, CompactionMode::ContextRecovery)
+        let served = if cursor.compact_instructions.is_some()
+            || matches!(mode, CompactionMode::ContextRecovery)
             || state.summary_refused.load(Ordering::SeqCst)
             || state.holds_back_formats()
             || template
@@ -494,14 +559,29 @@ pub(super) fn summarize_locked<'a>(
         {
             None
         } else {
+            let boundary = if split_round {
+                CompactionBoundary::End
+            } else {
+                CompactionBoundary::BeforeReply
+            };
             state
-                .summarized_by_server(context, &messages, &tools, cancel, cursor, step, &template)
+                .summarized_by_server(
+                    context,
+                    &messages,
+                    boundary,
+                    cancel,
+                    cursor,
+                    step,
+                    &template,
+                    usage,
+                    &mut notices,
+                )
                 .await?
         };
-        if state.summary_refused.load(Ordering::SeqCst) {
+        let plain = state.summary_refused.load(Ordering::SeqCst);
+        if plain {
             plain_summaries(&mut messages);
             plain_summaries(&mut retained);
-            plain_summaries(&mut context.messages);
         }
         let (response, kept, continued, summary) = match served {
             Some((response, block)) => {
@@ -525,32 +605,55 @@ pub(super) fn summarize_locked<'a>(
                 (response, kept, String::new(), summary)
             }
             None => {
+                if crate::sim::mutated(crate::sim::Mutation::CompactionDropsFallbackContext) {
+                    template.context_management = None;
+                }
                 if matches!(mode, CompactionMode::ContextRecovery)
                     || crate::sim::mutated(crate::sim::Mutation::CompactionRewritesCachedMedia)
                 {
                     history::media_placeholders(&mut messages);
                 }
-                if inline_effort_low {
+                let mut request_only_tail = 1usize;
+                if matches!(mode, CompactionMode::Automatic) && template.effort_updates {
                     messages.push(Message::effort(crate::Effort::Low).into());
+                    request_only_tail += 1;
                 }
-                messages.push(Message::text(Role::User, COMPACTION_INSTRUCTIONS).into());
+                let prompt = cursor.compact_instructions.as_ref().map_or_else(
+                    || COMPACTION_INSTRUCTIONS.to_owned(),
+                    |text| format!("{COMPACTION_INSTRUCTIONS}\n\n{text}"),
+                );
+                messages.push(Message::text(Role::User, prompt).into());
                 let forced = format!("{step}-text");
                 let mut response = None;
-                let mut stripped_thinking = false;
                 let mut stripped_binding = false;
+                let mut dropped_rounds = 0_u64;
                 for (force_text, step) in [(false, step), (true, forced.as_str())] {
                     let outcome = loop {
-                        let effect = cursor.effect(state, step);
+                        let effect = cursor.effect(state, step).map(|effect| {
+                            if dropped_rounds == 0
+                                || crate::sim::mutated(crate::sim::Mutation::ReuseRecoveryScope)
+                            {
+                                effect
+                            } else {
+                                effect.scoped(&format!("drop-{dropped_rounds}"))
+                            }
+                        });
+                        let stored_len = messages.len().saturating_sub(request_only_tail);
                         let outcome = state
                             .response(
                                 &messages,
-                                Some(tools.clone()),
+                                None,
                                 cancel,
                                 None,
                                 0,
                                 ResponseContext {
+                                    paid: Some(usage),
                                     origin: cursor.host_context(state),
-                                    disable_tools: true,
+                                    compaction: Some(if split_round {
+                                        CompactionBoundary::BeforeInstructions
+                                    } else {
+                                        CompactionBoundary::BeforeReply
+                                    }),
                                     force_text,
                                     container: context.container.as_deref(),
                                     previous_message_id: context.previous_message_id.as_deref(),
@@ -571,6 +674,7 @@ pub(super) fn summarize_locked<'a>(
                                     threaded: false,
                                     preempt: None,
                                     stamp: None,
+                                    stored: Some(&messages[..stored_len]),
                                 },
                             )
                             .await;
@@ -583,7 +687,6 @@ pub(super) fn summarize_locked<'a>(
                                     history::History::from(std::mem::take(&mut retained));
                                 history::strip_thinking(&mut held);
                                 retained = held.into_vec();
-                                history::strip_thinking(&mut context.messages);
                                 stripped_thinking = true;
                             }
                             Err(failure)
@@ -593,11 +696,28 @@ pub(super) fn summarize_locked<'a>(
                             {
                                 stripped_binding = true;
                             }
+                            Err(failure)
+                                if matches!(mode, CompactionMode::ContextRecovery)
+                                    && failure.recovery.is_none()
+                                    && request_too_large(&failure.error)
+                                    && !crate::sim::mutated(
+                                        crate::sim::Mutation::SkipRecoveryTrim,
+                                    )
+                                    && history::trim_recovery_summary(&mut messages, cursor) =>
+                            {
+                                dropped_rounds += 1;
+                                nanocode_trace::warn!(
+                                    target: "nanocode_claude",
+                                    session_id = %state.session_id,
+                                    dropped_rounds,
+                                    "Recovery summary too large; omitting the oldest exchange"
+                                );
+                            }
                             outcome => break outcome.map_err(|failure| failure.error)?,
                         }
                     };
                     if let Some(upgrade) = outcome.upgrade {
-                        context.recovery_notices.push(upgrade.notice);
+                        notices.push(upgrade.notice);
                     }
                     let calls_tools = outcome
                         .message
@@ -634,13 +754,6 @@ pub(super) fn summarize_locked<'a>(
                 if summary.trim().is_empty() {
                     return Err(provider_error("compaction returned empty summary"));
                 }
-                state
-                    .fact_compaction(
-                        cursor.operation.as_deref().unwrap_or_default(),
-                        retained.len(),
-                        &response,
-                    )
-                    .await?;
                 let mut continued = format!(
                     "{COMPACT_TOOLS_OPEN}{}{COMPACT_TOOLS_CLOSE}\n{}",
                     tools_used(&messages),
@@ -658,70 +771,43 @@ pub(super) fn summarize_locked<'a>(
             }
         };
 
-        if cursor.tool_search {
-            let references = client_discovered_tools(&kept);
-            state
-                .discovered
-                .update(|discovered| discovered.retain(|name| references.contains(name.as_str())));
-        }
-
-        state.kept.set(None);
-        state.kept_changed.notify_waiters();
-        let replaced = std::mem::replace(&mut context.messages, kept.into());
+        drop(messages);
+        let mut next = context.clone();
+        State::hook_context(&mut next, &outcome);
+        next.recovery_notices
+            .drain(..context.recovery_notices.len());
+        next.recovery_notices.extend(notices);
+        let mut replaced = std::mem::replace(&mut next.messages, kept.into());
         if state.archives_compacted() {
+            if plain {
+                plain_summaries(&mut replaced);
+            }
+            if stripped_thinking {
+                history::strip_thinking(&mut replaced);
+            }
             let dropped = replaced.len().saturating_sub(retained_count);
-            context.compacted.extend(
+            next.compacted.extend(
                 replaced
                     .into_iter()
                     .take(dropped)
                     .filter(|message| !summary_message(message)),
             );
         } else {
-            context.admitted_tool_ids = context.admitted_tool_ids.listed(&context.messages);
+            next.admitted_tool_ids = next.admitted_tool_ids.listed(&next.messages);
         }
-        context.previous_message_id = Some(response.id.clone());
-        context.summary = continued;
-        context.recovery_notices.drain(..summarized_notices);
-        context.rapid_compactions = match mode {
-            CompactionMode::Automatic if context.rounds_since_compaction < 3 => {
-                context.rapid_compactions.saturating_add(1)
+        next.previous_message_id = Some(response.id.clone());
+        next.summary = continued;
+        next.context_step = 0;
+        next.rapid_compactions = match mode {
+            CompactionMode::Automatic if next.rounds_since_compaction < 3 => {
+                next.rapid_compactions.saturating_add(1)
             }
             CompactionMode::Automatic | CompactionMode::ContextRecovery => 1,
             CompactionMode::Manual => 0,
         };
-        context.rounds_since_compaction = 0;
-        state
-            .fact_compacted(
-                cursor.operation.as_deref().unwrap_or_default(),
-                &response,
-                &context.packed_messages(),
-                (
-                    context.container.as_deref(),
-                    context.rapid_compactions,
-                    state.course(context),
-                ),
-            )
-            .await?;
-
-        context.active_context_tokens = packed_tokens(
-            cursor.template.system.as_ref(),
-            &tools,
-            &context.packed_messages(),
-        );
-        context.auto_compaction_suppressed = true;
-        let outcome = state
-            .lifecycle(
-                cursor,
-                cancel,
-                &format!("{step}-post"),
-                crate::ClaudeLifecycleEvent::PostCompact {
-                    trigger: trigger.into(),
-                    compact_summary: summary,
-                },
-            )
-            .await?;
-        State::hook_context(context, &outcome);
-        Ok(response.usage)
+        next.rounds_since_compaction = 0;
+        next.auto_compaction_suppressed = true;
+        Ok((next, summary, response))
     })
 }
 
@@ -785,6 +871,7 @@ pub(super) fn carry_steers<'a>(
                 after,
                 boundary: None,
                 durable: true,
+                cuts: false,
             });
         }
         Ok(())
@@ -886,6 +973,7 @@ pub(super) fn accept_steer<'a>(
             after: turn.model_call_index,
             boundary: None,
             durable,
+            cuts: false,
         });
         turn.preempt
             .send_modify(|generation| *generation = generation.wrapping_add(1));
@@ -922,7 +1010,7 @@ mod tests {
             user_msg("u2"),
             asst_msg("a3"),
         ];
-        assert_eq!(auto_compact_retain_start(&short), None);
+        assert_eq!(auto_compact_retain_start(&short, "claude-sonnet-4-6"), None);
 
         let msgs = vec![
             user_msg("u0"),
@@ -934,7 +1022,10 @@ mod tests {
             tool_result_msg("t1", "ok"),
             asst_msg("a7"),
         ];
-        assert_eq!(auto_compact_retain_start(&msgs), Some(4));
+        assert_eq!(
+            auto_compact_retain_start(&msgs, "claude-sonnet-4-6"),
+            Some(4)
+        );
     }
 
     #[test]
@@ -947,8 +1038,14 @@ mod tests {
             tool_result_msg("t2", "r2"),
             asst_msg("a5"),
         ];
-        assert_eq!(auto_compact_retain_start(&only_tool_results[..5]), None);
-        assert_eq!(auto_compact_retain_start(&only_tool_results), Some(5));
+        assert_eq!(
+            auto_compact_retain_start(&only_tool_results[..5], "claude-sonnet-4-6"),
+            None
+        );
+        assert_eq!(
+            auto_compact_retain_start(&only_tool_results, "claude-sonnet-4-6"),
+            Some(5)
+        );
         let single_turn_mid = vec![
             user_msg("u0"),
             asst_msg("a1"),
@@ -958,7 +1055,10 @@ mod tests {
             asst_msg("a5"),
             tool_result_msg("t3", "r3"),
         ];
-        assert_eq!(auto_compact_retain_start(&single_turn_mid), Some(5));
+        assert_eq!(
+            auto_compact_retain_start(&single_turn_mid, "claude-sonnet-4-6"),
+            Some(5)
+        );
 
         let big = "x".repeat(25_000 * 4);
         let over_budget = vec![
@@ -971,6 +1071,9 @@ mod tests {
             user_msg("recent"),
             asst_msg("done"),
         ];
-        assert_eq!(auto_compact_retain_start(&over_budget), Some(6));
+        assert_eq!(
+            auto_compact_retain_start(&over_budget, "claude-sonnet-4-6"),
+            Some(6)
+        );
     }
 }

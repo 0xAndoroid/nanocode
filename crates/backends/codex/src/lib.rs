@@ -10,6 +10,7 @@ extern crate self as nanocode_runtime;
 
 mod agent;
 mod error;
+pub mod formats;
 mod harness;
 mod reasoning;
 
@@ -75,12 +76,12 @@ pub mod events {
     pub use crate::client::events::OpenAiEvent;
     pub use crate::client::events::{
         AcceptedInput, AgentEventData, AssistantDelta, AssistantEvent, AssistantMessage,
-        CompactionCompleted, CompactionFailed, CompactionStarted, ContextEvent, EventUsage,
-        ModelCallCompleted, ModelCallFailed, ModelCallPipeline, ModelCallStarted, ModelCallTiming,
-        ModelEvent, ModelWarmupCompleted, ModelWarmupFailed, ModelWarmupStarted, ReasoningEvent,
-        ReasoningSummaryDelta, RunError, RunEvent, RunMetrics, RunNotice, RunStarted, RunStatus,
-        RunSteered, RunTerminal, ToolCall, ToolEvent, ToolInputDelta, ToolNotification,
-        ToolResultEvent, ToolStatus, TransportEvent,
+        AssistantTextBlockEnd, CompactionCompleted, CompactionFailed, CompactionStarted,
+        ContextEvent, EventUsage, ModelCallCompleted, ModelCallFailed, ModelCallPipeline,
+        ModelCallStarted, ModelCallTiming, ModelEvent, ModelWarmupCompleted, ModelWarmupFailed,
+        ModelWarmupStarted, ReasoningEvent, ReasoningSummaryDelta, RunError, RunEvent, RunMetrics,
+        RunNotice, RunStarted, RunStatus, RunSteered, RunTerminal, StreamStart, ToolCall,
+        ToolEvent, ToolInputDelta, ToolNotification, ToolResultEvent, ToolStatus, TransportEvent,
     };
     pub use crate::client::events::{
         AgentEvent, AgentEventKind, AgentEventPublisher, AgentEventTiming, AgentEvents, EventError,
@@ -123,15 +124,17 @@ pub mod tools {
 pub mod __private {
     pub use nanocode_tool_host::__private::*;
 
-    fn sort_definitions(definitions: &mut [nanocode_tools::ToolDefinition]) {
+    pub(crate) fn sort_definitions(definitions: &mut [nanocode_tools::ToolDefinition]) {
         definitions.sort_by_key(|definition| match definition.name() {
-            "exec" | "wait" => 0,
+            "python" | "exec" | "wait" => 0,
             "exec_command" => 1,
             "write_stdin" => 2,
             "update_plan" => 3,
             "apply_patch" => 4,
             "view_image" => 5,
-            _ => 6,
+            "view_audio" => 6,
+            "view_pdf" => 7,
+            _ => 8,
         });
     }
 

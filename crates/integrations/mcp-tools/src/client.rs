@@ -1,7 +1,4 @@
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
-};
+use std::sync::Arc;
 
 #[cfg(not(target_family = "wasm"))]
 use nanocode_http::types::header::PROXY_AUTHORIZATION;
@@ -28,7 +25,10 @@ use nanocode_mcp_http::{
 };
 
 use super::config::{McpPaymentManagement, McpPaymentProvider, McpServer, McpTransport};
-use super::pagination::collect_paginated;
+#[cfg(not(target_family = "wasm"))]
+use super::config::{McpSecrets, McpStderrSink, StdioEnvironment};
+use super::embedded::{Connection, McpEmbeddedTransport};
+use super::pagination::{DEFAULT_MCP_PAGINATION_TIMEOUT, collect_paginated};
 #[cfg(not(target_family = "wasm"))]
 use super::stdio;
 use super::{McpCallError, McpServerError};
@@ -37,6 +37,22 @@ const MCP_CLIENT_NAME: &str = "nanocode-mcp-client";
 const MCP_USER_AGENT: &str = concat!("nanocode-mcp-client/", env!("CARGO_PKG_VERSION"));
 #[cfg(not(target_family = "wasm"))]
 const MCP_STDERR_CHUNK_BYTES: usize = 8 * 1024;
+#[cfg(all(not(target_family = "wasm"), not(windows)))]
+const CLEARED_ENVIRONMENT_KEPT: &[&str] = &["PATH", "HOME", "LANG", "TMPDIR"];
+#[cfg(windows)]
+const CLEARED_ENVIRONMENT_KEPT: &[&str] = &[
+    "PATH",
+    "PATHEXT",
+    "SystemRoot",
+    "SystemDrive",
+    "windir",
+    "ComSpec",
+    "TEMP",
+    "TMP",
+    "USERPROFILE",
+    "APPDATA",
+    "LOCALAPPDATA",
+];
 
 #[cfg(target_family = "wasm")]
 pub(crate) enum OAuthRuntime {}
@@ -90,6 +106,14 @@ impl ClientInner {
         params: CallToolParams,
     ) -> Result<CallToolOutcome, McpCallError> {
         let first = self.session.call_tool_outcome(&params).await;
+        self.finish_tool_call(params, first).await
+    }
+
+    pub(super) async fn finish_tool_call(
+        &self,
+        params: CallToolParams,
+        first: Result<CallToolOutcome, SessionError>,
+    ) -> Result<CallToolOutcome, McpCallError> {
         if matches!(first, Ok(CallToolOutcome::Task(_))) {
             return first.map_err(McpCallError::Session);
         }
@@ -176,23 +200,32 @@ impl ClientInner {
         }
     }
 
-    async fn list_all_tools(&self) -> Result<Vec<Tool>, McpServerError> {
-        let refused = AtomicBool::new(false);
-        let tools = collect_paginated("tools/list", |cursor| {
-            let refused = &refused;
-            async move {
-                let result = self.session.list_tools(cursor).await.map_err(|error| {
-                    refused.store(is_refusal(&error), Ordering::Relaxed);
-                    error_chain(&error)
+    async fn list_all_tools(
+        &self,
+        listing: ToolListing,
+    ) -> Result<(u32, Vec<Tool>), McpServerError> {
+        collect_paginated(
+            "tools/list",
+            listing.timeout(),
+            || self.session.tools_revision(),
+            |cursor| async move {
+                let page = self.session.list_tools(cursor.clone()).await;
+                let page = match page {
+                    Err(SessionError::Transport(error))
+                        if matches!(listing, ToolListing::Refresh(_)) && error.is_unsent() =>
+                    {
+                        self.session.list_tools(cursor).await
+                    }
+                    other => other,
+                };
+                let result = page.map_err(|error| McpServerError {
+                    message: error_chain(&error),
+                    refused: is_refusal(&error),
                 })?;
                 Ok((result.tools, result.next_cursor))
-            }
-        })
-        .await;
-        tools.map_err(|message| McpServerError {
-            message,
-            refused: refused.load(Ordering::Relaxed),
-        })
+            },
+        )
+        .await
     }
 
     pub(crate) async fn native_tools(&self) -> Result<Vec<Tool>, String> {
@@ -200,7 +233,10 @@ impl ClientInner {
             return Ok(Vec::new());
         }
         self.refresh_oauth().await?;
-        self.list_all_tools().await.map_err(|error| error.message)
+        self.list_all_tools(ToolListing::Native)
+            .await
+            .map(|(_, tools)| tools)
+            .map_err(|error| error.message)
     }
 
     pub(crate) fn supports_resources(&self) -> bool {
@@ -209,23 +245,33 @@ impl ClientInner {
 
     pub(crate) async fn list_resources(&self) -> Result<Value, String> {
         self.refresh_oauth().await?;
-        let resources = collect_paginated("resources/list", |cursor| async move {
-            let result = self
-                .session
-                .list_resources(cursor)
-                .await
-                .map_err(|e| e.to_string())?;
-            Ok((result.resources, result.next_cursor))
-        })
+        let (_, resources) = collect_paginated(
+            "resources/list",
+            DEFAULT_MCP_PAGINATION_TIMEOUT,
+            || (),
+            |cursor| async move {
+                let result = self
+                    .session
+                    .list_resources(cursor)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                Ok::<_, String>((result.resources, result.next_cursor))
+            },
+        )
         .await?;
-        let templates = collect_paginated("resources/templates/list", |cursor| async move {
-            let result = self
-                .session
-                .list_resource_templates(cursor)
-                .await
-                .map_err(|e| e.to_string())?;
-            Ok((result.resource_templates, result.next_cursor))
-        })
+        let (_, templates) = collect_paginated(
+            "resources/templates/list",
+            DEFAULT_MCP_PAGINATION_TIMEOUT,
+            || (),
+            |cursor| async move {
+                let result = self
+                    .session
+                    .list_resource_templates(cursor)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                Ok::<_, String>((result.resource_templates, result.next_cursor))
+            },
+        )
         .await?;
         Ok(serde_json::json!({"resources": resources, "resourceTemplates": templates}))
     }
@@ -292,6 +338,7 @@ impl McpPaymentManagement for ToolManagement<'_> {
 }
 
 pub(crate) struct ConnectedServer {
+    pub revision: u32,
     pub client: Client,
     pub tools: Vec<Tool>,
 }
@@ -320,6 +367,17 @@ struct StoredOAuthConnect<'a> {
     parent: &'a Span,
 }
 
+async fn connect_embedded(
+    server_name: &str,
+    server: &McpServer,
+    transport: &dyn McpEmbeddedTransport,
+    parent: &Span,
+) -> Result<ConnectedServer, McpServerError> {
+    let session = Connection::open(server_name, transport)?;
+    let session = connect_session(server, session, parent).await?;
+    finish_startup(server, session, None, parent).await
+}
+
 #[cfg(target_family = "wasm")]
 pub(crate) async fn connect(
     server_name: &str,
@@ -327,16 +385,22 @@ pub(crate) async fn connect(
     sender: Option<&Arc<dyn nanocode_http::layer::Sender>>,
     parent: &Span,
 ) -> Result<ConnectedServer, McpServerError> {
-    let McpTransport::StreamableHttp {
-        url,
-        bearer,
-        source,
-        headers,
-    } = &server.transport
-    else {
-        return Err(
-            format!("MCP server `{server_name}` uses stdio, which needs a native target").into(),
-        );
+    let (url, bearer, source, headers) = match &server.transport {
+        McpTransport::Embedded(transport) => {
+            return connect_embedded(server_name, server, transport.as_ref(), parent).await;
+        }
+        McpTransport::Stdio { .. } => {
+            return Err(format!(
+                "MCP server `{server_name}` uses stdio, which needs a native target"
+            )
+            .into());
+        }
+        McpTransport::StreamableHttp {
+            url,
+            bearer,
+            source,
+            headers,
+        } => (url, bearer, source, headers),
     };
     let sender = sender.ok_or_else(|| {
         format!("MCP server `{server_name}` needs an HTTP sender (McpBuilder::http_sender)")
@@ -372,15 +436,32 @@ pub(crate) async fn connect(
 }
 
 #[cfg(not(target_family = "wasm"))]
+pub(crate) struct ConnectOptions<'a> {
+    pub session: Option<&'a crate::SessionEnvironment>,
+    pub oauth_store: Option<Arc<dyn McpOAuthStore>>,
+    pub oauth_metadata: Arc<OAuthMetadataCache>,
+    pub secrets: Option<&'a Arc<dyn McpSecrets>>,
+    pub stderr: Option<Arc<dyn McpStderrSink>>,
+}
+
+#[cfg(not(target_family = "wasm"))]
 pub(crate) async fn connect(
     server_name: &str,
     server: &McpServer,
-    session: Option<&crate::SessionEnvironment>,
-    oauth_store: Option<Arc<dyn McpOAuthStore>>,
-    oauth_metadata: Arc<OAuthMetadataCache>,
+    options: ConnectOptions<'_>,
     parent: &Span,
 ) -> Result<ConnectedServer, McpServerError> {
+    let ConnectOptions {
+        session,
+        oauth_store,
+        oauth_metadata,
+        secrets,
+        stderr: stderr_sink,
+    } = options;
+    let (resolved, secret_values) = server.with_secrets(server_name, secrets).await?;
+    let server = &resolved;
     let (transport_name, auth_mode) = match &server.transport {
+        McpTransport::Embedded(_) => ("embedded", "none"),
         McpTransport::Stdio { .. } => ("stdio", "none"),
         McpTransport::StreamableHttp { bearer, .. } if bearer.is_some() => {
             ("streamable_http", "bearer")
@@ -406,6 +487,9 @@ pub(crate) async fn connect(
     );
 
     let result = match &server.transport {
+        McpTransport::Embedded(transport) => {
+            connect_embedded(server_name, server, transport.as_ref(), &span).await
+        }
         McpTransport::Stdio {
             command,
             args,
@@ -416,11 +500,21 @@ pub(crate) async fn connect(
                 return Err("stdio command must not be empty".to_owned().into());
             }
             let mut command = nanocode_executor::process::Command::new(command);
-            command.args(args).envs(env);
-
-            match session {
-                Some(session) => session.apply(command.as_std_mut()),
-                None => crate::SessionEnvironment::clear(command.as_std_mut()),
+            command.args(args);
+            match server.environment {
+                StdioEnvironment::Inherited => {
+                    command.envs(env);
+                    crate::SessionEnvironment::apply_or_clear(session, command.as_std_mut());
+                }
+                StdioEnvironment::Cleared => {
+                    command.env_clear();
+                    for name in CLEARED_ENVIRONMENT_KEPT {
+                        if let Some(value) = std::env::var_os(name) {
+                            command.env(name, value);
+                        }
+                    }
+                    command.envs(env);
+                }
             }
             if let Some(cwd) = cwd {
                 command.current_dir(cwd);
@@ -429,7 +523,12 @@ pub(crate) async fn connect(
             let stderr = stdio::spawn(command, outgoing, inbound)
                 .map_err(|error| format!("failed to launch stdio transport: {error}"))?;
             if let Some(stderr) = stderr {
-                drain_server_stderr(server_name.to_owned(), stderr);
+                drain_server_stderr(
+                    server_name.to_owned(),
+                    stderr,
+                    secret_redactor(&secret_values),
+                    stderr_sink,
+                );
             }
             let session = connect_session(server, session, &span).await?;
             finish_startup(server, session, None, &span).await
@@ -681,7 +780,7 @@ async fn connect_session(
                 message: format!("MCP initialize failed: {}", error_chain(&error)),
                 refused: is_refusal(&error),
             }),
-            Err(_) => Err(startup_timeout(server, "initialize").into()),
+            Err(_) => Err(operation_timeout(server.startup_timeout, "initialize").into()),
         };
     span.record(
         "status",
@@ -699,36 +798,73 @@ async fn connect_session(
 }
 
 #[cfg(not(target_family = "wasm"))]
-fn drain_server_stderr(server_name: String, stderr: nanocode_executor::process::ChildStderr) {
+fn secret_redactor(values: &[String]) -> nanocode_process_contracts::Redactor {
+    let mut redactor = nanocode_process_contracts::Redactor::new(0);
+    for value in values {
+        redactor.add_explicit(value, nanocode_process_contracts::REDACTED);
+    }
+    redactor
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn drain_server_stderr(
+    server_name: String,
+    stderr: nanocode_executor::process::ChildStderr,
+    redactor: nanocode_process_contracts::Redactor,
+    sink: Option<Arc<dyn McpStderrSink>>,
+) {
     drop(nanocode_platform::spawn_task(async move {
         let mut stderr = stderr;
         let mut chunk = [0_u8; MCP_STDERR_CHUNK_BYTES];
         let mut chunk_index = 0_u64;
+        let held = redactor
+            .forms()
+            .map(|(form, _)| form.len().saturating_sub(1))
+            .max()
+            .unwrap_or_default();
+        let multiline = redactor.forms().any(|(form, _)| form.contains('\n'));
+        let mut undecoded = Vec::new();
+        let mut text = String::new();
+        let mut log = |message: &str| {
+            for line in message.split_terminator('\n') {
+                let line = line.strip_suffix('\r').unwrap_or(line);
+                if let Some(sink) = &sink {
+                    sink.line(&server_name, line);
+                    continue;
+                }
+                nanocode_trace::info!(
+                    target: "nanocode_code_mode",
+                    server = %server_name,
+                    chunk.index = chunk_index,
+                    chunk.bytes = line.len(),
+                    message = line,
+                    "MCP server stderr"
+                );
+                chunk_index = chunk_index.saturating_add(1);
+            }
+        };
         loop {
             match stderr.read(&mut chunk).await {
                 Ok(0) => break,
                 Ok(size) => {
-                    let content = &chunk[..size];
-                    if let Ok(message) = std::str::from_utf8(content) {
-                        nanocode_trace::info!(
-                            target: "nanocode_code_mode",
-                            server = %server_name,
-                            chunk.index = chunk_index,
-                            chunk.bytes = size,
-                            message,
-                            "MCP server stderr"
-                        );
-                    } else {
-                        nanocode_trace::info!(
-                            target: "nanocode_code_mode",
-                            server = %server_name,
-                            chunk.index = chunk_index,
-                            chunk.bytes = size,
-                            message.bytes = ?content,
-                            "MCP server stderr"
-                        );
+                    undecoded.extend_from_slice(&chunk[..size]);
+                    let decoded = match std::str::from_utf8(&undecoded) {
+                        Err(error) if error.error_len().is_none() => error.valid_up_to(),
+                        Ok(_) | Err(_) => undecoded.len(),
+                    };
+                    text.push_str(&String::from_utf8_lossy(&undecoded[..decoded]));
+                    undecoded.drain(..decoded);
+                    redactor.text(&mut text);
+                    let settled = text.floor_char_boundary(text.len().saturating_sub(held));
+                    let cut = text
+                        .rfind('\n')
+                        .filter(|newline| !multiline || *newline < settled)
+                        .map(|newline| newline + 1)
+                        .or_else(|| (settled >= MCP_STDERR_CHUNK_BYTES).then_some(settled));
+                    if let Some(cut) = cut {
+                        let message = text.drain(..cut).collect::<String>();
+                        log(&message);
                     }
-                    chunk_index = chunk_index.saturating_add(1);
                 }
                 Err(error) => {
                     nanocode_trace::warn!(
@@ -740,6 +876,11 @@ fn drain_server_stderr(server_name: String, stderr: nanocode_executor::process::
                     break;
                 }
             }
+        }
+        text.push_str(&String::from_utf8_lossy(&undecoded));
+        redactor.text(&mut text);
+        if !text.is_empty() {
+            log(&text);
         }
     }));
 }
@@ -758,6 +899,38 @@ async fn finish_startup(
         event_sink: server.event_sink.clone(),
         state_store: server.state_store.clone(),
     });
+    list_tools(
+        server,
+        client,
+        parent,
+        ToolListing::Startup(server.startup_timeout),
+    )
+    .await
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum ToolListing {
+    Native,
+    Startup(std::time::Duration),
+    Refresh(std::time::Duration),
+}
+
+impl ToolListing {
+    pub(super) fn timeout(self) -> std::time::Duration {
+        match self {
+            Self::Native => DEFAULT_MCP_PAGINATION_TIMEOUT,
+            Self::Startup(limit) => limit.min(DEFAULT_MCP_PAGINATION_TIMEOUT),
+            Self::Refresh(limit) => limit,
+        }
+    }
+}
+
+pub(super) async fn list_tools(
+    server: &McpServer,
+    client: Client,
+    parent: &Span,
+    listing: ToolListing,
+) -> Result<ConnectedServer, McpServerError> {
     let span = info_span!(
         target: "nanocode_code_mode",
         parent: parent,
@@ -769,35 +942,37 @@ async fn finish_startup(
     );
     client.refresh_oauth().await?;
     let tools = if !client.session.supports_tools() {
-        Ok(Vec::new())
+        Ok((client.session.tools_revision(), Vec::new()))
     } else {
-        match nanocode_platform::timeout(
-            server.startup_timeout,
-            client.list_all_tools().instrument(span.clone()),
-        )
-        .await
-        {
-            Ok(Ok(tools)) => Ok(tools
-                .into_iter()
-                .filter(|tool| server.includes_tool(&tool.name))
-                .collect::<Vec<_>>()),
-            Ok(Err(error)) => Err(McpServerError {
+        client
+            .list_all_tools(listing)
+            .instrument(span.clone())
+            .await
+            .map_err(|error| McpServerError {
                 message: format!("MCP tools/list failed: {}", error.message),
                 refused: error.refused,
-            }),
-            Err(_) => Err(startup_timeout(server, "tools/list").into()),
-        }
+            })
     };
     span.record("status", if tools.is_ok() { "completed" } else { "failed" });
     span.record(
         "otel.status_code",
         if tools.is_ok() { "OK" } else { "ERROR" },
     );
-    if let Ok(tools) = &tools {
-        span.record("tool.count", tools.len());
+    if let Ok((_, tools)) = &tools {
+        span.record(
+            "tool.count",
+            tools
+                .iter()
+                .filter(|tool| server.includes_tool(&tool.name))
+                .count(),
+        );
     }
-    let tools = tools?;
-    Ok(ConnectedServer { client, tools })
+    let (revision, tools) = tools?;
+    Ok(ConnectedServer {
+        client,
+        tools,
+        revision,
+    })
 }
 
 fn is_refusal(error: &SessionError) -> bool {
@@ -809,9 +984,9 @@ fn is_refusal(error: &SessionError) -> bool {
     }
 }
 
-fn startup_timeout(server: &McpServer, operation: &str) -> String {
+fn operation_timeout(timeout: std::time::Duration, operation: &str) -> String {
     format!(
         "MCP {operation} exceeded {:.1} seconds",
-        server.startup_timeout.as_secs_f64()
+        timeout.as_secs_f64()
     )
 }

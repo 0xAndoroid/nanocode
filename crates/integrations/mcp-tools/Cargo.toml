@@ -18,6 +18,7 @@ nanocode-mcp.workspace = true
 nanocode-mcp-http.workspace = true
 nanocode-mcp-events.workspace = true
 nanocode-http.workspace = true
+nanocode-image.workspace = true
 nanocode-platform.workspace = true
 nanocode-sync.workspace = true
 serde.workspace = true
@@ -31,11 +32,12 @@ nanocode-tls.workspace = true
 nanocode-tool-provider.workspace = true
 nanocode-process.workspace = true
 nanocode-executor.workspace = true
+nanocode-process-contracts.workspace = true
 
 [lints]
 workspace = true
 
 [lib]
-test = false
+test = true
 doctest = false
 bench = false

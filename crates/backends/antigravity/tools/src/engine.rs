@@ -4,10 +4,12 @@ use crate::format::{
 };
 use crate::schedule::Cron;
 use nanocode_process_contracts::{
-    ExecCommand, ExecCommandResult, FileHost, OutputUnit, SessionEnvironment, ShellExecutor,
-    WriteStdin,
+    ExecCommand, ExecCommandResult, FileHost, MAX_EXEC_YIELD_MS, MAX_POLL_YIELD_MS, OutputUnit,
+    SessionContext, SessionEnvironment, ShellCommands, ShellExecutor, WriteStdin,
 };
 use nanocode_sync::{Atom, Notify};
+use nanocode_sys::base64::STANDARD;
+use nanocode_types_core::tools::{ToolOutput, ToolOutputBody, ToolOutputContent};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::future::Future;
@@ -29,6 +31,7 @@ pub trait WebSearch: Send + Sync {
 pub enum Outcome {
     Output(String),
     Image { mime: &'static str, bytes: Vec<u8> },
+    Pdf(Vec<u8>),
     Background(String),
     Error(String),
 }
@@ -36,11 +39,35 @@ pub enum Outcome {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RunOutput {
     Text(String),
+    Pdf {
+        text: String,
+        bytes: Vec<u8>,
+    },
     Image {
         text: String,
         mime: &'static str,
         bytes: Vec<u8>,
     },
+}
+
+const MEDIA_REQUIRES_CONTENT: &str = "media reads require Engine::run_with_content";
+
+const MAX_IMAGE_DATA_URL_BYTES: usize = 5 * 1024 * 1024;
+
+fn media_output(text: String, attachment: ToolOutputContent) -> ToolOutput {
+    if crate::sim::mutated(crate::sim::Mutation::ReadImageDropped) {
+        return ToolOutput::text(text);
+    }
+    let mut output = ToolOutput::content(vec![
+        ToolOutputContent::InputText { text: text.clone() },
+        attachment,
+    ])
+    .with_metadata(json!({"forward_file_attachments": true}));
+    if !crate::sim::mutated(crate::sim::Mutation::ReadImageStructuredDropped) {
+        output = output.with_structured_result(Value::String(text.clone()));
+    }
+    output.event_text = Some(text);
+    output
 }
 
 #[derive(Clone, Debug)]
@@ -168,6 +195,7 @@ struct Inner {
     workspace: PathBuf,
     app_data: PathBuf,
     web: Option<Arc<dyn WebSearch>>,
+    context: Arc<SessionContext>,
     sessions: Atom<BTreeMap<String, Arc<Session>>>,
 }
 
@@ -382,6 +410,7 @@ impl Engine {
         workspace: PathBuf,
         app_data: PathBuf,
         web: Option<Arc<dyn WebSearch>>,
+        context: Arc<SessionContext>,
     ) -> Self {
         Self {
             inner: Arc::new(Inner {
@@ -390,6 +419,7 @@ impl Engine {
                 workspace,
                 app_data,
                 web,
+                context,
                 sessions: Atom::default(),
             }),
         }
@@ -426,11 +456,73 @@ impl Engine {
         name: &str,
         args: &Value,
     ) -> Result<String, String> {
-        self.run_output(environment, name, args)
+        self.run_with_output(environment, name, args)
             .await
-            .map(|output| match output {
-                RunOutput::Text(text) | RunOutput::Image { text, .. } => text,
-            })
+            .map(|(text, _)| text)
+    }
+
+    pub async fn run_with_output(
+        &self,
+        environment: &SessionEnvironment,
+        name: &str,
+        args: &Value,
+    ) -> Result<(String, Option<String>), String> {
+        let output = self.run_with_content(environment, name, args).await?;
+        match output.output {
+            ToolOutputBody::Text(text) => Ok((text, output.event_text)),
+            ToolOutputBody::Content(_) => Err(MEDIA_REQUIRES_CONTENT.to_owned()),
+        }
+    }
+
+    pub async fn run_with_content(
+        &self,
+        environment: &SessionEnvironment,
+        name: &str,
+        args: &Value,
+    ) -> Result<ToolOutput, String> {
+        let (result, event) = self.run_with_event(environment, name, args).await?;
+        match result {
+            RunOutput::Text(text) => {
+                let mut output = ToolOutput::text(text);
+                output.event_text = event;
+                Ok(output)
+            }
+            RunOutput::Pdf { text, bytes } => {
+                let mut file_data = String::from("data:application/pdf;base64,");
+                STANDARD.encode_string(bytes, &mut file_data);
+                Ok(media_output(
+                    text,
+                    ToolOutputContent::InputFile {
+                        file_data,
+                        filename: None,
+                        detail: None,
+                    },
+                ))
+            }
+            RunOutput::Image {
+                text: summary,
+                mime,
+                bytes,
+            } => {
+                let path = Path::new(text(args, "Path").unwrap_or_default());
+                let detail = nanocode_image::parse_image_detail(text(args, "Detail"))?;
+                let bounds = nanocode_image::ImageBounds {
+                    max_edge: u32::MAX,
+                    max_bytes: (MAX_IMAGE_DATA_URL_BYTES - "data:image/jpeg;base64,".len()) / 4 * 3,
+                };
+                let image = nanocode_image::prepare_file(path, bytes, detail, Some(bounds))
+                    .await
+                    .map_err(|error| format!("Encountered error in tool execution: {error}"))?;
+                let summary = summary.replace(mime, image.mime);
+                Ok(media_output(
+                    summary,
+                    ToolOutputContent::InputImage {
+                        image_url: image.into_data_url(),
+                        detail,
+                    },
+                ))
+            }
+        }
     }
 
     pub async fn run_output(
@@ -439,27 +531,46 @@ impl Engine {
         name: &str,
         args: &Value,
     ) -> Result<RunOutput, String> {
+        self.run_with_event(environment, name, args)
+            .await
+            .map(|(result, _)| result)
+    }
+
+    async fn run_with_event(
+        &self,
+        environment: &SessionEnvironment,
+        name: &str,
+        args: &Value,
+    ) -> Result<(RunOutput, Option<String>), String> {
         let session = self.session(environment.session_id());
         let step = next_step();
         let created = now();
-        match self
+        let result = match self
             .outcome(&session, Some(environment), name, args, step)
             .await
         {
             Outcome::Output(body) => {
                 let full = with_header(created, now(), &body);
-                Ok(RunOutput::Text(
-                    self.finish_output(&session, name, step, full).await,
-                ))
+                let (text, event) = self.finish_output(&session, name, step, full).await;
+                return Ok((RunOutput::Text(text), event));
             }
             Outcome::Image { mime, bytes } => {
                 let body = format!("Showing binary file of type {mime}");
                 let text = with_header(created, now(), &body);
-                Ok(RunOutput::Image { text, mime, bytes })
+                RunOutput::Image { text, mime, bytes }
             }
-            Outcome::Background(text) => Ok(RunOutput::Text(text)),
-            Outcome::Error(error) => Err(error),
-        }
+            Outcome::Pdf(bytes) => {
+                let text = with_header(
+                    created,
+                    now(),
+                    &format!("Read application/pdf ({} bytes)", bytes.len()),
+                );
+                RunOutput::Pdf { text, bytes }
+            }
+            Outcome::Background(text) => RunOutput::Text(text),
+            Outcome::Error(error) => return Err(error),
+        };
+        Ok((result, None))
     }
 
     async fn finish_output(
@@ -468,15 +579,20 @@ impl Engine {
         tool: &str,
         step: u128,
         full: String,
-    ) -> String {
-        if tool == "read_file" || full.len() <= TRUNCATE_LIMIT {
-            return full;
+    ) -> (String, Option<String>) {
+        if tool == "read_file"
+            || full.len() <= TRUNCATE_LIMIT
+            || (matches!(tool, "run_command" | "search_web")
+                && self.inner.context.settings.tool_output_max_chars.is_some())
+        {
+            return (full, None);
         }
         let file = session.step_file(step);
-        match self.inner.files.write(&file, &full).await {
+        let preview = match self.inner.files.write(&file, &full).await {
             Ok(()) => crate::format::truncate(&full, Some(&file.to_string_lossy())),
             Err(_) => crate::format::truncate(&full, None),
-        }
+        };
+        (preview, Some(full))
     }
 
     async fn outcome(
@@ -487,24 +603,33 @@ impl Engine {
         args: &Value,
         step: u128,
     ) -> Outcome {
-        if let Some(declaration) = crate::declaration(name)
+        let commands = self.inner.context.settings.shell_commands;
+        if let Some(declaration) = crate::session_declaration(name, commands)
             && let Err(error) = crate::validate::validate(declaration, args)
         {
             return Outcome::Error(format!("Encountered error in tool validation: {error}"));
         }
-        let result = match name {
-            "read_file" => files::read_file(
+        let failed =
+            |error| Outcome::Error(format!("Encountered error in tool execution: {error}"));
+        if name == "read_file" {
+            return files::read_file(
+                &self.inner.context,
                 self.inner.files.as_ref(),
                 text(args, "Path").unwrap_or_default(),
                 integer(args, "StartLine"),
                 integer(args, "EndLine"),
                 integer(args, "ByteOffset"),
+                text(args, "Detail"),
             )
             .await
             .map(|content| match content {
                 files::FileContent::Text(text) => Outcome::Output(text),
                 files::FileContent::Image { mime, bytes } => Outcome::Image { mime, bytes },
-            }),
+                files::FileContent::Pdf(bytes) => Outcome::Pdf(bytes),
+            })
+            .unwrap_or_else(failed);
+        }
+        let result = match name {
             "write_file" => files::write_file(
                 self.inner.files.as_ref(),
                 text(args, "Path").unwrap_or_default(),
@@ -529,18 +654,37 @@ impl Engine {
             "ask_question" => Ok(Outcome::Output(ask_question(args))),
             _ => Err(format!("unknown tool {name:?}")),
         };
-        result.unwrap_or_else(|error| {
-            Outcome::Error(format!("Encountered error in tool execution: {error}"))
-        })
+        result.unwrap_or_else(failed)
     }
 
     async fn search_web(&self, args: &Value) -> Result<Outcome, String> {
+        let query = text(args, "query").unwrap_or_default();
+        #[cfg(not(target_family = "wasm"))]
+        if let Some(argv) = &self.inner.context.settings.web_search_command {
+            if self.inner.web.is_none()
+                && let Some(key) = args
+                    .as_object()
+                    .and_then(|args| args.keys().find(|key| key.as_str() != "query"))
+            {
+                return Err(format!("unsupported search_web option: {key}"));
+            }
+            return nanocode_process::run_web_commands(
+                &self.inner.context,
+                &self.inner.workspace,
+                &[nanocode_process::WebCommand {
+                    argv,
+                    input: query,
+                    question: None,
+                }],
+            )
+            .await
+            .map(Outcome::Output);
+        }
         let web = self
             .inner
             .web
             .as_ref()
             .ok_or("no summary returned from GenerateContent")?;
-        let query = text(args, "query").unwrap_or_default();
         web.search(
             query,
             text(args, "domain").filter(|domain| !domain.is_empty()),
@@ -558,12 +702,17 @@ impl Engine {
     ) -> Result<Outcome, String> {
         let command = text(args, "CommandLine").unwrap_or_default().to_owned();
         let summary = text(args, "toolSummary").unwrap_or_default().to_owned();
-        let wait = u64::try_from(
-            integer(args, "WaitMsBeforeAsync")
-                .unwrap_or(500)
-                .clamp(500, 10_000),
-        )
-        .unwrap_or(500);
+        let wait = match self.inner.context.settings.shell_commands {
+            ShellCommands::Background => Some(
+                u64::try_from(
+                    integer(args, "WaitMsBeforeAsync")
+                        .unwrap_or(500)
+                        .clamp(500, 10_000),
+                )
+                .unwrap_or(500),
+            ),
+            ShellCommands::Foreground => None,
+        };
         let daemon = flag(args, "IsDaemon");
         let workspace = self.inner.workspace.clone();
         let started = nanocode_platform::now();
@@ -574,7 +723,7 @@ impl Engine {
             None,
             Some(false),
             true,
-            Some(wait),
+            Some(wait.unwrap_or(MAX_EXEC_YIELD_MS)),
             Some(UNLIMITED),
         )
         .with_output_unit(OutputUnit::Chars)
@@ -597,16 +746,19 @@ impl Engine {
                 .await;
             return Err("the agent closed while the command started".to_owned());
         }
-        let mut output = result.output.clone();
-        loop {
-            let elapsed =
-                u64::try_from(nanocode_platform::elapsed(started).as_millis()).unwrap_or(u64::MAX);
-            let (None, Some(shell_session)) = (result.exit_code, result.session_id) else {
-                break;
+        let mut output = String::new();
+        while let (None, Some(shell_session)) = (result.exit_code, result.session_id) {
+            let poll = if let Some(wait) = wait {
+                let elapsed = u64::try_from(nanocode_platform::elapsed(started).as_millis())
+                    .unwrap_or(u64::MAX);
+                if elapsed >= wait {
+                    break;
+                }
+                wait - elapsed
+            } else {
+                MAX_POLL_YIELD_MS
             };
-            if elapsed >= wait {
-                break;
-            }
+            output.push_str(&result.output);
             result = self
                 .inner
                 .shell
@@ -614,20 +766,34 @@ impl Engine {
                     WriteStdin::new(
                         i32::try_from(shell_session).unwrap_or_default(),
                         String::new(),
-                        Some(wait - elapsed),
+                        Some(poll),
                         Some(UNLIMITED),
                     )
                     .with_output_unit(OutputUnit::Chars)
                     .from_caller(session.owner.clone()),
                 )
                 .await;
-            output.push_str(&result.output);
         }
         if let Some(shell_session) = owned
             && ended(&result)
         {
             session.release(shell_session);
         }
+        if wait.is_none()
+            && let Some(error) = result.error.take()
+        {
+            if result.output != error {
+                output.push_str(&result.output);
+            }
+            if output.is_empty() {
+                return Err(error);
+            }
+            let (preview, _) = self
+                .finish_output(session, "run_command", step, output)
+                .await;
+            return Err(format!("{error}\n{preview}"));
+        }
+        output.push_str(&result.output);
         match (result.exit_code, result.session_id) {
             (Some(code), _) => {
                 if let Some(error) = result.error.filter(|_| output.is_empty()) {

@@ -3,7 +3,6 @@ use std::{path::PathBuf, sync::Arc};
 use crate::{
     ClaudeNestedToolUpdate, ClaudeToolInvocation, ClaudeToolProgress, ClaudeToolReply, ClaudeTools,
     ToolDefinition, ToolResultContent,
-    agent::TOOL_RESULT_TOKEN_LIMIT,
     prompt::{AUDIO_UNSUPPORTED, IMAGE_FILE_UNSUPPORTED, IMAGE_UNPROCESSABLE},
 };
 use nanocode_agent_core::{AgentHandle, NanocodeError, Origin, Result};
@@ -12,7 +11,8 @@ use nanocode_tool_host::{
     Tools,
     contract::{ToolOutputBody, ToolOutputContent},
     embedded::{
-        CodeModeExecution, CodeModeObserver, CodeModeUpdate, NestedToolCall, OwnedToolContext,
+        CodeModeExecution, CodeModeObserver, CodeModeUpdate, NestedToolCall, NestedToolRoute,
+        OwnedToolContext,
     },
     runtime::ToolRuntime,
 };
@@ -33,102 +33,22 @@ pub(crate) fn calling_session(
     fixed: Option<&SessionEnvironment>,
     context: ToolContext<'_>,
 ) -> Option<SessionEnvironment> {
-    fixed.cloned().or_else(|| {
-        (!crate::sim::mutated(crate::sim::Mutation::HandEnvironmentIgnored))
-            .then(|| SessionEnvironment::new(context.session_id(), context.root_session_id()))
-    })
-}
-
-fn exec_schema(cell_yield: Option<std::time::Duration>) -> Arc<Value> {
-    type Schema = (std::time::Duration, Arc<Value>);
-    static DEFAULT: std::sync::LazyLock<Arc<Value>> = std::sync::LazyLock::new(|| {
-        build_exec_schema(nanocode_tool_host::code_mode_spec::DEFAULT_YIELD)
-    });
-    static LATEST: std::sync::LazyLock<nanocode_sync::Atom<Option<Schema>>> =
-        std::sync::LazyLock::new(nanocode_sync::Atom::default);
-    let Some(after) = cell_yield else {
-        return Arc::clone(&DEFAULT);
-    };
-    if let Some(schema) = LATEST.read(|latest| {
-        latest
-            .as_ref()
-            .filter(|(known, _)| *known == after)
-            .map(|(_, schema)| Arc::clone(schema))
-    }) {
-        return schema;
-    }
-    let schema = build_exec_schema(after);
-    LATEST.set(Some((after, Arc::clone(&schema))));
-    schema
-}
-
-fn build_exec_schema(after: std::time::Duration) -> Arc<Value> {
-    Arc::new(json!({
-        "type": "object",
-        "properties": {
-            "code": {"type": "string", "description": "JavaScript source to evaluate."},
-            "yield_time_ms": {"type": "number", "description": format!("Same as the pragma's `yield_time_ms`: how long to wait before a script that is still running yields. Defaults to {} ms.", after.as_millis())},
-            "max_output_tokens": {"type": "number", "description": "Same as the pragma's `max_output_tokens`: the token budget for this call's direct results. Omit for no budget of its own."}
-        },
-        "required": ["code"],
-        "additionalProperties": false,
-    }))
-}
-
-fn shared_description(name: &str, description: String) -> Arc<str> {
-    static DESCRIPTIONS: std::sync::LazyLock<
-        nanocode_sync::Atom<std::collections::HashMap<String, Arc<str>>>,
-    > = std::sync::LazyLock::new(nanocode_sync::Atom::default);
-    if let Some(shared) = DESCRIPTIONS.read(|known| {
-        known
-            .get(name)
-            .filter(|known| ***known == *description)
-            .cloned()
-    }) {
-        return shared;
-    }
-    let shared: Arc<str> = Arc::from(description);
-    DESCRIPTIONS.update(|known| {
-        known.insert(name.to_owned(), Arc::clone(&shared));
-    });
-    shared
-}
-
-struct ExecDescription {
-    source: Arc<str>,
-    shared: Arc<str>,
-}
-
-fn exec_description(description: &Arc<str>) -> Arc<str> {
-    static LATEST: std::sync::LazyLock<nanocode_sync::Atom<Option<ExecDescription>>> =
-        std::sync::LazyLock::new(nanocode_sync::Atom::default);
-    if let Some(shared) = LATEST.read(|latest| {
-        latest
-            .as_ref()
-            .filter(|latest| Arc::ptr_eq(&latest.source, description))
-            .map(|latest| Arc::clone(&latest.shared))
-    }) {
-        return shared;
-    }
-    let shared = shared_description(
-        "exec",
-        format!(
-            "{description}\n\nPass the complete JavaScript source as the `code` string. `yield_time_ms` and `max_output_tokens` may be given as arguments beside `code` instead of in the pragma.\n\nImages reach you at the size the model accepts, whatever their `detail`; an image `file_id` arrives as a note that it was omitted. A result keeps at most {TOOL_RESULT_TOKEN_LIMIT} tokens of text (about 4 characters each), cut in the middle at `…N tokens truncated…`."
-        ),
-    );
-    LATEST.set(Some(ExecDescription {
-        source: Arc::clone(description),
-        shared: Arc::clone(&shared),
-    }));
-    shared
+    nanocode_backend_claude_tools::sim::calling_session(fixed, context)
 }
 
 pub fn install_shared_tools(
     workspace: PathBuf,
     handle: &AgentHandle,
     selected: Tools,
+    context: Arc<nanocode_home::SessionContext>,
 ) -> Result<ClaudeTools> {
-    install(&selected, workspace, handle, InstallMode::default())
+    install(
+        &selected,
+        workspace,
+        handle,
+        InstallMode::default(),
+        context,
+    )
 }
 
 pub(super) fn install(
@@ -136,6 +56,7 @@ pub(super) fn install(
     workspace: PathBuf,
     handle: &AgentHandle,
     mode: InstallMode,
+    context: Arc<nanocode_home::SessionContext>,
 ) -> Result<ClaudeTools> {
     let tools = tools
         .clone()
@@ -147,6 +68,7 @@ pub(super) fn install(
         workspace.clone(),
         Vec::new(),
         &tools,
+        Arc::clone(&context),
     ));
 
     let guard = Arc::new(RuntimeGuard {
@@ -237,7 +159,8 @@ pub(super) fn install(
             subagent_hold,
         );
     }
-    native.shared_catalog = Some((tools, workspace, handle.clone(), mode));
+    native.tool_runtime = Some(runtime);
+    native.shared_catalog = Some((tools, workspace, handle.clone(), mode, context));
     Ok(native)
 }
 
@@ -501,7 +424,7 @@ async fn start_monitor(
         .await
         .map_err(|error| error.to_string())?;
     if !output.success {
-        return tool_reply(output);
+        return prepared_tool_reply(output).await;
     }
     let started = output.take_structured_result();
     let (Some(id), Some(file)) = (
@@ -706,7 +629,7 @@ fn catalog(
     mut native: ClaudeTools,
     runtime: &Arc<ToolRuntime>,
     session_id: &str,
-    cell_yield: Option<std::time::Duration>,
+    _cell_yield: Option<std::time::Duration>,
     watches: Option<Option<&Arc<Watches>>>,
 ) -> Result<ClaudeTools> {
     for definition in flatten(runtime.model_specs(session_id)) {
@@ -719,20 +642,14 @@ fn catalog(
             _ => None,
         };
         let (name, description, input_schema, call) = match definition {
-            RuntimeDefinition::Custom {
-                name, description, ..
-            } if &*name == "exec" => (
-                name,
-                exec_description(&description),
-                exec_schema(cell_yield).into(),
-                Call::Exec,
-            ),
             RuntimeDefinition::Function {
                 name,
                 description,
                 parameters,
                 ..
-            } if &*name == "wait" => (name, description, parameters, Call::Wait),
+            } if &*name == nanocode_tool_host::code_mode::PYTHON_TOOL_NAME => {
+                (name, description, parameters, Call::Python)
+            }
             RuntimeDefinition::Function {
                 name,
                 description,
@@ -761,7 +678,7 @@ fn catalog(
         };
         let tool_name = name.to_string();
         native.shared_tool_names.insert(tool_name.clone());
-        if matches!(call, Call::Exec) {
+        if matches!(call, Call::Python) {
             native.cells.insert(tool_name.clone());
         }
         let definition = ToolDefinition {
@@ -789,8 +706,7 @@ fn catalog(
 
 #[derive(Clone)]
 enum Call {
-    Exec,
-    Wait,
+    Python,
     Function(Arc<str>),
 }
 
@@ -823,27 +739,13 @@ impl Call {
         let context = tool_context(invocation);
         let mut progress = Progress(invocation.progress.as_ref());
         let execution = match self {
-            Self::Exec => {
-                let code = input
-                    .get("code")
-                    .and_then(Value::as_str)
-                    .ok_or("exec requires a `code` string")?;
-                let code = nanocode_tool_host::code_mode::source_with_options(
-                    code,
-                    input.get("yield_time_ms"),
-                    input.get("max_output_tokens"),
-                )?;
+            Self::Python => {
                 runtime
                     .execute_code_owned_with_updates(
-                        &code,
+                        &input.to_string(),
                         OwnedToolContext::from_context(context),
                         &mut progress,
                     )
-                    .await
-            }
-            Self::Wait => {
-                runtime
-                    .wait_for_code_with_updates(&input.to_string(), context, &mut progress)
                     .await
             }
             Self::Function(name) => {
@@ -875,11 +777,14 @@ impl Call {
                     .execute_tool(&name, input, context)
                     .await
                     .map_err(|error| error.to_string())?;
-                return tool_reply(output);
+                return prepared_tool_reply(output).await;
             }
         }
         .map_err(|error| error.to_string())?;
-        Ok(code_reply(execution, &invocation.call_id))
+        if let Some(progress) = &invocation.progress {
+            progress.settled(&execution);
+        }
+        Ok(code_reply(execution, &invocation.call_id).await)
     }
 
     async fn recover(
@@ -888,22 +793,22 @@ impl Call {
         invocation: &ClaudeToolInvocation,
     ) -> std::result::Result<ClaudeToolReply, String> {
         let context = tool_context(invocation);
-        if matches!(name, "exec" | "wait") {
+        if name == nanocode_tool_host::code_mode::PYTHON_TOOL_NAME {
             return match runtime.recover_code(context).await {
-                Ok(Some(execution)) => Ok(code_reply(execution, &invocation.call_id)),
+                Ok(Some(execution)) => Ok(code_reply(execution, &invocation.call_id).await),
                 Ok(None) => Err("not recovered".into()),
                 Err(error) if error.is_unsent() => Err(crate::agent::NOT_DISPATCHED.into()),
                 Err(error) => Err(error.to_string()),
             };
         }
         match runtime.recover_tool(name, context).await {
-            Some(output) => tool_reply(output),
+            Some(output) => prepared_tool_reply(output).await,
             None => Err("not recovered".into()),
         }
     }
 }
 
-fn tool_context(invocation: &ClaudeToolInvocation) -> ToolContext<'_> {
+pub(crate) fn tool_context(invocation: &ClaudeToolInvocation) -> ToolContext<'_> {
     tool_context_as(invocation, &invocation.call_id)
 }
 
@@ -919,6 +824,13 @@ fn tool_context_as<'a>(invocation: &'a ClaudeToolInvocation, call_id: &'a str) -
     .with_turn_id(Some(&invocation.turn_id))
     .with_host_context(invocation.host_context.as_deref())
     .with_instruction_revision(invocation.instruction_revision)
+}
+
+pub(crate) async fn prepared_tool_reply(
+    mut output: ToolOutput,
+) -> std::result::Result<ClaudeToolReply, String> {
+    nanocode_image::prepare_output_images(&mut output.output).await;
+    tool_reply(output)
 }
 
 pub(crate) fn tool_reply(mut output: ToolOutput) -> std::result::Result<ClaudeToolReply, String> {
@@ -950,27 +862,36 @@ impl CodeModeObserver for Progress<'_> {
     }
 
     fn update(&mut self, update: CodeModeUpdate<'_>) {
+        self.update_routed(update, NestedToolRoute::Direct);
+    }
+
+    fn update_routed(&mut self, update: CodeModeUpdate<'_>, route: NestedToolRoute) {
         let Some(progress) = self.0 else {
             return;
         };
-        progress.update(match update {
-            CodeModeUpdate::NestedCallStarted {
-                call_id,
-                name,
-                input,
-            } => ClaudeNestedToolUpdate::Started {
-                call_id: call_id.to_owned(),
-                name: name.to_owned(),
-                input: input.clone(),
+        progress.update_routed(
+            match update {
+                CodeModeUpdate::NestedCallStarted {
+                    call_id,
+                    name,
+                    input,
+                } => ClaudeNestedToolUpdate::Started {
+                    call_id: call_id.to_owned(),
+                    name: name.to_owned(),
+                    input: input.clone(),
+                },
+                CodeModeUpdate::NestedCallCompleted(call) => ClaudeNestedToolUpdate::Completed(
+                    nested_call(call, call.input.clone(), call.structured_result.clone()),
+                ),
+                CodeModeUpdate::Notification(notification) => {
+                    ClaudeNestedToolUpdate::Notification {
+                        call_id: notification.call_id.clone(),
+                        text: notification.text.clone(),
+                    }
+                }
             },
-            CodeModeUpdate::NestedCallCompleted(call) => ClaudeNestedToolUpdate::Completed(
-                nested_call(call, call.input.clone(), call.structured_result.clone()),
-            ),
-            CodeModeUpdate::Notification(notification) => ClaudeNestedToolUpdate::Notification {
-                call_id: notification.call_id.clone(),
-                text: notification.text.clone(),
-            },
-        });
+            route,
+        );
     }
 }
 
@@ -988,7 +909,9 @@ fn nested_call(call: &NestedToolCall, input: Value, structured_result: Value) ->
     Value::Object(fields)
 }
 
-fn code_reply(mut execution: CodeModeExecution, call_id: &str) -> ClaudeToolReply {
+async fn code_reply(mut execution: CodeModeExecution, call_id: &str) -> ClaudeToolReply {
+    nanocode_image::prepare_output_images(&mut execution.output).await;
+    execution.prepare_nested_images().await;
     let emitted_images = match &execution.output {
         ToolOutputBody::Content(items) => items
             .iter()
@@ -1188,7 +1111,7 @@ fn block(item: ToolOutputContent) -> Value {
             json!({"type": "text", "text": IMAGE_FILE_UNSUPPORTED})
         }
         ToolOutputContent::InputAudio { .. } => json!({"type": "text", "text": AUDIO_UNSUPPORTED}),
-        ToolOutputContent::InputFile { file_data } => {
+        ToolOutputContent::InputFile { file_data, .. } => {
             match file_data
                 .strip_prefix("data:")
                 .and_then(|rest| rest.split_once(";base64,"))
@@ -1213,9 +1136,9 @@ fn block(item: ToolOutputContent) -> Value {
                 None => json!({"type": "document", "source": {"type": "url", "url": file_data}}),
             }
         }
-        other => json!({
+        ToolOutputContent::EncryptedContent { encrypted_content } => json!({
             "type": "text",
-            "text": serde_json::to_string(&other).unwrap_or_default(),
+            "text": nanocode_types::preview::opaque(&encrypted_content).to_string(),
         }),
     }
 }
@@ -1250,4 +1173,64 @@ fn recursive_schema(schema: &Value) -> bool {
         }
     }
     visit(schema, schema, &mut Vec::new())
+}
+
+#[cfg(all(test, not(target_family = "wasm")))]
+mod python_tool_tests {
+    use super::*;
+
+    #[test]
+    fn claude_advertises_native_python_tool_with_no_js_exec() {
+        let dir = std::env::temp_dir().join(format!(
+            "nanocode-claude-py-{}",
+            nanocode_platform::uuid_v4()
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let context = Arc::new(nanocode_home::SessionContext::new(
+            dir.clone(),
+            nanocode_home::SessionSettings::default(),
+            Vec::new(),
+            nanocode_home::SessionShell::Disabled,
+            None,
+        ));
+        let tools = crate::defaults::hand_tools(dir.clone(), Arc::clone(&context))
+            .expect("claude hand tools");
+        let runtime = Arc::new(ToolRuntime::new_with_tools(
+            dir.clone(),
+            Vec::new(),
+            &tools,
+            context,
+        ));
+        let native = catalog(ClaudeTools::new(), &runtime, "claude-py-test", None, None)
+            .expect("claude catalog");
+        let defs = native.definitions();
+        let names: Vec<&str> = defs.iter().map(|def| def.name.as_str()).collect();
+        assert!(names.contains(&"python"), "missing python tool: {names:?}");
+        assert!(
+            !names.contains(&"exec"),
+            "unexpected JS exec tool: {names:?}"
+        );
+        assert!(
+            !names.contains(&"wait"),
+            "unexpected JS wait tool: {names:?}"
+        );
+        assert!(native.cells.contains("python"));
+        let py_def = defs
+            .iter()
+            .find(|def| def.name == "python")
+            .expect("python definition");
+        assert!(py_def.description.contains("tools."));
+        assert!(
+            py_def.description.contains("tools.Read") || py_def.description.contains("tools.Bash")
+        );
+        assert!(
+            !py_def
+                .input_schema
+                .as_value()
+                .to_string()
+                .contains("exclusiveMinimum")
+        );
+        assert!(!runtime.supports_parallel_tool_calls("python"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

@@ -8,7 +8,7 @@ pub(in crate::agent) enum PromptCacheKeyMode {
 }
 
 pub(in crate::agent) struct BranchSpawner {
-    pub(in crate::agent) instant_tool_steering: bool,
+    pub(in crate::agent) transient: bool,
     pub(in crate::agent) config: Arc<ModelConfig>,
     pub(in crate::agent) tools: ToolsConfiguration,
     pub(in crate::agent) spawn_factory: Option<Arc<dyn backend::AgentFactory>>,
@@ -75,7 +75,6 @@ impl BranchSpawner {
 
     fn with_execution(&self, execution: ExecutionConfig) -> Self {
         Self {
-            instant_tool_steering: self.instant_tool_steering,
             config: Arc::clone(&self.config),
             tools: self.tools.clone(),
             spawn_factory: self.spawn_factory.clone(),
@@ -98,6 +97,7 @@ impl BranchSpawner {
             restored_snapshot: None,
             host_context: self.host_context.as_ref().map(Arc::clone),
             service_factory: Arc::clone(&self.service_factory),
+            transient: false,
             initial_developer_messages: Vec::new(),
         }
     }
@@ -193,10 +193,11 @@ impl BranchSpawner {
         store: nanocode_durability::SharedStore,
         session_id: SessionId,
         workspace: Arc<str>,
-        initial: InitialResume,
-        origin: crate::Origin,
+        mut initial: InitialResume,
+        latest_from: Option<String>,
     ) -> Result<(Agent, AgentEvents)> {
         if !crate::sim::mutated(crate::sim::Mutation::FactsForkInMemory) {
+            initial = self.at_fork_boundary(&store, latest_from, initial).await?;
             let record = self.facts_record(&session_id, Some(&workspace));
             let explicit_prompt_cache_key = (self.prompt_cache_key_mode
                 == PromptCacheKeyMode::Explicit)
@@ -208,6 +209,7 @@ impl BranchSpawner {
                 session_id.to_string(),
                 record,
                 explicit_prompt_cache_key,
+                &self.context_source.session_context().settings,
             )
             .await?;
             if opened.snapshot.is_some()
@@ -220,6 +222,7 @@ impl BranchSpawner {
             self.child_journal = Some(journal);
             self.execution.set_policy(opened.policy);
         }
+        let origin = self.lineage.origin;
         let service = (self.service_factory)(Arc::clone(&self.config));
         spawn_agent_driver(
             self,
@@ -229,6 +232,49 @@ impl BranchSpawner {
             Some(initial),
             crate::session::SessionStart::New(origin),
         )
+    }
+
+    pub(super) async fn spawn_transient_fork(
+        mut self,
+        store: Option<nanocode_durability::SharedStore>,
+        session_id: SessionId,
+        workspace: Arc<str>,
+        mut initial: InitialResume,
+        latest_from: Option<String>,
+    ) -> Result<(Agent, AgentEvents)> {
+        if let Some(store) = &store {
+            initial = self.at_fork_boundary(store, latest_from, initial).await?;
+        }
+        self.transient = true;
+        if crate::sim::mutated(crate::sim::Mutation::TransientForkChangesCacheKey) {
+            initial = initial.rekeyed(Arc::from(session_id.to_string()));
+        }
+        let origin = self.lineage.origin;
+        let service = (self.service_factory)(Arc::clone(&self.config));
+        spawn_agent_driver(
+            self,
+            session_id,
+            Some(workspace),
+            service,
+            Some(initial),
+            crate::session::SessionStart::New(origin),
+        )
+    }
+
+    async fn at_fork_boundary(
+        &mut self,
+        store: &nanocode_durability::SharedStore,
+        latest_from: Option<String>,
+        initial: InitialResume,
+    ) -> Result<InitialResume> {
+        let Some(parent) = latest_from else {
+            return Ok(initial);
+        };
+        let Some(snapshot) = SessionSnapshot::fork_boundary(store, &parent).await? else {
+            return Ok(initial);
+        };
+        self.restored_snapshot = Some(snapshot.clone());
+        Ok(InitialResume::from_resume(snapshot.into_resume()?))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -339,6 +385,7 @@ impl BranchSpawner {
             session_id.to_string(),
             record,
             explicit_prompt_cache_key,
+            &self.context_source.session_context().settings,
         )
         .await?;
         self.child_journal = Some(journal);
@@ -480,7 +527,6 @@ impl BranchSpawner {
             };
         let spawner = Self {
             config: Arc::new(config),
-            instant_tool_steering: self.instant_tool_steering,
             tools: self.tools.clone(),
             spawn_factory: self.spawn_factory.clone(),
 
@@ -506,6 +552,7 @@ impl BranchSpawner {
             restored_snapshot: None,
             host_context,
             service_factory: Arc::clone(&self.service_factory),
+            transient: false,
             initial_developer_messages: Vec::new(),
         };
         Ok((spawner, session_id))

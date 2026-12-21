@@ -1,4 +1,5 @@
 use std::{
+    cell::Cell,
     sync::atomic::{AtomicU8, AtomicU64, Ordering},
     time::Duration,
 };
@@ -32,15 +33,38 @@ pub fn pause_before_drive(pause: Duration) {
     PAUSE_NS.store(nanos, Ordering::SeqCst);
 }
 
+type Wake = Box<dyn FnOnce() + Send>;
+
+thread_local! {
+    static COMPETING_TURN: Cell<Option<Wake>> = const { Cell::new(None) };
+}
+
+pub fn compete_on_next_pause(wake: impl FnOnce() + Send + 'static) {
+    assert!(COMPETING_TURN.replace(Some(Box::new(wake))).is_none());
+}
+
 pub(crate) fn mutated(mutation: Mutation) -> bool {
     MUTATION.load(Ordering::Relaxed) == mutation as u8
 }
 
 pub(crate) fn pause() {
     let nanos = PAUSE_NS.load(Ordering::Relaxed);
-    if nanos > 0 {
-        std::thread::sleep(Duration::from_nanos(nanos));
+    if nanos == 0 {
+        return;
     }
+    let Some(wake) = COMPETING_TURN.take() else {
+        std::thread::sleep(Duration::from_nanos(nanos));
+        return;
+    };
+    let reactor = crate::reactor::home().expect("the driver has a reactor");
+    std::thread::scope(|scope| {
+        scope.spawn(move || {
+            wake();
+            while !reactor.try_turn(Some(Duration::ZERO), || false, || {}) {
+                std::thread::yield_now();
+            }
+        });
+    });
 }
 
 pub fn rescue() {

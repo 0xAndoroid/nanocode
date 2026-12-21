@@ -1,0 +1,1456 @@
+use crate::{
+    CodeModeToolset, MCP_DISPATCH_TOOL, ToolContext, ToolOutputBody, ToolOutputContent,
+    code_mode::CellGuard,
+    code_mode_description::{normalize_python_identifier, python_tool_alias},
+    embedded::{
+        CodeModeObserver, CodeModeUpdate, NestedToolCall, NestedToolRoute, OwnedToolContext,
+    },
+};
+use nanocode_io::{
+    AsyncBufReadExt as _, AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, BufReader,
+};
+use nanocode_sync::{InOrder, StreamExt as _};
+use nanocode_tool_contracts::ToolReceipt;
+use serde_json::{Value, json};
+use std::{collections::HashMap, ffi::OsString, io, sync::Arc, time::Duration};
+
+const BRIDGE_TOKEN_BYTES: usize = 32;
+const BRIDGE_TOKEN_LINE_LEN: usize = 2 * BRIDGE_TOKEN_BYTES + 1;
+
+#[cfg(unix)]
+static SOCKET_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+#[cfg(unix)]
+pub(super) struct BridgeListener {
+    listener: nanocode_executor::UnixListener,
+    path: std::path::PathBuf,
+}
+
+#[cfg(unix)]
+impl BridgeListener {
+    pub(super) fn bind() -> io::Result<Self> {
+        use std::os::unix::fs::PermissionsExt as _;
+        let path = std::env::temp_dir().join(format!(
+            "nc-py-{}-{}.sock",
+            std::process::id(),
+            SOCKET_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_file(&path);
+        let listener = nanocode_executor::UnixListener::bind(&path)?;
+        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+        Ok(Self { listener, path })
+    }
+
+    pub(super) fn env_vars(&self) -> (OsString, Option<OsString>) {
+        (self.path.as_os_str().to_os_string(), None)
+    }
+
+    pub(super) const fn auth_token(&self) -> Option<&str> {
+        None
+    }
+
+    pub(super) async fn accept(&self) -> io::Result<nanocode_executor::UnixStream> {
+        self.listener.accept().await.map(|(stream, _)| stream)
+    }
+}
+
+#[cfg(unix)]
+impl Drop for BridgeListener {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+#[cfg(windows)]
+pub(super) type BridgeListener = TcpBridgeListener;
+
+#[cfg(any(windows, test))]
+pub(super) struct TcpBridgeListener {
+    listener: nanocode_executor::TcpListener,
+    addr: std::net::SocketAddr,
+    token: String,
+}
+
+#[cfg(any(windows, test))]
+impl TcpBridgeListener {
+    pub(super) fn bind() -> io::Result<Self> {
+        let std_listener =
+            std::net::TcpListener::bind(std::net::SocketAddr::from(([127, 0, 0, 1], 0)))?;
+        let addr = std_listener.local_addr()?;
+        let listener = nanocode_executor::TcpListener::from_std(std_listener)?;
+        let token = generate_bridge_token()?;
+        Ok(Self {
+            listener,
+            addr,
+            token,
+        })
+    }
+
+    pub(super) fn env_vars(&self) -> (OsString, Option<OsString>) {
+        (
+            OsString::from(format!("tcp://{}", self.addr)),
+            Some(OsString::from(&self.token)),
+        )
+    }
+
+    pub(super) fn auth_token(&self) -> Option<&str> {
+        Some(&self.token)
+    }
+
+    pub(super) async fn accept(&self) -> io::Result<nanocode_executor::TcpStream> {
+        loop {
+            let (stream, peer) = self.listener.accept().await?;
+            if !peer.ip().is_loopback() {
+                continue;
+            }
+            let _ = stream.set_nodelay(true);
+            return Ok(stream);
+        }
+    }
+}
+
+#[cfg(any(windows, test))]
+fn generate_bridge_token() -> io::Result<String> {
+    let mut raw = [0_u8; BRIDGE_TOKEN_BYTES];
+    nanocode_platform::fill_random(&mut raw)?;
+    let mut hex = String::with_capacity(raw.len() * 2);
+    for byte in raw {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    Ok(hex)
+}
+
+fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
+    let mut diff = left.len() ^ right.len();
+    for (&a, &b) in left.iter().zip(right.iter()) {
+        diff |= usize::from(a ^ b);
+    }
+    diff == 0
+}
+
+pub(super) const BOOTSTRAP_PY: &str = r#"
+class ToolCallError(RuntimeError):
+    def __init__(self, tool, message, output=None, structured_result=None):
+        super().__init__(message)
+        self.tool = tool
+        self.output = output
+        self.structured_result = structured_result
+
+class _ImageURL(str):
+    def __repr__(self):
+        size = (len(self) - self.index(",") - 1) * 3 // 4 - self.count("=", -2)
+        return f"[{self[5:self.index(';')]}, {size} bytes; str(value) gives the image URL]"
+
+def _wrap_image_urls(reply):
+    import re as _re
+    image = _re.compile(r"data:image/[^;,\s]+(?:;[^,]*)?;base64,[a-z0-9+/]+={0,2}", _re.I)
+    pending = [reply]
+    while pending:
+        obj = pending.pop()
+        for key, value in (obj.items() if isinstance(obj, dict) else enumerate(obj)):
+            if isinstance(value, (dict, list)):
+                pending.append(value)
+            elif isinstance(value, str) and image.fullmatch(value):
+                obj[key] = _ImageURL(value)
+
+class _NanocodeTools:
+    def _rpc(self, payload):
+        import json as _json, os as _os, socket as _socket
+        sock_path = _os.environ.get("NANOCODE_TOOL_BRIDGE_SOCK")
+        if not sock_path:
+            raise RuntimeError("nanocode tool bridge is unavailable outside a python tool call")
+        data = (_json.dumps(payload, separators=(",", ":")) + "\n").encode("utf-8")
+        if sock_path.startswith("tcp://"):
+            token = _os.environ.get("NANOCODE_TOOL_BRIDGE_TOKEN")
+            if not token or len(token) != 64 or any(ch not in "0123456789abcdef" for ch in token):
+                raise RuntimeError("nanocode tool bridge token is unavailable")
+            data = (token + "\n").encode("ascii") + data
+            host, _, port = sock_path[6:].rpartition(":")
+            family, address = _socket.AF_INET, (host, int(port))
+        else:
+            family, address = _socket.AF_UNIX, sock_path
+        with _socket.socket(family, _socket.SOCK_STREAM) as conn:
+            if family == _socket.AF_INET:
+                conn.setsockopt(_socket.IPPROTO_TCP, _socket.TCP_NODELAY, 1)
+            conn.connect(address)
+            conn.sendall(data)
+            # Do not SHUT_WR: the bridge reads newline-delimited frames and closes right after replying,
+            # which makes macOS shutdown() raise ENOTCONN even when the reply is already buffered.
+            chunks = []
+            while True:
+                chunk = conn.recv(65536)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+        if not chunks:
+            raise RuntimeError("nanocode tool bridge closed without a response")
+        data = b"".join(chunks)
+        reply = _json.loads(data)
+        if b"data:image/" in data.lower():
+            _wrap_image_urls(reply)
+        if not reply.get("ok"):
+            raise ToolCallError(payload.get("tool", ""), reply.get("error", "tool bridge error"))
+        return reply
+
+    def _answer(self, label, reply):
+        if not reply.get("success", False):
+            msg = reply.get("error") or reply.get("output") or f"tool {label} failed"
+            raise ToolCallError(label, msg, reply.get("output"), reply.get("structured_result"))
+        structured = reply.get("structured_result")
+        if structured is not None:
+            return structured
+        return reply.get("output", "")
+
+    def list(self, /, server=None):
+        if server is None:
+            return self._rpc({"op": "list"}).get("tools", [])
+        return self._answer(f"list({server!r})", self._rpc({"op": "list", "server": server}))
+
+    def search(self, query, /, server=None, limit=None):
+        payload = {"op": "search", "query": query, "server": server, "limit": limit}
+        return self._answer("search", self._rpc(payload))
+
+    def describe(self, name, /):
+        return self._answer(name, self._rpc({"op": "describe", "tool": name}))
+
+    def call(self, name, /, *args, **kwargs):
+        if args:
+            if len(args) == 1 and isinstance(args[0], (dict, str)) and not kwargs:
+                arguments = args[0]
+            else:
+                raise TypeError(f"tools.{name}() expects keyword arguments or a single dict/str argument")
+        else:
+            arguments = kwargs
+        return self._answer(name, self._rpc({"op": "call", "tool": name, "arguments": arguments}))
+
+    def __getattr__(self, name, /):
+        if name.startswith("_"):
+            raise AttributeError(name)
+        if name.startswith("mcp__"):
+            return _McpTool(self, name)
+        def _invoke(*args, **kwargs):
+            return self.call(name, *args, **kwargs)
+        _invoke.__name__ = name
+        return _invoke
+
+    def __dir__(self):
+        base = ["call", "describe", "list", "search"]
+        try:
+            names = [entry.get("python_name") or entry.get("name") for entry in self.list()]
+            return sorted({*base, *(n for n in names if n)})
+        except Exception:
+            return base
+
+    def __repr__(self):
+        try:
+            names = [entry.get("python_name") or entry.get("name") for entry in self.list()]
+            return f"<NanocodeTools [{', '.join(n for n in names if n)}]>"
+        except Exception:
+            return "<NanocodeTools>"
+
+class _McpTool:
+    def __init__(self, tools, name):
+        self._tools = tools
+        self.__name__ = name
+
+    def __call__(self, *args, **kwargs):
+        return self._tools.call(self.__name__, *args, **kwargs)
+
+    @property
+    def __doc__(self):
+        import json as _json
+        try:
+            described = self._tools.describe(self.__name__)
+        except ToolCallError as error:
+            return str(error)
+        parts = [described.get("description") or ""]
+        for key, label in (("inputSchema", "Input schema"), ("outputSchema", "Output schema")):
+            if described.get(key) is not None:
+                parts.append(f"{label}:\n{_json.dumps(described[key], indent=2)}")
+        return "\n\n".join(part for part in parts if part)
+
+    def __repr__(self):
+        return f"<MCP tool {self.__name__}>"
+
+tools = _NanocodeTools()
+"#;
+
+#[derive(Default)]
+pub(super) struct Policy {
+    pub(super) concurrent: Option<usize>,
+    pub(super) guard: Option<CellGuard>,
+    sequence: u64,
+    dispatches: u64,
+    pub(super) unresolved: usize,
+    calls: HashMap<String, u64>,
+    refused: usize,
+    failures: usize,
+    stalled_since: Option<nanocode_platform::Instant>,
+    pub(super) stopped: Option<&'static str>,
+}
+
+impl Policy {
+    pub(super) fn new(concurrent: Option<usize>, guard: Option<CellGuard>) -> Self {
+        Self {
+            concurrent,
+            guard,
+            ..Self::default()
+        }
+    }
+    fn admit(&mut self, name: &str) -> Result<(), &'static str> {
+        if self.concurrent == Some(0) {
+            return Err("nested calls are disabled");
+        }
+        if let Some(guard) = self.guard {
+            let count = self.calls.entry(name.to_owned()).or_default();
+            if *count >= guard.calls_per_tool {
+                self.refused += 1;
+                let message = "nested call limit for this tool exceeded";
+                if self.refused >= guard.refused_before_stop {
+                    self.stopped = Some(message);
+                }
+                return Err(message);
+            }
+            *count += 1;
+        }
+        Ok(())
+    }
+
+    fn start(&mut self, parent: &str, route: NestedToolRoute) -> String {
+        match route {
+            NestedToolRoute::Direct => {
+                self.sequence += 1;
+                format!("{parent}/code-{}", self.sequence)
+            }
+            NestedToolRoute::McpDispatch => {
+                self.dispatches += 1;
+                self.unresolved += 1;
+                format!("{parent}/code-m{}", self.dispatches)
+            }
+        }
+    }
+
+    fn completed(&mut self, success: bool) {
+        let Some(guard) = self.guard else {
+            return;
+        };
+        if success {
+            self.failures = 0;
+            self.stalled_since = None;
+        } else {
+            self.failures += 1;
+            if self.failures >= guard.failing_streak {
+                self.stalled_since
+                    .get_or_insert_with(nanocode_platform::now);
+            }
+        }
+    }
+
+    pub(super) fn remaining(&self) -> Option<Duration> {
+        Some(
+            self.guard?
+                .failing_stall
+                .saturating_sub(nanocode_platform::elapsed(self.stalled_since?)),
+        )
+    }
+}
+
+pub(super) struct BridgeCatalog {
+    entries: Vec<Value>,
+    lookup: HashMap<String, String>,
+    mcp: bool,
+}
+
+impl BridgeCatalog {
+    pub(super) fn from_toolset(toolset: &dyn CodeModeToolset) -> Self {
+        let mut entries = Vec::new();
+        let mut lookup = HashMap::new();
+        let mut mcp = false;
+        for meta in toolset.nested_tool_metadata() {
+            let Some(canonical) = meta
+                .get("tool_name")
+                .or_else(|| meta.get("name"))
+                .and_then(Value::as_str)
+            else {
+                continue;
+            };
+            if crate::embedded::host_owned_name(canonical) {
+                continue;
+            }
+            if canonical == MCP_DISPATCH_TOOL {
+                mcp = true;
+                continue;
+            }
+            let py_name = normalize_python_identifier(canonical);
+            let alias = python_tool_alias(canonical);
+            lookup.insert(canonical.to_owned(), canonical.to_owned());
+            lookup
+                .entry(py_name.clone())
+                .or_insert_with(|| canonical.to_owned());
+            if let Some(alias_name) = &alias {
+                lookup
+                    .entry(alias_name.clone())
+                    .or_insert_with(|| canonical.to_owned());
+            }
+            let mut entry = json!({
+                "name": canonical,
+                "python_name": py_name,
+                "description": meta.get("description").and_then(Value::as_str).unwrap_or(""),
+                "parameters": meta.get("input_schema").cloned().unwrap_or(Value::Null),
+            });
+            if let Some(alias_name) = alias {
+                entry["alias"] = Value::String(alias_name);
+            }
+            entries.push(entry);
+        }
+        Self {
+            entries,
+            lookup,
+            mcp,
+        }
+    }
+
+    fn routes_to_mcp(&self, canonical: &str) -> bool {
+        self.mcp && canonical.starts_with("mcp__") && !self.lookup.contains_key(canonical)
+    }
+
+    fn resolve(&self, requested: &str) -> String {
+        if let Some(canonical) = self.lookup.get(requested) {
+            return canonical.clone();
+        }
+        let normalized = normalize_python_identifier(requested);
+        if let Some(canonical) = self.lookup.get(&normalized) {
+            return canonical.clone();
+        }
+        requested.to_owned()
+    }
+}
+
+enum Completion {
+    Direct(NestedToolCall),
+    Settled,
+    Uncertain,
+}
+
+fn dispatch_uncertain(text: &str, structured: &Value) -> bool {
+    if structured["isError"] == true && structured["content"].is_array() {
+        return false;
+    }
+    text.contains("outcome unknown")
+        || text.contains("outcome is unknown")
+        || text.contains("unknown outcome")
+        || text.contains("outcomes as unknown")
+        || text.contains("brain callback's result was not sent")
+        || text.starts_with("failed to encode MCP tool result:")
+        || text == "aborted"
+        || text == "channel closed"
+        || text == crate::remote::BRAIN_DISCONNECTED
+}
+
+struct InFlightOutcome<S> {
+    stream: S,
+    response_line: Vec<u8>,
+    completion: Completion,
+    success: bool,
+    attachments: Vec<ToolOutputContent>,
+    receipts: Vec<Arc<dyn ToolReceipt>>,
+}
+
+#[derive(Default)]
+pub(super) struct BridgeOutput {
+    pub(super) calls: Vec<NestedToolCall>,
+    pub(super) attachments: Vec<ToolOutputContent>,
+    pub(super) receipts: Vec<Arc<dyn ToolReceipt>>,
+}
+
+pub(super) struct BridgeCallContext<'a> {
+    pub(super) token: Option<&'a str>,
+    pub(super) catalog: &'a BridgeCatalog,
+    pub(super) tools: &'a Arc<dyn CodeModeToolset>,
+    pub(super) context: &'a Arc<OwnedToolContext>,
+    pub(super) session_context: &'a nanocode_home::SessionContext,
+    pub(super) parent_started: nanocode_platform::Instant,
+}
+
+pub(super) async fn serve_bridge<S, A, T>(
+    mut accept: impl FnMut() -> A,
+    exit: impl Future<Output = T>,
+    call_ctx: BridgeCallContext<'_>,
+    policy: &mut Policy,
+    observer: &mut dyn CodeModeObserver,
+    output: &mut BridgeOutput,
+) -> Option<T>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    A: Future<Output = io::Result<S>>,
+{
+    let token: Option<Arc<str>> = call_ctx.token.map(Arc::from);
+    let mut exit = std::pin::pin!(exit);
+    let mut requests = InOrder::new();
+    let mut in_flight: InOrder<nanocode_sync::future::BoxFuture<'static, InFlightOutcome<S>>> =
+        InOrder::new();
+    loop {
+        let remaining = policy.remaining();
+        if remaining == Some(Duration::ZERO) {
+            policy.stopped = Some("nested calls kept failing without progress");
+        }
+        if policy.stopped.is_some() {
+            break None;
+        }
+        let ready = policy
+            .concurrent
+            .is_none_or(|max| max == 0 || in_flight.len() < max);
+        nanocode_sync::select! {
+            _ = async {
+                if let Some(delay) = remaining {
+                    nanocode_platform::sleep(delay).await;
+                }
+            }, if remaining.is_some() => {},
+            value = &mut exit => break Some(value),
+            accepted = accept(), if ready => {
+                if let Ok(stream) = accepted {
+                    requests.push(read_bridge_request(stream, token.clone()));
+                }
+            }
+            Some(request) = requests.next(), if ready && !requests.is_empty() => {
+                if let Some((stream, request)) = request
+                    && let Some(call) =
+                        dispatch_bridge_request(stream, request, &call_ctx, policy, observer).await
+                {
+                    in_flight.push(call);
+                }
+            }
+            Some(outcome) = in_flight.next(), if !in_flight.is_empty() => {
+                policy.completed(outcome.success);
+                let settled = match outcome.completion {
+                    Completion::Direct(call) => {
+                        observer.update(CodeModeUpdate::NestedCallCompleted(&call));
+                        output.calls.push(call);
+                        false
+                    }
+                    Completion::Settled => true,
+                    Completion::Uncertain => false,
+                };
+                output.attachments.extend(outcome.attachments);
+                let mut stream = outcome.stream;
+                let written = stream.write_all(&outcome.response_line).await.is_ok();
+                if written {
+                    output.receipts.extend(outcome.receipts);
+                }
+                if stream.shutdown().await.is_ok() && written && settled {
+                    policy.unresolved -= 1;
+                }
+            }
+        }
+    }
+}
+
+async fn read_bridge_request<S>(mut stream: S, token: Option<Arc<str>>) -> Option<(S, Value)>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    if let Some(expected) = token.as_deref() {
+        let mut line = [0_u8; BRIDGE_TOKEN_LINE_LEN];
+        let read = stream.read_exact(&mut line).await;
+        let (provided, newline) = line.split_at(BRIDGE_TOKEN_LINE_LEN - 1);
+        if read.is_err() || newline != b"\n" || !constant_time_eq(provided, expected.as_bytes()) {
+            let reply = json!({"ok": false, "error": "unauthorized bridge request"});
+            let _ = stream.write_all(format!("{reply}\n").as_bytes()).await;
+            let _ = stream.shutdown().await;
+            return None;
+        }
+    }
+    let mut reader = BufReader::new(stream);
+    let mut line = String::new();
+    match reader.read_line(&mut line).await {
+        Ok(0) | Err(_) => return None,
+        Ok(_) => {}
+    }
+    let mut stream = reader.into_inner();
+    match serde_json::from_str(&line) {
+        Ok(request) => Some((stream, request)),
+        Err(error) => {
+            let reply = json!({"ok": false, "error": format!("invalid bridge JSON: {error}")});
+            let _ = stream.write_all(format!("{reply}\n").as_bytes()).await;
+            let _ = stream.shutdown().await;
+            None
+        }
+    }
+}
+
+async fn dispatch_bridge_request<S>(
+    mut stream: S,
+    mut request: Value,
+    call_ctx: &BridgeCallContext<'_>,
+    policy: &mut Policy,
+    observer: &mut dyn CodeModeObserver,
+) -> Option<nanocode_sync::future::BoxFuture<'static, InFlightOutcome<S>>>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let catalog = call_ctx.catalog;
+    let tools = Arc::clone(call_ctx.tools);
+    let context = Arc::clone(call_ctx.context);
+    let parent_started = call_ctx.parent_started;
+
+    if request.get("op").and_then(Value::as_str) == Some("exec_check") {
+        let command = request
+            .get_mut("command")
+            .map(Value::take)
+            .and_then(|value| {
+                serde_json::from_value::<nanocode_process::PolicyCommand>(value).ok()
+            });
+        let cwd = request
+            .get("cwd")
+            .and_then(Value::as_str)
+            .map(std::path::Path::new);
+        let result = match (command, cwd) {
+            (Some(command), Some(cwd)) if cwd.is_absolute() => {
+                nanocode_process::command_policy::check_command(
+                    call_ctx.session_context,
+                    command,
+                    cwd,
+                )
+                .await
+            }
+            _ => Err("exec_check requires a command and an absolute cwd".to_owned()),
+        };
+        let reply = match result {
+            Ok(()) => json!({"ok": true}),
+            Err(error) => json!({"ok": false, "error": error}),
+        };
+        let _ = stream.write_all(format!("{reply}\n").as_bytes()).await;
+        let _ = stream.shutdown().await;
+        return None;
+    }
+
+    let op = request.get("op").and_then(Value::as_str).unwrap_or("call");
+
+    let mcp_op = match op {
+        "list" => request
+            .get("server")
+            .is_some_and(|server| !server.is_null()),
+        "search" | "describe" => true,
+        _ => false,
+    };
+
+    if op == "list" && !mcp_op {
+        let reply = json!({
+            "ok": true,
+            "tools": catalog.entries,
+        });
+        let _ = stream.write_all(format!("{reply}\n").as_bytes()).await;
+        let _ = stream.shutdown().await;
+        return None;
+    }
+
+    if op != "call" && !mcp_op {
+        let reply = json!({"ok": false, "error": format!("unsupported bridge op: {op}")});
+        let _ = stream.write_all(format!("{reply}\n").as_bytes()).await;
+        let _ = stream.shutdown().await;
+        return None;
+    }
+
+    let (canonical_name, arguments, target) = if mcp_op {
+        (MCP_DISPATCH_TOOL.to_owned(), request.clone(), None)
+    } else {
+        let Some(requested_name) = request.get("tool").and_then(Value::as_str) else {
+            let reply = json!({"ok": false, "error": "bridge request missing string `tool`"});
+            let _ = stream.write_all(format!("{reply}\n").as_bytes()).await;
+            let _ = stream.shutdown().await;
+            return None;
+        };
+        let canonical_name = catalog.resolve(requested_name);
+        let arguments = request
+            .get("arguments")
+            .cloned()
+            .unwrap_or_else(|| json!({}));
+        let target = catalog
+            .routes_to_mcp(&canonical_name)
+            .then(|| json!({"op": "call", "tool": canonical_name, "arguments": arguments}));
+        (canonical_name, arguments, target)
+    };
+
+    if canonical_name == MCP_DISPATCH_TOOL && !catalog.mcp {
+        let error = match catalog.lookup.get(op) {
+            Some(native) => format!(
+                "tools.{op} is the MCP {op} helper and no MCP servers are reachable from this python cell; call the native tool as tools.call({native:?}, ...)"
+            ),
+            None => "no MCP servers are reachable from this python cell".to_owned(),
+        };
+        let reply = json!({"ok": false, "error": error});
+        let _ = stream.write_all(format!("{reply}\n").as_bytes()).await;
+        let _ = stream.shutdown().await;
+        return None;
+    }
+
+    let route = if target.is_some() || canonical_name == MCP_DISPATCH_TOOL {
+        if target.is_none() && arguments.get("hand").is_some() {
+            let reply = json!({"ok":false,"error":"MCP dispatch cannot target another hand; nothing was dispatched"});
+            let _ = stream.write_all(format!("{reply}\n").as_bytes()).await;
+            let _ = stream.shutdown().await;
+            return None;
+        }
+        NestedToolRoute::McpDispatch
+    } else {
+        NestedToolRoute::Direct
+    };
+    if let Err(error) = policy.admit(&canonical_name) {
+        let reply = json!({"ok":false,"error":error});
+        let _ = stream.write_all(format!("{reply}\n").as_bytes()).await;
+        let _ = stream.shutdown().await;
+        return None;
+    }
+    let call_id = policy.start(&context.call_id, route);
+    let started_after_ns = if route == NestedToolRoute::Direct {
+        let started = u64::try_from(nanocode_platform::elapsed(parent_started).as_nanos())
+            .unwrap_or(u64::MAX);
+        observer.update_routed(
+            CodeModeUpdate::NestedCallStarted {
+                call_id: &call_id,
+                name: &canonical_name,
+                input: &arguments,
+            },
+            route,
+        );
+        Some(started)
+    } else {
+        None
+    };
+
+    let fut = async move {
+        let call_started = nanocode_platform::now();
+        let nested_ctx = ToolContext::new(
+            context.model.as_str(),
+            context.session_id.as_str(),
+            &call_id,
+            &[],
+            context.output_token_budget,
+        )
+        .with_shared_history(&context.history)
+        .with_root_session_id(context.root_session_id.as_deref())
+        .with_instruction_revision(context.instruction_revision)
+        .with_host_context(context.host_context.as_deref())
+        .with_turn_id(context.turn_id.as_deref())
+        .with_tool_settings(context.tool_settings)
+        .with_cell_gate(context.cell_gate.as_ref())
+        .with_deferred_output();
+
+        let mut output = match target {
+            Some(input) => tools.execute_nested(MCP_DISPATCH_TOOL, input, nested_ctx),
+            None => tools.execute_nested(&canonical_name, arguments.clone(), nested_ctx),
+        }
+        .await;
+        let duration_ns =
+            u64::try_from(nanocode_platform::elapsed(call_started).as_nanos()).unwrap_or(u64::MAX);
+
+        let receipts = output.take_receipts();
+        let mut structured = output.take_structured_result();
+        let forward_files = matches!(output.output, ToolOutputBody::Content(_))
+            && output
+                .metadata
+                .as_deref()
+                .and_then(|raw| serde_json::from_str::<Value>(raw.get()).ok())
+                .is_some_and(|meta| meta["forward_file_attachments"] == true);
+        let (text_output, attachments) =
+            extract_body_text_and_attachments(&output.output, forward_files);
+        let reply = if output.success {
+            json!({
+                "ok": true,
+                "success": true,
+                "output": text_output,
+                "structured_result": structured,
+            })
+        } else {
+            json!({
+                "ok": true,
+                "success": false,
+                "error": text_output,
+                "output": text_output,
+                "structured_result": structured,
+            })
+        };
+
+        let success = output.success;
+        let completion = if let Some(started_after_ns) = started_after_ns {
+            output.project_event_fields(&mut structured);
+            let output = route.record(output);
+            let mut nested_call = NestedToolCall {
+                call_id,
+                name: canonical_name,
+                input: arguments,
+                structured_result: structured,
+                output: match output.event_text {
+                    Some(text) => ToolOutputBody::Text(text),
+                    None if forward_files => ToolOutputBody::Text(text_output),
+                    None => output.output,
+                },
+                metadata: output.metadata,
+                success: output.success,
+                started_after_ns,
+                duration_ns,
+                settled_after_script: false,
+            };
+
+            crate::image::omit_image_data(&mut nested_call.output);
+
+            Completion::Direct(nested_call)
+        } else if !success && dispatch_uncertain(&text_output, &structured) {
+            Completion::Uncertain
+        } else {
+            Completion::Settled
+        };
+        InFlightOutcome {
+            stream,
+            response_line: format!("{reply}\n").into_bytes(),
+            completion,
+            success,
+            attachments,
+            receipts,
+        }
+    };
+
+    Some(Box::pin(fut))
+}
+
+fn extract_body_text_and_attachments(
+    body: &ToolOutputBody,
+    forward_files: bool,
+) -> (String, Vec<ToolOutputContent>) {
+    match body {
+        ToolOutputBody::Text(text) => (text.clone(), Vec::new()),
+        ToolOutputBody::Content(items) => {
+            let mut texts = Vec::new();
+            let mut attachments = Vec::new();
+            for item in items {
+                match item {
+                    ToolOutputContent::InputText { text } => texts.push(text.as_str()),
+                    ToolOutputContent::InputImage { .. }
+                    | ToolOutputContent::InputImageFile { .. }
+                    | ToolOutputContent::InputAudio { .. } => attachments.push(item.clone()),
+                    ToolOutputContent::InputFile { .. } if forward_files => {
+                        attachments.push(item.clone());
+                    }
+                    ToolOutputContent::InputFile { .. }
+                    | ToolOutputContent::EncryptedContent { .. } => {}
+                }
+            }
+            (texts.join("\n"), attachments)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{ToolOutput, contract::ToolCallFuture};
+    use nanocode_executor::TcpStream;
+    use std::{
+        cell::Cell,
+        net::SocketAddr,
+        process::{Output, Stdio},
+        sync::atomic::{AtomicUsize, Ordering},
+    };
+
+    struct MockToolset {
+        calls: AtomicUsize,
+        mcp: bool,
+        search: bool,
+    }
+
+    impl CodeModeToolset for MockToolset {
+        fn nested_tool_metadata(&self) -> Vec<Value> {
+            let mut tools = vec![json!({
+                "name": "echo_text",
+                "description": "Echo input",
+                "input_schema": {"type": "object"}
+            })];
+            if self.search {
+                tools.push(json!({
+                    "name": "search",
+                    "description": "A native tool named search",
+                    "input_schema": {"type": "object"}
+                }));
+            }
+            if self.mcp {
+                tools
+                    .push(json!({"name": "mcp__cua_repl__js", "input_schema": {"type": "object"}}));
+                tools.push(json!({
+                    "name": MCP_DISPATCH_TOOL,
+                    "description": "- `alpha`: alpha fixture server",
+                    "input_schema": {"type": "object"}
+                }));
+            }
+            tools
+        }
+
+        fn execute_nested<'a>(
+            &'a self,
+            name: &'a str,
+            input: Value,
+            context: ToolContext<'a>,
+        ) -> ToolCallFuture<'a, ToolOutput> {
+            assert!(context.deferred_output());
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async move {
+                if name == MCP_DISPATCH_TOOL {
+                    let reply = match input["op"].as_str() {
+                        Some("describe") => json!({
+                            "description": "Echo the given text back",
+                            "inputSchema": {"type": "object", "properties": {"text": {"type": "string"}}}
+                        }),
+                        _ => json!({"dispatched": input}),
+                    };
+                    return ToolOutput::json(&reply).with_structured_result(reply);
+                }
+                let text = input["text"].as_str().unwrap_or("");
+                ToolOutput::text(format!("{name}:{text}"))
+            })
+        }
+    }
+
+    #[derive(Default)]
+    struct RecordingObserver {
+        started: Vec<String>,
+        dispatched: Vec<String>,
+        completed: Vec<String>,
+    }
+
+    impl CodeModeObserver for RecordingObserver {
+        fn update_routed(
+            &mut self,
+            update: CodeModeUpdate<'_>,
+            route: crate::embedded::NestedToolRoute,
+        ) {
+            if route == crate::embedded::NestedToolRoute::McpDispatch
+                && let CodeModeUpdate::NestedCallStarted { name, .. } = &update
+            {
+                self.dispatched.push((*name).to_owned());
+            }
+            self.update(update);
+        }
+
+        fn update(&mut self, update: CodeModeUpdate<'_>) {
+            match update {
+                CodeModeUpdate::NestedCallStarted { name, .. } => {
+                    self.started.push(name.to_owned());
+                }
+                CodeModeUpdate::NestedCallCompleted(call) => {
+                    self.completed.push(call.name.clone());
+                }
+                CodeModeUpdate::Notification(_) => {}
+            }
+        }
+    }
+
+    struct Bridge {
+        tools: Arc<MockToolset>,
+        context: Arc<OwnedToolContext>,
+        observer: RecordingObserver,
+        accepted: Cell<usize>,
+    }
+
+    impl Bridge {
+        fn new() -> Self {
+            Self::serving(false, false)
+        }
+
+        fn serving(mcp: bool, search: bool) -> Self {
+            Self {
+                tools: Arc::new(MockToolset {
+                    calls: AtomicUsize::new(0),
+                    mcp,
+                    search,
+                }),
+                context: Arc::new(OwnedToolContext::new(
+                    "test-model",
+                    "session-bridge",
+                    "call-1",
+                    Arc::default(),
+                    4096,
+                )),
+                observer: RecordingObserver::default(),
+                accepted: Cell::new(0),
+            }
+        }
+
+        async fn serve<S, A, T>(
+            &mut self,
+            mut accept: impl FnMut() -> A,
+            token: Option<&str>,
+            exit: impl Future<Output = T>,
+        ) -> T
+        where
+            S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+            A: Future<Output = io::Result<S>>,
+        {
+            let tools: Arc<dyn CodeModeToolset> = self.tools.clone();
+            let catalog = BridgeCatalog::from_toolset(tools.as_ref());
+            let accepted = &self.accepted;
+            let session_context = nanocode_home::SessionContext::new(
+                std::env::temp_dir(),
+                Default::default(),
+                Vec::new(),
+                nanocode_home::SessionShell::Disabled,
+                None,
+            );
+            serve_bridge(
+                move || {
+                    let stream = accept();
+                    async move {
+                        let stream = stream.await;
+                        accepted.set(accepted.get() + 1);
+                        stream
+                    }
+                },
+                exit,
+                BridgeCallContext {
+                    token,
+                    catalog: &catalog,
+                    tools: &tools,
+                    context: &self.context,
+                    session_context: &session_context,
+                    parent_started: nanocode_platform::now(),
+                },
+                &mut Policy::new(None, None),
+                &mut self.observer,
+                &mut BridgeOutput::default(),
+            )
+            .await
+            .expect("the bridge serves until its exit future resolves")
+        }
+
+        fn calls(&self) -> usize {
+            self.tools.calls.load(Ordering::SeqCst)
+        }
+    }
+
+    fn runtime() -> nanocode_executor::Runtime {
+        nanocode_executor::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("executor")
+    }
+
+    async fn python(script: &str, (sock, token): (OsString, Option<OsString>)) -> Value {
+        let python = if cfg!(windows) { "python" } else { "python3" };
+        let mut cmd = nanocode_executor::process::Command::new(python);
+        cmd.arg("-I")
+            .arg("-c")
+            .arg(format!("{BOOTSTRAP_PY}\n{script}"))
+            .env("NANOCODE_TOOL_BRIDGE_SOCK", sock)
+            .env_remove("NANOCODE_TOOL_BRIDGE_TOKEN")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        if let Some(token) = token {
+            cmd.env("NANOCODE_TOOL_BRIDGE_TOKEN", token);
+        }
+        let output: Output = cmd
+            .spawn()
+            .expect("spawn python")
+            .wait_with_output()
+            .await
+            .expect("python output");
+        assert!(
+            output.status.success(),
+            "python failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        serde_json::from_slice(&output.stdout).expect("json stdout from python")
+    }
+
+    async fn tcp_request(addr: SocketAddr, token: &str, request: &Value) -> io::Result<Value> {
+        let mut stream = TcpStream::connect(addr).await?;
+        stream
+            .write_all(format!("{token}\n{request}\n").as_bytes())
+            .await?;
+        stream.shutdown().await?;
+        let mut reply = Vec::new();
+        stream.read_to_end(&mut reply).await?;
+        serde_json::from_slice(&reply).map_err(io::Error::other)
+    }
+
+    #[test]
+    fn tcp_bridge_enforces_auth_token_and_serves_python_bootstrap_client() {
+        runtime().block_on(async {
+            let listener = TcpBridgeListener::bind().expect("bind loopback bridge");
+            let mut bridge = Bridge::new();
+            let script = "
+import json, os
+token = os.environ['NANOCODE_TOOL_BRIDGE_TOKEN']
+os.environ['NANOCODE_TOOL_BRIDGE_TOKEN'] = '0' * len(token)
+try:
+    tools.echo_text(text='denied')
+    raise AssertionError('the bridge ran a call with a wrong token')
+except (RuntimeError, OSError):
+    pass
+del os.environ['NANOCODE_TOOL_BRIDGE_TOKEN']
+try:
+    tools.list()
+    raise AssertionError('the client called the bridge without a token')
+except RuntimeError:
+    pass
+os.environ['NANOCODE_TOOL_BRIDGE_TOKEN'] = 'a'
+try:
+    tools.list()
+    raise AssertionError('the client called the bridge with a short token')
+except RuntimeError:
+    pass
+os.environ['NANOCODE_TOOL_BRIDGE_TOKEN'] = token
+listed = [entry['name'] for entry in tools.list()]
+print(json.dumps({'listed': listed, 'result': tools.echo_text(text='hello-win-tcp')}))
+";
+            let parsed = bridge
+                .serve(
+                    || listener.accept(),
+                    listener.auth_token(),
+                    python(script, listener.env_vars()),
+                )
+                .await;
+            assert_eq!(
+                parsed,
+                json!({"listed": ["echo_text"], "result": "echo_text:hello-win-tcp"})
+            );
+            assert_eq!(bridge.accepted.get(), 3);
+            assert_eq!(bridge.calls(), 1);
+            assert_eq!(bridge.observer.started, vec!["echo_text"]);
+            assert_eq!(bridge.observer.completed, vec!["echo_text"]);
+        });
+    }
+
+    #[test]
+    fn pre_auth_tcp_peers_cannot_block_an_authenticated_call() {
+        runtime().block_on(async {
+            let listener = TcpBridgeListener::bind().expect("bind loopback bridge");
+            let (addr, token) = (listener.addr, listener.token.clone());
+            let mut bridge = Bridge::new();
+            let call = |text: &str| {
+                json!({"op": "call", "tool": "echo_text", "arguments": {"text": text}})
+            };
+            let peers = async {
+                let silent = TcpStream::connect(addr).await.expect("silent peer");
+                let mut flood = TcpStream::connect(addr).await.expect("flooding peer");
+                let chunk = [b'x'; 1 << 16];
+                while flood.write_all(&chunk).await.is_ok() {}
+                let _ = tcp_request(addr, &"0".repeat(token.len()), &call("denied")).await;
+                let served = tcp_request(addr, &token, &call("served")).await;
+                (silent, served)
+            };
+            let (_silent, served) = bridge
+                .serve(|| listener.accept(), listener.auth_token(), peers)
+                .await;
+            assert_eq!(
+                served.expect("authenticated reply")["output"],
+                "echo_text:served"
+            );
+            assert_eq!(bridge.calls(), 1);
+            assert_eq!(bridge.observer.started, vec!["echo_text"]);
+        });
+    }
+
+    #[test]
+    fn unserializable_argument_raises_type_error_before_opening_the_bridge() {
+        runtime().block_on(async {
+            let listener = BridgeListener::bind().expect("bind platform bridge");
+            let mut bridge = Bridge::new();
+            let script = "
+import json, pathlib
+kept = []
+try:
+    tools.echo_text(path=pathlib.Path('lease'))
+except TypeError as error:
+    kept.append(error)
+print(json.dumps({'kept': len(kept), 'result': tools.echo_text(text='after-type-error')}))
+";
+            let parsed = bridge
+                .serve(
+                    || listener.accept(),
+                    listener.auth_token(),
+                    python(script, listener.env_vars()),
+                )
+                .await;
+            assert_eq!(
+                parsed,
+                json!({"kept": 1, "result": "echo_text:after-type-error"})
+            );
+            assert_eq!(bridge.accepted.get(), 1);
+        });
+    }
+
+    #[test]
+    fn mcp_names_route_through_the_dispatcher_and_stay_out_of_the_listing() {
+        runtime().block_on(async {
+            let listener = BridgeListener::bind().expect("bind platform bridge");
+            let mut bridge = Bridge::serving(true, false);
+            let script = "
+import json, pydoc
+try:
+    tools.call('nanocode_mcp', {'op':'list', 'server':'alpha', 'hand':'other'})
+except ToolCallError as error:
+    assert 'nothing was dispatched' in str(error)
+else:
+    raise AssertionError('cross-hand dispatch escaped')
+doc = pydoc.render_doc(tools.mcp__alpha__echo, renderer=pydoc.plaintext)
+print(json.dumps({
+    'listed': [entry['name'] for entry in tools.list()],
+    'called': tools.mcp__alpha__echo(text='hi', hand='argument'),
+    'searched': tools.search('echo', server='alpha', limit=3),
+    'per_server': tools.list(server='alpha'),
+    'doc': 'Echo the given text back' in doc and '\"text\"' in doc,
+    'native': tools.echo_text(text='still-native'),
+    'cua': tools.mcp__cua_repl__js(text='also-native'),
+}))
+";
+            let parsed = bridge
+                .serve(
+                    || listener.accept(),
+                    listener.auth_token(),
+                    python(script, listener.env_vars()),
+                )
+                .await;
+            assert_eq!(
+                parsed,
+                json!({
+                    "listed": ["echo_text", "mcp__cua_repl__js"],
+                    "cua": "mcp__cua_repl__js:also-native",
+                    "called": {"dispatched": {"op": "call", "tool": "mcp__alpha__echo", "arguments": {"text": "hi", "hand": "argument"}}},
+                    "searched": {"dispatched": {"op": "search", "query": "echo", "server": "alpha", "limit": 3}},
+                    "per_server": {"dispatched": {"op": "list", "server": "alpha"}},
+                    "doc": true,
+                    "native": "echo_text:still-native",
+                })
+            );
+            assert!(bridge.observer.dispatched.is_empty());
+            assert_eq!(bridge.observer.started, ["echo_text", "mcp__cua_repl__js"]);
+            assert_eq!(bridge.observer.completed, bridge.observer.started);
+        });
+    }
+
+    #[test]
+    fn mcp_helpers_fail_plainly_where_no_dispatcher_is_reachable() {
+        runtime().block_on(async {
+            let listener = BridgeListener::bind().expect("bind platform bridge");
+            let mut bridge = Bridge::new();
+            let script = "
+import json
+try:
+    tools.search('echo')
+    outcome = 'searched'
+except RuntimeError as error:
+    outcome = str(error)
+for args in ({}, {'hand':'other'}):
+    try:
+        tools.call('nanocode_mcp', args)
+    except ToolCallError as error:
+        assert str(error) == outcome
+    else:
+        raise AssertionError('unavailable dispatcher reached the host')
+print(json.dumps({'outcome': outcome}))
+";
+            let parsed = bridge
+                .serve(
+                    || listener.accept(),
+                    listener.auth_token(),
+                    python(script, listener.env_vars()),
+                )
+                .await;
+            assert_eq!(
+                parsed,
+                json!({"outcome": "no MCP servers are reachable from this python cell"})
+            );
+            assert_eq!(bridge.calls(), 0);
+            assert!(bridge.observer.started.is_empty());
+            assert!(bridge.observer.completed.is_empty());
+        });
+    }
+
+    #[test]
+    fn helper_methods_win_over_native_tools_of_the_same_name() {
+        runtime().block_on(async {
+            let listener = BridgeListener::bind().expect("bind platform bridge");
+            let mut bridge = Bridge::serving(true, true);
+            let script = "
+import json
+print(json.dumps({
+    'helper': tools.search('echo'),
+    'native': tools.call('search', text='n'),
+}))
+";
+            let parsed = bridge
+                .serve(
+                    || listener.accept(),
+                    listener.auth_token(),
+                    python(script, listener.env_vars()),
+                )
+                .await;
+            assert_eq!(
+                parsed,
+                json!({
+                    "helper": {"dispatched": {"op": "search", "query": "echo", "server": null, "limit": null}},
+                    "native": "search:n",
+                })
+            );
+        });
+        runtime().block_on(async {
+            let listener = BridgeListener::bind().expect("bind platform bridge");
+            let mut bridge = Bridge::serving(false, true);
+            let script = "
+import json
+try:
+    tools.search('echo')
+    outcome = 'searched'
+except RuntimeError as error:
+    outcome = str(error)
+print(json.dumps({'outcome': outcome}))
+";
+            let parsed = bridge
+                .serve(
+                    || listener.accept(),
+                    listener.auth_token(),
+                    python(script, listener.env_vars()),
+                )
+                .await;
+            assert_eq!(
+                parsed,
+                json!({"outcome": "tools.search is the MCP search helper and no MCP servers are reachable from this python cell; call the native tool as tools.call(\"search\", ...)"})
+            );
+            assert_eq!(bridge.calls(), 0);
+        });
+    }
+
+    #[test]
+    fn python_rpc_reads_reply_after_peer_closes_and_under_parallel_load() {
+        runtime().block_on(async {
+            let listener = BridgeListener::bind().expect("bind platform bridge");
+            let mut bridge = Bridge::new();
+            let script = r#"
+import concurrent.futures, json, os, socket, tempfile, threading
+
+# Deterministic regression for macOS ENOTCONN when peer replies and closes before read.
+with tempfile.TemporaryDirectory() as tmp:
+    if hasattr(socket, "AF_UNIX") and os.name != "nt":
+        addr = os.path.join(tmp, "b.sock")
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        srv.bind(addr)
+        sock_env, tok_env = addr, None
+    else:
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.bind(("127.0.0.1", 0))
+        host, port = srv.getsockname()
+        sock_env, tok_env = f"tcp://{host}:{port}", "5e" * 32
+    srv.listen(4)
+    closed = threading.Event()
+    def serve():
+        conn, _ = srv.accept()
+        with conn:
+            with conn.makefile("rb") as f:
+                f.readline(65536)
+                if tok_env is not None:
+                    f.readline(65536)
+            conn.sendall(b'{"ok":true,"success":true,"output":"peer-closed"}\n')
+            try:
+                conn.shutdown(socket.SHUT_WR)
+            except OSError:
+                pass
+        closed.set()
+    t = threading.Thread(target=serve)
+    t.start()
+
+    real_socket = socket.socket
+    client_thread = threading.current_thread()
+    class WaitForPeerClose(real_socket):
+        def sendall(self, data, *args, **kwargs):
+            super().sendall(data, *args, **kwargs)
+            if threading.current_thread() is client_thread:
+                assert closed.wait(timeout=5), "bridge did not close after replying"
+
+    orig_sock_env = os.environ.get("NANOCODE_TOOL_BRIDGE_SOCK")
+    orig_tok_env = os.environ.get("NANOCODE_TOOL_BRIDGE_TOKEN")
+    os.environ["NANOCODE_TOOL_BRIDGE_SOCK"] = sock_env
+    if tok_env is not None:
+        os.environ["NANOCODE_TOOL_BRIDGE_TOKEN"] = tok_env
+    else:
+        os.environ.pop("NANOCODE_TOOL_BRIDGE_TOKEN", None)
+    socket.socket = WaitForPeerClose
+    try:
+        deterministic = tools.echo_text(text="ignored")
+    finally:
+        socket.socket = real_socket
+        if orig_sock_env is not None:
+            os.environ["NANOCODE_TOOL_BRIDGE_SOCK"] = orig_sock_env
+        if orig_tok_env is not None:
+            os.environ["NANOCODE_TOOL_BRIDGE_TOKEN"] = orig_tok_env
+        else:
+            os.environ.pop("NANOCODE_TOOL_BRIDGE_TOKEN", None)
+        t.join(timeout=5)
+        srv.close()
+
+with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
+    parallel = list(ex.map(lambda i: tools.echo_text(text=f"p{i}"), range(32)))
+
+print(json.dumps({"deterministic": deterministic, "count": len(parallel), "first": parallel[0], "last": parallel[-1]}))
+"#;
+            let parsed = bridge
+                .serve(
+                    || listener.accept(),
+                    listener.auth_token(),
+                    python(script, listener.env_vars()),
+                )
+                .await;
+            assert_eq!(
+                parsed,
+                json!({
+                    "deterministic": "peer-closed",
+                    "count": 32,
+                    "first": "echo_text:p0",
+                    "last": "echo_text:p31",
+                })
+            );
+            assert_eq!(bridge.calls(), 32);
+        });
+    }
+
+    #[test]
+    fn extract_body_forwards_input_audio_and_flagged_input_file_attachments() {
+        let body = ToolOutputBody::Content(vec![
+            ToolOutputContent::InputText {
+                text: "loaded media".to_owned(),
+            },
+            ToolOutputContent::InputAudio {
+                audio_url: "data:audio/pcm;base64,AAAA".to_owned(),
+                format: Some(nanocode_types_core::responses::InputAudioFormat::pcm(
+                    16_000,
+                )),
+            },
+            ToolOutputContent::InputFile {
+                file_data: "data:application/pdf;base64,JVBERi0=".to_owned(),
+                filename: Some("spec.pdf".to_owned()),
+                detail: Some(nanocode_types_core::FileDetail::High),
+            },
+        ]);
+
+        let (text, attachments) = extract_body_text_and_attachments(&body, true);
+        assert_eq!(text, "loaded media");
+        assert_eq!(attachments.len(), 2);
+        assert!(matches!(
+            &attachments[0],
+            ToolOutputContent::InputAudio { format: Some(fmt), .. } if fmt.sample_rate == 16_000
+        ));
+        assert!(matches!(
+            &attachments[1],
+            ToolOutputContent::InputFile {
+                filename: Some(name),
+                detail: Some(nanocode_types_core::FileDetail::High),
+                ..
+            } if name == "spec.pdf"
+        ));
+
+        let (_, without_files) = extract_body_text_and_attachments(&body, false);
+        assert_eq!(without_files.len(), 1);
+        assert!(matches!(
+            &without_files[0],
+            ToolOutputContent::InputAudio { .. }
+        ));
+    }
+}

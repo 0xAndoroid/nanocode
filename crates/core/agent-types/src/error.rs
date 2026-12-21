@@ -49,6 +49,11 @@ pub enum NanocodeError {
         detail: &'static str,
     },
 
+    UnresolvedCompaction {
+        usage: Box<crate::TurnUsage>,
+        source: Box<Self>,
+    },
+
     CompactionFailed {
         detail: String,
 
@@ -173,6 +178,9 @@ impl std::fmt::Display for NanocodeError {
             Self::InvalidAttemptState { detail } => {
                 write!(formatter, "invalid Responses attempt state: {detail}")
             }
+            Self::UnresolvedCompaction { source, .. } => {
+                write!(formatter, "compaction persistence unresolved: {source}")
+            }
             Self::CompactionFailed { detail, .. } => {
                 write!(formatter, "compaction failed: {detail}")
             }
@@ -262,6 +270,7 @@ impl std::fmt::Display for NanocodeError {
 impl std::error::Error for NanocodeError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
+            Self::UnresolvedCompaction { source, .. } => Some(source),
             Self::ResolveWorkspace { source, .. } => Some(source),
             Self::SerializePromptPrefix(value) => Some(value),
             Self::Shutdown(value) => std::error::Error::source(value),
@@ -338,6 +347,7 @@ impl NanocodeError {
     #[must_use]
     pub fn execution_policy_disposition(&self) -> Option<ExecutionPolicyDisposition> {
         match self {
+            Self::UnresolvedCompaction { .. } => Some(ExecutionPolicyDisposition::Reopen),
             Self::ExecutionPolicy { disposition, .. } => Some(*disposition),
             Self::ExecutionPolicyOwnerStopped => Some(ExecutionPolicyDisposition::Reopen),
             Self::Shutdown(source) => source.execution_policy_disposition(),

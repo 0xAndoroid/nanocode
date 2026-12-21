@@ -27,7 +27,7 @@ const UNWORKED: &str = "There is no new request to address.";
 const REVISED: &str = "The value comes from the lookup table, read again after the notice.";
 const NUDGE: &str = "<persistence>";
 const RESULT: &str = "call_output";
-const CHECK: &str = "text(\"checked\");";
+const CHECK: &str = "print(\"checked\")";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum FollowUp {
@@ -57,7 +57,7 @@ impl Model {
             (false, _, _) => Reply::Text(ANSWERED),
             (true, FollowUp::Unworked, _) => Reply::Text(UNWORKED),
             (true, FollowUp::Worked, false) => {
-                Reply::Tool("exec", serde_json::json!({"code": CHECK}))
+                Reply::Tool("python", serde_json::json!({"code": CHECK}))
             }
             (true, FollowUp::Worked, true) => Reply::Text(REVISED),
         }
@@ -114,11 +114,11 @@ impl HostTransport for Wire {
 
 /// Gatelog variant: the same persistence-reply test with a gatelog-backed runtime.
 pub(super) fn simulate_case(seed: u64, follow_up: FollowUp) -> (Vec<String>, u64) {
-    use std::sync::Arc;
     use nanocode::{Nanocode, PromptRequest, Thinking, Tools};
     use nanocode_gatelog::{Codec, MemoryGates};
     use nanocode_gates::{GateConfig, GateFacts, Policy, SharedGates, Window};
     use nanocode_turnlog::EffectClass;
+    use std::sync::Arc;
 
     struct GateEffects;
     impl nanocode_gates::Tools for GateEffects {
@@ -139,7 +139,7 @@ pub(super) fn simulate_case(seed: u64, follow_up: FollowUp) -> (Vec<String>, u64
                     thinking: nanocode_gatelog::ThinkingRetention::Session,
                 },
                 extract: Arc::new(nanocode::claude::durability::ClaudeExtract::new(vec![
-                    "exec".to_owned(),
+                    "python".to_owned(),
                 ])),
                 tools: Arc::new(GateEffects),
                 workspace: None,
@@ -149,7 +149,8 @@ pub(super) fn simulate_case(seed: u64, follow_up: FollowUp) -> (Vec<String>, u64
         let tools = Tools::builder()
             .without_defaults()
             .build()
-            .map_err(|error| format!("tools: {error}"))?;
+            .map_err(|error| format!("tools: {error}"))?
+            .code_mode_host(crate::simpython::SimPythonHost::new());
         let openai = nanocode::OpenAi::builder(nanocode::codex::OpenAiAuth::api_key("sk-sim"))
             .api_base_url(BASE_URL)
             .transport(nanocode::codex::transport::ResponsesTransport::Https)
@@ -157,7 +158,7 @@ pub(super) fn simulate_case(seed: u64, follow_up: FollowUp) -> (Vec<String>, u64
             .model(nanocode::codex::Model::Luna)
             .build()
             .map_err(|error| format!("openai client: {error}"))?;
-        let runtime = Nanocode::builder()
+        let runtime = Nanocode::builder(crate::context())
             .tools(tools)
             .runner_management(false)
             .thinking(Thinking::Low)

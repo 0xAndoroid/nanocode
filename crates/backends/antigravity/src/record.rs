@@ -9,6 +9,7 @@ use nanocode_durability::facts::{
 };
 use nanocode_tool_host::{
     ToolOutput,
+    context_steps::ContextStepHeader,
     contract::{ToolOutputBody, ToolOutputContent},
 };
 use nanocode_types::ImageDetail;
@@ -95,14 +96,25 @@ fn body(part: &Part) -> Option<&str> {
         .as_str()
 }
 
-fn appended(held: &Content, sent: &Content, after: &[Content]) -> Option<AntigravityDecision> {
+fn appended(
+    held: &Content,
+    sent: &Content,
+    after: &[Content],
+    prefix: Option<&ContextStepHeader>,
+) -> Option<AntigravityDecision> {
     if crate::sim::mutated(crate::sim::Mutation::FactsRoundSpliced)
         || held.role != sent.role
         || held.parts.len() != sent.parts.len()
     {
         return None;
     }
-    let (last, earlier) = held.parts.split_last()?;
+    let mut rebuilt = held.clone();
+    if let Some(header) = prefix
+        && !crate::turn::prepend(Arc::make_mut(&mut rebuilt.parts).as_mut_slice(), header)
+    {
+        return None;
+    }
+    let (last, earlier) = rebuilt.parts.split_last()?;
     let (now, before) = sent.parts.split_last()?;
     if earlier != before {
         return None;
@@ -120,9 +132,9 @@ fn appended(held: &Content, sent: &Content, after: &[Content]) -> Option<Antigra
         Some(text) => (text, true),
         None => (suffix, false),
     };
-    let mut rebuilt = held.clone();
     let same = crate::fold::appended_to(&mut rebuilt, text, reminder) && rebuilt == *sent;
     same.then(|| AntigravityDecision::Appended {
+        prefix: prefix.cloned(),
         text: text.to_owned(),
         reminder,
         after: after.to_vec(),
@@ -142,7 +154,7 @@ pub(crate) fn decision(
     if ready
         && from + 1 == contents.len()
         && let (Some(held), Some(now)) = (contents.get(from), sent.get(from))
-        && let Some(decision) = appended(held, now, &sent[from + 1..])
+        && let Some(decision) = appended(held, now, &sent[from + 1..], None)
     {
         return Ok(Some(decision));
     }
@@ -164,6 +176,7 @@ pub(crate) fn decision(
         .take_while(|(left, right)| left == right)
         .count();
     Ok(Some(AntigravityDecision::Splice {
+        context_step: None,
         from: index(from)?,
         to: index(contents.len() - kept)?,
         contents: sent[from..sent.len() - kept].to_vec(),
@@ -241,7 +254,11 @@ fn tool_output(key: &str, text: &str, parts: &[Part]) -> ToolOutput {
                     detail: ImageDetail::Auto,
                 });
             } else {
-                items.push(ToolOutputContent::InputFile { file_data: url });
+                items.push(ToolOutputContent::InputFile {
+                    file_data: url,
+                    filename: None,
+                    detail: None,
+                });
             }
         }
     }
@@ -260,6 +277,48 @@ impl Inner {
         };
         let turn = turn.to_owned();
         facts.read(move |fold| fold.answered(&turn, call)).await
+    }
+
+    pub(crate) async fn fact_context_result(
+        &self,
+        turn: &str,
+        content: &Content,
+        header: ContextStepHeader,
+    ) -> Result<()> {
+        let Some(facts) = &self.config.facts else {
+            return Ok(());
+        };
+        let sent = content.clone();
+        let only = facts.keeps_only_facts();
+        let turn = turn.to_owned();
+        facts
+            .commit_with(Arc::new(move |fold| {
+                let Some((last, earlier)) = fold.contents().split_last().filter(|_| fold.ready())
+                else {
+                    return Err(FoldError::Encode(
+                        "antigravity context prefix needs a settled result".into(),
+                    ));
+                };
+                if last == &sent && fold.context_step() == header.step {
+                    return Ok(None);
+                }
+                let decision = match appended(last, &sent, &[], Some(&header)) {
+                    Some(decision) => decision,
+                    _ => AntigravityDecision::Splice {
+                        context_step: Some(header.step),
+                        from: index(earlier.len())
+                            .map_err(|error| FoldError::Encode(error.to_string()))?,
+                        to: index(fold.contents().len())
+                            .map_err(|error| FoldError::Encode(error.to_string()))?,
+                        contents: vec![sent.clone()],
+                    },
+                };
+                decided_by(only, &turn, decision)
+                    .map(Some)
+                    .map_err(|error| FoldError::Encode(error.to_string()))
+            }))
+            .await
+            .map(drop)
     }
 
     pub(crate) async fn sync_facts(&self, turn: &str, contents: &Arc<Vec<Content>>) -> Result<()> {
@@ -299,6 +358,7 @@ impl Inner {
     pub(crate) async fn fact_summary(
         &self,
         turn: &str,
+        template: crate::fold::PinnedTemplate,
         (text, counters): (String, Counters),
         requests: Vec<String>,
         within: bool,
@@ -306,8 +366,7 @@ impl Inner {
         let Some(facts) = &self.config.facts else {
             return Ok(());
         };
-        self.sync_template(facts, turn).await?;
-        self.sync_settings(facts, turn).await?;
+        let head = decided(facts, turn, AntigravityDecision::Template(template))?;
         let open = turn.to_owned();
         let (call, placed_steers) = facts
             .read(move |fold| {
@@ -326,7 +385,7 @@ impl Inner {
             placed_steers,
         );
         let decision = AntigravityDecision::Compacting(compaction);
-        facts.commit(decided(facts, turn, decision)?).await?;
+        let cut = decided(facts, turn, decision)?;
         let summary = Summary {
             text,
             counters: Some(counters),
@@ -341,15 +400,19 @@ impl Inner {
             time_to_first_output_ns: None,
             replayed: false,
         });
-        facts.commit(fact).await.map(drop)
+        facts.compaction(vec![head, cut, fact]).await
     }
 
     async fn sync_template(&self, facts: &AntigravityFacts, turn: &str) -> Result<()> {
-        let pinned = facts.read(|fold| fold.template().is_some()).await?;
-        if pinned {
+        let pinned = self.pinned.get();
+        let held = Arc::clone(&pinned);
+        let recorded = facts
+            .read(move |fold| fold.template() == Some(&held.template))
+            .await?;
+        if recorded {
             return Ok(());
         }
-        let decision = AntigravityDecision::Template(self.config.pinned_template.clone());
+        let decision = AntigravityDecision::Template(pinned.template.clone());
         facts
             .commit(decided(facts, turn, decision)?)
             .await
@@ -392,13 +455,30 @@ impl Inner {
         let inherited = crate::fold::inherited(&state.requests, &state.contents);
         let keep = self.profile.get().max_user_requests;
         let kept = &inherited[inherited.len().saturating_sub(keep)..];
-        let Some(facts) = self.config.facts.as_ref().filter(|_| !kept.is_empty()) else {
+        let Some(facts) = self
+            .config
+            .facts
+            .as_ref()
+            .filter(|_| !kept.is_empty() || state.context_step != 0)
+        else {
             return Ok(());
         };
         if !facts.read(crate::fold::AntigravityFold::inherits).await? {
             return Ok(());
         }
-        self.fact_requests(turn, kept).await
+        if state.context_step != 0 {
+            let seed = AntigravityDecision::Splice {
+                context_step: Some(state.context_step),
+                from: 0,
+                to: 0,
+                contents: state.contents.as_ref().clone(),
+            };
+            facts.commit(decided(facts, turn, seed)?).await?;
+        }
+        if !kept.is_empty() {
+            self.fact_requests(turn, kept).await?;
+        }
+        Ok(())
     }
 
     pub(crate) async fn fact_requests(&self, turn: &str, requests: &[String]) -> Result<()> {
@@ -488,7 +568,7 @@ impl Inner {
         facts.commit(fact).await.map(drop)
     }
 
-    pub(crate) async fn undispatched(&self, call_id: &str, replayed: bool) -> Result<bool> {
+    pub(crate) async fn undispatched(&self, call_id: &str) -> Result<bool> {
         let Some(facts) = &self.config.facts else {
             return Ok(false);
         };
@@ -497,7 +577,7 @@ impl Inner {
             && crate::sim::mutated(crate::sim::Mutation::FactsRedispatches);
         Ok(match intended {
             Some(false) => true,
-            Some(true) => (facts.proves_undispatched() && !replayed) || redispatches,
+            Some(true) => facts.proves_undispatched() || redispatches,
             None => false,
         })
     }
@@ -615,28 +695,72 @@ impl Inner {
             .await
     }
 
-    pub(crate) async fn abandon_calls(&self, ids: &[String], answer: &str) -> Result<()> {
-        let Some(facts) = &self.config.facts else {
-            return Ok(());
+    pub(crate) async fn abandon_calls(&self, ids: Vec<String>) -> Result<Vec<Option<Part>>> {
+        let Some(facts) = self.config.facts.as_ref().filter(|_| !ids.is_empty()) else {
+            return Ok(Vec::new());
         };
-        for id in ids {
-            let call = id.clone();
-            let open = facts
-                .read(move |fold| {
-                    fold.open_call(&call)
-                        .is_some_and(|call| call.intended && !call.answered)
-                })
-                .await?;
-            if !open {
-                continue;
+        let reconciles = facts.reconciles()
+            && !crate::sim::mutated(crate::sim::Mutation::FactsQueuedAbandonSkipped);
+        let open = facts
+            .read(move |fold| {
+                ids.into_iter()
+                    .map(|id| {
+                        let call = fold
+                            .open_call(&id)
+                            .filter(|call| (call.intended || reconciles) && !call.answered);
+                        (id, call)
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .await?;
+        let mut abandoned = std::collections::BTreeSet::new();
+        for (id, call) in &open {
+            if call.is_some()
+                && self
+                    .config
+                    .nano
+                    .abandon(id)
+                    .await
+                    .map_err(policy)?
+                    .is_some()
+            {
+                abandoned.insert(id.clone());
             }
-            let abandoned = self.config.nano.abandon(id).await.map_err(policy)?;
-            if abandoned.is_some() {
-                facts.refresh().await?;
-            }
-            self.fact_result(id, ("error", answer), &[], None, None, None)
-                .await?;
         }
-        Ok(())
+        if reconciles || !abandoned.is_empty() {
+            facts.refresh().await?;
+        }
+        for (id, call) in &open {
+            if call.as_ref().is_some_and(|call| call.intended) && !abandoned.contains(id) {
+                self.fact_result(
+                    id,
+                    ("error", crate::turn::INTERRUPTED),
+                    &[],
+                    None,
+                    None,
+                    None,
+                )
+                .await?;
+            }
+        }
+        let results = facts
+            .read(move |fold| {
+                open.into_iter()
+                    .map(|(id, _)| {
+                        let result = fold.settled(&id);
+                        if result.is_none() && abandoned.contains(&id) {
+                            return Err(policy(
+                                "an abandoned Gemini call has no result in its fact log",
+                            ));
+                        }
+                        Ok(result.map(|part| (part.clone(), fold.raw(&id))))
+                    })
+                    .collect::<Result<Vec<_>>>()
+            })
+            .await??;
+        Ok(results
+            .into_iter()
+            .map(|result| result.map(|(part, raw)| if raw { self.reformatted(part) } else { part }))
+            .collect())
     }
 }

@@ -1,16 +1,19 @@
 use std::{
-    collections::BTreeMap,
-    io::Write,
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    io::{self, Read, Write},
     path::{Path, PathBuf},
     sync::Arc,
+    time::SystemTime,
 };
 
+use crate::{DEFAULT_BUSY, Level, Sqlite, Synchronous, backend};
 use nanocode_durability_core::{Sql, SqlAccess, SqlStatement, StoreError};
 use nanocode_gatelog::{
     Block, ChunkKey, ChunkRow, ChunkSink, Content, Decoded, Entry, GateStore, Hash, Head,
     InputClass, Kind, LiveSink, Outcome, Session, SqlGates, Status, ValueKind, chunk_body, decode,
 };
-use crate::{DEFAULT_BUSY, Sqlite, Synchronous};
+use rusqlite::{Connection, ErrorCode, OpenFlags};
 use serde_json::{Value, json};
 
 #[derive(Clone, Debug)]
@@ -26,21 +29,145 @@ pub struct DumpStats {
     pub entries: u64,
 }
 
+pub(super) struct TempDir(PathBuf);
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+#[derive(PartialEq)]
+struct Revision {
+    modified: SystemTime,
+    size: u64,
+    #[cfg(unix)]
+    identity: (u64, u64, i64, i64),
+}
+
+fn revision(path: &Path) -> io::Result<Option<Revision>> {
+    #[cfg(unix)]
+    use std::os::unix::fs::MetadataExt;
+    match fs::metadata(path) {
+        Ok(meta) => Ok(Some(Revision {
+            modified: meta.modified()?,
+            size: meta.len(),
+            #[cfg(unix)]
+            identity: (meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec()),
+        })),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+fn wal_header(db: &Path) -> io::Result<bool> {
+    let mut header = [0; 20];
+    fs::File::open(db)?.read_exact(&mut header)?;
+    Ok(header[18..20] == [2, 2])
+}
+
+fn snapshot(db: &Path) -> io::Result<Option<TempDir>> {
+    let sidecar = |suffix: &str| {
+        let mut path = db.as_os_str().to_owned();
+        path.push(suffix);
+        PathBuf::from(path)
+    };
+    let wal = sidecar("-wal");
+    let shm = sidecar("-shm");
+    let before = revision(db)?;
+    let frames = revision(&wal)?;
+    let index = revision(&shm)?;
+    if (frames.is_some() && index.is_some()) || !wal_header(db)? {
+        return Ok(None);
+    }
+    let path = std::env::temp_dir().join(format!("nanocode-dump-{}", nanocode_platform::uuid_v4()));
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(&path)?;
+    let temp = TempDir(path);
+    let copy = temp.0.join(crate::GATES);
+    fs::copy(db, &copy)?;
+    if frames.is_some()
+        && let Err(error) = fs::copy(&wal, temp.0.join(format!("{}-wal", crate::GATES)))
+    {
+        if error.kind() == io::ErrorKind::NotFound {
+            return Ok(None);
+        }
+        return Err(error);
+    }
+    if before != revision(db)?
+        || frames != revision(&wal)?
+        || index != revision(&shm)?
+        || !wal_header(&copy)?
+    {
+        return Ok(None);
+    }
+    Ok(Some(temp))
+}
+
+fn begin_read(connection: Connection) -> rusqlite::Result<Connection> {
+    connection.busy_timeout(DEFAULT_BUSY)?;
+    connection.execute_batch("BEGIN; SELECT 1 FROM main.sqlite_schema LIMIT 1")?;
+    if !connection.column_exists(None, c"mws_gate", c"root")? {
+        connection.execute_batch(
+            "CREATE TEMP VIEW mws_gate AS SELECT id, body, chunks, NULL AS root FROM main.mws_gate",
+        )?;
+    }
+    connection.execute_batch("PRAGMA query_only = ON")?;
+    Ok(connection)
+}
+
+pub(super) fn read_transaction(db: &Path) -> Result<(Connection, Option<TempDir>), StoreError> {
+    if !db.is_file() {
+        return Err(StoreError::Backend(format!(
+            "gate log database does not exist: {}",
+            db.display()
+        )));
+    }
+    let db = fs::canonicalize(db).map_err(crate::io)?;
+    let started = nanocode_platform::now();
+    let (connection, snapshot) = loop {
+        let wal = wal_header(&db).map_err(crate::io)?;
+        match nanocode_sqlite_vfs::reader(&db).and_then(begin_read) {
+            Ok(connection) => break (connection, None),
+            Err(error)
+                if matches!(
+                    error.sqlite_error_code(),
+                    Some(ErrorCode::CannotOpen | ErrorCode::ReadOnly)
+                ) && started.elapsed() < DEFAULT_BUSY
+                    && (wal || wal_header(&db).map_err(crate::io)?) => {}
+            Err(error) => return Err(backend(error)),
+        }
+        if let Some(temp) = snapshot(&db).map_err(crate::io)? {
+            let path = temp.0.join(crate::GATES);
+            let connection = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+                .and_then(begin_read)
+                .map_err(backend)?;
+            break (connection, Some(temp));
+        }
+    };
+    Ok((connection, snapshot))
+}
+
+fn open_reader(db: &Path) -> Result<(Sqlite, Option<TempDir>), StoreError> {
+    let (connection, snapshot) = read_transaction(db)?;
+    let host = Sqlite::worker(db, connection, Synchronous::Normal, Level::Normal)?;
+    Ok((host, snapshot))
+}
+
 pub async fn dump_jsonl(
     options: &DumpOptions,
     out: &mut (dyn Write + Send),
 ) -> Result<DumpStats, StoreError> {
-    if !options.db.is_file() {
-        return Err(StoreError::Backend(format!(
-            "gate log database does not exist: {}",
-            options.db.display()
-        )));
-    }
-    let host = Arc::new(Sqlite::waiting(
-        &options.db,
-        Synchronous::Normal,
-        DEFAULT_BUSY,
-    )?);
+    let db = options.db.clone();
+    let (host, _snapshot) = nanocode_platform::spawn_blocking(move || open_reader(&db))
+        .await
+        .map_err(|error| StoreError::Backend(error.to_string()))??;
+    let host = Arc::new(host);
     let outcome = dump_from_host(&host, options.session.as_deref(), out).await;
     let close = host.close().await;
     let stats = outcome?;
@@ -55,7 +182,6 @@ async fn dump_from_host(
 ) -> Result<DumpStats, StoreError> {
     let sessions = select_sessions(host, session_filter).await?;
     let gates = SqlGates::reader(Arc::clone(host))?;
-    gates.carry_roots().await?;
     let mut stats = DumpStats::default();
     for session_id in sessions {
         let count = dump_session(&gates, &session_id, out).await?;
@@ -76,7 +202,9 @@ async fn select_sessions(
         sql: "SELECT id FROM mws_root ORDER BY slot",
         params: Vec::new(),
     }];
-    let rows = host.run(SqlAccess::Read, "log_dump_sessions", &stmt).await?;
+    let rows = host
+        .run(SqlAccess::Read, "log_dump_sessions", &stmt)
+        .await?;
     let all: Vec<String> = rows
         .into_iter()
         .flatten()
@@ -88,10 +216,7 @@ async fn select_sessions(
     if let Some(exact) = all.iter().find(|id| id.as_str() == query) {
         return Ok(vec![exact.clone()]);
     }
-    let prefixed: Vec<String> = all
-        .into_iter()
-        .filter(|id| id.starts_with(query))
-        .collect();
+    let prefixed: Vec<String> = all.into_iter().filter(|id| id.starts_with(query)).collect();
     match prefixed.len() {
         0 => Err(StoreError::Backend(format!(
             "session '{query}' was not found in the gate log"
@@ -145,6 +270,7 @@ async fn dump_session(
 ) -> Result<(u64, u64), StoreError> {
     const DUMP_BATCH: u64 = 64;
     let session = Session::new(session_id);
+    let mut chunk_positions = BTreeMap::new();
     let mut resolved: BTreeMap<(u64, u64), Vec<u8>> = BTreeMap::new();
     let mut tools: Vec<String> = Vec::new();
     let mut total_gates = 0_u64;
@@ -162,7 +288,8 @@ async fn dump_session(
         let Some(first) = collector.gates.first().map(|gate| gate.header.seq) else {
             break;
         };
-        let missing = collect_missing_chunks(&collector.gates, &collector.chunks);
+        let missing =
+            collect_missing_chunks(&collector.gates, &collector.chunks, &mut chunk_positions);
         if !missing.is_empty() {
             let mut fetched = ChunkCollector {
                 chunks: std::mem::take(&mut collector.chunks),
@@ -185,6 +312,7 @@ async fn dump_session(
             session_id,
             &collector.gates,
             &collector.chunks,
+            &chunk_positions,
             &mut resolved,
             &mut tools,
             out,
@@ -195,36 +323,55 @@ async fn dump_session(
     Ok((total_gates, total_entries))
 }
 
+struct ChunkOwner {
+    seq: u64,
+    ord: u32,
+    compressed: Option<u64>,
+}
+
 fn collect_missing_chunks(
     gates: &[Decoded],
     loaded: &BTreeMap<Hash, Vec<u8>>,
+    positions: &mut BTreeMap<Hash, ChunkOwner>,
 ) -> Vec<ChunkKey> {
-    let mut keys = Vec::new();
+    let mut keys = BTreeSet::new();
     for gate in gates {
-        let mut ord = 0_u32;
+        if gate.header.kind == Kind::Compaction {
+            positions.clear();
+        }
+        let mut next_ord = 0_u32;
         for entry in &gate.entries {
             let Some(Content::Chunks { chunks, .. }) = entry.content() else {
                 continue;
             };
             for chunk in chunks {
-                if !loaded.contains_key(&chunk.hash) {
-                    keys.push(ChunkKey {
+                let owner = positions.entry(chunk.hash).or_insert_with(|| {
+                    let position = ChunkOwner {
                         seq: gate.header.seq,
-                        ord,
+                        ord: next_ord,
+                        compressed: gate.compressed,
+                    };
+                    next_ord += 1;
+                    position
+                });
+                if !loaded.contains_key(&chunk.hash) {
+                    keys.insert(ChunkKey {
+                        seq: owner.seq,
+                        ord: owner.ord,
                         hash: chunk.hash,
                     });
                 }
-                ord = ord.saturating_add(1);
             }
         }
     }
-    keys
+    keys.into_iter().collect()
 }
 
 fn write_session_entries(
     session_id: &str,
     gates: &[Decoded],
     chunks: &BTreeMap<Hash, Vec<u8>>,
+    positions: &BTreeMap<Hash, ChunkOwner>,
     resolved: &mut BTreeMap<(u64, u64), Vec<u8>>,
     tools: &mut Vec<String>,
     out: &mut dyn Write,
@@ -241,9 +388,9 @@ fn write_session_entries(
             let payload = format_entry(
                 gate.header.seq,
                 entry_index,
-                gate.compressed,
                 entry,
                 chunks,
+                positions,
                 resolved,
                 tools,
             );
@@ -270,9 +417,9 @@ fn write_session_entries(
 fn format_entry(
     seq: u64,
     entry_index: u64,
-    compressed: Option<u64>,
     entry: &Entry,
     chunks: &BTreeMap<Hash, Vec<u8>>,
+    positions: &BTreeMap<Hash, ChunkOwner>,
     resolved: &mut BTreeMap<(u64, u64), Vec<u8>>,
     tools: &[String],
 ) -> Value {
@@ -280,7 +427,7 @@ fn format_entry(
         Entry::Input { class, id, content } => json!({
             "class": input_class_name(*class),
             "id": hex_bytes(id),
-            "content": format_content(seq, entry_index, compressed, content, chunks, resolved),
+            "content": format_content(seq, entry_index, content, chunks, positions, resolved),
         }),
         Entry::Output { call, blocks } => json!({
             "call": call,
@@ -295,7 +442,7 @@ fn format_entry(
             "call": call,
             "block": block,
             "status": status_name(*status),
-            "content": format_content(seq, entry_index, compressed, content, chunks, resolved),
+            "content": format_content(seq, entry_index, content, chunks, positions, resolved),
         }),
         Entry::Template(digest) => json!({ "digest": hex_bytes(digest) }),
         Entry::Value { what, bytes } => json!({
@@ -303,7 +450,7 @@ fn format_entry(
             "value": format_bytes(bytes),
         }),
         Entry::Summary(content) => json!({
-            "content": format_content(seq, entry_index, compressed, content, chunks, resolved),
+            "content": format_content(seq, entry_index, content, chunks, positions, resolved),
         }),
         Entry::Seen(ids) => json!({
             "seen": ids
@@ -319,9 +466,9 @@ fn format_entry(
 fn format_content(
     seq: u64,
     entry_index: u64,
-    compressed: Option<u64>,
     content: &Content,
     chunks: &BTreeMap<Hash, Vec<u8>>,
+    positions: &BTreeMap<Hash, ChunkOwner>,
     resolved: &mut BTreeMap<(u64, u64), Vec<u8>>,
 ) -> Value {
     match content {
@@ -329,22 +476,25 @@ fn format_content(
             resolved.insert((seq, entry_index), bytes.clone());
             format_bytes(bytes)
         }
-        Content::Chunks { total, chunks: refs } => {
+        Content::Chunks {
+            total,
+            chunks: refs,
+        } => {
             let mut combined = Vec::with_capacity((*total).min(16 * 1024 * 1024) as usize);
             let mut complete = true;
             for chunk in refs {
-                match chunks.get(&chunk.hash) {
-                    Some(body) => {
+                match (chunks.get(&chunk.hash), positions.get(&chunk.hash)) {
+                    (Some(body), Some(owner)) => {
                         let row = ChunkRow {
                             hash: chunk.hash,
                             body: body.clone(),
                         };
-                        match chunk_body(&row, compressed) {
+                        match chunk_body(&row, owner.compressed) {
                             Ok(plain) => combined.extend_from_slice(&plain),
                             Err(_) => complete = false,
                         }
                     }
-                    None => complete = false,
+                    _ => complete = false,
                 }
             }
             if complete {
@@ -382,8 +532,8 @@ fn format_block(block: &Block, tools: &[String]) -> Value {
         Block::Text(text) => json!({ "type": "text", "text": text }),
         Block::ToolUse { id, tool, input } => {
             let name = tools.get(*tool as usize).cloned();
-            let parsed = serde_json::from_slice::<Value>(input)
-                .unwrap_or_else(|_| format_bytes(input));
+            let parsed =
+                serde_json::from_slice::<Value>(input).unwrap_or_else(|_| format_bytes(input));
             json!({
                 "type": "tool_use",
                 "id": id,
@@ -426,7 +576,7 @@ pub fn resolve_db_and_session(
     session: Option<String>,
 ) -> DumpOptions {
     let default_db = home.join(crate::GATES);
-    let Some(target) = target else {
+    let Some(target) = target.filter(|target| Some(*target) != session.as_deref()) else {
         return DumpOptions {
             db: default_db,
             session,

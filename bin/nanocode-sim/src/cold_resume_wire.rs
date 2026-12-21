@@ -1,3 +1,5 @@
+mod context_steps;
+
 use nanocode_backend_pi::CacheRetention;
 use std::collections::BTreeMap;
 use std::ops::Range;
@@ -8,7 +10,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use nanocode::{
-    Agent, ClaudeClient, PromptRequest, Tools,
+    Agent, ClaudeClient, PromptRequest, Thinking, Tools,
     antigravity::GoogleBuilder,
     claude::transport::{HttpError, HttpFuture, HttpRequest, HttpResponse, HttpTransport},
     pi::{AnthropicEndpoint, OpenAiEndpoint, PiBuilder, PiExtract, PiHarness, host_tools},
@@ -57,20 +59,24 @@ pub enum ColdResumeWireMutation {
     CodexStoreFalseKeepsContinuation,
     CodexContinuationUnrestored,
     CodexFactsCacheKeyUnrestored,
+    CodexCompactionKeepsReasoning,
     CodexCheckpointMissingNoFallback,
     PiCacheStateUnrestored,
     PreloadedToolsUnbound,
+    ContextStepRepeated,
 }
 
 impl ColdResumeWireMutation {
     pub fn parse(name: &str) -> Option<Self> {
         match name {
             "none" => Some(Self::None),
+            "context_step_repeated" => Some(Self::ContextStepRepeated),
             "claude_folded_cache_one_hour_dropped" => Some(Self::ClaudeFoldedCacheOneHourDropped),
             "claude_folded_date_refreshed" => Some(Self::ClaudeFoldedDateRefreshed),
             "codex_store_false_keeps_continuation" => Some(Self::CodexStoreFalseKeepsContinuation),
             "codex_continuation_unrestored" => Some(Self::CodexContinuationUnrestored),
             "codex_facts_cache_key_unrestored" => Some(Self::CodexFactsCacheKeyUnrestored),
+            "codex_compaction_keeps_reasoning" => Some(Self::CodexCompactionKeepsReasoning),
             "codex_checkpoint_missing_no_fallback" => Some(Self::CodexCheckpointMissingNoFallback),
             "pi_cache_state_unrestored" => Some(Self::PiCacheStateUnrestored),
             "gates_preloaded_tools_unbound" => Some(Self::PreloadedToolsUnbound),
@@ -81,11 +87,13 @@ impl ColdResumeWireMutation {
     pub const fn name(self) -> &'static str {
         match self {
             Self::None => "none",
+            Self::ContextStepRepeated => "context_step_repeated",
             Self::ClaudeFoldedCacheOneHourDropped => "claude_folded_cache_one_hour_dropped",
             Self::ClaudeFoldedDateRefreshed => "claude_folded_date_refreshed",
             Self::CodexStoreFalseKeepsContinuation => "codex_store_false_keeps_continuation",
             Self::CodexContinuationUnrestored => "codex_continuation_unrestored",
             Self::CodexFactsCacheKeyUnrestored => "codex_facts_cache_key_unrestored",
+            Self::CodexCompactionKeepsReasoning => "codex_compaction_keeps_reasoning",
             Self::CodexCheckpointMissingNoFallback => "codex_checkpoint_missing_no_fallback",
             Self::PiCacheStateUnrestored => "pi_cache_state_unrestored",
             Self::PreloadedToolsUnbound => "gates_preloaded_tools_unbound",
@@ -96,8 +104,8 @@ impl ColdResumeWireMutation {
         concat!(
             "none|claude_folded_cache_one_hour_dropped|claude_folded_date_refreshed|",
             "codex_store_false_keeps_continuation|codex_continuation_unrestored|",
-            "codex_facts_cache_key_unrestored|codex_checkpoint_missing_no_fallback|",
-            "pi_cache_state_unrestored|gates_preloaded_tools_unbound"
+            "codex_facts_cache_key_unrestored|codex_compaction_keeps_reasoning|codex_checkpoint_missing_no_fallback|",
+            "pi_cache_state_unrestored|context_step_repeated|gates_preloaded_tools_unbound"
         )
         .to_owned()
     }
@@ -133,6 +141,12 @@ fn apply_mutation(mutation: ColdResumeWireMutation) {
         }
         _ => nanocode_gates::sim::Mutation::None,
     });
+    nanocode_tool_host::sim::mutate(match mutation {
+        ColdResumeWireMutation::ContextStepRepeated => {
+            nanocode_tool_host::sim::Mutation::ContextStepRepeated
+        }
+        _ => nanocode_tool_host::sim::Mutation::None,
+    });
     nanocode::claude::sim::mutate(match mutation {
         ColdResumeWireMutation::ClaudeFoldedCacheOneHourDropped => {
             nanocode::claude::sim::Mutation::FoldedCacheTtlDropped
@@ -148,6 +162,9 @@ fn apply_mutation(mutation: ColdResumeWireMutation) {
         }
         ColdResumeWireMutation::CodexFactsCacheKeyUnrestored => {
             nanocode_backend_codex::sim::Mutation::FactsCacheKeyUnrestored
+        }
+        ColdResumeWireMutation::CodexCompactionKeepsReasoning => {
+            nanocode_backend_codex::sim::Mutation::CompactionKeepsReasoning
         }
         _ => nanocode_backend_codex::sim::Mutation::None,
     });
@@ -174,6 +191,7 @@ fn clear_mutations() {
 
 struct MeteredGates {
     inner: Arc<MemoryGates>,
+    compacted: nanocode_sync::Slot<MemoryGates>,
     open_live_calls: AtomicU64,
     snapshot_hits: AtomicU64,
     live_scans: AtomicU64,
@@ -184,8 +202,13 @@ struct MeteredGates {
 
 impl MeteredGates {
     fn new() -> Arc<Self> {
+        Self::from_memory(MemoryGates::new())
+    }
+
+    fn from_memory(inner: MemoryGates) -> Arc<Self> {
         Arc::new(Self {
-            inner: Arc::new(MemoryGates::new()),
+            inner: Arc::new(inner),
+            compacted: nanocode_sync::Slot::default(),
             open_live_calls: AtomicU64::new(0),
             snapshot_hits: AtomicU64::new(0),
             live_scans: AtomicU64::new(0),
@@ -257,6 +280,15 @@ impl GateStore for MeteredGates {
         self.inner.put_record(session, body)
     }
 
+    fn compare_record<'a>(
+        &'a self,
+        session: &'a Session,
+        expected: Option<&'a [u8]>,
+        body: &'a [u8],
+    ) -> StoreFuture<'a, Result<bool, StoreError>> {
+        self.inner.compare_record(session, expected, body)
+    }
+
     fn put_record_fenced<'a>(
         &'a self,
         session: &'a Session,
@@ -264,6 +296,17 @@ impl GateStore for MeteredGates {
         body: &'a [u8],
     ) -> StoreFuture<'a, Result<(), StoreError>> {
         self.inner.put_record_fenced(session, epoch, body)
+    }
+
+    fn record<'a>(
+        &'a self,
+        session: &'a Session,
+    ) -> StoreFuture<'a, Result<Option<Vec<u8>>, StoreError>> {
+        self.inner.record(session)
+    }
+
+    fn newest_facing(&self) -> StoreFuture<'_, Result<Option<(String, Vec<u8>)>, StoreError>> {
+        self.inner.newest_facing()
     }
 
     fn records(&self) -> StoreFuture<'_, Result<Vec<(String, Vec<u8>)>, StoreError>> {
@@ -284,7 +327,13 @@ impl GateStore for MeteredGates {
         head: Head,
         gate: &'a Encoded,
     ) -> StoreFuture<'a, Result<Head, GateError>> {
-        self.inner.append(session, head, gate)
+        Box::pin(async move {
+            let next = self.inner.append(session, head, gate).await?;
+            if gate.header.kind == nanocode_gatelog::Kind::Compaction {
+                drop(self.compacted.put(self.inner.copied()));
+            }
+            Ok(next)
+        })
     }
 
     fn live<'a>(
@@ -619,7 +668,7 @@ async fn build_claude_agent(
             }
             Ok(b)
         });
-    let runtime = nanocode::Nanocode::builder()
+    let runtime = nanocode::Nanocode::builder(crate::context())
         .runner_management(false)
         .gates(Arc::clone(&facts))
         .tools(direct_tools(seed))
@@ -1037,6 +1086,7 @@ struct CodexMock {
     calls: AtomicU64,
     tool_on_call: AtomicU64,
     reject_next_previous_id: AtomicBool,
+    compact_after_tool: AtomicBool,
     seed: u64,
 }
 
@@ -1047,6 +1097,7 @@ impl CodexMock {
             calls: AtomicU64::new(0),
             tool_on_call: AtomicU64::new(tool_on_call),
             reject_next_previous_id: AtomicBool::new(false),
+            compact_after_tool: AtomicBool::new(false),
             seed,
         })
     }
@@ -1088,6 +1139,7 @@ impl nanocode::http::Layer for CodexLayer {
             }
             let call = self.0.calls.fetch_add(1, Ordering::AcqRel) + 1;
             let id = format!("resp_crw_{}_{call}", self.0.seed);
+            let compact_after_tool = self.0.compact_after_tool.swap(false, Ordering::AcqRel);
             let compacting = String::from_utf8_lossy(&body).contains(COMPACTION_TRIGGER);
             let mut events = vec![json!({"type": "response.created", "response": {"id": id}})];
             if compacting {
@@ -1100,7 +1152,7 @@ impl nanocode::http::Layer for CodexLayer {
                         "encrypted_content": format!("CODEX_COMPACTED_{}_{call}", self.0.seed)
                     }
                 }));
-            } else if self.0.tool_on_call.load(Ordering::Acquire) == call {
+            } else if compact_after_tool || self.0.tool_on_call.load(Ordering::Acquire) == call {
                 events.push(json!({
                     "type": "response.output_item.done",
                     "output_index": 0,
@@ -1134,13 +1186,19 @@ impl nanocode::http::Layer for CodexLayer {
                     }
                 }));
             }
+            let output = 10;
+            let input = if compact_after_tool {
+                nanocode::codex::Model::Astra63.default_context_window_tokens() - output
+            } else {
+                100
+            };
             events.push(json!({
                 "type": "response.completed",
                 "response": {
                     "id": id,
                     "status": "completed",
                     "output": [],
-                    "usage": {"input_tokens": 100, "output_tokens": 10, "total_tokens": 110}
+                    "usage": {"input_tokens": input, "output_tokens": output, "total_tokens": input + output}
                 }
             }));
             let sse: String = events
@@ -1181,8 +1239,10 @@ async fn build_codex_agent(
     let facts = open_gate_facts(gates, extract);
     let model = if stored {
         nanocode::codex::Model::Custom(nanocode::CustomModel::new(CODEX_STORED_MODEL))
-    } else {
+    } else if seed.is_multiple_of(4) {
         nanocode::codex::Model::Luna
+    } else {
+        nanocode::codex::Model::Astra63
     };
     let openai = nanocode::OpenAi::builder(nanocode::codex::OpenAiAuth::api_key("sk-sim"))
         .api_base_url(BASE_URL)
@@ -1192,7 +1252,7 @@ async fn build_codex_agent(
         .store(stored)
         .build()
         .map_err(|e| format!("openai client: {e}"))?;
-    let runtime = nanocode::Nanocode::builder()
+    let runtime = nanocode::Nanocode::builder(crate::context())
         .runner_management(false)
         .gates(facts)
         .tools_factory(move |_| Ok(direct_tools(seed)))
@@ -1229,6 +1289,8 @@ async fn build_codex_agent(
 }
 
 async fn check_codex_stateless(seed: u64, stats: &mut ColdResumeWireStats) -> Result<u64, String> {
+    use nanocode_backend_codex::sim::{Mutation, mutate, mutated};
+
     let mut digest = FNV_OFFSET;
     let session = format!("0190f5a2-7c1e-7000-8010-{seed:012x}");
     let gates = MeteredGates::new();
@@ -1236,7 +1298,22 @@ async fn check_codex_stateless(seed: u64, stats: &mut ColdResumeWireStats) -> Re
     let sentinel = format!("CODEX_PRE_COMPACT_SENTINEL_{seed}");
 
     let w1 = build_codex_agent(seed, &session, true, &gates, &mock, false).await?;
+    let change_effort = seed & 1 != 0;
+    let mid_turn = change_effort && seed & 2 != 0;
+    let selected = if seed & 4 == 0 {
+        Thinking::Low
+    } else {
+        Thinking::Medium
+    };
+    if change_effort {
+        w1.set_thinking(Thinking::Xhigh)
+            .await
+            .map_err(|e| e.to_string())?;
+    }
     run_prompt(&w1, "cx-s1", &format!("first codex stateless {sentinel}")).await?;
+    if change_effort {
+        w1.set_thinking(selected).await.map_err(|e| e.to_string())?;
+    }
     run_prompt(&w1, "cx-s2", &format!("second codex stateless {seed}")).await?;
     drop(w1);
 
@@ -1302,6 +1379,14 @@ async fn check_codex_stateless(seed: u64, stats: &mut ColdResumeWireStats) -> Re
             ));
         }
     }
+    if change_effort
+        && !cold_input.iter().any(|item| {
+            item["type"] == "configuration_update"
+                && item["reasoning"]["effort"] == selected.as_str()
+        })
+    {
+        return Err("Codex never authored the effort override before compaction".into());
+    }
     let cold_json = canonical_json(&cold);
     if !cold_json.contains(&format!("ENC_REASONING_{seed}_1")) {
         return Err("codex store=false cold resume dropped reasoning.encrypted_content".to_owned());
@@ -1310,18 +1395,52 @@ async fn check_codex_stateless(seed: u64, stats: &mut ColdResumeWireStats) -> Re
     digest = fnv(digest, cold_json.as_bytes());
 
     let w3 = build_codex_agent(seed, &session, false, &gates, &mock, false).await?;
-    w3.compact()
-        .await
-        .map_err(|e| format!("codex compact: {e}"))?;
+    let gates = if mid_turn {
+        mock.compact_after_tool.store(true, Ordering::Release);
+        run_prompt(&w3, "cx-mid", "fill the context window").await?;
+        MeteredGates::from_memory(
+            gates
+                .compacted
+                .take()
+                .ok_or("no mid-turn compaction gate")?,
+        )
+    } else {
+        w3.compact()
+            .await
+            .map_err(|e| format!("codex compact: {e}"))?;
+        gates
+    };
     drop(w3);
     stats.compactions += 1;
 
-    let w4 = build_codex_agent(seed, &session, false, &gates, &mock, false).await?;
+    let after_compaction = mock.captured.read(Vec::len);
+    let change_after_reopen = seed % 4 == 2;
+    let old_writer = change_after_reopen && seed & 4 == 0 && mutated(Mutation::None);
+    if old_writer {
+        mutate(Mutation::CompactionKeepsReasoning);
+    }
+    let w4 = build_codex_agent(seed, &session, false, &gates, &mock, false)
+        .await
+        .map_err(|e| format!("post-compaction reopen (mid_turn={mid_turn}): {e}"))?;
     run_prompt(&w4, "cx-s4", &format!("post compact codex 1 {seed}")).await?;
     drop(w4);
     stats.cold_resumes += 1;
     let post1 = mock.bodies().last().unwrap().clone();
     let post1_json = canonical_json(&post1);
+    if change_effort
+        && mock.captured.read(|requests| {
+            requests.iter().skip(after_compaction).any(|request| {
+                request["reasoning"]["effort"] != selected.as_str()
+                    || request["input"].as_array().is_none_or(|items| {
+                        items
+                            .iter()
+                            .any(|item| item["type"] == "configuration_update")
+                    })
+            })
+        })
+    {
+        return Err("Codex did not repin the selected effort after compaction".into());
+    }
     if post1_json.contains(&format!("spilled-ledger-{seed}-"))
         || post1_json.contains(&format!("ENC_REASONING_{seed}_1"))
     {
@@ -1337,13 +1456,31 @@ async fn check_codex_stateless(seed: u64, stats: &mut ColdResumeWireStats) -> Re
         );
     }
 
+    if old_writer {
+        mutate(Mutation::None);
+    }
     let w5 = build_codex_agent(seed, &session, false, &gates, &mock, false).await?;
+    if change_after_reopen {
+        w5.set_thinking(Thinking::High)
+            .await
+            .map_err(|e| e.to_string())?;
+    }
     run_prompt(&w5, "cx-s5", &format!("post compact codex 2 {seed}")).await?;
     drop(w5);
     stats.cold_resumes += 1;
     let post2 = mock.bodies().last().unwrap().clone();
     let p1_in = post1.get("input").and_then(Value::as_array).unwrap();
     let p2_in = post2.get("input").and_then(Value::as_array).unwrap();
+    if change_after_reopen
+        && (post2["reasoning"]["effort"] != "low"
+            || !p2_in.iter().any(|item| {
+                item["type"] == "configuration_update" && item["reasoning"]["effort"] == "high"
+            }))
+    {
+        return Err(format!(
+            "Codex lost the post-compaction baseline (old_writer={old_writer})"
+        ));
+    }
     if p2_in.len() < p1_in.len() + 2 {
         return Err("codex post-compaction second cold resume lost compacted history".to_owned());
     }
@@ -1534,7 +1671,7 @@ async fn build_antigravity_agent(
         TOOL_NAME.to_owned(),
     ]));
     let facts = open_gate_facts(gates, extract);
-    let runtime = nanocode::Nanocode::builder()
+    let runtime = nanocode::Nanocode::builder(crate::context())
         .runner_management(false)
         .gates(facts)
         .tools_factory(move |_| Ok(direct_tools(seed)))
@@ -1838,6 +1975,7 @@ async fn build_pi_agent(
         PathBuf::from("/workspace"),
         Arc::new(PiMemFiles::new()),
         Arc::new(PiMockShell),
+        crate::context(),
     )
     .map_err(|e| format!("pi tools: {e}"))?;
     let mut harness = PiHarness::new()
@@ -1864,7 +2002,7 @@ async fn build_pi_agent(
     if let Some(retention) = cache_retention {
         harness = harness.cache_retention(retention);
     }
-    let runtime = nanocode::Nanocode::builder()
+    let runtime = nanocode::Nanocode::builder(crate::context())
         .runner_management(false)
         .gates(facts)
         .pi(harness)
@@ -2128,6 +2266,7 @@ fn run_seed(
                 nanocode_platform::sleep(Duration::from_secs(seed % 86_400)).await;
                 let resumed = check_claude_resumed_compaction(seed).await?;
                 digest = fnv(digest, &resumed.to_le_bytes());
+                context_steps::check(seed, &mut stats).await?;
                 let d1 = check_claude(seed, &mut stats).await?;
                 digest = fnv(digest, &d1.to_le_bytes());
                 let d2 = check_codex_stateless(seed, &mut stats).await?;
@@ -2204,16 +2343,20 @@ pub fn report(
         seeds.end,
         mutation.name()
     );
-    match mutation {
-        ColdResumeWireMutation::None if failed == 0 => ExitCode::SUCCESS,
-        ColdResumeWireMutation::None => ExitCode::FAILURE,
-        _ if failed > 0 => {
-            println!("MUTATION {} caught by {failed} seeds", mutation.name());
-            ExitCode::SUCCESS
+    if mutation != ColdResumeWireMutation::None {
+        use std::io::{self, Write};
+
+        let name = mutation.name();
+        if failed > 0 {
+            let _ = writeln!(io::stdout(), "MUTATION {name} caught by {failed} seeds");
+            return ExitCode::SUCCESS;
         }
-        _ => {
-            println!("MUTATION {} NOT caught", mutation.name());
-            ExitCode::FAILURE
-        }
+        let _ = writeln!(io::stdout(), "MUTATION {name} NOT caught");
+        return ExitCode::FAILURE;
+    }
+    if failed == 0 {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
     }
 }

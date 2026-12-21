@@ -48,6 +48,7 @@ pub enum WireParityMutation {
     DropTopLevelTools,
     EmptyIncrementalNotice,
     OrphanToolOutput,
+    AsyncWaitLosesResult,
     DropThinkingSignature,
     DropEncryptedReasoning,
     CollidePrefixKey,
@@ -87,6 +88,16 @@ pub enum WireParityMutation {
     SubagentInheritsFastMode,
     SubagentInheritsOneHourCache,
     SpliceBashDescription,
+    MediaAsText,
+    CompactUnreadToolImage,
+    StarveImageLoop,
+    ReplayRejectedMedia,
+    IgnorePromptOverflow,
+    SkipRecoveryTrim,
+    SplitRecoveryAtUser,
+    ForgetHttpRefusal,
+    ReuseRecoveryScope,
+    DecodeColdCheckpoint,
     DropSingleTurnCompactionTail,
     PrependRecoveryNotice,
     StripSystemBeforeToolsMarker,
@@ -94,6 +105,7 @@ pub enum WireParityMutation {
     CodexAnthropicWindowDrift,
     CodexAnthropicCompactionCacheBust,
     CodexWsNonLiteHeaderLeak,
+    ClaudeImageElisionSkipsSplicedDecline,
 }
 
 impl WireParityMutation {
@@ -105,6 +117,7 @@ impl WireParityMutation {
         Self::DropTopLevelTools,
         Self::EmptyIncrementalNotice,
         Self::OrphanToolOutput,
+        Self::AsyncWaitLosesResult,
         Self::DropThinkingSignature,
         Self::DropEncryptedReasoning,
         Self::CollidePrefixKey,
@@ -144,6 +157,16 @@ impl WireParityMutation {
         Self::SubagentInheritsFastMode,
         Self::SubagentInheritsOneHourCache,
         Self::SpliceBashDescription,
+        Self::MediaAsText,
+        Self::CompactUnreadToolImage,
+        Self::StarveImageLoop,
+        Self::ReplayRejectedMedia,
+        Self::IgnorePromptOverflow,
+        Self::SkipRecoveryTrim,
+        Self::SplitRecoveryAtUser,
+        Self::ForgetHttpRefusal,
+        Self::ReuseRecoveryScope,
+        Self::DecodeColdCheckpoint,
         Self::DropSingleTurnCompactionTail,
         Self::PrependRecoveryNotice,
         Self::StripSystemBeforeToolsMarker,
@@ -151,6 +174,7 @@ impl WireParityMutation {
         Self::CodexAnthropicWindowDrift,
         Self::CodexAnthropicCompactionCacheBust,
         Self::CodexWsNonLiteHeaderLeak,
+        Self::ClaudeImageElisionSkipsSplicedDecline,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -162,6 +186,7 @@ impl WireParityMutation {
             "stale_ttl_ordering" => Some(Self::StaleTtlOrdering),
             "drop_top_level_tools" => Some(Self::DropTopLevelTools),
             "empty_incremental_notice" => Some(Self::EmptyIncrementalNotice),
+            "async_wait_loses_result" => Some(Self::AsyncWaitLosesResult),
             "orphan_tool_output" => Some(Self::OrphanToolOutput),
             "drop_thinking_signature" => Some(Self::DropThinkingSignature),
             "drop_encrypted_reasoning" => Some(Self::DropEncryptedReasoning),
@@ -202,6 +227,16 @@ impl WireParityMutation {
             "subagent_inherits_fast_mode" => Some(Self::SubagentInheritsFastMode),
             "subagent_inherits_one_hour_cache" => Some(Self::SubagentInheritsOneHourCache),
             "splice_bash_description" => Some(Self::SpliceBashDescription),
+            "claude_media_as_text" => Some(Self::MediaAsText),
+            "claude_compact_unread_tool_image" => Some(Self::CompactUnreadToolImage),
+            "claude_starve_image_loop" => Some(Self::StarveImageLoop),
+            "claude_replay_rejected_media" => Some(Self::ReplayRejectedMedia),
+            "claude_ignore_prompt_overflow" => Some(Self::IgnorePromptOverflow),
+            "claude_skip_recovery_trim" => Some(Self::SkipRecoveryTrim),
+            "claude_split_recovery_at_user" => Some(Self::SplitRecoveryAtUser),
+            "claude_forget_http_refusal" => Some(Self::ForgetHttpRefusal),
+            "claude_reuse_recovery_scope" => Some(Self::ReuseRecoveryScope),
+            "claude_decode_cold_checkpoint" => Some(Self::DecodeColdCheckpoint),
             "drop_single_turn_compaction_tail" => Some(Self::DropSingleTurnCompactionTail),
             "prepend_recovery_notice" => Some(Self::PrependRecoveryNotice),
             "strip_system_before_tools_marker" => Some(Self::StripSystemBeforeToolsMarker),
@@ -211,6 +246,9 @@ impl WireParityMutation {
                 Some(Self::CodexAnthropicCompactionCacheBust)
             }
             "codex_ws_non_lite_header_leak" => Some(Self::CodexWsNonLiteHeaderLeak),
+            "claude_image_elision_skips_spliced_decline" => {
+                Some(Self::ClaudeImageElisionSkipsSplicedDecline)
+            }
             _ => None,
         }
     }
@@ -224,6 +262,7 @@ impl WireParityMutation {
             Self::StaleTtlOrdering => "stale_ttl_ordering",
             Self::DropTopLevelTools => "drop_top_level_tools",
             Self::EmptyIncrementalNotice => "empty_incremental_notice",
+            Self::AsyncWaitLosesResult => "async_wait_loses_result",
             Self::OrphanToolOutput => "orphan_tool_output",
             Self::DropThinkingSignature => "drop_thinking_signature",
             Self::DropEncryptedReasoning => "drop_encrypted_reasoning",
@@ -264,6 +303,16 @@ impl WireParityMutation {
             Self::SubagentInheritsFastMode => "subagent_inherits_fast_mode",
             Self::SubagentInheritsOneHourCache => "subagent_inherits_one_hour_cache",
             Self::SpliceBashDescription => "splice_bash_description",
+            Self::MediaAsText => "claude_media_as_text",
+            Self::CompactUnreadToolImage => "claude_compact_unread_tool_image",
+            Self::StarveImageLoop => "claude_starve_image_loop",
+            Self::ReplayRejectedMedia => "claude_replay_rejected_media",
+            Self::IgnorePromptOverflow => "claude_ignore_prompt_overflow",
+            Self::SkipRecoveryTrim => "claude_skip_recovery_trim",
+            Self::SplitRecoveryAtUser => "claude_split_recovery_at_user",
+            Self::ForgetHttpRefusal => "claude_forget_http_refusal",
+            Self::ReuseRecoveryScope => "claude_reuse_recovery_scope",
+            Self::DecodeColdCheckpoint => "claude_decode_cold_checkpoint",
             Self::DropSingleTurnCompactionTail => "drop_single_turn_compaction_tail",
             Self::PrependRecoveryNotice => "prepend_recovery_notice",
             Self::StripSystemBeforeToolsMarker => "strip_system_before_tools_marker",
@@ -271,6 +320,9 @@ impl WireParityMutation {
             Self::CodexAnthropicWindowDrift => "codex_anthropic_window_drift",
             Self::CodexAnthropicCompactionCacheBust => "codex_anthropic_compaction_cache_bust",
             Self::CodexWsNonLiteHeaderLeak => "codex_ws_non_lite_header_leak",
+            Self::ClaudeImageElisionSkipsSplicedDecline => {
+                "claude_image_elision_skips_spliced_decline"
+            }
         }
     }
 
@@ -963,6 +1015,39 @@ fn run_seed_inner(seed: u64, mutation: WireParityMutation) -> Outcome {
         .and_then(|()| check_extended_parity(seed, &mut rng, mutation, &mut stats, &mut digest))
         .and_then(|()| check_codex_harness_parity(seed, mutation, &mut stats, &mut digest))
         .and_then(|()| crate::silent_failures::verify(seed, mutation, &mut stats, &mut digest))
+        .and_then(|()| {
+            claude_sim::mutate(match mutation {
+                WireParityMutation::MediaAsText => claude_sim::Mutation::MediaAsText,
+                WireParityMutation::StarveImageLoop => claude_sim::Mutation::StarveImageLoop,
+                WireParityMutation::ReplayRejectedMedia => {
+                    claude_sim::Mutation::ReplayRejectedMedia
+                }
+                WireParityMutation::IgnorePromptOverflow => {
+                    claude_sim::Mutation::IgnorePromptOverflow
+                }
+                WireParityMutation::SkipRecoveryTrim => claude_sim::Mutation::SkipRecoveryTrim,
+                WireParityMutation::SplitRecoveryAtUser => {
+                    claude_sim::Mutation::SplitRecoveryAtUser
+                }
+                WireParityMutation::ForgetHttpRefusal => claude_sim::Mutation::ForgetHttpRefusal,
+                WireParityMutation::ReuseRecoveryScope => claude_sim::Mutation::ReuseRecoveryScope,
+                WireParityMutation::DecodeColdCheckpoint => {
+                    claude_sim::Mutation::DecodeColdCheckpoint
+                }
+                WireParityMutation::CompactUnreadToolImage => {
+                    claude_sim::Mutation::CompactUnreadToolImage
+                }
+                WireParityMutation::ClaudeImageElisionSkipsSplicedDecline => {
+                    claude_sim::Mutation::ImageElisionSkipsSplicedDecline
+                }
+                _ => claude_sim::Mutation::None,
+            });
+            let result = crate::prompt_cache::check_tool_media(seed, &mut digest)
+                .and_then(|()| crate::prompt_cache::check_image_elision_spliced(seed, &mut digest));
+            claude_sim::mutate(claude_sim::Mutation::None);
+            stats.compactions += 1;
+            result
+        })
         .err();
 
     let shape = format!(
@@ -1063,7 +1148,7 @@ fn check_extended_parity(
     let _ = rng;
     let elapsed_secs = 360 + (seed % 600);
     let (explicit_5m_outlived, cold_resume_outlived) =
-        nanocode::claude::check_cache_ttl(elapsed_secs)?;
+        nanocode::claude::check_cache_ttl(elapsed_secs, crate::context())?;
     let explicit_5m_outlived =
         explicit_5m_outlived || mutation == WireParityMutation::IgnoreExplicitFiveMinuteTtl;
     if explicit_5m_outlived {
@@ -1270,7 +1355,7 @@ fn check_extended_parity(
         }
         _ => {}
     }
-    let probe = nanocode::claude::check_claude_parity(timeout_float)?;
+    let probe = nanocode::claude::check_claude_parity(timeout_float, crate::context())?;
     if matches!(
         mutation,
         WireParityMutation::FoldedEffortDropped | WireParityMutation::HeadlessKeepaliveContinues
@@ -1330,7 +1415,10 @@ fn check_extended_parity(
         ));
     }
     if !probe.bash_first_covers_models {
-        return Err("prompts/bash-first.json must steer exactly claude-fable-5-1 and claude-opus-5-5".to_owned());
+        return Err(
+            "prompts/bash-first.json must steer exactly claude-fable-5-1 and claude-opus-5-5"
+                .to_owned(),
+        );
     }
     if !probe.image_block_wire_forwarded {
         return Err(
@@ -1660,12 +1748,14 @@ fn check_extended_parity(
     }
 
     let cf_403 = nanocode_backend_claude_client::ClaudeError::Http {
+        reset_at: None,
         status: 403,
         body: "<!DOCTYPE html><html><head><title>Just a moment...</title></head><body>cf-ray</body></html>".to_owned(),
         retry_after: None,
         should_retry: None,
     };
     let auth_403 = nanocode_backend_claude_client::ClaudeError::Http {
+        reset_at: None,
         status: 403,
         body: r#"{"type":"error","error":{"type":"permission_error","message":"Forbidden"}}"#
             .to_owned(),
@@ -2085,7 +2175,7 @@ fn check_codex_harness_parity(
     }
     if !headless_astra
         .host_instructions()
-        .contains("outside the deliverable directory")
+        .contains("Put scratch scripts in /tmp")
     {
         return Err(
             "headless Codex host instructions must warn against leaving scratch scripts in deliverable directories"
@@ -2190,7 +2280,7 @@ fn check_codex_harness_parity(
                 .to_owned(),
         );
     }
-    check_full_exec_description_for_sim(true)?;
+    check_full_exec_description_for_sim(true, crate::context())?;
 
     for (model_name, expected_window, expected_max_tokens) in [
         ("claude-opus-5-5", 1_000_000_u64, 128_000_u64),

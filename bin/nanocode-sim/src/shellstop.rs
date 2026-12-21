@@ -6,7 +6,6 @@ use std::{
     time::Duration,
 };
 
-use nanocode_home::shell::{self, Shell};
 use nanocode_platform::TemporaryFile;
 use nanocode_process::ShellSessions;
 use nanocode_process_contracts::ExecCommand;
@@ -47,14 +46,17 @@ async fn stop(sessions: &ShellSessions, id: i64, caller: &str, legacy: bool) -> 
     }
 }
 
-async fn check(legacy: bool) -> io::Result<bool> {
+async fn check(context: Arc<nanocode_home::SessionContext>, legacy: bool) -> io::Result<bool> {
     let gate = TemporaryFile::new()?.into_temporary_path();
     std::fs::remove_file(gate.path())?;
     let workdir = std::env::temp_dir();
-    let sessions = ShellSessions::with_environment(Arc::new(vec![(
-        "SHELL_STOP_GATE".into(),
-        gate.path().as_os_str().to_owned(),
-    )]))
+    let sessions = ShellSessions::with_environment(
+        context,
+        Arc::new(vec![(
+            "SHELL_STOP_GATE".into(),
+            gate.path().as_os_str().to_owned(),
+        )]),
+    )
     .per_caller();
 
     let ended = start(
@@ -91,12 +93,20 @@ pub fn run(args: &[String]) -> ExitCode {
         .windows(2)
         .any(|pair| pair == ["--mutation", "credit_attempt"]);
     let result = (|| {
-        shell::choose(Shell::psh("/bin/bash".into(), Vec::new()))
-            .map_err(|_| io::Error::other("the command shell is already set"))?;
         let runtime = nanocode_executor::Runtime::new()?;
+        let mut environment: Vec<_> = std::env::vars_os().collect();
+        environment.retain(|(key, _)| key != "SHELL");
+        environment.push(("SHELL".into(), "/bin/bash".into()));
+        let context = Arc::new(nanocode_home::SessionContext::new(
+            std::env::temp_dir(),
+            nanocode_home::SessionSettings::default(),
+            environment,
+            nanocode_home::SessionShell::System(std::path::PathBuf::from("/bin/bash")),
+            Some(Arc::new(|_, _| Ok(()))),
+        ));
         runtime
             .block_on(async {
-                nanocode_platform::timeout(Duration::from_secs(10), check(legacy)).await
+                nanocode_platform::timeout(Duration::from_secs(10), check(context, legacy)).await
             })
             .map_err(io::Error::other)?
     })();

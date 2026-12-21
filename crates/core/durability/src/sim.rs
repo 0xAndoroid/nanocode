@@ -27,6 +27,10 @@ pub enum Mutation {
     StateFormatForgotten,
     MigrationReordered,
     ReadServesAhead,
+    RewindLiveKeepsDead,
+    CancelledTurnUnforkable,
+    CompactableForkOrdinary,
+    FailedTurnForkable,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);

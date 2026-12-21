@@ -1,4 +1,4 @@
-use nanocode_durability_core::{StoreError, StoreFuture};
+use nanocode_durability_core::{StateSummary, StoreError, StoreFuture};
 use nanocode_platform::{MaybeSend, MaybeSync};
 use nanocode_sync::Atom;
 use std::collections::BTreeSet;
@@ -292,6 +292,13 @@ pub const SNAPSHOT_PREFIX: &[u8] = b"\0nanocode-snapshot\0";
 
 pub const CELLS_PREFIX: &[u8] = b"\0nanocode-cells\0";
 
+pub const FORK_CUT_PREFIX: &[u8] = b"\0nanocode-fork-cut\0";
+
+#[must_use]
+pub fn fork_cut_key(id: &str) -> Vec<u8> {
+    [FORK_CUT_PREFIX, id.as_bytes()].concat()
+}
+
 #[must_use]
 pub fn cells_key(session: &Session) -> Vec<u8> {
     [CELLS_PREFIX, session.id().as_bytes()].concat()
@@ -333,6 +340,16 @@ fn unkept() -> StoreError {
     StoreError::Backend("this gate store keeps no session records".to_owned())
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PruneOutcome {
+    pub deleted: bool,
+    pub gates_deleted: u64,
+    pub spills_deleted: u64,
+    pub templates_deleted: u64,
+}
+
+type SessionRecord = (String, Vec<u8>);
+
 pub trait GateStore: MaybeSend + MaybeSync {
     fn keeps_records(&self) -> bool {
         false
@@ -361,7 +378,54 @@ pub trait GateStore: MaybeSend + MaybeSync {
         self.put_record(session, body)
     }
 
+    fn compare_record<'a>(
+        &'a self,
+        session: &'a Session,
+        expected: Option<&'a [u8]>,
+        body: &'a [u8],
+    ) -> StoreFuture<'a, Result<bool, StoreError>> {
+        Box::pin(async move {
+            if self.record(session).await?.as_deref() != expected {
+                return Ok(false);
+            }
+            self.put_record(session, body).await?;
+            Ok(true)
+        })
+    }
+
+    fn record<'a>(
+        &'a self,
+        session: &'a Session,
+    ) -> StoreFuture<'a, Result<Option<Vec<u8>>, StoreError>> {
+        Box::pin(async move {
+            Ok(self
+                .records()
+                .await?
+                .into_iter()
+                .find_map(|(id, body)| (id == session.id()).then_some(body)))
+        })
+    }
+
+    fn newest_facing(&self) -> StoreFuture<'_, Result<Option<SessionRecord>, StoreError>> {
+        Box::pin(async move {
+            Ok(self
+                .records()
+                .await?
+                .into_iter()
+                .filter_map(|row| StateSummary::facing_time(&row.1).map(|at| (at, row)))
+                .max_by(|(a, left), (b, right)| a.cmp(b).then_with(|| right.0.cmp(&left.0)))
+                .map(|(_, row)| row))
+        })
+    }
+
     fn records(&self) -> StoreFuture<'_, Result<Vec<(String, Vec<u8>)>, StoreError>> {
+        Box::pin(async { Err(unkept()) })
+    }
+
+    fn prune_session<'a>(
+        &'a self,
+        _session: &'a Session,
+    ) -> StoreFuture<'a, Result<PruneOutcome, StoreError>> {
         Box::pin(async { Err(unkept()) })
     }
 
@@ -422,7 +486,11 @@ pub trait GateStore: MaybeSend + MaybeSync {
                         }
                         self.inner.row(key, body)
                     }
-                    fn rows(&mut self, source: &std::sync::Arc<nanocode_sync::Rows>, prefix: &[u8]) {
+                    fn rows(
+                        &mut self,
+                        source: &std::sync::Arc<nanocode_sync::Rows>,
+                        prefix: &[u8],
+                    ) {
                         self.inner.rows(source, prefix);
                     }
                     fn lazy_rows(
@@ -842,8 +910,35 @@ impl<S: GateStore> GateStore for NotifyingGates<S> {
         self.inner.put_record(session, body)
     }
 
+    fn compare_record<'a>(
+        &'a self,
+        session: &'a Session,
+        expected: Option<&'a [u8]>,
+        body: &'a [u8],
+    ) -> StoreFuture<'a, Result<bool, StoreError>> {
+        self.inner.compare_record(session, expected, body)
+    }
+
+    fn record<'a>(
+        &'a self,
+        session: &'a Session,
+    ) -> StoreFuture<'a, Result<Option<Vec<u8>>, StoreError>> {
+        self.inner.record(session)
+    }
+
+    fn newest_facing(&self) -> StoreFuture<'_, Result<Option<SessionRecord>, StoreError>> {
+        self.inner.newest_facing()
+    }
+
     fn records(&self) -> StoreFuture<'_, Result<Vec<(String, Vec<u8>)>, StoreError>> {
         self.inner.records()
+    }
+
+    fn prune_session<'a>(
+        &'a self,
+        session: &'a Session,
+    ) -> StoreFuture<'a, Result<PruneOutcome, StoreError>> {
+        self.inner.prune_session(session)
     }
 
     fn keeps_snapshots(&self) -> bool {

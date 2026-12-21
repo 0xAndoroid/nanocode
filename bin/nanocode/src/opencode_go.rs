@@ -75,10 +75,9 @@ impl OpenCodeGo {
         match &self.credential {
             Credential::Key(key) => {
                 let mut headers = nanocode_http::types::header::HeaderMap::new();
-                let mut value = nanocode_http::types::header::HeaderValue::from_str(&format!(
-                    "Bearer {key}"
-                ))
-                .map_err(|error| format!("{KEY}: {error}"))?;
+                let mut value =
+                    nanocode_http::types::header::HeaderValue::from_str(&format!("Bearer {key}"))
+                        .map_err(|error| format!("{KEY}: {error}"))?;
                 value.set_sensitive(true);
                 headers.insert(nanocode_http::types::header::AUTHORIZATION, value);
                 Ok(nanocode::claude::ClaudeClient::with_auth_headers(
@@ -168,7 +167,9 @@ impl OpenCodeGo {
                 let about = [
                     (offer.name != offer.id).then(|| offer.name.clone()),
                     Some(api.to_owned()),
-                    offer.monthly.map(|dollars| format!("{dollars} USD a month on Go")),
+                    offer
+                        .monthly
+                        .map(|dollars| format!("{dollars} USD a month on Go")),
                 ]
                 .into_iter()
                 .flatten()
@@ -187,9 +188,11 @@ fn env(name: &str) -> Option<String> {
         .filter(|value| !value.is_empty())
 }
 
-pub fn apply(clients: crate::host::ModelClients) -> Result<crate::host::ModelClients, String> {
-    let home = nanocode_home::AgentHome::from_env().map_err(|error| error.to_string())?;
-    let path = home.nanocode_home().join(SAVED_KEY);
+pub fn apply(
+    clients: crate::host::ModelClients,
+    home: &std::path::Path,
+) -> Result<crate::host::ModelClients, String> {
+    let path = home.join(SAVED_KEY);
     let credential = match env(KEY) {
         Some(key) => {
             if let Err(error) = crate::custom_endpoint::remember(&path, &key) {
@@ -200,7 +203,7 @@ pub fn apply(clients: crate::host::ModelClients) -> Result<crate::host::ModelCli
             }
             Credential::Key(Arc::from(key))
         }
-        None => match crate::opencode_console::Console::saved()? {
+        None => match crate::opencode_console::Console::saved(home)? {
             Some(console) => Credential::Login(console),
             None => match crate::custom_endpoint::saved(&path)? {
                 Some(key) => Credential::Key(Arc::from(key)),

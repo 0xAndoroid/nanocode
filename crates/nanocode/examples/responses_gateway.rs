@@ -133,7 +133,7 @@ async fn run() -> support::Result<()> {
     } else {
         prompt.join(" ")
     };
-    let runtime = Nanocode::builder()
+    let runtime = Nanocode::builder(support::context()?)
         .openai(openai)
         .tools(support::tools()?)
         .without_cua()

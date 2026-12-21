@@ -1,3 +1,5 @@
+pub use crate::agent::{media_history_eliding_for_sim, media_history_for_sim};
+pub use crate::durability::fold::media_fold_for_sim;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -51,6 +53,7 @@ pub enum Mutation {
     FactsChildInMemory,
     FactsRedispatches,
     FactsReconcileIgnored,
+    AsyncWaitLosesResult,
     FinalAnswerAsked,
     FactsStaleFoldKept,
     FoldedDateRefreshed,
@@ -90,6 +93,8 @@ pub enum Mutation {
     SubagentInheritsFastMode,
     SubagentInheritsOneHourCache,
     FoldedCacheTtlDropped,
+    OutputLimitUnrecorded,
+    SplicedLatestLimits,
     FoldedRequestedAtDropped,
     FoldedPrefixDropped,
     FoldedDateStrictTtlMatch,
@@ -97,6 +102,8 @@ pub enum Mutation {
     DynamicToolsMutateTemplate,
     CodeOnlyRebindMutatesTemplate,
     ForkDropsOneHourCache,
+    InterruptedResultDropped,
+    EarlyRoundNotice,
     MessageThreadNotRestored,
     TurnThinkingStrippedByMidTurnUser,
     OpenAiForkChangesCacheKey,
@@ -104,7 +111,66 @@ pub enum Mutation {
     CompactionRewritesCachedMedia,
     ToolSchemaKeysUncanonicalized,
     BlobImageSizeUsesUrlLen,
+    MediaAsText,
+    CompactUnreadToolImage,
+    StarveImageLoop,
+    ReplayRejectedMedia,
     SubscriptionDropsDefaultOneHourCache,
+    PythonOnlyOffersDirect,
+    ContinuationHeadRequired,
+    ContinuationRenderUnchecked,
+    ServedFallbackCourseUnsynced,
+    ServedFallbackCourseMarksAnswered,
+    StickyFallbackEvent,
+    RewindSkipsSplice,
+    RewindKeepsFallbackCourse,
+    RewindAllowsCompaction,
+    RewindKeepsAnswered,
+    CompactionLowersEffort,
+    CompactionHedged,
+    CompactionCachesTail,
+    CompactionDropsFallbackContext,
+    CompactionUsageRaw,
+    CompactionRejectedUsageDropped,
+    EndAfterToolsIgnored,
+    EndAfterToolsKeepsSteers,
+    EndAfterToolsNudgesSilentAnswer,
+    EndAfterToolsResumesLateResult,
+    SteerPreemptsCell,
+    NowWaits,
+    SteerDeadlineIgnored,
+    NowKeepsOutput,
+    TriggerIgnored,
+    ReopenKeepsRecordedModel,
+    SwitchKeepsLatch,
+    PinDropsOnSettings,
+    SystemDriftSilent,
+    DriftNoticeRepeats,
+    CompactionKeepsPin,
+    CompactableSeedLive,
+    TransientForkPersists,
+    TransientForkChangesCacheKey,
+    SettingsChangeKeepsPin,
+    CodeOnlyAnnouncesDirect,
+    IgnorePromptOverflow,
+    SkipRecoveryTrim,
+    SplitRecoveryAtUser,
+    ForgetHttpRefusal,
+    ReuseRecoveryScope,
+    DecodeColdCheckpoint,
+    ImageElisionMidTurnSteerMovesBoundary,
+    ImageElisionIncludesRequestOnly,
+    ImageElisionBlocksNoticeTurnStart,
+    ImageElisionDropsFloor,
+    ImageElisionFloorStaysOnFinishedTurn,
+    ImageElisionFloorSingleTurnOnly,
+    ImageElisionRebuildsEveryRequest,
+    ImageElisionElidesUserImages,
+    ImageElisionSkipsSplicedDecline,
+    ImageElisionOffStillElides,
+    ImageElisionCountsElidedMedia,
+    ImageElisionUsesIndexLookup,
+    ImageElisionPlanLoadsAll,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);
@@ -128,6 +194,15 @@ pub use crate::durability::fold::fold_cold_fixture_for_sim;
 
 #[doc(hidden)]
 pub use crate::durability::fold::fold_cold_reading_for_sim;
+
+#[must_use]
+#[cfg(not(target_family = "wasm"))]
+pub fn with_working_directory(
+    tools: crate::ClaudeTools,
+    directory: std::sync::Arc<nanocode_sync::Atom<std::path::PathBuf>>,
+) -> crate::ClaudeTools {
+    tools.working_directory(directory)
+}
 
 #[doc(hidden)]
 pub fn claude_compacted_decision_for_sim(
@@ -173,6 +248,9 @@ pub fn claude_fold_compacted_state_for_sim(
 
 pub fn mutate(mutation: Mutation) {
     MUTATION.store(mutation as u8, Ordering::SeqCst);
+    nanocode_backend_claude_tools::sim::set_hand_environment_ignored(
+        mutation == Mutation::HandEnvironmentIgnored,
+    );
 }
 
 pub fn mutated(mutation: Mutation) -> bool {
@@ -265,6 +343,19 @@ pub(crate) fn word_summary_missed() {
         "only a verifying seed counts word summary misses"
     );
     WORD_SUMMARY_MISSES.set(missed);
+}
+
+std::thread_local! {
+    static HOLDLESS_SUBSCRIPTIONS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[must_use]
+pub fn holdless_subscriptions() -> u64 {
+    HOLDLESS_SUBSCRIPTIONS.get()
+}
+
+pub(crate) fn subscribed_without_holds() {
+    HOLDLESS_SUBSCRIPTIONS.set(holdless_subscriptions() + 1);
 }
 
 std::thread_local! {
@@ -432,15 +523,47 @@ pub(crate) fn refolded() {
     REFOLDS.set(REFOLDS.get() + 1);
 }
 
-static WIRE_REBUILDS: AtomicU64 = AtomicU64::new(0);
+std::thread_local! {
+    static WIRE_REBUILDS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static ELISION_REWRITES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static ELISION_PLAN_LOADS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static ELISION_WIRE_LOADS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
 
 #[must_use]
 pub fn wire_rebuilds() -> u64 {
-    WIRE_REBUILDS.load(Ordering::Acquire)
+    WIRE_REBUILDS.get()
 }
 
 pub(crate) fn wire_rebuilt() {
-    WIRE_REBUILDS.fetch_add(1, Ordering::AcqRel);
+    WIRE_REBUILDS.set(WIRE_REBUILDS.get() + 1);
+}
+
+#[must_use]
+pub fn elision_rewrites() -> u64 {
+    ELISION_REWRITES.get()
+}
+
+pub(crate) fn record_elision_rewrite() {
+    ELISION_REWRITES.set(ELISION_REWRITES.get() + 1);
+}
+
+#[must_use]
+pub fn elision_plan_loads() -> u64 {
+    ELISION_PLAN_LOADS.get()
+}
+
+pub(crate) fn record_elision_plan_loads(count: u64) {
+    ELISION_PLAN_LOADS.set(ELISION_PLAN_LOADS.get() + count);
+}
+
+#[must_use]
+pub fn elision_wire_loads() -> u64 {
+    ELISION_WIRE_LOADS.get()
+}
+
+pub(crate) fn record_elision_wire_loads(count: u64) {
+    ELISION_WIRE_LOADS.set(ELISION_WIRE_LOADS.get() + count);
 }
 
 static ZSTD_DECOMPRESSED: AtomicU64 = AtomicU64::new(0);

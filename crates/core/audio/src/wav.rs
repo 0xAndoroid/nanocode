@@ -17,11 +17,13 @@ const UNKNOWN_CHUNK_SIZE: u32 = u32::MAX;
 
 struct Format {
     sample_rate: u32,
+    channels: u16,
     block_size: u64,
     frames_per_block: u64,
+    uncompressed: bool,
 }
 
-pub fn duration_seconds(data: &[u8]) -> Option<f64> {
+pub fn metadata(data: &[u8]) -> Option<crate::AudioMetadata> {
     let mut reader = Reader::new(data);
     if reader.array()? != *b"RIFF" {
         return None;
@@ -56,7 +58,13 @@ pub fn duration_seconds(data: &[u8]) -> Option<f64> {
             } else {
                 usize::try_from(len).ok()?
             };
-            return format.duration_seconds(u64::try_from(data_len).ok()?);
+            let data_len = u64::try_from(data_len).ok()?;
+            return Some(crate::AudioMetadata {
+                duration_seconds: format.duration_seconds(data_len)?,
+                sample_rate: Some(format.sample_rate),
+                channels: Some(format.channels),
+                wav_decoded_bytes: format.uncompressed.then_some(data_len),
+            });
         }
         let body = chunks.bytes(usize::try_from(len).ok()?)?;
         if &id == b"fmt " {
@@ -72,7 +80,8 @@ impl Format {
     fn parse(body: &[u8]) -> Option<Self> {
         let mut reader = Reader::new(body);
         let format_tag = reader.u16_le()?;
-        let channels = u64::from(reader.u16_le()?);
+        let channels_u16 = reader.u16_le()?;
+        let channels = u64::from(channels_u16);
         let sample_rate = reader.u32_le()?;
         let _avg_bytes_per_sec = reader.u32_le()?;
         let block_align = u64::from(reader.u16_le()?);
@@ -80,19 +89,21 @@ impl Format {
         if channels == 0 || sample_rate == 0 {
             return None;
         }
-        let pcm = |bytes_per_sample: u64| Self {
+        let pcm = |bytes_per_sample: u64, uncompressed: bool| Self {
             sample_rate,
+            channels: channels_u16,
             block_size: bytes_per_sample * channels,
             frames_per_block: 1,
+            uncompressed,
         };
         let format = match format_tag {
             WAVE_FORMAT_PCM if matches!(bits_per_sample, 8 | 16 | 24 | 32) => {
-                pcm(u64::from(bits_per_sample / 8))
+                pcm(u64::from(bits_per_sample / 8), true)
             }
             WAVE_FORMAT_IEEE_FLOAT if matches!(bits_per_sample, 32 | 64) => {
-                pcm(u64::from(bits_per_sample / 8))
+                pcm(u64::from(bits_per_sample / 8), true)
             }
-            WAVE_FORMAT_ALAW | WAVE_FORMAT_MULAW => pcm(1),
+            WAVE_FORMAT_ALAW | WAVE_FORMAT_MULAW => pcm(1, false),
             WAVE_FORMAT_ADPCM | WAVE_FORMAT_ADPCM_IMA if bits_per_sample == 4 => {
                 let (header_bytes_per_channel, header_frames) = if format_tag == WAVE_FORMAT_ADPCM {
                     (7, 2)
@@ -102,8 +113,10 @@ impl Format {
                 let payload = block_align.checked_sub(header_bytes_per_channel * channels)?;
                 Self {
                     sample_rate,
+                    channels: channels_u16,
                     block_size: block_align,
                     frames_per_block: 8 * payload / (4 * channels) + header_frames,
+                    uncompressed: false,
                 }
             }
             WAVE_FORMAT_EXTENSIBLE => {
@@ -119,24 +132,28 @@ impl Format {
                 {
                     return None;
                 }
-                let supported = match u16::from_le_bytes([code[0], code[1]]) {
-                    WAVE_FORMAT_PCM => {
+                let sub_tag = u16::from_le_bytes([code[0], code[1]]);
+                let (supported, uncompressed) = match sub_tag {
+                    WAVE_FORMAT_PCM => (
                         matches!(bits_per_sample, 8 | 16 | 24 | 32)
-                            && valid_bits_per_sample <= bits_per_sample
-                    }
-                    WAVE_FORMAT_IEEE_FLOAT => {
+                            && valid_bits_per_sample <= bits_per_sample,
+                        true,
+                    ),
+                    WAVE_FORMAT_IEEE_FLOAT => (
                         matches!(bits_per_sample, 32 | 64)
-                            && valid_bits_per_sample == bits_per_sample
-                    }
-                    WAVE_FORMAT_ALAW | WAVE_FORMAT_MULAW => {
-                        suffix == KSDATAFORMAT_SUBTYPE_SUFFIX && bits_per_sample == 8
-                    }
-                    _ => false,
+                            && valid_bits_per_sample == bits_per_sample,
+                        true,
+                    ),
+                    WAVE_FORMAT_ALAW | WAVE_FORMAT_MULAW => (
+                        suffix == KSDATAFORMAT_SUBTYPE_SUFFIX && bits_per_sample == 8,
+                        false,
+                    ),
+                    _ => (false, false),
                 };
                 if !supported {
                     return None;
                 }
-                pcm(u64::from(bits_per_sample / 8))
+                pcm(u64::from(bits_per_sample / 8), uncompressed)
             }
             _ => return None,
         };

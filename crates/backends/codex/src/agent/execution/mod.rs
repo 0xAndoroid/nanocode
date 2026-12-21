@@ -85,8 +85,9 @@ pub struct ExecutionOutput {
     pub usage: TurnUsage,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct InitialSettings {
+    pub host_binding: Option<nanocode_agent_core::backend::StagedToolDescription>,
     pub model: crate::Model,
 
     pub thinking: crate::Thinking,
@@ -311,8 +312,14 @@ pub trait ExecutionPolicy: Send + Sync {
         history: ResponseHistory,
         prefix: Arc<[ResponseItem]>,
         next_step: Option<(String, String, String)>,
+        rejected_model: Option<String>,
     ) -> ExecutionFuture<'a, Result<Option<ExecutionStepAdmission>>> {
         Box::pin(async move {
+            if rejected_model.is_some() {
+                return Err(NanocodeError::InvalidExecutionPolicy(
+                    "atomic overflow settlement is unavailable".into(),
+                ));
+            }
             self.advance(
                 operation_id.clone(),
                 ExecutionContinuation {
@@ -375,7 +382,7 @@ pub trait ExecutionPolicy: Send + Sync {
         prefix: Arc<[ResponseItem]>,
     ) -> ExecutionFuture<'a, Result<()>> {
         Box::pin(async move {
-            self.advance_history(operation_id, state_json, history, prefix, None)
+            self.advance_history(operation_id, state_json, history, prefix, None, None)
                 .await
                 .map(drop)
         })
@@ -570,6 +577,9 @@ impl Execution {
         operation_id: Option<&str>,
         outcome: Result<T>,
     ) -> Result<T> {
+        if matches!(outcome, Err(NanocodeError::UnresolvedCompaction { .. })) {
+            return outcome;
+        }
         match (self.policy.as_ref(), operation_id, outcome) {
             (Some(policy), Some(operation_id), Err(error)) => {
                 Err(policy.recover_failure(operation_id.to_owned(), error).await)
@@ -912,6 +922,8 @@ pub(crate) struct QueuedSteer {
     pub(crate) accepted_after_model_call_index: u32,
     pub(crate) model_call_index: Option<u32>,
     pub(crate) prompt: crate::client::Prompt,
+    pub(crate) due: Option<nanocode_platform::Instant>,
+    pub(crate) cuts: bool,
 }
 
 pub(crate) struct SteerReceipt {
@@ -945,6 +957,12 @@ impl Delivery {
             DELIVERY_CONSUMED => SteerDelivery::Consumed,
             DELIVERY_WITHDRAWN => SteerDelivery::Withdrawn,
             _ => SteerDelivery::Pending,
+        }
+    }
+
+    pub(crate) fn withdraw_local(&self) {
+        if self.begin_withdraw() {
+            self.finish_withdraw(true);
         }
     }
 
@@ -1046,6 +1064,7 @@ impl ExecutionSteps {
         history: ResponseHistory,
         prefix: Arc<[ResponseItem]>,
         next_step: Option<(String, &str, &I)>,
+        rejected_model: Option<String>,
     ) -> Result<Option<ExecutionStep<O>>>
     where
         T: Serialize,
@@ -1064,10 +1083,27 @@ impl ExecutionSteps {
                 history,
                 prefix,
                 next_step,
+                rejected_model,
             )
             .await?
             .map(admitted_step)
             .transpose()
+    }
+
+    pub(crate) async fn withdraw_unread(&self, steer: &QueuedSteer) -> Result<()> {
+        if !steer.delivery.begin_withdraw() {
+            return Ok(());
+        }
+        let withdrawn = match steer.durable_index {
+            Some(index) => {
+                self.policy
+                    .withdraw_steer(self.operation_id.clone(), index)
+                    .await
+            }
+            None => Ok(()),
+        };
+        steer.delivery.finish_withdraw(withdrawn.is_ok());
+        withdrawn
     }
 
     pub(crate) async fn bind_steer(&self, steer_index: u32, model_call_index: u32) -> Result<()> {
@@ -1235,6 +1271,8 @@ impl ExecutionTurn {
                     accepted_after_model_call_index: steer.accepted_after_model_call_index,
                     model_call_index: steer.model_call_index,
                     prompt: decode(&steer.input_json)?,
+                    due: None,
+                    cuts: false,
                 })
             })
             .collect()
@@ -1299,6 +1337,8 @@ impl ExecutionTurn {
             accepted_after_model_call_index,
             model_call_index: None,
             prompt,
+            due: None,
+            cuts: false,
         }))
     }
 

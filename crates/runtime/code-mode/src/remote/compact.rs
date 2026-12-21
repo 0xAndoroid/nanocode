@@ -13,7 +13,7 @@ use crate::{
     contract::{ToolOutputWire, ToolProcessTraceWire},
     embedded::{
         CodeModeExecution, CodeModeHostError, CodeModeNotification, CodeModeObserver,
-        CodeModeUpdate, NestedToolCall,
+        CodeModeUpdate, NestedToolCall, NestedToolRoute,
     },
 };
 
@@ -617,13 +617,26 @@ impl SentCalls {
             .iter()
             .map(|call| {
                 if self.completed.contains(&call.call_id) {
-                    json!({"call_id":call.call_id,"delivered":true})
+                    if call.settled_after_script
+                        && !crate::sim::mutated(crate::sim::Mutation::CompactDropsFlags)
+                    {
+                        json!({"call_id":call.call_id,"delivered":true,"settled_after_script":true})
+                    } else {
+                        json!({"call_id":call.call_id,"delivered":true})
+                    }
                 } else {
                     self.call(call)
                 }
             })
             .collect::<Vec<_>>();
-        json!({"cell":execution.cell,"output":execution.output,"success":execution.success,"nested_calls":calls,"notifications":execution.notifications.iter().map(|n| json!({"call_id":n.call_id,"text":n.text})).collect::<Vec<_>>()})
+        let mut object = json!({"cell":execution.cell,"output":execution.output,"success":execution.success,"nested_calls":calls,"notifications":execution.notifications.iter().map(|n| json!({"call_id":n.call_id,"text":n.text})).collect::<Vec<_>>()});
+        if execution.truncated
+            && !crate::sim::mutated(crate::sim::Mutation::CompactDropsFlags)
+            && let Some(map) = object.as_object_mut()
+        {
+            map.insert("truncated".into(), Value::Bool(true));
+        }
+        object
     }
 
     fn call(&self, call: &NestedToolCall) -> Value {
@@ -635,6 +648,11 @@ impl SentCalls {
         fields.insert("name".into(), Value::String(call.name.clone()));
         if !self.started.contains(&call.call_id) {
             fields.insert("input".into(), call.input.clone());
+        }
+        if call.settled_after_script
+            && !crate::sim::mutated(crate::sim::Mutation::CompactDropsFlags)
+        {
+            fields.insert("settled_after_script".into(), Value::Bool(true));
         }
         let metadata = match &call.metadata {
             None => Value::Null,
@@ -652,10 +670,17 @@ impl SentCalls {
                         == Some(&serde_json::to_value(&call.output).unwrap_or(Value::Null))
                 }
             };
+            let route = NestedToolRoute::from_metadata(Some(&metadata));
+            let same_metadata = answer.get("metadata") == Some(&metadata);
             if output_matches
                 && answer.get("structured_result") == Some(&call.structured_result)
-                && answer.get("metadata") == Some(&metadata)
+                && (same_metadata
+                    || (route == NestedToolRoute::McpDispatch
+                        && route.receipt(answer["metadata"].clone()) == metadata))
             {
+                if !same_metadata {
+                    fields.insert("metadata".into(), route.receipt(Value::Null));
+                }
                 fields.insert("answered".into(), Value::Bool(true));
                 fields.insert("success".into(), Value::Bool(call.success));
                 fields.insert("started_after_ns".into(), json!(call.started_after_ns));
@@ -774,7 +799,13 @@ impl ReceivedCalls {
                     ))
                 })?;
             if let Value::Object(answer) = Arc::unwrap_or_clone(answer) {
+                let route = NestedToolRoute::from_metadata(fields.get("metadata"));
                 fields.extend(answer);
+                if route == NestedToolRoute::McpDispatch
+                    && let Some(metadata) = fields.get_mut("metadata")
+                {
+                    *metadata = route.receipt(metadata.take());
+                }
             }
         }
         if !fields.contains_key("input") {
@@ -841,11 +872,14 @@ impl ReceivedCalls {
             .as_str()
             .ok_or_else(|| error("missing update name"))?;
         if let Some(observer) = observer {
-            observer.update(CodeModeUpdate::NestedCallStarted {
-                call_id: &call_id,
-                name,
-                input: &update["input"],
-            });
+            observer.update_routed(
+                CodeModeUpdate::NestedCallStarted {
+                    call_id: &call_id,
+                    name,
+                    input: &update["input"],
+                },
+                crate::embedded::NestedToolRoute::from_update(&update),
+            );
         }
         if let Some(input) = update.get_mut("input") {
             self.started.insert(call_id, input.take());
@@ -860,11 +894,19 @@ impl ReceivedCalls {
         for call in calls {
             if call.get("delivered").and_then(Value::as_bool) == Some(true) {
                 let id = call.as_object().map(call_id).unwrap_or_default();
-                *call = self.completed.remove(&id).ok_or_else(|| {
+                let settled_after_script = call
+                    .get("settled_after_script")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let mut completed = self.completed.remove(&id).ok_or_else(|| {
                     error(format!(
                         "remote reply references nested call {id}, which no update carried"
                     ))
                 })?;
+                if settled_after_script && let Some(fields) = completed.as_object_mut() {
+                    fields.insert("settled_after_script".into(), Value::Bool(true));
+                }
+                *call = completed;
             } else {
                 self.expand(call)?;
             }

@@ -52,7 +52,11 @@ fn answered(contents: &[Value]) -> bool {
     contents
         .last()
         .and_then(|last| last["parts"].as_array())
-        .is_some_and(|parts| parts.iter().any(|part| part.get("functionResponse").is_some()))
+        .is_some_and(|parts| {
+            parts
+                .iter()
+                .any(|part| part.get("functionResponse").is_some())
+        })
 }
 
 fn served(status: nanocode_http::types::StatusCode, text: String) -> nanocode::http::Response {
@@ -140,7 +144,7 @@ pub(super) async fn host(
     let slot = Arc::new(nanocode_sync::Slot::default());
     let kept = Arc::clone(&slot);
     let delegated = Arc::clone(registry);
-    let runtime = nanocode::Nanocode::builder()
+    let runtime = nanocode::Nanocode::builder(crate::context())
         .tools_factory(move |handle| {
             if handle.session_id() == LIVE_HOST {
                 kept.put(handle.clone());

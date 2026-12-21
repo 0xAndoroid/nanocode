@@ -10,6 +10,7 @@ const BMP_HEADER_BYTES: usize = 14;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum FileContent {
     Text(String),
+    Pdf(Vec<u8>),
     Image { mime: &'static str, bytes: Vec<u8> },
 }
 
@@ -86,11 +87,13 @@ fn absolute(path: &str) -> Result<&Path, String> {
 }
 
 pub(crate) async fn read_file(
+    context: &nanocode_process_contracts::SessionContext,
     files: &dyn FileHost,
     path: &str,
     start: Option<i64>,
     end: Option<i64>,
     offset: Option<i64>,
+    detail: Option<&str>,
 ) -> Result<FileContent, String> {
     let file = absolute(path)?;
     if let Some(start) = start
@@ -119,17 +122,40 @@ pub(crate) async fn read_file(
         .read_bytes(file)
         .await?
         .ok_or_else(|| "file does not exist".to_owned())?;
-    if bytes.is_empty() {
-        return Ok(FileContent::Text("File is empty".to_owned()));
-    }
-    let bytes = match classify_image(file, bytes)? {
-        Classified::Image(image) => return Ok(image),
-        Classified::Text(bytes) => bytes,
+    let bytes = if bytes.is_empty() || crate::sim::mutated(crate::sim::Mutation::ReadMediaAsText) {
+        bytes
+    } else if bytes.starts_with(b"%PDF-") {
+        if start.is_some() || end.is_some() || offset.is_some() {
+            return Err("StartLine, EndLine and ByteOffset only apply to text files".to_owned());
+        }
+        if detail.is_some() {
+            return Err("Detail is only applicable to image files".into());
+        }
+        return Ok(FileContent::Pdf(bytes));
+    } else {
+        match classify_image(file, bytes)? {
+            Classified::Image(image) => return Ok(image),
+            Classified::Text(bytes) => bytes,
+        }
     };
-    Ok(FileContent::Text(render_text(&bytes, start, end, offset)))
+    if detail.is_some() {
+        return Err("Detail is only applicable to image files".into());
+    }
+    Ok(FileContent::Text(render_text(
+        context, &bytes, start, end, offset,
+    )))
 }
 
-fn render_text(bytes: &[u8], start: Option<i64>, end: Option<i64>, offset: Option<i64>) -> String {
+fn render_text(
+    context: &nanocode_process_contracts::SessionContext,
+    bytes: &[u8],
+    start: Option<i64>,
+    end: Option<i64>,
+    offset: Option<i64>,
+) -> String {
+    if bytes.is_empty() {
+        return "File is empty".to_owned();
+    }
     let text = String::from_utf8_lossy(bytes);
     let trailing = text.ends_with('\n');
     let mut lines = text.split('\n').collect::<Vec<_>>();
@@ -141,41 +167,57 @@ fn render_text(bytes: &[u8], start: Option<i64>, end: Option<i64>, offset: Optio
         .unwrap_or(1)
         .clamp(1, total);
     let requested = end.map_or(total, |end| usize::try_from(end).unwrap_or(total));
-    let last = requested.min(total).min(first + MAX_LINES - 1).max(first);
+    let limit = context.settings.file_read_bytes(MAX_BYTES);
+    let requested = requested.min(total).max(first);
+    let last = requested.min(first + MAX_LINES - 1);
     let mut rendered = String::new();
     for (index, line) in lines.iter().enumerate().take(last).skip(first - 1) {
         rendered.push_str(&format!("{}: {}\n", index + 1, line.trim_end_matches('\r')));
     }
     let skip = usize::try_from(offset.unwrap_or(0)).unwrap_or(0);
-    if skip == 0 && rendered.len() <= MAX_BYTES {
+    #[cfg(not(target_family = "wasm"))]
+    let (mut rendered, spill) =
+        nanocode_process::SpillOutput::prepare_file(context, rendered, skip);
+    let size = rendered.len();
+    let from = rendered.floor_char_boundary(skip);
+    let to = rendered.floor_char_boundary(from + limit);
+    let mut out = if from == 0 && to == size {
         rendered.pop();
         let mut out = format!("Showing lines {first}-{last} of {total}\n{rendered}");
         if !trailing && last == total {
             out.push_str("\n(no newline at end of file)");
         }
-        return out;
-    }
-    let size = rendered.len();
-    let from = floor(&rendered, skip.min(size));
-    let to = floor(&rendered, (from + MAX_BYTES).min(size));
-    let mut out = format!(
-        "Partial read (lines {first}-{last} of {total}). Showing bytes {from}-{to} of {size} in this line range"
-    );
-    if to < size {
+        out
+    } else {
+        let mut out = format!(
+            "Partial read (lines {first}-{last} of {total}). Showing bytes {from}-{to} of {size} in this line range"
+        );
+        if to < size {
+            out.push_str(&format!(", truncated at the {limit}-byte limit. "));
+            if to == from {
+                out.push_str("The next character does not fit. Use a larger byte limit");
+            } else {
+                out.push_str(&format!(
+                    "To read the rest of this line range, call this tool again with the same StartLine and EndLine and ByteOffset={to}"
+                ));
+            }
+        }
+        out.push_str(".\n");
+        out.push_str(&rendered[from..to]);
+        out
+    };
+    if last < requested {
         out.push_str(&format!(
-            ", truncated at the {MAX_BYTES}-byte limit. To read the rest of this line range, call this tool again with the same StartLine and EndLine and ByteOffset={to}"
+            "\n[Truncated at the {MAX_LINES}-line limit. After this range, use StartLine={} with ByteOffset=0 to continue.]",
+            last + 1
         ));
     }
-    out.push_str(".\n");
-    out.push_str(&rendered[from..to]);
-    out
-}
-
-const fn floor(text: &str, mut index: usize) -> usize {
-    while index > 0 && !text.is_char_boundary(index) {
-        index -= 1;
+    #[cfg(not(target_family = "wasm"))]
+    if let Some(note) = spill {
+        out.push_str("\n\n");
+        out.push_str(&note);
     }
-    index
+    out
 }
 
 pub async fn write_file(

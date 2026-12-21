@@ -123,9 +123,14 @@ impl ConnectionState {
         self.invalidate(ConnectionPurpose::Reconnect);
     }
 
-    fn socket_needs_renewal(&self) -> bool {
+    fn socket_needs_renewal(&self, config: &ModelConfig) -> bool {
         self.socket.as_ref().is_some_and(|(socket, connected_at)| {
-            socket.is_closed() || connected_at.elapsed() >= RESPONSES_WEBSOCKET_LIFETIME
+            socket.is_closed()
+                || connected_at.elapsed() >= RESPONSES_WEBSOCKET_LIFETIME
+                || self
+                    .socket_auth
+                    .as_ref()
+                    .is_some_and(|auth| !config.auth.is_current(auth))
         })
     }
 
@@ -490,9 +495,12 @@ impl ResponsesService {
     ) -> Result<ResponsesServiceResponse, ResponsesServiceError> {
         let sent = self.send_websocket(connection, request).await?;
         let request = request.as_ref();
+        let starts = stream::Starts::default();
+        let progress = stream::ProgressDeadline::new();
         let (hedge, buffered) = match (request.kind, self.config.hedging.as_deref()) {
             (ResponsesAttemptKind::Generation, Some(hedging)) => {
-                self.hedge_websocket(connection, request, hedging).await?
+                self.hedge_websocket(connection, request, hedging, &starts, &progress)
+                    .await?
             }
             _ => (HedgeOutcome::Unneeded, VecDeque::new()),
         };
@@ -513,7 +521,7 @@ impl ResponsesService {
             })?;
         let output = match request.kind {
             ResponsesAttemptKind::Warmup => ResponsesOutput::Warmup(
-                receive_warmup(socket, request, &credentials)
+                receive_warmup(socket, request, &credentials, &progress)
                     .await
                     .map_err(|error| error.with_connection_generation(generation))?,
             ),
@@ -521,11 +529,15 @@ impl ResponsesService {
                 let mut output = stream::receive(
                     &mut stream::Primed::new(buffered, socket),
                     request.freeform_calls(self.config.responses_gateway.as_deref()),
-                    ResponsesTransport::WebSocket.as_str(),
-                    &request.observer,
-                    &credentials,
-                    required_call_index(request)?,
-                    started_at,
+                    stream::StreamContext {
+                        transport: ResponsesTransport::WebSocket.as_str(),
+                        observer: &request.observer,
+                        credentials: &credentials,
+                        call_index: required_call_index(request)?,
+                        progress: &progress,
+                        started_at,
+                    },
+                    &starts,
                     request.model_call_started_at,
                 )
                 .await
@@ -541,11 +553,14 @@ impl ResponsesService {
                 stream::receive_compaction(
                     socket,
                     request.is_local_compaction(),
-                    ResponsesTransport::WebSocket.as_str(),
-                    &request.observer,
-                    &credentials,
-                    required_call_index(request)?,
-                    started_at,
+                    stream::StreamContext {
+                        transport: ResponsesTransport::WebSocket.as_str(),
+                        observer: &request.observer,
+                        credentials: &credentials,
+                        call_index: required_call_index(request)?,
+                        progress: &progress,
+                        started_at,
+                    },
                 )
                 .await
                 .map_err(|error| error.with_connection_generation(generation))?,
@@ -573,10 +588,15 @@ impl ResponsesService {
         connection: &mut ConnectionState,
         request: &ResponsesAttempt,
         hedging: &Hedging,
+        starts: &stream::Starts,
+        progress: &stream::ProgressDeadline,
     ) -> Result<(HedgeOutcome, VecDeque<ReceivedText>), ResponsesServiceError> {
+        let call_index = required_call_index(request)?;
         let generation = connection.generation;
         let spare = connection.spare.take().filter(|(spare, connected_at)| {
-            !spare.socket.is_closed() && connected_at.elapsed() < RESPONSES_WEBSOCKET_LIFETIME
+            !spare.socket.is_closed()
+                && connected_at.elapsed() < RESPONSES_WEBSOCKET_LIFETIME
+                && self.config.auth.is_current(&spare.auth)
         });
         let Some((socket, _)) = connection.socket.as_mut() else {
             return Err(ResponsesServiceError::invalid_attempt_state(
@@ -588,12 +608,16 @@ impl ResponsesService {
         let (ready, mut prepared) = nanocode_sync::oneshot::channel();
         let primary = async {
             let output = async {
-                stream::first_output(socket)
-                    .await
-                    .map(Lead::Primary)
-                    .map_err(|error| {
-                        ResponsesServiceError::responses(error, FailurePhase::Receive, generation)
-                    })
+                stream::first_output(
+                    socket,
+                    &request.observer.events,
+                    call_index,
+                    starts,
+                    progress,
+                )
+                .await
+                .map(Lead::Primary)
+                .map_err(|error| error.with_connection_generation(generation))
             };
             let prepare = async {
                 let spare = match spare {
@@ -622,7 +646,7 @@ impl ResponsesService {
         let pending = &mut prepared;
         let hedge = move || {
             Some(async move {
-                let (mut established, connected_at) = pending.await.map_err(|_| {
+                let (mut established, mut connected_at) = pending.await.map_err(|_| {
                     ResponsesServiceError::invalid_attempt_state(
                         "hedge connection ended before it was established",
                         FailurePhase::Connect,
@@ -634,6 +658,17 @@ impl ResponsesService {
                 let encoded = self
                     .encode_websocket(None, generation + 1, &replay, true)
                     .await?;
+                while !self.config.auth.is_current(&established.auth) {
+                    connected_at = Instant::now();
+                    established = self
+                        .establish_connection(
+                            request,
+                            ConnectionPurpose::Hedge,
+                            generation + 1,
+                            None,
+                        )
+                        .await?;
+                }
                 replay.trace_encoded_input(encoded.json());
                 let outcome = established.socket.send(encoded).await.map_err(|error| {
                     ResponsesServiceError::responses(error, FailurePhase::Send, generation + 1)
@@ -647,23 +682,24 @@ impl ResponsesService {
                         generation + 1,
                     ));
                 }
-                let buffered = stream::first_output(&mut established.socket)
-                    .await
-                    .map_err(|error| {
-                        ResponsesServiceError::responses(
-                            error,
-                            FailurePhase::Receive,
-                            generation + 1,
-                        )
-                    })?;
+                let buffered = stream::first_output(
+                    &mut established.socket,
+                    &request.observer.events,
+                    call_index,
+                    starts,
+                    progress,
+                )
+                .await
+                .map_err(|error| error.with_connection_generation(generation + 1))?;
                 Ok(Lead::Hedge(Box::new((established, connected_at)), buffered))
             })
         };
-        let hedged = hedging
-            .race_when(request.model().as_str(), Box::pin(primary), || {
-                hedge().map(Box::pin)
-            })
-            .await;
+        let race = hedging.race_when(request.model().as_str(), Box::pin(primary), || {
+            hedge().map(Box::pin)
+        });
+        let hedged = progress.wait(race).await.map_err(|error| {
+            ResponsesServiceError::responses(error, FailurePhase::Receive, generation)
+        })?;
         let unused = prepared.try_recv();
         match hedged.result? {
             Lead::Primary(buffered) => {
@@ -695,7 +731,7 @@ impl ResponsesService {
     ) -> Result<SentRequest, ResponsesServiceError> {
         let mut reused = connection.socket.is_some();
         let mut connect_ns = None;
-        if connection.socket_needs_renewal() {
+        if connection.socket_needs_renewal(&self.config) {
             connection.invalidate(ConnectionPurpose::Reconnect);
             if !self.config.store_responses
                 || crate::sim::mutated(crate::sim::Mutation::StoredWsRenewalDropsContinuation)
@@ -719,6 +755,16 @@ impl ResponsesService {
                 )
                 .await?;
             let encode_duration_ns = elapsed_ns(encode_started_at);
+            if connection
+                .socket_auth
+                .as_ref()
+                .is_some_and(|auth| !self.config.auth.is_current(auth))
+            {
+                connection.invalidate(ConnectionPurpose::Reconnect);
+                request.to_mut().force_full_replay();
+                reused = false;
+                continue;
+            }
             let request_bytes = encoded.json().len();
             let span = nanocode_trace::Span::current();
             span.record("request.bytes", request_bytes);
@@ -1084,6 +1130,11 @@ impl ResponsesService {
                 ));
             }
         };
+        if let Some(observed) = metadata.rate_limit.as_ref() {
+            let _ = request
+                .observer
+                .emit(AgentEventKind::RateLimitObserved, observed);
+        }
         Ok(EstablishedConnection {
             socket,
             metadata,
@@ -1400,7 +1451,7 @@ impl ResponsesService {
                     connection.socket = None;
                 }
                 if matches!(transport, ResponsesTransport::WebSocket)
-                    && connection.socket_needs_renewal()
+                    && connection.socket_needs_renewal(&service.config)
                 {
                     connection.invalidate(ConnectionPurpose::Reconnect);
                 }
@@ -1478,10 +1529,17 @@ async fn receive_warmup(
     socket: &mut ResponsesSocket,
     request: &ResponsesAttempt,
     credentials: &Credentials,
+    progress: &stream::ProgressDeadline,
 ) -> Result<WarmupResponse, ResponsesServiceError> {
+    #[derive(serde::Deserialize)]
+    struct Kind<'a> {
+        #[serde(rename = "type", borrow)]
+        kind: Cow<'a, str>,
+    }
+
     let mut first_event = true;
     loop {
-        let received = socket.next_text().await?;
+        let received = progress.wait(socket.next_text()).await??;
         let parsed = decode_event::<WarmupServerEvent>(received.text.as_str())?;
         let raw_event = credentials.redact(parsed.raw);
         let raw_event = raw_event.as_ref();
@@ -1514,8 +1572,16 @@ async fn receive_warmup(
                 ))
                 .with_connection_renewal(first_event));
             }
-            WarmupServerEvent::Created { response } => drop(response.id),
-            WarmupServerEvent::Other => {}
+            WarmupServerEvent::Created { response } => {
+                drop(response.id);
+                progress.record_ignored(Some("response.created"));
+            }
+            WarmupServerEvent::Other => {
+                let kind = serde_json::from_str::<Kind<'_>>(parsed.raw)
+                    .ok()
+                    .map(|event| event.kind);
+                progress.record_ignored(kind.as_deref());
+            }
         }
         first_event = false;
     }
@@ -1538,3 +1604,6 @@ struct Target<'a> {
     transport: ResponsesTransport,
     hedge: bool,
 }
+
+#[cfg(all(test, not(target_family = "wasm")))]
+mod tests;

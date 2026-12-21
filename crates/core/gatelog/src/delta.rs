@@ -42,7 +42,11 @@ pub(crate) fn encode_next(
     record: &[u8],
     known_plain: Option<(u8, &[u8])>,
 ) -> Delta {
-    let held = if whole { None } else { windows.get(&session_key) };
+    let held = if whole {
+        None
+    } else {
+        windows.get(&session_key)
+    };
     let previous = held
         .as_ref()
         .filter(|window| window.seq.checked_add(1) == Some(seq))
@@ -246,8 +250,8 @@ pub fn encode(
             gate.seq
         );
     }
-    let use_window = crate::formats::gate_delta_default()
-        >= Some(crate::formats::GATE_DELTA_WINDOW_VERSION);
+    let use_window =
+        crate::formats::gate_delta_default() >= Some(crate::formats::GATE_DELTA_WINDOW_VERSION);
     let build_row = |mark: u8, frame: Vec<u8>| -> Vec<u8> {
         let mut row = Vec::with_capacity(frame.len() + 56);
         row.extend_from_slice(&[mark, gate.version, gate.flags, gate.level]);
@@ -263,16 +267,18 @@ pub fn encode(
         row.extend_from_slice(&record[record.len() - CHECK_BYTES..]);
         row
     };
-    // Fast path: compress against only the previous gate at level 1 (~6 us).
-    // If it already compresses to <= FAST_DELTA_MAX bytes (repetitive sessions),
-    // skip priming the 64 KiB rolling window completely!
+    let fast_mark = if last_plain.len() == DELTA_WINDOW_MAX {
+        use_window.then_some(DELTA_WINDOW_MARK)
+    } else {
+        Some(DELTA_MARK)
+    };
     let fast = with_joined(gate.dictionary, last_plain, |dictionary| {
         nanocode_zstd::compress_with_dictionary(&gate.plain, dictionary, 1)
     })
-        .ok()
-        .and_then(Result::ok)
-        .map(|frame| build_row(DELTA_MARK, frame))
-        .filter(|row| row.len() < record.len());
+    .ok()
+    .and_then(Result::ok)
+    .and_then(|frame| fast_mark.map(|mark| build_row(mark, frame)))
+    .filter(|row| row.len() < record.len());
     let (row, used_dict) = if fast.as_ref().is_some_and(|r| r.len() <= FAST_DELTA_MAX) {
         (fast, last_plain)
     } else if use_window && window.len() > last_plain.len() {
@@ -382,6 +388,26 @@ pub(crate) fn decode(
     })
 }
 
+fn decode_after(
+    session_key: u64,
+    row: &[u8],
+    previous: &[u8],
+    window: &[u8],
+) -> Result<PlainGate, WireError> {
+    if row.first() == Some(&DELTA_WINDOW_MARK) {
+        return decode(session_key, row, window);
+    }
+    let full = decode(session_key, row, previous);
+    if previous.len() > DELTA_WINDOW_MAX
+        && matches!(full, Err(WireError::Checksum { .. }))
+        && let Ok(bounded) = decode(session_key, row, window)
+        && bounded.record().is_ok()
+    {
+        return Ok(bounded);
+    }
+    full
+}
+
 #[must_use]
 pub fn rebuild_gate_rows(
     session_key: u64,
@@ -451,7 +477,6 @@ impl Undelta {
             return Ok(Undone::Record(body));
         }
         let follows = self.seq.checked_add(1) == Some(seq);
-        let windowed = body.first() == Some(&DELTA_WINDOW_MARK);
         let decoded = match &self.previous {
             Previous::Record(record) if follows => {
                 let previous = record_plain(self.session_key, record).ok_or_else(|| {
@@ -461,12 +486,10 @@ impl Undelta {
                 })?;
                 self.window.clear();
                 push_window(&mut self.window, &previous);
-                let dict = if windowed { &self.window[..] } else { &previous[..] };
-                decode(self.session_key, body, dict)
+                decode_after(self.session_key, body, &previous, &self.window)
             }
             Previous::Plain(previous) if follows => {
-                let dict = if windowed { &self.window[..] } else { previous.plain() };
-                decode(self.session_key, body, dict)
+                decode_after(self.session_key, body, previous.plain(), &self.window)
             }
             _ => {
                 self.orphan = matches!(self.previous, Previous::None);

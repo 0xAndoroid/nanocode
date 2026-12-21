@@ -12,7 +12,7 @@ use nanocode::{
     Agent, ForkRequest, FunctionTool, OpenAi, PromptRequest, ServiceTier, Thinking, Tools,
 };
 use nanocode_backend_codex::{
-    BuilderBackend, CodexBuilder,
+    CodexBuilder,
     client::{
         ContentItem, FunctionOutputBody, FunctionOutputContent, MessageRole, Model, ModelConfig,
         OpenAiAuth, PromptCacheRetention, PromptCacheTtl, ResponseItem, ResponsesHistory,
@@ -65,6 +65,7 @@ pub fn run(
     check_continuation_restored_after_image_rewrite(seed, digest, stats)?;
     check_tail_splice_discontinues(seed, digest, stats)?;
     check_legacy_restore_splices_live_tools(seed, digest, stats)?;
+    check_web_reopen(seed, stats)?;
     check_chat_compaction_rewrites_system(seed, digest, stats)?;
     check_chat_drops_prompt_cache_key(seed, digest, stats)?;
     check_anthropic_single_message_breakpoint(seed, digest, stats)?;
@@ -201,11 +202,11 @@ enum HttpPlan {
         response_id: String,
         text: String,
     },
-    ResponsesCustomToolCall {
+    ResponsesFunctionCall {
         response_id: String,
         call_id: String,
         tool_name: String,
-        input: String,
+        arguments: String,
     },
     ChatText {
         id: String,
@@ -499,18 +500,18 @@ impl HostTransport for ArcSimWire {
                     });
                     responses_sse(&response_id, item)
                 }
-                Some(HttpPlan::ResponsesCustomToolCall {
+                Some(HttpPlan::ResponsesFunctionCall {
                     response_id,
                     call_id,
                     tool_name,
-                    input,
+                    arguments,
                 }) => {
                     let item = json!({
-                        "type": "custom_tool_call",
-                        "id": format!("ctc_{call_id}"),
+                        "type": "function_call",
+                        "id": format!("fc_{call_id}"),
                         "call_id": call_id,
                         "name": tool_name,
-                        "input": input
+                        "arguments": arguments
                     });
                     responses_sse(&response_id, item)
                 }
@@ -714,8 +715,7 @@ fn check_prompt_cache_retention_dropped(
             .build()
             .map_err(|err| format!("openai1 build: {err}"))?;
         let durable1 = env.open_durable(&state_id).await?;
-        let (agent1, _events1) = openai1
-            .into_builder()
+        let (agent1, _events1) = CodexBuilder::new(openai1, crate::context())
             .workspace(sim_workspace())
             .tools(direct_empty_tools())
             .durability(durable1)
@@ -729,8 +729,7 @@ fn check_prompt_cache_retention_dropped(
         // Cold-resume without re-specifying prompt_cache_retention on builder.
         let openai2 = base_openai_https(&wire_run, Model::Sol62, true)?;
         let durable2 = env.reopen_durable(&state_id).await?;
-        let (agent2, _events2) = openai2
-            .into_builder()
+        let (agent2, _events2) = CodexBuilder::new(openai2, crate::context())
             .workspace(sim_workspace())
             .tools(direct_empty_tools())
             .durability(durable2)
@@ -1013,8 +1012,7 @@ fn check_resumed_delta_cleared(
         let env = SimGateEnv::new(&state_id)?;
         let openai1 = base_openai_https(&wire_run, Model::Sol62, true)?;
         let durable1 = env.open_durable(&state_id).await?;
-        let (agent1, _events1) = openai1
-            .into_builder()
+        let (agent1, _events1) = CodexBuilder::new(openai1, crate::context())
             .workspace(sim_workspace())
             .tools(direct_empty_tools())
             .durability(durable1)
@@ -1049,8 +1047,7 @@ fn check_resumed_delta_cleared(
 
         let openai2 = base_openai_https(&wire_run, Model::Sol62, true)?;
         let durable2 = env.reopen_durable(&state_id).await?;
-        let (agent2, _events2) = openai2
-            .into_builder()
+        let (agent2, _events2) = CodexBuilder::new(openai2, crate::context())
             .workspace(sim_workspace())
             .tools(direct_empty_tools())
             .durability(durable2)
@@ -1125,8 +1122,7 @@ fn check_facts_session_id_unrestored(
         let env = SimGateEnv::new(&state_id)?;
         let openai1 = base_openai_https(&wire_run, Model::Sol62, true)?;
         let durable1 = env.open_durable(&state_id).await?;
-        let (agent1, _events1) = openai1
-            .into_builder()
+        let (agent1, _events1) = CodexBuilder::new(openai1, crate::context())
             .session_id(explicit_session)
             .workspace(sim_workspace())
             .tools(direct_empty_tools())
@@ -1140,8 +1136,7 @@ fn check_facts_session_id_unrestored(
 
         let openai2 = base_openai_https(&wire_run, Model::Sol62, true)?;
         let durable2 = env.reopen_durable(&state_id).await?;
-        let (agent2, _events2) = openai2
-            .into_builder()
+        let (agent2, _events2) = CodexBuilder::new(openai2, crate::context())
             .workspace(sim_workspace())
             .tools(direct_empty_tools())
             .durability(durable2)
@@ -1211,8 +1206,7 @@ fn check_resumed_continuation_policy_unseeded(
         let env = SimGateEnv::new(&state_id)?;
         let openai1 = base_openai_https(&wire_run, Model::Sol62, true)?;
         let durable1 = env.open_durable(&state_id).await?;
-        let (agent1, _events1) = openai1
-            .into_builder()
+        let (agent1, _events1) = CodexBuilder::new(openai1, crate::context())
             .service_tier(ServiceTier::Fast)
             .workspace(sim_workspace())
             .tools(direct_empty_tools())
@@ -1226,8 +1220,7 @@ fn check_resumed_continuation_policy_unseeded(
 
         let openai2 = base_openai_https(&wire_run, Model::Sol62, true)?;
         let durable2 = env.reopen_durable(&state_id).await?;
-        let (agent2, _events2) = openai2
-            .into_builder()
+        let (agent2, _events2) = CodexBuilder::new(openai2, crate::context())
             .workspace(sim_workspace())
             .tools(direct_empty_tools())
             .durability(durable2)
@@ -1296,8 +1289,7 @@ fn check_continuation_restored_after_image_rewrite(
         let env = SimGateEnv::new(&state_id)?;
         let openai1 = base_openai_https(&wire_run, Model::Sol62, true)?;
         let durable1 = env.open_durable(&state_id).await?;
-        let (agent1, _events1) = openai1
-            .into_builder()
+        let (agent1, _events1) = CodexBuilder::new(openai1, crate::context())
             .workspace(sim_workspace())
             .tools(direct_empty_tools())
             .durability(durable1)
@@ -1341,8 +1333,7 @@ fn check_continuation_restored_after_image_rewrite(
 
         let openai2 = base_openai_https(&wire_run, Model::Sol62, true)?;
         let durable2 = env.reopen_durable(&state_id).await?;
-        let (agent2, _events2) = openai2
-            .into_builder()
+        let (agent2, _events2) = CodexBuilder::new(openai2, crate::context())
             .workspace(sim_workspace())
             .tools(direct_empty_tools())
             .durability(durable2)
@@ -1537,8 +1528,7 @@ fn check_tail_splice_discontinues(
         let env = SimGateEnv::new(&state_id)?;
         let openai1 = base_openai_https(&wire_run, Model::Sol62, true)?;
         let durable1 = env.open_durable(&state_id).await?;
-        let (agent1, _events1) = openai1
-            .into_builder()
+        let (agent1, _events1) = CodexBuilder::new(openai1, crate::context())
             .workspace(sim_workspace())
             .tools(direct_empty_tools())
             .durability(durable1)
@@ -1570,8 +1560,7 @@ fn check_tail_splice_discontinues(
 
         let openai2 = base_openai_https(&wire_run, Model::Sol62, true)?;
         let durable2 = env.reopen_durable(&state_id).await?;
-        let (agent2, _events2) = openai2
-            .into_builder()
+        let (agent2, _events2) = CodexBuilder::new(openai2, crate::context())
             .workspace(sim_workspace())
             .tools(direct_empty_tools())
             .durability(durable2)
@@ -1663,22 +1652,135 @@ impl BeforeToolCall for LegacyCrashBeforeTool {
     }
 }
 
-fn code_mode_tools_with_desc(
-    desc: &str,
-    clock: Option<Arc<Clock>>,
-    entered: Option<Arc<AtomicUsize>>,
-) -> Tools {
+fn legacy_tools(desc: &str, switching: bool) -> Tools {
+    use crate::simpython::SimPythonHost;
+    use nanocode_tool_host::ToolExposure;
+    let (exposure, host) = if switching {
+        (ToolExposure::DirectAndCodeMode, SimPythonHost::new())
+    } else {
+        (ToolExposure::CodeModeOnly, SimPythonHost::code_only())
+    };
     Tools::builder()
         .without_defaults()
-        .exposure(nanocode_tool_host::ToolExposure::CodeModeOnly)
+        .exposure(exposure)
         .tool(FunctionTool::new(
             "sim_nested_op",
             desc,
             json!({ "type": "object", "properties": { "x": { "type": "string" } } }),
-            Arc::new(DummyHandler { clock, entered }),
+            Arc::new(DummyHandler {
+                clock: None,
+                entered: None,
+            }),
         ))
         .build()
         .expect("code-mode tools build")
+        .code_mode_host(host)
+}
+
+fn check_web_reopen(seed: u64, stats: &mut PromptCacheStats) -> Result<(), String> {
+    use nanocode_backend_codex::client::transport::ResponsesGateway;
+    let clock = Clock::new();
+    let wire = SimWire::new(Arc::clone(&clock));
+    let model = Model::Custom(nanocode::CustomModel::new("sim-custom"));
+    let expected = [
+        (true, false),
+        (false, false),
+        (true, false),
+        (true, false),
+        (true, false),
+    ];
+    for index in 0..expected.len() {
+        wire.push_http(HttpPlan::ResponsesText {
+            response_id: format!("resp_web_{seed}_{index}"),
+            text: "ok".into(),
+        });
+    }
+    let target = Arc::clone(&wire);
+    run_to_completion(seed, &clock, async move {
+        let builder = |gateway| {
+            let mut openai = OpenAi::builder(OpenAiAuth::api_key("sk-sim"))
+                .model(model)
+                .transport(ResponsesTransport::Https)
+                .store(false)
+                .websocket_warmup(false);
+            if gateway {
+                openai = openai.responses_gateway(ResponsesGateway::openrouter());
+            }
+            let client = openai
+                .api_base_url(API_BASE)
+                .host_transport(ArcSimWire(Arc::clone(&target)))
+                .build()
+                .map_err(|e| e.to_string())?;
+            Ok::<_, String>(
+                CodexBuilder::new(client, super::runtime::python_context(Some(true)))
+                    .workspace(sim_workspace())
+                    .tools(legacy_tools("web fixture", true)),
+            )
+        };
+        let (root, _events) = builder(false)?.build().map_err(|e| e.to_string())?;
+        run_turn(&root, "native", "web-native").await?;
+        let checkpoint = root.checkpoint().await.map_err(|e| e.to_string())?;
+        drop(root);
+        let (gateway, _events) = builder(true)?
+            .resume(checkpoint)
+            .and_then(|builder| builder.build())
+            .map_err(|e| e.to_string())?;
+        run_turn(&gateway, "gateway", "web-gateway").await?;
+        let checkpoint = gateway.checkpoint().await.map_err(|e| e.to_string())?;
+        drop(gateway);
+        let gateway_pin = checkpoint.clone();
+        let mut legacy = serde_json::to_value(&checkpoint).map_err(|e| e.to_string())?;
+        legacy["payload"]["conversation"]["request_prefix_settings"] =
+            json!(nanocode_agent_core::pinned_settings(
+                &super::runtime::python_context(Some(true)).settings
+            ));
+        for (name, saved) in [
+            ("reopen", checkpoint),
+            (
+                "legacy",
+                serde_json::from_value(legacy).map_err(|e| e.to_string())?,
+            ),
+        ] {
+            let (agent, _events) = builder(false)?
+                .resume(saved)
+                .and_then(|builder| builder.build())
+                .map_err(|e| e.to_string())?;
+            run_turn(&agent, name, name).await?;
+            if name == "legacy" {
+                let (child, _events) = agent
+                    .fork(ForkRequest::at(gateway_pin.clone()))
+                    .await
+                    .map_err(|e| e.to_string())?;
+                run_turn(&child, "fork", "web-fork").await?;
+            }
+        }
+        Ok(())
+    })?;
+    let requests = wire.http_requests();
+    if requests.len() != expected.len() {
+        return Err(format!(
+            "wrong web reopen request count: {}",
+            requests.len()
+        ));
+    }
+    for (index, (request, route)) in requests.iter().zip(expected).enumerate() {
+        let tools = crate::pythononly::definitions(&request.body)?;
+        let actual = (
+            tools.iter().any(|tool| tool["type"] == "web_search"),
+            tools.iter().any(|tool| {
+                tool["description"]
+                    .as_str()
+                    .is_some_and(|desc| desc.contains("tools.web__run("))
+            }),
+        );
+        if actual != route || !request.json["previous_response_id"].is_null() {
+            return Err(format!(
+                "web reopen {index} expected {route:?}, got {actual:?}"
+            ));
+        }
+    }
+    stats.codex_checks += 1;
+    Ok(())
 }
 
 fn check_legacy_restore_splices_live_tools(
@@ -1686,6 +1788,61 @@ fn check_legacy_restore_splices_live_tools(
     digest: &mut u64,
     stats: &mut PromptCacheStats,
 ) -> Result<(), String> {
+    legacy_restore(seed, digest, stats, LegacyChange::Preserve)?;
+    legacy_restore(seed, digest, stats, LegacyChange::FetchRecovery)?;
+    for enabled in [true, false] {
+        legacy_restore(seed, digest, stats, LegacyChange::PythonOnly(enabled))?;
+        legacy_restore(seed, digest, stats, LegacyChange::NativeSearch(enabled))?;
+        legacy_restore(seed, digest, stats, LegacyChange::Standalone(enabled))?;
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+enum LegacyChange {
+    Preserve,
+    FetchRecovery,
+    PythonOnly(bool),
+    NativeSearch(bool),
+    Standalone(bool),
+}
+
+fn legacy_restore(
+    seed: u64,
+    digest: &mut u64,
+    stats: &mut PromptCacheStats,
+    change: LegacyChange,
+) -> Result<(), String> {
+    let context = move |resuming: bool| {
+        let only = match change {
+            LegacyChange::Preserve => None,
+            LegacyChange::PythonOnly(enabled) => Some(enabled == resuming),
+            LegacyChange::NativeSearch(_)
+            | LegacyChange::Standalone(_)
+            | LegacyChange::FetchRecovery => Some(true),
+        };
+        let mut context = super::runtime::python_context(only);
+        if let LegacyChange::NativeSearch(enabled) | LegacyChange::Standalone(enabled) = change {
+            let settings = &mut Arc::get_mut(&mut context).expect("fresh context").settings;
+            settings.web_search_command = (enabled != resuming).then(Vec::new);
+            settings.web_fetch_command = Some(Vec::new());
+        } else if matches!(change, LegacyChange::FetchRecovery) {
+            Arc::get_mut(&mut context)
+                .expect("fresh context")
+                .settings
+                .web_search_command = Some(Vec::new());
+        }
+        context
+    };
+    let saved_context = context(false);
+    let resumed_context = context(true);
+    let switching = !matches!(change, LegacyChange::Preserve);
+    let saved_model = match change {
+        LegacyChange::NativeSearch(_) | LegacyChange::FetchRecovery => {
+            Model::Custom(nanocode::CustomModel::new("sim-custom"))
+        }
+        _ => Model::Sol62,
+    };
     let mut rng = Rng::derive(seed, "codex-check-8");
     let clock = Clock::new();
     let sql = SimSql::open(seed ^ 0x8008, &clock);
@@ -1696,11 +1853,11 @@ fn check_legacy_restore_splices_live_tools(
     let prompt_text = format!("legacy crash turn {:x}", rng.draw());
 
     let wire = SimWire::new(Arc::clone(&clock));
-    wire.push_http(HttpPlan::ResponsesCustomToolCall {
+    wire.push_http(HttpPlan::ResponsesFunctionCall {
         response_id: format!("resp_leg1_{seed}"),
         call_id: format!("call_leg_{seed}"),
-        tool_name: "exec".to_owned(),
-        input: "await tools.sim_nested_op({ x: \"1\" }); text(1)".to_owned(),
+        tool_name: "python".to_owned(),
+        arguments: json!({ "code": "tools.sim_nested_op(x=\"1\")\nprint(1)" }).to_string(),
     });
     wire.push_http(HttpPlan::ResponsesText {
         response_id: format!("resp_leg2_{seed}"),
@@ -1725,14 +1882,13 @@ fn check_legacy_restore_splices_live_tools(
         async move {
             let store1 =
                 SharedStore::new(sql_store1).map_err(|err| format!("sql store1: {err}"))?;
-            let openai = base_openai_https(&wire1, Model::Sol62, false)?;
+            let openai = base_openai_https(&wire1, saved_model, false)?;
             let durable = DurableSession::open_shared(store1, state1, None)
                 .await
                 .map_err(|err| format!("legacy open1: {err}"))?;
-            let (agent, _events) = openai
-                .into_builder()
+            let (agent, _events) = CodexBuilder::new(openai, saved_context)
                 .workspace(sim_workspace())
-                .tools(code_mode_tools_with_desc(&v1_desc, None, None))
+                .tools(legacy_tools(&v1_desc, switching))
                 .before_tool_call(Arc::new(LegacyCrashBeforeTool {
                     clock: clock1,
                     park_before_crash: true,
@@ -1754,7 +1910,7 @@ fn check_legacy_restore_splices_live_tools(
             entered_epoch1.load(Ordering::Acquire),
             wire.http_requests()
                 .first()
-                .map(|r| r.body.contains("exec"))
+                .map(|r| r.body.contains("python"))
         )
     })?;
 
@@ -1771,16 +1927,15 @@ fn check_legacy_restore_splices_live_tools(
     let clock2 = Arc::clone(&clock);
     let entered2 = Arc::new(AtomicUsize::new(0));
     let v2_desc = v2_marker.clone();
-    run_to_completion(seed ^ 0x8008_0020, &clock, async move {
+    let resume = async move {
         let store2 = SharedStore::new(sql.store()).map_err(|err| format!("sql store2: {err}"))?;
         let openai = base_openai_https(&wire2, Model::Sol62, false)?;
         let durable = DurableSession::open_shared(store2, state_id, None)
             .await
             .map_err(|err| format!("legacy open2: {err}"))?;
-        let (agent, _events) = openai
-            .into_builder()
+        let (agent, _events) = CodexBuilder::new(openai, resumed_context)
             .workspace(sim_workspace())
-            .tools(code_mode_tools_with_desc(&v2_desc, None, None))
+            .tools(legacy_tools(&v2_desc, switching))
             .before_tool_call(Arc::new(LegacyCrashBeforeTool {
                 clock: Arc::clone(&clock2),
                 park_before_crash: false,
@@ -1792,9 +1947,43 @@ fn check_legacy_restore_splices_live_tools(
             .build()
             .map_err(|err| format!("legacy agent2 build: {err}"))?;
         let _ = run_turn(&agent, &prompt_text, &op_id).await?;
+        if matches!(change, LegacyChange::FetchRecovery) {
+            let checkpoint = agent.checkpoint().await.map_err(|e| e.to_string())?;
+            drop(agent);
+            let snapshot = serde_json::to_value(&checkpoint).map_err(|e| e.to_string())?;
+            if !snapshot["payload"]["conversation"]["request_prefix"]
+                .to_string()
+                .contains("tools.web__run(")
+            {
+                return Err(
+                    "configured Sol62 checkpoint lost native fetch after Custom recovery".into(),
+                );
+            }
+            wire2.push_http(HttpPlan::ResponsesText {
+                response_id: format!("resp_gateway_{seed}"),
+                text: "gateway-ok".into(),
+            });
+            let gateway = OpenAi::builder(OpenAiAuth::api_key("sk-sim"))
+                .model(Model::Sol62)
+                .responses_gateway(
+                    nanocode_backend_codex::client::transport::ResponsesGateway::openrouter(),
+                )
+                .api_base_url(API_BASE)
+                .host_transport(ArcSimWire(Arc::clone(&wire2)))
+                .build()
+                .map_err(|e| e.to_string())?;
+            let (agent, _events) = CodexBuilder::new(gateway, context(true))
+                .workspace(sim_workspace())
+                .tools(legacy_tools(&v2_desc, true))
+                .resume(checkpoint)
+                .and_then(|builder| builder.build())
+                .map_err(|e| e.to_string())?;
+            run_turn(&agent, "gateway", "after-recovery").await?;
+        }
         Ok(())
-    })
-    .map_err(|e| format!("check 8 epoch2: {e}"))?;
+    };
+    run_to_completion(seed ^ 0x8008_0020, &clock, resume)
+        .map_err(|e| format!("check 8 epoch2: {e}"))?;
 
     let reqs = wire.http_requests();
     if reqs.len() < 2 {
@@ -1811,7 +2000,66 @@ fn check_legacy_restore_splices_live_tools(
                 .to_owned(),
         );
     }
-    if !req2.body.contains(&v1_marker) || req2.body.contains(&v2_marker) {
+    if matches!(change, LegacyChange::FetchRecovery) {
+        if reqs.len() != 3
+            || crate::pythononly::definitions(&req2.body)?
+                .iter()
+                .any(|tool| {
+                    tool["type"] == "web_search"
+                        || tool["description"]
+                            .as_str()
+                            .is_some_and(|desc| desc.contains("tools.web__run("))
+                })
+            || !req2.json["previous_response_id"].is_null()
+        {
+            return Err(
+                "gateway inherited native web tools or continuation after Custom -> Sol62 recovery"
+                    .into(),
+            );
+        }
+    } else if let LegacyChange::NativeSearch(enabled) | LegacyChange::Standalone(enabled) = change {
+        for (request, search) in [(req1, !enabled), (req2, enabled)] {
+            let tools = crate::pythononly::definitions(&request.body)?;
+            let standalone = matches!(change, LegacyChange::Standalone(_));
+            if tools.iter().any(|tool| {
+                tool["description"]
+                    .as_str()
+                    .is_some_and(|desc| desc.contains("tools.web__run("))
+            }) != (standalone && search)
+            {
+                return Err(format!(
+                    "wrong nested web__run after resume: standalone={standalone} search={search}"
+                ));
+            }
+            let expected: &[&str] = if search && !standalone {
+                &["python", "web_search"]
+            } else {
+                &["python"]
+            };
+            if crate::pythononly::names(&tools) != expected {
+                return Err(format!(
+                    "native search resume expected {expected:?}, got {:?}",
+                    crate::pythononly::names(&tools)
+                ));
+            }
+        }
+    } else if let LegacyChange::PythonOnly(only) = change {
+        for (request, expected_only) in [(req1, !only), (req2, only)] {
+            let tools = crate::pythononly::definitions(&request.body)?;
+            let mut names = crate::pythononly::names(&tools);
+            names.sort_unstable();
+            let expected: &[&str] = if expected_only {
+                &["python"]
+            } else {
+                &["python", "sim_nested_op"]
+            };
+            if tools.len() != expected.len() || names != expected {
+                return Err(format!(
+                    "codex_legacy_python_only_stale_tools: switching to {only}, expected {expected:?}, got {names:?}"
+                ));
+            }
+        }
+    } else if !req2.body.contains(&v1_marker) || req2.body.contains(&v2_marker) {
         return Err(format!(
             "check 8 (legacy_restore_splices_live_tools): resumed request spliced V2 live tools instead of preserving V1 AdditionalTools (has_v1={}, has_v2={})",
             req2.body.contains(&v1_marker),
@@ -1822,7 +2070,7 @@ fn check_legacy_restore_splices_live_tools(
     feed_bytes(digest, req2.body.as_bytes());
     stats.codex_checks += 1;
     stats.cold_resumes += 1;
-    stats.cache_hits += 1;
+    stats.cache_hits += u64::from(!switching);
     Ok(())
 }
 
@@ -2131,7 +2379,7 @@ fn check_child_inherits_parent_session_cache_key(
     let wire_run = Arc::clone(&wire);
     run_to_completion(seed ^ 0xC00C, &clock, async move {
         let openai = base_openai_https(&wire_run, Model::Sol62, true)?;
-        let (root, _events) = CodexBuilder::from(openai.into_builder())
+        let (root, _events) = CodexBuilder::new(openai, crate::context())
             .per_session_prompt_cache_key()
             .workspace(sim_workspace())
             .tools(direct_empty_tools())
@@ -2313,8 +2561,7 @@ fn check_prompt_cache_ttl_dropped(
         let def_env = SimGateEnv::new(&default_id)?;
         let openai_def = base_openai_https(&wire_run, Model::Astra62, false)?;
         let durable_def = def_env.open_durable(&default_id).await?;
-        let (agent_def, _events_def) = openai_def
-            .into_builder()
+        let (agent_def, _events_def) = CodexBuilder::new(openai_def, crate::context())
             .workspace(sim_workspace())
             .tools(direct_empty_tools())
             .durability(durable_def)
@@ -2337,8 +2584,7 @@ fn check_prompt_cache_ttl_dropped(
             .build()
             .map_err(|err| format!("openai ttl1 build: {err}"))?;
         let durable1 = env.open_durable(&ttl_id).await?;
-        let (agent1, _events1) = openai1
-            .into_builder()
+        let (agent1, _events1) = CodexBuilder::new(openai1, crate::context())
             .workspace(sim_workspace())
             .tools(direct_empty_tools())
             .durability(durable1)
@@ -2351,8 +2597,7 @@ fn check_prompt_cache_ttl_dropped(
 
         let openai2 = base_openai_https(&wire_run, Model::Astra62, false)?;
         let durable2 = env.reopen_durable(&ttl_id).await?;
-        let (agent2, _events2) = openai2
-            .into_builder()
+        let (agent2, _events2) = CodexBuilder::new(openai2, crate::context())
             .workspace(sim_workspace())
             .tools(direct_empty_tools())
             .durability(durable2)

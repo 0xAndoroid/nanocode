@@ -3061,7 +3061,12 @@ impl<H: Sql + Send + Sync + ?Sized + 'static> SessionLog<H> {
         let id = submission.request_id.as_str();
         let digest = submission_digest(&submission.prompt, submission.hand.as_deref())?;
         let mut images = BlobWrites::new();
-        let stored = self.log.stored_prompt(&submission.prompt, &mut images);
+        let mut prepared = Cow::Borrowed(&submission.prompt);
+        if matches!(prepared.instruction, PromptInput::Content(_)) {
+            nanocode_tool_host::image::prepare_prompt_images(&mut prepared.to_mut().instruction)
+                .await;
+        }
+        let stored = self.log.stored_prompt(&prepared, &mut images);
         let prompt = serde_json::to_string(&*stored).map_err(encoding)?;
         let body = encoded(&Lifecycle {
             kind: "queued",

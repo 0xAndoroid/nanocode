@@ -12,8 +12,10 @@ pub(super) struct PreparedSession {
 
 pub(super) struct ModelSessionState {
     pub(super) workspace: String,
-    pub(super) tools: ToolRuntime,
+    pub(super) host_binding: Option<StagedToolDescription>,
+    pub(super) tools: Arc<ToolRuntime>,
     pub(super) factory: ResponsesAttemptFactory,
+    pub(super) prefix_settings: Option<Arc<str>>,
     pub(super) conversation: ConversationState,
     pub(super) context: ContextState,
     pub(super) preserve_inherited_delta: bool,
@@ -62,33 +64,23 @@ pub(super) struct ConversationState {
     pub(super) canonical_context: Arc<ResponseItem>,
     pub(super) managed: ManagedSessionState,
     pub(super) continuation_policy: Option<ContinuationPolicy>,
+    pub(super) context_step: u8,
     pub(super) reasoning: crate::reasoning::ReasoningState,
 }
 
 impl ConversationState {
     pub(super) fn empty(canonical_context: ResponseItem) -> Self {
-        Self {
-            canonical_context: Arc::new(canonical_context),
-            managed: ManagedSessionState::new(Vec::new()),
-            continuation_policy: None,
-            reasoning: Default::default(),
-        }
+        Self::new(canonical_context, Vec::new())
     }
 
-    pub(super) fn new(history: Vec<ResponseItem>) -> Result<Self> {
-        let canonical_context = history
-            .iter()
-            .find(|item| item.is_user_message())
-            .cloned()
-            .ok_or(NanocodeError::MalformedResponse {
-                detail: "task input did not include initial context",
-            })?;
-        Ok(Self {
+    pub(super) fn new(canonical_context: ResponseItem, history: Vec<ResponseItem>) -> Self {
+        Self {
             canonical_context: Arc::new(canonical_context),
             managed: ManagedSessionState::new(history),
             continuation_policy: None,
+            context_step: 0,
             reasoning: Default::default(),
-        })
+        }
     }
 
     pub(super) fn resume(
@@ -97,6 +89,7 @@ impl ConversationState {
         loaded: Option<ResponseHistory>,
         continuation: Option<(&str, usize)>,
         continuation_policy: Option<ContinuationPolicy>,
+        context_step: u8,
     ) -> Result<Self> {
         if !canonical_context.is_user_message() {
             return Err(NanocodeError::InvalidCheckpoint(
@@ -107,16 +100,24 @@ impl ConversationState {
         let restore_after_images =
             crate::sim::mutated(crate::sim::Mutation::ContinuationRestoredAfterImageRewrite);
         let initial_continuation = (!restore_after_images).then_some(continuation).flatten();
-        let managed = ManagedSessionState::resume_loaded_with_continuation(
-            history,
-            loaded,
-            initial_continuation,
-        )
+        let managed = if context_step == 0 {
+            ManagedSessionState::resume_loaded_with_continuation(
+                history,
+                loaded,
+                initial_continuation,
+            )
+        } else {
+            ManagedSessionState::resume_rendered(
+                ResponseHistory::new(history),
+                initial_continuation,
+            )
+        }
         .map_err(|error| NanocodeError::InvalidCheckpoint(error.to_string()))?;
         let mut state = Self {
             canonical_context: Arc::new(canonical_context),
             managed,
             continuation_policy,
+            context_step,
             reasoning: Default::default(),
         };
         state.prepare_replay_images();
@@ -134,6 +135,7 @@ impl ConversationState {
         loaded: ResponseHistory,
         continuation: Option<(&str, usize)>,
         continuation_policy: Option<ContinuationPolicy>,
+        context_step: u8,
     ) -> Result<Self> {
         if !canonical_context.is_user_message() {
             return Err(NanocodeError::InvalidCheckpoint(
@@ -144,13 +146,17 @@ impl ConversationState {
         let restore_after_images =
             crate::sim::mutated(crate::sim::Mutation::ContinuationRestoredAfterImageRewrite);
         let initial_continuation = (!restore_after_images).then_some(continuation).flatten();
-        let managed =
+        let managed = if context_step == 0 {
             ManagedSessionState::resume_history_with_continuation(loaded, initial_continuation)
-                .map_err(|error| NanocodeError::InvalidCheckpoint(error.to_string()))?;
+        } else {
+            ManagedSessionState::resume_rendered(loaded, initial_continuation)
+        }
+        .map_err(|error| NanocodeError::InvalidCheckpoint(error.to_string()))?;
         let mut state = Self {
             canonical_context: Arc::new(canonical_context),
             managed,
             continuation_policy,
+            context_step,
             reasoning: Default::default(),
         };
         state.prepare_replay_images();
@@ -220,7 +226,7 @@ impl ConversationState {
         request_prefix: &[ResponseItem],
     ) {
         self.managed.install_compaction(item, [], request_prefix);
-        self.reasoning.compacted();
+        self.reset_compaction_context();
     }
 
     pub(super) fn install_mid_turn_compaction(
@@ -234,7 +240,14 @@ impl ConversationState {
         let initial_context = [canonical_developer_context, canonical_context];
         self.managed
             .install_compaction(item, initial_context, request_prefix);
-        self.reasoning.compacted();
+        self.reset_compaction_context();
+    }
+
+    fn reset_compaction_context(&mut self) {
+        self.context_step = 0;
+        if !crate::sim::mutated(crate::sim::Mutation::CompactionKeepsReasoning) {
+            self.reasoning.compacted();
+        }
     }
 
     pub(super) fn append_canonical_context(

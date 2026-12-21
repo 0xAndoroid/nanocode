@@ -195,15 +195,33 @@ pub(super) fn list_sessions(
     })
 }
 
+pub(super) fn configure_hand(
+    args: &HandArgs,
+    redaction: &nanocode_home::SessionContext,
+) -> Result<()> {
+    let token = args
+        .token
+        .as_deref()
+        .or(runner_token())
+        .filter(|token| !token.trim().is_empty())
+        .ok_or("hand requires --token or NANOCODE_RUNNER_TOKEN")?;
+    redaction.register_output_secret(token);
+    Ok(())
+}
+
 #[inline(never)]
-pub(super) fn hand(args: HandArgs) -> nanocode_sync::future::BoxFuture<'static, Result<()>> {
+pub(super) fn hand(
+    args: HandArgs,
+    session_context: std::sync::Arc<nanocode_home::SessionContext>,
+) -> nanocode_sync::future::BoxFuture<'static, Result<()>> {
     Box::pin(async move {
         use nanocode::hand::{Hand, HandEvent};
-        let directory = match &args.directory {
-            Some(path) => std::fs::canonicalize(path)?,
-            None => std::env::current_dir()?,
-        };
-        let mut tools = nanocode::hand::tools(directory.clone())?.into_builder();
+        let directory = nanocode_executor::fs::canonicalize(
+            args.directory.as_deref().unwrap_or(Path::new(".")),
+        )
+        .await?;
+        let mut tools = nanocode::hand::tools(&directory, std::sync::Arc::clone(&session_context))?
+            .into_builder();
         if args.cua {
             let computer = nanocode_computer::ComputerTools::connect(
                 nanocode_computer::ComputerConfig::detect()?,
@@ -221,11 +239,23 @@ pub(super) fn hand(args: HandArgs) -> nanocode_sync::future::BoxFuture<'static, 
             Some(name) => name,
             None => Hand::machine_name()?,
         };
+        let token = args
+            .token
+            .or_else(|| runner_token().map(str::to_owned))
+            .ok_or("missing runner credential")?;
         let hand = match (args.url, args.listen) {
-            (Some(url), _) => Hand::connect(url, args.token, tools),
-            (None, Some(address)) => Hand::listen(address, args.token, tools),
+            (Some(url), _) => {
+                Hand::connect(url, token, tools, std::sync::Arc::clone(&session_context))
+            }
+            (None, Some(address)) => Hand::listen(
+                address,
+                token,
+                tools,
+                std::sync::Arc::clone(&session_context),
+            ),
             (None, None) => return Err("pass the brain URL or --listen <ADDR>".into()),
         }
+        .raise_open_file_limit()
         .name(&name)
         .directory(directory.clone());
         let hand = match &args.pricing {

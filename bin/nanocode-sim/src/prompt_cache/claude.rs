@@ -1,3 +1,9 @@
+#[path = "claude_image_elision.rs"]
+mod image_elision;
+mod round_notice;
+
+pub(crate) use image_elision::check_image_elision_spliced;
+
 use std::{
     cell::RefCell,
     collections::VecDeque,
@@ -32,7 +38,7 @@ use nanocode_tool_host::{
     embedded::HostFuture,
     image::ImageHistory,
 };
-use nanocode_types_core::{Prompt, UserInput};
+use nanocode_types_core::{Prompt, PromptMessage, UserInput};
 use serde_json::{Map, Value, json};
 
 use crate::{
@@ -182,18 +188,22 @@ fn sim_client(transport: Arc<MockTransport>, base_url: &str) -> Result<ClaudeCli
     Ok(client.with_transport(TransportHandle(transport)))
 }
 
+fn gate_policy() -> Policy {
+    Policy {
+        codec: Codec::Plain,
+        at_risk: AtRisk::default(),
+        seen: Window::Turns(16),
+        thinking: GateThinkingRetention::Session,
+    }
+}
+
 fn gate_facts(gates: &Arc<MemoryGates>, tool_names: Vec<String>) -> Arc<GateFacts> {
     let cloned = Arc::clone(gates);
     let store: Arc<dyn GateStore> = cloned;
     Arc::new(
         GateFacts::new(GateConfig {
             store,
-            policy: Policy {
-                codec: Codec::Plain,
-                at_risk: AtRisk::default(),
-                seen: Window::Turns(16),
-                thinking: GateThinkingRetention::Session,
-            },
+            policy: gate_policy(),
             extract: Arc::new(ClaudeExtract::new(tool_names)),
             tools: Arc::new(NoEffects),
             workspace: None,
@@ -219,6 +229,33 @@ fn sse_text(
     input_tokens: u64,
     output_tokens: u64,
 ) -> String {
+    sse_text_usage(
+        msg_id,
+        model,
+        text,
+        json!({ "input_tokens": input_tokens, "output_tokens": 0 }),
+        output_tokens,
+    )
+}
+
+fn sse_text_usage(
+    msg_id: &str,
+    model: &str,
+    text: &str,
+    usage: Value,
+    output_tokens: u64,
+) -> String {
+    sse_text_usage_stop(msg_id, model, text, usage, output_tokens, "end_turn")
+}
+
+fn sse_text_usage_stop(
+    msg_id: &str,
+    model: &str,
+    text: &str,
+    usage: Value,
+    output_tokens: u64,
+    stop_reason: &str,
+) -> String {
     let start = json!({
         "type": "message_start",
         "message": {
@@ -229,10 +266,7 @@ fn sse_text(
             "content": [],
             "stop_reason": null,
             "stop_sequence": null,
-            "usage": {
-                "input_tokens": input_tokens,
-                "output_tokens": 0
-            }
+            "usage": usage
         }
     });
     let block_start = json!({
@@ -248,7 +282,7 @@ fn sse_text(
     let block_stop = json!({ "type": "content_block_stop", "index": 0 });
     let msg_delta = json!({
         "type": "message_delta",
-        "delta": { "stop_reason": "end_turn", "stop_sequence": null },
+        "delta": { "stop_reason": stop_reason, "stop_sequence": null },
         "usage": { "output_tokens": output_tokens }
     });
     let msg_stop = json!({ "type": "message_stop" });
@@ -267,6 +301,17 @@ fn sse_tool_use(
     model: &str,
     thinking: Option<(&str, &str)>,
     call_id: &str,
+    tool_name: &str,
+    input: &Value,
+) -> String {
+    sse_tool_uses(msg_id, model, thinking, &[call_id], tool_name, input)
+}
+
+fn sse_tool_uses(
+    msg_id: &str,
+    model: &str,
+    thinking: Option<(&str, &str)>,
+    call_ids: &[&str],
     tool_name: &str,
     input: &Value,
 ) -> String {
@@ -310,23 +355,10 @@ fn sse_tool_use(
         ));
         next_index += 1;
     }
-    let tool_start = json!({
-        "type": "content_block_start",
-        "index": next_index,
-        "content_block": {
-            "type": "tool_use",
-            "id": call_id,
-            "name": tool_name,
-            "input": {}
-        }
-    });
-    let input_json = serde_json::to_string(input).expect("tool input json");
-    let tool_delta = json!({
-        "type": "content_block_delta",
-        "index": next_index,
-        "delta": { "type": "input_json_delta", "partial_json": input_json }
-    });
-    let tool_stop = json!({ "type": "content_block_stop", "index": next_index });
+    let input_json = input.to_string();
+    for (index, call_id) in (next_index..).zip(call_ids) {
+        out.push_str(&sse_tool_block(index, call_id, tool_name, &input_json));
+    }
     let msg_delta = json!({
         "type": "message_delta",
         "delta": { "stop_reason": "tool_use", "stop_sequence": null },
@@ -334,13 +366,34 @@ fn sse_tool_use(
     });
     let msg_stop = json!({ "type": "message_stop" });
     out.push_str(&format!(
-        "event: content_block_start\ndata: {tool_start}\n\n\
-         event: content_block_delta\ndata: {tool_delta}\n\n\
-         event: content_block_stop\ndata: {tool_stop}\n\n\
-         event: message_delta\ndata: {msg_delta}\n\n\
+        "event: message_delta\ndata: {msg_delta}\n\n\
          event: message_stop\ndata: {msg_stop}\n\n"
     ));
     out
+}
+
+fn sse_tool_block(index: u64, call_id: &str, tool_name: &str, input_json: &str) -> String {
+    let tool_start = json!({
+        "type": "content_block_start",
+        "index": index,
+        "content_block": {
+            "type": "tool_use",
+            "id": call_id,
+            "name": tool_name,
+            "input": {}
+        }
+    });
+    let tool_delta = json!({
+        "type": "content_block_delta",
+        "index": index,
+        "delta": { "type": "input_json_delta", "partial_json": input_json }
+    });
+    let tool_stop = json!({ "type": "content_block_stop", "index": index });
+    format!(
+        "event: content_block_start\ndata: {tool_start}\n\n\
+         event: content_block_delta\ndata: {tool_delta}\n\n\
+         event: content_block_stop\ndata: {tool_stop}\n\n"
+    )
 }
 
 fn sse_openai_text(resp_id: &str, model: &str, text: &str) -> String {
@@ -521,6 +574,89 @@ fn record_wires(digest: &mut u64, requests: &[CapturedRequest]) {
     }
 }
 
+fn pinned_requests(seed: u64, delay: Duration) -> Result<Vec<CapturedRequest>, String> {
+    let clock = Clock::new();
+    let gates = Arc::new(MemoryGates::new());
+    let id = format!("sim-pinned-start-{seed}");
+    let transport = MockTransport::scripted(
+        &clock,
+        vec![
+            ScriptedReply::Sse {
+                status: 200,
+                body: sse_text("msg_warm", MODEL_SONNET, "warm", 120, 16),
+            },
+            ScriptedReply::Hang,
+        ],
+    );
+    let life = async |first: bool| {
+        let facts = gate_facts(&gates, Vec::new());
+        let state = DurableSession::open(GateStateStore::new(Arc::clone(&facts)), id.clone())
+            .await
+            .map_err(|err| format!("open pinned session: {err}"))?;
+        let client = sim_client(Arc::clone(&transport), "http://claude.sim")?;
+        let (agent, _events) = Claude::builder(client, MODEL_SONNET, crate::context())
+            .session_id(id.clone())
+            .durability(state)
+            .await
+            .map_err(|err| format!("pinned durability: {err}"))?
+            .build()
+            .map_err(|err| format!("build pinned agent: {err}"))?;
+        if first {
+            run_prompt(&agent, PromptRequest::new("warm").request_id("warm")).await?;
+            facts
+                .log(&id)
+                .ack()
+                .await
+                .map_err(|err| format!("ack warm: {err}"))?;
+            clock.skip(delay);
+        }
+        run_prompt(&agent, PromptRequest::new("in flight").request_id("held")).await
+    };
+    let limit = crate::steercarry::CRASH_AFTER;
+    let (ended, result) = run_epoch(seed, "pinned_start", &clock, limit, life(true));
+    if ended != Ended::Crashed || transport.captured().len() != 2 {
+        return Err(format!(
+            "expected a crash on the held request: {ended:?} {result:?}"
+        ));
+    }
+    run_sync(seed, "pinned_restart", &clock, life(false))?;
+    Ok(transport.captured())
+}
+
+fn check_pinned_start(
+    seed: u64,
+    stats: &mut PromptCacheStats,
+    digest: &mut u64,
+) -> Result<(), String> {
+    for (delay, expected) in [
+        (Duration::ZERO, json!({"type": "ephemeral"})),
+        (
+            Duration::from_secs(5 * 60 + 1),
+            json!({"type": "ephemeral", "ttl": "1h"}),
+        ),
+    ] {
+        let requests = pinned_requests(seed, delay)?;
+        let [_, held, resent] = requests.as_slice() else {
+            return Err(format!(
+                "expected one resend, got {} requests",
+                requests.len()
+            ));
+        };
+        let wire = parse_wire(&held.body, "pinned start")?;
+        let control = &wire["cache_control"];
+        if control != &expected {
+            return Err(format!("pinned start used {control}, expected {expected}"));
+        }
+        if held.body != resent.body {
+            return Err(format!("pinned start changed after restart: {control}"));
+        }
+        record_wires(digest, &requests);
+        stats.claude_checks += 1;
+        stats.cold_resumes += 1;
+    }
+    Ok(())
+}
+
 // 1. claude_folded_cache_ttl_dropped (FoldedCacheTtlDropped)
 fn check_folded_cache_ttl(
     seed: u64,
@@ -566,6 +702,7 @@ fn check_folded_cache_ttl(
                 let (agent, _events) = Claude::builder(
                     sim_client(Arc::clone(&transport), "http://claude.sim")?,
                     MODEL_SONNET,
+                    crate::context(),
                 )
                 .session_id(session_id.clone())
                 .durability(state)
@@ -597,6 +734,7 @@ fn check_folded_cache_ttl(
                 let (agent, _events) = Claude::builder(
                     sim_client(Arc::clone(&transport), "http://claude.sim")?,
                     MODEL_SONNET,
+                    crate::context(),
                 )
                 .session_id(session_id)
                 .durability(state)
@@ -680,6 +818,7 @@ fn check_folded_requested_at(
                 let (agent, _events) = Claude::builder(
                     sim_client(Arc::clone(&transport), "http://claude.sim")?,
                     MODEL_SONNET,
+                    crate::context(),
                 )
                 .session_id(session_id.clone())
                 .durability(state)
@@ -709,6 +848,7 @@ fn check_folded_requested_at(
                 let (agent, _events) = Claude::builder(
                     sim_client(Arc::clone(&transport), "http://claude.sim")?,
                     MODEL_SONNET,
+                    crate::context(),
                 )
                 .session_id(session_id)
                 .durability(state)
@@ -799,6 +939,7 @@ fn check_folded_prefix(
                 let (agent, _events) = Claude::builder(
                     sim_client(Arc::clone(&transport), "http://claude.sim")?,
                     MODEL_SONNET,
+                    crate::context(),
                 )
                 .session_id(session_id.clone())
                 .model_instructions(MODEL_SONNET, format!("instructions v1 {seed}"))
@@ -833,6 +974,7 @@ fn check_folded_prefix(
                 let (agent, _events) = Claude::builder(
                     sim_client(Arc::clone(&transport), "http://claude.sim")?,
                     MODEL_SONNET,
+                    crate::context(),
                 )
                 .session_id(session_id)
                 .model_instructions(MODEL_SONNET, format!("instructions v2 changed {seed}"))
@@ -885,6 +1027,23 @@ fn check_folded_prefix(
     Ok(())
 }
 
+fn until_local_midnight() -> Duration {
+    let start =
+        nanocode_platform::UNIX_EPOCH + Duration::from_secs(crate::host::SIMULATED_START_UNIX_SECS);
+    let first_day = nanocode_platform::utc_date(start);
+    let mut before = 0;
+    let mut after = 2 * 24 * 60 * 60;
+    while before + 1 < after {
+        let mid = u64::midpoint(before, after);
+        if nanocode_platform::local_date(start + Duration::from_secs(mid)) <= first_day {
+            before = mid;
+        } else {
+            after = mid;
+        }
+    }
+    Duration::from_secs(after)
+}
+
 // 4. claude_folded_date_strict_ttl_match (FoldedDateStrictTtlMatch)
 fn check_folded_date_strict_ttl(
     seed: u64,
@@ -893,9 +1052,8 @@ fn check_folded_date_strict_ttl(
 ) -> Result<(), String> {
     let mut rng = Rng::derive(seed, "claude_folded_date_strict_ttl");
     let clock = Clock::new();
-    // SIMULATED_START_UNIX_SECS is 00:00:00 UTC on Day 1.
-    // Advance to 23:55:xx UTC on Day 1, then +10m to 00:05:xx UTC on Day 2 (inside 1h TTL).
-    clock.skip(Duration::from_secs(23 * 3600 + 55 * 60 + rng.below(30)));
+    let before_midnight = Duration::from_secs(5 * 60 - rng.below(30));
+    clock.skip(until_local_midnight() - before_midnight);
     let rollover_step = Duration::from_secs(10 * 60 + rng.below(30));
     let session_id = format!("sim-folded-date-{seed}");
 
@@ -928,6 +1086,7 @@ fn check_folded_date_strict_ttl(
                 let (agent, _events) = Claude::builder(
                     sim_client(Arc::clone(&transport), "http://claude.sim")?,
                     MODEL_SONNET,
+                    crate::context(),
                 )
                 .session_id(session_id.clone())
                 .cache_one_hour()
@@ -958,6 +1117,7 @@ fn check_folded_date_strict_ttl(
                 let (agent, _events) = Claude::builder(
                     sim_client(Arc::clone(&transport), "http://claude.sim")?,
                     MODEL_SONNET,
+                    crate::context(),
                 )
                 .session_id(session_id)
                 .cache_one_hour()
@@ -1050,6 +1210,7 @@ fn check_build_mismatch_prefix(
                 let (agent, _events) = Claude::builder(
                     sim_client(Arc::clone(&transport), "http://claude.sim")?,
                     MODEL_SONNET,
+                    crate::context(),
                 )
                 .session_id(session_id.clone())
                 .tools_factory(move |_| Ok(simple_tool_catalog(base_only.clone())))
@@ -1148,6 +1309,7 @@ fn check_build_mismatch_prefix(
             let (agent, _events) = Claude::builder(
                 sim_client(Arc::clone(&transport), "http://claude.sim")?,
                 MODEL_SONNET,
+                crate::context(),
             )
             .session_id(session_id)
             .tools_factory(move |_| Ok(simple_tool_catalog(with_added.clone())))
@@ -1246,6 +1408,7 @@ fn check_dynamic_tools_template(
             let (agent, _events) = Claude::builder(
                 sim_client(Arc::clone(&transport), "http://claude.sim")?,
                 MODEL_SONNET,
+                crate::context(),
             )
             .tools_factory(move |_handle| {
                 let phase2 = Arc::clone(&phase2);
@@ -1345,12 +1508,11 @@ fn check_code_only_rebind(
     let clock = Clock::new();
     let session_id = format!("sim-code-rebind-{seed}");
     let request_id = format!("req-code-rebind-{seed}");
-    let exec_v1_desc = format!("Run JS code V1 catalog alpha_{seed}");
-    let exec_v2_desc = format!("Run JS code V2 catalog alpha_{seed} + beta_added_{seed}");
-    let wait_desc = format!("Wait on exec cell {seed}");
+    let python_v1_desc = format!("Run Python code V1 catalog alpha_{seed}");
+    let python_v2_desc = format!("Run Python code V2 catalog alpha_{seed} + beta_added_{seed}");
 
-    let make_exec_def = |desc: String| ToolDefinition {
-        name: "exec".into(),
+    let make_python_def = |desc: String| ToolDefinition {
+        name: "python".into(),
         description: desc.into(),
         input_schema: json!({
             "type": "object",
@@ -1362,24 +1524,11 @@ fn check_code_only_rebind(
         defer_loading: false,
         cache_control: None,
     };
-    let make_wait_def = |desc: String| ToolDefinition {
-        name: "wait".into(),
-        description: desc.into(),
-        input_schema: json!({
-            "type": "object",
-            "properties": { "cell_id": { "type": "string" } },
-            "required": ["cell_id"]
-        })
-        .into(),
-        strict: None,
-        defer_loading: false,
-        cache_control: None,
-    };
 
     let sql = SimSql::open(seed ^ 0xC0DE, &clock);
 
-    // Epoch 1: Static exec(V1)+wait so persisted cursor has empty dynamic_tool_names.
-    // Round 1 invokes exec, commits mid-turn cursor, then Round 2 hangs until simulated crash.
+    // Epoch 1: Static python(V1) so persisted cursor has empty dynamic_tool_names.
+    // Round 1 invokes python, commits mid-turn cursor, then Round 2 hangs until simulated crash.
     let transport1 = MockTransport::scripted(
         &clock,
         vec![
@@ -1389,8 +1538,8 @@ fn check_code_only_rebind(
                     "msg_code_1",
                     MODEL_SONNET,
                     None,
-                    "tu_exec_1",
-                    "exec",
+                    "tu_python_1",
+                    "python",
                     &json!({ "code": "1 + 1" }),
                 ),
             },
@@ -1407,23 +1556,25 @@ fn check_code_only_rebind(
             let transport1 = Arc::clone(&transport1);
             let session_id = session_id.clone();
             let request_id = request_id.clone();
-            let exec_v1 = make_exec_def(exec_v1_desc.clone());
-            let wait_v1 = make_wait_def(wait_desc.clone());
+            let python_v1 = make_python_def(python_v1_desc);
             async move {
                 let state = DurableSession::open(sql.store(), session_id.clone())
                     .await
                     .map_err(|err| format!("open sql epoch1: {err}"))?;
-                let static_tools = vec![exec_v1, wait_v1];
-                let (agent, _events) =
-                    Claude::builder(sim_client(transport1, "http://claude.sim")?, MODEL_SONNET)
-                        .session_id(session_id)
-                        .code_only(true)
-                        .tools_factory(move |_| Ok(simple_tool_catalog(static_tools.clone())))
-                        .durability(state)
-                        .await
-                        .map_err(|err| format!("durability epoch1: {err}"))?
-                        .build()
-                        .map_err(|err| format!("build epoch1: {err}"))?;
+                let static_tools = vec![python_v1];
+                let (agent, _events) = Claude::builder(
+                    sim_client(transport1, "http://claude.sim")?,
+                    MODEL_SONNET,
+                    crate::context(),
+                )
+                .session_id(session_id)
+                .code_only(true)
+                .tools_factory(move |_| Ok(simple_tool_catalog(static_tools.clone())))
+                .durability(state)
+                .await
+                .map_err(|err| format!("durability epoch1: {err}"))?
+                .build()
+                .map_err(|err| format!("build epoch1: {err}"))?;
 
                 let req = PromptRequest::new(format!("code-task-{seed}")).request_id(request_id);
                 run_prompt(&agent, req).await?;
@@ -1444,7 +1595,7 @@ fn check_code_only_rebind(
         return Err("claude_code_rebind epoch1 captured no Round 1 request".into());
     }
 
-    // Epoch 2: Cold-reopen mid-turn cursor with dynamic_tools providing exec(V2)+wait.
+    // Epoch 2: Cold-reopen mid-turn cursor with dynamic_tools providing python(V2).
     let transport2 = MockTransport::scripted(
         &clock,
         vec![ScriptedReply::Sse {
@@ -1455,8 +1606,7 @@ fn check_code_only_rebind(
     let epoch2_wires = run_sync(seed, "claude_code_rebind_epoch2", &clock, {
         let sql = sql.clone();
         let transport2 = Arc::clone(&transport2);
-        let exec_v2 = make_exec_def(exec_v2_desc.clone());
-        let wait_v2 = make_wait_def(wait_desc);
+        let python_v2 = make_python_def(python_v2_desc);
         async move {
             let state = DurableSession::open(sql.store(), session_id.clone())
                 .await
@@ -1464,15 +1614,14 @@ fn check_code_only_rebind(
             let (agent, _events) = Claude::builder(
                 sim_client(Arc::clone(&transport2), "http://claude.sim")?,
                 MODEL_SONNET,
+                crate::context(),
             )
             .session_id(session_id)
             .code_only(true)
             .tools_factory(move |_handle| {
-                let exec_v2 = exec_v2.clone();
-                let wait_v2 = wait_v2.clone();
-                Ok(ClaudeTools::new().dynamic_tools(move || {
-                    simple_tool_catalog(vec![exec_v2.clone(), wait_v2.clone()])
-                }))
+                let python_v2 = python_v2.clone();
+                Ok(ClaudeTools::new()
+                    .dynamic_tools(move || simple_tool_catalog(vec![python_v2.clone()])))
             })
             .durability(state)
             .await
@@ -1544,6 +1693,7 @@ fn check_fork_one_hour_cache(
             let (parent, _events) = Claude::builder(
                 sim_client(Arc::clone(&transport), "http://claude.sim")?,
                 MODEL_SONNET,
+                crate::context(),
             )
             .build()
             .map_err(|err| format!("build parent: {err}"))?;
@@ -1623,6 +1773,7 @@ fn check_message_thread_restore(
                 let (agent, _events) = Claude::builder(
                     sim_client(Arc::clone(&transport), "http://claude.sim")?,
                     MODEL_SONNET,
+                    crate::context(),
                 )
                 .session_id(session_id.clone())
                 .message_threads(true)
@@ -1654,6 +1805,7 @@ fn check_message_thread_restore(
                 let (agent, _events) = Claude::builder(
                     sim_client(Arc::clone(&transport), "http://claude.sim")?,
                     MODEL_SONNET,
+                    crate::context(),
                 )
                 .session_id(session_id)
                 .message_threads(true)
@@ -1799,6 +1951,7 @@ fn check_turn_thinking_mid_turn_user(
             let (agent, _events) = Claude::builder(
                 sim_client(Arc::clone(&transport), "http://claude.sim")?,
                 MODEL_SONNET,
+                crate::context(),
             )
             .thinking(Thinking::High)
             .map_err(|err| format!("thinking: {err}"))?
@@ -1968,6 +2121,7 @@ fn check_openai_fork_cache_key(
             let (parent, _events) = Claude::builder(
                 sim_client(Arc::clone(&transport), "http://openai.sim/v1")?,
                 MODEL_OPENAI,
+                crate::context(),
             )
             .build()
             .map_err(|err| format!("build openai parent: {err}"))?;
@@ -2070,6 +2224,7 @@ fn check_compaction_effort_updates(
             let (agent, _events) = Claude::builder(
                 sim_client(Arc::clone(&transport), "http://claude.sim")?,
                 MODEL_OPUS,
+                crate::context(),
             )
             .thinking(Thinking::High)
             .map_err(|err| format!("thinking high: {err}"))?
@@ -2137,6 +2292,198 @@ fn check_compaction_effort_updates(
     Ok(())
 }
 
+fn has_cache_marker(value: &Value) -> bool {
+    match value {
+        Value::Object(fields) => {
+            fields.contains_key("cache_control") || fields.values().any(has_cache_marker)
+        }
+        Value::Array(items) => items.iter().any(has_cache_marker),
+        _ => false,
+    }
+}
+
+// claude_compaction_usage_raw (CompactionUsageRaw)
+fn check_compaction_usage(
+    seed: u64,
+    stats: &mut PromptCacheStats,
+    digest: &mut u64,
+) -> Result<(), String> {
+    let clock = Clock::new();
+    let (wires, events) = run_sync(seed, "claude_compaction_usage", &clock, {
+        let clock = Arc::clone(&clock);
+        async move {
+            let turn_idx = Arc::new(AtomicU64::new(0));
+            let transport = MockTransport::dynamic(&clock, move |idx, req| {
+                let parsed: Value = serde_json::from_str(&req.body).unwrap_or(Value::Null);
+                if parsed.get("compaction").is_some() {
+                    return ScriptedReply::Sse {
+                        status: 400,
+                        body: json!({
+                            "type": "error",
+                            "error": {
+                                "type": "invalid_request_error",
+                                "message": "compaction parameter is not supported"
+                            }
+                        })
+                        .to_string(),
+                    };
+                }
+                match turn_idx.fetch_add(1, Ordering::AcqRel) {
+                    0 => ScriptedReply::Sse {
+                        status: 200,
+                        body: sse_text("msg_cu_1", MODEL_OPUS, "t1_ok", 2_000, 32),
+                    },
+                    1 => ScriptedReply::Sse {
+                        status: 200,
+                        body: sse_text("msg_cu_2", MODEL_OPUS, "t2_ok", 18_500, 32),
+                    },
+                    2 => ScriptedReply::Sse {
+                        status: 200,
+                        body: sse_text_usage(
+                            "msg_cu_compact",
+                            MODEL_OPUS,
+                            "<summary>compacted history</summary>",
+                            json!({
+                                "input_tokens": 1_200,
+                                "cache_read_input_tokens": 16_000,
+                                "cache_creation_input_tokens": 1_400,
+                                "output_tokens": 0
+                            }),
+                            40,
+                        ),
+                    },
+                    _ => ScriptedReply::Sse {
+                        status: 200,
+                        body: sse_text(&format!("msg_cu_{idx}"), MODEL_OPUS, "t3_ok", 600, 20),
+                    },
+                }
+            });
+            let (agent, _events) = Claude::builder(
+                sim_client(Arc::clone(&transport), "http://claude.sim")?,
+                MODEL_OPUS,
+                crate::context(),
+            )
+            .context_window_tokens(20_000)
+            .auto_compact_window_tokens(10_000)
+            .build()
+            .map_err(|err| format!("build compaction usage agent: {err}"))?;
+            run_prompt(&agent, PromptRequest::new(format!("cu1-{seed}"))).await?;
+            run_prompt(&agent, PromptRequest::new(format!("cu2-{seed}"))).await?;
+            let mut turn = agent
+                .prompt(PromptRequest::new(format!("cu3-{seed}")))
+                .await
+                .map_err(|err| format!("prompt submit failed: {err}"))?;
+            let mut events = Vec::new();
+            while let Some(event) = nanocode_sync::StreamExt::next(&mut turn).await {
+                events.push(event);
+            }
+            turn.await
+                .map_err(|err| format!("compaction usage turn failed: {err}"))?;
+            Ok((transport.captured(), events))
+        }
+    })?;
+    super::check_compaction_usage(
+        "claude_compaction_usage_raw",
+        &events,
+        &super::CompactionTokens {
+            input: 18_600,
+            cached: 16_000,
+            cache_write: 1_400,
+            output: 40,
+        },
+    )?;
+    record_wires(digest, &wires);
+    stats.claude_checks += 1;
+    stats.compactions += 1;
+    Ok(())
+}
+
+fn check_manual_compaction_rejected_usage(
+    seed: u64,
+    stats: &mut PromptCacheStats,
+    digest: &mut u64,
+) -> Result<(), String> {
+    let clock = Clock::new();
+    let (wires, events) = run_sync(seed, "claude_manual_compaction_rejected_usage", &clock, {
+        let clock = Arc::clone(&clock);
+        async move {
+            let turn_idx = Arc::new(AtomicU64::new(0));
+            let transport = MockTransport::dynamic(&clock, move |idx, req| {
+                let parsed: Value = serde_json::from_str(&req.body).unwrap_or(Value::Null);
+                if parsed.get("compaction").is_some() {
+                    return ScriptedReply::Sse {
+                        status: 400,
+                        body: json!({
+                            "type": "error",
+                            "error": {
+                                "type": "invalid_request_error",
+                                "message": "compaction parameter is not supported"
+                            }
+                        })
+                        .to_string(),
+                    };
+                }
+                match turn_idx.fetch_add(1, Ordering::AcqRel) {
+                    0 => ScriptedReply::Sse {
+                        status: 200,
+                        body: sse_text("msg_cr_1", MODEL_OPUS, "t1_ok", 2_000, 32),
+                    },
+                    _ => ScriptedReply::Sse {
+                        status: 200,
+                        body: sse_text_usage_stop(
+                            &format!("msg_cr_{idx}"),
+                            MODEL_OPUS,
+                            "truncated summary",
+                            json!({
+                                "input_tokens": 1_200,
+                                "cache_read_input_tokens": 16_000,
+                                "cache_creation_input_tokens": 1_400,
+                                "output_tokens": 0
+                            }),
+                            40,
+                            "max_tokens",
+                        ),
+                    },
+                }
+            });
+            let (agent, _events) = Claude::builder(
+                sim_client(Arc::clone(&transport), "http://claude.sim")?,
+                MODEL_OPUS,
+                crate::context(),
+            )
+            .build()
+            .map_err(|err| format!("build rejected compaction agent: {err}"))?;
+            run_prompt(&agent, PromptRequest::new(format!("cr1-{seed}"))).await?;
+            let mut sub = agent.subscribe();
+            let result = agent.compact_with_result(None).await;
+            let mut events = Vec::new();
+            while let Some(event) = sub.try_recv() {
+                events.push(event);
+            }
+            if result.is_ok() {
+                return Err(
+                    "a Claude manual compaction truncated by max_tokens was applied".to_owned(),
+                );
+            }
+            Ok((transport.captured(), events))
+        }
+    })?;
+    super::check_rejected_compaction_usage(
+        "claude_compaction_rejected_usage_dropped",
+        &events,
+        &super::CompactionTokens {
+            input: 18_600,
+            cached: 16_000,
+            cache_write: 1_400,
+            output: 40,
+        },
+    )?;
+    record_wires(digest, &wires);
+    stats.claude_checks += 1;
+    stats.compactions += 1;
+    Ok(())
+}
+
 // 14. claude_compaction_rewrites_cached_media (CompactionRewritesCachedMedia)
 fn check_compaction_cached_media(
     seed: u64,
@@ -2196,6 +2543,7 @@ fn check_compaction_cached_media(
             let (agent, _events) = Claude::builder(
                 sim_client(Arc::clone(&transport), "http://claude.sim")?,
                 MODEL_SONNET,
+                crate::context(),
             )
             .context_window_tokens(20_000)
             .auto_compact_window_tokens(10_000)
@@ -2225,15 +2573,20 @@ fn check_compaction_cached_media(
         ));
     }
     let turn1 = parse_wire(&wires[0].body, "cm_turn1")?;
-    let turn1_img = turn1
-        .pointer("/messages/0/content")
-        .and_then(Value::as_array)
-        .and_then(|blocks| {
-            blocks
-                .iter()
-                .find(|b| b.get("type").and_then(Value::as_str) == Some("image"))
-        })
-        .ok_or_else(|| "claude_compaction_media: Turn 1 missing image block".to_owned())?;
+    let mut prefix = turn1["messages"]
+        .as_array()
+        .ok_or("claude_compaction_media: missing live messages")?
+        .clone();
+    let image = prefix
+        .last_mut()
+        .and_then(|message| message["content"].as_array_mut())
+        .and_then(|blocks| blocks.last_mut())
+        .filter(|block| block["type"] == "image")
+        .ok_or("claude_compaction_media: Turn 1 must end in an image")?;
+    if turn1["cache_control"]["type"] != "ephemeral" || image.get("cache_control").is_some() {
+        return Err("claude_compaction_media: expected automatic caching on Turn 1".into());
+    }
+    image["cache_control"] = turn1["cache_control"].clone();
 
     let compact_req = wires
         .iter()
@@ -2248,20 +2601,19 @@ fn check_compaction_cached_media(
             "claude_compaction_media: did not observe prompt-based compaction request".to_owned()
         })?;
 
-    let compact_img = compact_req
-        .pointer("/messages/0/content")
-        .and_then(Value::as_array)
-        .and_then(|blocks| {
-            blocks
-                .iter()
-                .find(|b| b.get("type").and_then(Value::as_str) == Some("image"))
-        });
-
-    if compact_img != Some(turn1_img) {
+    let messages = compact_req["messages"]
+        .as_array()
+        .ok_or("claude_compaction_media: missing compaction messages")?;
+    if !messages.starts_with(&prefix) {
         return Err(
-            "claude_compaction_rewrites_cached_media: compaction request rewrote Turn 1's cached image block"
+            "claude_compaction_rewrites_cached_media: compaction request rewrote Turn 1's cached image or prefix"
                 .into(),
         );
+    }
+    if compact_req.get("cache_control").is_some()
+        || messages[prefix.len()..].iter().any(has_cache_marker)
+    {
+        return Err("claude_compaction_media: compaction cached the discarded tail".into());
     }
 
     record_wires(digest, &wires);
@@ -2346,6 +2698,7 @@ fn check_tool_schema_canonicalization(
             let (agent_a, _ea) = Claude::builder(
                 sim_client(Arc::clone(&ta), "http://claude.sim")?,
                 MODEL_SONNET,
+                crate::context(),
             )
             .tools_factory(move |_| Ok(simple_tool_catalog(vec![def_a.clone()])))
             .build()
@@ -2353,6 +2706,7 @@ fn check_tool_schema_canonicalization(
             let (agent_b, _eb) = Claude::builder(
                 sim_client(Arc::clone(&tb), "http://claude.sim")?,
                 MODEL_SONNET,
+                crate::context(),
             )
             .tools_factory(move |_| Ok(simple_tool_catalog(vec![def_b.clone()])))
             .build()
@@ -2450,6 +2804,7 @@ fn check_blob_image_eviction(
                 let (agent, _events) = Claude::builder(
                     sim_client(Arc::clone(&transport), "http://claude.sim")?,
                     MODEL_SONNET,
+                    crate::context(),
                 )
                 .images(images)
                 .tools_factory(move |_| {
@@ -2534,29 +2889,958 @@ fn check_blob_image_eviction(
     Ok(())
 }
 
+fn first_media_call() -> ScriptedReply {
+    ScriptedReply::Sse {
+        status: 200,
+        body: sse_tool_use(
+            "first",
+            MODEL_SONNET,
+            None,
+            "read_media",
+            "inspect",
+            &json!({}),
+        ),
+    }
+}
+
+fn api_error(status: u16, kind: &str, message: &str) -> ScriptedReply {
+    let error = json!({"type":kind, "message":message});
+    ScriptedReply::Sse {
+        status,
+        body: json!({"type":"error", "error":error}).to_string(),
+    }
+}
+
+fn too_large() -> ScriptedReply {
+    api_error(413, "request_too_large", "request_too_large")
+}
+
+const PROMPT_TOO_LONG: &str = "prompt is too long: 210000 tokens > 200000 maximum";
+
+fn prompt_too_long() -> ScriptedReply {
+    api_error(400, "invalid_request_error", PROMPT_TOO_LONG)
+}
+
+fn media_text(index: usize) -> ScriptedReply {
+    ScriptedReply::Sse {
+        status: 200,
+        body: sse_text(&format!("msg_{index}"), MODEL_SONNET, "ok", 120, 16),
+    }
+}
+
+fn media_builder(
+    seed: u64,
+    transport: &Arc<MockTransport>,
+    blocks: Vec<Value>,
+    window: u64,
+) -> Result<nanocode::claude::ClaudeBuilder, String> {
+    let mut rng = Rng::derive(seed, "media_agent");
+    let def = shuffled_tool_def("inspect", "inspect media", &mut rng);
+    Ok(Claude::builder(
+        sim_client(Arc::clone(transport), "http://claude.sim")?,
+        MODEL_SONNET,
+        crate::context(),
+    )
+    .auto_compact_window_tokens(window)
+    .tool_blocks(def, move |_| std::future::ready(Ok(blocks.clone()))))
+}
+
+fn media_agent(
+    seed: u64,
+    transport: &Arc<MockTransport>,
+    blocks: Vec<Value>,
+    window: u64,
+) -> Result<Agent, String> {
+    let (agent, _events) = media_builder(seed, transport, blocks, window)?
+        .build()
+        .map_err(|err| err.to_string())?;
+    Ok(agent)
+}
+
+fn check_media_loop(seed: u64, png: &str) -> Result<(), String> {
+    use nanocode_agent_core::events::AgentEventKind;
+    let clock = Clock::new();
+    let rounds = Arc::new(AtomicU64::new(0));
+    let transport = MockTransport::dynamic(&clock, {
+        let rounds = Arc::clone(&rounds);
+        move |index, request| {
+            let wire: Value = serde_json::from_str(&request.body).expect("Claude wire body");
+            if wire.get("compaction").is_some() {
+                let error = json!({"type":"invalid_request_error","message":"compaction parameter is not supported"});
+                return ScriptedReply::Sse {
+                    status: 400,
+                    body: json!({"type":"error","error":error}).to_string(),
+                };
+            }
+            let result = wire["messages"]
+                .as_array()
+                .and_then(|m| m.last())
+                .and_then(|m| m["content"].as_array())
+                .is_some_and(|c| c.iter().any(|b| b["type"] == "tool_result"));
+            if index == 0 || result && wire["tool_choice"]["type"] != "none" {
+                let round = rounds.fetch_add(1, Ordering::AcqRel);
+                if round < 8 {
+                    let body = sse_tool_use(
+                        &format!("msg_{index}"),
+                        MODEL_SONNET,
+                        None,
+                        &format!("call_{round}"),
+                        "inspect",
+                        &json!({}),
+                    )
+                    .replace("\"input_tokens\":180", "\"input_tokens\":5000");
+                    return ScriptedReply::Sse { status: 200, body };
+                }
+            }
+            media_text(index)
+        }
+    });
+    let starts = run_sync(seed, "media_loop", &clock, async {
+        let blocks = vec![
+            json!({"type":"image","source":{"type":"base64","media_type":"image/png","data":png}}),
+        ];
+        let agent = media_agent(seed, &transport, blocks, 4000)?;
+        let mut turn = agent
+            .prompt(PromptRequest::new("inspect"))
+            .await
+            .map_err(|err| err.to_string())?;
+        (&mut turn).await.map_err(|err| err.to_string())?;
+        let mut starts = 0;
+        while let Some(event) = turn.try_next() {
+            if event.kind == AgentEventKind::ModelCompactionStarted {
+                starts += 1;
+            }
+        }
+        Ok(starts)
+    })?;
+    let requests = transport.captured();
+    if starts == 0 || rounds.load(Ordering::Acquire) != 9 {
+        return Err(format!(
+            "image loop: {starts} compactions in {} requests",
+            requests.len()
+        ));
+    }
+    for round in 0..8 {
+        let call = format!("call_{round}");
+        let mut delivered = false;
+        for request in &requests {
+            let wire = parse_wire(&request.body, "image loop")?;
+            let result = wire["messages"]
+                .as_array()
+                .and_then(|m| m.last())
+                .and_then(|m| m["content"].as_array())
+                .and_then(|c| c.iter().find(|b| b["tool_use_id"] == call));
+            if let Some(result) = result {
+                delivered = result["content"][0]["source"]["data"] == png;
+                break;
+            }
+        }
+        if !delivered {
+            return Err(format!("image loop lost {call} after compaction"));
+        }
+    }
+    Ok(())
+}
+
+fn check_prompt_overflow(seed: u64) -> Result<(), String> {
+    let second = "prompt is too long: 200001 tokens > 200000 maximum";
+    let quoted = "invalid tool input: prompt is too long: 210000 tokens > 200000 maximum";
+    let summary = || ScriptedReply::Sse {
+        status: 200,
+        body: sse_text("summary", MODEL_SONNET, "saved context", 120, 16),
+    };
+    for (replies, expected) in [
+        (vec![prompt_too_long(), summary(), media_text(2)], Ok("ok")),
+        (
+            vec![
+                prompt_too_long(),
+                api_error(400, "invalid_request_error", second),
+            ],
+            Err(second),
+        ),
+        (
+            vec![
+                prompt_too_long(),
+                summary(),
+                api_error(400, "invalid_request_error", second),
+            ],
+            Err(second),
+        ),
+        (
+            vec![api_error(400, "invalid_request_error", quoted)],
+            Err(quoted),
+        ),
+        (
+            vec![api_error(400, "permission_error", PROMPT_TOO_LONG)],
+            Err(PROMPT_TOO_LONG),
+        ),
+        (
+            vec![api_error(422, "invalid_request_error", PROMPT_TOO_LONG)],
+            Err(PROMPT_TOO_LONG),
+        ),
+    ] {
+        let clock = Clock::new();
+        let count = replies.len();
+        let transport = MockTransport::scripted(&clock, replies);
+        let outcome = run_sync(seed, "prompt_overflow", &clock, async {
+            let agent = media_agent(seed, &transport, Vec::new(), 200_000)?;
+            Ok(run_prompt(&agent, PromptRequest::new("continue")).await)
+        })?;
+        let wires = transport.captured();
+        let matched = match expected {
+            Ok(text) => outcome.as_deref() == Ok(text),
+            Err(text) => outcome.as_ref().is_err_and(|err| err.contains(text)),
+        };
+        if !matched
+            || wires.len() != count
+            || wires
+                .get(2)
+                .is_some_and(|w| !w.body.contains("saved context"))
+        {
+            return Err(format!(
+                "prompt overflow: expected {expected:?} in {count} requests, got {outcome:?} in {}",
+                wires.len()
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn check_size_limited_recovery(seed: u64, durable: bool) -> Result<(), String> {
+    let clock = Clock::new();
+    let chunk = 20_000;
+    let padding = "x".repeat(chunk);
+    let limit = std::sync::OnceLock::new();
+    let transport = MockTransport::dynamic(&clock, move |index, request| {
+        let bytes = request.body.len();
+        if bytes > *limit.get_or_init(|| bytes + 5 * chunk / 2) {
+            return prompt_too_long();
+        }
+        if index == 1 {
+            return first_media_call();
+        }
+        media_text(index)
+    });
+    let before = run_sync(seed, "size_limited_recovery", &clock, async {
+        let blocks = vec![json!({"type":"text", "text":"inspection result"})];
+        let mut builder = media_builder(seed, &transport, blocks, 200_000)?;
+        if durable {
+            let session = format!("durable-size-{seed}");
+            let sql = SimSql::open(seed, &clock);
+            let state = DurableSession::open(sql.store(), session.clone())
+                .await
+                .map_err(|err| err.to_string())?;
+            builder = builder
+                .session_id(session)
+                .durability(state)
+                .await
+                .map_err(|err| err.to_string())?;
+        }
+        let (agent, _events) = builder.build().map_err(|err| err.to_string())?;
+        for label in ["first exchange", "tool exchange", "recent exchange"] {
+            run_prompt(&agent, PromptRequest::new(format!("{label} {padding}"))).await?;
+        }
+        let before = transport.captured().len();
+        let prompt = PromptRequest::new(format!("current request {padding}{padding}"));
+        run_prompt(&agent, prompt)
+            .await
+            .map_err(|err| format!("size-limited recovery (durable={durable}): {err}"))?;
+        Ok(before)
+    })?;
+    let wires = transport.captured();
+    let attempts = &wires[before..];
+    let [rejected, full, trimmed, fits, retry] = attempts else {
+        return Err(format!(
+            "size-limited recovery: {} requests",
+            attempts.len()
+        ));
+    };
+    for (wire, first, tool) in [
+        (rejected, true, true),
+        (full, true, true),
+        (trimmed, false, true),
+        (fits, false, false),
+    ] {
+        let wire = parse_wire(&wire.body, "size-limited recovery")?;
+        for (text, present) in [
+            ("first exchange", first),
+            ("tool exchange", tool),
+            ("read_media", tool),
+            ("inspection result", tool),
+            ("recent exchange", true),
+            ("current request", true),
+        ] {
+            if messages_contain_text(&wire, text) != present {
+                return Err(format!(
+                    "size-limited recovery: expected {text} present={present}"
+                ));
+            }
+        }
+    }
+    if retry.body.contains(&padding) {
+        return Err("size-limited recovery retried with uncompressed history".into());
+    }
+    Ok(())
+}
+
+async fn recovery_agent(
+    sql: &SimSql,
+    transport: Arc<MockTransport>,
+    session: &str,
+) -> Result<Agent, String> {
+    let state = DurableSession::open(sql.store(), session)
+        .await
+        .map_err(|err| format!("recovery open: {err}"))?;
+    let (agent, _events) = Claude::builder(
+        sim_client(transport, "http://claude.sim")?,
+        MODEL_SONNET,
+        crate::context(),
+    )
+    .session_id(session)
+    .durability(state)
+    .await
+    .map_err(|err| format!("recovery durability: {err}"))?
+    .build()
+    .map_err(|err| err.to_string())?;
+    Ok(agent)
+}
+
+fn check_replayed_overflow(
+    seed: u64,
+    reject: fn() -> ScriptedReply,
+    trim: bool,
+) -> Result<(), String> {
+    let clock = Clock::new();
+    let sql = SimSql::open(seed, &clock);
+    let session = format!("replay-overflow-{seed}");
+    let prompt = || PromptRequest::new("continue work").request_id("overflow");
+    let first = if trim {
+        vec![media_text(0), reject(), reject(), ScriptedReply::Hang]
+    } else {
+        vec![reject(), ScriptedReply::Hang]
+    };
+    let interrupted = MockTransport::scripted(&clock, first);
+    let (end, result) = run_epoch(
+        seed,
+        "crash_in_summary",
+        &clock,
+        Duration::from_secs(60),
+        async {
+            let agent = recovery_agent(&sql, Arc::clone(&interrupted), &session).await?;
+            if trim {
+                run_prompt(&agent, PromptRequest::new("earlier exchange")).await?;
+            }
+            run_prompt(&agent, prompt()).await
+        },
+    );
+    if end != Ended::Crashed || result.is_some() {
+        return Err(format!("expected crash in summary: {end:?} {result:?}"));
+    }
+    let summary = ScriptedReply::Sse {
+        status: 200,
+        body: sse_text("summary", MODEL_SONNET, "saved context", 120, 16),
+    };
+    let resumed = MockTransport::scripted(&clock, vec![summary, media_text(1)]);
+    run_sync(seed, "resume_in_summary", &clock, async {
+        let agent = recovery_agent(&sql, Arc::clone(&resumed), &session).await?;
+        run_prompt(&agent, prompt()).await
+    })
+    .map_err(|err| format!("resume in summary (trim={trim}): {err}"))?;
+    let wires = resumed.captured();
+    let [summary, retry] = wires.as_slice() else {
+        return Err(format!("resume in summary: {} requests", wires.len()));
+    };
+    if !summary.body.contains("CRITICAL: Respond with TEXT ONLY")
+        || !summary.body.contains("continue work")
+        || summary.body.contains("earlier exchange")
+        || !retry.body.contains("saved context")
+    {
+        return Err("resumed the wrong request after an overflow".into());
+    }
+    Ok(())
+}
+
+struct PromptContext;
+
+impl nanocode::claude::ClaudeToolHooks for PromptContext {
+    fn handles_lifecycle(&self, event: &nanocode::claude::ClaudeLifecycleEvent) -> bool {
+        matches!(
+            event,
+            nanocode::claude::ClaudeLifecycleEvent::UserPromptSubmit { .. }
+        )
+    }
+
+    fn lifecycle<'a>(
+        &'a self,
+        _invocation: &'a nanocode::claude::ClaudeLifecycleInvocation,
+    ) -> nanocode::claude::ClaudeHookFuture<
+        'a,
+        Result<nanocode::claude::ClaudeLifecycleOutcome, String>,
+    > {
+        Box::pin(async {
+            Ok(nanocode::claude::ClaudeLifecycleOutcome {
+                additional_context: vec!["keep this hook context".into()],
+                ..Default::default()
+            })
+        })
+    }
+
+    fn before<'a>(
+        &'a self,
+        _name: &'a str,
+        _input: &'a Value,
+        _invocation: &'a nanocode::claude::ClaudeToolInvocation,
+    ) -> nanocode::claude::ClaudeHookFuture<'a, Result<nanocode::claude::ClaudeToolDecision, String>>
+    {
+        Box::pin(async { Ok(nanocode::claude::ClaudeToolDecision::Allow) })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ExtraInput {
+    None,
+    Hook,
+    Steer { transcript: bool },
+}
+
+async fn inspect_twice(
+    seed: u64,
+    transport: Arc<MockTransport>,
+    result: String,
+    extra: ExtraInput,
+) -> Result<(), String> {
+    let mut rng = Rng::derive(seed, "media_agent");
+    let def = shuffled_tool_def("inspect", "inspect media", &mut rng);
+    let entered = Arc::new(nanocode_sync::Signal::new());
+    let release = Arc::new(nanocode_sync::Signal::new());
+    let mut builder = Claude::builder(
+        sim_client(transport, "http://claude.sim")?,
+        MODEL_SONNET,
+        crate::context(),
+    )
+    .auto_compact_window_tokens(200_000)
+    .tool_with_context(def, {
+        let entered = Arc::clone(&entered);
+        let release = Arc::clone(&release);
+        move |_, invocation| {
+            let entered = Arc::clone(&entered);
+            let release = Arc::clone(&release);
+            let result = result.clone();
+            async move {
+                if matches!(extra, ExtraInput::Steer { .. }) && invocation.call_id == "recent_read"
+                {
+                    entered.fire();
+                    release.wait().await;
+                }
+                Ok(ClaudeToolReply::success(ToolResultContent::Text(result)))
+            }
+        }
+    });
+    if extra == ExtraInput::Hook {
+        builder = builder.tool_hooks(Arc::new(PromptContext));
+    }
+    let (agent, _events) = builder.build().map_err(|err| err.to_string())?;
+    let turn = agent
+        .prompt(PromptRequest::new("inspect twice"))
+        .await
+        .map_err(|err| err.to_string())?;
+    if let ExtraInput::Steer { transcript } = extra {
+        let mut steer = Prompt::new("keep this steer");
+        if transcript {
+            steer = steer.with_transcript([
+                PromptMessage::user("prior question"),
+                PromptMessage::assistant("prior answer"),
+            ]);
+        }
+        entered.wait().await;
+        turn.steer(steer).await.map_err(|err| err.to_string())?;
+        release.fire();
+    }
+    turn.result().await.map_err(|err| err.to_string())?;
+    Ok(())
+}
+
+fn check_tool_round_overflow(seed: u64, extra: ExtraInput) -> Result<(), String> {
+    let clock = Clock::new();
+    let result = "x".repeat(20_000);
+    let chunk = result.len();
+    let limit = std::sync::OnceLock::new();
+    let transport = MockTransport::dynamic(&clock, move |index, request| {
+        let bytes = request.body.len();
+        if bytes > *limit.get_or_init(|| bytes + chunk + chunk / 2) {
+            return prompt_too_long();
+        }
+        let Some(id) = ["old_read", "recent_read"].get(index) else {
+            return media_text(index);
+        };
+        ScriptedReply::Sse {
+            status: 200,
+            body: sse_tool_use(id, MODEL_SONNET, None, id, "inspect", &json!({})),
+        }
+    });
+    run_sync(
+        seed,
+        "tool_round_overflow",
+        &clock,
+        inspect_twice(seed, Arc::clone(&transport), result, extra),
+    )?;
+    let wires = transport.captured();
+    let [_, _, rejected, full, reduced, _] = wires.as_slice() else {
+        return Err(format!(
+            "tool round overflow {extra:?}: {} requests",
+            wires.len()
+        ));
+    };
+    for wire in [rejected, full, reduced] {
+        if !wire.body.contains("inspect twice")
+            || (extra == ExtraInput::Hook && !wire.body.contains("keep this hook context"))
+            || (matches!(extra, ExtraInput::Steer { .. }) && !wire.body.contains("keep this steer"))
+            || (matches!(extra, ExtraInput::Steer { transcript: true })
+                && !wire.body.contains("prior answer"))
+            || wire.body.matches("recent_read").count() != 2
+        {
+            return Err(format!(
+                "tool round overflow {extra:?} lost active prompt or latest round"
+            ));
+        }
+    }
+    if reduced.body.contains("old_read") {
+        return Err("tool round overflow kept an earlier tool round".into());
+    }
+    Ok(())
+}
+
+fn check_repeated_oversize(
+    seed: u64,
+    png: &str,
+    reject: fn() -> ScriptedReply,
+) -> Result<(), String> {
+    let clock = Clock::new();
+    let needle = png.to_owned();
+    let transport = MockTransport::dynamic(&clock, move |index, request| match index {
+        0 => first_media_call(),
+        _ if request.body.contains(&needle) => reject(),
+        _ => media_text(index),
+    });
+    let outcomes = run_sync(seed, "media_oversize", &clock, async {
+        let blocks = vec![
+            json!({"type":"text","text":"caption"}),
+            json!({"type":"image","source":{"type":"base64","media_type":"image/png","data":png}}),
+        ];
+        let agent = media_agent(seed, &transport, blocks, 100_000)?;
+        let mut outcomes = Vec::new();
+        for prompt in ["first", "second", "third"] {
+            outcomes.push(
+                run_prompt(&agent, PromptRequest::new(prompt))
+                    .await
+                    .map(|_| ()),
+            );
+        }
+        Ok(outcomes)
+    })?;
+    let wires = transport.captured();
+    let images = wires.iter().filter(|w| w.body.contains(png)).count();
+    let omitted = wires.get(4).is_some_and(|w| {
+        w.body.contains("caption")
+            && w.body.contains("[image]")
+            && w.body.contains("omitted for size")
+    });
+    if outcomes.iter().any(Result::is_err) || images != 2 || !omitted {
+        return Err(format!(
+            "oversize retry: {images} requests with image, omitted={omitted}, turns={outcomes:?}"
+        ));
+    }
+    Ok(())
+}
+
+fn check_prompt_image(seed: u64) -> Result<(), String> {
+    use nanocode_agent_core::events::AgentEventKind;
+    let clock = Clock::new();
+    run_sync(seed, "prompt_image", &clock, async {
+        let transport = MockTransport::dynamic(&clock, |i, _| media_text(i));
+        let (agent, _events) = Claude::builder(
+            sim_client(transport, "http://claude.sim")?,
+            MODEL_OPUS,
+            crate::context(),
+        )
+        .auto_compact_window_tokens(4000)
+        .build()
+        .map_err(|err| err.to_string())?;
+        run_prompt(&agent, PromptRequest::new("first")).await?;
+        let image = UserInput::Image {
+            image_url: TINY_PNG_DATA_URL.to_owned(),
+            detail: None,
+        };
+        let mut turn = agent
+            .prompt(PromptRequest::new(Prompt::content(vec![image])))
+            .await
+            .map_err(|err| err.to_string())?;
+        (&mut turn).await.map_err(|err| err.to_string())?;
+        while let Some(event) = turn.try_next() {
+            if event.kind == AgentEventKind::ModelCompactionStarted {
+                return Ok(());
+            }
+        }
+        Err("high-resolution prompt did not cross 3800 tokens".to_owned())
+    })
+}
+
+fn media_blocks(image: &str, document: &str) -> Vec<Value> {
+    vec![
+        json!({"type":"text", "text":"x".repeat(4000)}),
+        json!({"type":"image", "source":{"type":"base64", "media_type":"image/png", "data":image}}),
+        json!({"type":"document", "source":{"type":"base64", "media_type":"application/pdf", "data":document}}),
+    ]
+}
+
+fn check_media_history(png: &str, pdf: &str) -> Result<(), String> {
+    use nanocode::claude::{ContentBlock, Message, MessagesRequest, Role, sim};
+    let history = |image, doc| {
+        vec![
+            Message::text(Role::User, "old"),
+            Message::text(Role::Assistant, "ok"),
+            Message::text(Role::User, "next"),
+            Message::text(Role::Assistant, "ok"),
+            Message::text(Role::User, "inspect"),
+            Message::text(Role::Assistant, "inspecting"),
+            Message::tool_results(vec![ContentBlock::tool_result_blocks(
+                "read_media",
+                media_blocks(image, doc),
+                false,
+            )]),
+        ]
+    };
+    let empty = history("", "");
+    let envelope = json!({"messages":empty,"system":null,"tools":[]})
+        .to_string()
+        .len() as u64;
+    let result = serde_json::to_string(&empty.last())
+        .map_err(|e| e.to_string())?
+        .len() as u64;
+    let request: MessagesRequest = serde_json::from_value(
+        json!({"model":MODEL_OPUS,"max_tokens":4096,"messages":history(png,pdf)}),
+    )
+    .map_err(|e| e.to_string())?;
+    let (packed, retain) = sim::media_history_for_sim(&request);
+    let (resumed, appended) = sim::media_fold_for_sim(request)?;
+    let visual = 4784 + 2 * (1568 + 3000);
+    let expected = visual + envelope.div_ceil(4);
+    let tail = visual + result.div_ceil(4);
+    if packed != expected || resumed != expected || appended != tail || retain != Some(4) {
+        return Err(format!(
+            "packed={packed} resumed={resumed} expected={expected} appended={appended} expected={tail} retain={retain:?} expected=4"
+        ));
+    }
+    Ok(())
+}
+
+fn check_media_recovery(seed: u64, png: &str, pdf: &str, digest: &mut u64) -> Result<(), String> {
+    use nanocode_agent_core::events::AgentEventKind;
+    let clock = Clock::new();
+    let envelope = nanocode::claude::Message::tool_results(vec![
+        nanocode::claude::ContentBlock::tool_result_blocks(
+            "read_media",
+            media_blocks("", ""),
+            false,
+        ),
+    ]);
+    let text = serde_json::to_string(&envelope).map_err(|err| err.to_string())?;
+    let expected = 180 + 32 + 1568 + 2 * (1568 + 3000) + (text.len() as u64).div_ceil(4);
+    let transport = MockTransport::dynamic(&clock, |index, _| match index {
+        0 => first_media_call(),
+        1 => too_large(),
+        _ => media_text(index),
+    });
+    let tokens = run_sync(seed, "tool_media", &clock, async {
+        let agent = media_agent(seed, &transport, media_blocks(png, pdf), 200_000)?;
+        let mut turn = agent
+            .prompt(PromptRequest::new("inspect"))
+            .await
+            .map_err(|err| err.to_string())?;
+        (&mut turn).await.map_err(|err| err.to_string())?;
+        while let Some(event) = turn.try_next() {
+            if event.kind == AgentEventKind::ModelCompactionStarted {
+                return parse_wire(event.payload.get(), "media compaction")?["active_context_tokens"]
+                    .as_u64().ok_or_else(|| "missing media compaction token count".into());
+            }
+        }
+        Err("missing size recovery".to_owned())
+    })?;
+    let media = transport
+        .captured()
+        .iter()
+        .map(|w| (w.body.contains(png), w.body.contains(pdf)))
+        .collect::<Vec<_>>();
+    let sent = (true, true);
+    let absent = (false, false);
+    if tokens != expected || media != [absent, sent, absent, sent] {
+        return Err(format!(
+            "tool media: {tokens} active tokens (expected {expected}), (image, document) in requests {media:?}"
+        ));
+    }
+    *digest = fnv(*digest, &tokens.to_le_bytes());
+    Ok(())
+}
+
+pub(crate) fn check_tool_media(seed: u64, digest: &mut u64) -> Result<(), String> {
+    use nanocode_sys::base64::STANDARD;
+    use nanocode_tool_host::image::{Image, Pixels, encode_png};
+    let mut rng = Rng::derive(seed, "tool_media");
+    let rgb = (0..256 * 256 * 3)
+        .map(|_| rng.draw().to_le_bytes()[0])
+        .collect();
+    let image = Image::new(256, 256, Pixels::Rgb8(rgb)).ok_or("invalid tool image")?;
+    let png = STANDARD.encode(encode_png(&image));
+    let pdf = STANDARD.encode(
+        format!(
+            "%PDF-1.4\n1 0 obj << /Type /Pages /Count 2 /Kids [2 0 R 3 0 R] >> endobj\n%{}\n%%EOF",
+            "x".repeat(150_000)
+        )
+        .as_bytes(),
+    );
+    let small = TINY_PNG_DATA_URL.split_once(',').ok_or("missing PNG")?.1;
+    let failures = [
+        check_media_loop(seed, small),
+        check_prompt_overflow(seed),
+        check_size_limited_recovery(seed, false),
+        check_size_limited_recovery(seed, true),
+        check_tool_round_overflow(seed, ExtraInput::None),
+        check_tool_round_overflow(seed, ExtraInput::Hook),
+        check_tool_round_overflow(seed, ExtraInput::Steer { transcript: false }),
+        check_tool_round_overflow(seed, ExtraInput::Steer { transcript: true }),
+        check_replayed_overflow(seed, prompt_too_long, false),
+        check_replayed_overflow(seed, too_large, false),
+        check_replayed_overflow(seed, prompt_too_long, true),
+        check_repeated_oversize(seed, small, too_large),
+        check_repeated_oversize(seed, small, prompt_too_long),
+        check_prompt_image(seed),
+        check_media_history(&png, &pdf),
+        check_media_recovery(seed, &png, &pdf, digest),
+    ]
+    .into_iter()
+    .filter_map(Result::err)
+    .collect::<Vec<_>>();
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(failures.join("; "))
+    }
+}
+
+async fn check_historical_limit(reader: &mut nanocode_gates::GateSession) -> Result<(), String> {
+    use nanocode::claude::durability::{Resumed, resumed, spliced};
+
+    reader
+        .reply(nanocode_gatelog::Outcome::Completed)
+        .await
+        .map_err(|err| format!("{err:?}"))?;
+    reader.published().map_err(|err| format!("{err:?}"))?;
+    let store = Arc::clone(reader.store());
+    let session = reader.session().clone();
+    let digest = reader
+        .live()
+        .map_err(|err| format!("{err:?}"))?
+        .template()
+        .ok_or("missing Bash template")?;
+    let body = store
+        .template(&digest)
+        .await
+        .map_err(|err| err.to_string())?
+        .ok_or("missing Bash template body")?;
+    let mut next: Value = serde_json::from_slice(&body).map_err(|err| err.to_string())?;
+    next["rendering"]
+        .as_object_mut()
+        .ok_or("missing rendering")?
+        .remove("tool_output_max_chars");
+    let bytes = serde_json::to_vec(&next).map_err(|err| err.to_string())?;
+    reader
+        .template(nanocode_gatelog::hash(&bytes), &bytes)
+        .await
+        .map_err(|err| format!("{err:?}"))?;
+    reader.ack().await.map_err(|err| format!("{err:?}"))?;
+    let prompt = nanocode::backend::Prompt::new("continue");
+    let names = vec!["Bash".to_owned()];
+    let walked = spliced(
+        Arc::clone(&store),
+        session.clone(),
+        gate_policy(),
+        names.clone(),
+        "next",
+        &prompt,
+    )
+    .await?;
+    let folded = resumed(
+        store,
+        session,
+        gate_policy(),
+        None,
+        &NoEffects,
+        names,
+        "next",
+        &prompt,
+    )
+    .await?;
+    match (walked, folded) {
+        (Resumed::Rendered { body, .. }, Resumed::Rendered { body: expected, .. })
+            if body == expected =>
+        {
+            Ok(())
+        }
+        (Resumed::Declined(reason), _) => Err(format!("cold splice declined: {reason}")),
+        (_, Resumed::Declined(reason)) => Err(format!("fold declined: {reason}")),
+        (Resumed::Rendered { body, .. }, Resumed::Rendered { body: expected, .. }) => Err(format!(
+            "historical Bash limit: splice {} bytes, fold {} bytes",
+            body.len(),
+            expected.len()
+        )),
+    }
+}
+
+fn check_bash_output_limit(seed: u64) -> Result<(), String> {
+    use nanocode::claude::{durability::pending_wire, upstream::tool_definition};
+    use nanocode_durability_core::{Decision, Fact, InputKind};
+
+    let clock = Clock::new();
+    let session = format!("sim-bash-limit-{seed}");
+    let transport = MockTransport::scripted(
+        &clock,
+        vec![
+            ScriptedReply::Sse {
+                status: 200,
+                body: sse_tool_use(
+                    "bash",
+                    MODEL_SONNET,
+                    None,
+                    "count",
+                    "Bash",
+                    &json!({"command":"seq 1 30000"}),
+                ),
+            },
+            media_text(1),
+        ],
+    );
+    let output: String = (1..=30_000).map(|n| format!("{n}\n")).collect();
+    let limit = 200_000;
+    let (mut log, mut reader) = run_sync(seed, "bash_output_limit", &clock, async {
+        let gates = Arc::new(MemoryGates::new());
+        let facts = gate_facts(&gates, vec!["Bash".into()]);
+        let state = DurableSession::open(GateStateStore::new(Arc::clone(&facts)), session.clone())
+            .await
+            .map_err(|err| err.to_string())?;
+        let mut context = crate::context();
+        Arc::get_mut(&mut context)
+            .ok_or("shared context")?
+            .settings
+            .tool_output_max_chars = Some(limit);
+        let text = output.clone();
+        let bash = tool_definition("Bash").ok_or("missing Bash definition")?;
+        let (agent, _events) = Claude::builder(
+            sim_client(Arc::clone(&transport), "http://claude.sim")?,
+            MODEL_SONNET,
+            context,
+        )
+        .session_id(session.clone())
+        .tool(bash.clone(), move |_| std::future::ready(Ok(text.clone())))
+        .durability(state)
+        .await
+        .map_err(|err| err.to_string())?
+        .build()
+        .map_err(|err| err.to_string())?;
+        run_prompt(&agent, PromptRequest::new("count")).await?;
+        let log = facts.log(&session);
+        log.ack().await.map_err(|err| err.to_string())?;
+        let mut reader = nanocode_gates::GateSession::open(
+            gates,
+            nanocode_gatelog::Session::new(session),
+            gate_policy(),
+        )
+        .await
+        .map_err(|err| format!("open Bash log: {err:?}"))?;
+        let entries = reader
+            .read_facts(&*facts.extract(), &NoEffects)
+            .await
+            .map_err(|err| format!("read Bash facts: {err:?}"))?
+            .ok_or_else(|| "Bash result is still pending".to_owned())?;
+        Ok((entries, reader))
+    })?;
+    let whole = serde_json::to_string(&output).map_err(|err| err.to_string())?;
+    if !transport
+        .captured()
+        .last()
+        .is_some_and(|request| request.body.contains(&whole))
+    {
+        return Err("live Claude request lost the long Bash result".into());
+    }
+    let result = log
+        .iter()
+        .position(|fact| matches!(fact, Fact::EffectResult(effect) if effect.call_id == "count"))
+        .ok_or("missing durable Bash result")?;
+    let mut spliced = false;
+    let mut recorded = None;
+    for (index, fact) in log.iter().enumerate() {
+        let raw = match fact {
+            Fact::Decision(Decision::Backend(raw)) => raw.get(),
+            Fact::Input(input) if matches!(input.kind, InputKind::Harness) => input.value.get(),
+            _ => continue,
+        };
+        let decision = parse_wire(raw, "Claude decision")?;
+        if index < result
+            && let Some(head) = decision
+                .get("template")
+                .or_else(|| decision.get("rendering"))
+        {
+            recorded = head["tool_output_max_chars"].as_u64();
+        }
+        spliced |= decision.get("splice").is_some();
+    }
+    log.truncate(result + 1);
+    let pending = pending_wire(log)
+        .map_err(|err| err.to_string())?
+        .ok_or("missing pending Bash request")?;
+    let intact = pending.body().contains(&whole);
+    if recorded != Some(limit as u64) || spliced || !intact {
+        return Err(format!(
+            "Bash output limit: recorded={recorded:?} expected={limit} corrective_splice={spliced} pending_whole={intact}"
+        ));
+    }
+    run_sync(
+        seed,
+        "historical_limit",
+        &clock,
+        check_historical_limit(&mut reader),
+    )
+}
+
 pub fn run(
     seed: u64,
     _mutation: PromptCacheMutation,
     stats: &mut PromptCacheStats,
     digest: &mut u64,
 ) -> Result<(), String> {
+    check_pinned_start(seed, stats, digest)?;
+    check_bash_output_limit(seed)?;
+    stats.claude_checks += 1;
     check_folded_cache_ttl(seed, stats, digest)?;
+    check_folded_date_strict_ttl(seed, stats, digest)?;
     check_folded_requested_at(seed, stats, digest)?;
     check_folded_prefix(seed, stats, digest)?;
-    check_folded_date_strict_ttl(seed, stats, digest)?;
     check_build_mismatch_prefix(seed, stats, digest)?;
     check_dynamic_tools_template(seed, stats, digest)?;
     check_code_only_rebind(seed, stats, digest)?;
     check_fork_one_hour_cache(seed, stats, digest)?;
+    round_notice::check(seed, stats, digest)?;
     check_message_thread_restore(seed, stats, digest)?;
     check_turn_thinking_mid_turn_user(seed, stats, digest)?;
     check_openai_message_id_stability(seed, stats, digest)?;
     check_openai_fork_cache_key(seed, stats, digest)?;
     check_compaction_effort_updates(seed, stats, digest)?;
     check_compaction_cached_media(seed, stats, digest)?;
+    check_compaction_usage(seed, stats, digest)?;
+    check_manual_compaction_rejected_usage(seed, stats, digest)?;
     check_tool_schema_canonicalization(seed, stats, digest)?;
     check_blob_image_eviction(seed, stats, digest)?;
     check_subscription_default_one_hour_cache(seed, stats, digest)?;
+    image_elision::run(seed, stats, digest)?;
     Ok(())
 }
 
@@ -2567,8 +3851,9 @@ fn check_subscription_default_one_hour_cache(
 ) -> Result<(), String> {
     let clock = Clock::new();
     crate::host::enter(seed ^ 0x636c_0011, &clock);
-    let (explicit_5m_outlived, api_outlived) = nanocode::claude::check_cache_ttl(6 * 60)
-        .map_err(|e| format!("claude_subscription_drops_default_one_hour_cache: {e}"))?;
+    let (explicit_5m_outlived, api_outlived) =
+        nanocode::claude::check_cache_ttl(6 * 60, crate::context())
+            .map_err(|e| format!("claude_subscription_drops_default_one_hour_cache: {e}"))?;
     if explicit_5m_outlived {
         return Err(
             "claude_subscription_drops_default_one_hour_cache: explicit 5m override unexpectedly upgraded"

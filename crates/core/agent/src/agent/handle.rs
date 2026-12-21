@@ -254,8 +254,8 @@ fn tracked(
             .admitted
             .settlement
             .store(settlement as u8, Ordering::Release);
-        drop(sender.send(outcome));
         drop(claim);
+        drop(sender.send(outcome));
     };
     #[cfg(not(target_family = "wasm"))]
     match nanocode_platform::Handle::try_current() {
@@ -397,6 +397,7 @@ fn failure(error: &NanocodeError) -> Option<super::backend::TurnEnding> {
         | NanocodeError::Shutdown(_)
         | NanocodeError::TurnStopped
         | NanocodeError::ExecutionPolicyOwnerStopped => None,
+        NanocodeError::Response(error) if error.retryable() => None,
         error
             if matches!(
                 error.execution_policy_disposition(),
@@ -1447,6 +1448,10 @@ impl Agent {
         self.backend.set_compaction_thinking(thinking).await
     }
 
+    pub async fn context_budget(&self) -> Result<backend::ContextBudget> {
+        self.backend.context_budget().await
+    }
+
     pub async fn set_fast_mode(&self, enabled: bool) -> Result<()> {
         self.set_service_tier(ServiceTier::from_fast_mode(enabled))
             .await
@@ -1458,6 +1463,17 @@ impl Agent {
 
     pub async fn compact(&self) -> Result<()> {
         self.backend.compact().await
+    }
+
+    pub async fn compact_with_result(
+        &self,
+        instructions: Option<&str>,
+    ) -> Result<Option<backend::CompactionResult>> {
+        self.backend.compact_with_result(instructions).await
+    }
+
+    pub async fn compact_with_usage(&self) -> Result<Option<TurnUsage>> {
+        self.backend.compact_with_usage().await
     }
 
     pub async fn preconnect(&self) -> Result<()> {

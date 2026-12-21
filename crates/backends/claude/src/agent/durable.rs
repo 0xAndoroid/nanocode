@@ -35,6 +35,7 @@ impl ClaudeBuilder {
             previous_message_id,
             container,
             model,
+            main,
             effort,
             summary,
             tokens,
@@ -44,17 +45,20 @@ impl ClaudeBuilder {
             answer,
             wire_seed,
             wire_body,
+            image_elision,
             system,
             cache_one_hour,
             automatic_cache,
             requested_at,
             prefix,
+            settings,
             ..
         } = restored;
         let mut this = self;
         this.folded_route = model.clone().map(|model| (model, effort));
         this.folded_wire_seed = wire_seed;
         this.folded_wire_body = wire_body;
+        this.folded_image_elision = image_elision;
         this.folded_system = system;
         this.automatic_cache |= automatic_cache;
         if !this.cache_one_hour_explicit && cache_one_hour {
@@ -100,11 +104,11 @@ impl ClaudeBuilder {
             Some((stop, details)) => (stop, details),
             None => (StopReason::ToolUse, None),
         };
-        let unresolved = match replayed {
-            Some(assistant) => Some(Box::new(MessageResponse {
+        let unresolved = replayed.map(|assistant| {
+            Box::new(MessageResponse {
                 id: previous_message_id.clone().unwrap_or_default(),
                 role: Role::Assistant,
-                model: model.clone().unwrap_or_default(),
+                model: model.unwrap_or_default(),
                 content: assistant.message().content,
                 stop_reason: Some(stop_reason),
                 stop_details,
@@ -116,9 +120,8 @@ impl ClaudeBuilder {
                     }),
                 },
                 container: container.as_ref().map(|id| serde_json::json!({ "id": id })),
-            })),
-            None => None,
-        };
+            })
+        });
         if !round.is_empty() {
             let hosted = match this.async_tool_yield {
                 Some(_) => messages
@@ -210,10 +213,11 @@ impl ClaudeBuilder {
                     build: crate::environment::build(),
                     prefix,
                     template: None,
+                    settings,
                 }
             });
         let snapshot = Snapshot {
-            model,
+            model: main,
             effort: restore_effort,
             context,
             conversation: Conversation {
@@ -398,8 +402,10 @@ pub(super) struct SystemContext {
     pub(super) build: Option<String>,
     #[serde(default, skip_serializing)]
     pub(super) template: Option<String>,
-    #[serde(skip)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) prefix: Option<Arc<crate::durability::Prefix>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) settings: Option<String>,
 }
 
 pub(super) fn instructions_key(instructions: Option<&str>) -> Option<String> {
@@ -508,9 +514,20 @@ struct Loaded {
     selected: HashSet<String>,
 }
 
+#[derive(Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum SizeRetry {
+    Compacted,
+    WithoutMedia,
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Cursor {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) host_binding: Option<nanocode_agent_core::backend::StagedToolDescription>,
+    #[serde(skip)]
+    pub(super) compact_instructions: Option<String>,
     #[serde(skip)]
     pub(super) recovered_code_index: Option<u32>,
     #[serde(skip)]
@@ -559,6 +576,8 @@ pub(super) struct Cursor {
 
     #[serde(default)]
     pub(super) context_recovery_attempted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) size_retry: Option<SizeRetry>,
     #[serde(default)]
     pub(super) output_continuations: u32,
     #[serde(default)]
@@ -601,6 +620,29 @@ pub(super) struct HeldResponse {
     step: String,
     response: MessageResponse,
 }
+#[derive(Serialize, Deserialize)]
+#[serde(untagged)]
+enum Refusal {
+    Http { status: u16, body: String },
+    Protocol(String),
+}
+
+pub(super) fn replay_refusal(value: Value) -> Result<NanocodeError> {
+    let error = match serde_json::from_value(value).map_err(recovery_error)? {
+        Refusal::Http { status, body } => ClaudeError::Http {
+            status,
+            body,
+            retry_after: None,
+            reset_at: None,
+            should_retry: None,
+        },
+        Refusal::Protocol(message) => ClaudeError::Protocol(message),
+    };
+    Ok(NanocodeError::Response(nanocode_agent_core::BackendError(
+        Box::new(error),
+    )))
+}
+
 impl Effect<'_> {
     pub(super) fn key(&self) -> (&str, &str) {
         (self.operation, &self.step)
@@ -692,7 +734,19 @@ impl Effect<'_> {
             .await
     }
     pub(super) async fn refuse(&self, error: &NanocodeError) -> Result<()> {
-        self.complete(json!({"refused": error.to_string()})).await
+        let refused = if let NanocodeError::Response(backend) = error
+            && let Some(ClaudeError::Http { status, body, .. }) =
+                backend.as_any().downcast_ref::<ClaudeError>()
+            && !crate::sim::mutated(crate::sim::Mutation::ForgetHttpRefusal)
+        {
+            Refusal::Http {
+                status: *status,
+                body: body.clone(),
+            }
+        } else {
+            Refusal::Protocol(error.to_string())
+        };
+        self.complete(json!({"refused": refused})).await
     }
     pub(super) fn completion(&self, output: &impl Serialize) -> Result<JournalWrite> {
         Ok(JournalWrite::Complete {
@@ -785,25 +839,23 @@ impl CodeOnlyUpgrade {
             notice: if tools_disabled {
                 "Harness recovery notice: the interrupted summary request was reissued with the current tool catalog. Produce the requested text-only summary."
             } else {
-                "Harness recovery notice: this operation was upgraded to Code Mode. The preceding direct-tool model request was retired with outcome unknown; provider-side effects may already have occurred. Do not automatically repeat them. Reconcile effects before continuing through exec and wait."
+                "Harness recovery notice: this operation was upgraded to Code Mode. The preceding direct-tool model request was retired with outcome unknown; provider-side effects may already have occurred. Do not automatically repeat them. Reconcile effects before continuing through python."
             }.into(),
         }
     }
 }
 pub(super) fn is_code_only_catalog(tools: &[ClaudeToolSpec]) -> bool {
-    tools.len() == 2
+    tools.len() == 1
         && tools.iter().all(is_code_tool)
-        && ["exec", "wait"].iter().all(|name| {
-            tools.iter().any(|tool| match tool {
-                ClaudeToolSpec::Client(tool) => tool.name == *name,
-                ClaudeToolSpec::Server(tool) => tool.name == *name,
-            })
+        && tools.iter().any(|tool| match tool {
+            ClaudeToolSpec::Client(tool) => tool.name == "python",
+            ClaudeToolSpec::Server(tool) => tool.name == "python",
         })
 }
 
-fn is_code_tool(tool: &ClaudeToolSpec) -> bool {
+pub(super) fn is_code_tool(tool: &ClaudeToolSpec) -> bool {
     match tool {
-        ClaudeToolSpec::Client(tool) => tool.name == "exec" || tool.name == "wait",
+        ClaudeToolSpec::Client(tool) => tool.name == "python",
         ClaudeToolSpec::Server(tool) => {
             tool.kind == nanocode_backend_claude_client::ASYNC_WAIT_TOOL_TYPE
         }
@@ -1083,9 +1135,10 @@ impl State {
             .filter(is_code_tool)
             .collect()
     }
-    pub(super) fn classify_code_only_tools(&self, cursor: &mut Cursor) {
+    pub(super) fn classify_code_only_tools(&self, cursor: &mut Cursor) -> Result<()> {
         cursor.dynamic_tool_names = self
-            .dynamic_catalog()
+            .pinned_dynamic_catalog(cursor)?
+            .tools
             .into_iter()
             .filter_map(|(definition, _)| {
                 cursor.template.tools.iter().any(|tool| {
@@ -1093,20 +1146,25 @@ impl State {
                 }).then_some(definition.name)
             })
             .collect();
+        Ok(())
     }
-    fn rebind_code_only_tools(&self, cursor: &mut Cursor, messages: &mut history::History) {
+    fn rebind_code_only_tools(
+        &self,
+        cursor: &mut Cursor,
+        messages: &mut history::History,
+    ) -> Result<()> {
         if !self.code_only
             || !cursor.dynamic_tool_names.is_empty()
             || !is_code_only_catalog(&cursor.template.tools)
             || crate::sim::mutated(crate::sim::Mutation::CodeOnlyToolsStayStatic)
         {
-            return;
+            return Ok(());
         }
         let mutate_in_place =
             crate::sim::mutated(crate::sim::Mutation::CodeOnlyRebindMutatesTemplate)
                 || crate::openai_responses::is_openai_model(&cursor.template.model);
         let mut additions = Vec::new();
-        for (definition, _) in self.dynamic_catalog() {
+        for (definition, _) in self.pinned_dynamic_catalog(cursor)?.tools {
             let admitted = cursor
                 .template
                 .tools
@@ -1150,6 +1208,7 @@ impl State {
                 );
             }
         }
+        Ok(())
     }
     #[cfg_attr(not(not(target_family = "wasm")), allow(clippy::missing_const_for_fn))]
     fn task_snapshot(&self) -> Result<Option<Value>> {
@@ -1332,12 +1391,24 @@ impl State {
         }
 
         let mut conversation = Conversation::default();
+        let context = cursor.snapshot.context.take();
         self.restore_snapshot(&mut conversation, std::mem::take(&mut cursor.snapshot))
             .await
             .map_err(recovery_error)?;
         self.merge_developer_notices(policy, operation, &mut cursor.developer_notice_ids)
             .await?;
-        self.rebind_code_only_tools(&mut cursor, &mut conversation.messages);
+        if let Some(kept) = &context
+            && let Some(prefix) = &kept.prefix
+            && !nanocode_agent_core::settings_repin(
+                kept.settings.as_deref(),
+                self.live_settings.as_deref(),
+            )
+        {
+            self.requested_at.store(kept.requested, Ordering::SeqCst);
+            self.install_compacted_prefix(Arc::clone(prefix), self.resolve_context(Some(kept)));
+        }
+        cursor.snapshot.context = context;
+        self.rebind_code_only_tools(&mut cursor, &mut conversation.messages)?;
         *restored = Some(conversation);
         Ok(cursor)
     }
@@ -1369,7 +1440,17 @@ impl State {
                 return Ok(cursor);
             }
         }
-        self.outlived_cache();
+        let resumed_calls = match (&self.policy, operation) {
+            (Some(policy), Some(operation))
+                if !crate::sim::mutated(crate::sim::Mutation::FoldResumeReadmits) =>
+            {
+                policy.resumed(operation)
+            }
+            _ => None,
+        };
+        if resumed_calls.is_none() {
+            self.outlived_cache();
+        }
         let mut template = self.request_template(speed, conversation.effort_pin);
         if self.lineage.depth > 0 {
             conversation.fallback_latch = FallbackLatch::Main;
@@ -1387,6 +1468,7 @@ impl State {
             true => HashSet::new(),
             false => self
                 .dynamic_catalog()
+                .tools
                 .into_iter()
                 .map(|(definition, _)| definition.name)
                 .collect(),
@@ -1422,6 +1504,8 @@ impl State {
             .freeze_wire_profile(template.cache_control.is_some());
         #[cfg_attr(target_family = "wasm", allow(unused_mut))]
         let mut cursor = Cursor {
+            host_binding: self.host_binding(),
+            compact_instructions: None,
             recovered_code_index: None,
             unresolved: None,
             lifecycle_turn_id: candidate_id("lifecycle"),
@@ -1456,6 +1540,7 @@ impl State {
             model_step_offset: 1,
             model_receipt_start: Some(0),
             context_recovery_attempted: false,
+            size_retry: None,
             output_continuations: 0,
             thinking_only_nudged: false,
             refusal_recovered: false,
@@ -1470,10 +1555,7 @@ impl State {
             .resumed_usage
             .take()
             .filter(|resumed| operation == Some(resumed.0.as_str()));
-        if let (Some(policy), Some(operation)) = (&self.policy, operation)
-            && let Some(calls) = policy.resumed(operation)
-            && !crate::sim::mutated(crate::sim::Mutation::FoldResumeReadmits)
-        {
+        if let Some(calls) = resumed_calls {
             cursor.prepared = true;
             if !crate::sim::mutated(crate::sim::Mutation::ResumeDropsRevision) {
                 cursor.instruction_revision = prompt.and_then(Prompt::instruction_revision);
@@ -1562,6 +1644,7 @@ impl State {
             self.policy
                 .as_ref()
                 .is_none_or(|policy| policy.journals_continuation())
+                || self.facts().is_none_or(|facts| !facts.facts_only())
         }
     }
 
@@ -1606,7 +1689,7 @@ impl State {
     ) -> Result<()> {
         if self.code_only && !is_code_only_catalog(&cursor.template.tools) {
             cursor.template.tools = self.code_only_tools();
-            self.classify_code_only_tools(cursor);
+            self.classify_code_only_tools(cursor)?;
             cursor.tool_search = false;
         }
         if self.persists(cursor) && !self.journals_continuation() {
@@ -1658,7 +1741,7 @@ impl State {
     ) -> Result<()> {
         if self.code_only && !is_code_only_catalog(&cursor.template.tools) {
             cursor.template.tools = self.code_only_tools();
-            self.classify_code_only_tools(cursor);
+            self.classify_code_only_tools(cursor)?;
             cursor.tool_search = false;
         }
 
@@ -1701,8 +1784,9 @@ impl State {
         } else if self.persists(cursor) {
             #[cfg(not(nanocode_gates_only))]
             {
-                cursor.snapshot = self.snapshot(&Conversation::default()).await?;
-                cursor.snapshot.context = None;
+                let mut snapshot = self.snapshot(&Conversation::default()).await?;
+                snapshot.context = cursor.snapshot.context.take();
+                cursor.snapshot = snapshot;
                 cursor.snapshot.conversation = std::mem::take(conversation);
                 let mut paging = self.paging.take().unwrap_or_default();
                 paging.stored(self.policy.as_deref());
@@ -1710,7 +1794,9 @@ impl State {
                 let encoded =
                     pooled.and_then(|()| encode_cursor(cursor, self.pages_messages(), &mut paging));
                 self.paging.put(paging);
-                *conversation = std::mem::take(&mut cursor.snapshot).conversation;
+                let snapshot = std::mem::take(&mut cursor.snapshot);
+                *conversation = snapshot.conversation;
+                cursor.snapshot.context = snapshot.context;
                 journal.operation.clone_from(&cursor.operation);
                 journal.advance(encoded?);
             }
@@ -1731,6 +1817,7 @@ impl State {
             return Ok(());
         };
         let prompt = TemplatePrompt {
+            host_binding: cursor.host_binding.as_ref(),
             system: cursor.template.system.as_ref(),
             tools: &cursor.template.tools,
         };
@@ -1818,6 +1905,48 @@ impl State {
             self.paging.put(paging);
         }
     }
+    pub(super) async fn commit_compaction_cursor(
+        &self,
+        conversation: &mut Conversation,
+        cursor: &mut Cursor,
+        manual: bool,
+        context: SystemContext,
+    ) -> Result<()> {
+        let (Some(policy), Some(id)) = (&self.policy, &cursor.operation) else {
+            return Ok(());
+        };
+        if manual {
+            #[cfg(not(nanocode_gates_only))]
+            {
+                let mut snapshot = self.snapshot(conversation).await?;
+                snapshot.context = Some(context);
+                let mut paging = self.paging.take().unwrap_or_default();
+                paging.stored(Some(&**policy));
+                let checkpoint =
+                    encode_snapshot(&mut snapshot, policy.pages_messages(), &mut paging);
+                self.paging.put(paging);
+                policy
+                    .settle_encoded(
+                        id.clone(),
+                        checkpoint?,
+                        Settlement::Complete(serde_json::value::RawValue::NULL.to_owned()),
+                    )
+                    .await?;
+            }
+            #[cfg(nanocode_gates_only)]
+            {
+                let _ = (policy, id, context);
+            }
+        } else {
+            cursor.snapshot.context = Some(context);
+            let mut journal = Journal::default();
+            self.defer_cursor(cursor, conversation, &mut journal)
+                .await?;
+            self.flush_journal(&mut journal).await?;
+        }
+        Ok(())
+    }
+
     pub(super) async fn settle(
         &self,
         conversation: &mut Conversation,
@@ -1889,7 +2018,7 @@ impl State {
         policy: &Arc<dyn ClaudeExecutionPolicy>,
         result: &Result<TurnResult>,
     ) -> Result<(EncodedState, Settlement)> {
-        if !policy.journals_continuation() {
+        if !self.journals_continuation() {
             let settlement = settlement_of(result, None)?;
             if !matches!(settlement, Settlement::FailAttempt(_)) {
                 if let Some(held) = self.held.take() {
@@ -2014,7 +2143,7 @@ impl State {
         let interrupted = match &admitted {
             Step::Interrupted => true,
             Step::Replay(_) => false,
-            Step::Execute => self.unanswered_intent(id, name).await?,
+            Step::Execute => self.unanswered_intent(id).await?,
         };
         if let Step::Replay(value) = admitted {
             #[derive(Deserialize)]
@@ -2049,9 +2178,6 @@ impl State {
                 .update(|discovered| discovered.extend(receipt.discovered.iter().cloned()));
             return Ok((receipt.result, None));
         }
-        let unknown = || {
-            ContentBlock::tool_result_content(id, ToolResultContent::Text("Tool execution interrupted; outcome unknown. Do not assume it did not run or automatically repeat it.".into()), true)
-        };
         let recovered = match handler {
             Some(_) if interrupted => {
                 self.recover_tool(id, name, events, (cursor, cancel))
@@ -2124,7 +2250,10 @@ impl State {
             }
             ContentBlock::tool_result_content(id, content, true)
         } else if cancel.is_cancelled() {
-            unknown()
+            match self.abandoned(id).await? {
+                Some(settled) => settled,
+                None => self.interrupted_result(cursor, id).await?,
+            }
         } else if handler.is_some()
             && let Some((Some(raw), Some(len))) = &unparsed
         {
@@ -2155,13 +2284,13 @@ impl State {
         } else if !undispatched
             && self.code_only
             && cursor.recovered_code_index == Some(index)
-            && name == "exec"
+            && name == "python"
         {
             ContentBlock::tool_result_content(id, ToolResultContent::Text(
-                "Code Mode admission was lost during recovery; prior effects may have outcome unknown. No code was executed in this attempt. Reconcile those effects before using a fresh cell from a new model request.".into()
+                "Code Mode admission was lost during recovery; prior effects may have outcome unknown. No code was executed in this attempt. Reconcile those effects before using a fresh python call from a new model request.".into()
             ), true)
         } else if let Some(handler) = handler
-            && matches!(name, "exec" | "wait")
+            && matches!(name, "python" | "exec" | "wait")
         {
             self.call_tool(
                 id,
@@ -2177,12 +2306,11 @@ impl State {
                 result = self.call_tool(id, name, called, handler, events, (cursor, cancel, None, cell)) => result?,
                 () = cancel.cancelled() => match self.abandoned(id).await? {
                     Some(settled) => settled,
-                    None => unknown(),
+                    None => self.interrupted_result(cursor, id).await?,
                 },
             }
         } else if self.code_only
-            && name != "exec"
-            && name != "wait"
+            && name != "python"
             && cursor
                 .template
                 .tools
@@ -2192,7 +2320,7 @@ impl State {
             ContentBlock::tool_result_content(
                 id,
                 ToolResultContent::Text(format!(
-                    "Direct tool {name} was retired during Code Mode recovery. Its prior outcome is unknown; no handler was invoked in this attempt. Reconcile effects before repeating through exec."
+                    "Direct tool {name} was retired during Code Mode recovery. Its prior outcome is unknown; no handler was invoked in this attempt. Reconcile effects before repeating through python."
                 )),
                 true,
             )
@@ -2202,22 +2330,21 @@ impl State {
                 .as_ref()
                 .is_some_and(|nested| nested(name))
         {
-            let call = if name.contains('-') || name.starts_with(|c: char| c.is_ascii_digit()) {
-                format!("use the `tools` entry listed as {name} in `ALL_TOOLS`")
-            } else {
-                format!("`await tools.{name}(...)`")
-            };
             ContentBlock::tool_result_content(
                 id,
-                ToolResultContent::Text(format!(
-                    "{name} is not a top-level tool; no handler was invoked. Only exec and wait are top-level. Call {name} from JavaScript inside exec through the global tools object: {call}."
-                )),
+                ToolResultContent::Text(nanocode_tool_host::__private::python_tool_hint(name)),
                 true,
             )
         } else {
             ContentBlock::tool_result_content(
                 id,
-                ToolResultContent::Text(unavailable(name, &cursor.template.tools)),
+                ToolResultContent::Text(
+                    nanocode_tool_host::__private::python_only_refusal(
+                        name,
+                        &self.session_context.settings,
+                    )
+                    .unwrap_or_else(|| unavailable(name, &cursor.template.tools)),
+                ),
                 true,
             )
         };
@@ -3008,6 +3135,8 @@ mod legacy_paging {
     #[derive(Serialize)]
     pub(super) struct TemplatePrompt<'a> {
         #[serde(skip_serializing_if = "Option::is_none")]
+        pub(super) host_binding: Option<&'a nanocode_agent_core::backend::StagedToolDescription>,
+        #[serde(skip_serializing_if = "Option::is_none")]
         pub(super) system: Option<&'a Arc<Value>>,
         #[serde(skip_serializing_if = "<[_]>::is_empty")]
         pub(super) tools: &'a [ClaudeToolSpec],
@@ -3574,6 +3703,7 @@ mod legacy_paging {
     }
 
     struct EncodedTemplate {
+        host_binding: Option<nanocode_agent_core::backend::StagedToolDescription>,
         system: Option<Arc<Value>>,
         tools: Vec<ClaudeToolSpec>,
         record: EncodedPayload,
@@ -3585,7 +3715,9 @@ mod legacy_paging {
                 (Some(kept), Some(system)) => Arc::ptr_eq(kept, system) || kept == system,
                 (kept, system) => kept.is_none() && system.is_none(),
             };
-            system && self.tools.as_slice() == prompt.tools
+            system
+                && self.tools.as_slice() == prompt.tools
+                && self.host_binding.as_ref() == prompt.host_binding
         }
     }
 
@@ -3604,6 +3736,7 @@ mod legacy_paging {
             Some(last) => last,
             None => {
                 let template = Arc::new(EncodedTemplate {
+                    host_binding: prompt.host_binding.cloned(),
                     system: prompt.system.cloned(),
                     tools: prompt.tools.to_vec(),
                     record: EncodedPayload::encode(prompt).map_err(provider_error)?,
@@ -3637,7 +3770,7 @@ mod legacy_paging {
     }
 
     fn paged_snapshot(
-        snapshot: &Snapshot,
+        snapshot: &mut Snapshot,
         detached: &mut Detached,
         paging: &mut Paging,
     ) -> Result<EncodedState> {
@@ -3663,6 +3796,7 @@ mod legacy_paging {
             .map(|prefix| {
                 let template = template_record(
                     &TemplatePrompt {
+                        host_binding: prefix.host_binding.as_ref(),
                         system: prefix.system.as_ref(),
                         tools: &prefix.tools,
                     },
@@ -3672,7 +3806,15 @@ mod legacy_paging {
                 Ok::<_, NanocodeError>(template)
             })
             .transpose()?;
-        let inner = serde_json::value::to_raw_value(snapshot).map_err(provider_error)?;
+        let prefix = snapshot
+            .context
+            .as_mut()
+            .and_then(|context| context.prefix.take());
+        let inner = serde_json::value::to_raw_value(&*snapshot);
+        if let Some(context) = &mut snapshot.context {
+            context.prefix = prefix;
+        }
+        let inner = inner.map_err(provider_error)?;
         let json = serde_json::value::to_raw_value(&PagedSnapshot {
             provider: &snapshot.provider,
             version: PAGED_VERSION,
@@ -3752,6 +3894,7 @@ mod legacy_paging {
             let system = cursor.template.system.take();
             let tools = std::mem::take(&mut cursor.template.tools);
             let prompt = TemplatePrompt {
+                host_binding: cursor.host_binding.as_ref(),
                 system: system.as_ref(),
                 tools: &tools,
             };
@@ -4167,8 +4310,12 @@ impl ClaudeBuilder {
         snapshot.tasks = tasks;
         let conversation = &mut snapshot.conversation;
         conversation.effort_pin = effort_pin;
-        conversation.fallback_latch = course.fallback_latch;
-        conversation.escalated = course.escalated;
+        if self.model_choice != super::ModelChoice::Switched
+            || crate::sim::mutated(crate::sim::Mutation::SwitchKeepsLatch)
+        {
+            conversation.fallback_latch = course.fallback_latch;
+            conversation.escalated = course.escalated;
+        }
         conversation.summary_refused = course.summary_refused
             && !crate::sim::mutated(crate::sim::Mutation::SummaryRefusalForgotten);
         if let Some(tokens) = active_context_tokens {
@@ -4182,6 +4329,7 @@ impl ClaudeBuilder {
         if !crate::sim::mutated(crate::sim::Mutation::TokensAnchorUnrestored) {
             conversation.tokens_anchor = tokens_anchor;
         }
+        conversation.context_step = course.context_step;
         conversation.tool_error_streak = course.tool_error_streak;
         conversation.code_calls = code_rounds
             .into_iter()
@@ -4209,6 +4357,7 @@ impl State {
         crate::durability::ClaudeCourse {
             fallback_latch: conversation.fallback_latch.clone(),
             escalated: conversation.escalated,
+            context_step: conversation.context_step,
             tool_error_streak: conversation.tool_error_streak,
             summary_refused: self.summary_refused.load(Ordering::SeqCst),
         }

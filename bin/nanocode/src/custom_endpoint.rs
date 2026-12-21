@@ -33,23 +33,20 @@ fn env(name: &str) -> Option<String> {
         .filter(|value| !value.is_empty())
 }
 
-pub(crate) fn may_list_models(clients: &ModelClients) -> bool {
+pub(crate) fn may_list_models(clients: &ModelClients, home: &std::path::Path) -> bool {
     env(MODELS_URL).is_some()
         || (!clients.supplies_openai()
             && (env(BASE_URL).is_some()
-                || nanocode_home::AgentHome::from_env().is_ok_and(|home| {
-                    !matches!(
-                        home.nanocode_home()
-                            .join(SAVED_OPENAI_BASE_URL)
-                            .try_exists(),
-                        Ok(false)
-                    )
-                })))
+                || !matches!(home.join(SAVED_OPENAI_BASE_URL).try_exists(), Ok(false))))
 }
 
-pub fn apply(clients: ModelClients, gateway: bool) -> Result<ModelClients, String> {
-    let mut clients = anthropic(clients)?;
-    let (endpoint, key) = openai(&clients, gateway)?;
+pub fn apply(
+    clients: ModelClients,
+    gateway: bool,
+    home: &std::path::Path,
+) -> Result<ModelClients, String> {
+    let mut clients = anthropic(clients, home)?;
+    let (endpoint, key) = openai(&clients, gateway, home)?;
     let models_url = env(MODELS_URL).or_else(|| match &endpoint {
         OpenAiEndpoint::Custom(base) => Some(format!("{base}/models")),
         OpenAiEndpoint::Unset | OpenAiEndpoint::Default(_) => None,
@@ -71,7 +68,8 @@ pub fn apply(clients: ModelClients, gateway: bool) -> Result<ModelClients, Strin
     match endpoint {
         OpenAiEndpoint::Unset => {}
         OpenAiEndpoint::Default(value) => {
-            if !signed_in_to_chatgpt(key.as_ref().map_or("the saved key", |(name, _)| name))? {
+            if !signed_in_to_chatgpt(home, key.as_ref().map_or("the saved key", |(name, _)| name))?
+            {
                 let auth = nanocode::codex::OpenAiAuth::api_key(value);
                 clients = clients.openai(move || nanocode::OpenAi::builder(auth.clone()));
             }
@@ -95,6 +93,7 @@ pub fn apply(clients: ModelClients, gateway: bool) -> Result<ModelClients, Strin
 fn openai(
     clients: &ModelClients,
     gateway: bool,
+    home: &std::path::Path,
 ) -> Result<(OpenAiEndpoint, Option<(String, String)>), String> {
     let key = OPENAI_CREDENTIALS
         .into_iter()
@@ -109,9 +108,8 @@ fn openai(
             key,
         ));
     }
-    let home = nanocode_home::AgentHome::from_env().map_err(|error| error.to_string())?;
-    let key_path = home.nanocode_home().join(SAVED_OPENAI_API_KEY);
-    let base_path = home.nanocode_home().join(SAVED_OPENAI_BASE_URL);
+    let key_path = home.join(SAVED_OPENAI_API_KEY);
+    let base_path = home.join(SAVED_OPENAI_BASE_URL);
     let (base, key) = match (base, key) {
         (base, Some((name, value))) => {
             nanocode_http::types::header::HeaderValue::from_str(&value)
@@ -123,7 +121,7 @@ fn openai(
             if let Err(error) = remembered {
                 eprintln!(
                     "nanocode: could not save {name} to {}: {error}",
-                    home.nanocode_home().display()
+                    home.display()
                 );
             }
             (base, Some((name, value)))
@@ -146,8 +144,8 @@ fn openai(
     })
 }
 
-fn signed_in_to_chatgpt(key: &str) -> Result<bool, String> {
-    let path = nanocode::codex::auth::chatgpt_auth_file().map_err(|error| error.to_string())?;
+fn signed_in_to_chatgpt(home: &std::path::Path, key: &str) -> Result<bool, String> {
+    let path = nanocode::codex::auth::chatgpt_auth_file(home);
     if !path
         .try_exists()
         .map_err(|error| format!("{}: {error}", path.display()))?
@@ -166,7 +164,7 @@ fn signed_in_to_chatgpt(key: &str) -> Result<bool, String> {
     }
 }
 
-fn anthropic(clients: ModelClients) -> Result<ModelClients, String> {
+fn anthropic(clients: ModelClients, home: &std::path::Path) -> Result<ModelClients, String> {
     if clients.supplies_claude() {
         return Ok(clients);
     }
@@ -185,7 +183,7 @@ fn anthropic(clients: ModelClients) -> Result<ModelClients, String> {
         }));
     }
     let Some(base) = env(ANTHROPIC_BASE_URL) else {
-        return behind_login(clients);
+        return behind_login(clients, home);
     };
     let Some((name, credential, value)) = ANTHROPIC_CREDENTIALS
         .iter()
@@ -223,9 +221,8 @@ fn anthropic(clients: ModelClients) -> Result<ModelClients, String> {
     }
 }
 
-fn behind_login(clients: ModelClients) -> Result<ModelClients, String> {
-    let home = nanocode_home::AgentHome::from_env().map_err(|error| error.to_string())?;
-    let path = home.nanocode_home().join(SAVED_ANTHROPIC_API_KEY);
+fn behind_login(clients: ModelClients, home: &std::path::Path) -> Result<ModelClients, String> {
+    let path = home.join(SAVED_ANTHROPIC_API_KEY);
     let (name, key) = match ANTHROPIC_CREDENTIALS
         .iter()
         .filter(|(_, credential)| matches!(credential, AnthropicCredential::ApiKey))
@@ -249,9 +246,18 @@ fn behind_login(clients: ModelClients) -> Result<ModelClients, String> {
     };
     nanocode_http::types::header::HeaderValue::from_str(&key)
         .map_err(|error| format!("{name}: {error}"))?;
+    let session_context = std::sync::Arc::new(nanocode_home::SessionContext::from_process_env(
+        home.to_path_buf(),
+        nanocode_home::SessionSettings::default(),
+        nanocode_home::SessionShell::Disabled,
+        None,
+    ));
     Ok(clients.claude(move || {
-        nanocode::claude::ClaudeClient::subscription_or_key(&key)
-            .expect("the Anthropic API key was checked when the clients were built")
+        nanocode::claude::ClaudeClient::subscription_or_key(
+            &key,
+            std::sync::Arc::clone(&session_context),
+        )
+        .expect("the Anthropic API key was checked when the clients were built")
     }))
 }
 

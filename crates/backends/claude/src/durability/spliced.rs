@@ -185,8 +185,10 @@ struct Template<'a> {
     thinking_updates: bool,
     tool_names: Vec<String>,
     tool_result_tokens: u64,
+    tool_output_max_chars: Option<usize>,
     tools: Option<Vec<u8>>,
     total_tokens_reminder: bool,
+    image_elision: bool,
 }
 
 fn template(body: &[u8]) -> Option<Template<'_>> {
@@ -297,6 +299,11 @@ fn template(body: &[u8]) -> Option<Template<'_>> {
         && !flag("omit_custom_model_thinking")?;
     let total_tokens_reminder =
         field(&policy, "total_tokens_reminder").is_some_and(|value| &body[value] == b"true");
+    let image_elision = match field(&policy, "image_elision").map(|value| &body[value]) {
+        None | Some(b"\"off\"") => false,
+        Some(b"\"finished_turns\"") => true,
+        Some(_) => return None,
+    };
     let profile = fields(body, field(&rendering, "wire_profile")?)?;
     if &body[field(&profile, "enabled")?] != b"false" {
         return None;
@@ -313,6 +320,10 @@ fn template(body: &[u8]) -> Option<Template<'_>> {
         .ok()?
         .parse()
         .ok()?;
+    let tool_output_max_chars = match field(&rendering, "tool_output_max_chars") {
+        None => None,
+        Some(range) => Some(std::str::from_utf8(&body[range]).ok()?.parse().ok()?),
+    };
     Some(Template {
         agent: !tool_names.is_empty() || thinking.is_some(),
         cache_control: automatic,
@@ -342,8 +353,10 @@ fn template(body: &[u8]) -> Option<Template<'_>> {
         }),
         tool_names,
         tool_result_tokens,
+        tool_output_max_chars,
         tools,
         total_tokens_reminder,
+        image_elision,
     })
 }
 
@@ -451,6 +464,7 @@ struct Log<'a> {
     summary: Option<Vec<Vec<u8>>>,
     thinking: bool,
     tool_result_tokens: u64,
+    tool_output_max_chars: Option<usize>,
 }
 
 fn prompted(bytes: &[u8]) -> Option<Option<Vec<u8>>> {
@@ -758,11 +772,11 @@ impl Log<'_> {
             b"false" => true,
             _ => return None,
         };
-        let limit = match target.name.as_str() {
-            "Read" => None,
-            "exec" | "wait" => Some(self.tool_result_tokens),
-            _ => Some(crate::agent::DIRECT_TOOL_RESULT_TOKEN_LIMIT),
-        };
+        let limit = crate::agent::tool_result_limit(
+            &target.name,
+            self.tool_result_tokens,
+            self.tool_output_max_chars,
+        );
         let raw_output = &bytes[output_range.clone()];
         let fits_raw = limit.is_none_or(|limit| {
             (raw_output.len().saturating_sub(2) as u64) <= limit.saturating_mul(4)
@@ -821,8 +835,28 @@ impl Log<'_> {
 #[expect(clippy::too_many_lines, reason = "one pass over the live entries")]
 async fn walk(gates: &GateSession, log: &mut Log<'_>) -> Result<Option<()>, String> {
     let live = gates.live().map_err(|error| format!("{error:?}"))?;
-    for live in live.iter() {
-        let entry = &live.entry;
+    let latest = (log.tool_result_tokens, log.tool_output_max_chars);
+    for item in live.iter() {
+        let entry = &item.entry;
+        if let Entry::Template(digest) = entry {
+            (log.tool_result_tokens, log.tool_output_max_chars) = if Some(*digest)
+                == live.template()
+                || crate::sim::mutated(crate::sim::Mutation::SplicedLatestLimits)
+            {
+                latest
+            } else {
+                let body = gates
+                    .store()
+                    .template(digest)
+                    .await
+                    .map_err(|error| error.to_string())?
+                    .ok_or("a historical template is missing")?;
+                let Some(head) = template(&body) else {
+                    return Ok(None);
+                };
+                (head.tool_result_tokens, head.tool_output_max_chars)
+            };
+        }
         if log.summary.is_some() {
             match entry {
                 Entry::Seen(_) => {
@@ -1013,6 +1047,7 @@ async fn spliced_inner(
         summary: None,
         thinking: false,
         tool_result_tokens: template.tool_result_tokens,
+        tool_output_max_chars: template.tool_output_max_chars,
     };
     if walk(&gates, &mut log).await?.is_none()
         || log.open.is_some()
@@ -1132,30 +1167,54 @@ fn try_fast_spliced(
         return Ok(None);
     };
     let mut rendered = Vec::new();
-    let direct = crate::durability::ClaudeFold::render_spliced_snapshot(
-        &snapshot,
-        template.thinking_kept,
-        &mut rendered,
-    );
-    let fast_has_system = match direct {
-        Some(has_system) => Some(has_system),
-        None => nanocode_durability_core::Folded::<crate::durability::ClaudeFold>::open(
-            Some(snapshot),
-            Vec::new(),
-            |_| {
-                Err(nanocode_durability_core::FoldError::Decode {
-                    seq: 0,
-                    reason: String::new(),
-                })
-            },
-        )
-        .ok()
-        .and_then(|(folded, _)| {
-            rendered.clear();
-            folded
-                .state()
-                .render_spliced(template.thinking_kept, &mut rendered)
-        }),
+    let fast_has_system = if template.image_elision
+        && !crate::sim::mutated(crate::sim::Mutation::ImageElisionSkipsSplicedDecline)
+    {
+        let Ok((folded, _)) =
+            nanocode_durability_core::Folded::<crate::durability::ClaudeFold>::open(
+                Some(snapshot),
+                Vec::new(),
+                |_| {
+                    Err(nanocode_durability_core::FoldError::Decode {
+                        seq: 0,
+                        reason: String::new(),
+                    })
+                },
+            )
+        else {
+            return Ok(Some(Resumed::Declined(SHAPE)));
+        };
+        if folded.state().has_tool_result_image_or_cold() {
+            return Ok(Some(Resumed::Declined(SHAPE)));
+        }
+        folded
+            .state()
+            .render_spliced(template.thinking_kept, &mut rendered)
+    } else {
+        match crate::durability::ClaudeFold::render_spliced_snapshot(
+            &snapshot,
+            template.thinking_kept,
+            &mut rendered,
+        ) {
+            Some(has_system) => Some(has_system),
+            None => nanocode_durability_core::Folded::<crate::durability::ClaudeFold>::open(
+                Some(snapshot),
+                Vec::new(),
+                |_| {
+                    Err(nanocode_durability_core::FoldError::Decode {
+                        seq: 0,
+                        reason: String::new(),
+                    })
+                },
+            )
+            .ok()
+            .and_then(|(folded, _)| {
+                rendered.clear();
+                folded
+                    .state()
+                    .render_spliced(template.thinking_kept, &mut rendered)
+            }),
+        }
     };
     let Some(has_system) = fast_has_system else {
         return Ok(None);

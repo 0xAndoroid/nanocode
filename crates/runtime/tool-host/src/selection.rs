@@ -1,3 +1,5 @@
+#[cfg(not(target_family = "wasm"))]
+use nanocode_code_mode::code_mode::CellJournalMode;
 use std::{
     collections::{HashMap, HashSet},
     fmt,
@@ -32,6 +34,23 @@ struct Gated {
 
 #[cfg(not(target_family = "wasm"))]
 impl DynamicToolProvider for Gated {
+    fn stage_compaction_description(
+        &self,
+        session_id: &str,
+    ) -> Option<nanocode_tool_provider::DescriptionFuture<'_>> {
+        self.inner.stage_compaction_description(session_id)
+    }
+    fn commit_compaction_description(
+        &self,
+        session_id: &str,
+        staged: &crate::StagedToolDescription,
+    ) {
+        self.inner.commit_compaction_description(session_id, staged);
+    }
+    fn current_host_binding(&self, session_id: &str) -> Option<crate::StagedToolDescription> {
+        self.inner.current_host_binding(session_id)
+    }
+
     fn start(&self) {
         self.inner.start();
     }
@@ -46,6 +65,14 @@ impl DynamicToolProvider for Gated {
 
     fn direct_tools_for_exposure(&self, exposure: ToolExposure) -> Vec<Arc<dyn Tool>> {
         self.inner.direct_tools_for_exposure(exposure)
+    }
+
+    fn code_mode_tools(&self) -> Vec<Arc<dyn Tool>> {
+        self.inner.code_mode_tools()
+    }
+
+    fn brain_owned(&self) -> bool {
+        self.inner.brain_owned()
     }
 
     fn available_definitions(&self) -> Vec<ToolDefinition> {
@@ -66,6 +93,14 @@ impl DynamicToolProvider for Gated {
 
     fn contains(&self, name: &str) -> bool {
         self.inner.contains(name)
+    }
+
+    fn callable_definition(&self, name: &str) -> Option<ToolDefinition> {
+        self.inner.callable_definition(name)
+    }
+
+    fn can_call_direct(&self, name: &str) -> bool {
+        self.inner.can_call_direct(name)
     }
 
     fn supports_parallel_tool_calls(&self, name: &str) -> bool {
@@ -204,6 +239,8 @@ pub struct Tools {
     #[cfg(not(target_family = "wasm"))]
     pub(super) provider_direct: Vec<Arc<dyn Tool>>,
     #[cfg(not(target_family = "wasm"))]
+    pub(super) provider_code: Vec<Arc<dyn Tool>>,
+    #[cfg(not(target_family = "wasm"))]
     pub(super) providers: Vec<Arc<dyn DynamicToolProvider>>,
     #[cfg(not(target_family = "wasm"))]
     attachable_providers: Vec<Arc<dyn Any + Send + Sync>>,
@@ -222,13 +259,9 @@ pub struct Tools {
     #[cfg(not(target_family = "wasm"))]
     pub(crate) hand_authorizer: Option<Arc<dyn nanocode_code_mode::remote::HandAuthorizer>>,
     #[cfg(not(target_family = "wasm"))]
-    pub(crate) cell_journals: Option<nanocode_code_mode::code_mode::CellJournals>,
-    #[cfg(not(target_family = "wasm"))]
-    pub(crate) nested_call_limit: Option<usize>,
+    pub(crate) cell_journals: Option<CellJournalMode>,
     #[cfg(not(target_family = "wasm"))]
     pub(crate) without_escalation: bool,
-    #[cfg(not(target_family = "wasm"))]
-    pub(crate) cell_guard: Option<nanocode_code_mode::code_mode::CellGuard>,
     pub(crate) cell_yield: Option<std::time::Duration>,
     pub(crate) exec_yield: Option<std::time::Duration>,
     pub(crate) output_budget: Option<usize>,
@@ -288,6 +321,8 @@ impl Default for Tools {
             #[cfg(not(target_family = "wasm"))]
             provider_direct: Vec::new(),
             #[cfg(not(target_family = "wasm"))]
+            provider_code: Vec::new(),
+            #[cfg(not(target_family = "wasm"))]
             providers: Vec::new(),
             #[cfg(not(target_family = "wasm"))]
             attachable_providers: Vec::new(),
@@ -308,11 +343,7 @@ impl Default for Tools {
             #[cfg(not(target_family = "wasm"))]
             cell_journals: None,
             #[cfg(not(target_family = "wasm"))]
-            nested_call_limit: None,
-            #[cfg(not(target_family = "wasm"))]
             without_escalation: false,
-            #[cfg(not(target_family = "wasm"))]
-            cell_guard: None,
             cell_yield: None,
             exec_yield: None,
             output_budget: None,
@@ -431,6 +462,38 @@ impl Tools {
         self
     }
 
+    pub(crate) fn scoped(
+        &self,
+        context: &Arc<nanocode_home::SessionContext>,
+    ) -> (std::borrow::Cow<'_, Self>, bool) {
+        let settings = &context.settings;
+        let python_only = settings.python_only == Some(true)
+            && !crate::sim::mutated(crate::sim::Mutation::PythonOnlyIgnored);
+        let mut tools = std::borrow::Cow::Borrowed(self);
+        if !settings.hidden_tools.is_empty() {
+            tools
+                .to_mut()
+                .registered
+                .retain(|tool| !settings.is_tool_hidden(tool.handler.definition().name()));
+        }
+        if python_only {
+            tools = std::borrow::Cow::Owned(tools.into_owned().python_only());
+        }
+        (tools, python_only)
+    }
+
+    fn python_only(mut self) -> Self {
+        self.exposure = ToolExposure::CodeModeOnly;
+        if !crate::sim::mutated(crate::sim::Mutation::PythonOnlyKeepsBudget) {
+            self.output_budget = None;
+        }
+        #[cfg(not(target_family = "wasm"))]
+        if crate::sim::mutated(crate::sim::Mutation::PythonOnlyDropsMcp) {
+            self.provider_code.clear();
+        }
+        self.with_code_mode_policy(Arc::new(crate::policy::PythonOnly))
+    }
+
     #[must_use]
     pub fn with_code_mode_policy(mut self, policy: Arc<dyn crate::CodeModeToolPolicy>) -> Self {
         if !self
@@ -469,6 +532,15 @@ impl Tools {
 
     pub(crate) fn embedded(&self) -> Option<&Arc<dyn crate::embedded::CodeModeHost>> {
         self.embedded_host.as_ref().filter(|_| code_mode_hosts())
+    }
+
+    #[must_use]
+    pub fn replacement_workspace(&self) -> Option<(String, Option<String>)> {
+        #[cfg(not(target_family = "wasm"))]
+        if let Some(pool) = &self.runner_pool {
+            return pool.code_mode_executors()?.required_workspace();
+        }
+        None
     }
 
     #[must_use]
@@ -577,18 +649,31 @@ impl Tools {
 
     #[cfg(not(target_family = "wasm"))]
     #[must_use]
+    pub fn with_legacy_cell_recovery(
+        mut self,
+        journals: nanocode_code_mode::code_mode::CellJournals,
+    ) -> Self {
+        self.cell_journals = Some(CellJournalMode::Recovery(journals));
+        self
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[must_use]
     pub fn with_cell_journals(
         mut self,
         journals: nanocode_code_mode::code_mode::CellJournals,
     ) -> Self {
-        self.cell_journals = Some(journals);
+        self.cell_journals = Some(CellJournalMode::Recording(journals));
         self
     }
 
     #[cfg(not(target_family = "wasm"))]
     #[must_use]
     pub const fn cell_journals(&self) -> Option<&nanocode_code_mode::code_mode::CellJournals> {
-        self.cell_journals.as_ref()
+        match &self.cell_journals {
+            Some(mode) => Some(mode.journals()),
+            None => None,
+        }
     }
 
     #[cfg(not(target_family = "wasm"))]
@@ -649,6 +734,11 @@ impl Tools {
         self.exposure
     }
 
+    #[must_use]
+    pub fn has_direct_code_tools(&self) -> bool {
+        !self.direct_code_tools.is_empty()
+    }
+
     pub(crate) fn recovery(&self) -> Option<Arc<dyn crate::ToolRecovery>> {
         self.recovery.clone()
     }
@@ -659,6 +749,17 @@ impl Tools {
 
     pub(crate) fn holds(&self) -> Option<crate::hold::Holds> {
         self.holds.clone()
+    }
+
+    pub(crate) const fn python_policy(&self) -> Result<(), &'static str> {
+        if self.exec_yield().is_some() {
+            return Err("Python does not support JavaScript cell yields");
+        }
+        #[cfg(not(target_family = "wasm"))]
+        if matches!(self.cell_journals, Some(CellJournalMode::Recording(_))) {
+            return Err("Python does not support JavaScript cell journals");
+        }
+        Ok(())
     }
 
     pub(crate) const fn tool_settings(&self) -> nanocode_tool_contracts::ToolSettings {
@@ -891,6 +992,10 @@ impl Tool for Described {
             .with_description(Arc::clone(&self.description))
     }
 
+    fn brain_owned(&self) -> bool {
+        self.inner.brain_owned()
+    }
+
     fn supports_parallel_tool_calls(&self) -> bool {
         self.inner.supports_parallel_tool_calls()
     }
@@ -1024,7 +1129,7 @@ impl ToolsBuilder {
     #[cfg(not(target_family = "wasm"))]
     #[must_use]
     pub fn cell_journals(mut self, journals: nanocode_code_mode::code_mode::CellJournals) -> Self {
-        self.tools.cell_journals = Some(journals);
+        self.tools = self.tools.with_cell_journals(journals);
         self
     }
 
@@ -1038,7 +1143,7 @@ impl ToolsBuilder {
     #[cfg(not(target_family = "wasm"))]
     #[must_use]
     pub const fn nested_call_limit(mut self, limit: usize) -> Self {
-        self.tools.nested_call_limit = Some(limit);
+        self.tools.tool_settings.nested_call_limit = Some(limit);
         self
     }
 
@@ -1051,7 +1156,7 @@ impl ToolsBuilder {
     #[cfg(not(target_family = "wasm"))]
     #[must_use]
     pub const fn cell_guard(mut self, guard: nanocode_code_mode::code_mode::CellGuard) -> Self {
-        self.tools.cell_guard = Some(guard);
+        self.tools.tool_settings.cell_guard = Some(guard);
         self
     }
 
@@ -1336,6 +1441,7 @@ impl ToolsBuilder {
             .tools
             .provider_direct
             .iter()
+            .chain(&self.tools.provider_code)
             .map(|tool| tool.definition())
             .collect::<Vec<_>>();
         #[cfg(not(target_family = "wasm"))]
@@ -1462,6 +1568,12 @@ impl ToolsBuilder {
             .providers
             .iter()
             .flat_map(|provider| provider.direct_tools_for_exposure(self.tools.exposure))
+            .collect();
+        self.tools.provider_code = self
+            .tools
+            .providers
+            .iter()
+            .flat_map(|provider| provider.code_mode_tools())
             .collect();
     }
 }

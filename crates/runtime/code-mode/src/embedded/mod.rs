@@ -11,7 +11,7 @@ pub use input::{prepare_output_images, prepare_user_input};
 pub(crate) use types::shared_history;
 pub use types::{
     CodeModeCell, CodeModeExecution, CodeModeNotification, CodeModeObserver, CodeModeUpdate,
-    JobNotices, NestedToolCall, OwnedToolContext,
+    JobNotices, NestedToolCall, NestedToolRoute, OwnedToolContext,
 };
 
 #[cfg(not(target_family = "wasm"))]
@@ -147,7 +147,7 @@ pub fn declares_hand(definition: &ToolDefinition) -> bool {
 
 #[must_use]
 pub fn host_owned_name(name: &str) -> bool {
-    matches!(name, "exec" | "wait")
+    matches!(name, "python" | "exec" | "wait")
 }
 
 #[must_use]
@@ -192,6 +192,14 @@ pub trait CodeModeHost: Send + Sync + 'static {
         EmbeddedToolMode::Code
     }
 
+    fn supports_local_tools(&self, _session_id: &str) -> bool {
+        false
+    }
+
+    fn forwards_mcp(&self, _session_id: &str) -> bool {
+        false
+    }
+
     fn supports_cells(&self) -> bool {
         false
     }
@@ -234,11 +242,14 @@ pub trait CodeModeHost: Send + Sync + 'static {
         Box::pin(async move {
             let execution = self.execute(source, context).await?;
             for call in &execution.nested_calls {
-                observer.update(CodeModeUpdate::NestedCallStarted {
-                    call_id: &call.call_id,
-                    name: &call.name,
-                    input: &call.input,
-                });
+                observer.update_routed(
+                    CodeModeUpdate::NestedCallStarted {
+                        call_id: &call.call_id,
+                        name: &call.name,
+                        input: &call.input,
+                    },
+                    call.route(),
+                );
                 observer.update(CodeModeUpdate::NestedCallCompleted(call));
             }
             Ok(execution)
@@ -397,6 +408,7 @@ pub trait CodeModeHost: Send + Sync + 'static {
     }
 
     fn bind_session(&self, _session_id: &str, _backend: &str) {}
+    fn bind_brain_web(&self, _session_id: &str, _enabled: bool) {}
 
     fn link_session(&self, _session_id: &str, _root_session_id: &str) {}
 
@@ -449,6 +461,12 @@ pub trait CodeModeHost: Send + Sync + 'static {
 impl<T: CodeModeHost + ?Sized> CodeModeHost for std::sync::Arc<T> {
     fn tool_mode(&self) -> EmbeddedToolMode {
         (**self).tool_mode()
+    }
+    fn supports_local_tools(&self, session_id: &str) -> bool {
+        (**self).supports_local_tools(session_id)
+    }
+    fn forwards_mcp(&self, session_id: &str) -> bool {
+        (**self).forwards_mcp(session_id)
     }
     fn supports_cells(&self) -> bool {
         (**self).supports_cells()
@@ -586,6 +604,9 @@ impl<T: CodeModeHost + ?Sized> CodeModeHost for std::sync::Arc<T> {
         operation: crate::remote::PeerOperation,
     ) -> HostFuture<'_, Result<Value, CodeModeHostError>> {
         (**self).peer(operation)
+    }
+    fn bind_brain_web(&self, session_id: &str, enabled: bool) {
+        (**self).bind_brain_web(session_id, enabled);
     }
     fn bind_session(&self, session_id: &str, backend: &str) {
         (**self).bind_session(session_id, backend);

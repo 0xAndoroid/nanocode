@@ -16,8 +16,8 @@ use serde_json::{Value, json};
 use crate::{
     executor::{Clock, Ended},
     rng::Rng,
-    steercarry::{epoch, event_stream},
     sqlstore::SimSql,
+    steercarry::{epoch, event_stream},
 };
 
 const SESSION_RECOVER: &str = "0190f5a2-7c1e-7000-8000-0000007a4101";
@@ -175,9 +175,9 @@ fn runtime(wire: &Arc<Wire>, kv: SimSql) -> Result<Nanocode, String> {
     )
     .map_err(|error| format!("claude client: {error}"))?
     .with_transport(ClaudeWire(Arc::clone(wire)));
-    let store = nanocode::session_store(kv.store())
-        .map_err(|error| format!("session store: {error}"))?;
-    Nanocode::builder()
+    let store =
+        nanocode::session_store(kv.store()).map_err(|error| format!("session store: {error}"))?;
+    Nanocode::builder(crate::context())
         .tools(tools)
         .runner_management(false)
         .thinking(Thinking::Max)

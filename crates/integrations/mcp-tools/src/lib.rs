@@ -16,6 +16,9 @@ mod catalog;
 mod client;
 mod config;
 #[cfg(not(target_family = "wasm"))]
+mod dispatch;
+pub mod embedded;
+#[cfg(not(target_family = "wasm"))]
 mod native;
 mod pagination;
 mod search;
@@ -48,12 +51,17 @@ use nanocode_mcp_events::{
 use nanocode_platform::{sleep, unix_millis};
 use nanocode_tools::ToolDefinition;
 use nanocode_trace::{Instrument, info_span};
+use nanocode_types::preview;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 pub use config::{
-    McpPaymentManagement, McpPaymentProvider, McpPendingPayment, McpServer, McpToolExposure,
+    McpPaymentManagement, McpPaymentProvider, McpPendingPayment, McpSecrets, McpServer,
+    McpStderrSink, McpToolExposure,
 };
+#[cfg(not(target_family = "wasm"))]
+pub use dispatch::{CommitDescriptionFn, CompactionDescriptionFn, McpCatalogObserver, McpDispatch};
+pub use embedded::McpEmbeddedTransport;
 #[cfg(not(target_family = "wasm"))]
 pub use nanocode_mcp_http::oauth::{McpOAuthCredentials, McpOAuthRefreshGuard, McpOAuthStore};
 pub use nanocode_mcp_http::streamable_http::BearerSource;
@@ -80,8 +88,17 @@ pub struct Mcp {
 
     #[cfg(not(target_family = "wasm"))]
     session: Arc<OnceLock<SessionEnvironment>>,
+    #[cfg(not(target_family = "wasm"))]
+    hooks: Hooks,
     launcher: Arc<Launcher>,
     on_demand: bool,
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[derive(Clone, Default)]
+pub(crate) struct Hooks {
+    secrets: Option<Arc<dyn McpSecrets>>,
+    stderr: Option<Arc<dyn McpStderrSink>>,
 }
 
 pub(crate) struct Launcher {
@@ -95,6 +112,8 @@ pub(crate) struct Launcher {
     http_sender: Option<Arc<dyn nanocode_http::layer::Sender>>,
     #[cfg(not(target_family = "wasm"))]
     session: Arc<OnceLock<SessionEnvironment>>,
+    #[cfg(not(target_family = "wasm"))]
+    hooks: Hooks,
     started: AtomicBool,
     #[cfg(not(target_family = "wasm"))]
     startup_tasks: OnceLock<nanocode_executor::JoinSet<()>>,
@@ -121,6 +140,12 @@ pub struct McpBuilder {
     duplicate: Option<String>,
     discovery_timeout: Option<Duration>,
     on_demand: bool,
+    #[cfg(not(target_family = "wasm"))]
+    hooks: Hooks,
+    #[cfg(not(target_family = "wasm"))]
+    withheld: BTreeMap<String, String>,
+    #[cfg(not(target_family = "wasm"))]
+    start_wait: Option<Duration>,
 }
 
 #[cfg(not(target_family = "wasm"))]
@@ -131,6 +156,7 @@ pub struct McpHandle {
     oauth_store: Option<Arc<dyn McpOAuthStore>>,
     oauth_metadata: Arc<nanocode_mcp_http::oauth::OAuthMetadataCache>,
     session: Arc<OnceLock<SessionEnvironment>>,
+    hooks: Hooks,
 }
 
 #[cfg(not(target_family = "wasm"))]
@@ -303,6 +329,14 @@ pub enum McpBuildError {
 
         option: &'static str,
     },
+
+    InvalidName(String),
+
+    UnsupportedBuildOption {
+        build: &'static str,
+
+        option: &'static str,
+    },
 }
 
 impl std::fmt::Display for McpBuildError {
@@ -323,6 +357,14 @@ impl std::fmt::Display for McpBuildError {
             Self::UnsupportedOption { server, option } => write!(
                 formatter,
                 "MCP server `{server}` does not support option `{option}` for its transport"
+            ),
+            Self::InvalidName(value) => write!(
+                formatter,
+                "MCP server name `{value}` must use only a-z, 0-9 and single inner underscores"
+            ),
+            Self::UnsupportedBuildOption { build, option } => write!(
+                formatter,
+                "McpBuilder::{build} does not use option `{option}`"
             ),
         }
     }
@@ -345,6 +387,7 @@ impl Mcp {
             oauth_store: self.oauth_store.clone(),
             oauth_metadata: Arc::clone(&self.oauth_metadata),
             session: Arc::clone(&self.session),
+            hooks: self.hooks.clone(),
         }
     }
 
@@ -591,6 +634,34 @@ impl McpBuilder {
         self
     }
 
+    #[cfg(not(target_family = "wasm"))]
+    #[must_use]
+    pub fn secrets(mut self, secrets: Arc<dyn McpSecrets>) -> Self {
+        self.hooks.secrets = Some(secrets);
+        self
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[must_use]
+    pub fn stderr_sink(mut self, sink: Arc<dyn McpStderrSink>) -> Self {
+        self.hooks.stderr = Some(sink);
+        self
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[must_use]
+    pub fn withhold(mut self, name: impl Into<String>, reason: impl Into<String>) -> Self {
+        self.withheld.insert(name.into(), reason.into());
+        self
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[must_use]
+    pub const fn start_wait(mut self, wait: Duration) -> Self {
+        self.start_wait = Some(wait);
+        self
+    }
+
     #[must_use]
     pub const fn discovery_timeout(mut self, timeout: Duration) -> Self {
         self.discovery_timeout = Some(timeout);
@@ -617,12 +688,44 @@ impl McpBuilder {
         self
     }
 
+    #[cfg(not(target_family = "wasm"))]
+    pub fn build_dispatch(self) -> Result<McpDispatch, McpBuildError> {
+        if let Some(name) = self.duplicate {
+            return Err(McpBuildError::DuplicateServer(name));
+        }
+        let ignored = [
+            (self.oauth_store.is_some(), "oauth_store"),
+            (self.discovery_timeout.is_some(), "discovery_timeout"),
+            (self.on_demand, "on_demand"),
+        ];
+        if let Some((_, option)) = ignored.into_iter().find(|(set, _)| *set) {
+            return Err(McpBuildError::UnsupportedBuildOption {
+                build: "build_dispatch",
+                option,
+            });
+        }
+        McpDispatch::new(self.servers, self.withheld, self.hooks, self.start_wait)
+    }
+
     pub fn build(self) -> Result<Mcp, McpBuildError> {
         if self.servers.is_empty() {
             return Err(McpBuildError::Empty);
         }
         if let Some(name) = self.duplicate {
             return Err(McpBuildError::DuplicateServer(name));
+        }
+        #[cfg(not(target_family = "wasm"))]
+        {
+            let ignored = [
+                (!self.withheld.is_empty(), "withhold"),
+                (self.start_wait.is_some(), "start_wait"),
+            ];
+            if let Some((_, option)) = ignored.into_iter().find(|(set, _)| *set) {
+                return Err(McpBuildError::UnsupportedBuildOption {
+                    build: "build",
+                    option,
+                });
+            }
         }
         let mut discovery_timeout = Duration::ZERO;
         let mut named = Vec::with_capacity(self.servers.len());
@@ -666,6 +769,8 @@ impl McpBuilder {
             http_sender: self.http_sender.clone(),
             #[cfg(not(target_family = "wasm"))]
             session: Arc::clone(&session),
+            #[cfg(not(target_family = "wasm"))]
+            hooks: self.hooks.clone(),
             started: AtomicBool::new(false),
             #[cfg(not(target_family = "wasm"))]
             startup_tasks: OnceLock::new(),
@@ -683,6 +788,8 @@ impl McpBuilder {
             http_sender: self.http_sender,
             #[cfg(not(target_family = "wasm"))]
             session,
+            #[cfg(not(target_family = "wasm"))]
+            hooks: self.hooks,
             launcher,
             on_demand: self.on_demand,
         })
@@ -741,15 +848,18 @@ impl McpHandle {
         let result = client::connect(
             server_name,
             &server.config,
-            self.session.get(),
-            self.oauth_store.clone(),
-            Arc::clone(&self.oauth_metadata),
+            client::ConnectOptions {
+                session: self.session.get(),
+                oauth_store: self.oauth_store.clone(),
+                oauth_metadata: Arc::clone(&self.oauth_metadata),
+                secrets: self.hooks.secrets.as_ref(),
+                stderr: self.hooks.stderr.clone(),
+            },
             parent,
         )
         .await;
         match result {
             Ok(connected) => {
-                let count = connected.tools.len();
                 let entries = ToolEntry::new_many(
                     server_name,
                     &server.model_namespace,
@@ -757,6 +867,7 @@ impl McpHandle {
                     Arc::clone(&connected.client),
                     &server.config,
                 );
+                let count = entries.len();
                 self.state.complete_server(
                     server_name,
                     generation,
@@ -822,7 +933,7 @@ impl McpHandle {
                 bearer.is_some() || source.is_some(),
                 headers.clone(),
             ),
-            config::McpTransport::Stdio { .. } => {
+            config::McpTransport::Stdio { .. } | config::McpTransport::Embedded(_) => {
                 return Err(McpControlError::NotHttp(server_name.to_owned()));
             }
         };
@@ -917,6 +1028,8 @@ impl Launcher {
             let oauth_metadata = Arc::clone(&self.oauth_metadata);
             #[cfg(not(target_family = "wasm"))]
             let session = self.session.get().cloned();
+            #[cfg(not(target_family = "wasm"))]
+            let hooks = self.hooks.clone();
             #[cfg(target_family = "wasm")]
             let sender = self.http_sender.clone();
             let span = info_span!(
@@ -934,9 +1047,13 @@ impl Launcher {
                 let connected = client::connect(
                     &name,
                     &config,
-                    session.as_ref(),
-                    oauth_store,
-                    oauth_metadata,
+                    client::ConnectOptions {
+                        session: session.as_ref(),
+                        oauth_store,
+                        oauth_metadata,
+                        secrets: hooks.secrets.as_ref(),
+                        stderr: hooks.stderr.clone(),
+                    },
                     &span,
                 )
                 .await;
@@ -1012,6 +1129,19 @@ impl DynamicToolProvider for Mcp {
             .is_some_and(|entry| entry.tool_exposure.is_callable())
     }
 
+    fn callable_definition(&self, name: &str) -> Option<ToolDefinition> {
+        self.state
+            .entry(name)
+            .filter(|entry| entry.tool_exposure.is_callable())
+            .map(|entry| entry.definition.clone())
+    }
+
+    fn can_call_direct(&self, name: &str) -> bool {
+        self.state
+            .entry(name)
+            .is_some_and(|entry| entry.tool_exposure.is_deferred())
+    }
+
     fn supports_parallel_tool_calls(&self, name: &str) -> bool {
         self.state.entry(name).is_some_and(|entry| {
             entry.tool_exposure.is_callable() && entry.supports_parallel_tool_calls
@@ -1083,7 +1213,7 @@ async fn execute_mcp_entry(
     context: ToolContext<'_>,
 ) -> ToolOutput {
     match call_mcp_entry_outcome(entry, input, timeout, &context, false).await {
-        Ok(CallToolOutcome::Complete(result)) => result_output(entry, result),
+        Ok(CallToolOutcome::Complete(result)) => result_output(entry, result).await,
         Ok(CallToolOutcome::Task(task)) => handle_mcp_task(entry, task, timeout, &context).await,
         Err(output) => output,
     }
@@ -1100,7 +1230,7 @@ async fn resume_mcp_entry(
         .ok()?;
     match outcome {
         CallToolOutcome::Complete(result) => match result.resumption() {
-            Resumption::Answered => Some(result_output(entry, result)),
+            Resumption::Answered => Some(result_output(entry, result).await),
             Resumption::NotSeen => Some(execute_mcp_entry(entry, input, timeout, context).await),
             Resumption::Unknown => None,
         },
@@ -1174,7 +1304,7 @@ async fn handle_mcp_task(
             Err(_) => break,
         }
     }
-    task_to_output(entry, &tracker)
+    task_to_output(entry, &tracker).await
 }
 
 async fn emit_task_event(
@@ -1217,11 +1347,11 @@ async fn emit_task_event(
     }
 }
 
-fn task_to_output(entry: &ToolEntry, tracker: &TaskTracker) -> ToolOutput {
+async fn task_to_output(entry: &ToolEntry, tracker: &TaskTracker) -> ToolOutput {
     let task = tracker.task();
     match task {
         DetailedTask::Completed { .. } => match task.call_tool_result() {
-            Ok(Some(result)) => result_output(entry, result),
+            Ok(Some(result)) => result_output(entry, result).await,
             Ok(None) | Err(_) => {
                 let value = serde_json::to_value(task).unwrap_or(Value::Null);
                 ToolOutput::from_json(value.clone(), true)
@@ -1274,7 +1404,21 @@ fn task_to_output(entry: &ToolEntry, tracker: &TaskTracker) -> ToolOutput {
     }
 }
 
-fn result_output(entry: &ToolEntry, result: CallToolResult) -> ToolOutput {
+async fn result_output(entry: &ToolEntry, result: CallToolResult) -> ToolOutput {
+    #[cfg(not(target_family = "wasm"))]
+    if result
+        .content
+        .iter()
+        .any(|item| matches!(item.kind(), ContentKind::Image { .. }))
+    {
+        let server = entry.server_name.clone();
+        let remote = entry.remote_name.clone();
+        return nanocode_platform::spawn_blocking(move || tool_output(result, &server, &remote))
+            .await
+            .map_err(|error| error.to_string())
+            .and_then(|output| output.map_err(|error| error.to_string()))
+            .unwrap_or_else(ToolOutput::error);
+    }
     tool_output(result, &entry.server_name, &entry.remote_name).unwrap_or_else(|error| {
         ToolOutput::error(format!("failed to encode MCP tool result: {error}"))
     })
@@ -1375,43 +1519,33 @@ async fn call_mcp_entry_outcome(
 }
 
 pub fn tool_output(
-    result: CallToolResult,
+    mut result: CallToolResult,
     server_name: &str,
     remote_name: &str,
 ) -> Result<ToolOutput, serde_json::Error> {
     let success = !result.is_error();
-    let value = serde_json::to_value(&result)?;
-    let result_metadata = result.meta.as_ref();
-    let direct_content = direct_mcp_content(&result.content)?;
-    let contains_encrypted_content = direct_content.as_ref().is_some_and(|content| {
-        content
-            .iter()
-            .any(|item| matches!(item, ToolOutputContent::EncryptedContent { .. }))
-    });
-    let mut output = if contains_encrypted_content {
-        let mut output = ToolOutput::content(direct_content.unwrap_or_default());
-        output.success = success;
-        output.with_structured_result(value)
-    } else if let Some(content) = direct_content {
-        let mut output = ToolOutput::content(content);
-        output.success = success;
-        output.with_structured_result(value)
-    } else if let Some(structured_content) = result
-        .structured_content
-        .as_ref()
-        .filter(|content| !content.is_null())
-    {
-        ToolOutput::from_json(structured_content.clone(), success).with_structured_result(value)
+    project_blocks(&mut result.structured_content);
+    if let Some(meta) = &mut result.meta {
+        project_block(meta, false);
+        project_blocks(meta.values_mut());
+    }
+    let mut output = if let Some(content) = direct_mcp_content(&mut result.content)? {
+        ToolOutput::content(nanocode_image::prepare_content(content))
     } else {
-        ToolOutput::from_json(serde_json::to_value(&result.content)?, success)
-            .with_structured_result(value)
+        let body = match &result.structured_content {
+            Some(value) if !value.is_null() => value.clone(),
+            _ => serde_json::to_value(&result.content)?,
+        };
+        ToolOutput::from_json(body, success)
     };
-    output = output.with_metadata(json!({
-        "mcp_server": server_name,
-        "mcp_tool": remote_name,
-        "mcp_result_meta": result_metadata,
-    }));
-    Ok(output)
+    output.success = success;
+    Ok(output
+        .with_structured_result(serde_json::to_value(&result)?)
+        .with_metadata(json!({
+            "mcp_server": server_name,
+            "mcp_tool": remote_name,
+            "mcp_result_meta": result.meta,
+        })))
 }
 
 pub fn value_output(result: &Value, server_name: &str, remote_name: &str) -> ToolOutput {
@@ -1421,44 +1555,99 @@ pub fn value_output(result: &Value, server_name: &str, remote_name: &str) -> Too
         .unwrap_or_else(|| ToolOutput::json(result))
 }
 
+fn project_blocks<'a>(roots: impl IntoIterator<Item = &'a mut Value>) {
+    let mut pending: Vec<_> = roots.into_iter().collect();
+    while let Some(value) = pending.pop() {
+        match value {
+            Value::Array(items) => pending.extend(items),
+            Value::Object(fields) => {
+                project_block(fields, false);
+                pending.extend(fields.values_mut());
+            }
+            _ => {}
+        }
+    }
+}
+
+fn project_block(fields: &mut JsonObject, direct: bool) -> Option<ToolOutputContent> {
+    if !fields.contains_key("type") {
+        return None;
+    }
+    let block = ContentBlock(std::mem::take(fields));
+    let (display, provider) = match block.kind() {
+        ContentKind::Text { text, meta }
+            if content_meta_bool(meta, CODEX_ENCRYPTED_CONTENT_META_KEY) =>
+        {
+            (
+                preview::opaque(text),
+                direct.then(|| ToolOutputContent::EncryptedContent {
+                    encrypted_content: text.to_owned(),
+                }),
+            )
+        }
+        ContentKind::Image {
+            data,
+            mime_type,
+            meta,
+        } => (
+            json!({"type": "image", "mimeType": mime_type, "encoded_bytes": data.len()}),
+            direct.then(|| ToolOutputContent::InputImage {
+                image_url: media_data_url(data, mime_type),
+                detail: image_detail(meta),
+            }),
+        ),
+        ContentKind::Other
+            if block.content_type() == Some("resource")
+                && let Some(resource) = block.0.get("resource")
+                && let Some(blob) = resource["blob"].as_str() =>
+        {
+            (
+                json!({
+                    "type": "resource",
+                    "uri": resource["uri"],
+                    "mimeType": resource["mimeType"],
+                    "byte_len": blob.len(),
+                }),
+                None,
+            )
+        }
+        _ => {
+            *fields = block.0;
+            return None;
+        }
+    };
+    if let Value::Object(projected) = display {
+        *fields = projected;
+    }
+    provider
+}
+
 fn direct_mcp_content(
-    content: &[ContentBlock],
+    content: &mut [ContentBlock],
 ) -> Result<Option<Vec<ToolOutputContent>>, serde_json::Error> {
     let mut has_typed_content = false;
     let mut output = Vec::with_capacity(content.len());
     for item in content {
+        if let Some(provider) = project_block(&mut item.0, true) {
+            output.push(provider);
+            has_typed_content = true;
+            continue;
+        }
+        project_blocks(item.0.values_mut());
         let item = match item.kind() {
-            ContentKind::Text { text, meta }
-                if content_meta_bool(meta, CODEX_ENCRYPTED_CONTENT_META_KEY) =>
-            {
-                has_typed_content = true;
-                ToolOutputContent::EncryptedContent {
-                    encrypted_content: text.to_owned(),
-                }
-            }
             ContentKind::Text { text, .. } => ToolOutputContent::InputText {
                 text: text.to_owned(),
             },
-            ContentKind::Image {
-                data,
-                mime_type,
-                meta,
-            } => {
-                has_typed_content = true;
-                ToolOutputContent::InputImage {
-                    image_url: media_data_url(data, mime_type),
-                    detail: image_detail(meta),
-                }
-            }
             ContentKind::Audio {
                 data, mime_type, ..
             } => {
                 has_typed_content = true;
                 ToolOutputContent::InputAudio {
                     audio_url: media_data_url(data, mime_type),
+                    format: None,
                 }
             }
-            ContentKind::Other => ToolOutputContent::InputText {
+            _ => ToolOutputContent::InputText {
                 text: serde_json::to_string(item)?,
             },
         };
@@ -1601,17 +1790,23 @@ fn validate_server(name: &str, server: &McpServer) -> Result<(), McpBuildError> 
     if name.trim().is_empty() {
         return Err(McpBuildError::EmptyName);
     }
-    if let Some(option) = server.unsupported_option {
+    if let Some(option) = server
+        .unsupported_option
+        .or_else(|| server.conflicting_secret())
+    {
         return Err(McpBuildError::UnsupportedOption {
             server: name.to_owned(),
             option,
         });
     }
-    let (field, value) = match &server.transport {
-        config::McpTransport::Stdio { command, .. } => ("command", command.as_str()),
-        config::McpTransport::StreamableHttp { url, .. } => ("URL", url.as_str()),
+    let endpoint = match &server.transport {
+        config::McpTransport::Embedded(_) => None,
+        config::McpTransport::Stdio { command, .. } => Some(("command", command)),
+        config::McpTransport::StreamableHttp { url, .. } => Some(("URL", url)),
     };
-    if value.trim().is_empty() {
+    if let Some((field, value)) = endpoint
+        && value.trim().is_empty()
+    {
         return Err(McpBuildError::EmptyField {
             server: name.to_owned(),
             field,
@@ -1688,3 +1883,5 @@ fn tools_list_entry(name: &str, definition: &ToolDefinition, read_only: bool) ->
     }
     listed
 }
+
+pub use nanocode_types::StagedToolDescription;

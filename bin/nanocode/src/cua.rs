@@ -6,7 +6,7 @@ use nanocode_computer_repl::{browser, browser_socket};
 
 use crate::{
     cli::{CuaArgs, CuaCommand},
-    host::{self, Result},
+    host::Result,
 };
 
 mod command;
@@ -15,10 +15,6 @@ fn home() -> Result<PathBuf> {
     Ok(std::env::var_os("HOME")
         .map(PathBuf::from)
         .ok_or("HOME is not set")?)
-}
-
-fn state() -> Result<PathBuf> {
-    Ok(host::home_dir(None)?.join("browser"))
 }
 
 fn selected(home: &Path, names: &[String]) -> Result<Vec<browser::Browser>> {
@@ -52,6 +48,6 @@ fn run(command: &mut Command) -> Result<()> {
     Ok(())
 }
 
-pub async fn cua(args: CuaArgs) -> Result<()> {
-    command::cua(args).await
+pub async fn cua(args: CuaArgs, home: &Path) -> Result<()> {
+    command::cua(args, home.join("browser")).await
 }

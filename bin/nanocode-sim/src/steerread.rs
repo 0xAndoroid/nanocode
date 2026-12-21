@@ -27,8 +27,8 @@ use serde_json::json;
 use crate::{
     executor::{Clock, Ended},
     rng::{FNV_OFFSET, fnv},
-    steercarry::{epoch, event_stream},
     sqlstore::SimSql,
+    steercarry::{epoch, event_stream},
 };
 
 const SESSION: &str = "0190f5a2-7c1e-7000-8000-00000057ee14";
@@ -235,7 +235,7 @@ fn runtime(
         .without_defaults()
         .build()
         .map_err(|error| format!("tools: {error}"))?;
-    let builder = Nanocode::builder()
+    let builder = Nanocode::builder(crate::context())
         .claude(nanocode::ClaudeHarness::new(client))
         .tools(tools)
         .runner_management(false)

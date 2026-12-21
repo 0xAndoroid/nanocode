@@ -5,22 +5,16 @@ use std::{
     pin::Pin,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicU64, Ordering},
     },
-    task::{Context, Poll, Waker},
-    time::Duration,
 };
 
 use nanocode_agent_core::AgentHandle;
 use nanocode_code_mode::{
-    CodeModeToolset, ToolContext, ToolOutput, ToolOutputBody, ToolOutputContent,
-    code_mode::{CellJournals, CodeModeRuntime},
+    ToolContext, ToolOutput, ToolOutputBody,
     code_mode_description::{ExecLayout, exec_description_with},
     code_mode_spec::exec_spec_with,
-    embedded::{
-        CodeModeExecution, CodeModeHost, CodeModeHostError, CodeModeObserver, CodeModeUpdate,
-        EmbeddedToolMode, HostFuture, OwnedToolContext,
-    },
+    embedded::{CodeModeExecution, CodeModeHost, CodeModeHostError, EmbeddedToolMode, HostFuture},
 };
 use nanocode_durability::{
     FactLog,
@@ -30,15 +24,14 @@ use nanocode_durability::{
     },
 };
 use nanocode_gatelog::{
-    AtRisk, Block, Codec, Entry, GateStore, InputClass, LiveContext, MemoryGates, Outcome, Session,
+    AtRisk, Block, Codec, Entry, InputClass, LiveContext, MemoryGates, Outcome, Session,
     ThinkingRetention, Writer,
 };
 use nanocode_gates::{
     Extract, GateConfig, GateFacts, Messages, Policy, SharedGates, Tools as GateTools, Window,
-    cells::GateCells,
 };
 use nanocode_subagents::{AgentId, AgentTask, DEFAULT_MAX_SUBAGENTS, start_agents_observed};
-use nanocode_sync::Atom;
+use nanocode_sync::{Atom, FutureExt as _};
 use nanocode_tool_host::{
     TextPins, Tool, ToolDefinition, ToolExposure, ToolInput, ToolResult, Tools,
     effects::EffectClass, embedded::EmbeddedToolRuntime, runtime::ToolRuntime,
@@ -55,8 +48,6 @@ use crate::{
 
 use super::{PromptCacheMutation, PromptCacheStats};
 
-const OBSERVER_SPINS_MAX: usize = 512;
-
 pub fn run(
     seed: u64,
     _mutation: PromptCacheMutation,
@@ -65,11 +56,12 @@ pub fn run(
 ) -> Result<(), String> {
     check_gates_compaction_context_notice(seed, stats, digest)?;
     check_gatelog_reply_cancel_thinking(seed, stats, digest)?;
+    check_tool_host_python_only(seed, stats, digest)?;
     check_tool_host_nested_tools_sorted(seed, stats, digest)?;
     check_tool_host_direct_tools_sorted(seed, stats, digest)?;
     check_tool_host_code_mode_pins(seed, stats, digest)?;
+    check_python_environment_pins()?;
     check_code_mode_exec_desc_platform_drift(seed, stats, digest)?;
-    check_code_mode_replay_wall_time(seed, stats, digest)?;
     check_subagents_id_after_preamble(seed, stats, digest)?;
     Ok(())
 }
@@ -538,8 +530,12 @@ fn check_tool_host_nested_tools_sorted(
         let built = builder
             .build()
             .map_err(|error| format!("tools build nested: {error}"))?;
-        let runtime =
-            ToolRuntime::new_with_tools(PathBuf::from("/sim-workspace"), Vec::new(), &built);
+        let runtime = ToolRuntime::new_with_tools(
+            PathBuf::from("/sim-workspace"),
+            Vec::new(),
+            &built,
+            crate::context(),
+        );
         Ok(runtime.model_specs("pc-nested-session"))
     };
 
@@ -558,23 +554,23 @@ fn check_tool_host_nested_tools_sorted(
         );
     }
 
-    let exec_desc = specs_a
+    let python_desc = specs_a
         .iter()
-        .find(|spec| spec.name() == "exec")
+        .find(|spec| spec.name() == "python")
         .map(ToolDefinition::description)
-        .ok_or_else(|| "tool_host_nested_tools_unsorted: missing exec spec".to_owned())?;
+        .ok_or_else(|| "tool_host_nested_tools_unsorted: missing python spec".to_owned())?;
 
     let mut sorted_names = names.to_vec();
     sorted_names.sort_unstable();
     let mut prev_pos = 0usize;
     for name in &sorted_names {
-        let marker = format!("### `{name}`");
-        let pos = exec_desc.find(&marker).ok_or_else(|| {
-            format!("tool_host_nested_tools_unsorted: exec description missing heading {marker}")
+        let marker = format!("- `tools.{name}(");
+        let pos = python_desc.find(&marker).ok_or_else(|| {
+            format!("tool_host_nested_tools_unsorted: python description missing entry {marker}")
         })?;
         if pos < prev_pos {
             return Err(format!(
-                "tool_host_nested_tools_unsorted: nested tool {name} appeared out of sorted order in exec description"
+                "tool_host_nested_tools_unsorted: nested tool {name} appeared out of sorted order in python description"
             ));
         }
         prev_pos = pos;
@@ -630,8 +626,12 @@ fn check_tool_host_direct_tools_sorted(
         let built = builder
             .build()
             .map_err(|error| format!("tools build direct: {error}"))?;
-        let runtime =
-            ToolRuntime::new_with_tools(PathBuf::from("/sim-workspace"), Vec::new(), &built);
+        let runtime = ToolRuntime::new_with_tools(
+            PathBuf::from("/sim-workspace"),
+            Vec::new(),
+            &built,
+            crate::context(),
+        );
         Ok(runtime.model_specs("pc-direct-session"))
     };
 
@@ -705,11 +705,15 @@ fn check_tool_host_direct_tools_sorted(
 struct RecordingCodeModePins {
     pinned: Atom<BTreeMap<String, Arc<str>>>,
     code_mode_calls: AtomicU64,
+    python_contract: Atom<Option<String>>,
 }
 
 impl TextPins for RecordingCodeModePins {
-    fn pin(&self, key: &str, _contract: &str, text: &str) -> Option<Arc<str>> {
-        if key != "exec" && key != "wait" {
+    fn pin(&self, key: &str, contract: &str, text: &str) -> Option<Arc<str>> {
+        if key == "python" {
+            self.python_contract.set(Some(contract.to_owned()));
+        }
+        if !matches!(key, "exec" | "wait" | "python") {
             return None;
         }
         self.code_mode_calls.fetch_add(1, Ordering::SeqCst);
@@ -721,16 +725,26 @@ impl TextPins for RecordingCodeModePins {
 }
 
 struct StubEmbeddedCodeHost {
+    cells: bool,
+    mode: EmbeddedToolMode,
     definitions: Vec<ToolDefinition>,
 }
 
 impl CodeModeHost for StubEmbeddedCodeHost {
     fn tool_mode(&self) -> EmbeddedToolMode {
-        EmbeddedToolMode::CodeOnly
+        self.mode
+    }
+
+    fn supports_local_tools(&self, _: &str) -> bool {
+        true
+    }
+
+    fn forwards_mcp(&self, _: &str) -> bool {
+        true
     }
 
     fn supports_cells(&self) -> bool {
-        true
+        self.cells
     }
 
     fn tool_definitions(
@@ -742,11 +756,273 @@ impl CodeModeHost for StubEmbeddedCodeHost {
 
     fn execute<'a>(
         &'a self,
-        _source: &'a str,
+        source: &'a str,
         _context: ToolContext<'a>,
     ) -> HostFuture<'a, Result<CodeModeExecution, CodeModeHostError>> {
-        Box::pin(async { Err(CodeModeHostError::new("unused in pin test")) })
+        Box::pin(async move {
+            Ok(CodeModeExecution {
+                cell: None,
+                output: ToolOutputBody::Text(source.to_owned()),
+                success: true,
+                nested_calls: Vec::new(),
+                notifications: Vec::new(),
+                truncated: false,
+            })
+        })
     }
+}
+
+pub(super) fn python_context(python_only: Option<bool>) -> Arc<nanocode_home::SessionContext> {
+    Arc::new(nanocode_home::SessionContext::new(
+        PathBuf::from("/sim-home"),
+        nanocode_home::SessionSettings {
+            python_only,
+            ..Default::default()
+        },
+        Vec::new(),
+        nanocode_home::SessionShell::Disabled,
+        None,
+    ))
+}
+
+fn check_python_only_budget(context: Arc<nanocode_home::SessionContext>) -> Result<(), String> {
+    use nanocode_backend_codex::client::{Model, ModelConfig};
+    let tools = Tools::builder()
+        .without_defaults()
+        .code_mode_host(StubEmbeddedCodeHost {
+            cells: true,
+            mode: EmbeddedToolMode::Code,
+            definitions: Vec::new(),
+        })
+        .build()
+        .map_err(|error| format!("embedded Python budget: {error}"))?;
+    let runtime = nanocode_backend_codex::builtin_tools::tool_runtime(
+        "/sim-workspace",
+        &ModelConfig::for_sim(Model::Sol62),
+        &tools,
+        context,
+    );
+    let context = ToolContext::new("sim", "pc-python-only", "cell", &[], usize::MAX);
+    let source = r#"{"description":"probe","code":"print(1)"}"#;
+    let result = runtime
+        .execute_code(source, context)
+        .now_or_never()
+        .ok_or("embedded Python budget: host did not answer")?
+        .map_err(|error| format!("embedded Python budget: {error}"))?;
+    if !result.success || !matches!(&result.output, ToolOutputBody::Text(text) if text == source) {
+        return Err(format!(
+            "tool_host_python_only_keeps_budget: expected {source:?}, host received {:?}",
+            result.output
+        ));
+    }
+    Ok(())
+}
+
+fn check_tool_host_python_only(
+    seed: u64,
+    stats: &mut PromptCacheStats,
+    digest: &mut u64,
+) -> Result<(), String> {
+    use nanocode::tool_contract::ToolCollection as _;
+    let mut rng = Rng::derive(seed, "runtime:tool-host-python-only");
+    let workspace = ["Bash", "Edit", "Read", "Write"];
+    let names = ["Bash", "Edit", "Read", "Write", "mcp__cua_stub__js"];
+    let provided = "mcp__stub__echo";
+    let dispatcher = nanocode_code_mode::MCP_DISPATCH_TOOL;
+    let servers = "MCP servers (each starts on its first use):\n- `stub`: stub MCP server\n";
+    let dispatch = nanocode_tool_runtime::mcp::Mcp::builder()
+        .server(
+            "stub",
+            nanocode_tool_runtime::mcp::McpServer::stdio("false").description("stub MCP server"),
+        )
+        .build_dispatch()
+        .map_err(|error| format!("mcp dispatch python only: {error}"))?;
+    let mut builder = Tools::builder().without_defaults();
+    for name in workspace {
+        let tag = rng.draw();
+        builder = builder.tool(StubTool::new(
+            name,
+            format!("Session tool {name} doc tag={tag:08x}"),
+            "input",
+        ));
+    }
+    let built = builder
+        .tool(StubTool::new("update_plan", "Local plan", "plan"))
+        .direct_code_tools(["update_plan".to_owned()])
+        .shared_provider(Arc::new(StubProvider(StubTool::new(
+            provided,
+            "Provider tool echo",
+            "text",
+        ))))
+        .shared_provider(Arc::new(dispatch))
+        .build()
+        .and_then(|tools| {
+            tools.add_shared_tools([Arc::new(StubTool::new(
+                "mcp__cua_stub__js",
+                "Shared computer tool",
+                "code",
+            )) as Arc<dyn Tool>])
+        })
+        .map_err(|error| format!("tools build python only: {error}"))?;
+    let specs = |python_only: Option<bool>, tools: &Tools| {
+        let mut context = python_context(python_only);
+        Arc::get_mut(&mut context)
+            .expect("fresh context")
+            .settings
+            .hidden_tools = ["update_plan", "TodoWrite", provided, dispatcher]
+            .map(str::to_owned)
+            .to_vec();
+        let runtime = ToolRuntime::new_with_tools(
+            PathBuf::from("/sim-workspace"),
+            Vec::new(),
+            tools,
+            context,
+        );
+        (
+            runtime.model_specs("pc-python-only"),
+            ["update_plan", "TodoWrite"]
+                .iter()
+                .any(|name| runtime.contains(name) || runtime.can_call_direct(name)),
+            runtime.can_call_direct(provided),
+            runtime.contains(provided),
+            runtime.contains(dispatcher) && !runtime.can_call_direct(dispatcher),
+        )
+    };
+    let offered = |specs: &[ToolDefinition]| {
+        let mut offered = specs
+            .iter()
+            .map(ToolDefinition::name)
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        offered.sort();
+        offered
+    };
+    let (unset, leaked, unset_direct, _, unset_dispatch) = specs(None, &built);
+    if leaked
+        || offered(&unset) != ["Bash", "Edit", "Read", "Write", "mcp__cua_stub", "python"]
+        || !unset_direct
+    {
+        return Err(format!(
+            "tool_host_python_only_ignored: unset session offered {:?}, provider tool direct: {unset_direct}",
+            offered(&unset)
+        ));
+    }
+    let (set, leaked, set_direct, set_nested, set_dispatch) = specs(Some(true), &built);
+    if leaked || offered(&set) != ["python"] || set_direct || !set_nested {
+        return Err(format!(
+            "tool_host_python_only_ignored: python-only session offered {:?}, provider tool direct: {set_direct}, nested: {set_nested}",
+            offered(&set)
+        ));
+    }
+    let described = set
+        .iter()
+        .find(|spec| spec.name() == "python")
+        .map(ToolDefinition::description)
+        .unwrap_or_default();
+    if !unset_dispatch || !set_dispatch || !described.contains(servers) {
+        return Err(format!(
+            "tool_host_python_only_drops_mcp: MCP dispatcher nested only (unset: {unset_dispatch}, python-only: {set_dispatch}), python lists the servers: {}",
+            described.contains(servers)
+        ));
+    }
+    if !described.contains("`python` is the primary top-level tool")
+        || names
+            .iter()
+            .any(|name| !described.contains(&format!("tools.{name}(")))
+    {
+        return Err(
+            "tool_host_python_only_ignored: python does not describe every tool as nested"
+                .to_owned(),
+        );
+    }
+    let embedded = built.code_mode_host(StubEmbeddedCodeHost {
+        cells: true,
+        mode: EmbeddedToolMode::Direct,
+        definitions: vec![
+            StubTool::new("hand_read", "Read on the hand", "path").definition(),
+            StubTool::new("TodoWrite", "Hand list", "todos").definition(),
+        ],
+    });
+    let (host, leaked, _, _, dispatcher_nested) = specs(Some(true), &embedded);
+    if leaked
+        || offered(&host) != ["python"]
+        || host
+            .iter()
+            .any(|tool| tool.description().contains("tools.TodoWrite("))
+        || !dispatcher_nested
+        || !host.iter().any(|tool| {
+            tool.description().contains("tools.hand_read(") && tool.description().contains(servers)
+        })
+    {
+        return Err(format!(
+            "python-only embedded host lost Python, Hand or MCP: {:?}",
+            offered(&host)
+        ));
+    }
+    let mut budget = python_context(Some(true));
+    let settings = &mut Arc::get_mut(&mut budget).expect("fresh context").settings;
+    settings.web_search_command = Some(Vec::new());
+    settings.web_fetch_command = Some(Vec::new());
+    check_python_only_budget(budget)?;
+    let bytes = serde_json::to_vec(&set)
+        .map_err(|error| format!("serialize python-only specs: {error}"))?;
+    *digest = fnv(*digest, &bytes);
+    stats.runtime_checks += 1;
+    Ok(())
+}
+
+struct StubProvider(StubTool);
+
+impl nanocode_tool_host::runtime::DynamicToolProvider for StubProvider {
+    fn available_definitions(&self) -> Vec<ToolDefinition> {
+        vec![self.0.definition()]
+    }
+}
+
+fn check_python_environment_pins() -> Result<(), String> {
+    for cells in [None, Some(false), Some(true)] {
+        let render = |note: Option<&str>| -> Result<String, String> {
+            let pins = Arc::new(RecordingCodeModePins::default());
+            let mut tools = Tools::builder().without_defaults().text_pins(pins.clone());
+            if let Some(cells) = cells {
+                tools = tools.code_mode_host(StubEmbeddedCodeHost {
+                    cells,
+                    mode: EmbeddedToolMode::CodeOnly,
+                    definitions: Vec::new(),
+                });
+            }
+            let mut context = python_context(Some(true));
+            Arc::get_mut(&mut context)
+                .expect("fresh context")
+                .settings
+                .python_environment_note = note.map(str::to_owned);
+            let runtime = ToolRuntime::new_with_tools(
+                "/sim-workspace",
+                Vec::new(),
+                &tools.build().map_err(|error| error.to_string())?,
+                context,
+            );
+            let specs = runtime.model_specs("environment");
+            let python = specs
+                .iter()
+                .find(|tool| tool.name() == "python")
+                .ok_or("missing python")?;
+            let description = python.description();
+            if !description.contains("CPython")
+                || note.is_some_and(|note| !description.contains(note))
+            {
+                return Err(format!("incorrect Python environment for {cells:?}"));
+            }
+            pins.python_contract
+                .read(Clone::clone)
+                .ok_or_else(|| "missing Python text pin".into())
+        };
+        if render(None)? != render(Some(""))? || render(Some("host A"))? == render(Some("host B"))?
+        {
+            return Err(format!("Python environment pin drift for {cells:?}"));
+        }
+    }
+    Ok(())
 }
 
 fn check_tool_host_code_mode_pins(
@@ -773,29 +1049,33 @@ fn check_tool_host_code_mode_pins(
             ))
             .build()
             .map_err(|error| format!("tools build pins rt: {error}"))?;
-        let runtime =
-            ToolRuntime::new_with_tools(PathBuf::from("/sim-workspace"), Vec::new(), &built);
+        let runtime = ToolRuntime::new_with_tools(
+            PathBuf::from("/sim-workspace"),
+            Vec::new(),
+            &built,
+            crate::context(),
+        );
         Ok(runtime.model_specs("pc-pins-rt"))
     };
 
     let rt_v1 = build_rt(format!("Version 1 description tag={v1_tag:016x}"))?;
     let rt_v2 = build_rt(format!("Version 2 DRIFTED description tag={v2_tag:016x}"))?;
-    let rt_exec_v1 = rt_v1
+    let rt_python_v1 = rt_v1
         .iter()
-        .find(|spec| spec.name() == "exec")
+        .find(|spec| spec.name() == "python")
         .map(ToolDefinition::description)
-        .ok_or_else(|| "tool_host_code_mode_pins_skipped: missing rt exec v1".to_owned())?;
-    let rt_exec_v2 = rt_v2
+        .ok_or_else(|| "tool_host_code_mode_pins_skipped: missing rt python v1".to_owned())?;
+    let rt_python_v2 = rt_v2
         .iter()
-        .find(|spec| spec.name() == "exec")
+        .find(|spec| spec.name() == "python")
         .map(ToolDefinition::description)
-        .ok_or_else(|| "tool_host_code_mode_pins_skipped: missing rt exec v2".to_owned())?;
+        .ok_or_else(|| "tool_host_code_mode_pins_skipped: missing rt python v2".to_owned())?;
 
-    if rt_pins.code_mode_calls.load(Ordering::SeqCst) == 0 || rt_exec_v1 != rt_exec_v2 {
+    if rt_pins.code_mode_calls.load(Ordering::SeqCst) == 0 || rt_python_v1 != rt_python_v2 {
         return Err(format!(
-            "tool_host_code_mode_pins_skipped: ToolRuntime exec description was not pinned (pin_calls={}, equal={})",
+            "tool_host_code_mode_pins_skipped: ToolRuntime python description was not pinned (pin_calls={}, equal={})",
             rt_pins.code_mode_calls.load(Ordering::SeqCst),
-            rt_exec_v1 == rt_exec_v2
+            rt_python_v1 == rt_python_v2
         ));
     }
 
@@ -815,6 +1095,8 @@ fn check_tool_host_code_mode_pins(
             .without_defaults()
             .text_pins(Arc::clone(&emb_pins) as Arc<dyn TextPins>)
             .code_mode_host(StubEmbeddedCodeHost {
+                cells: true,
+                mode: EmbeddedToolMode::CodeOnly,
                 definitions: host_defs,
             })
             .build()
@@ -829,27 +1111,27 @@ fn check_tool_host_code_mode_pins(
 
     let emb_v1 = build_emb(format!("Embedded v1 description tag={v1_tag:016x}"))?;
     let emb_v2 = build_emb(format!("Embedded v2 DRIFTED description tag={v2_tag:016x}"))?;
-    let emb_exec_v1 = emb_v1
+    let emb_python_v1 = emb_v1
         .iter()
-        .find(|spec| spec.name() == "exec")
+        .find(|spec| spec.name() == "python")
         .map(ToolDefinition::description)
-        .ok_or_else(|| "tool_host_code_mode_pins_skipped: missing emb exec v1".to_owned())?;
-    let emb_exec_v2 = emb_v2
+        .ok_or_else(|| "tool_host_code_mode_pins_skipped: missing emb python v1".to_owned())?;
+    let emb_python_v2 = emb_v2
         .iter()
-        .find(|spec| spec.name() == "exec")
+        .find(|spec| spec.name() == "python")
         .map(ToolDefinition::description)
-        .ok_or_else(|| "tool_host_code_mode_pins_skipped: missing emb exec v2".to_owned())?;
+        .ok_or_else(|| "tool_host_code_mode_pins_skipped: missing emb python v2".to_owned())?;
 
-    if emb_pins.code_mode_calls.load(Ordering::SeqCst) == 0 || emb_exec_v1 != emb_exec_v2 {
+    if emb_pins.code_mode_calls.load(Ordering::SeqCst) == 0 || emb_python_v1 != emb_python_v2 {
         return Err(format!(
-            "tool_host_code_mode_pins_skipped: EmbeddedToolRuntime exec description was not pinned (pin_calls={}, equal={})",
+            "tool_host_code_mode_pins_skipped: EmbeddedToolRuntime python description was not pinned (pin_calls={}, equal={})",
             emb_pins.code_mode_calls.load(Ordering::SeqCst),
-            emb_exec_v1 == emb_exec_v2
+            emb_python_v1 == emb_python_v2
         ));
     }
 
-    *digest = fnv(*digest, rt_exec_v2.as_bytes());
-    *digest = fnv(*digest, emb_exec_v2.as_bytes());
+    *digest = fnv(*digest, rt_python_v2.as_bytes());
+    *digest = fnv(*digest, emb_python_v2.as_bytes());
     stats.runtime_checks += 1;
     stats.cache_hits += 1;
     Ok(())
@@ -933,206 +1215,7 @@ fn check_code_mode_exec_desc_platform_drift(
 }
 
 // ---------------------------------------------------------------------------
-// 7. code_mode_replay_wall_time_resets
-// ---------------------------------------------------------------------------
-
-struct HoldToolset {
-    release: Arc<AtomicBool>,
-}
-
-impl CodeModeToolset for HoldToolset {
-    fn nested_tool_metadata(&self) -> Vec<Value> {
-        vec![json!({
-            "kind": "function",
-            "name": "hold",
-            "tool_name": "hold",
-            "description": "Holds until released"
-        })]
-    }
-
-    fn execute_nested<'a>(
-        &'a self,
-        name: &'a str,
-        _input: Value,
-        _context: ToolContext<'a>,
-    ) -> HostFuture<'a, ToolOutput> {
-        if name != "hold" {
-            return Box::pin(async { ToolOutput::error("unexpected tool") });
-        }
-        if !self.release.load(Ordering::SeqCst) {
-            return Box::pin(std::future::pending());
-        }
-        Box::pin(async { ToolOutput::text("released-ok") })
-    }
-}
-
-struct NullCodeModeObserver;
-
-impl CodeModeObserver for NullCodeModeObserver {
-    fn update(&mut self, _update: CodeModeUpdate<'_>) {}
-}
-
-fn sim_cell_context(session: &str, call_id: &str) -> OwnedToolContext {
-    OwnedToolContext {
-        instruction_revision: None,
-        model: String::new(),
-        session_id: session.to_owned(),
-        root_session_id: None,
-        call_id: call_id.to_owned(),
-        turn_id: None,
-        history: Arc::default(),
-        output_token_budget: nanocode_code_mode::contract::DEFAULT_TOOL_OUTPUT_TOKENS,
-        host_context: None,
-        tool_settings: Default::default(),
-        cell_gate: None,
-        deferred_output: false,
-    }
-}
-
-fn spin_cell<T>(
-    future: &mut Pin<&mut impl Future<Output = T>>,
-    spawned: &mut Vec<nanocode_platform::HostFuture>,
-    clock: &Clock,
-) -> Option<T> {
-    let mut cx = Context::from_waker(Waker::noop());
-    for _ in 0..OBSERVER_SPINS_MAX {
-        if let Poll::Ready(value) = future.as_mut().poll(&mut cx) {
-            return Some(value);
-        }
-        spawned.extend(host::spawned().into_iter().map(|(future, _)| future));
-        spawned.retain_mut(|future| future.as_mut().poll(&mut cx).is_pending());
-        if !clock.advance_to_next() {
-            std::thread::yield_now();
-        }
-    }
-    None
-}
-
-fn render_output_text(output: &ToolOutputBody) -> String {
-    match output {
-        ToolOutputBody::Text(text) => text.clone(),
-        ToolOutputBody::Content(items) => items
-            .iter()
-            .filter_map(|item| match item {
-                ToolOutputContent::InputText { text } => Some(text.as_str()),
-                _ => None,
-            })
-            .collect::<Vec<_>>()
-            .join(""),
-    }
-}
-
-fn parse_wall_time_seconds(rendered: &str) -> Option<f64> {
-    let line = rendered
-        .lines()
-        .find(|line| line.starts_with("Wall time "))?;
-    let rest = line.strip_prefix("Wall time ")?;
-    let number = rest.strip_suffix(" seconds")?;
-    number.parse::<f64>().ok()
-}
-
-fn check_code_mode_replay_wall_time(
-    seed: u64,
-    stats: &mut PromptCacheStats,
-    digest: &mut u64,
-) -> Result<(), String> {
-    let mut rng = Rng::derive(seed, "runtime:code-mode-replay-wall-time");
-    let yield_ms = rng.range(120, 350);
-    let advance_ms = rng.range(4_000, 6_500);
-    let session_id = format!("pc-cell-wall-{seed:016x}");
-    let call_id = format!("exec-wall-{seed:016x}");
-    let source = format!(
-        "// @exec: {{\"yield_time_ms\": {yield_ms}}}\nconst res = await tools.hold({{}});\ntext(res);\n"
-    );
-
-    let clock = Clock::new();
-    let rendered = host::entered(seed ^ 0x707, &clock, || -> Result<String, String> {
-        let store = Arc::new(MemoryGates::new());
-        let release = Arc::new(AtomicBool::new(false));
-        let toolset = Arc::new(HoldToolset {
-            release: Arc::clone(&release),
-        });
-
-        let mut first = CodeModeRuntime::new_with_turn(Arc::new(AtomicU64::new(1)));
-        first.set_journals(CellJournals::with_sink(GateCells::new_sync(
-            Arc::clone(&store) as Arc<dyn GateStore + Send + Sync>,
-        )));
-
-        let mut spawned = Vec::new();
-        {
-            let exec = first.execute(
-                &source,
-                Arc::clone(&toolset) as Arc<dyn CodeModeToolset>,
-                sim_cell_context(&session_id, &call_id),
-            );
-            let mut exec = std::pin::pin!(exec);
-            let execution = spin_cell(&mut exec, &mut spawned, &clock).ok_or_else(|| {
-                "code_mode_replay_wall_time_resets: initial exec never yielded".to_owned()
-            })?;
-            if !execution.cell.is_some_and(|cell| cell.running) {
-                return Err(
-                    "code_mode_replay_wall_time_resets: initial exec finished instead of yielding"
-                        .to_owned(),
-                );
-            }
-        }
-        // Drop the first runtime and all its background tasks to force cold journal revival.
-        spawned.clear();
-        drop(first);
-
-        // Advance simulated wall clock across the cold pause, then release the nested tool.
-        clock.skip(Duration::from_millis(advance_ms));
-        release.store(true, Ordering::SeqCst);
-
-        let mut second = CodeModeRuntime::new_with_turn(Arc::new(AtomicU64::new(2)));
-        second.set_journals(CellJournals::with_sink(GateCells::new_sync(
-            Arc::clone(&store) as Arc<dyn GateStore + Send + Sync>,
-        )));
-
-        let mut observer = NullCodeModeObserver;
-        let recovered = {
-            let recover = second.recover_with_updates(
-                Arc::clone(&toolset) as Arc<dyn CodeModeToolset>,
-                sim_cell_context(&session_id, &call_id),
-                &mut observer,
-            );
-            let mut recover = std::pin::pin!(recover);
-            spin_cell(&mut recover, &mut spawned, &clock)
-                .ok_or_else(|| {
-                    "code_mode_replay_wall_time_resets: recover_with_updates never settled"
-                        .to_owned()
-                })?
-                .ok_or_else(|| {
-                    "code_mode_replay_wall_time_resets: recover_with_updates returned None"
-                        .to_owned()
-                })?
-        };
-        spawned.clear();
-        drop(second);
-
-        Ok(render_output_text(&recovered.output))
-    })?;
-
-    let reported_s = parse_wall_time_seconds(&rendered).ok_or_else(|| {
-        format!(
-            "code_mode_replay_wall_time_resets: recovered output lacked Wall time header: {rendered:?}"
-        )
-    })?;
-    let expected_min_s = ((yield_ms + advance_ms) as f64 / 1000.0) - 0.5;
-    if reported_s < expected_min_s {
-        return Err(format!(
-            "code_mode_replay_wall_time_resets: recovered Wall time reset to {reported_s:.1}s (expected >= {expected_min_s:.1}s for yield={yield_ms}ms + advance={advance_ms}ms); output={rendered:?}"
-        ));
-    }
-
-    *digest = fnv(*digest, rendered.as_bytes());
-    stats.runtime_checks += 1;
-    stats.cold_resumes += 1;
-    Ok(())
-}
-
-// ---------------------------------------------------------------------------
-// 8. subagents_id_before_preamble
+// 7. subagents_id_before_preamble
 // ---------------------------------------------------------------------------
 
 fn extract_prompt_text(value: &Value) -> String {

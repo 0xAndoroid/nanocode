@@ -12,6 +12,7 @@ description = "Shared prompt image preparation"
 memchr.workspace = true
 nanocode-sys.workspace = true
 nanocode-trace.workspace = true
+nanocode-audio.workspace = true
 nanocode-types-core = { workspace = true  }
 nanocode-sync.workspace = true
 nanocode-compression.workspace = true

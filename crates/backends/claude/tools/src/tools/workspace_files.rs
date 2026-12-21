@@ -36,10 +36,14 @@ pub struct ClaudeWorkspaceFiles {
     read_first: bool,
     read_token_budget: usize,
     reads: Arc<Atom<HashMap<PathBuf, Seen>>>,
+    context: Arc<nanocode_home::SessionContext>,
 }
 
 impl ClaudeWorkspaceFiles {
-    pub fn new(root: impl AsRef<Path>) -> Result<Self, String> {
+    pub fn new(
+        root: impl AsRef<Path>,
+        context: Arc<nanocode_home::SessionContext>,
+    ) -> Result<Self, String> {
         let given = root.as_ref();
         let root = fs::canonicalize(given).map_err(|e| format!("workspace root: {e}"))?;
         if !root.is_dir() {
@@ -53,10 +57,14 @@ impl ClaudeWorkspaceFiles {
             read_first: false,
             read_token_budget: usize::MAX,
             reads: Arc::default(),
+            context,
         })
     }
 
-    pub fn machine(directory: impl AsRef<Path>) -> Result<Self, String> {
+    pub fn machine(
+        directory: impl AsRef<Path>,
+        context: Arc<nanocode_home::SessionContext>,
+    ) -> Result<Self, String> {
         let base = fs::canonicalize(directory.as_ref()).map_err(|e| format!("directory: {e}"))?;
         if !base.is_dir() {
             return Err("directory is not a directory".into());
@@ -74,10 +82,14 @@ impl ClaudeWorkspaceFiles {
             read_first: false,
             read_token_budget: usize::MAX,
             reads: Arc::default(),
+            context,
         })
     }
 
-    pub fn confined(directory: impl AsRef<Path>) -> Result<Self, String> {
+    pub fn confined(
+        directory: impl AsRef<Path>,
+        context: Arc<nanocode_home::SessionContext>,
+    ) -> Result<Self, String> {
         let base = fs::canonicalize(directory.as_ref()).map_err(|e| format!("directory: {e}"))?;
         if !base.is_dir() {
             return Err("directory is not a directory".into());
@@ -90,6 +102,7 @@ impl ClaudeWorkspaceFiles {
             read_first: false,
             read_token_budget: usize::MAX,
             reads: Arc::default(),
+            context,
         })
     }
 
@@ -197,12 +210,7 @@ impl ClaudeWorkspaceFiles {
         nanocode_platform::spawn_blocking(move || {
             let mut media = None;
             if name == "Read" {
-                let fields = input.as_object().ok_or("Read input must be an object")?;
-                if let Some(key) = fields.keys().find(|k| {
-                    !["file_path", "offset", "limit", "pages", "allow_large"].contains(&k.as_str())
-                }) {
-                    return Err(format!("unsupported Read option: {key}"));
-                }
+                super::text_files::check(&name, &input)?;
                 if input.get("allow_large").is_some_and(|v| !v.is_boolean()) {
                     return Err("allow_large must be a boolean".into());
                 }
@@ -331,8 +339,13 @@ impl ClaudeWorkspaceFiles {
         let (_, path) = self.file(file_path)?;
         let metadata = fs::metadata(&path).map_err(|e| format!("read: {e}"))?;
         let size = metadata.len();
-        let read =
-            super::text_files::read_view(file_path, size, input, self.read_token_budget, || {
+        let read = super::text_files::read_view(
+            file_path,
+            size,
+            input,
+            self.read_token_budget,
+            &self.context,
+            || {
                 let mut file = fs::File::open(&path).map_err(|e| format!("read: {e}"))?;
                 let mut last = [0u8];
                 let trailing = size > 0
@@ -345,7 +358,8 @@ impl ClaudeWorkspaceFiles {
                     .lines()
                     .map(|line| line.map_err(|e| format!("read: {e}")))
                     .chain(trailing.then(|| Ok(String::new()))))
-            });
+            },
+        );
         let (text, whole) = read?;
         let paged = input
             .get("limit")

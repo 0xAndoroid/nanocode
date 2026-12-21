@@ -28,6 +28,7 @@ pub(super) fn build_inner(mut builder: ClaudeBuilder) -> Result<(Arc<State>, Age
     recipe.initial_developer_notices = Vec::new();
     recipe.lineage = None;
     recipe.conversation_id = None;
+    recipe.model_choice = super::ModelChoice::Configured;
     recipe.system_context = None;
 
     recipe.policy = None;
@@ -112,11 +113,20 @@ pub(super) fn build_inner(mut builder: ClaudeBuilder) -> Result<(Arc<State>, Age
     let mut turn_hold = Vec::new();
     let mut round_notices = Vec::new();
     let mut working_directory = None;
+    let mut tool_runtime = None;
     let mut nested_tools = None;
     let mut recovery = None;
     let mut abandon = None;
     if let Some(factory) = &builder.tools_factory {
         let native = factory(handle.clone())?;
+        if let Some((catalog, _, _, _, _)) = &native.shared_catalog
+            && catalog.exposure() == nanocode_tool_host::ToolExposure::CodeModeOnly
+            && !catalog.has_direct_code_tools()
+            && (cfg!(not(target_family = "wasm")) || catalog.has_code_mode_host())
+        {
+            builder.code_only = true;
+        }
+        tool_runtime = native.tool_runtime;
         nested_tools = native.nested_tools;
         recovery = native.recovery;
         abandon = native.abandon;
@@ -344,6 +354,7 @@ pub(super) fn build_inner(mut builder: ClaudeBuilder) -> Result<(Arc<State>, Age
             nested_tools: nested_tools.clone(),
             recovery: recovery.clone(),
             abandon: abandon.clone(),
+            tool_runtime: tool_runtime.clone(),
             shared_catalog: None,
             shared_tool_names: HashSet::new(),
             shared_shutdown: None,
@@ -407,20 +418,18 @@ pub(super) fn build_inner(mut builder: ClaudeBuilder) -> Result<(Arc<State>, Age
     if let Some(every) = builder.stall_nudge {
         let stall = Arc::new(crate::deadline::Stall::new(every));
         for (name, handler) in &mut handlers {
-            if matches!(name.as_str(), "exec" | "wait" | "Bash") {
+            if matches!(name.as_str(), "python" | "exec" | "wait" | "Bash") {
                 *handler = stall_nudge_handler(handler.clone(), stall.clone(), builder.deadline);
             }
         }
     }
     let async_cells = if builder.async_tools {
         super::async_tools::install(
-            &mut definitions,
             &mut handlers,
             &mut builder.dynamic_tools,
-            &builder.tool_hooks,
-            &mut cells,
+            &cells,
             builder.async_tool_yield,
-        )
+        )?
     } else {
         None
     };
@@ -473,6 +482,19 @@ pub(super) fn build_inner(mut builder: ClaudeBuilder) -> Result<(Arc<State>, Age
             )
         });
     restored.developer_notices.extend(stopped);
+    let context = Arc::clone(&builder.claude.context);
+    let settings = &context.settings;
+    let live_settings = nanocode_agent_core::pinned_settings(settings);
+    let repin = !crate::sim::mutated(crate::sim::Mutation::SettingsChangeKeepsPin)
+        && restored.context.as_ref().is_some_and(|kept| {
+            nanocode_agent_core::settings_repin(kept.settings.as_deref(), live_settings.as_deref())
+        });
+    if repin
+        || (crate::sim::mutated(crate::sim::Mutation::PinDropsOnSettings)
+            && (builder.hand_environment.is_some() || settings.overrides_prefix()))
+    {
+        restored.context = None;
+    }
     let kept_prefix = restored
         .context
         .as_ref()
@@ -546,7 +568,7 @@ pub(super) fn build_inner(mut builder: ClaudeBuilder) -> Result<(Arc<State>, Age
     let runtime = runtime.with_lineage(lineage.clone());
     let session_events = runtime.events();
     let system_blocks = builder.system_blocks.map(Arc::new).or_else(|| {
-        builder.system.is_empty().then(|| {
+        (builder.system.is_empty() && !settings.exact_instructions).then(|| {
             crate::instructions::default_system_blocks(
                 builder.code_only,
                 &builder.claude.model,
@@ -560,7 +582,11 @@ pub(super) fn build_inner(mut builder: ClaudeBuilder) -> Result<(Arc<State>, Age
         .environment
         .as_ref()
         .is_some_and(crate::ClaudeEnvironment::fixes_date);
-    let given_context = builder.system_context;
+    let given_context = if settings.exact_instructions {
+        Some((String::new(), None))
+    } else {
+        builder.system_context
+    };
     let kept_context = restored.context.clone();
     let requested_at = kept_context.as_ref().map_or(0, |context| context.requested);
     let finish_check = builder.finish_check
@@ -622,6 +648,7 @@ pub(super) fn build_inner(mut builder: ClaudeBuilder) -> Result<(Arc<State>, Age
         thinking_mode: AtomicThinkingMode::new(builder.thinking_mode),
         keep_thinking: builder.keep_thinking,
         thinking_retention: builder.thinking_retention,
+        image_elision: builder.image_elision,
         fast_mode: AtomicBool::new(builder.fast_mode),
         message_diagnostics: builder.message_diagnostics,
         tool_input_deltas: builder.tool_input_deltas,
@@ -659,7 +686,14 @@ pub(super) fn build_inner(mut builder: ClaudeBuilder) -> Result<(Arc<State>, Age
             if let Some(store) = &builder.wire_chunk_store {
                 cache.set_chunk_store(Arc::clone(store));
             }
-            if let Some(seed) = builder.folded_wire_seed.clone() {
+            let elision_rewrites_planted = (builder.image_elision != ImageElision::Off
+                || builder.folded_image_elision != ImageElision::Off)
+                && restored
+                    .conversation
+                    .messages
+                    .iter()
+                    .any(images::history_has_tool_result_image);
+            if !elision_rewrites_planted && let Some(seed) = builder.folded_wire_seed.clone() {
                 cache.plant_seed(
                     seed,
                     !crate::sim::mutated(crate::sim::Mutation::WireSeedUnverified),
@@ -700,7 +734,9 @@ pub(super) fn build_inner(mut builder: ClaudeBuilder) -> Result<(Arc<State>, Age
             false => builder.images,
         },
         blob_sizes: Atom::default(),
+        elided_memo: Atom::default(),
         session_id,
+        session_context: Arc::clone(&context),
         lineage,
         conversation_id,
         workspace: builder.workspace,
@@ -711,7 +747,6 @@ pub(super) fn build_inner(mut builder: ClaudeBuilder) -> Result<(Arc<State>, Age
         host_context: builder.host_context,
         system: builder.system,
         system_blocks,
-        system_value: std::sync::OnceLock::new(),
         tools: definitions,
         adapter_cleanup,
         adapter_shutdown,
@@ -735,7 +770,9 @@ pub(super) fn build_inner(mut builder: ClaudeBuilder) -> Result<(Arc<State>, Age
         lean_cells: builder.lean_cells,
         low_effort_rounds: builder.low_effort_rounds,
         persist_finish: builder.persist_finish,
-        persistence_nudge: builder.persistence_nudge || builder.headless,
+        persistence_nudge: settings
+            .persistence_nudge
+            .unwrap_or(builder.persistence_nudge || builder.headless),
         codesign: builder.codesign,
         finish_ambiguity: builder.finish_ambiguity,
         finish_tool_truth: builder.finish_tool_truth,
@@ -761,7 +798,7 @@ pub(super) fn build_inner(mut builder: ClaudeBuilder) -> Result<(Arc<State>, Age
         handlers,
         discovered,
         client_tool_search: builder.client_tool_search,
-        upstream_context: builder.upstream_context,
+        upstream_context: builder.upstream_context && !settings.exact_instructions,
         code_only: builder.code_only,
         parallel_tools: builder.parallel_tools,
         parallel_safe_tools: builder.parallel_safe_tools,
@@ -809,15 +846,17 @@ pub(super) fn build_inner(mut builder: ClaudeBuilder) -> Result<(Arc<State>, Age
         refreshes: AtomicU64::new(0),
         refreshed: Atom::default(),
         this: std::sync::OnceLock::new(),
-        context: std::sync::OnceLock::new(),
+        context: Atom::default(),
         given_context,
         environment: builder.environment,
         fixed_date,
         kept_context,
+        live_settings,
         folded_system: builder.folded_system,
         kept_prefix: Atom::new(kept_prefix),
         sent_prefix: Atom::default(),
-        offered: std::sync::OnceLock::new(),
+        transient: builder.transient,
+        tool_runtime,
         boundary_stale: AtomicBool::new(false),
         summary_refused: AtomicBool::new(summary_refused),
         policy: builder.policy,
@@ -850,11 +889,15 @@ pub(super) fn build_inner(mut builder: ClaudeBuilder) -> Result<(Arc<State>, Age
                 .steering()
                 .run(move |turns| {
                     Box::pin(async move {
-                        let (_, turn) = turns
+                        let (key, turn) = turns
                             .iter_mut()
                             .filter(|(_, turn)| turn.accepting)
                             .min_by_key(|(key, _)| key.0)?;
-                        Some(owner.steer_turn(turn, None, text.into()).await)
+                        Some(
+                            owner
+                                .steer_turn(turn, *key, None, text.into(), SteerPriority::Next)
+                                .await,
+                        )
                     })
                 })
                 .await;

@@ -9,6 +9,7 @@ mod message;
 mod peer;
 #[cfg(not(target_family = "wasm"))]
 mod queue;
+mod uptime;
 pub mod wire;
 
 use std::{collections::HashMap, sync::Arc};
@@ -47,6 +48,7 @@ pub use peer::{
     PeerStatReply, PeerTransport, base64_decode, base64_encode, constant_time_eq, copy_between,
     hex_encode, parse_copy_request, random_token,
 };
+pub use uptime::Uptime;
 pub use wire::{
     WIRE_CHUNK_BYTES_MAX, WIRE_HEADER, WIRE_ZSTD_STREAM, WireDecoder, WireEncoder, negotiate_wire,
 };
@@ -376,6 +378,30 @@ pub struct HandCapability {
 }
 
 pub const MOVE_CAPABILITY: &str = "move";
+pub const MCP_FORWARDING_CAPABILITY: &str = "mcp_forwarding";
+pub const KEEPS_RUNTIME_CAPABILITY: &str = "keeps_runtime";
+
+#[must_use]
+pub fn mcp_forwarding_capability() -> HandCapability {
+    HandCapability {
+        name: MCP_FORWARDING_CAPABILITY.to_owned(),
+        description: "Forwards MCP calls from its python cells to its brain".to_owned(),
+        tools: Vec::new(),
+        permission: HandPermission::Granted,
+    }
+}
+
+#[must_use]
+pub fn keeps_runtime_capability() -> HandCapability {
+    HandCapability {
+        name: KEEPS_RUNTIME_CAPABILITY.to_owned(),
+        description:
+            "Keeps its runtime across brain connections, so a brain that redials resumes its calls"
+                .to_owned(),
+        tools: Vec::new(),
+        permission: HandPermission::Granted,
+    }
+}
 
 #[must_use]
 pub fn move_capability() -> HandCapability {
@@ -544,6 +570,10 @@ pub trait RemoteTransport: Send + Sync + 'static {
     ) -> Result<(), CodeModeHostError>;
 }
 
+fn web_tool(name: &str) -> bool {
+    matches!(name, "web__run" | "WebSearch" | "WebFetch" | "search_web")
+}
+
 pub trait HandToolSelection: Send + Sync + 'static {
     fn allows(&self, session_id: &str, backend: &str, name: &str) -> bool;
 }
@@ -554,8 +584,10 @@ pub struct RemoteCodeModeHost {
     hand: Atom<Option<String>>,
     selection: Option<Arc<dyn HandToolSelection>>,
     backends: Atom<HashMap<String, String>>,
+    brain_web: Atom<std::collections::HashSet<String>>,
     description: Option<HandDescription>,
     job_notices: bool,
+    forwards_mcp: bool,
     barrier: Option<Arc<dyn RemoteBarrier>>,
 }
 
@@ -567,8 +599,10 @@ impl RemoteCodeModeHost {
             hand: Atom::default(),
             selection: None,
             backends: Atom::default(),
+            brain_web: Atom::default(),
             description: None,
             job_notices: false,
+            forwards_mcp: false,
             barrier: None,
         }
     }
@@ -588,6 +622,10 @@ impl RemoteCodeModeHost {
     #[must_use]
     pub fn described(mut self, catalog: &RemoteCatalog) -> Self {
         self.job_notices = catalog.job_notices;
+        self.forwards_mcp = catalog
+            .capabilities
+            .iter()
+            .any(|capability| capability.name == MCP_FORWARDING_CAPABILITY);
         self.description = Some(HandDescription {
             workspace: catalog.workspace.clone(),
             environment: catalog.environment.clone(),
@@ -599,7 +637,11 @@ impl RemoteCodeModeHost {
             capabilities: catalog
                 .capabilities
                 .iter()
-                .filter(|capability| capability.name != MOVE_CAPABILITY)
+                .filter(|capability| {
+                    capability.name != MOVE_CAPABILITY
+                        && capability.name != MCP_FORWARDING_CAPABILITY
+                        && capability.name != KEEPS_RUNTIME_CAPABILITY
+                })
                 .cloned()
                 .collect(),
             tools_only: catalog.tools_only,
@@ -638,21 +680,36 @@ impl RemoteCodeModeHost {
     }
 
     fn selected_tools(&self, session_id: &str) -> Result<Option<Vec<String>>, CodeModeHostError> {
-        let Some(selection) = &self.selection else {
+        let brain_web = self
+            .brain_web
+            .read(|sessions| sessions.contains(session_id));
+        if !brain_web && self.selection.is_none() {
             return Ok(None);
+        }
+        let policy = match &self.selection {
+            None => None,
+            Some(selection) => {
+                let backend = self
+                    .backends
+                    .read(|backends| backends.get(session_id).cloned())
+                    .ok_or_else(|| {
+                        CodeModeHostError::unsent(
+                            "the session has no registered backend; nothing was dispatched",
+                        )
+                    })?;
+                Some((selection, backend))
+            }
         };
-        let backend = self
-            .backends
-            .read(|backends| backends.get(session_id).cloned())
-            .ok_or_else(|| {
-                CodeModeHostError::unsent(
-                    "the session has no registered backend; nothing was dispatched",
-                )
-            })?;
         let selected: Vec<String> = self
             .definitions
             .iter()
-            .filter(|definition| selection.allows(session_id, &backend, definition.name()))
+            .filter(|definition| {
+                let name = definition.name();
+                !(brain_web && web_tool(name))
+                    && policy.as_ref().is_none_or(|(selection, backend)| {
+                        selection.allows(session_id, backend, name)
+                    })
+            })
             .map(|definition| definition.name().to_owned())
             .collect();
         if selected.len() == self.definitions.len() {
@@ -685,6 +742,14 @@ impl RemoteCodeModeHost {
 }
 
 impl CodeModeHost for RemoteCodeModeHost {
+    fn supports_local_tools(&self, _session_id: &str) -> bool {
+        true
+    }
+
+    fn forwards_mcp(&self, _session_id: &str) -> bool {
+        self.forwards_mcp
+    }
+
     fn tool_mode(&self) -> EmbeddedToolMode {
         EmbeddedToolMode::CodeOnly
     }
@@ -798,6 +863,21 @@ impl CodeModeHost for RemoteCodeModeHost {
     }
     fn supports_cells(&self) -> bool {
         true
+    }
+    fn bind_brain_web(&self, session_id: &str, enabled: bool) {
+        if self
+            .brain_web
+            .read(|sessions| sessions.contains(session_id))
+            != enabled
+        {
+            self.brain_web.update(|sessions| {
+                if enabled {
+                    sessions.insert(session_id.to_owned());
+                } else {
+                    sessions.remove(session_id);
+                }
+            });
+        }
     }
     fn bind_session(&self, session_id: &str, backend: &str) {
         self.backends.update(|backends| {
@@ -1325,6 +1405,13 @@ impl RemoteCatalog {
     }
 
     #[must_use]
+    pub fn keeps_runtime(&self) -> bool {
+        self.capabilities
+            .iter()
+            .any(|capability| capability.name == KEEPS_RUNTIME_CAPABILITY)
+    }
+
+    #[must_use]
     pub fn publishes(&self, name: &str) -> bool {
         self.definitions
             .iter()
@@ -1420,11 +1507,14 @@ pub fn deliver_update(
         let name = value["name"]
             .as_str()
             .ok_or_else(|| CodeModeHostError::new("missing update name"))?;
-        observer.update(CodeModeUpdate::NestedCallStarted {
-            call_id,
-            name,
-            input: &value["input"],
-        });
+        observer.update_routed(
+            CodeModeUpdate::NestedCallStarted {
+                call_id,
+                name,
+                input: &value["input"],
+            },
+            crate::embedded::NestedToolRoute::from_update(&value),
+        );
     }
     Ok(())
 }

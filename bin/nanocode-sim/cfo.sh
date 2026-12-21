@@ -143,6 +143,7 @@ default_table='
 1 canary_sync_ring_off_by_one canary --scenario sync --mutation ring_off_by_one
 1 canary_sync_fill_keeps_abandoned canary --scenario sync --mutation fill_keeps_abandoned
 1 canary_sync_acquire_ignores_deadline canary --scenario sync --mutation acquire_ignores_deadline
+1 canary_sync_discard_reserved canary --scenario sync --mutation discard_reserved
 # turns_turnlog_events: TurnLog-only (--policy turnlog); GateLog is the only durability design.
 # turns_turnlog_snapshots: TurnLog-only (--policy turnlog); GateLog is the only durability design.
 # turns_turnlog_takeover: TurnLog-only (--policy turnlog); GateLog is the only durability design.
@@ -155,6 +156,10 @@ default_table='
 2 capture_twice pass --scenario capture --twice
 1 shell_stop pass --scenario shell_stop
 1 canary_shell_stop_credits_attempt canary --scenario shell_stop --mutation credit_attempt
+1 shell_output pass --scenario shell_output
+1 canary_shell_output_hide_prompt canary --scenario shell_output --mutation hide_prompt
+1 canary_shell_output_hold_line canary --scenario shell_output --mutation hold_line
+1 canary_shell_output_background_stripped canary --scenario shell_output --mutation background_stripped
 1 shell_memory pass --scenario shell_memory
 1 canary_shell_memory_own_budget canary --scenario shell_memory --mutation own_budget
 # archive_drops_events: TurnLog-only (--policy turnlog); GateLog is the only durability design.
@@ -302,8 +307,37 @@ default_table='
 1 canary_runtime_dropped_unfinished canary:4 --scenario steer_carry --mutation runtime_dropped_unfinished
 1 canary_steer_waits_round canary:8 --scenario steer_carry --mutation steer_waits_round
 1 canary_steer_carry_pass_end_skips_steer_read canary:8 --scenario steer_carry --mutation pass_end_skips_steer_read
-1 canary_codex_sampling_steer_preempts_cell canary:8 --scenario steer_carry --mutation codex_sampling_steer_preempts_cell
-1 canary_codex_tool_steer_waits canary:8 --scenario steer_carry --mutation codex_tool_steer_waits
+1 canary_preempt_latch_kept canary:8 --scenario steer_carry --mutation preempt_latch_kept
+1 canary_begin_turn_keeps_preempt canary:8 --scenario steer_carry --mutation begin_turn_keeps_preempt
+1 canary_preempt_skips_first_hand canary:8 --scenario steer_carry --mutation preempt_skips_first_hand
+1 canary_preempt_forgets_hand canary:8 --scenario steer_carry --mutation preempt_forgets_hand
+1 canary_claude_steer_preempts_cell canary:8 --scenario steer_carry --mutation claude_steer_preempts_cell
+1 canary_codex_steer_preempts_cell canary:8 --scenario steer_carry --mutation codex_steer_preempts_cell
+1 canary_antigravity_steer_preempts_cell canary:8 --scenario steer_carry --mutation antigravity_steer_preempts_cell
+1 canary_claude_now_waits canary:8 --scenario steer_carry --mutation claude_now_waits
+1 canary_claude_steer_deadline_ignored canary:8 --scenario steer_carry --mutation claude_steer_deadline_ignored
+1 canary_codex_now_waits canary:8 --scenario steer_carry --mutation codex_now_waits
+1 canary_codex_steer_deadline_ignored canary:8 --scenario steer_carry --mutation codex_steer_deadline_ignored
+1 canary_antigravity_now_waits canary:8 --scenario steer_carry --mutation antigravity_now_waits
+1 canary_antigravity_steer_deadline_ignored canary:8 --scenario steer_carry --mutation antigravity_steer_deadline_ignored
+1 canary_pi_now_waits canary:8 --scenario steer_carry --mutation pi_now_waits
+1 canary_pi_steer_deadline_ignored canary:8 --scenario steer_carry --mutation pi_steer_deadline_ignored
+1 canary_pi_steer_preempts_cell canary:8 --scenario steer_carry --mutation pi_steer_preempts_cell
+1 canary_claude_now_keeps_output canary:8 --scenario steer_carry --mutation claude_now_keeps_output
+1 canary_antigravity_now_keeps_output canary:8 --scenario steer_carry --mutation antigravity_now_keeps_output
+1 canary_pi_now_keeps_output canary:8 --scenario steer_carry --mutation pi_now_keeps_output
+1 canary_codex_now_keeps_output canary:8 --scenario steer_carry --mutation codex_now_keeps_output
+1 canary_codex_cut_unsettled canary:8 --scenario steer_carry --mutation codex_cut_unsettled
+1 canary_codex_cut_ungated canary:8 --scenario steer_carry --mutation codex_cut_ungated
+1 canary_claude_end_after_tools_ignored canary:8 --scenario steer_carry --mutation claude_end_after_tools_ignored
+1 canary_claude_end_after_tools_keeps_steers canary:8 --scenario steer_carry --mutation claude_end_after_tools_keeps_steers
+1 canary_claude_end_after_tools_nudges_silent_answer canary:8 --scenario steer_carry --mutation claude_end_after_tools_nudges_silent_answer
+1 canary_claude_end_after_tools_resumes_late_result canary:8 --scenario steer_carry --mutation claude_end_after_tools_resumes_late_result
+1 canary_codex_end_after_tools_keeps_steers canary:8 --scenario steer_carry --mutation codex_end_after_tools_keeps_steers
+1 canary_antigravity_end_after_tools_ignored canary:8 --scenario steer_carry --mutation antigravity_end_after_tools_ignored
+1 canary_antigravity_end_after_tools_keeps_steers canary:8 --scenario steer_carry --mutation antigravity_end_after_tools_keeps_steers
+1 canary_pi_end_after_tools_ignored canary:8 --scenario steer_carry --mutation pi_end_after_tools_ignored
+1 canary_pi_end_after_tools_keeps_steers canary:8 --scenario steer_carry --mutation pi_end_after_tools_keeps_steers
 1 canary_codex_facts_resume_executes canary:16 --scenario steer_carry --mutation codex_facts_resume_executes
 1 canary_codex_facts_turn_unseeded canary:16 --scenario steer_carry --mutation codex_facts_turn_unseeded
 1 canary_codex_compaction_unclassified canary:16 --scenario steer_carry --mutation codex_compaction_unclassified
@@ -325,15 +359,20 @@ default_table='
 1 canary_steer_carry_gates_native_result_dropped canary:16 --scenario steer_carry --mutation gates_native_result_dropped
 1 canary_steer_carry_gates_native_uses_unreconciled canary:16 --scenario steer_carry --mutation gates_native_uses_unreconciled
 1 canary_steer_carry_gates_tool_table_dropped canary:8 --scenario steer_carry --mutation gates_tool_table_dropped
-1 canary_steer_carry_gates_cells_unreplayed canary:4 --scenario steer_carry --mutation gates_cells_unreplayed
-1 canary_steer_carry_gates_cells_redispatched canary:4 --scenario steer_carry --mutation gates_cells_redispatched
 1 canary_steer_carry_gates_steer_read_from_operations canary:4 --scenario steer_carry --mutation gates_steer_read_from_operations
 1 canary_claude_facts_stale_fold_kept canary:16 --scenario steer_carry --mutation claude_facts_stale_fold_kept
 1 canary_claude_max_tokens_keeps_thinking canary:8 --scenario steer_carry --mutation claude_max_tokens_keeps_thinking
+1 canary_claude_python_only_offers_direct canary:8 --scenario steer_carry --mutation claude_python_only_offers_direct
+1 canary_claude_code_only_announces_direct canary:8 --scenario steer_carry --mutation claude_code_only_announces_direct
+1 canary_python_only_native_search canary:8 --scenario steer_carry --mutation python_only_native_search
+1 canary_python_only_no_hint canary:8 --scenario steer_carry --mutation python_only_no_hint
+1 canary_pi_python_only_no_shared canary:8 --scenario steer_carry --mutation pi_python_only_no_shared
+1 canary_codex_python_only_short_output canary:8 --scenario steer_carry --mutation codex_python_only_short_output
+1 canary_pi_python_only_no_image canary:8 --scenario steer_carry --mutation pi_python_only_no_image
+1 canary_antigravity_python_only_stale_tools canary:8 --scenario steer_carry --mutation antigravity_python_only_stale_tools
 1 canary_codex_facts_stale_fold_kept canary:16 --scenario steer_carry --mutation codex_facts_stale_fold_kept
 1 canary_codex_continuation_unrestored canary:16 --scenario steer_carry --mutation codex_continuation_unrestored
 1 canary_codex_result_untruncated canary:16 --scenario steer_carry --mutation codex_result_untruncated
-1 canary_codex_facts_redispatches canary:16 --scenario steer_carry --mutation codex_facts_redispatches
 1 canary_codex_facts_round_unreplayed canary:16 --scenario steer_carry --mutation codex_facts_round_unreplayed
 1 canary_antigravity_facts_resume_executes canary:16 --scenario steer_carry --mutation antigravity_facts_resume_executes
 1 canary_antigravity_facts_turn_unseeded canary:16 --scenario steer_carry --mutation antigravity_facts_turn_unseeded
@@ -351,8 +390,12 @@ default_table='
 1 canary_request_close_owned_cancel_closes canary:8 --scenario request_close --mutation owned_cancel_closes
 1 canary_request_close_cancel_hold_kept canary:8 --scenario request_close --mutation subagents_cancel_hold_kept
 1 canary_request_close_late_pass_replaces_answer canary:100 --scenario request_close --mutation late_pass_replaces_answer
+1 canary_request_close_answer_keeps_unread canary:100 --scenario request_close --mutation answer_keeps_unread
 1 request_close_pinned_wait_read_bravo pass --scenario request_close --seed 3
 1 request_close_pinned_wait_read_alpha pass --scenario request_close --seed 8
+1 request_close_pinned_completion_11 pass --scenario request_close --seed 11
+1 request_close_pinned_completion_15 pass --scenario request_close --seed 15
+1 canary_request_close_completion_preempts_cell canary:16 --scenario request_close --mutation completion_preempts_cell
 1 canary_request_close_hold_subscribes_first canary:100 --scenario request_close --mutation hold_subscribes_first
 1 canary_request_close_answers_unread canary:8 --scenario request_close --mutation gates_answers_unread
 1 canary_request_close_unlogged_cancel_ignored canary:8 --scenario request_close --mutation unlogged_cancel_ignored
@@ -363,6 +406,8 @@ default_table='
 # session_reads_last_section: turnlog-only fold logic; gatelog does not use turnlog.
 1 canary_host_interrupt_pending_wire_drops canary:8 --scenario host_interrupt --mutation pending_wire_drops
 1 canary_host_interrupt_boundary_unpinned canary:8 --scenario host_interrupt --mutation boundary_unpinned
+1 canary_host_interrupt_first_start_unpinned canary:8 --scenario host_interrupt --mutation first_start_unpinned
+1 canary_host_interrupt_mixed_start_pinned canary:8 --scenario host_interrupt --mutation mixed_start_pinned
 1 canary_host_interrupt_resumable_reread canary:8 --scenario host_interrupt --mutation resumable_reread
 1 canary_host_interrupt_recovered_turns_dropped canary:8 --scenario host_interrupt --mutation recovered_turns_dropped
 4 host_interrupt pass --scenario host_interrupt
@@ -373,6 +418,7 @@ default_table='
 1 canary_host_interrupt_generation_eof_retried canary --scenario host_interrupt --mutation generation_eof_retried
 1 canary_host_interrupt_generation_eof_before_selection canary --scenario host_interrupt --mutation generation_eof_before_selection
 1 canary_host_interrupt_turn_rate_limit_unclassified canary --scenario host_interrupt --mutation turn_rate_limit_unclassified
+1 canary_host_interrupt_model_progress_deadline_disabled canary:4 --scenario host_interrupt --mutation model_progress_deadline_disabled
 1 canary_host_interrupt_antigravity_facts_journal_on_store canary:16 --scenario host_interrupt --mutation antigravity_facts_journal_on_store
 1 canary_host_interrupt_antigravity_facts_resume_executes canary:16 --scenario host_interrupt --mutation antigravity_facts_resume_executes
 1 canary_host_interrupt_gatelog_interrupt_ignored canary:8 --scenario host_interrupt --policy gatelog --mutation interrupt_ignored
@@ -393,6 +439,10 @@ default_table='
 1 canary_antigravity_origin_missing canary:8 --scenario antigravity_durable --mutation antigravity_origin_missing
 1 canary_antigravity_compaction_origin_missing canary:8 --scenario antigravity_durable --mutation antigravity_compaction_origin_missing
 1 canary_antigravity_compaction_streamed canary:8 --scenario antigravity_durable --mutation antigravity_compaction_streamed
+1 canary_antigravity_compaction_usage_raw canary:8 --scenario antigravity_durable --mutation antigravity_compaction_usage_raw
+1 canary_antigravity_compaction_call_published canary:8 --scenario antigravity_durable --mutation antigravity_compaction_call_published
+1 canary_antigravity_compaction_usage_uncounted canary:8 --scenario antigravity_durable --mutation antigravity_compaction_usage_uncounted
+1 canary_antigravity_compaction_rejected_usage_dropped canary:8 --scenario antigravity_durable --mutation antigravity_compaction_rejected_usage_dropped
 1 canary_antigravity_replay_reruns canary:8 --scenario antigravity_durable --mutation antigravity_replay_reruns
 1 canary_antigravity_close_ends_whole_shell canary:8 --scenario antigravity_durable --mutation antigravity_close_ends_whole_shell
 1 canary_antigravity_close_forgets_late_command canary:8 --scenario antigravity_durable --mutation antigravity_close_forgets_late_command
@@ -423,7 +473,7 @@ default_table='
 1 canary_antigravity_environment_dropped canary:8 --scenario antigravity_durable --mutation antigravity_environment_dropped
 1 canary_antigravity_cost_dropped canary:8 --scenario antigravity_durable --mutation antigravity_cost_dropped
 1 canary_antigravity_transcript_rewritten canary:8 --scenario antigravity_durable --mutation antigravity_transcript_rewritten
-1 canary_antigravity_tool_steer_waits canary:8 --scenario antigravity_durable --mutation antigravity_tool_steer_waits
+1 canary_antigravity_steer_preempts_cell canary:8 --scenario antigravity_durable --mutation antigravity_steer_preempts_cell
 1 canary_antigravity_model_steer_waits canary:8 --scenario antigravity_durable --mutation antigravity_model_steer_waits
 1 canary_antigravity_steer_boundary_races canary:8 --scenario antigravity_durable --mutation antigravity_steer_boundary_races
 1 canary_antigravity_steer_retain_duplicates canary:8 --scenario antigravity_durable --mutation antigravity_steer_retain_duplicates
@@ -452,6 +502,8 @@ default_table='
 1 canary_antigravity_user_rules_dedupe_dropped canary:8 --scenario antigravity_durable --mutation antigravity_user_rules_dedupe_dropped
 1 canary_antigravity_read_image_dropped canary:8 --scenario antigravity_durable --mutation antigravity_read_image_dropped
 1 canary_antigravity_read_image_structured_dropped canary:8 --scenario antigravity_durable --mutation antigravity_read_image_structured_dropped
+1 canary_antigravity_request_budget_ignored canary:8 --scenario antigravity_durable --mutation antigravity_request_budget_ignored
+1 canary_antigravity_budget_exhausted_retryable canary:8 --scenario antigravity_durable --mutation antigravity_budget_exhausted_retryable
 4 antigravity_durable_gatelog pass --scenario antigravity_durable --policy gatelog
 2 antigravity_durable_gatelog_twice pass --scenario antigravity_durable --policy gatelog --twice
 4 inbox_stress pass --scenario inbox_stress
@@ -522,6 +574,10 @@ default_table='
 1 canary_agents_restore_failure_cached canary:40 --scenario agents --mutation restore_failure_cached
 1 canary_agents_capacity_untyped canary:40 --scenario agents --mutation capacity_untyped
 1 canary_agents_kept_redelivered canary:40 --scenario agents --mutation kept_redelivered
+1 canary_agents_failed_follow_up_drops_result canary:40 --scenario agents --mutation failed_follow_up_drops_result
+1 canary_agents_message_resume_drops_result canary:40 --scenario agents --mutation message_resume_drops_result
+1 canary_agents_failed_start_drops_result canary:40 --scenario agents --mutation failed_start_drops_result
+1 canary_agents_lost_checkpoint_drops_result canary:40 --scenario agents --mutation lost_checkpoint_drops_result
 1 canary_agents_facts_journaled canary:40 --scenario agents --mutation facts_journaled
 1 canary_agents_directory_ignores_ids canary:8 --scenario agents --mutation directory_ignores_ids
 1 canary_agents_directory_includes_output canary:8 --scenario agents --mutation directory_includes_output
@@ -536,6 +592,7 @@ default_table='
 1 canary_agents_wait_drops_unread canary:40 --scenario agents --mutation wait_drops_unread
 1 canary_agents_plain_final_message_rejected canary:8 --scenario agents --mutation plain_final_message_rejected
 1 canary_agents_code_mode_binds_post_cell canary:40 --scenario agents --mutation code_mode_binds_post_cell
+1 canary_agents_compact_drops_flags canary:8 --scenario agents --mutation compact_drops_flags
 1 canary_agents_board_pool_forgets_intent canary:40 --scenario agents --subagents-board --mutation pool_forgets_intent
 4 agents_subagents_board_delayed pass --scenario agents --subagents-board-delayed
 4 agents_subagents_board_lagging pass --scenario agents --subagents-board-lagging
@@ -557,20 +614,25 @@ default_table='
 8 cell_calls pass --scenario cell_calls
 2 cell_calls_twice pass --scenario cell_calls --twice
 1 canary_cell_calls_cross_results canary:8 --scenario cell_calls --mutation cross_results
-1 canary_cell_calls_root_recovery_unbound canary:8 --scenario cell_calls --mutation root_recovery_unbound
-1 canary_cell_calls_admission_held canary:8 --scenario cell_calls --mutation admission_held
-1 canary_cell_calls_admits_stale canary:8 --scenario cell_calls --mutation admits_stale
-1 canary_cell_calls_observer_save_held canary:8 --scenario cell_calls --mutation observer_save_held
 1 canary_cell_calls_nested_ends_first canary:8 --scenario cell_calls --mutation nested_ends_first
 1 canary_cell_calls_nested_starts_first canary:8 --scenario cell_calls --mutation nested_starts_first
 1 canary_cell_calls_image_not_inflated canary:8 --scenario cell_calls --mutation image_not_inflated
 1 canary_cell_calls_failure_drops_delivered canary:8 --scenario cell_calls --mutation failure_drops_delivered
-1 canary_cell_calls_finished_keeps_cell canary:8 --scenario cell_calls --mutation finished_keeps_cell
-1 canary_cell_calls_turn_keeps_catalog canary:8 --scenario cell_calls --mutation turn_keeps_catalog
+1 canary_cell_calls_expose_dispatch canary:8 --scenario cell_calls --mutation expose_dispatch
+1 canary_cell_calls_lost_dispatch_warning canary:8 --scenario cell_calls --mutation lost_dispatch_warning
+1 canary_cell_calls_clipped_dispatch_warning canary:8 --scenario cell_calls --mutation clipped_dispatch_warning
+1 canary_cell_calls_cell_drops_receipts canary:8 --scenario cell_calls --mutation cell_drops_receipts
 1 canary_cell_calls_turn_keeps_metadata canary:8 --scenario cell_calls --mutation turn_keeps_metadata
 1 canary_cell_calls_held_skips_tools canary:8 --scenario cell_calls --mutation held_skips_tools
 1 canary_cell_calls_unshared_tool_metadata canary:8 --scenario cell_calls --mutation unshared_tool_metadata
 1 canary_cell_calls_force_remote_10s_yield canary:8 --scenario cell_calls --mutation force_remote_10s_yield
+1 canary_cell_calls_redial_fails_unsent canary:8 --scenario cell_calls --mutation redial_fails_unsent
+1 canary_cell_calls_redial_forgets_runtime canary:8 --scenario cell_calls --mutation redial_forgets_runtime
+1 canary_cell_calls_deadline_counts_offline canary:8 --scenario cell_calls --mutation deadline_counts_offline
+1 canary_cell_calls_supersede_skips_hold canary:8 --scenario cell_calls --mutation supersede_skips_hold
+1 canary_cell_calls_supersede_skips_reset canary:8 --scenario cell_calls --mutation supersede_skips_reset
+1 canary_cell_calls_cells_ungated canary:8 --scenario cell_calls --mutation cells_ungated
+1 canary_cell_calls_python_timeout_no_advice canary:8 --scenario cell_calls --mutation python_timeout_no_advice
 4 nested_meta pass --scenario nested_meta
 1 nested_meta_twice pass --scenario nested_meta --twice
 1 canary_nested_meta_forgets_written canary:8 --scenario nested_meta --mutation forgets_written
@@ -703,6 +765,7 @@ default_table='
 1 write_set_sql_delta_gates pass --scenario write_set --subject sql --delta-gates
 1 pg_pool_delta_gates pass --scenario pg_pool --delta-gates
 1 canary_write_set_sqlite_delta_check_skipped canary:16 --scenario write_set --subject sqlite --delta-gates --mutation delta_check_skipped
+1 canary_write_set_sqlite_delta_window_as_previous canary:1 --scenario write_set --subject sqlite --delta-gates --mutation delta_window_as_previous
 1 canary_write_set_sqlite_delta_keyframe_skipped canary:64 --scenario write_set --subject sqlite --delta-gates --mutation delta_keyframe_skipped
 1 canary_write_set_sqlite_delta_compaction_chained canary:32 --scenario write_set --subject sqlite --delta-gates --mutation delta_compaction_chained
 1 canary_write_set_sqlite_compaction_rows_kept canary:16 --scenario write_set --subject sqlite --mutation compaction_rows_kept
@@ -832,6 +895,7 @@ default_table='
 1 canary_write_set_subagents_unlisted_uses_dropped canary:16 --scenario write_set --subject subagents --mutation subagents_unlisted_uses_dropped
 1 canary_write_set_subagents_gemini_fork_id_minted canary:16 --scenario write_set --subject subagents --mutation subagents_gemini_fork_id_minted
 1 canary_write_set_subagents_gemini_result_formatted canary:16 --scenario write_set --subject subagents --mutation subagents_gemini_result_formatted
+1 canary_write_set_subagents_gemini_end_reminded canary:16 --scenario write_set --subject subagents --mutation subagents_gemini_end_reminded
 1 canary_write_set_subagents_compaction_read_as_model_out canary:16 --scenario write_set --subject subagents --mutation subagents_compaction_read_as_model_out
 
 4 scope pass --scenario scope
@@ -852,15 +916,95 @@ default_table='
 1 canary_scope_routes_past_expiry canary:16 --scenario scope --mutation routes_past_expiry
 1 canary_scope_chain_in_store_order canary:16 --scenario scope --mutation chain_in_store_order
 1 canary_scope_release_stops_at_drain canary:16 --scenario scope --mutation release_stops_at_drain
+1 pi_parity pass --scenario pi_parity
+1 canary_pi_parity_turn_usage_exclusive canary:8 --scenario pi_parity --mutation turn_usage_exclusive
+1 compaction_trigger pass --scenario compaction_trigger
+1 canary_compaction_trigger_claude_trigger_ignored canary:8 --scenario compaction_trigger --mutation claude_trigger_ignored
+1 canary_compaction_trigger_codex_trigger_ignored canary:8 --scenario compaction_trigger --mutation codex_trigger_ignored
+1 canary_compaction_trigger_pi_trigger_as_window canary:8 --scenario compaction_trigger --mutation pi_trigger_as_window
+1 canary_compaction_trigger_antigravity_trigger_clamped canary:8 --scenario compaction_trigger --mutation antigravity_trigger_clamped
+1 canary_compaction_trigger_trigger_over_window_accepted canary:8 --scenario compaction_trigger --mutation trigger_over_window_accepted
+1 reopen_model pass --scenario reopen_model
+1 canary_reopen_model_claude_keeps_recorded_model canary:8 --scenario reopen_model --mutation claude_keeps_recorded_model
+1 canary_reopen_model_claude_switch_keeps_latch canary:8 --scenario reopen_model --mutation claude_switch_keeps_latch
+1 canary_reopen_model_codex_keeps_recorded_model canary:8 --scenario reopen_model --mutation codex_keeps_recorded_model
+1 canary_reopen_model_antigravity_keeps_recorded_model canary:8 --scenario reopen_model --mutation antigravity_keeps_recorded_model
+1 canary_reopen_model_pi_keeps_recorded_model canary:8 --scenario reopen_model --mutation pi_keeps_recorded_model
+1 fork_boundary pass --scenario fork_boundary
+1 canary_fork_boundary_facts_cancelled_turn_unforkable canary:8 --scenario fork_boundary --mutation facts_cancelled_turn_unforkable
+1 canary_fork_boundary_pi_cancelled_turn_unforkable canary:8 --scenario fork_boundary --mutation pi_cancelled_turn_unforkable
+1 canary_fork_boundary_compactable_fork_ordinary canary:8 --scenario fork_boundary --mutation compactable_fork_ordinary
+1 canary_fork_boundary_pi_tool_only_end_unrecorded canary:8 --scenario fork_boundary --mutation pi_tool_only_end_unrecorded
+1 canary_fork_boundary_facts_failed_turn_forkable canary:8 --scenario fork_boundary --mutation facts_failed_turn_forkable
+1 canary_fork_boundary_claude_compactable_seed_live canary:8 --scenario fork_boundary --mutation claude_compactable_seed_live
+1 pi_harness_tools pass --scenario pi_harness_tools
+1 canary_pi_harness_tools_harness_tools_unlisted canary:8 --scenario pi_harness_tools --mutation harness_tools_unlisted
+1 prompt_pin pass --scenario prompt_pin
+1 canary_prompt_pin_claude_pin_drops_on_settings canary:8 --scenario prompt_pin --mutation claude_pin_drops_on_settings
+1 canary_prompt_pin_claude_system_drift_silent canary:8 --scenario prompt_pin --mutation claude_system_drift_silent
+1 canary_prompt_pin_claude_drift_notice_repeats canary:8 --scenario prompt_pin --mutation claude_drift_notice_repeats
+1 canary_prompt_pin_codex_pin_drops_on_settings canary:8 --scenario prompt_pin --mutation codex_pin_drops_on_settings
+1 canary_prompt_pin_codex_drift_notice_repeats canary:8 --scenario prompt_pin --mutation codex_drift_notice_repeats
+1 canary_prompt_pin_gemini_pin_drops_on_settings canary:8 --scenario prompt_pin --mutation gemini_pin_drops_on_settings
+1 canary_prompt_pin_gemini_drift_notice_repeats canary:8 --scenario prompt_pin --mutation gemini_drift_notice_repeats
+1 canary_prompt_pin_pi_pin_drops_on_settings canary:8 --scenario prompt_pin --mutation pi_pin_drops_on_settings
+1 canary_prompt_pin_pi_drift_notice_repeats canary:8 --scenario prompt_pin --mutation pi_drift_notice_repeats
+1 canary_prompt_pin_claude_compaction_keeps_pin canary:8 --scenario prompt_pin --mutation claude_compaction_keeps_pin
+1 canary_prompt_pin_codex_compaction_keeps_pin canary:8 --scenario prompt_pin --mutation codex_compaction_keeps_pin
+1 canary_prompt_pin_gemini_compaction_keeps_pin canary:8 --scenario prompt_pin --mutation gemini_compaction_keeps_pin
+1 canary_prompt_pin_pi_compaction_keeps_pin canary:8 --scenario prompt_pin --mutation pi_compaction_keeps_pin
+1 canary_prompt_pin_claude_settings_change_keeps_pin canary:8 --scenario prompt_pin --mutation claude_settings_change_keeps_pin
+1 canary_prompt_pin_codex_settings_change_keeps_pin canary:8 --scenario prompt_pin --mutation codex_settings_change_keeps_pin
+1 canary_prompt_pin_gemini_settings_change_keeps_pin canary:8 --scenario prompt_pin --mutation gemini_settings_change_keeps_pin
+1 canary_prompt_pin_pi_settings_change_keeps_pin canary:8 --scenario prompt_pin --mutation pi_settings_change_keeps_pin
+1 canary_prompt_pin_fingerprint_map_order canary:8 --scenario prompt_pin --mutation fingerprint_map_order
+1 canary_prompt_pin_repin_without_settings canary:8 --scenario prompt_pin --mutation repin_without_settings
+1 pi_unlisted_tools pass --scenario pi_unlisted_tools
+1 canary_pi_unlisted_tools_unlisted_dropped canary:8 --scenario pi_unlisted_tools --mutation unlisted_dropped
+1 canary_pi_unlisted_tools_unlisted_unread canary:8 --scenario pi_unlisted_tools --mutation unlisted_unread
+1 canary_pi_unlisted_tools_unlisted_refused canary:8 --scenario pi_unlisted_tools --mutation unlisted_refused
+1 canary_pi_unlisted_tools_unlisted_unreconciled canary:8 --scenario pi_unlisted_tools --mutation unlisted_unreconciled
+1 canary_pi_unlisted_tools_old_tool_log_accepted canary:8 --scenario pi_unlisted_tools --mutation old_tool_log_accepted
+1 canary_pi_unlisted_tools_old_tool_log_rewound canary:8 --scenario pi_unlisted_tools --mutation old_tool_log_rewound
+1 fork_transient pass --scenario fork_transient
+1 canary_fork_transient_claude_transient_fork_persists canary:8 --scenario fork_transient --mutation claude_transient_fork_persists
+1 canary_fork_transient_claude_transient_fork_changes_cache_key canary:8 --scenario fork_transient --mutation claude_transient_fork_changes_cache_key
+1 canary_fork_transient_codex_transient_fork_persists canary:8 --scenario fork_transient --mutation codex_transient_fork_persists
+1 canary_fork_transient_codex_transient_fork_changes_cache_key canary:8 --scenario fork_transient --mutation codex_transient_fork_changes_cache_key
+1 canary_fork_transient_gemini_transient_fork_persists canary:8 --scenario fork_transient --mutation gemini_transient_fork_persists
+1 canary_fork_transient_gemini_transient_fork_changes_cache_key canary:8 --scenario fork_transient --mutation gemini_transient_fork_changes_cache_key
+1 canary_fork_transient_gemini_transient_fork_own_identity canary:8 --scenario fork_transient --mutation gemini_transient_fork_own_identity
+1 canary_fork_transient_gemini_transient_fork_writes_logs canary:8 --scenario fork_transient --mutation gemini_transient_fork_writes_logs
+1 canary_fork_transient_pi_transient_fork_persists canary:8 --scenario fork_transient --mutation pi_transient_fork_persists
+1 canary_fork_transient_pi_transient_fork_changes_cache_key canary:8 --scenario fork_transient --mutation pi_transient_fork_changes_cache_key
 4 wire_parity pass --scenario wire_parity
+8 pi_parity pass --scenario pi_parity
+2 pi_parity_twice pass --scenario pi_parity --twice
+1 canary_pi_parity_replay_text_block canary:17 --scenario pi_parity --mutation replay_text_block
+1 canary_pi_parity_cut_prefix_unchecked canary:8 --scenario pi_parity --mutation gates_cut_prefix_unchecked
+1 canary_pi_parity_continuation_answer_unchecked canary:8 --scenario pi_parity --mutation continuation_answer_unchecked
+1 canary_pi_parity_continuation_round_unpaired canary:8 --scenario pi_parity --mutation continuation_round_unpaired
+1 canary_pi_parity_fork_completion_dropped canary:8 --scenario pi_parity --mutation fork_completion_dropped
+1 canary_pi_parity_compaction_completion_dropped canary:8 --scenario pi_parity --mutation compaction_completion_dropped
+1 canary_pi_parity_failed_turn_unrecorded canary:8 --scenario pi_parity --mutation failed_turn_unrecorded
+1 canary_pi_parity_boundary_completion_dropped canary:8 --scenario pi_parity --mutation boundary_completion_dropped
+1 canary_pi_parity_claude_continuation_head_required canary:8 --scenario pi_parity --mutation claude_continuation_head_required
+1 canary_pi_parity_claude_continuation_render_unchecked canary:8 --scenario pi_parity --mutation claude_continuation_render_unchecked
+1 canary_pi_parity_gates_cut_at_last_close canary:8 --scenario pi_parity --mutation gates_cut_at_last_close
+1 canary_pi_parity_fork_point_at_last_close canary:8 --scenario pi_parity --mutation fork_point_at_last_close
+1 canary_pi_parity_compactable_fork_ordinary canary:8 --scenario pi_parity --mutation compactable_fork_ordinary
 4 cross_provider_parity pass --scenario cross_provider_parity
 1 cross_provider_parity_twice pass --scenario cross_provider_parity --twice
 1 canary_cross_provider_parity_unpriced_as_zero canary --scenario cross_provider_parity --mutation unpriced_as_zero
 1 canary_cross_provider_parity_codex_served_tier_ignored canary --scenario cross_provider_parity --mutation codex_served_tier_ignored
 1 canary_cross_provider_parity_claude_served_speed_ignored canary --scenario cross_provider_parity --mutation claude_served_speed_ignored
+1 canary_cross_provider_parity_cache_write_details_dropped canary --scenario cross_provider_parity --mutation cache_write_details_dropped
 1 canary_cross_provider_parity_claude_openai_effort_drift canary:8 --scenario cross_provider_parity --mutation claude_openai_effort_drift
 1 canary_cross_provider_parity_claude_openai_refusal_drift canary:8 --scenario cross_provider_parity --mutation claude_openai_refusal_drift
 1 canary_cross_provider_parity_claude_openai_sanitize_drift canary:8 --scenario cross_provider_parity --mutation claude_openai_sanitize_drift
+1 canary_cross_provider_parity_missing_reasoning_start canary:2 --scenario cross_provider_parity --mutation missing_reasoning_start
+1 canary_cross_provider_parity_missing_text_block_end canary:8 --scenario cross_provider_parity --mutation missing_text_block_end
+1 canary_cross_provider_parity_late_text_block_end canary:8 --scenario cross_provider_parity --mutation late_text_block_end
 1 canary_cross_provider_parity_claude_openai_first_party_retarget canary:8 --scenario cross_provider_parity --mutation claude_openai_first_party_retarget
 1 canary_cross_provider_parity_codex_anthropic_cache_drift canary:8 --scenario cross_provider_parity --mutation codex_anthropic_cache_drift
 1 canary_cross_provider_parity_codex_anthropic_freeform_drift canary:8 --scenario cross_provider_parity --mutation codex_anthropic_freeform_drift
@@ -872,10 +1016,21 @@ default_table='
 1 canary_wire_parity_stale_ttl_ordering canary:8 --scenario wire_parity --mutation stale_ttl_ordering
 1 canary_wire_parity_drop_top_level_tools canary:8 --scenario wire_parity --mutation drop_top_level_tools
 1 canary_wire_parity_empty_incremental_notice canary:8 --scenario wire_parity --mutation empty_incremental_notice
+1 canary_wire_parity_async_wait_loses_result canary:8 --scenario wire_parity --mutation async_wait_loses_result
 1 canary_wire_parity_orphan_tool_output canary:8 --scenario wire_parity --mutation orphan_tool_output
 1 canary_wire_parity_drop_thinking_signature canary:8 --scenario wire_parity --mutation drop_thinking_signature
 1 canary_wire_parity_drop_encrypted_reasoning canary:8 --scenario wire_parity --mutation drop_encrypted_reasoning
 1 canary_wire_parity_collide_prefix_key canary:8 --scenario wire_parity --mutation collide_prefix_key
+1 canary_wire_parity_claude_media_as_text canary:8 --scenario wire_parity --mutation claude_media_as_text
+1 canary_wire_parity_claude_starve_image_loop canary:8 --scenario wire_parity --mutation claude_starve_image_loop
+1 canary_wire_parity_claude_replay_rejected_media canary:8 --scenario wire_parity --mutation claude_replay_rejected_media
+1 canary_wire_parity_claude_ignore_prompt_overflow canary:8 --scenario wire_parity --mutation claude_ignore_prompt_overflow
+1 canary_wire_parity_claude_skip_recovery_trim canary:8 --scenario wire_parity --mutation claude_skip_recovery_trim
+1 canary_wire_parity_claude_split_recovery_at_user canary:8 --scenario wire_parity --mutation claude_split_recovery_at_user
+1 canary_wire_parity_claude_forget_http_refusal canary:8 --scenario wire_parity --mutation claude_forget_http_refusal
+1 canary_wire_parity_claude_reuse_recovery_scope canary:8 --scenario wire_parity --mutation claude_reuse_recovery_scope
+1 canary_wire_parity_claude_decode_cold_checkpoint canary:8 --scenario wire_parity --mutation claude_decode_cold_checkpoint
+1 canary_wire_parity_claude_compact_unread_tool_image canary:8 --scenario wire_parity --mutation claude_compact_unread_tool_image
 1 canary_wire_parity_compaction_forgets_state canary:8 --scenario wire_parity --mutation compaction_forgets_state
 1 canary_wire_parity_sol_default_window_272k canary:8 --scenario wire_parity --mutation sol_default_window_272k
 1 canary_wire_parity_drop_transient_transport_retry canary:8 --scenario wire_parity --mutation drop_transient_transport_retry
@@ -902,12 +1057,14 @@ default_table='
 1 canary_wire_parity_drop_images_on_frame_cut canary:8 --scenario wire_parity --mutation drop_images_on_frame_cut
 1 canary_wire_parity_subagent_inherits_fast_mode canary:8 --scenario wire_parity --mutation subagent_inherits_fast_mode
 1 canary_wire_parity_subagent_inherits_one_hour_cache canary:8 --scenario wire_parity --mutation subagent_inherits_one_hour_cache
+1 canary_wire_parity_claude_image_elision_skips_spliced_decline canary:8 --scenario wire_parity --mutation claude_image_elision_skips_spliced_decline
 4 harness_bisect pass --scenario harness_bisect
 1 harness_bisect_twice pass --scenario harness_bisect --twice
 1 canary_harness_bisect_drop_cold_thinking_max canary:8 --scenario harness_bisect --mutation drop_cold_thinking_max
 1 canary_harness_bisect_in_place_tool_result_mutation canary:8 --scenario harness_bisect --mutation in_place_tool_result_mutation
 1 canary_harness_bisect_stringify_image_as_text canary:8 --scenario harness_bisect --mutation stringify_image_as_text
 1 canary_harness_bisect_refusal_surface_drift canary:8 --scenario harness_bisect --mutation refusal_surface_drift
+1 canary_harness_bisect_task_board_cleared canary:8 --scenario harness_bisect --mutation task_board_cleared
 1 canary_harness_bisect_early_stop_without_tool canary:8 --scenario harness_bisect --mutation early_stop_without_tool
 1 canary_harness_bisect_reset_persistent_budget canary:8 --scenario harness_bisect --mutation reset_persistent_budget
 1 canary_harness_bisect_allow_ultra_for_persistent canary:8 --scenario harness_bisect --mutation allow_ultra_for_persistent
@@ -925,6 +1082,11 @@ default_table='
 1 canary_audit_parity_code_mode_wait_nulls canary:8 --scenario audit_parity --mutation code_mode_wait_nulls
 1 canary_audit_parity_arc_quiet_and_image_detail canary:8 --scenario audit_parity --mutation arc_quiet_and_image_detail
 1 canary_audit_parity_agy_gemini2_thinking_budget canary:8 --scenario audit_parity --mutation agy_gemini2_thinking_budget
+1 canary_audit_parity_original_by_default canary:8 --scenario audit_parity --mutation original_by_default
+1 canary_audit_parity_agy_read_media_as_text canary:8 --scenario audit_parity --mutation agy_read_media_as_text
+1 canary_audit_parity_uncapped_read canary:8 --scenario audit_parity --mutation uncapped_read
+1 canary_audit_parity_raw_command_output canary:8 --scenario audit_parity --mutation raw_command_output
+1 canary_audit_parity_agy_plan_document_as_image canary:8 --scenario audit_parity --mutation agy_plan_document_as_image
 1 canary_audit_parity_agy_plan_multimodal_and_schema canary:8 --scenario audit_parity --mutation agy_plan_multimodal_and_schema
 1 canary_audit_parity_agy_session_id_affinity canary:8 --scenario audit_parity --mutation agy_session_id_affinity
 1 canary_audit_parity_agy_signature_only_chunk canary:8 --scenario audit_parity --mutation agy_signature_only_chunk
@@ -935,6 +1097,13 @@ default_table='
 1 canary_audit_parity_run_notice_as_error canary:8 --scenario audit_parity --mutation run_notice_as_error
 1 canary_audit_parity_assistant_text_keeps_stale canary:8 --scenario audit_parity --mutation assistant_text_keeps_stale
 1 canary_audit_parity_assistant_text_ignores_run_start canary:8 --scenario audit_parity --mutation assistant_text_ignores_run_start
+4 compaction_cache pass:16 --scenario compaction_cache
+1 compaction_cache_twice pass:16 --scenario compaction_cache --twice
+1 canary_compaction_cache_lowers_effort canary:8 --scenario compaction_cache --mutation lowers_effort
+1 canary_compaction_cache_drops_effort_updates canary:8 --scenario compaction_cache --mutation drops_effort_updates
+1 canary_compaction_cache_drops_fallback_context canary:8 --scenario compaction_cache --mutation drops_fallback_context
+1 canary_compaction_cache_hedged canary:8 --scenario compaction_cache --mutation hedged
+1 canary_compaction_cache_caches_tail canary:8 --scenario compaction_cache --mutation caches_tail
 4 prompt_cache pass --scenario prompt_cache
 1 prompt_cache_twice pass --scenario prompt_cache --twice
 1 canary_prompt_cache_gates_compaction_context_notice_dropped canary:8 --scenario prompt_cache --mutation gates_compaction_context_notice_dropped
@@ -942,10 +1111,14 @@ default_table='
 1 canary_prompt_cache_tool_host_nested_tools_unsorted canary:8 --scenario prompt_cache --mutation tool_host_nested_tools_unsorted
 1 canary_prompt_cache_tool_host_direct_tools_unsorted canary:8 --scenario prompt_cache --mutation tool_host_direct_tools_unsorted
 1 canary_prompt_cache_tool_host_code_mode_pins_skipped canary:8 --scenario prompt_cache --mutation tool_host_code_mode_pins_skipped
+1 canary_prompt_cache_tool_host_python_only_ignored canary:8 --scenario prompt_cache --mutation tool_host_python_only_ignored
+1 canary_prompt_cache_tool_host_python_only_drops_mcp canary:8 --scenario prompt_cache --mutation tool_host_python_only_drops_mcp
+1 canary_prompt_cache_tool_host_python_only_keeps_budget canary:8 --scenario prompt_cache --mutation tool_host_python_only_keeps_budget
 1 canary_prompt_cache_code_mode_exec_desc_platform_drift canary:8 --scenario prompt_cache --mutation code_mode_exec_desc_platform_drift
-1 canary_prompt_cache_code_mode_replay_wall_time_resets canary:8 --scenario prompt_cache --mutation code_mode_replay_wall_time_resets
 1 canary_prompt_cache_subagents_id_before_preamble canary:8 --scenario prompt_cache --mutation subagents_id_before_preamble
 1 canary_prompt_cache_claude_folded_cache_ttl_dropped canary:8 --scenario prompt_cache --mutation claude_folded_cache_ttl_dropped
+1 canary_prompt_cache_claude_output_limit_unrecorded canary:8 --scenario prompt_cache --mutation claude_output_limit_unrecorded
+1 canary_prompt_cache_claude_spliced_latest_limits canary:8 --scenario prompt_cache --mutation claude_spliced_latest_limits
 1 canary_prompt_cache_claude_folded_requested_at_dropped canary:8 --scenario prompt_cache --mutation claude_folded_requested_at_dropped
 1 canary_prompt_cache_claude_folded_prefix_dropped canary:8 --scenario prompt_cache --mutation claude_folded_prefix_dropped
 1 canary_prompt_cache_claude_folded_date_strict_ttl_match canary:8 --scenario prompt_cache --mutation claude_folded_date_strict_ttl_match
@@ -953,12 +1126,18 @@ default_table='
 1 canary_prompt_cache_claude_dynamic_tools_mutate_template canary:8 --scenario prompt_cache --mutation claude_dynamic_tools_mutate_template
 1 canary_prompt_cache_claude_code_only_rebind_mutates_template canary:8 --scenario prompt_cache --mutation claude_code_only_rebind_mutates_template
 1 canary_prompt_cache_claude_fork_drops_one_hour_cache canary:8 --scenario prompt_cache --mutation claude_fork_drops_one_hour_cache
+1 canary_prompt_cache_claude_interrupted_result_dropped canary:8 --scenario prompt_cache --mutation claude_interrupted_result_dropped
+1 canary_prompt_cache_claude_early_round_notice canary:8 --scenario prompt_cache --mutation claude_early_round_notice
 1 canary_prompt_cache_claude_message_thread_not_restored canary:8 --scenario prompt_cache --mutation claude_message_thread_not_restored
 1 canary_prompt_cache_claude_turn_thinking_stripped_by_mid_turn_user canary:8 --scenario prompt_cache --mutation claude_turn_thinking_stripped_by_mid_turn_user
 1 canary_prompt_cache_claude_openai_index_shifted_message_id canary:8 --scenario prompt_cache --mutation claude_openai_index_shifted_message_id
 1 canary_prompt_cache_claude_openai_fork_changes_cache_key canary:8 --scenario prompt_cache --mutation claude_openai_fork_changes_cache_key
 1 canary_prompt_cache_claude_compaction_drops_effort_updates canary:8 --scenario prompt_cache --mutation claude_compaction_drops_effort_updates
 1 canary_prompt_cache_claude_compaction_rewrites_cached_media canary:8 --scenario prompt_cache --mutation claude_compaction_rewrites_cached_media
+1 canary_prompt_cache_claude_compaction_usage_raw canary:8 --scenario prompt_cache --mutation claude_compaction_usage_raw
+1 canary_prompt_cache_claude_compaction_rejected_usage_dropped canary:8 --scenario prompt_cache --mutation claude_compaction_rejected_usage_dropped
+1 canary_prompt_cache_pi_compaction_usage_raw canary:8 --scenario prompt_cache --mutation pi_compaction_usage_raw
+1 canary_prompt_cache_pi_compaction_rejected_usage_dropped canary:8 --scenario prompt_cache --mutation pi_compaction_rejected_usage_dropped
 1 canary_prompt_cache_claude_tool_schema_keys_uncanonicalized canary:8 --scenario prompt_cache --mutation claude_tool_schema_keys_uncanonicalized
 1 canary_prompt_cache_claude_blob_image_size_uses_url_len canary:8 --scenario prompt_cache --mutation claude_blob_image_size_uses_url_len
 1 canary_prompt_cache_codex_prompt_cache_retention_dropped canary:8 --scenario prompt_cache --mutation codex_prompt_cache_retention_dropped
@@ -969,6 +1148,7 @@ default_table='
 1 canary_prompt_cache_codex_continuation_restored_after_image_rewrite canary:8 --scenario prompt_cache --mutation codex_continuation_restored_after_image_rewrite
 1 canary_prompt_cache_codex_tail_splice_discontinues canary:8 --scenario prompt_cache --mutation codex_tail_splice_discontinues
 1 canary_prompt_cache_codex_legacy_restore_splices_live_tools canary:8 --scenario prompt_cache --mutation codex_legacy_restore_splices_live_tools
+1 canary_prompt_cache_codex_legacy_python_only_stale_tools canary:8 --scenario prompt_cache --mutation codex_legacy_python_only_stale_tools
 1 canary_prompt_cache_codex_chat_compaction_rewrites_system canary:8 --scenario prompt_cache --mutation codex_chat_compaction_rewrites_system
 1 canary_prompt_cache_codex_chat_drops_prompt_cache_key canary:8 --scenario prompt_cache --mutation codex_chat_drops_prompt_cache_key
 1 canary_prompt_cache_codex_anthropic_single_message_breakpoint canary:8 --scenario prompt_cache --mutation codex_anthropic_single_message_breakpoint
@@ -998,20 +1178,47 @@ default_table='
 1 canary_prompt_cache_pi_subscription_uses_top_level_instructions canary:8 --scenario prompt_cache --mutation pi_subscription_uses_top_level_instructions
 1 canary_prompt_cache_pi_openai_function_call_omits_status canary:8 --scenario prompt_cache --mutation pi_openai_function_call_omits_status
 2 cold_resume_wire pass --scenario cold_resume_wire
+1 canary_cold_resume_wire_context_step_repeated canary:4 --scenario cold_resume_wire --mutation context_step_repeated
 1 cold_resume_wire_twice pass --scenario cold_resume_wire --twice
 1 canary_cold_resume_wire_claude_folded_cache_one_hour_dropped canary:4 --scenario cold_resume_wire --mutation claude_folded_cache_one_hour_dropped
 1 canary_cold_resume_wire_claude_folded_date_refreshed canary:4 --scenario cold_resume_wire --mutation claude_folded_date_refreshed
 1 canary_cold_resume_wire_codex_store_false_keeps_continuation canary:4 --scenario cold_resume_wire --mutation codex_store_false_keeps_continuation
 1 canary_cold_resume_wire_codex_continuation_unrestored canary:4 --scenario cold_resume_wire --mutation codex_continuation_unrestored
 1 canary_cold_resume_wire_codex_facts_cache_key_unrestored canary:4 --scenario cold_resume_wire --mutation codex_facts_cache_key_unrestored
+1 canary_cold_resume_wire_codex_compaction_keeps_reasoning canary:4 --scenario cold_resume_wire --mutation codex_compaction_keeps_reasoning
 1 canary_cold_resume_wire_codex_checkpoint_missing_no_fallback canary:4 --scenario cold_resume_wire --mutation codex_checkpoint_missing_no_fallback
 1 canary_cold_resume_wire_pi_cache_state_unrestored canary:4 --scenario cold_resume_wire --mutation pi_cache_state_unrestored
 1 canary_cold_resume_wire_gates_preloaded_tools_unbound canary:4 --scenario cold_resume_wire --mutation gates_preloaded_tools_unbound
+2 refusal_fallback pass --scenario refusal_fallback
+1 canary_refusal_fallback_sticky_event canary:4 --scenario refusal_fallback --mutation sticky_fallback_event
+1 refusal_fallback_twice pass --scenario refusal_fallback --twice
+1 canary_refusal_fallback_course_unsynced canary:4 --scenario refusal_fallback --mutation served_fallback_course_unsynced
+1 canary_refusal_fallback_course_marks_answered canary:4 --scenario refusal_fallback --mutation served_fallback_course_marks_answered
+2 rewind pass --scenario rewind
+1 rewind_twice pass --scenario rewind --twice
+1 canary_rewind_skips_splice canary:4 --scenario rewind --mutation rewind_skips_splice
+1 canary_rewind_keeps_fallback_course canary:4 --scenario rewind --mutation rewind_keeps_fallback_course
+1 canary_rewind_allows_compaction canary:4 --scenario rewind --mutation rewind_allows_compaction
+1 canary_rewind_live_keeps_dead canary:4 --scenario rewind --mutation rewind_live_keeps_dead
+1 canary_rewind_keeps_answered canary:4 --scenario rewind --mutation rewind_keeps_answered
 1 canary_prompt_cache_pi_google_raw_thoughts_echoed canary:8 --scenario prompt_cache --mutation pi_google_raw_thoughts_echoed
 1 canary_prompt_cache_pi_google_session_id_omitted canary:8 --scenario prompt_cache --mutation pi_google_session_id_omitted
-# catalogs_decoded_per_load: OneLog-only: log_common::shared::shared_catalog, reached from OneLog and the OneLog thread scope's ThreadJournals; GateCells keeps no shared catalog.
+1 canary_prompt_cache_claude_image_elision_mid_turn_steer_moves_boundary canary:8 --scenario prompt_cache --mutation claude_image_elision_mid_turn_steer_moves_boundary
+1 canary_prompt_cache_claude_image_elision_includes_request_only canary:8 --scenario prompt_cache --mutation claude_image_elision_includes_request_only
+1 canary_prompt_cache_claude_image_elision_blocks_notice_turn_start canary:8 --scenario prompt_cache --mutation claude_image_elision_blocks_notice_turn_start
+1 canary_prompt_cache_claude_image_elision_drops_floor canary:8 --scenario prompt_cache --mutation claude_image_elision_drops_floor
+1 canary_prompt_cache_claude_image_elision_floor_stays_on_finished_turn canary:8 --scenario prompt_cache --mutation claude_image_elision_floor_stays_on_finished_turn
+1 canary_prompt_cache_claude_image_elision_floor_single_turn_only canary:8 --scenario prompt_cache --mutation claude_image_elision_floor_single_turn_only
+1 canary_prompt_cache_claude_image_elision_rebuilds_every_request canary:8 --scenario prompt_cache --mutation claude_image_elision_rebuilds_every_request
+1 canary_prompt_cache_claude_image_elision_elides_user_images canary:8 --scenario prompt_cache --mutation claude_image_elision_elides_user_images
+1 canary_prompt_cache_claude_image_elision_skips_spliced_decline canary:8 --scenario prompt_cache --mutation claude_image_elision_skips_spliced_decline
+1 canary_prompt_cache_claude_image_elision_off_still_elides canary:8 --scenario prompt_cache --mutation claude_image_elision_off_still_elides
+1 canary_prompt_cache_claude_image_elision_counts_elided_media canary:8 --scenario prompt_cache --mutation claude_image_elision_counts_elided_media
+1 canary_prompt_cache_claude_image_elision_uses_index_lookup canary:8 --scenario prompt_cache --mutation claude_image_elision_uses_index_lookup
+1 canary_prompt_cache_claude_image_elision_plan_loads_all canary:8 --scenario prompt_cache --mutation claude_image_elision_plan_loads_all
+# catalogs_decoded_per_load: OneLog-only: log_common::shared::shared_catalog, reached from OneLog and ThreadJournals in the OneLog thread scope; GateCells keeps no shared catalog.
 # model_out_uncounted: TurnLog-only (--policy turnlog); GateLog is the only durability design.
-# journal_loads_finished: OneLog-only: the OneLog thread scope's ThreadJournals load; GateCells loads a session's cells row whole.
+# journal_loads_finished: OneLog-only: loading ThreadJournals in the OneLog thread scope; GateCells loads the whole cells row per session.
 # unindexed_interiors_unloaded: TurnLog-only (--policy turnlog); GateLog is the only durability design.
 # read_keeps_warm: TurnLog-only (--policy turnlog); GateLog is the only durability design.
 # interior_unshared: TurnLog-only (--policy turnlog); GateLog is the only durability design.
@@ -1559,5 +1766,358 @@ END {
   for (key in kinds) {
     split(key, parts, SUBSEP)
     if (!(parts[1] in keep)) continue
-    printf "{\"type\":\"fuzzer\",\"commit\":\"%s\",\"fuzzer\":\"%s\",\"kind\
-[stdout cut after its first 131072 bytes: the command printed 144465 bytes in all, stdout and stderr together, and /tmp/nanocode/01a23ac1-0ea8-7000-bf9e-2f8228fcd8f9/tasks/b839k4yg4.output holds them]
+    printf "{\"type\":\"fuzzer\",\"commit\":\"%s\",\"fuzzer\":\"%s\",\"kind\":\"%s\",\"runs\":%d,\"seeds\":%d,\"failed_seeds\":%d,\"failed_runs\":%d,\"known_runs\":%d,\"killed_runs\":%d,\"first\":%d,\"last\":%d}\n", parts[1], parts[2], kinds[key], r_runs[key], r_seeds[key], r_failed[key], r_bad[key], r_known[key], r_killed[key], r_first[key], r_last[key]
+  }
+  for (key in kept) {
+    split(key, parts, SUBSEP)
+    if (!(parts[1] in keep)) continue
+    for (i = 0; i < kept[key]; i++) {
+      extra = ((key, f_seed[key, i]) in triage) ? "," triage[key, f_seed[key, i]] : ""
+      printf "{\"type\":\"failure\",\"commit\":\"%s\",\"fuzzer\":\"%s\",\"seed\":%s,\"time\":%d,\"known\":%s,\"more\":%d,\"log\":\"%s\",\"replay\":\"%s\",\"message\":\"%s\"%s}\n", parts[1], parts[2], f_seed[key, i] == "" ? 0 : f_seed[key, i], f_time[key, i], f_known[key, i] == "true" ? "true" : "false", f_more[key, i], f_log[key, i], f_replay[key, i], f_message[key, i], extra
+      if (f_log[key, i] != "") print f_log[key, i] >keep_logs
+    }
+  }
+}'
+
+readme_awk='
+function unescape(text) {
+  gsub(/\\"/, "\"", text)
+  gsub(/\\\\/, "\\", text)
+  return text
+}
+function cell(text) {
+  text = unescape(text)
+  gsub(/\|/, "\\|", text)
+  gsub(/`/, "'"'"'", text)
+  if (length(text) > message_chars) text = substr(text, 1, message_chars) "…"
+  return text
+}
+function command(text) {
+  text = unescape(text)
+  sub(/^[^ ]*nanocode-sim/, "nanocode-sim", text)
+  return text
+}
+function day(time) {
+  return strftime("%Y-%m-%d %H:%M", time, 1)
+}
+{
+  type = field("type")
+  if (type == "machine") machines[field("host")] = field("time")
+  else if (type == "commit") {
+    commit = field("commit")
+    seen[commit] = field("time") + 0
+    build[commit] = field("build")
+    build_message[commit] = field("build_message")
+  } else if (type == "fuzzer") {
+    commit = field("commit")
+    key = commit SUBSEP field("fuzzer")
+    kinds[key] = field("kind")
+    runs[key] = field("runs")
+    seeds[key] = field("seeds")
+    failed[key] = field("failed_seeds")
+    bad[key] = field("failed_runs")
+    if (kinds[key] == "pass") {
+      c_seeds[commit] += field("seeds")
+      c_failed[commit] += field("failed_seeds")
+      c_runs[commit] += field("runs")
+      if (field("failed_runs") + 0 > 0) c_failing[commit] = c_failing[commit] " " field("fuzzer")
+    } else {
+      c_canaries[commit]++
+      if (field("failed_runs") + 0 > 0) c_missed[commit] = c_missed[commit] " " field("fuzzer")
+    }
+  } else if (type == "failure" && field("known") != "true") {
+    commit = field("commit")
+    n = nfail[commit]++
+    fl_fuzzer[commit, n] = field("fuzzer")
+    fl_seed[commit, n] = field("seed")
+    fl_more[commit, n] = field("more")
+    fl_log[commit, n] = field("log")
+    fl_replay[commit, n] = field("replay")
+    fl_message[commit, n] = field("message")
+    fl_triage[commit, n] = field("reproduced") == "" ? "" : field("reproduced") == "true" ? "reproduces alone; first bad " substr(field("first_bad"), 1, 9) (field("last_good") == "" ? " or older" : ", last good " substr(field("last_good"), 1, 9)) : "does not reproduce alone (load or nondeterminism)"
+  }
+}
+END {
+  n = 0
+  for (commit in seen) order[++n] = seen[commit] "\t" commit
+  asort(order, order, "@val_str_desc")
+  print "# nanocode CFO results"
+  print ""
+  print "Continuous fuzzing of [nanocodexyz/nanocode](https://github.com/nanocodexyz/nanocode) master by `bin/nanocode-sim/cfo.sh`, modeled on tempoxyz/zempo-cfo-db. Updated " day(now) " UTC. Records: `fuzzing/data.jsonl`; failure logs: `fuzzing/logs/`. A failing seed on master is fixed, or its change reverted, at once."
+  print ""
+  print "## Machines"
+  print ""
+  print "| host | last upload (UTC) |"
+  print "|---|---|"
+  for (machine in machines) print "| " machine " | " day(machines[machine]) " |"
+  print ""
+  print "## Failing commits"
+  print ""
+  shown = 0
+  for (i = 1; i <= n && shown < failing_shown; i++) {
+    split(order[i], parts, "\t")
+    commit = parts[2]
+    if (c_failing[commit] == "" && build[commit] != "failed" && c_missed[commit] == "") continue
+    shown++
+    print "### [" substr(commit, 1, 9) "](https://github.com/nanocodexyz/nanocode/commit/" commit ") (first fuzzed " day(seen[commit]) " UTC)"
+    print ""
+    if (build[commit] == "failed") print "Build failed: `" cell(build_message[commit]) "`\n"
+    print "| fuzzer | seed | failure | replay | log | triage |"
+    print "|---|---|---|---|---|---|"
+    for (j = 0; j < nfail[commit]; j++) {
+      more = fl_more[commit, j] + 0 > 0 ? " (+" fl_more[commit, j] " more)" : ""
+      log_cell = fl_log[commit, j] == "" ? "" : "[log](fuzzing/logs/" fl_log[commit, j] ")"
+      print "| " fl_fuzzer[commit, j] more " | " fl_seed[commit, j] " | " cell(fl_message[commit, j]) " | `" command(fl_replay[commit, j]) "` | " log_cell " | " fl_triage[commit, j] " |"
+    }
+    print ""
+  }
+  if (shown == 0) print "None of the newest " n " commits has an unknown failure.\n"
+  newest = ""
+  for (i = 1; i <= n; i++) {
+    split(order[i], parts, "\t")
+    if (c_canaries[parts[2]] > 0) { newest = parts[2]; break }
+  }
+  print "## Canaries"
+  print ""
+  if (newest != "") {
+    print "On " substr(newest, 1, 9) ". A canary runs a mutation the simulator must catch. A canary that caught nothing means its check stopped working."
+    print ""
+    print "| canary | runs | seeds | caught seeds | catch rate | missed runs |"
+    print "|---|---|---|---|---|---|"
+    m = 0
+    for (key in kinds) {
+      split(key, parts, SUBSEP)
+      if (parts[1] != newest || kinds[key] != "canary") continue
+      rows[++m] = parts[2]
+    }
+    asort(rows)
+    for (j = 1; j <= m; j++) {
+      key = newest SUBSEP rows[j]
+      printf "| %s | %d | %d | %d | %.1f%% | %d |\n", rows[j], runs[key], seeds[key], failed[key], (seeds[key] > 0 ? 100 * failed[key] / seeds[key] : 0), bad[key]
+    }
+    print ""
+  }
+  print "## Seeds per commit"
+  print ""
+  print "| commit | first fuzzed (UTC) | build | runs | seeds | failed seeds | failing fuzzers | missed canaries |"
+  print "|---|---|---|---|---|---|---|---|"
+  for (i = 1; i <= n; i++) {
+    split(order[i], parts, "\t")
+    commit = parts[2]
+    print "| " substr(commit, 1, 9) " | " day(seen[commit]) " | " build[commit] " | " c_runs[commit] + 0 " | " c_seeds[commit] + 0 " | " c_failed[commit] + 0 " | " c_failing[commit] " | " c_missed[commit] " |"
+  }
+}'
+
+prepare_upload() {
+  local offset size lines consumed boundary
+  size=$(stat -c %s "$results") || return 1
+  if [ -e "$root/state/uploaded" ]; then
+    offset=$(cat "$root/state/uploaded") || return 1
+    [[ $offset =~ ^(0|[1-9][0-9]*)$ ]] || return 1
+  else
+    offset=$(( size > upload_first_bytes ? size - upload_first_bytes : 0 ))
+  fi
+  [ "$size" -lt "$offset" ] && offset=0
+  dd if="$results" iflag=skip_bytes,count_bytes skip="$offset" count=$(( size - offset )) \
+    status=none >"$root/tmp/upload.raw" || return 1
+  lines=$(wc -l <"$root/tmp/upload.raw") || return 1
+  head -n "$lines" "$root/tmp/upload.raw" >"$root/tmp/upload.jsonl" || return 1
+  consumed=$(wc -c <"$root/tmp/upload.jsonl") || return 1
+  if [ "$offset" -gt 0 ]; then
+    boundary=$(
+      set -o pipefail
+      dd if="$results" bs=1 skip=$(( offset - 1 )) count=1 status=none | wc -l
+    ) || return 1
+    if [ "$boundary" -eq 0 ]; then
+      sed -i 1d "$root/tmp/upload.jsonl" || return 1
+    fi
+  fi
+  rm -f "$root/tmp/upload.raw" || return 1
+  echo $(( offset + consumed )) >"$root/state/uploaded.tmp"
+}
+
+upload() {
+  local db=$root/db try name file updated current push
+  mkdir -p "$root/state" "$root/tmp" || return 1
+  prepare_upload || return 1
+  if [ ! -d "$db/.git" ]; then
+    rm -rf "$db" || return 1
+    git clone -q "$db_remote" "$db" || return 1
+  fi
+  for ((try = 0; try < upload_tries; try++)); do
+    git -C "$db" fetch -q origin || return 1
+    if git -C "$db" rev-parse -q --verify origin/data >/dev/null; then
+      git -C "$db" checkout -q -B data origin/data || return 1
+      git -C "$db" reset -q --hard origin/data || return 1
+      push=false
+    else
+      [ "$?" -eq 1 ] || return 1
+      current=$(git -C "$db" branch --show-current) || return 1
+      if [ "$current" != data ]; then
+        git -C "$db" checkout -q --orphan data || return 1
+      fi
+      git -C "$db" rm -rfq --ignore-unmatch . || return 1
+      push=true
+    fi
+    git -C "$db" clean -fdxq || return 1
+    mkdir -p "$db/fuzzing/logs" || return 1
+    touch "$db/fuzzing/data.jsonl" || return 1
+    : >"$root/tmp/keep_logs" || return 1
+    updated=$(now) || return 1
+    gawk -v host="$host" -v now="$updated" -v commits_kept="$commits_kept" \
+      -v failures_kept="$failures_kept" -v keep_logs="$root/tmp/keep_logs" \
+      "$field_awk$merge_awk" "$db/fuzzing/data.jsonl" "$root/tmp/upload.jsonl" \
+      >"$root/tmp/data.jsonl" || return 1
+    mv "$root/tmp/data.jsonl" "$db/fuzzing/data.jsonl" || return 1
+    printf '\n' >>"$root/tmp/keep_logs" || return 1
+    while :; do
+      IFS= read -r name || return 1
+      [ -n "$name" ] || break
+      file=$db/fuzzing/logs/$name
+      if [ ! -f "$file" ] && [ -f "$logs/$name" ]; then
+        tail -c "$log_bytes_max" "$logs/$name" >"$file" || return 1
+      fi
+    done <"$root/tmp/keep_logs" || return 1
+    for file in "$db"/fuzzing/logs/*; do
+      [ -f "$file" ] || continue
+      grep -qxF -- "${file##*/}" "$root/tmp/keep_logs" && continue
+      [ "$?" -eq 1 ] || return 1
+      rm -f "$file" || return 1
+    done
+    gawk -v now="$updated" -v failing_shown="$failing_shown" -v message_chars="$message_chars" \
+      "$field_awk$readme_awk" "$db/fuzzing/data.jsonl" >"$db/README.md" || return 1
+    git -C "$db" add -A || return 1
+    git -C "$db" diff --cached --quiet || {
+      [ "$?" -eq 1 ] || return 1
+      git -C "$db" -c user.name="cfo-$host" -c user.email="cfo-$host@users.noreply.github.com" \
+        commit -q -m "🌱 $host" || return 1
+      push=true
+    }
+    if [ "$push" = true ]; then
+      git -C "$db" push -q origin data || continue
+    fi
+    mv "$root/state/uploaded.tmp" "$root/state/uploaded" || return 1
+    return 0
+  done
+  return 1
+}
+
+fails() {
+  local sha=$1 status
+  shift
+  timeout --signal=KILL "$triage_secs" taskset -c "$build_cpus" "$root/bins/$sha/nanocode-sim" "$@" >/dev/null 2>&1
+  status=$?
+  [ "$status" -ne 0 ] && [ "$status" -ne 2 ]
+}
+
+triage() {
+  local picked commit scenario seed rest started reproduced=false first_bad="" last_good="" list bad good mid args
+  mkdir -p "$root/state"
+  touch "$root/state/triaged"
+  picked=$(tail -c "$triage_window_bytes" "$results" | grep '"kind":"seed"' | grep '"known":false' |
+    awk "$field_awk"'{ print field("commit"), field("scenario"), field("seed"), field("replay") }' |
+    while read -r commit scenario seed bin rest; do
+      grep -qxF "$commit $scenario" "$root/state/triaged" || echo "$commit $scenario $seed $rest"
+    done | tail -1)
+  [ -z "$picked" ] && return 0
+  read -r commit scenario seed rest <<<"$picked"
+  echo "$commit $scenario" >>"$root/state/triaged"
+  [ -x "$root/bins/$commit/nanocode-sim" ] || return 0
+  started=$(now)
+  read -r -a args <<<"$rest"
+  if fails "$commit" "${args[@]}"; then
+    reproduced=true
+    mapfile -t list < <(git -C "$root/nanocode" rev-list --first-parent "$commit" 2>/dev/null | while read -r sha; do
+      [ -x "$root/bins/$sha/nanocode-sim" ] && echo "$sha"
+    done)
+    bad=0
+    good=${#list[@]}
+    if [ "$good" -gt 1 ] && ! fails "${list[good - 1]}" "${args[@]}"; then
+      good=$(( good - 1 ))
+      while [ $(( good - bad )) -gt 1 ]; do
+        mid=$(( (bad + good) / 2 ))
+        if fails "${list[mid]}" "${args[@]}"; then bad=$mid; else good=$mid; fi
+      done
+      last_good=${list[good]}
+    else
+      bad=$(( good - 1 ))
+    fi
+    first_bad=${list[bad]:-$commit}
+  fi
+  record "{\"time\":$started,\"commit\":\"$commit\",\"scenario\":\"$scenario\",\"kind\":\"triage\",\"seed\":$seed,\"reproduced\":$reproduced,\"first_bad\":\"$first_bad\",\"last_good\":\"$last_good\",\"wall_secs\":$(( $(now) - started )),\"replay\":\"$(json_text "$rest")\"}"
+}
+
+housekeep() {
+  local size uploaded
+  ls -t "$root/bins" 2>/dev/null | tail -n +$(( commits_kept + 1 )) | while read -r old; do
+    rm -rf "${root:?}/bins/$old"
+  done
+  find "$logs" -name '*.log' -mtime +"$log_days" -delete 2>/dev/null
+  size=$(stat -c %s "$results" 2>/dev/null || echo 0)
+  uploaded=$(cat "$root/state/uploaded" 2>/dev/null || echo 0)
+  if [ "$size" -gt "$results_bytes_max" ] && [ "$uploaded" -ge "$size" ]; then
+    mv "$results" "$results.1"
+    echo 0 >"$root/state/uploaded"
+  fi
+}
+
+summary() {
+  local since=$(( $(now) - ${1:-24} * 3600 ))
+  awk -v since="$since" "$field_awk"'
+    {
+      time = field("time") + 0
+      if (time < since) next
+      kind = field("kind")
+      scenario = field("scenario")
+      if (kind == "seed" || kind == "triage" || scenario == "build") next
+      runs[scenario]++
+      seeds[scenario] += field("count")
+      if (field("ok") != "true" && field("known") == "true") known[scenario]++
+      else if (field("ok") != "true") bad[scenario]++
+      total += field("count")
+      if (time < first || first == 0) first = time
+      if (time > last) last = time
+      commits[field("commit")] = 1
+    }
+    END {
+      span = last - first
+      if (span <= 0) span = 1
+      printf "%-36s %8s %12s %8s %8s %10s\n", "scenario", "runs", "seeds", "failed", "known", "seeds/h"
+      for (s in runs) printf "%-36s %8d %12d %8d %8d %10d\n", s, runs[s], seeds[s], bad[s], known[s], seeds[s] * 3600 / span
+      n = 0
+      for (c in commits) n++
+      printf "total %d seeds over %.2f h, %d per hour, %d commits\n", total, span / 3600, total * 3600 / span, n
+    }' "$results"
+}
+
+failures() {
+  local since=$(( $(now) - ${1:-24} * 3600 ))
+  awk -v since="$since" "$field_awk"'
+    {
+      if (field("time") + 0 < since || field("ok") == "true" || field("scenario") == "build") next
+      kind = field("kind")
+      if (kind == "triage") next
+      if (kind ~ /^pass(:|$)/ && field("failed") + 0 > 0) next
+      group = field("message")
+      sub(/ :: replay:.*/, "", group)
+      gsub(/[0-9]+/, "N", group)
+      if (field("known") == "true") group = "[known] " group
+      key = field("scenario") " | " group
+      count[key]++
+      if (!(key in example)) example[key] = field("commit") " " field("replay")
+    }
+    END {
+      for (key in count) printf "%6d  %s\n        %s\n", count[key], key, example[key]
+    }' "$results"
+}
+
+case ${1:-} in
+  run) run ;;
+  supervise) supervise ;;
+  install) install ;;
+  upload) upload ;;
+  triage) triage ;;
+  summary) summary "${2:-24}" ;;
+  failures) failures "${2:-24}" ;;
+  *) usage ;;
+esac

@@ -1,53 +1,140 @@
 use std::{io::Read, sync::Arc};
 
-use nanocode_process_contracts::LastActivity;
+use nanocode_process_contracts::{LastActivity, SpilledOutput};
 use nanocode_sync::{Actor, Stopped};
 
 use nanocode_io::{AsyncRead, AsyncReadExt};
 
-use super::process::{Exit, Ready};
+use super::{
+    CaptureText,
+    command_output::CommandOutput,
+    process::{Exit, Ready},
+};
 
 pub(super) const READ_BUFFER_LENGTH: usize = 8 * 1024;
 pub(super) use nanocode_process_contracts::effective_token_limit;
 
-#[derive(Clone)]
+pub(super) enum Chunk {
+    Bounded(super::CapturedChunk),
+    Text(String, usize),
+    Spill(SpilledOutput, usize),
+}
+
+enum Buffer {
+    Bounded(super::CapturedOutput, usize),
+    Spilling(super::spill::Preview, usize),
+}
+
+impl Buffer {
+    fn push(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        match self {
+            Self::Bounded(captured, limit) => captured.push(text.as_bytes(), *limit),
+            Self::Spilling(output, total) => {
+                *total = total.saturating_add(text.len());
+                output.write(text);
+            }
+        }
+    }
+
+    fn take(&mut self, finished: bool) -> Chunk {
+        match self {
+            Self::Bounded(captured, _) => Chunk::Bounded(captured.take()),
+            Self::Spilling(output, total) => {
+                let bytes = std::mem::take(total);
+                match output.take_spill() {
+                    Some(spill) => Chunk::Spill(spill, bytes),
+                    None => Chunk::Text(output.take(finished), bytes),
+                }
+            }
+        }
+    }
+}
+
+struct State {
+    buffer: Buffer,
+    streams: [CommandOutput; 2],
+}
+
+impl State {
+    fn flush_lines(&mut self) {
+        for stream in &mut self.streams {
+            self.buffer.push(stream.flush_line());
+        }
+    }
+}
+
 pub(super) struct Capture {
-    owner: Actor<super::CapturedOutput>,
-    limit: usize,
+    owner: Actor<State>,
 }
 
 impl Capture {
-    pub(super) fn new(limit: usize, take_limit: usize) -> std::io::Result<Self> {
+    pub(super) fn new(
+        limit: usize,
+        take_limit: usize,
+        spill: Option<super::spill::Preview>,
+        secrets: &nanocode_process_contracts::Redactor,
+        interactive: bool,
+    ) -> std::io::Result<Self> {
+        let buffer = match spill {
+            Some(output) => Buffer::Spilling(output, 0),
+            None => Buffer::Bounded(super::CapturedOutput::new(take_limit), limit),
+        };
+        let streams = std::array::from_fn(|_| CommandOutput::new(secrets, interactive));
         Ok(Self {
-            owner: Actor::spawn(super::CapturedOutput::new(take_limit))?,
-            limit,
+            owner: Actor::spawn(State { buffer, streams })?,
         })
     }
 
-    pub(super) async fn push(&self, bytes: Vec<u8>) -> Result<(), Stopped> {
-        let limit = self.limit;
+    pub(super) fn senders(&self) -> [Sender; 2] {
+        std::array::from_fn(|stream| Sender {
+            owner: self.owner.clone(),
+            stream,
+        })
+    }
+
+    pub(super) async fn push(&self, text: String) -> Result<(), Stopped> {
         self.owner
-            .run(move |captured| Box::pin(async move { captured.push(&bytes, limit) }))
+            .run(move |state| {
+                Box::pin(async move {
+                    state.flush_lines();
+                    state.buffer.push(&text);
+                })
+            })
             .await
     }
 
-    pub(super) async fn take(&self) -> Result<super::CapturedChunk, Stopped> {
+    pub(super) async fn take(&self, finished: bool) -> Result<Chunk, Stopped> {
         self.owner
-            .run(|captured| Box::pin(async move { captured.take() }))
+            .run(move |state| {
+                Box::pin(async move {
+                    state.flush_lines();
+                    state.buffer.take(finished)
+                })
+            })
             .await
     }
 }
 
-#[derive(Clone)]
-pub(super) enum Sender {
-    Captured(Capture),
+pub(super) struct Sender {
+    owner: Actor<State>,
+    stream: usize,
 }
 
 impl Sender {
-    pub(super) async fn send(&self, bytes: Vec<u8>) -> Result<(), ()> {
-        match self {
-            Self::Captured(capture) => capture.push(bytes).await.map_err(|_| ()),
-        }
+    async fn send(&mut self, bytes: &[u8]) -> Result<(), Stopped> {
+        let stream = self.stream;
+        let bytes = bytes.to_owned();
+        self.owner
+            .run(move |state| {
+                Box::pin(async move {
+                    let text = state.streams[stream].chunk(&bytes, None);
+                    state.buffer.push(text);
+                })
+            })
+            .await
     }
 }
 
@@ -99,14 +186,23 @@ pub(super) async fn discard(mut pipe: impl AsyncRead + Unpin, _open: Open) {
 }
 
 pub(super) async fn drain<P: AsyncRead + Ready + Unpin + Send + 'static>(
-    mut pipe: Option<P>,
-    chunks: Sender,
+    pipe: Option<P>,
+    mut chunks: Sender,
     activity: Arc<LastActivity>,
     exited: Arc<Exit>,
 ) {
-    let Some(mut pipe) = pipe.take() else {
-        return;
-    };
+    if let Some(pipe) = pipe {
+        read_pipe(pipe, &mut chunks, &activity, &exited).await;
+        let _ = chunks.send(&[]).await;
+    }
+}
+
+async fn read_pipe<P: AsyncRead + Ready + Unpin + Send + 'static>(
+    mut pipe: P,
+    chunks: &mut Sender,
+    activity: &LastActivity,
+    exited: &Exit,
+) {
     let open = pipe.open();
     let mut buffer = [0_u8; READ_BUFFER_LENGTH];
     loop {
@@ -118,13 +214,13 @@ pub(super) async fn drain<P: AsyncRead + Ready + Unpin + Send + 'static>(
             Ok(0) => return,
             Ok(length) => {
                 activity.touch();
-                if chunks.send(buffer[..length].to_vec()).await.is_err() {
+                if chunks.send(&buffer[..length]).await.is_err() {
                     return;
                 }
             }
             Err(error) => {
                 let _ = chunks
-                    .send(format!("failed to read command output: {error}").into_bytes())
+                    .send(format!("failed to read command output: {error}").as_bytes())
                     .await;
                 return;
             }
@@ -135,7 +231,7 @@ pub(super) async fn drain<P: AsyncRead + Ready + Unpin + Send + 'static>(
             Ok(Some(0)) | Err(_) => return,
             Ok(Some(length)) => {
                 activity.touch();
-                if chunks.send(buffer[..length].to_vec()).await.is_err() {
+                if chunks.send(&buffer[..length]).await.is_err() {
                     return;
                 }
             }
@@ -149,7 +245,7 @@ pub(super) async fn drain<P: AsyncRead + Ready + Unpin + Send + 'static>(
 
 pub(super) fn drain_blocking(
     mut pipe: std::fs::File,
-    chunks: Sender,
+    mut chunks: Sender,
     activity: Arc<LastActivity>,
 ) -> nanocode_executor::JoinHandle<()> {
     nanocode_platform::spawn_blocking(move || {
@@ -157,17 +253,18 @@ pub(super) fn drain_blocking(
         let mut buffer = [0_u8; READ_BUFFER_LENGTH];
         loop {
             match pipe.read(&mut buffer) {
-                Ok(0) => return,
+                Ok(0) => break,
                 Ok(length) => {
                     activity.touch();
-                    if nanocode_sync::block_on(chunks.send(buffer[..length].to_vec())).is_err() {
+                    if nanocode_sync::block_on(chunks.send(&buffer[..length])).is_err() {
                         return;
                     }
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
 
-                Err(_) => return,
+                Err(_) => break,
             }
         }
+        let _ = nanocode_sync::block_on(chunks.send(&[]));
     })
 }

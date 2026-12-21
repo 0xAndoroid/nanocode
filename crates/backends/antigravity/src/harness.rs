@@ -6,9 +6,11 @@ use nanocode_agent_core::{
     BackendId, HarnessFamily, Lineage, ModelSelection, NanocodeError, Result, ServiceTier,
     Thinking, backend::BackendFuture,
 };
+use nanocode_backend_antigravity_client::RequestBudget;
 use nanocode_backend_antigravity_client::{Endpoint, GoogleConfig, RetryPolicy, Sender};
 use nanocode_durability::CheckpointFormat;
 use nanocode_process_contracts::ShellExecutor;
+use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -44,6 +46,7 @@ pub struct AntigravityHarness {
     endpoint: Option<Endpoint>,
     google: Google,
     retry: Option<RetryPolicy>,
+    max_requests: Option<NonZeroU32>,
     model: Option<String>,
     workspace: Option<Arc<Path>>,
     app_data: Option<std::path::PathBuf>,
@@ -51,6 +54,7 @@ pub struct AntigravityHarness {
     sender: Option<Arc<dyn Sender>>,
     direct_tools_for: Option<Direct>,
     direct_subagents: bool,
+    context_window: Option<u64>,
     host_reinvokes_root: bool,
     steer_preempts_model: bool,
     tool_result_clearing: Option<(u32, u64)>,
@@ -61,6 +65,7 @@ pub struct AntigravityHarness {
 struct Connection {
     sender: Arc<dyn Sender>,
     endpoint: Endpoint,
+    budget: Option<Arc<RequestBudget>>,
 }
 
 impl From<GoogleConfig> for AntigravityHarness {
@@ -99,6 +104,19 @@ impl AntigravityHarness {
     #[must_use]
     pub const fn retry(mut self, retry: RetryPolicy) -> Self {
         self.retry = Some(retry);
+        self
+    }
+
+    #[must_use]
+    pub fn max_requests(mut self, limit: NonZeroU32) -> Self {
+        self.max_requests = Some(limit);
+        self.connection = Arc::default();
+        self
+    }
+
+    #[must_use]
+    pub const fn context_window_tokens(mut self, tokens: Option<u64>) -> Self {
+        self.context_window = tokens;
         self
     }
 
@@ -243,9 +261,15 @@ impl RuntimeBackend for AntigravityHarness {
     }
 }
 
+pub(crate) struct Transient {
+    pub(crate) cascade: String,
+    pub(crate) live: crate::fold::PinnedTemplate,
+    pub(crate) notice: Option<String>,
+}
+
 impl AntigravityHarness {
     async fn assemble(&self, request: RuntimeRequest) -> AgentResult {
-        self.assemble_child(request, None, None, false).await
+        self.assemble_child(request, None, None, false, None).await
     }
 
     pub(crate) async fn assemble_child(
@@ -254,11 +278,12 @@ impl AntigravityHarness {
         explicit: Option<Lineage>,
         parent_template: Option<crate::fold::PinnedTemplate>,
         inherited_fast: bool,
+        transient: Option<Transient>,
     ) -> AgentResult {
         use crate::driver::{Config, Driver};
         use crate::nanotools::NanoTools;
         use crate::profile::Profile;
-        use crate::request::{Ids, Prefix};
+        use crate::request::Ids;
         use nanocode_agent_config::configuration::{AgentTools, DelegationAuthority};
         use nanocode_agent_core::{AgentHandle, backend::BackendRuntime};
         use nanocode_backend_antigravity_client::Client;
@@ -321,28 +346,55 @@ impl AntigravityHarness {
         let connection = self
             .connection
             .get_or_try_init(|| async {
+                if self.max_requests.is_some() && self.endpoint.is_none() {
+                    return Err(invalid("a request limit requires a pinned endpoint".into()));
+                }
                 fresh = true;
                 let sender = match self.sender.clone() {
                     Some(sender) => sender,
+                    #[cfg(not(target_family = "wasm"))]
+                    None if self.max_requests.is_some() => Client::bounded_native_sender()
+                        .map_err(|error| invalid(error.to_string()))?,
                     None => native_sender()?,
                 };
                 let endpoint = match self.endpoint.clone() {
                     Some(endpoint) => endpoint,
-                    None => Endpoint::discover(
-                        &self.google.resolve().await?,
-                        &|name: &str| std::env::var(name).ok(),
-                        Arc::clone(&sender),
-                        model.as_str(),
-                    )
-                    .await
-                    .map_err(invalid)?,
+                    None => {
+                        let context = services.session_context();
+                        let home = context.nanocode_home.to_str().ok_or_else(|| {
+                            invalid(format!(
+                                "the session's nanocode home {} is not UTF-8",
+                                context.nanocode_home.display()
+                            ))
+                        })?;
+                        Endpoint::discover(
+                            &self.google.resolve().await?,
+                            &|name: &str| match name {
+                                nanocode_home::NANOCODE_HOME_ENV => Some(home.to_owned()),
+                                name => std::env::var(name).ok(),
+                            },
+                            Arc::clone(&sender),
+                            model.as_str(),
+                        )
+                        .await
+                        .map_err(invalid)?
+                    }
                 };
-                Ok::<_, NanocodeError>(Connection { sender, endpoint })
+                let budget = self.max_requests.map(|n| Arc::new(RequestBudget::new(n)));
+                Ok::<_, NanocodeError>(Connection {
+                    sender,
+                    endpoint,
+                    budget,
+                })
             })
             .await?
             .clone();
         let notice = connection.endpoint.notice.clone().filter(|_| fresh);
-        let Connection { sender, endpoint } = connection;
+        let Connection {
+            sender,
+            endpoint,
+            budget,
+        } = connection;
         if endpoint.route.is_vertex() && model.as_str().to_ascii_lowercase().starts_with("claude") {
             return Err(invalid(format!(
                 "{model} on Vertex AI is served by Anthropic's Model Garden publisher (streamRawPredict with the Messages API), not the Gemini generateContent API the antigravity harness speaks; run it with --harness claude and CLAUDE_CODE_USE_VERTEX=1 (ANTHROPIC_VERTEX_PROJECT_ID, CLOUD_ML_REGION), which uses the same Application Default Credentials",
@@ -350,7 +402,13 @@ impl AntigravityHarness {
             )));
         }
         let mut client = Client::new(endpoint, sender);
-        if let Some(retry) = self.retry {
+        let retry = self.retry.or(budget.is_some().then_some(RetryPolicy::NONE));
+        if let Some(budget) = budget
+            && !crate::sim::mutated(crate::sim::Mutation::RequestBudgetIgnored)
+        {
+            client = client.with_request_budget(budget);
+        }
+        if let Some(retry) = retry {
             client = client.with_retry(retry);
         }
         let initial_notice = self.initial_notice(&spec, &settings, services.as_ref());
@@ -399,13 +457,29 @@ impl AntigravityHarness {
         let child = explicit.is_some()
             && !crate::sim::mutated(crate::sim::Mutation::FactsChildModelUnrestored);
         let folded_settings = folded.as_ref().filter(|_| explicit.is_none() || child);
-        let model = stored
+        let model = match stored
             .as_ref()
             .or(imported.as_ref())
             .and_then(crate::driver::payload_model)
             .or_else(|| folded_settings.and_then(|folded| folded.model.clone()))
             .filter(|stored| stored.family() == model.family())
-            .unwrap_or(model);
+        {
+            Some(recorded)
+                if explicit.is_none()
+                    && spec.parent.is_none()
+                    && spec.checkpoint.is_none()
+                    && recorded != model
+                    && !crate::sim::mutated(crate::sim::Mutation::ReopenKeepsRecordedModel) =>
+            {
+                return Err(invalid(format!(
+                    "this Antigravity thread runs {}, and reopening it cannot switch it to {}: the model is fixed for a thread, so start a new thread to use another model",
+                    recorded.as_str(),
+                    model.as_str()
+                )));
+            }
+            Some(recorded) => recorded,
+            None => model,
+        };
         let thinking = durable
             .as_ref()
             .and_then(|durable| durable.initial.map(|initial| initial.thinking))
@@ -460,7 +534,11 @@ impl AntigravityHarness {
                 })
             })
             .unwrap_or_else(|| Lineage::root(session.clone()));
-        let profile = Profile::for_model(model.as_str()).with_level(level(&model, thinking));
+        let mut profile = Profile::for_model(model.as_str()).with_level(level(&model, thinking));
+        if let Some(window) = self.context_window {
+            profile.context_window = window;
+            profile.compaction_limit = profile.compaction_limit.min(window);
+        }
         let root = spec.parent.as_ref().map_or_else(
             || session.clone(),
             |parent| parent.root_session_id().to_owned(),
@@ -501,11 +579,32 @@ impl AntigravityHarness {
         .with_origin(lineage.origin)
         .with_spawn_factory(spec.spawn_factory.clone())
         .with_child_journal(durable.as_ref().map(|durable| durable.journal.clone()));
-        let app_data = self
-            .app_data
-            .clone()
-            .unwrap_or_else(|| home(&workspace).join(".nanocode").join("antigravity"));
+        let session_context = services.session_context();
+        let app_data = self.app_data.clone().unwrap_or_else(|| {
+            home(&workspace, &session_context)
+                .join(".nanocode")
+                .join("antigravity")
+        });
         let brain = app_data.join("brain").join(&session);
+        #[cfg(not(target_family = "wasm"))]
+        let hand_search = services.runner_routing().and_then(|pool| {
+            let settings = &session_context.settings;
+            if settings.python_only == Some(true)
+                && matches!(settings.web_search_command.as_deref(), None | Some([]))
+            {
+                return None;
+            }
+            let executors = pool.code_mode_executors()?;
+            let name = executors.default_executor()?;
+            Some(
+                executors
+                    .get(&name)
+                    .and_then(|host| host.describe())
+                    .is_some_and(|hand| hand.tools.iter().any(|tool| tool == "search_web")),
+            )
+        });
+        #[cfg(target_family = "wasm")]
+        let hand_search = None;
         let selected = match &settings.tools {
             Some(tools) => tools.materialize(handle.clone()),
             None if crate::sim::mutated(crate::sim::Mutation::DefaultToolsMissing) => {
@@ -517,10 +616,12 @@ impl AntigravityHarness {
                 workspace.to_path_buf(),
                 app_data.clone(),
                 default_shell(services.as_ref())?,
+                hand_search,
                 Arc::new(crate::search::GoogleSearch {
                     client: client.clone(),
                     model: profile.model.clone(),
                 }),
+                Arc::clone(&session_context),
             ),
         }
         .map_err(|error| invalid(error.to_string()))?;
@@ -565,72 +666,145 @@ impl AntigravityHarness {
             .add_shared_tools(additive)?
             .for_session(&handle.session_environment())
             .for_backend(handle.session_id(), FAMILY);
-        let runtime = ToolRuntime::new_with_tools(workspace.to_path_buf(), Vec::new(), &selected);
-        let nano = NanoTools::new(runtime, &selected, &session, profile.claude_read_file);
-        let skills = skills(&workspace);
-        let mut system = crate::prompts::system(&crate::prompts::Environment {
-            os: OS,
-            workspace: &workspace,
-            skills: &skills,
-        });
-        let local_paths = durable.is_none() || settings.tools.is_none();
-        let extra = settings
-            .instructions
-            .as_deref()
-            .filter(|extra| !extra.trim().is_empty());
-        let before_instructions = crate::sim::mutated(crate::sim::Mutation::SessionPrefixUnique)
-            || (local_paths
-                && crate::sim::mutated(crate::sim::Mutation::SessionPathsBeforeInstructions));
-        if before_instructions {
-            system.push('\n');
-            system.push_str(&crate::prompts::session_information(&app_data, &session));
-        }
-        if !crate::sim::mutated(crate::sim::Mutation::UserRulesDropped)
-            && let Some(rules) = user_rules(self.nanocode_home.as_deref(), &workspace)
-        {
-            system.push('\n');
-            system.push_str(&rules);
-        }
-        if let Some(extra) = extra {
-            system.push('\n');
-            system.push_str(extra);
-        }
-        if local_paths && !before_instructions {
-            system.push('\n');
-            system.push_str(&crate::prompts::session_information(&app_data, &session));
-        }
+        let runtime = ToolRuntime::new_with_tools(
+            workspace.to_path_buf(),
+            Vec::new(),
+            &selected,
+            Arc::clone(&session_context),
+        );
+        let nano = NanoTools::new(
+            runtime,
+            &selected,
+            &session,
+            profile.claude_read_file,
+            session_context.settings.shell_commands,
+        );
+        let system = if session_context.settings.exact_instructions {
+            settings
+                .instructions
+                .as_deref()
+                .unwrap_or_default()
+                .to_owned()
+        } else {
+            let hand = selected.replacement_workspace();
+            let skills = if hand.is_some() {
+                Vec::new()
+            } else {
+                skills(&workspace, &session_context)
+            };
+            let mut system = crate::prompts::system(&crate::prompts::Environment {
+                os: hand.as_ref().map_or(OS, |(_, platform)| {
+                    platform
+                        .as_deref()
+                        .filter(|os| !os.is_empty())
+                        .unwrap_or("unknown")
+                }),
+                workspace: hand
+                    .as_ref()
+                    .map_or(workspace.as_ref(), |(path, _)| Path::new(path)),
+                skills: &skills,
+                messaging: session_context.settings.shell_commands
+                    == nanocode_home::ShellCommands::Background,
+            });
+            let local_paths = hand.is_none() && (durable.is_none() || settings.tools.is_none());
+            let extra = settings
+                .instructions
+                .as_deref()
+                .filter(|extra| !extra.trim().is_empty());
+            let before_instructions =
+                crate::sim::mutated(crate::sim::Mutation::SessionPrefixUnique)
+                    || (local_paths
+                        && crate::sim::mutated(
+                            crate::sim::Mutation::SessionPathsBeforeInstructions,
+                        ));
+            if before_instructions {
+                system.push('\n');
+                system.push_str(&crate::prompts::session_information(&app_data, &session));
+            }
+            #[cfg(not(target_family = "wasm"))]
+            if hand.is_none()
+                && !crate::sim::mutated(crate::sim::Mutation::UserRulesDropped)
+                && let Some(rules) =
+                    user_rules(self.nanocode_home.as_deref(), &workspace, &session_context)
+            {
+                system.push('\n');
+                system.push_str(&rules);
+            }
+            if let Some(extra) = extra {
+                system.push('\n');
+                system.push_str(extra);
+            }
+            if local_paths && !before_instructions {
+                system.push('\n');
+                system.push_str(&crate::prompts::session_information(&app_data, &session));
+            }
+            system
+        };
         let is_fork = matches!(
             lineage.origin,
             nanocode_agent_core::Origin::Fork | nanocode_agent_core::Origin::SideConversation
         );
-        let resumed_pinned = folded_template
-            .filter(|_| !crate::sim::mutated(crate::sim::Mutation::ResumeRebuildsPrefix));
+        let payload = stored.as_ref().or(imported.as_ref());
+        let workspace = workspace.to_string_lossy().into_owned();
+        let mut restored = payload
+            .map(|payload| {
+                crate::driver::State::restored_in(payload, &session_context.settings, &workspace)
+            })
+            .transpose()?;
+        let checkpoint_pin = restored
+            .as_mut()
+            .and_then(|state| state.pinned_template.take());
+        let resumed_pinned = if only {
+            folded_template.or(checkpoint_pin)
+        } else {
+            checkpoint_pin.or(folded_template)
+        }
+        .filter(|_| !crate::sim::mutated(crate::sim::Mutation::ResumeRebuildsPrefix));
         let fork_pinned = parent_template
             .filter(|_| is_fork && !crate::sim::mutated(crate::sim::Mutation::ForkPrefixDiverges));
-        let (pinned_template, tool_result_clearing, pending_system_notice) =
-            if let Some(pinned) = resumed_pinned.or(fork_pinned) {
-                let notice = (system != pinned.system)
-                    .then(|| template_drift_notice(&pinned.system, &system));
-                let clearing = pinned.clearing;
-                (pinned, clearing, notice)
-            } else {
-                let pinned = crate::fold::PinnedTemplate {
+        let is_transient = transient.is_some();
+        let (cascade, source) = match transient {
+            Some(transient) => (
+                Some(transient.cascade),
+                (!crate::sim::mutated(crate::sim::Mutation::TransientForkOwnIdentity))
+                    .then_some((transient.live, transient.notice)),
+            ),
+            None => (None, None),
+        };
+        let (live, source_notice) = match source {
+            Some((live, notice)) => (live, Some(notice)),
+            None => (
+                crate::fold::PinnedTemplate {
+                    host_binding: nano.runtime.current_host_binding(&session),
                     system,
                     declarations: nano.declarations.clone(),
                     clearing: self.tool_result_clearing,
-                };
-                (pinned, self.tool_result_clearing, None)
-            };
-        let prefix = Prefix::new(&pinned_template.system, &pinned_template.declarations);
+                    settings: nanocode_agent_core::pinned_settings(&session_context.settings),
+                },
+                None,
+            ),
+        };
+        let (pinned_template, pending_system_notice) = if let Some(pinned) =
+            resumed_pinned.or(fork_pinned)
+            && pinned.matches_settings(&live, &session_context.settings)
+        {
+            let notice = source_notice.unwrap_or_else(|| {
+                nanocode_agent_core::instructions_changed(&pinned.system, &live.system)
+            });
+            (pinned, notice)
+        } else {
+            (live.clone(), None)
+        };
+        let logs = (durable.is_none()
+            && (cascade.is_none()
+                || crate::sim::mutated(crate::sim::Mutation::TransientForkWritesLogs)))
+        .then(|| brain.join(".system_generated").join("logs"));
         let ids = Ids {
-            cascade: session.clone(),
+            cascade: cascade.unwrap_or_else(|| session.clone()),
             trajectory: new_id(&format!("trajectory{session}")),
         };
         let (runtime, events) = BackendRuntime::new(session.clone());
         let runtime = runtime.with_lineage(lineage.clone());
-        let logs = durable
-            .is_none()
-            .then(|| brain.join(".system_generated").join("logs"));
         let (owner, keep) = match durable {
             Some(durable) => (Some(durable.owner), Some(durable.session)),
             None => (None, None),
@@ -643,9 +817,9 @@ impl AntigravityHarness {
             images = images.inlined();
         }
         let driver = Driver::new(Config {
+            transient: is_transient,
             client,
             profile,
-            prefix,
             ids,
             nano,
             model,
@@ -656,7 +830,7 @@ impl AntigravityHarness {
             notice,
             durable: owner,
             lineage,
-            workspace: workspace.to_string_lossy().into_owned(),
+            workspace,
             events: runtime.events(),
             keep,
             handle,
@@ -664,10 +838,11 @@ impl AntigravityHarness {
             facts,
             host_reinvokes_root: self.host_reinvokes_root,
             steer_preempts_model: self.steer_preempts_model,
-            tool_result_clearing,
             images,
             pinned_template,
+            live,
             pending_system_notice,
+            session_context,
         });
         driver.inner.set_fast_mode(fast_mode)?;
         factory.bind(&driver.inner);
@@ -675,18 +850,16 @@ impl AntigravityHarness {
             Some(folded) => driver.restore_facts(folded.resumed),
             None => driver,
         };
-        let driver = match (stored, imported) {
-            (Some(stored), _) => {
-                let driver = driver.restore_payload(&stored)?;
+        let driver = if let Some((payload, state)) = payload.zip(restored) {
+            let driver = driver.restore_payload(payload, state)?;
+            if stored.is_some() {
                 driver.inner.keep_pages(pages);
-                driver
-            }
-            (None, Some(imported)) => {
-                let driver = driver.restore_payload(&imported)?;
+            } else {
                 driver.import().await?;
-                driver
             }
-            (None, None) => driver,
+            driver
+        } else {
+            driver
         };
         let Some(text) = initial_notice else {
             return Ok((runtime.bind(driver), events));
@@ -745,23 +918,6 @@ impl Folded {
             resumed: fold.resumed(),
             template: fold.template().cloned(),
         }
-    }
-}
-
-fn template_drift_notice(pinned: &str, live: &str) -> String {
-    let pinned_lines: Vec<&str> = pinned.lines().collect();
-    let live_lines: Vec<&str> = live.lines().collect();
-    let common = pinned_lines
-        .iter()
-        .zip(live_lines.iter())
-        .take_while(|(left, right)| left == right)
-        .count();
-    let delta = live_lines[common..].join("\n");
-    let trimmed = delta.trim();
-    if trimmed.is_empty() {
-        "Session context updated; preserving original cached system prefix.".to_owned()
-    } else {
-        format!("Updated session context (preserving cached system prefix):\n{trimmed}")
     }
 }
 
@@ -895,8 +1051,13 @@ fn native_sender() -> Result<Arc<dyn Sender>> {
 }
 
 #[cfg(not(target_family = "wasm"))]
-fn home(_workspace: &std::path::Path) -> std::path::PathBuf {
-    std::env::var_os("HOME").map_or_else(std::env::temp_dir, std::path::PathBuf::from)
+fn home(
+    _workspace: &std::path::Path,
+    context: &nanocode_home::SessionContext,
+) -> std::path::PathBuf {
+    context
+        .var_os("HOME")
+        .map_or_else(std::env::temp_dir, std::path::PathBuf::from)
 }
 
 #[cfg(not(target_family = "wasm"))]
@@ -917,35 +1078,28 @@ fn default_shell(
 }
 
 #[cfg(target_family = "wasm")]
-fn home(workspace: &std::path::Path) -> std::path::PathBuf {
+fn home(
+    workspace: &std::path::Path,
+    _context: &nanocode_home::SessionContext,
+) -> std::path::PathBuf {
     workspace.to_path_buf()
 }
 
-#[cfg(target_family = "wasm")]
-const fn user_rules(_nanocode_home: Option<&Path>, _workspace: &Path) -> Option<String> {
-    None
-}
-
 #[cfg(not(target_family = "wasm"))]
-fn user_rules(nanocode_home: Option<&Path>, workspace: &Path) -> Option<String> {
-    assert!(!workspace.as_os_str().is_empty());
-    let global = match nanocode_home {
-        Some(path) => {
-            assert!(!path.as_os_str().is_empty());
-            Some(nanocode_home::global_instructions_cached(path))
+fn user_rules(
+    home: Option<&Path>,
+    workspace: &Path,
+    context: &nanocode_home::SessionContext,
+) -> Option<String> {
+    let global = match home {
+        Some(path) if context.settings.load_user_settings != Some(false) => {
+            nanocode_home::global_instructions_cached(path)
         }
-        None => nanocode_home::AgentHome::from_env()
-            .ok()
-            .map(|home| home.global_instructions_cached()),
+        _ => context.global_instructions_cached(),
     };
-    let project = nanocode_home::project_instructions_cached(workspace);
-    report_instruction_diagnostics(
-        global
-            .iter()
-            .flat_map(|instructions| instructions.diagnostics.iter())
-            .chain(project.diagnostics.iter()),
-    );
-    let global_text = global.and_then(|instructions| instructions.combined());
+    let project = context.project_instructions_cached(workspace);
+    report_instruction_diagnostics(global.diagnostics.iter().chain(project.diagnostics.iter()));
+    let global_text = global.combined();
     let project_text = project.combined();
     crate::prompts::user_rules(global_text.as_deref(), project_text.as_deref())
 }
@@ -966,13 +1120,19 @@ fn report_instruction_diagnostics<'a>(
 }
 
 #[cfg(target_family = "wasm")]
-const fn skills(_workspace: &std::path::Path) -> Vec<(String, String, String)> {
+const fn skills(
+    _workspace: &std::path::Path,
+    _context: &nanocode_home::SessionContext,
+) -> Vec<(String, String, String)> {
     Vec::new()
 }
 
 #[cfg(not(target_family = "wasm"))]
-fn skills(workspace: &std::path::Path) -> Vec<(String, String, String)> {
-    let Ok(home) = nanocode_home::AgentHome::from_env() else {
+fn skills(
+    workspace: &std::path::Path,
+    context: &nanocode_home::SessionContext,
+) -> Vec<(String, String, String)> {
+    let Ok(home) = context.agent_home() else {
         return Vec::new();
     };
     let project = nanocode_home::ProjectHome::discover(workspace);

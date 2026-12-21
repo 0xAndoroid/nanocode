@@ -15,6 +15,8 @@ mod cellcalls;
 mod children;
 mod claudefacts;
 mod cold_resume_wire;
+mod compaction_cache;
+mod compactiontrigger;
 mod computer_fast;
 mod controlplane;
 mod cost;
@@ -29,11 +31,13 @@ mod drive;
 mod durable;
 #[cfg(unix)]
 mod egress;
+mod endaftertools;
 mod executor;
 mod external;
 mod faults;
+mod forkboundary;
+mod forktransient;
 mod formats;
-mod gatecells;
 mod gatelog_sim;
 mod gatetable;
 mod gatetools;
@@ -66,13 +70,22 @@ mod network;
 mod partitions;
 mod pgpool;
 mod pi_parity;
+mod pitools;
+mod piunlisted;
 mod plog;
 mod prompt_cache;
+mod promptpin;
+mod pythononly;
+mod refusal_fallback;
 mod refusals;
+mod reopenmodel;
 mod repocache;
 mod requestclose;
+mod rewind;
 mod rng;
 mod scale;
+#[path = "main/scenarios.rs"]
+mod scenarios;
 mod scope;
 mod scripted;
 mod secrets;
@@ -80,12 +93,16 @@ mod server;
 mod shard_pack;
 mod shellmemory;
 #[cfg(unix)]
+mod shelloutput;
+#[cfg(unix)]
 mod shellstop;
 mod silent_failures;
+mod simpython;
 mod slog;
 mod socket;
 mod sqlstore;
 mod steercarry;
+mod steercell;
 mod steerorder;
 mod steerpreempt;
 mod steerread;
@@ -126,6 +143,7 @@ use crate::{
     cellcalls::{CellCallsMutation, CellCallsStats},
     children::ChildMutation,
     cold_resume_wire::{ColdResumeWireMutation, ColdResumeWireStats},
+    compactiontrigger::{CompactionTriggerMutation, CompactionTriggerStats},
     computer_fast::{ComputerFastMutation, ComputerFastStats},
     controlplane::{ControlplaneMutation, ControlplaneStats},
     cost::{CostMutation, CostStats},
@@ -134,6 +152,8 @@ use crate::{
     dispatcher::{DispatcherMutation, DispatcherStats},
     dlog::{LiveSeqs, Protections},
     durable::{DurableMutation, DurableStats},
+    forkboundary::{ForkBoundaryMutation, ForkBoundaryStats},
+    forktransient::{ForkTransientMutation, ForkTransientStats},
     formats::{FormatsMutation, FormatsStats},
     gcunwind::{GcUnwindMutation, GcUnwindStats},
     gitremote::{GitRemoteMutation, GitRemoteStats},
@@ -157,11 +177,18 @@ use crate::{
     partitions::{PartitionsMutation, PartitionsStats},
     pgpool::{PgPoolMutation, PgPoolStats},
     pi_parity::{PiParityMutation, PiParityStats},
+    pitools::{PiHarnessToolsMutation, PiHarnessToolsStats},
+    piunlisted::{PiUnlistedToolsMutation, PiUnlistedToolsStats},
     plog::{PlogMutation, PlogStats},
     prompt_cache::{PromptCacheMutation, PromptCacheStats},
+    promptpin::{PromptPinMutation, PromptPinStats},
+    refusal_fallback::{RefusalFallbackMutation, RefusalFallbackStats},
+    reopenmodel::{ReopenModelMutation, ReopenModelStats},
     repocache::{RepoCacheMutation, RepoCacheStats},
     requestclose::{RequestCloseMutation, RequestCloseStats},
+    rewind::{RewindMutation, RewindStats},
     scale::{ScaleConfig, ScaleLoad, ScaleMutation, ScaleStats},
+    scenarios::{Entry, Scenario},
     scope::{ScopeMutation, ScopeStats},
     secrets::{SecretsMutation, SecretsStats},
     shard_pack::{ShardPackMutation, ShardPackStats},
@@ -191,74 +218,10 @@ struct Options {
 }
 const CAUGHT_SHOWN_MAX: usize = 3;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Scenario {
-    Agents,
-    Turns,
-    Runtime,
-    Websocket,
-    HttpServer,
-    Alloc,
-    Egress,
-    Mpp,
-    Sync,
-    Streams,
-    CellCalls,
-    Live,
-    LogQuery,
-    LongThread,
-    RequestClose,
-    HostInterrupt,
-    SteerCarry,
-    AntigravityDurable,
-    InboxStress,
-    Capture,
-    Executor,
-    Dns,
-    Board,
-    Controlplane,
-    Cost,
-    Plog,
-    Secrets,
-    ComputerFast,
-    BoardShards,
-    HandRouter,
-    WorkspaceHost,
-    BoardSync,
-    Dispatcher,
-    BoardSteer,
-    BoardBrief,
-    WorkspaceFs,
-    RepoCache,
-    WorkspaceSql,
-    GitRemote,
-    WorkspaceStack,
-    WorkspaceCrash,
-    Partitions,
-    Lease,
-    Durable,
-    Scale,
-    HandAuto,
-    NestedMeta,
-    GcUnwind,
-    InterpDrop,
-    CredentialPool,
-    HeldAwait,
-    Slog,
-    WriteSet,
-    Scope,
-    PgPool,
-    AuditParity,
-    CrossProviderParity,
-    PiParity,
-    ColdResumeWire,
-    PromptCache,
-    WireParity,
-    HarnessBisect,
-    Formats,
-    Memory,
-    McpEvents,
-    ShardPack,
+fn entry(name: &str) -> Option<Entry> {
+    scenarios::ALL
+        .iter()
+        .find_map(|&(key, entry)| (key == name).then_some(entry))
 }
 
 struct Args {
@@ -287,7 +250,6 @@ struct Args {
     log_query: LogQueryMutation,
     long_thread: LongThreadMutation,
     request_close: RequestCloseMutation,
-    steer_carry_gatelog: bool,
 
     host_interrupt: HostInterruptMutation,
     host_interrupt_gatelog: bool,
@@ -332,7 +294,17 @@ struct Args {
     audit_parity: AuditParityMutation,
     cross_provider_parity: CrossProviderParityMutation,
     pi_parity: PiParityMutation,
+    compaction_cache: compaction_cache::Mutation,
+    compaction_trigger: CompactionTriggerMutation,
+    reopen_model: ReopenModelMutation,
+    fork_boundary: ForkBoundaryMutation,
+    pi_harness_tools: PiHarnessToolsMutation,
+    prompt_pin: PromptPinMutation,
+    pi_unlisted_tools: PiUnlistedToolsMutation,
+    fork_transient: ForkTransientMutation,
     cold_resume_wire: ColdResumeWireMutation,
+    refusal_fallback: RefusalFallbackMutation,
+    rewind: RewindMutation,
     prompt_cache: PromptCacheMutation,
     wire_parity: WireParityMutation,
     harness_bisect: HarnessBisectMutation,
@@ -352,12 +324,26 @@ struct Args {
 type Caught = BTreeMap<Invariant, (u64, u64, (u64, u64))>;
 
 fn usage() -> ExitCode {
+    let alloc_help = if cfg!(unix) {
+        "\n       alloc: [--mutation overstate_size|forget_free|scribble]
+       egress: [--mutation widen_allowlist|corrupt_tunnel_byte|rebind_on_connect|trust_private]"
+    } else {
+        ""
+    };
+    let capture_help = if cfg!(unix) {
+        "\n       capture: [--mutation skip_trim|drop_chunk|skip_redact|redact_then_trim]"
+    } else {
+        ""
+    };
+    let dns_help = if cfg!(target_os = "linux") {
+        "\n       dns: [--mutation cut_answer|drop_search]"
+    } else {
+        ""
+    };
     eprintln!(
-        "usage: nanocode-sim --tidy | --mutations | (--seed S | --seeds A..B) [--scenario agents|turns|runtime|websocket|http_server|alloc|egress|mpp|sync|streams|hands|cell_calls|long_thread|retention|request_close|host_interrupt|steer_carry|antigravity_durable|inbox_stress|capture|shell_stop|shell_memory|executor|dns|board|board_shards|controlplane|cost|plog|secrets|computer_fast|wakes|mcp_events|imports|facts|backend_facts|hand_router|workspace_host|board_sync|dispatcher|board_steer|board_brief|workspace_fs|repo_cache|workspace_sql|git_remote|workspace_stack|workspace_crash|live|partitions|lease|durable|scale|gc_unwind|interp_drop|credential_pool|held_await|holds|slog|append|spawn_burst|migrated|write_set|scope|thread_scope|pg_pool|flips|admission|formats|memory|audit_parity|cross_provider_parity|pi_parity|cold_resume_wire|wire_parity|harness_bisect] [--ops N] [--twice] [--seed-lines] [--jobs N] [--verbose]\n       turns: [--mutation {}] [--without {}]... [--live-seqs temporary|floor|gap|reuse] [--calm] [--policy gatelog|turnlog] [--row-limit BYTES] [--reopen-row-limit BYTES] [--chain-bytes BYTES] [--long TURNS] [--snapshot-ratio K] [--snapshot-rows N] [--takeover] [--retain TURNS] [--state-bytes N] [--event-bytes N] [--owners N]\n       runtime: [--store memory|sql|log] [--deferred-start] [--calm] [--wire transport|http] [--children local|remote] [--child-cancel-unsent-once] [--mutation {}|{}]\n       agents: [--mutation {}]
+        "usage: nanocode-sim --tidy | --mutations | (--seed S | --seeds A..B) [--scenario {}] [--ops N] [--twice] [--seed-lines] [--jobs N] [--verbose]\n       turns: [--mutation {}] [--without {}]... [--live-seqs temporary|floor|gap|reuse] [--calm] [--policy gatelog|turnlog] [--row-limit BYTES] [--reopen-row-limit BYTES] [--chain-bytes BYTES] [--long TURNS] [--snapshot-ratio K] [--snapshot-rows N] [--takeover] [--retain TURNS] [--state-bytes N] [--event-bytes N] [--owners N]\n       runtime: [--store memory|sql|log] [--deferred-start] [--calm] [--wire transport|http] [--children local|remote] [--child-cancel-unsent-once] [--mutation {}|{}]\n       agents: [--mutation {}]
        websocket: [--mutation {}]
-       http_server: [--mutation {}]
-       alloc: [--mutation overstate_size|forget_free|scribble]
-       egress: [--mutation widen_allowlist|corrupt_tunnel_byte|rebind_on_connect|trust_private]
+       http_server: [--mutation {}]{alloc_help}
        mpp: [--mutation {}]
        sync: [--mutation {}]
        streams: [--mutation {}]
@@ -365,12 +351,11 @@ fn usage() -> ExitCode {
        live: [--mutation {}] [--trace-dir DIR]
        long_thread: [--mutation {}]
        request_close: [--mutation {}]
-       host_interrupt: [--mutation {}]
-       capture: [--mutation skip_trim|drop_chunk|skip_redact|redact_then_trim]
-       executor: [--mutation {}]
-       dns: [--mutation cut_answer|drop_search]
+       host_interrupt: [--mutation {}]{capture_help}
+       executor: [--mutation {}]{dns_help}
        board: [--mutation {}]
        cost: [--mutation {}]
+       compaction_cache: [--mutation {}]
        plog: [--mutation {}]
        secrets: [--mutation {}]
        computer_fast: [--mutation {}]
@@ -399,12 +384,14 @@ fn usage() -> ExitCode {
        write_set: [--mutation {}] [--store pg|do|do_shard] [--layout mws|current] [--subject model] [--scale TURNS]
        scope: [--mutation {}]
        pg_pool: [--mutation {}]
+       cold_resume_wire: [--mutation {}]
        wire_parity: [--mutation {}]
        harness_bisect: [--mutation {}]
        formats: [--mutation {}]
        memory: [--mutation {}]
        shard_pack: [--mutation {}]
        --formats-corpus: write the format corpus and formats.txt",
+        scenarios::names().collect::<Vec<_>>().join("|"),
         TurnMutation::names(),
         dlog::PROTECTIONS.join("|"),
         WireMutation::NAMES,
@@ -423,6 +410,7 @@ fn usage() -> ExitCode {
         TasksMutation::names(),
         BoardMutation::names(),
         CostMutation::names(),
+        compaction_cache::Mutation::names(),
         plog::names(),
         secrets::names(),
         computer_fast::names(),
@@ -451,6 +439,7 @@ fn usage() -> ExitCode {
         WriteSetMutation::names(),
         ScopeMutation::names(),
         PgPoolMutation::names(),
+        ColdResumeWireMutation::names(),
         WireParityMutation::names(),
         HarnessBisectMutation::names(),
         FormatsMutation::names(),
@@ -512,7 +501,6 @@ fn parse_args(args: &[String]) -> Option<Args> {
     let mut log_query = LogQueryMutation::None;
     let mut long_thread = LongThreadMutation::None;
     let mut request_close = RequestCloseMutation::None;
-    let steer_carry_gatelog = false;
 
     let mut host_interrupt = HostInterruptMutation::None;
     let mut host_interrupt_gatelog = false;
@@ -557,7 +545,17 @@ fn parse_args(args: &[String]) -> Option<Args> {
     let mut audit_parity = AuditParityMutation::None;
     let mut cross_provider_parity = CrossProviderParityMutation::None;
     let mut pi_parity = PiParityMutation::None;
+    let mut compaction_cache = compaction_cache::Mutation::NONE;
+    let mut compaction_trigger = CompactionTriggerMutation::None;
+    let mut reopen_model = ReopenModelMutation::None;
+    let mut fork_boundary = ForkBoundaryMutation::None;
+    let mut pi_harness_tools = PiHarnessToolsMutation::None;
+    let mut prompt_pin = PromptPinMutation::None;
+    let mut pi_unlisted_tools = PiUnlistedToolsMutation::None;
+    let mut fork_transient = ForkTransientMutation::None;
     let mut cold_resume_wire = ColdResumeWireMutation::None;
+    let mut refusal_fallback = RefusalFallbackMutation::None;
+    let mut rewind = RewindMutation::None;
     let mut prompt_cache = PromptCacheMutation::None;
     let mut wire_parity = WireParityMutation::None;
     let mut harness_bisect = HarnessBisectMutation::None;
@@ -647,79 +645,10 @@ fn parse_args(args: &[String]) -> Option<Args> {
             "--seed" | "--seeds" => seeds = Some(parse_seeds(rest.next()?)?),
             "--ops" => options.ops = rest.next()?.parse().ok()?,
             "--scenario" => {
-                scenario = match rest.next()?.as_str() {
-                    "agents" => Scenario::Agents,
-                    "turns" => Scenario::Turns,
-                    "runtime" => Scenario::Runtime,
-                    "websocket" => Scenario::Websocket,
-                    "http_server" => Scenario::HttpServer,
-                    "mpp" => Scenario::Mpp,
-                    "sync" => Scenario::Sync,
-                    "streams" => Scenario::Streams,
-                    "cell_calls" => Scenario::CellCalls,
-                    "live" => Scenario::Live,
-                    "log_query" => Scenario::LogQuery,
-                    "long_thread" => Scenario::LongThread,
-                    "request_close" => Scenario::RequestClose,
-                    "host_interrupt" => Scenario::HostInterrupt,
-                    "steer_carry" => Scenario::SteerCarry,
-                    "antigravity_durable" => Scenario::AntigravityDurable,
-                    "inbox_stress" => Scenario::InboxStress,
-                    "executor" => Scenario::Executor,
-                    "board" => Scenario::Board,
-                    "controlplane" => Scenario::Controlplane,
-                    "cost" => Scenario::Cost,
-                    "plog" => Scenario::Plog,
-                    "secrets" => Scenario::Secrets,
-                    "computer_fast" => Scenario::ComputerFast,
-                    "mcp_events" => Scenario::McpEvents,
-                    "board_shards" => Scenario::BoardShards,
-                    "hand_router" => Scenario::HandRouter,
-                    "workspace_host" => Scenario::WorkspaceHost,
-                    "board_sync" => Scenario::BoardSync,
-                    "dispatcher" => Scenario::Dispatcher,
-                    "board_steer" => Scenario::BoardSteer,
-                    "board_brief" => Scenario::BoardBrief,
-                    "workspace_fs" => Scenario::WorkspaceFs,
-                    "repo_cache" => Scenario::RepoCache,
-                    "workspace_sql" => Scenario::WorkspaceSql,
-                    "git_remote" => Scenario::GitRemote,
-                    "workspace_stack" => Scenario::WorkspaceStack,
-                    "workspace_crash" => Scenario::WorkspaceCrash,
-                    "partitions" => Scenario::Partitions,
-                    "lease" => Scenario::Lease,
-                    "durable" => Scenario::Durable,
-                    "scale" => Scenario::Scale,
-                    "hand_auto" => Scenario::HandAuto,
-                    "nested_meta" => Scenario::NestedMeta,
-                    "gc_unwind" => Scenario::GcUnwind,
-                    "interp_drop" => Scenario::InterpDrop,
-                    "credential_pool" => Scenario::CredentialPool,
-                    "held_await" => Scenario::HeldAwait,
-                    "pg_pool" => Scenario::PgPool,
-                    "audit_parity" => Scenario::AuditParity,
-                    "cross_provider_parity" => Scenario::CrossProviderParity,
-                    "pi_parity" => Scenario::PiParity,
-                    "cold_resume_wire" => Scenario::ColdResumeWire,
-                    "prompt_cache" => Scenario::PromptCache,
-                    "wire_parity" => Scenario::WireParity,
-                    "harness_bisect" => Scenario::HarnessBisect,
-                    "formats" => Scenario::Formats,
-                    "memory" => Scenario::Memory,
-                    "shard_pack" => Scenario::ShardPack,
-                    "slog" => Scenario::Slog,
-                    "write_set" => Scenario::WriteSet,
-                    "scope" => Scenario::Scope,
-                    #[cfg(unix)]
-                    "capture" => Scenario::Capture,
-                    #[cfg(target_os = "linux")]
-                    "dns" => Scenario::Dns,
-                    #[cfg(unix)]
-                    "alloc" => Scenario::Alloc,
-                    #[cfg(unix)]
-                    "egress" => Scenario::Egress,
-                    _ => return None,
+                let Entry::Seed(selected) = entry(rest.next()?)? else {
+                    return None;
                 };
+                scenario = selected;
             }
             "--mutation" => mutation = Some(rest.next()?.as_str()),
             _ => return None,
@@ -807,8 +736,32 @@ fn parse_args(args: &[String]) -> Option<Args> {
             cross_provider_parity = CrossProviderParityMutation::parse(name)?;
         }
         (Scenario::PiParity, Some(name)) => pi_parity = PiParityMutation::parse(name)?,
+        (Scenario::CompactionCache, Some(name)) => {
+            compaction_cache = compaction_cache::Mutation::parse(name)?;
+        }
+        (Scenario::CompactionTrigger, Some(name)) => {
+            compaction_trigger = CompactionTriggerMutation::parse(name)?;
+        }
+        (Scenario::ReopenModel, Some(name)) => reopen_model = ReopenModelMutation::parse(name)?,
+        (Scenario::ForkBoundary, Some(name)) => fork_boundary = ForkBoundaryMutation::parse(name)?,
+        (Scenario::PiHarnessTools, Some(name)) => {
+            pi_harness_tools = PiHarnessToolsMutation::parse(name)?;
+        }
+        (Scenario::PromptPin, Some(name)) => prompt_pin = PromptPinMutation::parse(name)?,
+        (Scenario::PiUnlistedTools, Some(name)) => {
+            pi_unlisted_tools = PiUnlistedToolsMutation::parse(name)?;
+        }
+        (Scenario::ForkTransient, Some(name)) => {
+            fork_transient = ForkTransientMutation::parse(name)?;
+        }
         (Scenario::ColdResumeWire, Some(name)) => {
             cold_resume_wire = ColdResumeWireMutation::parse(name)?;
+        }
+        (Scenario::RefusalFallback, Some(name)) => {
+            refusal_fallback = RefusalFallbackMutation::parse(name)?;
+        }
+        (Scenario::Rewind, Some(name)) => {
+            rewind = RewindMutation::parse(name)?;
         }
         (Scenario::PromptCache, Some(name)) => prompt_cache = PromptCacheMutation::parse(name)?,
         (Scenario::WireParity, Some(name)) => wire_parity = WireParityMutation::parse(name)?,
@@ -869,7 +822,6 @@ fn parse_args(args: &[String]) -> Option<Args> {
         log_query,
         long_thread,
         request_close,
-        steer_carry_gatelog,
         host_interrupt,
         host_interrupt_gatelog,
         tasks,
@@ -913,7 +865,17 @@ fn parse_args(args: &[String]) -> Option<Args> {
         audit_parity,
         cross_provider_parity,
         pi_parity,
+        compaction_cache,
+        compaction_trigger,
+        reopen_model,
+        fork_boundary,
+        pi_harness_tools,
+        prompt_pin,
+        pi_unlisted_tools,
+        fork_transient,
         cold_resume_wire,
+        refusal_fallback,
+        rewind,
         prompt_cache,
         wire_parity,
         harness_bisect,
@@ -1083,8 +1045,38 @@ fn scenario_replay(seed: u64, args: &Args) -> String {
     if args.scenario == Scenario::PiParity {
         return pi_parity::replay(seed, args.pi_parity);
     }
+    if args.scenario == Scenario::CompactionCache {
+        return args.compaction_cache.replay(seed);
+    }
+    if args.scenario == Scenario::CompactionTrigger {
+        return compactiontrigger::replay(seed, args.compaction_trigger);
+    }
+    if args.scenario == Scenario::ReopenModel {
+        return reopenmodel::replay(seed, args.reopen_model);
+    }
+    if args.scenario == Scenario::ForkBoundary {
+        return forkboundary::replay(seed, args.fork_boundary);
+    }
+    if args.scenario == Scenario::PiHarnessTools {
+        return pitools::replay(seed, args.pi_harness_tools);
+    }
+    if args.scenario == Scenario::PromptPin {
+        return promptpin::replay(seed, args.prompt_pin);
+    }
+    if args.scenario == Scenario::PiUnlistedTools {
+        return piunlisted::replay(seed, args.pi_unlisted_tools);
+    }
+    if args.scenario == Scenario::ForkTransient {
+        return forktransient::replay(seed, args.fork_transient);
+    }
     if args.scenario == Scenario::ColdResumeWire {
         return cold_resume_wire::replay(seed, args.cold_resume_wire);
+    }
+    if args.scenario == Scenario::RefusalFallback {
+        return refusal_fallback::replay(seed, args.refusal_fallback);
+    }
+    if args.scenario == Scenario::Rewind {
+        return rewind::replay(seed, args.rewind);
     }
     if args.scenario == Scenario::PromptCache {
         return prompt_cache::replay(seed, args.prompt_cache);
@@ -1439,6 +1431,7 @@ fn mutations() -> ExitCode {
     add("board", BoardMutation::names());
     add("controlplane", ControlplaneMutation::names());
     add("cost", CostMutation::names());
+    add("compaction_cache", compaction_cache::Mutation::names());
     add("log_query", log_query::names());
     add("plog", plog::names());
     add("secrets", secrets::names());
@@ -1480,6 +1473,13 @@ fn mutations() -> ExitCode {
         CrossProviderParityMutation::names(),
     );
     add("pi_parity", PiParityMutation::names());
+    add("compaction_trigger", CompactionTriggerMutation::names());
+    add("reopen_model", ReopenModelMutation::names());
+    add("fork_boundary", ForkBoundaryMutation::names());
+    add("pi_harness_tools", PiHarnessToolsMutation::names());
+    add("prompt_pin", PromptPinMutation::names());
+    add("pi_unlisted_tools", PiUnlistedToolsMutation::names());
+    add("fork_transient", ForkTransientMutation::names());
     add("wire_parity", WireParityMutation::names());
     add("harness_bisect", HarnessBisectMutation::names());
     add("formats", FormatsMutation::names());
@@ -1491,6 +1491,10 @@ fn mutations() -> ExitCode {
         add("egress", egress::EgressMutation::names());
         add("capture", capture::CaptureMutation::names());
         add("shell_stop", "credit_attempt".to_owned());
+        add(
+            "shell_output",
+            "hide_prompt|hold_line|background_stripped".to_owned(),
+        );
     }
     add("shell_memory", "own_budget".to_owned());
     #[cfg(target_os = "linux")]
@@ -1577,7 +1581,16 @@ struct Totals {
     audit_parity_totals: AuditParityStats,
     cross_provider_parity_totals: CrossProviderParityStats,
     pi_parity_totals: PiParityStats,
+    compaction_trigger_totals: CompactionTriggerStats,
+    reopen_model_totals: ReopenModelStats,
+    fork_boundary_totals: ForkBoundaryStats,
+    pi_harness_tools_totals: PiHarnessToolsStats,
+    prompt_pin_totals: PromptPinStats,
+    pi_unlisted_tools_totals: PiUnlistedToolsStats,
+    fork_transient_totals: ForkTransientStats,
     cold_resume_wire_totals: ColdResumeWireStats,
+    refusal_fallback_totals: RefusalFallbackStats,
+    rewind_totals: RewindStats,
     prompt_cache_totals: PromptCacheStats,
     wire_parity_totals: WireParityStats,
     harness_bisect_totals: HarnessBisectStats,
@@ -1656,8 +1669,21 @@ impl Totals {
         self.cross_provider_parity_totals
             .add(&other.cross_provider_parity_totals);
         self.pi_parity_totals.add(&other.pi_parity_totals);
+        self.compaction_trigger_totals
+            .add(&other.compaction_trigger_totals);
+        self.reopen_model_totals.add(&other.reopen_model_totals);
+        self.fork_boundary_totals.add(&other.fork_boundary_totals);
+        self.pi_harness_tools_totals
+            .add(&other.pi_harness_tools_totals);
+        self.prompt_pin_totals.add(&other.prompt_pin_totals);
+        self.pi_unlisted_tools_totals
+            .add(&other.pi_unlisted_tools_totals);
+        self.fork_transient_totals.add(&other.fork_transient_totals);
         self.cold_resume_wire_totals
             .add(&other.cold_resume_wire_totals);
+        self.refusal_fallback_totals
+            .add(&other.refusal_fallback_totals);
+        self.rewind_totals.add(&other.rewind_totals);
         self.prompt_cache_totals.merge(&other.prompt_cache_totals);
         self.wire_parity_totals.add(&other.wire_parity_totals);
         self.harness_bisect_totals.add(&other.harness_bisect_totals);
@@ -1761,7 +1787,6 @@ fn judge_one(seed: u64, args: &Args, totals: &mut Totals, caught: &mut Caught) -
             args.twice,
             args.options.verbose,
             &mut totals.steer_carry_totals,
-            args.steer_carry_gatelog,
         ),
         Scenario::AntigravityDurable => antigravitydurable::judge(
             seed,
@@ -2051,12 +2076,76 @@ fn judge_one(seed: u64, args: &Args, totals: &mut Totals, caught: &mut Caught) -
             args.options.verbose,
             &mut totals.pi_parity_totals,
         ),
+        Scenario::CompactionCache => args.compaction_cache.judge(seed, args.twice),
+        Scenario::CompactionTrigger => compactiontrigger::judge(
+            seed,
+            args.compaction_trigger,
+            args.twice,
+            args.options.verbose,
+            &mut totals.compaction_trigger_totals,
+        ),
+        Scenario::ReopenModel => reopenmodel::judge(
+            seed,
+            args.reopen_model,
+            args.twice,
+            args.options.verbose,
+            &mut totals.reopen_model_totals,
+        ),
+        Scenario::ForkBoundary => forkboundary::judge(
+            seed,
+            args.fork_boundary,
+            args.twice,
+            args.options.verbose,
+            &mut totals.fork_boundary_totals,
+        ),
+        Scenario::PiHarnessTools => pitools::judge(
+            seed,
+            args.pi_harness_tools,
+            args.twice,
+            args.options.verbose,
+            &mut totals.pi_harness_tools_totals,
+        ),
+        Scenario::PromptPin => promptpin::judge(
+            seed,
+            args.prompt_pin,
+            args.twice,
+            args.options.verbose,
+            &mut totals.prompt_pin_totals,
+        ),
+        Scenario::PiUnlistedTools => piunlisted::judge(
+            seed,
+            args.pi_unlisted_tools,
+            args.twice,
+            args.options.verbose,
+            &mut totals.pi_unlisted_tools_totals,
+        ),
+        Scenario::ForkTransient => forktransient::judge(
+            seed,
+            args.fork_transient,
+            args.twice,
+            args.options.verbose,
+            &mut totals.fork_transient_totals,
+        ),
         Scenario::ColdResumeWire => cold_resume_wire::judge(
             seed,
             args.cold_resume_wire,
             args.twice,
             args.options.verbose,
             &mut totals.cold_resume_wire_totals,
+        ),
+        Scenario::RefusalFallback => refusal_fallback::judge(
+            seed,
+            args.refusal_fallback,
+            args.twice,
+            args.options.verbose,
+            &mut totals.refusal_fallback_totals,
+        ),
+        Scenario::Rewind => rewind::judge(
+            seed,
+            args.rewind,
+            args.twice,
+            args.options.verbose,
+            &mut totals.rewind_totals,
         ),
         Scenario::PromptCache => prompt_cache::judge(
             seed,
@@ -2237,17 +2326,19 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
     let args: Vec<String> = std::env::args().skip(1).collect();
+    let selected = |scenario| {
+        args.windows(2)
+            .any(|pair| pair[0] == "--scenario" && entry(&pair[1]) == Some(scenario))
+    };
     #[cfg(unix)]
-    if args
-        .windows(2)
-        .any(|pair| pair == ["--scenario", "shell_stop"])
-    {
+    if selected(Entry::ShellStop) {
         return shellstop::run(&args);
     }
-    if args
-        .windows(2)
-        .any(|pair| pair == ["--scenario", "shell_memory"])
-    {
+    #[cfg(unix)]
+    if selected(Entry::ShellOutput) {
+        return shelloutput::run(&args);
+    }
+    if selected(Entry::ShellMemory) {
         return shellmemory::run_scenario(&args);
     }
     if args == ["--tidy"] {
@@ -2275,7 +2366,14 @@ fn main() -> ExitCode {
         return writeset::native_child(&args[1..]);
     }
     log::install();
-    if let Err(error) = host::install() {
+    let parsed = match args.first().map(String::as_str) {
+        Some("--memory" | "--shard-pack-bench" | "--formats-corpus") => None,
+        _ => parse_args(&args),
+    };
+    let native = parsed.as_ref().is_some_and(|args| {
+        args.scenario == Scenario::WriteSet && args.write_set.subject == writeset::Subject::Native
+    });
+    if !native && let Err(error) = host::install() {
         eprintln!("could not install the simulated platform host: {error}");
         return ExitCode::FAILURE;
     }
@@ -2288,7 +2386,7 @@ fn main() -> ExitCode {
     if args == ["--formats-corpus"] {
         return formats::write_corpus();
     }
-    let Some(args) = parse_args(&args) else {
+    let Some(args) = parsed else {
         return usage();
     };
     let experiment = (args.scenario == Scenario::Turns
@@ -2364,8 +2462,26 @@ fn main() -> ExitCode {
         || (args.scenario == Scenario::CrossProviderParity
             && args.cross_provider_parity != CrossProviderParityMutation::None)
         || (args.scenario == Scenario::PiParity && args.pi_parity != PiParityMutation::None)
+        || (args.scenario == Scenario::CompactionCache
+            && args.compaction_cache != compaction_cache::Mutation::NONE)
+        || (args.scenario == Scenario::CompactionTrigger
+            && args.compaction_trigger != CompactionTriggerMutation::None)
+        || (args.scenario == Scenario::ReopenModel
+            && args.reopen_model != ReopenModelMutation::None)
+        || (args.scenario == Scenario::ForkBoundary
+            && args.fork_boundary != ForkBoundaryMutation::None)
+        || (args.scenario == Scenario::PiHarnessTools
+            && args.pi_harness_tools != PiHarnessToolsMutation::None)
+        || (args.scenario == Scenario::PromptPin && args.prompt_pin != PromptPinMutation::None)
+        || (args.scenario == Scenario::PiUnlistedTools
+            && args.pi_unlisted_tools != PiUnlistedToolsMutation::None)
+        || (args.scenario == Scenario::ForkTransient
+            && args.fork_transient != ForkTransientMutation::None)
         || (args.scenario == Scenario::ColdResumeWire
             && args.cold_resume_wire != ColdResumeWireMutation::None)
+        || (args.scenario == Scenario::RefusalFallback
+            && args.refusal_fallback != RefusalFallbackMutation::None)
+        || (args.scenario == Scenario::Rewind && args.rewind != RewindMutation::None)
         || (args.scenario == Scenario::PromptCache
             && args.prompt_cache != PromptCacheMutation::None)
         || (args.scenario == Scenario::WireParity && args.wire_parity != WireParityMutation::None)
@@ -2390,6 +2506,9 @@ fn main() -> ExitCode {
                 | Scenario::GcUnwind
                 | Scenario::InterpDrop
                 | Scenario::Memory
+                | Scenario::PromptPin
+                | Scenario::ForkTransient
+                | Scenario::ColdResumeWire
         ) {
         // Mutations flip process-wide switches, the executor, alloc and memory scenarios measure
         // the process itself, and runtime drives the whole runtime, whose ID counters are
@@ -2480,7 +2599,16 @@ fn main() -> ExitCode {
         audit_parity_totals,
         cross_provider_parity_totals,
         pi_parity_totals,
+        compaction_trigger_totals,
+        reopen_model_totals,
+        fork_boundary_totals,
+        pi_harness_tools_totals,
+        prompt_pin_totals,
+        pi_unlisted_tools_totals,
+        fork_transient_totals,
         cold_resume_wire_totals,
+        refusal_fallback_totals,
+        rewind_totals,
         prompt_cache_totals,
         wire_parity_totals,
         harness_bisect_totals,
@@ -2977,6 +3105,81 @@ fn main() -> ExitCode {
             &pi_parity_totals,
         );
     }
+    if args.scenario == Scenario::CompactionCache {
+        return args
+            .compaction_cache
+            .report(&args.seeds, passed, failed, args.twice);
+    }
+    if args.scenario == Scenario::CompactionTrigger {
+        return compactiontrigger::report(
+            &args.seeds,
+            passed,
+            failed,
+            args.twice,
+            args.compaction_trigger,
+            &compaction_trigger_totals,
+        );
+    }
+    if args.scenario == Scenario::ReopenModel {
+        return reopenmodel::report(
+            &args.seeds,
+            passed,
+            failed,
+            args.twice,
+            args.reopen_model,
+            &reopen_model_totals,
+        );
+    }
+    if args.scenario == Scenario::ForkBoundary {
+        return forkboundary::report(
+            &args.seeds,
+            passed,
+            failed,
+            args.twice,
+            args.fork_boundary,
+            &fork_boundary_totals,
+        );
+    }
+    if args.scenario == Scenario::PiHarnessTools {
+        return pitools::report(
+            &args.seeds,
+            passed,
+            failed,
+            args.twice,
+            args.pi_harness_tools,
+            &pi_harness_tools_totals,
+        );
+    }
+    if args.scenario == Scenario::PromptPin {
+        return promptpin::report(
+            &args.seeds,
+            passed,
+            failed,
+            args.twice,
+            args.prompt_pin,
+            &prompt_pin_totals,
+        );
+    }
+    if args.scenario == Scenario::PiUnlistedTools {
+        return piunlisted::report(
+            &args.seeds,
+            passed,
+            failed,
+            args.twice,
+            args.pi_unlisted_tools,
+            &pi_unlisted_tools_totals,
+        );
+    }
+    if args.scenario == Scenario::ForkTransient {
+        return forktransient::report(
+            &args.seeds,
+            passed,
+            failed,
+            args.twice,
+            args.fork_transient,
+            &fork_transient_totals,
+        );
+    }
     if args.scenario == Scenario::ColdResumeWire {
         return cold_resume_wire::report(
             &args.seeds,
@@ -2985,6 +3188,26 @@ fn main() -> ExitCode {
             args.twice,
             args.cold_resume_wire,
             &cold_resume_wire_totals,
+        );
+    }
+    if args.scenario == Scenario::RefusalFallback {
+        return refusal_fallback::report(
+            &args.seeds,
+            passed,
+            failed,
+            args.twice,
+            args.refusal_fallback,
+            &refusal_fallback_totals,
+        );
+    }
+    if args.scenario == Scenario::Rewind {
+        return rewind::report(
+            &args.seeds,
+            passed,
+            failed,
+            args.twice,
+            args.rewind,
+            &rewind_totals,
         );
     }
     if args.scenario == Scenario::PromptCache {
@@ -3211,4 +3434,14 @@ fn main() -> ExitCode {
     } else {
         ExitCode::FAILURE
     }
+}
+
+fn context() -> std::sync::Arc<nanocode_home::SessionContext> {
+    let home = nanocode_home::AgentHome::from_env().expect("the simulator needs a home directory");
+    std::sync::Arc::new(nanocode_home::SessionContext::from_process_env(
+        home.nanocode_home().to_path_buf(),
+        nanocode_home::SessionSettings::default(),
+        nanocode_home::SessionShell::Disabled,
+        None,
+    ))
 }

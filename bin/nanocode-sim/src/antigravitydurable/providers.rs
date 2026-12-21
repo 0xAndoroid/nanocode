@@ -143,15 +143,15 @@ impl Case {
     fn call(self, round: Round) -> Option<(&'static str, Value)> {
         match (self, round) {
             (Self::AntigravityCode, Round::Discover) => Some((
-                "exec",
+                "python",
                 json!({
-                    "code": "text(await tools.tool_search({query: 'echo'}));"
+                    "code": "print(tools.tool_search(query='echo'))"
                 }),
             )),
             (Self::AntigravityCode, Round::Invoke) => Some((
-                "exec",
+                "python",
                 json!({
-                    "code": "text(await tools.mcp__sim__echo({}));"
+                    "code": "print(tools.mcp__sim__echo())"
                 }),
             )),
             (_, Round::Discover) => Some(("tool_search", json!({"query": "echo"}))),
@@ -195,11 +195,20 @@ async fn run(case: Case, media: &Media) -> Result<(), String> {
         case,
         bodies: Arc::clone(&bodies),
     });
-    let builder = Nanocode::builder()
+    let builder = Nanocode::builder(crate::context())
         .runner_management(false)
         .durability(store)
         .workspace(std::env::temp_dir())
-        .tools(agy_tools())
+        .tools(match case {
+            Case::AntigravityCode => {
+                agy_tools().code_mode_host(crate::simpython::SimPythonHost::code_only())
+            }
+            Case::AntigravityDirect | Case::Pi => agy_tools()
+                .into_builder()
+                .exposure(nanocode_tool_host::ToolExposure::DirectOnly)
+                .build()
+                .map_err(|e| e.to_string())?,
+        })
         .tool_provider(Provider(Arc::clone(&registration)));
     let runtime = match case {
         Case::Pi => builder
@@ -249,7 +258,7 @@ fn verify(case: Case, registration: &Registration, bodies: &[Value]) -> Result<(
             .any(|tool| tool["name"] == "tool_search"),
         Case::AntigravityDirect => declared(body).contains(&"tool_search"),
         Case::AntigravityCode => declarations(body).any(|tool| {
-            tool["name"] == "exec"
+            tool["name"] == "python"
                 && tool["description"]
                     .as_str()
                     .is_some_and(|description| description.contains("tool_search"))

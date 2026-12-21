@@ -1,4 +1,5 @@
 use super::*;
+use nanocode_agent_core::backend::{CompactionResult, ContextBudget};
 #[derive(Clone, Copy, Eq, PartialEq)]
 
 pub(super) struct TurnKey(pub(super) u64);
@@ -26,6 +27,7 @@ pub(super) enum Command {
         key: TurnKey,
         id: String,
         prompt: Prompt,
+        priority: SteerPriority,
         result: oneshot::Sender<Result<()>>,
     },
     WithdrawSteer {
@@ -57,7 +59,7 @@ pub(super) enum Command {
         origin: crate::Origin,
         point: ForkFrom,
         session_id: SessionId,
-        policy: Option<Arc<dyn execution::ExecutionPolicy>>,
+        keep: ForkKeep,
         result: oneshot::Sender<Result<(Agent, AgentEvents)>>,
     },
 
@@ -97,8 +99,9 @@ pub(super) enum Command {
         result: oneshot::Sender<Result<()>>,
     },
     Compact {
+        instructions: Option<String>,
         parent: Option<nanocode_trace::Span>,
-        result: oneshot::Sender<Result<()>>,
+        result: oneshot::Sender<Result<Option<CompactionResult>>>,
     },
     AppendDeveloperMessage {
         text: String,
@@ -106,6 +109,9 @@ pub(super) enum Command {
     },
     Context {
         result: oneshot::Sender<Result<AgentSessionContext>>,
+    },
+    ContextBudget {
+        result: oneshot::Sender<Result<ContextBudget>>,
     },
     SideQuestion {
         question: String,
@@ -142,6 +148,12 @@ impl DeveloperMessageResult {
             drop(result.send(Ok(false)));
         }
     }
+}
+
+pub(super) enum ForkKeep {
+    Stored(Option<Arc<dyn execution::ExecutionPolicy>>),
+
+    Transient,
 }
 
 pub(super) enum ForkFrom {

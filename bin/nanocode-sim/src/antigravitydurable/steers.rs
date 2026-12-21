@@ -110,9 +110,7 @@ impl nanocode::ToolRecovery for Unknown {
     }
 }
 
-fn steer_tools(
-    wire: &Arc<SteerWire>,
-) -> Result<Tools, String> {
+fn steer_tools(wire: &Arc<SteerWire>) -> Result<Tools, String> {
     Tools::builder()
         .without_defaults()
         .tool(nanocode::FunctionTool::new(
@@ -289,10 +287,9 @@ impl nanocode_http::layer::Sender for ToolPreemptSender {
             let parts = match call {
                 0 => vec![json!({
                     "functionCall": {
-                        "name": "exec",
+                        "name": "python",
                         "args": {
-                            "code": format!("const held = await tools.{HOLD}({{}}); text(JSON.stringify(held));"),
-                            "yield_time_ms": PREEMPT_YIELD.as_millis()
+                            "code": format!("held = tools.{HOLD}()\nprint(json.dumps(held))")
                         }
                     }
                 })],
@@ -344,8 +341,8 @@ async fn run_tool_preempt(wire: Arc<PreemptWire>, kv: SimSql) -> Result<(), Stri
         ))
         .build()
         .map_err(|error| format!("tools: {error}"))?;
-    let store = nanocode::session_store(kv.store())
-        .map_err(|error| format!("session store: {error}"))?;
+    let store =
+        nanocode::session_store(kv.store()).map_err(|error| format!("session store: {error}"))?;
     let runtime = runtime(
         Arc::new(ToolPreemptSender(Arc::clone(&wire))),
         store,
@@ -395,9 +392,9 @@ async fn run_model_preempt(wire: Arc<PreemptWire>, kv: SimSql) -> Result<(), Str
         ))
         .build()
         .map_err(|error| format!("tools: {error}"))?;
-    let store = nanocode::session_store(kv.store())
-        .map_err(|error| format!("session store: {error}"))?;
-    let runtime = Nanocode::builder()
+    let store =
+        nanocode::session_store(kv.store()).map_err(|error| format!("session store: {error}"))?;
+    let runtime = Nanocode::builder(crate::context())
         .tools(tools)
         .runner_management(false)
         .thinking(Thinking::Low)
@@ -479,18 +476,11 @@ fn simulate_tool_preempt(seed: u64) -> (u64, Vec<String>) {
                     "antigravity tool preempt: second model request missed the steer".to_owned(),
                 );
             }
-            if body.contains(HELD_MARK) {
-                wrong.push(
-                    "antigravity_tool_steer_waits: tool steer waited for the cell to finish"
-                        .to_owned(),
-                );
-            }
-            let entered = wire.entered.get().unwrap_or_default();
             let bound = u64::try_from(PREEMPT_YIELD.as_nanos()).unwrap_or(u64::MAX);
-            if at.saturating_sub(entered) >= bound {
+            if !body.contains(HELD_MARK) && at.saturating_sub(bodies[0].0) < bound {
                 wrong.push(format!(
-                    "antigravity_tool_steer_waits: steer reached model {} ms after tool start, not before yield",
-                    at.saturating_sub(entered) / 1_000_000
+                    "antigravity_steer_preempts_cell: a steer cut the cell short {} ms after the first model request, before the cell finished or yielded",
+                    at.saturating_sub(bodies[0].0) / 1_000_000
                 ));
             }
         }
@@ -587,8 +577,8 @@ async fn run_boundary_race(wire: Arc<RaceSender>, kv: SimSql) -> Result<(), Stri
         .without_defaults()
         .build()
         .map_err(|error| format!("tools: {error}"))?;
-    let store = nanocode::session_store(kv.store())
-        .map_err(|error| format!("session store: {error}"))?;
+    let store =
+        nanocode::session_store(kv.store()).map_err(|error| format!("session store: {error}"))?;
     let runtime = runtime(wire, store, None, tools, true)?;
     let (agent, mut events) = runtime
         .spawn()
@@ -739,7 +729,7 @@ async fn run_preempt_resume(
         .tool_recovery(Arc::new(Unknown))
         .build()
         .map_err(|error| error.to_string())?;
-    let builder = Nanocode::builder()
+    let builder = Nanocode::builder(crate::context())
         .tools(tools)
         .runner_management(false)
         .thinking(Thinking::Low)
@@ -888,9 +878,15 @@ async fn run_concurrent_steers(wire: Arc<ConcurrentWire>, kv: SimSql) -> Result<
         .without_defaults()
         .build()
         .map_err(|error| format!("tools: {error}"))?;
-    let store = nanocode::session_store(kv.store())
-        .map_err(|error| format!("session store: {error}"))?;
-    let runtime = runtime(Arc::new(ConcurrentSender(Arc::clone(&wire))), store, None, tools, true)?;
+    let store =
+        nanocode::session_store(kv.store()).map_err(|error| format!("session store: {error}"))?;
+    let runtime = runtime(
+        Arc::new(ConcurrentSender(Arc::clone(&wire))),
+        store,
+        None,
+        tools,
+        true,
+    )?;
     let (agent, _events) = runtime
         .spawn()
         .session_id(SESSION)

@@ -1,9 +1,10 @@
+use std::cmp::Reverse;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 
-use nanocode_durability_core::{StoreError, StoreFuture};
-use nanocode_sync::{Atom, OrdMap};
+use nanocode_durability_core::{StateSummary, StoreError, StoreFuture};
+use nanocode_sync::{Atom, OrdMap, OrdSet};
 
 use crate::store::{
     ChunkKey, ChunkSink, GateError, GateStore, Head, LiveSink, Session, SnapshotRows, SnapshotSink,
@@ -52,6 +53,7 @@ struct Memory {
     chunks: OrdMap<(u64, u64, u32), Stored>,
     templates: OrdMap<Hash, Arc<[u8]>>,
     records: OrdMap<String, Arc<[u8]>>,
+    facing: OrdSet<(Reverse<u64>, String)>,
     snapshots: OrdMap<String, Arc<[u8]>>,
     snapshot_rows: OrdMap<(String, Vec<u8>), Arc<[u8]>>,
     cells: OrdMap<String, Arc<[u8]>>,
@@ -71,7 +73,49 @@ pub struct MemoryGates {
     read_tips: AtomicU64,
 }
 
+enum RecordGuard<'a> {
+    Any,
+    Epoch(u64),
+    Matches(Option<&'a [u8]>),
+}
+
 impl MemoryGates {
+    fn write_record(
+        &self,
+        session: &Session,
+        guard: RecordGuard<'_>,
+        body: &[u8],
+    ) -> Result<bool, StoreError> {
+        let at = StateSummary::facing_time(body);
+        let body = Arc::from(body);
+        self.memory.modify(|memory| {
+            if let RecordGuard::Matches(expected) = guard
+                && memory.records.get(session.id()).map(AsRef::as_ref) != expected
+            {
+                return Ok(false);
+            }
+            if let RecordGuard::Epoch(epoch) = guard
+                && let Some(tip) = memory.heads.get(&session.key())
+                && tip.head.epoch != 0
+                && tip.head.epoch != epoch
+            {
+                return Err(StoreError::NotCommitted(format!(
+                    "record write fenced: epoch {epoch} != current {}",
+                    tip.head.epoch
+                )));
+            }
+            let id = session.id().to_owned();
+            let old = memory.records.insert(id.clone(), Arc::clone(&body));
+            if let Some(previous) = old.as_deref().and_then(StateSummary::facing_time) {
+                memory.facing.remove(&(Reverse(previous), id.clone()));
+            }
+            if let Some(at) = at {
+                memory.facing.insert((Reverse(at), id));
+            }
+            Ok(true)
+        })
+    }
+
     #[must_use]
     pub fn new() -> Self {
         Self::default()
@@ -335,14 +379,7 @@ impl GateStore for MemoryGates {
         session: &'a Session,
         body: &'a [u8],
     ) -> StoreFuture<'a, Result<(), StoreError>> {
-        Box::pin(async move {
-            self.memory.update(|memory| {
-                memory
-                    .records
-                    .insert(session.id().to_owned(), Arc::from(body));
-            });
-            Ok(())
-        })
+        Box::pin(async move { self.write_record(session, RecordGuard::Any, body).map(drop) })
     }
 
     fn put_record_fenced<'a>(
@@ -352,24 +389,42 @@ impl GateStore for MemoryGates {
         body: &'a [u8],
     ) -> StoreFuture<'a, Result<(), StoreError>> {
         Box::pin(async move {
-            let current_epoch = self.memory.read(|memory| {
-                memory
-                    .heads
-                    .get(&session.key())
-                    .map(|h| h.head.epoch)
-                    .unwrap_or(0)
-            });
-            if current_epoch != 0 && current_epoch != epoch {
-                return Err(StoreError::NotCommitted(format!(
-                    "record write fenced: epoch {epoch} != current {current_epoch}"
-                )));
-            }
-            self.memory.update(|memory| {
-                memory
-                    .records
-                    .insert(session.id().to_owned(), Arc::from(body));
-            });
-            Ok(())
+            self.write_record(session, RecordGuard::Epoch(epoch), body)
+                .map(drop)
+        })
+    }
+
+    fn compare_record<'a>(
+        &'a self,
+        session: &'a Session,
+        expected: Option<&'a [u8]>,
+        body: &'a [u8],
+    ) -> StoreFuture<'a, Result<bool, StoreError>> {
+        Box::pin(async move { self.write_record(session, RecordGuard::Matches(expected), body) })
+    }
+
+    fn record<'a>(
+        &'a self,
+        session: &'a Session,
+    ) -> StoreFuture<'a, Result<Option<Vec<u8>>, StoreError>> {
+        Box::pin(async move {
+            Ok(self
+                .memory
+                .read(|memory| memory.records.get(session.id()).map(|body| body.to_vec())))
+        })
+    }
+
+    fn newest_facing(&self) -> StoreFuture<'_, Result<Option<(String, Vec<u8>)>, StoreError>> {
+        Box::pin(async move {
+            self.memory.read(|memory| {
+                let Some((_, id)) = memory.facing.get_min() else {
+                    return Ok(None);
+                };
+                let body = memory.records.get(id).ok_or_else(|| {
+                    StoreError::Backend("the newest session has no record".to_owned())
+                })?;
+                Ok(Some((id.clone(), body.to_vec())))
+            })
         })
     }
 

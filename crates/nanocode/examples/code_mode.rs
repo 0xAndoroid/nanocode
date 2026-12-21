@@ -41,7 +41,12 @@ async fn run() -> support::Result<()> {
         }
         _ => return Err("expected embedded, connect or accept; use --help".into()),
     }
-    let runtime = ToolRuntime::new_with_tools(std::env::current_dir()?, Vec::new(), &tools);
+    let runtime = ToolRuntime::new_with_tools(
+        std::env::current_dir()?,
+        Vec::new(),
+        &tools,
+        support::context()?,
+    );
     let mut sources: Vec<String> = args.collect();
     if sources.is_empty() {
         sources = vec![

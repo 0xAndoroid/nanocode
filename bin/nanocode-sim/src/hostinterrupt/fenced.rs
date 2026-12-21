@@ -79,7 +79,7 @@ fn process(gates: &Arc<MemoryGates>, wire: &Wire) -> Result<Nanocode, String> {
     )
     .map_err(|error| format!("claude client: {error}"))?
     .with_transport(SenderTransport(wire.clone()));
-    Nanocode::builder()
+    Nanocode::builder(crate::context())
         .tools(tools)
         .runner_management(false)
         .thinking(Thinking::Low)

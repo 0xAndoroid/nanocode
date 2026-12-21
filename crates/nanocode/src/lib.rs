@@ -4,12 +4,12 @@ pub use nanocode_agent::Agent;
 pub use nanocode_agent::hedge;
 pub use nanocode_agent::input::PromptMessage;
 pub use nanocode_agent::{
-    AgentEvents, AgentSessionContext, Capabilities, ClaudeModel, CostStatus, EstimatedUsdCost,
-    ExecutionPolicyDisposition, ForkPoint, ForkRequest, GeminiTokens, HarnessFamily, Lineage,
-    ModelCapabilities, ModelTransport, Mutability, NanocodeError, Origin, Persistence,
-    PromptRequest, PromptRoute, ReportedTurnUsage, ServiceTier, SessionCheckpoint, SessionInfo,
-    SessionTitle, SideAnswer, SteerReceiptStatus, Turn, TurnControl, TurnResult, TurnUsage,
-    UsageRecord, UsdAmount, WeakAgent, estimate_gemini_cost,
+    AgentEvents, AgentSessionContext, CacheTtlOption, Capabilities, ClaudeModel, CostStatus,
+    EstimatedUsdCost, ExecutionPolicyDisposition, ForkPoint, ForkRequest, GeminiTokens,
+    HarnessFamily, Lineage, ModelCapabilities, ModelTransport, Mutability, NanocodeError, Origin,
+    Persistence, PromptRequest, PromptRoute, ReportedTurnUsage, ServiceTier, SessionCheckpoint,
+    SessionInfo, SessionTitle, SideAnswer, SteerPriority, SteerReceiptStatus, Turn, TurnControl,
+    TurnResult, TurnUsage, UsageRecord, UsdAmount, WeakAgent, estimate_gemini_cost,
 };
 pub use nanocode_agent::{
     BackendId, BackendKind, BackendRegistration as Backend, BackendRequest, ModelSelection,
@@ -31,10 +31,12 @@ pub mod antigravity {
         PLAN_CLIENT_ID_VAR, PLAN_CLIENT_SECRET_VAR, PLAN_LOGIN_COMMAND, PLAN_STATE_FILE,
         PLAN_USER_AGENT, PlanAuth, PlanClient, PlanCredentials, PlanLogin, PlanStorage, PlanStore,
         Probe, Profile, Project, ProjectSource, Projects, RetryPolicy, Route, SETUP_COMMAND,
-        SUBSCRIPTION_BASE_URL, SUBSCRIPTION_LOGIN_COMMAND, SUBSCRIPTION_REDIRECT_URI, Saved, Store,
-        SubscriptionAuth, SubscriptionCredentials, SubscriptionLogin, SubscriptionStorage,
-        SubscriptionStore, USER_AGENT_SUBSCRIPTION, VERTEX_GLOBAL_LOCATION, VERTEX_SERVICE,
-        host_tools, vertex_base_url,
+        SUBSCRIPTION_ACCOUNTS_DIR, SUBSCRIPTION_BASE_URL, SUBSCRIPTION_LOGIN_COMMAND,
+        SUBSCRIPTION_REDIRECT_URI, SUBSCRIPTION_STATE_FILE, Saved, Store, SubscriptionAuth,
+        SubscriptionCredentials, SubscriptionLogin, SubscriptionStorage, SubscriptionStore,
+        USER_AGENT_SUBSCRIPTION, VERTEX_GLOBAL_LOCATION, VERTEX_SERVICE,
+        antigravity_account_file_in, antigravity_signed_in_accounts, host_tools,
+        validate_account_name, vertex_base_url,
     };
 
     pub trait GoogleBuilder {
@@ -56,19 +58,19 @@ pub mod pi {
     pub use nanocode_backend_pi::{
         ADDITIONAL_TOOLS_NOTE, AnthropicEndpoint, AnthropicRequestOptions, BASH_DESCRIPTION,
         CacheRetention, ContextFile, DEFAULT_ANTHROPIC_BASE_URL, DEFAULT_ANTHROPIC_BETAS,
-        DEFAULT_ANTHROPIC_VERSION, DEFAULT_CODEX_BASE_URL, DEFAULT_KEEP_RECENT_TOKENS,
-        DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, DEFAULT_MODEL, DEFAULT_OPENAI_BASE_URL,
-        DEFAULT_RESERVE_TOKENS, Deadline, EDIT_DESCRIPTION, EditItem, ExtraToolPrompt, FAMILY,
-        FORMAT, HAND_TOOLS, LocalFiles, NAMES, OpenAiEndpoint, PREAMBLE, PiCheckpointFormat,
-        PiCheckpointPayload, PiContent, PiExtract, PiHarness, PiMessage, PiModelResponse,
-        PiToolCall, PiToolSpec, PiUsage, ProviderKind, READ_DESCRIPTION, ReadOutput,
-        SUBSCRIPTION_ANTHROPIC_BETAS, SUMMARIZATION_PROMPT, SUMMARIZATION_SYSTEM_PROMPT,
-        SystemPromptOptions, ToolRunOutput, TruncatedBy, TruncationResult,
-        UPDATE_SUMMARIZATION_PROMPT, WRITE_DESCRIPTION, anthropic, apply_edits,
-        build_system_prompt, builtin_tool_specs, default_context_window, default_max_output_tokens,
-        description, estimate_messages_tokens, expand_path, format_size, host_tools, local_tools,
-        native_sender, normalize_for_fuzzy_match, openai, parameters, prepare_edit_arguments,
-        prompt_guidelines, prompt_snippet, resolve_to_cwd, truncate_head,
+        DEFAULT_ANTHROPIC_VERSION, DEFAULT_CODEX_BASE_URL, DEFAULT_GOOGLE_BASE_URL,
+        DEFAULT_KEEP_RECENT_TOKENS, DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, DEFAULT_MODEL,
+        DEFAULT_OPENAI_BASE_URL, DEFAULT_RESERVE_TOKENS, Deadline, EDIT_DESCRIPTION, EditItem,
+        ExtraToolPrompt, FAMILY, FORMAT, GoogleEndpoint, GoogleRequestOptions, HAND_TOOLS,
+        LocalFiles, NAMES, OpenAiEndpoint, PREAMBLE, PiCheckpointFormat, PiCheckpointPayload,
+        PiContent, PiExtract, PiHarness, PiMessage, PiModelResponse, PiToolCall, PiToolSpec,
+        PiUsage, ProviderKind, READ_DESCRIPTION, ReadOutput, SUBSCRIPTION_ANTHROPIC_BETAS,
+        SUMMARIZATION_PROMPT, SUMMARIZATION_SYSTEM_PROMPT, SystemPromptOptions, ToolRunOutput,
+        TruncatedBy, TruncationResult, UPDATE_SUMMARIZATION_PROMPT, WRITE_DESCRIPTION, anthropic,
+        apply_edits, build_system_prompt, builtin_tool_specs, default_context_window,
+        default_max_output_tokens, description, estimate_messages_tokens, expand_path, format_size,
+        host_tools, local_tools, native_sender, normalize_for_fuzzy_match, openai, parameters,
+        prepare_edit_arguments, prompt_guidelines, prompt_snippet, resolve_to_cwd, truncate_head,
         truncate_string_to_bytes_from_end, truncate_tail,
     };
 
@@ -106,7 +108,8 @@ pub type HarnessBuilder = nanocode_agent::HarnessBuilder<Defaults>;
 pub mod runners {
     pub use nanocode_agent_host::*;
     pub use nanocode_store_sqlite::{
-        DumpOptions, DumpStats, GATES, dump_jsonl, home_gates, resolve_db_and_session,
+        DumpOptions, DumpStats, GATES, VacuumOutcome, dump_jsonl, home_gates,
+        resolve_db_and_session,
     };
 }
 #[cfg(all(feature = "codex", not(nanocode_claude_only)))]
@@ -161,49 +164,44 @@ pub use nanocode_agent::durability::DurableAgentExt;
 pub mod hand {
     use std::{net::SocketAddr, path::PathBuf};
 
-    pub use crate::claude::HandFiles;
-    pub use nanocode_tool_runtime::remote::{
-        Hand, HandCapabilities, HandEndpoint, HandEvent, HandPricing, PricedOperation,
+    #[cfg(feature = "antigravity")]
+    mod configured;
+    #[cfg(feature = "antigravity")]
+    pub use configured::{
+        CommandPolicy, HandConfig, HandWorkspace, PolicyCommand, configured_tools,
+        listen_configured,
+    };
+    pub use nanocode_hand::{
+        Hand, HandCapabilities, HandEndpoint, HandEvent, HandFiles, HandPricing, PricedOperation,
         SocketPolicy, local_host_info,
     };
 
-    pub fn tools(directory: impl Into<PathBuf>) -> Result<crate::Tools, crate::NanocodeError> {
-        tools_with(directory, HandFiles::Machine)
+    fn invalid(error: nanocode_hand::HandError) -> crate::NanocodeError {
+        crate::NanocodeError::InvalidRequest(error.to_string())
+    }
+
+    pub fn tools(
+        directory: impl Into<PathBuf>,
+        context: std::sync::Arc<nanocode_home::SessionContext>,
+    ) -> Result<crate::Tools, crate::NanocodeError> {
+        nanocode_hand::tools(directory, context).map_err(invalid)
     }
 
     pub fn tools_with(
         directory: impl Into<PathBuf>,
         files: HandFiles,
+        context: std::sync::Arc<nanocode_home::SessionContext>,
     ) -> Result<crate::Tools, crate::NanocodeError> {
-        let directory = directory.into();
-        let pi_tools = crate::pi::local_tools(
-            directory.clone(),
-            std::sync::Arc::new(nanocode_process::ShellSessions::with_environment(
-                std::sync::Arc::new(Vec::new()),
-            )),
-        )
-        .map_err(|error| crate::NanocodeError::InvalidRequest(error.to_string()))?;
-        let base = crate::claude::hand_tools_with(directory.clone(), files)?
-            .into_builder()
-            .add(crate::tools::WorkspaceTools::with_jobs(directory))
-            .build()
-            .map_err(|error| crate::NanocodeError::InvalidRequest(error.to_string()))?;
-        use nanocode_tools::ToolCollection;
-        let mut combined = base;
-        for tool in pi_tools.registered_tools() {
-            combined = combined
-                .add_shared_tool(std::sync::Arc::clone(tool))
-                .map_err(|error| crate::NanocodeError::InvalidRequest(error.to_string()))?;
-        }
-        Ok(combined)
+        nanocode_hand::tools_with(directory, files, context).map_err(invalid)
     }
 
     pub fn connect(
         url: impl Into<String>,
         token: impl Into<String>,
         directory: impl Into<PathBuf>,
+        context: std::sync::Arc<nanocode_home::SessionContext>,
     ) -> Result<Hand, crate::NanocodeError> {
-        connect_with(url, token, directory, HandFiles::Machine)
+        nanocode_hand::connect(url, token, directory, context).map_err(invalid)
     }
 
     pub fn connect_with(
@@ -211,17 +209,18 @@ pub mod hand {
         token: impl Into<String>,
         directory: impl Into<PathBuf>,
         files: HandFiles,
+        context: std::sync::Arc<nanocode_home::SessionContext>,
     ) -> Result<Hand, crate::NanocodeError> {
-        let directory = directory.into();
-        Ok(Hand::connect(url, token, tools_with(directory.clone(), files)?).directory(directory))
+        nanocode_hand::connect_with(url, token, directory, files, context).map_err(invalid)
     }
 
     pub fn listen(
         address: SocketAddr,
         token: impl Into<String>,
         directory: impl Into<PathBuf>,
+        context: std::sync::Arc<nanocode_home::SessionContext>,
     ) -> Result<Hand, crate::NanocodeError> {
-        listen_with(address, token, directory, HandFiles::Machine)
+        nanocode_hand::listen(address, token, directory, context).map_err(invalid)
     }
 
     pub fn listen_with(
@@ -229,12 +228,9 @@ pub mod hand {
         token: impl Into<String>,
         directory: impl Into<PathBuf>,
         files: HandFiles,
+        context: std::sync::Arc<nanocode_home::SessionContext>,
     ) -> Result<Hand, crate::NanocodeError> {
-        let directory = directory.into();
-        Ok(
-            Hand::listen(address, token, tools_with(directory.clone(), files)?)
-                .directory(directory),
-        )
+        nanocode_hand::listen_with(address, token, directory, files, context).map_err(invalid)
     }
 }
 
@@ -317,17 +313,14 @@ mod gates_defaults {
     use nanocode_agent_core::{Agent, AgentHandle, BackendId, Result, backend::BackendFuture};
     use nanocode_tool_host::{Tool, Tools, ToolsBuildError};
 
-    pub struct Defaults<C, A, F = ()>(PhantomData<fn() -> (C, A, F)>);
+    pub struct Defaults<C, A, F = ()>(
+        Arc<nanocode_process_contracts::SessionContext>,
+        PhantomData<fn() -> (C, A, F)>,
+    );
 
     impl<C, A, F> Clone for Defaults<C, A, F> {
         fn clone(&self) -> Self {
-            Self(PhantomData)
-        }
-    }
-
-    impl<C, A, F> Default for Defaults<C, A, F> {
-        fn default() -> Self {
-            Self(PhantomData)
+            Self(Arc::clone(&self.0), PhantomData)
         }
     }
 
@@ -339,7 +332,7 @@ mod gates_defaults {
         }
     }
 
-    pub struct Services;
+    pub struct Services(Arc<nanocode_process_contracts::SessionContext>);
 
     impl<C: DefaultRuntimeBackend, A: DefaultRuntimeBackend, F: BuiltinFormats + Clone + 'static>
         RuntimeDefaults for Defaults<C, A, F>
@@ -354,39 +347,49 @@ mod gates_defaults {
                 .find(|id| existing.contains(id))
         }
 
-        fn default_backends(existing: &[BackendId]) -> Vec<Arc<dyn RuntimeBackend>> {
+        fn default_backends(&self, existing: &[BackendId]) -> Vec<Arc<dyn RuntimeBackend>> {
             let mut backends: Vec<Arc<dyn RuntimeBackend>> = Vec::new();
             if !existing.contains(&C::backend_id())
-                && let Some(backend) = C::native_default()
+                && let Some(backend) = C::native_default(&self.0)
             {
                 backends.push(Arc::new(backend));
             }
             if !existing.contains(&A::backend_id())
-                && let Some(backend) = A::native_default()
+                && let Some(backend) = A::native_default(&self.0)
             {
                 backends.push(Arc::new(backend));
             }
             backends
         }
 
-        fn default_store() -> crate::durability::Result<crate::durability::SessionStore> {
+        fn default_store(&self) -> crate::durability::Result<crate::durability::SessionStore> {
             Err(crate::durability::Error::InvalidState(
                 "a gates-only build requires an explicit gate store".into(),
             ))
         }
 
-        fn default_gates() -> Option<crate::durability::Result<Arc<nanocode_gates::GateFacts>>> {
+        fn default_gates(
+            &self,
+        ) -> Option<crate::durability::Result<Arc<nanocode_gates::GateFacts>>> {
             None
         }
 
+        fn new(context: Arc<nanocode_process_contracts::SessionContext>) -> Self {
+            Self(context, PhantomData)
+        }
+
         fn build(self) -> Result<Arc<Services>> {
-            Ok(Arc::new(Services))
+            Ok(Arc::new(Services(self.0)))
         }
 
         fn disable_machine_tools(&mut self) {}
     }
 
     impl HostServices for Services {
+        fn session_context(&self) -> Arc<nanocode_process_contracts::SessionContext> {
+            Arc::clone(&self.0)
+        }
+
         fn prepare_tools(
             &self,
             _handle: &AgentHandle,
@@ -491,7 +494,9 @@ impl<F: nanocode_agent_config::configuration::DefaultRuntimeBackend>
     fn backend_id() -> BackendId {
         F::backend_id()
     }
-    fn native_default() -> Option<Self> {
+    fn native_default(
+        _context: &std::sync::Arc<nanocode_process_contracts::SessionContext>,
+    ) -> Option<Self> {
         None
     }
     fn builtin_format() -> std::sync::Arc<dyn durability::CheckpointFormat> {
@@ -536,22 +541,23 @@ pub mod gates {
     ))]
     pub use nanocode_backend_pi::{PiExtract, PiFold};
     pub use nanocode_gatelog as log;
+    pub use nanocode_gatelog::PruneOutcome;
     pub use nanocode_gates::*;
     #[cfg(not(target_family = "wasm"))]
-    pub use nanocode_store_sqlite::home_gates;
+    pub use nanocode_store_sqlite::{VacuumOutcome, home_gates};
 }
 
 pub mod session_host {
     pub use nanocode_agent::Guarded;
-    #[cfg(not(nanocode_gates_only))]
-    pub use nanocode_agent::{
-        Base, Missing, ResumeError, Settled, Unresumable, base_checkpoint, settle_pending,
-    };
     pub use nanocode_agent::{
         Attach, Delivery, Dispatch, Driven, EventLog, Halt, ImportedTurn, InboxError, InboxHost,
         LogEntry, LogPage, LoggedEvent, MovedQueued, Next, PassEnd, Recording, Replaced,
         SessionLog, Started, Submission, Submitted, TurnInbox, TurnLog, TurnRecord, TurnRetry,
         TurnState, Verdict, Wake, inbox_sim, submission_digest,
+    };
+    #[cfg(not(nanocode_gates_only))]
+    pub use nanocode_agent::{
+        Base, Missing, ResumeError, Settled, Unresumable, base_checkpoint, settle_pending,
     };
 }
 
@@ -562,8 +568,8 @@ pub mod agent {
     pub use nanocode_agent::{
         AgentEvents, AgentSessionContext, BuilderBackend, CostStatus, EstimatedUsdCost,
         ExecutionPolicyDisposition, NanocodeError, PromptRequest, PromptRoute, ReportedTurnUsage,
-        Result, ServiceTier, SpawnOptions, Turn, TurnControl, TurnResult, TurnUsage, UsdAmount,
-        WeakAgent, events, input, session, usage,
+        Result, ServiceTier, SpawnOptions, SteerPriority, Turn, TurnControl, TurnResult, TurnUsage,
+        UsdAmount, WeakAgent, events, input, session, usage,
     };
     pub use nanocode_agent::{
         AgentHandle, Capabilities, ForkPoint, ForkRequest, Lineage, Mutability, Origin,

@@ -62,7 +62,7 @@ for entry in prompts['prompts']:
         raise ValueError(f"Prompt extraction differs: {entry['file']}")
 for entry in tools['local_artifacts']:
     require_hash((backend / entry['path']).read_bytes(), entry['sha256'], entry['path'])
-grammar = (backend / 'src/builtin_tools/apply_patch/apply_patch.lark').read_bytes()
+grammar = (backend / 'tools/src/apply_patch/apply_patch.lark').read_bytes()
 if grammar != sources['codex-rs/core/assets/tools/apply_patch.lark']:
     raise ValueError('apply_patch grammar differs from pinned upstream')
 report = {

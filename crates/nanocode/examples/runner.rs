@@ -207,10 +207,24 @@ a second signal during multi-session shutdown aborts the remaining sessions.
     async fn run(args: Args, token: String) -> Result<()> {
         let mut shutdown = Shutdown::install()?;
         let workspace = nanocode_executor::fs::canonicalize(&args.workspace).await?;
+        let context = Arc::new(nanocode_home::SessionContext::from_process_env(
+            nanocode_home::AgentHome::from_env()?
+                .nanocode_home()
+                .to_path_buf(),
+            nanocode_home::SessionSettings::default(),
+            nanocode_home::shell::chosen().map_or(
+                nanocode_home::SessionShell::Disabled,
+                nanocode_home::SessionShell::Bundled,
+            ),
+            Some(Arc::new(|_, _| Ok(()))),
+        ));
         let tools = Tools::builder()
             .web_search(false)
             .image_generation(false)
-            .add(nanocode::tools::WorkspaceTools::new(workspace.clone()))
+            .add(nanocode::tools::WorkspaceTools::new(
+                workspace.clone(),
+                Arc::clone(&context),
+            ))
             .build()?;
         if let Some(address) = args.listen {
             let listener = TcpListener::bind(&address).await?;
@@ -228,6 +242,7 @@ a second signal during multi-session shutdown aborts the remaining sessions.
                     token.into(),
                     workspace.into(),
                     tools,
+                    context,
                     args.policy,
                     shutdown,
                 )
@@ -239,7 +254,7 @@ a second signal during multi-session shutdown aborts the remaining sessions.
                 workspace.display()
             );
             nanocode_sync::select! {
-                result = serve_accept(&listener, &token, &workspace, tools, args.policy) => result?,
+                result = serve_accept(&listener, &token, &workspace, tools, context, args.policy) => result?,
                 result = shutdown.recv() => { result?; },
             }
         } else if let Some(url) = args.connect {
@@ -250,7 +265,7 @@ a second signal during multi-session shutdown aborts the remaining sessions.
                 workspace.display()
             );
             nanocode_sync::select! {
-                result = serve_connect(target, &workspace, tools, args.policy) => result?,
+                result = serve_connect(target, &workspace, tools, context, args.policy) => result?,
                 result = shutdown.recv() => { result?; },
             }
         }
@@ -263,6 +278,7 @@ a second signal during multi-session shutdown aborts the remaining sessions.
         token: Arc<str>,
         workspace: Arc<Path>,
         tools: Tools,
+        context: Arc<nanocode_home::SessionContext>,
         policy: SocketPolicy,
         stop: watch::Receiver<bool>,
     }
@@ -307,6 +323,7 @@ a second signal during multi-session shutdown aborts the remaining sessions.
         token: Arc<str>,
         workspace: Arc<Path>,
         tools: Tools,
+        context: Arc<nanocode_home::SessionContext>,
         policy: SocketPolicy,
         mut shutdown: Shutdown,
     ) -> Result<()> {
@@ -332,6 +349,7 @@ a second signal during multi-session shutdown aborts the remaining sessions.
                             token: Arc::clone(&token),
                             workspace: Arc::clone(&workspace),
                             tools: tools.clone(),
+                            context: Arc::clone(&context),
                             policy,
                             stop: stopped.clone(),
                         };
@@ -378,6 +396,7 @@ a second signal during multi-session shutdown aborts the remaining sessions.
                 &self.token,
                 &self.workspace,
                 self.tools,
+                self.context,
                 self.policy,
             );
             let mut serve = std::pin::pin!(serve);

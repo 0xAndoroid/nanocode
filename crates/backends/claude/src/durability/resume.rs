@@ -130,10 +130,9 @@ pub fn resumed_wire(
                 crate::environment::TOKEN_BUDGET
             ),
         );
-        let decision: OwnedFact<ClaudeDecision> =
-            Fact::Decision(nanocode_durability_core::Decision::Backend(
-                ClaudeDecision::Message(reminder),
-            ));
+        let decision: OwnedFact<ClaudeDecision> = Fact::Decision(
+            nanocode_durability_core::Decision::Backend(ClaudeDecision::Message(reminder)),
+        );
         fold.apply(seq, decision.seen())?;
     }
     fold.resumed_wire()

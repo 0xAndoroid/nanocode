@@ -10,9 +10,9 @@ use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum ToolExposure {
-    #[default]
     CodeModeOnly,
 
+    #[default]
     DirectAndCodeMode,
 
     DirectOnly,
@@ -21,7 +21,6 @@ pub enum ToolExposure {
 }
 
 impl ToolExposure {
-    #[cfg(not(target_family = "wasm"))]
     pub const fn is_direct(self) -> bool {
         matches!(self, Self::DirectAndCodeMode | Self::DirectOnly)
     }
@@ -32,7 +31,19 @@ impl ToolExposure {
 }
 
 #[cfg(not(target_family = "wasm"))]
+pub type DescriptionFuture<'a> =
+    std::pin::Pin<Box<dyn Future<Output = Result<StagedToolDescription, String>> + Send + 'a>>;
+
+#[cfg(not(target_family = "wasm"))]
 pub trait DynamicToolProvider: Send + Sync {
+    fn stage_compaction_description(&self, _session_id: &str) -> Option<DescriptionFuture<'_>> {
+        None
+    }
+    fn commit_compaction_description(&self, _session_id: &str, _staged: &StagedToolDescription) {}
+    fn current_host_binding(&self, _session_id: &str) -> Option<StagedToolDescription> {
+        None
+    }
+
     fn start(&self) {}
 
     fn bind_session(&self, _session: &crate::SessionEnvironment) {}
@@ -43,6 +54,14 @@ pub trait DynamicToolProvider: Send + Sync {
 
     fn direct_tools_for_exposure(&self, _exposure: ToolExposure) -> Vec<Arc<dyn Tool>> {
         self.direct_tools()
+    }
+
+    fn code_mode_tools(&self) -> Vec<Arc<dyn Tool>> {
+        Vec::new()
+    }
+
+    fn brain_owned(&self) -> bool {
+        false
     }
 
     fn available_definitions(&self) -> Vec<ToolDefinition> {
@@ -65,6 +84,16 @@ pub trait DynamicToolProvider: Send + Sync {
         self.available_definitions()
             .iter()
             .any(|definition| definition.name() == name)
+    }
+
+    fn callable_definition(&self, name: &str) -> Option<ToolDefinition> {
+        self.available_definitions()
+            .into_iter()
+            .find(|definition| definition.name() == name)
+    }
+
+    fn can_call_direct(&self, name: &str) -> bool {
+        self.contains(name)
     }
 
     fn supports_parallel_tool_calls(&self, _name: &str) -> bool {
@@ -126,3 +155,5 @@ pub trait DynamicToolProvider: Send + Sync {
         })
     }
 }
+
+pub use nanocode_tool_contracts::StagedToolDescription;

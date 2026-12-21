@@ -1,12 +1,17 @@
-use nanocode_agent_core::events::{AgentEventKind, AgentEventPublisher};
+use nanocode_agent_core::events::{AgentEventKind, AgentEventPublisher, OpenToolCalls};
 use nanocode_backend_antigravity_client::{InlineData, Json, Part};
 use nanocode_backend_antigravity_tools::READ_FILE_CLAUDE;
 use nanocode_tool_host::contract::{ToolOutputBody, ToolOutputContent};
-use nanocode_tool_host::embedded::{CodeModeObserver, CodeModeUpdate, OwnedToolContext};
+use nanocode_tool_host::embedded::{
+    CodeModeObserver, CodeModeUpdate, NestedToolRoute, OwnedToolContext,
+};
 use nanocode_tool_host::runtime::ToolRuntime;
 #[cfg(not(target_family = "wasm"))]
 use nanocode_tool_host::runtime::{DynamicToolProvider, ToolExposure};
-use nanocode_tool_host::{CodeModeToolPolicy, ToolContext, ToolDefinition, ToolInput, Tools};
+use nanocode_tool_host::{
+    CodeModeToolPolicy, ToolContext, ToolDefinition, ToolInput, ToolOutput, Tools,
+};
+use nanocode_types::{events::AgentOutput, preview};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -14,8 +19,14 @@ use std::time::Duration;
 
 const HAND_RETRY: Duration = Duration::from_secs(2);
 
+pub(crate) struct Catalog {
+    routes: BTreeMap<String, Route>,
+    builtins: BTreeSet<String>,
+    pub(crate) declarations: Vec<String>,
+}
+
 pub struct NanoTools {
-    runtime: ToolRuntime,
+    pub(crate) runtime: ToolRuntime,
     session: String,
     routes: BTreeMap<String, Route>,
     #[cfg(not(target_family = "wasm"))]
@@ -34,14 +45,44 @@ pub struct Notices {
 
 pub(crate) struct ToolCallOutput {
     pub(crate) text: String,
+    pub(crate) agent_outputs: Vec<AgentOutput>,
+    pub(crate) full: Option<String>,
     pub(crate) parts: Vec<Part>,
     pub(crate) truncated: bool,
 }
 
 impl ToolCallOutput {
-    fn error(text: String) -> Self {
+    async fn direct(name: &str, mut output: ToolOutput) -> std::result::Result<Self, Self> {
+        nanocode_image::prepare_output_images(&mut output.output).await;
+        let agent_outputs = if matches!(name, "wait_agent" | "list_agents") {
+            AgentOutput::reported(name, &output.take_structured_result()).collect()
+        } else {
+            Vec::new()
+        };
+        let (mut text, parts) = match output.output {
+            ToolOutputBody::Text(text) => (text, Vec::new()),
+            body => body_parts(&body),
+        };
+        nanocode_tool_host::image::omit_image_data_from_text(&mut text);
+        let result = Self {
+            text,
+            agent_outputs,
+            full: output.event_text,
+            parts,
+            truncated: false,
+        };
+        if output.success {
+            Ok(result)
+        } else {
+            Err(result)
+        }
+    }
+
+    const fn error(text: String) -> Self {
         Self {
             text,
+            agent_outputs: Vec::new(),
+            full: None,
             parts: Vec::new(),
             truncated: false,
         }
@@ -51,13 +92,13 @@ impl ToolCallOutput {
 #[derive(Clone)]
 enum Route {
     Function(String),
-    Exec,
-    Wait,
+    Python,
     Freeform(String),
 }
 
 struct Observer<'a> {
     events: &'a AgentEventPublisher,
+    pending: OpenToolCalls<'a>,
     parent_call_id: &'a str,
     model_call_index: u64,
 }
@@ -75,6 +116,10 @@ impl<'a> Observer<'a> {
 
 impl CodeModeObserver for Observer<'_> {
     fn update(&mut self, update: CodeModeUpdate<'_>) {
+        self.update_routed(update, NestedToolRoute::Direct);
+    }
+
+    fn update_routed(&mut self, update: CodeModeUpdate<'_>, route: NestedToolRoute) {
         match update {
             CodeModeUpdate::NestedCallStarted {
                 call_id,
@@ -82,32 +127,39 @@ impl CodeModeObserver for Observer<'_> {
                 input,
             } => {
                 let parent = self.parent(call_id);
+                self.pending.start(call_id, name, Some(parent));
                 crate::driver::emit(
                     self.events,
                     AgentEventKind::ToolCall,
-                    json!({
+                    route.mark(json!({
                         "call_id": call_id,
                         "parent_call_id": parent,
                         "tool": name,
                         "arguments": input,
                         "model_call_index": self.model_call_index,
-                    }),
+                    })),
                 );
             }
             CodeModeUpdate::NestedCallCompleted(call) => {
+                self.pending.complete(&call.call_id);
+                let output = preview::EventOutput::new(
+                    &call.output,
+                    &call.structured_result,
+                    call.metadata.as_deref(),
+                );
                 let mut payload = json!({
                     "call_id": call.call_id,
                     "tool": call.name,
                     "status": if call.success { "completed" } else { "failed" },
                     "duration_ns": call.duration_ns,
                     "started_after_ns": call.started_after_ns,
-                    "result": call.output,
+                    "result": output.result,
                 });
                 if !crate::sim::mutated(crate::sim::Mutation::NestedResultUnparented) {
                     payload["parent_call_id"] = json!(self.parent(&call.call_id));
                 }
-                if !call.structured_result.is_null() {
-                    payload["structured_result"] = call.structured_result.clone();
+                if !output.structured_result.is_null() {
+                    payload["structured_result"] = output.structured_result.into_owned();
                 }
                 crate::driver::emit(self.events, AgentEventKind::ToolResult, payload);
             }
@@ -135,11 +187,15 @@ fn builtin(
     description: &str,
     parameters: &Value,
     claude_read_file: bool,
+    commands: nanocode_home::ShellCommands,
 ) -> Option<Builtin> {
-    let pinned = nanocode_backend_antigravity_tools::declaration(name)?;
+    let pinned = nanocode_backend_antigravity_tools::session_declaration(name, commands)?;
     let parsed: Value = serde_json::from_str(pinned).ok()?;
     if parsed["description"].as_str() != Some(description) {
-        return None;
+        return description
+            .strip_prefix(parsed["description"].as_str()?)
+            .filter(|suffix| suffix.starts_with("\n\nexec tool declaration:"))
+            .map(|_| Builtin::Wrapped);
     }
     if crate::tools::normalize_schema(parsed["parameters"].clone()) != *parameters {
         return Some(Builtin::Wrapped);
@@ -286,20 +342,40 @@ fn declaration(name: &str, description: &str, schema: Value) -> String {
     .encode()
 }
 
-fn exec_schema() -> Value {
-    json!({
-        "type": "object",
-        "properties": {
-            "code": {"type": "string", "description": "JavaScript source to evaluate."},
-            "yield_time_ms": {"type": "number", "description": "How long to wait before a script that is still running yields."},
-            "max_output_tokens": {"type": "number", "description": "Token budget for this call's direct results."}
-        },
-        "required": ["code"]
-    })
-}
-
 impl NanoTools {
-    pub fn new(runtime: ToolRuntime, tools: &Tools, session: &str, claude_read_file: bool) -> Self {
+    pub fn new(
+        runtime: ToolRuntime,
+        tools: &Tools,
+        session: &str,
+        claude_read_file: bool,
+        commands: nanocode_home::ShellCommands,
+    ) -> Self {
+        let catalog = Self::from_specs(runtime.model_specs(session), claude_read_file, commands);
+        Self {
+            runtime,
+            session: session.to_owned(),
+            routes: catalog.routes,
+            #[cfg(not(target_family = "wasm"))]
+            direct_providers: if tools.exposure() == ToolExposure::DirectOnly {
+                tools.providers().to_vec()
+            } else {
+                Vec::new()
+            },
+            builtins: catalog.builtins,
+            policies: tools.code_mode_policies(),
+            hold: tools
+                .cell_yield()
+                .filter(|hold| !hold.is_zero())
+                .unwrap_or(nanocode_tool_host::code_mode_spec::DEFAULT_YIELD),
+            declarations: catalog.declarations,
+        }
+    }
+
+    pub(crate) fn from_specs(
+        specs: Vec<ToolDefinition>,
+        claude_read_file: bool,
+        commands: nanocode_home::ShellCommands,
+    ) -> Catalog {
         let mut routes = BTreeMap::new();
         let mut builtins = BTreeSet::new();
         let mut builtin_declarations = Vec::new();
@@ -319,7 +395,7 @@ impl NanoTools {
             }
             routes.insert(name, route);
         };
-        for definition in flatten(runtime.model_specs(session)) {
+        for definition in flatten(specs) {
             match definition {
                 ToolDefinition::Function {
                     name,
@@ -329,7 +405,7 @@ impl NanoTools {
                 } => {
                     let schema =
                         serde_json::to_value(&parameters).unwrap_or(json!({"type": "object"}));
-                    let found = builtin(&name, &description, &schema, claude_read_file);
+                    let found = builtin(&name, &description, &schema, claude_read_file, commands);
                     let is_builtin = found.is_some();
                     if is_builtin {
                         builtins.insert(name.to_string());
@@ -338,40 +414,36 @@ impl NanoTools {
                         Some(Builtin::Pinned(pinned)) => pinned.to_owned(),
                         Some(Builtin::Wrapped) | None => declaration(&name, &description, schema),
                     };
-                    let route = match &*name {
-                        "wait" => Route::Wait,
-                        _ => Route::Function(name.to_string()),
+                    let route = if &*name == nanocode_tool_host::code_mode::PYTHON_TOOL_NAME {
+                        Route::Python
+                    } else {
+                        Route::Function(name.to_string())
                     };
                     add(name.to_string(), declared, route, is_builtin);
                 }
                 ToolDefinition::Custom {
                     name, description, ..
                 } => {
-                    if &*name == "exec" {
-                        let declared = declaration(&name, &description, exec_schema());
-                        add(name.to_string(), declared, Route::Exec, false);
-                    } else {
-                        let declared = declaration(
-                            &name,
-                            &description,
-                            json!({
-                                "type": "OBJECT",
-                                "properties": {
-                                    "input": {
-                                        "type": "STRING",
-                                        "description": "Raw freeform input for the tool."
-                                    }
-                                },
-                                "required": ["input"]
-                            }),
-                        );
-                        add(
-                            name.to_string(),
-                            declared,
-                            Route::Freeform(name.to_string()),
-                            false,
-                        );
-                    }
+                    let declared = declaration(
+                        &name,
+                        &description,
+                        json!({
+                            "type": "OBJECT",
+                            "properties": {
+                                "input": {
+                                    "type": "STRING",
+                                    "description": "Raw freeform input for the tool."
+                                }
+                            },
+                            "required": ["input"]
+                        }),
+                    );
+                    add(
+                        name.to_string(),
+                        declared,
+                        Route::Freeform(name.to_string()),
+                        false,
+                    );
                 }
                 _ => {}
             }
@@ -384,22 +456,9 @@ impl NanoTools {
                 .extend(extra_declarations.into_iter().map(|(_, declared)| declared));
             builtin_declarations
         };
-        Self {
-            runtime,
-            session: session.to_owned(),
+        Catalog {
             routes,
-            #[cfg(not(target_family = "wasm"))]
-            direct_providers: if tools.exposure() == ToolExposure::DirectOnly {
-                tools.providers().to_vec()
-            } else {
-                Vec::new()
-            },
             builtins,
-            policies: tools.code_mode_policies(),
-            hold: tools
-                .cell_yield()
-                .filter(|hold| !hold.is_zero())
-                .unwrap_or(nanocode_tool_host::code_mode_spec::DEFAULT_YIELD),
             declarations,
         }
     }
@@ -421,16 +480,20 @@ impl NanoTools {
     }
 
     pub(crate) fn is_cell(&self, name: &str) -> bool {
-        matches!(self.routes.get(name), Some(Route::Exec))
+        matches!(self.routes.get(name), Some(Route::Python))
     }
 
     pub fn is_code_mode(&self, name: &str) -> bool {
-        matches!(self.routes.get(name), Some(Route::Exec | Route::Wait))
+        matches!(self.routes.get(name), Some(Route::Python))
     }
 
     pub(crate) fn has_code_mode(&self) -> bool {
         !crate::sim::mutated(crate::sim::Mutation::CodeModeReminded)
-            && matches!(self.routes.get("exec"), Some(Route::Exec))
+            && matches!(
+                self.routes
+                    .get(nanocode_tool_host::code_mode::PYTHON_TOOL_NAME),
+                Some(Route::Python)
+            )
     }
 
     pub async fn call(
@@ -452,32 +515,22 @@ impl NanoTools {
             .ok_or_else(|| ToolCallOutput::error(format!("unknown tool {name:?}")))?;
         let mut observer = Observer {
             events,
+            pending: OpenToolCalls::new(events),
             parent_call_id: context.call_id(),
             model_call_index,
         };
         match route {
-            Route::Exec => {
-                let Some(source) = args.get("code").and_then(Value::as_str) else {
-                    return Err(ToolCallOutput::error(
-                        "exec requires a string 'code' argument".to_owned(),
-                    ));
-                };
-                let code = nanocode_tool_host::code_mode::source_with_options(
-                    source,
-                    args.get("yield_time_ms"),
-                    args.get("max_output_tokens"),
-                )
-                .map_err(ToolCallOutput::error)?;
+            Route::Python => {
                 let execution = self
                     .runtime
                     .execute_code_owned_with_updates(
-                        &code,
+                        &args.to_string(),
                         OwnedToolContext::from_context(context),
                         &mut observer,
                     )
                     .await
                     .map_err(|error| ToolCallOutput::error(error.to_string()))?;
-                rendered(execution)
+                rendered(execution).await
             }
             Route::Freeform(target) => {
                 let Some(input) = args.get("input").and_then(Value::as_str) else {
@@ -490,24 +543,7 @@ impl NanoTools {
                     .execute_tool(&target, ToolInput::Freeform(input.to_owned()), context)
                     .await
                     .map_err(|error| ToolCallOutput::error(error.to_string()))?;
-                let (text, parts) = body_parts(&output.output);
-                let result = ToolCallOutput {
-                    text,
-                    parts,
-                    truncated: false,
-                };
-                match output.success {
-                    true => Ok(result),
-                    false => Err(result),
-                }
-            }
-            Route::Wait => {
-                let execution = self
-                    .runtime
-                    .wait_for_code_with_updates(&args.to_string(), context, &mut observer)
-                    .await
-                    .map_err(|error| ToolCallOutput::error(error.to_string()))?;
-                rendered(execution)
+                ToolCallOutput::direct(&target, output).await
             }
             Route::Function(target) => {
                 let raw = serde_json::value::to_raw_value(args)
@@ -517,16 +553,7 @@ impl NanoTools {
                     .execute_tool(&target, ToolInput::Function(raw), context)
                     .await
                     .map_err(|error| ToolCallOutput::error(error.to_string()))?;
-                let (text, parts) = body_parts(&output.output);
-                let result = ToolCallOutput {
-                    text,
-                    parts,
-                    truncated: false,
-                };
-                match output.success {
-                    true => Ok(result),
-                    false => Err(result),
-                }
+                ToolCallOutput::direct(&target, output).await
             }
         }
     }
@@ -624,22 +651,13 @@ impl NanoTools {
         context: ToolContext<'_>,
     ) -> Option<std::result::Result<ToolCallOutput, ToolCallOutput>> {
         match self.routes.get(name)? {
-            Route::Exec | Route::Wait => {
+            Route::Python => {
                 let execution = self.runtime.recover_code(context).await.ok()??;
-                Some(rendered(execution))
+                Some(rendered(execution).await)
             }
             Route::Function(target) | Route::Freeform(target) => {
                 let output = self.runtime.recover_tool(target, context).await?;
-                let (text, parts) = body_parts(&output.output);
-                let result = ToolCallOutput {
-                    text,
-                    parts,
-                    truncated: false,
-                };
-                Some(match output.success {
-                    true => Ok(result),
-                    false => Err(result),
-                })
+                Some(ToolCallOutput::direct(target, output).await)
             }
         }
     }
@@ -682,12 +700,14 @@ fn flatten(definitions: Vec<ToolDefinition>) -> Vec<ToolDefinition> {
     flat
 }
 
-fn rendered(
-    execution: nanocode_tool_host::embedded::CodeModeExecution,
+async fn rendered(
+    mut execution: nanocode_tool_host::embedded::CodeModeExecution,
 ) -> std::result::Result<ToolCallOutput, ToolCallOutput> {
+    nanocode_image::prepare_output_images(&mut execution.output).await;
+    let agent_outputs = execution.agent_outputs();
     let truncated = execution.truncated;
     let (body, parts) = body_parts(&execution.output);
-    let text = std::iter::once(body)
+    let mut text = std::iter::once(body)
         .chain(
             execution
                 .notifications
@@ -696,8 +716,11 @@ fn rendered(
         )
         .collect::<Vec<_>>()
         .join("\n\n");
+    nanocode_tool_host::image::omit_image_data_from_text(&mut text);
     let result = ToolCallOutput {
         text,
+        agent_outputs,
+        full: None,
         parts,
         truncated,
     };
@@ -728,7 +751,7 @@ pub(crate) fn body_parts(body: &ToolOutputBody) -> (String, Vec<Part>) {
                             );
                         }
                     }
-                    ToolOutputContent::InputFile { file_data } => {
+                    ToolOutputContent::InputFile { file_data, .. } => {
                         if let Some(blob) = nanocode_durability::BlobUrl::parse(file_data) {
                             parts.push(Part::inline_data(blob.media_type(), file_data.clone()));
                         } else if let Some(inline) = InlineData::from_data_url(file_data) {
@@ -754,5 +777,155 @@ pub(crate) fn body_parts(body: &ToolOutputBody) -> (String, Vec<Part>) {
             }
             (texts.join("\n"), parts)
         }
+    }
+}
+
+#[cfg(test)]
+mod python_tool_tests {
+    use super::*;
+
+    struct OkHandler;
+    impl nanocode_tool_host::FunctionHandler for OkHandler {
+        fn call<'a>(
+            &'a self,
+            _name: &'a str,
+            _input: serde_json::Value,
+            _context: nanocode_tool_host::ToolContext<'a>,
+        ) -> nanocode_tool_host::embedded::HostFuture<'a, Result<serde_json::Value, String>>
+        {
+            Box::pin(async { Ok(serde_json::Value::String("ok".to_owned())) })
+        }
+    }
+
+    #[test]
+    fn pinned_spawn_agent_breaks_the_required_array_cycle_only_for_gemini() {
+        use crate::fold::{AntigravityDecision, AntigravityFold, PinnedTemplate};
+        use crate::profile::Profile;
+        use crate::request::{Ids, LabelsMode, Prefix, Request};
+        use nanocode_durability::facts::{Decision, DurableFold, Fact};
+
+        let schema = json!({
+            "type": "object",
+            "properties": {
+                "output_contract": {"$ref": "#/$defs/node"}
+            },
+            "$defs": {
+                "node": {"anyOf": [{"$ref": "#/$defs/array"}]},
+                "array": {
+                    "properties": {
+                        "kind": {"const": "array"},
+                        "items": {"$ref": "#/$defs/node"}
+                    },
+                    "required": ["kind", "items"]
+                }
+            }
+        });
+        let old = json!({"name": "spawn_agent", "description": "", "parametersJsonSchema": schema});
+        let other = declaration("other", "", schema.clone());
+        let pinned = PinnedTemplate {
+            host_binding: None,
+            system: "pinned".into(),
+            declarations: vec![old.to_string(), other.clone()],
+            clearing: None,
+            settings: None,
+        };
+        let mut fold = AntigravityFold::default();
+        let fact = AntigravityDecision::Template(pinned.clone());
+        fold.apply(1, Fact::Decision(Decision::Backend(&fact)))
+            .expect("resume");
+        let inherited = fold.template().expect("inherited template");
+        let prefix = Prefix::new(inherited);
+        let wire = |model: &str| {
+            let profile = Profile::for_model(model);
+            let body = Request {
+                contents: &Arc::default(),
+                extra: None,
+                prefix: &prefix,
+                profile: &profile,
+                ids: &Ids {
+                    cascade: String::new(),
+                    trajectory: String::new(),
+                },
+                step: 1,
+                call: 1,
+                max_output_tokens: profile.max_output_tokens,
+                execution: None,
+                labels: LabelsMode::Full,
+                fast_mode: false,
+            }
+            .body()
+            .encode()
+            .expect("wire request");
+            assert!(body.contains(&other));
+            let value: Value = serde_json::from_str(&body).expect("request JSON");
+            value["tools"][0]["functionDeclarations"][0].clone()
+        };
+        let gemini = wire("gemini-3-pro");
+        let array = &gemini["parametersJsonSchema"]["$defs"]["array"];
+        assert_eq!(array["required"], json!(["kind"]));
+        assert_eq!(array["properties"]["items"]["$ref"], "#/$defs/node");
+        assert_eq!(wire("claude-sonnet-4-6"), old);
+        assert_eq!(fold.template(), Some(&pinned));
+        let fresh_raw = declaration("spawn_agent", "", schema);
+        assert!(!fresh_raw.contains("\"$ref\""));
+        let fresh: Value = serde_json::from_str(&fresh_raw).expect("fresh template");
+        let fresh_schema = &fresh["parametersJsonSchema"];
+        assert!(fresh_schema.get("$defs").is_none());
+        let fresh_array = &fresh_schema["properties"]["output_contract"]["anyOf"][0];
+        assert_eq!(fresh_array["required"], json!(["kind", "items"]));
+        assert_eq!(
+            fresh_array["properties"]["items"],
+            json!({"type": "object"})
+        );
+    }
+
+    #[test]
+    fn antigravity_advertises_native_python_tool_with_no_js_exec() {
+        let dir =
+            std::env::temp_dir().join(format!("nanocode-ag-py-{}", nanocode_platform::uuid_v4()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let echo = nanocode_tool_host::FunctionTool::new(
+            "read_file",
+            "Read a file",
+            json!({"type": "object", "properties": {"path": {"type": "string"}}}),
+            std::sync::Arc::new(OkHandler),
+        );
+        let tools = Tools::builder()
+            .without_defaults()
+            .tool(echo)
+            .build()
+            .expect("tools");
+        let runtime = ToolRuntime::new_with_tools(
+            &dir,
+            Vec::new(),
+            &tools,
+            std::sync::Arc::new(nanocode_home::SessionContext::new(
+                dir.clone(),
+                nanocode_home::SessionSettings::default(),
+                Vec::new(),
+                nanocode_home::SessionShell::Disabled,
+                None,
+            )),
+        );
+        let nano = NanoTools::new(
+            runtime,
+            &tools,
+            "ag-py-test",
+            false,
+            nanocode_home::ShellCommands::default(),
+        );
+        assert!(nano.handles("python"));
+        assert!(nano.is_code_mode("python"));
+        assert!(nano.has_code_mode());
+        assert!(!nano.handles("exec"));
+        assert!(!nano.handles("wait"));
+        let py_decl = nano
+            .declarations
+            .iter()
+            .find(|d| d.contains("\"name\":\"python\""))
+            .expect("python declaration present");
+        assert!(py_decl.contains("tools.read_file"));
+        assert!(!py_decl.contains("exclusiveMinimum"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

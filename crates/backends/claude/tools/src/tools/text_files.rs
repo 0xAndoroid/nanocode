@@ -49,9 +49,10 @@ pub fn read<I: Iterator<Item = Result<String, String>>>(
     size: u64,
     input: &Value,
     read_token_budget: usize,
+    context: &nanocode_home::SessionContext,
     open: impl FnOnce() -> Result<I, String>,
 ) -> Result<String, String> {
-    read_view(file_path, size, input, read_token_budget, open).map(|(text, _)| text)
+    read_view(file_path, size, input, read_token_budget, context, open).map(|(text, _)| text)
 }
 
 pub fn read_view<I: Iterator<Item = Result<String, String>>>(
@@ -59,6 +60,7 @@ pub fn read_view<I: Iterator<Item = Result<String, String>>>(
     size: u64,
     input: &Value,
     read_token_budget: usize,
+    context: &nanocode_home::SessionContext,
     open: impl FnOnce() -> Result<I, String>,
 ) -> Result<(String, bool), String> {
     let offset = input
@@ -202,7 +204,7 @@ pub fn read_view<I: Iterator<Item = Result<String, String>>>(
         }
         text = page;
     }
-    let mut out = if !text.is_empty() || (shown >= 1 && total > 1) {
+    let out = if !text.is_empty() || (shown >= 1 && total > 1) {
         text.split('\n')
             .enumerate()
             .map(|(index, line)| format!("{}\t{line}", first + index as u64))
@@ -216,9 +218,44 @@ pub fn read_view<I: Iterator<Item = Result<String, String>>>(
             "<system-reminder>Warning: the file exists but is shorter than the provided offset ({first}). The file has {total} lines.</system-reminder>"
         )
     };
+    #[cfg(not(target_family = "wasm"))]
+    let (mut out, spill) = nanocode_process::SpillOutput::prepare_file(context, out, 0);
+    #[cfg(target_family = "wasm")]
+    let mut out = out;
+    let max_bytes = context
+        .settings
+        .file_read_bytes(usize::try_from(limits.bytes).unwrap_or(usize::MAX));
+    if out.len() > max_bytes {
+        let page = &out[..out.floor_char_boundary(max_bytes)];
+        let (cut, help) = if let Some(end) = page.rfind('\n') {
+            let count = page[..end].split('\n').count();
+            let next = first + count as u64;
+            (
+                end,
+                format!("Call Read with offset={next} limit={count} for the next page."),
+            )
+        } else {
+            (
+                page.len(),
+                format!(
+                    "Line {first} does not fit. Use Grep to find specific content, or Read with offset={} limit=1 to skip this line.",
+                    first + 1
+                ),
+            )
+        };
+        out.truncate(cut);
+        banner = Some(format!(
+            "{TRUNCATED}{file_path}: {max_bytes}-byte limit. {help}]"
+        ));
+    }
     let whole = whole && banner.is_none();
     if let Some(banner) = banner {
         out.push_str(&format!("\n<system-reminder>{banner}</system-reminder>"));
+    }
+    #[cfg(not(target_family = "wasm"))]
+    if let Some(note) = spill {
+        out.push_str("\n\n");
+        out.push_str(&note);
     }
     Ok((out, whole))
 }
@@ -231,16 +268,48 @@ pub fn binary(file_path: &str) -> Option<String> {
     })
 }
 
+pub fn definition(name: &str) -> (std::sync::Arc<str>, nanocode_types::responses::JsonSchema) {
+    let tool = crate::upstream::tool(name);
+    let schema = tool.input_schema();
+    if name != "Read" {
+        return (tool.description.clone(), schema);
+    }
+    let mut schema = schema.as_value().clone();
+    schema["properties"]["detail"] = serde_json::json!({
+        "type": "string", "enum": ["high", "original"],
+        "description": "Images only. Defaults to `high` (downscaled to at most 1,568 px on the longest side). Use `original` for full resolution up to model and transport limits."
+    });
+    (format!("{}\n\nSDK: Image detail defaults to `high` (at most 1,568 px on the longest side). Use `detail: \"original\"` for full resolution up to model and transport limits.", tool.description).into(), schema.into())
+}
+
+pub fn image_detail(input: &Value) -> Result<nanocode_image::ImageDetail, String> {
+    let detail = input
+        .get("detail")
+        .map(|value| value.as_str().ok_or("detail must be a string"))
+        .transpose()?;
+    nanocode_image::parse_image_detail(detail)
+}
+
 pub fn definitions() -> Vec<Value> {
     ["Read", "Edit", "Write"]
         .into_iter()
-        .map(crate::upstream::tool_value)
+        .map(|name| {
+            let (description, schema) = definition(name);
+            serde_json::json!({"name": name, "description": &*description, "input_schema": schema.as_value()})
+        })
         .collect()
 }
 
 pub fn check(name: &str, input: &Value) -> Result<(), String> {
     let allowed: &[&str] = match name {
-        "Read" => &["file_path", "offset", "limit", "pages", "allow_large"],
+        "Read" => &[
+            "file_path",
+            "offset",
+            "limit",
+            "pages",
+            "allow_large",
+            "detail",
+        ],
         "Write" => &["file_path", "content"],
         "Edit" => &["file_path", "old_string", "new_string", "replace_all"],
         _ => return Err(format!("unknown workspace tool: {name}")),
@@ -332,12 +401,7 @@ impl<'a> Edit<'a> {
         self.replace_exact(content, old, new)
     }
 
-    fn replace_fuzzy(
-        &self,
-        content: &str,
-        old: &str,
-        new: &str,
-    ) -> Option<(String, usize)> {
+    fn replace_fuzzy(&self, content: &str, old: &str, new: &str) -> Option<(String, usize)> {
         let (wanted, _) = normalize_fuzzy_mapped(old);
         if wanted.is_empty() {
             return None;
@@ -680,13 +744,22 @@ mod tests {
     #[test]
     fn missing_edit_keeps_prefix_and_appends_nearest_numbered_excerpt() {
         let content = "line 1\nline 2\nfn compute_threshold(window: u64) -> u64 {\n    window - 33_000\n}\nline 6\nline 7\nline 8\n";
-        let input = edit_input("fn compute_threshold(win: u64) -> u64 {", "fn changed() {", false);
+        let input = edit_input(
+            "fn compute_threshold(win: u64) -> u64 {",
+            "fn changed() {",
+            false,
+        );
         let edit = Edit::parse(&input).unwrap();
         let err = edit.apply(content).unwrap_err();
-        assert!(err.starts_with("String to replace not found in file.\nString: fn compute_threshold(win: u64) -> u64 {"));
+        assert!(err.starts_with(
+            "String to replace not found in file.\nString: fn compute_threshold(win: u64) -> u64 {"
+        ));
         assert!(err.contains("Nearest matching lines in file:\n"));
         assert!(err.contains("3\tfn compute_threshold(window: u64) -> u64 {"));
-        let excerpt = err.split_once("Nearest matching lines in file:\n").unwrap().1;
+        let excerpt = err
+            .split_once("Nearest matching lines in file:\n")
+            .unwrap()
+            .1;
         assert!(excerpt.lines().count() <= 6);
         assert!(excerpt.chars().count() <= 500);
     }

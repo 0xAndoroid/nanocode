@@ -15,8 +15,7 @@ use nanocode_gatelog::{
     self as gatelog, AtRisk, Block, ChunkKey, ChunkRow, ChunkSink, Codec, Content, Dictionary,
     Encoded, Entry, GateError, GateStore, Hash, Head, InputClass, Kind, LEVEL_MAX, LEVEL_MIN,
     Level, LiveSink, Outcome, PackStore, Session, ShardGates, ShardPolicy, Status,
-    ThinkingRetention, Tip, chunk_body, decode, encode, sections, pack_chunks,
-    put_var,
+    ThinkingRetention, Tip, chunk_body, decode, encode, pack_chunks, put_var, sections,
 };
 use nanocode_gates::{GateSession, Policy, Window};
 use nanocode_sync::{Atom, OrdMap, Slot, block_on};
@@ -903,7 +902,7 @@ fn run_seed_inner(seed: u64) -> (u64, Option<String>, ShardPackStats) {
         ];
 
         let mut expected_main: Vec<(u64, Vec<u8>)> = Vec::new();
-        let mut expected_chunks: Vec<(ChunkKey, Vec<u8>)> = Vec::new();
+        let mut expected_chunks: Vec<(ChunkKey, Option<u64>, Vec<u8>)> = Vec::new();
         let mut expected_peers: [Vec<(u64, Vec<u8>)>; 3] = [Vec::new(), Vec::new(), Vec::new()];
         let mut raw_main_bytes = 0_u64;
 
@@ -914,6 +913,7 @@ fn run_seed_inner(seed: u64) -> (u64, Option<String>, ShardPackStats) {
             let (gate, chunks) =
                 realistic_turn_gate(main_session.key(), seed, seq, turn, codec, wide)?;
             raw_main_bytes += gate.bytes.len() as u64 + pack_chunks(&gate.chunks).len() as u64;
+            let compressed = gate.compressed();
             for (ord, (digest, plain)) in chunks.into_iter().enumerate() {
                 expected_chunks.push((
                     ChunkKey {
@@ -921,6 +921,7 @@ fn run_seed_inner(seed: u64) -> (u64, Option<String>, ShardPackStats) {
                         ord: ord as u32,
                         hash: digest,
                     },
+                    compressed,
                     plain,
                 ));
             }
@@ -1106,7 +1107,7 @@ fn run_seed_inner(seed: u64) -> (u64, Option<String>, ShardPackStats) {
             }
         }
 
-        let keys: Vec<ChunkKey> = expected_chunks.iter().map(|(key, _)| *key).collect();
+        let keys: Vec<ChunkKey> = expected_chunks.iter().map(|(key, _, _)| *key).collect();
         let mut got_chunks = ChunkCollect(Vec::new());
         reopened
             .chunks(&main_session, &keys, &mut got_chunks)
@@ -1119,7 +1120,8 @@ fn run_seed_inner(seed: u64) -> (u64, Option<String>, ShardPackStats) {
                 expected_chunks.len()
             ));
         }
-        for ((key, want_plain), (got_key, stored_body)) in expected_chunks.iter().zip(&got_chunks.0)
+        for ((key, compressed, want_plain), (got_key, stored_body)) in
+            expected_chunks.iter().zip(&got_chunks.0)
         {
             if key != got_key {
                 return Err("chunk key order mismatch".to_owned());
@@ -1128,7 +1130,7 @@ fn run_seed_inner(seed: u64) -> (u64, Option<String>, ShardPackStats) {
                 hash: key.hash,
                 body: stored_body.clone(),
             };
-            let plain = chunk_body(&row, Some(dict.id()))
+            let plain = chunk_body(&row, *compressed)
                 .map_err(|error| format!("chunk_body verify failed: {error}"))?;
             if &plain != want_plain {
                 return Err(format!("chunk plain bytes mismatch at seq {}", key.seq));
@@ -1161,7 +1163,8 @@ fn run_seed_inner(seed: u64) -> (u64, Option<String>, ShardPackStats) {
             return Err("snapshot v1 bytes mismatch".to_owned());
         }
         let mut asm_v1 = sections::Assembler::new(main_session.key());
-        nanocode_gatelog::SnapshotSink::row(&mut asm_v1, &[], &read_v1).map_err(|e| format!("row: {e:?}"))?;
+        nanocode_gatelog::SnapshotSink::row(&mut asm_v1, &[], &read_v1)
+            .map_err(|e| format!("row: {e:?}"))?;
         let assembled_v1 = asm_v1
             .finish()
             .ok_or_else(|| "v8 assembler rejected valid v1 snapshot".to_owned())?;
@@ -1228,8 +1231,9 @@ fn run_seed_inner(seed: u64) -> (u64, Option<String>, ShardPackStats) {
         )
         .await;
         nanocode_gates::sim::strict_snapshots(prev_strict);
-        let gs = gs
-        .map_err(|error| format!("GateSession fallback after corrupt snapshot failed: {error}"))?;
+        let gs = gs.map_err(|error| {
+            format!("GateSession fallback after corrupt snapshot failed: {error}")
+        })?;
         if gs.live().map_err(|e| e.to_string())?.head().last != main_head.last {
             return Err("GateSession fallback did not recover full tip".to_owned());
         }
@@ -1571,11 +1575,11 @@ pub fn bench() -> ExitCode {
             let snap_sealed = sections::seal_chunked(
                 session.key(),
                 vec![
-                sections::Section::raw(sections::HEAD, snap_plain.as_bytes().to_vec()),
-                sections::Section::raw(sections::GATELOG_COLD, Vec::new()),
-                sections::Section::raw(sections::GATELOG_INDEX, Vec::new()),
-                sections::Section::raw(sections::FOLD_COLD, Vec::new()),
-            ],
+                    sections::Section::raw(sections::HEAD, snap_plain.as_bytes().to_vec()),
+                    sections::Section::raw(sections::GATELOG_COLD, Vec::new()),
+                    sections::Section::raw(sections::GATELOG_INDEX, Vec::new()),
+                    sections::Section::raw(sections::FOLD_COLD, Vec::new()),
+                ],
                 &sections::Chunks::default(),
             )
             .expect("seal bench snapshot")
@@ -1625,7 +1629,8 @@ pub fn bench() -> ExitCode {
             let mut asm = sections::Assembler::new(session.key());
             nanocode_gatelog::SnapshotSink::row(&mut asm, &[], &snap_read).expect("row");
             let assembled = asm.finish().expect("assemble bench snap");
-            let _ = sections::Sections::open(session.key(), &assembled.body, false).expect("open snap");
+            let _ =
+                sections::Sections::open(session.key(), &assembled.body, false).expect("open snap");
             let mut tail = GateCollect::new();
             reopened_tip
                 .live_after(&session, turns - TAIL_GATES, &mut tail)

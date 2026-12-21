@@ -53,6 +53,12 @@ pub struct Counts {
     pub turns: u64,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum TurnFailure {
+    Start,
+    Stream,
+}
+
 pub struct Ledger {
     script: Script,
     clock: Arc<Clock>,
@@ -63,6 +69,7 @@ pub struct Ledger {
     running_turns: AtomicUsize,
     steps_left: Atom<BTreeMap<String, u64>>,
     pending: Atom<BTreeMap<String, (String, Value)>>,
+    fail_next: Atom<Option<(String, TurnFailure)>>,
     begun: Atom<BTreeMap<(String, String), u64>>,
     counts: Atom<Counts>,
 }
@@ -79,6 +86,7 @@ impl Ledger {
             running_turns: AtomicUsize::new(0),
             steps_left: Atom::default(),
             pending: Atom::default(),
+            fail_next: Atom::default(),
             begun: Atom::default(),
             counts: Atom::default(),
         })
@@ -176,6 +184,17 @@ impl Ledger {
                 .find(|((session, _), times)| session == session_id && **times > 1)
                 .map(|((_, request), times)| (request.clone(), *times))
         })
+    }
+
+    pub fn fail_next_turn(&self, session_id: &str, failure: TurnFailure) {
+        let prior = self.fail_next.set(Some((session_id.to_owned(), failure)));
+        assert!(prior.is_none(), "the previous turn fault never fired");
+    }
+
+    fn fails(&self, session_id: &str, failure: TurnFailure) -> bool {
+        self.fail_next
+            .try_update(|next| next.take_if(|(id, at)| id == session_id && *at == failure))
+            .is_some()
     }
 
     pub fn redraw(&self, session_id: &str) {
@@ -389,6 +408,11 @@ impl Inner {
                 }
             }
         }
+        if self.ledger.fails(&self.session_id, TurnFailure::Stream) {
+            return Err(NanocodeError::MalformedResponse {
+                detail: "scripted stream truncated",
+            });
+        }
         self.ledger.finish_turn(&self.session_id);
         drop(running);
         Ok(TurnResult {
@@ -429,6 +453,11 @@ fn done() -> BackendFuture<Result<()>> {
 impl ScriptedBackend {
     fn start(&self, prompt: BackendPrompt) -> Result<BackendTurn> {
         let inner = Arc::clone(&self.inner);
+        if inner.ledger.fails(&inner.session_id, TurnFailure::Start) {
+            return Err(NanocodeError::InvalidRequest(
+                "scripted start rejected".to_owned(),
+            ));
+        }
         let request_id = prompt
             .request_id
             .clone()

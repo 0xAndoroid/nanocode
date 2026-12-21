@@ -278,7 +278,7 @@ fn simulate(seed: u64, mutation: WorkspaceHostMutation) -> WorkspaceHostOutcome 
         let built = nanocode::claude::host_tools(
             PathBuf::from(ROOT),
             Arc::new(files.clone()),
-            Arc::new(files.clone()),
+            Arc::new(files.clone()), crate::context(),
         )
         .map_err(|error| format!("host tools: {error:?}"))?;
         let host = WorkspaceHost::new(

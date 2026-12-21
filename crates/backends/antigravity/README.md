@@ -161,6 +161,10 @@ tasks report through the tools' Code Mode notices, so the harness hears of them 
   `run_command` backgrounds itself after `WaitMsBeforeAsync`; background results, cancellations and timers come
   back as `<SYSTEM_MESSAGE>` messages, appended to the last tool result or sent as their own user turn when idle,
   and a turn stays open while a non-daemon task runs. Closing an agent ends the commands it started.
+  With `shell_commands` set to `"foreground"`, `run_command` waits for exit and never creates a task.
+  Its declaration omits `WaitMsBeforeAsync` and `IsDaemon`. The system prompt omits `<messaging>`.
+  At the session cap (`tool_timeout_max_ms`), the executor stops the command and reports `tool_timeout_error`
+  if set. Without a cap the command can run until cancelled.
 - **Reminders.** The efficiency reminder after two rounds in a row of at most one effective call, as agy counts them.
   The harness appends no new efficiency reminder, and counts no rounds toward one, in a session that has the `exec` tool.
 - **Requests.** `streamGenerateContent?alt=sse`, agy's labels, headers and generation config per model, its JSON

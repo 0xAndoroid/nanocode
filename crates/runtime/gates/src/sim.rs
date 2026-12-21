@@ -40,8 +40,6 @@ pub enum Mutation {
     SnapshotUnpriced,
     SnapshotReadsTip,
     SnapshotDuePriced,
-    CellsUnreplayed,
-    CellsRedispatched,
     SteerReadFromOperations,
     TakeoverUnclaimed,
     BlobsCopied,
@@ -63,10 +61,16 @@ pub enum Mutation {
     ReplyWhenOpen,
     CompactionContextNoticeDropped,
     PreloadedToolsUnbound,
+    CutPrefixUnchecked,
+    CutAtLastClose,
+    FirstStartUnpinned,
+    MixedStartPinned,
+    AbandonSkipped,
+    AbandonUndrained,
 }
 
 impl Mutation {
-    pub const ALL: [Self; 56] = [
+    pub const ALL: [Self; 60] = [
         Self::None,
         Self::ReplyBeforeGate,
         Self::RedispatchOnResume,
@@ -100,8 +104,6 @@ impl Mutation {
         Self::SnapshotUnpriced,
         Self::SnapshotReadsTip,
         Self::SnapshotDuePriced,
-        Self::CellsUnreplayed,
-        Self::CellsRedispatched,
         Self::SteerReadFromOperations,
         Self::TakeoverUnclaimed,
         Self::BlobsCopied,
@@ -123,6 +125,12 @@ impl Mutation {
         Self::ReplyWhenOpen,
         Self::CompactionContextNoticeDropped,
         Self::PreloadedToolsUnbound,
+        Self::CutPrefixUnchecked,
+        Self::CutAtLastClose,
+        Self::FirstStartUnpinned,
+        Self::MixedStartPinned,
+        Self::AbandonSkipped,
+        Self::AbandonUndrained,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -160,8 +168,6 @@ impl Mutation {
             Self::SnapshotUnpriced => "gates_snapshot_unpriced",
             Self::SnapshotReadsTip => "gates_snapshot_reads_tip",
             Self::SnapshotDuePriced => "gates_snapshot_due_priced",
-            Self::CellsUnreplayed => "gates_cells_unreplayed",
-            Self::CellsRedispatched => "gates_cells_redispatched",
             Self::SteerReadFromOperations => "gates_steer_read_from_operations",
             Self::TakeoverUnclaimed => "gates_takeover_unclaimed",
             Self::BlobsCopied => "gates_blobs_copied",
@@ -183,6 +189,12 @@ impl Mutation {
             Self::ReplyWhenOpen => "gates_reply_when_open",
             Self::CompactionContextNoticeDropped => "gates_compaction_context_notice_dropped",
             Self::PreloadedToolsUnbound => "gates_preloaded_tools_unbound",
+            Self::CutPrefixUnchecked => "gates_cut_prefix_unchecked",
+            Self::CutAtLastClose => "gates_cut_at_last_close",
+            Self::FirstStartUnpinned => "gates_first_start_unpinned",
+            Self::MixedStartPinned => "gates_mixed_start_pinned",
+            Self::AbandonSkipped => "gates_abandon_skipped",
+            Self::AbandonUndrained => "gates_abandon_undrained",
         }
     }
 }

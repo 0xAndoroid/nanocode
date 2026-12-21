@@ -404,7 +404,10 @@ fn check_n1_budget(run: &mut Run, dir: &Path, mutation: Option<Mutation>) {
     let n1_dir = dir.join("n1-budget");
     let _ = std::fs::remove_dir_all(&n1_dir);
     if let Err(error) = std::fs::create_dir_all(&n1_dir) {
-        run.fail(Invariant::D6, format!("create {}: {error}", n1_dir.display()));
+        run.fail(
+            Invariant::D6,
+            format!("create {}: {error}", n1_dir.display()),
+        );
         return;
     }
     let sim_mutation = match mutation {
@@ -509,8 +512,8 @@ fn check_n1_budget(run: &mut Run, dir: &Path, mutation: Option<Mutation>) {
                 ),
             );
         }
-        let dumped_text = String::from_utf8(dumped)
-            .map_err(|error| format!("dump_jsonl utf8: {error}"))?;
+        let dumped_text =
+            String::from_utf8(dumped).map_err(|error| format!("dump_jsonl utf8: {error}"))?;
         if !dumped_text.contains("n1 prompt") || !dumped_text.contains("n2 answer") {
             run.fail(
                 Invariant::D6,
@@ -580,7 +583,10 @@ fn check_at_risk_defaults(run: &mut Run, dir: &Path) {
     let ar_dir = dir.join("at-risk-defaults");
     let _ = std::fs::remove_dir_all(&ar_dir);
     if let Err(error) = std::fs::create_dir_all(&ar_dir) {
-        run.fail(Invariant::D6, format!("create {}: {error}", ar_dir.display()));
+        run.fail(
+            Invariant::D6,
+            format!("create {}: {error}", ar_dir.display()),
+        );
         return;
     }
     let db = ar_dir.join("at-risk.sqlite");
@@ -825,9 +831,10 @@ pub fn drive(run: &mut Run, _workload: &Workload) {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-
 fn check_wal_at_risk_jsonl_dst(run: &mut Run, root: &Path) {
-    let gl_mut = if run.is(super::WriteSetMutation::Native(Mutation::AtRiskRoundsIgnored)) {
+    let gl_mut = if run.is(super::WriteSetMutation::Native(
+        Mutation::AtRiskRoundsIgnored,
+    )) {
         nanocode_gatelog::sim::Mutation::AtRiskRoundsIgnored
     } else {
         nanocode_gatelog::sim::Mutation::None
@@ -852,11 +859,10 @@ fn run_wal_at_risk_jsonl_dst(root: &Path, seed: u64) -> Result<(), String> {
 
     let sess_a = format!("wal-zstd-{seed}");
     let sess_b = format!("wal-plain-{seed}");
-    let big_marker = format!("ZSTD_WAL_CHUNK_{seed}_");
-    let mut big_payload = big_marker.clone().into_bytes();
-    big_payload.resize(80 * 1024, b'K');
-    let big_expected = String::from_utf8(big_payload.clone())
-        .map_err(|e| format!("utf8 big payload: {e}"))?;
+    let big_expected = format!(
+        "ZSTD_WAL_CHUNK_{seed}_{}",
+        "K".repeat(3 * nanocode_gatelog::CHUNK_MAX)
+    );
 
     let (expected_a_gates, root_a, expected_b_gates, early) = block_on(async {
         let writer_sql = std::sync::Arc::new(
@@ -888,7 +894,8 @@ fn run_wal_at_risk_jsonl_dst(root: &Path, seed: u64) -> Result<(), String> {
                                 err_r1.update(|slot| {
                                     if slot.is_none() {
                                         *slot = Some(
-                                            "concurrent dump_jsonl produced invalid json".to_owned(),
+                                            "concurrent dump_jsonl produced invalid json"
+                                                .to_owned(),
                                         );
                                     }
                                 });
@@ -986,15 +993,22 @@ fn run_wal_at_risk_jsonl_dst(root: &Path, seed: u64) -> Result<(), String> {
         let mut wa = nanocode_gatelog::Writer::new(
             session_a.clone(),
             nanocode_gatelog::LiveContext::new(head_a),
-            nanocode_gatelog::Codec::Zstd { level: nanocode_gatelog::Level::new(3).expect("zstd level"), dictionary: nanocode_gatelog::Dictionary::GATELOG_V1 },
+            nanocode_gatelog::Codec::Zstd {
+                level: nanocode_gatelog::Level::new(3).expect("zstd level"),
+                dictionary: nanocode_gatelog::Dictionary::GATELOG_V1,
+            },
             nanocode_gatelog::AtRisk::STANDARD,
         );
         wa.retable(&["read".to_owned(), "bash".to_owned()], |_, _, _| {
             Err("unused".to_owned())
         })
         .map_err(|e| format!("wa retable: {e:?}"))?;
-        wa.input(nanocode_gatelog::InputClass::Prompt, [10u8; 16], b"pre-compact turn")
-            .map_err(|e| format!("wa input1: {e:?}"))?;
+        wa.input(
+            nanocode_gatelog::InputClass::Prompt,
+            [10u8; 16],
+            b"pre-compact turn",
+        )
+        .map_err(|e| format!("wa input1: {e:?}"))?;
         let mut at_risk_count = 0u64;
         for r in 1..=5u64 {
             let flush = wa
@@ -1009,7 +1023,11 @@ fn run_wal_at_risk_jsonl_dst(root: &Path, seed: u64) -> Result<(), String> {
                     false,
                 )
                 .map_err(|e| format!("wa output: {e:?}"))?;
-            let payload: &[u8] = if r == 2 { &big_payload } else { b"ok-read" };
+            let payload: &[u8] = if matches!(r, 2 | 5) {
+                big_expected.as_bytes()
+            } else {
+                b"ok-read"
+            };
             wa.result(r - 1, 0, nanocode_gatelog::Status::Ok, payload)
                 .map_err(|e| format!("wa result: {e:?}"))?;
             if flush {
@@ -1064,7 +1082,13 @@ fn run_wal_at_risk_jsonl_dst(root: &Path, seed: u64) -> Result<(), String> {
         .map_err(|e| format!("pre-compaction dump_jsonl failed: {e}"));
         let early = dumped.map(|_| scanned_dump(&String::from_utf8_lossy(&early), &big_expected));
         let comp = wa
-            .compact([0u8; 32], b"compacted after turn 1", Vec::new(), (Vec::new(), Vec::new()), &[])
+            .compact(
+                [0u8; 32],
+                b"compacted after turn 1",
+                Vec::new(),
+                (Vec::new(), Vec::new()),
+                &[],
+            )
             .map_err(|e| format!("wa encode compact: {e:?}"))?;
         head_a = nanocode_gatelog::GateStore::append(&gates, &session_a, head_a, comp)
             .await
@@ -1072,8 +1096,12 @@ fn run_wal_at_risk_jsonl_dst(root: &Path, seed: u64) -> Result<(), String> {
         wa.committed(head_a)
             .map_err(|e| format!("wa commit compact: {e:?}"))?;
 
-        wa.input(nanocode_gatelog::InputClass::Prompt, [11u8; 16], b"post-compact turn")
-            .map_err(|e| format!("wa input2: {e:?}"))?;
+        wa.input(
+            nanocode_gatelog::InputClass::Prompt,
+            [11u8; 16],
+            b"post-compact turn",
+        )
+        .map_err(|e| format!("wa input2: {e:?}"))?;
         let _ = wa
             .output(
                 6,
@@ -1103,8 +1131,12 @@ fn run_wal_at_risk_jsonl_dst(root: &Path, seed: u64) -> Result<(), String> {
             nanocode_gatelog::Codec::Plain,
             nanocode_gatelog::AtRisk::DISABLED,
         );
-        wb.input(nanocode_gatelog::InputClass::Prompt, [12u8; 16], b"disabled prompt")
-            .map_err(|e| format!("wb input: {e:?}"))?;
+        wb.input(
+            nanocode_gatelog::InputClass::Prompt,
+            [12u8; 16],
+            b"disabled prompt",
+        )
+        .map_err(|e| format!("wb input: {e:?}"))?;
         for r in 0..5u64 {
             if wb
                 .output(
@@ -1134,8 +1166,10 @@ fn run_wal_at_risk_jsonl_dst(root: &Path, seed: u64) -> Result<(), String> {
             .map_err(|e| format!("wb publish reply: {e:?}"))?;
 
         stop.store(true, std::sync::atomic::Ordering::Release);
-        r1.join().map_err(|_| "r1 WAL reader thread panicked".to_owned())?;
-        r2.join().map_err(|_| "r2 WAL contender thread panicked".to_owned())?;
+        r1.join()
+            .map_err(|_| "r1 WAL reader thread panicked".to_owned())?;
+        r2.join()
+            .map_err(|_| "r2 WAL contender thread panicked".to_owned())?;
         let _ = writer_sql.close().await;
         Ok::<(u64, u64, u64, Result<(bool, bool, bool), String>), String>((
             head_a.last,
@@ -1162,7 +1196,10 @@ fn run_wal_at_risk_jsonl_dst(root: &Path, seed: u64) -> Result<(), String> {
 
     if stats.sessions != 2 {
         let _ = std::fs::remove_dir_all(&dir);
-        return Err(format!("dump_jsonl expected 2 sessions, got {}", stats.sessions));
+        return Err(format!(
+            "dump_jsonl expected 2 sessions, got {}",
+            stats.sessions
+        ));
     }
     let kept_a = expected_a_gates + 1 - root_a.max(1);
     if stats.gates != kept_a + expected_b_gates {
@@ -1195,9 +1232,7 @@ fn run_wal_at_risk_jsonl_dst(root: &Path, seed: u64) -> Result<(), String> {
             if gate_kind == "at_risk" {
                 found_at_risk_gate = true;
             }
-            if entry_kind == "input"
-                && v["entry"]["content"].as_str() == Some("pre-compact turn")
-            {
+            if entry_kind == "input" && v["entry"]["content"].as_str() == Some("pre-compact turn") {
                 found_pre_compact_prompt = true;
             }
             if entry_kind == "result"
@@ -1227,38 +1262,46 @@ fn run_wal_at_risk_jsonl_dst(root: &Path, seed: u64) -> Result<(), String> {
     }
     let want_a: std::collections::BTreeSet<u64> = (root_a.max(1)..=expected_a_gates).collect();
     if seqs_a != want_a {
-        return Err(format!("session A seqs {:?} != expected {:?}", seqs_a, want_a));
+        return Err(format!(
+            "session A seqs {:?} != expected {:?}",
+            seqs_a, want_a
+        ));
     }
     let want_b: std::collections::BTreeSet<u64> = (1..=expected_b_gates).collect();
     if seqs_b != want_b {
-        return Err(format!("session B seqs {:?} != expected {:?}", seqs_b, want_b));
+        return Err(format!(
+            "session B seqs {:?} != expected {:?}",
+            seqs_b, want_b
+        ));
     }
     if found_pre_compact_prompt || found_big_plain || found_at_risk_gate {
         return Err("dump_jsonl read gates its compaction retired".to_owned());
     }
-    let (early_prompt, early_big, early_at_risk) = early?;
+    let (early_prompt, early_reply, early_at_risk) = early?;
     if !early_prompt {
         return Err("dump_jsonl dropped the pre-compaction prompt gate".to_owned());
     }
-    if !early_big {
-        return Err("dump_jsonl failed to decompress 80 KiB zstd chunked tool result".to_owned());
-    }
     if !early_at_risk {
-        return Err("dump_jsonl missing at_risk checkpoint gate".to_owned());
+        return Err("dump_jsonl lost the chunked result in the at_risk gate".to_owned());
+    }
+    if !early_reply {
+        return Err("dump_jsonl lost the reused result in the reply gate".to_owned());
     }
     Ok(())
 }
 
 fn scanned_dump(text: &str, big: &str) -> (bool, bool, bool) {
-    let (mut prompt, mut chunked, mut at_risk) = (false, false, false);
+    let (mut prompt, mut reply, mut at_risk) = (false, false, false);
     for line in text.lines() {
         let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
             continue;
         };
         let content = v["entry"]["content"].as_str();
         prompt |= v["kind"].as_str() == Some("input") && content == Some("pre-compact turn");
-        chunked |= v["kind"].as_str() == Some("result") && content == Some(big);
-        at_risk |= v["gate_kind"].as_str() == Some("at_risk");
+        if v["kind"].as_str() == Some("result") && content == Some(big) {
+            reply |= v["gate_kind"].as_str() == Some("reply");
+            at_risk |= v["gate_kind"].as_str() == Some("at_risk");
+        }
     }
-    (prompt, chunked, at_risk)
+    (prompt, reply, at_risk)
 }

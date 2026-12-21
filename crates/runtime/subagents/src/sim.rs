@@ -69,10 +69,14 @@ pub enum Mutation {
     FactsCompactionReadAsModelOut,
     SubagentIdBeforePreamble,
     PlainFinalMessageRejected,
+    FailedFollowUpDropsResult,
+    MessageResumeDropsResult,
+    FailedStartDropsResult,
+    LostCheckpointDropsResult,
 }
 
 impl Mutation {
-    pub const ALL: [Self; 66] = [
+    pub const ALL: [Self; 70] = [
         Self::None,
         Self::WaitRepeatsIds,
         Self::WaitRepeatsUnread,
@@ -139,6 +143,10 @@ impl Mutation {
         Self::FactsCompactionReadAsModelOut,
         Self::SubagentIdBeforePreamble,
         Self::PlainFinalMessageRejected,
+        Self::FailedFollowUpDropsResult,
+        Self::MessageResumeDropsResult,
+        Self::FailedStartDropsResult,
+        Self::LostCheckpointDropsResult,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -209,6 +217,10 @@ impl Mutation {
             Self::FactsCompactionReadAsModelOut => "subagents_facts_compaction_read_as_model_out",
             Self::SubagentIdBeforePreamble => "subagents_id_before_preamble",
             Self::PlainFinalMessageRejected => "subagents_plain_final_message_rejected",
+            Self::FailedFollowUpDropsResult => "subagents_failed_follow_up_drops_result",
+            Self::MessageResumeDropsResult => "subagents_message_resume_drops_result",
+            Self::FailedStartDropsResult => "subagents_failed_start_drops_result",
+            Self::LostCheckpointDropsResult => "subagents_lost_checkpoint_drops_result",
         }
     }
 }

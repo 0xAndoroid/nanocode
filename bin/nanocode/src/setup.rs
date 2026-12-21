@@ -16,7 +16,7 @@ use nanocode_tui::transcript::NoticeLevel;
 
 use crate::{
     app::AppEvent,
-    cli::{LoginArgs, SetupArgs, SetupCommand},
+    cli::{GoogleArgs, SetupArgs, SetupCommand},
     host::Result,
 };
 
@@ -61,6 +61,16 @@ fn lookup(name: &str) -> Option<String> {
         .filter(|value| !value.is_empty())
 }
 
+fn in_home(home: &std::path::Path) -> Result<impl Fn(&str) -> Option<String> + Sync + '_> {
+    let home = home
+        .to_str()
+        .ok_or_else(|| format!("the nanocode home {} is not UTF-8", home.display()))?;
+    Ok(move |name: &str| match name {
+        nanocode_home::NANOCODE_HOME_ENV => Some(home.to_owned()),
+        name => lookup(name),
+    })
+}
+
 pub(crate) fn login_config(mut config: GoogleConfig) -> GoogleConfig {
     if config.method.is_none() {
         let key = lookup("GEMINI_API_KEY").or_else(|| lookup("GOOGLE_API_KEY"));
@@ -96,12 +106,21 @@ pub(crate) fn login_config(mut config: GoogleConfig) -> GoogleConfig {
     config
 }
 
-pub(crate) async fn login(args: LoginArgs) -> Result<()> {
-    let config = login_config(args.google.config());
+pub(crate) async fn login(
+    home: &std::path::Path,
+    google_args: GoogleArgs,
+    account: Option<String>,
+    no_browser: bool,
+) -> Result<()> {
+    let config = login_config(google_args.config());
     if config.method == Some(AuthMethod::GoogleAiPlan) {
+        if account.is_some() {
+            return Err("--account is only supported for Antigravity subscription login, not google-ai-plan".into());
+        }
         plan::login(
             &mut Report::Terminal,
-            crate::login::opens_browser(args.no_browser),
+            crate::login::opens_browser(no_browser),
+            home,
         )
         .await?;
         eprintln!(
@@ -109,7 +128,7 @@ pub(crate) async fn login(args: LoginArgs) -> Result<()> {
         );
         return Ok(());
     }
-    if args.no_browser && config.method != Some(AuthMethod::Antigravity) {
+    if no_browser && config.method != Some(AuthMethod::Antigravity) {
         return Err(
             "--no-browser requires subscription login; use nanocode login antigravity --no-browser"
                 .into(),
@@ -118,20 +137,30 @@ pub(crate) async fn login(args: LoginArgs) -> Result<()> {
     if config.method == Some(AuthMethod::Antigravity) {
         subscription::login(
             &mut Report::Terminal,
-            crate::login::opens_browser(args.no_browser),
+            crate::login::opens_browser(no_browser),
+            home,
+            account.as_deref(),
         )
         .await?;
-        eprintln!(
-            "Signed in to Antigravity. Run: nanocode -m {DEFAULT_MODEL}\nUse --google-auth antigravity to override configured Google API keys, gateways or Vertex settings."
-        );
+        match account {
+            Some(name) => eprintln!(
+                "Signed in to Antigravity (account: {name}). Run: nanocode -m {DEFAULT_MODEL} --account {name}"
+            ),
+            None => eprintln!(
+                "Signed in to Antigravity. Run: nanocode -m {DEFAULT_MODEL}\nUse --google-auth antigravity to override configured Google API keys, gateways or Vertex settings."
+            ),
+        }
     } else {
-        google(&config, DEFAULT_MODEL, &mut Report::Terminal).await?;
+        if account.is_some() {
+            return Err("--account is only supported for Antigravity subscription login".into());
+        }
+        google(&config, DEFAULT_MODEL, &mut Report::Terminal, home).await?;
         eprintln!("Done. Run: nanocode -m {DEFAULT_MODEL} --google-auth vertex");
     }
     Ok(())
 }
 
-pub async fn setup(args: SetupArgs) -> Result<()> {
+pub async fn setup(args: SetupArgs, home: &std::path::Path) -> Result<()> {
     match args.command {
         SetupCommand::Google {
             google,
@@ -155,6 +184,7 @@ pub async fn setup(args: SetupArgs) -> Result<()> {
                 plan::login(
                     &mut Report::Terminal,
                     crate::login::opens_browser(no_browser),
+                    home,
                 )
                 .await?;
                 eprintln!(
@@ -163,12 +193,12 @@ pub async fn setup(args: SetupArgs) -> Result<()> {
                 return Ok(());
             }
             match check {
-                true => self::check(&config, &model).await,
+                true => self::check(&config, &model, home).await,
                 false => {
                     if no_browser {
-                        subscription::login(&mut Report::Terminal, false).await?;
+                        subscription::login(&mut Report::Terminal, false, home, None).await?;
                     } else {
-                        self::google(&config, &model, &mut Report::Terminal).await?;
+                        self::google(&config, &model, &mut Report::Terminal, home).await?;
                     }
                     if config.method == Some(AuthMethod::Antigravity) {
                         eprintln!(
@@ -415,12 +445,13 @@ pub(crate) async fn google(
     config: &GoogleConfig,
     model: &str,
     report: &mut Report,
+    home: &std::path::Path,
 ) -> Result<String> {
     if config.method == Some(AuthMethod::Antigravity) {
-        return subscription::login(report, crate::login::opens_browser(false)).await;
+        return subscription::login(report, crate::login::opens_browser(false), home, None).await;
     }
     if config.method == Some(AuthMethod::GoogleAiPlan) {
-        return plan::login(report, crate::login::opens_browser(false)).await;
+        return plan::login(report, crate::login::opens_browser(false), home).await;
     }
     if let Some(method @ (AuthMethod::ApiKey | AuthMethod::VertexExpress | AuthMethod::Gateway)) =
         config.method
@@ -450,7 +481,7 @@ pub(crate) async fn google(
         .or_else(|| lookup("GOOGLE_CLOUD_LOCATION"))
         .unwrap_or_else(|| VERTEX_GLOBAL_LOCATION.to_owned());
     let projects = Projects::new(auth.clone(), Arc::clone(&sender), &lookup);
-    let store = Store::locate(config.state.clone(), &lookup);
+    let store = Store::locate(config.state.clone(), &in_home(home)?);
     let preferred = auth.project_source(config.project.as_deref(), &lookup);
     let mut preferred_probe = None;
     if let Some((project, source)) = &preferred {
@@ -545,9 +576,9 @@ pub(crate) async fn google(
     Ok(project)
 }
 
-async fn check(config: &GoogleConfig, model: &str) -> Result<()> {
+async fn check(config: &GoogleConfig, model: &str, home: &std::path::Path) -> Result<()> {
     let sender = Client::native_sender()?;
-    let endpoint = Endpoint::discover(config, &lookup, Arc::clone(&sender), model).await?;
+    let endpoint = Endpoint::discover(config, &in_home(home)?, Arc::clone(&sender), model).await?;
     let method = endpoint.route.method();
     println!("auth:     {}", method.name());
     if let nanocode::antigravity::Auth::Google(auth) = &endpoint.auth {

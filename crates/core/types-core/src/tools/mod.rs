@@ -11,7 +11,7 @@ use serde_json::{
 
 pub use crate::{json_schema, lazy_json_schema, responses::ToolDefinition};
 
-use crate::ImageDetail;
+use crate::{FileDetail, ImageDetail, responses::InputAudioFormat};
 
 pub const DEFAULT_TOOL_OUTPUT_TOKENS: usize = usize::MAX;
 
@@ -118,10 +118,16 @@ pub enum ToolOutputContent {
 
     InputAudio {
         audio_url: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        format: Option<InputAudioFormat>,
     },
 
     InputFile {
         file_data: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        filename: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        detail: Option<FileDetail>,
     },
 
     EncryptedContent {
@@ -131,6 +137,8 @@ pub enum ToolOutputContent {
 
 pub struct ToolOutput {
     pub output: ToolOutputBody,
+
+    pub event_text: Option<String>,
 
     pub success: bool,
 
@@ -193,6 +201,7 @@ impl ToolOutput {
             structured_result: None,
             process_trace: None,
             receipts: Vec::new(),
+            event_text: None,
             json_text: None,
         }
     }
@@ -206,6 +215,7 @@ impl ToolOutput {
             structured_result: None,
             process_trace: None,
             receipts: Vec::new(),
+            event_text: None,
             json_text: None,
         }
     }
@@ -222,6 +232,7 @@ impl ToolOutput {
     pub fn from_json(output: Value, success: bool) -> Self {
         match serde_json::to_string(&output) {
             Ok(encoded) => Self {
+                event_text: None,
                 json_text: Some((encoded.as_ptr() as usize, encoded.len())),
                 output: ToolOutputBody::Text(encoded),
                 success,
@@ -243,6 +254,7 @@ impl ToolOutput {
             structured_result: None,
             process_trace: None,
             receipts: Vec::new(),
+            event_text: None,
             json_text: None,
         }
     }
@@ -274,6 +286,15 @@ impl ToolOutput {
         self.structured_result
             .take()
             .unwrap_or_else(|| self.output.structured_result())
+    }
+
+    pub fn project_event_fields(&self, result: &mut Value) {
+        if self.event_text.is_some()
+            && self.process_trace.is_some()
+            && let Some(fields) = result.as_object_mut()
+        {
+            fields.remove("output");
+        }
     }
 
     #[must_use]
@@ -358,6 +379,7 @@ impl ToolOutput {
                 .transpose()?,
             process_trace: wire.process_trace.map(Into::into),
             receipts: Vec::new(),
+            event_text: None,
             json_text: None,
         })
     }
@@ -427,9 +449,12 @@ impl ToolOutputContent {
             }),
             "input_audio" => Ok(Self::InputAudio {
                 audio_url: fields.take("audio_url")?,
+                format: fields.optional("format")?,
             }),
             "input_file" => Ok(Self::InputFile {
                 file_data: fields.take("file_data")?,
+                filename: fields.optional("filename")?,
+                detail: fields.optional("detail")?,
             }),
             "encrypted_content" => Ok(Self::EncryptedContent {
                 encrypted_content: fields.take("encrypted_content")?,

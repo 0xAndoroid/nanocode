@@ -99,6 +99,7 @@ pub fn remote_compaction(model: &str) -> bool {
             | "gpt-6.1-terra"
             | "gpt-6-luna"
             | "gpt-daybreak-blue-latest"
+            | "gpt-6-sol"
     )
 }
 
@@ -547,7 +548,8 @@ fn content_text(content: &ContentItem) -> Option<&str> {
         | ContentItem::Refusal { refusal: text } => Some(text),
         ContentItem::InputImage { .. }
         | ContentItem::InputImageFile { .. }
-        | ContentItem::InputAudio { .. } => None,
+        | ContentItem::InputAudio { .. }
+        | ContentItem::InputFile { .. } => None,
     }
 }
 
@@ -604,8 +606,17 @@ fn truncate_message_text(mut item: ResponseItem, max_tokens: usize) -> Option<Re
             ContentItem::InputImage { .. } | ContentItem::InputImageFile { .. } => {
                 truncated.push(content_item);
             }
-            ContentItem::InputAudio { audio_url } => {
-                let tokens = approx_tokens(estimate::audio_bytes(audio_url));
+            ContentItem::InputAudio { audio_url, format } => {
+                let tokens = approx_tokens(estimate::audio_bytes(audio_url, format.as_ref()));
+                if tokens <= remaining {
+                    remaining = remaining.saturating_sub(tokens);
+                    truncated.push(content_item);
+                }
+            }
+            ContentItem::InputFile {
+                file_data, detail, ..
+            } => {
+                let tokens = approx_tokens(estimate::file_bytes(file_data, *detail));
                 if tokens <= remaining {
                     remaining = remaining.saturating_sub(tokens);
                     truncated.push(content_item);
@@ -929,6 +940,7 @@ mod tests {
                 },
                 ContentItem::InputAudio {
                     audio_url: "data:audio/wav;base64,AAAA".into(),
+                    format: None,
                 },
             ],
         );

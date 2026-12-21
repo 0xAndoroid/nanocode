@@ -2,6 +2,7 @@ use crate::support::Result;
 use nanocode::{ClaudeClient, Nanocode, OpenAi, Thinking, Tools};
 
 pub fn runtime(tools: Tools) -> Result<nanocode::NanocodeBuilder> {
+    let context = crate::support::context()?;
     let (openai, claude) = match std::env::var("NANOCODE_EXAMPLE_API_BASE") {
         Ok(base) => (
             OpenAi::builder(std::env::var("OPENAI_API_KEY")?)
@@ -14,10 +15,13 @@ pub fn runtime(tools: Tools) -> Result<nanocode::NanocodeBuilder> {
                 std::env::var("ANTHROPIC_API_KEY")?,
             ),
         ),
-        Err(std::env::VarError::NotPresent) => (OpenAi::default(), ClaudeClient::default()),
+        Err(std::env::VarError::NotPresent) => (
+            OpenAi::default(),
+            ClaudeClient::signed_in(std::sync::Arc::clone(&context)),
+        ),
         Err(error) => return Err(error.into()),
     };
-    Ok(Nanocode::builder()
+    Ok(Nanocode::builder(context)
         .openai(openai)
         .claude(claude)
         .tools(tools)

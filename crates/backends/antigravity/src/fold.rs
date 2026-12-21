@@ -4,17 +4,21 @@ use nanocode_durability::facts::{
     Base, BlockRef, Decision, DurableFold, EffectResult, Fact, FoldError, Input, InputKind, Intent,
     IntentTarget, Marker, ModelOut, Seen, TurnStatus,
 };
-use nanocode_tool_host::{ToolOutput, contract::ToolOutputWire};
+use nanocode_tool_host::{ToolOutput, context_steps::ContextStepHeader, contract::ToolOutputWire};
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub struct PinnedTemplate {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_binding: Option<nanocode_agent_core::backend::StagedToolDescription>,
     pub system: String,
     pub declarations: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub clearing: Option<(u32, u64)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settings: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -22,6 +26,8 @@ pub struct PinnedTemplate {
 pub enum AntigravityDecision {
     Contents(Vec<Content>),
     Splice {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        context_step: Option<u8>,
         from: u32,
         to: u32,
         contents: Vec<Content>,
@@ -44,6 +50,8 @@ pub enum AntigravityDecision {
     },
     Compacting(Compaction),
     Appended {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        prefix: Option<ContextStepHeader>,
         #[serde(default, skip_serializing_if = "String::is_empty")]
         text: String,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -134,6 +142,11 @@ pub(crate) struct Counters {
     pub(crate) executions: u64,
     pub(crate) streak: u32,
     pub(crate) prompt_tokens: u64,
+    #[serde(
+        default,
+        skip_serializing_if = "nanocode_tool_host::context_steps::is_initial"
+    )]
+    pub(crate) context_step: u8,
     pub(crate) settings_sent: bool,
     pub(crate) usage: crate::driver::Usage,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -182,6 +195,14 @@ struct Wrapped {
 }
 
 impl Wrap {
+    pub(crate) fn external(success: bool) -> Self {
+        if success {
+            Self::new(String::new(), true)
+        } else {
+            Self::new("Encountered error in tool execution: ".to_owned(), false)
+        }
+    }
+
     pub(crate) const fn new(prefix: String, cut: bool) -> Self {
         Self { prefix, cut }
     }
@@ -256,6 +277,7 @@ struct Call {
 }
 
 pub(crate) struct Seed {
+    pub(crate) template: Option<PinnedTemplate>,
     pub(crate) fast_mode: bool,
     pub(crate) settings: Option<(ModelSelection, Thinking)>,
     pub(crate) requests: Vec<String>,
@@ -275,6 +297,8 @@ pub(crate) struct Reply {
 #[derive(Deserialize)]
 struct Checkpoint {
     #[serde(default)]
+    pinned_template: Option<PinnedTemplate>,
+    #[serde(default)]
     fast_mode: bool,
     #[serde(default)]
     contents: Vec<Content>,
@@ -292,6 +316,8 @@ struct Checkpoint {
     streak: u32,
     #[serde(default)]
     prompt_tokens: u64,
+    #[serde(default)]
+    context_step: u8,
     #[serde(default)]
     settings_sent: Option<bool>,
 }
@@ -413,11 +439,15 @@ impl DurableFold for AntigravityFold {
 }
 
 impl AntigravityFold {
+    pub(crate) fn context_step(&self) -> u8 {
+        self.counters.map_or(0, |counters| counters.context_step)
+    }
+
     pub(crate) fn contents(&self) -> &[Content] {
         &self.contents
     }
 
-    pub(crate) const fn template(&self) -> Option<&PinnedTemplate> {
+    pub const fn template(&self) -> Option<&PinnedTemplate> {
         self.template.as_ref()
     }
 
@@ -573,7 +603,7 @@ impl AntigravityFold {
     pub(crate) fn raw(&self, id: &str) -> bool {
         match &self.phase {
             Phase::Tools { calls, .. } => calls.iter().any(|call| call.id == id && call.raw),
-            Phase::Ready => false,
+            Phase::Ready => self.raw.contains(id),
         }
     }
 
@@ -598,6 +628,7 @@ impl AntigravityFold {
             executions: checkpoint.executions,
             streak: checkpoint.streak,
             prompt_tokens: checkpoint.prompt_tokens,
+            context_step: checkpoint.context_step,
             settings_sent: checkpoint
                 .settings_sent
                 .unwrap_or(!checkpoint.contents.is_empty()),
@@ -605,9 +636,64 @@ impl AntigravityFold {
             call_cost: None,
             instruction_revision: None,
         });
+        self.template = checkpoint.pinned_template;
         self.contents = checkpoint.contents;
         self.requests = checkpoint.requests;
         Ok(())
+    }
+
+    pub fn rewound(
+        rewinding: nanocode_durability::facts::Rewinding<'_, Self>,
+    ) -> Result<
+        Vec<nanocode_durability::facts::OwnedFact<AntigravityDecision>>,
+        nanocode_durability::facts::RewindError,
+    > {
+        use nanocode_durability::facts::RewindError;
+        if rewinding.decides(&["compacting"]) {
+            return Err(RewindError::Refused(
+                "a compaction since that turn rewrote the context a rewind would cut".into(),
+            ));
+        }
+        let nanocode_durability::facts::Rewinding {
+            current,
+            boundary,
+            turn,
+            ..
+        } = rewinding;
+        if current.open.is_some() || current.compacting.is_some() {
+            return Err(RewindError::Refused(
+                "the Antigravity session holds an open turn or compaction".into(),
+            ));
+        }
+        let index = |at: usize| {
+            u32::try_from(at).map_err(|_| {
+                RewindError::Refused("Antigravity contents outgrow u32 entries".into())
+            })
+        };
+        let (from, to) = (boundary.contents.len(), current.contents.len());
+        if from > to {
+            return Err(RewindError::Refused(
+                "the Antigravity contents are shorter than they were before that turn".into(),
+            ));
+        }
+        if from > 0 && current.contents.get(from - 1) != boundary.contents.get(from - 1) {
+            return Err(RewindError::Refused(
+                "the Antigravity contents before that turn changed since, so the cut would not land on its boundary".into(),
+            ));
+        }
+        crate::record::decided_by(
+            true,
+            turn,
+            AntigravityDecision::Splice {
+                context_step: (current.context_step() != boundary.context_step())
+                    .then(|| boundary.context_step()),
+                from: index(from)?,
+                to: index(to)?,
+                contents: Vec::new(),
+            },
+        )
+        .map(|fact| vec![fact])
+        .map_err(|error| RewindError::Fold(FoldError::Encode(error.to_string())))
     }
 
     pub(crate) fn seeded(checkpoint: &RawValue) -> Result<Seed, FoldError> {
@@ -623,6 +709,7 @@ impl AntigravityFold {
         assert!(fold.steers.is_empty(), "a based fold holds no steer");
         assert!(fold.ready(), "a based fold opens no round");
         Ok(Seed {
+            template: fold.template,
             settings: fold.settings,
             fast_mode: fold.fast_mode,
             requests: fold.requests,
@@ -757,6 +844,9 @@ impl AntigravityFold {
         self.raw.clear();
         if let Some(counters) = summary.counters {
             self.counters = Some(counters);
+        }
+        if let Some(counters) = &mut self.counters {
+            counters.context_step = 0;
         }
         if let Some(settings) = compaction.settings {
             self.settings = Some(settings);
@@ -966,8 +1056,16 @@ impl AntigravityFold {
                 self.place();
                 Ok(())
             }
-            AntigravityDecision::Splice { from, to, contents } => {
+            AntigravityDecision::Splice {
+                from,
+                to,
+                contents,
+                context_step,
+            } => {
                 self.splice(seq, *from, *to, contents)?;
+                if let Some(step) = context_step {
+                    self.counters.get_or_insert_default().context_step = *step;
+                }
                 self.place();
                 Ok(())
             }
@@ -989,11 +1087,12 @@ impl AntigravityFold {
                 "an antigravity prompt decision arrived outside a harness input",
             )),
             AntigravityDecision::Appended {
+                prefix,
                 text,
                 reminder,
                 after,
             } => {
-                self.appended(seq, text, *reminder)?;
+                self.appended(seq, prefix.as_ref(), text, *reminder)?;
                 self.contents.extend(after.iter().cloned());
                 self.place();
                 Ok(())
@@ -1012,19 +1111,32 @@ impl AntigravityFold {
         }
     }
 
-    fn appended(&mut self, seq: u64, text: &str, reminder: bool) -> Result<(), FoldError> {
+    fn appended(
+        &mut self,
+        seq: u64,
+        prefix: Option<&ContextStepHeader>,
+        text: &str,
+        reminder: bool,
+    ) -> Result<(), FoldError> {
         if !self.ready() {
             return Err(rejected(
                 seq,
                 "antigravity notices arrived inside a tool round",
             ));
         }
-        let appended = self
-            .contents
-            .last_mut()
-            .is_some_and(|last| appended_to(last, text, reminder));
+        let appended = self.contents.last_mut().is_some_and(|last| {
+            prefix.is_none_or(|header| {
+                crate::turn::prepend(
+                    std::sync::Arc::make_mut(&mut last.parts).as_mut_slice(),
+                    header,
+                )
+            }) && appended_to(last, text, reminder)
+        });
         if !appended {
             return Err(rejected(seq, "antigravity notices name no settled round"));
+        }
+        if let Some(header) = prefix {
+            self.counters.get_or_insert_default().context_step = header.step;
         }
         Ok(())
     }

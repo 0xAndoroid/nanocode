@@ -192,6 +192,21 @@ impl ManagedSessionState {
         loaded: ResponseHistory,
         continuation: Option<(&str, usize)>,
     ) -> Result<Self, ManagedSessionStateError> {
+        Self::resume_history_inner(loaded, continuation, false)
+    }
+
+    pub fn resume_rendered(
+        loaded: ResponseHistory,
+        continuation: Option<(&str, usize)>,
+    ) -> Result<Self, ManagedSessionStateError> {
+        Self::resume_history_inner(loaded, continuation, true)
+    }
+
+    fn resume_history_inner(
+        mut loaded: ResponseHistory,
+        continuation: Option<(&str, usize)>,
+        rendered: bool,
+    ) -> Result<Self, ManagedSessionStateError> {
         if loaded.is_empty() {
             return Err(ManagedSessionStateError::EmptyHistory);
         }
@@ -199,13 +214,17 @@ impl ManagedSessionState {
             .iter()
             .all(|item| item.id().is_some_and(|id| !id.is_empty()) || item.id_prefix().is_none());
         if !all_have_ids {
-            let items = loaded.iter().cloned().collect();
-            return Self::resume_loaded_with_continuation(items, None, continuation);
+            let mut items = loaded.iter().cloned().collect::<Vec<_>>();
+            if !rendered {
+                return Self::resume_loaded_with_continuation(items, None, continuation);
+            }
+            assign_missing_response_item_ids(&mut items);
+            loaded = ResponseHistory::new(items);
         }
         if !has_well_formed_tool_calls_iter(loaded.iter()) {
             return Err(ManagedSessionStateError::MalformedToolCalls);
         }
-        let Some(context) = ContextManager::try_resume_history(&loaded) else {
+        let Some(context) = ContextManager::try_resume_history(&loaded, rendered) else {
             let items = loaded.iter().cloned().collect();
             return Self::resume_loaded_with_continuation(items, Some(loaded), continuation);
         };
@@ -255,6 +274,10 @@ impl ManagedSessionState {
 
     pub fn append(&mut self, items: impl IntoIterator<Item = ResponseItem>) {
         self.context.record_items(items);
+    }
+
+    pub fn append_rendered(&mut self, items: impl IntoIterator<Item = ResponseItem>) {
+        self.context.record_rendered(items);
     }
 
     pub fn append_client(&mut self, items: impl IntoIterator<Item = ResponseItem>) {
@@ -455,6 +478,12 @@ impl ManagedSessionState {
         if repair.replace_images {
             changed += self.context.replace_rejected_images();
         }
+        if repair.replace_audio {
+            changed += self.context.replace_rejected_audio();
+        }
+        if repair.replace_files {
+            changed += self.context.replace_rejected_files();
+        }
         if let Some(definition) = repair.tool_definition {
             changed += self.context.remove_tool_definition(definition);
         }
@@ -585,6 +614,10 @@ impl RequestHistory {
 pub struct RejectedRequestRepair<'a> {
     pub replace_images: bool,
 
+    pub replace_audio: bool,
+
+    pub replace_files: bool,
+
     pub tool_definition: Option<&'a serde_json::Value>,
 }
 
@@ -593,6 +626,8 @@ impl<'a> RejectedRequestRepair<'a> {
     pub fn for_error(error: &'a ResponsesError) -> Self {
         Self {
             replace_images: matches!(error, ResponsesError::InvalidImageRequest { .. }),
+            replace_audio: matches!(error, ResponsesError::InvalidAudioRequest { .. }),
+            replace_files: matches!(error, ResponsesError::InvalidFileRequest { .. }),
             tool_definition: error.invalid_tool_schema(),
         }
     }

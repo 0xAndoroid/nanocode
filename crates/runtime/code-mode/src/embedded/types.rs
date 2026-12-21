@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use nanocode_tool_contracts::{CellGate, SharedHistory, ToolContext, ToolOutputBody, ToolSettings};
-use nanocode_types_core::responses::ResponseItem;
+use nanocode_types_core::{events::AgentOutput, responses::ResponseItem};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, value::RawValue};
 
@@ -185,6 +185,55 @@ pub struct CodeModeExecution {
 }
 
 impl CodeModeExecution {
+    pub async fn prepare_nested_images(&mut self) {
+        use crate::ToolOutputContent::InputImage;
+        for call in &mut self.nested_calls {
+            let ToolOutputBody::Content(parts) = &call.output else {
+                continue;
+            };
+            if !parts.iter().any(|part| matches!(part, InputImage { .. })) {
+                continue;
+            }
+            let mut mirrors = Vec::new();
+            let mut pending = vec![&mut call.structured_result];
+            while let Some(value) = pending.pop() {
+                match value {
+                    Value::Array(items) => pending.extend(items),
+                    Value::Object(fields) => pending.extend(fields.values_mut()),
+                    Value::String(url) => {
+                        if let Some(index) = parts.iter().position(
+                            |part| matches!(part, InputImage {image_url, ..} if image_url == url),
+                        ) {
+                            mirrors.push((index, url));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            nanocode_image::prepare_output_images(&mut call.output).await;
+            if let ToolOutputBody::Content(parts) = &call.output {
+                for (index, url) in mirrors {
+                    match parts.get(index) {
+                        Some(InputImage { image_url, .. }) => url.clone_from(image_url),
+                        _ => *url = nanocode_image::IMAGE_PROCESSING_ERROR_PLACEHOLDER.to_owned(),
+                    }
+                }
+            }
+        }
+    }
+
+    #[must_use]
+    pub fn agent_outputs(&self) -> Vec<AgentOutput> {
+        if !self.success || self.truncated || self.cell.as_ref().is_some_and(|cell| cell.running) {
+            return Vec::new();
+        }
+        self.nested_calls
+            .iter()
+            .filter(|call| call.success && !call.settled_after_script)
+            .flat_map(|call| AgentOutput::reported(&call.name, &call.structured_result))
+            .collect()
+    }
+
     pub(crate) fn failed(wall_time: f64, message: &str, nested_calls: Vec<NestedToolCall>) -> Self {
         Self {
             cell: None,
@@ -230,8 +279,68 @@ pub enum CodeModeUpdate<'a> {
     Notification(&'a CodeModeNotification),
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum NestedToolRoute {
+    Direct,
+    McpDispatch,
+}
+
+impl NestedToolRoute {
+    #[must_use]
+    pub fn mark(self, mut payload: Value) -> Value {
+        if self == Self::McpDispatch {
+            payload["mcp_dispatch"] = Value::Bool(true);
+        }
+        payload
+    }
+
+    const RECEIPT_KEY: &'static str = "_nanocode_mcp_dispatch";
+
+    #[must_use]
+    pub fn from_metadata(metadata: Option<&Value>) -> Self {
+        if metadata.and_then(|value| value.get(Self::RECEIPT_KEY)) == Some(&Value::Bool(true)) {
+            Self::McpDispatch
+        } else {
+            Self::Direct
+        }
+    }
+
+    pub(crate) fn receipt(self, mut metadata: Value) -> Value {
+        if self == Self::McpDispatch {
+            if !metadata.is_object() && !metadata.is_null() {
+                metadata = serde_json::json!({"_nanocode_tool_metadata": metadata});
+            }
+            metadata[Self::RECEIPT_KEY] = Value::Bool(true);
+        } else if let Some(fields) = metadata.as_object_mut() {
+            fields.remove(Self::RECEIPT_KEY);
+        }
+        metadata
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) fn record(self, output: crate::ToolOutput) -> crate::ToolOutput {
+        let metadata = serde_json::json!(output.metadata);
+        if Self::from_metadata(Some(&metadata)) == self {
+            return output;
+        }
+        output.with_metadata(self.receipt(metadata))
+    }
+
+    pub(crate) fn from_update(update: &Value) -> Self {
+        if update.get("mcp_dispatch") == Some(&Value::Bool(true)) {
+            Self::McpDispatch
+        } else {
+            Self::Direct
+        }
+    }
+}
+
 pub trait CodeModeObserver: Send {
     fn update(&mut self, update: CodeModeUpdate<'_>);
+
+    fn update_routed(&mut self, update: CodeModeUpdate<'_>, _route: NestedToolRoute) {
+        self.update(update);
+    }
 
     fn completed(&mut self) {}
 
@@ -264,4 +373,11 @@ pub struct NestedToolCall {
 
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub settled_after_script: bool,
+}
+
+impl NestedToolCall {
+    #[must_use]
+    pub fn route(&self) -> NestedToolRoute {
+        NestedToolRoute::from_metadata(Some(&serde_json::json!(self.metadata)))
+    }
 }

@@ -1,6 +1,6 @@
 use std::{path::Path, sync::Arc};
 
-use nanocode_home::{Diagnostic, Level, combine_instructions, project_instructions_cached};
+use nanocode_home::{Diagnostic, Level, SessionContext, combine_instructions};
 use nanocode_trace::warn;
 
 pub(crate) fn load_global_instructions(nanocode_home: Option<&Path>) -> Option<Arc<str>> {
@@ -12,15 +12,16 @@ pub(crate) fn load_global_instructions(nanocode_home: Option<&Path>) -> Option<A
 pub(super) fn load_instructions(
     workspace: &Path,
     global_instructions: Option<&str>,
+    session_context: &SessionContext,
 ) -> Option<String> {
     combine_instructions(
         global_instructions,
-        load_project_instructions(workspace).as_deref(),
+        load_project_instructions(workspace, session_context).as_deref(),
     )
 }
 
-fn load_project_instructions(workspace: &Path) -> Option<String> {
-    let instructions = project_instructions_cached(workspace);
+fn load_project_instructions(workspace: &Path, session_context: &SessionContext) -> Option<String> {
+    let instructions = session_context.project_instructions_cached(workspace);
     report(&instructions.diagnostics);
     instructions.combined()
 }

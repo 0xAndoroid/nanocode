@@ -247,7 +247,6 @@ impl History {
         self.record_edit_at(at);
     }
 
-    #[cfg(not(nanocode_gates_only))]
     pub(super) fn replace_at(&mut self, index: usize, message: HistoryMessage) {
         self.messages.as_mut_slice()[index] = message;
         self.record_edit_at(index);
@@ -508,6 +507,8 @@ const WORDS_KNOWN: u32 = 1 << 16;
 const PAGED_MARK: u32 = 1 << 17;
 const STORED_MARK: u32 = 1 << 18;
 const HAS_OUTPUT_MARK: u32 = 1 << 19;
+const SYNTHETIC_USER_KNOWN: u32 = 1 << 20;
+const SYNTHETIC_USER: u32 = 1 << 21;
 
 const RESIDENT_BITS: u32 =
     (1 << 0) | (1 << 4) | (1 << 7) | (1 << 9) | (1 << 10) | (1 << 11) | (1 << 12) | (1 << 13);
@@ -1369,6 +1370,14 @@ impl Entry {
         self.flag(COMPACTED_KNOWN, COMPACTED, || {
             <Message as WireMessage>::compacted(typed)
         });
+        let synthetic_bit = if typed.role == Role::User && is_mid_turn_synthetic_user_message(typed)
+        {
+            SYNTHETIC_USER
+        } else {
+            0
+        };
+        self.marks
+            .fetch_or(SYNTHETIC_USER_KNOWN | synthetic_bit, Ordering::AcqRel);
         if MessageLayout::from_json(self.role(), json).is_some() {
             self.flags.fetch_or(LAYOUT_PLAIN, Ordering::AcqRel);
         }
@@ -1469,6 +1478,14 @@ impl Entry {
             })),
             None => OnceLock::new(),
         };
+        let synthetic_bit = if typed.role == Role::User && is_mid_turn_synthetic_user_message(typed)
+        {
+            SYNTHETIC_USER
+        } else {
+            0
+        };
+        self.marks
+            .fetch_or(SYNTHETIC_USER_KNOWN | synthetic_bit, Ordering::AcqRel);
         Some(Stored {
             key,
             length: OnceLock::from(length),
@@ -3718,22 +3735,261 @@ pub(super) fn media_placeholders(messages: &mut [HistoryMessage]) {
     }
 }
 
-fn is_mid_turn_synthetic_user(message: &HistoryMessage) -> bool {
-    let view = message.view();
-    !view.content.is_empty()
-        && view.content.iter().all(|block| match block {
+fn is_synthetic_continuation_text(text: &str) -> bool {
+    text == super::REFUSAL_CONTINUATION
+        || text == super::OUTPUT_LIMIT_CONTINUATION
+        || text == super::THINKING_ONLY_OUTPUT_LIMIT_CONTINUATION
+}
+
+fn may_hold_synthetic_user_marker(bytes: &[u8]) -> bool {
+    memchr::memmem::find(bytes, b"<system-reminder>").is_some()
+        || memchr::memmem::find(bytes, b"stopped by a safety classifier").is_some()
+        || memchr::memmem::find(bytes, b"Output token limit hit").is_some()
+}
+
+fn is_mid_turn_synthetic_user_json(json: &str) -> bool {
+    may_hold_synthetic_user_marker(json.as_bytes())
+        && serde_json::from_str::<Message>(json)
+            .is_ok_and(|message| is_mid_turn_synthetic_user_message(&message))
+}
+
+pub(crate) fn is_mid_turn_synthetic_user_message(message: &Message) -> bool {
+    synthetic_user(message, true)
+}
+
+fn synthetic_user(message: &Message, include_recovery: bool) -> bool {
+    !message.content.is_empty()
+        && message.content.iter().all(|block| match block {
             ContentBlock::Text { text, .. } => {
                 (text.starts_with(super::DEVELOPER_NOTICE_OPEN)
                     && text.ends_with(super::DEVELOPER_NOTICE_CLOSE))
-                    || text == super::REFUSAL_CONTINUATION
-                    || text == super::OUTPUT_LIMIT_CONTINUATION
-                    || text == super::THINKING_ONLY_OUTPUT_LIMIT_CONTINUATION
+                    || is_synthetic_continuation_text(text)
+                    || (include_recovery && text == super::REFUSAL_RECOVERY)
             }
             _ => false,
         })
 }
 
-pub(super) fn strip_closed_thinking(messages: &mut History) {
+fn oldest_recovery_round(
+    history: &[HistoryMessage],
+    cursor: &super::Cursor,
+) -> Option<std::ops::Range<usize>> {
+    let mut replies = history
+        .iter()
+        .enumerate()
+        .filter(|(_, message)| message.role() == Role::Assistant)
+        .peekable();
+    let model_round =
+        |message: &HistoryMessage| cursor.steers == 0 || !tool_use_ids(message).is_empty();
+    let last_prior = replies
+        .clone()
+        .filter(|(_, message)| model_round(message))
+        .nth_back(cursor.index as usize)
+        .map(|(at, _)| at);
+    while let Some((first, call)) = replies.next() {
+        let calls = tool_use_ids(call);
+        if calls.is_empty() {
+            if last_prior.is_some() {
+                return Some(0..first + 1);
+            }
+            continue;
+        }
+        if last_prior == Some(first) {
+            return None;
+        }
+        let &(next, _) = replies.peek()?;
+        let results = &history[first + 1..next];
+        let answered = calls.iter().all(|id| {
+            results.iter().any(|message| {
+                message.any_block(|block| {
+                    matches!(
+                        block,
+                        ContentBlock::ToolResult { tool_use_id, .. } if tool_use_id == id
+                    )
+                })
+            })
+        });
+        if !answered {
+            return None;
+        }
+        if last_prior.is_none() {
+            if !replies.any(|(_, message)| model_round(message)) {
+                return None;
+            }
+            if crate::sim::mutated(crate::sim::Mutation::SplitRecoveryAtUser)
+                && let Some((next_user, _)) = history
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, m)| m.user_turn_start())
+                    .nth(1)
+            {
+                return Some(0..next_user);
+            }
+            return Some(first..next);
+        }
+    }
+    None
+}
+
+pub(super) fn trim_recovery_summary(messages: &mut History, cursor: &super::Cursor) -> bool {
+    let Some((_instructions, history)) = messages.split_last() else {
+        return false;
+    };
+    let Some(round) = oldest_recovery_round(history, cursor) else {
+        return false;
+    };
+    messages.vec_mut().drain(round);
+    true
+}
+
+fn is_mid_turn_synthetic_user(message: &HistoryMessage) -> bool {
+    let marks = message.0.marks.load(Ordering::Acquire);
+    if marks & SYNTHETIC_USER_KNOWN != 0 {
+        return marks & SYNTHETIC_USER != 0;
+    }
+    assert!(
+        !message.is_unloaded(),
+        "an unloaded stored message records synthetic-user status before unloading"
+    );
+    let synthetic = if message.role() != Role::User {
+        false
+    } else if let Some(typed) = message.0.typed_loaded() {
+        is_mid_turn_synthetic_user_message(&typed)
+    } else {
+        message
+            .with_json(is_mid_turn_synthetic_user_json)
+            .unwrap_or_else(|_| is_mid_turn_synthetic_user_message(&message.view()))
+    };
+    let bit = if synthetic { SYNTHETIC_USER } else { 0 };
+    message
+        .0
+        .marks
+        .fetch_or(SYNTHETIC_USER_KNOWN | bit, Ordering::AcqRel);
+    synthetic
+}
+
+pub(crate) fn classify_elision_kind(
+    role: Role,
+    has_tool_use: bool,
+    is_turn_start: bool,
+    is_mid_turn_user: bool,
+) -> nanocode_image::ElisionMessageKind {
+    use nanocode_image::ElisionMessageKind;
+    match role {
+        Role::System => ElisionMessageKind::System,
+        Role::Assistant if has_tool_use => ElisionMessageKind::ToolUseReply,
+        Role::Assistant => ElisionMessageKind::FinalReply,
+        Role::User if !is_turn_start => {
+            if crate::sim::mutated(crate::sim::Mutation::ImageElisionMidTurnSteerMovesBoundary) {
+                ElisionMessageKind::FinalReply
+            } else {
+                ElisionMessageKind::ToolResults
+            }
+        }
+        Role::User if is_mid_turn_user => {
+            if crate::sim::mutated(crate::sim::Mutation::ImageElisionBlocksNoticeTurnStart) {
+                ElisionMessageKind::ToolResults
+            } else {
+                ElisionMessageKind::MidTurnUser
+            }
+        }
+        Role::User => ElisionMessageKind::TurnStart,
+    }
+}
+
+pub(crate) fn classify_packed_index_for_elision(
+    index: &[u8],
+    json_len: usize,
+) -> Option<nanocode_image::ElisionMessageKind> {
+    let mut reader = IndexReader(index);
+    let head = reader.head(u32::try_from(json_len).ok())?;
+    if head.role == Role::User && head.turn_start {
+        return None;
+    }
+    let words = u32::from(head.stored_words);
+    let has_tool_use = head.role == Role::Assistant
+        && (words & (1 << 6)) != 0
+        && reader.results().is_some()
+        && reader.tool_uses().is_some_and(|uses| !uses.is_empty());
+    Some(classify_elision_kind(
+        head.role,
+        has_tool_use,
+        head.turn_start,
+        false,
+    ))
+}
+
+pub(crate) fn classify_json_for_elision(
+    json: &str,
+    words: u32,
+) -> nanocode_image::ElisionMessageKind {
+    let bytes = json.as_bytes();
+    let role = if memchr::memmem::find(bytes, br#""role":"assistant""#).is_some() {
+        Role::Assistant
+    } else if memchr::memmem::find(bytes, br#""role":"system""#).is_some() {
+        Role::System
+    } else {
+        Role::User
+    };
+    match role {
+        Role::System => classify_elision_kind(Role::System, false, false, false),
+        Role::Assistant => {
+            let has_tool_use = (words & (1 << 6)) != 0
+                && memchr::memmem::find(bytes, br#""type":"tool_use""#).is_some();
+            classify_elision_kind(Role::Assistant, has_tool_use, false, false)
+        }
+        Role::User => {
+            let has_tool_result = (words & (1 << 5)) != 0
+                && memchr::memmem::find(bytes, br#""type":"tool_result""#).is_some();
+            if has_tool_result {
+                if let Ok(message) = serde_json::from_str::<Message>(json) {
+                    let is_turn_start = crate::is_user_turn_start(&message);
+                    let is_mid_turn = is_turn_start && is_mid_turn_synthetic_user_message(&message);
+                    return classify_elision_kind(Role::User, false, is_turn_start, is_mid_turn);
+                }
+                return classify_elision_kind(Role::User, false, false, false);
+            }
+            let is_mid_turn = is_mid_turn_synthetic_user_json(json);
+            classify_elision_kind(Role::User, false, true, is_mid_turn)
+        }
+    }
+}
+
+pub(super) fn classify_message_for_elision(
+    message: &HistoryMessage,
+) -> nanocode_image::ElisionMessageKind {
+    let role = message.role();
+    match role {
+        Role::System => classify_elision_kind(Role::System, false, false, false),
+        Role::Assistant => {
+            let has_tool_use = message.mentions("tool_use")
+                && match message.stored_tool_uses() {
+                    Some(ids) => !ids.is_empty(),
+                    None => {
+                        assert!(
+                            !message.is_unloaded(),
+                            "an unloaded assistant carries stored_tool_uses"
+                        );
+                        message.any_block(|block| matches!(block, ContentBlock::ToolUse { .. }))
+                    }
+                };
+            classify_elision_kind(Role::Assistant, has_tool_use, false, false)
+        }
+        Role::User => {
+            let is_turn_start = message.user_turn_start();
+            let is_mid_turn = is_turn_start && is_mid_turn_synthetic_user(message);
+            classify_elision_kind(Role::User, false, is_turn_start, is_mid_turn)
+        }
+    }
+}
+
+pub(super) fn finished_turns_end(messages: &[HistoryMessage]) -> usize {
+    let kinds: Vec<nanocode_image::ElisionMessageKind> =
+        messages.iter().map(classify_message_for_elision).collect();
+    nanocode_image::finished_turns_end(&kinds)
+}
+
+pub(super) fn strip_closed_thinking(messages: &mut History, sources: Option<&mut Vec<u64>>) {
     let old_heuristic = |message: &HistoryMessage| {
         message.role() == Role::User
             && message.any_block(|block| !matches!(block, ContentBlock::ToolResult { .. }))
@@ -3743,18 +3999,25 @@ pub(super) fn strip_closed_thinking(messages: &mut History) {
     } else {
         messages
             .iter()
-            .rposition(|message| message.user_turn_start() && !is_mid_turn_synthetic_user(message))
+            .rposition(|message| {
+                message.user_turn_start() && !synthetic_user(&message.view(), false)
+            })
             .or_else(|| messages.iter().rposition(HistoryMessage::user_turn_start))
             .or_else(|| messages.iter().rposition(old_heuristic))
     };
     let Some(open) = open else {
         return;
     };
-    strip_thinking_before(messages, open);
+    strip_thinking_before(messages, open, sources);
 }
 
 pub(super) fn strip_thinking(messages: &mut History) {
-    strip_thinking_before(messages, messages.len());
+    strip_thinking_tracking(messages, None);
+}
+
+pub(super) fn strip_thinking_tracking(messages: &mut History, sources: Option<&mut Vec<u64>>) {
+    let len = messages.len();
+    strip_thinking_before(messages, len, sources);
 }
 
 fn holds_thinking(message: &HistoryMessage) -> bool {
@@ -3767,7 +4030,7 @@ fn holds_thinking(message: &HistoryMessage) -> bool {
         })
 }
 
-fn strip_thinking_before(messages: &mut History, end: usize) {
+fn strip_thinking_before(messages: &mut History, end: usize, sources: Option<&mut Vec<u64>>) {
     if !messages[..end].iter().any(|message| {
         holds_thinking(message)
             || (message.view().content.is_empty() && !message.is_effort_update())
@@ -3776,6 +4039,7 @@ fn strip_thinking_before(messages: &mut History, end: usize) {
     }
     let messages = messages.vec_mut();
     let mut current = messages.split_off(end);
+    let mut kept_prefix = sources.as_ref().map(|_| Vec::with_capacity(messages.len()));
     messages.retain_mut(|message| {
         if message.mentions("thinking")
             && message.any_block(|block| {
@@ -3792,9 +4056,20 @@ fn strip_thinking_before(messages: &mut History, end: usize) {
                 )
             });
         }
-        !message.view().content.is_empty() || message.is_effort_update()
+        let keep = !message.view().content.is_empty() || message.is_effort_update();
+        if let Some(kept) = &mut kept_prefix {
+            kept.push(keep);
+        }
+        keep
     });
     messages.append(&mut current);
+    if let (Some(sources), Some(kept_prefix)) = (sources, kept_prefix) {
+        let mut tail = sources.split_off(end);
+        let mut flags = kept_prefix.into_iter();
+        sources.retain(|_| flags.next().unwrap_or(true));
+        sources.append(&mut tail);
+        assert_eq!(sources.len(), messages.len());
+    }
 }
 
 struct IndexReader<'a>(&'a [u8]);
@@ -4047,6 +4322,18 @@ impl HistoryMessage {
         if json.is_none() && cold.is_none() {
             return None;
         }
+        let synthetic_marks = if role != Role::User || !turn_start {
+            SYNTHETIC_USER_KNOWN
+        } else if let Some(json) = &json {
+            SYNTHETIC_USER_KNOWN
+                | if is_mid_turn_synthetic_user_json(json) {
+                    SYNTHETIC_USER
+                } else {
+                    0
+                }
+        } else {
+            0
+        };
         let stored = Stored {
             key: key.map_or_else(OnceLock::new, OnceLock::from),
             length: known_length.map_or_else(OnceLock::new, OnceLock::from),
@@ -4092,7 +4379,7 @@ impl HistoryMessage {
             external_start: AtomicU32::new(0),
             external_end: AtomicU32::new(0),
             flags: AtomicU32::new(flags),
-            marks: AtomicU32::new(words | STORED_MARK),
+            marks: AtomicU32::new(words | STORED_MARK | synthetic_marks),
         };
         if let Some(res) = hot.results.get() {
             entry.record_results_meta(res);

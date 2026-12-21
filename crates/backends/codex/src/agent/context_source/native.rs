@@ -5,15 +5,24 @@ use std::{
 
 use super::agents_md::{load_global_instructions, load_instructions};
 use crate::{NanocodeError, Result};
-use nanocode_home::combine_instructions;
+use nanocode_home::{SessionContext, combine_instructions};
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub(crate) struct ContextSourceConfig {
     nanocode_home: Option<PathBuf>,
     execution_environment: Option<super::ExecutionEnvironment>,
+    session_context: Arc<SessionContext>,
 }
 
 impl ContextSourceConfig {
+    pub(crate) const fn new(session_context: Arc<SessionContext>) -> Self {
+        Self {
+            nanocode_home: None,
+            execution_environment: None,
+            session_context,
+        }
+    }
+
     pub(crate) fn set_nanocode_home(&mut self, nanocode_home: PathBuf) {
         self.nanocode_home = Some(nanocode_home);
     }
@@ -30,11 +39,18 @@ impl ContextSourceConfig {
         self.execution_environment.as_ref()
     }
 
+    pub(crate) const fn session_context(&self) -> &Arc<SessionContext> {
+        &self.session_context
+    }
+
     pub(crate) fn build(&self) -> ContextSource {
         ContextSource {
-            global_instructions: load_global_instructions(self.nanocode_home()),
+            global_instructions: (self.session_context.settings.load_user_settings != Some(false))
+                .then(|| load_global_instructions(self.nanocode_home()))
+                .flatten(),
             execution_environment: self.execution_environment.clone(),
             working_directory: None,
+            session_context: Arc::clone(&self.session_context),
         }
     }
 }
@@ -44,13 +60,18 @@ pub(crate) struct ContextSource {
     working_directory: Option<Arc<str>>,
     global_instructions: Option<Arc<str>>,
     execution_environment: Option<super::ExecutionEnvironment>,
+    session_context: Arc<SessionContext>,
 }
 
 impl ContextSource {
+    pub(crate) const fn session_context(&self) -> &Arc<SessionContext> {
+        &self.session_context
+    }
+
     pub(crate) fn place(&mut self, directory: Arc<str>) {
         let environment = self.execution_environment.take().unwrap_or_else(|| {
             let environment = crate::model::context::detected_execution_environment();
-            match load_instructions(Path::new(directory.as_ref()), None) {
+            match load_instructions(Path::new(directory.as_ref()), None, &self.session_context) {
                 Some(instructions) => environment.project_instructions(instructions),
                 None => environment,
             }
@@ -92,7 +113,11 @@ impl ContextSource {
                 environment.project_instructions.as_deref(),
             )
         } else {
-            load_instructions(Path::new(workspace), self.global_instructions.as_deref())
+            load_instructions(
+                Path::new(workspace),
+                self.global_instructions.as_deref(),
+                &self.session_context,
+            )
         }
     }
 

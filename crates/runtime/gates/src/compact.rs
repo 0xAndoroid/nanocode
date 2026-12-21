@@ -87,6 +87,16 @@ impl GateSession {
         summary: &[u8],
         retained: Vec<Entry>,
     ) -> Result<Committed, GatesError> {
+        self.prepare_compaction(template, summary, retained).await?;
+        self.flush().await
+    }
+
+    async fn prepare_compaction(
+        &mut self,
+        template: Hash,
+        summary: &[u8],
+        retained: Vec<Entry>,
+    ) -> Result<(), GatesError> {
         let seen = self.seen_window()?;
         let prompts = self.prompts_seen()?;
         let missing = self.writer()?.carried_chunks();
@@ -97,7 +107,7 @@ impl GateSession {
         };
         self.writing()?
             .compact(template, summary, retained, (seen, prompts), &bodies)?;
-        self.flush().await
+        Ok(())
     }
 
     async fn retained(&self) -> Result<Vec<Entry>, GatesError> {
@@ -191,6 +201,8 @@ impl GateSession {
         }
         let mut retained = self.retained().await?;
         retained.extend(self.route()?);
-        self.compact(template, &summary, retained).await
+        self.prepare_compaction(template, &summary, retained)
+            .await?;
+        self.flush_cut().await
     }
 }

@@ -30,6 +30,8 @@ pub enum AgentEventData {
     Context(ContextEvent),
 
     Transport(TransportEvent),
+
+    RateLimit(RateLimitObserved),
 }
 
 #[derive(Clone, Debug, Deserialize, serde::Serialize)]
@@ -65,6 +67,8 @@ pub struct OpenAiEvent {
 pub enum AssistantEvent {
     Delta(AssistantDelta),
 
+    TextBlockEnd(AssistantTextBlockEnd),
+
     Message(AssistantMessage),
 }
 
@@ -77,6 +81,17 @@ pub struct AssistantDelta {
     pub phase: Option<MessagePhase>,
 
     pub text: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct AssistantTextBlockEnd {
+    pub model_call_index: u32,
+
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub item_id: Option<String>,
+
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub phase: Option<MessagePhase>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -93,7 +108,14 @@ pub struct AssistantMessage {
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub enum ReasoningEvent {
+    Started(StreamStart),
+
     SummaryDelta(ReasoningSummaryDelta),
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+pub struct StreamStart {
+    pub model_call_index: u32,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -318,6 +340,10 @@ struct RawRunTerminal {
     cost_usd: Option<f64>,
     #[serde(default)]
     cost_status: CostStatus,
+    #[serde(default)]
+    rate_limited: Option<bool>,
+    #[serde(default)]
+    reset_at: Option<u64>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -346,6 +372,10 @@ pub struct RunTerminal {
     pub cost_usd: Option<f64>,
 
     pub cost_status: CostStatus,
+
+    pub rate_limited: Option<bool>,
+
+    pub reset_at: Option<u64>,
 }
 
 impl From<RawRunTerminal> for RunTerminal {
@@ -368,6 +398,8 @@ impl From<RawRunTerminal> for RunTerminal {
             estimated_cost: raw.estimated_cost,
             cost_usd: raw.cost_usd,
             cost_status: raw.cost_status,
+            rate_limited: raw.rate_limited,
+            reset_at: raw.reset_at,
         }
     }
 }
@@ -460,6 +492,10 @@ pub enum ModelEvent {
 
     CallStarted(ModelCallStarted),
 
+    ResponseStarted(StreamStart),
+
+    RefusalFallback(RefusalFallback),
+
     CallCompleted(ModelCallCompleted),
 
     CallFailed(ModelCallFailed),
@@ -490,6 +526,21 @@ pub struct ModelWarmupFailed {
     pub duration_ns: u64,
 
     pub error: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum RefusalFallback {
+    Main,
+    Serving {
+        model: String,
+        category: Option<String>,
+    },
+    Returned,
+    Latched {
+        model: String,
+        category: Option<String>,
+    },
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -632,11 +683,14 @@ pub struct CompactionStarted {
 
     pub active_context_tokens: u64,
 
-    pub auto_compact_token_limit: u64,
+    #[serde(default)]
+    pub auto_compact_token_limit: Option<u64>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
 pub struct CompactionCompleted {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_binding: Option<crate::StagedToolDescription>,
     pub after_model_call_index: u32,
 
     pub attempt: u32,
@@ -696,5 +750,73 @@ impl TransportEvent {
 
     pub fn decode_payload<T: serde::de::DeserializeOwned>(&self) -> Result<T, serde_json::Error> {
         serde_json::from_str(self.payload.get())
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+pub struct RateLimitBucket {
+    pub bucket_id: String,
+
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remaining_fraction: Option<f64>,
+
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resets_at: Option<u64>,
+
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_group: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+pub struct RateLimitObserved {
+    pub provider: String,
+
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
+
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub representative_claim: Option<String>,
+
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback: Option<String>,
+
+    pub buckets: Vec<RateLimitBucket>,
+}
+
+impl RateLimitObserved {
+    #[must_use]
+    pub fn rejected_reset(&self) -> Option<u64> {
+        let exhausted = self.buckets.iter().filter(|bucket| {
+            bucket.status.as_deref() == Some("rejected") || bucket.remaining_fraction == Some(0.0)
+        });
+        if exhausted.clone().next().is_some() {
+            return exhausted.filter_map(|bucket| bucket.resets_at).max();
+        }
+        self.buckets
+            .iter()
+            .filter(|bucket| bucket.remaining_fraction.is_none() && bucket.status.is_none())
+            .filter_map(|bucket| bucket.resets_at)
+            .max()
+    }
+
+    #[must_use]
+    pub fn reset_at(&self) -> Option<u64> {
+        self.buckets
+            .iter()
+            .filter(|bucket| bucket.status.as_deref() == Some("rejected"))
+            .filter_map(|bucket| bucket.resets_at)
+            .max()
+            .or_else(|| {
+                self.buckets
+                    .iter()
+                    .filter_map(|bucket| bucket.resets_at)
+                    .max()
+            })
     }
 }

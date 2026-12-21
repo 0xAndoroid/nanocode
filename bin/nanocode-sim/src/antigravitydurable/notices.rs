@@ -7,7 +7,6 @@ const WAITING: &str = "waiting for the build";
 const FINISHED: &str = "finished with result";
 const POLLS: u64 = 20;
 const SLICE: Duration = Duration::from_millis(250);
-const CELL_YIELD: u64 = 10_000;
 
 #[derive(Default)]
 struct TaskShell {
@@ -104,9 +103,7 @@ struct NoticeWire {
 struct NoticeSender(Arc<NoticeWire>);
 
 pub(super) fn exec(code: &str) -> Vec<Value> {
-    vec![
-        json!({"functionCall": {"name": "exec", "args": {"code": code, "yield_time_ms": CELL_YIELD}}}),
-    ]
+    vec![json!({"functionCall": {"name": "python", "args": {"code": code}}})]
 }
 
 impl nanocode_http::layer::Sender for NoticeSender {
@@ -122,29 +119,13 @@ impl nanocode_http::layer::Sender for NoticeSender {
             wire.calls.fetch_add(1, Ordering::AcqRel);
             let body = String::from_utf8_lossy(&request.body.collect().await?).into_owned();
             wire.bodies.update(|bodies| bodies.push(body.clone()));
-            let last = serde_json::from_str::<Value>(&body)
-                .ok()
-                .and_then(|body| body["contents"].as_array()?.last().map(Value::to_string))
-                .unwrap_or_default();
-            if let Some((_, rest)) = last.split_once("Script running with cell ID ") {
-                let cell = rest
-                    .split(|ch: char| !ch.is_ascii_alphanumeric())
-                    .next()
-                    .unwrap_or_default();
-                return Ok(model_response(
-                    vec![
-                        json!({"functionCall": {"name": "wait", "args": {"cell_id": cell, "yield_time_ms": CELL_YIELD}}}),
-                    ],
-                    true,
-                ));
-            }
             let parts = match wire.phase.fetch_add(1, Ordering::AcqRel) {
                 0 => exec(&format!(
-                    "await tools.run_command({{CommandLine: '{BUILD}', toolSummary: 'Build', WaitMsBeforeAsync: 500}}); text('started');"
+                    "tools.run_command(CommandLine='{BUILD}', toolSummary='Build', WaitMsBeforeAsync=500)\nprint('started')"
                 )),
                 1 => vec![json!({"text": WAITING})],
                 3 => exec(&format!(
-                    "await tools.run_command({{CommandLine: '{SERVE}', toolSummary: 'Serve', WaitMsBeforeAsync: 500, IsDaemon: true}}); text('serving');"
+                    "tools.run_command(CommandLine='{SERVE}', toolSummary='Serve', WaitMsBeforeAsync=500, IsDaemon=True)\nprint('serving')"
                 )),
                 _ => vec![json!({"text": DONE})],
             };
@@ -160,6 +141,7 @@ async fn run(wire: Arc<NoticeWire>, shell: Arc<TaskShell>, media: &Media) -> Res
         std::env::temp_dir().join("nanocode-sim-antigravity"),
         Arc::new(NoFiles),
         Arc::clone(&shell) as Arc<dyn ShellExecutor>,
+        crate::context(),
     )
     .map_err(|error| error.to_string())?;
     let runtime = runtime(

@@ -10,14 +10,6 @@ use std::{
     time::Duration,
 };
 
-use nanocode_durability_core::{
-    BlockRef, Decision, EffectResult, Fact, FactLog, Input, InputKind, Intent, IntentTarget,
-    Marker, ModelOut, Outcome, StoreError, StoreFuture, StoredFact, TurnStatus, Value,
-};
-use nanocode_gatelog::{
-    AtRisk, Block, ChunkKey, ChunkSink, Codec, Content, Encoded, Entry, GateError, GateStore, Hash,
-    Head, InputClass, LiveSink, MemoryGates, Session, ThinkingRetention, Tip,
-};
 use nanocode::{
     Claude, ClaudeClient, DurableAgentExt,
     claude::{
@@ -27,6 +19,14 @@ use nanocode::{
     },
 };
 use nanocode_backend_codex::durability::CodexExtract;
+use nanocode_durability_core::{
+    BlockRef, Decision, EffectResult, Fact, FactLog, Input, InputKind, Intent, IntentTarget,
+    Marker, ModelOut, Outcome, StoreError, StoreFuture, StoredFact, TurnStatus, Value,
+};
+use nanocode_gatelog::{
+    AtRisk, Block, ChunkKey, ChunkSink, Codec, Content, Encoded, Entry, GateError, GateStore, Hash,
+    Head, InputClass, LiveSink, MemoryGates, Session, ThinkingRetention, Tip,
+};
 use nanocode_gates::{Decided, Extract, GateConfig, GateFacts, Messages, Policy, Tools, Window};
 use nanocode_subagents::facts::{self, Calls, ChildOf, Recovered, SEND, SPAWN, Tree, Use};
 use nanocode_subagents::sim::Mutation as Crate;
@@ -65,13 +65,14 @@ pub enum Mutation {
     SpawnsUnread,
     GeminiForkIdMinted,
     GeminiResultFormatted,
+    GeminiEndReminded,
     ListingResumes,
     ReopenByNumber,
     UnlistedUsesDropped,
     CompactionReadAsModelOut,
 }
 
-pub const ALL: [Mutation; 25] = [
+pub const ALL: [Mutation; 26] = [
     Mutation::MessageUnkeyed,
     Mutation::SpawnUnprobed,
     Mutation::TreeFromResults,
@@ -93,6 +94,7 @@ pub const ALL: [Mutation; 25] = [
     Mutation::SpawnsUnread,
     Mutation::GeminiForkIdMinted,
     Mutation::GeminiResultFormatted,
+    Mutation::GeminiEndReminded,
     Mutation::ListingResumes,
     Mutation::ReopenByNumber,
     Mutation::UnlistedUsesDropped,
@@ -123,6 +125,7 @@ impl Mutation {
             Self::SpawnsUnread => "subagents_spawns_unread",
             Self::GeminiForkIdMinted => "subagents_gemini_fork_id_minted",
             Self::GeminiResultFormatted => "subagents_gemini_result_formatted",
+            Self::GeminiEndReminded => "subagents_gemini_end_reminded",
             Self::ListingResumes => "subagents_listing_resumes",
             Self::ReopenByNumber => "subagents_reopen_by_number",
             Self::UnlistedUsesDropped => "subagents_unlisted_uses_dropped",
@@ -134,9 +137,9 @@ impl Mutation {
         match self {
             Self::MessageUnkeyed => Invariant::D3,
             Self::SpawnUnprobed => Invariant::D3,
-            Self::TreeFromResults
-            | Self::UnlistedUsesDropped
-            | Self::CompactionReadAsModelOut => Invariant::D1,
+            Self::TreeFromResults | Self::UnlistedUsesDropped | Self::CompactionReadAsModelOut => {
+                Invariant::D1
+            }
             Self::TurnUnlogged => Invariant::D1,
             Self::ChildUnkeyed => Invariant::D1,
             Self::ReopenRestarts | Self::ListingResumes | Self::ReopenByNumber => Invariant::D3,
@@ -153,7 +156,8 @@ impl Mutation {
             Self::ReopenPending
             | Self::MessageIdsReused
             | Self::ModelUnrestored
-            | Self::RedeliveryRenumbered => Invariant::D5,
+            | Self::RedeliveryRenumbered
+            | Self::GeminiEndReminded => Invariant::D5,
         }
     }
 
@@ -183,7 +187,8 @@ impl Mutation {
             | Self::UnlistedUsesDropped
             | Self::ModelUnrestored
             | Self::GeminiForkIdMinted
-            | Self::GeminiResultFormatted => Crate::None,
+            | Self::GeminiResultFormatted
+            | Self::GeminiEndReminded => Crate::None,
         }
     }
 
@@ -193,13 +198,18 @@ impl Mutation {
             Self::GeminiResultFormatted => {
                 nanocode_backend_antigravity::sim::Mutation::FactsResultFormatted
             }
+            Self::GeminiEndReminded => {
+                nanocode_backend_antigravity::sim::Mutation::EndAfterToolsReminds
+            }
             _ => nanocode_backend_antigravity::sim::Mutation::None,
         }
     }
 
     const fn gates(self) -> nanocode_agent::gate_log_sim::Mutation {
         match self {
-            Self::UnlistedUsesDropped => nanocode_agent::gate_log_sim::Mutation::UnlistedUsesDropped,
+            Self::UnlistedUsesDropped => {
+                nanocode_agent::gate_log_sim::Mutation::UnlistedUsesDropped
+            }
             _ => nanocode_agent::gate_log_sim::Mutation::None,
         }
     }
@@ -1238,6 +1248,35 @@ struct Durable {
     messages: Vec<Vec<u8>>,
     open: u64,
     empty: u64,
+    seeded: bool,
+}
+
+impl Durable {
+    fn record(&mut self, entry: Entry) {
+        match entry {
+            Entry::Input {
+                class: InputClass::Prompt,
+                ..
+            } => {
+                self.prompts += 1;
+                self.open += 1;
+            }
+            Entry::Input {
+                class: InputClass::AgentMessage,
+                content,
+                ..
+            } => {
+                self.open += 1;
+                self.messages.push(match content {
+                    Content::Inline(bytes) => bytes,
+                    other => format!("{other:?}").into_bytes(),
+                });
+            }
+            Entry::Close(_) if self.open == 0 => self.empty += 1,
+            Entry::Close(_) => self.open = 0,
+            _ => {}
+        }
+    }
 }
 
 async fn durable(memory: &MemoryGates, state: &str) -> Result<Durable, String> {
@@ -1260,32 +1299,127 @@ async fn durable(memory: &MemoryGates, state: &str) -> Result<Durable, String> {
         let decoded = nanocode_gatelog::decode(session.key(), record)
             .map_err(|error| format!("decode a gate of {state}: {error:?}"))?;
         for entry in decoded.entries {
-            match entry {
-                Entry::Input {
-                    class: InputClass::Prompt,
-                    ..
-                } => {
-                    durable.prompts += 1;
-                    durable.open += 1;
-                }
-                Entry::Input {
-                    class: InputClass::AgentMessage,
-                    content,
-                    ..
-                } => {
-                    durable.open += 1;
-                    durable.messages.push(match content {
-                        Content::Inline(bytes) => bytes,
-                        other => format!("{other:?}").into_bytes(),
-                    });
-                }
-                Entry::Close(_) if durable.open == 0 => durable.empty += 1,
-                Entry::Close(_) => durable.open = 0,
-                _ => {}
-            }
+            durable.record(entry);
         }
     }
     Ok(durable)
+}
+
+fn codex_seed(inputs: &[Box<RawValue>]) -> bool {
+    use nanocode_backend_codex::durability::CodexDecision;
+
+    let mut decisions = inputs
+        .iter()
+        .map(|input| serde_json::from_str::<CodexDecision>(input.get()))
+        .peekable();
+    if !matches!(decisions.next(), Some(Ok(CodexDecision::Context { .. }))) {
+        return false;
+    }
+    decisions.next_if(|d| matches!(d, Ok(CodexDecision::Prefix(items)) if !items.is_empty()));
+    decisions.next_if(|d| matches!(d, Ok(CodexDecision::Settings(_))));
+    decisions.next_if(|d| matches!(d, Ok(CodexDecision::Reasoning(_))));
+    let mut at = 0;
+    for decision in decisions {
+        let items = match decision {
+            Ok(CodexDecision::ClientItems(items)) => items,
+            Ok(CodexDecision::Splice { from, to, items })
+                if from == to && u64::from(from) == at =>
+            {
+                items
+            }
+            _ => return false,
+        };
+        if items.is_empty() {
+            return false;
+        }
+        at += items.len() as u64;
+    }
+    at > 0
+}
+
+async fn fork_seed(
+    session: &nanocode_gates::GateSession,
+    family: Family,
+    entries: &[Entry],
+) -> Result<bool, String> {
+    use nanocode::claude::durability::ClaudeDecision;
+    use nanocode_gatelog::Outcome;
+
+    let inputs = match (family, entries) {
+        (Family::Claude, [splice, Entry::Close(Outcome::Completed)]) => {
+            std::slice::from_ref(splice)
+        }
+        (
+            Family::Codex,
+            [
+                Entry::Template(_),
+                inputs @ ..,
+                Entry::Close(Outcome::Completed),
+            ],
+        ) => inputs,
+        _ => return Ok(false),
+    };
+    let mut turn = None;
+    let mut decisions = Vec::new();
+    for entry in inputs {
+        let Entry::Input {
+            class: InputClass::Harness,
+            content,
+            ..
+        } = entry
+        else {
+            return Ok(false);
+        };
+        let bytes = session
+            .bytes(content)
+            .await
+            .map_err(|error| error.to_string())?;
+        let (input, _) = nanocode_gates::unframed(InputClass::Harness, &bytes)?;
+        if input.turn.is_empty() || turn.as_ref().is_some_and(|id| *id != input.turn) {
+            return Ok(false);
+        }
+        turn = Some(input.turn);
+        decisions.push(input.value);
+    }
+    Ok(match (family, decisions.as_slice()) {
+        (Family::Claude, [splice]) => matches!(
+            serde_json::from_str(splice.get()),
+            Ok(ClaudeDecision::Splice { from: 0, to: 0, messages }) if !messages.is_empty()
+        ),
+        (Family::Codex, inputs) => codex_seed(inputs),
+        _ => false,
+    })
+}
+
+async fn fork_log(
+    memory: &Arc<MemoryGates>,
+    state: &str,
+    family: Family,
+) -> Result<Durable, String> {
+    let session =
+        nanocode_gates::GateSession::read(memory.clone(), Session::new(state), live_policy())
+            .await
+            .map_err(|error| format!("read {state}: {error}"))?;
+    let live = session.live().map_err(|error| error.to_string())?;
+    let mut log = Durable::default();
+    if let Some(head) = live.gates().get(0)
+        && head.seq == 1
+        && head.turn == 0
+        && head.kind == nanocode_gatelog::Kind::Reply
+    {
+        let seed: Vec<_> = live
+            .iter()
+            .take_while(|record| record.at.seq == head.seq)
+            .map(|record| record.into_owned().entry)
+            .collect();
+        log.seeded = fork_seed(&session, family, &seed).await?;
+    }
+    for record in live.iter() {
+        if !log.seeded || record.at.seq != 1 {
+            log.record(record.into_owned().entry);
+        }
+    }
+    Ok(log)
 }
 
 async fn everything(memory: &MemoryGates, plan: &Plan) -> Result<Vec<Durable>, String> {
@@ -1685,6 +1819,7 @@ fn scenario(run: &mut Run) -> Result<(), String> {
         agent.spawns.clear();
     }
     live_plan.listed = run.seed & 2 == 0;
+    fork_intent(run, &live_plan, Family::of(run.seed))?;
     live_scenario(run, &live_plan, Family::of(run.seed))?;
     live_scenario(run, &live_plan, Family::Gemini)?;
     compacted_scenario(run, &live_plan)?;
@@ -1705,9 +1840,10 @@ pub fn drive(run: &mut Run, _workload: &Workload) {
     } else {
         nanocode_gates::sim::Mutation::None
     });
-    nanocode_agent::gate_log_sim::mutate(
-        mutation.map_or(nanocode_agent::gate_log_sim::Mutation::None, Mutation::gates),
-    );
+    nanocode_agent::gate_log_sim::mutate(mutation.map_or(
+        nanocode_agent::gate_log_sim::Mutation::None,
+        Mutation::gates,
+    ));
     nanocode::claude::sim::mutate(
         mutation.map_or(nanocode::claude::sim::Mutation::None, Mutation::claude),
     );
@@ -2004,11 +2140,9 @@ fn task_of(messages: &[serde_json::Value]) -> Option<u64> {
 fn answered(messages: &[serde_json::Value]) -> bool {
     messages.last().is_some_and(|message| {
         message["role"] == "user"
-            && message["content"].as_array().is_some_and(|blocks| {
-                blocks
-                    .iter()
-                    .any(|block| block["type"] == "tool_result")
-            })
+            && message["content"]
+                .as_array()
+                .is_some_and(|blocks| blocks.iter().any(|block| block["type"] == "tool_result"))
     })
 }
 
@@ -2210,6 +2344,15 @@ fn ledgers(plan: &Plan) -> Vec<u64> {
         .collect()
 }
 
+const fn live_policy() -> Policy {
+    Policy {
+        codec: Codec::Plain,
+        at_risk: AtRisk { max: None },
+        seen: Window::Turns(SEEN_TURNS),
+        thinking: ThinkingRetention::Session,
+    }
+}
+
 fn live_facts(
     memory: &Arc<MemoryGates>,
     crash: Crash,
@@ -2219,12 +2362,7 @@ fn live_facts(
     let crashing = ledger_store(memory, crash, ledgers(plan));
     let facts = GateFacts::new(GateConfig {
         store: crashing.clone(),
-        policy: Policy {
-            codec: Codec::Plain,
-            at_risk: AtRisk { max: None },
-            seen: Window::Turns(SEEN_TURNS),
-            thinking: ThinkingRetention::Session,
-        },
+        policy: live_policy(),
         extract: family.extract(plan.listed),
         tools: Arc::new(LiveEffects),
         workspace: None,
@@ -2309,7 +2447,7 @@ async fn claude_host(
     let host = Arc::new(nanocode_sync::Slot::default());
     let kept = Arc::clone(&host);
     let delegated = Arc::clone(registry);
-    let (agent, _): (nanocode::Agent, _) = Claude::builder(client, model)
+    let (agent, _): (nanocode::Agent, _) = Claude::builder(client, model, crate::context())
         .session_id(LIVE_HOST)
         .tools_factory(move |handle| {
             if handle.session_id() == LIVE_HOST {
@@ -2355,23 +2493,24 @@ async fn codex_host(
     let host = Arc::new(nanocode_sync::Slot::default());
     let kept = Arc::clone(&host);
     let delegated = Arc::clone(registry);
-    let (agent, _): (nanocode::Agent, _) = nanocode::Agent::builder(openai)
-        .workspace(std::env::temp_dir())
-        .tools_factory(move |handle| {
-            if handle.session_id() == LIVE_HOST {
-                kept.put(handle.clone());
-            }
-            let direct = nanocode::Tools::builder()
-                .without_defaults()
-                .exposure(nanocode_tool_host::ToolExposure::DirectOnly)
-                .build()?;
-            nanocode_subagents::install_tools(direct, handle, Arc::clone(&delegated))
-        })
-        .durability(state)
-        .await
-        .map_err(|error| format!("durability: {error}"))?
-        .build()
-        .map_err(|error| format!("build the Codex host: {error}"))?;
+    let (agent, _): (nanocode::Agent, _) =
+        nanocode_backend_codex::CodexBuilder::new(openai, crate::context())
+            .workspace(std::env::temp_dir())
+            .tools_factory(move |handle| {
+                if handle.session_id() == LIVE_HOST {
+                    kept.put(handle.clone());
+                }
+                let direct = nanocode::Tools::builder()
+                    .without_defaults()
+                    .exposure(nanocode_tool_host::ToolExposure::DirectOnly)
+                    .build()?;
+                nanocode_subagents::install_tools(direct, handle, Arc::clone(&delegated))
+            })
+            .durability(state)
+            .await
+            .map_err(|error| format!("durability: {error}"))?
+            .build()
+            .map_err(|error| format!("build the Codex host: {error}"))?;
     let handle = host
         .take()
         .ok_or("the Codex host built no tools for its own session")?;
@@ -2419,12 +2558,9 @@ async fn open_live(
             (host.agent, host.handle, Some(host.runtime))
         }
     };
-    let root = nanocode_agent_core::AgentHandle::new(
-        ROOT,
-        handle.harness_model(),
-        Arc::new(Via(handle)),
-    )
-    .with_child_journal(Some(session.child_journal()));
+    let root =
+        nanocode_agent_core::AgentHandle::new(ROOT, handle.harness_model(), Arc::new(Via(handle)))
+            .with_child_journal(Some(session.child_journal()));
     Ok(Live {
         facts,
         root,
@@ -2841,7 +2977,12 @@ async fn settle_live(live: &Live, memory: &MemoryGates, plan: &Plan) -> Result<(
     let mut seen = Vec::new();
     for &at in &plan.roots {
         let durable = durable(memory, &plan.agents[at].state).await?;
-        seen.push((durable.prompts, durable.open, durable.messages.len(), durable.empty));
+        seen.push((
+            durable.prompts,
+            durable.open,
+            durable.messages.len(),
+            durable.empty,
+        ));
     }
     Err(format!(
         "the live children's turns never all closed in their gate logs: {seen:?} for {} sends",
@@ -3185,9 +3326,11 @@ async fn live_reopened(
         .filter(|child| {
             plan.sends.iter().all(|send| {
                 plan.agents[send.to].state != child.state
-                    || reopened
-                        .delivered
-                        .contains(&(child.state.clone(), ROOT.to_owned(), send.call.clone()))
+                    || reopened.delivered.contains(&(
+                        child.state.clone(),
+                        ROOT.to_owned(),
+                        send.call.clone(),
+                    ))
             })
         })
         .map(|child| child.of.call.clone())
@@ -3275,7 +3418,7 @@ fn judge_live(run: &mut Run, plan: &Plan, tree: &Tree, ids: &AgentIds, logs: &[D
     }
 }
 
-fn judge_fork(run: &mut Run, plan: &Plan, reopened: &Reopened, log: &Durable) {
+fn judge_fork(run: &mut Run, plan: &Plan, reopened: &Reopened, log: &Durable, family: Family) {
     let Some(fork) = &plan.fork else {
         return;
     };
@@ -3303,6 +3446,16 @@ fn judge_fork(run: &mut Run, plan: &Plan, reopened: &Reopened, log: &Durable) {
         );
         return;
     }
+    run.checked(Invariant::D3);
+    if family != Family::Gemini && !log.seeded {
+        run.fail(
+            Invariant::D3,
+            format!(
+                "subagents live: the {family:?} fork of {} lacks a sealed seed",
+                fork.parent
+            ),
+        );
+    }
     let unrecorded = reopened
         .reopened
         .children
@@ -3310,13 +3463,13 @@ fn judge_fork(run: &mut Run, plan: &Plan, reopened: &Reopened, log: &Durable) {
         .any(|child| child.state == fork.state && !child.started);
     if unrecorded {
         run.cover("subagents_live_fork_unrecorded");
-        run.checked(Invariant::D3);
-        if log.prompts > 0 || !reopened.fork_failed {
+        if log.prompts > 0 || log.empty > 0 || !reopened.fork_failed {
             run.fail(
                 Invariant::D3,
                 format!(
-                    "subagents live: the fork of {} reopened before its first turn was recorded, yet it ran {} prompts and failed: {}",
-                    fork.parent, log.prompts, reopened.fork_failed
+                    "subagents live: the unrecorded fork of {} ran {} prompts, \
+                     {} empty turns and failed: {}",
+                    fork.parent, log.prompts, log.empty, reopened.fork_failed
                 ),
             );
         }
@@ -3337,7 +3490,6 @@ fn judge_fork(run: &mut Run, plan: &Plan, reopened: &Reopened, log: &Durable) {
             format!("subagents live: the fork of {} never started", fork.parent),
         );
     }
-    run.checked(Invariant::D3);
     if log.prompts != 1 || log.open > 0 || log.empty > 0 {
         run.fail(
             Invariant::D3,
@@ -3638,6 +3790,66 @@ fn ledgered(run: &mut Run, plan: &Plan) -> Plan {
     plan
 }
 
+fn fork_intent(run: &mut Run, live: &Plan, family: Family) -> Result<(), String> {
+    let seed = run.seed;
+    let clock = Clock::new();
+    let mut plan = live.clone();
+    plan.sends.clear();
+    plan.roots.truncate(1);
+    plan.agents.truncate(1);
+    let parent = plan.agents[0].state.clone();
+    let call = facts::spawn_call(0, 0);
+    let state = facts::child_state(&parent, &call);
+    plan.fork = Some(Agent {
+        state: state.clone(),
+        parent,
+        call,
+        id: 2,
+        sync: false,
+        late: false,
+        spawns: Vec::new(),
+    });
+    let execute = |memory: &Arc<MemoryGates>, crash| {
+        crate::host::entered(seed, &clock, || {
+            epoch(
+                seed,
+                &clock,
+                live_run(&plan, memory, crash, &Answers::new(seed), family),
+            )
+        })
+    };
+    let reference = Arc::new(MemoryGates::new());
+    let (counted, _) = finished("fork reference", execute(&reference, Crash::Never))?;
+    let key = Session::new(&state).key();
+    let bootstrap = counted
+        .starts
+        .read(|starts| starts.iter().find(|(id, _)| *id == key).map(|(_, op)| *op))
+        .ok_or("fork reference never wrote the child")?;
+    let memory = Arc::new(MemoryGates::new());
+    if execute(&memory, Crash::After(bootstrap)).1.is_some() {
+        return Err("fork bootstrap did not crash".into());
+    }
+    let (tree, prompts) = finished(
+        "fork_intent_after_bootstrap",
+        crate::host::entered(seed, &clock, || {
+            epoch(seed, &clock, async {
+                let answers = Answers::new(seed);
+                let tree = live_reopened(&plan, &memory, &answers, family, LIVE_MODEL).await?;
+                Ok((tree, durable(&memory, &state).await?.prompts))
+            })
+        }),
+    )?;
+    run.checked(Invariant::D1);
+    if !tree.fork_failed || !tree.converged || prompts != 0 {
+        return Err(format!(
+            "fork_intent_after_bootstrap: failed={}, converged={}, prompts={prompts}",
+            tree.fork_failed, tree.converged
+        ));
+    }
+    run.count("fork_intent_after_bootstrap", 1);
+    Ok(())
+}
+
 fn live_scenario(run: &mut Run, plan: &Plan, family: Family) -> Result<(), String> {
     let plan = &ledgered(run, plan);
     let clock = Clock::new();
@@ -3676,7 +3888,8 @@ fn live_scenario(run: &mut Run, plan: &Plan, family: Family) -> Result<(), Strin
     if !selected {
         run.fail(
             Invariant::D3,
-            "subagents live: a handoff changed a settled child or reopened the wrong session".into(),
+            "subagents live: a handoff changed a settled child or reopened the wrong session"
+                .into(),
         );
     }
     let total = counted.appends.load(Ordering::Acquire);
@@ -3820,10 +4033,10 @@ fn live_scenario(run: &mut Run, plan: &Plan, family: Family) -> Result<(), Strin
         let log = finished(
             "reading the fork's log",
             crate::host::entered(seed, &clock, || {
-                epoch(seed, &clock, durable(&memory, &fork.state))
+                epoch(seed, &clock, fork_log(&memory, &fork.state, family))
             }),
         )?;
-        judge_fork(run, plan, &reopened, &log);
+        judge_fork(run, plan, &reopened, &log, family);
     }
     judge_bodies(
         run,

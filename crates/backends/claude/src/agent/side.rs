@@ -5,7 +5,7 @@ use super::{
 use crate::{FrozenWireProfile, ToolResultContent};
 use nanocode_agent_core::{
     SideAnswer,
-    backend::{TranscriptBuilder, side_question_prompt},
+    backend::{ContextBudget, TranscriptBuilder, side_question_prompt},
     input::PromptMessage,
 };
 use serde_json::Value;
@@ -142,6 +142,20 @@ impl State {
         Ok(claude_transcript(&snapshot.conversation.packed_messages()))
     }
 
+    pub(super) async fn context_budget(&self) -> Result<ContextBudget> {
+        if self.life.stopped() {
+            return Err(NanocodeError::AgentStopped);
+        }
+        let conversation = self.latest_boundary().await?.conversation;
+        Ok(ContextBudget {
+            window: self.context_window_tokens,
+            trigger: (!conversation.auto_compaction_suppressed
+                && self.session_context.settings.auto_compact != Some(false))
+            .then(|| self.compaction_threshold()),
+            estimated_input: conversation.active_context_tokens,
+        })
+    }
+
     pub(super) fn clear_side_view(&self) {
         self.keep_side_spare(self.side_view.set(None));
     }
@@ -226,6 +240,7 @@ impl State {
             return Err(NanocodeError::AgentStopped);
         }
         let transcript = self.side_transcript().await?;
+        let stored_transcript = transcript.clone();
         let (mut template, wire_profile) = self.side_template();
         let breakpoint = crate::cache_tail(&transcript);
         let mut messages = side_messages(transcript, &question);
@@ -256,8 +271,9 @@ impl State {
                 None,
                 0,
                 ResponseContext {
+                    paid: None,
                     origin: self.host_context.clone(),
-                    disable_tools: false,
+                    compaction: None,
                     force_text: false,
                     container: None,
                     previous_message_id: None,
@@ -268,6 +284,7 @@ impl State {
                     threaded: false,
                     preempt: None,
                     stamp: None,
+                    stored: Some(&stored_transcript),
                 },
             )
             .await

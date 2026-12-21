@@ -17,7 +17,7 @@ use serde::Serialize;
 pub use nanocode_types_core::events::{
     AGENT_EVENT_PROTOCOL_VERSION, AgentEvent, AgentEventKind, EventError,
 };
-use nanocode_types_core::events::{EventPayload, TextDeltaRef};
+use nanocode_types_core::events::{AgentOutput, EventPayload, TextDeltaRef, exact_raw_value};
 static PROCESS_MONOTONIC_EPOCH: OnceLock<Instant> = OnceLock::new();
 
 #[doc(hidden)]
@@ -777,7 +777,7 @@ impl EventChannel {
             text: Arc::from(pending.text.as_str()),
             model_elapsed_ns: key.model_elapsed_ns,
         };
-        let payload = encode_payload(key.kind, key.turn_id.as_deref(), &delta.borrowed())?;
+        let payload = encode_payload(key.kind, key.turn_id.as_deref(), &delta.borrowed())?.into();
         let seq = self.allocate_sequence()?;
         self.publish(TimedAgentEvent {
             event: AgentEvent {
@@ -832,7 +832,7 @@ fn encode_payload<P: Serialize>(
     kind: AgentEventKind,
     turn_id: Option<&str>,
     payload: &P,
-) -> Result<EventPayload, EventError> {
+) -> Result<Box<serde_json::value::RawValue>, EventError> {
     let encoded = if let Some(turn_id) = turn_id.filter(|_| kind != AgentEventKind::InputAccepted) {
         #[derive(Serialize)]
         struct TurnPayload<'a, P> {
@@ -840,9 +840,9 @@ fn encode_payload<P: Serialize>(
             payload: &'a P,
             turn_id: &'a str,
         }
-        EventPayload::encode(&TurnPayload { payload, turn_id })
+        exact_raw_value(&TurnPayload { payload, turn_id })
     } else {
-        EventPayload::encode(payload)
+        exact_raw_value(payload)
     };
     encoded.map_err(EventError::Encode)
 }
@@ -1096,6 +1096,24 @@ impl EventSink {
         payload: P,
         source_received_ns: Option<u64>,
     ) -> Result<u64, EventError> {
+        self.emit_payload(kind, payload, source_received_ns, Vec::new())
+    }
+
+    pub fn emit_tool_result<P: Serialize>(
+        &self,
+        payload: P,
+        outputs: Vec<AgentOutput>,
+    ) -> Result<u64, EventError> {
+        self.emit_payload(AgentEventKind::ToolResult, payload, None, outputs)
+    }
+
+    fn emit_payload<P: Serialize>(
+        &self,
+        kind: AgentEventKind,
+        payload: P,
+        source_received_ns: Option<u64>,
+        outputs: Vec<AgentOutput>,
+    ) -> Result<u64, EventError> {
         let channel = &self.publisher.channel;
         if (kind == AgentEventKind::ApiEvent && !self.raw_api_events)
             || channel.receivers_are_closed()
@@ -1108,7 +1126,7 @@ impl EventSink {
         let payload = encode_payload(kind, self.publisher.turn_id.as_deref(), &payload)?;
         channel.sequence(Op::Sink {
             kind,
-            payload,
+            payload: EventPayload::with_agent_outputs(payload, outputs),
             source_received_ns,
         })
     }

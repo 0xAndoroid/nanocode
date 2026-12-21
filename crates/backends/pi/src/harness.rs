@@ -1,8 +1,8 @@
 use crate::anthropic::AnthropicEndpoint;
 #[cfg(not(target_family = "wasm"))]
 use crate::anthropic::DEFAULT_ANTHROPIC_BASE_URL;
-use crate::driver::{Driver, DriverConfig, decode_checkpoint_messages};
-use crate::durability::{FAMILY, PiCheckpointFormat, decode_messages};
+use crate::driver::{Driver, DriverConfig, Inner};
+use crate::durability::{FAMILY, PiCheckpointFormat, PiCheckpointPayload};
 use crate::extract::PiExtract;
 use crate::fold::PiFold;
 use crate::google::GoogleEndpoint;
@@ -13,28 +13,39 @@ use crate::prompts::ContextFile;
 use crate::tools::local_tools;
 use crate::types::CacheRetention;
 use nanocode_agent_config::configuration::{
-    AgentResult, BuiltinFormats, RuntimeBackend, RuntimeRequest,
+    AgentResult, BuiltinFormats, HostServices, RuntimeBackend, RuntimeRequest, Settings,
 };
 use nanocode_agent_core::{
-    Agent, AgentHandle, BackendId, ForkRequest, HarnessFamily, Lineage, ModelSelection,
+    Agent, AgentHandle, BackendId, ForkPoint, ForkRequest, HarnessFamily, Lineage, ModelSelection,
     NanocodeError, Origin, Result, SpawnOptions, Thinking,
     backend::{AgentFactory, BackendFuture, BackendRuntime},
     events::AgentEvents,
 };
-use nanocode_durability::{CheckpointFormat, agent_error, facts::fold_facts};
+use nanocode_durability::{
+    CheckpointFormat, DurableSession, SessionRecord, SharedStore, agent_error,
+    facts::{ForkPolicy, fold_facts},
+};
 use nanocode_http::layer::Sender;
 use nanocode_process_contracts::ShellExecutor;
+use nanocode_tool_host::Tools;
 use nanocode_tool_host::deadline::Deadline;
 use nanocode_tool_host::runtime::ToolRuntime;
-use nanocode_tool_host::{ToolExposure, Tools};
 use std::path::PathBuf;
 use std::sync::Arc;
 
 pub const DEFAULT_MODEL: &str = "claude-opus-5-5";
 
-struct UnsupportedFactory;
+struct PiFactory {
+    owner: std::sync::OnceLock<std::sync::Weak<Inner>>,
+    harness: PiHarness,
+    settings: Settings,
+    services: Arc<dyn HostServices>,
+    workspace: Arc<std::path::Path>,
+    store: Option<SharedStore>,
+    router: Arc<dyn AgentFactory>,
+}
 
-impl AgentFactory for UnsupportedFactory {
+impl AgentFactory for PiFactory {
     fn spawn(
         &self,
         _parent: AgentHandle,
@@ -48,12 +59,79 @@ impl AgentFactory for UnsupportedFactory {
         })
     }
 
-    fn fork(
-        &self,
-        _parent: AgentHandle,
-        _request: ForkRequest,
-    ) -> BackendFuture<Result<(Agent, AgentEvents)>> {
-        Box::pin(async { Err(NanocodeError::UnsupportedCapability { capability: "fork" }) })
+    fn fork(&self, parent: AgentHandle, request: ForkRequest) -> BackendFuture<AgentResult> {
+        let owner = self.owner.get().and_then(std::sync::Weak::upgrade);
+        let mut harness = self.harness.clone();
+        let settings = self.settings.clone();
+        let services = Arc::clone(&self.services);
+        let workspace = Arc::clone(&self.workspace);
+        let store = self.store.clone();
+        let spawn_factory = Arc::clone(&self.router);
+        Box::pin(async move {
+            let policy = match request.point() {
+                ForkPoint::Latest if request.origin() == Origin::Fork => ForkPolicy::Ordinary,
+                ForkPoint::Compactable if request.origin() == Origin::Fork => {
+                    ForkPolicy::compactable()
+                }
+                _ => {
+                    return Err(NanocodeError::UnsupportedCapability {
+                        capability: "fork_at",
+                    });
+                }
+            };
+            let transient = request.is_transient();
+            harness.transient = transient;
+            let snapshot = owner
+                .ok_or(NanocodeError::AgentStopped)?
+                .fork_point(policy, transient)
+                .await?;
+            let session_id = request.requested_session_id().map_or_else(
+                || format!("pi-{}", nanocode_platform::uuid_v7()),
+                str::to_owned,
+            );
+            let lineage = Lineage::child_of(snapshot.lineage(), parent.session_id(), Origin::Fork);
+            let checkpoint = snapshot.with_identity(session_id.clone(), lineage.clone());
+            checkpoint.validate()?;
+            let model = checkpoint.model();
+            let stored =
+                !transient || crate::sim::mutated(crate::sim::Mutation::TransientForkPersists);
+            let durable_state = if let Some(store) = store.filter(|_| stored) {
+                let record =
+                    SessionRecord::root(&session_id, model.clone(), Some(workspace.to_path_buf()))
+                        .with_lineage(lineage);
+                Some(
+                    DurableSession::open_shared_described(
+                        store,
+                        session_id.clone(),
+                        None,
+                        Some(record),
+                    )
+                    .await
+                    .map_err(agent_error)?,
+                )
+            } else {
+                None
+            };
+            harness
+                .build(RuntimeRequest {
+                    request: nanocode_agent_config::HarnessRequest {
+                        model,
+                        thinking: checkpoint.thinking(),
+                        options: SpawnOptions::new().session_id(session_id),
+                        parent: Some(parent),
+                        host_context: None,
+                        checkpoint: Some(checkpoint),
+                        durable_state,
+                        spawn_factory,
+                    },
+                    workspace,
+                    settings,
+                    services,
+                    defaults: Settings::default(),
+                    subagents: None,
+                })
+                .await
+        })
     }
 }
 
@@ -166,11 +244,14 @@ fn default_shell(
 
 #[derive(Clone, Default)]
 pub struct PiHarness {
+    transient: bool,
+    explicit_credentials: bool,
     anthropic: Option<AnthropicEndpoint>,
     anthropic_sender: Option<Arc<dyn Sender>>,
     openai: Option<OpenAiEndpoint>,
     google: Option<GoogleEndpoint>,
     google_sender: Option<Arc<dyn Sender>>,
+    provider_override: Option<crate::types::ProviderKind>,
     sender: Option<Arc<dyn Sender>>,
     workspace: Option<Arc<std::path::Path>>,
     tools: Option<Tools>,
@@ -188,6 +269,25 @@ impl PiHarness {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn require_explicit_api_key(mut self) -> Result<Self> {
+        use crate::types::ProviderKind;
+        let key = match self.provider_override {
+            Some(ProviderKind::Anthropic) => {
+                self.anthropic.as_ref().and_then(|e| e.api_key.as_deref())
+            }
+            Some(ProviderKind::OpenAi) => self.openai.as_ref().and_then(|e| e.api_key.as_deref()),
+            Some(ProviderKind::Google) => self.google.as_ref().and_then(|e| e.api_key.as_deref()),
+            None => None,
+        };
+        if key.is_none_or(|value| value.trim().is_empty()) {
+            return Err(NanocodeError::InvalidRequest(
+                "the selected Pi provider requires an explicit API key".into(),
+            ));
+        }
+        self.explicit_credentials = true;
+        Ok(self)
     }
 
     #[must_use]
@@ -222,6 +322,12 @@ impl PiHarness {
     #[must_use]
     pub fn google_sender(mut self, sender: Arc<dyn Sender>) -> Self {
         self.google_sender = Some(sender);
+        self
+    }
+
+    #[must_use]
+    pub const fn provider_kind(mut self, provider: crate::types::ProviderKind) -> Self {
+        self.provider_override = Some(provider);
         self
     }
 
@@ -344,7 +450,13 @@ impl RuntimeBackend for PiHarness {
     }
 
     fn gate_extract(&self, tools: Vec<String>) -> Option<Arc<dyn nanocode_gates::Extract>> {
-        Some(Arc::new(PiExtract::new(tools)))
+        let harness = self
+            .tools
+            .iter()
+            .filter(|_| !crate::sim::mutated(crate::sim::Mutation::HarnessToolsUnlisted))
+            .flat_map(Tools::registered_tools)
+            .map(|tool| tool.definition().name().to_owned());
+        Some(Arc::new(PiExtract::new(tools).offering(harness)))
     }
 
     fn build(&self, request: RuntimeRequest) -> BackendFuture<AgentResult> {
@@ -388,11 +500,17 @@ impl RuntimeBackend for PiHarness {
                     let store = state.shared_store();
                     let facts = state.facts();
                     let initial_fold = match &facts {
-                        Some(log) => Some(
-                            fold_facts::<PiFold>(log.as_ref())
+                        Some(log) => {
+                            let folded = fold_facts::<PiFold>(log.as_ref())
                                 .await
-                                .map_err(|error| agent_error(error.into()))?,
-                        ),
+                                .map_err(|error| agent_error(error.into()))?;
+                            if folded.seq() != 0 && !folded.state().format_ready() {
+                                return Err(NanocodeError::InvalidCheckpoint(
+                                    "Pi session has no current tool-log format".into(),
+                                ));
+                            }
+                            Some(folded)
+                        }
                         None => None,
                     };
                     if state.facts_only() && facts.is_some() {
@@ -412,18 +530,13 @@ impl RuntimeBackend for PiHarness {
                     } else {
                         let (owner, checkpoint) =
                             state.acquire_agent().await.map_err(agent_error)?;
-                        let decoded_val = checkpoint
+                        let checkpoint_payload = checkpoint
                             .as_ref()
-                            .and_then(|encoded| encoded.decode::<serde_json::Value>().ok());
-                        let checkpoint_payload = decoded_val.as_ref().and_then(|val| {
-                            serde_json::from_value::<crate::durability::PiCheckpointPayload>(
-                                val.clone(),
-                            )
-                            .ok()
-                        });
-                        let checkpoint_msgs = decoded_val
+                            .map(PiCheckpointPayload::decode)
+                            .transpose()?;
+                        let checkpoint_msgs = checkpoint_payload
                             .as_ref()
-                            .map(decode_messages)
+                            .map(|payload| payload.messages.clone())
                             .unwrap_or_default();
                         let fold_msgs = initial_fold
                             .as_ref()
@@ -448,21 +561,33 @@ impl RuntimeBackend for PiHarness {
                 None => (None, None, None, None, None, Vec::new(), None),
             };
 
-            let checkpoint_payload = durable_payload.or_else(|| {
-                spec.checkpoint.as_ref().and_then(|checkpoint| {
-                    checkpoint
-                        .payload()
-                        .decode::<crate::durability::PiCheckpointPayload>()
-                        .ok()
-                })
-            });
+            let has_stored_checkpoint = durable_payload.is_some();
+            let checkpoint_payload = match durable_payload {
+                Some(payload) => Some(payload),
+                None => spec
+                    .checkpoint
+                    .as_ref()
+                    .map(|checkpoint| {
+                        let value = checkpoint.payload().decode::<serde_json::Value>().map_err(
+                            |error| {
+                                NanocodeError::InvalidCheckpoint(format!(
+                                    "Pi checkpoint does not decode: {error}"
+                                ))
+                            },
+                        )?;
+                        PiCheckpointPayload::from_value(value)
+                            .map_err(NanocodeError::InvalidCheckpoint)
+                    })
+                    .transpose()?,
+            };
 
             let initial_messages = if !stored_messages.is_empty() {
                 stored_messages
-            } else if let Some(checkpoint) = &spec.checkpoint {
-                decode_checkpoint_messages(checkpoint)
             } else {
-                Vec::new()
+                checkpoint_payload
+                    .as_ref()
+                    .map(|payload| payload.messages.clone())
+                    .unwrap_or_default()
             };
 
             let lineage = spec
@@ -481,17 +606,47 @@ impl RuntimeBackend for PiHarness {
                 })
                 .unwrap_or_else(|| Lineage::root(session_id.clone()));
 
+            let forking = spec.parent.is_some() && lineage.origin == Origin::Fork;
+            if forking
+                && (has_stored_checkpoint
+                    || initial_fold.as_ref().is_some_and(|fold| fold.seq() != 0))
+            {
+                return Err(NanocodeError::InvalidCheckpoint(
+                    "Pi fork destination already holds history".into(),
+                ));
+            }
+            let model = match initial_messages
+                .iter()
+                .rev()
+                .find_map(|message| match message {
+                    crate::types::PiMessage::Assistant {
+                        model: Some(recorded),
+                        ..
+                    } => Some(recorded.clone()),
+                    _ => None,
+                })
+                .filter(|_| crate::sim::mutated(crate::sim::Mutation::ReopenKeepsRecordedModel))
+            {
+                Some(recorded) => Self::selection(recorded),
+                None => model,
+            };
+            let factory = Arc::new(PiFactory {
+                owner: std::sync::OnceLock::new(),
+                harness: harness.clone(),
+                settings: settings.clone(),
+                services: Arc::clone(&services),
+                workspace: Arc::clone(&workspace),
+                store: durable_store.clone(),
+                router: Arc::clone(&spec.spawn_factory),
+            });
             let (backend_runtime, events) = BackendRuntime::new(session_id.clone());
-            let handle = AgentHandle::new(
-                session_id.clone(),
-                model.clone(),
-                Arc::new(UnsupportedFactory),
-            )
-            .with_root_session_id(lineage.root_session_id.clone())
-            .with_origin(lineage.origin)
-            .with_spawn_factory(spec.spawn_factory.clone())
-            .with_child_journal(durable_journal);
+            let handle = AgentHandle::new(session_id.clone(), model.clone(), factory.clone())
+                .with_root_session_id(lineage.root_session_id.clone())
+                .with_origin(lineage.origin)
+                .with_spawn_factory(spec.spawn_factory.clone())
+                .with_child_journal(durable_journal);
 
+            let session_context = services.session_context();
             let selected_tools = if let Some(tools) = harness.tools.clone() {
                 tools
             } else if let Some(tools) = settings.tools.as_ref() {
@@ -500,7 +655,7 @@ impl RuntimeBackend for PiHarness {
                     .map_err(|error| NanocodeError::InvalidRequest(error.to_string()))?
             } else {
                 let shell = default_shell(services.as_ref())?;
-                local_tools(workspace.to_path_buf(), shell)
+                local_tools(workspace.to_path_buf(), shell, Arc::clone(&session_context))
                     .map_err(|error| NanocodeError::InvalidRequest(error.to_string()))?
             };
 
@@ -508,9 +663,7 @@ impl RuntimeBackend for PiHarness {
                 .prepare_tools(&handle, selected_tools, durable_store)
                 .map_err(|error| NanocodeError::InvalidRequest(error.to_string()))?;
 
-            let builder = selected_tools
-                .into_builder()
-                .exposure(ToolExposure::DirectOnly);
+            let builder = selected_tools.into_builder();
             #[cfg(not(target_family = "wasm"))]
             let builder = if crate::sim::mutated(crate::sim::Mutation::ConfiguredProvidersMissing) {
                 builder
@@ -524,19 +677,39 @@ impl RuntimeBackend for PiHarness {
             };
             let selected_tools = builder
                 .build()
-                .map_err(|error| NanocodeError::InvalidRequest(error.to_string()))?
+                .map_err(|error| NanocodeError::InvalidRequest(error.to_string()))?;
+            let selected_tools = if session_context.settings.python_only == Some(true)
+                && !crate::sim::mutated(crate::sim::Mutation::PythonOnlyNoShared)
+            {
+                use nanocode_tool_contracts::ToolCollection as _;
+                let shared = services
+                    .shared_tools(selected_tools.has_code_mode_host())
+                    .await?;
+                selected_tools
+                    .add_shared_tools(shared)
+                    .map_err(|error| NanocodeError::InvalidRequest(error.to_string()))?
+            } else {
+                selected_tools
+            };
+            let selected_tools = selected_tools
                 .for_session(&handle.session_environment())
                 .for_backend(handle.session_id(), FAMILY);
 
-            let tool_runtime =
-                ToolRuntime::new_with_tools(workspace.to_path_buf(), Vec::new(), &selected_tools);
+            let tool_runtime = ToolRuntime::new_with_tools(
+                workspace.to_path_buf(),
+                Vec::new(),
+                &selected_tools,
+                Arc::clone(&session_context),
+            );
 
-            let anthropic = harness
-                .anthropic
-                .clone()
-                .or_else(default_anthropic_endpoint);
-            let openai = harness.openai.clone().or_else(default_openai_endpoint);
-            let google = harness.google.clone().or_else(default_google_endpoint);
+            let mut anthropic = harness.anthropic.clone();
+            let mut openai = harness.openai.clone();
+            let mut google = harness.google.clone();
+            if !harness.explicit_credentials {
+                anthropic = anthropic.or_else(default_anthropic_endpoint);
+                openai = openai.or_else(default_openai_endpoint);
+                google = google.or_else(default_google_endpoint);
+            }
             let sender = match harness.sender.clone() {
                 Some(sender) => Some(sender),
                 None => native_sender().ok(),
@@ -616,10 +789,32 @@ impl RuntimeBackend for PiHarness {
                 } else {
                     (0, 0)
                 };
+            let initial_steps = initial_fold
+                .as_ref()
+                .filter(|fold| fold.seq() != 0)
+                .map(|fold| fold.state().steps)
+                .or_else(|| checkpoint_payload.as_ref().map(|payload| payload.steps))
+                .unwrap_or_default();
+            let fork_ends = checkpoint_payload
+                .as_ref()
+                .and_then(|payload| payload.ends.clone());
+            let initial_completed = checkpoint_payload
+                .filter(|_| fact_log.is_none())
+                .and_then(|payload| payload.completed);
+            let empty_fact_log =
+                fact_log.is_some() && initial_fold.as_ref().is_some_and(|fold| fold.seq() == 0);
             let driver = Driver::new(DriverConfig {
+                transient: harness.transient,
+                session_context,
+                initial_completed,
+                initial_steps,
                 session_id,
                 lineage,
-                workspace: workspace.to_path_buf(),
+                events: backend_runtime.events(),
+                workspace: selected_tools.replacement_workspace().map_or_else(
+                    || workspace.to_path_buf(),
+                    |(directory, _)| PathBuf::from(directory),
+                ),
                 model,
                 thinking,
                 max_output_tokens: harness.max_output_tokens,
@@ -634,6 +829,7 @@ impl RuntimeBackend for PiHarness {
                 openai,
                 google,
                 google_sender,
+                provider_override: harness.provider_override,
                 sender,
                 runtime: tool_runtime,
                 handle,
@@ -648,6 +844,16 @@ impl RuntimeBackend for PiHarness {
                 initial_last_est_tokens,
             });
 
+            if empty_fact_log {
+                driver.inner.start_format().await?;
+            }
+            factory
+                .owner
+                .set(Arc::downgrade(&driver.inner))
+                .map_err(|_| NanocodeError::AgentStopped)?;
+            if forking {
+                driver.inner.seed_fork(fork_ends).await?;
+            }
             let agent = backend_runtime.bind(driver);
             Ok((agent, events))
         })

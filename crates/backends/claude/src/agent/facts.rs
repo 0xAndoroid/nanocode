@@ -2,23 +2,67 @@ use super::*;
 use crate::MessageView;
 use crate::durability::{ClaudeDecision, ClaudeFacts, ClaudeFold};
 use crate::durability_rt::facts::{EffectResult, Fact, Intent, IntentTarget, ModelOut};
+use nanocode_tool_host::context_steps::ContextStepHeader;
 
 fn raw(value: &impl Serialize) -> Result<Box<serde_json::value::RawValue>> {
     serde_json::value::to_raw_value(value).map_err(provider_error)
 }
 
-fn tool_results(message: &Message) -> impl Iterator<Item = (&str, &ContentBlock)> {
-    message.content.iter().filter_map(|block| match block {
-        ContentBlock::ToolResult { tool_use_id, .. } => Some((tool_use_id.as_str(), block)),
-        _ => None,
-    })
+async fn render_missing(
+    facts: &ClaudeFacts,
+    turn: &str,
+    missing: Vec<String>,
+    results: &[ContentBlock],
+) -> Result<()> {
+    for id in missing {
+        if let Some(block) = results.iter().find(|block| match block {
+            ContentBlock::ToolResult { tool_use_id, .. } => *tool_use_id == id,
+            _ => false,
+        }) {
+            facts
+                .decide(turn, ClaudeDecision::Rendered(block.clone()))
+                .await?;
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn prepend_context(block: &mut ContentBlock, header: &ContextStepHeader) {
+    if let ContentBlock::ToolResult { content, .. } = block {
+        match content {
+            ToolResultContent::Text(text) => *text = header.prefixed(text),
+            ToolResultContent::Blocks(blocks) => {
+                blocks.insert(0, json!({"type": "text", "text": header.line}));
+            }
+        }
+    }
+}
+
+fn context_target(block: &ContentBlock) -> Option<&str> {
+    let ContentBlock::ToolResult {
+        content,
+        tool_use_id,
+        ..
+    } = block
+    else {
+        return None;
+    };
+    if let ToolResultContent::Blocks(blocks) = content
+        && !blocks.is_empty()
+        && blocks.iter().all(|block| block["type"] == "tool_reference")
+    {
+        return None;
+    }
+    Some(tool_use_id)
 }
 
 pub(super) struct SyncedHead {
     generation: u64,
     template: MessagesRequest,
     tokens: u64,
+    output_max_chars: Option<usize>,
     rendering: Option<crate::durability::Rendering>,
+    settings: Option<String>,
 }
 
 fn folded_template(template: &MessagesRequest) -> MessagesRequest {
@@ -115,6 +159,14 @@ impl State {
         self.facts().is_none_or(|facts| !facts.facts_only())
     }
 
+    fn recorded_output_limit(&self) -> Option<usize> {
+        if crate::sim::mutated(crate::sim::Mutation::OutputLimitUnrecorded) {
+            None
+        } else {
+            self.session_context.settings.tool_output_max_chars
+        }
+    }
+
     fn tool_result_tokens_bound(&self) -> u64 {
         self.tool_result_tokens
             .map_or(TOOL_RESULT_TOKEN_LIMIT, std::num::NonZeroU64::get)
@@ -155,12 +207,16 @@ impl State {
             None
         };
         let tokens = self.tool_result_tokens_bound();
+        let output_max_chars = self.recorded_output_limit();
         let policy = self.render_policy();
+        let settings = self.prefix_settings();
         let generation = facts.generation();
         let cached = self.facts_head.take();
         let head_matches = cached.as_ref().is_some_and(|head| {
             head.generation == generation
                 && head.tokens == tokens
+                && head.settings == settings
+                && head.output_max_chars == output_max_chars
                 && template.messages.is_empty()
                 && template.container.is_none()
                 && template.tool_choice.is_none()
@@ -198,28 +254,39 @@ impl State {
             previous_message_id.map(str::to_owned),
         );
         let stamp = messages.wire_stamp();
+        let held = settings.clone();
+        let context_step = conversation.context_step;
         let ((stale, uncarried, checked_head, indexed, unrendered, at, standing_out), stamped) =
             facts
                 .sync_probe(stamp, messages.len(), move |fold| {
                     let (container, previous_message_id) = carried;
                     let stale = match &check_head {
                         Some((template, rendering)) => {
-                            fold.template() != Some((template, tokens))
+                            fold.template() != Some((template, tokens, output_max_chars))
                                 || fold.rendering() != rendering.as_ref()
+                                || fold.prefix_settings() != held.as_deref()
                         }
                         None => false,
                     };
-                    let standing_out = standing_input.map(|(course, tasks)| {
-                        let tasks = tasks.and_then(|(fresh, tasks)| {
-                            let changed = fold.tasks().map_or(!fresh, |kept| *kept != tasks);
-                            changed.then_some(tasks)
-                        });
-                        (
-                            (*fold.course() != course).then_some(course),
-                            tasks,
-                            fold.code_rounds_total(),
-                        )
-                    });
+                    let standing_out = match standing_input {
+                        Some((course, tasks)) => {
+                            let tasks = tasks.and_then(|(fresh, tasks)| {
+                                let changed = fold.tasks().map_or(!fresh, |kept| *kept != tasks);
+                                changed.then_some(tasks)
+                            });
+                            Some((
+                                (*fold.course() != course).then_some(course),
+                                tasks,
+                                Some(fold.code_rounds_total()),
+                            ))
+                        }
+                        None if fold.course().context_step != context_step => {
+                            let mut course = fold.course().clone();
+                            course.context_step = context_step;
+                            Some((Some(course), None, None))
+                        }
+                        None => None,
+                    };
                     (
                         stale,
                         fold.container() != container.as_deref()
@@ -246,19 +313,27 @@ impl State {
                 generation: facts.generation(),
                 template: template.clone(),
                 tokens,
+                output_max_chars,
                 rendering: rendering.clone(),
+                settings: settings.clone(),
             });
             if stale {
                 let decision = match rendering {
                     Some(rendering) => ClaudeDecision::Rendering {
                         request: template,
+                        host_binding: self.host_binding(),
                         tool_result_tokens: tokens,
+                        tool_output_max_chars: output_max_chars,
                         policy: rendering.policy,
                         wire_profile: rendering.wire_profile,
+                        settings,
                     },
                     None => ClaudeDecision::Template {
                         request: template,
+                        host_binding: self.host_binding(),
                         tool_result_tokens: tokens,
+                        tool_output_max_chars: output_max_chars,
+                        settings,
                     },
                 };
                 facts.decide(turn, decision).await?;
@@ -288,30 +363,32 @@ impl State {
                 facts.decide(turn, ClaudeDecision::Tasks(tasks)).await?;
                 mutated = true;
             }
-            let held = conversation.code_calls.len();
-            let omitted = conversation.code_calls_omitted_rounds;
-            let total = omitted + held as u64;
-            if total != written {
-                let added = total
-                    .checked_sub(written)
-                    .ok_or_else(|| provider_error("Claude code rounds count backwards"))?;
-                let carried = usize::try_from(added).map_or(held, |added| added.min(held));
-                let rounds = conversation.code_calls[held - carried..]
-                    .iter()
-                    .map(serde_json::to_value)
-                    .collect::<serde_json::Result<Vec<_>>>()
-                    .map_err(provider_error)?;
-                facts
-                    .decide(
-                        turn,
-                        ClaudeDecision::CodeCalls {
-                            total,
-                            omitted,
-                            rounds,
-                        },
-                    )
-                    .await?;
-                mutated = true;
+            if let Some(written) = written {
+                let held = conversation.code_calls.len();
+                let omitted = conversation.code_calls_omitted_rounds;
+                let total = omitted + held as u64;
+                if total != written {
+                    let added = total
+                        .checked_sub(written)
+                        .ok_or_else(|| provider_error("Claude code rounds count backwards"))?;
+                    let carried = usize::try_from(added).map_or(held, |added| added.min(held));
+                    let rounds = conversation.code_calls[held - carried..]
+                        .iter()
+                        .map(serde_json::to_value)
+                        .collect::<serde_json::Result<Vec<_>>>()
+                        .map_err(provider_error)?;
+                    facts
+                        .decide(
+                            turn,
+                            ClaudeDecision::CodeCalls {
+                                total,
+                                omitted,
+                                rounds,
+                            },
+                        )
+                        .await?;
+                    mutated = true;
+                }
             }
         }
         if mutated {
@@ -325,13 +402,7 @@ impl State {
             };
             let results = message.view();
             Self::unload_stored(loaded);
-            for id in unrendered {
-                if let Some((_, block)) = tool_results(&results).find(|(result, _)| *result == id) {
-                    facts
-                        .decide(turn, ClaudeDecision::Rendered(block.clone()))
-                        .await?;
-                }
-            }
+            render_missing(facts, turn, unrendered, &results.content).await?;
         }
         let stamped = if mutated {
             facts.synced_known(stamp, messages.len()).await?
@@ -405,11 +476,132 @@ impl State {
         Ok(())
     }
 
+    pub(super) async fn sync_returned_course(
+        &self,
+        turn: &str,
+        (template, wire_profile): (&MessagesRequest, Option<&crate::FrozenWireProfile>),
+        conversation: &Conversation,
+    ) -> Result<()> {
+        let Some(facts) = self.facts() else {
+            return Ok(());
+        };
+        let tokens = self.tool_result_tokens_bound();
+        let output_max_chars = self.recorded_output_limit();
+        let policy = self.render_policy();
+        let folded = folded_template(template);
+        let decision = match facts.facts_only() {
+            true => {
+                let wire_profile = wire_profile.cloned().ok_or_else(|| {
+                    provider_error("a facts-only Claude session renders from a frozen wire profile")
+                })?;
+                ClaudeDecision::Rendering {
+                    request: folded,
+                    host_binding: self.host_binding(),
+                    tool_result_tokens: tokens,
+                    tool_output_max_chars: output_max_chars,
+                    policy,
+                    wire_profile,
+                    settings: self.prefix_settings(),
+                }
+            }
+            false => ClaudeDecision::Template {
+                request: folded,
+                host_binding: self.host_binding(),
+                tool_result_tokens: tokens,
+                tool_output_max_chars: output_max_chars,
+                settings: self.prefix_settings(),
+            },
+        };
+        drop(self.facts_head.take());
+        facts.decide(turn, decision).await?;
+        if facts.facts_only() {
+            facts
+                .decide(turn, ClaudeDecision::Course(self.course(conversation)))
+                .await?;
+        }
+        Ok(())
+    }
+
     pub(super) async fn pin_facts(&self) -> Result<()> {
         let Some(facts) = self.facts().filter(|facts| facts.facts_only()) else {
             return Ok(());
         };
         facts.pin().await
+    }
+
+    pub(super) async fn render_context_step(
+        &self,
+        cursor: &Cursor,
+        conversation: &mut Conversation,
+        results: &mut [ContentBlock],
+        delivered: &[bool],
+        usage: &Usage,
+        replayed: bool,
+    ) -> Result<()> {
+        let Some((at, id)) =
+            results
+                .iter()
+                .zip(delivered)
+                .enumerate()
+                .find_map(|(at, (block, delivered))| {
+                    (*delivered)
+                        .then(|| context_target(block).map(|id| (at, id)))
+                        .flatten()
+                })
+        else {
+            return Ok(());
+        };
+        if replayed {
+            if let Some(facts) = self.facts() {
+                let id = id.to_owned();
+                let previous = conversation.context_step;
+                let restored = facts
+                    .read(move |fold| {
+                        let step = fold.course().context_step;
+                        (step > previous)
+                            .then(|| fold.result(&id).map(|block| (step, block)))
+                            .flatten()
+                    })
+                    .await?;
+                if let Some((step, block)) = restored {
+                    results[at] = block;
+                    conversation.context_step = step;
+                }
+            }
+            return Ok(());
+        }
+        let used = usage
+            .input_tokens
+            .saturating_add(usage.cache_read_input_tokens)
+            .saturating_add(usage.cache_creation_input_tokens);
+        let Some(header) = nanocode_tool_host::context_steps::for_session(
+            &self.session_context.settings,
+            conversation.context_step,
+            used,
+            self.context_window_tokens,
+        ) else {
+            return Ok(());
+        };
+        if let Some(facts) = self.facts() {
+            let turn = cursor.operation.as_deref().unwrap_or_default();
+            let missing = facts.read(ClaudeFold::unrendered).await?;
+            Box::pin(async {
+                render_missing(facts, turn, missing, results).await?;
+                facts
+                    .decide(
+                        turn,
+                        ClaudeDecision::ContextPrefix {
+                            call_id: id.to_owned(),
+                            header: header.clone(),
+                        },
+                    )
+                    .await
+            })
+            .await?;
+        }
+        prepend_context(&mut results[at], &header);
+        conversation.context_step = header.step;
+        Ok(())
     }
 
     pub(super) async fn render_round(&self, turn: &str, messages: &[HistoryMessage]) -> Result<()> {
@@ -437,14 +629,7 @@ impl State {
         };
         let results = message.view();
         Self::unload_stored(loaded);
-        for id in unrendered {
-            if let Some((_, block)) = tool_results(&results).find(|(result, _)| *result == id) {
-                facts
-                    .decide(turn, ClaudeDecision::Rendered(block.clone()))
-                    .await?;
-            }
-        }
-        Ok(())
+        render_missing(facts, turn, unrendered, &results.content).await
     }
 
     async fn splice_facts(
@@ -752,42 +937,31 @@ impl State {
         facts.commit(fact).await.map(drop)
     }
 
-    pub(super) async fn fact_compaction(
-        &self,
-        turn: &str,
-        retained: usize,
-        response: &crate::MessageResponse,
-    ) -> Result<()> {
-        let Some(facts) = self.facts().filter(|facts| !facts.facts_only()) else {
-            return Ok(());
-        };
-        let retained =
-            u32::try_from(retained).map_err(|_| provider_error("a compaction outgrows u32"))?;
-        facts
-            .decide(turn, ClaudeDecision::Compacting { retained })
-            .await?;
-        let fact = Fact::ModelOut(ModelOut {
-            turn: turn.to_owned(),
-            response: raw(response)?,
-            content: None,
-            duration_ns: None,
-            attempt: None,
-            time_to_first_event_ns: None,
-            time_to_first_output_ns: None,
-            replayed: false,
-        });
-        facts.commit(fact).await.map(drop)
-    }
-
     pub(super) async fn fact_compacted(
         &self,
-        turn: &str,
+        cursor: &Cursor,
         response: &crate::MessageResponse,
-        replacement: &[HistoryMessage],
-        (container, rapid, course): (Option<&str>, u8, crate::durability::ClaudeCourse),
+        context: &Conversation,
     ) -> Result<()> {
-        let Some(facts) = self.facts().filter(|facts| facts.facts_only()) else {
+        let Some(facts) = self.facts() else {
             return Ok(());
+        };
+        let turn = cursor.operation.as_deref().unwrap_or_default();
+        let replacement = context.packed_messages();
+        let rapid = context.rapid_compactions;
+        let course = self.course(context);
+        let container = context.container.as_deref();
+        let head = ClaudeDecision::Rendering {
+            request: folded_template(&cursor.template),
+            tool_result_tokens: self.tool_result_tokens_bound(),
+            tool_output_max_chars: self.recorded_output_limit(),
+            policy: self.render_policy(),
+            wire_profile: cursor
+                .wire_profile
+                .clone()
+                .ok_or_else(|| provider_error("missing compaction wire profile"))?,
+            settings: self.live_settings.clone(),
+            host_binding: cursor.host_binding.clone(),
         };
         let tasks = self.standing_tasks()?;
         let mut lasting = facts
@@ -795,11 +969,10 @@ impl State {
             .await?;
         lasting.turn = (!turn.is_empty()).then(|| turn.to_owned());
         let decision = ClaudeDecision::Compacted {
-            messages: self.typed_messages(replacement).await?,
+            messages: self.typed_messages(&replacement).await?,
             container: container.map(str::to_owned),
             lasting: Box::new(lasting),
         };
-        facts.decide(turn, decision).await?;
         let fact = Fact::ModelOut(ModelOut {
             turn: turn.to_owned(),
             response: raw(response)?,
@@ -810,22 +983,58 @@ impl State {
             time_to_first_output_ns: None,
             replayed: false,
         });
-        facts.commit(fact).await?;
         facts
-            .put_synced(None, replacement.iter().map(HistoryMessage::wire).collect())
-            .await
+            .compaction(
+                turn,
+                head,
+                decision,
+                fact,
+                replacement.iter().map(HistoryMessage::wire).collect(),
+            )
+            .await?;
+        drop(self.facts_head.take());
+        self.facts_held.store(0, Ordering::Release);
+        Ok(())
+    }
+
+    pub(super) async fn interrupted_result(
+        &self,
+        cursor: &Cursor,
+        id: &str,
+    ) -> Result<ContentBlock> {
+        let result = ContentBlock::tool_result(id, StartedToolCall::REASON, true);
+        let Some(facts) = self.facts() else {
+            return Ok(result);
+        };
+        if crate::sim::mutated(crate::sim::Mutation::InterruptedResultDropped) {
+            return Ok(result);
+        }
+        let turn = cursor.operation.as_deref().unwrap_or_default();
+        let call = id.to_owned();
+        facts
+            .decide_with(turn, move |fold| {
+                Ok(fold
+                    .result(&call)
+                    .is_none()
+                    .then_some(ClaudeDecision::Rendered(result)))
+            })
+            .await?;
+        facts.read(result_of(id)).await?.ok_or_else(|| {
+            durable::recovery_error("an interrupted Claude tool has no result in its fact log")
+        })
     }
 
     pub(super) async fn abandoned(&self, id: &str) -> Result<Option<ContentBlock>> {
         let Some(facts) = self.facts() else {
             return Ok(None);
         };
+        let reconciles = facts.reconciles();
         let open = facts
             .read({
                 let id = id.to_owned();
                 move |fold| {
                     fold.open_call(&id)
-                        .is_some_and(|call| call.intended && !call.output)
+                        .is_some_and(|call| (call.intended || reconciles) && !call.output)
                 }
             })
             .await?;
@@ -849,11 +1058,10 @@ impl State {
         Ok(result)
     }
 
-    pub(super) async fn unanswered_intent(&self, id: &str, tool: &str) -> Result<bool> {
+    pub(super) async fn unanswered_intent(&self, id: &str) -> Result<bool> {
         let Some(facts) = self.facts().filter(|facts| {
             facts.facts_only()
                 && (!facts.reconciles()
-                    || nanocode_gates::cells::replayed(tool)
                     || crate::sim::mutated(crate::sim::Mutation::FactsReconcileIgnored))
         }) else {
             return Ok(false);

@@ -111,7 +111,7 @@ async fn run_prompt(
 ) -> Result<String, String> {
     let app_data = home.join("app_data");
     let harness = build_harness(Arc::clone(&sender), app_data, home);
-    let runtime = Nanocode::builder()
+    let runtime = Nanocode::builder(crate::context())
         .instructions(EXTRA_INSTRUCTIONS)
         .runner_management(false)
         .thinking(Thinking::Low)

@@ -69,6 +69,12 @@ pub enum ResponsesError {
         seconds: u64,
     },
 
+    Stalled {
+        seconds: u64,
+        ignored_frames: u64,
+        last_ignored_type: Option<String>,
+    },
+
     InvalidJson(serde_json::Error),
 
     UnexpectedBinary,
@@ -103,6 +109,14 @@ pub enum ResponsesError {
         event: String,
     },
 
+    InvalidAudioRequest {
+        event: String,
+    },
+
+    InvalidFileRequest {
+        event: String,
+    },
+
     InvalidToolSchema {
         source: Box<Self>,
 
@@ -118,6 +132,7 @@ pub enum ResponsesError {
     },
 
     HttpRejected {
+        reset_at: Option<u64>,
         status: u16,
 
         body: String,
@@ -198,8 +213,22 @@ impl std::fmt::Display for ResponsesError {
             ),
             Self::ReceiveTimeout { seconds } => write!(
                 formatter,
-                "the Responses WebSocket sent no frame for {seconds} seconds; the stream stalled"
+                "no Responses WebSocket event for {seconds} seconds; the stream stalled"
             ),
+            Self::Stalled {
+                seconds,
+                ignored_frames,
+                last_ignored_type,
+            } => match last_ignored_type {
+                Some(kind) => write!(
+                    formatter,
+                    "no model progress for {seconds} seconds after {ignored_frames} ignored frames (last: {kind}); the stream stalled"
+                ),
+                None => write!(
+                    formatter,
+                    "no model progress for {seconds} seconds ({ignored_frames} ignored frames); the stream stalled"
+                ),
+            },
             Self::InvalidJson(..) => {
                 formatter.write_str("Responses WebSocket event was not valid JSON")
             }
@@ -226,6 +255,14 @@ impl std::fmt::Display for ResponsesError {
             Self::InvalidImageRequest { event } => write!(
                 formatter,
                 "Responses API rejected invalid image data: {event}"
+            ),
+            Self::InvalidAudioRequest { event } => write!(
+                formatter,
+                "Responses API rejected invalid audio data: {event}"
+            ),
+            Self::InvalidFileRequest { event } => write!(
+                formatter,
+                "Responses API rejected invalid file data: {event}"
             ),
             Self::InvalidToolSchema { source, .. } => write!(formatter, "{source}"),
             Self::HttpRequest { detail, .. } => {
@@ -319,6 +356,7 @@ impl ResponsesError {
                 ("receive_transport", None)
             }
             Self::ReceiveTimeout { .. } => ("receive_timeout", None),
+            Self::Stalled { .. } => ("stream_timeout", None),
             Self::Api { event, retry_after } => (retryable_api_error(event)?.0, *retry_after),
 
             Self::HttpRequest { detail, .. } if invalid_provider_stream(detail) => return None,
@@ -334,6 +372,7 @@ impl ResponsesError {
                 body,
                 retry_after,
                 should_retry,
+                ..
             } if should_retry.unwrap_or_else(|| {
                 retry::retryable_status_with_body(*status, body) && !api_error_is_terminal(body)
             }) =>
@@ -355,7 +394,7 @@ impl ResponsesError {
 
     pub(crate) fn is_stall(&self) -> bool {
         match self {
-            Self::ReceiveTimeout { .. } => true,
+            Self::ReceiveTimeout { .. } | Self::Stalled { .. } => true,
             Self::HttpRequest {
                 detail,
                 timeout: true,
@@ -369,8 +408,23 @@ impl ResponsesError {
         *self = match std::mem::replace(self, Self::UnexpectedEnd) {
             Self::ReceiveTimeout { seconds } => Self::Receive {
                 detail: format!(
-                    "the Responses WebSocket sent no frame for {seconds} seconds, twice in a row; the stream stalled"
+                    "no Responses WebSocket event for {seconds} seconds, twice in a row; the stream stalled"
                 ),
+                reconnectable: false,
+            },
+            Self::Stalled {
+                seconds,
+                ignored_frames,
+                last_ignored_type,
+            } => Self::Receive {
+                detail: match last_ignored_type {
+                    Some(kind) => format!(
+                        "no model progress for {seconds} seconds, twice in a row, after {ignored_frames} ignored frames (last: {kind}); the stream stalled"
+                    ),
+                    None => format!(
+                        "no model progress for {seconds} seconds, twice in a row ({ignored_frames} ignored frames); the stream stalled"
+                    ),
+                },
                 reconnectable: false,
             },
             Self::HttpRequest {
@@ -450,6 +504,7 @@ impl ResponsesError {
             Self::UnexpectedEnd => "premature_close",
             Self::Receive { .. } => "receive",
             Self::ReceiveTimeout { .. } => "receive_timeout",
+            Self::Stalled { .. } => "stream_timeout",
             Self::InvalidJson(_) => "invalid_json",
             Self::UnexpectedBinary => "unexpected_binary",
             Self::EncodeRequest(_) => "encode_request",
@@ -468,6 +523,8 @@ impl ResponsesError {
             Self::Api { .. } => "api",
             Self::ContextWindowExceeded { .. } => "context_window_exceeded",
             Self::InvalidImageRequest { .. } => "invalid_image_request",
+            Self::InvalidAudioRequest { .. } => "invalid_audio_request",
+            Self::InvalidFileRequest { .. } => "invalid_file_request",
             Self::InvalidToolSchema { .. } => "invalid_tool_schema",
             Self::HttpRequest { detail, .. } if invalid_provider_stream(detail) => {
                 "invalid_provider_stream"
@@ -495,6 +552,44 @@ impl ResponsesError {
     #[must_use]
     pub const fn is_interrupted(&self) -> bool {
         matches!(self, Self::Interrupted { .. })
+    }
+
+    #[must_use]
+    pub fn is_rate_limited(&self) -> bool {
+        match self {
+            Self::HttpRejected { status: 429, .. }
+            | Self::HandshakeRejected { status: 429, .. } => true,
+            Self::Api { event, .. } | Self::HttpRejected { body: event, .. } => {
+                api_error_throttle(event).is_some()
+                    || retryable_api_error(event)
+                        .is_some_and(|(class, _)| class == "api_rate_limit")
+            }
+            _ => false,
+        }
+    }
+
+    #[must_use]
+    pub fn rate_limit_reset_unix_secs(&self) -> Option<u64> {
+        match self {
+            Self::HttpRejected {
+                reset_at: Some(reset),
+                ..
+            } => Some(*reset),
+            Self::HttpRejected {
+                retry_after: Some(retry_after),
+                ..
+            }
+            | Self::HandshakeRejected {
+                retry_after: Some(retry_after),
+                ..
+            } => Some(retry_after.deadline_unix_ms() / 1000),
+            Self::Api { event, .. } | Self::HttpRejected { body: event, .. } => {
+                api_error_throttle(event).flatten().map(|delay| {
+                    (nanocode_platform::unix_millis() / 1000).saturating_add(delay.as_secs())
+                })
+            }
+            _ => None,
+        }
     }
 
     #[must_use]
@@ -605,17 +700,22 @@ impl ResponsesError {
         body: String,
         retry_after: Option<RetryAfter>,
         should_retry: Option<bool>,
+        reset_at: Option<u64>,
     ) -> Self {
         if status == 400 {
             let classified = Self::api_event(body.clone());
             if matches!(
                 classified,
-                Self::InvalidImageRequest { .. } | Self::ContextWindowExceeded { .. }
+                Self::InvalidImageRequest { .. }
+                    | Self::InvalidAudioRequest { .. }
+                    | Self::InvalidFileRequest { .. }
+                    | Self::ContextWindowExceeded { .. }
             ) {
                 return classified;
             }
         }
         Self::HttpRejected {
+            reset_at,
             status,
             body,
             retry_after,
@@ -643,30 +743,95 @@ impl ResponsesError {
             };
         }
 
-        let invalid_image_url = serde_json::from_str::<serde_json::Value>(&event)
-            .ok()
-            .is_some_and(|event| {
-                let error = event
-                    .get("error")
-                    .or_else(|| event.pointer("/response/error"));
-                error.is_some_and(|error| {
-                    error.get("type").and_then(serde_json::Value::as_str)
-                        == Some("invalid_request_error")
-                        && error.get("code").and_then(serde_json::Value::as_str)
-                            == Some("invalid_value")
-                        && error
-                            .get("param")
-                            .and_then(serde_json::Value::as_str)
-                            .is_some_and(|param| {
-                                param.starts_with("input[") && param.ends_with(".image_url")
-                            })
-                })
-            });
+        let parsed_event = serde_json::from_str::<serde_json::Value>(&event).ok();
+        let error_obj = parsed_event.as_ref().and_then(|event| {
+            event
+                .get("error")
+                .or_else(|| event.pointer("/response/error"))
+        });
+        let invalid_image_url = error_obj.is_some_and(|error| {
+            error.get("type").and_then(serde_json::Value::as_str) == Some("invalid_request_error")
+                && error.get("code").and_then(serde_json::Value::as_str) == Some("invalid_value")
+                && error
+                    .get("param")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|param| {
+                        param.starts_with("input[") && param.ends_with(".image_url")
+                    })
+        });
+        let invalid_audio_request = error_obj.is_some_and(|error| {
+            let is_invalid_req = error.get("type").and_then(serde_json::Value::as_str)
+                == Some("invalid_request_error");
+            let code = error.get("code").and_then(serde_json::Value::as_str);
+            let param = error.get("param").and_then(serde_json::Value::as_str);
+            let message = error.get("message").and_then(serde_json::Value::as_str);
+            let audio_code = matches!(
+                code,
+                Some("audio_too_large" | "invalid_audio" | "unsupported_audio_format")
+            );
+            let audio_param = is_invalid_req
+                && param.is_some_and(|param| {
+                    param.starts_with("input[")
+                        && (param.ends_with(".audio_url")
+                            || param.ends_with(".format")
+                            || param.contains(".format.")
+                            || param.contains("input_audio"))
+                });
+            let audio_message = is_invalid_req
+                && message.is_some_and(|msg| {
+                    let lower = msg.to_ascii_lowercase();
+                    lower.contains("input_audio")
+                        || lower.contains("audio_url")
+                        || lower.contains("audio_too_large")
+                });
+            audio_code || audio_param || audio_message
+        });
+        let invalid_file_request = error_obj.is_some_and(|error| {
+            let is_invalid_req = error.get("type").and_then(serde_json::Value::as_str)
+                == Some("invalid_request_error");
+            let code = error.get("code").and_then(serde_json::Value::as_str);
+            let param = error.get("param").and_then(serde_json::Value::as_str);
+            let message = error.get("message").and_then(serde_json::Value::as_str);
+            let file_code = matches!(
+                code,
+                Some(
+                    "file_too_large"
+                        | "invalid_file"
+                        | "unsupported_file_type"
+                        | "invalid_file_data"
+                )
+            );
+            let file_param = is_invalid_req
+                && param.is_some_and(|param| {
+                    param.starts_with("input[")
+                        && (param.ends_with(".file_data")
+                            || param.ends_with(".filename")
+                            || param.contains("input_file"))
+                });
+            let file_message = is_invalid_req
+                && message.is_some_and(|msg| {
+                    let lower = msg.to_ascii_lowercase();
+                    lower.contains("input_file")
+                        || lower.contains("file_data")
+                        || lower.contains("file_too_large")
+                });
+            file_code || file_param || file_message
+        });
         if invalid_image_url
             || api_error_has_code(&event, "invalid_image")
             || event.contains(INVALID_IMAGE_ERROR)
         {
             Self::InvalidImageRequest { event }
+        } else if invalid_audio_request
+            || api_error_has_code(&event, "audio_too_large")
+            || api_error_has_code(&event, "invalid_audio")
+        {
+            Self::InvalidAudioRequest { event }
+        } else if invalid_file_request
+            || api_error_has_code(&event, "file_too_large")
+            || api_error_has_code(&event, "invalid_file")
+        {
+            Self::InvalidFileRequest { event }
         } else if api_error_has_code(&event, "context_length_exceeded") {
             Self::ContextWindowExceeded { event }
         } else {
@@ -738,12 +903,22 @@ impl ResponsesError {
             Self::InvalidPayload { event, .. }
             | Self::Api { event, .. }
             | Self::ContextWindowExceeded { event }
-            | Self::InvalidImageRequest { event } => credentials.redact_in_place(event),
+            | Self::InvalidImageRequest { event }
+            | Self::InvalidAudioRequest { event }
+            | Self::InvalidFileRequest { event } => credentials.redact_in_place(event),
             Self::InvalidToolSchema { source, .. } => source.redact(credentials),
+            Self::Stalled {
+                last_ignored_type: Some(kind),
+                ..
+            } => credentials.redact_in_place(kind),
             Self::HostUnavailable
             | Self::HandshakeTimeout { .. }
             | Self::SendTimeout { .. }
             | Self::ReceiveTimeout { .. }
+            | Self::Stalled {
+                last_ignored_type: None,
+                ..
+            }
             | Self::UnexpectedEnd
             | Self::InvalidJson(_)
             | Self::UnexpectedBinary

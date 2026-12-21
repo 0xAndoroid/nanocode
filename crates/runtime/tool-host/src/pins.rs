@@ -47,7 +47,7 @@ pub(crate) fn pin_code_mode(
     }
     for spec in specs {
         let contract = match spec.name() {
-            "exec" => digest(&(contract(spec), inputs)),
+            "exec" | "python" => digest(&(contract(spec), inputs)),
             "wait" => contract(spec),
             _ => continue,
         };

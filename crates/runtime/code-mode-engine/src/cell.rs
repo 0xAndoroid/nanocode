@@ -19,12 +19,12 @@ use serde_json::{Value, value::RawValue};
 
 use nanocode_tool_contracts::ToolOutputContent;
 
-use nanocode_cell_journal::{CellJournaling, JournalEntry, JournalWriter};
 pub(crate) use crate::setup::{BOOTSTRAP_MODULE, NEXT, RUN_CELL};
 use crate::setup::{
     CATALOG, CLEAR_TIMEOUT, CONTENT, Definitions, EXIT, LOAD, NOTIFY, SET_TIMEOUT, SETTLE, SETTLED,
     STORE, SYNC_TOOL, TEXT, TOOL, VALUE, YIELD,
 };
+use nanocode_cell_journal::{CellJournaling, JournalEntry, JournalWriter};
 
 pub enum RuntimeEvent {
     ToolCall {
@@ -935,9 +935,11 @@ impl ExecutionState {
         let content: ToolOutputContent = serde_json::from_str(content_json)
             .map_err(|error| Throw::type_error(format!("invalid output content: {error}")))?;
         let content = match content {
-            ToolOutputContent::InputAudio { ref audio_url }
-                if crate::audio::wav_duration_seconds(audio_url)
-                    .is_some_and(|duration| duration < 0.025) =>
+            ToolOutputContent::InputAudio {
+                ref audio_url,
+                ref format,
+            } if nanocode_audio::audio_duration_seconds(audio_url, format.as_ref())
+                .is_some_and(|duration| duration < nanocode_audio::MIN_AUDIO_DURATION_SECONDS) =>
             {
                 ToolOutputContent::InputText {
                     text: "Audio output omitted because the clip is shorter than 25 ms; use a longer clip.".to_owned(),
@@ -1161,6 +1163,8 @@ fn without_data_urls(text: String) -> String {
             "pass the value to image() to see it"
         } else if kind.starts_with("audio/") {
             "pass the value to audio() to hear it"
+        } else if kind == "application/pdf" {
+            "pass the value to file() to read it"
         } else {
             "write it to a file to use it"
         };

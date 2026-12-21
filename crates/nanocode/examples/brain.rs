@@ -8,8 +8,7 @@ mod native {
 
     use nanocode::{
         Claude, ClaudeClient, ClaudeHarness, ClaudeModel, Codex, CodexHarness, HarnessFamily,
-        Model, ModelSelection, Nanocode, PromptRequest, RuntimeDefaults, Thinking,
-        Tools,
+        Model, ModelSelection, Nanocode, PromptRequest, RuntimeDefaults, Thinking, Tools,
         agent::ExecutionEnvironment,
         claude::ClaudeEnvironment,
         durability::{SessionStore, TurnStatus},
@@ -175,7 +174,10 @@ Examples:
         }
     }
 
-    async fn store(args: &Args) -> Result<(SessionStore, Arc<gates::GateFacts>)> {
+    async fn store(
+        args: &Args,
+        context: &Arc<nanocode_home::SessionContext>,
+    ) -> Result<(SessionStore, Arc<gates::GateFacts>)> {
         let facts = match &args.store {
             Some(path) => {
                 let (_, logs) = gates::gate_sessions(
@@ -184,7 +186,9 @@ Examples:
                 );
                 Arc::clone(logs.facts())
             }
-            None => nanocode::Defaults::default_gates().ok_or("no default gate log")??,
+            None => nanocode::Defaults::new(Arc::clone(context))
+                .default_gates()
+                .ok_or("no default gate log")??,
         };
         let store = nanocode::session_store(gates::GateStateStore::new(Arc::clone(&facts)))?;
         Ok((store, facts))
@@ -262,7 +266,15 @@ Examples:
             .unwrap_or("low")
             .parse::<Thinking>()?;
         let remote = remote(&args).await?;
-        let (store, facts) = store(&args).await?;
+        let context = Arc::new(nanocode_home::SessionContext::from_process_env(
+            nanocode_home::AgentHome::from_env()?
+                .nanocode_home()
+                .to_path_buf(),
+            nanocode_home::SessionSettings::default(),
+            nanocode_home::SessionShell::Disabled,
+            None,
+        ));
+        let (store, facts) = store(&args, &context).await?;
         let tools = Tools::builder().without_defaults().build()?;
         if tools.workspace_enabled()
             || tools.web_search_enabled()
@@ -271,7 +283,7 @@ Examples:
             return Err("brain unexpectedly enabled default tools".into());
         }
         let mut codex = CodexHarness::from(nanocode::OpenAi::default());
-        let mut claude = ClaudeHarness::from(ClaudeClient::default());
+        let mut claude = ClaudeHarness::from(ClaudeClient::signed_in(Arc::clone(&context)));
         if let Some(directory) = remote.as_ref().and_then(|(_, workspace)| workspace.clone()) {
             let working_directory = directory.clone();
             codex = codex.configure(move |builder| {
@@ -284,7 +296,7 @@ Examples:
                     .environment(ClaudeEnvironment::new().working_directory(directory.as_str())))
             });
         }
-        let mut builder = Nanocode::builder()
+        let mut builder = Nanocode::builder(context)
             .openai(codex)
             .claude(claude)
             .tools(tools)

@@ -4,10 +4,13 @@ use nanocode::tool_contract::{Tool, ToolCollection, ToolContext, ToolInput};
 use nanocode_agent_core::{AgentHandle, events::AgentEventKind};
 use nanocode_board::{Board, NewTask, Op, Phase, TaskId};
 use nanocode_code_mode::{
-    CodeModeToolset, ToolOutput,
-    code_mode::{CodeModeObserver, CodeModeRuntime},
+    ToolOutput, ToolOutputBody,
     contract::DEFAULT_TOOL_OUTPUT_TOKENS,
-    embedded::{HostFuture, OwnedToolContext},
+    embedded::{
+        CodeModeExecution, CodeModeHost, CodeModeHostError, CodeModeObserver, CodeModeUpdate,
+        NestedToolCall, OwnedToolContext,
+    },
+    remote::{RemoteClient, RemoteDelivery, RemoteFrame, RemoteLink, RemoteOperation, SentCalls},
 };
 use nanocode_dispatch::{Budgets, IntentState, Policy, Role};
 use nanocode_dispatcher::{BRIEF, Dispatcher, Pool};
@@ -15,10 +18,10 @@ use nanocode_durability_core::{
     OwnedState, OwnerId, OwnerToken, StateStore, StoreError, StoreFuture, StoreRecord, StoredState,
 };
 use nanocode_subagents::{
-    BoardAgents,
-    AgentDirectoryEntry, AgentId, AgentStartReport, AgentStatus, AgentTask, Coordination,
-    DEFAULT_MAX_SUBAGENTS, DISPATCH_LABEL, DISPATCH_POLL_MS, DISPATCH_ROLE, HostedView,
-    MessagePriority, MessagePurpose, Registry, ScopedAgentUpdate, SubagentControl, SubagentPool,
+    AgentDirectoryEntry, AgentId, AgentStartReport, AgentStatus, AgentTask, BoardAgents,
+    Coordination, DEFAULT_MAX_SUBAGENTS, DISPATCH_LABEL, DISPATCH_POLL_MS, DISPATCH_ROLE,
+    HostedView, MessagePriority, MessagePurpose, Registry, ScopedAgentUpdate, SubagentControl,
+    SubagentPool,
 };
 use nanocode_sync::mpsc::UnboundedReceiver;
 use nanocode_turnlog::{LogHost, MemoryLog};
@@ -28,7 +31,9 @@ use crate::{
     board::identity,
     executor::{Clock, Ended, Executor, Task},
     rng::Rng,
-    scripted::{Counts, Ledger, Script, ScriptedFactory, ScriptedStore, simulated_model},
+    scripted::{
+        Counts, Ledger, Script, ScriptedFactory, ScriptedStore, TurnFailure, simulated_model,
+    },
 };
 
 pub const CHILDREN_MIN: u64 = 1;
@@ -84,6 +89,10 @@ pub enum AgentsMutation {
     RestoreFailureCached,
     CapacityUntyped,
     KeptRedelivered,
+    FailedFollowUpDropsResult,
+    MessageResumeDropsResult,
+    FailedStartDropsResult,
+    LostCheckpointDropsResult,
     FactsJournaled,
     DirectoryIgnoresIds,
     DirectoryIncludesOutput,
@@ -97,11 +106,12 @@ pub enum AgentsMutation {
     WaitReadsOmittedCarrier,
     WaitDropsUnread,
     CodeModeBindsPostCell,
+    CompactDropsFlags,
     PlainFinalMessageRejected,
 }
 
 impl AgentsMutation {
-    const ALL: [Self; 36] = [
+    const ALL: [Self; 41] = [
         Self::None,
         Self::CancelIgnored,
         Self::ShutdownHangs,
@@ -124,6 +134,10 @@ impl AgentsMutation {
         Self::RestoreFailureCached,
         Self::CapacityUntyped,
         Self::KeptRedelivered,
+        Self::FailedFollowUpDropsResult,
+        Self::MessageResumeDropsResult,
+        Self::FailedStartDropsResult,
+        Self::LostCheckpointDropsResult,
         Self::FactsJournaled,
         Self::DirectoryIgnoresIds,
         Self::DirectoryIncludesOutput,
@@ -137,6 +151,7 @@ impl AgentsMutation {
         Self::WaitReadsOmittedCarrier,
         Self::WaitDropsUnread,
         Self::CodeModeBindsPostCell,
+        Self::CompactDropsFlags,
         Self::PlainFinalMessageRejected,
     ];
 
@@ -170,6 +185,10 @@ impl AgentsMutation {
             Self::RestoreFailureCached => "restore_failure_cached",
             Self::CapacityUntyped => "capacity_untyped",
             Self::KeptRedelivered => "kept_redelivered",
+            Self::FailedFollowUpDropsResult => "failed_follow_up_drops_result",
+            Self::MessageResumeDropsResult => "message_resume_drops_result",
+            Self::FailedStartDropsResult => "failed_start_drops_result",
+            Self::LostCheckpointDropsResult => "lost_checkpoint_drops_result",
             Self::FactsJournaled => "facts_journaled",
             Self::DirectoryIgnoresIds => "directory_ignores_ids",
             Self::DirectoryIncludesOutput => "directory_includes_output",
@@ -183,6 +202,7 @@ impl AgentsMutation {
             Self::WaitReadsOmittedCarrier => "wait_reads_omitted_carrier",
             Self::WaitDropsUnread => "wait_drops_unread",
             Self::CodeModeBindsPostCell => "code_mode_binds_post_cell",
+            Self::CompactDropsFlags => "compact_drops_flags",
             Self::PlainFinalMessageRejected => "plain_final_message_rejected",
         }
     }
@@ -946,70 +966,51 @@ async fn waits_once(ledger: &Arc<Ledger>, scenario: WaitCarrier) -> Result<(), S
         let tools =
             nanocode_subagents::install_tools(WaitTools::default(), root, Arc::clone(&registry))
                 .map_err(shown)?;
-        let tools = Arc::new(tools);
-        let turn = Arc::new(std::sync::atomic::AtomicU64::new(1));
-        let runtime = CodeModeRuntime::new_with_turn(Arc::clone(&turn));
-        let mut source = format!(
-            "// @exec: {{\"yield_time_ms\": {}}}\nconsole.log(await tools.wait_agent({}));",
-            bound.as_millis() / 4,
-            serde_json::json!({"agent_ids": ids, "timeout_ms": bound.as_millis()})
-        );
-        if matches!(scenario, WaitCarrier::Discarded) {
-            source.push_str("await tools.hold({});");
-        }
-        let context = OwnedToolContext::new("sim", session, "first", Arc::default(), 1000)
-            .with_turn_id(Some(Arc::from("cell")));
-        let yielded = runtime.execute(&source, tools.clone(), context).await;
-        if !yielded.cell.is_some_and(|cell| cell.running) {
+        let wait_tool = tools
+            .inner
+            .iter()
+            .find(|tool| tool.definition().name() == "wait_agent")
+            .ok_or("the subagent tools have no wait_agent")?;
+        let input = serde_json::value::to_raw_value(
+            &serde_json::json!({"agent_ids": ids, "timeout_ms": bound.as_millis()}),
+        )
+        .map_err(shown)?;
+        let context = ToolContext::new("sim", session, "first", &[], 1000)
+            .with_turn_id(Some("cell"))
+            .with_deferred_output();
+        let mut output = wait_tool
+            .execute(ToolInput::Function(input), context)
+            .await
+            .map_err(|error| format!("wait_agent failed: {error:?}"))?;
+        let report = output.structured_result();
+        if report["timed_out"] != false
+            || !matches!(
+                report["agents"][0]["status"]["state"].as_str(),
+                Some("completed" | "failed")
+            )
+        {
             return Err(format!(
-                "exec did not yield before wait_agent returned: {:?}",
-                yielded.output
+                "wait_agent did not report a terminal child: {report}"
             ));
         }
-        if matches!(scenario, WaitCarrier::Discarded) {
-            tools.gate.fire();
-            tools.holding.wait().await;
+        let receipts = output.take_receipts();
+        if receipts.is_empty() {
+            return Err("the deferred wait_agent returned no receipt".to_owned());
+        }
+        for receipt in &receipts {
+            receipt.carried_by(None);
         }
         publisher
             .publish_next(AgentEventKind::RunFailed, raw_run("cell", Some("failed"))?)
             .map_err(shown)?;
-        runtime
-            .control()
-            .detach_turn(1, &mut |_| Box::new(QuietCellObserver))
-            .await;
-        turn.store(2, std::sync::atomic::Ordering::Release);
-        runtime.control().begin_turn();
         publisher
             .publish_next(AgentEventKind::RunStarted, raw_run("observer", None)?)
             .map_err(shown)?;
-        tools.gate.fire();
         if matches!(scenario, WaitCarrier::Discarded) {
-            discard = Some(runtime);
+            discard = Some(receipts);
         } else {
-            let context = ToolContext::new("sim", session, "observe", &[], 1000)
-                .with_turn_id(Some("observer"));
-            let observed = runtime
-                .wait(r#"{"cell_id":1,"yield_time_ms":50}"#, context)
-                .await;
-            if !observed.success || !observed.cell.is_some_and(|cell| !cell.running) {
-                return Err(format!(
-                    "the next turn did not collect the yielded cell: {:?}",
-                    observed.output
-                ));
-            }
-            if !observed.nested_calls.iter().any(|call| {
-                call.success
-                    && call.name == "wait_agent"
-                    && call.structured_result["timed_out"] == false
-                    && matches!(
-                        call.structured_result["agents"][0]["status"]["state"].as_str(),
-                        Some("completed" | "failed")
-                    )
-            }) {
-                return Err(format!(
-                    "the yielded cell did not report a terminal child: {:?}",
-                    observed.output
-                ));
+            for receipt in &receipts {
+                receipt.carried_by_in_turn("observe", Some("observer"));
             }
         }
         "observer"
@@ -1072,8 +1073,8 @@ async fn waits_once(ledger: &Arc<Ledger>, scenario: WaitCarrier) -> Result<(), S
         }
         nanocode_sync::future::Either::Right((_, wait)) => wait,
     };
-    if let Some(runtime) = discard {
-        runtime.control().terminate_all(None).await;
+    if let Some(receipts) = discard {
+        drop(receipts);
     } else {
         let status = match scenario {
             WaitCarrier::Direct => "failed",
@@ -1101,14 +1102,12 @@ async fn waits_once(ledger: &Arc<Ledger>, scenario: WaitCarrier) -> Result<(), S
 struct QuietCellObserver;
 
 impl CodeModeObserver for QuietCellObserver {
-    fn update(&mut self, _: nanocode_code_mode::code_mode::CodeModeUpdate<'_>) {}
+    fn update(&mut self, _: CodeModeUpdate<'_>) {}
 }
 
 #[derive(Default)]
 struct WaitTools {
     inner: Vec<Arc<dyn Tool>>,
-    gate: nanocode_sync::Signal,
-    holding: nanocode_sync::Signal,
 }
 
 impl ToolCollection for WaitTools {
@@ -1120,38 +1119,137 @@ impl ToolCollection for WaitTools {
     }
 }
 
-impl CodeModeToolset for WaitTools {
-    fn nested_tool_metadata(&self) -> Vec<Value> {
-        vec![
-            serde_json::json!({"kind": "function", "name": "wait_agent", "tool_name": "wait_agent"}),
-            serde_json::json!({"kind": "function", "name": "hold", "tool_name": "hold"}),
-        ]
+struct AgentWaitLink {
+    scenario: WaitClaim,
+    pending: nanocode_sync::Slot<Option<(u64, String, Value)>>,
+    to_client: nanocode_sync::mpsc::UnboundedSender<RemoteFrame>,
+    from_hand: nanocode_sync::Slot<UnboundedReceiver<RemoteFrame>>,
+}
+
+impl RemoteLink for AgentWaitLink {
+    fn send(
+        &self,
+        frames: Vec<RemoteFrame>,
+        _delivery: RemoteDelivery,
+    ) -> nanocode_code_mode::embedded::HostFuture<'_, Result<(), CodeModeHostError>> {
+        for frame in frames {
+            match frame {
+                RemoteFrame::Request {
+                    id,
+                    operation:
+                        RemoteOperation::Execute {
+                            source,
+                            mut context,
+                            ..
+                        },
+                    ..
+                } => {
+                    let input: Value = serde_json::from_str(&source).unwrap_or(Value::Null);
+                    let origin = context.call_id.clone();
+                    let nested_id = format!("{origin}/code-1");
+                    context.call_id = nested_id.clone();
+                    let _ = self.pending.take();
+                    let _ = self.pending.put(Some((id, nested_id, input.clone())));
+                    let _ = self.to_client.send(RemoteFrame::Callback {
+                        id: 1,
+                        name: "wait_agent".to_owned(),
+                        input,
+                        freeform: false,
+                        context,
+                        hand: None,
+                    });
+                }
+                RemoteFrame::CallbackResult { id: 1, result } => {
+                    if let Some((req_id, nested_id, input)) = self.pending.take().flatten() {
+                        let (success, body) = match result {
+                            Ok(value) => (true, value.to_string()),
+                            Err(err) => (false, err),
+                        };
+                        let nested = NestedToolCall {
+                            call_id: nested_id,
+                            name: "wait_agent".to_owned(),
+                            input,
+                            output: ToolOutputBody::Text(body.clone()),
+                            structured_result: Value::Null,
+                            success,
+                            started_after_ns: 0,
+                            duration_ns: 0,
+                            metadata: None,
+                            settled_after_script: self.scenario == WaitClaim::CodeModePostCell,
+                        };
+                        let mut sent = SentCalls::new();
+                        if self.scenario == WaitClaim::CodeModePostCell {
+                            let start = CodeModeUpdate::NestedCallStarted {
+                                call_id: &nested.call_id,
+                                name: &nested.name,
+                                input: &nested.input,
+                            };
+                            let start_wire = sent.update(&start);
+                            sent.sent(&start);
+                            let _ = self.to_client.send(RemoteFrame::Update {
+                                id: req_id,
+                                update: start_wire,
+                            });
+                            let early = NestedToolCall {
+                                call_id: nested.call_id.clone(),
+                                name: nested.name.clone(),
+                                input: nested.input.clone(),
+                                output: ToolOutputBody::Text(body.clone()),
+                                structured_result: Value::Null,
+                                success,
+                                started_after_ns: 0,
+                                duration_ns: 0,
+                                metadata: None,
+                                settled_after_script: false,
+                            };
+                            let complete = CodeModeUpdate::NestedCallCompleted(&early);
+                            let complete_wire = sent.update(&complete);
+                            sent.sent(&complete);
+                            let _ = self.to_client.send(RemoteFrame::Update {
+                                id: req_id,
+                                update: complete_wire,
+                            });
+                        }
+                        let execution = CodeModeExecution {
+                            cell: None,
+                            output: ToolOutputBody::Text(body),
+                            success,
+                            nested_calls: vec![nested],
+                            notifications: Vec::new(),
+                            truncated: self.scenario == WaitClaim::CodeModeTruncated,
+                        };
+                        let _ = self.to_client.send(RemoteFrame::Reply {
+                            id: req_id,
+                            result: Ok(Some(sent.encode(&execution))),
+                        });
+                    }
+                }
+                _ => {}
+            }
+        }
+        Box::pin(async { Ok(()) })
     }
 
-    fn execute_nested<'a>(
-        &'a self,
-        name: &'a str,
-        input: Value,
-        context: ToolContext<'a>,
-    ) -> HostFuture<'a, ToolOutput> {
-        Box::pin(async move {
-            if name == "hold" {
-                self.holding.fire();
-                return std::future::pending().await;
-            }
-            self.gate.wait().await;
-            let tool = self
-                .inner
-                .iter()
-                .find(|tool| tool.definition().name() == name)
-                .unwrap();
-            tool.execute(
-                ToolInput::Function(serde_json::value::to_raw_value(&input).unwrap()),
-                context,
-            )
-            .await
-            .unwrap()
+    fn receive(
+        &self,
+    ) -> nanocode_code_mode::embedded::HostFuture<'_, Result<Vec<RemoteFrame>, CodeModeHostError>>
+    {
+        Box::pin(async {
+            let mut rx = self
+                .from_hand
+                .take()
+                .ok_or_else(|| CodeModeHostError::new("remote receive already taken"))?;
+            let next = rx.recv().await;
+            let _ = self.from_hand.put(rx);
+            let Some(frame) = next else {
+                return Err(CodeModeHostError::new("remote link closed"));
+            };
+            Ok(vec![frame])
         })
+    }
+
+    fn close<'a>(&'a self, _reason: &'a str) -> nanocode_code_mode::embedded::HostFuture<'a, ()> {
+        Box::pin(async {})
     }
 }
 
@@ -1404,52 +1502,36 @@ impl Admitted {
                 | WaitClaim::CodeModePostCell
                 | WaitClaim::CodeModeTruncated
         ) {
-            let runtime = CodeModeRuntime::new_with_turn(Arc::new(
-                std::sync::atomic::AtomicU64::new(1),
-            ));
             let wait_arg = serde_json::json!({
                 "agent_ids": [self.id],
                 "timeout_ms": self.bound.as_millis()
+            })
+            .to_string();
+            let (to_client, from_hand) = nanocode_sync::mpsc::unbounded_channel();
+            let link = AgentWaitLink {
+                scenario,
+                pending: nanocode_sync::Slot::new(None),
+                to_client,
+                from_hand: nanocode_sync::Slot::new(Some(from_hand)),
+            };
+            let (client, client_driver) = RemoteClient::new(link, None);
+            nanocode_platform::spawn(async move {
+                let _ = client_driver.await;
             });
-            let source = match scenario {
-                WaitClaim::CodeModeDelivered => {
-                    self.tools.gate.fire();
-                    format!("text(JSON.stringify(await tools.wait_agent({wait_arg})));")
-                }
-                WaitClaim::CodeModePostCell => {
-                    format!("tools.wait_agent({wait_arg});")
-                }
-                WaitClaim::CodeModeTruncated => {
-                    self.tools.gate.fire();
-                    format!(
-                        "// @exec: {{\"max_output_tokens\": 1}}\nconst r = await tools.wait_agent({wait_arg}); text(\"x\".repeat(4000) + JSON.stringify(r));"
-                    )
-                }
-                _ => unreachable!(),
-            };
-            let context = OwnedToolContext::new(
-                "sim",
-                self.session,
-                ADMITTED_EXEC,
-                Arc::default(),
-                1000,
-            )
-            .with_turn_id(Some(Arc::from(ADMITTED_TURN)));
-            let execution = if scenario == WaitClaim::CodeModePostCell {
-                let release = async {
-                    nanocode_platform::sleep(self.bound / 4).await;
-                    self.tools.gate.fire();
-                };
-                let (execution, ()) = nanocode_sync::join!(
-                    runtime.execute(&source, self.tools.clone(), context),
-                    release
-                );
-                execution
-            } else {
-                runtime
-                    .execute(&source, self.tools.clone(), context)
-                    .await
-            };
+            let remote_host = client.into_host(Vec::new());
+            let context =
+                OwnedToolContext::new("sim", self.session, ADMITTED_EXEC, Arc::default(), 1000)
+                    .with_turn_id(Some(Arc::from(ADMITTED_TURN)));
+            let mut observer = QuietCellObserver;
+            let execution = remote_host
+                .execute_with_local_tools(
+                    &wait_arg,
+                    context.as_context(),
+                    self.tools.inner.clone(),
+                    Some(&mut observer),
+                )
+                .await
+                .map_err(|error| format!("{scenario:?}: remote cell failed: {error}"))?;
             if !execution.success {
                 return Err(format!(
                     "{scenario:?}: Code Mode cell failed: {:?}",
@@ -1632,7 +1714,9 @@ fn read_by_model(
     }
     let started = serde_json::json!({"call_index": 1, "turn_id": ADMITTED_TURN});
     let completed = match carried_in_request {
-        true => serde_json::json!({"call_index": 1, "turn_id": ADMITTED_TURN, "tool_results": [call]}),
+        true => {
+            serde_json::json!({"call_index": 1, "turn_id": ADMITTED_TURN, "tool_results": [call]})
+        }
         false => serde_json::json!({"call_index": 1, "turn_id": ADMITTED_TURN}),
     };
     publish(publisher, AgentEventKind::ToolResult, &result)?;
@@ -1894,12 +1978,35 @@ async fn routed_once(shape: &Shape, ledger: &Arc<Ledger>) -> Result<(), String> 
 
 const KEPT_SESSION: &str = "kept-once";
 
+async fn submit_kept(tools: &WaitTools, ledger: &Ledger, child: &str) -> Result<(), String> {
+    let (_, input) = ledger
+        .pending_turn(child)
+        .ok_or_else(|| format!("{child} has no running turn to submit from"))?;
+    let context = ToolContext::new("sim", child, "submit", &[], DEFAULT_TOOL_OUTPUT_TOKENS)
+        .with_instruction_revision(input["instruction_revision"].as_u64());
+    let receipt = call_subagent_tool(
+        tools,
+        "submit_result",
+        serde_json::json!({"output": "kept"}),
+        context,
+    )
+    .await?
+    .structured_result();
+    if receipt["accepted"] != true {
+        return Err(format!("{child}'s submit_result was rejected: {receipt}"));
+    }
+    Ok(())
+}
+
 async fn kept_once(shape: &Shape, ledger: &Arc<Ledger>) -> Result<(), String> {
     let (registry, control, updates) = nanocode_subagents::channel(DEFAULT_MAX_SUBAGENTS);
     let root = AgentHandle::new(
         KEPT_SESSION,
         simulated_model(),
-        Arc::new(ScriptedFactory::new(Arc::clone(ledger))),
+        Arc::new(ScriptedFactory::with_final_message(
+            Arc::clone(ledger),
+            "finished",
+        )),
     );
     let tools = nanocode_subagents::install_tools(
         WaitTools::default(),
@@ -1907,7 +2014,6 @@ async fn kept_once(shape: &Shape, ledger: &Arc<Ledger>) -> Result<(), String> {
         Arc::clone(&registry),
     )
     .map_err(shown)?;
-    let child = format!("child-{}", ledger.counts().spawned);
     let [id] = nanocode_subagents::start_agents(&root, &registry, KEPT_SESSION, tasks(1))
         .await
         .map_err(|error| format!("start_agents for the kept result check failed: {error}"))?
@@ -1917,27 +2023,11 @@ async fn kept_once(shape: &Shape, ledger: &Arc<Ledger>) -> Result<(), String> {
     else {
         return Err("start_agents started other than one agent for one task".to_owned());
     };
-    let (_, input) = ledger
-        .pending_turn(&child)
-        .ok_or_else(|| format!("agent {id} has no running turn to submit from"))?;
-    let revision = input["instruction_revision"].as_u64();
-    let submit = tools
-        .inner
-        .iter()
-        .find(|tool| tool.definition().name() == "submit_result")
-        .ok_or("the subagent tools have no submit_result")?;
-    let context =
-        ToolContext::new("sim", &child, "submit", &[], 1000).with_instruction_revision(revision);
-    submit
-        .execute(
-            ToolInput::Function(
-                serde_json::value::to_raw_value(&serde_json::json!({"output": "kept"}))
-                    .map_err(shown)?,
-            ),
-            context,
-        )
+    let child = registry
+        .child_session_id(KEPT_SESSION, id)
         .await
-        .map_err(|error| format!("agent {id}'s submit_result failed: {error:?}"))?;
+        .map_err(shown)?;
+    submit_kept(&tools, ledger, &child).await?;
     let poll = Duration::from_millis(shape.script.step_latency_ms_min);
     let settled = async || -> Result<AgentStatus, String> {
         loop {
@@ -1953,8 +2043,11 @@ async fn kept_once(shape: &Shape, ledger: &Arc<Ledger>) -> Result<(), String> {
             nanocode_platform::sleep(poll).await;
         }
     };
+    let accepted = AgentStatus::Completed {
+        output: Value::from("kept"),
+    };
     let status = settled().await?;
-    if !matches!(status, AgentStatus::Completed { .. }) {
+    if status != accepted {
         return Err(format!(
             "agent {id} ended {status:?} after its submit_result was accepted"
         ));
@@ -1983,7 +2076,7 @@ async fn kept_once(shape: &Shape, ledger: &Arc<Ledger>) -> Result<(), String> {
         .map_err(|error| format!("a message to completed agent {id} failed: {error}"))?;
     nanocode_platform::sleep(poll).await;
     let status = settled().await?;
-    if !matches!(status, AgentStatus::Completed { .. }) {
+    if status != accepted {
         return Err(format!(
             "agent {id} ended {status:?} after a follow-up turn that kept its result"
         ));
@@ -2001,6 +2094,60 @@ async fn kept_once(shape: &Shape, ledger: &Arc<Ledger>) -> Result<(), String> {
             "a follow-up turn of agent {id} that kept its result while the parent's run held its unread completion sent that result to the parent again: {result:?}"
         ));
     }
+    let peer = nanocode_subagents::start_agent(&root, &registry, KEPT_SESSION, tasks(1).remove(0))
+        .await
+        .map_err(shown)?;
+    let sender = registry
+        .child_session_id(KEPT_SESSION, peer.agent_id)
+        .await
+        .map_err(shown)?;
+    let follow_up = || {
+        registry.send_message(
+            &sender,
+            None,
+            id,
+            MessagePriority::Deferred,
+            MessagePurpose::Coordinate,
+            None,
+            "peer follow-up".to_owned(),
+        )
+    };
+    ledger.fail_next_turn(&child, TurnFailure::Start);
+    if let Ok(receipt) = follow_up().await {
+        return Err(format!(
+            "agent {id}'s rejected start was admitted: {receipt:?}"
+        ));
+    }
+    let status = settled().await?;
+    if status != accepted {
+        return Err(format!(
+            "receipted_child_lost: agent {id} ended {status:?} after a rejected peer start"
+        ));
+    }
+    let pending = registry.activity(KEPT_SESSION).await.pending_completions;
+    if pending.iter().any(|(agent, _)| *agent == id) {
+        return Err(format!(
+            "agent {id}'s rejected start repeated its completion"
+        ));
+    }
+    ledger.fail_next_turn(&child, TurnFailure::Stream);
+    follow_up().await.map_err(shown)?;
+    let status = settled().await?;
+    if ledger.pending_turn(&child).is_none() {
+        return Err(format!("agent {id}'s peer turn did not hit the stream cut"));
+    }
+    if status != accepted {
+        return Err(format!(
+            "receipted_child_lost: agent {id} ended {status:?} after a failed peer follow-up, \
+             expected {accepted:?}"
+        ));
+    }
+    let notices = registry.deliver_completions(&parent, KEPT_SESSION).await;
+    if notices.iter().any(|(routed, _)| *routed == id) {
+        return Err(format!(
+            "agent {id}'s failed peer turn repeated its completion"
+        ));
+    }
     control
         .close_all(KEPT_SESSION)
         .await
@@ -2009,12 +2156,161 @@ async fn kept_once(shape: &Shape, ledger: &Arc<Ledger>) -> Result<(), String> {
     Ok(())
 }
 
-const PLAIN_FINAL_SESSION: &str = "plain-final";
+const KEPT_RESTART: &str = "kept-restart";
 
-async fn plain_final_message_accepted(
+async fn unread_kept(registry: &Registry, id: AgentId, poll: Duration) -> Result<u64, String> {
+    let pending = loop {
+        let activity = registry.activity(KEPT_RESTART).await;
+        if activity.active.is_empty() {
+            break activity.pending_completions;
+        }
+        nanocode_platform::sleep(poll).await;
+    };
+    let entry = registry
+        .directory(KEPT_RESTART, true, false)
+        .await
+        .map_err(shown)?
+        .into_iter()
+        .find(|entry| entry.agent_id == id)
+        .ok_or_else(|| format!("agent {id} disappeared from the directory"))?;
+    if !matches!(&entry.status, AgentStatus::Completed { output } if output == "kept") {
+        return Err(format!(
+            "receipted_child_lost: agent {id} published {:?} instead of its accepted result",
+            entry.status
+        ));
+    }
+    let revision = entry.completion_revision.ok_or("no completion revision")?;
+    if !pending.contains(&(id, revision)) {
+        return Err(format!(
+            "agent {id}'s completion {revision} not pending: {pending:?}"
+        ));
+    }
+    Ok(revision)
+}
+
+enum JournalStart {
+    Spawn,
+    MidFollowUp,
+}
+
+async fn kept_on_restart(
     shape: &Shape,
     ledger: &Arc<Ledger>,
+    start: JournalStart,
 ) -> Result<(), String> {
+    let poll = Duration::from_millis(shape.script.step_latency_ms_min);
+    let store = Arc::new(nanocode_subagents::MemorySubagentStore::new());
+    let root = AgentHandle::new(
+        KEPT_RESTART,
+        simulated_model(),
+        Arc::new(ScriptedFactory::with_final_message(
+            Arc::clone(ledger),
+            "finished",
+        )),
+    );
+    let (registry, control, updates) = nanocode_subagents::channel(DEFAULT_MAX_SUBAGENTS);
+    if matches!(start, JournalStart::Spawn) {
+        registry.set_store(store.clone());
+    }
+    let tools = nanocode_subagents::install_tools(
+        WaitTools::default(),
+        root.clone(),
+        Arc::clone(&registry),
+    )
+    .map_err(shown)?;
+    let started = nanocode_subagents::start_agents(&root, &registry, KEPT_RESTART, tasks(2))
+        .await
+        .map_err(shown)?;
+    let [target, peer] = started.as_slice() else {
+        return Err("the restart needs a child and a peer".to_owned());
+    };
+    let id = target.agent_id;
+    let child = registry
+        .child_session_id(KEPT_RESTART, id)
+        .await
+        .map_err(shown)?;
+    let sender = registry
+        .child_session_id(KEPT_RESTART, peer.agent_id)
+        .await
+        .map_err(shown)?;
+    submit_kept(&tools, ledger, &child).await?;
+    let unread = unread_kept(&registry, id, poll).await?;
+    ledger.redraw(&child);
+    registry
+        .send_message(
+            &sender,
+            None,
+            id,
+            MessagePriority::Deferred,
+            MessagePurpose::Coordinate,
+            None,
+            "peer follow-up".to_owned(),
+        )
+        .await
+        .map_err(shown)?;
+    if matches!(start, JournalStart::MidFollowUp) {
+        nanocode_platform::sleep(poll / 2).await;
+        if registry.activity(KEPT_RESTART).await.active != [id] {
+            return Err(format!(
+                "agent {id}'s peer turn was not running at journal startup"
+            ));
+        }
+        registry.set_store(store.clone());
+    }
+    control.close_all(KEPT_RESTART).await.map_err(shown)?;
+    drop((registry, control, updates, tools));
+    restore_kept(root, store, id, unread, poll, start).await
+}
+
+async fn restore_kept(
+    root: AgentHandle,
+    store: Arc<nanocode_subagents::MemorySubagentStore>,
+    id: AgentId,
+    unread: u64,
+    poll: Duration,
+    start: JournalStart,
+) -> Result<(), String> {
+    let (registry, control, updates) = nanocode_subagents::channel(DEFAULT_MAX_SUBAGENTS);
+    registry.set_store(store);
+    nanocode_subagents::install_tools(WaitTools::default(), root, Arc::clone(&registry))
+        .map_err(shown)?;
+    let report = registry.restore(KEPT_RESTART).await.map_err(shown)?;
+    match start {
+        JournalStart::Spawn => {
+            if report.interrupted != [id] {
+                return Err(format!(
+                    "expected the peer turn to be interrupted: {report:?}"
+                ));
+            }
+            let resumed = registry.resume_interrupted(KEPT_RESTART).await;
+            if !matches!(resumed.as_slice(), [(agent, Ok(receipt))] if *agent == id
+                && receipt.disposition == nanocode_subagents::MessageDisposition::Started)
+            {
+                return Err(format!(
+                    "agent {id} did not resume through a message: {resumed:?}"
+                ));
+            }
+        }
+        JournalStart::MidFollowUp => {
+            if !report.unrecoverable.contains(&id) || !report.interrupted.is_empty() {
+                return Err(format!("expected no checkpoint for agent {id}: {report:?}"));
+            }
+        }
+    }
+    let after = unread_kept(&registry, id, poll).await?;
+    if after != unread {
+        return Err(format!(
+            "agent {id}'s unread completion changed from {unread} to {after}"
+        ));
+    }
+    control.close_all(KEPT_RESTART).await.map_err(shown)?;
+    drop((registry, updates));
+    Ok(())
+}
+
+const PLAIN_FINAL_SESSION: &str = "plain-final";
+
+async fn plain_final_message_accepted(shape: &Shape, ledger: &Arc<Ledger>) -> Result<(), String> {
     let poll = Duration::from_millis(shape.script.step_latency_ms_min);
     let cases = [
         (
@@ -2058,9 +2354,10 @@ async fn plain_final_message_accepted(
         .map_err(|error| format!("start_agents for {session_id} failed: {error}"))?
         .into_iter()
         .map(|report| report.agent_id)
-        .collect::<Vec<_>>()[..]
-        else {
-            return Err(format!("start_agents for {session_id} returned unexpected count"));
+        .collect::<Vec<_>>()[..] else {
+            return Err(format!(
+                "start_agents for {session_id} returned unexpected count"
+            ));
         };
         let status = loop {
             let listed = registry
@@ -2827,6 +3124,9 @@ async fn drive(shape: &Shape, ledger: &Arc<Ledger>, clock: &Arc<Clock>) -> Resul
     ledger.trace("routed once");
     kept_once(shape, ledger).await?;
     ledger.trace("kept once");
+    kept_on_restart(shape, ledger, JournalStart::Spawn).await?;
+    kept_on_restart(shape, ledger, JournalStart::MidFollowUp).await?;
+    ledger.trace("kept on restart");
     plain_final_message_accepted(shape, ledger).await?;
     ledger.trace("plain final accepted");
     list_selection(shape, ledger).await?;
@@ -2899,6 +3199,24 @@ pub fn simulate(seed: u64, mutation: AgentsMutation) -> AgentOutcome {
     if mutation == AgentsMutation::KeptRedelivered {
         nanocode_subagents::sim::mutate(nanocode_subagents::sim::Mutation::KeptRedelivered);
     }
+    if mutation == AgentsMutation::MessageResumeDropsResult {
+        nanocode_subagents::sim::mutate(
+            nanocode_subagents::sim::Mutation::MessageResumeDropsResult,
+        );
+    }
+    if mutation == AgentsMutation::FailedStartDropsResult {
+        nanocode_subagents::sim::mutate(nanocode_subagents::sim::Mutation::FailedStartDropsResult);
+    }
+    if mutation == AgentsMutation::LostCheckpointDropsResult {
+        nanocode_subagents::sim::mutate(
+            nanocode_subagents::sim::Mutation::LostCheckpointDropsResult,
+        );
+    }
+    if mutation == AgentsMutation::FailedFollowUpDropsResult {
+        nanocode_subagents::sim::mutate(
+            nanocode_subagents::sim::Mutation::FailedFollowUpDropsResult,
+        );
+    }
     if mutation == AgentsMutation::FactsJournaled {
         nanocode_subagents::sim::mutate(nanocode_subagents::sim::Mutation::FactsJournaled);
     }
@@ -2940,6 +3258,9 @@ pub fn simulate(seed: u64, mutation: AgentsMutation) -> AgentOutcome {
     if mutation == AgentsMutation::CodeModeBindsPostCell {
         nanocode_code_mode::sim::mutate(nanocode_code_mode::sim::Mutation::BindsPostCell);
     }
+    if mutation == AgentsMutation::CompactDropsFlags {
+        nanocode_code_mode::sim::mutate(nanocode_code_mode::sim::Mutation::CompactDropsFlags);
+    }
     if mutation == AgentsMutation::PlainFinalMessageRejected {
         nanocode_subagents::sim::mutate(
             nanocode_subagents::sim::Mutation::PlainFinalMessageRejected,
@@ -2964,6 +3285,7 @@ pub fn simulate(seed: u64, mutation: AgentsMutation) -> AgentOutcome {
     let stop_ms = *outcome.as_ref().unwrap_or(&0);
     nanocode_board::sim::mutate(nanocode_board::sim::Mutation::None);
     nanocode_subagents::sim::mutate(nanocode_subagents::sim::Mutation::None);
+    nanocode_code_mode::sim::mutate(nanocode_code_mode::sim::Mutation::None);
     AgentOutcome {
         digest: ledger.digest(),
         wrong: outcome.err(),

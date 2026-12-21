@@ -3,11 +3,11 @@ use crate::{
     session::LiveSnapshot,
     stream::{DesktopMode, InterruptReason},
 };
-#[cfg(target_os = "macos")]
-use nanocode_tool_contracts::{ToolOutput, ToolOutputContent};
 use nanocode_tool_contracts::{
     Tool, ToolContext, ToolDefinition, ToolError, ToolInput, ToolResult, json_schema,
 };
+#[cfg(target_os = "macos")]
+use nanocode_tool_contracts::{ToolOutput, ToolOutputContent};
 #[cfg(target_os = "macos")]
 use nanocode_types::ImageDetail;
 #[cfg(target_os = "macos")]
@@ -226,7 +226,7 @@ impl Tool for DesktopTool {
                             "enum": ["list_apps", "launch_app", "list_windows", "observe", "click", "drag", "press_key", "type_text", "paste", "scroll", "set_value", "select_text", "perform_secondary_action", "run_steps", "screen_annotate", "interrupt", "resume", "turn_ended", "stream_status", "clipboard_read", "clipboard_write"]
                         },
                         "args": {"type": "object"},
-                        "detail": {"type": "string", "enum": ["low", "original", "auto"]}
+                        "detail": {"type": "string", "enum": ["low", "high", "original", "auto"], "description": "Image detail defaults to `high` (at most 1,568 px on the longest side). Use `original` for full resolution up to model and transport limits."}
                     },
                     "required": ["action"]
                 }),
@@ -308,7 +308,10 @@ impl Tool for DesktopTool {
                             _ => InterruptReason::UserEscape,
                         };
                         self.server.interrupt_now(reason);
-                        Ok(ToolOutput::text(format!("Interrupted ({}).", reason.name())))
+                        Ok(ToolOutput::text(format!(
+                            "Interrupted ({}).",
+                            reason.name()
+                        )))
                     }
                     ToolKind::Desktop => {
                         let action = value["action"]
@@ -333,9 +336,10 @@ impl Tool for DesktopTool {
                             }
                         }
                         let detail = match value["detail"].as_str() {
-                            Some("original" | "high") => ImageDetail::Original,
+                            Some("original") => ImageDetail::Original,
+                            Some("low") => ImageDetail::Low,
                             Some("auto") => ImageDetail::Auto,
-                            _ => ImageDetail::Low,
+                            _ => ImageDetail::High,
                         };
                         let res = self
                             .server
@@ -349,7 +353,10 @@ impl Tool for DesktopTool {
             #[cfg(not(target_os = "macos"))]
             {
                 let _ = (input, session_id, turn_id, InterruptReason::UserEscape);
-                Err("Native TURBO desktop control currently requires macOS ScreenCaptureKit.".into())
+                Err(
+                    "Native TURBO desktop control currently requires macOS ScreenCaptureKit."
+                        .into(),
+                )
             }
         })
     }

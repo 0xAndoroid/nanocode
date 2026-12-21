@@ -8,7 +8,7 @@ use nanocode_executor::TcpListener;
 
 use super::native::{
     Dial, DialStages, Role, Served, SocketPolicy, dial_staged, error, hand_core, request_headers,
-    serve, serve_tracked_stream, serving, validate_policy,
+    serve, serve_held_stream, serve_tracked_stream, serving, validate_policy,
 };
 use super::pricing::{HandPricing, Meter, Priced};
 use super::{ExecutorOptions, HandActivity};
@@ -62,6 +62,8 @@ pub type ConfirmRefusal =
     std::sync::Arc<dyn Fn(u16) -> nanocode_sync::future::BoxFuture<'static, bool> + Send + Sync>;
 
 pub struct Hand {
+    context: std::sync::Arc<nanocode_process::SessionContext>,
+    raise_open_files: bool,
     endpoint: HandEndpoint,
     token: String,
     name: Option<String>,
@@ -71,6 +73,7 @@ pub struct Hand {
     policy: SocketPolicy,
     activity: HandActivity,
     callback_hold: Option<Duration>,
+    keep_runtime: bool,
     device: Option<std::sync::Arc<dyn super::HandCapabilities>>,
     tools_only: bool,
     environment: Option<nanocode_code_mode::remote::HandEnvironment>,
@@ -83,16 +86,38 @@ pub struct Hand {
 }
 
 impl Hand {
-    pub fn connect(url: impl Into<String>, token: impl Into<String>, tools: crate::Tools) -> Self {
-        Self::new(HandEndpoint::Connect(url.into()), token.into(), tools)
+    pub fn connect(
+        url: impl Into<String>,
+        token: impl Into<String>,
+        tools: crate::Tools,
+        context: std::sync::Arc<nanocode_process::SessionContext>,
+    ) -> Self {
+        Self::new(
+            HandEndpoint::Connect(url.into()),
+            token.into(),
+            tools,
+            context,
+        )
     }
 
-    pub fn listen(address: SocketAddr, token: impl Into<String>, tools: crate::Tools) -> Self {
-        Self::new(HandEndpoint::Listen(address), token.into(), tools)
+    pub fn listen(
+        address: SocketAddr,
+        token: impl Into<String>,
+        tools: crate::Tools,
+        context: std::sync::Arc<nanocode_process::SessionContext>,
+    ) -> Self {
+        Self::new(HandEndpoint::Listen(address), token.into(), tools, context)
     }
 
-    fn new(endpoint: HandEndpoint, token: String, tools: crate::Tools) -> Self {
+    fn new(
+        endpoint: HandEndpoint,
+        token: String,
+        tools: crate::Tools,
+        context: std::sync::Arc<nanocode_process::SessionContext>,
+    ) -> Self {
         Self {
+            context,
+            raise_open_files: false,
             endpoint,
             token,
             name: None,
@@ -102,6 +127,7 @@ impl Hand {
             tools,
             policy: SocketPolicy::runner(),
             callback_hold: None,
+            keep_runtime: false,
             device: None,
             tools_only: false,
             environment: None,
@@ -201,6 +227,12 @@ impl Hand {
     }
 
     #[must_use]
+    pub const fn keep_runtime(mut self) -> Self {
+        self.keep_runtime = true;
+        self
+    }
+
+    #[must_use]
     pub const fn policy(mut self, policy: SocketPolicy) -> Self {
         self.policy = policy;
         self
@@ -239,6 +271,12 @@ impl Hand {
         Ok(name)
     }
 
+    #[must_use]
+    pub const fn raise_open_file_limit(mut self) -> Self {
+        self.raise_open_files = true;
+        self
+    }
+
     pub fn run<F>(
         self,
         mut events: F,
@@ -248,7 +286,9 @@ impl Hand {
     {
         Box::pin(async move {
             validate_policy(self.policy)?;
-            let _ = nanocode_process::raise_open_file_limit();
+            if self.raise_open_files {
+                let _ = nanocode_process::raise_open_file_limit();
+            }
             let directory = match self.directory {
                 Some(directory) => directory,
                 None => std::env::current_dir().map_err(error)?,
@@ -286,6 +326,7 @@ impl Hand {
                 tools_only: self.tools_only,
                 environment: self.environment.clone(),
                 moves: false,
+                keeps_runtime: false,
                 version: self.version.clone(),
                 host_info: self.host_info.clone().map(|source| {
                     let limits = self.host_info_limits;
@@ -308,6 +349,7 @@ impl Hand {
                         hand_core(
                             directory.clone(),
                             self.tools.clone(),
+                            std::sync::Arc::clone(&self.context),
                             options.clone(),
                             self.activity.clone(),
                         )
@@ -482,20 +524,40 @@ impl Hand {
                             "plaintext hand listeners require a loopback address; use a TLS proxy for remote access",
                         ));
                     }
+                    if self.keep_runtime && resumed {
+                        return Err(error(
+                            "a hand that keeps its runtime starts a new one; resume_runtime applies to hands that dial their brain",
+                        ));
+                    }
                     let listener = TcpListener::bind(address).await.map_err(error)?;
                     events(HandEvent::Listening {
                         endpoint: format!("ws://{}/", listener.local_addr().map_err(error)?),
                     });
+                    options.keeps_runtime = self.keep_runtime;
+                    let renew = |options: &ExecutorOptions| {
+                        hand_core(
+                            directory.clone(),
+                            self.tools.clone(),
+                            std::sync::Arc::clone(&self.context),
+                            options.clone(),
+                            self.activity.clone(),
+                        )
+                    };
+                    let mut held = self.keep_runtime.then(|| renew(&options));
                     let mut connections = nanocode_executor::JoinSet::new();
                     let (report, mut reports) = mpsc::unbounded_channel();
                     loop {
                         nanocode_sync::select! {
                             Some(event) = reports.recv() => events(event),
-                            Some(finished) = connections.join_next(), if !connections.is_empty() => {
-                                if let Err(issue) = finished {
-                                    events(HandEvent::Disconnected { reason: issue.to_string() });
-                                }
-                            }
+                            Some(finished) = connections.join_next(), if !connections.is_empty() => match finished {
+                                Err(issue) => events(HandEvent::Disconnected { reason: issue.to_string() }),
+                                Ok(true) => if let Some(core) = &mut held {
+                                    core.reset().await;
+                                    options.runtime_id = Some(nanocode_platform::uuid_v4().to_string());
+                                    *core = renew(&options);
+                                },
+                                Ok(false) => {}
+                            },
                             accepted = listener.accept() => match accepted {
                                 Ok((stream, peer)) => {
                                     nanocode_trace::debug!(target: "nanocode_code_mode::attachment",
@@ -503,21 +565,33 @@ impl Hand {
                                     let token = self.token.clone();
                                     let directory = directory.clone();
                                     let tools = self.tools.clone();
+                                    let context = std::sync::Arc::clone(&self.context);
                                     let options = options.clone();
                                     let activity = self.activity.clone();
                                     let meter = meter.clone();
                                     let report = report.clone();
+                                    let core = held.clone();
                                     nanocode_platform::spawn_joined(&mut connections, async move {
                                         let connected = || { let _ = report.send(HandEvent::BrainConnected { peer }); };
-                                        let result = serve_tracked_stream(
-                                            stream, &token, &directory, tools, policy, options,
-                                            activity, meter, connected,
-                                        ).await;
+                                        let (result, fenced) = match core {
+                                            Some(core) => {
+                                                let served = serve_held_stream(
+                                                    stream, &token, &core, policy, meter, connected,
+                                                ).await;
+                                                let fenced = fences(&served);
+                                                (served.result, fenced)
+                                            }
+                                            None => (serve_tracked_stream(
+                                                stream, &token, &directory, tools, context, policy,
+                                                options, activity, meter, connected,
+                                            ).await, false),
+                                        };
                                         let reason = match result {
                                             Ok(()) => format!("the brain at {peer} closed the connection"),
                                             Err(issue) => format!("{peer}: {issue}"),
                                         };
                                         let _ = report.send(HandEvent::Disconnected { reason });
+                                        fenced
                                     });
                                 }
                                 Err(issue) => events(HandEvent::Disconnected { reason: issue.to_string() }),
@@ -607,6 +681,14 @@ enum Settled {
 enum Next {
     Stop,
     Redial { fenced: bool },
+}
+
+fn fences(served: &Served) -> bool {
+    served.close_code == Some(POLICY_CLOSE)
+        || served.result.as_ref().is_err_and(|issue| {
+            issue.message() == nanocode_tool_host::attachment::ATTACHMENT_REVOKED_REASON
+                || issue.message() == super::HAND_REPLACED
+        })
 }
 
 async fn settle<F: FnMut(HandEvent)>(

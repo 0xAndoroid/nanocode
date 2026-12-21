@@ -30,6 +30,7 @@ use nanocode::{
     },
     tools::ToolContext,
 };
+use nanocode_agent_core::events::{AgentEvent, AgentEventKind, AgentEvents};
 use nanocode_backend_claude_client::{
     ANTHROPIC_SUBSCRIPTION_MESSAGES_URL, ClaudeToolSpec, ContentBlock, ContentDelta, Effort,
     Message, MessagesRequest, OutputConfig, Role, ServerToolDefinition, StopReason, StreamEvent,
@@ -60,6 +61,9 @@ const RUN_LIMIT_NS: u64 = 60_000_000_000;
 pub enum CrossProviderParityMutation {
     #[default]
     None,
+    MissingTextBlockEnd,
+    MissingReasoningStart,
+    LateTextBlockEnd,
     ClaudeOpenAiEffortDrift,
     ClaudeOpenAiRefusalDrift,
     ClaudeOpenAiSanitizeDrift,
@@ -70,12 +74,16 @@ pub enum CrossProviderParityMutation {
     UnpricedAsZero,
     CodexServedTierIgnored,
     ClaudeServedSpeedIgnored,
+    CacheWriteDetailsDropped,
 }
 
 impl CrossProviderParityMutation {
     pub fn parse(name: &str) -> Option<Self> {
         match name {
             "none" => Some(Self::None),
+            "missing_text_block_end" => Some(Self::MissingTextBlockEnd),
+            "missing_reasoning_start" => Some(Self::MissingReasoningStart),
+            "late_text_block_end" => Some(Self::LateTextBlockEnd),
             "claude_openai_effort_drift" => Some(Self::ClaudeOpenAiEffortDrift),
             "claude_openai_refusal_drift" => Some(Self::ClaudeOpenAiRefusalDrift),
             "claude_openai_sanitize_drift" => Some(Self::ClaudeOpenAiSanitizeDrift),
@@ -86,6 +94,7 @@ impl CrossProviderParityMutation {
             "unpriced_as_zero" => Some(Self::UnpricedAsZero),
             "codex_served_tier_ignored" => Some(Self::CodexServedTierIgnored),
             "claude_served_speed_ignored" => Some(Self::ClaudeServedSpeedIgnored),
+            "cache_write_details_dropped" => Some(Self::CacheWriteDetailsDropped),
             _ => None,
         }
     }
@@ -93,6 +102,9 @@ impl CrossProviderParityMutation {
     pub const fn name(self) -> &'static str {
         match self {
             Self::None => "none",
+            Self::MissingTextBlockEnd => "missing_text_block_end",
+            Self::MissingReasoningStart => "missing_reasoning_start",
+            Self::LateTextBlockEnd => "late_text_block_end",
             Self::ClaudeOpenAiEffortDrift => "claude_openai_effort_drift",
             Self::ClaudeOpenAiRefusalDrift => "claude_openai_refusal_drift",
             Self::ClaudeOpenAiSanitizeDrift => "claude_openai_sanitize_drift",
@@ -103,11 +115,15 @@ impl CrossProviderParityMutation {
             Self::UnpricedAsZero => "unpriced_as_zero",
             Self::CodexServedTierIgnored => "codex_served_tier_ignored",
             Self::ClaudeServedSpeedIgnored => "claude_served_speed_ignored",
+            Self::CacheWriteDetailsDropped => "cache_write_details_dropped",
         }
     }
 
     pub fn names() -> String {
         [
+            "missing_text_block_end",
+            "missing_reasoning_start",
+            "late_text_block_end",
             "claude_openai_effort_drift",
             "claude_openai_refusal_drift",
             "claude_openai_sanitize_drift",
@@ -118,12 +134,14 @@ impl CrossProviderParityMutation {
             "unpriced_as_zero",
             "codex_served_tier_ignored",
             "claude_served_speed_ignored",
+            "cache_write_details_dropped",
         ]
         .join("|")
     }
 
     const fn claude_client_rule(self) -> ClaudeClientRule {
         match self {
+            Self::MissingTextBlockEnd => ClaudeClientRule::MissingTextBlockEnd,
             Self::ClaudeOpenAiFirstPartyRetarget => ClaudeClientRule::OpenAiFirstPartyRetarget,
             Self::ClaudeServedSpeedIgnored => ClaudeClientRule::ServedSpeedIgnored,
             _ => ClaudeClientRule::None,
@@ -416,6 +434,142 @@ data: ",
     out
 }
 
+fn check_tool_text_blocks(
+    mut events: AgentEvents,
+    expected: &[&str],
+    reasoning: &[bool],
+    mutation: CrossProviderParityMutation,
+) -> Result<(), String> {
+    let mut stream: Vec<_> = std::iter::from_fn(|| events.try_recv()).collect();
+    if !stream
+        .iter()
+        .any(|event| event.kind == AgentEventKind::ToolInputDelta)
+    {
+        return Err("tool fixture emitted no tool input delta".to_owned());
+    }
+    if mutation == CrossProviderParityMutation::LateTextBlockEnd {
+        let position = |kind| {
+            stream
+                .iter()
+                .position(|event| event.kind == kind)
+                .ok_or_else(|| format!("missing {kind:?} in tool stream"))
+        };
+        let end = position(AgentEventKind::AssistantTextBlockEnd)?;
+        let complete = position(AgentEventKind::ModelCallCompleted)?;
+        stream
+            .get_mut(end..complete)
+            .ok_or("text end after model completion")?
+            .rotate_left(1);
+    }
+    check_block_order(stream, expected, reasoning)
+}
+
+pub(crate) fn check_text_blocks(
+    mut events: AgentEvents,
+    expected: &[&str],
+    reasoning: &[bool],
+) -> Result<(), String> {
+    check_block_order(
+        std::iter::from_fn(|| events.try_recv()),
+        expected,
+        reasoning,
+    )
+}
+
+fn check_block_order(
+    events: impl IntoIterator<Item = AgentEvent>,
+    expected: &[&str],
+    reasoning: &[bool],
+) -> Result<(), String> {
+    use nanocode_agent_core::events::{AgentEventData, AssistantEvent, ModelEvent, ReasoningEvent};
+    let mut calls = reasoning.iter().peekable();
+    let mut start = None;
+    let mut thought = false;
+    let mut blocks = Vec::new();
+    let mut text = String::new();
+    for event in events {
+        match event.kind {
+            AgentEventKind::ModelResponseStarted | AgentEventKind::ReasoningStarted => {
+                let fields: BTreeMap<String, Value> =
+                    event.decode_payload().map_err(|e| e.to_string())?;
+                if fields
+                    .keys()
+                    .any(|key| !matches!(key.as_str(), "model_call_index" | "turn_id"))
+                {
+                    return Err(format!("unexpected content in {:?}", event.kind));
+                }
+                match event.data().map_err(|error| error.to_string())? {
+                    AgentEventData::Model(ModelEvent::ResponseStarted(marker))
+                        if start.is_none() =>
+                    {
+                        start = Some(marker.model_call_index);
+                    }
+                    AgentEventData::Reasoning(ReasoningEvent::Started(marker))
+                        if start == Some(marker.model_call_index) && !thought =>
+                    {
+                        thought = true
+                    }
+                    _ => return Err(format!("unexpected stream marker {:?}", event.kind)),
+                }
+            }
+            AgentEventKind::ReasoningSummaryDelta
+            | AgentEventKind::AssistantDelta
+            | AgentEventKind::ToolInputDelta
+            | AgentEventKind::ModelCallCompleted => {
+                if start.is_none() || calls.peek().copied() != Some(&thought) {
+                    return Err(format!(
+                        "wrong stream starts before {:?}: {start:?}, {thought}",
+                        event.kind
+                    ));
+                }
+                if event.kind == AgentEventKind::ModelCallCompleted {
+                    let payload: Value = event.decode_payload().map_err(|e| e.to_string())?;
+                    if payload["call_index"] != json!(start.take()) {
+                        return Err("response did not match model call".to_owned());
+                    }
+                    calls.next();
+                    thought = false;
+                }
+            }
+            _ => {}
+        }
+        match event.kind {
+            AgentEventKind::AssistantDelta | AgentEventKind::AssistantTextBlockEnd => {
+                match event.data().map_err(|error| error.to_string())? {
+                    AgentEventData::Assistant(AssistantEvent::Delta(delta)) => {
+                        text.push_str(&delta.text)
+                    }
+                    AgentEventData::Assistant(AssistantEvent::TextBlockEnd(_)) => {
+                        blocks.push(std::mem::take(&mut text))
+                    }
+                    _ => return Err(format!("wrong typed event for {:?}", event.kind)),
+                }
+            }
+            AgentEventKind::AssistantMessage
+            | AgentEventKind::ToolInputDelta
+            | AgentEventKind::ToolCall
+            | AgentEventKind::ModelCallCompleted
+                if !text.is_empty() =>
+            {
+                return Err(format!(
+                    "missing_text_block_end before {:?}: {text:?}",
+                    event.kind
+                ));
+            }
+            _ => {}
+        }
+    }
+    if start.is_some() || calls.next().is_some() {
+        return Err("incomplete stream starts".to_owned());
+    }
+    if blocks != expected || !text.is_empty() {
+        return Err(format!(
+            "expected text blocks {expected:?}, saw {blocks:?}, pending {text:?}"
+        ));
+    }
+    Ok(())
+}
+
 fn make_openai_tool_turn_sse(model: &str, enc_sig: &str, call_id: &str, tag: &str) -> String {
     openai_sse(&[
         json!({ "type": "response.created", "response": { "id": "resp_t1", "model": model } }),
@@ -429,6 +583,8 @@ fn make_openai_tool_turn_sse(model: &str, enc_sig: &str, call_id: &str, tag: &st
                 "encrypted_content": enc_sig
             }
         }),
+        json!({ "type": "response.output_text.delta", "delta": "Checking." }),
+        json!({ "type": "response.output_text.done", "text": "Checking." }),
         json!({
             "type": "response.output_item.added",
             "item": {
@@ -549,9 +705,21 @@ fn make_anthropic_tool_turn_sse(model: &str, sig: &str, call_id: &str, tag: &str
         ),
         (
             "content_block_start",
+            json!({"type":"content_block_start", "index":1, "content_block":{"type":"text", "text":""}}),
+        ),
+        (
+            "content_block_delta",
+            json!({"type":"content_block_delta", "index":1, "delta":{"type":"text_delta", "text":"Checking."}}),
+        ),
+        (
+            "content_block_stop",
+            json!({"type":"content_block_stop", "index":1}),
+        ),
+        (
+            "content_block_start",
             json!({
                 "type": "content_block_start",
-                "index": 1,
+                "index": 2,
                 "content_block": { "type": "tool_use", "id": call_id, "name": TOOL_PROBE, "input": {} }
             }),
         ),
@@ -559,13 +727,13 @@ fn make_anthropic_tool_turn_sse(model: &str, sig: &str, call_id: &str, tag: &str
             "content_block_delta",
             json!({
                 "type": "content_block_delta",
-                "index": 1,
+                "index": 2,
                 "delta": { "type": "input_json_delta", "partial_json": json!({ "tag": tag }).to_string() }
             }),
         ),
         (
             "content_block_stop",
-            json!({ "type": "content_block_stop", "index": 1 }),
+            json!({ "type": "content_block_stop", "index": 2 }),
         ),
         (
             "message_delta",
@@ -1480,7 +1648,7 @@ async fn check_claude_openai_first_party_refused(
     let kv = SimSql::open(seed.wrapping_add(29), clock);
     let store =
         nanocode::session_store(kv.store()).map_err(|error| format!("session store: {error}"))?;
-    let runtime = Nanocode::builder()
+    let runtime = Nanocode::builder(crate::context())
         .tools(build_probe_tools("claude-openai-refused")?)
         .runner_management(false)
         .workspace(std::env::temp_dir())
@@ -1529,6 +1697,7 @@ async fn check_claude_openai_first_party_refused(
 }
 
 async fn run_claude_openai_e2e_one(
+    mutation: CrossProviderParityMutation,
     seed: u64,
     clock: &Arc<Clock>,
     model: &str,
@@ -1573,12 +1742,16 @@ async fn run_claude_openai_e2e_one(
                 ClaudeClient::with_api_key("https://api.openai.com/v1/responses", "sk-sim-openai")
                     .with_transport(TransportProxy(transport));
             let tools = build_probe_tools("claude-openai-probe")?;
-            let builder = Nanocode::builder()
+            let builder = Nanocode::builder(crate::context())
                 .tools(tools)
                 .runner_management(false)
                 .thinking(Thinking::Max)
                 .workspace(std::env::temp_dir())
-                .claude(ClaudeHarness::new(client).direct_tools_for(|_| true));
+                .claude(
+                    ClaudeHarness::new(client)
+                        .configure(|builder| Ok(builder.tool_input_deltas(true)))
+                        .direct_tools_for(|_| true),
+                );
             let runtime = if let Some(lite_db) = lite_opt {
                 let gates = Arc::new(
                     SqlGates::sole(lite_db)
@@ -1619,7 +1792,6 @@ async fn run_claude_openai_e2e_one(
         .build()
         .await
         .map_err(|error| format!("spawn claude->{model}: {error}"))?;
-    drop(events1);
 
     let turn1 = agent1
         .prompt(PromptRequest::new("Run probe tool and summarize"))
@@ -1628,6 +1800,12 @@ async fn run_claude_openai_e2e_one(
         .result()
         .await
         .map_err(|error| format!("result1 claude->{model}: {error}"))?;
+    check_tool_text_blocks(
+        events1,
+        &["Checking.", &first_reply],
+        &[true, false],
+        mutation,
+    )?;
     if turn1.final_message != first_reply {
         return Err(format!(
             "claude->{model} turn1 final_message={:?} expected {:?}",
@@ -2531,7 +2709,7 @@ async fn check_codex_anthropic_first_party_refused(
         .map_err(|error| format!("openai build: {error}"))?;
     let store = nanocode::session_store(SimSql::open(seed.wrapping_add(41), clock).store())
         .map_err(|error| format!("session store: {error}"))?;
-    let runtime = Nanocode::builder()
+    let runtime = Nanocode::builder(crate::context())
         .tools(build_probe_tools("codex-first-party-probe")?)
         .runner_management(false)
         .workspace(std::env::temp_dir())
@@ -2625,7 +2803,7 @@ async fn check_codex_anthropic_headless_refusal_recovery(
         .map_err(|error| format!("openai client: {error}"))?;
     let store = nanocode::session_store(SimSql::open(seed.wrapping_add(59), clock).store())
         .map_err(|error| format!("session store: {error}"))?;
-    let runtime = Nanocode::builder()
+    let runtime = Nanocode::builder(crate::context())
         .tools(build_probe_tools("codex-refusal-probe")?)
         .runner_management(false)
         .thinking(Thinking::Max)
@@ -2684,6 +2862,154 @@ async fn check_codex_anthropic_headless_refusal_recovery(
     Ok(digest)
 }
 
+async fn check_hidden_thinking(
+    seed: u64,
+    clock: &Arc<Clock>,
+    mutation: CrossProviderParityMutation,
+) -> Result<(), String> {
+    let model = "claude-opus-5-5";
+    let hidden = if seed.is_multiple_of(2) {
+        json!({"type":"redacted_thinking", "data":"opaque"})
+    } else {
+        json!({"type":"thinking", "thinking":"", "signature":"opaque"})
+    };
+    let reply = anthropic_sse(&[
+        (
+            "message_start",
+            json!({"type":"message_start", "message":{
+            "id":"msg_hidden", "type":"message", "role":"assistant", "model":model,
+            "content":[], "usage":{"input_tokens":12, "output_tokens":0}}}),
+        ),
+        (
+            "content_block_start",
+            json!({"type":"content_block_start", "index":0, "content_block":hidden}),
+        ),
+        (
+            "content_block_stop",
+            json!({"type":"content_block_stop", "index":0}),
+        ),
+        (
+            "content_block_start",
+            json!({"type":"content_block_start", "index":1,
+            "content_block":{"type":"text", "text":"done"}}),
+        ),
+        (
+            "content_block_stop",
+            json!({"type":"content_block_stop", "index":1}),
+        ),
+        (
+            "message_delta",
+            json!({"type":"message_delta", "delta":{"stop_reason":"end_turn"},
+            "usage":{"output_tokens":4}}),
+        ),
+        ("message_stop", json!({"type":"message_stop"})),
+    ]);
+    let transport = Arc::new(ScriptedClaudeTransport::new(vec![reply]));
+    let client = ClaudeClient::with_api_key("https://proxy.sim/v1/messages", "sk-sim")
+        .with_transport(TransportProxy(transport));
+    let store = nanocode::session_store(SimSql::open(seed, clock).store())
+        .map_err(|error| error.to_string())?;
+    let runtime = Nanocode::builder(crate::context())
+        .runner_management(false)
+        .workspace(std::env::temp_dir())
+        .claude(ClaudeHarness::new(client).headless(true))
+        .durability(store)
+        .build()
+        .map_err(|error| error.to_string())?;
+    let (agent, mut events) = runtime
+        .spawn()
+        .harness_model(ModelSelection::new(HarnessFamily::Claude, model))
+        .thinking(Thinking::Max)
+        .build()
+        .await
+        .map_err(|error| error.to_string())?;
+    agent
+        .prompt("answer")
+        .await
+        .map_err(|error| error.to_string())?
+        .result()
+        .await
+        .map_err(|error| error.to_string())?;
+    agent.shutdown().await.map_err(|error| error.to_string())?;
+    runtime
+        .shutdown()
+        .await
+        .map_err(|error| error.to_string())?;
+    let stream = std::iter::from_fn(|| events.try_recv()).filter(|event| {
+        mutation != CrossProviderParityMutation::MissingReasoningStart
+            || event.kind != AgentEventKind::ReasoningStarted
+    });
+    check_block_order(stream, &["done"], &[true])
+        .map_err(|error| format!("headless Claude: {error}"))
+}
+
+async fn check_chat_tool_boundary(seed: u64, clock: &Arc<Clock>) -> Result<(), String> {
+    use nanocode_backend_codex::client::transport::ChatGateway;
+
+    let frame = |delta: Value, finish: Option<&str>| {
+        let chunk = json!({"id":"chat","object":"chat.completion.chunk",
+            "choices":[{"index":0,"delta":delta,"finish_reason":finish}]});
+        format!("data: {chunk}\n\n")
+    };
+    let first = frame(json!({"role":"assistant","content":"Checking."}), None)
+        + &frame(
+            json!({"tool_calls":[{"index":0,"id":"call_probe","type":"function",
+            "function":{"name":TOOL_PROBE,"arguments":"{"}}]}),
+            None,
+        )
+        + &frame(
+            json!({"tool_calls":[{"index":0,"function":{"arguments":"\"tag\":\"chat\"}"}}]}),
+            Some("tool_calls"),
+        )
+        + "data: [DONE]\n\n";
+    let last =
+        frame(json!({"role":"assistant","content":"Done."}), Some("stop")) + "data: [DONE]\n\n";
+    let sender = Arc::new(ScriptedCodexSender::new(vec![first, last]));
+    let client = OpenAi::builder(OpenAiAuth::api_key("sk-sim"))
+        .model(Model::Glm53)
+        .tool_input_deltas(true)
+        .chat_gateway(ChatGateway::openrouter())
+        .host_transport(ScriptedCodexHostTransport(sender))
+        .build()
+        .map_err(|error| error.to_string())?;
+    let store = nanocode::session_store(SimSql::open(seed, clock).store())
+        .map_err(|error| error.to_string())?;
+    let runtime = Nanocode::builder(crate::context())
+        .tools(build_probe_tools("chat-probe")?)
+        .runner_management(false)
+        .workspace(std::env::temp_dir())
+        .openai(
+            CodexHarness::new(client)
+                .headless(true)
+                .direct_tools_for(|_| true),
+        )
+        .durability(store)
+        .build()
+        .map_err(|error| error.to_string())?;
+    let (agent, events) = runtime
+        .spawn()
+        .harness_model(ModelSelection::new(HarnessFamily::Codex, "glm-5.3"))
+        .build()
+        .await
+        .map_err(|error| error.to_string())?;
+    agent
+        .prompt("Run probe tool and confirm")
+        .await
+        .map_err(|error| error.to_string())?
+        .result()
+        .await
+        .map_err(|error| format!("Chat probe: {error}"))?;
+    check_tool_text_blocks(
+        events,
+        &["Checking.", "Done."],
+        &[false, false],
+        CrossProviderParityMutation::None,
+    )
+    .map_err(|error| format!("Chat: {error}"))?;
+    agent.shutdown().await.map_err(|error| error.to_string())?;
+    runtime.shutdown().await.map_err(|error| error.to_string())
+}
+
 async fn codex_pricing_turn(
     seed: u64,
     clock: &Arc<Clock>,
@@ -2710,12 +3036,15 @@ async fn codex_pricing_turn(
     }
     let sender = Arc::new(ScriptedCodexSender::new(vec![openai_sse(&[
         json!({ "type": "response.created", "response": { "id": "resp_price", "model": model } }),
+        json!({"type": "response.output_item.added", "output_index": 0,
+            "item": {"type": "reasoning", "id": "rs_price", "summary": []}}),
         json!({ "type": "response.output_text.delta", "delta": "done" }),
         json!({ "type": "response.output_item.done", "item": item }),
         completed,
     ])]));
     let client = OpenAi::builder(OpenAiAuth::api_key("sk-sim"))
         .api_base_url("https://pricing.invalid/v1")
+        .raw_api_events(false)
         .host_transport(ScriptedCodexHostTransport(sender))
         .transport(ResponsesTransport::Https)
         .model(model.parse::<Model>().map_err(|error| error.to_string())?)
@@ -2723,7 +3052,7 @@ async fn codex_pricing_turn(
         .map_err(|error| error.to_string())?;
     let store = nanocode::session_store(SimSql::open(seed, clock).store())
         .map_err(|error| error.to_string())?;
-    let runtime = Nanocode::builder()
+    let runtime = Nanocode::builder(crate::context())
         .runner_management(false)
         .workspace(std::env::temp_dir())
         .openai(CodexHarness::new(client).headless(true))
@@ -2736,7 +3065,6 @@ async fn codex_pricing_turn(
         .build()
         .await
         .map_err(|error| error.to_string())?;
-    drop(events);
     if tier != nanocode::ServiceTier::Standard {
         agent
             .set_service_tier(tier)
@@ -2750,6 +3078,7 @@ async fn codex_pricing_turn(
         .result()
         .await
         .map_err(|error| error.to_string())?;
+    check_text_blocks(events, &["done"], &[true])?;
     agent.shutdown().await.map_err(|error| error.to_string())?;
     runtime
         .shutdown()
@@ -2859,6 +3188,244 @@ async fn check_codex_pricing(seed: u64, clock: &Arc<Clock>) -> Result<(), String
             "pricing total did not flag one unpriced turn: {totals:?}"
         ));
     }
+    check_codex_cache_write_details_wire(seed, clock).await?;
+    Ok(())
+}
+
+fn codex_tool_sse(resp_id: &str, call_id: &str, usage: Value) -> String {
+    let call = json!({
+        "type": "function_call", "id": format!("fc_{call_id}"), "call_id": call_id,
+        "name": TOOL_PROBE, "arguments": "{\"tag\":\"ok\"}"
+    });
+    openai_sse(&[
+        json!({ "type": "response.created", "response": { "id": resp_id, "model": "gpt-6.3-astra" } }),
+        json!({ "type": "response.output_item.added", "output_index": 0, "item": call }),
+        json!({ "type": "response.output_item.done", "output_index": 0, "item": call }),
+        json!({ "type": "response.completed", "response": {
+            "id": resp_id, "model": "gpt-6.3-astra", "status": "completed",
+            "usage": usage, "output": [call]
+        } }),
+    ])
+}
+
+fn codex_text_sse(resp_id: &str, msg_id: &str, text: &str, usage: Value) -> String {
+    let item = json!({
+        "id": msg_id, "type": "message", "role": "assistant",
+        "content": [{ "type": "output_text", "text": text }]
+    });
+    openai_sse(&[
+        json!({ "type": "response.created", "response": { "id": resp_id, "model": "gpt-6.3-astra" } }),
+        json!({ "type": "response.output_text.delta", "delta": text }),
+        json!({ "type": "response.output_item.done", "item": item }),
+        json!({ "type": "response.completed", "response": {
+            "id": resp_id, "model": "gpt-6.3-astra", "status": "completed",
+            "usage": usage, "output": [item]
+        } }),
+    ])
+}
+
+async fn check_codex_cache_write_details_wire(seed: u64, clock: &Arc<Clock>) -> Result<(), String> {
+    use nanocode::agent::usage::CacheWriteTokenDetails;
+    use nanocode_types_core::events::AgentEventKind;
+
+    let split_usage = json!({
+        "input_tokens": 12_000,
+        "input_tokens_details": {
+            "cached_tokens": 4_000, "cache_write_tokens": 7_000,
+            "cache_write_tokens_details": { "ttl_30m_tokens": 3_000, "ttl_12h_tokens": 4_000 }
+        },
+        "output_tokens": 500, "total_tokens": 12_500
+    });
+    let zero_missing = json!({
+        "input_tokens": 100,
+        "input_tokens_details": { "cached_tokens": 20, "cache_write_tokens": 0 },
+        "output_tokens": 10, "total_tokens": 110
+    });
+    let zero_observed = json!({
+        "input_tokens": 100,
+        "input_tokens_details": {
+            "cached_tokens": 20, "cache_write_tokens": 0,
+            "cache_write_tokens_details": { "ttl_30m_tokens": 0, "ttl_12h_tokens": 0 }
+        },
+        "output_tokens": 10, "total_tokens": 110
+    });
+    let unattributed_write = json!({
+        "input_tokens": 500,
+        "input_tokens_details": { "cached_tokens": 0, "cache_write_tokens": 100 },
+        "output_tokens": 20, "total_tokens": 520
+    });
+    let incomplete_split = json!({
+        "input_tokens": 12_000,
+        "input_tokens_details": {
+            "cached_tokens": 4_000, "cache_write_tokens": 7_000,
+            "cache_write_tokens_details": { "ttl_12h_tokens": 4_000 }
+        },
+        "output_tokens": 500, "total_tokens": 12_500
+    });
+    let sender = Arc::new(ScriptedCodexSender::new(vec![
+        codex_tool_sse("resp_cw_1a", "call_cw_1", split_usage.clone()),
+        codex_text_sse("resp_cw_1b", "msg_cw_1", "split", zero_missing),
+        codex_text_sse("resp_cw_2", "msg_cw_2", "zero", zero_observed),
+        codex_tool_sse("resp_cw_3a", "call_cw_3a", split_usage.clone()),
+        codex_tool_sse("resp_cw_3b", "call_cw_3b", unattributed_write),
+        codex_text_sse("resp_cw_3c", "msg_cw_3", "poison", split_usage),
+        codex_text_sse("resp_cw_4", "msg_cw_4", "incomplete", incomplete_split),
+    ]));
+    let client = OpenAi::builder(OpenAiAuth::api_key("sk-sim"))
+        .api_base_url("https://pricing.invalid/v1")
+        .raw_api_events(false)
+        .host_transport(ScriptedCodexHostTransport(sender))
+        .transport(ResponsesTransport::Https)
+        .model(Model::Astra63)
+        .build()
+        .map_err(|error| error.to_string())?;
+    let store = nanocode::session_store(SimSql::open(seed, clock).store())
+        .map_err(|error| error.to_string())?;
+    let runtime = Nanocode::builder(crate::context())
+        .tools(build_probe_tools("cache-write")?)
+        .runner_management(false)
+        .workspace(std::env::temp_dir())
+        .openai(CodexHarness::new(client).headless(true))
+        .durability(store)
+        .build()
+        .map_err(|error| error.to_string())?;
+    let (agent, mut events) = runtime
+        .spawn()
+        .harness_model(ModelSelection::new(HarnessFamily::Codex, "gpt-6.3-astra"))
+        .build()
+        .await
+        .map_err(|error| error.to_string())?;
+    let expected = CacheWriteTokenDetails::new(3_000, 4_000);
+    let expected_json = json!({ "ttl_30m_tokens": 3_000, "ttl_12h_tokens": 4_000 });
+    let t1 = agent
+        .prompt(PromptRequest::new("split").request_id("req-cache-split"))
+        .await
+        .map_err(|error| error.to_string())?
+        .result()
+        .await
+        .map_err(|error| error.to_string())?;
+    let t1_replay = agent
+        .prompt(PromptRequest::new("split").request_id("req-cache-split"))
+        .await
+        .map_err(|error| error.to_string())?
+        .result()
+        .await
+        .map_err(|error| error.to_string())?;
+    let t2 = agent
+        .prompt(PromptRequest::new("zero"))
+        .await
+        .map_err(|error| error.to_string())?
+        .result()
+        .await
+        .map_err(|error| error.to_string())?;
+    let t3 = agent
+        .prompt(PromptRequest::new("poison"))
+        .await
+        .map_err(|error| error.to_string())?
+        .result()
+        .await
+        .map_err(|error| error.to_string())?;
+    let t4 = agent
+        .prompt(PromptRequest::new("incomplete"))
+        .await
+        .map_err(|error| error.to_string())?
+        .result()
+        .await
+        .map_err(|error| error.to_string())?;
+    let mut call_details = Vec::new();
+    let mut run_details = Vec::new();
+    let mut saw_replayed_split = false;
+    while let Some(event) = events.try_recv() {
+        let payload: Value = event.decode_payload().map_err(|error| error.to_string())?;
+        match event.kind {
+            AgentEventKind::ModelCallCompleted => {
+                call_details.push(
+                    payload["usage"]["input_tokens_details"]
+                        .get("cache_write_tokens_details")
+                        .cloned(),
+                );
+            }
+            AgentEventKind::RunCompleted => {
+                let details = payload["usage"].get("cache_write_tokens_details").cloned();
+                if payload.get("replayed").and_then(Value::as_bool) == Some(true) {
+                    if details.as_ref() == Some(&expected_json) {
+                        saw_replayed_split = true;
+                    }
+                } else {
+                    if payload["warmup_usage"]
+                        .get("cache_write_tokens_details")
+                        .is_some()
+                    {
+                        return Err(format!("unexpected warmup split: {payload}"));
+                    }
+                    run_details.push(details);
+                }
+            }
+            _ => {}
+        }
+    }
+    agent.shutdown().await.map_err(|error| error.to_string())?;
+    runtime
+        .shutdown()
+        .await
+        .map_err(|error| error.to_string())?;
+    let zero_json = json!({ "ttl_30m_tokens": 0, "ttl_12h_tokens": 0 });
+    let incomplete_json = json!({ "ttl_12h_tokens": 4_000 });
+    let expected_calls = vec![
+        Some(expected_json.clone()),
+        None,
+        Some(zero_json.clone()),
+        Some(expected_json.clone()),
+        None,
+        Some(expected_json.clone()),
+        Some(incomplete_json),
+    ];
+    let expected_runs = vec![Some(expected_json.clone()), Some(zero_json), None, None];
+    if call_details != expected_calls || run_details != expected_runs || !saw_replayed_split {
+        return Err(format!(
+            "codex cache write wire mismatch: calls={call_details:?} runs={run_details:?} replayed={saw_replayed_split}"
+        ));
+    }
+    let u1 = t1.usage().ok_or("t1 missing usage")?;
+    let u1_replay = t1_replay.usage().ok_or("t1 replay missing usage")?;
+    let u2 = t2.usage().ok_or("t2 missing usage")?;
+    let u3 = t3.usage().ok_or("t3 missing usage")?;
+    let u4 = t4.usage().ok_or("t4 missing usage")?;
+    if u1.cache_write_tokens_details() != Some(expected)
+        || u1.cache_write_input_tokens() != 7_000
+        || u1.estimated_cost().map(|cost| cost.amount().nano_usd()) != Some(100_648_000)
+        || serde_json::to_value(u1).map_err(|e| e.to_string())?["cache_write_tokens_details"]
+            != expected_json
+        || u1_replay.cache_write_tokens_details() != Some(expected)
+        || u2.cache_write_tokens_details() != Some(CacheWriteTokenDetails::new(0, 0))
+        || u3.cache_write_input_tokens() != 14_100
+        || u3.cache_write_tokens_details().is_some()
+        || u4.cache_write_tokens_details().is_some()
+    {
+        return Err(format!(
+            "codex cache write turn usage mismatch: u1={u1:?} u2={u2:?} u3={u3:?} u4={u4:?}"
+        ));
+    }
+    let warmup_plus_main = CacheWriteTokenDetails::merge_for_totals(
+        3_000,
+        Some(CacheWriteTokenDetails::new(1_000, 2_000)),
+        4_000,
+        Some(CacheWriteTokenDetails::new(2_000, 2_000)),
+    );
+    let zero_invalid = CacheWriteTokenDetails::merge_for_totals(
+        7_000,
+        Some(expected),
+        0,
+        Some(CacheWriteTokenDetails {
+            ttl_30m_tokens: None,
+            ttl_12h_tokens: Some(0),
+        }),
+    );
+    if warmup_plus_main != Some(expected) || zero_invalid.is_some() {
+        return Err(format!(
+            "merge_for_totals invariant broken: sum={warmup_plus_main:?} invalid={zero_invalid:?}"
+        ));
+    }
     Ok(())
 }
 
@@ -2940,11 +3507,12 @@ async fn run_codex_anthropic_e2e_one(
                 .transport(ResponsesTransport::Https)
                 .host_transport(ScriptedCodexHostTransport(sender))
                 .model(parsed)
+                .tool_input_deltas(true)
                 .thinking(Thinking::Max)
                 .build()
                 .map_err(|error| format!("openai client: {error}"))?;
             let tools = build_probe_tools("codex-anth-probe")?;
-            let builder = Nanocode::builder()
+            let builder = Nanocode::builder(crate::context())
                 .tools(tools)
                 .runner_management(false)
                 .thinking(Thinking::Max)
@@ -2995,7 +3563,6 @@ async fn run_codex_anthropic_e2e_one(
         .build()
         .await
         .map_err(|error| format!("spawn codex->{model}: {error}"))?;
-    drop(events1);
 
     let turn1 = agent1
         .prompt(PromptRequest::new("Run probe tool and confirm"))
@@ -3004,6 +3571,13 @@ async fn run_codex_anthropic_e2e_one(
         .result()
         .await
         .map_err(|error| format!("result1 codex->{model}: {error}"))?;
+    check_tool_text_blocks(
+        events1,
+        &["Checking.", &first_reply],
+        &[true, false],
+        CrossProviderParityMutation::None,
+    )
+    .map_err(|error| format!("Codex on Messages: {error}"))?;
     if turn1.final_message != first_reply {
         return Err(format!(
             "codex->{model} turn1 final_message={:?} expected {:?}",
@@ -3163,8 +3737,12 @@ fn run_checks(
     claude_client_sim::mutate(mutation.claude_client_rule());
     use nanocode_backend_codex::sim::{self, Mutation};
 
-    if mutation == CrossProviderParityMutation::UnpricedAsZero {
-        sim::mutate(Mutation::UnpricedAsZero);
+    match mutation {
+        CrossProviderParityMutation::UnpricedAsZero => sim::mutate(Mutation::UnpricedAsZero),
+        CrossProviderParityMutation::CacheWriteDetailsDropped => {
+            sim::mutate(Mutation::CacheWriteDetailsDropped)
+        }
+        _ => {}
     }
     if mutation == CrossProviderParityMutation::CodexServedTierIgnored {
         sim::mutate(Mutation::ServedTierIgnored);
@@ -3198,7 +3776,9 @@ fn run_checks_mutated(
         let task: Task<'_> = Box::pin(async {
             let outcome = async {
                 let mut inner_digest = 0xcbf29ce484222325_u64;
+                check_hidden_thinking(seed, &clock, mutation).await?;
                 check_codex_pricing(seed, &clock).await?;
+                check_chat_tool_boundary(seed, &clock).await?;
                 let (d1, c_stream) = check_claude_openai_streams(seed, mutation).await?;
                 inner_digest = fnv(inner_digest, &d1.to_le_bytes());
 
@@ -3206,8 +3786,10 @@ fn run_checks_mutated(
                     check_claude_openai_first_party_refused(seed, &clock).await?;
                 inner_digest = fnv(inner_digest, &d_refused.to_le_bytes());
 
-                let d2 = run_claude_openai_e2e_one(seed, &clock, "gpt-6.2-astra", true).await?;
-                let d3 = run_claude_openai_e2e_one(seed, &clock, "gpt-6.2-sol", false).await?;
+                let d2 = run_claude_openai_e2e_one(mutation, seed, &clock, "gpt-6.2-astra", true)
+                    .await?;
+                let d3 =
+                    run_claude_openai_e2e_one(mutation, seed, &clock, "gpt-6.2-sol", false).await?;
                 inner_digest = fnv(inner_digest, &d2.to_le_bytes());
                 inner_digest = fnv(inner_digest, &d3.to_le_bytes());
 
@@ -3278,6 +3860,21 @@ pub fn judge(
                 )),
                 Err(error) => Some(format!("cross_provider_parity :: {error}")),
             }
+        }
+        Err(error)
+            if mutation == CrossProviderParityMutation::MissingReasoningStart
+                && !error
+                    .starts_with("headless Claude: wrong stream starts before AssistantDelta:") =>
+        {
+            eprintln!("seed {seed} did not detect missing reasoning: {error}");
+            None
+        }
+        Err(error)
+            if mutation == CrossProviderParityMutation::LateTextBlockEnd
+                && !error.starts_with("missing_text_block_end before ToolInputDelta:") =>
+        {
+            eprintln!("seed {seed} did not detect a late end: {error}");
+            None
         }
         Err(error) => Some(format!("cross_provider_parity :: {error}")),
     }
@@ -3520,7 +4117,7 @@ async fn check_pi_pinned_hand_adapter_and_breaker(
         .tools(tools);
     let kv1 = SimSql::open(seed ^ 0x1111, clock);
     let store1 = nanocode::session_store(kv1.store()).map_err(|e| format!("store1: {e}"))?;
-    let nc = nanocode::Nanocode::builder()
+    let nc = nanocode::Nanocode::builder(crate::context())
         .runner_management(false)
         .durability(store1)
         .pi(harness)
@@ -3576,6 +4173,7 @@ async fn check_pi_pinned_hand_adapter_and_breaker(
 
     let empty_tools = nanocode::Tools::builder()
         .without_defaults()
+        .exposure(nanocode_tool_host::ToolExposure::DirectOnly)
         .build()
         .map_err(|e| format!("empty tools: {e}"))?;
     let breaker_seen = Arc::new(nanocode_sync::Atom::new(Vec::<Vec<String>>::new()));
@@ -3595,7 +4193,7 @@ async fn check_pi_pinned_hand_adapter_and_breaker(
         .tools(empty_tools);
     let kv2 = SimSql::open(seed ^ 0x2222, clock);
     let store2 = nanocode::session_store(kv2.store()).map_err(|e| format!("store2: {e}"))?;
-    let nc2 = nanocode::Nanocode::builder()
+    let nc2 = nanocode::Nanocode::builder(crate::context())
         .runner_management(false)
         .durability(store2)
         .pi(breaker_harness)

@@ -29,7 +29,6 @@ const ROOT_MARK: &str = "MOVEDROOT";
 const TOOL: &str = "lookup";
 const LOOKED: &str = "looked-up-value";
 const NOTED: &str = "noted the worker";
-const RUNNING: &str = "Script running with cell ID ";
 const MOVED_NOTE: &str = "This turn moved to another process.";
 const CHILDREN_MAX: u64 = 2;
 const WAIT_BOUND: Duration = Duration::from_secs(60);
@@ -99,7 +98,6 @@ struct Model {
     reached: AtomicBool,
     calls: AtomicU64,
     lookups: AtomicU64,
-    finished_children: AtomicU64,
     replays: AtomicU64,
 }
 
@@ -111,17 +109,6 @@ fn has_result(messages: &[Value], needle: &str) -> bool {
             })
         })
     })
-}
-
-fn running_cell(messages: &[Value]) -> Option<String> {
-    let last = messages
-        .iter()
-        .rev()
-        .find(|message| has_result(std::slice::from_ref(message), ""))?
-        .to_string();
-    let (_, after) = last.split_once(RUNNING)?;
-    let cell: String = after.chars().take_while(char::is_ascii_digit).collect();
-    (!cell.is_empty()).then_some(cell)
 }
 
 fn answered(messages: &[Value]) -> bool {
@@ -137,23 +124,23 @@ fn completion(message: &Value) -> bool {
     !results && message.to_string().contains(COMPLETION_MARK)
 }
 
-fn exec(code: String) -> Reply {
-    Reply::Tool("exec", json!({ "code": code }))
+fn python(code: String) -> Reply {
+    Reply::Tool("python", json!({ "code": code }))
 }
 
 impl Model {
     fn spawn_code(&self) -> String {
         if self.case.children == 0 {
-            return r#"text("started");"#.to_owned();
+            return r#"print("started")"#.to_owned();
         }
-        let mut code = String::from("const ids = [];\n");
+        let mut code = String::from("ids = []\n");
         for _ in 0..self.case.children {
             code.push_str(&format!(
                 concat!(
-                    "ids.push((await tools.spawn_agent({{ role: \"worker\", ",
-                    "task: \"{task}\", harness: null, model: null, thinking: null, ",
-                    "reasoning_mode: null, output_contract: {{ kind: \"string\" }} }}))",
-                    ".agent_id);\n",
+                    "spawned = tools.spawn_agent(role=\"worker\", ",
+                    "task=\"{task}\", harness=None, model=None, thinking=None, ",
+                    "reasoning_mode=None, output_contract={{\"kind\": \"string\"}})\n",
+                    "ids.append(spawned[\"agent_id\"])\n",
                 ),
                 task = CHILD_TASK
             ));
@@ -161,15 +148,15 @@ impl Model {
         if self.case.waits {
             return format!(
                 concat!(
-                    "// @exec: {{\"yield_time_ms\": {bound}}}\n{code}",
-                    "const waited = await tools.wait_agent({{ agent_ids: ids, ",
-                    "timeout_ms: {bound} }});\ntext(JSON.stringify(waited));",
+                    "{code}",
+                    "waited = tools.wait_agent(agent_ids=ids, timeout_ms={bound})\n",
+                    "print(json.dumps(waited))",
                 ),
                 bound = WAIT_BOUND.as_millis(),
                 code = code
             );
         }
-        code.push_str("text(\"spawned \" + ids.join(\",\"));");
+        code.push_str("print(\"spawned\", json.dumps(ids))");
         code
     }
 
@@ -177,14 +164,11 @@ impl Model {
         if has_result(messages, LOOKED) {
             return Reply::Text(ANSWER);
         }
-        if let Some(cell) = running_cell(messages) {
-            return Reply::Tool("wait", json!({ "cell_id": cell }));
-        }
         if messages.last().is_some_and(completion) && answered(messages) {
             return Reply::Text(NOTED);
         }
         if !has_result(messages, "") {
-            return exec(self.spawn_code());
+            return python(self.spawn_code());
         }
         if self.case.cut == Cut::ModelCall && !self.moved.load(Ordering::Acquire) {
             self.reached.store(true, Ordering::Release);
@@ -193,20 +177,17 @@ impl Model {
         if self.moved.load(Ordering::Acquire) {
             self.replays.fetch_add(1, Ordering::AcqRel);
         }
-        exec(format!(
-            "const found = await tools.{TOOL}({{}});\ntext(JSON.stringify(found));"
-        ))
+        python(format!("found = tools.{TOOL}()\nprint(json.dumps(found))"))
     }
 
     fn child(&self, messages: &[Value]) -> Reply {
         if has_result(messages, "") {
-            self.finished_children.fetch_add(1, Ordering::AcqRel);
             return Reply::Text(CHILD_DONE);
         }
-        exec(format!(
+        python(format!(
             concat!(
-                "const result = await tools.submit_result({{ output: \"{found}\" }});\n",
-                "text(JSON.stringify(result));",
+                "result = tools.submit_result(output=\"{found}\")\n",
+                "print(json.dumps(result))",
             ),
             found = FOUND
         ))
@@ -265,10 +246,31 @@ impl nanocode::FunctionHandler for Lookup {
     }
 }
 
+async fn finished(runtime: &Nanocode) -> Result<u64, String> {
+    let control = runtime
+        .subagents()
+        .ok_or("the durable runtime has no subagents")?;
+    let listed = control
+        .registry()
+        .directory(SESSION, true, false)
+        .await
+        .map_err(|error| format!("directory: {error}"))?;
+    let finished = listed
+        .iter()
+        .filter(|entry| {
+            matches!(
+                entry.status,
+                nanocode_subagents::AgentStatus::Completed { .. }
+            )
+        })
+        .count();
+    Ok(u64::try_from(finished).expect("a child count fits in u64"))
+}
+
 async fn reached(runtime: &Nanocode, wire: &Wire) -> Result<(), String> {
     let children = wire.0.case.children;
     while !wire.0.reached.load(Ordering::Acquire)
-        || wire.0.finished_children.load(Ordering::Acquire) < children
+        || finished(runtime).await? < children
         || !runtime
             .pending_turns(SESSION)
             .await
@@ -318,8 +320,7 @@ fn ended(phase: &str, run: (Ended, Option<Result<(), String>>)) -> Option<String
 /// Gatelog variant: the same moved-operation test with a gatelog-backed runtime.
 pub(super) fn simulate_case(seed: u64, case: Case) -> (Vec<String>, u64) {
     use nanocode::{
-        ClaudeClient, Nanocode, PromptRequest, Thinking, Tools,
-        claude::transport::SenderTransport,
+        ClaudeClient, Nanocode, PromptRequest, Thinking, Tools, claude::transport::SenderTransport,
     };
     use nanocode_gatelog::{Codec, MemoryGates};
     use nanocode_gates::{GateConfig, GateFacts, Policy, SharedGates, Window};
@@ -344,9 +345,9 @@ pub(super) fn simulate_case(seed: u64, case: Case) -> (Vec<String>, u64) {
                 },
                 extract: Arc::new(nanocode::claude::durability::ClaudeExtract::new(vec![
                     TOOL.to_owned(),
-                    "exec".to_owned(),
-                    "wait".to_owned(),
+                    "python".to_owned(),
                     "spawn_agent".to_owned(),
+                    "wait_agent".to_owned(),
                     "submit_result".to_owned(),
                 ])),
                 tools: Arc::new(GateEffects),
@@ -370,7 +371,8 @@ pub(super) fn simulate_case(seed: u64, case: Case) -> (Vec<String>, u64) {
                 Arc::new(Lookup(Arc::clone(&wire.0))),
             ))
             .build()
-            .map_err(|error| format!("tools: {error}"))?;
+            .map_err(|error| format!("tools: {error}"))?
+            .code_mode_host(crate::simpython::SimPythonHost::code_only());
         let client = ClaudeClient::messages_api(
             BASE_URL,
             "sk-sim",
@@ -379,7 +381,7 @@ pub(super) fn simulate_case(seed: u64, case: Case) -> (Vec<String>, u64) {
         )
         .map_err(|error| format!("claude client: {error}"))?
         .with_transport(SenderTransport(wire.clone()));
-        Nanocode::builder()
+        Nanocode::builder(crate::context())
             .tools(tools)
             .runner_management(false)
             .thinking(Thinking::Low)
@@ -558,7 +560,6 @@ pub(super) fn simulate_case(seed: u64, case: Case) -> (Vec<String>, u64) {
         reached: AtomicBool::new(false),
         calls: AtomicU64::new(0),
         lookups: AtomicU64::new(0),
-        finished_children: AtomicU64::new(0),
         replays: AtomicU64::new(0),
     }));
     let label = format!("host_interrupt moved gatelog {case:?}");

@@ -4,9 +4,58 @@ use std::{
     io::{self, Write},
 };
 
-use nanocode::agent::events::{AgentEvent, AgentEventKind, TextDeltaRef};
-use serde::Deserialize;
+use nanocode::agent::events::{
+    AGENT_EVENT_PROTOCOL_VERSION, AgentEvent, AgentEventKind, TextDeltaRef,
+};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
+
+pub(crate) fn single_line_json(mut json: Cow<'_, str>) -> Cow<'_, str> {
+    if json.as_bytes().contains(&b'\n') || json.as_bytes().contains(&b'\r') {
+        json.to_mut().retain(|ch| !matches!(ch, '\n' | '\r'));
+    }
+    json
+}
+
+struct JsonLines;
+
+impl serde_json::ser::Formatter for JsonLines {
+    fn write_raw_fragment<W: Write + ?Sized>(
+        &mut self,
+        writer: &mut W,
+        fragment: &str,
+    ) -> io::Result<()> {
+        writer.write_all(single_line_json(Cow::Borrowed(fragment)).as_bytes())
+    }
+}
+
+#[derive(Serialize)]
+struct SessionStartedEvent<'a> {
+    protocol_version: u32,
+    request_id: &'a str,
+    seq: u64,
+    #[serde(rename = "type")]
+    kind: &'static str,
+    payload: SessionStartedPayload<'a>,
+}
+
+#[derive(Serialize)]
+struct SessionStartedPayload<'a> {
+    session_id: &'a str,
+}
+
+pub fn write_session_started(mut out: impl Write, session_id: &str) -> io::Result<()> {
+    let event = SessionStartedEvent {
+        protocol_version: AGENT_EVENT_PROTOCOL_VERSION,
+        request_id: "",
+        seq: 0,
+        kind: "session.started",
+        payload: SessionStartedPayload { session_id },
+    };
+    serde_json::to_writer(&mut out, &event)?;
+    out.write_all(b"\n")?;
+    out.flush()
+}
 
 #[derive(Eq, PartialEq)]
 enum Block {
@@ -153,7 +202,10 @@ impl<O: Write> Printer<O> {
     }
 
     pub fn json(&mut self, event: &AgentEvent) -> io::Result<()> {
-        serde_json::to_writer(&mut self.answers, event)?;
+        event.serialize(&mut serde_json::Serializer::with_formatter(
+            &mut self.answers,
+            JsonLines,
+        ))?;
         self.answers.write_all(b"\n")
     }
 

@@ -18,6 +18,7 @@ nanocode-durability.workspace = true
 nanocode-gatelog.workspace = true
 nanocode-gates.workspace = true
 nanocode-http.workspace = true
+nanocode-image.workspace = true
 nanocode-platform.workspace = true
 nanocode-process-contracts.workspace = true
 nanocode-sync.workspace = true
@@ -30,10 +31,15 @@ serde_json.workspace = true
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
 nanocode-tls.workspace = true
 
+[target.'cfg(not(target_family = "wasm"))'.dev-dependencies]
+nanocode-agent.workspace = true
+nanocode-executor.workspace = true
+nanocode-home.workspace = true
+
 [lints]
 workspace = true
 
 [lib]
-test = false
+test = true
 doctest = false
 bench = false

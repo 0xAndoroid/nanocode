@@ -121,30 +121,7 @@ pub fn image_path(text: &str, workspace: &Path) -> Option<PathBuf> {
     (IMAGE_EXTENSIONS.contains(&extension.as_str()) && path.is_file()).then_some(path)
 }
 
-pub(crate) fn over_ssh() -> bool {
-    ["SSH_TTY", "SSH_CONNECTION", "SSH_CLIENT"]
-        .into_iter()
-        .any(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()))
-}
-
-pub fn open_url(url: &str) -> bool {
-    let mut command = if cfg!(target_os = "macos") {
-        nanocode_executor::process::Command::new("open")
-    } else if cfg!(windows) {
-        let mut command = nanocode_executor::process::Command::new("rundll32");
-        command.arg("url.dll,FileProtocolHandler");
-        command
-    } else {
-        nanocode_executor::process::Command::new("xdg-open")
-    };
-    command
-        .arg(url)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .is_ok()
-}
+pub use nanocode_embed::login::{open_url, over_ssh};
 
 fn workspace_files(workspace: &Path) -> Result<Vec<String>, String> {
     let output = std::process::Command::new("git")
@@ -332,7 +309,7 @@ impl App {
         let skills = match &self.workspace_skills {
             Some(skills) => skills,
             None => {
-                let loaded = nanocode_home::AgentHome::from_env().map(|home| {
+                let loaded = self.host.config.session_context.agent_home().map(|home| {
                     home.skills_for(&home.project(&self.host.config.workspace))
                         .skills
                         .into_iter()
@@ -426,6 +403,7 @@ impl App {
         cell.output_body = ToolBody::Text;
         let index = self.transcript.push(CellKind::Tool(cell));
         self.transcript.scroll_to_bottom();
+        let session_context = std::sync::Arc::clone(&self.host.config.session_context);
         let workspace = self.host.config.workspace.clone();
         let tx = self.tx.clone();
         let span = nanocode_trace::info_span!(target: "nanocode", "nc.shell", command.bytes = command.len(), session.id = self.agent.as_ref().map(|agent| agent.session_id()), exit.code = nanocode_trace::field::Empty, otel.status_code = nanocode_trace::field::Empty);
@@ -437,13 +415,16 @@ impl App {
                     sent: AtomicUsize::new(0),
                 };
                 let outcome = nanocode_process::run_bash(
-                    &workspace,
-                    &command,
-                    SHELL_TIMEOUT,
-                    SHELL_OUTPUT_BYTES,
-                    SHELL_OUTPUT_BYTES,
-                    None,
-                    Some(&sink),
+                    &session_context,
+                    nanocode_process::ForegroundCommand {
+                        workspace: &workspace,
+                        command: &command,
+                        timeout: SHELL_TIMEOUT,
+                        max_stdout: SHELL_OUTPUT_BYTES,
+                        max_stderr: SHELL_OUTPUT_BYTES,
+                        session: None,
+                        output: Some(&sink),
+                    },
                 )
                 .await;
                 match &outcome {
@@ -667,7 +648,7 @@ impl App {
 
     pub(crate) fn open_skills(&mut self) {
         let _span = nanocode_trace::info_span!(target: "nanocode", "nc.action", action.name = "open_skills", session.id = self.agent.as_ref().map(|agent| agent.session_id())).entered();
-        let skills = match nanocode_home::AgentHome::from_env() {
+        let skills = match self.host.config.session_context.agent_home() {
             Ok(home) => home.skills_for(&home.project(&self.host.config.workspace)),
             Err(error) => {
                 self.notice(NoticeLevel::Error, format!("skills: {error}"));

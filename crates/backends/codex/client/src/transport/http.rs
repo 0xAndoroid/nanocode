@@ -2,6 +2,7 @@
 use crate::client::OpenAiAuthMode;
 use crate::client::{
     OpenAiAuthSnapshot, monotonic_now_ns,
+    responses::RequestProfile,
     transport::host::{HostConnectRequest, HostError, HostHttpBody, HostTransport},
 };
 #[cfg(not(target_family = "wasm"))]
@@ -92,6 +93,7 @@ struct Hook {
 pub(crate) struct HttpMetadata {
     pub(crate) reasoning_included: bool,
     pub(crate) turn_state: Option<String>,
+    pub(crate) rate_limit: Option<nanocode_types::events::RateLimitObserved>,
 }
 
 #[cfg(not(target_family = "wasm"))]
@@ -129,11 +131,13 @@ impl ResponsesHttp {
         &self,
         api_base_url: &str,
         auth: &OpenAiAuthSnapshot,
-        session_id: &str,
-        thread_id: &str,
+        profile: &RequestProfile,
         turn_state: Option<&str>,
         request: &OutgoingRequest,
+        observer: &crate::client::attempt::ResponsesObserver,
     ) -> Result<(ResponsesHttpStream, HttpMetadata), ResponsesError> {
+        let session_id = profile.session_id();
+        let thread_id = profile.thread_id();
         if let Some((gateway, client)) = &self.chat_gateway {
             return match self.host.as_deref() {
                 Some(host) => {
@@ -269,7 +273,7 @@ impl ResponsesHttp {
         }
         let request = builder.build().map_err(map_http_error)?;
         if let Some(layer) = &self.layer {
-            return self.send_layered(layer.as_ref(), request).await;
+            return self.send_layered(layer.as_ref(), request, observer).await;
         }
         let response = self
             .client
@@ -279,6 +283,7 @@ impl ResponsesHttp {
             .map_err(map_http_error)?;
         let status = response.status();
         if !status.is_success() {
+            let reset_at = rejection_reset(response.headers(), status.as_u16(), observer);
             let retry_after = RetryAfter::from_headers(response.headers());
             let should_retry = retry::should_retry(response.headers());
 
@@ -294,6 +299,7 @@ impl ResponsesHttp {
                 body,
                 retry_after,
                 should_retry,
+                reset_at,
             ));
         }
         let metadata = HttpMetadata {
@@ -303,6 +309,10 @@ impl ResponsesHttp {
                 .get(TURN_STATE_HEADER)
                 .and_then(|value| value.to_str().ok())
                 .map(str::to_owned),
+            rate_limit: super::rate_limit::parse_codex_rate_limit_headers(
+                response.headers(),
+                false,
+            ),
         };
         Ok((
             ResponsesHttpStream::Sse(SseStream::new(SseBody::Reqwest(response))),
@@ -314,6 +324,7 @@ impl ResponsesHttp {
         &self,
         layer: &dyn layer::Layer,
         request: nanocode_http::Request,
+        observer: &crate::client::attempt::ResponsesObserver,
     ) -> Result<(ResponsesHttpStream, HttpMetadata), ResponsesError> {
         let request = layer::Request {
             method: request.method().clone(),
@@ -331,12 +342,14 @@ impl ResponsesHttp {
             .map_err(map_layer_error)?;
         let (status, headers, body, events) = response.into_parts();
         if !status.is_success() {
+            let reset_at = rejection_reset(&headers, status.as_u16(), observer);
             let body = collect_layered(body).await.unwrap_or_default();
             return Err(ResponsesError::http_rejected(
                 status.as_u16(),
                 body,
                 RetryAfter::from_headers(&headers),
                 retry::should_retry(&headers),
+                reset_at,
             ));
         }
         let metadata = HttpMetadata {
@@ -345,6 +358,7 @@ impl ResponsesHttp {
                 .get(TURN_STATE_HEADER)
                 .and_then(|value| value.to_str().ok())
                 .map(str::to_owned),
+            rate_limit: super::rate_limit::parse_codex_rate_limit_headers(&headers, false),
         };
         let decoder = if events.is_some() {
             SseDecoder::tracking_events()
@@ -364,6 +378,18 @@ impl ResponsesHttp {
             metadata,
         ))
     }
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn rejection_reset(
+    headers: &header::HeaderMap,
+    status: u16,
+    observer: &crate::client::attempt::ResponsesObserver,
+) -> Option<u64> {
+    let observed = super::rate_limit::parse_codex_rate_limit_headers(headers, status == 429)?;
+    let reset_at = observed.rejected_reset();
+    let _ = observer.emit(crate::client::AgentEventKind::RateLimitObserved, observed);
+    reset_at
 }
 
 #[cfg(not(target_family = "wasm"))]
@@ -664,11 +690,13 @@ impl ResponsesHttp {
         &self,
         api_base_url: &str,
         auth: &OpenAiAuthSnapshot,
-        session_id: &str,
-        thread_id: &str,
+        profile: &RequestProfile,
         turn_state: Option<&str>,
         request: &OutgoingRequest,
+        _observer: &crate::client::attempt::ResponsesObserver,
     ) -> Result<(ResponsesHttpStream, HttpMetadata), ResponsesError> {
+        let session_id = profile.session_id();
+        let thread_id = profile.thread_id();
         if let Some(gateway) = &self.chat_gateway {
             let host = self
                 .host
@@ -762,6 +790,7 @@ impl ResponsesHttp {
         let metadata = HttpMetadata {
             reasoning_included: response.metadata.reasoning_included(),
             turn_state: response.metadata.turn_state().map(str::to_owned),
+            rate_limit: None,
         };
         Ok((ResponsesHttpStream::host(response.body), metadata))
     }
@@ -774,7 +803,7 @@ pub(crate) fn map_host_error(error: HostError) -> ResponsesError {
             body,
             retry_after,
             should_retry,
-        } => ResponsesError::http_rejected(status, body, retry_after, should_retry),
+        } => ResponsesError::http_rejected(status, body, retry_after, should_retry, None),
         HostError::Interrupted { detail } => ResponsesError::Interrupted { detail },
         HostError::Transport {
             detail,

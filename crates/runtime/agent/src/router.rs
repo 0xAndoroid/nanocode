@@ -44,7 +44,6 @@ pub struct Harness<D = NoFormats> {
     inner: Arc<Router>,
 }
 
-#[derive(Default)]
 pub struct HarnessBuilder<D = NoFormats> {
     formats: std::marker::PhantomData<fn() -> D>,
     recipes: HashMap<HarnessFamily, Recipe>,
@@ -151,7 +150,16 @@ impl<D: CheckpointFormats> Harness<D> {
     }
 
     pub fn builder() -> HarnessBuilder<D> {
-        HarnessBuilder::default()
+        HarnessBuilder {
+            formats: std::marker::PhantomData,
+            recipes: HashMap::new(),
+            defaults: HashMap::new(),
+            thinking_defaults: HashMap::new(),
+            #[cfg(not(nanocode_gates_only))]
+            recovery_store: None,
+            remote: None,
+            working_directory: None,
+        }
     }
 
     pub async fn start(&self, model: ModelSelection) -> AgentResult {
@@ -645,8 +653,10 @@ impl AgentFactory for RoutedFactory {
                         None => (checkpoint, None),
                     };
                     #[cfg(nanocode_gates_only)]
-                    let (checkpoint, provider): (SessionCheckpoint, Option<String>) =
-                        (checkpoint, None);
+                    let (checkpoint, provider): (
+                        SessionCheckpoint,
+                        Option<String>,
+                    ) = (checkpoint, None);
                     if provider.is_none() && checkpoint.family() == parent.harness_family() {
                         return parent
                             .restore_native_runtime(checkpoint, host_context)
@@ -678,7 +688,7 @@ fn resolve_family(parent: &AgentHandle, options: &SpawnOptions) -> HarnessFamily
     options.selected_family().unwrap_or(parent.harness_family())
 }
 
-pub trait CheckpointFormats: Clone + Default {
+pub trait CheckpointFormats: Clone {
     fn register_formats(store: &crate::durability::SessionStore) -> crate::durability::Result<()>;
 }
 

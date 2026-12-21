@@ -125,7 +125,7 @@ impl Idle {
             },
             pid,
             true,
-        );
+        )?;
         if !ready {
             let mut marker = [0_u8; 1];
             stdout.read_exact(&mut marker).await?;
@@ -219,7 +219,8 @@ impl Lane {
 
     fn launch(&self) -> io::Result<Idle> {
         let workdir = identity(&self.workdir).ok_or_else(|| io::Error::other("workdir is gone"))?;
-        let mut child = Command::new(&self.shell)
+        let mut command = Command::new(&self.shell);
+        let mut child = command
             .args(&self.args)
             .current_dir(&self.workdir)
             .env_clear()
@@ -229,6 +230,7 @@ impl Lane {
             .stderr(Stdio::piped())
             .process_group(0)
             .spawn()?;
+        drop(command);
         let (Some(stdin), Some(stdout), Some(stderr)) =
             (child.stdin.take(), child.stdout.take(), child.stderr.take())
         else {

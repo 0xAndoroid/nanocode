@@ -1,10 +1,10 @@
 use std::{future::Future, pin::Pin, sync::Arc};
 
-use nanocode_agent_core::{NanocodeError, Result};
 use crate::durability_rt::facts::{
-    Decision, Fact, FactLog, FoldError, Folded, Input, InputKind, OwnedFact, PackSource,
-    commit_fact_with, fold_facts,
+    Decision, Fact, FactLog, FoldError, Folded, ForkPolicy, Input, InputKind, OwnedFact,
+    PackSource, commit_fact_with, fold_facts,
 };
+use nanocode_agent_core::{NanocodeError, Result};
 use nanocode_sync::{future, mpsc, oneshot};
 
 use super::fold::ClaudeFold;
@@ -600,8 +600,104 @@ impl ClaudeFacts {
         self.reconciles
     }
 
+    pub(crate) async fn compaction(
+        &self,
+        turn: &str,
+        head: super::ClaudeDecision,
+        cut: super::ClaudeDecision,
+        out: OwnedFact<super::ClaudeDecision>,
+        synced: Vec<u64>,
+    ) -> Result<()> {
+        let batch = vec![
+            decided(self.facts_only, turn, head)?,
+            decided(self.facts_only, turn, cut)?,
+            out,
+        ];
+        self.run(move |owner| {
+            Box::pin(async move {
+                let folded = owner.taken().await?;
+                let folded = folded
+                    .commit_cut(&*owner.log, batch)
+                    .await
+                    .map_err(store_error)?;
+                owner.folded = Some(folded);
+                owner.synced.replace(synced);
+                owner.synced_stamp = None;
+                owner
+                    .generation
+                    .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                Ok(())
+            })
+        })
+        .await?
+    }
+
     pub(crate) async fn decide(&self, turn: &str, decision: super::ClaudeDecision) -> Result<u64> {
         self.commit(decided(self.facts_only, turn, decision)?).await
+    }
+
+    pub(crate) async fn fork_boundary(&self) -> Result<Option<super::Restored>> {
+        self.run(move |owner| {
+            Box::pin(async move {
+                let boundary = Folded::<ClaudeFold>::before_incomplete_turn_by(
+                    &*owner.log,
+                    ForkPolicy::Ordinary,
+                )
+                .await
+                .map_err(store_error)?;
+                Ok(boundary.map(|fold| fold.state().restored()))
+            })
+        })
+        .await?
+    }
+
+    pub(crate) async fn compactable_seed(&self) -> Result<Option<super::Restored>> {
+        self.run(move |owner| {
+            Box::pin(async move {
+                let folded = match Folded::<ClaudeFold>::before_incomplete_turn_by(
+                    &*owner.log,
+                    ForkPolicy::compactable(),
+                )
+                .await
+                .map_err(store_error)?
+                {
+                    Some(fold) => fold,
+                    None if crate::sim::mutated(crate::sim::Mutation::CompactableSeedLive) => {
+                        return Ok(None);
+                    }
+                    None => fold_facts::<ClaudeFold>(&*owner.log)
+                        .await
+                        .map_err(store_error)?,
+                };
+                Ok(Some(folded.state().restored()))
+            })
+        })
+        .await?
+    }
+
+    pub(crate) async fn seed(&self, checkpoint: Box<serde_json::value::RawValue>) -> Result<()> {
+        self.run(move |owner| {
+            Box::pin(async move {
+                let mut folded = owner.taken().await?;
+                if folded.seq() == 0 {
+                    let turn = nanocode_platform::uuid_v7().to_string();
+                    let seed = ClaudeFold::seeded(&checkpoint)
+                        .map_err(|error| NanocodeError::InvalidCheckpoint(error.to_string()))?
+                        .into_iter()
+                        .map(|decision| decided(true, &turn, decision))
+                        .collect::<Result<Vec<_>>>()?;
+                    if !seed.is_empty() {
+                        folded = folded
+                            .commit_batch(&*owner.log, seed, Some(turn))
+                            .await
+                            .map_err(store_error)?;
+                    }
+                }
+                owner.folded = Some(folded);
+                Ok(())
+            })
+        })
+        .await?
     }
 
     pub(crate) async fn decide_with<D>(&self, turn: &str, decide: D) -> Result<Option<u64>>
@@ -654,7 +750,10 @@ impl ClaudeFacts {
             .await?
     }
 
-    pub(crate) async fn holds(&self, input: crate::durability_rt::facts::InputKind) -> Result<bool> {
+    pub(crate) async fn holds(
+        &self,
+        input: crate::durability_rt::facts::InputKind,
+    ) -> Result<bool> {
         self.run(move |owner| {
             Box::pin(async move { owner.log.holds(&input).await.map_err(store_error) })
         })

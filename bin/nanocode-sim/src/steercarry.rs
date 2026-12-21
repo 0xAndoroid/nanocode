@@ -1,3 +1,6 @@
+mod codex;
+mod journal;
+
 use std::{
     collections::VecDeque,
     future::Future,
@@ -17,11 +20,11 @@ use nanocode::{
     claude::transport::{HttpError, HttpFuture, HttpRequest, HttpResponse, HttpTransport},
     durability::SessionStore,
 };
+use nanocode_durability_core::Replay;
 use nanocode_sync::Atom;
 use serde_json::{Value, json};
 
 use crate::{
-    disk::Disk,
     executor::{Clock, Ended, Executor, Task},
     rng::{FNV_OFFSET, Rng, fnv},
     sqlstore::SimSql,
@@ -39,7 +42,10 @@ const CUSTOM_MODEL: &str = "sim-custom";
 const LONG_RESULT: &str = "held ledger line ";
 const LONG_RESULT_REPEATS: usize = nanocode_backend_codex::client::session::TOOL_OUTPUT_TOKEN_LIMIT;
 const CONTINUED: &str = "\"previous_response_id\"";
-const HELD_IMAGE: &str = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+pub(crate) const HELD_IMAGE: &str = concat!(
+    "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJ",
+    "AAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
+);
 const CLAUDE_MODEL: &str = "claude-haiku-5-5";
 const BASE_URL: &str = "http://model.sim/v1";
 const STEER_ID: &str = "steer-carried";
@@ -74,8 +80,6 @@ pub enum CarryMutation {
     GateDropped,
     SteerWaitsRound,
     PassEndSkipsSteerRead,
-    CodexSamplingSteerPreemptsCell,
-    CodexToolSteerWaits,
     CodexFactsResumeExecutes,
     CodexFactsTurnUnseeded,
     CodexCompactionUnclassified,
@@ -83,7 +87,6 @@ pub enum CarryMutation {
     CodexSettingsUnrestored,
     CodexContinuationUnrestored,
     CodexResultUntruncated,
-    CodexFactsRedispatches,
     CodexFactsRoundUnreplayed,
     CodexFoldedSettingsOverride,
     CodexFactsSteerReceiptsUnsupported,
@@ -95,6 +98,8 @@ pub enum CarryMutation {
     ClaudeFactsPlacedSteerCarried,
     ClaudeFactsSteersUnconsumed,
     ClaudeFactsRedispatches,
+    GatesAbandonSkipped,
+    GatesAbandonUndrained,
     GatesSeenIgnored,
     RuntimeGatesUnhooked,
     RuntimeEffectsUngated,
@@ -108,9 +113,19 @@ pub enum CarryMutation {
     ClaudeFoldedDateRefreshed,
     CodexFactsStaleFoldKept,
     ClaudeMaxTokensKeepsThinking,
+    ClaudePythonOnlyOffersDirect,
+    ClaudeCodeOnlyAnnouncesDirect,
+    PythonOnlyNativeSearch,
+    PythonOnlyNoHint,
+    PiPythonOnlyNoShared,
+    CodexPythonOnlyShortOutput,
+    PiPythonOnlyNoImage,
+    AntigravityPythonOnlyStaleTools,
     AntigravityFactsResumeExecutes,
     AntigravityFactsTurnUnseeded,
     AntigravityFactsRedispatches,
+    AntigravityFactsQueuedAbandonSkipped,
+    AntigravityFactsQueuedResultIgnored,
     AntigravityFactsRoundUnreplayed,
     AntigravityFactsSteerUnwritten,
     AntigravityFactsSteerFoldIgnored,
@@ -119,14 +134,42 @@ pub enum CarryMutation {
     GatesNativeResultDropped,
     GatesNativeUsesUnreconciled,
     GatesToolTableDropped,
-    GatesCellsUnreplayed,
-    GatesCellsRedispatched,
-    GatesCellSlotsReadEach,
     GatesSteerReadFromOperations,
+    ClaudeEndAfterToolsIgnored,
+    ClaudeEndAfterToolsKeepsSteers,
+    ClaudeEndAfterToolsNudgesSilentAnswer,
+    ClaudeEndAfterToolsResumesLateResult,
+    CodexEndAfterToolsKeepsSteers,
+    AntigravityEndAfterToolsIgnored,
+    AntigravityEndAfterToolsKeepsSteers,
+    PiEndAfterToolsIgnored,
+    PiEndAfterToolsKeepsSteers,
+    PreemptLatchKept,
+    BeginTurnKeepsPreempt,
+    PreemptSkipsFirstHand,
+    PreemptForgetsHand,
+    ClaudeSteerPreemptsCell,
+    CodexSteerPreemptsCell,
+    AntigravitySteerPreemptsCell,
+    ClaudeNowWaits,
+    ClaudeSteerDeadlineIgnored,
+    CodexNowWaits,
+    CodexSteerDeadlineIgnored,
+    AntigravityNowWaits,
+    AntigravitySteerDeadlineIgnored,
+    PiNowWaits,
+    PiSteerDeadlineIgnored,
+    PiSteerPreemptsCell,
+    ClaudeNowKeepsOutput,
+    AntigravityNowKeepsOutput,
+    PiNowKeepsOutput,
+    CodexNowKeepsOutput,
+    CodexCutUnsettled,
+    CodexCutUngated,
 }
 
 impl CarryMutation {
-    const ALL: [Self; 58] = [
+    const ALL: [Self; 95] = [
         Self::None,
         Self::CarryAsText,
         Self::IgnoresEarlierRead,
@@ -136,8 +179,6 @@ impl CarryMutation {
         Self::GateDropped,
         Self::SteerWaitsRound,
         Self::PassEndSkipsSteerRead,
-        Self::CodexSamplingSteerPreemptsCell,
-        Self::CodexToolSteerWaits,
         Self::CodexFactsResumeExecutes,
         Self::CodexFactsTurnUnseeded,
         Self::CodexCompactionUnclassified,
@@ -145,7 +186,6 @@ impl CarryMutation {
         Self::CodexSettingsUnrestored,
         Self::CodexContinuationUnrestored,
         Self::CodexResultUntruncated,
-        Self::CodexFactsRedispatches,
         Self::CodexFactsRoundUnreplayed,
         Self::CodexFoldedSettingsOverride,
         Self::CodexFactsSteerReceiptsUnsupported,
@@ -157,6 +197,8 @@ impl CarryMutation {
         Self::ClaudeFactsPlacedSteerCarried,
         Self::ClaudeFactsSteersUnconsumed,
         Self::ClaudeFactsRedispatches,
+        Self::GatesAbandonSkipped,
+        Self::GatesAbandonUndrained,
         Self::GatesSeenIgnored,
         Self::RuntimeGatesUnhooked,
         Self::RuntimeEffectsUngated,
@@ -170,9 +212,19 @@ impl CarryMutation {
         Self::ClaudeFoldedDateRefreshed,
         Self::CodexFactsStaleFoldKept,
         Self::ClaudeMaxTokensKeepsThinking,
+        Self::ClaudePythonOnlyOffersDirect,
+        Self::ClaudeCodeOnlyAnnouncesDirect,
+        Self::PythonOnlyNativeSearch,
+        Self::PythonOnlyNoHint,
+        Self::PiPythonOnlyNoShared,
+        Self::CodexPythonOnlyShortOutput,
+        Self::PiPythonOnlyNoImage,
+        Self::AntigravityPythonOnlyStaleTools,
         Self::AntigravityFactsResumeExecutes,
         Self::AntigravityFactsTurnUnseeded,
         Self::AntigravityFactsRedispatches,
+        Self::AntigravityFactsQueuedAbandonSkipped,
+        Self::AntigravityFactsQueuedResultIgnored,
         Self::AntigravityFactsRoundUnreplayed,
         Self::AntigravityFactsSteerUnwritten,
         Self::AntigravityFactsSteerFoldIgnored,
@@ -181,10 +233,38 @@ impl CarryMutation {
         Self::GatesNativeResultDropped,
         Self::GatesNativeUsesUnreconciled,
         Self::GatesToolTableDropped,
-        Self::GatesCellsUnreplayed,
-        Self::GatesCellsRedispatched,
-        Self::GatesCellSlotsReadEach,
         Self::GatesSteerReadFromOperations,
+        Self::ClaudeEndAfterToolsIgnored,
+        Self::ClaudeEndAfterToolsKeepsSteers,
+        Self::ClaudeEndAfterToolsNudgesSilentAnswer,
+        Self::ClaudeEndAfterToolsResumesLateResult,
+        Self::CodexEndAfterToolsKeepsSteers,
+        Self::AntigravityEndAfterToolsIgnored,
+        Self::AntigravityEndAfterToolsKeepsSteers,
+        Self::PiEndAfterToolsIgnored,
+        Self::PiEndAfterToolsKeepsSteers,
+        Self::PreemptLatchKept,
+        Self::BeginTurnKeepsPreempt,
+        Self::PreemptSkipsFirstHand,
+        Self::PreemptForgetsHand,
+        Self::ClaudeSteerPreemptsCell,
+        Self::CodexSteerPreemptsCell,
+        Self::AntigravitySteerPreemptsCell,
+        Self::ClaudeNowWaits,
+        Self::ClaudeSteerDeadlineIgnored,
+        Self::CodexNowWaits,
+        Self::CodexSteerDeadlineIgnored,
+        Self::AntigravityNowWaits,
+        Self::AntigravitySteerDeadlineIgnored,
+        Self::PiNowWaits,
+        Self::PiSteerDeadlineIgnored,
+        Self::PiSteerPreemptsCell,
+        Self::ClaudeNowKeepsOutput,
+        Self::AntigravityNowKeepsOutput,
+        Self::PiNowKeepsOutput,
+        Self::CodexNowKeepsOutput,
+        Self::CodexCutUnsettled,
+        Self::CodexCutUngated,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -204,8 +284,6 @@ impl CarryMutation {
             Self::GateDropped => "carry_gate_dropped",
             Self::SteerWaitsRound => "steer_waits_round",
             Self::PassEndSkipsSteerRead => "pass_end_skips_steer_read",
-            Self::CodexSamplingSteerPreemptsCell => "codex_sampling_steer_preempts_cell",
-            Self::CodexToolSteerWaits => "codex_tool_steer_waits",
             Self::CodexFactsResumeExecutes => "codex_facts_resume_executes",
             Self::CodexFactsTurnUnseeded => "codex_facts_turn_unseeded",
             Self::CodexCompactionUnclassified => "codex_compaction_unclassified",
@@ -213,7 +291,6 @@ impl CarryMutation {
             Self::CodexSettingsUnrestored => "codex_settings_unrestored",
             Self::CodexContinuationUnrestored => "codex_continuation_unrestored",
             Self::CodexResultUntruncated => "codex_result_untruncated",
-            Self::CodexFactsRedispatches => "codex_facts_redispatches",
             Self::CodexFactsRoundUnreplayed => "codex_facts_round_unreplayed",
             Self::CodexFoldedSettingsOverride => "codex_folded_settings_override",
             Self::CodexFactsSteerReceiptsUnsupported => "codex_facts_steer_receipts_unsupported",
@@ -225,6 +302,8 @@ impl CarryMutation {
             Self::ClaudeFactsPlacedSteerCarried => "claude_facts_placed_steer_carried",
             Self::ClaudeFactsSteersUnconsumed => "claude_facts_steers_unconsumed",
             Self::ClaudeFactsRedispatches => "claude_facts_redispatches",
+            Self::GatesAbandonSkipped => nanocode_gates::sim::Mutation::AbandonSkipped.name(),
+            Self::GatesAbandonUndrained => nanocode_gates::sim::Mutation::AbandonUndrained.name(),
             Self::GatesSeenIgnored => "gates_seen_ignored",
             Self::RuntimeGatesUnhooked => "runtime_gates_unhooked",
             Self::RuntimeEffectsUngated => "runtime_effects_ungated",
@@ -238,9 +317,21 @@ impl CarryMutation {
             Self::ClaudeFoldedDateRefreshed => "claude_folded_date_refreshed",
             Self::CodexFactsStaleFoldKept => "codex_facts_stale_fold_kept",
             Self::ClaudeMaxTokensKeepsThinking => "claude_max_tokens_keeps_thinking",
+            Self::ClaudePythonOnlyOffersDirect => "claude_python_only_offers_direct",
+            Self::ClaudeCodeOnlyAnnouncesDirect => "claude_code_only_announces_direct",
+            Self::PythonOnlyNativeSearch => "python_only_native_search",
+            Self::PythonOnlyNoHint => "python_only_no_hint",
+            Self::PiPythonOnlyNoShared => "pi_python_only_no_shared",
+            Self::CodexPythonOnlyShortOutput => "codex_python_only_short_output",
+            Self::PiPythonOnlyNoImage => "pi_python_only_no_image",
+            Self::AntigravityPythonOnlyStaleTools => "antigravity_python_only_stale_tools",
             Self::AntigravityFactsResumeExecutes => "antigravity_facts_resume_executes",
             Self::AntigravityFactsTurnUnseeded => "antigravity_facts_turn_unseeded",
             Self::AntigravityFactsRedispatches => "antigravity_facts_redispatches",
+            Self::AntigravityFactsQueuedAbandonSkipped => {
+                "antigravity_facts_queued_abandon_skipped"
+            }
+            Self::AntigravityFactsQueuedResultIgnored => "antigravity_facts_queued_result_ignored",
             Self::AntigravityFactsRoundUnreplayed => "antigravity_facts_round_unreplayed",
             Self::AntigravityFactsSteerUnwritten => "antigravity_facts_steer_unwritten",
             Self::AntigravityFactsSteerFoldIgnored => "antigravity_facts_steer_fold_ignored",
@@ -249,10 +340,42 @@ impl CarryMutation {
             Self::GatesNativeResultDropped => "gates_native_result_dropped",
             Self::GatesNativeUsesUnreconciled => "gates_native_uses_unreconciled",
             Self::GatesToolTableDropped => "gates_tool_table_dropped",
-            Self::GatesCellsUnreplayed => "gates_cells_unreplayed",
-            Self::GatesCellsRedispatched => "gates_cells_redispatched",
-            Self::GatesCellSlotsReadEach => "gates_cell_slots_read_each",
             Self::GatesSteerReadFromOperations => "gates_steer_read_from_operations",
+            Self::ClaudeEndAfterToolsIgnored => "claude_end_after_tools_ignored",
+            Self::ClaudeEndAfterToolsKeepsSteers => "claude_end_after_tools_keeps_steers",
+            Self::ClaudeEndAfterToolsNudgesSilentAnswer => {
+                "claude_end_after_tools_nudges_silent_answer"
+            }
+            Self::ClaudeEndAfterToolsResumesLateResult => {
+                "claude_end_after_tools_resumes_late_result"
+            }
+            Self::CodexEndAfterToolsKeepsSteers => "codex_end_after_tools_keeps_steers",
+            Self::AntigravityEndAfterToolsIgnored => "antigravity_end_after_tools_ignored",
+            Self::AntigravityEndAfterToolsKeepsSteers => "antigravity_end_after_tools_keeps_steers",
+            Self::PiEndAfterToolsIgnored => "pi_end_after_tools_ignored",
+            Self::PiEndAfterToolsKeepsSteers => "pi_end_after_tools_keeps_steers",
+            Self::PreemptLatchKept => "preempt_latch_kept",
+            Self::BeginTurnKeepsPreempt => "begin_turn_keeps_preempt",
+            Self::PreemptSkipsFirstHand => "preempt_skips_first_hand",
+            Self::PreemptForgetsHand => "preempt_forgets_hand",
+            Self::ClaudeSteerPreemptsCell => "claude_steer_preempts_cell",
+            Self::CodexSteerPreemptsCell => "codex_steer_preempts_cell",
+            Self::AntigravitySteerPreemptsCell => "antigravity_steer_preempts_cell",
+            Self::ClaudeNowWaits => "claude_now_waits",
+            Self::ClaudeSteerDeadlineIgnored => "claude_steer_deadline_ignored",
+            Self::CodexNowWaits => "codex_now_waits",
+            Self::CodexSteerDeadlineIgnored => "codex_steer_deadline_ignored",
+            Self::AntigravityNowWaits => "antigravity_now_waits",
+            Self::AntigravitySteerDeadlineIgnored => "antigravity_steer_deadline_ignored",
+            Self::PiNowWaits => "pi_now_waits",
+            Self::PiSteerDeadlineIgnored => "pi_steer_deadline_ignored",
+            Self::PiSteerPreemptsCell => "pi_steer_preempts_cell",
+            Self::ClaudeNowKeepsOutput => "claude_now_keeps_output",
+            Self::AntigravityNowKeepsOutput => "antigravity_now_keeps_output",
+            Self::PiNowKeepsOutput => "pi_now_keeps_output",
+            Self::CodexNowKeepsOutput => "codex_now_keeps_output",
+            Self::CodexCutUnsettled => "codex_cut_unsettled",
+            Self::CodexCutUngated => "codex_cut_ungated",
         }
     }
 
@@ -262,11 +385,19 @@ impl CarryMutation {
             Self::AntigravityFactsResumeExecutes => Mutation::FactsResumeExecutes,
             Self::AntigravityFactsTurnUnseeded => Mutation::FactsTurnUnseeded,
             Self::AntigravityFactsRedispatches => Mutation::FactsRedispatches,
+            Self::AntigravityFactsQueuedAbandonSkipped => Mutation::FactsQueuedAbandonSkipped,
+            Self::AntigravityFactsQueuedResultIgnored => Mutation::FactsQueuedResultIgnored,
             Self::AntigravityFactsRoundUnreplayed => Mutation::FactsRoundUnreplayed,
             Self::AntigravityFactsSteerUnwritten => Mutation::FactsSteerUnwritten,
             Self::AntigravityFactsSteerFoldIgnored => Mutation::FactsSteerFoldIgnored,
             Self::AntigravityFoldedSettingsOverride => Mutation::FoldedSettingsOverride,
             Self::AntigravityFactsStaleFoldKept => Mutation::FactsStaleFoldKept,
+            Self::AntigravityEndAfterToolsIgnored => Mutation::EndAfterToolsIgnored,
+            Self::AntigravityEndAfterToolsKeepsSteers => Mutation::EndAfterToolsKeepsSteers,
+            Self::AntigravitySteerPreemptsCell => Mutation::SteerPreemptsCell,
+            Self::AntigravityNowWaits => Mutation::NowWaits,
+            Self::AntigravitySteerDeadlineIgnored => Mutation::SteerDeadlineIgnored,
+            Self::AntigravityNowKeepsOutput => Mutation::NowKeepsOutput,
             _ => Mutation::None,
         }
     }
@@ -284,8 +415,6 @@ impl CarryMutation {
             | Self::GateDropped
             | Self::SteerWaitsRound
             | Self::PassEndSkipsSteerRead
-            | Self::CodexSamplingSteerPreemptsCell
-            | Self::CodexToolSteerWaits
             | Self::CodexFactsResumeExecutes
             | Self::CodexFactsTurnUnseeded
             | Self::CodexCompactionUnclassified
@@ -293,7 +422,6 @@ impl CarryMutation {
             | Self::CodexSettingsUnrestored
             | Self::CodexContinuationUnrestored
             | Self::CodexResultUntruncated
-            | Self::CodexFactsRedispatches
             | Self::CodexFactsRoundUnreplayed
             | Self::CodexFoldedSettingsOverride
             | Self::CodexFactsSteerReceiptsUnsupported
@@ -305,6 +433,8 @@ impl CarryMutation {
             | Self::ClaudeFactsPlacedSteerCarried
             | Self::ClaudeFactsSteersUnconsumed
             | Self::ClaudeFactsRedispatches
+            | Self::GatesAbandonSkipped
+            | Self::GatesAbandonUndrained
             | Self::GatesSeenIgnored
             | Self::RuntimeGatesUnhooked
             | Self::RuntimeEffectsUngated
@@ -320,6 +450,8 @@ impl CarryMutation {
             | Self::AntigravityFactsResumeExecutes
             | Self::AntigravityFactsTurnUnseeded
             | Self::AntigravityFactsRedispatches
+            | Self::AntigravityFactsQueuedAbandonSkipped
+            | Self::AntigravityFactsQueuedResultIgnored
             | Self::AntigravityFactsRoundUnreplayed
             | Self::AntigravityFactsSteerUnwritten
             | Self::AntigravityFactsSteerFoldIgnored
@@ -328,16 +460,54 @@ impl CarryMutation {
             | Self::GatesNativeResultDropped
             | Self::GatesNativeUsesUnreconciled
             | Self::GatesToolTableDropped
-            | Self::GatesCellsUnreplayed
-            | Self::GatesCellsRedispatched
-            | Self::GatesCellSlotsReadEach
             | Self::GatesSteerReadFromOperations
-            | Self::ClaudeMaxTokensKeepsThinking => nanocode_durability::sim::Mutation::None,
+            | Self::ClaudeEndAfterToolsIgnored
+            | Self::ClaudeEndAfterToolsKeepsSteers
+            | Self::ClaudeEndAfterToolsNudgesSilentAnswer
+            | Self::ClaudeEndAfterToolsResumesLateResult
+            | Self::CodexEndAfterToolsKeepsSteers
+            | Self::AntigravityEndAfterToolsIgnored
+            | Self::AntigravityEndAfterToolsKeepsSteers
+            | Self::PiEndAfterToolsIgnored
+            | Self::PiEndAfterToolsKeepsSteers
+            | Self::PreemptLatchKept
+            | Self::BeginTurnKeepsPreempt
+            | Self::PreemptSkipsFirstHand
+            | Self::PreemptForgetsHand
+            | Self::ClaudeSteerPreemptsCell
+            | Self::CodexSteerPreemptsCell
+            | Self::AntigravitySteerPreemptsCell
+            | Self::ClaudeNowWaits
+            | Self::ClaudeSteerDeadlineIgnored
+            | Self::CodexNowWaits
+            | Self::CodexSteerDeadlineIgnored
+            | Self::AntigravityNowWaits
+            | Self::AntigravitySteerDeadlineIgnored
+            | Self::PiNowWaits
+            | Self::PiSteerDeadlineIgnored
+            | Self::PiSteerPreemptsCell
+            | Self::ClaudeNowKeepsOutput
+            | Self::AntigravityNowKeepsOutput
+            | Self::PiNowKeepsOutput
+            | Self::CodexNowKeepsOutput
+            | Self::CodexCutUnsettled
+            | Self::CodexCutUngated
+            | Self::ClaudeMaxTokensKeepsThinking
+            | Self::PythonOnlyNativeSearch
+            | Self::PythonOnlyNoHint
+            | Self::PiPythonOnlyNoShared
+            | Self::CodexPythonOnlyShortOutput
+            | Self::PiPythonOnlyNoImage
+            | Self::AntigravityPythonOnlyStaleTools
+            | Self::ClaudeCodeOnlyAnnouncesDirect
+            | Self::ClaudePythonOnlyOffersDirect => nanocode_durability::sim::Mutation::None,
         }
     }
 
     const fn gates(self) -> nanocode_gates::sim::Mutation {
         match self {
+            Self::GatesAbandonSkipped => nanocode_gates::sim::Mutation::AbandonSkipped,
+            Self::GatesAbandonUndrained => nanocode_gates::sim::Mutation::AbandonUndrained,
             Self::GatesSeenIgnored => nanocode_gates::sim::Mutation::SeenIgnored,
             Self::GatesRebuildUnbased => nanocode_gates::sim::Mutation::RebuildUnbased,
             Self::GatesCompactionBuffered => nanocode_gates::sim::Mutation::CompactionBuffered,
@@ -346,9 +516,6 @@ impl CarryMutation {
                 nanocode_gates::sim::Mutation::NativeUsesUnreconciled
             }
             Self::GatesToolTableDropped => nanocode_gates::sim::Mutation::ToolTableDropped,
-            Self::GatesCellsUnreplayed => nanocode_gates::sim::Mutation::CellsUnreplayed,
-            Self::GatesCellsRedispatched => nanocode_gates::sim::Mutation::CellsRedispatched,
-            Self::GatesCellSlotsReadEach => nanocode_gates::sim::Mutation::CellSlotsReadEach,
             Self::GatesSteerReadFromOperations => {
                 nanocode_gates::sim::Mutation::SteerReadFromOperations
             }
@@ -401,16 +568,46 @@ impl CarryMutation {
             Self::ClaudeMaxTokensKeepsThinking => {
                 nanocode::claude::sim::Mutation::MaxTokensKeepsThinking
             }
+            Self::ClaudeCodeOnlyAnnouncesDirect => {
+                nanocode::claude::sim::Mutation::CodeOnlyAnnouncesDirect
+            }
+            Self::ClaudePythonOnlyOffersDirect => {
+                nanocode::claude::sim::Mutation::PythonOnlyOffersDirect
+            }
+            Self::ClaudeEndAfterToolsIgnored => {
+                nanocode::claude::sim::Mutation::EndAfterToolsIgnored
+            }
+            Self::ClaudeEndAfterToolsKeepsSteers => {
+                nanocode::claude::sim::Mutation::EndAfterToolsKeepsSteers
+            }
+            Self::ClaudeEndAfterToolsNudgesSilentAnswer => {
+                nanocode::claude::sim::Mutation::EndAfterToolsNudgesSilentAnswer
+            }
+            Self::ClaudeEndAfterToolsResumesLateResult => {
+                nanocode::claude::sim::Mutation::EndAfterToolsResumesLateResult
+            }
+            Self::ClaudeSteerPreemptsCell => nanocode::claude::sim::Mutation::SteerPreemptsCell,
+            Self::ClaudeNowWaits => nanocode::claude::sim::Mutation::NowWaits,
+            Self::ClaudeSteerDeadlineIgnored => {
+                nanocode::claude::sim::Mutation::SteerDeadlineIgnored
+            }
+            Self::ClaudeNowKeepsOutput => nanocode::claude::sim::Mutation::NowKeepsOutput,
             _ => nanocode::claude::sim::Mutation::None,
         }
     }
 
     const fn codex(self) -> nanocode_backend_codex::sim::Mutation {
         match self {
-            Self::CodexSamplingSteerPreemptsCell => {
-                nanocode_backend_codex::sim::Mutation::SamplingSteerPreemptsCell
+            Self::CodexSteerPreemptsCell => {
+                nanocode_backend_codex::sim::Mutation::SteerPreemptsCell
             }
-            Self::CodexToolSteerWaits => nanocode_backend_codex::sim::Mutation::ToolSteerWaits,
+            Self::CodexNowWaits => nanocode_backend_codex::sim::Mutation::NowWaits,
+            Self::CodexNowKeepsOutput => nanocode_backend_codex::sim::Mutation::NowKeepsOutput,
+            Self::CodexCutUnsettled => nanocode_backend_codex::sim::Mutation::CutUnsettled,
+            Self::CodexCutUngated => nanocode_backend_codex::sim::Mutation::CutUngated,
+            Self::CodexSteerDeadlineIgnored => {
+                nanocode_backend_codex::sim::Mutation::SteerDeadlineIgnored
+            }
             Self::CodexExtractUnshifted => nanocode_backend_codex::sim::Mutation::ExtractUnshifted,
             Self::CodexTurnEnvelopeDropped => {
                 nanocode_backend_codex::sim::Mutation::TurnEnvelopeDropped
@@ -436,9 +633,6 @@ impl CarryMutation {
             Self::CodexResultUntruncated => {
                 nanocode_backend_codex::sim::Mutation::ResultUntruncated
             }
-            Self::CodexFactsRedispatches => {
-                nanocode_backend_codex::sim::Mutation::FactsRedispatches
-            }
             Self::CodexFactsRoundUnreplayed => {
                 nanocode_backend_codex::sim::Mutation::FactsRoundUnreplayed
             }
@@ -460,7 +654,28 @@ impl CarryMutation {
             Self::CodexFactsStaleFoldKept => {
                 nanocode_backend_codex::sim::Mutation::FactsStaleFoldKept
             }
+            Self::CodexEndAfterToolsKeepsSteers => {
+                nanocode_backend_codex::sim::Mutation::EndAfterToolsKeepsSteers
+            }
             _ => nanocode_backend_codex::sim::Mutation::None,
+        }
+    }
+
+    const fn pi(self) -> nanocode_backend_pi::sim::Mutation {
+        match self {
+            Self::PiEndAfterToolsIgnored => {
+                nanocode_backend_pi::sim::Mutation::EndAfterToolsIgnored
+            }
+            Self::PiEndAfterToolsKeepsSteers => {
+                nanocode_backend_pi::sim::Mutation::EndAfterToolsKeepsSteers
+            }
+            Self::PiNowWaits => nanocode_backend_pi::sim::Mutation::NowWaits,
+            Self::PiSteerDeadlineIgnored => {
+                nanocode_backend_pi::sim::Mutation::SteerDeadlineIgnored
+            }
+            Self::PiSteerPreemptsCell => nanocode_backend_pi::sim::Mutation::SteerPreemptsCell,
+            Self::PiNowKeepsOutput => nanocode_backend_pi::sim::Mutation::NowKeepsOutput,
+            _ => nanocode_backend_pi::sim::Mutation::None,
         }
     }
 
@@ -507,6 +722,31 @@ impl CarryStats {
         self.compactions += other.compactions;
         self.gates += other.gates;
         self.gates_read += other.gates_read;
+    }
+
+    fn count_reopen(
+        &mut self,
+        media: &Media,
+        store: Store,
+        before: u64,
+        replay: &Replay,
+        wire: &Wire,
+    ) {
+        use nanocode_durability_core::{Decision, Fact};
+
+        self.gates += media.gates.meter().appends;
+        self.gates_read += media.gates.reads().gates - before;
+        let extract = media.extract(store);
+        for (_, fact) in &replay.facts {
+            if let Fact::Decision(Decision::Backend(decision)) = fact
+                && extract.decided(decision) == nanocode_gates::Decided::Compaction
+            {
+                self.compactions += 1;
+            }
+        }
+        if media.backend == Backend::Codex {
+            self.fact_requests += codex::matched(replay, wire);
+        }
     }
 }
 
@@ -581,6 +821,7 @@ const FACTS_CRASHES: [Crash; 4] = [
 
 #[derive(Default)]
 struct Wire {
+    batch: bool,
     bodies: Atom<Vec<(String, bool)>>,
     script: Atom<VecDeque<bool>>,
     hang: AtomicBool,
@@ -591,6 +832,7 @@ struct Wire {
     long: AtomicBool,
     image: AtomicBool,
     unkeyed: AtomicU64,
+    dispatches: AtomicU64,
 }
 
 impl Wire {
@@ -623,6 +865,7 @@ impl nanocode::FunctionHandler for Hold {
         _input: Value,
         context: nanocode::tools::ToolContext<'a>,
     ) -> nanocode::HostFuture<'a, Result<Value, String>> {
+        self.0.dispatches.fetch_add(1, Ordering::AcqRel);
         if context.effect_key().is_none() {
             self.0.unkeyed.fetch_add(1, Ordering::AcqRel);
         }
@@ -696,13 +939,33 @@ impl HttpTransport for ClaudeWire {
                     "end_turn",
                 )
             };
-            let sse = crate::server::events(
+            let mut sse = crate::server::events(
                 CLAUDE_MODEL,
                 &format!("carry{number}"),
                 &block,
                 Some(delta),
                 stop,
             );
+            if tool && self.0.batch && number == 1 {
+                let at = sse
+                    .find("event: message_delta")
+                    .expect("a Claude response ends with a message delta");
+                let next = json!({"type":"tool_use", "id":"toolu_queued", "name":TOOL, "input":{}});
+                let second = [
+                    json!({"type":"content_block_start", "index":1, "content_block":next}),
+                    json!({"type":"content_block_delta", "index":1, "delta":{"type":"input_json_delta", "partial_json":"{}"}}),
+                    json!({"type":"content_block_stop", "index":1}),
+                ];
+                for event in second.iter().rev() {
+                    sse.insert_str(
+                        at,
+                        &format!(
+                            "event: {}\ndata: {event}\n\n",
+                            event["type"].as_str().unwrap()
+                        ),
+                    );
+                }
+            }
             Ok(HttpResponse::new(
                 nanocode_http::types::StatusCode::OK,
                 event_stream(),
@@ -738,8 +1001,13 @@ impl nanocode::http::Sender for GeminiWire {
             } else {
                 json!({"text": "done"})
             };
+            let parts = if tool && self.0.batch && self.0.calls.load(Ordering::Acquire) == 1 {
+                vec![part.clone(), part]
+            } else {
+                vec![part]
+            };
             let chunk = json!({
-                "candidates": [{"content": {"role": "model", "parts": [part]}, "finishReason": "STOP"}],
+                "candidates": [{"content": {"role": "model", "parts": parts}, "finishReason": "STOP"}],
                 "usageMetadata": {"promptTokenCount": 1, "candidatesTokenCount": 1, "totalTokenCount": 2},
                 "modelVersion": GEMINI_MODEL,
             });
@@ -777,7 +1045,7 @@ impl nanocode::http::Layer for CodexWire {
             };
             drop(request);
             let number = self.0.calls.load(Ordering::Acquire);
-            let id = format!("resp_carry{number}");
+            let id = format!("{}{number}", codex::RESPONSE_PREFIX);
             let compacting = String::from_utf8_lossy(&body).contains(COMPACTION_TRIGGER);
             let item = if compacting {
                 json!({
@@ -801,11 +1069,18 @@ impl nanocode::http::Layer for CodexWire {
                     "content": [{"type": "output_text", "text": "done"}],
                 })
             };
-            let events = [
+            let mut events = vec![
                 json!({"type": "response.created", "response": {"id": id}}),
                 json!({"type": "response.output_item.done", "output_index": 0, "item": item}),
                 json!({"type": "response.completed", "response": {"id": id, "status": "completed", "output": [], "usage": {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2}}}),
             ];
+            if tool && self.0.batch && number == 1 {
+                let next = json!({"type":"function_call", "id":"fc_queued", "call_id":"call_queued", "name":TOOL, "arguments":"{}"});
+                events.insert(
+                    2,
+                    json!({"type":"response.output_item.done", "output_index":1, "item":next}),
+                );
+            }
             let sse: String = events
                 .iter()
                 .map(|event| {
@@ -829,7 +1104,7 @@ impl nanocode::http::Layer for CodexWire {
     }
 }
 
-fn json_headers() -> nanocode_http::types::HeaderMap {
+pub(crate) fn json_headers() -> nanocode_http::types::HeaderMap {
     let mut headers = nanocode_http::types::HeaderMap::new();
     headers.insert(
         nanocode_http::types::header::CONTENT_TYPE,
@@ -861,7 +1136,7 @@ fn runtime(
     images: Option<nanocode::SharedBlobStore>,
     gated: Option<Arc<nanocode_gates::GateFacts>>,
 ) -> Result<Nanocode, String> {
-    let builder = Nanocode::builder().runner_management(false);
+    let builder = Nanocode::builder(crate::context()).runner_management(false);
     let builder = match &gated {
         Some(_) => {
             let wire = Arc::clone(wire);
@@ -1016,7 +1291,9 @@ async fn first_turn(agent: &nanocode::Agent, wire: &Wire, first: First) -> Resul
     wire.released.store(true, Ordering::Release);
     let result = turn.result().await;
     match (first, result) {
-        (First::Read, Err(error)) => Err(format!("first turn result: {error}")),
+        (First::Unread, Err(nanocode::NanocodeError::TurnCancelled)) => Ok(()),
+        (First::Unread, Ok(_)) => Err("the cancelled turn succeeded".to_owned()),
+        (First::Unread | First::Read, Err(error)) => Err(format!("first turn result: {error}")),
         _ => Ok(()),
     }
 }
@@ -1024,11 +1301,10 @@ async fn first_turn(agent: &nanocode::Agent, wire: &Wire, first: First) -> Resul
 async fn settled_from_store(
     store: &dyn nanocode_durability_core::StateStore,
     what: &str,
-) -> Result<(), String> {
-    let logs = match nanocode_durability_core::StateStore::facts(store) {
-        Some(logs) => logs,
-        None => return Ok(()),
-    };
+) -> Result<Replay, String> {
+    let logs = store
+        .facts()
+        .ok_or_else(|| format!("{what} serves no fact logs"))?;
     let scoped = logs.scoped(SESSION, true);
     let replay = scoped
         .replay()
@@ -1045,38 +1321,137 @@ async fn settled_from_store(
         }
     }
     if open.is_empty() {
-        return Ok(());
+        return Ok(replay);
     }
     Err(format!(
         "{what} ended with intents {open:?} and no result for them"
     ))
 }
 
-async fn settled_gated(facts: &Arc<nanocode_gates::GateFacts>, what: &str) -> Result<(), String> {
+async fn settled_gated(
+    facts: &Arc<nanocode_gates::GateFacts>,
+    what: &str,
+) -> Result<Replay, String> {
     let store = nanocode_gates::GateStateStore::new(Arc::clone(facts));
-    let logs = nanocode_durability_core::StateStore::facts(&store)
-        .ok_or("a gate log store serves no fact logs")?;
-    let replay = logs
-        .scoped(SESSION, true)
-        .replay()
-        .await
-        .map_err(|error| format!("gate log facts unreadable: {error}"))?;
-    let mut open = Vec::new();
-    for (_, fact) in &replay.facts {
-        match fact {
-            nanocode_durability_core::Fact::Intent(intent) => open.push(intent.call_id.clone()),
-            nanocode_durability_core::Fact::EffectResult(result) => {
-                open.retain(|call_id| *call_id != result.call_id);
-            }
-            _ => {}
+    settled_from_store(&store, what).await
+}
+
+async fn completion_order() -> Result<(), String> {
+    use nanocode::tools::{ToolInput, ToolOutput};
+    use nanocode_durability_core::{EffectResult, Fact, Input, InputKind, ModelOut, Value};
+    use nanocode_tool_host::effects::{EffectCall, EffectClass, EffectGate};
+
+    let facts = nanocode_gates::GateFacts::new(nanocode_gates::GateConfig {
+        store: Arc::new(nanocode_gatelog::MemoryGates::new()),
+        policy: nanocode_gates::Policy {
+            codec: nanocode_gatelog::Codec::Plain,
+            at_risk: nanocode_gatelog::AtRisk { max: None },
+            seen: nanocode_gates::Window::Turns(1),
+            thinking: nanocode_gatelog::ThinkingRetention::Session,
+        },
+        extract: Arc::new(nanocode_gates::Messages::new(vec![TOOL.to_owned()])),
+        tools: Arc::new(HoldEffects),
+        workspace: None,
+    });
+    let log = facts.log(SESSION);
+    let inline = |value| Value::Inline(serde_json::value::to_raw_value(&value).unwrap());
+    log.append_at_tip(Box::new(move |_, sink| {
+        sink.append(Fact::Input(Input {
+            turn: FIRST_REQUEST.into(),
+            kind: InputKind::Prompt,
+            value: inline(json!("hold")),
+            metadata: inline(json!(null)),
+            hand: None,
+            first: None,
+            session_id: None,
+            item_id: None,
+        }))?;
+        let blocks = ["committed", "returned"]
+            .map(|id| json!({"type":"tool_use", "id":id, "name":TOOL, "input":{}}));
+        sink.append(Fact::ModelOut(ModelOut {
+            turn: FIRST_REQUEST.into(),
+            response: inline(json!({"content": blocks})),
+            content: None,
+            duration_ns: None,
+            attempt: None,
+            time_to_first_event_ns: None,
+            time_to_first_output_ns: None,
+            replayed: false,
+        }))
+    }))
+    .await
+    .map_err(|error| error.to_string())?;
+    for call_id in ["committed", "returned"] {
+        facts
+            .before(EffectCall {
+                call_id,
+                effect: EffectClass::External,
+                input: &ToolInput::Freeform(String::new()),
+                session_id: SESSION,
+                tool: TOOL,
+                turn_id: Some(FIRST_REQUEST),
+            })
+            .await?;
+        if facts.key(call_id).is_none() {
+            return Err(format!("{call_id} started without a gate key"));
         }
+        facts.after(call_id, &ToolOutput::text("done")).await;
     }
-    if open.is_empty() {
-        return Ok(());
+    log.append_at_tip(Box::new(move |_, sink| {
+        sink.append(Fact::EffectResult(EffectResult {
+            call_id: "committed".into(),
+            output: inline(json!("done")),
+            duration_ns: None,
+            status: None,
+            tool: None,
+            structured_result: None,
+        }))
+    }))
+    .await
+    .map_err(|error| error.to_string())?;
+    if facts.abandon("committed").await?.is_some() {
+        return Err("abandon replaced a buffered result".into());
     }
-    Err(format!(
-        "{what} ended with intents {open:?} and no result for them"
-    ))
+    if facts
+        .abandon("returned")
+        .await?
+        .is_none_or(|output| output.success)
+    {
+        return Err("abandon lost a returned call before its result was committed".into());
+    }
+    Ok(())
+}
+
+async fn cancelled_gate(
+    store: &dyn nanocode_gatelog::GateStore,
+    batch: bool,
+) -> Result<(), String> {
+    use nanocode_gatelog::{Entry, Outcome, Resume, Session, Status};
+
+    let session = Session::new(SESSION);
+    let mut resume = Resume::new(session.key());
+    let head = store
+        .live(&session, &mut resume)
+        .await
+        .map_err(|error| format!("read cancelled gate: {error}"))?;
+    let live = resume.finish(head).map_err(|error| error.to_string())?;
+    let results = live.iter().filter_map(|entry| match entry.entry {
+        Entry::Result { status, .. } => Some(status),
+        _ => None,
+    });
+    let expected = [Some(Status::Unknown), batch.then_some(Status::NotRun)];
+    if results.ne(expected.into_iter().flatten()) {
+        return Err(format!(
+            "cancelled batch={batch} did not persist Unknown for the started hold and NotRun only for the queued hold"
+        ));
+    }
+    if !live
+        .last()
+        .is_some_and(|entry| matches!(entry.entry, Entry::Close(Outcome::Cancelled)))
+    {
+        return Err("the gate log did not close the turn as cancelled".to_owned());
+    }
+    Ok(())
 }
 
 async fn closed(
@@ -1115,7 +1490,7 @@ async fn closed(
 }
 
 async fn lifecycle(case: &Case, wire: &Arc<Wire>, media: &Media) -> Result<(), String> {
-    let (store, _, gated) = media.open(case.store).await?;
+    let (store, gated) = media.open(case.store).await?;
     let facts = gated.ok_or("a gated store opened without its gate facts")?;
     let runtime = runtime(
         case.backend,
@@ -1123,11 +1498,18 @@ async fn lifecycle(case: &Case, wire: &Arc<Wire>, media: &Media) -> Result<(), S
         store,
         None,
         false,
-        false,
+        case.store == Store::FactsStored,
         None,
         Some(Arc::clone(&facts)),
     )?;
-    let agent = open(&runtime, case.backend, true, false, None).await?;
+    let agent = open(
+        &runtime,
+        case.backend,
+        true,
+        case.store == Store::FactsStored,
+        None,
+    )
+    .await?;
     wire.plan(&[false]);
     match agent
         .route_prompt_request(PromptRequest::new("OTHERTURN routed").request_id(ROUTED_REQUEST))
@@ -1164,7 +1546,7 @@ async fn lifecycle(case: &Case, wire: &Arc<Wire>, media: &Media) -> Result<(), S
     Ok(())
 }
 
-async fn turns_closed(facts: &Arc<nanocode_gates::GateFacts>) -> Result<(), String> {
+async fn turns_closed(facts: &Arc<nanocode_gates::GateFacts>) -> Result<Replay, String> {
     let store = nanocode_gates::GateStateStore::new(Arc::clone(facts));
     let logs = nanocode_durability_core::StateStore::facts(&store)
         .ok_or("a gate log store serves no fact logs")?;
@@ -1200,7 +1582,7 @@ async fn turns_closed(facts: &Arc<nanocode_gates::GateFacts>) -> Result<(), Stri
             ));
         }
     }
-    Ok(())
+    Ok(replay)
 }
 
 async fn carry_turn(
@@ -1211,18 +1593,48 @@ async fn carry_turn(
     (hang, hold, facts): (bool, bool, bool),
 ) -> Result<(), String> {
     wire.plan(if hold { &[true, false] } else { &[false] });
+    wire.released.store(!hold, Ordering::Release);
     wire.hang.store(hang, Ordering::Release);
     let request = match mutation {
         _ if facts => PromptRequest::new(format!("{FACTS_TURN} {request_id}"))
             .carry_steer(STEER_ID, Prompt::new(STEER_TEXT)),
         CarryMutation::None
+        | CarryMutation::ClaudeEndAfterToolsIgnored
+        | CarryMutation::ClaudeEndAfterToolsKeepsSteers
+        | CarryMutation::ClaudeEndAfterToolsNudgesSilentAnswer
+        | CarryMutation::ClaudeEndAfterToolsResumesLateResult
+        | CarryMutation::CodexEndAfterToolsKeepsSteers
+        | CarryMutation::AntigravityEndAfterToolsIgnored
+        | CarryMutation::AntigravityEndAfterToolsKeepsSteers
+        | CarryMutation::PiEndAfterToolsIgnored
+        | CarryMutation::PiEndAfterToolsKeepsSteers
         | CarryMutation::CodexExtractUnshifted
         | CarryMutation::CodexTurnEnvelopeDropped
         | CarryMutation::GateDropped
         | CarryMutation::SteerWaitsRound
         | CarryMutation::PassEndSkipsSteerRead
-        | CarryMutation::CodexSamplingSteerPreemptsCell
-        | CarryMutation::CodexToolSteerWaits
+        | CarryMutation::PreemptLatchKept
+        | CarryMutation::BeginTurnKeepsPreempt
+        | CarryMutation::PreemptSkipsFirstHand
+        | CarryMutation::PreemptForgetsHand
+        | CarryMutation::ClaudeSteerPreemptsCell
+        | CarryMutation::CodexSteerPreemptsCell
+        | CarryMutation::AntigravitySteerPreemptsCell
+        | CarryMutation::ClaudeNowWaits
+        | CarryMutation::ClaudeSteerDeadlineIgnored
+        | CarryMutation::CodexNowWaits
+        | CarryMutation::CodexSteerDeadlineIgnored
+        | CarryMutation::AntigravityNowWaits
+        | CarryMutation::AntigravitySteerDeadlineIgnored
+        | CarryMutation::PiNowWaits
+        | CarryMutation::PiSteerDeadlineIgnored
+        | CarryMutation::PiSteerPreemptsCell
+        | CarryMutation::ClaudeNowKeepsOutput
+        | CarryMutation::AntigravityNowKeepsOutput
+        | CarryMutation::PiNowKeepsOutput
+        | CarryMutation::CodexNowKeepsOutput
+        | CarryMutation::CodexCutUnsettled
+        | CarryMutation::CodexCutUngated
         | CarryMutation::CodexFactsResumeExecutes
         | CarryMutation::CodexFactsTurnUnseeded
         | CarryMutation::CodexCompactionUnclassified
@@ -1230,7 +1642,6 @@ async fn carry_turn(
         | CarryMutation::CodexSettingsUnrestored
         | CarryMutation::CodexContinuationUnrestored
         | CarryMutation::CodexResultUntruncated
-        | CarryMutation::CodexFactsRedispatches
         | CarryMutation::CodexFactsRoundUnreplayed
         | CarryMutation::CodexFoldedSettingsOverride
         | CarryMutation::CodexFactsSteerReceiptsUnsupported
@@ -1242,6 +1653,8 @@ async fn carry_turn(
         | CarryMutation::ClaudeFactsPlacedSteerCarried
         | CarryMutation::ClaudeFactsSteersUnconsumed
         | CarryMutation::ClaudeFactsRedispatches
+        | CarryMutation::GatesAbandonSkipped
+        | CarryMutation::GatesAbandonUndrained
         | CarryMutation::GatesSeenIgnored
         | CarryMutation::RuntimeGatesUnhooked
         | CarryMutation::RuntimeEffectsUngated
@@ -1257,6 +1670,8 @@ async fn carry_turn(
         | CarryMutation::AntigravityFactsResumeExecutes
         | CarryMutation::AntigravityFactsTurnUnseeded
         | CarryMutation::AntigravityFactsRedispatches
+        | CarryMutation::AntigravityFactsQueuedAbandonSkipped
+        | CarryMutation::AntigravityFactsQueuedResultIgnored
         | CarryMutation::AntigravityFactsRoundUnreplayed
         | CarryMutation::AntigravityFactsSteerUnwritten
         | CarryMutation::AntigravityFactsSteerFoldIgnored
@@ -1265,11 +1680,16 @@ async fn carry_turn(
         | CarryMutation::GatesNativeResultDropped
         | CarryMutation::GatesNativeUsesUnreconciled
         | CarryMutation::GatesToolTableDropped
-        | CarryMutation::GatesCellsUnreplayed
-        | CarryMutation::GatesCellsRedispatched
-        | CarryMutation::GatesCellSlotsReadEach
         | CarryMutation::GatesSteerReadFromOperations
-        | CarryMutation::ClaudeMaxTokensKeepsThinking => {
+        | CarryMutation::ClaudeMaxTokensKeepsThinking
+        | CarryMutation::PythonOnlyNativeSearch
+        | CarryMutation::PythonOnlyNoHint
+        | CarryMutation::PiPythonOnlyNoShared
+        | CarryMutation::CodexPythonOnlyShortOutput
+        | CarryMutation::PiPythonOnlyNoImage
+        | CarryMutation::AntigravityPythonOnlyStaleTools
+        | CarryMutation::ClaudeCodeOnlyAnnouncesDirect
+        | CarryMutation::ClaudePythonOnlyOffersDirect => {
             PromptRequest::new("NEXTTURN continue").carry_steer(STEER_ID, Prompt::new(STEER_TEXT))
         }
         CarryMutation::IgnoresEarlierRead | CarryMutation::IgnoresPrunedReceipts => {
@@ -1303,7 +1723,10 @@ async fn plain_turn(agent: &nanocode::Agent, wire: &Wire) -> Result<(), String> 
         .map_err(|error| format!("other turn result: {error}"))
 }
 
-async fn steer_inputs(store: &impl nanocode_durability_core::StateStore) -> Result<usize, String> {
+async fn steer_inputs(
+    store: &impl nanocode_durability_core::StateStore,
+    kind: Store,
+) -> Result<usize, String> {
     let logs = nanocode_durability_core::StateStore::facts(store)
         .ok_or("a facts-only store serves no fact logs")?;
     let replay = logs
@@ -1320,6 +1743,9 @@ async fn steer_inputs(store: &impl nanocode_durability_core::StateStore) -> Resu
                     == nanocode_durability_core::InputKind::Steer {
                         message_id: Some(STEER_ID.to_owned()),
                     }
+                    && (!kind.gated()
+                        || !matches!(&input.metadata, nanocode_durability_core::Value::Inline(meta)
+                        if nanocode_durability_core::pending_after(meta).is_some()))
             }
             _ => false,
         })
@@ -1348,18 +1774,22 @@ enum Store {
     Kv,
     PrunedKv,
     FactsGated,
+    FactsExplicit,
+    FactsStored,
+    FactsJournal,
 }
 
 impl Store {
     const fn facts_only(self) -> bool {
-        matches!(
-            self,
-            Self::FactsGated
-        )
+        self.gated() || matches!(self, Self::FactsJournal)
+    }
+
+    const fn gated(self) -> bool {
+        self.compacts() || matches!(self, Self::FactsStored)
     }
 
     const fn compacts(self) -> bool {
-        matches!(self, Self::FactsGated)
+        matches!(self, Self::FactsGated | Self::FactsExplicit)
     }
 }
 
@@ -1371,13 +1801,9 @@ impl nanocode_gates::Tools for HoldEffects {
     }
 }
 
-type Opened = (
-    SessionStore,
-    Option<()>,
-    Option<Arc<nanocode_gates::GateFacts>>,
-);
+type Opened = (SessionStore, Option<Arc<nanocode_gates::GateFacts>>);
 
-struct FactsOnly<S>(S, Arc<AtomicU64>);
+struct FactsOnly<S>(S, Arc<journal::Journal>);
 
 impl<S: nanocode_durability_core::StateStore> nanocode_durability_core::StateStore
     for FactsOnly<S>
@@ -1391,7 +1817,7 @@ impl<S: nanocode_durability_core::StateStore> nanocode_durability_core::StateSto
     }
 
     fn facts(&self) -> Option<Arc<dyn nanocode_durability_core::FactLogs>> {
-        self.0.facts()
+        Some(self.1.clone())
     }
 
     fn facts_only(&self) -> bool {
@@ -1399,7 +1825,6 @@ impl<S: nanocode_durability_core::StateStore> nanocode_durability_core::StateSto
     }
 
     fn payload_kept(&mut self, state_id: &str) {
-        self.1.fetch_add(1, Ordering::AcqRel);
         self.0.payload_kept(state_id);
     }
 
@@ -1485,7 +1910,6 @@ impl<S: nanocode_durability_core::StateStore> nanocode_durability_core::StateSto
         records: &'a [nanocode_durability_core::StoreRecord],
     ) -> nanocode_durability_core::StoreFuture<'a, Result<u64, nanocode_durability_core::StoreError>>
     {
-        self.1.fetch_add(1, Ordering::AcqRel);
         self.0
             .replace(state_id, owner, expected_revision, payload, records)
     }
@@ -1500,7 +1924,6 @@ impl<S: nanocode_durability_core::StateStore> nanocode_durability_core::StateSto
         'a,
         Result<nanocode_durability_core::Committed, nanocode_durability_core::StoreError>,
     > {
-        self.1.fetch_add(1, Ordering::AcqRel);
         self.0.commit(state_id, owner, expected_revision, commit)
     }
 
@@ -1525,12 +1948,12 @@ impl<S: nanocode_durability_core::StateStore> nanocode_durability_core::StateSto
         records: &'a [nanocode_durability_core::StoreRecord],
     ) -> nanocode_durability_core::StoreFuture<'a, Result<bool, nanocode_durability_core::StoreError>>
     {
-        self.1.fetch_add(1, Ordering::AcqRel);
         self.0.put_records(state_id, records)
     }
 }
 
 struct Case {
+    batch: bool,
     backend: Backend,
     first: First,
     crash: Crash,
@@ -1539,19 +1962,28 @@ struct Case {
 
 struct Media {
     kv: SimSql,
-    disk: Arc<Disk>,
-    blobs: nanocode::SharedBlobStore,
+    journal: Arc<journal::Journal>,
     gates: Arc<nanocode_gatelog::MemoryGates>,
     backend: Backend,
 }
 
 impl Media {
-    fn extract(&self) -> Arc<dyn nanocode_gates::Extract> {
-        let tools = vec!["exec".to_owned(), "wait".to_owned()];
+    fn new(seed: u64, clock: &Arc<Clock>, backend: Backend) -> Self {
+        Self {
+            kv: SimSql::open(seed, clock),
+            journal: Arc::default(),
+            gates: Arc::new(nanocode_gatelog::MemoryGates::new()),
+            backend,
+        }
+    }
+
+    fn extract(&self, store: Store) -> Arc<dyn nanocode_gates::Extract> {
+        let tools = vec!["python".to_owned()];
         match self.backend {
             Backend::Claude => Arc::new(nanocode::claude::durability::ClaudeExtract::new(tools)),
             Backend::Codex => Arc::new(nanocode_backend_codex::durability::CodexExtract::new(
-                false, tools,
+                store == Store::FactsStored,
+                tools,
             )),
             Backend::Gemini => {
                 Arc::new(nanocode_backend_antigravity::AntigravityExtract::new(tools))
@@ -1561,17 +1993,26 @@ impl Media {
 
     async fn checked(&self, store: Store) -> Result<Opened, String> {
         let opened = self.open(store).await?;
-        if let Some(facts) = &opened.2 {
+        if let Some(facts) = &opened.1 {
             facts
-                .bind(SESSION, &self.extract())
+                .bind(SESSION, &self.extract(store))
                 .map_err(|error| format!("bind the session's extractor: {error}"))?;
         }
         Ok(opened)
     }
 
+    fn journal_store(&self) -> impl nanocode_durability_core::StateStore + 'static {
+        FactsOnly(self.kv.store(), Arc::clone(&self.journal))
+    }
+
     async fn open(&self, store: Store) -> Result<Opened, String> {
         match store {
-            Store::FactsGated => {
+            Store::FactsJournal => {
+                let store = nanocode::session_store(self.journal_store())
+                    .map_err(|error| format!("journal session: {error}"))?;
+                Ok((store, None))
+            }
+            Store::FactsGated | Store::FactsExplicit | Store::FactsStored => {
                 let facts = Arc::new(nanocode_gates::GateFacts::new(nanocode_gates::GateConfig {
                     store: Arc::clone(&self.gates) as nanocode_gates::SharedGates,
                     policy: nanocode_gates::Policy {
@@ -1588,7 +2029,7 @@ impl Media {
                     Arc::clone(&facts),
                 ))
                 .map_err(|error| format!("session store: {error}"))?;
-                Ok((opened, None, Some(facts)))
+                Ok((opened, Some(facts)))
             }
             Store::Kv | Store::PrunedKv => {
                 let opened = nanocode::session_store(self.kv.store())
@@ -1599,7 +2040,6 @@ impl Media {
                     } else {
                         opened
                     },
-                    None,
                     None,
                 ))
             }
@@ -1612,10 +2052,6 @@ struct Run {
     wrong: Vec<String>,
     epochs: u64,
     crashes: u64,
-    fact_requests: u64,
-    compactions: u64,
-    gates: u64,
-    gates_read: u64,
 }
 
 struct Seen {
@@ -1634,16 +2070,15 @@ async fn epoch_work(
     seen: &Seen,
     explicit: bool,
 ) -> Result<(), String> {
-    let (store, parts, gated) = media.open(case.store).await?;
-    let _ = &parts;
-    let gate = None;
+    let (store, gated) = media.open(case.store).await?;
+    let stored = case.store == Store::FactsStored;
     let runtime = runtime(
         case.backend,
         wire,
         store.clone(),
-        gate,
+        None,
         !case.store.facts_only(),
-        false,
+        stored,
         None,
         gated.clone(),
     )?;
@@ -1662,7 +2097,7 @@ async fn epoch_work(
         &runtime,
         case.backend,
         at == Stage::Fresh || case.store.facts_only(),
-        false,
+        stored,
         reopened.then_some(OPEN_THINKING),
     )
     .await?;
@@ -1673,18 +2108,26 @@ async fn epoch_work(
             .map_err(|error| format!("steer_receipt: {error}"))?;
         let held = match &gated {
             Some(facts) => {
-                steer_inputs(&nanocode_gates::GateStateStore::new(Arc::clone(facts))).await?
+                steer_inputs(
+                    &nanocode_gates::GateStateStore::new(Arc::clone(facts)),
+                    case.store,
+                )
+                .await?
             }
-            None => 0,
+            None => steer_inputs(&media.journal_store(), case.store).await?,
         };
-        if gated.is_some() && held > 0 {
-            return Err(format!(
-                "a reopened compacted gate log's live context still holds the steer {held} times"
-            ));
-        }
-        let held = match &gated {
-            Some(_) => *seen.written.get(),
-            None => held,
+        let held = if case.store.compacts() {
+            let written = *seen.written.get();
+            let carried =
+                written == 0 && at == Stage::Carrying && case.crash == Crash::WhileHolding;
+            if held != usize::from(carried) {
+                return Err(format!(
+                    "after compaction the gate log held the steer {held} times (written {written}, carried {carried})"
+                ));
+            }
+            written + held
+        } else {
+            held
         };
         let expected = match held {
             0 => nanocode::SteerReceiptStatus::Absent,
@@ -1699,8 +2142,24 @@ async fn epoch_work(
     if at == Stage::Fresh {
         first_turn(&agent, wire, case.first).await?;
         if let Some(facts) = &gated {
-            seen.written
-                .set(steer_inputs(&nanocode_gates::GateStateStore::new(Arc::clone(facts))).await?);
+            if case.first == First::Unread {
+                let held = closed(facts, FIRST_REQUEST).await?;
+                if held != (1, 1) {
+                    return Err(format!(
+                        "the cancelled hold had {} prompts and {} finishes",
+                        held.0, held.1
+                    ));
+                }
+                settled_gated(facts, "the cancelled turn").await?;
+                cancelled_gate(&*media.gates, case.batch).await?;
+            }
+            seen.written.set(
+                steer_inputs(
+                    &nanocode_gates::GateStateStore::new(Arc::clone(facts)),
+                    case.store,
+                )
+                .await?,
+            );
         }
         seen.first_read.set(Some(read(&store).await?));
         seen.stage.set(Stage::BetweenTurns);
@@ -1708,7 +2167,7 @@ async fn epoch_work(
             return Ok(());
         }
     }
-    if false && *seen.stage.get() == Stage::BetweenTurns {
+    if stored && *seen.stage.get() == Stage::BetweenTurns {
         wire.plan(&[false]);
         agent
             .side_question(SIDE_QUESTION)
@@ -1799,17 +2258,70 @@ pub(crate) fn epoch<T>(
     (ended, result.into_inner())
 }
 
-fn simulate_case(seed: u64, case: &Case, mutation: CarryMutation) -> (Run, u64) {
+async fn manual_gate(
+    media: Media,
+    mutation: CarryMutation,
+    stats: &mut CarryStats,
+) -> Result<u64, String> {
+    let (store, gated) = media.checked(Store::FactsGated).await?;
+    let gate = gated
+        .as_ref()
+        .filter(|_| mutation != CarryMutation::GateDropped)
+        .map(|facts| {
+            Arc::new(nanocode_gates::GateEffects::new(facts.log(SESSION)))
+                as Arc<dyn nanocode::turnlog::EffectGate>
+        });
+    let facts = gated.ok_or("a gated store opened without its gate facts")?;
+    let wire = Arc::new(Wire::default());
+    let runtime = runtime(media.backend, &wire, store, gate, false, false, None, None)?;
+    let turns = nanocode_agent::GateTurns::open(facts.log(SESSION), SESSION)
+        .await
+        .map_err(|error| format!("explicit gate turns: {error}"))?;
+    let agent = open(&runtime, media.backend, true, false, None)
+        .await?
+        .with_durable_turns(Arc::new(turns));
+    first_turn(&agent, &wire, First::Read).await?;
+    agent.requests_settled().await;
+    let held = closed(&facts, FIRST_REQUEST).await?;
+    if held != (1, 1) {
+        return Err(format!(
+            "the explicitly gated hold had {} prompts and {} finishes",
+            held.0, held.1
+        ));
+    }
+    let dispatched = wire.dispatches.load(Ordering::Acquire);
+    if dispatched != 1 {
+        return Err(format!(
+            "the explicit gate dispatched the hold {dispatched} times"
+        ));
+    }
+    let unkeyed = wire.unkeyed.load(Ordering::Acquire);
+    if unkeyed != 0 {
+        return Err(format!(
+            "the explicitly gated hold ran {unkeyed} times without its effect key"
+        ));
+    }
+    let before = media.gates.reads().gates;
+    let (_, reopened) = media.checked(Store::FactsGated).await?;
+    let reopened = reopened.ok_or("a gated store reopened without its gate facts")?;
+    let replay = settled_gated(&reopened, "the explicitly gated first turn").await?;
+    stats.count_reopen(&media, Store::FactsGated, before, &replay, &wire);
+    Ok(wire.calls.load(Ordering::Acquire))
+}
+
+fn simulate_case(
+    seed: u64,
+    case: &Case,
+    mutation: CarryMutation,
+    stats: &mut CarryStats,
+) -> (Run, u64) {
     let clock = Clock::new();
     crate::host::enter(seed, &clock);
-    let media = Media {
-        kv: SimSql::open(seed, &clock),
-        disk: Disk::new(),
-        blobs: Arc::new(nanocode_durability::MemoryBlobStore::new()),
-        gates: Arc::new(nanocode_gatelog::MemoryGates::new()),
-        backend: case.backend,
-    };
-    let wire = Arc::new(Wire::default());
+    let media = Media::new(seed, &clock, case.backend);
+    let wire = Arc::new(Wire {
+        batch: case.batch,
+        ..Wire::default()
+    });
     let seen = Seen {
         stage: Atom::new(Stage::Fresh),
         first_read: Atom::new(None),
@@ -1817,9 +2329,7 @@ fn simulate_case(seed: u64, case: &Case, mutation: CarryMutation) -> (Run, u64) 
         refused: Atom::new(None),
         explicit_from: Atom::new(None),
     };
-    let explicit = false
-        && matches!(case.backend, Backend::Codex | Backend::Gemini)
-        && seed % 2 == 1;
+    let explicit = case.store == Store::FactsExplicit;
     let mut run = Run::default();
     let label = format!(
         "steer_carry {:?} {:?} {:?} {:?}",
@@ -1850,21 +2360,36 @@ fn simulate_case(seed: u64, case: &Case, mutation: CarryMutation) -> (Run, u64) 
         }
     }
     let calls = wire.calls.load(Ordering::Acquire);
+    if case.store == Store::FactsJournal && case.crash == Crash::WhileHolding {
+        if let Err(error) = media.journal.recovered(&wire) {
+            run.wrong.push(error);
+        }
+        let dispatched = wire.dispatches.load(Ordering::Acquire);
+        if dispatched != 2 {
+            run.wrong.push(format!("the two holds were dispatched {dispatched} times across a crash with the second in flight"));
+        }
+    }
     if !run.wrong.is_empty() {
         return (run, calls);
     }
     let unkeyed = wire.unkeyed.load(Ordering::Acquire);
-    if case.store == Store::FactsGated && unkeyed > 0 {
+    if case.store.gated() && unkeyed > 0 {
         run.wrong.push(format!(
             "the held tool ran {unkeyed} times without the gate log's effect key"
         ));
         return (run, calls);
     }
-    if case.store == Store::FactsGated {
+    if case.store.gated() {
+        let before = media.gates.reads().gates;
         let checked = epoch(seed, &clock, &format!("{label} gated turns"), async {
-            let (_, _, gated) = media.checked(case.store).await?;
+            let (_, gated) = media.checked(case.store).await?;
             let facts = gated.ok_or("a gated store opened without its gate facts")?;
-            turns_closed(&facts).await
+            if case.store == Store::FactsStored {
+                codex::check(&facts, &wire).await?;
+            }
+            let replay = turns_closed(&facts).await?;
+            stats.count_reopen(&media, case.store, before, &replay, &wire);
+            Ok(())
         });
         let checked = match checked {
             (Ended::Finished, Some(Ok(()))) => epoch(
@@ -1889,11 +2414,19 @@ fn simulate_case(seed: u64, case: &Case, mutation: CarryMutation) -> (Run, u64) 
             }
         }
     }
-    if case.store.facts_only() && case.backend == Backend::Gemini {
-        let checked = epoch(seed, &clock, &format!("{label} gemini facts"), async {
-            let (_, _, gated) = media.checked(case.store).await?;
+    if case.store == Store::FactsJournal || (case.store.gated() && case.backend == Backend::Gemini)
+    {
+        let checked = epoch(seed, &clock, &format!("{label} settled facts"), async {
+            if case.store == Store::FactsJournal {
+                return settled_from_store(&media.journal_store(), "a journal session")
+                    .await
+                    .map(drop);
+            }
+            let (_, gated) = media.checked(case.store).await?;
             let facts = gated.ok_or("a gated store opened without its gate facts")?;
-            settled_gated(&facts, "a gated Antigravity session").await
+            settled_gated(&facts, "a gated Antigravity session")
+                .await
+                .map(drop)
         });
         match checked {
             (Ended::Finished, Some(Ok(()))) => {}
@@ -1908,12 +2441,12 @@ fn simulate_case(seed: u64, case: &Case, mutation: CarryMutation) -> (Run, u64) 
             }
         }
     }
-    if case.store.facts_only()
-        && (matches!(case.backend, Backend::Claude | Backend::Gemini)
-            || case.store == Store::FactsGated)
-    {
+    if case.store.facts_only() {
         let held = epoch(seed, &clock, &format!("{label} steers"), async {
-            let (_, _, gated) = media.checked(case.store).await?;
+            if case.store == Store::FactsJournal {
+                return steer_inputs(&media.journal_store(), case.store).await;
+            }
+            let (_, gated) = media.checked(case.store).await?;
             let facts = gated.ok_or("a gated store opened without its gate facts")?;
             let held = nanocode_durability_core::FactLog::holds(
                 &*facts.log(SESSION),
@@ -1950,6 +2483,21 @@ fn simulate_case(seed: u64, case: &Case, mutation: CarryMutation) -> (Run, u64) 
             "the carrying turns stopped at {stage:?} after {EPOCHS_MAX} epochs"
         ));
         return (run, calls);
+    }
+    if case.batch && case.backend == Backend::Gemini {
+        let paired = wire.bodies.read(|bodies| {
+            bodies.get(1).is_some_and(|(body, _)| {
+                body.matches("outcome unknown").count() == 1
+                    && body.matches("Tool not run").count() == 1
+                    && body
+                        .split_once("outcome unknown")
+                        .is_some_and(|(_, rest)| rest.contains("Tool not run"))
+            })
+        });
+        if !paired {
+            run.wrong
+                .push("Gemini did not see one interrupted hold and one unstarted hold".to_owned());
+        }
     }
     if case.store.facts_only() {
         let ends = case.backend.ends_prompt();
@@ -1990,7 +2538,7 @@ fn simulate_case(seed: u64, case: &Case, mutation: CarryMutation) -> (Run, u64) 
                 "no facts-only model request that got an answer held the carried steer".to_owned(),
             );
         }
-        if case.store == Store::FactsGated && answered {
+        if case.store.gated() && answered {
             let read = check_read(seed, &clock, &media, case.store);
             if read != Some(true) {
                 run.wrong.push(format!(
@@ -2034,7 +2582,7 @@ fn simulate_case(seed: u64, case: &Case, mutation: CarryMutation) -> (Run, u64) 
                 .filter(|(body, _)| !body.contains(CONTINUED))
                 .count()
         });
-        if false && case.first == First::Read && restarted > 0 {
+        if case.store == Store::FactsStored && case.first == First::Read && restarted > 0 {
             run.wrong.push(format!(
                 "{restarted} requests of a stored facts-only session sent its whole history instead of continuing"
             ));
@@ -2145,11 +2693,10 @@ fn logical_turn(body: &str) -> Option<u64> {
     id.rsplit(':').next()?.parse().ok()
 }
 
-
 fn check_read(seed: u64, clock: &Arc<Clock>, media: &Media, store: Store) -> Option<bool> {
     let seen = Atom::new(None);
     let (_, result) = epoch(seed, clock, "steer_carry read", async {
-        let (opened, _parts, _gated) = media.open(store).await?;
+        let (opened, _) = media.open(store).await?;
         seen.set(read(&opened).await?);
         Ok(())
     });
@@ -2162,11 +2709,12 @@ struct Outcome {
     wrong: Option<String>,
 }
 
-fn simulate(seed: u64, mutation: CarryMutation, gatelog: bool) -> Outcome {
+fn simulate(seed: u64, mutation: CarryMutation) -> Outcome {
     nanocode_durability::sim::mutate(mutation.durability());
     nanocode::claude::sim::mutate(mutation.claude());
     nanocode_backend_codex::sim::mutate(mutation.codex());
     nanocode_backend_antigravity::sim::mutate(mutation.antigravity());
+    nanocode_backend_pi::sim::mutate(mutation.pi());
     nanocode::session_host::inbox_sim::mutate(mutation.inbox());
     nanocode_gates::sim::mutate(mutation.gates());
     nanocode_gatelog::sim::mutate(mutation.gatelog());
@@ -2179,19 +2727,11 @@ fn simulate(seed: u64, mutation: CarryMutation, gatelog: bool) -> Outcome {
     let mut digest = FNV_OFFSET;
     let mut wrong = Vec::new();
     let mut cases = Vec::new();
-    if gatelog {
-        for backend in [Backend::Claude, Backend::Codex, Backend::Gemini] {
-            for first in FIRSTS {
-                for crash in FACTS_CRASHES {
-                    cases.push(Case { backend, first, crash, store: Store::FactsGated });
-                }
-            }
-        }
-    } else {
     for backend in BACKENDS {
         for first in FIRSTS {
             for crash in CRASHES {
                 cases.push(Case {
+                    batch: false,
                     backend,
                     first,
                     crash,
@@ -2202,6 +2742,7 @@ fn simulate(seed: u64, mutation: CarryMutation, gatelog: bool) -> Outcome {
     }
     for backend in BACKENDS {
         cases.push(Case {
+            batch: false,
             backend,
             first: First::Read,
             crash: Crash::Never,
@@ -2209,29 +2750,83 @@ fn simulate(seed: u64, mutation: CarryMutation, gatelog: bool) -> Outcome {
         });
     }
     for backend in [Backend::Claude, Backend::Codex, Backend::Gemini] {
-        for crash in FACTS_CRASHES {
+        for first in FIRSTS {
+            for crash in FACTS_CRASHES {
+                cases.push(Case {
+                    batch: false,
+                    backend,
+                    first,
+                    crash,
+                    store: Store::FactsGated,
+                });
+            }
+        }
+    }
+    for backend in [Backend::Claude, Backend::Codex, Backend::Gemini] {
+        cases.push(Case {
+            batch: true,
+            backend,
+            first: First::Unread,
+            crash: Crash::Never,
+            store: Store::FactsGated,
+        });
+    }
+    for backend in [Backend::Codex, Backend::Gemini] {
+        cases.push(Case {
+            batch: false,
+            backend,
+            first: First::Read,
+            crash: Crash::BetweenTurns,
+            store: Store::FactsExplicit,
+        });
+    }
+    cases.push(Case {
+        batch: false,
+        backend: Backend::Codex,
+        first: First::Read,
+        crash: Crash::BetweenTurns,
+        store: Store::FactsStored,
+    });
+    for backend in [Backend::Claude, Backend::Gemini] {
+        for crash in [Crash::BetweenTurns, Crash::WhileHolding] {
             cases.push(Case {
+                batch: false,
                 backend,
                 first: First::Read,
                 crash,
-                store: Store::FactsGated,
+                store: Store::FactsJournal,
             });
         }
     }
-    } // end else !gatelog
+    for backend in BACKENDS {
+        let clock = Clock::new();
+        crate::host::enter(seed, &clock);
+        let label = format!("{backend:?} explicit effect gate");
+        stats.cases += 1;
+        let media = Media::new(seed, &clock, backend);
+        match epoch(
+            seed,
+            &clock,
+            &label,
+            manual_gate(media, mutation, &mut stats),
+        ) {
+            (Ended::Finished, Some(Ok(calls))) => {
+                stats.model_calls += calls;
+                digest = fnv(digest, format!("{label} {calls}").as_bytes());
+            }
+            (Ended::Finished, Some(Err(error))) => wrong.push(format!("{label}: {error}")),
+            (ended, _) => wrong.push(format!("{label}: ended {ended:?} without a result")),
+        }
+    }
     for case in &cases {
-        let (run, calls) = simulate_case(seed, case, mutation);
+        let (run, calls) = simulate_case(seed, case, mutation, &mut stats);
         stats.cases += 1;
         stats.epochs += run.epochs;
         stats.crashes += run.crashes;
         stats.model_calls += calls;
-        stats.fact_requests += run.fact_requests;
-        stats.compactions += run.compactions;
-        stats.gates += run.gates;
-        stats.gates_read += run.gates_read;
         let name = format!(
-            "{:?} {:?} {:?} {:?}",
-            case.backend, case.first, case.crash, case.store
+            "{:?} {:?} {:?} {:?} batch={}",
+            case.backend, case.first, case.crash, case.store, case.batch
         );
         digest = fnv(
             digest,
@@ -2244,6 +2839,12 @@ fn simulate(seed: u64, mutation: CarryMutation, gatelog: bool) -> Outcome {
     let clock = Clock::new();
     crate::host::enter(seed, &clock);
     stats.cases += 1;
+    match epoch(seed, &clock, "gate completion order", completion_order()) {
+        (Ended::Finished, Some(Ok(()))) => {}
+        (Ended::Finished, Some(Err(error))) => wrong.push(error),
+        (ended, _) => wrong.push(format!("gate completion order check ended {ended:?}")),
+    }
+    stats.cases += 1;
     match crate::steerorder::check(seed, &clock) {
         Ok(calls) => {
             stats.model_calls += calls;
@@ -2252,10 +2853,43 @@ fn simulate(seed: u64, mutation: CarryMutation, gatelog: bool) -> Outcome {
         Err(error) => wrong.push(error),
     }
     stats.cases += 1;
-    match crate::steerpreempt::check(seed, &clock) {
+    nanocode_tool_host::sim::mutate(match mutation {
+        CarryMutation::PreemptLatchKept => nanocode_tool_host::sim::Mutation::PreemptLatchKept,
+        CarryMutation::BeginTurnKeepsPreempt => {
+            nanocode_tool_host::sim::Mutation::BeginTurnKeepsPreempt
+        }
+        _ => nanocode_tool_host::sim::Mutation::None,
+    });
+    nanocode_code_mode::sim::mutate(match mutation {
+        CarryMutation::PreemptSkipsFirstHand => {
+            nanocode_code_mode::sim::Mutation::PreemptSkipsFirstHand
+        }
+        CarryMutation::PreemptForgetsHand => nanocode_code_mode::sim::Mutation::PreemptForgetsHand,
+        _ => nanocode_code_mode::sim::Mutation::None,
+    });
+    let preempt = crate::steerpreempt::check(seed, &clock);
+    nanocode_tool_host::sim::mutate(nanocode_tool_host::sim::Mutation::None);
+    nanocode_code_mode::sim::mutate(nanocode_code_mode::sim::Mutation::None);
+    match preempt {
         Ok(calls) => {
             stats.model_calls += calls;
             digest = fnv(digest, format!("steer_preempt {calls}").as_bytes());
+        }
+        Err(error) => wrong.push(error),
+    }
+    stats.cases += 1;
+    match crate::endaftertools::check(seed, &clock) {
+        Ok(calls) => {
+            stats.model_calls += calls;
+            digest = fnv(digest, format!("end_after_tools {calls}").as_bytes());
+        }
+        Err(error) => wrong.push(error),
+    }
+    stats.cases += 1;
+    match crate::steercell::check(seed, &clock) {
+        Ok(calls) => {
+            stats.model_calls += calls;
+            digest = fnv(digest, format!("steer_cell {calls}").as_bytes());
         }
         Err(error) => wrong.push(error),
     }
@@ -2275,6 +2909,17 @@ fn simulate(seed: u64, mutation: CarryMutation, gatelog: bool) -> Outcome {
         Ok(calls) => {
             stats.model_calls += calls;
             digest = fnv(digest, format!("max_tokens_thinking {calls}").as_bytes());
+        }
+        Err(error) => wrong.push(error),
+    }
+    stats.cases += 1;
+    nanocode::claude::sim::mutate(mutation.claude());
+    let python_only = crate::pythononly::check(seed, &clock, mutation);
+    nanocode::claude::sim::mutate(nanocode::claude::sim::Mutation::None);
+    match python_only {
+        Ok(calls) => {
+            stats.model_calls += calls;
+            digest = fnv(digest, format!("python_only {calls}").as_bytes());
         }
         Err(error) => wrong.push(error),
     }
@@ -2299,11 +2944,6 @@ fn simulate(seed: u64, mutation: CarryMutation, gatelog: bool) -> Outcome {
         }
         Err(error) => wrong.push(error),
     }
-    stats.cases += 1;
-    match crate::gatecells::check(seed) {
-        Ok(turns) => digest = fnv(digest, format!("gate_cells {turns}").as_bytes()),
-        Err(error) => wrong.push(error),
-    }
     Outcome {
         digest,
         stats,
@@ -2317,9 +2957,8 @@ pub fn judge(
     twice: bool,
     verbose: bool,
     totals: &mut CarryStats,
-    gatelog: bool,
 ) -> Option<String> {
-    let first = simulate(seed, mutation, gatelog);
+    let first = simulate(seed, mutation);
     totals.add(&first.stats);
     if verbose {
         println!("seed {seed} digest {:016x} {:?}", first.digest, first.stats);
@@ -2327,7 +2966,7 @@ pub fn judge(
     if first.wrong.is_some() || !twice {
         return first.wrong;
     }
-    let second = simulate(seed, mutation, gatelog);
+    let second = simulate(seed, mutation);
     (second.digest != first.digest || second.wrong.is_some()).then(|| {
         format!(
             "nondeterminism: digest {:016x} then {:016x}",

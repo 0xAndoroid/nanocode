@@ -392,6 +392,7 @@ fn open(seed: u64, store: &Arc<Crashing>, hand: &Arc<Hand>) -> Result<Stack, Str
         PathBuf::from(ROOT),
         Arc::new(files.clone()),
         Arc::new(files.clone()),
+        crate::context(),
     )
     .map_err(|error| format!("host tools: {error:?}"))?;
     let host = WorkspaceHost::new(

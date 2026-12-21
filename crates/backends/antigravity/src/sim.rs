@@ -34,6 +34,8 @@ pub enum Mutation {
     FactsResumeExecutes,
     FactsTurnUnseeded,
     FactsRedispatches,
+    FactsQueuedAbandonSkipped,
+    FactsQueuedResultIgnored,
     FactsRoundUnreplayed,
     FactsSteerUnwritten,
     FactsSteerFoldIgnored,
@@ -57,7 +59,7 @@ pub enum Mutation {
     FactsForkOverHistory,
     FactsForkRequestsDropped,
     FactsChildUnrecorded,
-    ToolSteerWaits,
+    SteerPreemptsCell,
     ModelSteerWaits,
     SteerBoundaryRaces,
     SteerRetainDuplicates,
@@ -75,6 +77,7 @@ pub enum Mutation {
     CodeModeReminded,
     CancelAdmissionSkipsAttempt,
     ResumeRebuildsPrefix,
+    PythonOnlyStaleTools,
     ForkPrefixDiverges,
     ToolsOrderShuffled,
     ClearingMediaEstimateDiverges,
@@ -83,14 +86,37 @@ pub enum Mutation {
     GatewayTrajectorySourceOmitted,
     UserRulesDropped,
     UserRulesDedupeDropped,
-    ReadImageDropped,
-    ReadImageStructuredDropped,
+    CompactionUsageRaw,
+    CompactionCallPublished,
+    CompactionUsageUncounted,
+    CompactionRejectedUsageDropped,
+    EndAfterToolsIgnored,
+    EndAfterToolsKeepsSteers,
+    EndAfterToolsReminds,
+    NowWaits,
+    SteerDeadlineIgnored,
+    NowKeepsOutput,
+    TriggerClamped,
+    ReopenKeepsRecordedModel,
+    PinDropsOnSettings,
+    DriftNoticeRepeats,
+    CompactionKeepsPin,
+    TransientForkPersists,
+    TransientForkChangesCacheKey,
+    SettingsChangeKeepsPin,
+    TransientForkOwnIdentity,
+    TransientForkWritesLogs,
+    RequestBudgetIgnored,
+    BudgetExhaustedRetryable,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);
 
 pub fn mutate(mutation: Mutation) {
     MUTATION.store(mutation as u8, Ordering::SeqCst);
+    nanocode_backend_antigravity_tools::sim::set_notices_dropped(
+        mutation == Mutation::NoticesDropped,
+    );
 }
 
 pub fn mutated(mutation: Mutation) -> bool {

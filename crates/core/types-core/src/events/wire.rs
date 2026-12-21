@@ -29,8 +29,14 @@ pub enum AgentEventKind {
     #[serde(rename = "assistant.delta")]
     AssistantDelta,
 
+    #[serde(rename = "assistant.text_block_end")]
+    AssistantTextBlockEnd,
+
     #[serde(rename = "assistant.message")]
     AssistantMessage,
+
+    #[serde(rename = "reasoning.started")]
+    ReasoningStarted,
 
     #[serde(rename = "reasoning.summary.delta")]
     ReasoningSummaryDelta,
@@ -74,6 +80,12 @@ pub enum AgentEventKind {
     #[serde(rename = "model.call.started")]
     ModelCallStarted,
 
+    #[serde(rename = "model.response.started")]
+    ModelResponseStarted,
+
+    #[serde(rename = "model.refusal_fallback")]
+    ModelRefusalFallback,
+
     #[serde(rename = "model.call.completed")]
     ModelCallCompleted,
 
@@ -109,6 +121,9 @@ pub enum AgentEventKind {
 
     #[serde(rename = "model.connection.failed")]
     ModelConnectionFailed,
+
+    #[serde(rename = "rate_limit.observed")]
+    RateLimitObserved,
 }
 
 impl AgentEventKind {
@@ -162,8 +177,14 @@ impl AgentEvent {
             AgentEventKind::AssistantDelta => {
                 AgentEventData::Assistant(AssistantEvent::Delta(self.decode_payload()?))
             }
+            AgentEventKind::AssistantTextBlockEnd => {
+                AgentEventData::Assistant(AssistantEvent::TextBlockEnd(self.decode_payload()?))
+            }
             AgentEventKind::AssistantMessage => {
                 AgentEventData::Assistant(AssistantEvent::Message(self.decode_payload()?))
+            }
+            AgentEventKind::ReasoningStarted => {
+                AgentEventData::Reasoning(ReasoningEvent::Started(self.decode_payload()?))
             }
             AgentEventKind::ReasoningSummaryDelta => {
                 AgentEventData::Reasoning(ReasoningEvent::SummaryDelta(self.decode_payload()?))
@@ -205,6 +226,12 @@ impl AgentEvent {
             AgentEventKind::ModelCallStarted => {
                 AgentEventData::Model(ModelEvent::CallStarted(self.decode_payload()?))
             }
+            AgentEventKind::ModelResponseStarted => {
+                AgentEventData::Model(ModelEvent::ResponseStarted(self.decode_payload()?))
+            }
+            AgentEventKind::ModelRefusalFallback => {
+                AgentEventData::Model(ModelEvent::RefusalFallback(self.decode_payload()?))
+            }
             AgentEventKind::ModelCallCompleted => {
                 AgentEventData::Model(ModelEvent::CallCompleted(self.decode_payload()?))
             }
@@ -231,6 +258,7 @@ impl AgentEvent {
             | AgentEventKind::ModelConnectionFailed => {
                 AgentEventData::Transport(TransportEvent::new(self.kind, self.payload.clone()))
             }
+            AgentEventKind::RateLimitObserved => AgentEventData::RateLimit(self.decode_payload()?),
         })
     }
 

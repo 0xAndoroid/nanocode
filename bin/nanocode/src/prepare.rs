@@ -6,6 +6,8 @@ pub(super) fn prepare<'a>(
     clients: ModelClients,
     notify: &'a mut (dyn FnMut(&str) -> Result<()> + Send),
     headless: bool,
+    session_context: std::sync::Arc<nanocode_home::SessionContext>,
+    passed_env: Vec<(String, String)>,
 ) -> nanocode_sync::future::BoxFuture<'a, Result<Prepared>> {
     Box::pin(async move {
         let workspace = match &args.workspace {
@@ -13,7 +15,21 @@ pub(super) fn prepare<'a>(
                 .map_err(|error| format!("workspace {}: {error}", path.display()))?,
             None => std::env::current_dir()?,
         };
-        let home = host::home_dir(args.home.as_deref())?;
+        let home = session_context.nanocode_home.clone();
+        let auth_mode = match (args.auth_mode.unwrap_or_default(), &args.account) {
+            (AuthModeArg::Auto, Some(_)) => AuthModeArg::Plan,
+            (mode, _) => mode,
+        };
+        let system_prompt = match (&args.system_prompt, &args.system_prompt_file) {
+            (Some(text), _) => Some(text.clone()),
+            (None, Some(path)) => Some(
+                std::fs::read_to_string(path)
+                    .map_err(|error| format!("--system-prompt-file {}: {error}", path.display()))?,
+            ),
+            (None, None) if session_context.settings.exact_instructions => Some(String::new()),
+            (None, None) => None,
+        };
+        let clients = clients.tool_environment(passed_env);
         let gateway = host::gateway(&args.gateway)?;
         if args.cyber_access_program.is_some() && gateway.is_some() {
             return Err(
@@ -26,7 +42,11 @@ pub(super) fn prepare<'a>(
                 "this binary supplies its own Codex client; --gateway is unavailable".into(),
             );
         }
-        let saved = defaults::load(&home).await?;
+        let saved = if session_context.settings.load_user_settings == Some(false) {
+            defaults::Defaults::default()
+        } else {
+            defaults::load(&home).await?
+        };
         let saved_harness = saved.harness()?;
         let saved_model = saved.model.clone().filter(|_| {
             args.model.is_none()
@@ -111,6 +131,35 @@ pub(super) fn prepare<'a>(
         {
             gateway.check(&model)?;
         }
+        let has_custom_base_url = args
+            .pi_base_url
+            .as_deref()
+            .is_some_and(|url| !url.trim().is_empty());
+        if !pi && has_custom_base_url && auth_mode == AuthModeArg::ApiKey {
+            return Err(
+                "--auth-mode api-key forbids custom base_url; use first-party endpoints only"
+                    .into(),
+            );
+        }
+        if has_custom_base_url && auth_mode == AuthModeArg::Plan {
+            return Err(
+                "--auth-mode plan forbids custom base_url; use $NANOCODE_HOME subscription credentials only"
+                    .into(),
+            );
+        }
+        let direct_native = route == host::Route::Native && gateway.is_none();
+        let resolved_auth = auth_mode::validate_and_resolve(
+            auth_mode,
+            &model,
+            direct_native,
+            args.account.as_deref(),
+            &args.google,
+            &home,
+            &std::env::vars().collect::<Vec<_>>(),
+        )?;
+        let mut clients = clients;
+        let (embed, google_override) = auth_mode::apply(resolved_auth, &home, clients.embed)?;
+        clients.embed = embed;
         let defaulted = requested_model.is_none()
             && requested_harness.is_none()
             && clients.codex_models().is_none();
@@ -159,6 +208,7 @@ pub(super) fn prepare<'a>(
         }
         let config = HostConfig {
             workspace,
+            session_context,
             store,
             gates,
             subagents: match (args.no_subagents, args.subagents) {
@@ -166,13 +216,28 @@ pub(super) fn prepare<'a>(
                 (false, false) => host::Subagents::NativeModels,
                 (false, true) => host::Subagents::AllModels,
             },
+            replace: args.remote.replaces_workspace(),
             runners: runner_configs.runners,
             runner_servers: runner_configs.servers,
             gateway,
             google: args.google.clone(),
+            google_override,
+            auth_mode,
+            system_prompt,
             clients,
             headless,
             cyber_access_program: args.cyber_access_program.map(Into::into),
+            cache_ttl: args
+                .cache_ttl
+                .map(|ttl| host::CacheTtlConfig::Claude(ttl.into())),
+            pi_endpoint: if args.pi_provider.is_some() || args.pi_base_url.is_some() {
+                Some(host::PiEndpointConfig {
+                    provider: args.pi_provider.clone(),
+                    base_url: args.pi_base_url.clone(),
+                })
+            } else {
+                None
+            },
             context_window: args.context_window,
             max_output_tokens: args
                 .max_output_tokens
@@ -190,6 +255,7 @@ pub(super) fn prepare<'a>(
                 .map(str::to_owned)
                 .collect(),
             codesign: !args.no_codesign,
+            skip_finish_check: args.skip_finish_check,
             no_reasoning_replay: args.no_reasoning_replay,
             tool_output_token_limit: args
                 .tool_output_token_limit
@@ -237,4 +303,62 @@ pub(super) fn prepare<'a>(
             tab_notice,
         })
     })
+}
+
+pub(super) type PreparedContext = (
+    std::sync::Arc<nanocode_home::SessionContext>,
+    Vec<(String, String)>,
+);
+
+pub(super) fn build_session_context(
+    home: PathBuf,
+    args: &SessionArgs,
+    settings: nanocode_home::SessionSettings,
+    runner_token: Option<&str>,
+) -> Result<PreparedContext> {
+    let mut passed = Vec::new();
+    for name in &args.pass_env {
+        if name.eq_ignore_ascii_case(RUNNER_TOKEN) {
+            return Err("cannot pass runner credentials to tools".into());
+        }
+        if let Ok(value) = std::env::var(name) {
+            passed.push((name.clone(), value));
+        }
+    }
+    let shell = nanocode_home::shell::chosen().ok_or("psh is not the chosen shell")?;
+    let mut context = nanocode_home::SessionContext::from_process_env(
+        home,
+        settings,
+        nanocode_home::SessionShell::Bundled(shell),
+        Some(std::sync::Arc::new(|_, _| Ok(()))),
+    );
+    if args.home.is_some() {
+        context.environment.push((
+            nanocode_home::NANOCODE_HOME_ENV.into(),
+            context.nanocode_home.clone().into_os_string(),
+        ));
+    }
+    context.pass_env = passed
+        .iter()
+        .map(|(name, value)| (name.into(), value.into()))
+        .collect();
+    context.pyrepl =
+        nanocode::code_mode::pyrepl::discover_pyrepl_bin(&context.environment).map(|executable| {
+            nanocode_home::PythonWorker {
+                executable,
+                lease: nanocode_home::PythonLease::Session,
+            }
+        });
+    if let Some(token) = runner_token {
+        context.register_output_secret(token);
+    }
+    Ok((std::sync::Arc::new(context), passed))
+}
+
+#[cfg(test)]
+pub(crate) fn choose_test_shell() {
+    let shell = nanocode_home::shell::Shell::psh("/bin/sh".into(), Vec::new());
+    if nanocode_home::shell::choose(shell.clone()).is_err() {
+        assert_eq!(nanocode_home::shell::chosen(), Some(shell));
+    }
 }

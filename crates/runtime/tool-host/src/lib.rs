@@ -9,6 +9,7 @@ pub mod contract {
     pub use nanocode_tools::*;
 }
 
+pub mod context_steps;
 pub mod deadline;
 pub mod effects;
 pub mod embedded;
@@ -82,6 +83,25 @@ pub mod host {
 #[doc(hidden)]
 pub mod __private {
     pub use nanocode_tools::__private::*;
+
+    pub fn python_only_refusal(
+        name: &str,
+        settings: &nanocode_home::SessionSettings,
+    ) -> Option<String> {
+        (name != crate::code_mode::PYTHON_TOOL_NAME && settings.python_only == Some(true))
+            .then(|| python_tool_hint(name))
+    }
+
+    pub fn python_tool_hint(name: &str) -> String {
+        if crate::sim::mutated(crate::sim::Mutation::PythonOnlyNoHint) {
+            return format!("unsupported direct tool call: {name}");
+        }
+        format!(
+            "{name} is not a top-level tool; no handler was invoked. Use the `python` tool. \
+             Inspect `tools.list()` and call `tools.call({name:?}, ...)` from Python."
+        )
+    }
+
     pub fn model_contract(
         runtime: &crate::runtime::ToolRuntime,
         session_id: &str,
@@ -92,7 +112,68 @@ pub mod __private {
     pub fn try_model_contract(
         runtime: &crate::runtime::ToolRuntime,
         session_id: &str,
-    ) -> Result<(Vec<crate::ToolDefinition>, Vec<(String, String)>), String> {
+    ) -> Result<crate::ModelContract, String> {
         runtime.try_model_contract(session_id)
+    }
+}
+
+pub use nanocode_types_core::StagedToolDescription;
+
+pub type ModelContract = (Vec<ToolDefinition>, Vec<(String, String)>);
+
+pub struct CompactionModelSpecs {
+    pub specs: Vec<ToolDefinition>,
+    pub staged: Option<StagedToolDescription>,
+}
+
+fn description_override(definition: ToolDefinition, lines: Option<&str>) -> ToolDefinition {
+    if let Some(lines) = lines
+        && definition.name() == nanocode_tools::MCP_DISPATCH_TOOL
+    {
+        definition.with_description(lines.to_owned())
+    } else {
+        definition
+    }
+}
+
+impl runtime::ToolRuntime {
+    pub async fn compaction_model_specs(
+        &self,
+        session_id: &str,
+        transient: bool,
+    ) -> Result<CompactionModelSpecs, String> {
+        #[cfg(not(target_family = "wasm"))]
+        if !transient
+            && let Some(stage) = self
+                .providers()
+                .iter()
+                .find_map(|p| p.stage_compaction_description(session_id))
+        {
+            let staged = stage.await?;
+            let specs = self.render_specs(session_id, Some(&staged.lines))?;
+            return Ok(CompactionModelSpecs {
+                specs,
+                staged: Some(staged),
+            });
+        }
+        #[cfg(target_family = "wasm")]
+        let _ = transient;
+        Ok(CompactionModelSpecs {
+            specs: self.try_model_specs(session_id)?,
+            staged: None,
+        })
+    }
+
+    pub fn commit_compaction_mcp_description(
+        &self,
+        session_id: &str,
+        staged: &StagedToolDescription,
+    ) {
+        #[cfg(not(target_family = "wasm"))]
+        for provider in self.providers() {
+            provider.commit_compaction_description(session_id, staged);
+        }
+        #[cfg(target_family = "wasm")]
+        let _ = (session_id, staged);
     }
 }

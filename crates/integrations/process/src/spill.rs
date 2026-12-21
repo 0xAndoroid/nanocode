@@ -1,0 +1,340 @@
+use super::{CaptureText, command_output::CommandOutput};
+use nanocode_io::{AsyncRead, AsyncReadExt};
+use nanocode_process_contracts::{OutputCut, Redactor, SpilledOutput, format_size};
+use std::{
+    fs::File,
+    io::{self, Write},
+    path::PathBuf,
+};
+
+pub(super) struct Preview {
+    text: String,
+    mode: Mode,
+    spill: Option<io::Result<(PathBuf, File)>>,
+    notified: bool,
+}
+
+enum Mode {
+    Bytes {
+        limit: usize,
+        cut: Option<OutputCut>,
+    },
+    Head {
+        remaining: usize,
+        sent: usize,
+    },
+    Tail {
+        bytes: usize,
+        lines: usize,
+        total_lines: usize,
+        current_line: usize,
+        previous_line: usize,
+    },
+}
+
+impl Preview {
+    pub(super) const fn bytes(limit: usize) -> Self {
+        Self::new(Mode::Bytes { limit, cut: None })
+    }
+
+    pub(super) const fn head(remaining: usize) -> Self {
+        Self::new(Mode::Head { remaining, sent: 0 })
+    }
+
+    pub(super) const fn tail(bytes: usize, lines: usize) -> Self {
+        Self::new(Mode::Tail {
+            bytes,
+            lines,
+            total_lines: 1,
+            current_line: 0,
+            previous_line: 0,
+        })
+    }
+
+    const fn new(mode: Mode) -> Self {
+        Self {
+            text: String::new(),
+            mode,
+            spill: None,
+            notified: false,
+        }
+    }
+
+    fn start_spill(previous: &str) -> io::Result<(PathBuf, File)> {
+        let path = std::env::temp_dir().join(format!(
+            "nanocode-output-{}.log",
+            nanocode_platform::uuid_v4()
+        ));
+        let mut options = File::options();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&path)?;
+        file.write_all(previous.as_bytes())?;
+        Ok((path, file))
+    }
+
+    pub(super) fn take_spill(&mut self) -> Option<SpilledOutput> {
+        let Mode::Bytes { limit, ref mut cut } = self.mode else {
+            return None;
+        };
+        let cut = cut.take()?;
+        let mut note = String::new();
+        self.note(&mut note);
+        *self = Self::bytes(limit);
+        Some(SpilledOutput { cut, note })
+    }
+
+    pub(super) fn take(&mut self, finished: bool) -> String {
+        let mut text = match self.mode {
+            Mode::Bytes { .. } => return std::mem::take(&mut self.text),
+            Mode::Head { ref mut sent, .. } => {
+                if finished && *sent == 0 {
+                    std::mem::take(&mut self.text)
+                } else {
+                    let delta = self.text[*sent..].to_owned();
+                    *sent = self.text.len();
+                    delta
+                }
+            }
+            Mode::Tail {
+                bytes,
+                lines,
+                total_lines,
+                current_line,
+                previous_line,
+            } => {
+                if !finished {
+                    return String::new();
+                }
+                if self.spill.is_none() {
+                    return std::mem::take(&mut self.text);
+                }
+                let mut start = self.text.len();
+                let mut count = 0;
+                let mut byte_limit = false;
+                for line in self.text.rsplit('\n').take(lines) {
+                    let next = start - line.len() - usize::from(count != 0);
+                    if self.text.len() - next > bytes {
+                        byte_limit = true;
+                        break;
+                    }
+                    count += 1;
+                    start = next;
+                }
+                let mut output = if byte_limit && self.text.len() - start == 0 {
+                    let line_size = if self.text.ends_with('\n') {
+                        previous_line
+                    } else {
+                        current_line
+                    };
+                    let tail = &self.text[self.text.ceil_char_boundary(self.text.len() - bytes)..];
+                    format!(
+                        "{tail}\n\n[Showing last {} of line {} (line is {}). ",
+                        format_size(tail.len()),
+                        total_lines - count,
+                        format_size(line_size)
+                    )
+                } else {
+                    let limit = if byte_limit {
+                        format!(" ({} limit)", format_size(bytes))
+                    } else {
+                        String::new()
+                    };
+                    format!(
+                        "{}\n\n[Showing lines {}-{total_lines} of {total_lines}{limit}. ",
+                        &self.text[start..],
+                        total_lines - count + 1
+                    )
+                };
+                self.note(&mut output);
+                output.push(']');
+                return output;
+            }
+        };
+        if self.spill.is_some() && !self.notified {
+            self.notified = true;
+            text.push_str("\n\n");
+            self.note(&mut text);
+        }
+        text
+    }
+
+    fn note(&self, text: &mut String) {
+        if let Some(spill) = &self.spill {
+            text.push_str(&Self::spill_note(spill));
+        }
+    }
+
+    fn spill_note(spill: &io::Result<(PathBuf, File)>) -> String {
+        match spill {
+            Ok((path, _)) => format!("Full output: {}", path.display()),
+            Err(error) => format!("Output truncated; spill failed: {error}"),
+        }
+    }
+}
+
+impl CaptureText for Preview {
+    fn write(&mut self, text: &str) {
+        let overflow = match &mut self.mode {
+            Mode::Bytes { limit, cut } => {
+                if cut.is_none() && self.text.len() + text.len() <= *limit {
+                    self.text.push_str(text);
+                    return;
+                }
+                let cut = cut.get_or_insert_with(|| {
+                    let mut cut = OutputCut::new(*limit);
+                    cut.write(&self.text);
+                    cut
+                });
+                cut.write(text);
+                text
+            }
+            Mode::Head { remaining, .. } => {
+                let end = text
+                    .char_indices()
+                    .nth(*remaining)
+                    .map_or(text.len(), |(i, _)| i);
+                let (keep, rest) = text.split_at(end);
+                self.text.push_str(keep);
+                *remaining -= keep.chars().count();
+                if rest.is_empty() {
+                    return;
+                }
+                rest
+            }
+            Mode::Tail {
+                bytes,
+                lines,
+                total_lines,
+                current_line,
+                previous_line,
+            } => {
+                for part in text.split_inclusive('\n') {
+                    *current_line += part.len();
+                    if part.ends_with('\n') {
+                        *total_lines += 1;
+                        *previous_line = *current_line - 1;
+                        *current_line = 0;
+                    }
+                }
+                if self.spill.is_none()
+                    && *total_lines <= *lines
+                    && self.text.len() + text.len() <= *bytes
+                {
+                    self.text.push_str(text);
+                    return;
+                }
+                text
+            }
+        };
+        let spill = self
+            .spill
+            .get_or_insert_with(|| Self::start_spill(&self.text));
+        if matches!(self.mode, Mode::Bytes { .. }) {
+            self.text = String::new();
+        }
+        if let Ok((_, file)) = spill
+            && let Err(error) = file.write_all(overflow.as_bytes())
+        {
+            *spill = Err(error);
+            self.notified = false;
+        }
+        if let Mode::Tail { bytes, .. } = self.mode {
+            self.text.push_str(text);
+            if self.text.len() > bytes.saturating_mul(2) {
+                let start = self
+                    .text
+                    .floor_char_boundary(self.text.len().saturating_sub(bytes + 1));
+                self.text.drain(..start);
+            }
+        }
+    }
+}
+
+pub struct SpillOutput {
+    preview: Preview,
+    secrets: Redactor,
+}
+
+impl SpillOutput {
+    #[must_use]
+    pub fn new(limit: usize, secrets: &Redactor) -> Self {
+        Self {
+            preview: Preview::head(limit),
+            secrets: secrets.clone(),
+        }
+    }
+
+    #[must_use]
+    pub fn prepare_file(
+        context: &crate::SessionContext,
+        mut text: String,
+        offset: usize,
+    ) -> (String, Option<String>) {
+        let Some(limit) = context.settings.tool_output_max_chars else {
+            return (text, None);
+        };
+        super::output_redactor(context, &[]).text(&mut text);
+        let note = (offset == 0 && text.len() > limit)
+            .then(|| Preview::spill_note(&Preview::start_spill(&text)));
+        (text, note)
+    }
+
+    pub fn save(text: &str) -> io::Result<PathBuf> {
+        Preview::start_spill(text).map(|(path, _)| path)
+    }
+
+    pub fn take(&mut self) -> String {
+        self.preview.take(true)
+    }
+
+    pub async fn read(
+        self,
+        stdout: impl AsyncRead + Unpin,
+        stderr: impl AsyncRead + Unpin,
+    ) -> io::Result<String> {
+        self.read_with_truncation(stdout, stderr)
+            .await
+            .map(|(text, _)| text)
+    }
+
+    pub async fn read_with_truncation(
+        mut self,
+        stdout: impl AsyncRead + Unpin,
+        stderr: impl AsyncRead + Unpin,
+    ) -> io::Result<(String, bool)> {
+        self.drain(stdout, stderr).await?;
+        Ok((self.take(), self.preview.spill.is_some()))
+    }
+
+    pub(super) async fn drain(
+        &mut self,
+        mut stdout: impl AsyncRead + Unpin,
+        mut stderr: impl AsyncRead + Unpin,
+    ) -> io::Result<()> {
+        let mut out = [0; super::output::READ_BUFFER_LENGTH];
+        let mut err = [0; super::output::READ_BUFFER_LENGTH];
+        let mut out_text = CommandOutput::new(&self.secrets, false);
+        let mut err_text = CommandOutput::new(&self.secrets, false);
+        let (mut read_out, mut read_err) = (true, true);
+        while read_out || read_err {
+            nanocode_sync::select! {
+                n = stdout.read(&mut out), if read_out => {
+                    let n = n?;
+                    self.preview.write(out_text.chunk(&out[..n], None));
+                    read_out = n != 0;
+                }
+                n = stderr.read(&mut err), if read_err => {
+                    let n = n?;
+                    self.preview.write(err_text.chunk(&err[..n], None));
+                    read_err = n != 0;
+                }
+            }
+        }
+        Ok(())
+    }
+}

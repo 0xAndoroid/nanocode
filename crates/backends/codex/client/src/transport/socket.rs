@@ -46,6 +46,7 @@ pub(crate) struct ConnectionMetadata {
     pub server_model: Option<String>,
     pub reasoning_included: bool,
     pub turn_state: Option<String>,
+    pub rate_limit: Option<nanocode_types::events::RateLimitObserved>,
 }
 
 pub(crate) struct ResponsesSocket {
@@ -110,12 +111,11 @@ impl ResponsesSocket {
                 .map_err(|error| ResponsesError::InvalidUrl {
                     detail: error.to_string(),
                 })?;
-        let authorization =
-            HeaderValue::from_str(&format!("Bearer {}", auth.bearer())).map_err(|error| {
-                ResponsesError::InvalidAuthorization {
-                    detail: error.to_string(),
-                }
+        let mut authorization = HeaderValue::from_str(&format!("Bearer {}", auth.bearer()))
+            .map_err(|error| ResponsesError::InvalidAuthorization {
+                detail: error.to_string(),
             })?;
+        authorization.set_sensitive(true);
         request
             .headers_mut()
             .insert(header::AUTHORIZATION, authorization);
@@ -220,6 +220,10 @@ impl ResponsesSocket {
             server_model: header_string(response.headers(), "openai-model"),
             reasoning_included: response.headers().contains_key("x-reasoning-included"),
             turn_state: turn_state.clone(),
+            rate_limit: super::rate_limit::parse_codex_rate_limit_headers(
+                response.headers(),
+                false,
+            ),
         };
         Ok((
             Self {

@@ -237,6 +237,31 @@ pub fn open_pseudoterminal() -> io::Result<(OwnedFd, OwnedFd)> {
     Ok((controller, unsafe { OwnedFd::from_raw_fd(terminal) }))
 }
 
+pub fn peek_exit(pid: u32) -> io::Result<Option<std::process::ExitStatus>> {
+    use std::os::unix::process::ExitStatusExt;
+
+    let mut info = MaybeUninit::<libc::siginfo_t>::zeroed();
+    // SAFETY: waitid writes a siginfo_t, or leaves the zeroed PID on WNOHANG.
+    let info = unsafe {
+        checked(libc::waitid(
+            libc::P_PID,
+            pid,
+            info.as_mut_ptr(),
+            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+        ))?;
+        info.assume_init()
+    };
+    // SAFETY: WEXITED selects the child-status fields of siginfo_t.
+    let (child, status) = unsafe { (info.si_pid(), info.si_status()) };
+    Ok((child != 0).then(|| {
+        std::process::ExitStatus::from_raw(if info.si_code == libc::CLD_EXITED {
+            status << 8
+        } else {
+            status
+        })
+    }))
+}
+
 pub fn lead_session(command: &mut Command, default_signals: &'static [libc::c_int]) {
     let lead = move || -> io::Result<()> {
         for &signal in default_signals {

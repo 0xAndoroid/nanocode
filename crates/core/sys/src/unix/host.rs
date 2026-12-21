@@ -229,6 +229,55 @@ pub fn process_ids() -> io::Result<Vec<i32>> {
 }
 
 #[cfg(target_os = "macos")]
+pub fn pinned_group_members(leader: i32) -> io::Result<Vec<i32>> {
+    let mut ids = vec![0; 16];
+    loop {
+        let bytes = libc::c_int::try_from(size_of_val(ids.as_slice())).map_err(io::Error::other)?;
+        // SAFETY: libproc takes the writable size in bytes and returns a count of PIDs.
+        let count = unsafe { libc::proc_listpgrppids(leader, ids.as_mut_ptr().cast(), bytes) };
+        if count <= 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let count = usize::try_from(count).map_err(io::Error::other)?;
+        if count >= ids.len() {
+            ids.resize(ids.len() * 2, 0);
+            continue;
+        }
+        ids.truncate(count);
+        // XNU lists zombies until reap, so a complete snapshot must include the WNOWAIT leader.
+        let index = ids
+            .iter()
+            .position(|&pid| pid == leader)
+            .ok_or(io::ErrorKind::InvalidData)?;
+        ids.swap_remove(index);
+        return Ok(ids);
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub fn zombie_start_time(pid: i32) -> io::Result<Option<(u64, u64)>> {
+    let mut info = libc::proc_bsdinfo::default();
+    let bytes = libc::c_int::try_from(size_of_val(&info)).map_err(io::Error::other)?;
+    // SAFETY: the buffer matches PROC_PIDTBSDINFO; a nonzero argument includes zombies.
+    let read = unsafe {
+        libc::proc_pidinfo(
+            pid,
+            libc::PROC_PIDTBSDINFO,
+            1,
+            (&raw mut info).cast(),
+            bytes,
+        )
+    };
+    if read <= 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if read != bytes {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    Ok((info.pbi_status == libc::SZOMB).then_some((info.pbi_start_tvsec, info.pbi_start_tvusec)))
+}
+
+#[cfg(target_os = "macos")]
 pub fn argument_bytes_limit() -> io::Result<usize> {
     let mut name = [libc::CTL_KERN, libc::KERN_ARGMAX];
     let mut limit: libc::c_int = 0;

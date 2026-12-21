@@ -88,11 +88,9 @@ async fn check_native_sqlite_worker(seed: u64) -> Result<u64, String> {
     std::fs::create_dir_all(&dir).map_err(|error| format!("sqlite dir: {error}"))?;
     let _guard = TempSqliteDir(dir.clone());
     let path = dir.join("gates.sqlite");
-    let sqlite = nanocode_store_sqlite::Sqlite::open(
-        &path,
-        nanocode_store_sqlite::Synchronous::Full,
-    )
-    .map_err(|error| format!("open native sqlite: {error}"))?;
+    let sqlite =
+        nanocode_store_sqlite::Sqlite::open(&path, nanocode_store_sqlite::Synchronous::Full)
+            .map_err(|error| format!("open native sqlite: {error}"))?;
     let store: Store = Arc::new(
         SqlGates::sole(Arc::new(sqlite))
             .await
@@ -160,8 +158,11 @@ async fn check_native_sqlite_worker(seed: u64) -> Result<u64, String> {
             (1_764_700_000_000_u64 + idx * 1000).to_le_bytes().to_vec(),
         )
         .map_err(|error| format!("time: {error:?}"))?;
-        gs.value(nanocode_gatelog::ValueKind::Route, MODEL.as_bytes().to_vec())
-            .map_err(|error| format!("route: {error:?}"))?;
+        gs.value(
+            nanocode_gatelog::ValueKind::Route,
+            MODEL.as_bytes().to_vec(),
+        )
+        .map_err(|error| format!("route: {error:?}"))?;
         let _ = gs
             .output(
                 idx * 2 + 1,
@@ -185,7 +186,9 @@ async fn check_native_sqlite_worker(seed: u64) -> Result<u64, String> {
         let _ = gs
             .output(
                 idx * 2 + 2,
-                vec![nanocode_gatelog::Block::Text(format!("native reply {seed} {idx}"))],
+                vec![nanocode_gatelog::Block::Text(format!(
+                    "native reply {seed} {idx}"
+                ))],
                 10,
                 true,
             )
@@ -204,9 +207,15 @@ async fn check_native_sqlite_worker(seed: u64) -> Result<u64, String> {
     write_turn(&mut gate_session, seed, 0, 0, scan).await?;
     let sessions: Arc<dyn GateSessions> = Arc::new(vec![sid.to_owned()]);
     let cold = GateLogIndex::new(Arc::clone(&store), sessions);
-    let r1 = cold.refresh().await.map_err(|error| format!("refresh 1: {error}"))?;
+    let r1 = cold
+        .refresh()
+        .await
+        .map_err(|error| format!("refresh 1: {error}"))?;
     if r1.folded != 1 {
-        return Err(format!("native sqlite refresh 1 folded {}, not 1", r1.folded));
+        return Err(format!(
+            "native sqlite refresh 1 folded {}, not 1",
+            r1.folded
+        ));
     }
     let all = SessionSetup::default();
     let calls = query(
@@ -219,13 +228,25 @@ async fn check_native_sqlite_worker(seed: u64) -> Result<u64, String> {
         return Err(format!("native sqlite cold tool calls: {calls:?}"));
     }
     write_turn(&mut gate_session, seed, 1, 0, scan).await?;
-    let r2 = cold.refresh().await.map_err(|error| format!("refresh 2: {error}"))?;
+    let r2 = cold
+        .refresh()
+        .await
+        .map_err(|error| format!("refresh 2: {error}"))?;
     if r2.folded != 1 {
-        return Err(format!("native sqlite refresh 2 folded {}, not 1", r2.folded));
+        return Err(format!(
+            "native sqlite refresh 2 folded {}, not 1",
+            r2.folded
+        ));
     }
-    let r3 = cold.refresh().await.map_err(|error| format!("refresh 3: {error}"))?;
+    let r3 = cold
+        .refresh()
+        .await
+        .map_err(|error| format!("refresh 3: {error}"))?;
     if r3.folded != 0 {
-        return Err(format!("native sqlite unchanged refresh folded {}", r3.folded));
+        return Err(format!(
+            "native sqlite unchanged refresh folded {}",
+            r3.folded
+        ));
     }
     let cnt = query(&cold, &all, "SELECT COUNT(*) FROM nanocode_log_turns").await?;
     if cnt != vec![vec!["2".to_owned()]] {
@@ -248,9 +269,7 @@ async fn check_native_sqlite_worker(seed: u64) -> Result<u64, String> {
     )
     .await
     .map_err(|error| format!("open overlapping session: {error:?}"))?;
-    let keyed = |name: &str, key: &str| {
-        json!({"name": name, "input_schema": {"type": "object", "properties": {key: {"type": "string"}}, "required": [key]}})
-    };
+    let keyed = |name: &str, key: &str| json!({"name": name, "input_schema": {"type": "object", "properties": {key: {"type": "string"}}, "required": [key]}});
     let template = json!({
         "rendering": {
             "request": {
@@ -404,7 +423,7 @@ fn runtime(
             Arc::new(Ledger),
         ));
     }
-    Nanocode::builder()
+    Nanocode::builder(crate::context())
         .runner_management(false)
         .tools(tools.build().map_err(|error| format!("tools: {error}"))?)
         .gates(Arc::clone(&facts))
@@ -648,18 +667,35 @@ async fn judged(
     )
     .await?;
     if counted != [vec![visible.to_string()]] {
-        return Err(format!("COUNT(*) of tool results is {counted:?}, not {visible}"));
+        return Err(format!(
+            "COUNT(*) of tool results is {counted:?}, not {visible}"
+        ));
     }
-    let sessions = query(index, &all, "SELECT scope, turn_count FROM nanocode_log_sessions").await?;
+    let sessions = query(
+        index,
+        &all,
+        "SELECT scope, turn_count FROM nanocode_log_sessions",
+    )
+    .await?;
     let scopes = query(index, &all, "SELECT scope FROM nanocode_log_scopes").await?;
     let shown = SESSIONS.iter().filter(|(_, _, excluded)| !excluded).count();
     if sessions.len() != shown || scopes.len() != shown {
-        return Err(format!("{} session rows and {} scope rows for {shown} visible sessions", sessions.len(), scopes.len()));
+        return Err(format!(
+            "{} session rows and {} scope rows for {shown} visible sessions",
+            sessions.len(),
+            scopes.len()
+        ));
     }
     for row in &sessions {
-        let session = SESSIONS.iter().position(|(id, _, _)| *id == row[0]).unwrap_or(0);
+        let session = SESSIONS
+            .iter()
+            .position(|(id, _, _)| *id == row[0])
+            .unwrap_or(0);
         if row[1] != expected.turns[session].to_string() {
-            return Err(format!("session row {row:?} counts other than {} turns", expected.turns[session]));
+            return Err(format!(
+                "session row {row:?} counts other than {} turns",
+                expected.turns[session]
+            ));
         }
     }
     let latest = query(
@@ -754,8 +790,8 @@ fn checked(
     let index = GateLogIndex::new(Arc::clone(&store), Arc::clone(&sessions))
         .with_classifier(Arc::new(classifier()))
         .with_extracts(Arc::clone(&bound) as Arc<dyn nanocode_log_query_runtime::GateExtracts>);
-    let cold = GateLogIndex::new(Arc::clone(&store), sessions)
-        .with_classifier(Arc::new(classifier()));
+    let cold =
+        GateLogIndex::new(Arc::clone(&store), sessions).with_classifier(Arc::new(classifier()));
     let clock = &Clock::new();
     crate::host::enter(seed, clock);
     let mut digest = FNV_OFFSET;

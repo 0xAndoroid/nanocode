@@ -1,8 +1,92 @@
-use super::{SUBSCRIPTION_STATE_FILE, SubscriptionAuth, SubscriptionCredentials};
+use super::{
+    SUBSCRIPTION_ACCOUNTS_DIR, SUBSCRIPTION_STATE_FILE, SubscriptionAuth, SubscriptionCredentials,
+};
 use nanocode_http::layer::{BoxFuture, Sender};
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+
+pub fn validate_account_name(name: &str) -> Result<&str, String> {
+    let trimmed = name.trim();
+    if trimmed.is_empty()
+        || trimmed == "."
+        || trimmed == ".."
+        || !trimmed
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+    {
+        return Err(format!(
+            "invalid Antigravity account name {name:?}; use letters, digits, '-', '_' or '.'"
+        ));
+    }
+    Ok(trimmed)
+}
+
+pub fn antigravity_account_file_in(home: &Path, account: Option<&str>) -> Result<PathBuf, String> {
+    match account.map(str::trim).filter(|name| !name.is_empty()) {
+        None | Some("default") => Ok(home.join(SUBSCRIPTION_STATE_FILE)),
+        Some(name) => {
+            let valid = validate_account_name(name)?;
+            Ok(home
+                .join(SUBSCRIPTION_ACCOUNTS_DIR)
+                .join(format!("{valid}.json")))
+        }
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn valid_subscription_file(path: &Path) -> bool {
+    if !path.is_file() {
+        return false;
+    }
+    let Ok(bytes) = std::fs::read(path) else {
+        return false;
+    };
+    let Ok(creds) = serde_json::from_slice::<SubscriptionCredentials>(&bytes) else {
+        return false;
+    };
+    creds.validate().is_ok()
+}
+
+#[cfg(target_family = "wasm")]
+fn valid_subscription_file(_path: &Path) -> bool {
+    false
+}
+
+pub fn antigravity_signed_in_accounts(home: &Path) -> Result<Vec<String>, String> {
+    let mut accounts = Vec::new();
+    let default_path = home.join(SUBSCRIPTION_STATE_FILE);
+    if valid_subscription_file(&default_path) {
+        accounts.push("default".to_owned());
+    }
+    let dir = home.join(SUBSCRIPTION_ACCOUNTS_DIR);
+    if dir.is_dir() {
+        let mut named = Vec::new();
+        let entries = std::fs::read_dir(&dir)
+            .map_err(|error| format!("could not read {}: {error}", dir.display()))?;
+        for entry in entries {
+            let entry =
+                entry.map_err(|error| format!("could not read {}: {error}", dir.display()))?;
+            let path = entry.path();
+            if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
+                continue;
+            }
+            let Some(stem) = path.file_stem().and_then(|stem| stem.to_str()) else {
+                continue;
+            };
+            if validate_account_name(stem).is_err() || stem == "default" {
+                continue;
+            }
+            if valid_subscription_file(&path) {
+                named.push(stem.to_owned());
+            }
+        }
+        named.sort();
+        named.dedup();
+        accounts.extend(named);
+    }
+    Ok(accounts)
+}
 
 pub trait SubscriptionStorage: Send + Sync {
     fn read<'a>(&'a self, path: &'a Path) -> BoxFuture<'a, Result<Vec<u8>, String>>;
@@ -18,7 +102,7 @@ pub trait SubscriptionStorage: Send + Sync {
 #[derive(Clone)]
 pub struct SubscriptionStore {
     path: PathBuf,
-    storage: Arc<dyn SubscriptionStorage>,
+    storage: Option<Arc<dyn SubscriptionStorage>>,
 }
 
 impl fmt::Debug for SubscriptionStore {
@@ -33,14 +117,29 @@ impl SubscriptionStore {
     pub fn new(path: PathBuf) -> Self {
         Self {
             path,
-            storage: Arc::new(FileStorage),
+            storage: None,
         }
     }
 
     #[must_use]
     pub fn with_storage(mut self, storage: Arc<dyn SubscriptionStorage>) -> Self {
-        self.storage = storage;
+        self.storage = Some(storage);
         self
+    }
+
+    fn storage(&self) -> &dyn SubscriptionStorage {
+        self.storage.as_deref().unwrap_or(&FileStorage)
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    pub(super) async fn refresh_lock(&self) -> Result<Option<std::fs::File>, String> {
+        if self.storage.is_some() {
+            return Ok(None);
+        }
+        nanocode_home::claim::refresh_lock(self.path.clone())
+            .await
+            .map(Some)
+            .map_err(|error| error.to_string())
     }
 
     pub fn locate(
@@ -62,7 +161,7 @@ impl SubscriptionStore {
     }
 
     pub async fn load(&self) -> Result<SubscriptionCredentials, String> {
-        let bytes = self.storage.read(&self.path).await?;
+        let bytes = self.storage().read(&self.path).await?;
         let credentials: SubscriptionCredentials =
             serde_json::from_slice(&bytes).map_err(|_| {
                 "Antigravity subscription credentials file is invalid; sign in again".to_owned()
@@ -75,7 +174,7 @@ impl SubscriptionStore {
         credentials.validate()?;
         let bytes = serde_json::to_vec(credentials)
             .map_err(|_| "could not encode Antigravity credentials")?;
-        self.storage.write(&self.path, bytes).await
+        self.storage().write(&self.path, bytes).await
     }
 
     pub(super) async fn replace(
@@ -87,7 +186,7 @@ impl SubscriptionStore {
         let bytes = serde_json::to_vec(credentials)
             .map_err(|_| "could not encode Antigravity credentials")?;
         if self
-            .storage
+            .storage()
             .compare_and_swap(&self.path, expected.clone(), bytes)
             .await?
         {
@@ -172,21 +271,8 @@ where
         }
         #[cfg(not(unix))]
         std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
-        let mut lock_path = path.as_os_str().to_os_string();
-        lock_path.push(".lock");
-        let mut options = std::fs::OpenOptions::new();
-        options.read(true).write(true).create(true).truncate(false);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options
-                .mode(0o600)
-                .custom_flags(nanocode_sys::libc::O_NOFOLLOW);
-        }
-        let lock = options
-            .open(PathBuf::from(lock_path))
-            .map_err(|error| error.to_string())?;
-        lock.lock().map_err(|error| error.to_string())?;
+        let _lock =
+            nanocode_home::claim::lock_file(&path, ".lock").map_err(|error| error.to_string())?;
         if let Some(expected) = expected {
             let current_bytes = std::fs::read(&path).map_err(|error| error.to_string())?;
             let current: T = serde_json::from_slice(&current_bytes)
@@ -229,4 +315,102 @@ pub(crate) async fn write<T>(
     _expected: Option<T>,
 ) -> Result<bool, String> {
     Err("install a credential storage host to save Google credentials in WASM".into())
+}
+
+#[cfg(all(test, not(target_family = "wasm")))]
+mod tests {
+    use super::*;
+
+    fn sample_creds(project: &str) -> SubscriptionCredentials {
+        SubscriptionCredentials {
+            access_token: format!("ya29.{project}"),
+            refresh_token: format!("1//refresh-{project}"),
+            expires_at: 9_999_999_999,
+            project: project.to_owned(),
+        }
+    }
+
+    #[test]
+    fn endpoint_discovers_named_subscription_instead_of_default() {
+        use crate::{AuthMethod, Client, Endpoint, GoogleConfig, Route};
+
+        let home = std::env::temp_dir().join(nanocode_platform::uuid_v4().to_string());
+        let named = home.join("antigravity-accounts/gemini1.json");
+        let config = GoogleConfig {
+            method: Some(AuthMethod::Antigravity),
+            state: Some(named.clone()),
+            ..GoogleConfig::default()
+        };
+        let endpoint = nanocode_platform::block_on(async {
+            SubscriptionStore::new(home.join(SUBSCRIPTION_STATE_FILE))
+                .save(&sample_creds("default"))
+                .await
+                .unwrap();
+            SubscriptionStore::new(named)
+                .save(&sample_creds("gemini1"))
+                .await
+                .unwrap();
+            Endpoint::discover(
+                &config,
+                &|key| matches!(key, "HOME" | "NANOCODE_HOME").then(|| home.display().to_string()),
+                Client::native_sender().unwrap(),
+                "gemini-3-pro-high",
+            )
+            .await
+        });
+        std::fs::remove_dir_all(home).unwrap();
+        assert_eq!(
+            endpoint.unwrap().route,
+            Route::Antigravity {
+                project: "gemini1".into()
+            }
+        );
+    }
+
+    #[test]
+    fn multi_account_paths_and_listing_support_default_and_named_accounts() {
+        let dir = std::env::temp_dir().join(format!(
+            "nanocode-agy-accounts-{}",
+            nanocode_platform::uuid_v4()
+        ));
+        std::fs::create_dir_all(dir.join(SUBSCRIPTION_ACCOUNTS_DIR)).expect("create dir");
+
+        assert_eq!(
+            antigravity_account_file_in(&dir, None).unwrap(),
+            dir.join(SUBSCRIPTION_STATE_FILE)
+        );
+        assert_eq!(
+            antigravity_account_file_in(&dir, Some("default")).unwrap(),
+            dir.join(SUBSCRIPTION_STATE_FILE)
+        );
+        assert_eq!(
+            antigravity_account_file_in(&dir, Some("gemini0")).unwrap(),
+            dir.join(SUBSCRIPTION_ACCOUNTS_DIR).join("gemini0.json")
+        );
+        assert!(antigravity_account_file_in(&dir, Some("../evil")).is_err());
+        assert!(antigravity_account_file_in(&dir, Some("a/b")).is_err());
+
+        std::fs::write(
+            dir.join(SUBSCRIPTION_STATE_FILE),
+            serde_json::to_vec(&sample_creds("proj-default")).unwrap(),
+        )
+        .unwrap();
+        for name in ["gemini3", "gemini0", "gemini2", "gemini1"] {
+            let path = antigravity_account_file_in(&dir, Some(name)).unwrap();
+            std::fs::write(&path, serde_json::to_vec(&sample_creds(name)).unwrap()).unwrap();
+        }
+        std::fs::write(
+            dir.join(SUBSCRIPTION_ACCOUNTS_DIR).join("corrupt.json"),
+            b"{invalid",
+        )
+        .unwrap();
+
+        let listed = antigravity_signed_in_accounts(&dir).unwrap();
+        assert_eq!(
+            listed,
+            vec!["default", "gemini0", "gemini1", "gemini2", "gemini3"]
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

@@ -5,9 +5,9 @@ use std::{
     sync::Arc,
 };
 
-use nanocode_agent_core::{AgentHandle, BackendId, ModelSelection, Result, backend::BackendFuture};
 #[cfg(nanocode_gates_only)]
 use crate::gates_durability::{self as durability, CheckpointFormat, SessionStore, SharedStore};
+use nanocode_agent_core::{AgentHandle, BackendId, ModelSelection, Result, backend::BackendFuture};
 #[cfg(not(nanocode_gates_only))]
 use nanocode_durability::{self as durability, CheckpointFormat, SessionStore, SharedStore};
 use nanocode_tool_host::{Tools, ToolsBuildError, image::ImageHistory};
@@ -115,6 +115,7 @@ pub trait RuntimeBackend: Send + Sync + 'static {
 }
 
 pub trait HostServices: Send + Sync + 'static {
+    fn session_context(&self) -> Arc<nanocode_process_contracts::SessionContext>;
     fn activate(&self) {}
     fn shared_tools(
         &self,
@@ -157,21 +158,22 @@ pub trait HostServices: Send + Sync + 'static {
     fn shutdown(&self) -> BackendFuture<Result<()>>;
 }
 
-pub trait RuntimeDefaults: Clone + Default + Send + Sync + 'static {
+pub trait RuntimeDefaults: Clone + Send + Sync + 'static {
     type Codex: RuntimeBackend;
     type Claude: RuntimeBackend;
     type Host: HostServices;
     const BUILTIN_CODEC: bool = true;
     const SUBAGENTS: bool = true;
     fn preferred_backend(existing: &[BackendId]) -> Option<BackendId>;
-    fn default_backends(existing: &[BackendId]) -> Vec<Arc<dyn RuntimeBackend>>;
-    fn default_store() -> durability::Result<SessionStore>;
-    fn default_store_async() -> Option<BackendFuture<durability::Result<SessionStore>>> {
+    fn default_backends(&self, existing: &[BackendId]) -> Vec<Arc<dyn RuntimeBackend>>;
+    fn default_store(&self) -> durability::Result<SessionStore>;
+    fn default_store_async(&self) -> Option<BackendFuture<durability::Result<SessionStore>>> {
         None
     }
-    fn default_gates() -> Option<durability::Result<Arc<nanocode_gates::GateFacts>>> {
+    fn default_gates(&self) -> Option<durability::Result<Arc<nanocode_gates::GateFacts>>> {
         None
     }
+    fn new(context: Arc<nanocode_process_contracts::SessionContext>) -> Self;
     fn build(self) -> Result<Arc<Self::Host>>;
     fn disable_machine_tools(&mut self);
 }
@@ -223,7 +225,7 @@ pub trait RunnerServices: HostServices {
 
 pub trait DefaultRuntimeBackend: RuntimeBackend + Clone {
     fn backend_id() -> BackendId;
-    fn native_default() -> Option<Self>;
+    fn native_default(context: &Arc<nanocode_process_contracts::SessionContext>) -> Option<Self>;
     fn builtin_format() -> Arc<dyn CheckpointFormat>;
 }
 

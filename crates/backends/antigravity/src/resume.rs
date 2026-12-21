@@ -34,7 +34,7 @@ fn sent(contents: &[Content]) -> bool {
 }
 
 impl Inner {
-    fn reformatted(&self, part: Part) -> Part {
+    pub(crate) fn reformatted(&self, part: Part) -> Part {
         let (Some(response), Some((key, body))) = (
             part.function_response.as_ref(),
             crate::record::answer(&part),
@@ -55,6 +55,7 @@ impl Inner {
         let counters = resumed.counters.filter(|_| !unseeded).unwrap_or_default();
         let settings_sent = counters.settings_sent || sent(&resumed.contents);
         let mut state = State {
+            pinned_template: Some(self.pinned.get().template.clone()),
             transcript: self.config.logs.is_some().then(|| resumed.contents.clone()),
             contents: Arc::new(resumed.contents),
             step: counters.step,
@@ -63,6 +64,7 @@ impl Inner {
             requests: resumed.requests,
             settings_sent,
             prompt_tokens: counters.prompt_tokens,
+            context_step: counters.context_step,
             last_execution: (counters.executions > 0).then(|| {
                 crate::harness::new_id(&format!(
                     "{}-execution-{}-folded",
@@ -89,7 +91,7 @@ impl Inner {
         let Some(turn) = turn else {
             if let Some(round) = round {
                 state.progress.responses = round;
-                state.close_calls(crate::turn::INTERRUPTED);
+                state.close_calls([]);
             }
             state.settle();
             return state;
@@ -97,7 +99,7 @@ impl Inner {
         let round = match round {
             Some(round) if unreplayed => {
                 state.progress.responses = round;
-                state.close_calls(crate::turn::INTERRUPTED);
+                state.close_calls([]);
                 None
             }
             round => round,
@@ -162,7 +164,7 @@ impl Inner {
         state: &State,
         within: bool,
     ) -> Result<()> {
-        if !self.facts_only() {
+        if self.config.facts.is_none() {
             return Ok(());
         }
         let keep = self.profile.get().max_user_requests;
@@ -188,12 +190,18 @@ impl Inner {
             executions: state.executions,
             streak: state.streak,
             prompt_tokens: state.prompt_tokens,
+            context_step: state.context_step,
             settings_sent: state.settings_sent,
             usage: state.progress.usage,
             call_cost: None,
             instruction_revision: state.progress.instruction_revision,
         };
-        self.fact_summary(turn, (summary, counters), kept.to_vec(), within)
+        let template = state.pinned_template.clone().ok_or_else(|| {
+            nanocode_agent_core::NanocodeError::InvalidCheckpoint(
+                "missing compaction template".into(),
+            )
+        })?;
+        self.fact_summary(turn, template, (summary, counters), kept.to_vec(), within)
             .await
     }
 
@@ -207,6 +215,6 @@ impl Inner {
             return Ok(());
         };
         let ids = facts.read(AntigravityFold::unanswered).await?;
-        self.abandon_calls(&ids, crate::turn::INTERRUPTED).await
+        self.abandon_calls(ids).await.map(drop)
     }
 }

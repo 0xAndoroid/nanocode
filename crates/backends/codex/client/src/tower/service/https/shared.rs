@@ -133,37 +133,45 @@ async fn run_once(
         .map_err(|error| (ResponsesServiceError::from(error), None))?;
     let send_started_at = Instant::now();
     let turn_state = connection.turn_state.clone();
+    let starts = stream::Starts::default();
+    let progress = stream::ProgressDeadline::new();
     let (hedge, opened) = match (request.kind, service.config.hedging.as_deref()) {
         (ResponsesAttemptKind::Generation, Some(hedging)) => {
             let mut hedge_credentials = Credentials::new();
             let generation = connection.generation;
-            let hedged = hedging
-                .race_when(
-                    request.model().as_str(),
-                    Box::pin(open(
-                        service,
-                        request,
-                        &encoded,
-                        &mut connection.credentials,
-                        turn_state.as_deref(),
-                        true,
-                    )),
-                    || {
-                        Some(Box::pin(async {
-                            let encoded = service.plan_request(None, generation, request, true)?;
-                            open(
-                                service,
-                                request,
-                                &encoded,
-                                &mut hedge_credentials,
-                                None,
-                                true,
-                            )
-                            .await
-                        }))
-                    },
+            let race = hedging.race_when(
+                request.model().as_str(),
+                Box::pin(open(
+                    service,
+                    request,
+                    &encoded,
+                    &mut connection.credentials,
+                    turn_state.as_deref(),
+                    Some(&starts),
+                    &progress,
+                )),
+                || {
+                    Some(Box::pin(async {
+                        let encoded = service.plan_request(None, generation, request, true)?;
+                        open(
+                            service,
+                            request,
+                            &encoded,
+                            &mut hedge_credentials,
+                            None,
+                            Some(&starts),
+                            &progress,
+                        )
+                        .await
+                    }))
+                },
+            );
+            let hedged = progress.wait(race).await.map_err(|error| {
+                (
+                    ResponsesServiceError::responses(error, FailurePhase::Receive, 0),
+                    None,
                 )
-                .await;
+            })?;
             connection.credentials.extend(&hedge_credentials);
             (
                 hedged.outcome,
@@ -177,16 +185,24 @@ async fn run_once(
         }
         _ => (
             HedgeOutcome::Unneeded,
-            Box::pin(open(
-                service,
-                request,
-                &encoded,
-                &mut connection.credentials,
-                turn_state.as_deref(),
-                false,
-            ))
-            .await
-            .map_err(|failure| (failure.error, None))?,
+            progress
+                .wait(Box::pin(open(
+                    service,
+                    request,
+                    &encoded,
+                    &mut connection.credentials,
+                    turn_state.as_deref(),
+                    None,
+                    &progress,
+                )))
+                .await
+                .map_err(|error| {
+                    (
+                        ResponsesServiceError::responses(error, FailurePhase::Receive, 0),
+                        None,
+                    )
+                })?
+                .map_err(|failure| (failure.error, None))?,
         ),
     };
     let Opened {
@@ -197,6 +213,11 @@ async fn run_once(
         mut response,
     } = opened;
     record_hedge(&span, hedge);
+    if let Some(observed) = metadata.rate_limit {
+        let _ = request
+            .observer
+            .emit(crate::client::AgentEventKind::RateLimitObserved, observed);
+    }
     connection.observe_turn_state(metadata.turn_state.as_deref());
     let send_duration_ns = elapsed_ns(send_started_at);
     span.record("request.send.duration_ns", send_duration_ns);
@@ -206,11 +227,15 @@ async fn run_once(
             let mut output = stream::receive(
                 &mut stream::Primed::new(buffered, &mut response),
                 request.freeform_calls(service.config.responses_gateway.as_deref()),
-                transport,
-                &request.observer,
-                &connection.credentials,
-                call_index,
-                started_at,
+                stream::StreamContext {
+                    transport,
+                    observer: &request.observer,
+                    credentials: &connection.credentials,
+                    call_index,
+                    progress: &progress,
+                    started_at,
+                },
+                &starts,
                 request.model_call_started_at,
             )
             .await
@@ -233,11 +258,14 @@ async fn run_once(
                 stream::receive_compaction(
                     &mut stream::Primed::new(buffered, &mut response),
                     request.is_local_compaction(),
-                    transport,
-                    &request.observer,
-                    &connection.credentials,
-                    call_index,
-                    started_at,
+                    stream::StreamContext {
+                        transport,
+                        observer: &request.observer,
+                        credentials: &connection.credentials,
+                        call_index,
+                        progress: &progress,
+                        started_at,
+                    },
                 )
                 .await
                 .map_err(|error| (error, Some(auth.clone())))?,
@@ -330,23 +358,25 @@ async fn open(
     encoded: &OutgoingRequest,
     credentials: &mut Credentials,
     turn_state: Option<&str>,
-    primed: bool,
+    prime: Option<&stream::Starts>,
+    progress: &stream::ProgressDeadline,
 ) -> Result<Opened, OpenError> {
-    let (mut response, metadata, auth) = send_with_auth_recovery(
-        service,
-        request.profile.session_id(),
-        request.profile.thread_id(),
-        encoded,
-        credentials,
-        turn_state,
-    )
-    .await
-    .map_err(|error| ResponsesServiceError::responses(error, FailurePhase::Send, 0))?;
+    let (mut response, metadata, auth) =
+        send_with_auth_recovery(service, request, encoded, credentials, turn_state)
+            .await
+            .map_err(|error| ResponsesServiceError::responses(error, FailurePhase::Send, 0))?;
     let response_headers_ns = request.model_call_started_at.map(elapsed_ns);
-    let buffered = if primed {
-        stream::first_output(&mut response).await.map_err(|error| {
+    let buffered = if let Some(starts) = prime {
+        stream::first_output(
+            &mut response,
+            &request.observer.events,
+            required_call_index(request)?,
+            starts,
+            progress,
+        )
+        .await
+        .map_err(|mut error| {
             let sse = matches!(response, ResponsesHttpStream::Sse(_));
-            let mut error = ResponsesServiceError::responses(error, FailurePhase::Receive, 0);
             if crate::sim::mutated(crate::sim::Mutation::GenerationEofBeforeSelection) {
                 error = generation_error(service, request, error, sse);
             }
@@ -366,8 +396,7 @@ async fn open(
 
 async fn send_with_auth_recovery(
     service: &ResponsesService,
-    session_id: &str,
-    thread_id: &str,
+    attempt: &ResponsesAttempt,
     request: &OutgoingRequest,
     credentials: &mut Credentials,
     turn_state: Option<&str>,
@@ -380,10 +409,10 @@ async fn send_with_auth_recovery(
                 .send(
                     &service.config.api_base_url,
                     &auth,
-                    session_id,
-                    thread_id,
+                    &attempt.profile,
                     if rotated { None } else { turn_state },
                     request,
+                    &attempt.observer,
                 )
                 .await
         })

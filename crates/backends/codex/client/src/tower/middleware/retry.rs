@@ -15,6 +15,7 @@ use crate::client::{
     service::ResponsesService,
     service_error::{FailurePhase, ResponsesServiceError},
     telemetry::{AttemptRetrying, duration_ns, elapsed_ns},
+    transport::api_error_status,
 };
 
 use super::delay::{RetryDelay, RetryFuture};
@@ -380,7 +381,11 @@ fn reconnectable(error: &ResponsesError) -> bool {
     match error {
         ResponsesError::HttpRejected { status, .. }
         | ResponsesError::HandshakeRejected { status, .. } => !matches!(status, 400 | 429),
-        ResponsesError::Api { .. } => true,
+        ResponsesError::Api { event, .. }
+            if !matches!(api_error_status(event), Some(400..=499)) =>
+        {
+            true
+        }
         _ => error.retry_advice().is_some(),
     }
 }
@@ -421,4 +426,37 @@ fn retry_delay(attempt: u32, call_index: Option<u32>, thread_id: &str) -> Durati
     let seed = hasher.finish();
     let jitter_percent = 90 + seed % 21;
     Duration::from_millis(raw_ms * jitter_percent / 100)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        __private::ManagedSessionState, EventSink, Model, ResponsesAttemptFactory,
+        responses::RequestProfile,
+    };
+
+    #[test]
+    fn invalid_request_does_not_retry_or_reconnect() {
+        let config = ModelConfig::for_sim(Model::Luna);
+        let profile = RequestProfile::new("session", "key", Arc::default());
+        let (events, _receiver) = EventSink::channel("session".to_owned());
+        let mut request = ResponsesAttemptFactory::new(profile, events, Arc::default()).generation(
+            1,
+            &ManagedSessionState::new(Vec::new()).generation_request(),
+            Model::Luna,
+            config.thinking,
+            config.service_tier,
+        );
+        let error = ResponsesError::api_event(
+            r#"{"type":"error","status":400,"error":{"type":"invalid_request_error","param":"parallel_tool_calls","code":"unsupported_value"}}"#.to_owned(),
+        );
+        let mut result = Err(ResponsesServiceError::responses(
+            error,
+            FailurePhase::Api,
+            1,
+        ));
+        let mut policy = ResponsesRetryPolicy::default();
+        assert!(policy.retry(&mut request, &mut result).is_none());
+    }
 }

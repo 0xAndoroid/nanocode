@@ -44,7 +44,7 @@ const WAIT_BOUND: Duration = Duration::from_secs(60);
 const SUBMIT: &str = "submit_result";
 const DIRECT_SUBMIT: &str = "\"name\":\"submit_result\"";
 const RESULTS: [&str; 3] = ["call_output", "tool_result", "functionResponse"];
-const EXEC: &str = "exec";
+const EXEC: &str = "python";
 const UNSTARTED: &str = "could not start agent";
 const TOOL: &str = "lookup";
 const ACCEPTED: &str = "\"accepted\":true";
@@ -93,7 +93,7 @@ impl Model {
             return Reply::Tool(
                 EXEC,
                 json!({"code": format!(
-                    "// @exec: {{\"yield_time_ms\": {bound}}}\nconst spawned = await tools.spawn_agent({{ role: \"worker\", task: \"{CHILD_TASK}\", harness: null, model: null, thinking: null, reasoning_mode: null, output_contract: {{ kind: \"string\" }} }});\nconst waited = await tools.wait_agent({{ agent_ids: [spawned.agent_id], timeout_ms: {bound} }});\ntext(JSON.stringify(waited));",
+                    "spawned = tools.spawn_agent(role=\"worker\", task=\"{CHILD_TASK}\", harness=None, model=None, thinking=None, reasoning_mode=None, output_contract={{\"kind\": \"string\"}})\nwaited = tools.wait_agent(agent_ids=[spawned[\"agent_id\"]], timeout_ms={bound})\nprint(json.dumps(waited))",
                     bound = WAIT_BOUND.as_millis()
                 )}),
             );
@@ -109,7 +109,7 @@ impl Model {
             (false, true) => Reply::Tool(SUBMIT, json!({"output": FOUND})),
             (false, false) => Reply::Tool(
                 EXEC,
-                json!({"code": format!("const result = await tools.submit_result({{ output: \"{FOUND}\" }});\ntext(JSON.stringify(result));")}),
+                json!({"code": format!("result = tools.submit_result(output=\"{FOUND}\")\nprint(json.dumps(result))")}),
             ),
         }
     }
@@ -118,11 +118,11 @@ impl Model {
 pub(super) fn codex_exec(number: usize, code: &str) -> String {
     let id = format!("resp_identified{number}");
     let item = json!({
-        "type": "custom_tool_call",
-        "id": format!("ctc_identified{number}"),
+        "type": "function_call",
+        "id": format!("fc_identified{number}"),
         "call_id": format!("call_identified{number}"),
         "name": EXEC,
-        "input": code,
+        "arguments": json!({"code": code}).to_string(),
     });
     [
         json!({"type": "response.created", "response": {"id": id}}),
@@ -245,13 +245,13 @@ async fn bare(wire: &Wire, backend: Backend) -> Result<Vec<String>, String> {
     let install = Arc::clone(&registry);
     let root = match backend {
         Backend::Codex => {
-            nanocode::Agent::builder(openai(wire)?)
+            nanocode_backend_codex::CodexBuilder::new(openai(wire)?, crate::context())
                 .tools_factory(move |parent| {
                     capture.update(|slot| {
                         slot.get_or_insert_with(|| parent.clone());
                     });
                     nanocode_subagents::install_tools(
-                        Tools::default(),
+                        Tools::default().code_mode_host(crate::simpython::SimPythonHost::new()),
                         parent,
                         Arc::clone(&install),
                     )
@@ -261,21 +261,25 @@ async fn bare(wire: &Wire, backend: Backend) -> Result<Vec<String>, String> {
                 .0
         }
         Backend::Claude => {
-            nanocode::Agent::builder(nanocode::Claude::new(claude_client(wire)?, CLAUDE_MODEL))
-                .tools_factory(move |parent| {
-                    capture.update(|slot| {
-                        slot.get_or_insert_with(|| parent.clone());
-                    });
-                    nanocode_subagents::install_tools(
-                        nanocode::claude::ClaudeTools::default(),
-                        parent,
-                        Arc::clone(&install),
-                    )
-                    .map_err(|error| nanocode::NanocodeError::InvalidRequest(error.to_string()))
-                })
-                .build()
-                .map_err(|error| format!("claude agent: {error}"))?
-                .0
+            nanocode::Agent::builder(nanocode::Claude::new(
+                claude_client(wire)?,
+                CLAUDE_MODEL,
+                crate::context(),
+            ))
+            .tools_factory(move |parent| {
+                capture.update(|slot| {
+                    slot.get_or_insert_with(|| parent.clone());
+                });
+                nanocode_subagents::install_tools(
+                    nanocode::claude::ClaudeTools::default(),
+                    parent,
+                    Arc::clone(&install),
+                )
+                .map_err(|error| nanocode::NanocodeError::InvalidRequest(error.to_string()))
+            })
+            .build()
+            .map_err(|error| format!("claude agent: {error}"))?
+            .0
         }
         Backend::Gemini => {
             return Err("antigravity builds agents only through a runtime".to_owned());
@@ -326,9 +330,9 @@ fn gate_facts(gates: &Arc<MemoryGates>) -> Arc<GateFacts> {
             },
             extract: Arc::new(nanocode::claude::durability::ClaudeExtract::new(vec![
                 TOOL.to_owned(),
-                "exec".to_owned(),
-                "wait".to_owned(),
+                "python".to_owned(),
                 "spawn_agent".to_owned(),
+                "wait_agent".to_owned(),
                 "submit_result".to_owned(),
             ])),
             tools: Arc::new(GateEffects),
@@ -344,8 +348,9 @@ async fn durable_gatelog(wire: &Wire, backend: Backend) -> Result<Vec<String>, S
     let tools = Tools::builder()
         .without_defaults()
         .build()
-        .map_err(|error| format!("tools: {error}"))?;
-    let builder = Nanocode::builder()
+        .map_err(|error| format!("tools: {error}"))?
+        .code_mode_host(crate::simpython::SimPythonHost::code_only());
+    let builder = Nanocode::builder(crate::context())
         .tools(tools)
         .runner_management(false)
         .thinking(Thinking::Low)
@@ -417,7 +422,6 @@ async fn durable_gatelog(wire: &Wire, backend: Backend) -> Result<Vec<String>, S
     Ok(accepted)
 }
 
-
 async fn spawned(backend: Backend, durability: Durability, wire: &Wire) -> Result<(), String> {
     let accepted = match durability {
         Durability::Bare => bare(wire, backend).await?,
@@ -443,7 +447,11 @@ async fn spawned(backend: Backend, durability: Durability, wire: &Wire) -> Resul
     Ok(())
 }
 
-pub(super) fn simulate_case(seed: u64, backend: Backend, durability: Durability) -> (Vec<String>, u64) {
+pub(super) fn simulate_case(
+    seed: u64,
+    backend: Backend,
+    durability: Durability,
+) -> (Vec<String>, u64) {
     let clock = Clock::new();
     crate::host::enter(seed, &clock);
     let wire = Wire(Arc::new(Model {

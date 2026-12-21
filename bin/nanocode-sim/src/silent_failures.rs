@@ -24,6 +24,7 @@ use nanocode::{
     oai::{CustomModel, ImageDetail, PromptInput, UserInput},
 };
 use nanocode_agent::{GateHolds, GateWakes};
+use nanocode_agent_core::events::AgentEventKind;
 use nanocode_agent_core::{ClaudeModel, ModelSelection};
 use nanocode_backend_antigravity::{AntigravityExtract, InlineData, Part};
 use nanocode_backend_codex::client::{Model as CodexModel, transport::translate_for_sim};
@@ -32,15 +33,18 @@ use nanocode_gatelog::{Codec, GateStore, MemoryGates, Session, ThinkingRetention
 use nanocode_gates::{GateConfig, GateFactLog, Policy, SharedGates, Window};
 use nanocode_http::layer::{BoxFuture, Error as HttpError, Request, Response, Sender};
 use nanocode_http::types::StatusCode;
-use nanocode_sync::Atom;
+use nanocode_sync::{Atom, StreamExt as _};
 use nanocode_tool_host::{
     ToolContext, ToolDefinition, ToolInput, ToolOutput,
     contract::{Tool, ToolOutputBody, ToolOutputContent, ToolResult},
 };
 use serde_json::{Value, json};
 
+use nanocode_sys::base64::STANDARD;
+
 use crate::{
     antigravitydurable::{Gemini, agy_tools},
+    audit_parity::images::png,
     executor::{Clock, Ended},
     rng::fnv,
     sqlstore::SimSql,
@@ -153,7 +157,7 @@ impl Tool for MultimodalTool {
                     text: "tool caption".to_owned(),
                 },
                 ToolOutputContent::InputImage {
-                    image_url: "DATA:IMAGE/PNG;BASE64,iVBORw0KGgo=".to_owned(),
+                    image_url: format!("DATA:IMAGE/PNG;BASE64,{}", STANDARD.encode(png(1600))),
                     detail: ImageDetail::Auto,
                 },
                 ToolOutputContent::InputImageFile {
@@ -162,6 +166,7 @@ impl Tool for MultimodalTool {
                 },
                 ToolOutputContent::InputAudio {
                     audio_url: "data:audio/wav;base64,UklGRg==".to_owned(),
+                    format: None,
                 },
                 ToolOutputContent::EncryptedContent {
                     encrypted_content: "enc".to_owned(),
@@ -186,7 +191,7 @@ fn build_agy_runtime(
         .map_err(|error| format!("tools build: {error}"))?;
     let store =
         nanocode::session_store(kv.store()).map_err(|error| format!("session store: {error}"))?;
-    Nanocode::builder()
+    Nanocode::builder(crate::context())
         .tools(tools)
         .durability(store)
         .runner_management(false)
@@ -244,13 +249,33 @@ async fn check_antigravity_resume_session_id(kv: SimSql) -> Result<(), String> {
     Ok(())
 }
 
+struct CutStreams(Arc<ScriptedSender>);
+
+impl Sender for CutStreams {
+    fn send(&self, request: Request) -> BoxFuture<'_, Result<Response, HttpError>> {
+        Box::pin(async move {
+            let mut response = self.0.send(request).await?;
+            if self.0.bodies.get().len() >= 2 {
+                response.body = Box::pin(response.body.chain(nanocode_sync::stream::once(async {
+                    Err(HttpError::new("connection reset"))
+                })));
+            }
+            Ok(response)
+        })
+    }
+}
+
 async fn check_antigravity_eof_and_blocks(kv: SimSql) -> Result<(), String> {
-    let eof_sender = ScriptedSender::new(vec![finish_chunk(
-        vec![json!({"text": "partial before drop"})],
+    let partial = finish_chunk(
+        vec![
+            json!({"text": "partial before drop"}),
+            json!({"functionCall": {"name": "inspect_media", "args": {}}}),
+        ],
         None,
-    )]);
-    let eof_rt = build_agy_runtime(&kv, Arc::clone(&eof_sender) as Arc<dyn Sender>, false)?;
-    let (agent, _events) = eof_rt
+    );
+    let sender = ScriptedSender::new(vec![partial.clone(), partial, stop_chunk("complete")]);
+    let eof_rt = build_agy_runtime(&kv, Arc::new(CutStreams(Arc::clone(&sender))), true)?;
+    let (agent, mut events) = eof_rt
         .spawn()
         .build()
         .await
@@ -260,12 +285,24 @@ async fn check_antigravity_eof_and_blocks(kv: SimSql) -> Result<(), String> {
         .await
         .map_err(|error| format!("eof admit: {error}"))?
         .result()
-        .await;
-    if outcome.is_ok() {
-        return Err("NC-S2: mid-stream EOF without finishReason succeeded".to_owned());
+        .await
+        .map_err(|error| format!("NC-S2: cut stream retry failed: {error}"))?;
+    let bodies = sender.bodies.get();
+    if !matches!(bodies.as_slice(), [first, second, third] if first == second && second == third) {
+        return Err(
+            "NC-S2: retry only EOF and reset before finishReason, with the same request".to_owned(),
+        );
     }
-    if eof_sender.bodies.get().len() != 1 {
-        return Err("NC-S2: delivered partial stream should not retry".to_owned());
+    if outcome.final_message != "complete" {
+        return Err("NC-S2: accepted text from a cut stream".to_owned());
+    }
+    while let Some(event) = events.try_recv() {
+        if matches!(
+            event.kind,
+            AgentEventKind::ToolCall | AgentEventKind::ToolResult
+        ) {
+            return Err("NC-S2: executed a call from a cut stream".to_owned());
+        }
     }
 
     let blocked_sender = ScriptedSender::new(vec![json!({
@@ -410,7 +447,7 @@ async fn check_antigravity_multimodal(kv: SimSql) -> Result<(), String> {
             text: "inspect this".to_owned(),
         },
         UserInput::Image {
-            image_url: "DATA:IMAGE/PNG;BASE64,iVBORw0KGgo=".to_owned(),
+            image_url: format!("DATA:IMAGE/PNG;BASE64,{}", STANDARD.encode(png(1600))),
             detail: None,
         },
         UserInput::ImageFile {
@@ -490,7 +527,8 @@ async fn check_antigravity_blob_images(kv: SimSql) -> Result<(), String> {
         .map_err(|error| format!("store prompt blob: {error}"))?
         .ok_or("store prompt blob returned None")?
         .to_string();
-    let inline_prompt_b64 = "AQIDBA==";
+    let source = STANDARD.encode(png(1600));
+    let inline_prompt_b64 = STANDARD.encode(png(1568));
 
     // 1. Durable store + BlobStore: offloads inline data URLs and hydrates both
     // pre-stored blob URLs and offloaded tool images across cold resume.
@@ -509,7 +547,7 @@ async fn check_antigravity_blob_images(kv: SimSql) -> Result<(), String> {
         .map_err(|error| format!("blob tools build: {error}"))?;
     let store = nanocode::session_store(kv.store())
         .map_err(|error| format!("blob session store: {error}"))?;
-    let runtime = Nanocode::builder()
+    let runtime = Nanocode::builder(crate::context())
         .tools(tools)
         .durability(store)
         .images(ImageHistory::default().with_blob_store(Arc::clone(&blobs) as _))
@@ -536,7 +574,7 @@ async fn check_antigravity_blob_images(kv: SimSql) -> Result<(), String> {
             detail: None,
         },
         UserInput::Image {
-            image_url: format!("DATA:IMAGE/PNG;BASE64,{inline_prompt_b64}"),
+            image_url: format!("DATA:IMAGE/PNG;BASE64,{source}"),
             detail: None,
         },
     ]);
@@ -563,7 +601,7 @@ async fn check_antigravity_blob_images(kv: SimSql) -> Result<(), String> {
     if !checkpoint_json.contains("nanocode-blob:") {
         return Err("NC-M2: checkpoint did not persist nanocode-blob reference".to_owned());
     }
-    if checkpoint_json.contains("iVBORw0KGgo=") || checkpoint_json.contains(inline_prompt_b64) {
+    if checkpoint_json.contains("iVBORw0KGgo=") || checkpoint_json.contains(&inline_prompt_b64) {
         return Err(
             "NC-M2: checkpoint inlined base64 image data instead of offloading to blob store"
                 .to_owned(),
@@ -592,7 +630,7 @@ async fn check_antigravity_blob_images(kv: SimSql) -> Result<(), String> {
         if first_inline["mimeType"].as_str() != Some("image/png")
             || first_inline["data"].as_str() != Some("iVBORw0KGgo=")
             || second_inline["mimeType"].as_str() != Some("image/png")
-            || second_inline["data"].as_str() != Some(inline_prompt_b64)
+            || second_inline["data"].as_str() != Some(inline_prompt_b64.as_str())
         {
             return Err(format!(
                 "NC-M2: request {idx} did not hydrate prompt blob inlineData: {body}"
@@ -603,7 +641,7 @@ async fn check_antigravity_blob_images(kv: SimSql) -> Result<(), String> {
         let fr_inline =
             &bodies[idx]["contents"][2]["parts"][0]["functionResponse"]["parts"][0]["inlineData"];
         if fr_inline["mimeType"].as_str() != Some("image/png")
-            || fr_inline["data"].as_str() != Some("iVBORw0KGgo=")
+            || fr_inline["data"].as_str() != Some(inline_prompt_b64.as_str())
         {
             return Err(format!(
                 "NC-M2: request {idx} did not hydrate tool functionResponse blob inlineData: {}",
@@ -646,7 +684,7 @@ async fn check_antigravity_blob_images(kv: SimSql) -> Result<(), String> {
         .tool(MultimodalTool)
         .build()
         .map_err(|error| format!("facts tools build: {error}"))?;
-    let facts_rt = Nanocode::builder()
+    let facts_rt = Nanocode::builder(crate::context())
         .tools(facts_tools)
         .gates(facts)
         .images(ImageHistory::default().with_blob_store(Arc::clone(&facts_blobs) as _))
@@ -672,7 +710,7 @@ async fn check_antigravity_blob_images(kv: SimSql) -> Result<(), String> {
             detail: None,
         },
         UserInput::Image {
-            image_url: format!("data:image/png;base64,{inline_prompt_b64}"),
+            image_url: format!("data:image/png;base64,{source}"),
             detail: None,
         },
     ]);
@@ -695,9 +733,10 @@ async fn check_antigravity_blob_images(kv: SimSql) -> Result<(), String> {
         .map_err(|error| format!("facts checkpoint: {error}"))?;
     let facts_checkpoint_json = serde_json::to_string(&facts_checkpoint)
         .map_err(|error| format!("serialize facts checkpoint: {error}"))?;
-    if facts_checkpoint_json.contains("nanocode-blob:")
+    if facts_checkpoint_json.contains(&source)
+        || facts_checkpoint_json.contains("nanocode-blob:")
         || !facts_checkpoint_json.contains("iVBORw0KGgo=")
-        || !facts_checkpoint_json.contains(inline_prompt_b64)
+        || !facts_checkpoint_json.contains(&inline_prompt_b64)
     {
         return Err(
             "NC-M2: facts-only checkpoint referenced a host blob URL instead of holding inline base64"
@@ -759,7 +798,7 @@ async fn check_antigravity_blob_images(kv: SimSql) -> Result<(), String> {
     let missing_sender = ScriptedSender::new(vec![stop_chunk("should not send")]);
     let missing_store = nanocode::session_store(kv.store())
         .map_err(|error| format!("missing blob session store: {error}"))?;
-    let missing_rt = Nanocode::builder()
+    let missing_rt = Nanocode::builder(crate::context())
         .tools(agy_tools())
         .durability(missing_store)
         .images(ImageHistory::default().with_blob_store(empty_blobs))
@@ -828,9 +867,29 @@ async fn check_antigravity_fast_mode_and_routed_spawn(kv: SimSql) -> Result<(), 
         .build()
         .await
         .map_err(|error| format!("parent spawn: {error}"))?;
-    if parent.set_fast_mode(true).await.is_ok() {
-        return Err("NC-C1-05: Antigravity set_fast_mode(true) must be rejected".to_owned());
+    parent.set_fast_mode(true).await.map_err(|error| {
+        format!("NC-C1-05: Antigravity gemini-4-neon set_fast_mode(true) must succeed: {error}")
+    })?;
+    parent.set_fast_mode(false).await.map_err(|error| {
+        format!("NC-C1-05: Antigravity set_fast_mode(false) reset failed: {error}")
+    })?;
+    let (non_priority, _non_priority_events) = runtime
+        .spawn()
+        .backend::<Gemini>()
+        .model("claude-sonnet-4-6")
+        .build()
+        .await
+        .map_err(|error| format!("non-priority spawn: {error}"))?;
+    if non_priority.set_fast_mode(true).await.is_ok() {
+        return Err(
+            "NC-C1-05: Antigravity non-priority model set_fast_mode(true) must be rejected"
+                .to_owned(),
+        );
     }
+    non_priority
+        .shutdown()
+        .await
+        .map_err(|error| format!("non-priority shutdown: {error}"))?;
     parent
         .set_thinking(Thinking::Low)
         .await
@@ -922,6 +981,113 @@ impl nanocode_gates::Tools for NoGateTools {
     }
 }
 
+async fn check_image_gates(config: &GateConfig) -> Result<(), String> {
+    use nanocode::gates::{ClaudeExtract, CodexExtract, Extract, GateLog, PiExtract};
+    use nanocode_agent::{Submission, Submitted, TurnLog};
+
+    let heic = "data:image/heic;base64,AAAAGGZ0eXBoZWlj";
+    let svg = "data:image/svg+xml;base64,PHN2Zy8+";
+    let large = format!("data:image/png;base64,{}", STANDARD.encode(png(1600)));
+    let small = format!("data:image/png;base64,{}", STANDARD.encode(png(1568)));
+    let mut execution: nanocode_code_mode::embedded::CodeModeExecution = serde_json::from_value(json!({
+        "success": true, "output": "", "nested_calls": [{
+            "call_id":"read", "name":"Read", "input":{}, "success":true, "started_after_ns":0, "duration_ns":1,
+            "output":[{"type":"input_image", "image_url":large, "detail":"high"}],
+            "structured_result":{"content":[{"image_url":large}]}
+        }]
+    })).map_err(|e|e.to_string())?;
+    execution.prepare_nested_images().await;
+    let nested = nanocode_code_mode::remote::nested(&execution.nested_calls[0]);
+    if nested["output"][0]["image_url"] != small
+        || nested["structured_result"]["content"][0]["image_url"] != small
+    {
+        return Err("nested tool metadata retained the source image".into());
+    }
+    let adapters: [Arc<dyn Extract>; 4] = [
+        Arc::new(ClaudeExtract::new(vec![])),
+        Arc::new(CodexExtract::new(false, vec![])),
+        Arc::new(PiExtract::new(vec![])),
+        Arc::clone(&config.extract),
+    ];
+    for (index, extract) in adapters.into_iter().enumerate() {
+        let session = format!("image-{index}");
+        let config = Arc::new(GateConfig {
+            extract,
+            ..config.clone()
+        });
+        let open = || {
+            let facts = GateFactLog::new(config.clone(), Session::new(&session));
+            GateLog::open(Arc::new(facts), &session)
+        };
+        let mut request = Submission {
+            request_id: "image".to_owned(),
+            prompt: Prompt::content([
+                UserInput::Image {
+                    image_url: large.clone(),
+                    detail: None,
+                },
+                UserInput::Image {
+                    image_url: heic.into(),
+                    detail: None,
+                },
+                UserInput::File {
+                    file_data: svg.into(),
+                    filename: None,
+                },
+                UserInput::File {
+                    file_data: large.clone(),
+                    filename: None,
+                },
+                UserInput::File {
+                    file_data: "data:application/pdf;base64,JVBERi0=".into(),
+                    filename: None,
+                },
+            ]),
+            metadata: serde_json::value::to_raw_value(&nested).map_err(|e| e.to_string())?,
+            hand: None,
+        };
+        let log = open().await.map_err(|e| e.to_string())?.acknowledging(true);
+        let Submitted::Accepted { record, .. } =
+            log.submit(&request).await.map_err(|e| e.to_string())?
+        else {
+            return Err("image prompt not accepted".into());
+        };
+        let stored = serde_json::to_string(&record.prompt).map_err(|e| e.to_string())?;
+        if stored.contains(&large)
+            || stored.matches(&small).count() != 2
+            || !stored.contains(heic)
+            || !stored.contains(svg)
+            || !stored.contains("JVBERi0=")
+        {
+            return Err("gate missed a resize or changed unsupported media".into());
+        }
+        log.start("image").await.map_err(|e| e.to_string())?;
+        drop(log);
+        let log = open().await.map_err(|e| e.to_string())?;
+        let Submitted::Existing(held) = log.submit(&request).await.map_err(|e| e.to_string())?
+        else {
+            return Err("image retry lost identity".into());
+        };
+        if held.digest != record.digest
+            || held.metadata.get() != request.metadata.get()
+            || serde_json::to_string(&held.prompt).map_err(|e| e.to_string())? != stored
+        {
+            return Err("gate changed image prompt on reopen".into());
+        }
+        request.prompt = Prompt::content([UserInput::Image {
+            image_url: large.clone(),
+            detail: Some(ImageDetail::Original),
+        }]);
+        if !matches!(
+            log.submit(&request).await.map_err(|e| e.to_string())?,
+            Submitted::Conflict(_)
+        ) {
+            return Err("gate accepted a changed image retry".into());
+        }
+    }
+    Ok(())
+}
+
 async fn check_corrupt_gate_records() -> Result<(), String> {
     let gates = Arc::new(MemoryGates::new());
     let shared: SharedGates = Arc::clone(&gates) as SharedGates;
@@ -937,6 +1103,7 @@ async fn check_corrupt_gate_records() -> Result<(), String> {
         tools: Arc::new(NoGateTools),
         workspace: None,
     });
+    check_image_gates(&config).await?;
     let facts = Arc::new(GateFactLog::new(config, Session::new("sess-corrupt")));
 
     GateHolds::open(Arc::clone(&facts), Arc::clone(&shared), "sess-missing")
@@ -1125,6 +1292,7 @@ fn check_eval_drilldown_3_sync(mutation: WireParityMutation) -> Result<(), Strin
     let Some(cut_exec) = cut else {
         return Err("cut_output_for_sim failed to fit oversized text + small image".to_owned());
     };
+    check_dispatch_cuts()?;
     let preserved = cut_exec
         .get("output")
         .and_then(Value::as_array)
@@ -1149,10 +1317,73 @@ fn check_eval_drilldown_3_sync(mutation: WireParityMutation) -> Result<(), Strin
     Ok(())
 }
 
+pub(crate) fn check_dispatch_cuts() -> Result<(), String> {
+    let warning = nanocode_code_mode::code_mode::pyrepl::DISPATCH_UNCERTAIN;
+    let file = json!({"type": "input_file", "file_data": "x".repeat(8000)});
+    let image = json!({"type": "input_image", "image_url": "data:image/png;base64,iVBORw0KGgo="});
+    let long = "🍃".repeat(2000);
+    for suffix in ["", "(no output)", "python exited with status 1", &long] {
+        let text = format!("{warning}{suffix}");
+        let joined = format!("{warning}\n{suffix}");
+        for (output, whole) in [
+            (json!(text), &text),
+            (json!([{"type":"input_text","text":text}, image]), &text),
+            (
+                json!([{"type":"input_text","text":warning}, file, {"type":"input_text","text":suffix}]),
+                &joined,
+            ),
+        ] {
+            let failed = json!({"cell":null, "output":output, "success":false, "nested_calls":[], "notifications":[]});
+            for limit in (0..=2000).rev().step_by(warning.len()) {
+                let Some(cut) =
+                    nanocode_code_mode::remote::cut_output_for_sim(failed.clone(), limit)
+                else {
+                    if limit == 2000 {
+                        return Err("failed execution no longer fits the control frame".to_owned());
+                    }
+                    break;
+                };
+                let output = &cut["output"];
+                let body = output
+                    .as_str()
+                    .or_else(|| output[0]["text"].as_str())
+                    .unwrap_or_default();
+                if !body.starts_with(warning) {
+                    return Err(format!(
+                        "frame cut lost the uncertainty warning at {limit} bytes"
+                    ));
+                }
+                if body == whole {
+                    continue;
+                }
+                let valid = body.split_once("\n…[").and_then(|(head, marker)| {
+                    let (count, marker) = marker.split_once(" of this output's ")?;
+                    let (_, tail) = marker.split_once("]…\n")?;
+                    Some(
+                        whole.starts_with(head)
+                            && whole.ends_with(tail)
+                            && whole.len().checked_sub(head.len() + tail.len())
+                                == Some(count.parse::<usize>().ok()?),
+                    )
+                });
+                if valid != Some(true) {
+                    return Err(format!(
+                        "frame cut miscounted omitted bytes at {limit} bytes"
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 async fn check_leading_sleep_gating(mutation: WireParityMutation) -> Result<(), String> {
-    let idle_bash = ClaudeBash::new(MockSleepExecutor {
-        busy: mutation == WireParityMutation::BlockSleepWithoutBgJobs,
-    });
+    let idle_bash = ClaudeBash::new(
+        MockSleepExecutor {
+            busy: mutation == WireParityMutation::BlockSleepWithoutBgJobs,
+        },
+        crate::context(),
+    );
     let idle_res = idle_bash
         .execute_call(
             "Bash",
@@ -1166,7 +1397,7 @@ async fn check_leading_sleep_gating(mutation: WireParityMutation) -> Result<(), 
             "leading_sleep must succeed when no background job is active, got {idle_res:?}"
         ));
     }
-    let busy_bash = ClaudeBash::new(MockSleepExecutor { busy: true });
+    let busy_bash = ClaudeBash::new(MockSleepExecutor { busy: true }, crate::context());
     let busy_res = busy_bash
         .execute_call(
             "Bash",
@@ -1185,6 +1416,7 @@ async fn check_leading_sleep_gating(mutation: WireParityMutation) -> Result<(), 
 
 struct RecordingClaudeTransport {
     bodies: Arc<Atom<Vec<String>>>,
+    calls: &'static [&'static str],
 }
 
 impl ClaudeHttpTransport for RecordingClaudeTransport {
@@ -1204,13 +1436,24 @@ impl ClaudeHttpTransport for RecordingClaudeTransport {
                 bodies.push(text.clone());
                 index
             });
-            let sse = crate::server::events(
-                &model,
-                &format!("subagent_policy_{index}"),
-                &json!({"type": "text", "text": ""}),
-                Some(json!({"type": "text_delta", "text": "ok"})),
-                "end_turn",
-            );
+            let id = format!("recorded_{index}");
+            let sse = if let Some(name) = self.calls.get(index) {
+                crate::server::events(
+                    &model,
+                    &id,
+                    &json!({"type":"tool_use", "id":name, "name":name, "input":{}}),
+                    Some(json!({"type":"input_json_delta", "partial_json":"{}"})),
+                    "tool_use",
+                )
+            } else {
+                crate::server::events(
+                    &model,
+                    &id,
+                    &json!({"type": "text", "text": ""}),
+                    Some(json!({"type": "text_delta", "text": "ok"})),
+                    "end_turn",
+                )
+            };
             Ok(ClaudeHttpResponse::new(
                 StatusCode::OK,
                 event_stream(),
@@ -1218,6 +1461,86 @@ impl ClaudeHttpTransport for RecordingClaudeTransport {
             ))
         })
     }
+}
+
+async fn check_async_wait() -> Result<(), String> {
+    use crate::memory::{CONNECT_TIMEOUT, IDLE_TIMEOUT};
+    use std::time::Duration;
+
+    let bodies = Arc::new(Atom::new(Vec::new()));
+    let client =
+        ClaudeClient::messages_api("http://wait.sim", "sk-sim", CONNECT_TIMEOUT, IDLE_TIMEOUT)
+            .map_err(|e| e.to_string())?
+            .with_transport(RecordingClaudeTransport {
+                bodies: Arc::clone(&bodies),
+                calls: &["exec", "wait"],
+            });
+    let tool = nanocode::claude::ToolDefinition {
+        name: "exec".into(),
+        description: "Read the probe".into(),
+        input_schema: json!({"type":"object", "properties":{}}).into(),
+        strict: None,
+        defer_loading: false,
+        cache_control: None,
+    };
+    let (agent, _events) = Claude::builder(client, "claude-opus-5-5", crate::context())
+        .async_tools(true)
+        .async_tool_yield(Duration::from_millis(1))
+        .tool(tool, |_| async {
+            nanocode_platform::sleep(Duration::from_secs(1)).await;
+            Ok("probe complete".to_owned())
+        })
+        .build()
+        .map_err(|e| e.to_string())?;
+    agent
+        .prompt(PromptRequest::new("read the probe and wait"))
+        .await
+        .map_err(|e| e.to_string())?
+        .result()
+        .await
+        .map_err(|e| e.to_string())?;
+    let requests = bodies.get();
+    let [first, running, finished] = requests.as_slice() else {
+        return Err(format!("async wait made {} requests", requests.len()));
+    };
+    let parse = |body: &str| serde_json::from_str::<Value>(body).map_err(|e| e.to_string());
+    let offered = parse(first)?;
+    if !offered["tools"].as_array().is_some_and(|tools| {
+        tools
+            .iter()
+            .any(|tool| tool["name"] == "wait" && tool["type"] == "wait_20261101")
+    }) {
+        return Err("Claude omitted the async wait tool".to_owned());
+    }
+    let running = parse(running)?;
+    let finished = parse(finished)?;
+    let results = |body: &Value| {
+        body["messages"]
+            .as_array()
+            .and_then(|messages| messages.last())
+            .and_then(|message| message["content"].as_array())
+            .cloned()
+            .ok_or("missing tool results")
+    };
+    let open = results(&running)?;
+    let closed = results(&finished)?;
+    if !open
+        .iter()
+        .any(|r| r["tool_use_id"] == "exec" && r["status"] == "running")
+        || !closed
+            .iter()
+            .any(|r| r["tool_use_id"] == "wait" && r["content"] == "A result arrived.")
+        || !closed.iter().any(|r| {
+            r["tool_use_id"] == "exec"
+                && r["status"] == "completed"
+                && r["content"] == "probe complete"
+        })
+    {
+        return Err(format!(
+            "async wait lost a host result: {open:?} -> {closed:?}"
+        ));
+    }
+    Ok(())
 }
 
 async fn check_claude_subagent_policy(mutation: WireParityMutation) -> Result<(), String> {
@@ -1247,12 +1570,14 @@ async fn check_claude_subagent_policy_inner() -> Result<(), String> {
     .map_err(|error| format!("claude client: {error}"))?
     .with_transport(RecordingClaudeTransport {
         bodies: Arc::clone(&bodies),
+        calls: &[],
     });
-    let (parent, _events): (Agent, _) = Claude::builder(client, "claude-opus-5-5")
-        .fast_mode(true)
-        .cache_one_hour()
-        .build()
-        .map_err(|error| format!("parent build: {error}"))?;
+    let (parent, _events): (Agent, _) =
+        Claude::builder(client, "claude-opus-5-5", crate::context())
+            .fast_mode(true)
+            .cache_one_hour()
+            .build()
+            .map_err(|error| format!("parent build: {error}"))?;
     parent
         .prompt(PromptRequest::new("parent turn"))
         .await
@@ -1394,87 +1719,24 @@ pub fn verify(
     run_async(seed, "silent_failures code_mode_image_and_wait", |_| {
         check_code_mode_image_paths_and_wait_guidance()
     })?;
-    stats.prefix_checks += 18;
+    if mutation == WireParityMutation::AsyncWaitLosesResult {
+        claude_sim::mutate(claude_sim::Mutation::AsyncWaitLosesResult);
+    }
+    let waited = run_async(seed, "silent_failures async_wait", |_| check_async_wait());
+    claude_sim::mutate(claude_sim::Mutation::None);
+    waited?;
+    stats.prefix_checks += 19;
     *digest = fnv(*digest, b"silent_failures_v3");
     Ok(())
 }
 
-struct MockViewImageToolset;
-
-impl nanocode_code_mode::CodeModeToolset for MockViewImageToolset {
-    fn nested_tool_metadata(&self) -> Vec<Value> {
-        vec![json!({
-            "kind": "function",
-            "name": "view_image",
-            "tool_name": "view_image",
-            "image_reader": "path"
-        })]
-    }
-
-    fn execute_nested<'a>(
-        &'a self,
-        name: &'a str,
-        input: Value,
-        _context: ToolContext<'a>,
-    ) -> nanocode_code_mode::embedded::HostFuture<'a, ToolOutput> {
-        Box::pin(async move {
-            if name != "view_image" {
-                return ToolOutput::error(format!("unexpected tool {name}"));
-            }
-            let path = input
-                .get("path")
-                .and_then(Value::as_str)
-                .unwrap_or_default();
-            if path.is_empty() {
-                return ToolOutput::error("missing path");
-            }
-            let image_url = "data:image/png;base64,iVBORw0KGgo=".to_owned();
-            ToolOutput::content(vec![ToolOutputContent::InputImage {
-                image_url: image_url.clone(),
-                detail: ImageDetail::High,
-            }])
-            .with_structured_result(json!({
-                "image_url": image_url,
-                "detail": "high"
-            }))
-        })
-    }
-}
-
 async fn check_code_mode_image_paths_and_wait_guidance() -> Result<(), String> {
     use nanocode_code_mode::code_mode::CodeModeRuntime;
-    use nanocode_code_mode::embedded::OwnedToolContext;
 
-    let tools = Arc::new(MockViewImageToolset);
-    let runtime = CodeModeRuntime::new_with_turn(Arc::new(std::sync::atomic::AtomicU64::new(1)));
-    let context = OwnedToolContext::new("sim", "sess", "img-call", Arc::default(), 1000)
-        .with_turn_id(Some(Arc::from("turn-1")));
-    let source = r#"
-image(["/tmp/a.png", "/tmp/b.png"]);
-image({ path: "/tmp/c.png", detail: "high" });
-image({ image_url: "/tmp/d.png" });
-"#;
-    let exec_result = runtime.execute(source, tools, context).await;
-    if !exec_result.success {
-        return Err(format!(
-            "image() failed on path array or path object inputs: {:?}",
-            exec_result.output
-        ));
-    }
-    let image_count = match &exec_result.output {
-        ToolOutputBody::Content(items) => items
-            .iter()
-            .filter(|item| matches!(item, ToolOutputContent::InputImage { .. }))
-            .count(),
-        ToolOutputBody::Text(_) => 0,
-    };
-    if image_count != 4 {
-        return Err(format!(
-            "expected 4 InputImage items from image() path array + path objects, got {image_count}: {:?}",
-            exec_result.output
-        ));
-    }
-
+    let runtime = CodeModeRuntime::new_with_turn(
+        Arc::new(std::sync::atomic::AtomicU64::new(1)),
+        crate::context(),
+    );
     let wait_context =
         ToolContext::new("sim", "sess", "wait-call", &[], 1000).with_turn_id(Some("turn-1"));
     let wait_result = runtime
@@ -1494,12 +1756,9 @@ image({ image_url: "/tmp/d.png" });
             .collect::<Vec<_>>()
             .join("\n"),
     };
-    if !wait_text.contains("exec cell 42 not found")
-        || !wait_text.contains("tools.write_stdin")
-        || !wait_text.contains("tools.job_wait")
-    {
+    if !wait_text.contains("python") || !wait_text.contains("unsupported") {
         return Err(format!(
-            "wait missing cell error lacked actionable write_stdin/job_wait guidance: {wait_text}"
+            "wait error lacked Python code-mode guidance: {wait_text}"
         ));
     }
     Ok(())
