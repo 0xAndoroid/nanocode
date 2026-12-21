@@ -16,7 +16,10 @@ mod shard;
 mod spill;
 mod sql;
 mod sqlite;
-pub use sqlite::{ADD_ROOT, RETIRED_GATE_BYTES, SCHEMA as SQLITE_SCHEMA, SPAN as SQLITE_SPAN};
+pub use sqlite::{
+    ADD_ROOT, HAS_SESSION as SQLITE_HAS_SESSION, RETIRED_GATE_BYTES, SCHEMA as SQLITE_SCHEMA,
+    SESSION_IDS as SQLITE_SESSION_IDS, SPAN as SQLITE_SPAN,
+};
 mod store;
 pub use spill::install_native_external_store;
 mod wire;

@@ -20,9 +20,13 @@ fn key(child: &str) -> Result<String, StoreError> {
 
 async fn receipt(db: &Sqlite, child: &str) -> Result<Option<String>, StoreError> {
     let key = key(child)?;
+    let session = nanocode_gatelog::Session::new(child)
+        .key()
+        .cast_signed()
+        .to_string();
     let query = SqlStatement {
-        sql: "SELECT body FROM mws_template WHERE digest = CAST(?1 AS BLOB)",
-        params: vec![&key],
+        sql: "SELECT body FROM mws_template WHERE digest = CAST(?1 AS BLOB) AND NOT EXISTS (SELECT 1 FROM mws_root WHERE session = CAST(?2 AS INTEGER) AND root < 0)",
+        params: vec![&key, &session],
     };
     let rows = db.run(SqlAccess::Read, "read fork cut", &[query]).await?;
     Ok(rows.into_iter().flatten().flatten().flatten().next())
@@ -54,7 +58,7 @@ impl ForkWrite {
         let session = nanocode_gatelog::Session::new(id);
         let key = i64::from_ne_bytes(session.key().to_ne_bytes()).to_string();
         let query = SqlStatement {
-            sql: "SELECT slot FROM mws_root WHERE session = CAST(?1 AS INTEGER) AND id = ?2",
+            sql: "SELECT slot FROM mws_root WHERE session = CAST(?1 AS INTEGER) AND id = ?2 AND root >= 0",
             params: vec![&key, id],
         };
         let rows = self

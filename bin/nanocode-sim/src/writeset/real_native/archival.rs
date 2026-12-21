@@ -135,9 +135,96 @@ async fn interleave(
     archive
 }
 
+async fn interrupted_prune(path: &Path, phase: &str) -> Result<(), StoreError> {
+    let db = Arc::new(Sqlite::open(path, Synchronous::Full)?);
+    let store = SqlGates::sole(Arc::clone(&db)).await?;
+    let inspect = Connection::open(path).map_err(error)?;
+    let target = Session::new("retiring");
+    let fresh = Session::new("fresh");
+    seed(&store, &inspect, &target).await?;
+    store.put_record(&target, b"record").await?;
+    store.put_cells(&target, b"cells").await?;
+    store.put_snapshot(&target, b"head").await?;
+    inspect
+        .execute(
+            "INSERT INTO mws_template VALUES(?1, x'01')",
+            [nanocode_gatelog::fork_cut_key(target.id())],
+        )
+        .map_err(error)?;
+    let slot = |id: &str| {
+        Connection::open(path)
+            .map_err(error)?
+            .query_row("SELECT slot FROM mws_root WHERE id = ?1", [id], |row| {
+                row.get::<_, i64>(0)
+            })
+            .map_err(error)
+    };
+    let reserved = slot(target.id())?;
+    inspect.execute_batch("CREATE TABLE mws_spill(gate INTEGER, piece INTEGER, body BLOB, PRIMARY KEY(gate,piece)) WITHOUT ROWID;
+        INSERT INTO mws_gate SELECT slot * 4294967296 + 1, zeroblob(32), NULL, 0 FROM mws_root;
+        INSERT INTO mws_spill SELECT id, 0, x'01' FROM mws_gate;").map_err(error)?;
+    inspect.execute_batch(&format!("CREATE TRIGGER interrupt BEFORE DELETE ON {phase} BEGIN SELECT RAISE(ABORT, 'stop'); END;")).map_err(error)?;
+    let interrupted = store.prune_session(&target).await;
+    if interrupted.is_ok() {
+        return Err(error(format!("prune did not hit {phase}")));
+    }
+    db.close().await?;
+    inspect
+        .execute_batch("DROP TRIGGER interrupt")
+        .map_err(error)?;
+    drop(inspect);
+    let reopened = Arc::new(Sqlite::open(path, Synchronous::Full)?);
+    let inspect = Connection::open(path).map_err(error)?;
+    let reader = SqlGates::reader(Arc::clone(&reopened))?;
+    if reader.tip(&target).await?.is_some() || reader.session_tips().await? != Some(Vec::new()) {
+        return Err(error(format!(
+            "retiring session visible after interruption at {phase}"
+        )));
+    }
+    let resumed = SqlGates::sole(Arc::clone(&reopened)).await?;
+    if resumed.record(&target).await?.is_some()
+        || resumed.cells(&target).await?.is_some()
+        || resumed.snapshot(&target).await?.is_some()
+        || !resumed.records().await?.is_empty()
+        || resumed.claim(&target).await.is_ok()
+        || resumed.put_record(&target, b"new").await.is_ok()
+    {
+        return Err(error(format!("retiring session reopened at {phase}")));
+    }
+    resumed.claim(&fresh).await?;
+    if slot(fresh.id())? == reserved
+        || !resumed.prune_session(&target).await?.deleted
+        || resumed.prune_session(&target).await?.deleted
+        || resumed.tip(&fresh).await?.is_none()
+    {
+        return Err(error(format!(
+            "lost reservation or failed to resume at {phase}"
+        )));
+    }
+    let left: i64 = inspect.query_row("SELECT (SELECT count(*) FROM mws_gate) + (SELECT count(*) FROM mws_spill) + (SELECT count(*) FROM mws_template)", [], |row| row.get(0)).map_err(error)?;
+    if left != 0 || resumed.claim(&target).await?.last != 0 {
+        return Err(error(format!("retirement left rows at {phase}")));
+    }
+    reopened.close().await
+}
+
 pub(super) async fn check(dir: &Path, unbounded: bool) -> Result<(), StoreError> {
     let home = dir.join("archival");
     std::fs::create_dir_all(&home).map_err(error)?;
+    for (i, phase) in [
+        "mws_spill",
+        "mws_gate",
+        "mws_template WHEN (SELECT count(*) FROM mws_template) = 9",
+        "mws_template WHEN (SELECT count(*) FROM mws_template) = 8",
+        "mws_template WHEN (SELECT count(*) FROM mws_template) = 7",
+        "mws_template WHEN (SELECT count(*) FROM mws_template) = 4",
+        "mws_root",
+    ]
+    .iter()
+    .enumerate()
+    {
+        interrupted_prune(&home.join(format!("stop-{i}")), phase).await?;
+    }
     let path = home.canonicalize().map_err(error)?.join(GATES);
     let db = Arc::new(Sqlite::open(&path, Synchronous::Full)?);
     let store = SqlGates::sole(Arc::clone(&db)).await?;

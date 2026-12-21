@@ -25,9 +25,11 @@ Status (2026-11-25): nanocode-sync has no exclusive guard type left (`Sequencer`
 
 ## Session retirement
 
-`GateStore::prune_session` deletes a SQLite session in bounded transactions, not atomically.
-The caller must prevent all opens and reads of the session until `Ok`, even across restarts.
-After an error or crash, call it again to finish the delete. The root goes last, so its slot cannot change hands early.
+`GateStore::prune_session` hides the SQLite session and removes its session record in the first transaction.
+Readers then report absence. The store refuses a new claim and reserves the slot until the last bounded delete.
+
+After an error or crash, call `prune_session` again until it returns `Ok`.
+A negative `mws_root.root` marks a retirement: `-1` reserves an existing slot, `-2` fences orphan session data without a slot.
 
 ## Invariants
 

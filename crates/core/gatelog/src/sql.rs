@@ -556,7 +556,8 @@ impl<H: Sql + ?Sized> GateStore for SqlGates<H> {
     ) -> StoreFuture<'a, Result<(), StoreError>> {
         Box::pin(async move {
             self.require_records()?;
-            self.put_record_sqlite(session, body).await
+            self.put_keyed_sqlite(session, &record_key(session), body, "mws_put_record")
+                .await
         })
     }
 
@@ -578,7 +579,8 @@ impl<H: Sql + ?Sized> GateStore for SqlGates<H> {
     ) -> StoreFuture<'a, Result<Option<Vec<u8>>, StoreError>> {
         Box::pin(async move {
             self.require_records()?;
-            self.keyed_sqlite(&record_key(session), "mws_record").await
+            self.keyed_sqlite(session, &record_key(session), "mws_record")
+                .await
         })
     }
 
@@ -716,7 +718,7 @@ impl<H: Sql + ?Sized> GateStore for SqlGates<H> {
         Box::pin(async move {
             match self.layout {
                 Layout::Sole(_) => {
-                    self.put_keyed_sqlite(&cells_key(session), body, "mws_put_cells")
+                    self.put_keyed_sqlite(session, &cells_key(session), body, "mws_put_cells")
                         .await
                 }
                 _ => Err(invalid(
@@ -733,9 +735,9 @@ impl<H: Sql + ?Sized> GateStore for SqlGates<H> {
         Box::pin(async move {
             match self.layout {
                 Layout::Sole(_) => {
-                    let keyed: Vec<(Vec<u8>, &[u8])> = entries
+                    let keyed: Vec<_> = entries
                         .iter()
-                        .map(|(session, body)| (cells_key(session), *body))
+                        .map(|(session, body)| (session.key(), cells_key(session), *body))
                         .collect();
                     self.put_keyed_many_sqlite(&keyed, "mws_put_cells_many")
                         .await
@@ -753,7 +755,10 @@ impl<H: Sql + ?Sized> GateStore for SqlGates<H> {
     ) -> StoreFuture<'a, Result<Option<Vec<u8>>, StoreError>> {
         Box::pin(async move {
             match self.layout {
-                Layout::Sole(_) => self.keyed_sqlite(&cells_key(session), "mws_cells").await,
+                Layout::Sole(_) => {
+                    self.keyed_sqlite(session, &cells_key(session), "mws_cells")
+                        .await
+                }
                 _ => Ok(None),
             }
         })
@@ -766,7 +771,10 @@ impl<H: Sql + ?Sized> GateStore for SqlGates<H> {
         Box::pin(async move {
             match self.layout {
                 Layout::Sole(_) => {
-                    let keys: Vec<Vec<u8>> = sessions.iter().map(cells_key).collect();
+                    let keys: Vec<_> = sessions
+                        .iter()
+                        .map(|session| (session.key(), cells_key(session)))
+                        .collect();
                     self.keyed_many_sqlite(&keys, "mws_cells_many").await
                 }
                 _ => Ok(vec![None; sessions.len()]),

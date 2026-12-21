@@ -205,7 +205,7 @@ async fn select_sessions(
     filter: Option<&str>,
 ) -> Result<Vec<String>, StoreError> {
     let stmt = [SqlStatement {
-        sql: "SELECT id FROM mws_root ORDER BY slot",
+        sql: "SELECT id FROM mws_root WHERE root >= 0 ORDER BY slot",
         params: Vec::new(),
     }];
     let rows = host
