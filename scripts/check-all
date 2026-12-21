@@ -19,7 +19,7 @@ pids=()
 for i in "${!dirs[@]}"; do
   d=${dirs[$i]}
   if [ -x "$d/scripts/check" ]; then
-    "$d/scripts/check" "${args[@]}" >"$out/$i" 2>&1 </dev/null &
+    "$d/scripts/check" ${args[@]+"${args[@]}"} >"$out/$i" 2>&1 </dev/null &
     pids+=($!)
   else
     echo "FAIL no scripts/check in $d" >"$out/$i"
