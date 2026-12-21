@@ -36,12 +36,12 @@ use nanocode_durability::{
     DurableOwner, EncodedPayload, StoreError, agent_error,
     facts::{
         BlockRef, Decision, EffectResult, Fact, FactLog, Folded, ForkPolicy, Intent, IntentTarget,
-        ModelOut, OwnedFact, commit_fact, fold_facts,
+        ModelOut, OwnedFact, commit_fact, commit_fact_with, fold_facts,
     },
 };
 use nanocode_http::layer::Sender;
 use nanocode_sync::future::{Either, select};
-use nanocode_sync::{Atom, Signal, join_in_order, watch};
+use nanocode_sync::{Atom, Signal, Slot, join_in_order, watch};
 use nanocode_tool_contracts::{ToolContext, ToolDefinition, ToolInput};
 use nanocode_tool_host::embedded::NestedToolRoute;
 use nanocode_tool_host::runtime::ToolRuntime;
@@ -1855,19 +1855,34 @@ impl Inner {
         let Some(log) = &self.config.fact_log else {
             return Ok(None);
         };
-        let current = self.folded.update(|opt| opt.take()).unwrap_or_default();
-        let committed = match commit_fact(log.as_ref(), current, fact.clone()).await {
-            Err(StoreError::NotCommitted(_)) => {
+        let current = match self.folded.update(Option::take) {
+            Some(current) => current,
+            None => fold_facts::<PiFold>(log.as_ref())
+                .await
+                .map_err(|error| agent_error(error.into()))?,
+        };
+        let at = current.seq();
+        let pending = Arc::new(Slot::new(Some(fact)));
+        let write = Arc::clone(&pending);
+        let first = commit_fact_with(log.as_ref(), current, move |_| Ok(write.take())).await;
+        let committed = match (first, pending.take()) {
+            (Err(error @ StoreError::NotCommitted(_)), Some(fact)) => {
                 let refolded = fold_facts::<PiFold>(log.as_ref())
                     .await
                     .map_err(|error| agent_error(error.into()))?;
-                commit_fact(log.as_ref(), refolded, fact).await
+                if refolded.seq() == at {
+                    self.folded.set(Some(refolded));
+                    return Err(agent_error(error.into()));
+                }
+                commit_fact(log.as_ref(), refolded, fact)
+                    .await
+                    .map(|(folded, seq)| (folded, Some(seq)))
             }
-            other => other,
+            (other, _) => other,
         };
         let (updated, seq) = committed.map_err(|error| agent_error(error.into()))?;
         self.folded.set(Some(updated));
-        Ok(Some(seq))
+        Ok(seq)
     }
 
     async fn commit_input(&self, decision: PiDecision, steered: bool) -> Result<()> {
