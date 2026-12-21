@@ -220,10 +220,10 @@ impl PiUsage {
 
     #[must_use]
     pub fn to_turn_usage(&self, estimated_cost: Option<EstimatedUsdCost>) -> TurnUsage {
-        let cost_status = if estimated_cost.is_some() {
-            CostStatus::EstimatedFromUsage
-        } else {
-            CostStatus::UsageNotReported
+        let cost_status = match (&estimated_cost, self.context_tokens()) {
+            (Some(_), _) => CostStatus::EstimatedFromUsage,
+            (None, 0) => CostStatus::UsageNotReported,
+            (None, _) => CostStatus::Unpriced,
         };
         TurnUsage::from_reported(ReportedTurnUsage {
             input_tokens: if crate::sim::mutated(crate::sim::Mutation::TurnUsageExclusive) {
@@ -482,4 +482,26 @@ fn estimate_block_chars(block: &PiContent) -> usize {
 
 pub(crate) fn delta_payload(model_call_index: u32, text: &str) -> Value {
     serde_json::json!({ "model_call_index": model_call_index, "text": text, "delta": text })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unpriced_cost_status_distinguishes_reported_tokens() {
+        let usage = PiUsage {
+            input_tokens: 10,
+            output_tokens: 5,
+            ..PiUsage::default()
+        };
+        assert_eq!(
+            usage.to_turn_usage(None).cost_status(),
+            CostStatus::Unpriced
+        );
+        assert_eq!(
+            PiUsage::default().to_turn_usage(None).cost_status(),
+            CostStatus::UsageNotReported
+        );
+    }
 }
