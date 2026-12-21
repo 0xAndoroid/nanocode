@@ -12,8 +12,8 @@ use nanocode_durability_core::{
     SummaryFilter, TurnStatus, Value, Values, prompt_preview,
 };
 use nanocode_gatelog::{
-    Block, Call, Committed, Content, Cursor, Effect, GateStore, Hash, Key, LiveContext, Outcome,
-    Session, Status, ValueKind, hash,
+    Accepted, Block, Call, ClientId, Committed, Content, Cursor, Effect, Entry, GateStore, Hash,
+    InputClass, Key, LiveContext, Outcome, Session, Status, ValueKind, hash,
 };
 use nanocode_sync::{Atom, AtomMap, OnceCell};
 use nanocode_workspace_fs::{Digest as WorkspaceDigest, Manifest};
@@ -39,6 +39,12 @@ mod index;
 use index::SessionIndex;
 
 pub type SharedGates = Arc<dyn GateStore + Send + Sync>;
+
+pub(crate) struct PromptWrite {
+    input: Input<Box<RawValue>>,
+    reader: Frontier,
+    index: Option<Arc<SessionIndex>>,
+}
 
 pub(crate) struct FactWrite {
     append: Append,
@@ -300,10 +306,25 @@ impl FactState {
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct Appended {
     first: u64,
     facts: Vec<StoredFact>,
     blobs: Vec<(Digest, Arc<RawValue>)>,
+}
+
+impl Appended {
+    fn retain_from(&mut self, seq: u64) -> bool {
+        if self.first < seq {
+            let applied = seq - self.first;
+            if applied >= self.facts.len() as u64 {
+                return false;
+            }
+            self.facts.drain(..applied as usize);
+            self.first = seq;
+        }
+        true
+    }
 }
 
 #[derive(Debug, Default)]
@@ -362,6 +383,13 @@ impl FactSeq {
         self.released = None;
         self.kept = None;
         self.waypoints = Waypoints::default();
+    }
+
+    fn advance(&mut self, reader: &Frontier) {
+        if !crate::sim::mutated(crate::sim::Mutation::BlobsCopied) {
+            reader.store(self.last, Ordering::Release);
+            self.trim();
+        }
     }
 
     fn read_by(&mut self, reader: &Frontier) {
@@ -617,9 +645,10 @@ impl GateSession {
         self.reopened(extract, tools, keys).await
     }
 
-    pub(crate) async fn facts(
+    async fn facts(
         &mut self,
-        appended: Vec<Appended>,
+        appended: impl IntoIterator<Item = Appended>,
+        mut applying: impl FnMut(u64),
         extract: &dyn Extract,
         tools: &dyn Tools,
         keys: &AtomMap<String, Key>,
@@ -630,6 +659,7 @@ impl GateSession {
                 blobs.insert(digest, json);
             }
             for (seq, fact) in (appended.first..).zip(appended.facts) {
+                applying(seq);
                 if let Fact::Marker(Marker::Blob { digest, .. }) = &fact {
                     self.facts.blobs.push(*digest);
                     continue;
@@ -1031,7 +1061,7 @@ impl GateSession {
         keys: &AtomMap<String, Key>,
     ) -> Result<(), GatesError> {
         let buffered = std::mem::take(&mut self.log.buffered);
-        self.facts(buffered, extract, tools, keys).await
+        self.facts(buffered, |_| {}, extract, tools, keys).await
     }
 
     #[inline(never)]
@@ -1701,6 +1731,112 @@ impl GateSession {
         Ok(drained(&mut made, &walk, visit))
     }
 
+    async fn flush_prompts(&mut self) -> Result<Option<Committed>, GatesError> {
+        if self.writer()?.sending().is_some() {
+            return Err(self.invalidate());
+        }
+        match self.ack().await {
+            Ok(commit) if self.writer()?.pending().is_empty() => Ok(commit),
+            Err(error @ (GatesError::Uncommitted | GatesError::Fenced(_))) => Err(error),
+            Err(error) => {
+                self.invalidate();
+                Err(StoreError::Backend(format!(
+                    "prompt gate outcome unknown; reopen the session: {error}"
+                ))
+                .into())
+            }
+            Ok(_) => Err(self.invalidate()),
+        }
+    }
+
+    async fn prompt_prefix(
+        &mut self,
+        extract: &dyn Extract,
+        tools: &dyn Tools,
+        keys: &AtomMap<String, Key>,
+    ) -> Result<Option<Committed>, GatesError> {
+        if matches!(self.log.retained, Retained::Unread) {
+            self.reopened(extract, tools, keys).await?;
+        }
+        if !self.log.buffered.is_empty() {
+            let mut buffered = std::mem::take(&mut self.log.buffered);
+            let mut applying = 0;
+            if let Err(error) = self
+                .facts(
+                    buffered.iter().cloned(),
+                    |seq| applying = seq,
+                    extract,
+                    tools,
+                    keys,
+                )
+                .await
+            {
+                buffered.retain_mut(|batch| batch.retain_from(applying));
+                self.log.buffered = buffered;
+                return Err(error);
+            }
+        }
+        self.flush_prompts().await
+    }
+
+    pub(crate) async fn acknowledge_prompt(
+        &mut self,
+        id: ClientId,
+        extract: &dyn Extract,
+        tools: &dyn Tools,
+        keys: &AtomMap<String, Key>,
+    ) -> Result<(), GatesError> {
+        let commit = self.prompt_prefix(extract, tools, keys).await?;
+        if commit.is_some_and(|gate| gate.acked.contains(&id))
+            || self.live()?.iter().any(|entry| {
+                matches!(entry.entry, Entry::Input { class: InputClass::Prompt, id: known, .. } if known == id)
+            })
+        {
+            Ok(())
+        } else {
+            Err(self.invalidate())
+        }
+    }
+
+    pub(crate) async fn commit_prompt(
+        &mut self,
+        write: PromptWrite,
+        extract: &dyn Extract,
+        tools: &dyn Tools,
+        keys: &AtomMap<String, Key>,
+    ) -> Result<(AppendReceipt, u64), GatesError> {
+        self.prompt_prefix(extract, tools, keys).await?;
+        let turn = write
+            .index
+            .map(|index| index.reserve(self.session().id()))
+            .transpose()?;
+        let input = write.input;
+        let framed = framed(&input, self.facts.unkeyed);
+        if self.input(framed.class, framed.id, &framed.bytes)? != Accepted::New {
+            return Err(self.invalidate());
+        }
+        match self.flush_prompts().await {
+            Ok(Some(commit)) if commit.acked.contains(&framed.id) => {}
+            Ok(_) => return Err(self.invalidate()),
+            Err(GatesError::Uncommitted) => {
+                self.discard_uncommitted()?;
+                return Err(GatesError::Uncommitted);
+            }
+            Err(error) => return Err(error),
+        }
+        if self.facts.turn.is_empty() {
+            self.facts.turn.clone_from(&input.turn);
+        }
+        let fact = inlined(Fact::Input(input));
+        let touch = turn.map(|turn| (turn, first_prompt(std::slice::from_ref(&fact)).flatten()));
+        self.log.read_by(&write.reader);
+        self.log.push(fact);
+        self.log.advance(&write.reader);
+        let seq = self.log.last;
+        let summary = touch.map(|(turn, prompt)| turn.committed(prompt, index::Delivery::Durable));
+        Ok((AppendReceipt { seq, summary }, seq))
+    }
+
     pub(crate) async fn appended(
         &mut self,
         reader: &Frontier,
@@ -1823,13 +1959,10 @@ impl GateSession {
         if opens {
             self.ack().await?;
         }
-        if !crate::sim::mutated(crate::sim::Mutation::BlobsCopied) {
-            reader.store(self.log.last, Ordering::Release);
-            self.log.trim();
-        }
+        self.log.advance(reader);
         let receipt = AppendReceipt {
             seq,
-            summary: touch.map(|(turn, prompt)| turn.committed(prompt)),
+            summary: touch.map(|(turn, prompt)| turn.committed(prompt, index::Delivery::Deferred)),
         };
         Ok((receipt, next - 1))
     }
@@ -2308,6 +2441,46 @@ impl GateFactLog {
     pub async fn ack(&self) -> Result<Option<Committed>, GatesError> {
         self.apply(None).await?;
         self.task().await?.ack().await
+    }
+
+    pub async fn commit_prompt(
+        &self,
+        input: Input<Box<RawValue>>,
+    ) -> Result<AppendReceipt, StoreError> {
+        if input.kind != InputKind::Prompt {
+            return Err(StoreError::NotCommitted(
+                "a turn must start with a prompt".into(),
+            ));
+        }
+        self.task_for_append(None)
+            .await
+            .map_err(stored)?
+            .commit_prompt(
+                PromptWrite {
+                    input,
+                    reader: Arc::clone(&self.frontier),
+                    index: self.index.clone(),
+                },
+                self.extract(),
+                Arc::clone(&self.config.tools),
+                Arc::clone(&self.keys),
+            )
+            .await
+            .map_err(stored)
+    }
+
+    pub async fn acknowledge_prompt(&self, turn: &str) -> Result<(), StoreError> {
+        self.task()
+            .await
+            .map_err(stored)?
+            .acknowledge_prompt(
+                crate::prompt_id(turn),
+                self.extract(),
+                Arc::clone(&self.config.tools),
+                Arc::clone(&self.keys),
+            )
+            .await
+            .map_err(stored)
     }
 
     async fn ack_input(&self) -> Result<(), StoreError> {

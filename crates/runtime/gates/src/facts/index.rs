@@ -94,6 +94,11 @@ impl Drop for Turn {
     }
 }
 
+pub(super) enum Delivery {
+    Deferred,
+    Durable,
+}
+
 enum Driver {
     Host,
     #[cfg(not(target_family = "wasm"))]
@@ -145,16 +150,24 @@ impl Turn {
         previous
     }
 
-    pub(super) fn committed(mut self, prompt: Option<String>) -> Settlement {
+    pub(super) fn committed(mut self, prompt: Option<String>, delivery: Delivery) -> Settlement {
         let (mut reply, receipt) = oneshot::channel();
         nanocode_platform::spawn(async move {
             let result = async {
                 self.accept_prompt(prompt).await?;
-                let prepare = std::pin::pin!(self.index.prepare(&self.id, Change::Touch));
-                let abandoned = std::pin::pin!(reply.closed());
-                if let future::Either::Left((edit, _)) = future::select(prepare, abandoned).await
-                    && let Some(edit) = edit?
-                {
+                let prepare = self.index.prepare(&self.id, Change::Touch);
+                let edit = match delivery {
+                    Delivery::Durable => prepare.await?,
+                    Delivery::Deferred => {
+                        let prepare = std::pin::pin!(prepare);
+                        let abandoned = std::pin::pin!(reply.closed());
+                        match future::select(prepare, abandoned).await {
+                            future::Either::Left((edit, _)) => edit?,
+                            future::Either::Right(_) => return Ok(()),
+                        }
+                    }
+                };
+                if let Some(edit) = edit {
                     self.write(edit, Driver::Host).await?;
                 }
                 Ok(())

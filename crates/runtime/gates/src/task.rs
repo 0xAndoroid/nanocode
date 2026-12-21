@@ -11,7 +11,7 @@ use nanocode_sync::{Actor, AtomMap};
 
 use crate::effects::{Tools, Workspace};
 use crate::extract::Extract;
-use crate::facts::{AppendReceipt, FactWrite, Frontier};
+use crate::facts::{AppendReceipt, FactWrite, Frontier, PromptWrite};
 use crate::open::{Recovery, Unresolved};
 use crate::writer::{Batch, GateSession, GatesError, Policy, Resumable};
 
@@ -164,6 +164,31 @@ impl GateTask {
 
     pub async fn ack(&self) -> Result<Option<Committed>, GatesError> {
         owned!(self, run_to_completion, |session| session.ack().await)
+    }
+
+    pub(crate) async fn commit_prompt(
+        &self,
+        write: PromptWrite,
+        extract: Arc<dyn Extract>,
+        tools: Arc<dyn Tools>,
+        keys: Arc<AtomMap<String, Key>>,
+    ) -> Result<AppendReceipt, GatesError> {
+        published!(self, run_to_completion, |session| session
+            .commit_prompt(write, &*extract, &*tools, &keys)
+            .await)
+        .map(|(receipt, _)| receipt)
+    }
+
+    pub(crate) async fn acknowledge_prompt(
+        &self,
+        id: ClientId,
+        extract: Arc<dyn Extract>,
+        tools: Arc<dyn Tools>,
+        keys: Arc<AtomMap<String, Key>>,
+    ) -> Result<(), GatesError> {
+        owned!(self, run_to_completion, |session| session
+            .acknowledge_prompt(id, &*extract, &*tools, &keys)
+            .await)
     }
 
     pub(crate) async fn ack_input(

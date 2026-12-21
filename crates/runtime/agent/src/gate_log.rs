@@ -78,7 +78,7 @@ impl TurnFacts for GateFactBridge {
                 .map_err(refused)?
                 .seen(id)
                 .await
-                .map_err(|e| StoreError::NotCommitted(e.to_string()))
+                .map_err(refused)
         })
     }
 
@@ -201,6 +201,11 @@ struct Finished<'a> {
     fields: &'a Map<String, Json>,
 }
 
+enum StartMode {
+    Deferred,
+    Committed(Arc<GateFactLog>),
+}
+
 struct Start {
     started: Started,
     receipt: Option<AppendReceipt>,
@@ -256,12 +261,13 @@ fn refused(error: GatesError) -> StoreError {
     match error {
         GatesError::Store(error) => error,
         GatesError::Fenced(_) => StoreError::Fenced,
+        GatesError::Stopped => stopped(Stopped),
         error => StoreError::NotCommitted(error.to_string()),
     }
 }
 
 fn stopped(_: Stopped) -> StoreError {
-    StoreError::NotCommitted("the session's turn log task stopped".to_owned())
+    StoreError::Backend("the session's turn log task stopped; reopen to verify the outcome".into())
 }
 
 fn invalid(what: &str, error: &serde_json::Error) -> StoreError {
@@ -306,6 +312,26 @@ fn queued(
         last_seq: None,
         result: None,
         retry: None,
+    })
+}
+
+fn prompt_input<V>(
+    record: &TurnRecord,
+    encode: fn(Box<RawValue>) -> V,
+) -> Result<Input<V>, StoreError> {
+    let prompt = record
+        .prompt
+        .as_ref()
+        .ok_or_else(|| StoreError::NotCommitted("a queued turn has no prompt".to_owned()))?;
+    Ok(Input {
+        turn: record.request_id.clone(),
+        kind: InputKind::Prompt,
+        value: encode(raw(prompt)?),
+        metadata: encode(record.metadata.clone()),
+        hand: record.hand.clone(),
+        first: Some(record.first_seq),
+        session_id: None,
+        item_id: None,
     })
 }
 
@@ -515,32 +541,80 @@ impl State {
         )))))
     }
 
-    async fn started(&mut self, request_id: &str) -> Result<Option<Start>, StoreError> {
+    async fn settle_rejected(
+        &mut self,
+        facts: &GateFactLog,
+        retry: Option<&str>,
+    ) -> Result<(), StoreError> {
+        if let Some(previous) = facts.rejected_input()
+            && Some(previous.as_str()) != retry
+        {
+            let fields = Map::from_iter([(
+                "error".to_owned(),
+                Json::String("turn was not committed".into()),
+            )]);
+            self.finished(&previous, TurnState::Failed, &fields).await?;
+        }
+        Ok(())
+    }
+
+    async fn confirm(&self, facts: &GateFactLog, request_id: &str) -> Result<(), StoreError> {
+        if self
+            .position(request_id)
+            .is_none_or(|i| self.turns[i].state != TurnState::Running)
+        {
+            return Err(StoreError::NotCommitted("the turn is not running".into()));
+        }
+        facts.acknowledge_prompt(request_id).await?;
+        facts.note_acked(request_id);
+        Ok(())
+    }
+
+    async fn started(
+        &mut self,
+        request_id: &str,
+        mode: StartMode,
+    ) -> Result<Option<Start>, StoreError> {
+        if let StartMode::Committed(facts) = &mode
+            && facts.rejected_input().is_some()
+            && self
+                .position(request_id)
+                .is_some_and(|i| self.turns[i].state == TurnState::Queued)
+        {
+            self.settle_rejected(facts, Some(request_id)).await?;
+        }
         let Some(index) = self.position(request_id) else {
             return Ok(None);
         };
-        let previous = self.turns[index].state;
+        let record = &self.turns[index];
+        let previous = record.state;
         if previous.is_terminal() {
             return Ok(None);
         }
-        let receipt = if previous == TurnState::Queued {
-            let record = &self.turns[index];
-            let prompt = record.prompt.as_ref().ok_or_else(|| {
-                StoreError::NotCommitted("a queued turn has no prompt".to_owned())
-            })?;
-            let fact = Fact::Input(Input {
-                turn: record.request_id.clone(),
-                kind: InputKind::Prompt,
-                value: Value::Inline(raw(prompt)?),
-                metadata: Value::Inline(record.metadata.clone()),
-                hand: record.hand.clone(),
-                first: Some(record.first_seq),
-                session_id: None,
-                item_id: None,
-            });
-            Some(self.store.put_input(fact).await?)
-        } else {
-            None
+        let body = raw(&Lifecycle {
+            kind: "running",
+            request_id,
+        })?;
+        let receipt = match (previous, mode) {
+            (TurnState::Queued, StartMode::Deferred) => {
+                let input = prompt_input(record, Value::Inline)?;
+                Some(self.store.put_input(Fact::Input(input)).await?)
+            }
+            (TurnState::Queued, StartMode::Committed(facts)) => {
+                let input = prompt_input(record, std::convert::identity)?;
+                let receipt = facts.commit_prompt(input).await.inspect_err(|error| {
+                    if matches!(error, StoreError::NotCommitted(_)) {
+                        facts.note_rejected(request_id.to_owned());
+                    }
+                })?;
+                facts.note_acked(request_id);
+                Some(receipt)
+            }
+            (TurnState::Running, StartMode::Committed(facts)) => {
+                self.confirm(&facts, request_id).await?;
+                None
+            }
+            _ => None,
         };
         let seq = self.next();
         self.store.started(request_id);
@@ -548,10 +622,6 @@ impl State {
         record.state = TurnState::Running;
         record.note = None;
         record.retry = None;
-        let body = raw(&Lifecycle {
-            kind: "running",
-            request_id,
-        })?;
         let started = Started {
             previous,
             record: record.clone(),
@@ -679,18 +749,20 @@ impl GateLog {
         &self,
         retry: Option<&str>,
     ) -> nanocode_agent_core::Result<()> {
-        if let Some(previous) = self.facts.rejected_input()
-            && Some(previous.as_str()) != retry
-        {
-            let fields = Map::from_iter([(
-                "error".to_owned(),
-                Json::String("turn was not committed".into()),
-            )]);
-            TurnLog::finish(self, &previous, TurnState::Failed, &fields)
-                .await
-                .map_err(turn_error)?;
+        if self.facts.rejected_input().is_none() {
+            return Ok(());
         }
-        Ok(())
+        let facts = Arc::clone(&self.facts);
+        let retry = retry.map(str::to_owned);
+        self.state()
+            .await
+            .map_err(turn_error)?
+            .run_to_completion(move |state| {
+                Box::pin(async move { state.settle_rejected(&facts, retry.as_deref()).await })
+            })
+            .await
+            .map_err(|error| turn_error(stopped(error)))?
+            .map_err(turn_error)
     }
 
     pub async fn open(facts: Arc<GateFactLog>, session_id: &str) -> Result<Self, StoreError> {
@@ -816,29 +888,41 @@ impl GateLog {
         self
     }
 
-    async fn acknowledge_started(
-        &self,
-        started: &Result<Option<Started>, StoreError>,
-    ) -> Result<(), StoreError> {
-        match started {
-            Ok(Some(started)) => self.acknowledged(&started.record.request_id).await,
-            _ => Ok(()),
+    fn start_mode(&self) -> StartMode {
+        if self.acknowledges && !sim::mutated(sim::Mutation::PromptUnacked) {
+            StartMode::Committed(Arc::clone(&self.facts))
+        } else {
+            StartMode::Deferred
         }
     }
 
     async fn acknowledged(&self, request_id: &str) -> Result<(), StoreError> {
-        if !self.acknowledges {
-            return Ok(());
+        if let StartMode::Committed(facts) = self.start_mode() {
+            if self.mode == LogMode::Sync {
+                facts.ack().await.map_err(refused)?;
+                facts.note_acked(request_id);
+            } else {
+                let id = request_id.to_owned();
+                self.state()
+                    .await?
+                    .run_to_completion(move |state| {
+                        Box::pin(async move { state.confirm(&facts, &id).await })
+                    })
+                    .await
+                    .map_err(stopped)??;
+            }
         }
-        if !sim::mutated(sim::Mutation::PromptUnacked) {
-            self.facts.ack().await.map_err(refused)?;
-            self.facts.note_acked(request_id);
+        if self.acknowledges {
+            Self::crash_window().await;
         }
+        Ok(())
+    }
+
+    async fn crash_window() {
         let window = sim::crash_window_ms();
         if window > 0 {
             nanocode_platform::sleep(std::time::Duration::from_millis(window)).await;
         }
-        Ok(())
     }
 
     /// Attach cell journal support backed by the gate store.
@@ -876,17 +960,23 @@ impl GateLog {
         result
     }
 
-    async fn started_unacked(&self, request_id: &str) -> Result<Option<Started>, StoreError> {
+    async fn start_turn(
+        &self,
+        request_id: &str,
+        mode: StartMode,
+    ) -> Result<Option<Started>, StoreError> {
         let id = request_id.to_owned();
         let start = if let Some(slot) = &self.sync_state {
             let mut state = slot.take().expect("the sync state is available");
-            let result = state.started(&id).await;
+            let result = state.started(&id, StartMode::Deferred).await;
             slot.put(state);
             result?
         } else {
             self.state()
                 .await?
-                .run_to_completion(move |state| Box::pin(async move { state.started(&id).await }))
+                .run_to_completion(move |state| {
+                    Box::pin(async move { state.started(&id, mode).await })
+                })
                 .await
                 .map_err(stopped)??
         };
@@ -2508,14 +2598,20 @@ impl TurnLog for GateLog {
 
     fn start<'a>(&'a self, request_id: &'a str) -> Logged<'a, Option<Started>> {
         Box::pin(async move {
-            let result = self.started_unacked(request_id).await;
-            self.acknowledge_started(&result).await?;
-            result
+            let started = self.start_turn(request_id, self.start_mode()).await?;
+            if self.acknowledges && started.is_some() {
+                if self.mode == LogMode::Sync {
+                    self.acknowledged(request_id).await?;
+                } else {
+                    Self::crash_window().await;
+                }
+            }
+            Ok(started)
         })
     }
 
     fn start_unacked<'a>(&'a self, request_id: &'a str) -> Logged<'a, Option<Started>> {
-        Box::pin(self.started_unacked(request_id))
+        Box::pin(self.start_turn(request_id, StartMode::Deferred))
     }
 
     fn acknowledge(&self) -> Logged<'_, ()> {
@@ -2738,7 +2834,12 @@ async fn admitted(
     if start {
         TurnLog::start(log, &submission.request_id)
             .await
-            .map_err(turn_error)?;
+            .map_err(turn_error)?
+            .ok_or_else(|| {
+                turn_error(StoreError::NotCommitted(
+                    "the turn is no longer pending".into(),
+                ))
+            })?;
     }
     Ok(TurnAdmission::Run)
 }

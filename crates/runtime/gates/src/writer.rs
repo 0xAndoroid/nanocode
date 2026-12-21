@@ -1271,6 +1271,11 @@ impl GateSession {
         Box::pin(self.flush_inner(true))
     }
 
+    fn uncommitted(&mut self) -> Result<Committed, GatesError> {
+        self.writing()?.cancel_sending()?;
+        Err(GatesError::Uncommitted)
+    }
+
     async fn flush_inner(&mut self, cut: bool) -> Result<Committed, GatesError> {
         let combined = match &self.lane {
             Lane::Reading(writer) if writer.sending().is_some() => {
@@ -1289,7 +1294,14 @@ impl GateSession {
             _ => None,
         };
         if combined.is_none() {
-            self.claim().await?;
+            match self.claim().await {
+                Err(GatesError::Store(StoreError::NotCommitted(_)))
+                    if self.writer()?.sending().is_some() =>
+                {
+                    return self.uncommitted();
+                }
+                claimed => claimed?,
+            }
         }
         let (resolution, templates, kind, gate_len, gate_check) = {
             let writer = match &self.lane {
@@ -1405,12 +1417,7 @@ impl GateSession {
                 }
                 Ok(committed)
             }
-            Resolution::Retry => {
-                let _ = self
-                    .writing()
-                    .and_then(|writer| writer.cancel_sending().map_err(GatesError::Writer));
-                Err(GatesError::Uncommitted)
-            }
+            Resolution::Retry => self.uncommitted(),
             Resolution::Fenced(head) => {
                 self.lane = Lane::Fenced(head);
                 Err(GatesError::Fenced(head))
