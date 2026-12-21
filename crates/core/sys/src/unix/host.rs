@@ -296,14 +296,26 @@ pub fn argument_bytes_limit() -> io::Result<usize> {
 }
 
 #[cfg(target_os = "macos")]
+pub fn process_argument_size(process_id: i32) -> io::Result<usize> {
+    procargs(process_id, None)
+}
+
+#[cfg(target_os = "macos")]
 pub fn process_arguments(process_id: i32, buffer: &mut [u8]) -> io::Result<usize> {
+    procargs(process_id, Some(buffer))
+}
+
+#[cfg(target_os = "macos")]
+fn procargs(process_id: i32, buffer: Option<&mut [u8]>) -> io::Result<usize> {
     let mut name = [libc::CTL_KERN, libc::KERN_PROCARGS2, process_id];
-    let mut size = buffer.len();
+    let (data, mut size) = buffer.map_or((std::ptr::null_mut(), 0), |buffer| {
+        (buffer.as_mut_ptr().cast(), buffer.len())
+    });
     checked(unsafe {
         libc::sysctl(
             name.as_mut_ptr(),
             3,
-            buffer.as_mut_ptr().cast(),
+            data,
             &raw mut size,
             std::ptr::null_mut(),
             0,
