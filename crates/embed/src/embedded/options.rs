@@ -713,8 +713,7 @@ mod tests {
         };
         let err = relative
             .take_context(Cua::Driver("relative/cua-driver".into()))
-            .err()
-            .expect("relative cua-driver must be rejected");
+            .expect_err("relative cua-driver must be rejected");
         assert!(err.to_string().contains("absolute"), "unexpected: {err}");
 
         let mut hand_driver = OpenOptions {
@@ -732,8 +731,7 @@ mod tests {
         };
         let err = hand_driver
             .take_context(Cua::Driver(temp.join("cua-driver")))
-            .err()
-            .expect("replacement hand must reject local cua-driver");
+            .expect_err("replacement hand must reject local cua-driver");
         assert!(
             err.to_string().contains("replacement hand"),
             "unexpected: {err}"

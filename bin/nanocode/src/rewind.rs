@@ -64,7 +64,7 @@ impl App {
                         let history = match host.config.store.as_ref() {
                             Some(store) => {
                                 agent.flush().await?;
-                                Some(store.load(&agent.session_id()).await?.into_transcript()?)
+                                Some(store.load(agent.session_id()).await?.into_transcript()?)
                             }
                             None => None,
                         };

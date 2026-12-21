@@ -170,10 +170,10 @@ impl PreparedDictionary {
 
     fn tables(&self, key: PrimedKey) -> Arc<PrimedTables> {
         for slot in &self.slots {
-            if let Some(entry) = slot.get() {
-                if entry.key == key {
-                    return Arc::clone(&entry.tables);
-                }
+            if let Some(entry) = slot.get()
+                && entry.key == key
+            {
+                return Arc::clone(&entry.tables);
             }
         }
         let tables = self.build_tables(key);
@@ -188,10 +188,10 @@ impl PreparedDictionary {
             if slot.set(entry).is_ok() {
                 return tables;
             }
-            if let Some(stored) = slot.get() {
-                if stored.key == key {
-                    return Arc::clone(&stored.tables);
-                }
+            if let Some(stored) = slot.get()
+                && stored.key == key
+            {
+                return Arc::clone(&stored.tables);
             }
         }
         tables

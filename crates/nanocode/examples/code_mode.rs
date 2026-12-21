@@ -1,5 +1,8 @@
 #[cfg(not(target_family = "wasm"))]
 mod support;
+#[cfg(not(target_family = "wasm"))]
+#[path = "support/tools.rs"]
+mod tools;
 
 #[cfg(not(target_family = "wasm"))]
 async fn run() -> support::Result<()> {
@@ -18,7 +21,7 @@ async fn run() -> support::Result<()> {
         );
         return Ok(());
     }
-    let mut tools = support::tools()?;
+    let mut tools = tools::tools()?;
     match mode.as_str() {
         "embedded" => {}
         "connect" | "accept" => {

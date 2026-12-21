@@ -20,8 +20,8 @@
 static ALLOCATOR: nanocode_sys::alloc::Heap = nanocode_sys::alloc::Heap;
 
 #[cfg(not(target_family = "wasm"))]
-#[path = "support/agents.rs"]
-mod agents;
+#[path = "support/spawn.rs"]
+mod spawn;
 #[cfg(not(target_family = "wasm"))]
 #[path = "support/stream.rs"]
 mod stream;
@@ -97,7 +97,7 @@ async fn run() -> support::Result<()> {
         .await?;
     let outcome: support::Result<()> = async {
         let (agent, mut events) = if args[2] == "-" {
-            agents::spawn(&runtime, &args[0]).await?
+            spawn::spawn(&runtime, &args[0]).await?
         } else {
             runtime.open_session(&args[2]).await?
         };

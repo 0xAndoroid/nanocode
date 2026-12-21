@@ -400,7 +400,7 @@ fn hand_cells_call_brain_side_mcp_servers_without_seeing_their_secrets() {
     let dispatch = Mcp::builder()
         .build_dispatch()
         .unwrap()
-        .with_description(fixture.dispatch().description().to_owned());
+        .with_description(fixture.dispatch().description());
     let options = OpenOptions {
         hand: Some(Hand {
             endpoint,
@@ -424,7 +424,7 @@ fn local_cells_call_mcp_servers_through_the_dispatcher() {
     let dispatch = Mcp::builder()
         .build_dispatch()
         .unwrap()
-        .with_description(fixture.dispatch().description().to_owned());
+        .with_description(fixture.dispatch().description());
     let real_home = PathBuf::from(std::env::var_os("HOME").unwrap());
     let options = OpenOptions {
         environment: vec![
