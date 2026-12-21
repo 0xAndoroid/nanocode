@@ -488,6 +488,7 @@ mod native {
                     } else {
                         policy
                             .stopped
+                            .as_deref()
                             .unwrap_or("Python execution cancelled")
                             .to_owned()
                     };

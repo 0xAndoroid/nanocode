@@ -18,27 +18,277 @@ const BRIDGE_TOKEN_BYTES: usize = 32;
 const BRIDGE_TOKEN_LINE_LEN: usize = 2 * BRIDGE_TOKEN_BYTES + 1;
 
 #[cfg(unix)]
-static SOCKET_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+use nanocode_sys::unix::UNIX_SUN_PATH_MAX;
+
+#[cfg(unix)]
+const BRIDGE_SOCKET_LEAF: &str = "sock";
+
+#[cfg(unix)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct FileIdentity {
+    dev: u64,
+    ino: u64,
+}
+
+#[cfg(unix)]
+struct OwnedBridgeDir {
+    dir: std::path::PathBuf,
+    dir_id: FileIdentity,
+    socket: Option<(std::path::PathBuf, FileIdentity)>,
+}
+
+#[cfg(unix)]
+impl Drop for OwnedBridgeDir {
+    fn drop(&mut self) {
+        use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _};
+        let Ok(dir_meta) = std::fs::symlink_metadata(&self.dir) else {
+            return;
+        };
+        if !dir_meta.file_type().is_dir()
+            || dir_meta.dev() != self.dir_id.dev
+            || dir_meta.ino() != self.dir_id.ino
+        {
+            return;
+        }
+        if let Some((socket, sock_id)) = &self.socket
+            && let Ok(sock_meta) = std::fs::symlink_metadata(socket)
+            && sock_meta.file_type().is_socket()
+            && sock_meta.dev() == sock_id.dev
+            && sock_meta.ino() == sock_id.ino
+        {
+            let _ = std::fs::remove_file(socket);
+        }
+        let _ = std::fs::remove_dir(&self.dir);
+    }
+}
+
+#[cfg(unix)]
+fn open_dir_nofollow(path: &std::path::Path) -> io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(
+            nanocode_sys::libc::O_DIRECTORY
+                | nanocode_sys::libc::O_NOFOLLOW
+                | nanocode_sys::libc::O_CLOEXEC,
+        )
+        .open(path)
+        .map_err(|error| io::Error::new(error.kind(), format!("open {}: {error}", path.display())))
+}
+
+#[cfg(unix)]
+fn verify_trusted_temp_root(root: &std::path::Path) -> io::Result<()> {
+    use std::os::unix::fs::MetadataExt as _;
+    use std::path::Component;
+
+    if !root.is_absolute()
+        || root.parent().is_none()
+        || root
+            .components()
+            .skip(1)
+            .any(|part| !matches!(part, Component::Normal(_)))
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("unsafe bridge temp root {}: not canonical", root.display()),
+        ));
+    }
+    let ancestors: Vec<_> = root.ancestors().collect();
+    for path in ancestors.into_iter().rev() {
+        let meta = open_dir_nofollow(path)?.metadata().map_err(|error| {
+            io::Error::new(error.kind(), format!("fstat {}: {error}", path.display()))
+        })?;
+        let mode = meta.mode() & 0o7777;
+        let safe_mode = if path == root {
+            mode == 0o1777
+        } else {
+            mode & 0o022 == 0
+        };
+        if !meta.is_dir() || meta.uid() != 0 || !safe_mode {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "unsafe bridge temp root {}: {} has uid {} mode {mode:#o}",
+                    root.display(),
+                    path.display(),
+                    meta.uid()
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn trusted_short_temp_root() -> io::Result<std::path::PathBuf> {
+    let root = std::fs::canonicalize("/tmp")
+        .map_err(|error| io::Error::new(error.kind(), format!("canonicalize /tmp: {error}")))?;
+    verify_trusted_temp_root(&root)?;
+    Ok(root)
+}
+
+#[cfg(unix)]
+fn create_owned_bridge_dir(root: &std::path::Path, euid: u32) -> io::Result<OwnedBridgeDir> {
+    use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _};
+
+    let mut bytes = [0; size_of::<u128>()];
+    nanocode_platform::fill_random(&mut bytes).map_err(|error| {
+        io::Error::new(
+            error.kind(),
+            format!(
+                "generate bridge directory name under {}: {error}",
+                root.display()
+            ),
+        )
+    })?;
+    let dir = root.join(format!("nc-py-{:032x}", u128::from_ne_bytes(bytes)));
+    let socket_path = dir.join(BRIDGE_SOCKET_LEAF);
+    if socket_path.as_os_str().as_encoded_bytes().len() > UNIX_SUN_PATH_MAX {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "bridge socket path {} exceeds AF_UNIX limit ({UNIX_SUN_PATH_MAX} bytes)",
+                socket_path.display()
+            ),
+        ));
+    }
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&dir)
+        .map_err(|error| {
+            io::Error::new(
+                error.kind(),
+                format!("create bridge directory {}: {error}", dir.display()),
+            )
+        })?;
+    let meta = match open_dir_nofollow(&dir).and_then(|file| {
+        file.metadata().map_err(|error| {
+            io::Error::new(error.kind(), format!("fstat {}: {error}", dir.display()))
+        })
+    }) {
+        Ok(meta) => meta,
+        Err(error) => {
+            let _ = std::fs::remove_dir(&dir);
+            return Err(error);
+        }
+    };
+    let owned = OwnedBridgeDir {
+        dir,
+        dir_id: FileIdentity {
+            dev: meta.dev(),
+            ino: meta.ino(),
+        },
+        socket: None,
+    };
+    let mode = meta.mode() & 0o7777;
+    if !meta.is_dir() || meta.uid() != euid || mode != 0o700 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "unsafe bridge directory {}: expected uid {euid} mode 0o700, got uid {} mode {mode:#o}",
+                owned.dir.display(),
+                meta.uid()
+            ),
+        ));
+    }
+    Ok(owned)
+}
 
 #[cfg(unix)]
 pub(super) struct BridgeListener {
     listener: nanocode_executor::UnixListener,
     path: std::path::PathBuf,
+    _owned: OwnedBridgeDir,
 }
 
 #[cfg(unix)]
 impl BridgeListener {
     pub(super) fn bind() -> io::Result<Self> {
-        use std::os::unix::fs::PermissionsExt as _;
-        let path = std::env::temp_dir().join(format!(
-            "nc-py-{}-{}.sock",
-            std::process::id(),
-            SOCKET_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-        ));
-        let _ = std::fs::remove_file(&path);
-        let listener = nanocode_executor::UnixListener::bind(&path)?;
-        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
-        Ok(Self { listener, path })
+        let root = trusted_short_temp_root()?;
+        let euid = nanocode_sys::unix::euid();
+        let owned = create_owned_bridge_dir(&root, euid)?;
+        Self::bind_owned(owned, euid)
+    }
+
+    fn bind_owned(mut owned: OwnedBridgeDir, euid: u32) -> io::Result<Self> {
+        use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _, PermissionsExt as _};
+
+        let path = owned.dir.join(BRIDGE_SOCKET_LEAF);
+        let bound = nanocode_sys::unix::BoundUnixSocket::bind(&path).map_err(|error| {
+            io::Error::new(
+                error.kind(),
+                format!("bind bridge socket {}: {error}", path.display()),
+            )
+        })?;
+        let bound_meta = std::fs::symlink_metadata(&path).map_err(|error| {
+            io::Error::new(
+                error.kind(),
+                format!("lstat bridge socket {}: {error}", path.display()),
+            )
+        })?;
+        if !bound_meta.file_type().is_socket() || bound_meta.uid() != euid {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "unsafe bridge socket {}: expected socket uid {euid}, got uid {}",
+                    path.display(),
+                    bound_meta.uid()
+                ),
+            ));
+        }
+        let sock_id = FileIdentity {
+            dev: bound_meta.dev(),
+            ino: bound_meta.ino(),
+        };
+        owned.socket = Some((path.clone(), sock_id));
+        let std_listener = bound.listen().map_err(|error| {
+            io::Error::new(
+                error.kind(),
+                format!("listen bridge socket {}: {error}", path.display()),
+            )
+        })?;
+        let listener =
+            nanocode_executor::UnixListener::from_std(std_listener).map_err(|error| {
+                io::Error::new(
+                    error.kind(),
+                    format!("register bridge socket {}: {error}", path.display()),
+                )
+            })?;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).map_err(
+            |error| {
+                io::Error::new(
+                    error.kind(),
+                    format!("chmod bridge socket {}: {error}", path.display()),
+                )
+            },
+        )?;
+        let meta = std::fs::symlink_metadata(&path).map_err(|error| {
+            io::Error::new(
+                error.kind(),
+                format!("lstat bridge socket {}: {error}", path.display()),
+            )
+        })?;
+        let mode = meta.mode() & 0o7777;
+        if !meta.file_type().is_socket()
+            || meta.uid() != euid
+            || mode != 0o600
+            || meta.dev() != sock_id.dev
+            || meta.ino() != sock_id.ino
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "unsafe bridge socket {}: expected socket uid {euid} mode 0o600, got uid {} mode {mode:#o}",
+                    path.display(),
+                    meta.uid()
+                ),
+            ));
+        }
+        Ok(Self {
+            listener,
+            path,
+            _owned: owned,
+        })
     }
 
     pub(super) fn env_vars(&self) -> (OsString, Option<OsString>) {
@@ -50,14 +300,16 @@ impl BridgeListener {
     }
 
     pub(super) async fn accept(&self) -> io::Result<nanocode_executor::UnixStream> {
-        self.listener.accept().await.map(|(stream, _)| stream)
-    }
-}
-
-#[cfg(unix)]
-impl Drop for BridgeListener {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
+        self.listener
+            .accept()
+            .await
+            .map(|(stream, _)| stream)
+            .map_err(|error| {
+                io::Error::new(
+                    error.kind(),
+                    format!("accept bridge socket {}: {error}", self.path.display()),
+                )
+            })
     }
 }
 
@@ -287,7 +539,7 @@ pub(super) struct Policy {
     refused: usize,
     failures: usize,
     stalled_since: Option<nanocode_platform::Instant>,
-    pub(super) stopped: Option<&'static str>,
+    pub(super) stopped: Option<std::borrow::Cow<'static, str>>,
 }
 
 impl Policy {
@@ -308,7 +560,7 @@ impl Policy {
                 self.refused += 1;
                 let message = "nested call limit for this tool exceeded";
                 if self.refused >= guard.refused_before_stop {
-                    self.stopped = Some(message);
+                    self.stopped = Some(std::borrow::Cow::Borrowed(message));
                 }
                 return Err(message);
             }
@@ -493,7 +745,9 @@ where
     loop {
         let remaining = policy.remaining();
         if remaining == Some(Duration::ZERO) {
-            policy.stopped = Some("nested calls kept failing without progress");
+            policy.stopped = Some(std::borrow::Cow::Borrowed(
+                "nested calls kept failing without progress",
+            ));
         }
         if policy.stopped.is_some() {
             break None;
@@ -509,8 +763,17 @@ where
             }, if remaining.is_some() => {},
             value = &mut exit => break Some(value),
             accepted = accept(), if ready => {
-                if let Ok(stream) = accepted {
-                    requests.push(read_bridge_request(stream, token.clone()));
+                match accepted {
+                    Ok(stream) => requests.push(read_bridge_request(stream, token.clone())),
+                    #[cfg(unix)]
+                    Err(error) => {
+                        policy.stopped = Some(std::borrow::Cow::Owned(format!(
+                            "Python tool bridge failed: {error}"
+                        )));
+                        break None;
+                    }
+                    #[cfg(not(unix))]
+                    Err(_) => {}
                 }
             }
             Some(request) = requests.next(), if ready && !requests.is_empty() => {
