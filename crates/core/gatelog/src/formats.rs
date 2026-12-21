@@ -38,7 +38,7 @@ const GATE_DELTA_RELEASES: [(u8, Option<&str>); 2] = [
     (GATE_DELTA_WINDOW_VERSION, None),
 ];
 
-/// Whether sole SQLite stores write delta rows by default: not until a release reads them.
+/// Default delta-row format written by sole SQLite and append-only Postgres gate stores.
 pub const DEFAULT_GATE_DELTA: Option<u8> = Some(GATE_DELTA_WINDOW_VERSION);
 
 #[must_use]
@@ -64,7 +64,7 @@ pub const CODEX_TURN_VERSION: u8 = 1;
 
 const CODEX_TURN_RELEASES: [(u8, Option<&str>); 1] = [(CODEX_TURN_VERSION, Some("build-79b2d1e"))];
 
-/// Whether Codex gates keep the envelope by default: not until every consumer reads it.
+/// Default turn-envelope format written to Codex model output gates.
 pub const DEFAULT_CODEX_TURN: Option<u8> = Some(CODEX_TURN_VERSION);
 
 #[must_use]
