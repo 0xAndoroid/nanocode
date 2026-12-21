@@ -1,6 +1,6 @@
 #![cfg(not(target_family = "wasm"))]
 
-use rusqlite::{Connection, Error, OpenFlags, Result, ffi};
+use rusqlite::{Connection, Error, OpenFlags, Result, ffi, limits::Limit};
 use std::{
     ffi::{CStr, c_char, c_int},
     path::Path,
@@ -10,6 +10,38 @@ use std::{
 
 const NAME: &CStr = c"nanocode-readonly";
 
+const PERSISTENT_FILES: c_int =
+    ffi::SQLITE_OPEN_MAIN_DB | ffi::SQLITE_OPEN_MAIN_JOURNAL | ffi::SQLITE_OPEN_WAL;
+
+const TRANSIENT_FILES: c_int = ffi::SQLITE_OPEN_TEMP_DB
+    | ffi::SQLITE_OPEN_TRANSIENT_DB
+    | ffi::SQLITE_OPEN_TEMP_JOURNAL
+    | ffi::SQLITE_OPEN_SUBJOURNAL;
+
+const PRIVATE_TRANSIENT: c_int = ffi::SQLITE_OPEN_READWRITE
+    | ffi::SQLITE_OPEN_CREATE
+    | ffi::SQLITE_OPEN_EXCLUSIVE
+    | ffi::SQLITE_OPEN_DELETEONCLOSE;
+
+fn open_flags(name: ffi::sqlite3_filename, flags: c_int) -> Option<c_int> {
+    if name.is_null() {
+        let is_transient = flags & TRANSIENT_FILES != 0
+            && flags & (PERSISTENT_FILES | ffi::SQLITE_OPEN_SUPER_JOURNAL) == 0
+            && flags & PRIVATE_TRANSIENT == PRIVATE_TRANSIENT
+            && flags & ffi::SQLITE_OPEN_READONLY == 0;
+        return is_transient.then_some(flags);
+    }
+    if flags & PERSISTENT_FILES == 0
+        || flags & (TRANSIENT_FILES | ffi::SQLITE_OPEN_SUPER_JOURNAL) != 0
+        || flags & (ffi::SQLITE_OPEN_DELETEONCLOSE | ffi::SQLITE_OPEN_EXCLUSIVE) != 0
+    {
+        return None;
+    }
+    Some(
+        flags & !(ffi::SQLITE_OPEN_CREATE | ffi::SQLITE_OPEN_READWRITE) | ffi::SQLITE_OPEN_READONLY,
+    )
+}
+
 unsafe extern "C" fn open(
     vfs: *mut ffi::sqlite3_vfs,
     name: ffi::sqlite3_filename,
@@ -17,19 +49,14 @@ unsafe extern "C" fn open(
     flags: c_int,
     out: *mut c_int,
 ) -> c_int {
-    if flags & (ffi::SQLITE_OPEN_MAIN_DB | ffi::SQLITE_OPEN_MAIN_JOURNAL | ffi::SQLITE_OPEN_WAL)
-        == 0
-        || flags & (ffi::SQLITE_OPEN_DELETEONCLOSE | ffi::SQLITE_OPEN_EXCLUSIVE) != 0
-    {
+    let Some(flags) = open_flags(name, flags) else {
         return ffi::SQLITE_CANTOPEN;
-    }
-    let read =
-        flags & !(ffi::SQLITE_OPEN_CREATE | ffi::SQLITE_OPEN_READWRITE) | ffi::SQLITE_OPEN_READONLY;
+    };
     // SAFETY: register stores the built-in VFS in pAppData and preserves its file size and ABI.
     unsafe {
         let base = (*vfs).pAppData.cast::<ffi::sqlite3_vfs>();
         match (*base).xOpen {
-            Some(open) => open(base, name, file, read, out),
+            Some(open) => open(base, name, file, flags, out),
             None => ffi::SQLITE_CANTOPEN,
         }
     }
@@ -74,9 +101,11 @@ pub fn reader(db: &Path) -> Result<Connection> {
         }
     }
     uri.push_str("?readonly_shm=1");
-    Connection::open_with_flags_and_vfs(
+    let connection = Connection::open_with_flags_and_vfs(
         uri,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI,
         NAME,
-    )
+    )?;
+    connection.set_limit(Limit::SQLITE_LIMIT_ATTACHED, 0)?;
+    Ok(connection)
 }
