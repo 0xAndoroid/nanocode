@@ -152,7 +152,7 @@ struct ValidationErr {
 
 impl ValidationErr {
     #[cold]
-    fn new(message: String) -> Self {
+    const fn new(message: String) -> Self {
         Self {
             path: Vec::new(),
             message,
@@ -209,17 +209,17 @@ pub(crate) enum AdditionalProps {
 #[derive(Debug, Clone)]
 pub(crate) struct CompiledSchema {
     pub(crate) types: TypeMask,
-    pub(crate) properties: Box<[(Box<str>, CompiledSchema)]>,
+    pub(crate) properties: Box<[(Box<str>, Self)]>,
     pub(crate) required: Box<[Box<str>]>,
     pub(crate) additional: AdditionalProps,
-    pub(crate) items: Option<Box<CompiledSchema>>,
-    pub(crate) prefix_items: Box<[CompiledSchema]>,
+    pub(crate) items: Option<Box<Self>>,
+    pub(crate) prefix_items: Box<[Self]>,
     pub(crate) enum_values: Option<Box<[Value]>>,
     pub(crate) const_value: Option<Value>,
-    pub(crate) any_of: Box<[CompiledSchema]>,
-    pub(crate) one_of: Box<[CompiledSchema]>,
-    pub(crate) all_of: Box<[CompiledSchema]>,
-    pub(crate) not: Option<Box<CompiledSchema>>,
+    pub(crate) any_of: Box<[Self]>,
+    pub(crate) one_of: Box<[Self]>,
+    pub(crate) all_of: Box<[Self]>,
+    pub(crate) not: Option<Box<Self>>,
     pub(crate) minimum: Option<f64>,
     pub(crate) maximum: Option<f64>,
     pub(crate) exclusive_minimum: Option<f64>,
@@ -268,7 +268,7 @@ impl CompiledSchema {
     }
 
     #[inline]
-    pub(crate) fn lookup_property(&self, key: &str) -> Option<&CompiledSchema> {
+    pub(crate) fn lookup_property(&self, key: &str) -> Option<&Self> {
         let props = &self.properties;
         if props.len() <= 8 {
             for (k, v) in props.iter() {

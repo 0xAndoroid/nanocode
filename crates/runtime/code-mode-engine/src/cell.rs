@@ -255,7 +255,7 @@ pub fn cell_memory() -> usize {
 }
 
 impl Prepared {
-    pub(crate) fn check_unbound_globals(&self) -> bool {
+    pub(crate) const fn check_unbound_globals(&self) -> bool {
         !self.prelude_in_cell
     }
 
@@ -690,7 +690,7 @@ impl ExecutionState {
         }
     }
 
-    pub(crate) fn settling(&mut self) -> Option<Option<String>> {
+    pub(crate) const fn settling(&mut self) -> Option<Option<String>> {
         self.settling.take()
     }
 
@@ -1444,8 +1444,11 @@ impl ValueSink {
 
     fn decode_utf16(bytes: &[u8]) -> String {
         let units = bytes
-            .chunks_exact(2)
-            .map(|c| u16::from_le_bytes([c[0], c[1]]));
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .copied()
+            .map(u16::from_le_bytes);
         char::decode_utf16(units)
             .map(|r| r.unwrap_or('�'))
             .collect()
