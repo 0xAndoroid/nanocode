@@ -1,6 +1,7 @@
 use super::{
     ContentItem, ImageDetail, RESIZED_IMAGE_BYTES_ESTIMATE, ResponseItem, approx_tokens,
-    estimate_item_tokens, original_image_bytes_estimate, truncate_middle_with_token_budget,
+    estimate_item_tokens, file_bytes_estimate, original_image_bytes_estimate,
+    truncate_middle_with_token_budget,
 };
 
 pub(super) fn content_tokens(item: &ContentItem) -> usize {
@@ -17,6 +18,7 @@ pub(super) fn content_tokens(item: &ContentItem) -> usize {
         }
         ContentItem::InputImageFile { .. } => approx_tokens(RESIZED_IMAGE_BYTES_ESTIMATE),
         ContentItem::InputAudio { .. } => 0,
+        ContentItem::InputFile { file_data, .. } => approx_tokens(file_bytes_estimate(file_data)),
     }
 }
 
@@ -84,6 +86,17 @@ pub(super) fn truncate_message(mut item: ResponseItem, max_tokens: usize) -> Opt
                 }
             }
             ContentItem::InputAudio { .. } => retained.push(part),
+            ContentItem::InputFile { file_data, .. } => {
+                if crate::sim::mutated(crate::sim::Mutation::RetainedFileUncharged) {
+                    retained.push(part);
+                    continue;
+                }
+                let tokens = approx_tokens(file_bytes_estimate(file_data));
+                if tokens <= remaining {
+                    remaining -= tokens;
+                    retained.push(part);
+                }
+            }
             ContentItem::InputImage { .. } | ContentItem::InputImageFile { .. } => {
                 unreachable!("images handled atomically above")
             }

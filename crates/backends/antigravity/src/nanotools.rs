@@ -728,7 +728,7 @@ pub(crate) fn body_parts(body: &ToolOutputBody) -> (String, Vec<Part>) {
                             );
                         }
                     }
-                    ToolOutputContent::InputFile { file_data } => {
+                    ToolOutputContent::InputFile { file_data, .. } => {
                         if let Some(blob) = nanocode_durability::BlobUrl::parse(file_data) {
                             parts.push(Part::inline_data(blob.media_type(), file_data.clone()));
                         } else if let Some(inline) = InlineData::from_data_url(file_data) {

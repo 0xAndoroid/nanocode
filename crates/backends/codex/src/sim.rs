@@ -48,6 +48,8 @@ pub enum Mutation {
     LegacyRestoreSplicesLiveTools,
     ChildInheritsParentSessionCacheKey,
     ServedTierIgnored,
+    ToolFileOmitted,
+    InputFileUngated,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);
@@ -102,4 +104,15 @@ pub fn mutate(mutation: Mutation) {
 
 pub fn mutated(mutation: Mutation) -> bool {
     MUTATION.load(Ordering::Relaxed) == mutation as u8
+}
+
+static INPUT_FILES_RELEASED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+pub fn release_input_files(released: bool) {
+    INPUT_FILES_RELEASED.store(released, Ordering::SeqCst);
+}
+
+pub fn input_files_released() -> bool {
+    INPUT_FILES_RELEASED.load(Ordering::Relaxed)
 }

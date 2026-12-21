@@ -26,7 +26,9 @@ const APPROX_BYTES_PER_TOKEN: usize = 4;
 const RESIZED_IMAGE_BYTES_ESTIMATE: usize = 7_373;
 const ORIGINAL_IMAGE_PATCH_SIZE: u32 = 32;
 const ORIGINAL_IMAGE_MAX_PATCHES: usize = 10_000;
-const ORIGINAL_IMAGE_ESTIMATE_CACHE_SIZE: usize = 32;
+const MEDIA_ESTIMATE_CACHE_SIZE: usize = 32;
+const PDF_PAGE_BYTES_ESTIMATE: usize =
+    RESIZED_IMAGE_BYTES_ESTIMATE + nanocode_image::PDF_PAGE_TEXT_TOKENS * APPROX_BYTES_PER_TOKEN;
 pub const CONTEXT_WINDOW_TRUNCATED_OUTPUT_MESSAGE: &str =
     "Output exceeded the available model context and was truncated";
 pub const SUMMARIZATION_PROMPT: &str = concat!(
@@ -58,19 +60,19 @@ pub const SUMMARIZATION_PROMPT: &str = concat!(
 pub const SUMMARY_PREFIX: &str = "Another language model started to solve this problem and produced a summary of its thinking process. You also have access to the state of the tools that were used by that language model. Use this to build on the work that has already been done and avoid duplicating work. Here is the summary produced by the other language model, use the information in this summary to assist with your own analysis:";
 
 #[derive(Clone, Default)]
-struct OriginalImageEstimateCache {
+struct MediaEstimateCache {
     entries: HashMap<[u8; 32], Option<usize>>,
     order: VecDeque<[u8; 32]>,
 }
 
-impl OriginalImageEstimateCache {
+impl MediaEstimateCache {
     fn remember(&mut self, key: [u8; 32], value: Option<usize>) {
         if self.entries.contains_key(&key) {
             self.order.retain(|candidate| candidate != &key);
         }
         self.entries.insert(key, value);
         self.order.push_back(key);
-        while self.entries.len() > ORIGINAL_IMAGE_ESTIMATE_CACHE_SIZE {
+        while self.entries.len() > MEDIA_ESTIMATE_CACHE_SIZE {
             let Some(oldest) = self.order.pop_front() else {
                 break;
             };
@@ -79,8 +81,7 @@ impl OriginalImageEstimateCache {
     }
 }
 
-static ORIGINAL_IMAGE_ESTIMATE_CACHE: LazyLock<Swap<OriginalImageEstimateCache>> =
-    LazyLock::new(Swap::default);
+static MEDIA_ESTIMATE_CACHE: LazyLock<Swap<MediaEstimateCache>> = LazyLock::new(Swap::default);
 
 #[must_use]
 pub fn auto_compact_token_limit(model: &str, context_window_tokens: u64) -> Option<u64> {
@@ -547,7 +548,8 @@ fn content_text(content: &ContentItem) -> Option<&str> {
         | ContentItem::Refusal { refusal: text } => Some(text),
         ContentItem::InputImage { .. }
         | ContentItem::InputImageFile { .. }
-        | ContentItem::InputAudio { .. } => None,
+        | ContentItem::InputAudio { .. }
+        | ContentItem::InputFile { .. } => None,
     }
 }
 
@@ -603,6 +605,17 @@ fn truncate_message_text(mut item: ResponseItem, max_tokens: usize) -> Option<Re
             }
             ContentItem::InputImage { .. } | ContentItem::InputImageFile { .. } => {
                 truncated.push(content_item);
+            }
+            ContentItem::InputFile { file_data, .. } => {
+                if crate::sim::mutated(crate::sim::Mutation::RetainedFileUncharged) {
+                    truncated.push(content_item);
+                    continue;
+                }
+                let tokens = approx_tokens(file_bytes_estimate(file_data));
+                if tokens <= remaining {
+                    remaining = remaining.saturating_sub(tokens);
+                    truncated.push(content_item);
+                }
             }
             ContentItem::InputAudio { audio_url } => {
                 let tokens = approx_tokens(estimate::audio_bytes(audio_url));
@@ -676,8 +689,7 @@ fn base64_image_payload(image_url: &str) -> Option<&str> {
 }
 
 fn original_image_bytes_estimate(image_url: &str) -> Option<usize> {
-    let key = Sha256::digest(image_url.as_bytes());
-    let estimate = || {
+    cached_estimate(image_url, || {
         let payload = base64_image_payload(image_url)?;
         let bytes = nanocode_sys::base64::STANDARD.decode(payload).ok()?;
 
@@ -688,13 +700,36 @@ fn original_image_bytes_estimate(image_url: &str) -> Option<usize> {
             .unwrap_or(usize::MAX)
             .min(ORIGINAL_IMAGE_MAX_PATCHES);
         Some(patches.saturating_mul(APPROX_BYTES_PER_TOKEN))
-    };
-    let value = match ORIGINAL_IMAGE_ESTIMATE_CACHE.load().entries.get(&key) {
+    })
+}
+
+fn file_bytes_estimate(file_data: &str) -> usize {
+    if crate::sim::mutated(crate::sim::Mutation::FileEstimatedByLength) {
+        return file_data.len();
+    }
+    cached_estimate(file_data, || {
+        let (metadata, payload) = file_data.strip_prefix("data:")?.split_once(',')?;
+        let mut metadata = metadata.split(';');
+        let pdf = metadata
+            .next()
+            .is_some_and(|mime| mime.eq_ignore_ascii_case("application/pdf"));
+        if !pdf || !metadata.any(|part| part.eq_ignore_ascii_case("base64")) {
+            return None;
+        }
+        let bytes = nanocode_sys::base64::STANDARD.decode(payload).ok()?;
+        Some(nanocode_image::pdf_pages(&bytes)?.saturating_mul(PDF_PAGE_BYTES_ESTIMATE))
+    })
+    .unwrap_or(file_data.len())
+}
+
+fn cached_estimate(source: &str, estimate: impl FnOnce() -> Option<usize>) -> Option<usize> {
+    let key = Sha256::digest(source.as_bytes());
+    let value = match MEDIA_ESTIMATE_CACHE.load().entries.get(&key) {
         Some(value) => *value,
         None => estimate(),
     };
-    ORIGINAL_IMAGE_ESTIMATE_CACHE.rcu(|cache| {
-        let mut cache = OriginalImageEstimateCache::clone(cache);
+    MEDIA_ESTIMATE_CACHE.rcu(|cache| {
+        let mut cache = MediaEstimateCache::clone(cache);
         cache.remember(key, value);
         cache
     });
@@ -962,6 +997,7 @@ mod tests {
                             ContentItem::InputImage { .. }
                                 | ContentItem::InputImageFile { .. }
                                 | ContentItem::InputAudio { .. }
+                                | ContentItem::InputFile { .. }
                         ),
                         "local compaction must strip media parts"
                     );

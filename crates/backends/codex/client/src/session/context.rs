@@ -958,6 +958,7 @@ fn item_needs_truncation(item: &ResponseItem, token_limit: usize) -> bool {
                     FunctionOutputContent::InputAudio { .. } => return true,
                     FunctionOutputContent::InputImage { .. }
                     | FunctionOutputContent::InputImageFile { .. }
+                    | FunctionOutputContent::InputFile { .. }
                     | FunctionOutputContent::EncryptedContent { .. } => {}
                 }
             }
@@ -1058,6 +1059,7 @@ fn truncate_output_content(items: &mut Vec<FunctionOutputContent>, token_limit: 
             }
             FunctionOutputContent::InputImage { .. }
             | FunctionOutputContent::InputImageFile { .. }
+            | FunctionOutputContent::InputFile { .. }
             | FunctionOutputContent::EncryptedContent { .. } => output.push(item),
             FunctionOutputContent::InputAudio { .. } => truncated = true,
         }

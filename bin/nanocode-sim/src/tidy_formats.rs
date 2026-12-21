@@ -252,6 +252,13 @@ fn readers(root: &Path, text: &mut String) -> std::io::Result<()> {
             state(marker.release)
         ));
     }
+    for (format, release) in nanocode_backend_codex::formats::input_file_releases() {
+        text.push_str(&format!(
+            "{} {format} {}\n",
+            nanocode_backend_codex::formats::INPUT_FILE_FAMILY,
+            state(release)
+        ));
+    }
     for record in &nanocode_agent::RECORD_FORMATS {
         text.push_str(&format!(
             "{} {} {}\n",
@@ -330,6 +337,12 @@ fn defaults(root: &Path, text: &mut String) -> std::io::Result<()> {
         let written = if marker.written { WRITTEN } else { UNWRITTEN };
         text.push_str(&format!("{DEFAULT} {} {written}\n", marker.family));
     }
+    text.push_str(&format!(
+        "{DEFAULT} {} {}\n",
+        nanocode_backend_codex::formats::INPUT_FILE_FAMILY,
+        nanocode_backend_codex::formats::input_file_default()
+            .map_or_else(|| UNWRITTEN.to_owned(), |format| format.to_string())
+    ));
     for record in &nanocode_agent::RECORD_FORMATS {
         let written = if record.written { WRITTEN } else { UNWRITTEN };
         text.push_str(&format!("{DEFAULT} {} {written}\n", record.family));

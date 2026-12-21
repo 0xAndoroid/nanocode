@@ -919,6 +919,7 @@ fn convert_user_content(content: &Value) -> Vec<Value> {
                             blocks.push(block);
                         }
                     }
+                    "input_file" => blocks.push(convert_file_block(part)),
                     _ => {}
                 }
             }
@@ -988,6 +989,7 @@ fn convert_tool_result_content(output: &Value) -> Value {
                             blocks.push(block);
                         }
                     }
+                    "input_file" => blocks.push(convert_file_block(part)),
                     _ => {}
                 }
             }
@@ -998,6 +1000,43 @@ fn convert_tool_result_content(output: &Value) -> Value {
             }
         }
         other => Value::String(other.to_string()),
+    }
+}
+
+fn convert_file_block(part: &Value) -> Value {
+    let file_data = part
+        .get("file_data")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let filename = part.get("filename").and_then(Value::as_str);
+    let source = match file_data
+        .strip_prefix("data:")
+        .and_then(|rest| rest.split_once(";base64,"))
+    {
+        Some(_) if crate::sim::mutated(crate::sim::Mutation::AnthropicFileDropped) => None,
+        Some(("application/pdf", data)) => Some(json!({
+            "type": "base64",
+            "media_type": "application/pdf",
+            "data": data,
+        })),
+        Some(_) => None,
+        None if file_data.starts_with("https://") || file_data.starts_with("http://") => {
+            Some(json!({ "type": "url", "url": file_data }))
+        }
+        None => None,
+    };
+    match (source, filename) {
+        (Some(source), Some(title)) => {
+            json!({ "type": "document", "source": source, "title": title })
+        }
+        (Some(source), None) => json!({ "type": "document", "source": source }),
+        (None, _) => json!({
+            "type": "text",
+            "text": format!(
+                "[File omitted: Anthropic documents carry PDFs; {} is not one.]",
+                filename.unwrap_or("attachment")
+            ),
+        }),
     }
 }
 

@@ -1,6 +1,8 @@
 use std::{
     collections::VecDeque,
+    future::Future,
     path::PathBuf,
+    pin::Pin,
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -38,6 +40,11 @@ use nanocode_durability::{
 use nanocode_gatelog::{AtRisk, Codec, MemoryGates, ThinkingRetention};
 use nanocode_gates::{GateConfig, GateFacts, GateStateStore, Policy, SharedGates, Window};
 use nanocode_sync::Slot;
+use nanocode_tool_runtime::{
+    Tool, ToolContext, ToolInput, ToolOutput, ToolResult,
+    contract::{ToolOutputBody, ToolOutputContent},
+};
+use nanocode_types_core::{Prompt, UserInput};
 use serde_json::{Map, Value, json, value::RawValue};
 
 use crate::{
@@ -70,6 +77,9 @@ pub fn run(
     check_anthropic_single_message_breakpoint(seed, digest, stats)?;
     check_child_inherits_parent_session_cache_key(seed, digest, stats)?;
     check_stored_ws_renewal_drops_continuation(seed, digest, stats)?;
+    check_pdf_input_file(seed, digest, stats)?;
+    check_anthropic_pdf_document(seed, digest, stats)?;
+    check_pdf_compaction_budget(seed, digest, stats)?;
     Ok(())
 }
 
@@ -206,6 +216,11 @@ enum HttpPlan {
         call_id: String,
         tool_name: String,
         input: String,
+    },
+    ResponsesFunctionCall {
+        response_id: String,
+        call_id: String,
+        tool_name: String,
     },
     ChatText {
         id: String,
@@ -511,6 +526,20 @@ impl HostTransport for ArcSimWire {
                         "call_id": call_id,
                         "name": tool_name,
                         "input": input
+                    });
+                    responses_sse(&response_id, item)
+                }
+                Some(HttpPlan::ResponsesFunctionCall {
+                    response_id,
+                    call_id,
+                    tool_name,
+                }) => {
+                    let item = json!({
+                        "type": "function_call",
+                        "id": format!("fc_{call_id}"),
+                        "call_id": call_id,
+                        "name": tool_name,
+                        "arguments": "{}"
                     });
                     responses_sse(&response_id, item)
                 }
@@ -2398,5 +2427,386 @@ fn check_prompt_cache_ttl_dropped(
     stats.codex_checks += 1;
     stats.cold_resumes += 1;
     stats.cache_hits += 1;
+    Ok(())
+}
+
+struct PdfTool {
+    file_data: String,
+}
+
+impl Tool for PdfTool {
+    fn definition(&self) -> nanocode_tool_runtime::ToolDefinition {
+        nanocode_tool_runtime::ToolDefinition::function(
+            "fetch_pdf",
+            "Return a PDF document",
+            json!({ "type": "object", "properties": {} }),
+        )
+    }
+
+    fn execute<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        _input: ToolInput,
+        _context: ToolContext<'life1>,
+    ) -> Pin<Box<dyn Future<Output = ToolResult> + Send + 'async_trait>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        let file_data = self.file_data.clone();
+        Box::pin(async move {
+            let mut output = ToolOutput::text("");
+            output.output = ToolOutputBody::Content(vec![
+                ToolOutputContent::InputText {
+                    text: "fetched".to_owned(),
+                },
+                ToolOutputContent::InputFile {
+                    file_data,
+                    filename: Some("tool.pdf".to_owned()),
+                },
+            ]);
+            Ok(output)
+        })
+    }
+}
+
+fn has_input_file(parts: Option<&Value>, file_data: &str, filename: &str) -> bool {
+    parts.and_then(Value::as_array).is_some_and(|parts| {
+        parts.iter().any(|part| {
+            part.get("type").and_then(Value::as_str) == Some("input_file")
+                && part.get("file_data").and_then(Value::as_str) == Some(file_data)
+                && part.get("filename").and_then(Value::as_str) == Some(filename)
+        })
+    })
+}
+
+fn has_text(parts: Option<&Value>, text: &str) -> bool {
+    parts.and_then(Value::as_array).is_some_and(|parts| {
+        parts
+            .iter()
+            .any(|part| part.get("text").and_then(Value::as_str) == Some(text))
+    })
+}
+
+fn input_items(request: &RecordedHttpRequest) -> &[Value] {
+    request
+        .json
+        .get("input")
+        .and_then(Value::as_array)
+        .map_or(&[], Vec::as_slice)
+}
+
+fn check_pdf_input_file(
+    seed: u64,
+    digest: &mut u64,
+    stats: &mut PromptCacheStats,
+) -> Result<(), String> {
+    let mut rng = Rng::derive(seed, "codex-check-pdf");
+    let clock = Clock::new();
+    let state_id = format!("codex-pdf-{seed}-{:x}", rng.draw());
+    let prompt_pdf = format!("data:application/pdf;base64,JVBERi0x{:x}", rng.draw());
+    let tool_pdf = format!("data:application/pdf;base64,JVBERi0y{:x}", rng.draw());
+    let call_id = format!("call_pdf_{seed}");
+
+    let wire = SimWire::new(Arc::clone(&clock));
+    wire.push_http(HttpPlan::ResponsesFunctionCall {
+        response_id: format!("resp_pdf1_{seed}"),
+        call_id: call_id.clone(),
+        tool_name: "fetch_pdf".to_owned(),
+    });
+    wire.push_http(HttpPlan::ResponsesText {
+        response_id: format!("resp_pdf2_{seed}"),
+        text: "pdf-done".to_owned(),
+    });
+
+    let wire_run = Arc::clone(&wire);
+    let prompt = Prompt::content([
+        UserInput::Text {
+            text: "read both documents".to_owned(),
+        },
+        UserInput::File {
+            file_data: prompt_pdf.clone(),
+            filename: Some("prompt.pdf".to_owned()),
+        },
+    ]);
+    let tool_data = tool_pdf.clone();
+    run_to_completion(seed ^ 0xbdf1, &clock, async move {
+        let env = SimGateEnv::new(&state_id)?;
+        let openai = base_openai_https(&wire_run, Model::Sol62, true)?;
+        let durable = env.open_durable(&state_id).await?;
+        let tools = Tools::builder()
+            .without_defaults()
+            .exposure(nanocode_tool_host::ToolExposure::DirectOnly)
+            .tool(PdfTool {
+                file_data: tool_data,
+            })
+            .build()
+            .map_err(|err| format!("pdf tools build: {err}"))?;
+        let (agent, _events) = openai
+            .into_builder()
+            .workspace(sim_workspace())
+            .tools(tools)
+            .durability(durable)
+            .await
+            .map_err(|err| format!("pdf durability: {err}"))?
+            .build()
+            .map_err(|err| format!("pdf agent build: {err}"))?;
+        let turn = agent
+            .prompt(PromptRequest::new(prompt).request_id("pdf-t1"))
+            .await
+            .map_err(|err| format!("prompt pdf-t1: {err}"))?;
+        turn.result()
+            .await
+            .map_err(|err| format!("turn pdf-t1 result: {err}"))?;
+        Ok(())
+    })?;
+
+    let reqs = wire.http_requests();
+    let [first, second] = reqs.as_slice() else {
+        return Err(format!(
+            "check pdf: expected 2 HTTP requests, got {}",
+            reqs.len()
+        ));
+    };
+    if !nanocode_backend_codex::sim::input_files_released() {
+        let ungated = [first, second]
+            .iter()
+            .any(|request| request.body.contains("\"input_file\""));
+        let prompt_notice = input_items(first).iter().any(|item| {
+            item.get("role").and_then(Value::as_str) == Some("user")
+                && has_text(
+                    item.get("content"),
+                    "Codex does not support inline document input yet; document prompt.pdf was not sent to the model.",
+                )
+        });
+        let output_notice = input_items(second).iter().any(|item| {
+            item.get("type").and_then(Value::as_str) == Some("function_call_output")
+                && has_text(
+                    item.get("output"),
+                    "[document omitted: Codex function call outputs carry text and images]",
+                )
+        });
+        if ungated || !prompt_notice || !output_notice {
+            return Err(format!(
+                "check pdf (codex_input_file_ungated): codex_input_file is unreleased, so history must keep the file notices: {} {}",
+                first.body, second.body
+            ));
+        }
+        feed_bytes(digest, first.body.as_bytes());
+        feed_bytes(digest, second.body.as_bytes());
+        stats.codex_checks += 1;
+        return Ok(());
+    }
+    let prompt_sent = input_items(first).iter().any(|item| {
+        item.get("role").and_then(Value::as_str) == Some("user")
+            && has_input_file(item.get("content"), &prompt_pdf, "prompt.pdf")
+    });
+    if !prompt_sent {
+        return Err(format!(
+            "check pdf (tool_host_prompt_file_omitted): prompt PDF missing as input_file: {}",
+            first.body
+        ));
+    }
+    let output_sent = input_items(second).iter().any(|item| {
+        item.get("type").and_then(Value::as_str) == Some("function_call_output")
+            && item.get("call_id").and_then(Value::as_str) == Some(call_id.as_str())
+            && has_input_file(item.get("output"), &tool_pdf, "tool.pdf")
+    });
+    if !output_sent {
+        return Err(format!(
+            "check pdf (codex_tool_file_omitted): tool PDF missing from function_call_output: {}",
+            second.body
+        ));
+    }
+    feed_bytes(digest, first.body.as_bytes());
+    feed_bytes(digest, second.body.as_bytes());
+    stats.codex_checks += 1;
+    Ok(())
+}
+
+fn sim_pdf(pages: usize, padding: usize, rng: &mut Rng) -> String {
+    let mut pdf = b"%PDF-1.7\n1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n".to_vec();
+    pdf.extend_from_slice(format!("2 0 obj << /Type /Pages /Count {pages} >> endobj\n").as_bytes());
+    for page in 0..pages {
+        pdf.extend_from_slice(
+            format!(
+                "{} 0 obj << /Type /Page /Parent 2 0 R >> endobj\n",
+                page + 3
+            )
+            .as_bytes(),
+        );
+    }
+    pdf.extend_from_slice(b"stream\n");
+    while pdf.len() < padding {
+        pdf.extend_from_slice(&rng.draw().to_le_bytes());
+    }
+    pdf.extend_from_slice(b"\nendstream\n%%EOF\n");
+    format!(
+        "data:application/pdf;base64,{}",
+        nanocode_sys::base64::STANDARD.encode(&pdf)
+    )
+}
+
+fn check_anthropic_pdf_document(
+    seed: u64,
+    digest: &mut u64,
+    stats: &mut PromptCacheStats,
+) -> Result<(), String> {
+    let mut rng = Rng::derive(seed, "codex-check-anthropic-pdf");
+    let prompt_data = format!("JVBERi0x{:x}", rng.draw());
+    let tool_data = format!("JVBERi0y{:x}", rng.draw());
+    let body = json!({
+        "model": "claude-opus-5-5",
+        "instructions": "Anthropic PDF translation",
+        "max_output_tokens": 1024,
+        "input": [
+            {
+                "type": "message",
+                "role": "user",
+                "content": [
+                    { "type": "input_text", "text": "read both documents" },
+                    {
+                        "type": "input_file",
+                        "file_data": format!("data:application/pdf;base64,{prompt_data}"),
+                        "filename": "prompt.pdf"
+                    }
+                ]
+            },
+            {
+                "type": "function_call",
+                "call_id": "call_pdf",
+                "name": "fetch_pdf",
+                "arguments": "{}"
+            },
+            {
+                "type": "function_call_output",
+                "call_id": "call_pdf",
+                "output": [
+                    {
+                        "type": "input_file",
+                        "file_data": format!("data:application/pdf;base64,{tool_data}"),
+                        "filename": "tool.pdf"
+                    }
+                ]
+            }
+        ]
+    });
+    let (translated, _custom, _names) =
+        codex_anthropic::translate_request(&body.to_string(), false)
+            .map_err(|err| format!("anthropic pdf translate_request: {err}"))?;
+    let document = |data: &str, title: &str| {
+        json!({
+            "type": "document",
+            "source": { "type": "base64", "media_type": "application/pdf", "data": data },
+            "title": title,
+        })
+    };
+    let parsed: Value = serde_json::from_str(&translated)
+        .map_err(|err| format!("parse translated Anthropic pdf request: {err}"))?;
+    let blocks = parsed["messages"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .flat_map(|message| message["content"].as_array().into_iter().flatten())
+        .flat_map(|block| {
+            std::iter::once(block).chain(block["content"].as_array().into_iter().flatten())
+        })
+        .map(|block| {
+            let mut block = block.clone();
+            if let Some(block) = block.as_object_mut() {
+                block.remove("cache_control");
+            }
+            block
+        })
+        .collect::<Vec<_>>();
+    if !blocks.contains(&document(&prompt_data, "prompt.pdf"))
+        || !blocks.contains(&document(&tool_data, "tool.pdf"))
+    {
+        return Err(format!(
+            "check anthropic pdf (codex_anthropic_file_dropped): expected both PDFs as document blocks: {translated}"
+        ));
+    }
+    feed_bytes(digest, translated.as_bytes());
+    stats.codex_checks += 1;
+    Ok(())
+}
+
+fn check_pdf_compaction_budget(
+    seed: u64,
+    digest: &mut u64,
+    stats: &mut PromptCacheStats,
+) -> Result<(), String> {
+    use nanocode_backend_codex::client::session::estimate_item_tokens;
+
+    let mut rng = Rng::derive(seed, "codex-check-pdf-compaction");
+    let scanned = sim_pdf(1, 2 << 20, &mut rng);
+    let item = ResponseItem::message(
+        MessageRole::User,
+        [ContentItem::InputFile {
+            file_data: scanned.as_str().into(),
+            filename: Some("scan.pdf".into()),
+        }],
+    );
+    let tokens = estimate_item_tokens(&item);
+    let by_length = u64::try_from(scanned.len() / 4).unwrap_or(u64::MAX);
+    if tokens.saturating_mul(10) > by_length {
+        return Err(format!(
+            "check pdf estimate (codex_file_estimated_by_length): a one-page {} byte PDF estimated {tokens} tokens",
+            scanned.len()
+        ));
+    }
+    let long = sim_pdf(40, 64 << 10, &mut rng);
+    let text = format!("summarize the attached report {:x}", rng.draw());
+    let compaction = ResponseItem::Compaction {
+        id: None,
+        encrypted_content: format!("enc_pdf_{seed}").into(),
+        created_by: None,
+        internal_chat_message_metadata_passthrough: None,
+    };
+    for image in [false, true] {
+        let mut content = vec![ContentItem::input_text(text.as_str())];
+        if image {
+            content.push(ContentItem::input_image(
+                "data:image/png;base64,iVBORw0KGgo=",
+            ));
+        }
+        content.push(ContentItem::InputFile {
+            file_data: long.as_str().into(),
+            filename: Some("report.pdf".into()),
+        });
+        let history = [
+            ResponseItem::message(MessageRole::User, content),
+            ResponseItem::message(MessageRole::User, [ContentItem::input_text("and this one")]),
+            item.clone(),
+        ];
+        let installed = nanocode_backend_codex::client::__private::compaction::install_history(
+            &history,
+            &[],
+            compaction.clone(),
+        );
+        let files = installed
+            .iter()
+            .filter_map(|item| match item {
+                ResponseItem::Message { content, .. } => Some(content),
+                _ => None,
+            })
+            .flatten()
+            .filter_map(|part| match part {
+                ContentItem::InputFile { filename, .. } => filename.as_deref(),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        let kept_text = installed.iter().any(|item| {
+            matches!(item, ResponseItem::Message { content, .. }
+                if content.iter().any(|part| matches!(part, ContentItem::InputText { text: kept } if kept.as_ref() == text)))
+        });
+        if files != ["scan.pdf"] || !kept_text {
+            return Err(format!(
+                "check pdf compaction (codex_retained_file_uncharged): a 40-page PDF must not fit the retained budget while a one-page PDF does (image={image}): kept {files:?}, text kept {kept_text}"
+            ));
+        }
+    }
+    feed_bytes(digest, long.as_bytes());
+    stats.codex_checks += 1;
     Ok(())
 }

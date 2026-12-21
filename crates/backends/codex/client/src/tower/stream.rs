@@ -1545,7 +1545,8 @@ fn last_output_text(items: &[ResponseItem]) -> &str {
                 ContentItem::InputText { .. }
                 | ContentItem::InputImage { .. }
                 | ContentItem::InputImageFile { .. }
-                | ContentItem::InputAudio { .. } => None,
+                | ContentItem::InputAudio { .. }
+                | ContentItem::InputFile { .. } => None,
             })
         })
         .unwrap_or_default()
@@ -1591,7 +1592,8 @@ fn output_text(content: &[ContentItem]) -> Cow<'_, str> {
         ContentItem::InputText { .. }
         | ContentItem::InputImage { .. }
         | ContentItem::InputImageFile { .. }
-        | ContentItem::InputAudio { .. } => None,
+        | ContentItem::InputAudio { .. }
+        | ContentItem::InputFile { .. } => None,
     });
     let Some(first) = parts.next() else {
         return Cow::Borrowed("");

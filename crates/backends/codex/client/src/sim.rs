@@ -18,6 +18,9 @@ pub enum Mutation {
     StoredWsRenewalDropsContinuation,
     GenerationEofRetried,
     GenerationEofBeforeSelection,
+    AnthropicFileDropped,
+    FileEstimatedByLength,
+    RetainedFileUncharged,
     RejectedRetried,
 }
 

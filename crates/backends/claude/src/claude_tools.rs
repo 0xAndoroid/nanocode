@@ -1188,7 +1188,7 @@ fn block(item: ToolOutputContent) -> Value {
             json!({"type": "text", "text": IMAGE_FILE_UNSUPPORTED})
         }
         ToolOutputContent::InputAudio { .. } => json!({"type": "text", "text": AUDIO_UNSUPPORTED}),
-        ToolOutputContent::InputFile { file_data } => {
+        ToolOutputContent::InputFile { file_data, .. } => {
             match file_data
                 .strip_prefix("data:")
                 .and_then(|rest| rest.split_once(";base64,"))
