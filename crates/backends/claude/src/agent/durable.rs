@@ -851,8 +851,7 @@ impl CodeOnlyUpgrade {
     }
 }
 pub(super) fn is_code_only_catalog(tools: &[ClaudeToolSpec]) -> bool {
-    tools.len() == 1
-        && tools.iter().all(is_code_tool)
+    tools.iter().all(is_code_tool)
         && tools.iter().any(|tool| match tool {
             ClaudeToolSpec::Client(tool) => tool.name == "python",
             ClaudeToolSpec::Server(tool) => tool.name == "python",
@@ -4695,5 +4694,33 @@ mod compacted_tests {
             .map(|message| serde_json::to_value(message).unwrap())
             .collect::<Vec<_>>();
         assert_eq!(child["conversation"]["compacted"], Value::Array(expected));
+    }
+}
+
+#[cfg(test)]
+mod code_only_catalog_tests {
+    use super::*;
+    use nanocode_backend_claude_client::{ServerToolDefinition, ToolDefinition};
+
+    fn python() -> ClaudeToolSpec {
+        ClaudeToolSpec::Client(ToolDefinition {
+            name: "python".into(),
+            description: "python".into(),
+            input_schema: json!({"type": "object"}).into(),
+            strict: None,
+            defer_loading: false,
+            cache_control: None,
+        })
+    }
+
+    fn async_wait() -> ClaudeToolSpec {
+        ClaudeToolSpec::Server(ServerToolDefinition::async_wait(None))
+    }
+
+    #[test]
+    fn python_with_async_wait_is_code_only() {
+        assert!(is_code_only_catalog(&[python()]));
+        assert!(is_code_only_catalog(&[python(), async_wait()]));
+        assert!(!is_code_only_catalog(&[async_wait()]));
     }
 }
