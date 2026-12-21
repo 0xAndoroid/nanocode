@@ -679,6 +679,9 @@ impl Inner {
             },
         });
         if let Some(object) = completed.as_object_mut() {
+            if matches!(kind, RequestKind::Extra(_)) {
+                object.insert("outside_turn_usage".to_owned(), Value::Bool(true));
+            }
             if request.fast_mode || priority {
                 object.insert(
                     "service_tier".to_owned(),
