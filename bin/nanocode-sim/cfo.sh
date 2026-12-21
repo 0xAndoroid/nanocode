@@ -383,6 +383,7 @@ default_table='
 1 canary_host_interrupt_gatelog_turns_unread canary:8 --scenario host_interrupt --policy gatelog --mutation gate_turns_unread
 1 canary_host_interrupt_gatelog_takeover_unclaimed canary:8 --scenario host_interrupt --policy gatelog --mutation gates_takeover_unclaimed
 1 canary_host_interrupt_fenced_log_reused canary:8 --scenario host_interrupt --mutation fenced_log_reused
+1 canary_host_interrupt_resumed_before_close canary:8 --scenario host_interrupt --mutation resumed_before_close
 4 antigravity_durable pass --scenario antigravity_durable
 2 antigravity_durable_twice pass --scenario antigravity_durable --twice
 1 canary_configured_providers_missing canary:8 --scenario antigravity_durable --mutation configured_providers_missing

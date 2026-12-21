@@ -219,11 +219,11 @@ impl Drop for ResumptionClaim<'_> {
     }
 }
 
-fn tracked(
+fn tracked<T: Send + 'static>(
     claim: Option<RequestClaim>,
     cancel: Option<TurnControl>,
-    result: super::backend::BackendFuture<Result<TurnResult>>,
-) -> super::backend::BackendFuture<Result<TurnResult>> {
+    result: super::backend::BackendFuture<Result<T>>,
+) -> super::backend::BackendFuture<Result<T>> {
     let Some(claim) = claim else {
         return result;
     };
@@ -418,17 +418,20 @@ pub(super) async fn ended(
     result: super::backend::BackendFuture<Result<TurnResult>>,
 ) -> Result<TurnResult> {
     let result = result.await;
-    let ending = match &result {
+    if let Some(ending) = turn_ending(&result) {
+        turns.end(id, ending).await?;
+    }
+    result
+}
+
+fn turn_ending(result: &Result<TurnResult>) -> Option<super::backend::TurnEnding> {
+    match result {
         Ok(turn) => Some(super::backend::TurnEnding::Completed {
             final_message: turn.final_message.clone(),
             usage: turn.usage.clone(),
         }),
         Err(error) => failure(error),
-    };
-    if let Some(ending) = ending {
-        turns.end(id, ending).await?;
     }
-    result
 }
 
 impl Clone for Agent {
