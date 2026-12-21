@@ -1891,13 +1891,38 @@ mod pyrepl_tests {
         }
     }
 
-    fn temp_dir(tag: &str) -> PathBuf {
+    struct TempDir(PathBuf);
+
+    impl std::ops::Deref for TempDir {
+        type Target = std::path::Path;
+
+        fn deref(&self) -> &Self::Target {
+            &self.0
+        }
+    }
+
+    impl AsRef<std::ffi::OsStr> for TempDir {
+        fn as_ref(&self) -> &std::ffi::OsStr {
+            self.0.as_os_str()
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let result = std::fs::remove_dir_all(&self.0);
+            if !std::thread::panicking() {
+                result.expect("remove pyrepl test home");
+            }
+        }
+    }
+
+    fn temp_dir(tag: &str) -> TempDir {
         let dir = std::env::temp_dir().join(format!(
             "nanocode-pyrepl-{tag}-{}",
             nanocode_platform::uuid_v4()
         ));
         std::fs::create_dir_all(&dir).expect("temp dir");
-        dir
+        TempDir(dir)
     }
 
     fn test_pyrepl_context(
@@ -1946,7 +1971,6 @@ mod pyrepl_tests {
                 "command refused: session has no command policy"
             );
         });
-        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]
@@ -1990,7 +2014,6 @@ mod pyrepl_tests {
             std::fs::remove_file(&lease).unwrap();
             assert_missing().await;
         });
-        std::fs::remove_dir_all(home).unwrap();
     }
 
     #[test]
@@ -2124,8 +2147,6 @@ mod pyrepl_tests {
             );
             assert!(text_of(&restarted.output).contains("False"));
         });
-
-        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[derive(Default)]
@@ -2213,7 +2234,6 @@ mod pyrepl_tests {
                 );
             }
         });
-        std::fs::remove_dir_all(home).unwrap();
     }
 
     #[test]
@@ -2264,7 +2284,6 @@ mod pyrepl_tests {
             }
             calls
         });
-        std::fs::remove_dir_all(home).unwrap();
         let expected = [(1, true), (0, false), (0, false), (0, false), (0, false)];
         assert_eq!(calls, expected.repeat(2));
     }
@@ -2377,8 +2396,6 @@ print(json.dumps({"a": a, "b": b, "c": c, "names": names}))
             assert_eq!(obs.completed[2].1, "mcp__demo__add");
             assert!(obs.completed.iter().all(|(_, _, ok)| *ok));
         });
-
-        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]
@@ -2433,8 +2450,6 @@ print(json.dumps({"a": a, "b": b, "c": c, "names": names}))
                 "expected [REDACTED] in output: {allowed_text}"
             );
         });
-
-        let _ = std::fs::remove_dir_all(&home);
     }
 }
 
