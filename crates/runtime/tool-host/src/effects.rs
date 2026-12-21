@@ -193,7 +193,7 @@ impl CellGate for Deferred {
                         .await
                 })
                 .await
-                .map(|()| ())
+                .copied()
         })
     }
 }
