@@ -150,6 +150,8 @@ pub struct CodexFold {
     steers: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     unplaced: BTreeMap<String, Unplaced>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    round_outputs_start: Option<usize>,
     #[serde(skip)]
     predecoded_results:
         std::collections::HashMap<u64, (crate::client::responses::FunctionOutputBody, bool)>,
@@ -612,34 +614,63 @@ impl CodexFold {
 
     pub(crate) fn resumable_history(&self) -> Vec<ResponseItem> {
         let mut history = self.history.clone();
+        let Ok(()) = self.extend_round::<std::convert::Infallible>(&mut history, |call| {
+            let unknown = nanocode_code_mode::contract::ToolOutputBody::Text(
+                crate::model::UNKNOWN_OUTCOME.into(),
+            );
+            Ok(match call.kind {
+                Kind::Function => crate::model::function_tool_output(call.id.clone(), unknown),
+                Kind::Custom => crate::model::custom_tool_output(call.id.clone(), unknown),
+                Kind::Rendered => crate::model::tool_search_output(call.id.clone(), Vec::new()),
+            })
+        });
+        history
+    }
+
+    pub(crate) fn interrupted_tail(
+        &self,
+        outputs: &[ResponseItem],
+    ) -> Result<Vec<ResponseItem>, FoldError> {
+        let mut tail = Vec::new();
+        self.extend_round(&mut tail, |call| {
+            outputs
+                .iter()
+                .find(|item| answers(item, &call.id))
+                .cloned()
+                .ok_or_else(|| {
+                    FoldError::Encode(format!("missing interrupted output for {}", call.id))
+                })
+        })?;
+        Ok(tail)
+    }
+
+    fn extend_round<E>(
+        &self,
+        history: &mut Vec<ResponseItem>,
+        mut missing: impl FnMut(&Call) -> Result<ResponseItem, E>,
+    ) -> Result<(), E> {
         if let Phase::Tools { calls, .. } = &self.phase {
             let tokens = self.tokens();
             for call in calls {
-                let items = call.items.clone().unwrap_or_else(|| {
-                    let unknown = nanocode_code_mode::contract::ToolOutputBody::Text(
-                        crate::model::UNKNOWN_OUTCOME.into(),
-                    );
-                    vec![match call.kind {
-                        Kind::Function => {
-                            crate::model::function_tool_output(call.id.clone(), unknown)
-                        }
-                        Kind::Custom => crate::model::custom_tool_output(call.id.clone(), unknown),
-                        Kind::Rendered => {
-                            crate::model::tool_search_output(call.id.clone(), Vec::new())
-                        }
-                    }]
-                });
+                let items = match &call.items {
+                    Some(items) => items.clone(),
+                    None => vec![missing(call)?],
+                };
                 history.extend(items.into_iter().enumerate().filter_map(|(index, item)| {
                     folded_item(item, tokens, &format!("{}:{index}", call.id))
                 }));
             }
             history.extend(self.queued.iter().cloned());
         }
-        history
+        Ok(())
     }
 
     pub(crate) const fn ready(&self) -> bool {
         matches!(self.phase, Phase::Ready)
+    }
+
+    pub(crate) const fn round_outputs_start(&self) -> Option<usize> {
+        self.round_outputs_start
     }
 
     pub(crate) fn open_round(&self) -> Option<OpenRound> {
@@ -708,11 +739,7 @@ impl CodexFold {
     }
 
     pub(crate) fn settled_output(&self, id: &str) -> Option<&ResponseItem> {
-        let answers = |item: &&ResponseItem| match item {
-            ResponseItem::FunctionCallOutput { call_id, .. }
-            | ResponseItem::CustomToolCallOutput { call_id, .. } => **call_id == *id,
-            _ => false,
-        };
+        let answers = |item: &&ResponseItem| answers(item, id);
         if let Phase::Tools { calls, .. } = &self.phase
             && let Some(call) = calls.iter().find(|call| call.id == id)
         {
@@ -756,6 +783,7 @@ impl CodexFold {
         }
         let snapshot: BaseSnapshot = decode(seq, "checkpoint", base.checkpoint)?;
         self.history = snapshot.history;
+        self.round_outputs_start = None;
         self.context_step = snapshot.context_step;
         self.prefix = snapshot.request_prefix.unwrap_or_default();
         self.client_authored = snapshot.client_authored;
@@ -789,6 +817,7 @@ impl CodexFold {
         }
         if matches!(input.kind, InputKind::Prompt) {
             self.prompted = true;
+            self.round_outputs_start = None;
         }
         if self.prompted == matches!(input.kind, InputKind::Prompt) {
             self.open = Some(input.turn.clone());
@@ -860,6 +889,7 @@ impl CodexFold {
         });
         self.previous_response_id = Some(response.id);
         self.record(response.output, &format!("{seq}"));
+        self.round_outputs_start = round.is_some().then_some(self.history.len());
         let held = self.prefix.len() + self.history.len();
         if let Some(rendered) = &mut self.render {
             rendered.sent = Some(held);
@@ -1359,6 +1389,7 @@ impl CodexFold {
         self.place(&response.output);
         self.context_step = 0;
         self.history = response.output;
+        self.round_outputs_start = None;
         self.previous_response_id = None;
         self.queued.clear();
         self.unrooted = false;
@@ -1397,6 +1428,7 @@ impl CodexFold {
         self.queued.clear();
         self.baseline = None;
         self.compaction_pre_turn = None;
+        self.round_outputs_start = None;
         self.history.splice(from..to, items.iter().cloned());
         let touches_sent = self
             .render
@@ -1435,6 +1467,7 @@ impl CodexFold {
                 "Codex user content arrived without a prompt awaiting it",
             ));
         };
+        self.round_outputs_start = None;
         self.record(
             crate::model::prompt_messages(&prompt, content.to_vec()),
             &turn,
@@ -1523,9 +1556,22 @@ impl CodexFold {
             item.clone(),
             &self.client_authored,
         );
+        self.round_outputs_start = None;
         self.previous_response_id = None;
         self.discontinue();
         Ok(())
+    }
+}
+
+fn answers(item: &ResponseItem, id: &str) -> bool {
+    match item {
+        ResponseItem::FunctionCallOutput { call_id, .. }
+        | ResponseItem::CustomToolCallOutput { call_id, .. }
+        | ResponseItem::ToolSearchOutput {
+            call_id: Some(call_id),
+            ..
+        } => **call_id == *id,
+        _ => false,
     }
 }
 

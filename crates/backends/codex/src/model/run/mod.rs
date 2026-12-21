@@ -119,7 +119,7 @@ pub(crate) struct ModelRun {
     active_tools: Option<ToolRuntimeControl>,
     active_tool_calls: Vec<ActiveToolCall>,
     terminated_cell_output: Vec<(String, String)>,
-    active_tool_batch_started_at: Option<Instant>,
+    active_tool_batch: Option<ActiveToolBatch>,
     tool_call_indices: std::collections::BTreeMap<Box<str>, u32>,
     tools: Tools,
     prompt_cache: ModelPromptCache,
@@ -139,6 +139,11 @@ pub(crate) struct ModelRun {
     images: ImageHistory,
     compaction_thinking: Option<Thinking>,
     defaults: Option<crate::durability::Settings>,
+}
+
+struct ActiveToolBatch {
+    started_at: Instant,
+    appended: usize,
 }
 
 pub(crate) struct TurnSteering {
@@ -430,7 +435,7 @@ impl ModelRun {
             active_tools: None,
             active_tool_calls: Vec::new(),
             terminated_cell_output: Vec::new(),
-            active_tool_batch_started_at: None,
+            active_tool_batch: None,
             tool_call_indices: std::collections::BTreeMap::new(),
             tools,
             prompt_cache,
@@ -526,7 +531,7 @@ impl ModelRun {
             active_tools: Some(active_tools),
             active_tool_calls: Vec::new(),
             terminated_cell_output: Vec::new(),
-            active_tool_batch_started_at: None,
+            active_tool_batch: None,
             tool_call_indices: std::collections::BTreeMap::new(),
             tools,
             prompt_cache,

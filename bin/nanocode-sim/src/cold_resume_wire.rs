@@ -60,6 +60,8 @@ pub enum ColdResumeWireMutation {
     CodexContinuationUnrestored,
     CodexFactsCacheKeyUnrestored,
     CodexCompactionKeepsReasoning,
+    CodexInterruptedResultDropped,
+    CodexInterruptedTailTruncated,
     CodexCheckpointMissingNoFallback,
     PiCacheStateUnrestored,
     ContextStepRepeated,
@@ -76,6 +78,8 @@ impl ColdResumeWireMutation {
             "codex_continuation_unrestored" => Some(Self::CodexContinuationUnrestored),
             "codex_facts_cache_key_unrestored" => Some(Self::CodexFactsCacheKeyUnrestored),
             "codex_compaction_keeps_reasoning" => Some(Self::CodexCompactionKeepsReasoning),
+            "codex_interrupted_result_dropped" => Some(Self::CodexInterruptedResultDropped),
+            "codex_interrupted_tail_truncated" => Some(Self::CodexInterruptedTailTruncated),
             "codex_checkpoint_missing_no_fallback" => Some(Self::CodexCheckpointMissingNoFallback),
             "pi_cache_state_unrestored" => Some(Self::PiCacheStateUnrestored),
             _ => None,
@@ -92,13 +96,15 @@ impl ColdResumeWireMutation {
             Self::CodexContinuationUnrestored => "codex_continuation_unrestored",
             Self::CodexFactsCacheKeyUnrestored => "codex_facts_cache_key_unrestored",
             Self::CodexCompactionKeepsReasoning => "codex_compaction_keeps_reasoning",
+            Self::CodexInterruptedResultDropped => "codex_interrupted_result_dropped",
+            Self::CodexInterruptedTailTruncated => "codex_interrupted_tail_truncated",
             Self::CodexCheckpointMissingNoFallback => "codex_checkpoint_missing_no_fallback",
             Self::PiCacheStateUnrestored => "pi_cache_state_unrestored",
         }
     }
 
     pub fn names() -> String {
-        "none|claude_folded_cache_one_hour_dropped|claude_folded_date_refreshed|codex_store_false_keeps_continuation|codex_continuation_unrestored|codex_facts_cache_key_unrestored|codex_compaction_keeps_reasoning|codex_checkpoint_missing_no_fallback|pi_cache_state_unrestored|context_step_repeated".to_owned()
+        "none|claude_folded_cache_one_hour_dropped|claude_folded_date_refreshed|codex_store_false_keeps_continuation|codex_continuation_unrestored|codex_facts_cache_key_unrestored|codex_compaction_keeps_reasoning|codex_interrupted_result_dropped|codex_interrupted_tail_truncated|codex_checkpoint_missing_no_fallback|pi_cache_state_unrestored|context_step_repeated".to_owned()
     }
 }
 
@@ -150,6 +156,12 @@ fn apply_mutation(mutation: ColdResumeWireMutation) {
         }
         ColdResumeWireMutation::CodexCompactionKeepsReasoning => {
             nanocode_backend_codex::sim::Mutation::CompactionKeepsReasoning
+        }
+        ColdResumeWireMutation::CodexInterruptedResultDropped => {
+            nanocode_backend_codex::sim::Mutation::InterruptedResultDropped
+        }
+        ColdResumeWireMutation::CodexInterruptedTailTruncated => {
+            nanocode_backend_codex::sim::Mutation::InterruptedTailTruncated
         }
         _ => nanocode_backend_codex::sim::Mutation::None,
     });

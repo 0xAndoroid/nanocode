@@ -294,6 +294,88 @@ pub(super) async fn sync_facts(facts: &CodexFacts, request: FactRequest) -> Resu
         .map(drop)
 }
 
+pub(super) async fn append_interrupted(
+    steps: Option<(&ExecutionSteps, usize)>,
+    conversation: &mut ConversationState,
+    outputs: Vec<ResponseItem>,
+) -> Result<()> {
+    let durable =
+        steps.and_then(|(steps, appended)| steps.facts().map(|facts| (steps, facts, appended)));
+    let Some((steps, facts, appended)) = durable.filter(|(_, facts, _)| {
+        facts.keeps_only_facts()
+            && !crate::sim::mutated(crate::sim::Mutation::InterruptedResultDropped)
+    }) else {
+        conversation.append(outputs);
+        conversation.append([turn_aborted()]);
+        return Ok(());
+    };
+    append_interrupted_facts(facts, steps.operation_id(), conversation, outputs, appended).await
+}
+
+async fn append_interrupted_facts(
+    facts: &CodexFacts,
+    turn_id: &str,
+    conversation: &mut ConversationState,
+    outputs: Vec<ResponseItem>,
+    appended: usize,
+) -> Result<()> {
+    let turn = turn_id.to_owned();
+    let start = Arc::new(std::sync::atomic::AtomicUsize::new(usize::MAX));
+    let recorded = Arc::clone(&start);
+    facts
+        .commit_with(move |fold| {
+            let round_start = fold
+                .round_outputs_start()
+                .ok_or_else(|| FoldError::Encode("missing Codex tool round start".to_owned()))?;
+            let tail_start = round_start.checked_add(appended).ok_or_else(|| {
+                FoldError::Encode("Codex interrupted tail index overflow".to_owned())
+            })?;
+            recorded.store(tail_start, std::sync::atomic::Ordering::Release);
+            let mut items = fold.interrupted_tail(&outputs)?;
+            let mut marker = turn_aborted();
+            assign_missing_response_item_id(&mut marker);
+            items.push(marker);
+            let end = fold.history().len();
+            let from = if crate::sim::mutated(crate::sim::Mutation::InterruptedTailTruncated) {
+                tail_start.min(end)
+            } else {
+                end
+            };
+            index(from)
+                .and_then(|from| {
+                    let decision = CodexDecision::Splice {
+                        from,
+                        to: index(end)?,
+                        items,
+                    };
+                    decided_by(true, &turn, decision).map(Some)
+                })
+                .map_err(|error| FoldError::Encode(error.to_string()))
+        })
+        .await?;
+    let start = start.load(std::sync::atomic::Ordering::Acquire);
+    let (tail, continued, step) = facts
+        .read(move |fold| {
+            (
+                fold.history().get(start..).map(<[_]>::to_vec),
+                fold.continuation().is_some(),
+                fold.context_step,
+            )
+        })
+        .await?;
+    if continued {
+        let reset = decided(facts, turn_id, CodexDecision::Continued(None))?;
+        facts.commit(reset).await?;
+    }
+    conversation
+        .managed
+        .append_rendered(tail.ok_or(NanocodeError::InvalidAttemptState {
+            detail: "missing interrupted Codex history",
+        })?);
+    conversation.context_step = step;
+    Ok(())
+}
+
 pub(super) async fn fact_compaction(
     steps: Option<&ExecutionSteps>,
     logical_turn: u64,
@@ -549,8 +631,9 @@ pub(super) async fn fact_context_prefix(
     let decision = CodexDecision::ContextPrefix { call_id, header };
     facts
         .commit(decided(facts, steps.operation_id(), decision)?)
-        .await
-        .map(drop)
+        .await?;
+    crate::sim::committed().await;
+    Ok(())
 }
 
 pub(super) async fn fact_rendered(
@@ -566,7 +649,9 @@ pub(super) async fn fact_rendered(
         items: items.to_vec(),
     };
     let fact = decided(facts, steps.operation_id(), decision)?;
-    facts.commit(fact).await.map(drop)
+    facts.commit(fact).await?;
+    crate::sim::committed().await;
+    Ok(())
 }
 
 pub(super) async fn settled_output(
@@ -648,4 +733,204 @@ pub(super) fn named_outputs(
             crate::client::session::folded_item(item, tokens, &format!("{call_id}:{at}"))
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::client::responses::{ContentItem, MessageRole};
+    use crate::durability::CodexExtract;
+    use nanocode_gatelog::{Codec, MemoryGates, ThinkingRetention};
+    use nanocode_gates::{GateConfig, GateFacts, Policy, SharedGates, Window};
+    use nanocode_types::turn_types::EffectClass;
+
+    struct ReadOnlyTools;
+
+    impl nanocode_gates::Tools for ReadOnlyTools {
+        fn effect(&self, _tool: &str) -> EffectClass {
+            EffectClass::None
+        }
+    }
+
+    fn canonical_user(text: &str) -> ResponseItem {
+        ResponseItem::message(MessageRole::User, [ContentItem::input_text(text)])
+    }
+
+    fn reasoning_item(id: &str) -> ResponseItem {
+        serde_json::from_value(serde_json::json!({
+            "type": "reasoning",
+            "id": id,
+            "summary": [{"type": "summary_text", "text": "thinking"}]
+        }))
+        .unwrap()
+    }
+
+    fn function_call_item(call_id: &str) -> ResponseItem {
+        serde_json::from_value(serde_json::json!({
+            "type": "function_call",
+            "id": format!("fc_{call_id}"),
+            "call_id": call_id,
+            "name": "probe",
+            "arguments": "{}"
+        }))
+        .unwrap()
+    }
+
+    fn is_turn_aborted(item: &ResponseItem) -> bool {
+        serde_json::to_string(item)
+            .unwrap()
+            .contains("<turn_aborted>")
+    }
+
+    #[test]
+    fn interrupted_cancel_preserves_output_and_marker_when_custom_reasoning_is_omitted() {
+        let rt = nanocode_executor::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let model = Model::Custom(nanocode_types::CustomModel::new("custom-model"));
+            let mut config = ModelConfig::for_sim(model);
+            config.omit_custom_model_reasoning = true;
+
+            for reasoning_count in [1usize, 2, 3] {
+                let store: SharedGates = Arc::new(MemoryGates::new());
+                let gate_facts = GateFacts::new(GateConfig {
+                    store,
+                    policy: Policy {
+                        codec: Codec::Plain,
+                        at_risk: Default::default(),
+                        seen: Window::Turns(16),
+                        thinking: ThinkingRetention::Session,
+                    },
+                    extract: Arc::new(CodexExtract::new(false, Vec::new())),
+                    tools: Arc::new(ReadOnlyTools),
+                    workspace: None,
+                });
+                let log = gate_facts.log(&format!("session-{reasoning_count}"));
+                let facts = CodexFacts::open(log.clone())
+                    .unwrap()
+                    .keeping_only_facts(true);
+
+                let mut history = vec![canonical_user("turn 1")];
+                for index in 0..reasoning_count {
+                    history.push(reasoning_item(&format!("rs_{index}")));
+                }
+                history.push(ResponseItem::message(
+                    MessageRole::Assistant,
+                    [ContentItem::output_text("done")],
+                ));
+                let mut conversation = ConversationState::new(canonical_user("context"), history);
+                let initial_sent = conversation.managed.generation_request().full().clone();
+                sync_facts(
+                    &facts,
+                    FactRequest {
+                        host_binding: None,
+                        template: serde_json::Map::new(),
+                        tool_output_tokens: 10_000,
+                        prefix: Arc::from([]),
+                        prefix_settings: None,
+                        sent: initial_sent,
+                        render: None,
+                        context: None,
+                        settings: None,
+                        reasoning: None,
+                        continued: None,
+                        turn: "turn-1".to_owned(),
+                    },
+                )
+                .await
+                .unwrap();
+
+                conversation.append([canonical_user("turn 2")]);
+                let request = conversation.managed.generation_request();
+                let sent = super::super::responses::sent_history(&request, model, &config);
+                sync_facts(
+                    &facts,
+                    FactRequest {
+                        host_binding: None,
+                        template: serde_json::Map::new(),
+                        tool_output_tokens: 10_000,
+                        prefix: Arc::from([]),
+                        prefix_settings: None,
+                        sent: sent.full().clone(),
+                        render: None,
+                        context: None,
+                        settings: None,
+                        reasoning: None,
+                        continued: None,
+                        turn: "turn-2".to_owned(),
+                    },
+                )
+                .await
+                .unwrap();
+
+                let fold_len = facts.read(|fold| fold.history().len()).await.unwrap();
+                assert_eq!(
+                    fold_len + reasoning_count,
+                    conversation.managed.history_len()
+                );
+
+                let call = function_call_item("call_1");
+                conversation.append([call.clone()]);
+                fact_model(
+                    &facts,
+                    "turn-2",
+                    "resp_2",
+                    Some("custom-model"),
+                    Some("completed"),
+                    &[call],
+                    None,
+                    false,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+                .await
+                .unwrap();
+
+                let aborted = function_tool_output(
+                    "call_1".to_owned(),
+                    nanocode_code_mode::contract::ToolOutputBody::Text(
+                        "aborted by user after 0.1s".into(),
+                    ),
+                );
+                append_interrupted_facts(&facts, "turn-2", &mut conversation, vec![aborted], 0)
+                    .await
+                    .unwrap();
+
+                let live: Vec<_> = conversation.managed.history().cloned().collect();
+                let live_tail = &live[live.len() - 2..];
+                assert!(
+                    matches!(
+                        &live_tail[0],
+                        ResponseItem::FunctionCallOutput { call_id, .. } if call_id.as_ref() == "call_1"
+                    ),
+                    "R={reasoning_count}: live history dropped tool output: {live_tail:?}"
+                );
+                assert!(
+                    is_turn_aborted(&live_tail[1]),
+                    "R={reasoning_count}: live history dropped turn_aborted: {live_tail:?}"
+                );
+
+                let reopened = nanocode_durability::facts::fold_facts::<CodexFold>(&*log)
+                    .await
+                    .unwrap();
+                let reopened_history = reopened.state().resumable_history();
+                let reopened_tail = &reopened_history[reopened_history.len() - 2..];
+                assert!(
+                    matches!(
+                        &reopened_tail[0],
+                        ResponseItem::FunctionCallOutput { call_id, .. } if call_id.as_ref() == "call_1"
+                    ),
+                    "R={reasoning_count}: reopened fold dropped tool output: {reopened_tail:?}"
+                );
+                assert!(
+                    is_turn_aborted(&reopened_tail[1]),
+                    "R={reasoning_count}: reopened fold dropped turn_aborted: {reopened_tail:?}"
+                );
+            }
+        });
+    }
 }

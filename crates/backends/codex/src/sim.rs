@@ -65,9 +65,29 @@ pub enum Mutation {
     PythonOnlyNativeSearch,
     LegacyPythonOnlyStaleTools,
     CacheWriteDetailsDropped,
+    InterruptedResultDropped,
+    InterruptedTailTruncated,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);
+
+std::thread_local! {
+    static COMMITTED: std::cell::Cell<Option<std::sync::Arc<nanocode_sync::Signal>>> =
+        const { std::cell::Cell::new(None) };
+}
+
+pub fn hold_after_commit() -> std::sync::Arc<nanocode_sync::Signal> {
+    let committed = std::sync::Arc::new(nanocode_sync::Signal::new());
+    COMMITTED.set(Some(std::sync::Arc::clone(&committed)));
+    committed
+}
+
+pub(crate) async fn committed() {
+    if let Some(committed) = COMMITTED.take() {
+        committed.fire();
+        std::future::pending::<()>().await;
+    }
+}
 
 #[doc(hidden)]
 pub use crate::model::run::responses::prefix_key_for_sim;

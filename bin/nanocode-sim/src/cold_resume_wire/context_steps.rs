@@ -114,7 +114,7 @@ impl Wire {
         let count = match kind {
             "" => 0,
             "slow" if self.0 == Backend::Pi => 3,
-            "slow" | "hold_parallel" => 2,
+            "slow" | "hold_parallel" | "pair" => 2,
             _ => 1,
         };
         let calls = NAMES
@@ -184,8 +184,8 @@ impl Wire {
                 for at in 0..calls.len().max(1) {
                     let item = match calls.get(at) {
                         Some((id, _, _)) if kind == "search" => json!({
-                            "type":"tool_search_call", "call_id":id,
-                            "execution":"client", "arguments":{"query":"probe"}
+                            "type":"tool_search_call", "id":format!("tsc_{n}_{at}"),
+                            "call_id":id, "execution":"client", "arguments":{"query":"probe"}
                         }),
                         Some((id, name, args)) => {
                             json!({"type":"function_call", "id":format!("fc_{n}_{at}"),
@@ -688,17 +688,7 @@ impl Wire {
                 return Err("schema-only search result changed".into());
             }
         }
-        self.1.replies.set([Reply::Tools(70_000, "hold")].into());
-        let turn = agent
-            .prompt(PromptRequest::new("cancel the probe").request_id("cancel"))
-            .await
-            .map_err(|e| e.to_string())?;
-        self.1.holding.wait().await;
-        turn.cancel().await.map_err(|e| e.to_string())?;
-        let result = turn.result().await;
-        if !matches!(result, Err(nanocode::NanocodeError::TurnCancelled)) {
-            return Err(format!("held tool did not cancel: {:?}", result.err()));
-        }
+        self.cancel_held(agent, None).await?;
         self.1
             .replies
             .set([Reply::Tools(70_000, "plain"), Reply::Done].into());
@@ -711,6 +701,154 @@ impl Wire {
             || !outputs(after)?.last().unwrap().to_string().contains(line)
         {
             return Err("cancelled placeholder consumed a step".into());
+        }
+        Ok(())
+    }
+
+    async fn cancel_held(
+        &self,
+        agent: &Agent,
+        commit: Option<&nanocode_gates::GateFactLog>,
+    ) -> Result<(), String> {
+        self.1.replies.set([Reply::Tools(70_000, "hold")].into());
+        let turn = agent
+            .prompt(PromptRequest::new("cancel the probe").request_id("cancel"))
+            .await
+            .map_err(|e| e.to_string())?;
+        self.1.holding.wait().await;
+        if let Some(log) = commit {
+            use nanocode_durability_core::{EffectResult, Fact};
+            let output =
+                serde_json::value::to_raw_value(&json!({"output":"saved", "success":true}))
+                    .map_err(|e| e.to_string())?;
+            log.append_at_tip(Box::new(move |_, sink| {
+                sink.append(Fact::EffectResult(EffectResult {
+                    call_id: "call_1_0".into(),
+                    output: nanocode_durability_core::Value::Inline(output),
+                    duration_ns: None,
+                    status: Some("completed".into()),
+                    tool: Some("probe".into()),
+                    structured_result: None,
+                }))
+            }))
+            .await
+            .map_err(|e| e.to_string())?;
+        }
+        turn.cancel().await.map_err(|e| e.to_string())?;
+        let result = turn.result().await;
+        if !matches!(result, Err(nanocode::NanocodeError::TurnCancelled)) {
+            return Err(format!("held tool did not cancel: {:?}", result.err()));
+        }
+        Ok(())
+    }
+
+    async fn edge_cancel(&self, session: &str, kind: &'static str) -> Result<(), String> {
+        let gates = MeteredGates::new();
+        let facts = open_read_only_gate_facts(&gates, self.extract());
+        let log = facts.log(session);
+        let (agent, _) = self.open_with_facts(Some(facts), session, true).await?;
+        self.1.replies.set([Reply::Tools(25_000, kind)].into());
+        let committed = nanocode_backend_codex::sim::hold_after_commit();
+        let turn = agent
+            .prompt(PromptRequest::new("cancel after commit").request_id("cancel_after_commit"))
+            .await
+            .map_err(|e| e.to_string())?;
+        committed.wait().await;
+        turn.cancel().await.map_err(|e| e.to_string())?;
+        let result = turn.result().await;
+        if !matches!(result, Err(nanocode::NanocodeError::TurnCancelled)) {
+            return Err(format!(
+                "Codex {kind} commit did not cancel: {:?}",
+                result.err()
+            ));
+        }
+        log.ack().await.map_err(|e| e.to_string())?;
+        let cold = MeteredGates::from_memory(gates.inner.copied());
+        self.1.replies.set([Reply::Done, Reply::Done].into());
+        run_prompt(&agent, "next", "continue").await?;
+        let restored = open_read_only_gate_facts(&cold, self.extract());
+        let (reopened, _) = self.open_with_facts(Some(restored), session, false).await?;
+        run_prompt(&reopened, "next", "continue").await?;
+        let requests = self.1.requests.get();
+        let [_, live, restored] = requests.as_slice() else {
+            return Err(format!(
+                "unexpected request count after Codex {kind} cancellation"
+            ));
+        };
+        let aborted = |request: &Value| -> Result<Vec<Value>, String> {
+            let items = history(request)?;
+            let from = items.iter().position(|item| item["call_id"] == "call_1_0");
+            let to = items
+                .iter()
+                .rposition(|item| canonical_json(item).contains("<turn_aborted>"));
+            match (from, to) {
+                (Some(from), Some(to)) if from <= to => Ok(items[from..=to].to_vec()),
+                _ => Err(format!("Codex {kind} cancellation left no aborted tail")),
+            }
+        };
+        let tail = aborted(live)?;
+        let text = canonical_json(&Value::Array(tail.clone()));
+        let results = outputs(live)?;
+        let context = |output: &Value| output.to_string().contains("[Context: 25%");
+        let settled = match kind {
+            "search" => {
+                text.matches("\"tool_search_output\"").count() == 1
+                    && text.contains("tool_search is not a top-level tool")
+            }
+            "pair" => {
+                matches!(results.as_slice(), [first, second] if context(first) && *second == "second")
+            }
+            _ => matches!(results.as_slice(), [first] if context(first)),
+        };
+        if !settled || text.matches("<turn_aborted>").count() != 1 || tail != aborted(restored)? {
+            return Err(format!(
+                "Codex {kind} cancelled after commit: live {text}, reopened {}",
+                canonical_json(&Value::Array(aborted(restored)?))
+            ));
+        }
+        Ok(())
+    }
+
+    async fn codex_cancel(&self, session: &str, committed: bool) -> Result<(), String> {
+        let gates = MeteredGates::new();
+        let facts = open_read_only_gate_facts(&gates, self.extract());
+        let log = facts.log(session);
+        let (agent, _) = self.open_with_facts(Some(facts), session, true).await?;
+        self.cancel_held(&agent, committed.then_some(log.as_ref()))
+            .await?;
+        log.ack().await.map_err(|e| e.to_string())?;
+        let cold = MeteredGates::from_memory(gates.inner.copied());
+        self.1.replies.set([Reply::Done, Reply::Done].into());
+        run_prompt(&agent, "next", "continue").await?;
+        let restored = open_read_only_gate_facts(&cold, self.extract());
+        let (reopened, _) = self.open_with_facts(Some(restored), session, false).await?;
+        run_prompt(&reopened, "next", "continue").await?;
+        let requests = self.1.requests.get();
+        let [_, live, restored] = requests.as_slice() else {
+            return Err("unexpected request count after Codex cancellation".into());
+        };
+        let results = outputs(live)?;
+        let expected = if committed {
+            results == [json!("saved")]
+        } else {
+            matches!(results.as_slice(), [Value::String(text)] if text.starts_with("aborted by user"))
+        };
+        let cancelled = |request: &Value| -> Result<Vec<Value>, String> {
+            Ok(history(request)?
+                .iter()
+                .filter(|item| {
+                    item["type"] == "function_call_output"
+                        || canonical_json(item).contains("<turn_aborted>")
+                })
+                .cloned()
+                .collect())
+        };
+        let tail = cancelled(live)?;
+        if !expected || tail.len() != 2 || tail != cancelled(restored)? {
+            return Err(format!(
+                "Codex cancelled history: live {results:?}, reopened {:?}",
+                outputs(restored)?
+            ));
         }
         Ok(())
     }
@@ -952,6 +1090,24 @@ pub(super) async fn check(seed: u64, stats: &mut ColdResumeWireStats) -> Result<
                 let checkpointed = Wire(backend, Arc::default(), scope(true, exact));
                 let agent = checkpointed.open(None, &session, true).await?;
                 checkpointed.cancel(&agent).await?;
+            }
+            if backend == Backend::Codex {
+                let kind = ["pair", "search", "plain"][seed as usize % 3];
+                let mut context = scope(true, exact);
+                if kind == "search" {
+                    Arc::get_mut(&mut context)
+                        .ok_or("shared Codex session context")?
+                        .settings
+                        .python_only = Some(true);
+                }
+                Wire(backend, Arc::default(), context)
+                    .edge_cancel(&session, kind)
+                    .await?;
+                for committed in [false, true] {
+                    let interrupted = Wire(backend, Arc::default(), scope(true, exact));
+                    interrupted.codex_cancel(&session, committed).await?;
+                    stats.cold_resumes += 1;
+                }
             }
             if backend == Backend::Claude {
                 let parallel = Wire(backend, Arc::default(), scope(true, exact));

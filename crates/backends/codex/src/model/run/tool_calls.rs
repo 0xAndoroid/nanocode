@@ -726,7 +726,10 @@ impl ModelRun {
             turn_id,
             mut context,
         } = batch;
-        self.active_tool_batch_started_at = Some(Instant::now());
+        self.active_tool_batch = Some(ActiveToolBatch {
+            started_at: Instant::now(),
+            appended: 0,
+        });
         let mut prepared = Vec::with_capacity(calls.len());
         for call in calls {
             let active = self.prepare_model_tool_call(call_index, &call)?;
@@ -974,10 +977,14 @@ impl ModelRun {
             } else {
                 false
             };
+            let before = conversation.managed.history_len();
             if applied {
                 conversation.managed.append_rendered(items);
             } else {
                 conversation.append(items);
+            }
+            if let Some(batch) = &mut self.active_tool_batch {
+                batch.appended += conversation.managed.history_len() - before;
             }
         }
         self.finish_active_tool_batch_wall();
@@ -1075,8 +1082,8 @@ impl ModelRun {
     }
 
     pub(super) fn finish_active_tool_batch_wall(&mut self) {
-        if let Some(started_at) = self.active_tool_batch_started_at.take() {
-            self.stats.tool_wall_duration_ns += elapsed_ns(started_at);
+        if let Some(batch) = self.active_tool_batch.take() {
+            self.stats.tool_wall_duration_ns += elapsed_ns(batch.started_at);
         }
     }
 

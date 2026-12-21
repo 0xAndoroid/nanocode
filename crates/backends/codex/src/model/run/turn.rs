@@ -325,7 +325,7 @@ impl ModelRun {
             }
             Ok(ModelTaskOutcome::Cancelled) => {
                 self.terminate_turn_cells().await;
-                let checkpoint = self.commit_cancelled_checkpoint().await?;
+                let checkpoint = self.commit_interrupted_checkpoint().await?;
                 let error = NanocodeError::TurnCancelled;
                 let message = error.to_string();
                 self.events
@@ -380,8 +380,7 @@ impl ModelRun {
                     })
                 } else {
                     self.terminate_turn_cells().await;
-                    let settled = self.settled_aborts().await?;
-                    Some(self.commit_interrupted_checkpoint(settled)?)
+                    Some(self.commit_interrupted_checkpoint().await?)
                 };
                 let message = error.to_string();
                 self.events
@@ -842,10 +841,8 @@ impl ModelRun {
         ))
     }
 
-    pub(super) fn commit_interrupted_checkpoint(
-        &mut self,
-        mut settled: HashMap<String, ResponseItem>,
-    ) -> Result<ModelCheckpoint> {
+    async fn commit_interrupted_checkpoint(&mut self) -> Result<ModelCheckpoint> {
+        let mut settled = self.settled_aborts().await?;
         let mut aborted_outputs = Vec::with_capacity(self.active_tool_calls.len());
         let mut terminated = std::mem::take(&mut self.terminated_cell_output);
         for call in std::mem::take(&mut self.active_tool_calls) {
@@ -897,6 +894,7 @@ impl ModelRun {
                 CodeCallKind::ToolSearch => tool_search_output(call.call_id.clone(), Vec::new()),
             });
         }
+        let appended = self.active_tool_batch.as_ref().map(|batch| batch.appended);
         self.finish_active_tool_batch_wall();
         let session = self
             .session
@@ -904,19 +902,18 @@ impl ModelRun {
             .ok_or(NanocodeError::InvalidAttemptState {
                 detail: "interrupted turn did not have a model session",
             })?;
-        session.conversation.append(aborted_outputs);
-        session.conversation.append([turn_aborted()]);
+        super::facts::append_interrupted(
+            self.execution_steps.as_ref().zip(appended),
+            &mut session.conversation,
+            aborted_outputs,
+        )
+        .await?;
         session.conversation.commit_interrupted();
         Ok(Self::checkpoint_from_session(
             session,
             false,
             self.global_instructions.clone(),
         ))
-    }
-
-    async fn commit_cancelled_checkpoint(&mut self) -> Result<ModelCheckpoint> {
-        let settled = self.settled_aborts().await?;
-        self.commit_interrupted_checkpoint(settled)
     }
 
     async fn settled_aborts(&mut self) -> Result<HashMap<String, ResponseItem>> {

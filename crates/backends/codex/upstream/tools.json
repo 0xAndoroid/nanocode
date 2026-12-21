@@ -61,11 +61,11 @@
     },
     {
       "path": "src/model/run/mod.rs",
-      "sha256": "578724b3f134f45a957253bb9f4bbdca33b93ec6241eca41e2d79fa42e605e22"
+      "sha256": "68f4284516073b0053ea79d11bdaa05caa4a101e6dd8f0c87e1d25cf4a932ec9"
     },
     {
       "path": "src/model/run/turn.rs",
-      "sha256": "a12ca041d1236eae4672b21cfa301ac75a4cfb37b06fa7b223db24c79e951592"
+      "sha256": "4e7ddb2227ddebab5e5b7101d695725d5811425c229aa889d5954d3495e44cec"
     },
     {
       "path": "src/model/run/lifecycle.rs",
@@ -77,7 +77,7 @@
     },
     {
       "path": "src/model/run/tool_calls.rs",
-      "sha256": "89a9b0645b0b6ff9f274adc19c69a91610170fe0da5da5d56fe2884de0611b91"
+      "sha256": "5e2a7af4216bbe81586aa2c68a34cd06318efe1f7cb269d736496bb6aaf8dd6d"
     },
     {
       "path": "src/model/run/continuation.rs",
