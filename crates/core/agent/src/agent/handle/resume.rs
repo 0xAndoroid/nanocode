@@ -42,6 +42,25 @@ pub(super) fn resume_turn<'a>(
             Ok(turn) => turn,
             Err(error) => return Err(super::refused(durable.as_ref(), &this.requests, error).await),
         };
+        if let Some((turns, id)) = &durable
+            && !super::super::backend::sim::mutated(
+                super::super::backend::sim::Mutation::ResumedBeforeClose,
+            )
+        {
+            let (turns, id) = (Arc::clone(turns), id.clone());
+            return super::tracked(
+                Some(claim),
+                None,
+                Box::pin(async move {
+                    let result = turn.result.await;
+                    match super::turn_ending(&result) {
+                        Some(ending) => turns.end(id, ending).await,
+                        None => result.map(drop),
+                    }
+                }),
+            )
+            .await;
+        }
         drop(this.finishing(durable, None, Some(claim), None, turn.result));
         Ok(())
     })

@@ -115,6 +115,10 @@ pub struct CellJournalUpdate {
 }
 
 pub trait CellJournalSink: Send + Sync + 'static {
+    fn retains_all_dispatched_calls(&self) -> bool {
+        false
+    }
+
     fn save(&self, update: CellJournalUpdate) -> HostFuture<'static, Result<(), String>>;
 
     fn forget(&self, session_id: &str, cell_id: u64) -> HostFuture<'static, ()>;
@@ -702,17 +706,19 @@ impl CellJournals {
         }
         match sink.load(session_id).await {
             Ok(cells) => {
-                self.0.calls.update(|calls| {
-                    for cell in &cells {
-                        calls.insert((cell.session_id.clone(), cell.origin_call_id.clone()));
-                        if let Some(observer) = &cell.observer_call_id {
-                            calls.insert((cell.session_id.clone(), observer.clone()));
+                if sink.retains_all_dispatched_calls() {
+                    self.0.calls.update(|calls| {
+                        for cell in &cells {
+                            calls.insert((cell.session_id.clone(), cell.origin_call_id.clone()));
+                            if let Some(observer) = &cell.observer_call_id {
+                                calls.insert((cell.session_id.clone(), observer.clone()));
+                            }
                         }
-                    }
-                });
-                self.0
-                    .listed
-                    .update(|listed| listed.insert(session_id.to_owned()));
+                    });
+                    self.0
+                        .listed
+                        .update(|listed| listed.insert(session_id.to_owned()));
+                }
                 self.restore(session_id, cells, None, HashMap::new());
             }
             Err(error) => nanocode_trace::warn!(
@@ -823,9 +829,16 @@ impl CellJournals {
     }
 
     pub(super) fn register(&self, record: &Arc<CellRecord>) {
-        self.0.calls.update(|calls| {
-            calls.insert((record.session_id.clone(), record.origin_call_id.clone()))
-        });
+        if self
+            .0
+            .sink
+            .as_ref()
+            .is_some_and(|sink| sink.retains_all_dispatched_calls())
+        {
+            self.0.calls.update(|calls| {
+                calls.insert((record.session_id.clone(), record.origin_call_id.clone()))
+            });
+        }
         let record = Arc::downgrade(record);
         self.0.cells.update(|cells| {
             cells.retain(|cell| cell.strong_count() > 0);

@@ -1,4 +1,5 @@
 mod lazy;
+mod restart;
 
 use std::{
     collections::{HashMap, HashSet},
@@ -73,11 +74,12 @@ pub enum CellCallsMutation {
     UnsharedToolMetadata,
     FailureDropsDelivered,
     ForceRemote10sYield,
+    RestartClosesLink,
     CellsUngated,
 }
 
 impl CellCallsMutation {
-    const ALL: [Self; 17] = [
+    const ALL: [Self; 18] = [
         Self::None,
         Self::CrossResults,
         Self::RootRecoveryUnbound,
@@ -94,6 +96,7 @@ impl CellCallsMutation {
         Self::UnsharedToolMetadata,
         Self::FailureDropsDelivered,
         Self::ForceRemote10sYield,
+        Self::RestartClosesLink,
         Self::CellsUngated,
     ];
 
@@ -121,6 +124,7 @@ impl CellCallsMutation {
             Self::UnsharedToolMetadata => "unshared_tool_metadata",
             Self::FailureDropsDelivered => "failure_drops_delivered",
             Self::ForceRemote10sYield => "force_remote_10s_yield",
+            Self::RestartClosesLink => "restart_closes_link",
             Self::CellsUngated => "cells_ungated",
         }
     }
@@ -1721,6 +1725,9 @@ fn simulate(seed: u64, mutation: CellCallsMutation) -> CellCallsOutcome {
             lazy::lazy_gate(seed, &clock, mutation == CellCallsMutation::CellsUngated)
         })
     };
+    let remote_restart = crate::host::entered(seed, &Clock::new(), || {
+        restart::run(mutation == CellCallsMutation::RestartClosesLink)
+    });
     let remote_yield = {
         let clock = Clock::new();
         crate::host::entered(seed, &clock, || {
@@ -1740,6 +1747,7 @@ fn simulate(seed: u64, mutation: CellCallsMutation) -> CellCallsOutcome {
         .and_then(|()| registry)
         .and_then(|()| shared)
         .and_then(|()| remote_yield)
+        .and_then(|()| remote_restart)
         .and_then(|()| lazy)
         .and_then(|()| root_recovery(seed, mutation))
         .and_then(|()| held_journals(seed, mutation))

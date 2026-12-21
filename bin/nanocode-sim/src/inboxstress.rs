@@ -16,6 +16,10 @@ use nanocode::{
     ClaudeClient, HarnessFamily, HostFuture, ModelSelection, Nanocode, Thinking, Tools,
     backend::Prompt,
     claude::transport::{HttpError, HttpFuture, HttpRequest, HttpResponse, HttpTransport},
+    codex::transport::host::{
+        ConnectedHost, HostConnectRequest, HostError, HostHttpResponse, HostTransport,
+        send_http,
+    },
     durability::SessionRecord,
     session_host::{
         Delivery, Guarded, InboxHost, LoggedEvent, MovedQueued, Next, PassEnd, Replaced,
@@ -36,7 +40,9 @@ use crate::{
 };
 
 const SESSION: &str = "inbox-stress";
+const CODEX_SESSION: &str = "0190f5a2-7c1e-7000-8000-00000000b0c5";
 const MODEL: &str = "claude-haiku-5-5";
+const CODEX_MODEL: &str = "gpt-6-luna";
 const RUNNING_MARK: &str = "Script running with cell ID ";
 const EPOCHS_MAX: u64 = 6;
 const CRASH_AFTER: Duration = Duration::from_secs(600);
@@ -59,18 +65,20 @@ pub enum InboxStressMutation {
     MoveUsesUnreservedPrompt,
     EditRetrySkipsReceipt,
     RejectedTurnRetries,
+    CodexRejectedRetried,
     SteerOpenUnread,
     SteerUnacked,
 }
 
 impl InboxStressMutation {
-    const ALL: [Self; 8] = [
+    const ALL: [Self; 9] = [
         Self::None,
         Self::CancelSkipsSteerGuard,
         Self::EditSkipsSteerGuard,
         Self::MoveUsesUnreservedPrompt,
         Self::EditRetrySkipsReceipt,
         Self::RejectedTurnRetries,
+        Self::CodexRejectedRetried,
         Self::SteerOpenUnread,
         Self::SteerUnacked,
     ];
@@ -89,6 +97,7 @@ impl InboxStressMutation {
             Self::MoveUsesUnreservedPrompt => "move_uses_unreserved_prompt",
             Self::EditRetrySkipsReceipt => "edit_retry_skips_receipt",
             Self::RejectedTurnRetries => "rejected_turn_retries",
+            Self::CodexRejectedRetried => "codex_rejected_retried",
             Self::SteerOpenUnread => nanocode_gates::sim::Mutation::SteerOpenUnread.name(),
             Self::SteerUnacked => "steer_unacked",
         }
@@ -144,9 +153,10 @@ enum Case {
     CancelBeforeMove,
     RetryEditWhileSteering,
     FirstCallRejected,
+    CodexFirstCallRejected,
 }
 
-const CASES: [Case; 15] = [
+const CASES: [Case; 16] = [
     Case::FollowUpAtPassEnd,
     Case::FollowUpAtPassEndCrash,
     Case::CancelQueuedWhileRunning,
@@ -162,6 +172,7 @@ const CASES: [Case; 15] = [
     Case::CancelBeforeMove,
     Case::RetryEditWhileSteering,
     Case::FirstCallRejected,
+    Case::CodexFirstCallRejected,
 ];
 
 #[derive(Default)]
@@ -181,6 +192,59 @@ enum Reply {
 }
 
 struct WireTransport(Arc<Wire>);
+
+#[derive(Clone)]
+struct CodexWire(Arc<Wire>);
+
+impl nanocode::http::Sender for CodexWire {
+    fn send(
+        &self,
+        _request: nanocode::http::Request,
+    ) -> nanocode::http::BoxFuture<'_, Result<nanocode::http::Response, nanocode::http::Error>> {
+        Box::pin(async move {
+            nanocode_platform::sleep(Duration::from_millis(20)).await;
+            self.0.calls.update(|calls| *calls += 1);
+            let body = json!({"error": {"message": "Unsupported parameter: 'reasoning.summary' is not supported with this model.", "type": "invalid_request_error", "param": "reasoning.summary", "code": "unsupported_parameter"}}).to_string();
+            let mut headers = nanocode_http::types::HeaderMap::new();
+            headers.insert(
+                nanocode_http::types::header::CONTENT_TYPE,
+                nanocode_http::types::HeaderValue::from_static("application/json"),
+            );
+            Ok(nanocode::http::Response::new(
+                nanocode_http::types::StatusCode::BAD_REQUEST,
+                headers,
+                Box::pin(nanocode_sync::stream::once(
+                    async move { Ok(body.into_bytes()) },
+                )),
+            ))
+        })
+    }
+}
+
+impl HostTransport for CodexWire {
+    fn connect<'a>(
+        &'a self,
+        _request: HostConnectRequest<'a>,
+    ) -> nanocode::codex::transport::host::HostFuture<'a, Result<ConnectedHost, HostError>> {
+        Box::pin(async { Err(HostError::new("the simulated host serves HTTPS only")) })
+    }
+
+    fn http<'a>(
+        &'a self,
+        request: HostConnectRequest<'a>,
+        body: &'a str,
+    ) -> nanocode::codex::transport::host::HostFuture<'a, Result<HostHttpResponse, HostError>> {
+        Box::pin(send_http(self, request, body))
+    }
+
+    fn sleep<'a>(
+        &'a self,
+        _session_id: &'a str,
+        duration: Duration,
+    ) -> nanocode::codex::transport::host::HostFuture<'a, ()> {
+        Box::pin(nanocode_platform::sleep(duration))
+    }
+}
 
 fn messages(body: &str) -> Vec<Value> {
     serde_json::from_str::<Value>(body)
@@ -404,33 +468,55 @@ struct Process {
     inbox: TurnInbox<GateLog>,
     pump: HostFuture<'static, ()>,
     runtime: Nanocode,
+    session: &'static str,
 }
 
-async fn open_gatelog(gates: &Arc<MemoryGates>, wire: &Arc<Wire>, host: &Arc<Host>, pins: bool) -> Result<Process, String> {
+async fn open_gatelog(gates: &Arc<MemoryGates>, wire: &Arc<Wire>, host: &Arc<Host>, case: Case) -> Result<Process, String> {
+    let pins = !matches!(case, Case::FirstCallRejected | Case::CodexFirstCallRejected);
+    let codex = case == Case::CodexFirstCallRejected;
+    let session = if codex { CODEX_SESSION } else { SESSION };
+    let tools = vec!["exec".to_owned(), "wait".to_owned()];
+    let extract: Arc<dyn nanocode_gates::Extract> = if codex {
+        Arc::new(nanocode_backend_codex::durability::CodexExtract::new(false, tools))
+    } else {
+        Arc::new(nanocode::claude::durability::ClaudeExtract::new(tools))
+    };
     let facts = GateFacts::new(GateConfig {
         store: Arc::clone(gates) as SharedGates,
         policy: nanocode_gates::Policy { codec: Codec::Plain, at_risk: Default::default(), seen: nanocode_gates::Window::Turns(8), thinking: nanocode_gatelog::ThinkingRetention::Session },
-        extract: Arc::new(nanocode::claude::durability::ClaudeExtract::new(vec!["exec".to_owned(), "wait".to_owned()])),
+        extract,
         tools: Arc::new(NoEffects),
         workspace: None,
     });
     let facts = Arc::new(if pins { facts.pin_model_boundaries() } else { facts });
     let store = nanocode::session_store(GateStateStore::new(Arc::clone(&facts)))
         .map_err(|error| format!("session store: {error}"))?;
-    let gate_log = GateLog::open(facts.log(SESSION), SESSION).await.map_err(|error| format!("gate log: {error}"))?.acknowledging(pins);
-    let claude = ClaudeClient::messages_api("http://model.sim/v1", "sk-sim", Duration::from_secs(10), Duration::from_secs(120))
-        .map_err(|error| format!("claude client: {error}"))?.with_transport(WireTransport(Arc::clone(wire)));
+    let gate_log = GateLog::open(facts.log(session), session).await.map_err(|error| format!("gate log: {error}"))?.acknowledging(pins);
     let tools = Tools::builder().without_defaults().build().map_err(|error| format!("tools: {error}"))?;
-    let builder = Nanocode::builder().claude(nanocode::ClaudeHarness::new(claude)).tools(tools).runner_management(false)
-        .thinking(Thinking::Low).workspace(std::path::PathBuf::from("/nonexistent/nanocode-sim")).durability(store.clone());
+    let builder = Nanocode::builder().tools(tools).runner_management(false)
+        .thinking(Thinking::Low).workspace(if codex { std::env::temp_dir() } else { std::path::PathBuf::from("/nonexistent/nanocode-sim") }).durability(store.clone());
+    let (builder, selection) = if codex {
+        let openai = nanocode::OpenAi::builder(nanocode::codex::OpenAiAuth::api_key("sk-sim"))
+            .api_base_url("http://model.sim/v1")
+            .transport(nanocode::codex::transport::ResponsesTransport::Https)
+            .host_transport(CodexWire(Arc::clone(wire)))
+            .model(nanocode::codex::Model::Luna)
+            .build()
+            .map_err(|error| format!("openai client: {error}"))?;
+        (builder.openai(nanocode::CodexHarness::new(openai)), ModelSelection::new(HarnessFamily::Codex, CODEX_MODEL))
+    } else {
+        let claude = ClaudeClient::messages_api("http://model.sim/v1", "sk-sim", Duration::from_secs(10), Duration::from_secs(120))
+            .map_err(|error| format!("claude client: {error}"))?.with_transport(WireTransport(Arc::clone(wire)));
+        (builder.claude(nanocode::ClaudeHarness::new(claude)), ModelSelection::new(HarnessFamily::Claude, MODEL))
+    };
     let runtime = if pins { builder.gate_turns(facts) } else { builder }
         .build().map_err(|error| format!("runtime build: {error}"))?;
-    let record = SessionRecord::root(SESSION, ModelSelection::new(HarnessFamily::Claude, MODEL), None);
+    let record = SessionRecord::root(session, selection, None);
     let inbox_host: Arc<dyn InboxHost> = Arc::clone(host) as Arc<dyn InboxHost>;
     let gate_log = Arc::new(gate_log);
     let (inbox, pump) = TurnInbox::open((*runtime).clone(), &store, record, gate_log, inbox_host, Duration::from_millis(5))
         .await.map_err(|error| format!("open inbox: {error}"))?;
-    Ok(Process { inbox, pump, runtime })
+    Ok(Process { inbox, pump, runtime, session })
 }
 
 fn submission(request_id: &str, prompt: &str) -> Submission {
@@ -637,7 +723,7 @@ async fn direct(process: &Process, world: &World) -> Result<(), String> {
     let wire = &world.wire;
     let jitter = Duration::from_millis(world.seed % 23);
     match world.case {
-        Case::FirstCallRejected => {}
+        Case::FirstCallRejected | Case::CodexFirstCallRejected => {}
         Case::FollowUpAtPassEnd => {
             until(|| wire.at_gate.load(Ordering::Acquire)).await;
             wire.gate.store(false, Ordering::Release);
@@ -794,7 +880,7 @@ async fn drive(process: &Process, world: &World) -> Result<(), String> {
             Ok(nanocode::session_host::Driven::Idle) => {
                 let settled = process
                     .runtime
-                    .settle(SESSION)
+                    .settle(process.session)
                     .await
                     .map_err(|error| format!("settle: {error}"))?;
                 let queued = process
@@ -986,7 +1072,7 @@ fn simulate_case(seed: u64, case: Case, mutation: InboxStressMutation) -> (Run, 
         host: Arc::new(Host::default()),
         script: Script::default(),
     };
-    if case == Case::FirstCallRejected {
+    if matches!(case, Case::FirstCallRejected | Case::CodexFirstCallRejected) {
         world.wire.fail_root.store(true, Ordering::Release);
     } else {
         world.wire.gate.store(true, Ordering::Release);
@@ -1000,7 +1086,7 @@ fn simulate_case(seed: u64, case: Case, mutation: InboxStressMutation) -> (Run, 
             &clock,
             &format!("inbox_stress {case:?} {number}"),
             async {
-                let mut process = open_gatelog(&world.gates, &world.wire, &world.host, world.case != Case::FirstCallRejected).await?;
+                let mut process = open_gatelog(&world.gates, &world.wire, &world.host, world.case).await?;
                 let mut pump = std::mem::replace(&mut process.pump, Box::pin(async {}));
                 pumped(&mut pump, serve(&process, &world)).await
             },
@@ -1053,14 +1139,14 @@ fn simulate_case(seed: u64, case: Case, mutation: InboxStressMutation) -> (Run, 
         | Case::CancelBeforeMove
         | Case::RetryEditWhileSteering => vec![R1, F1],
         Case::CancelQueuedWhileRunning => vec![R1, QUEUED],
-        Case::FirstCallRejected => vec![R1],
+        Case::FirstCallRejected | Case::CodexFirstCallRejected => vec![R1],
     };
     let (_, seen) = epoch(
         seed,
         &clock,
         &format!("inbox_stress verify {case:?}"),
         async {
-            let mut process = open_gatelog(&world.gates, &world.wire, &world.host, world.case != Case::FirstCallRejected).await?;
+            let mut process = open_gatelog(&world.gates, &world.wire, &world.host, world.case).await?;
             let mut pump = std::mem::replace(&mut process.pump, Box::pin(async {}));
             pumped(&mut pump, inspect(&process, &ids)).await
         },
@@ -1137,7 +1223,7 @@ fn judge_case(run: &mut Run, world: &World, seen: &Seen, moved: bool) {
     let r1 = ended(world, seen, R1);
     let r1_answer = r1.answer.clone().unwrap_or_default();
     match case {
-        Case::FirstCallRejected => {
+        Case::FirstCallRejected | Case::CodexFirstCallRejected => {
             let calls = *world.wire.calls.get();
             run.check(
                 r1.state == Some(TurnState::Failed) && calls == 1,
@@ -1339,6 +1425,11 @@ fn simulate(seed: u64, only: Option<&str>, mutation: InboxStressMutation) -> Out
         nanocode::session_host::inbox_sim::Mutation::RejectedTurnRetries
     } else {
         nanocode::session_host::inbox_sim::Mutation::None
+    });
+    nanocode_backend_codex::client::sim::mutate(if mutation == InboxStressMutation::CodexRejectedRetried {
+        nanocode_backend_codex::client::sim::Mutation::RejectedRetried
+    } else {
+        nanocode_backend_codex::client::sim::Mutation::None
     });
     nanocode_gates::sim::mutate(if mutation == InboxStressMutation::SteerOpenUnread {
         nanocode_gates::sim::Mutation::SteerOpenUnread

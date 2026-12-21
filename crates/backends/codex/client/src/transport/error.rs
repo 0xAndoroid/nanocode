@@ -6,7 +6,7 @@ use super::RetryAfter;
 
 use super::api_error::{
     api_error_has_code, api_error_is_checkpoint_missing, api_error_is_connection_expired,
-    api_error_is_content_filter, api_error_is_terminal, api_error_throttle,
+    api_error_is_content_filter, api_error_is_terminal, api_error_status, api_error_throttle,
     invalid_tool_schema_path, retryable_api_error, retryable_api_error_received,
 };
 
@@ -423,6 +423,25 @@ impl ResponsesError {
         }
     }
 
+    #[must_use]
+    pub fn rejected(&self) -> bool {
+        if self.retry_advice().is_some()
+            || self.is_checkpoint_missing()
+            || self.throttled_for().is_some()
+        {
+            return false;
+        }
+        match self {
+            Self::HttpRejected { status, .. } | Self::HandshakeRejected { status, .. } => {
+                rejected_status(*status)
+            }
+            Self::Api { event, .. } => {
+                api_error_is_terminal(event) || api_error_status(event).is_some_and(rejected_status)
+            }
+            _ => false,
+        }
+    }
+
     pub(crate) fn is_patient(&self) -> bool {
         match self {
             Self::HttpRejected { status, .. } | Self::HandshakeRejected { status, .. } => {
@@ -821,6 +840,10 @@ fn produced_output(item: &serde_json::Value) -> bool {
         Some("message") => has_non_empty_parts(item),
         _ => true,
     }
+}
+
+const fn rejected_status(status: u16) -> bool {
+    matches!(status, 400..=499) && !matches!(status, 408 | 409 | 425 | 429)
 }
 
 fn invalid_provider_stream(detail: &str) -> bool {
