@@ -504,7 +504,82 @@ async fn resumed(
     }
     drop(agents);
     drop(runtime.shutdown().await);
+    if !lanes.code {
+        return replayed_steers(lanes, gates).await;
+    }
     Ok(())
+}
+
+async fn replayed_steers(
+    lanes: &Lanes,
+    gates: &Arc<nanocode_gatelog::MemoryGates>,
+) -> Result<(), String> {
+    use nanocode_durability_core::FactLogs;
+    let mut wrong = Vec::new();
+    for lane in &lanes.lanes {
+        let extract: Arc<dyn nanocode_gates::Extract> = match lane.backend {
+            Backend::Claude => Arc::new(nanocode::gates::ClaudeExtract::new(vec![TOOL.to_owned()])),
+            Backend::Codex => Arc::new(nanocode::gates::CodexExtract::new(
+                false,
+                vec![TOOL.to_owned()],
+            )),
+            Backend::Gemini => continue,
+        };
+        let (state, logs) = nanocode::gates::gate_sessions(
+            Arc::clone(gates) as nanocode_gates::SharedGates,
+            extract,
+        );
+        let store =
+            nanocode::session_store(state).map_err(|error| format!("session store: {error}"))?;
+        let stored = store
+            .load(lane.session)
+            .await
+            .and_then(nanocode::durability::StoredSession::into_transcript)
+            .map_err(|error| format!("{:?} stored transcript: {error}", lane.backend))?;
+        let mut history = logs
+            .facts()
+            .history(lane.session.to_owned())
+            .await
+            .map_err(|error| format!("{:?} gate history: {error}", lane.backend))?
+            .ok_or_else(|| format!("{:?} missing gate history", lane.backend))?;
+        let legacy = serde_json::from_value(history["transcript"].take())
+            .map_err(|error| format!("{:?} gate transcript: {error}", lane.backend))?;
+        let steer = lane.steer();
+        for (kind, items) in [("stored", stored), ("JSON", legacy)] {
+            if let Err(error) = replayed_steer(&items, &steer) {
+                wrong.push(format!("{:?} {kind}: {error}", lane.backend));
+            }
+        }
+    }
+    if wrong.is_empty() {
+        Ok(())
+    } else {
+        Err(wrong.join("; "))
+    }
+}
+
+fn replayed_steer(
+    items: &[nanocode::durability::TranscriptItem],
+    steer: &str,
+) -> Result<(), String> {
+    use nanocode::durability::TranscriptItem;
+    let mut placed = Vec::new();
+    let mut result = None;
+    for (at, item) in items.iter().enumerate() {
+        match item {
+            TranscriptItem::ToolResult { output, .. } if output.contains(MARKER) => {
+                result = Some(at);
+            }
+            TranscriptItem::User(text) if text.contains(steer) => placed.push(at),
+            _ => {}
+        }
+    }
+    match (placed.as_slice(), result) {
+        ([at], Some(result)) if result < *at => Ok(()),
+        _ => Err(format!(
+            "stored transcript shows the steer at {placed:?}, expected once after tool result at {result:?}"
+        )),
+    }
 }
 
 fn innermost<'a>(raw: &'a RawValue, marker: &str) -> Option<&'a str> {

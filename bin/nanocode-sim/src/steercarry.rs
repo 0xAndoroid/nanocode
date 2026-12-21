@@ -123,11 +123,12 @@ pub enum CarryMutation {
     GatesCellsRedispatched,
     GatesCellSlotsReadEach,
     GatesSteerReadFromOperations,
+    GatesHistoryPendingSteersShown,
     GatesTurnOutputSkipped,
 }
 
 impl CarryMutation {
-    const ALL: [Self; 59] = [
+    const ALL: [Self; 60] = [
         Self::None,
         Self::CarryAsText,
         Self::IgnoresEarlierRead,
@@ -186,6 +187,7 @@ impl CarryMutation {
         Self::GatesCellsRedispatched,
         Self::GatesCellSlotsReadEach,
         Self::GatesSteerReadFromOperations,
+        Self::GatesHistoryPendingSteersShown,
         Self::GatesTurnOutputSkipped,
     ];
 
@@ -255,6 +257,7 @@ impl CarryMutation {
             Self::GatesCellsRedispatched => "gates_cells_redispatched",
             Self::GatesCellSlotsReadEach => "gates_cell_slots_read_each",
             Self::GatesSteerReadFromOperations => "gates_steer_read_from_operations",
+            Self::GatesHistoryPendingSteersShown => "gates_history_pending_steers_shown",
             Self::GatesTurnOutputSkipped => "gates_turn_output_skipped",
         }
     }
@@ -335,6 +338,7 @@ impl CarryMutation {
             | Self::GatesCellsRedispatched
             | Self::GatesCellSlotsReadEach
             | Self::GatesSteerReadFromOperations
+            | Self::GatesHistoryPendingSteersShown
             | Self::GatesTurnOutputSkipped
             | Self::ClaudeMaxTokensKeepsThinking => nanocode_durability::sim::Mutation::None,
         }
@@ -356,6 +360,9 @@ impl CarryMutation {
             Self::GatesCellSlotsReadEach => nanocode_gates::sim::Mutation::CellSlotsReadEach,
             Self::GatesSteerReadFromOperations => {
                 nanocode_gates::sim::Mutation::SteerReadFromOperations
+            }
+            Self::GatesHistoryPendingSteersShown => {
+                nanocode_gates::sim::Mutation::HistoryPendingSteersShown
             }
             _ => nanocode_gates::sim::Mutation::None,
         }
@@ -1274,6 +1281,7 @@ async fn carry_turn(
         | CarryMutation::GatesCellsRedispatched
         | CarryMutation::GatesCellSlotsReadEach
         | CarryMutation::GatesSteerReadFromOperations
+        | CarryMutation::GatesHistoryPendingSteersShown
         | CarryMutation::GatesTurnOutputSkipped
         | CarryMutation::ClaudeMaxTokensKeepsThinking => {
             PromptRequest::new("NEXTTURN continue").carry_steer(STEER_ID, Prompt::new(STEER_TEXT))

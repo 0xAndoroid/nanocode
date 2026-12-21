@@ -2,8 +2,8 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 
 use nanocode_durability_core::{
-    BlockRef, Decision, EffectResult, Fact, InputKind, Intent, IntentTarget, Marker, ModelOut,
-    Outcome as FactOutcome, OwnedFact, StoreError, TurnStatus,
+    BlockRef, Decision, EffectResult, Fact, Input, InputKind, Intent, IntentTarget, Marker, ModelOut,
+    Outcome as FactOutcome, OwnedFact, StoreError, TurnStatus, pending_after,
 };
 use nanocode_gatelog::{
     Block, ChunkKey, ChunkRow, ChunkSink, ClientId, Content, Cursor, Entry, GateStore, Hash,
@@ -1225,6 +1225,12 @@ fn text_of(value: &serde_json::Value, bytes: &[u8]) -> String {
         .unwrap_or_else(|| String::from_utf8_lossy(bytes).into_owned())
 }
 
+fn pending_steer(input: &Input<Box<RawValue>>) -> bool {
+    matches!(input.kind, InputKind::Steer { .. })
+        && pending_after(&input.metadata).is_some()
+        && !crate::sim::mutated(crate::sim::Mutation::HistoryPendingSteersShown)
+}
+
 pub(crate) async fn steer_read(
     store: &dyn GateStore,
     session: &Session,
@@ -1538,6 +1544,9 @@ pub(crate) async fn history_typed(
             Entry::Input { class, content, .. } => {
                 let raw = resolve_bytes(live, &plain, content)?;
                 let (input, _) = unframed(*class, &raw).map_err(GatesError::Facts)?;
+                if pending_steer(&input) {
+                    continue;
+                }
                 let value: serde_json::Value = serde_json::from_str(input.value.get())
                     .map_err(|error| GatesError::Facts(error.to_string()))?;
                 match input.kind {
@@ -1762,6 +1771,9 @@ pub(crate) async fn history(
             Entry::Input { class, content, .. } => {
                 let raw = bytes(content)?;
                 let (input, _) = unframed(*class, &raw).map_err(GatesError::Facts)?;
+                if pending_steer(&input) {
+                    continue;
+                }
                 let value: serde_json::Value = serde_json::from_str(input.value.get())
                     .map_err(|error| GatesError::Facts(error.to_string()))?;
                 match input.kind {

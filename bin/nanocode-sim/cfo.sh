@@ -328,6 +328,7 @@ default_table='
 1 canary_steer_carry_gates_cells_unreplayed canary:4 --scenario steer_carry --mutation gates_cells_unreplayed
 1 canary_steer_carry_gates_cells_redispatched canary:4 --scenario steer_carry --mutation gates_cells_redispatched
 1 canary_steer_carry_gates_steer_read_from_operations canary:4 --scenario steer_carry --mutation gates_steer_read_from_operations
+1 canary_steer_carry_gates_history_pending_steers_shown canary:4 --scenario steer_carry --policy gatelog --mutation gates_history_pending_steers_shown
 1 canary_steer_carry_gates_turn_output_skipped canary:4 --scenario steer_carry --mutation gates_turn_output_skipped
 1 canary_claude_facts_stale_fold_kept canary:16 --scenario steer_carry --mutation claude_facts_stale_fold_kept
 1 canary_claude_max_tokens_keeps_thinking canary:8 --scenario steer_carry --mutation claude_max_tokens_keeps_thinking
