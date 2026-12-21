@@ -41,6 +41,7 @@ use crate::{
 pub const PEER_CLOSED: &str = "runner disconnected";
 pub const LOCAL_CLOSED: &str = "remote connection closed";
 
+const RESTART_UNSENT: &str = "the hand restarted before the operation was dispatched";
 const ACK_DELAY: Duration = Duration::from_millis(10);
 const MAX_AWAIT_EXTEND_MS: u64 = 600_000;
 const FALLBACK_BASH_TIMEOUT_MS: u64 = MAX_AWAIT_EXTEND_MS;
@@ -446,7 +447,7 @@ struct Client {
     failure: Atom<Option<String>>,
     hands: Atom<Option<Arc<dyn HandCalls>>>,
     max_frame_bytes: Option<usize>,
-    resumes: Option<String>,
+    resumable: bool,
     settles: bool,
     tool_selection: bool,
     caches_local_tools: bool,
@@ -470,7 +471,10 @@ fn error(value: impl std::fmt::Display) -> CodeModeHostError {
 }
 
 fn replied(message: String) -> CodeModeHostError {
-    if message == NOT_RECEIVED || message == REQUEST_IN_USE {
+    if matches!(
+        message.as_str(),
+        NOT_RECEIVED | REQUEST_IN_USE | RESTART_UNSENT
+    ) {
         CodeModeHostError::unsent(message)
     } else {
         CodeModeHostError::new(message)
@@ -890,7 +894,7 @@ impl RemoteClient {
             failure: Atom::default(),
             hands: Atom::default(),
             max_frame_bytes,
-            resumes,
+            resumable: resumes.is_some(),
             settles,
             tool_selection,
             caches_local_tools,
@@ -907,6 +911,7 @@ impl RemoteClient {
         let driver = Box::pin(drive(
             Arc::downgrade(&client),
             link,
+            resumes,
             frames,
             stopped,
             waiters,
@@ -1158,7 +1163,7 @@ impl Client {
             ledger.replied(id, reply).await
         };
         match recorded {
-            Ok(()) if self.resumes.is_some() => {
+            Ok(()) if self.resumable => {
                 self.unacked.update(|unacked| unacked.remove(&id));
                 let _ = self.outgoing.send(Outgoing::frames(
                     vec![Frame::Ack { ids: vec![id] }],
@@ -1177,7 +1182,7 @@ impl Client {
         id: u64,
         waiter: &Waiter,
     ) -> Option<(Waiter, HostFuture<'static, ()>)> {
-        if self.ledger.is_none() || self.resumes.is_none() {
+        if self.ledger.is_none() || !self.resumable {
             return None;
         }
         let (replies, receiver) = mpsc::unbounded_channel();
@@ -1195,7 +1200,7 @@ impl Client {
         callbacks: &mut FuturesUnordered<HostFuture<'static, ()>>,
     ) -> Option<Frame> {
         if self.ledger.is_none()
-            || self.resumes.is_none()
+            || !self.resumable
             || pending.contains_key(&id)
             || self.unacked.read(|unacked| unacked.contains_key(&id))
         {
@@ -1302,22 +1307,38 @@ impl Client {
         pending: &mut Waiters,
     ) -> Result<Option<HostFuture<'static, ()>>, CodeModeHostError> {
         match inbound {
-            Inbound::RawReply { id, result } => {
-                if let Some(waiter) = pending.remove(&id) {
-                    if self.ledger.is_some() && self.resumes.is_some() {
-                        self.unacked.update(|unacked| unacked.insert(id, ()));
-                    }
-                    let _ = waiter
-                        .replies
-                        .send((Inbound::RawReply { id, result }, true));
-                } else if self.unacked.read(|unacked| unacked.contains_key(&id))
-                    && let Ok(result) = raw_to_remote_reply(result).and_then(executed)
-                {
-                    self.settle_reply_behind(id, &result, None);
-                }
+            reply @ (Inbound::RawReply { id, .. } | Inbound::Frame(Frame::Reply { id, .. })) => {
+                self.receive_reply(id, reply, pending);
                 Ok(None)
             }
             Inbound::Frame(frame) => self.receive(frame, pending),
+        }
+    }
+
+    fn receive_reply(self: &Arc<Self>, id: u64, reply: Inbound, pending: &mut Waiters) {
+        let reply = if let Some(waiter) = pending.remove(&id) {
+            if self.ledger.is_some() && self.resumable {
+                self.unacked.update(|unacked| unacked.insert(id, ()));
+            }
+            match waiter.replies.send((reply, true)) {
+                Ok(()) => return,
+                Err(undelivered) => {
+                    let (reply, _) = undelivered.0;
+                    reply
+                }
+            }
+        } else {
+            reply
+        };
+        if self.unacked.read(|unacked| unacked.contains_key(&id)) {
+            let result = match reply {
+                Inbound::RawReply { result, .. } => raw_to_remote_reply(result),
+                Inbound::Frame(Frame::Reply { result, .. }) => Ok(result),
+                Inbound::Frame(_) => return,
+            };
+            if let Ok(result) = result.and_then(executed) {
+                self.settle_reply_behind(id, &result, None);
+            }
         }
     }
 
@@ -1327,49 +1348,10 @@ impl Client {
         pending: &mut Waiters,
     ) -> Result<Option<HostFuture<'static, ()>>, CodeModeHostError> {
         match frame {
-            Frame::Reply { id, result } => {
-                if let Some(waiter) = pending.remove(&id) {
-                    if self.ledger.is_some() && self.resumes.is_some() {
-                        self.unacked.update(|unacked| unacked.insert(id, ()));
-                    }
-                    let _ = waiter
-                        .replies
-                        .send((Inbound::Frame(Frame::Reply { id, result }), true));
-                } else if self.unacked.read(|unacked| unacked.contains_key(&id))
-                    && let Ok(result) = executed(result)
-                {
-                    self.settle_reply_behind(id, &result, None);
-                }
-            }
             Frame::Update { id, .. } => {
                 if let Some(waiter) = pending.get(&id) {
                     let _ = waiter.replies.send((Inbound::Frame(frame), true));
                 }
-            }
-            Frame::Catalog {
-                runtime_id,
-                resumable,
-                ..
-            } => {
-                if !resumable || runtime_id.is_none() || runtime_id != self.resumes {
-                    return Err(error(HAND_RESTARTED));
-                }
-                let mut pending: Vec<u64> = pending
-                    .iter()
-                    .filter(|(_, waiter)| waiter.written.load(Ordering::SeqCst))
-                    .map(|(id, _)| *id)
-                    .collect();
-                pending.extend(
-                    self.unacked
-                        .read(|unacked| unacked.keys().copied().collect::<Vec<_>>()),
-                );
-                pending.sort_unstable();
-                self.outgoing
-                    .send(Outgoing::frames(
-                        vec![Frame::Resume { pending }],
-                        RemoteDelivery::Immediate,
-                    ))
-                    .map_err(error)?;
             }
             Frame::CallbackCancel { id } => {
                 if let Some((_, abort)) = self.running.update(|running| running.remove(&id)) {
@@ -1665,36 +1647,46 @@ impl Client {
         true
     }
 
-    fn terminate(&self, message: &str, pending: &mut Waiters) {
+    fn resume_pending(&self, pending: &Waiters) -> Result<(), CodeModeHostError> {
+        let mut ids: Vec<u64> = pending
+            .iter()
+            .filter(|(_, waiter)| waiter.written.load(Ordering::SeqCst))
+            .map(|(id, _)| *id)
+            .collect();
+        ids.extend(
+            self.unacked
+                .read(|unacked| unacked.keys().copied().collect::<Vec<_>>()),
+        );
+        ids.sort_unstable();
+        self.outgoing
+            .send(Outgoing::frames(
+                vec![Frame::Resume { pending: ids }],
+                RemoteDelivery::Immediate,
+            ))
+            .map_err(error)
+    }
+
+    fn clear_callbacks(&self) {
         for (_, (_, abort)) in self.running.update(std::mem::take) {
             abort.abort();
         }
         self.callbacks.set(nanocode_sync::Map::new());
-        self.adoptions.set(nanocode_sync::Map::new());
         self.receipts.set(nanocode_sync::Map::new());
         self.served.set(nanocode_sync::Map::new());
         self.answers.forget("");
-        let uncertain = format!(
-            "{message}; the dispatched operation has an unknown outcome and was not retried"
-        );
-        let unsent = format!("{message}; the operation was not dispatched");
+    }
+
+    fn terminate(&self, message: &str, pending: &mut Waiters) {
         self.failure.set(Some(message.to_owned()));
-        let mut ended: Vec<(u64, Waiter)> = pending.drain().collect();
-        ended.sort_unstable_by_key(|(id, _)| *id);
-        for (id, waiter) in ended {
-            let result = if waiter.written.load(Ordering::SeqCst) {
-                uncertain.clone()
-            } else {
-                unsent.clone()
-            };
-            let _ = waiter.replies.send((
-                Inbound::RawReply {
-                    id,
-                    result: Err(result),
-                },
-                false,
-            ));
-        }
+        self.clear_callbacks();
+        self.adoptions.set(nanocode_sync::Map::new());
+        fail_pending(
+            pending,
+            &format!(
+                "{message}; the dispatched operation has an unknown outcome and was not retried"
+            ),
+            &format!("{message}; the operation was not dispatched"),
+        );
     }
 
     fn refuse(ids: &[u64], message: &str, pending: &mut Waiters) {
@@ -1827,7 +1819,7 @@ impl Client {
             id,
             operation,
             max_frame_bytes: self.max_frame_bytes,
-            resumable: self.resumes.is_some(),
+            resumable: self.resumable,
             extend_yield: self.operation_timeout.is_some(),
         }
     }
@@ -1842,9 +1834,41 @@ impl Client {
     }
 }
 
+fn fail_pending(pending: &mut Waiters, uncertain: &str, unsent: &str) {
+    let mut ended: Vec<(u64, Waiter)> = pending.drain().collect();
+    ended.sort_unstable_by_key(|(id, _)| *id);
+    for (id, waiter) in ended {
+        let result = if waiter.written.load(Ordering::SeqCst) {
+            uncertain
+        } else {
+            unsent
+        };
+        let _ = waiter.replies.send((
+            Inbound::RawReply {
+                id,
+                result: Err(result.to_owned()),
+            },
+            false,
+        ));
+    }
+}
+
+fn drain_outgoing(frames: &mut mpsc::UnboundedReceiver<Outgoing>, pending: &mut Waiters) {
+    while let Ok(next) = frames.try_recv() {
+        match next {
+            Outgoing::Send { waiters, .. } => pending.extend(waiters),
+            Outgoing::Forget(id) => {
+                pending.remove(&id);
+            }
+            Outgoing::Probe(_) | Outgoing::Boundary(_) => {}
+        }
+    }
+}
+
 async fn drive(
     client: Weak<Client>,
     link: impl RemoteLink,
+    mut runtime: Option<String>,
     mut frames: mpsc::UnboundedReceiver<Outgoing>,
     mut stopped: oneshot::Receiver<()>,
     mut pending: Waiters,
@@ -1911,6 +1935,106 @@ async fn drive(
                         }
                         Poll::Pending => {}
                     }
+                }
+                let polled = match &mut receiving {
+                    Receiving::Raw(fut) => match fut.as_mut().poll(cx) {
+                        Poll::Ready(Ok(texts)) => {
+                            let mut items = Vec::with_capacity(texts.len());
+                            for text in texts {
+                                match decode_inbound(&text, limit) {
+                                    Ok(item) => items.push(item),
+                                    Err(issue) => return Poll::Ready(Err(issue)),
+                                }
+                            }
+                            Poll::Ready(Ok(items))
+                        }
+                        Poll::Ready(Err(issue)) => Poll::Ready(Err(issue)),
+                        Poll::Pending => Poll::Pending,
+                    },
+                    Receiving::Frames(fut) => match fut.as_mut().poll(cx) {
+                        Poll::Ready(Ok(frames)) => {
+                            Poll::Ready(Ok(frames.into_iter().map(Inbound::Frame).collect()))
+                        }
+                        Poll::Ready(Err(issue)) => Poll::Ready(Err(issue)),
+                        Poll::Pending => Poll::Pending,
+                    },
+                };
+                match polled {
+                    Poll::Ready(Ok(received)) => {
+                        let Some(client) = client.upgrade() else {
+                            return Poll::Ready(Ok(()));
+                        };
+                        for inbound in received {
+                            if let Inbound::Frame(Frame::Catalog {
+                                runtime_id,
+                                resumable,
+                                ..
+                            }) = inbound
+                            {
+                                let Some(runtime_id) =
+                                    runtime_id.filter(|_| resumable && client.resumable)
+                                else {
+                                    return Poll::Ready(Err(error(HAND_RESTARTED)));
+                                };
+                                if runtime.as_ref() != Some(&runtime_id) {
+                                    if let Some((_, ids, _)) = sending.take() {
+                                        mark_written(&pending, &ids);
+                                    }
+                                    callbacks = FuturesUnordered::new();
+                                    acks.clear();
+                                    ack_due = None;
+                                    dispatched.clear();
+                                    controls.clear();
+                                    boundaries.clear();
+                                    quieted.clear();
+                                    cancelling.clear();
+                                    client.clear_callbacks();
+                                    client.unacked.set(nanocode_sync::Map::new());
+                                    drain_outgoing(&mut frames, &mut pending);
+                                    fail_pending(&mut pending, HAND_RESTARTED, RESTART_UNSENT);
+                                    runtime = Some(runtime_id);
+                                }
+                                if let Err(issue) = client.resume_pending(&pending) {
+                                    return Poll::Ready(Err(issue));
+                                }
+                                continue;
+                            }
+                            let reply_meta = match &inbound {
+                                Inbound::Frame(Frame::Reply { id, result }) => {
+                                    Some((*id, result.is_ok()))
+                                }
+                                Inbound::RawReply { id, result } => Some((*id, result.is_ok())),
+                                _ => None,
+                            };
+                            if let Some((id, ok)) = reply_meta {
+                                if let Some(session) = cancelling.remove(&id)
+                                    && ok
+                                {
+                                    quieted.insert(session);
+                                }
+                                dispatched.remove(&id);
+                                let control = controls.remove(&id);
+                                let unawaited = control || !pending.contains_key(&id);
+                                let recorded = client.ledger.is_some() && !control;
+                                if client.resumable && !recorded && (!client.settles || unawaited) {
+                                    acks.push(id);
+                                }
+                            }
+                            match client.receive_inbound(inbound, &mut pending) {
+                                Ok(Some(callback)) => callbacks.push(callback),
+                                Ok(None) => {}
+                                Err(issue) => return Poll::Ready(Err(issue)),
+                            }
+                        }
+                        link.changed();
+                        receiving = match link.receive_raw() {
+                            Some(fut) => Receiving::Raw(fut),
+                            None => Receiving::Frames(link.receive()),
+                        };
+                        progressed = true;
+                    }
+                    Poll::Ready(Err(issue)) => return Poll::Ready(Err(issue)),
+                    Poll::Pending => {}
                 }
                 if sending.is_none() {
                     let mut batch = Vec::new();
@@ -2002,75 +2126,6 @@ async fn drive(
                         continue;
                     }
                 }
-                let polled = match &mut receiving {
-                    Receiving::Raw(fut) => match fut.as_mut().poll(cx) {
-                        Poll::Ready(Ok(texts)) => {
-                            let mut items = Vec::with_capacity(texts.len());
-                            for text in texts {
-                                match decode_inbound(&text, limit) {
-                                    Ok(item) => items.push(item),
-                                    Err(issue) => return Poll::Ready(Err(issue)),
-                                }
-                            }
-                            Poll::Ready(Ok(items))
-                        }
-                        Poll::Ready(Err(issue)) => Poll::Ready(Err(issue)),
-                        Poll::Pending => Poll::Pending,
-                    },
-                    Receiving::Frames(fut) => match fut.as_mut().poll(cx) {
-                        Poll::Ready(Ok(frames)) => {
-                            Poll::Ready(Ok(frames.into_iter().map(Inbound::Frame).collect()))
-                        }
-                        Poll::Ready(Err(issue)) => Poll::Ready(Err(issue)),
-                        Poll::Pending => Poll::Pending,
-                    },
-                };
-                match polled {
-                    Poll::Ready(Ok(received)) => {
-                        let Some(client) = client.upgrade() else {
-                            return Poll::Ready(Ok(()));
-                        };
-                        for inbound in received {
-                            let reply_meta = match &inbound {
-                                Inbound::Frame(Frame::Reply { id, result }) => {
-                                    Some((*id, result.is_ok()))
-                                }
-                                Inbound::RawReply { id, result } => Some((*id, result.is_ok())),
-                                _ => None,
-                            };
-                            if let Some((id, ok)) = reply_meta {
-                                if let Some(session) = cancelling.remove(&id)
-                                    && ok
-                                {
-                                    quieted.insert(session);
-                                }
-                                dispatched.remove(&id);
-                                let control = controls.remove(&id);
-                                let unawaited = control || !pending.contains_key(&id);
-                                let recorded = client.ledger.is_some() && !control;
-                                if client.resumes.is_some()
-                                    && !recorded
-                                    && (!client.settles || unawaited)
-                                {
-                                    acks.push(id);
-                                }
-                            }
-                            match client.receive_inbound(inbound, &mut pending) {
-                                Ok(Some(callback)) => callbacks.push(callback),
-                                Ok(None) => {}
-                                Err(issue) => return Poll::Ready(Err(issue)),
-                            }
-                        }
-                        link.changed();
-                        receiving = match link.receive_raw() {
-                            Some(fut) => Receiving::Raw(fut),
-                            None => Receiving::Frames(link.receive()),
-                        };
-                        progressed = true;
-                    }
-                    Poll::Ready(Err(issue)) => return Poll::Ready(Err(issue)),
-                    Poll::Pending => {}
-                }
                 while let Poll::Ready(Some(())) = callbacks.poll_next_unpin(cx) {
                     link.changed();
                     progressed = true;
@@ -2088,15 +2143,7 @@ async fn drive(
     };
     drop(callbacks);
     frames.close();
-    while let Ok(next) = frames.try_recv() {
-        match next {
-            Outgoing::Send { waiters, .. } => pending.extend(waiters),
-            Outgoing::Forget(id) => {
-                pending.remove(&id);
-            }
-            Outgoing::Probe(_) | Outgoing::Boundary(_) => {}
-        }
-    }
+    drain_outgoing(&mut frames, &mut pending);
     let message = result.map_or_else(|issue| issue.to_string(), |()| LOCAL_CLOSED.to_owned());
     if let Some(client) = client.upgrade() {
         client.terminate(&message, &mut pending);
