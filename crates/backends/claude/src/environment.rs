@@ -60,8 +60,11 @@ pub(crate) fn upstream_environment(
         "# Environment".to_owned(),
         "You have been invoked in the following environment: ".to_owned(),
     ];
-    match hand {
-        Some(hand) => lines.extend(hand.facts()),
+    let date = match hand {
+        Some(hand) => {
+            lines.extend(hand.facts());
+            hand.date
+        }
         None => {
             lines.push(format!(" - Primary working directory: {workspace}"));
             lines.push(format!(
@@ -69,8 +72,9 @@ pub(crate) fn upstream_environment(
                 is_git_repository(workspace)
             ));
             lines.extend(upstream_host_lines(session_context));
+            None
         }
-    }
+    };
     lines.push(format!(" - {UNTRUSTED}"));
     let tokens = if total_tokens_reminder(model, codesign) {
         format!("<total_tokens>{TOKEN_BUDGET} tokens left</total_tokens>\n\n")
@@ -82,7 +86,7 @@ pub(crate) fn upstream_environment(
     format!(
         "{}\n\nYou are powered by the model {model}.\n\n{tokens}{bypass}Today's date is {}.",
         lines.join("\n"),
-        current_date()
+        date.unwrap_or_else(current_date)
     )
 }
 
@@ -399,6 +403,10 @@ impl ClaudeEnvironment {
 
     pub(crate) const fn fixes_date(&self) -> bool {
         self.date.is_some()
+    }
+
+    pub(crate) fn fixed_date(&self) -> Option<&str> {
+        self.date.as_deref()
     }
 
     pub(crate) fn of_hand(

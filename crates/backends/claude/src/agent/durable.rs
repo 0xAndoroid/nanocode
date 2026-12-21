@@ -204,6 +204,12 @@ impl ClaudeBuilder {
                             .then(|| super::extract_upstream_date(&history))
                             .flatten()
                     })
+                    .or_else(|| {
+                        this.environment
+                            .as_ref()
+                            .and_then(crate::ClaudeEnvironment::fixed_date)
+                            .map(str::to_owned)
+                    })
                     .unwrap_or_else(crate::environment::current_date);
                 SystemContext {
                     date,
