@@ -2733,6 +2733,14 @@ fn hand_off_stdout(vp: &Vp) {
 }
 
 async fn reads_own_process(vp: &Vp, argv: &[Vec<u8>]) -> bool {
+    if cfg!(target_vendor = "apple")
+        && matches!(
+            argv[0].as_slice(),
+            b"grep" | b"egrep" | b"fgrep" | b"rg" | b"jq"
+        )
+    {
+        return false;
+    }
     argv[1..]
         .iter()
         .any(|a| a.starts_with(b"/proc/self/") || a.starts_with(b"/proc/thread-self/"))

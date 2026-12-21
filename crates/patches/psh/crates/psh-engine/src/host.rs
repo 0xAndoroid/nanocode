@@ -72,6 +72,9 @@ pub trait HostFile: Any {
     fn reopen_path(&self) -> Option<Vec<u8>> {
         None
     }
+    fn fd_metadata(&self, _read: bool) -> io::Result<Metadata> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
     fn is_null(&self) -> bool {
         false
     }
