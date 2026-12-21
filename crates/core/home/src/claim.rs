@@ -21,7 +21,7 @@ pub struct Claim {
 
 impl Claim {
     #[must_use]
-    pub fn new(path: PathBuf, lifetime: Duration) -> Self {
+    pub const fn new(path: PathBuf, lifetime: Duration) -> Self {
         Self { path, lifetime }
     }
 
