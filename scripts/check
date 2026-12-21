@@ -22,8 +22,8 @@
 #   down to 2 cores), else keeps waiting, and logs which; it never builds unleased on a listed machine.
 #   On a machine the ledger doesn't list: every core this process may run on.
 set -uo pipefail
-root=$(git -C "$(dirname "$0")" rev-parse --show-toplevel)
-cd "$root"
+root=$(git -C "$(dirname "$0")" rev-parse --show-toplevel) || exit 1
+cd "$root" || exit 1
 case " $* " in *" -h "* | *" --help "*) sed -n '2,23p' "$0"; exit 0 ;; esac
 bash -n bin/nanocode-sim/cfo.sh || exit 1
 export SHIPPY_REMOTE_BUILD=0 CARGO_TERM_COLOR=never
@@ -33,7 +33,7 @@ prefix=()
 lease=""
 give() { [ -z "$lease" ] || nc-build slots give "$lease" >/dev/null 2>&1; lease=""; }
 if [ -z "${CARGO_BUILD_JOBS:-}" ] && command -v nc-build >/dev/null 2>&1 &&
-  nc-build slots list 2>/dev/null | grep -q "^$(hostname) "; then
+  slots=$(nc-build slots list 2>/dev/null) && grep -q "^$(hostname) " <<<"$slots"; then
   want=${NANOCODE_CHECK_CORES:-16} patience=${NANOCODE_CHECK_WAIT:-600} t0=$SECONDS
   take() { nc-build slots take --cores "$1" --label "check ${root##*/}" --machine "$(hostname)" ${2:+--wait "$2"} 2>&1; }
   leased() { read -r lease cores cpus < <(printf '%s' "$1" | python3 -I -c 'import json, sys; l = json.load(sys.stdin); print(l["lease"], l["cores"], l["cpus"])' 2>/dev/null); }
