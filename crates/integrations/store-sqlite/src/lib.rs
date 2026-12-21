@@ -10,6 +10,8 @@ use std::{
     time::Duration,
 };
 
+use writer::Writer;
+
 use nanocode_durability_core::{
     Settle, Sql, SqlAccess, SqlParam, SqlQuery, SqlRow, SqlSink, SqlStatement, StoreError,
     StoreFuture,
@@ -17,7 +19,7 @@ use nanocode_durability_core::{
 use nanocode_gatelog::{GateStore, SqlGates};
 use nanocode_sync::{StreamExt, block_on, oneshot, unbounded};
 use rusqlite::{
-    Connection,
+    Connection, Transaction, TransactionBehavior,
     hooks::Wal,
     limits::Limit,
     params_from_iter,
@@ -27,6 +29,7 @@ use rusqlite::{
 mod fork;
 mod log_dump;
 pub mod sim;
+mod writer;
 
 pub use fork::ForkWrite;
 pub use log_dump::{DumpOptions, DumpStats, dump_jsonl, resolve_db_and_session};
@@ -58,8 +61,6 @@ const WAL: &str = "PRAGMA journal_mode = WAL";
 const WAL_AUTOCHECKPOINT_OFF: &str = "PRAGMA wal_autocheckpoint = 0";
 
 const CHECKPOINT_PASSIVE: &str = "PRAGMA wal_checkpoint(PASSIVE)";
-
-const CHECKPOINT_TRUNCATE: &str = "PRAGMA wal_checkpoint(TRUNCATE)";
 
 const UNSYNCED: &str = "PRAGMA synchronous = OFF";
 
@@ -133,10 +134,20 @@ pub async fn open(path: &Path, synchronous: Synchronous) -> Result<SqlGates<Sqli
     SqlGates::sole(Arc::new(Sqlite::open(path, synchronous)?)).await
 }
 
+pub async fn home_sqlite(home: &Path) -> Result<Sqlite, StoreError> {
+    let home = home.to_owned();
+    nanocode_platform::spawn_blocking(move || {
+        std::fs::create_dir_all(&home).map_err(io)?;
+        Sqlite::waiting(&home.join(GATES), Synchronous::Full, HOME_BUSY)
+    })
+    .await
+    .map_err(|error| StoreError::Backend(error.to_string()))?
+}
+
 pub async fn home_gates(home: &Path) -> Result<Arc<dyn GateStore + Send + Sync>, StoreError> {
-    std::fs::create_dir_all(home).map_err(|error| StoreError::Backend(error.to_string()))?;
-    let host = Sqlite::waiting(&home.join(GATES), Synchronous::Full, HOME_BUSY)?;
-    Ok(Arc::new(SqlGates::sole(Arc::new(host)).await?))
+    Ok(Arc::new(
+        SqlGates::sole(Arc::new(home_sqlite(home).await?)).await?,
+    ))
 }
 
 const READ_BATCH_BYTES: usize = 64 * 1024;
@@ -255,10 +266,11 @@ impl Sqlite {
         let fresh = !path.try_exists().map_err(io)?;
         let connection = Connection::open(path).map_err(backend)?;
         let current = configure_connection(&connection, fresh, synchronous, busy, exclusive)?;
-        if fresh && synchronous == Synchronous::Full {
-            sync_header(path)?;
+        let path = connection.path().map(Path::new).unwrap_or(path).to_owned();
+        if fresh && synchronous == Synchronous::Full && !path.as_os_str().is_empty() {
+            sync_header(&path)?;
         }
-        Self::worker(path, connection, synchronous, current)
+        Self::worker(&path, connection, synchronous, current, busy)
     }
 
     fn worker(
@@ -266,7 +278,9 @@ impl Sqlite {
         connection: Connection,
         synchronous: Synchronous,
         current: Level,
+        busy: Duration,
     ) -> Result<Self, StoreError> {
+        let writer = Writer::new(path, busy)?;
         let length = connection
             .limit(Limit::SQLITE_LIMIT_LENGTH)
             .map_err(backend)?;
@@ -278,7 +292,7 @@ impl Sqlite {
         let db_path = path.to_path_buf();
         std::thread::Builder::new()
             .name("nanocode-sqlite".to_owned())
-            .spawn(move || serve(connection, db_path, synchronous, current, false, receiver))
+            .spawn(move || serve(connection, db_path, synchronous, current, writer, receiver))
             .map_err(|error| StoreError::Backend(error.to_string()))?;
         Ok(Self {
             jobs,
@@ -466,32 +480,13 @@ fn checkpoint_passive(connection: &Connection) -> Result<(i64, i64, i64), StoreE
         .map_err(backend)
 }
 
-fn checkpoint_truncate(connection: &Connection) -> Result<(i64, i64, i64), StoreError> {
-    connection
-        .query_row(CHECKPOINT_TRUNCATE, [], |row| {
-            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
-        })
-        .map_err(backend)
-}
-
-fn truncate_checkpoint(
-    connection: &Connection,
-    current: &mut Level,
-    synchronous: Synchronous,
-) -> Result<bool, StoreError> {
-    settled(connection, current, synchronous.committed())?;
-    let (busy, log, checkpointed) = checkpoint_truncate(connection)?;
-    let _ = connection.execute_batch(SHRINK_MEMORY);
-    Ok(busy == 0 && log == checkpointed)
-}
-
 fn run_incremental_vacuum(
     connection: &Connection,
     path: &Path,
     max_pages: u32,
     synchronous: Synchronous,
     current: &mut Level,
-    wal_unsynced: &mut bool,
+    writer: &Writer,
     unsynced_header: &mut bool,
 ) -> Result<VacuumOutcome, StoreError> {
     if !connection.is_autocommit() {
@@ -502,15 +497,16 @@ fn run_incremental_vacuum(
     let auto_vacuum: i64 = connection
         .query_row("PRAGMA auto_vacuum", [], |row| row.get(0))
         .map_err(backend)?;
-    let freelist_before = u64::try_from(
+    let free = || {
         connection
-            .query_row("PRAGMA freelist_count", [], |row| row.get::<_, i64>(0))
-            .map_err(backend)?,
-    )
-    .unwrap_or(0);
-    if auto_vacuum != 2 {
+            .query_row("PRAGMA freelist_count", [], |row| row.get::<_, u32>(0))
+            .map(u64::from)
+            .map_err(backend)
+    };
+    let freelist_before = free()?;
+    if auto_vacuum != 2 || max_pages == 0 || freelist_before == 0 {
         return Ok(VacuumOutcome {
-            auto_vacuum_enabled: false,
+            auto_vacuum_enabled: auto_vacuum == 2,
             pages_freed: 0,
             remaining_freelist: freelist_before,
         });
@@ -519,45 +515,23 @@ fn run_incremental_vacuum(
         sync_header(path)?;
         *unsynced_header = false;
     }
-    let wanted = match synchronous {
-        Synchronous::Full => Level::Full,
-        Synchronous::Normal => Level::Off,
-    };
-    settled(connection, current, wanted)?;
-    let commits = WAL_COMMITS.get();
-    // PRAGMA incremental_vacuum(N) returns 0 columns with up to N SQLITE_ROW steps,
-    // so raw_query().next() must drain to SQLITE_DONE rather than execute().
+    settled(connection, current, synchronous.committed())?;
+    let transaction =
+        Transaction::new_unchecked(connection, TransactionBehavior::Immediate).map_err(backend)?;
     let pragma = format!("PRAGMA incremental_vacuum({max_pages})");
-    let mut statement = connection.prepare(&pragma).map_err(backend)?;
+    let mut statement = transaction.prepare(&pragma).map_err(backend)?;
     let mut rows = statement.raw_query();
-    while rows.next().map_err(backend)?.is_some() {}
+    let mut pages_freed = 0;
+    while rows.next().map_err(backend)?.is_some() {
+        pages_freed += 1;
+        if writer.waiting() {
+            break;
+        }
+    }
     drop(rows);
     drop(statement);
-    if synchronous == Synchronous::Full {
-        if WAL_COMMITS.get() != commits {
-            *wal_unsynced = false;
-        }
-    } else if WAL_COMMITS.get() != commits {
-        *wal_unsynced = true;
-    }
-    let remaining_freelist = u64::try_from(
-        connection
-            .query_row("PRAGMA freelist_count", [], |row| row.get::<_, i64>(0))
-            .map_err(backend)?,
-    )
-    .unwrap_or(0);
-    let pages_freed = freelist_before.saturating_sub(remaining_freelist);
-    if pages_freed > 0
-        && matches!(
-            truncate_checkpoint(connection, current, synchronous),
-            Ok(true)
-        )
-    {
-        WAL_FRAMES.set(0);
-        if synchronous == Synchronous::Full {
-            *wal_unsynced = false;
-        }
-    }
+    transaction.commit().map_err(backend)?;
+    let remaining_freelist = free()?;
     Ok(VacuumOutcome {
         auto_vacuum_enabled: true,
         pages_freed,
@@ -650,12 +624,13 @@ fn serve(
     path: PathBuf,
     synchronous: Synchronous,
     mut current: Level,
-    mut unsynced_header: bool,
+    mut writer: Writer,
     mut requests: unbounded::Receiver<Request>,
 ) {
     WAL_FRAMES.set(0);
     WAL_COMMITS.set(0);
     let mut wal_unsynced = false;
+    let mut unsynced_header = false;
     while let Some(request) = block_on(requests.next()) {
         match request {
             Request::Run(job) => {
@@ -705,7 +680,11 @@ fn serve(
                         .and_then(|()| run_parallel_reads(&path, &statements, &reply))
                 } else {
                     pre.and_then(|()| settled(&connection, &mut current, wanted))
-                        .and_then(|()| run(&connection, access, &statements, &reply))
+                        .and_then(|()| {
+                            writer.run(&connection, access, |_| {
+                                run(&connection, access, &statements, &reply)
+                            })
+                        })
                 };
                 drop(statements);
                 if access != SqlAccess::Read {
@@ -747,15 +726,33 @@ fn serve(
                 }
             }
             Request::IncrementalVacuum { max_pages, reply } => {
-                let outcome = run_incremental_vacuum(
-                    &connection,
-                    &path,
-                    max_pages,
-                    synchronous,
-                    &mut current,
-                    &mut wal_unsynced,
-                    &mut unsynced_header,
-                );
+                let commits = WAL_COMMITS.get();
+                let outcome = writer.run(&connection, SqlAccess::Autocommit, |writer| {
+                    run_incremental_vacuum(
+                        &connection,
+                        &path,
+                        max_pages,
+                        synchronous,
+                        &mut current,
+                        writer,
+                        &mut unsynced_header,
+                    )
+                });
+                if WAL_COMMITS.get() != commits {
+                    wal_unsynced = synchronous != Synchronous::Full;
+                    if matches!(
+                        passive_checkpoint(
+                            &connection,
+                            &path,
+                            &mut current,
+                            synchronous,
+                            wal_unsynced
+                        ),
+                        Ok(true)
+                    ) {
+                        WAL_FRAMES.set(0);
+                    }
+                }
                 let _ = reply.send(outcome);
             }
             Request::Close(reply) => {
@@ -767,11 +764,13 @@ fn serve(
                     wal_unsynced,
                     unsynced_header,
                 );
+                drop(writer);
                 let _ = reply.send(closed);
                 return;
             }
         }
     }
+    drop(connection);
 }
 
 fn io(error: std::io::Error) -> StoreError {

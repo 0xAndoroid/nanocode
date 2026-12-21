@@ -17,6 +17,7 @@ use nanocode_sync::block_on;
 use super::{Invariant, Run, workload::Workload};
 use crate::rng::Rng;
 
+mod archival;
 mod child;
 mod host;
 
@@ -37,9 +38,10 @@ pub enum Mutation {
     ExclusiveLocking,
     ReadSwitchesSync,
     AtRiskRoundsIgnored,
+    UnboundedPrune,
 }
 
-pub const ALL: [Mutation; 12] = [
+pub const ALL: [Mutation; 13] = [
     Mutation::OrderedAcknowledged,
     Mutation::WalDiscarded,
     Mutation::ReplyBeforeGate,
@@ -52,6 +54,7 @@ pub const ALL: [Mutation; 12] = [
     Mutation::ExclusiveLocking,
     Mutation::ReadSwitchesSync,
     Mutation::AtRiskRoundsIgnored,
+    Mutation::UnboundedPrune,
 ];
 
 pub const COVERAGE: &[&str] = &[
@@ -96,6 +99,7 @@ impl Mutation {
             Self::ExclusiveLocking => "native_exclusive_locking",
             Self::ReadSwitchesSync => "native_read_switches_sync",
             Self::AtRiskRoundsIgnored => "native_at_risk_rounds_ignored",
+            Self::UnboundedPrune => "native_unbounded_prune",
         }
     }
 
@@ -116,7 +120,8 @@ impl Mutation {
             | Self::CacheUnbounded
             | Self::ExclusiveLocking
             | Self::ReadSwitchesSync
-            | Self::AtRiskRoundsIgnored => Invariant::D6,
+            | Self::AtRiskRoundsIgnored
+            | Self::UnboundedPrune => Invariant::D6,
         }
     }
 
@@ -747,6 +752,12 @@ pub fn drive(run: &mut Run, _workload: &Workload) {
     if let Err(error) = std::fs::create_dir_all(&dir) {
         run.fail(Invariant::D1, format!("create {}: {error}", dir.display()));
         return;
+    }
+    if matches!(mutation, None | Some(Mutation::UnboundedPrune)) {
+        run.checked(Invariant::D6);
+        if let Err(error) = block_on(archival::check(&dir, mutation.is_some())) {
+            run.fail(Invariant::D6, error.to_string());
+        }
     }
     check_n1_budget(run, &dir, mutation);
     if matches!(

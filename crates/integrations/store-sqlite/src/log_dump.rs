@@ -155,7 +155,13 @@ pub(super) fn read_transaction(db: &Path) -> Result<(Connection, Option<TempDir>
 
 fn open_reader(db: &Path) -> Result<(Sqlite, Option<TempDir>), StoreError> {
     let (connection, snapshot) = read_transaction(db)?;
-    let host = Sqlite::worker(db, connection, Synchronous::Normal, Level::Normal)?;
+    let host = Sqlite::worker(
+        db,
+        connection,
+        Synchronous::Normal,
+        Level::Normal,
+        DEFAULT_BUSY,
+    )?;
     Ok((host, snapshot))
 }
 

@@ -30,9 +30,64 @@ pub(crate) const CREATE_SPILL: &str = "CREATE TABLE IF NOT EXISTS mws_spill (gat
 const SPILL_PRESENT: &str =
     "SELECT CAST(count(*) AS TEXT) FROM sqlite_master WHERE type = 'table' AND name = 'mws_spill'";
 
-const PRUNE_SPILL: &str = "DELETE FROM mws_spill WHERE gate >= (SELECT slot * CAST(?3 AS INTEGER) FROM mws_root WHERE session = CAST(?1 AS INTEGER) AND id = ?2) AND gate < (SELECT (slot + 1) * CAST(?3 AS INTEGER) FROM mws_root WHERE session = CAST(?1 AS INTEGER) AND id = ?2)";
+const PRUNE_BYTES: i64 = 1 << 20;
 
-const PRUNE_GATES: &str = "DELETE FROM mws_gate WHERE id >= (SELECT slot * CAST(?3 AS INTEGER) FROM mws_root WHERE session = CAST(?1 AS INTEGER) AND id = ?2) AND id < (SELECT (slot + 1) * CAST(?3 AS INTEGER) FROM mws_root WHERE session = CAST(?1 AS INTEGER) AND id = ?2)";
+macro_rules! prune_range {
+    ($table:literal, $key:literal, $bytes:literal, $range:expr) => {
+        concat!(
+            "DELETE FROM ",
+            $table,
+            " WHERE (",
+            $key,
+            ") IN (",
+            "SELECT ",
+            $key,
+            " FROM (SELECT ",
+            $key,
+            ", ",
+            "row_number() OVER batch AS n, sum(",
+            $bytes,
+            ") OVER batch AS bytes ",
+            "FROM ",
+            $table,
+            " WHERE ",
+            $range,
+            " WINDOW batch AS (ORDER BY ",
+            $key,
+            " ROWS UNBOUNDED PRECEDING) ",
+            "ORDER BY ",
+            $key,
+            " LIMIT CAST(?2 AS INTEGER)) ",
+            "WHERE n = 1 OR bytes <= CAST(?1 AS INTEGER))"
+        )
+    };
+}
+
+macro_rules! slot_range {
+    ($column:literal) => {
+        concat!(
+            $column,
+            " >= (SELECT slot * CAST(?5 AS INTEGER) FROM mws_root ",
+            "WHERE session = CAST(?3 AS INTEGER) AND id = ?4) AND ",
+            $column,
+            " < (SELECT (slot + 1) * CAST(?5 AS INTEGER) FROM mws_root ",
+            "WHERE session = CAST(?3 AS INTEGER) AND id = ?4)"
+        )
+    };
+}
+
+const PRUNE_SPILL: &str = prune_range!(
+    "mws_spill",
+    "gate, piece",
+    "length(body)",
+    slot_range!("gate")
+);
+const PRUNE_GATES: &str = prune_range!(
+    "mws_gate",
+    "id",
+    "length(body) + coalesce(length(chunks), 0)",
+    slot_range!("id")
+);
 
 const PRUNE_ROOT: &str = "DELETE FROM mws_root WHERE session = CAST(?1 AS INTEGER) AND id = ?2";
 
@@ -2685,6 +2740,36 @@ impl<H: Sql + ?Sized> SqlGates<H> {
         Ok(present)
     }
 
+    async fn prune_batch(&self, delete: SqlQuery<'_>) -> Result<u64, StoreError> {
+        let queries = [
+            delete,
+            SqlQuery {
+                sql: CHANGES,
+                params: Vec::new(),
+            },
+        ];
+        let mut changed = None;
+        let mut sink = |_: usize, columns: &[Option<&[u8]>]| {
+            changed =
+                Some(u64::try_from(int(columns, 0)?).map_err(|_| invalid("negative prune count"))?);
+            Ok(())
+        };
+        self.batch(SqlAccess::Write, "mws_prune_session", &queries, &mut sink)
+            .await?;
+        changed.ok_or_else(|| invalid("missing prune count"))
+    }
+
+    async fn prune_rows(&self, delete: SqlQuery<'_>) -> Result<u64, StoreError> {
+        let mut total = 0;
+        loop {
+            let changed = self.prune_batch(delete.clone()).await?;
+            if changed == 0 {
+                return Ok(total);
+            }
+            total += changed;
+        }
+    }
+
     pub(crate) async fn prune_session_sqlite(
         &self,
         session: &Session,
@@ -2697,105 +2782,6 @@ impl<H: Sql + ?Sized> SqlGates<H> {
         let cells_k = cells_key(session);
         let fork_cut_k = fork_cut_key(id);
         let (snap_start, snap_end) = snapshot_rows_range(session);
-
-        let mut queries = Vec::with_capacity(if has_spill { 14 } else { 12 });
-        let spill_changes_idx = if has_spill {
-            queries.push(SqlQuery {
-                sql: PRUNE_SPILL,
-                params: vec![SqlParam::Int(key), SqlParam::Text(id), SqlParam::Int(SPAN)],
-            });
-            let idx = queries.len();
-            queries.push(SqlQuery {
-                sql: CHANGES,
-                params: Vec::new(),
-            });
-            Some(idx)
-        } else {
-            None
-        };
-
-        queries.push(SqlQuery {
-            sql: PRUNE_GATES,
-            params: vec![SqlParam::Int(key), SqlParam::Text(id), SqlParam::Int(SPAN)],
-        });
-        let gate_changes_idx = queries.len();
-        queries.push(SqlQuery {
-            sql: CHANGES,
-            params: Vec::new(),
-        });
-
-        queries.push(SqlQuery {
-            sql: PRUNE_ROOT,
-            params: vec![SqlParam::Int(key), SqlParam::Text(id)],
-        });
-        let root_changes_idx = queries.len();
-        queries.push(SqlQuery {
-            sql: CHANGES,
-            params: Vec::new(),
-        });
-
-        queries.push(SqlQuery {
-            sql: sql.drop_record,
-            params: vec![SqlParam::Bytes(&record_k)],
-        });
-        let record_changes_idx = queries.len();
-        queries.push(SqlQuery {
-            sql: CHANGES,
-            params: Vec::new(),
-        });
-
-        queries.push(SqlQuery {
-            sql: sql.drop_record,
-            params: vec![SqlParam::Bytes(&cells_k)],
-        });
-        let cells_changes_idx = queries.len();
-        queries.push(SqlQuery {
-            sql: CHANGES,
-            params: Vec::new(),
-        });
-
-        queries.push(SqlQuery {
-            sql: sql.drop_record,
-            params: vec![SqlParam::Bytes(&fork_cut_k)],
-        });
-        let fork_cut_changes_idx = queries.len();
-        queries.push(SqlQuery {
-            sql: CHANGES,
-            params: Vec::new(),
-        });
-
-        queries.push(SqlQuery {
-            sql: sql.drop_records,
-            params: vec![SqlParam::Bytes(&snap_start), SqlParam::Bytes(&snap_end)],
-        });
-        let snap_changes_idx = queries.len();
-        queries.push(SqlQuery {
-            sql: CHANGES,
-            params: Vec::new(),
-        });
-
-        let mut spills_deleted = 0u64;
-        let mut gates_deleted = 0u64;
-        let mut root_deleted = false;
-        let mut templates_deleted = 0u64;
-
-        let mut sink = |statement: usize, columns: &[Option<&[u8]>]| {
-            let count = u64::try_from(int(columns, 0)?.max(0)).unwrap_or(0);
-            if Some(statement) == spill_changes_idx {
-                spills_deleted = count;
-            } else if statement == gate_changes_idx {
-                gates_deleted = count;
-            } else if statement == root_changes_idx {
-                root_deleted = count > 0;
-            } else if statement == record_changes_idx
-                || statement == cells_changes_idx
-                || statement == fork_cut_changes_idx
-                || statement == snap_changes_idx
-            {
-                templates_deleted = templates_deleted.saturating_add(count);
-            }
-            Ok(())
-        };
 
         if crate::sim::retires_rows() {
             let chunks_prefix = snapshot_chunks_range(session).0;
@@ -2812,8 +2798,63 @@ impl<H: Sql + ?Sized> SqlGates<H> {
             }
         }
 
-        self.batch(SqlAccess::Write, "mws_prune_session", &queries, &mut sink)
+        let slot = |sql| SqlQuery {
+            sql,
+            params: vec![
+                SqlParam::Int(PRUNE_BYTES),
+                SqlParam::Int(SNAPSHOT_PAGE_ROWS),
+                SqlParam::Int(key),
+                SqlParam::Text(id),
+                SqlParam::Int(SPAN),
+            ],
+        };
+        let spills_deleted = if has_spill {
+            self.prune_rows(slot(PRUNE_SPILL)).await?
+        } else {
+            0
+        };
+        let gates_deleted = self.prune_rows(slot(PRUNE_GATES)).await?;
+        let mut templates_deleted = 0;
+        for digest in [&record_k, &cells_k, &fork_cut_k] {
+            templates_deleted += self
+                .prune_batch(SqlQuery {
+                    sql: sql.drop_record,
+                    params: vec![SqlParam::Bytes(digest)],
+                })
+                .await?;
+        }
+        let snapshots = match self.sqlite_rows() {
+            Rows::Binary => prune_range!(
+                "mws_template",
+                "digest",
+                "length(digest) + length(body)",
+                "digest >= ?3 AND digest < ?4"
+            ),
+            Rows::Text => prune_range!(
+                "mws_template",
+                "digest",
+                "length(digest) + length(body)",
+                "digest >= unhex(?3) AND digest < unhex(?4)"
+            ),
+        };
+        templates_deleted += self
+            .prune_rows(SqlQuery {
+                sql: snapshots,
+                params: vec![
+                    SqlParam::Int(PRUNE_BYTES),
+                    SqlParam::Int(SNAPSHOT_PAGE_ROWS),
+                    SqlParam::Bytes(&snap_start),
+                    SqlParam::Bytes(&snap_end),
+                ],
+            })
             .await?;
+        let root_deleted = self
+            .prune_batch(SqlQuery {
+                sql: PRUNE_ROOT,
+                params: vec![SqlParam::Int(key), SqlParam::Text(id)],
+            })
+            .await?
+            > 0;
 
         let session_key = session.key();
         self.slots.remove_if(&session_key, |_| true);

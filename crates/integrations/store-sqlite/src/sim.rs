@@ -1,5 +1,7 @@
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 
+pub use crate::writer::{writer_depth, writer_registered};
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum Mutation {

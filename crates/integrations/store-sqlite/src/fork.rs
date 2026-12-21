@@ -3,7 +3,7 @@ use std::{path::Path, sync::Arc};
 use nanocode_durability_core::{Sql, SqlAccess, SqlStatement, StoreError};
 use nanocode_gatelog::{GateStore, SqlGates, fork_cut_key};
 
-use crate::{BEGIN_WRITE, COMMIT, GATES, HOME_BUSY, Sqlite, Synchronous};
+use crate::{BEGIN_WRITE, COMMIT, Sqlite, home_sqlite};
 
 pub struct ForkWrite {
     db: Arc<Sqlite>,
@@ -11,12 +11,7 @@ pub struct ForkWrite {
 }
 
 async fn connect(home: &Path) -> Result<Arc<Sqlite>, StoreError> {
-    let path = home.join(GATES);
-    nanocode_platform::spawn_blocking(move || {
-        Sqlite::waiting(&path, Synchronous::Full, HOME_BUSY).map(Arc::new)
-    })
-    .await
-    .map_err(|error| StoreError::Backend(error.to_string()))?
+    home_sqlite(home).await.map(Arc::new)
 }
 
 fn key(child: &str) -> Result<String, StoreError> {
