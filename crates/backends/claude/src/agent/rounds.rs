@@ -1444,7 +1444,11 @@ fn prepare_turn_prompt<'a>(
                         &state.workspace(),
                         &state.model(),
                         state.codesign,
-                        state.hand(),
+                        state
+                            .environment
+                            .clone()
+                            .map(|environment| environment.on_hand(state.hand()))
+                            .or_else(|| state.hand()),
                         &state.session_context,
                     ),
                 )

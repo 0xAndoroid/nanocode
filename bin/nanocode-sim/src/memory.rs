@@ -2383,12 +2383,42 @@ static GATE_FACTS: std::sync::LazyLock<
     nanocode_sync::Atom<Option<Arc<nanocode_gates::GateFacts>>>,
 > = std::sync::LazyLock::new(|| nanocode_sync::Atom::new(None));
 
-fn builder(store: Option<SessionStore>, tools: Tools) -> nanocode::NanocodeBuilder {
-    let builder = Nanocode::builder(crate::context())
+const SIM_HOME: &str = "/sim-home";
+const SIM_WORKSPACE: &str = "/sim-workspace";
+
+fn sim_context() -> Arc<nanocode_home::SessionContext> {
+    Arc::new(nanocode_home::SessionContext::new(
+        PathBuf::from(SIM_HOME),
+        nanocode_home::SessionSettings {
+            load_user_settings: Some(false),
+            load_project_instructions: Some(false),
+            ..Default::default()
+        },
+        Vec::new(),
+        nanocode_home::SessionShell::Disabled,
+        None,
+    ))
+}
+
+fn claude_environment() -> nanocode::claude::ClaudeEnvironment {
+    nanocode::claude::ClaudeEnvironment::new()
+        .working_directory(SIM_WORKSPACE)
+        .git_repository(false)
+        .platform("linux")
+        .shell("sh")
+        .date("2026-11-12")
+}
+
+fn builder(
+    store: Option<SessionStore>,
+    tools: Tools,
+    workspace: PathBuf,
+) -> nanocode::NanocodeBuilder {
+    let builder = Nanocode::builder(sim_context())
         .tools(tools)
         .runner_management(false)
         .thinking(Thinking::Low)
-        .workspace(std::env::temp_dir());
+        .workspace(workspace);
     let builder = match store {
         Some(store) => builder.durability(store),
         None => builder,
@@ -2409,11 +2439,16 @@ pub(crate) fn claude_runtime(
         .map_err(|error| format!("claude client: {error}"))?
         .with_transport(ClaudeWire(Arc::clone(model)));
     let threads = THREADS.load(Ordering::Acquire);
-    builder(store, tools)
+    builder(store, tools, PathBuf::from(SIM_WORKSPACE))
         .claude(
             nanocode::ClaudeHarness::new(client)
                 .direct_tools_for(|_| true)
-                .configure(move |claude| Ok(claude.message_threads(threads))),
+                .configure(move |claude| {
+                    Ok(claude
+                        .message_threads(threads)
+                        .workspace(SIM_WORKSPACE)
+                        .environment(claude_environment()))
+                }),
         )
         .build()
         .map_err(|error| format!("runtime build: {error}"))
@@ -2451,7 +2486,7 @@ fn codex_runtime(
         .model(nanocode::codex::Model::Luna)
         .build()
         .map_err(|error| format!("openai client: {error}"))?;
-    builder(store, tools)
+    builder(store, tools, std::env::temp_dir())
         .openai(nanocode::CodexHarness::new(openai).direct_tools_for(|_| true))
         .build()
         .map_err(|error| format!("runtime build: {error}"))
@@ -2531,7 +2566,10 @@ fn gemini_runtime(
         })
         .sender(Arc::new(GeminiWire(Arc::clone(model))))
         .app_data(std::env::temp_dir().join("nanocode-sim-memory-gemini"));
-    nanocode::antigravity::GoogleBuilder::google(builder(store, tools), harness)
+    nanocode::antigravity::GoogleBuilder::google(
+        builder(store, tools, std::env::temp_dir()),
+        harness,
+    )
         .for_backend::<crate::antigravitydurable::Gemini>()
         .model(GEMINI_MODEL)
         .build()
