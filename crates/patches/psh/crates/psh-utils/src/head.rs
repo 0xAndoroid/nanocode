@@ -169,8 +169,8 @@ async fn copy(
                     left -= t as u64;
                     t
                 };
-                if take < n && matches!(input, Input::Stdin) {
-                    let _ = ctx.seek_stdin(std::io::SeekFrom::Current(take as i64 - n as i64));
+                if take < n {
+                    let _ = input.seek(ctx, std::io::SeekFrom::Current(take as i64 - n as i64));
                 }
                 ctx.write(&buf[..take]).await.map_err(Failure::Write)?;
                 ctx.check().await;
@@ -191,8 +191,11 @@ async fn copy(
             } else {
                 cut_last_lines(&all, n, delim)
             };
-            if end < all.len() && matches!(input, Input::Stdin) {
-                let _ = ctx.seek_stdin(std::io::SeekFrom::Current(end as i64 - all.len() as i64));
+            if end < all.len() {
+                let _ = input.seek(
+                    ctx,
+                    std::io::SeekFrom::Current(end as i64 - all.len() as i64),
+                );
             }
             ctx.write(&all[..end]).await.map_err(Failure::Write)?;
         }
