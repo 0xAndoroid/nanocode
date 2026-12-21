@@ -910,6 +910,15 @@ impl<S: GateStore> GateStore for NotifyingGates<S> {
         self.inner.put_record(session, body)
     }
 
+    fn put_record_fenced<'a>(
+        &'a self,
+        session: &'a Session,
+        epoch: u64,
+        body: &'a [u8],
+    ) -> StoreFuture<'a, Result<(), StoreError>> {
+        self.inner.put_record_fenced(session, epoch, body)
+    }
+
     fn compare_record<'a>(
         &'a self,
         session: &'a Session,
