@@ -14,6 +14,14 @@ impl<'a> ClientSender<'a> {
 }
 
 impl Sender for ClientSender<'_> {
+    fn send_once(&self, request: Request) -> BoxFuture<'_, Result<Response, Error>> {
+        Box::pin(async move {
+            ClientSender::new(&self.client.single_use())
+                .send(request)
+                .await
+        })
+    }
+
     fn send(&self, request: Request) -> BoxFuture<'_, Result<Response, Error>> {
         Box::pin(async move {
             let response = self

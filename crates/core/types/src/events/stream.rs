@@ -7,6 +7,7 @@ use std::{
     },
 };
 
+use super::AttemptGate;
 use nanocode_platform::Instant;
 use nanocode_sync::Stream;
 use nanocode_sync::mpsc;
@@ -329,6 +330,7 @@ struct Queued {
 
 #[derive(Default)]
 struct Sequencer {
+    gate: Option<Arc<AttemptGate>>,
     busy: AtomicBool,
     inbox: Inbox<Queued>,
     pending: Slot<PendingDelta>,
@@ -457,7 +459,7 @@ impl EventChannel {
         )
     }
 
-    fn mirrored_channel(&self) -> (Self, AgentEvents) {
+    fn mirrored_channel(&self, gate: Option<Arc<AttemptGate>>) -> (Self, AgentEvents) {
         let (turn, receiver) = mpsc::unbounded_channel();
         (
             Self {
@@ -466,7 +468,10 @@ impl EventChannel {
                 session: Arc::clone(&self.session),
                 turn: Some(turn),
                 turn_admission: Some(Arc::new(AtomicU64::new(0))),
-                sequencer: Arc::default(),
+                sequencer: Arc::new(Sequencer {
+                    gate,
+                    ..Sequencer::default()
+                }),
             },
             AgentEvents {
                 request_id: Arc::clone(&self.request_id),
@@ -617,7 +622,12 @@ impl EventChannel {
     fn publish(&self, event: TimedAgentEvent) {
         self.session.send(&event);
         if let Some(turn) = &self.turn {
-            drop(turn.send(Box::new(event)));
+            let seq = event.event.seq;
+            if turn.send(Box::new(event)).is_ok()
+                && let Some(gate) = &self.sequencer.gate
+            {
+                gate.published(seq);
+            }
         }
     }
 
@@ -914,7 +924,12 @@ impl AgentEventPublisher {
 
     #[must_use]
     pub fn mirrored_channel(&self) -> (Self, AgentEvents) {
-        let (channel, events) = self.channel.mirrored_channel();
+        self.turn_channel(None)
+    }
+
+    #[must_use]
+    pub fn turn_channel(&self, gate: Option<Arc<AttemptGate>>) -> (Self, AgentEvents) {
+        let (channel, events) = self.channel.mirrored_channel(gate);
         (
             Self {
                 channel,
@@ -922,6 +937,33 @@ impl AgentEventPublisher {
             },
             events,
         )
+    }
+
+    #[must_use]
+    pub fn attempt_gate(&self) -> Option<&AttemptGate> {
+        self.channel.sequencer.gate.as_deref()
+    }
+
+    #[must_use]
+    pub fn attempt_finished(&self) -> bool {
+        self.attempt_gate()
+            .and_then(AttemptGate::finished)
+            .is_some()
+    }
+
+    pub async fn before_attempt(&self) -> bool {
+        let Some(gate) = self.attempt_gate() else {
+            return true;
+        };
+        let Some(turn) = &self.channel.turn else {
+            return false;
+        };
+        let flushed = self.flush_deltas().is_ok();
+        gate.admit(
+            || flushed && !self.turn_is_terminal() && !turn.is_closed(),
+            turn.closed(),
+        )
+        .await
     }
 
     #[must_use]
@@ -1168,5 +1210,19 @@ impl EventSink {
     #[must_use]
     pub fn publisher(&self) -> AgentEventPublisher {
         self.publisher.clone()
+    }
+
+    #[must_use]
+    pub fn gated(&self) -> bool {
+        self.publisher.attempt_gate().is_some()
+    }
+
+    #[must_use]
+    pub fn attempt_finished(&self) -> bool {
+        self.publisher.attempt_finished()
+    }
+
+    pub async fn before_attempt(&self) -> bool {
+        self.publisher.before_attempt().await
     }
 }

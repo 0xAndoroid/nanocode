@@ -15,6 +15,13 @@ pub type HttpBody = Pin<Box<dyn Stream<Item = Result<Vec<u8>, HttpError>>>>;
 pub trait HttpTransport: Send + Sync + 'static {
     fn post(&self, request: HttpRequest) -> HttpFuture<'_, Result<HttpResponse, HttpError>>;
 
+    fn send_once(
+        &self,
+        request: nanocode_http::layer::Request,
+    ) -> HttpFuture<'_, Result<HttpResponse, HttpError>> {
+        self.send(request)
+    }
+
     fn send(
         &self,
         request: nanocode_http::layer::Request,
@@ -52,6 +59,13 @@ pub struct HttpRequest {
 pub struct SenderTransport<S>(pub S);
 
 impl<S: nanocode_http::layer::Sender + 'static> HttpTransport for SenderTransport<S> {
+    fn send_once(
+        &self,
+        request: nanocode_http::layer::Request,
+    ) -> HttpFuture<'_, Result<HttpResponse, HttpError>> {
+        Box::pin(async move { Ok(HttpResponse::from_layer(self.0.send_once(request).await?)) })
+    }
+
     fn post(&self, request: HttpRequest) -> HttpFuture<'_, Result<HttpResponse, HttpError>> {
         self.send(nanocode_http::layer::Request {
             method: nanocode_http::types::Method::POST,

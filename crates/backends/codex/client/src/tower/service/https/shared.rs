@@ -136,7 +136,7 @@ async fn run_once(
     let starts = stream::Starts::default();
     let progress = stream::ProgressDeadline::new();
     let (hedge, opened) = match (request.kind, service.config.hedging.as_deref()) {
-        (ResponsesAttemptKind::Generation, Some(hedging)) => {
+        (ResponsesAttemptKind::Generation, Some(hedging)) if !request.observer.events.gated() => {
             let mut hedge_credentials = Credentials::new();
             let generation = connection.generation;
             let race = hedging.race_when(
@@ -403,6 +403,7 @@ async fn send_with_auth_recovery(
 ) -> Result<(ResponsesHttpStream, HttpMetadata, OpenAiAuthSnapshot), ResponsesError> {
     let (auth, result) = service
         .send_rotating(credentials, |auth, rotated| async move {
+            attempt.admit_dispatch().await?;
             service
                 .platform
                 .http()

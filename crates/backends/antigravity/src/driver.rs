@@ -735,6 +735,10 @@ impl LifecycleBackend for Driver {
             .map(|_| Persistence::durable(self.inner.config.session.clone()))
     }
 
+    fn supports_attempt_gate(&self) -> bool {
+        true
+    }
+
     fn submit(&self, mut prompt: BackendPrompt) -> BackendFuture<Result<BackendTurn>> {
         let inner = Arc::clone(&self.inner);
         Box::pin(async move {

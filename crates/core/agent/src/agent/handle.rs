@@ -3,6 +3,7 @@ use super::backend::{
 };
 use super::*;
 use nanocode_sync::{Swap, SwapOption};
+use nanocode_types::events::{AttemptGate, BeforeAttempt};
 use std::sync::atomic::AtomicBool;
 
 mod resume;
@@ -423,6 +424,30 @@ pub(super) async fn ended(
         turns.end(id, ending).await?;
     }
     result
+}
+
+fn gated_result(
+    gate: Arc<AttemptGate>,
+    result: super::backend::BackendFuture<Result<TurnResult>>,
+) -> super::backend::BackendFuture<Result<TurnResult>> {
+    Box::pin(async move {
+        let mut result = result.await?;
+        if !gate.acknowledged() {
+            return Err(NanocodeError::InvalidAttemptState {
+                detail: "turn has no live attempt acknowledgement",
+            });
+        }
+        if let Some(attempt) = gate.finished() {
+            let boundary = result
+                .boundary
+                .as_mut()
+                .ok_or(NanocodeError::InvalidAttemptState {
+                    detail: "host finish has no resumable boundary",
+                })?;
+            boundary.finished_before = Some(attempt);
+        }
+        Ok(result)
+    })
 }
 
 fn turn_ending(result: &Result<TurnResult>) -> Option<super::backend::TurnEnding> {
@@ -1122,12 +1147,42 @@ impl Agent {
     }
 
     pub async fn prompt(&self, request: impl Into<PromptRequest>) -> Result<Turn> {
+        self.prompt_inner(request.into(), None).await
+    }
+
+    pub fn require_attempt_gate(&self) -> Result<()> {
+        if !self.backend.supports_attempt_gate() {
+            return Err(NanocodeError::UnsupportedCapability {
+                capability: "before_attempt",
+            });
+        }
+        Ok(())
+    }
+
+    pub async fn prompt_gated(&self, request: PromptRequest, check: BeforeAttempt) -> Result<Turn> {
+        self.require_attempt_gate()?;
+        let id = request
+            .request_id
+            .as_ref()
+            .filter(|id| !id.is_empty())
+            .cloned()
+            .ok_or_else(|| {
+                NanocodeError::InvalidRequest("a gated turn requires a request ID".into())
+            })?;
+        self.prompt_inner(request, Some((id, check))).await
+    }
+
+    async fn prompt_inner(
+        &self,
+        request: PromptRequest,
+        check: Option<(String, BeforeAttempt)>,
+    ) -> Result<Turn> {
         let PromptRequest {
             prompt,
             request_id,
             carried_steers,
             cancel_on_admission,
-        } = request.into();
+        } = request;
         prompt
             .validate()
             .map_err(|error| NanocodeError::InvalidRequest(error.to_string()))?;
@@ -1140,6 +1195,9 @@ impl Agent {
                 Begun::Run(turns, id) => Some((turns, id)),
                 Begun::AlreadyFinished(stored) => {
                     self.requests.clear_cancelled(id);
+                    if check.is_some() {
+                        return Err(finished(id));
+                    }
                     let rerun =
                         super::backend::sim::mutated(super::backend::sim::Mutation::FinishedRerun);
                     match stored {
@@ -1172,8 +1230,16 @@ impl Agent {
             || request_id
                 .as_deref()
                 .is_some_and(|id| self.is_request_cancelled(id));
-        let (events, event_stream) = self.events.mirrored_channel();
         let turn_id = nanocode_platform::uuid_v7().to_string();
+        let gate = check.map(|(id, check)| {
+            Arc::new(AttemptGate::new(
+                self.session_id().to_owned(),
+                id,
+                turn_id.clone(),
+                check,
+            ))
+        });
+        let (events, event_stream) = self.events.turn_channel(gate.clone());
         let events = events.with_turn_id(turn_id.clone());
         let (prompt, claimed) = self.claim_seed(prompt).await?;
         let submitted = self
@@ -1205,6 +1271,10 @@ impl Agent {
             key,
             backend: Arc::clone(&self.backend),
         });
+        let result = match gate {
+            None => result,
+            Some(gate) => gated_result(gate, result),
+        };
         let result = self.finishing(durable, claimed, request, late_cancel, result);
         let turn_id = self.canonical_turn_id(turn_id, request_id.as_deref());
         Ok(Turn {

@@ -209,7 +209,7 @@ pub(super) async fn request_command<T>(
     command: impl FnOnce(oneshot::Sender<Result<T>>) -> Command,
 ) -> Result<T> {
     let (result, receiver) = oneshot::channel();
-    if commands.send(command(result)).await.is_err() {
+    if shutdown.send(commands, command(result)).await.is_err() {
         return Err(shutdown.stopped_error().await);
     }
     match receiver.await {

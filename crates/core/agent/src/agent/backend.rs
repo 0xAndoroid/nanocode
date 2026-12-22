@@ -599,6 +599,10 @@ pub trait LifecycleBackend: Send + Sync + 'static {
         None
     }
 
+    fn supports_attempt_gate(&self) -> bool {
+        false
+    }
+
     fn submit(&self, prompt: BackendPrompt) -> BackendFuture<Result<BackendTurn>>;
 
     fn route(&self, prompt: BackendPrompt) -> BackendFuture<Result<BackendPromptRoute>>;

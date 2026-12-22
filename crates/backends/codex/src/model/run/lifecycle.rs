@@ -241,7 +241,7 @@ impl ModelRun {
         if !overflow && !self.force_compaction && active < limit {
             return Ok(false);
         }
-        let receipt = self
+        let receipt = match self
             .perform_compaction(
                 index,
                 session.conversation.managed.compaction_request(),
@@ -250,7 +250,13 @@ impl ModelRun {
                 &session.factory,
                 self.compaction_effort(&session.conversation.reasoning),
             )
-            .await?;
+            .await
+        {
+            Err(NanocodeError::CompactionFailed { .. }) if self.events.attempt_finished() => {
+                return Ok(false);
+            }
+            result => result?,
+        };
         let result = self
             .prepare_cut(session, &receipt, Some(phase), overflow)
             .await;
@@ -468,6 +474,7 @@ impl ModelRun {
     pub(super) fn sends_warmup(&self) -> bool {
         !matches!(self.config.responses_transport, ResponsesTransport::Https)
             && self.config.websocket_warmup
+            && !self.events.gated()
     }
 
     pub(super) async fn perform_warmup(

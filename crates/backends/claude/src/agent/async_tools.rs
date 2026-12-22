@@ -9,11 +9,13 @@ pub(super) struct Board {
     jobs: BTreeMap<String, Job>,
     next: u64,
     scanned: bool,
+    gated: bool,
 }
 
 #[derive(Clone)]
 struct Job {
     order: u64,
+    name: String,
     work: Work,
 }
 
@@ -65,7 +67,7 @@ pub(super) fn install(
     if let Some(after) = after {
         for (name, handler) in handlers.iter_mut() {
             if !code_cells.contains(name) {
-                *handler = detach(handler.clone(), jobs.clone(), after);
+                *handler = detach(handler.clone(), name.clone(), jobs.clone(), after);
             }
         }
         for factory in dynamic {
@@ -75,7 +77,7 @@ pub(super) fn install(
                 let mut catalog = build();
                 for (tool, handler) in &mut catalog.tools {
                     if !catalog.cells.contains(&tool.name) {
-                        *handler = detach(handler.clone(), jobs.clone(), after);
+                        *handler = detach(handler.clone(), tool.name.clone(), jobs.clone(), after);
                     }
                 }
                 catalog
@@ -86,8 +88,12 @@ pub(super) fn install(
     Ok(Some(jobs))
 }
 
-fn detach(handler: Handler, jobs: Jobs, after: Duration) -> Handler {
+fn detach(handler: Handler, name: String, jobs: Jobs, after: Duration) -> Handler {
     Arc::new(move |input, invocation| {
+        if jobs.read(|board| board.gated) {
+            return handler(input, invocation);
+        }
+        let name = name.clone();
         let call = invocation.call_id.clone();
         let jobs = jobs.clone();
         let mut work = handler(input, invocation);
@@ -101,7 +107,7 @@ fn detach(handler: Handler, jobs: Jobs, after: Duration) -> Handler {
                 sink.reply.put(work.await);
                 sink.done.notify_one();
             });
-            enroll(&jobs, call, Work::Host(live));
+            enroll(&jobs, call, &name, Work::Host(live));
             Ok(ClaudeToolReply {
                 content: ToolResultContent::Text(DETACHED.into()),
                 is_error: false,
@@ -112,7 +118,7 @@ fn detach(handler: Handler, jobs: Jobs, after: Duration) -> Handler {
     })
 }
 
-fn enroll(jobs: &Jobs, call: String, work: Work) {
+fn enroll(jobs: &Jobs, call: String, name: &str, work: Work) {
     jobs.update(|board| {
         let order = board.next;
         board.next = order.saturating_add(1);
@@ -120,6 +126,7 @@ fn enroll(jobs: &Jobs, call: String, work: Work) {
             call.clone(),
             Job {
                 order,
+                name: name.to_owned(),
                 work: work.clone(),
             },
         );
@@ -148,7 +155,7 @@ fn revive_one(
         }
         _ => Work::Lost,
     };
-    enroll(jobs, call.to_owned(), work);
+    enroll(jobs, call.to_owned(), name, work);
 }
 
 pub(crate) fn detached(metadata: Option<&Value>) -> bool {
@@ -190,10 +197,12 @@ pub(super) fn revive(
     let Some(jobs) = &state.async_cells else {
         return;
     };
-    if jobs.read(|board| board.scanned) {
+    if jobs.update(|board| {
+        board.gated = events.attempt_gate().is_some();
+        std::mem::replace(&mut board.scanned, true)
+    }) {
         return;
     }
-    jobs.update(|board| board.scanned = true);
     let mut open = Vec::<String>::new();
     for message in messages
         .iter()
@@ -443,6 +452,34 @@ pub(super) async fn hold(
             return Some(Held::Quiet);
         }
     };
+    if events.attempt_gate().is_some()
+        && !reply
+            .metadata
+            .as_ref()
+            .is_some_and(|metadata| metadata.get(QUIET).is_some())
+        && let Some(name) = jobs.read(|board| board.jobs.get(&call).map(|job| job.name.clone()))
+    {
+        state.emit(
+            events,
+            AgentEventKind::ToolResult,
+            event::ToolResult::new(
+                event::Call {
+                    call_id: &call,
+                    tool: &name,
+                    status: if reply.is_error {
+                        "failed"
+                    } else {
+                        "completed"
+                    },
+                    duration_ns: 0,
+                },
+                &reply.content,
+                false,
+                reply.structured_result.as_ref(),
+                reply.metadata.as_ref(),
+            ),
+        );
+    }
     let mut block = result(
         state,
         (events, cursor),

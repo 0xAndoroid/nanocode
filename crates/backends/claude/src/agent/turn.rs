@@ -435,7 +435,7 @@ pub(super) fn summarize_locked<'a>(
     mode: CompactionMode,
     cursor: &'a Cursor,
     step: &'a str,
-    usage: &'a mut Usage,
+    usage: &'a mut CompactionUsage,
 ) -> AgentFuture<'a, Result<(Conversation, String, crate::MessageResponse)>> {
     Box::pin(async move {
         state.load_all(&[&context.messages]).await?;
@@ -574,7 +574,7 @@ pub(super) fn summarize_locked<'a>(
                     cursor,
                     step,
                     &template,
-                    usage,
+                    &mut usage.current,
                     &mut notices,
                 )
                 .await?
@@ -639,6 +639,7 @@ pub(super) fn summarize_locked<'a>(
                                 effect.scoped(&format!("drop-{dropped_rounds}"))
                             }
                         });
+                        usage.retry(state, cancel, context, cursor);
                         let stored_len = messages.len().saturating_sub(request_only_tail);
                         let outcome = state
                             .response(
@@ -648,7 +649,7 @@ pub(super) fn summarize_locked<'a>(
                                 None,
                                 0,
                                 ResponseContext {
-                                    paid: Some(usage),
+                                    paid: Some(&mut usage.current),
                                     origin: cursor.host_context(state),
                                     compaction: Some(if split_round {
                                         CompactionBoundary::BeforeInstructions

@@ -1,4 +1,9 @@
-use std::{fmt, future::Future, pin::Pin};
+use std::{
+    fmt,
+    future::Future,
+    pin::Pin,
+    sync::atomic::{AtomicBool, Ordering},
+};
 
 use crate::types::{HeaderMap, Method, StatusCode};
 use nanocode_sync::Stream;
@@ -29,21 +34,52 @@ pub trait Layer: Send + Sync + 'static {
 
 pub trait Sender: Send + Sync {
     fn send(&self, request: Request) -> BoxFuture<'_, Result<Response, Error>>;
+
+    fn send_once(&self, request: Request) -> BoxFuture<'_, Result<Response, Error>> {
+        self.send(request)
+    }
+}
+
+#[derive(Default)]
+pub struct Dispatch(AtomicBool);
+
+impl Dispatch {
+    pub(crate) fn claim(&self) -> Result<(), Error> {
+        if self.0.swap(true, Ordering::AcqRel) {
+            return Err(Error::new("single-use HTTP dispatch already consumed").unsent(true));
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Copy)]
 pub struct Next<'a> {
     sender: &'a dyn Sender,
+    dispatch: Option<&'a Dispatch>,
 }
 
 impl<'a> Next<'a> {
     #[must_use]
     pub const fn new(sender: &'a dyn Sender) -> Self {
-        Self { sender }
+        Self {
+            sender,
+            dispatch: None,
+        }
+    }
+
+    #[must_use]
+    pub const fn for_dispatch(sender: &'a dyn Sender, dispatch: Option<&'a Dispatch>) -> Self {
+        Self { sender, dispatch }
     }
 
     pub fn send(self, request: Request) -> BoxFuture<'a, Result<Response, Error>> {
-        self.sender.send(request)
+        match self.dispatch {
+            None => self.sender.send(request),
+            Some(dispatch) => match dispatch.claim() {
+                Ok(()) => self.sender.send_once(request),
+                Err(error) => Box::pin(std::future::ready(Err(error))),
+            },
+        }
     }
 }
 

@@ -3,6 +3,7 @@ use crate::agent::execution::ExecutionFuture;
 use crate::client::transport::layer::origin;
 
 async fn interruptible<T>(
+    events: EventSink,
     cancel: &mut nanocode_sync::oneshot::Receiver<()>,
     interrupt: Arc<nanocode_sync::Atom<Interrupt>>,
     work: impl Future<Output = Result<T>>,
@@ -20,6 +21,16 @@ async fn interruptible<T>(
     })
     .await;
     let phase = interrupt.set(Interrupt::Enabled);
+    if *phase == Interrupt::Enabled
+        && matches!(&result, Some(Err(_)))
+        && events
+            .publisher()
+            .attempt_gate()
+            .is_some_and(|gate| gate.interrupted())
+    {
+        let _ = cancel.await;
+        return None;
+    }
     match result {
         Some(Err(NanocodeError::TurnCancelled)) if *phase == Interrupt::Latched => None,
         other => other,
@@ -111,6 +122,7 @@ impl ModelRun {
         }
         let active_context_tokens = session.conversation.active_context_tokens();
         let compacted = interruptible(
+            self.events.clone(),
             cancel,
             Arc::clone(&self.interrupt),
             self.perform_compaction(
@@ -494,6 +506,7 @@ impl ModelRun {
         cancel: &mut nanocode_sync::oneshot::Receiver<()>,
     ) -> Result<bool> {
         let compacted = interruptible(
+            self.events.clone(),
             cancel,
             Arc::clone(&self.interrupt),
             self.maybe_compact(
@@ -798,6 +811,7 @@ impl ModelRun {
         }
 
         let outcome = interruptible(
+            self.events.clone(),
             cancel,
             Arc::clone(&self.interrupt),
             self.drive_session(
@@ -1067,6 +1081,11 @@ impl ModelRun {
         let mut acted = resumed;
         let mut mid_turn_overflow_recoveries = 0_u8;
         loop {
+            if self.events.attempt_finished() {
+                pending_steers.extend(steers.drain());
+                withdraw_unread(self.execution_steps.as_ref(), &mut pending_steers).await?;
+                return Ok(String::new());
+            }
             let call_index = self.stats.model_calls + 1;
             if !first_batch || !resumed {
                 let delivered = self.stats.steers;

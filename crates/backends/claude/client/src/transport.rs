@@ -5,6 +5,11 @@ pub use host::{
 };
 pub use nanocode_http::layer::{self, Layer};
 
+pub(crate) struct Route<'a> {
+    pub(crate) layer: Option<&'a dyn Layer>,
+    pub(crate) gated: bool,
+}
+
 #[cfg(not(target_family = "wasm"))]
 pub type HttpClient = nanocode_http::Client;
 #[cfg(target_family = "wasm")]
@@ -65,8 +70,10 @@ pub(crate) async fn post(
     body: layer::RequestBody,
     gzip: bool,
     anthropic_version: bool,
-    layer: Option<&dyn Layer>,
+    route: Route<'_>,
 ) -> Result<HttpResponse, HttpError> {
+    let once = route.gated.then(|| client.single_use());
+    let client = once.as_ref().unwrap_or(client);
     assert!(!gzip || body.as_bytes().is_some());
     headers
         .entry(nanocode_http::types::header::ACCEPT_ENCODING)
@@ -107,7 +114,7 @@ pub(crate) async fn post(
         .body(body)
         .build()
         .map_err(client_error)?;
-    let Some(layer) = layer else {
+    let Some(layer) = route.layer else {
         return send_client(client, request)
             .await
             .map(HttpResponse::from_layer)
@@ -136,7 +143,10 @@ async fn send_client(
 ) -> Result<layer::Response, layer::Error> {
     use nanocode_sync::TryStreamExt;
 
-    let again = request.try_clone();
+    let again = client
+        .allows_replay()
+        .then(|| request.try_clone())
+        .flatten();
     let mut response = match (client.execute(request).await, again) {
         (Err(error), Some(again)) if nanocode_tls::peer_discarded_record(&error) => {
             nanocode_trace::warn!(
@@ -255,7 +265,7 @@ pub(crate) async fn post(
     body: layer::RequestBody,
     gzip: bool,
     anthropic_version: bool,
-    layer: Option<&dyn Layer>,
+    route: Route<'_>,
 ) -> Result<HttpResponse, HttpError> {
     assert!(!gzip);
     post_with(
@@ -264,7 +274,7 @@ pub(crate) async fn post(
         headers,
         body,
         anthropic_version,
-        layer,
+        route,
     )
     .await
 }
@@ -275,7 +285,7 @@ pub(crate) async fn post_with(
     mut headers: nanocode_http::types::HeaderMap,
     body: layer::RequestBody,
     anthropic_version: bool,
-    layer: Option<&dyn Layer>,
+    route: Route<'_>,
 ) -> Result<HttpResponse, HttpError> {
     if anthropic_version {
         headers.entry("anthropic-version").or_insert(
@@ -293,11 +303,19 @@ pub(crate) async fn post_with(
         headers,
         body,
     };
-    let Some(layer) = layer else {
-        return post_idle(transport, request).await;
+    let Some(layer) = route.layer else {
+        return post_idle(transport, request, route.gated).await;
+    };
+    let dispatch = route.gated.then(layer::Dispatch::default);
+    let sender = TransportSender {
+        transport,
+        gated: route.gated,
     };
     layer
-        .send(request, layer::Next::new(&TransportSender { transport }))
+        .send(
+            request,
+            layer::Next::for_dispatch(&sender, dispatch.as_ref()),
+        )
         .await
         .map(HttpResponse::from_layer)
         .map_err(HttpError::from)
@@ -306,8 +324,14 @@ pub(crate) async fn post_with(
 async fn post_idle(
     transport: &dyn HttpTransport,
     request: layer::Request,
+    gated: bool,
 ) -> Result<HttpResponse, HttpError> {
-    nanocode_platform::timeout(crate::MESSAGES_HEAD_TIMEOUT, transport.send(request))
+    let sending = if gated {
+        transport.send_once(request)
+    } else {
+        transport.send(request)
+    };
+    nanocode_platform::timeout(crate::MESSAGES_HEAD_TIMEOUT, sending)
         .await
         .map_err(|_| host::stalled(crate::MESSAGES_HEAD_TIMEOUT))?
         .map(|response| response.idle(crate::MESSAGES_STREAM_IDLE_TIMEOUT))
@@ -315,6 +339,7 @@ async fn post_idle(
 
 struct TransportSender<'a> {
     transport: &'a dyn HttpTransport,
+    gated: bool,
 }
 
 impl layer::Sender for TransportSender<'_> {
@@ -323,7 +348,7 @@ impl layer::Sender for TransportSender<'_> {
         request: layer::Request,
     ) -> layer::BoxFuture<'_, Result<layer::Response, layer::Error>> {
         Box::pin(async move {
-            post_idle(self.transport, request)
+            post_idle(self.transport, request, self.gated)
                 .await
                 .map(HttpResponse::into_layer)
                 .map_err(layer::Error::from)

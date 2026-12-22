@@ -1,6 +1,9 @@
 pub use nanocode_types_core::events::*;
 
+mod attempt;
 pub mod stream;
+
+pub use attempt::{AttemptBoundary, AttemptDecision, AttemptGate, BeforeAttempt};
 
 pub use stream::{
     AgentEventPublisher, AgentEventTiming, AgentEvents, EventError, SharedTextDelta,

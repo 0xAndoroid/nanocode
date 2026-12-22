@@ -4829,10 +4829,18 @@ impl Drop for LiveNestedCalls<'_> {
 }
 #[derive(Default)]
 struct Cancellation {
+    attempts: Option<AgentEventPublisher>,
     state: AtomicU8,
     notify: Notify,
 }
 impl Cancellation {
+    fn for_turn(events: &AgentEventPublisher) -> Self {
+        Self {
+            attempts: events.attempt_gate().map(|_| events.clone()),
+            ..Self::default()
+        }
+    }
+
     const LIVE: u8 = 0;
     const CANCELLED: u8 = 1;
     const STOPPED: u8 = 2;
@@ -4846,6 +4854,13 @@ impl Cancellation {
         let _ = self
             .state
             .compare_exchange(Self::LIVE, state, Ordering::SeqCst, Ordering::SeqCst);
+        if let Some(gate) = self
+            .attempts
+            .as_ref()
+            .and_then(AgentEventPublisher::attempt_gate)
+        {
+            gate.invalidate();
+        }
         self.notify.notify_waiters();
     }
     fn is_cancelled(&self) -> bool {
@@ -5130,7 +5145,7 @@ async fn defer_turn(
         waiters.insert(order);
     });
     let key = request.key;
-    let cancellation = Arc::new(Cancellation::default());
+    let cancellation = Arc::new(Cancellation::for_turn(&request.events));
     state.cancellations.update(|cancellations| {
         cancellations.insert(key, cancellation.clone());
     });
@@ -5744,6 +5759,78 @@ impl WireScope<'_> {
         match self {
             Self::Main(_) => Self::Main(None),
             Self::Side(_) => self,
+        }
+    }
+}
+
+struct CompactionUsage {
+    after_model_call_index: u32,
+    started: Instant,
+    prior: Usage,
+    current: Usage,
+}
+
+impl CompactionUsage {
+    fn new(after_model_call_index: u32) -> Self {
+        Self {
+            after_model_call_index,
+            started: nanocode_platform::now(),
+            prior: Usage::default(),
+            current: Usage::default(),
+        }
+    }
+
+    fn total(&self) -> Usage {
+        let mut total = self.prior.clone();
+        if self.current != Usage::default() {
+            add_usage(&mut total, &self.current);
+        }
+        total
+    }
+
+    fn start(
+        &self,
+        state: &State,
+        events: &AgentEventPublisher,
+        context: &Conversation,
+        cursor: &Cursor,
+    ) {
+        state.emit(
+            events,
+            AgentEventKind::ModelCompactionStarted,
+            json!({
+                "after_model_call_index": self.after_model_call_index,
+                "active_context_tokens": context.active_context_tokens,
+                "auto_compact_token_limit": cursor.threshold,
+            }),
+        );
+    }
+
+    fn retry(
+        &mut self,
+        state: &State,
+        cancel: &Cancellation,
+        context: &Conversation,
+        cursor: &Cursor,
+    ) {
+        if let Some(events) = &cancel.attempts
+            && State::has_usage(&self.current)
+        {
+            state.emit(
+                events,
+                AgentEventKind::ModelCompactionCompleted,
+                State::compacted_payload(
+                    self.after_model_call_index,
+                    telemetry::elapsed_ns(self.started),
+                    CompactionStatus::Failed,
+                    &self.current,
+                    None,
+                    None,
+                ),
+            );
+            add_usage(&mut self.prior, &std::mem::take(&mut self.current));
+            self.started = nanocode_platform::now();
+            self.start(state, events, context, cursor);
         }
     }
 }
@@ -7099,13 +7186,15 @@ impl State {
         compaction: (&'a mut Conversation, &'a Cancellation, CompactionMode),
         cursor: &'a mut Cursor,
         step: &'a str,
-    ) -> AgentFuture<'a, Result<Usage>> {
+        spent: &'a mut Usage,
+    ) -> AgentFuture<'a, Result<()>> {
         Box::pin(self.compact_in_turn_inner(
             events,
             after_model_call_index,
             compaction,
             cursor,
             step,
+            spent,
         ))
     }
 
@@ -7116,28 +7205,28 @@ impl State {
         compaction: (&mut Conversation, &Cancellation, CompactionMode),
         cursor: &mut Cursor,
         step: &str,
-    ) -> Result<Usage> {
+        spent: &mut Usage,
+    ) -> Result<()> {
         let (conversation, cancel, mode) = compaction;
-        let started = nanocode_platform::now();
-        self.emit(
-            events,
-            AgentEventKind::ModelCompactionStarted,
-            json!({
-                "after_model_call_index": after_model_call_index,
-                "active_context_tokens": conversation.active_context_tokens,
-                "auto_compact_token_limit": cursor.threshold,
-            }),
-        );
-        let mut usage = Usage::default();
+        let mut usage = CompactionUsage::new(after_model_call_index);
+        usage.start(self, events, conversation, cursor);
         let result =
             Box::pin(self.compact_locked(conversation, cancel, mode, cursor, step, &mut usage))
                 .await;
-        let (kind, payload) =
-            Self::compaction_finished(after_model_call_index, started, &usage, &result);
+        let (kind, payload) = Self::compaction_finished(
+            after_model_call_index,
+            usage.started,
+            &usage.current,
+            &result,
+        );
         self.emit(events, kind, payload);
+        let total = usage.total();
+        if result.is_ok() || events.attempt_finished() && total != Usage::default() {
+            add_usage(spent, &total);
+        }
         result
-            .map(|_| usage.clone())
-            .map_err(|e| CompactionStatus::settlement_error(e, turn_usage(&usage)))
+            .map(drop)
+            .map_err(|e| CompactionStatus::settlement_error(e, turn_usage(&total)))
     }
     fn emit_run_started(&self, request: &BackendPrompt) -> (&'static str, String) {
         let (reasoning_mode, effort) = self.run_labels();
@@ -7962,6 +8051,9 @@ impl State {
         started: Instant,
     ) -> Result<TurnResult> {
         let events = &request.events;
+        if events.attempt_gate().is_some() {
+            self.kept.set(None);
+        }
         let (reasoning_mode, effort) = self.emit_run_started(&request);
         let notices_before = conversation.recovery_notices.len();
 
@@ -8317,7 +8409,7 @@ impl State {
         mode: CompactionMode,
         cursor: &mut Cursor,
         step: &str,
-        usage: &mut Usage,
+        usage: &mut CompactionUsage,
     ) -> Result<(String, Option<StagedToolDescription>)> {
         let span = telemetry::compaction_span(&telemetry::CompactionLabels {
             session_id: &self.session_id,
@@ -8335,12 +8427,13 @@ impl State {
         let result = async {
             let generated =
                 turn::summarize_locked(self, context, cancel, mode, cursor, step, usage).await?;
-            Box::pin(self.settle_compaction(context, cursor, generated, mode, step, usage)).await
+            Box::pin(self.settle_compaction(context, cursor, generated, mode, step, &usage.total()))
+                .await
         }
         .instrument(span.clone())
         .await;
         if result.is_ok() {
-            telemetry::record_compaction(&span, usage, context.active_context_tokens);
+            telemetry::record_compaction(&span, &usage.total(), context.active_context_tokens);
             if let Some(id) = &context.previous_message_id {
                 span.record("model.response.id", id.as_str());
             }
@@ -8881,7 +8974,9 @@ impl State {
         self.steering()
             .run(move |turns| {
                 Box::pin(async move {
-                    let Some(turn) = turns.get_mut(&key).filter(|turn| turn.ends_after_tools())
+                    let Some(turn) = turns
+                        .get_mut(&key)
+                        .filter(|turn| turn.ends_after_tools() || turn.events.attempt_finished())
                     else {
                         return Ok(false);
                     };
@@ -9117,6 +9212,22 @@ impl State {
             .run_rounds(conversation, request, speed, cancel, &mut journal, spent)
             .await;
         let flushed = self.defer_journal(&mut journal).await;
+        if matches!(result, Err(NanocodeError::InvalidAttemptState { .. }))
+            && request.events.attempt_finished()
+        {
+            flushed?;
+            if cancel.is_cancelled() {
+                return Err(NanocodeError::TurnCancelled);
+            }
+            self.ending_after_tools(request.key).await?;
+            conversation.pending_continuation = false;
+            return Ok(TurnResult::from_backend(
+                request.request_id.clone(),
+                String::new(),
+                Some(turn_usage(spent)),
+                None,
+            ));
+        }
         let result = result?;
         flushed.map(|()| result)
     }
@@ -9321,6 +9432,10 @@ impl LifecycleBackend for Driver {
                 .await?
         })
     }
+    fn supports_attempt_gate(&self) -> bool {
+        true
+    }
+
     fn submit(&self, request: BackendPrompt) -> BackendFuture<Result<BackendTurn>> {
         driver::submit(self, request)
     }

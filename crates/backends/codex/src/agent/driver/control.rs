@@ -4,6 +4,7 @@ type SharedShutdownResult = std::result::Result<(), Arc<NanocodeError>>;
 
 #[derive(Default)]
 struct ShutdownState {
+    gated: nanocode_sync::Atom<Option<(TurnKey, EventSink)>>,
     requested: std::sync::atomic::AtomicBool,
     done: nanocode_sync::Signal,
     outcome: nanocode_sync::SwapOption<SharedShutdownResult>,
@@ -26,6 +27,31 @@ pub(in crate::agent) struct DriverShutdown {
 }
 
 impl DriverShutdown {
+    pub(super) fn bind_gate(&self, turn: Option<(TurnKey, EventSink)>) {
+        self.state.gated.set(turn);
+    }
+
+    pub(in crate::agent) async fn send(
+        &self,
+        commands: &mpsc::Sender<Command>,
+        command: Command,
+    ) -> std::result::Result<(), ()> {
+        let target = match &command {
+            Command::Cancel { key, .. } => Some(*key),
+            Command::CancelActive { .. } | Command::Compact { .. } | Command::Shutdown => None,
+            _ => return commands.send(command).await.map_err(|_| ()),
+        };
+        let permit = commands.reserve().await.map_err(|_| ())?;
+        if let Some((key, events)) = self.state.gated.get().as_ref()
+            && target.is_none_or(|target| target == *key)
+            && let Some(gate) = events.publisher().attempt_gate()
+        {
+            gate.invalidate();
+        }
+        permit.send(command);
+        Ok(())
+    }
+
     pub(in crate::agent) fn is_running(&self) -> bool {
         !self
             .state

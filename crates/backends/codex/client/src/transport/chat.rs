@@ -370,10 +370,12 @@ impl ChatGateway {
         host: &dyn HostTransport,
         api_base_url: &str,
         auth: &OpenAiAuthSnapshot,
-        session_id: &str,
-        thread_id: &str,
+        profile: &crate::client::responses::RequestProfile,
+        dispatch: Option<&nanocode_http::layer::Dispatch>,
         request: &str,
     ) -> Result<(ResponsesHttpStream, HttpMetadata), ResponsesError> {
+        let session_id = profile.session_id();
+        let thread_id = profile.thread_id();
         let Prepared {
             body,
             mut stream,
@@ -393,6 +395,7 @@ impl ChatGateway {
                     thread_id,
                     None,
                 )
+                .with_dispatch(dispatch)
                 .with_headers(affinity.as_slice()),
                 &body,
             ),

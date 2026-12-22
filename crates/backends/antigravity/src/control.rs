@@ -570,13 +570,32 @@ impl Inner {
             Box::pin(turn.cancel.wait()),
             Box::pin(turn.stop.wait()),
         ));
-        match select(work, signals).await {
+        let ended = if turn.events.attempt_gate().is_some() {
+            match select(signals, work).await {
+                Either::Left(signal) => Either::Right(signal),
+                Either::Right(result) => Either::Left(result),
+            }
+        } else {
+            select(work, signals).await
+        };
+        match ended {
             Either::Left((Err(NanocodeError::TurnCancelled), _))
                 if turn.stop.is_fired() || self.life() != OPEN =>
             {
                 Ended::Stopped
             }
             Either::Left((Err(NanocodeError::TurnCancelled), _)) if turn.cancel.is_fired() => {
+                Ended::Cancelled
+            }
+            Either::Left((Err(NanocodeError::InvalidAttemptState { .. }), _))
+                if turn.events.attempt_gate().is_some()
+                    && (turn.stop.is_fired() || self.life() != OPEN) =>
+            {
+                Ended::Stopped
+            }
+            Either::Left((Err(NanocodeError::InvalidAttemptState { .. }), _))
+                if turn.events.attempt_gate().is_some() && turn.cancel.is_fired() =>
+            {
                 Ended::Cancelled
             }
             Either::Left((result, _)) => Ended::Finished(result),
@@ -1315,6 +1334,9 @@ impl Inner {
             .ok_or(NanocodeError::TurnNotCancellable)?;
         turn.accepting.store(false, Ordering::SeqCst);
         turn.cancel.fire();
+        if let Some(gate) = turn.events.attempt_gate() {
+            gate.invalidate();
+        }
         if self.config.durable.is_some() {
             turn.settled.wait().await;
             if self.life() == STOPPED {
@@ -1400,6 +1422,9 @@ impl Inner {
         for turn in self.turns.get().values() {
             turn.accepting.store(false, Ordering::SeqCst);
             turn.stop.fire();
+            if let Some(gate) = turn.events.attempt_gate() {
+                gate.invalidate();
+            }
         }
         let (sender, receiver) = nanocode_sync::oneshot::channel();
         let job: crate::driver::Job = Box::new(move || {

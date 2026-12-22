@@ -1327,11 +1327,13 @@ pub(crate) async fn send_host(
     host: &dyn HostTransport,
     api_base_url: &str,
     auth: &OpenAiAuthSnapshot,
-    session_id: &str,
-    thread_id: &str,
+    profile: &crate::client::responses::RequestProfile,
+    dispatch: Option<&nanocode_http::layer::Dispatch>,
     request: &OutgoingRequest,
     prompt_cache_retention: Option<crate::client::PromptCacheRetention>,
 ) -> Result<(ResponsesHttpStream, HttpMetadata), ResponsesError> {
+    let session_id = profile.session_id();
+    let thread_id = profile.thread_id();
     let raw_request = request.text()?;
     let cache_one_hour = session_cache_ttl_state(session_id, nanocode_platform::unix_millis())
         || prompt_cache_retention == Some(crate::client::PromptCacheRetention::Extended24h);
@@ -1349,6 +1351,7 @@ pub(crate) async fn send_host(
         None,
     )
     .with_plain_headers()
+    .with_dispatch(dispatch)
     .with_headers(&headers);
     let response = host
         .http(connect, &translated.body)

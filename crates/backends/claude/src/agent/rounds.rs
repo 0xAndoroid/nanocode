@@ -142,6 +142,20 @@ pub(super) fn run_rounds<'a>(
         let mut consecutive_empty_pause_turns: u32 = 0;
         let mut batched = false;
         for index in cursor.index..u32::MAX {
+            if request.events.attempt_gate().is_some() && state.async_cells.is_some() {
+                while let Some(held) =
+                    super::async_tools::hold(state, &cursor, &request.events, cancel).await
+                {
+                    if let super::async_tools::Held::Late(late) = held {
+                        pending.push(Message::tool_results(vec![late]).into());
+                        conversation.messages.clone_from(&pending);
+                        state.retain_pending(&mut cursor, &pending);
+                        state
+                            .defer_cursor(&mut cursor, conversation, journal)
+                            .await?;
+                    }
+                }
+            }
             if std::mem::take(&mut batched) && state.ending_after_tools(key).await? {
                 conversation.pending_continuation = false;
                 return Ok(TurnResult::from_backend(
@@ -182,18 +196,16 @@ pub(super) fn run_rounds<'a>(
                 && !crate::sim::mutated(crate::sim::Mutation::StarveImageLoop)
             {
                 state.flush_journal(journal).await?;
-                add_usage(
-                    usage,
-                    &state
-                        .compact_in_turn(
-                            &request.events,
-                            index,
-                            (conversation, cancel, CompactionMode::Automatic),
-                            &mut cursor,
-                            &format!("compact-{index}"),
-                        )
-                        .await?,
-                );
+                state
+                    .compact_in_turn(
+                        &request.events,
+                        index,
+                        (conversation, cancel, CompactionMode::Automatic),
+                        &mut cursor,
+                        &format!("compact-{index}"),
+                        usage,
+                    )
+                    .await?;
                 state.load_all(&[&conversation.messages]).await?;
                 pending = conversation.packed_messages();
                 pending.extend(state.tool_changes(&pending)?);
@@ -419,6 +431,10 @@ pub(super) fn run_rounds<'a>(
                     )
                     .await?;
                     continue;
+                }
+                Err(failure) if request.events.attempt_finished() => {
+                    conversation.messages = pending;
+                    return Err(failure.error);
                 }
                 Err(failure) => {
                     return handle_model_failure(
@@ -1326,18 +1342,25 @@ fn prepare_turn_prompt<'a>(
         {
             state.stage_cursor(cursor, conversation, journal).await?;
             state.flush_journal(journal).await?;
-            add_usage(
-                usage,
-                &state
-                    .compact_in_turn(
-                        &request.events,
-                        0,
-                        (conversation, cancel, CompactionMode::Automatic),
-                        cursor,
-                        "prepare-compact",
-                    )
-                    .await?,
-            );
+            let compacted = state
+                .compact_in_turn(
+                    &request.events,
+                    0,
+                    (conversation, cancel, CompactionMode::Automatic),
+                    cursor,
+                    "prepare-compact",
+                    usage,
+                )
+                .await;
+            if request.events.attempt_finished()
+                && let Err(error) = compacted
+            {
+                conversation
+                    .messages
+                    .extend(prompt.into_iter().map(HistoryMessage::from));
+                return Err(error);
+            }
+            compacted?;
         }
         let mut notices = state.context_notices(conversation);
         notices.extend(state.developer_notices.update(|queued| {
@@ -1591,18 +1614,16 @@ fn handle_non_tool_stop<'a>(
             cursor.context_recovery_attempted = true;
             cursor.usage = usage.clone();
             state.flush_journal(journal).await?;
-            add_usage(
-                usage,
-                &state
-                    .compact_in_turn(
-                        &request.events,
-                        index,
-                        (conversation, cancel, CompactionMode::ContextRecovery),
-                        cursor,
-                        &format!("context-recovery-{index}"),
-                    )
-                    .await?,
-            );
+            state
+                .compact_in_turn(
+                    &request.events,
+                    index,
+                    (conversation, cancel, CompactionMode::ContextRecovery),
+                    cursor,
+                    &format!("context-recovery-{index}"),
+                    usage,
+                )
+                .await?;
 
             *pending = conversation.packed_messages();
             *previous_message_id = conversation.previous_message_id.clone();
@@ -2147,18 +2168,16 @@ fn compact_request_too_large<'a>(
         conversation.messages.clone_from(pending);
         conversation.pending_continuation = false;
         state.flush_journal(journal).await?;
-        add_usage(
-            usage,
-            &state
-                .compact_in_turn(
-                    &request.events,
-                    index,
-                    (conversation, cancel, CompactionMode::ContextRecovery),
-                    cursor,
-                    &format!("size-recovery-{index}"),
-                )
-                .await?,
-        );
+        state
+            .compact_in_turn(
+                &request.events,
+                index,
+                (conversation, cancel, CompactionMode::ContextRecovery),
+                cursor,
+                &format!("size-recovery-{index}"),
+                usage,
+            )
+            .await?;
         state.load_all(&[&conversation.messages]).await?;
         *pending = conversation.packed_messages();
         *previous_message_id = conversation.previous_message_id.clone();

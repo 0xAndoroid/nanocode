@@ -234,6 +234,11 @@ impl TurnResult {
         self.boundary.as_ref()
     }
 
+    #[must_use]
+    pub fn finished_before_attempt(&self) -> Option<&crate::events::AttemptBoundary> {
+        self.boundary.as_ref()?.finished_before.as_deref()
+    }
+
     #[doc(hidden)]
     #[must_use]
     pub const fn from_backend(

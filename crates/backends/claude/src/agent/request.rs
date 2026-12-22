@@ -738,7 +738,9 @@ pub(super) fn request_response<'a>(
 
             let parked = active_effect
                 .filter(|_| {
-                    state.parking.enabled() && matches!(state.lineage.origin, Origin::Subagent)
+                    cancel.attempts.is_none()
+                        && state.parking.enabled()
+                        && matches!(state.lineage.origin, Origin::Subagent)
                 })
                 .and_then(|effect| {
                     let request = wire.durable_input().ok()?;
@@ -761,8 +763,20 @@ pub(super) fn request_response<'a>(
                 turn.is_none()
                     && (!compacting || crate::sim::mutated(crate::sim::Mutation::CompactionHedged))
             });
-            let before_rate_limit = client.rate_limit_seq();
+            let mut before_rate_limit = client.rate_limit_seq();
             let opening = async {
+                if let Some(host) = &cancel.attempts {
+                    let opened = client
+                        .stream_prepared_gated(&wire, || {
+                            if let Some(observed) = client.rate_limit_since(before_rate_limit) {
+                                before_rate_limit = client.rate_limit_seq();
+                                state.emit(host, AgentEventKind::RateLimitObserved, observed);
+                            }
+                            host.before_attempt()
+                        })
+                        .await;
+                    return (HedgeOutcome::Unneeded, opened);
+                }
                 match (&parked, hedging) {
                     (Some((call, _)), _) => (
                         HedgeOutcome::Unneeded,
@@ -798,8 +812,26 @@ pub(super) fn request_response<'a>(
                 result = opening.instrument(attempt_span.clone()) => result,
             };
             telemetry::record_hedge(&attempt_span, hedge);
+            if let Some(host) = &cancel.attempts
+                && host.attempt_gate().is_some_and(|gate| gate.blocked())
+            {
+                if cancel.is_cancelled() {
+                    telemetry::cancel_attempt(&attempt_span);
+                    return Err(ResponseFailure {
+                        error: NanocodeError::TurnCancelled,
+                        recovery,
+                    });
+                }
+                let error = NanocodeError::InvalidAttemptState {
+                    detail: "host did not admit the attempt",
+                };
+                if let Some(effect) = active_effect {
+                    effect.refuse(&error).await?;
+                }
+                return Err(error.into());
+            }
             if let Some(observed) = client.rate_limit_since(before_rate_limit)
-                && let Some(events) = events
+                && let Some(events) = events.or(cancel.attempts.as_ref())
             {
                 state.emit(events, AgentEventKind::RateLimitObserved, observed);
             }
@@ -932,6 +964,7 @@ pub(super) fn request_response<'a>(
                     }
                     telemetry::complete_attempt(&attempt_span);
                     if let Some(reach) = keep_reach
+                        && cancel.attempts.is_none()
                         && events.is_some()
                         && request.cache_control.is_some()
                         && !crate::openai_responses::is_openai_model(&request.model)

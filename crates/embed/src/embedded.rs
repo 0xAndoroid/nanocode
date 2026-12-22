@@ -16,6 +16,7 @@ use nanocode::{
     Agent, ForkRequest, ModelSelection, ModelTransport, PromptRequest, Turn,
     backend::CompactionResult,
 };
+pub use nanocode_agent::events::{AttemptBoundary, AttemptDecision, BeforeAttempt};
 pub use nanocode_home::{
     CommandPolicy, ContextStepPolicy, PolicyCommand, PythonLease, PythonWorker, SessionContext,
     SessionSettings,
@@ -214,9 +215,28 @@ impl Session {
         thinking: Option<String>,
         instructions: Option<String>,
     ) -> Result<Turn, Error> {
-        self.start_turn(prompt, request_id, thinking, instructions)
+        self.start_turn(prompt, request_id, thinking, instructions, None)
             .await
             .map_err(Error::Host)
+    }
+
+    pub async fn start_gated(
+        &mut self,
+        prompt: String,
+        request_id: String,
+        thinking: Option<String>,
+        instructions: Option<String>,
+        before_attempt: BeforeAttempt,
+    ) -> Result<Turn, Error> {
+        self.start_turn(
+            prompt,
+            request_id,
+            thinking,
+            instructions,
+            Some(before_attempt),
+        )
+        .await
+        .map_err(Error::Host)
     }
 
     async fn start_turn(
@@ -225,9 +245,13 @@ impl Session {
         request_id: String,
         thinking: Option<String>,
         instructions: Option<String>,
+        before_attempt: Option<BeforeAttempt>,
     ) -> host::Result<Turn> {
         if prompt.trim().is_empty() || request_id.trim().is_empty() {
             return Err("a turn requires a non-empty prompt and request ID".into());
+        }
+        if before_attempt.is_some() {
+            self.agent.require_attempt_gate()?;
         }
         self.require_idle().await?;
         let thinking = thinking.as_deref().map(host::parse_thinking).transpose()?;
@@ -255,11 +279,11 @@ impl Session {
         {
             self.agent.append_developer_message(text).await?;
         }
-        let turn = self
-            .agent
-            .prompt(PromptRequest::new(prompt).request_id(request_id))
-            .await?;
-        Ok(turn)
+        let request = PromptRequest::new(prompt).request_id(request_id);
+        Ok(match before_attempt {
+            Some(check) => self.agent.prompt_gated(request, check).await?,
+            None => self.agent.prompt(request).await?,
+        })
     }
 
     fn stored(&self) -> host::Result<()> {

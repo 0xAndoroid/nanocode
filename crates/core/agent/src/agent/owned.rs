@@ -360,6 +360,10 @@ impl LifecycleBackend for Owned {
     fn persistence(&self) -> Option<Persistence> {
         self.0.backend().persistence()
     }
+    fn supports_attempt_gate(&self) -> bool {
+        self.0.backend().supports_attempt_gate()
+    }
+
     fn submit(&self, prompt: BackendPrompt) -> BackendFuture<Result<BackendTurn>> {
         let shared = Arc::clone(&self.0);
         let mut retry = prompt.clone();

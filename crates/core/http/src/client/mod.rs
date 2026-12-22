@@ -68,6 +68,7 @@ impl std::error::Error for BadScheme {}
 #[derive(Clone)]
 pub struct Client {
     inner: Arc<Inner>,
+    dispatched: Option<Arc<crate::layer::Dispatch>>,
 }
 
 struct Inner {
@@ -146,6 +147,7 @@ impl ClientBuilder {
         }
         let roots = self.roots.build().map_err(Error::builder)?;
         Ok(Client {
+            dispatched: None,
             inner: Arc::new(Inner {
                 headers: self.headers,
                 http1_header_order: self.http1_header_order,
@@ -375,6 +377,19 @@ impl Client {
         RequestBuilder::new(self.clone(), request)
     }
 
+    #[must_use]
+    pub fn single_use(&self) -> Self {
+        Self {
+            inner: Arc::clone(&self.inner),
+            dispatched: Some(Arc::default()),
+        }
+    }
+
+    #[must_use]
+    pub const fn allows_replay(&self) -> bool {
+        self.dispatched.is_none()
+    }
+
     pub fn execute(&self, request: Request) -> Pending {
         let client = self.clone();
         Box::pin(async move { client.run(request).await })
@@ -425,6 +440,9 @@ impl Client {
     }
 
     async fn run(&self, request: Request) -> Result<Response> {
+        if let Some(dispatched) = &self.dispatched {
+            dispatched.claim().map_err(Error::builder)?;
+        }
         let (method, url, mut headers, body, timeout) = request.into_parts();
         for (key, value) in &self.inner.headers {
             if let Entry::Vacant(entry) = headers.entry(key) {
@@ -455,12 +473,12 @@ impl Client {
         let mut previous: Vec<Url> = Vec::new();
         let mut headers = outgoing.headers.clone();
         loop {
-            let replay = body.try_clone();
+            let replay = self.allows_replay().then(|| body.try_clone()).flatten();
             let response = self
                 .send(&outgoing, headers, body)
                 .await
                 .map_err(|error| error.with_url(outgoing.started.clone()))?;
-            if !self.inner.redirect.follows() {
+            if !self.allows_replay() || !self.inner.redirect.follows() {
                 return Ok(response);
             }
             let status = response.status();
@@ -583,7 +601,8 @@ impl Client {
                 Some(connection) => connection,
                 None => self.connect(&key, proxy.as_ref()).await?,
             };
-            let retry = attempt < ATTEMPTS_MAX && reused && body.replayable();
+            let retry =
+                self.allows_replay() && attempt < ATTEMPTS_MAX && reused && body.replayable();
             let written = match body.write(&mut connection, &head).await {
                 Ok(()) => None,
                 Err(error) if retry && !error.is_body() => continue,

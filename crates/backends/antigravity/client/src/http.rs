@@ -909,15 +909,28 @@ struct BudgetedSender {
 }
 
 impl Sender for BudgetedSender {
-    fn send(
-        &self,
-        request: Request,
-    ) -> nanocode_http::layer::BoxFuture<
-        '_,
-        Result<nanocode_http::layer::Response, nanocode_http::layer::Error>,
-    > {
+    fn send_once(&self, request: Request) -> SendFuture<'_> {
+        self.dispatch(request, true)
+    }
+
+    fn send(&self, request: Request) -> SendFuture<'_> {
+        self.dispatch(request, false)
+    }
+}
+
+type SendFuture<'a> = nanocode_http::layer::BoxFuture<
+    'a,
+    Result<nanocode_http::layer::Response, nanocode_http::layer::Error>,
+>;
+
+impl BudgetedSender {
+    fn dispatch(&self, request: Request, once: bool) -> SendFuture<'_> {
         if self.budget.try_acquire() {
-            return self.inner.send(request);
+            return if once {
+                self.inner.send_once(request)
+            } else {
+                self.inner.send(request)
+            };
         }
         Box::pin(async {
             Err(nanocode_http::layer::Error::new("model request budget exhausted").unsent(true))
@@ -934,6 +947,8 @@ pub struct Client {
     subscription_session: Option<String>,
 }
 
+const UNGATED: Option<fn() -> std::future::Ready<bool>> = None;
+
 #[derive(Clone, Copy)]
 enum GenerateKind {
     Agent,
@@ -945,13 +960,15 @@ struct NativeSender(nanocode_http::Client);
 
 #[cfg(not(target_family = "wasm"))]
 impl Sender for NativeSender {
-    fn send(
-        &self,
-        request: Request,
-    ) -> nanocode_http::layer::BoxFuture<
-        '_,
-        Result<nanocode_http::layer::Response, nanocode_http::layer::Error>,
-    > {
+    fn send_once(&self, request: Request) -> SendFuture<'_> {
+        Box::pin(async move {
+            nanocode_http::ClientSender::new(&self.0)
+                .send_once(request)
+                .await
+        })
+    }
+
+    fn send(&self, request: Request) -> SendFuture<'_> {
         Box::pin(async move {
             nanocode_http::ClientSender::new(&self.0)
                 .send(request)
@@ -1060,11 +1077,12 @@ impl Client {
         }
     }
 
-    async fn send_once(
+    async fn send_once<F: Future<Output = bool>>(
         &self,
         method: Method,
         path: &str,
         body: &PreparedBody,
+        admit: Option<impl Fn() -> F>,
     ) -> Result<nanocode_http::layer::Response, Attempt> {
         let (subscription_token, project) = match &self.endpoint.auth {
             Auth::Subscription(auth) => {
@@ -1089,16 +1107,25 @@ impl Client {
             .authorized_headers(subscription_token)
             .await
             .map_err(Attempt::Fatal)?;
-        let response = self
-            .sender
-            .send(Request {
-                method,
-                url: self.url(path),
-                headers,
-                body,
-            })
-            .await
-            .map_err(|error| Attempt::transport(&error))?;
+        let request = Request {
+            method,
+            url: self.url(path),
+            headers,
+            body,
+        };
+        let response = match admit {
+            Some(check) => {
+                if !check().await {
+                    return Err(Attempt::Fatal(ClientError::InvalidRequest(
+                        "host did not admit the attempt".into(),
+                    )));
+                }
+                self.sender.send_once(request)
+            }
+            None => self.sender.send(request),
+        }
+        .await
+        .map_err(|error| Attempt::transport(&error))?;
         let status = response.status;
         if status.is_success() {
             return Ok(response);
@@ -1165,7 +1192,7 @@ impl Client {
         let mut attempt = 0;
         let mut disabled = self.service_disabled_backoff().iter();
         let result = loop {
-            match self.send_once(method.clone(), path, body).await {
+            match self.send_once(method.clone(), path, body, UNGATED).await {
                 Ok(response) => break Ok(response),
                 Err(Attempt::ServiceDisabled(error)) => match disabled.next() {
                     Some(wait) => nanocode_platform::sleep(*wait).await,
@@ -1398,6 +1425,18 @@ impl Client {
         self.stream_request(model, &body, on_event).await
     }
 
+    pub async fn stream_contents_gated<F: Future<Output = bool>>(
+        &self,
+        model: &str,
+        body: ContentsBody,
+        facts: &BodyFacts,
+        on_event: &mut (dyn FnMut(StreamEvent<'_>) + Send),
+        admit: Option<impl Fn() -> F>,
+    ) -> Result<(Reply, u32, Option<bool>), ClientError> {
+        let body = self.contents_body(model, body, facts)?;
+        self.stream_attempts(model, &body, on_event, admit).await
+    }
+
     fn contents_body(
         &self,
         model: &str,
@@ -1501,6 +1540,16 @@ impl Client {
         body: &PreparedBody,
         on_event: &mut (dyn FnMut(StreamEvent<'_>) + Send),
     ) -> Result<(Reply, u32, Option<bool>), ClientError> {
+        self.stream_attempts(model, body, on_event, UNGATED).await
+    }
+
+    async fn stream_attempts<F: Future<Output = bool>>(
+        &self,
+        model: &str,
+        body: &PreparedBody,
+        on_event: &mut (dyn FnMut(StreamEvent<'_>) + Send),
+        admit: Option<impl Fn() -> F>,
+    ) -> Result<(Reply, u32, Option<bool>), ClientError> {
         let path = self
             .endpoint
             .model_path(model, "streamGenerateContent?alt=sse");
@@ -1511,7 +1560,10 @@ impl Client {
         let mut disabled = self.service_disabled_backoff().iter();
         let result = loop {
             on_event(StreamEvent::AttemptStarted { attempt });
-            match self.stream_once(&path, body, attempt, on_event).await {
+            match self
+                .stream_once(&path, body, attempt, on_event, admit.as_ref())
+                .await
+            {
                 Ok((reply, priority)) => break Ok((reply, attempt, priority)),
                 Err(Attempt::ServiceDisabled(error)) => {
                     let Some(wait) = disabled.next() else {
@@ -1567,15 +1619,16 @@ impl Client {
         result.map_err(|error| self.with_hint(error, &path, Hint::Model(model)))
     }
 
-    async fn stream_once(
+    async fn stream_once<F: Future<Output = bool>>(
         &self,
         path: &str,
         body: &PreparedBody,
         attempt: u32,
         on_event: &mut (dyn FnMut(StreamEvent<'_>) + Send),
+        admit: Option<impl Fn() -> F>,
     ) -> Result<(Reply, Option<bool>), Attempt> {
         let started = nanocode_platform::now();
-        let response = self.send_once(Method::POST, path, body).await?;
+        let response = self.send_once(Method::POST, path, body, admit).await?;
         let send_ns =
             u64::try_from(nanocode_platform::elapsed(started).as_nanos()).unwrap_or(u64::MAX);
         on_event(StreamEvent::ResponseHeaders { attempt, send_ns });

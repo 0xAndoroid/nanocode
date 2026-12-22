@@ -120,7 +120,7 @@ async fn admit_prompt(state: Arc<State>, mut request: BackendPrompt) -> Result<A
             ));
         }
         request.prompt = crate::prompt::freeze(request.prompt, resolution, &state.images).await?;
-        let cancellation = Arc::new(Cancellation::default());
+        let cancellation = Arc::new(Cancellation::for_turn(&request.events));
         return Ok(start_turn(&state, request, resolution, None, cancellation).await);
     };
     let automatic = request.request_id.is_none();
@@ -229,7 +229,7 @@ async fn admit_prompt(state: Arc<State>, mut request: BackendPrompt) -> Result<A
         }
     };
     request.prompt = prompt;
-    let cancellation = Arc::new(Cancellation::default());
+    let cancellation = Arc::new(Cancellation::for_turn(&request.events));
     Ok(start_turn(&state, request, resolution, attempt, cancellation).await)
 }
 
@@ -436,7 +436,7 @@ fn compact_held(
                 "auto_compact_token_limit": cursor.threshold,
             }),
         );
-        let mut usage = Usage::default();
+        let mut usage = CompactionUsage::new(0);
         let result = state
             .compact_locked(
                 context,
@@ -447,6 +447,7 @@ fn compact_held(
                 &mut usage,
             )
             .await;
+        let usage = usage.current;
         let (kind, payload) = State::compaction_finished(0, compaction_started, &usage, &result);
         State::publish(&state.session_events, kind, &payload);
         state.publish_round_boundary(context).await;

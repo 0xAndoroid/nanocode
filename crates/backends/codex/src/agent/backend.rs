@@ -115,6 +115,10 @@ impl LifecycleBackend for LocalLifecycle {
         self.execution.durable_state_id().map(Persistence::durable)
     }
 
+    fn supports_attempt_gate(&self) -> bool {
+        true
+    }
+
     fn submit(&self, mut request: BackendPrompt) -> BackendFuture<Result<BackendTurn>> {
         let commands = self.commands.clone();
         let execution = self.execution.clone();
@@ -623,7 +627,7 @@ impl LifecycleBackend for LocalLifecycle {
         let execution = self.execution.clone();
         let shutdown = self.shutdown.clone();
         Box::pin(async move {
-            if shutdown.request() && commands.send(Command::Shutdown).await.is_err() {
+            if shutdown.request() && shutdown.send(&commands, Command::Shutdown).await.is_err() {
                 let outcome = match execution.shutdown().await {
                     Ok(()) => Err(NanocodeError::AgentStopped),
                     Err(error) => Err(error),

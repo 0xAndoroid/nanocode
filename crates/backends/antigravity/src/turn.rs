@@ -750,11 +750,12 @@ impl Inner {
                 }
                 return Ok(RequestOutcome::Preempted);
             }
-            reply = config.client.stream_contents_with_tier(
+            reply = config.client.stream_contents_gated(
                 &profile.model,
                 body,
                 &facts,
                 &mut on_event,
+                events.attempt_gate().map(|_| || events.before_attempt()),
             ) => reply,
         };
         drop(on_event);
@@ -773,6 +774,11 @@ impl Inner {
                             "error": error.to_string(),
                         }),
                     );
+                }
+                if events.attempt_gate().is_some_and(|gate| gate.blocked()) {
+                    return Err(NanocodeError::InvalidAttemptState {
+                        detail: "host did not admit the attempt",
+                    });
                 }
                 let exhausted = config.client.budget_exhausted()
                     && !crate::sim::mutated(crate::sim::Mutation::BudgetExhaustedRetryable);
@@ -1387,7 +1393,16 @@ impl Inner {
         }
         self.retain_steers(&mut state, turn).await?;
         loop {
-            self.rounds(&mut state, turn, recovering).await?;
+            match self.rounds(&mut state, turn, recovering).await {
+                Err(NanocodeError::InvalidAttemptState { .. })
+                    if turn.events.attempt_finished() =>
+                {
+                    turn.accepting.store(false, Ordering::SeqCst);
+                    self.close_after_tools(&mut state, turn, true).await?;
+                    break;
+                }
+                result => result?,
+            }
             recovering = false;
             turn.accepting.store(false, Ordering::SeqCst);
             std::sync::atomic::fence(Ordering::SeqCst);
@@ -1810,10 +1825,18 @@ impl Inner {
                         events,
                         preempt.as_mut(),
                     )
-                    .await?
+                    .await
                 {
-                    RequestOutcome::Reply(reply, meta) => (reply, meta.priority, Some(meta)),
-                    RequestOutcome::Preempted => {
+                    Err(error @ NanocodeError::InvalidAttemptState { .. })
+                        if events.attempt_finished() =>
+                    {
+                        let output = json!({"refused": "host finished before dispatch"});
+                        self.finish_model(state, &step, &output).await?;
+                        return Err(error);
+                    }
+                    Err(error) => return Err(error),
+                    Ok(RequestOutcome::Reply(reply, meta)) => (reply, meta.priority, Some(meta)),
+                    Ok(RequestOutcome::Preempted) => {
                         state.calls += 1;
                         state.progress.calls = index;
                         let output = json!({"refused": "a steer preempted this model call"});

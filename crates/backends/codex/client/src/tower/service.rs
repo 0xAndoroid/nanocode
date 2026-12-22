@@ -498,7 +498,9 @@ impl ResponsesService {
         let starts = stream::Starts::default();
         let progress = stream::ProgressDeadline::new();
         let (hedge, buffered) = match (request.kind, self.config.hedging.as_deref()) {
-            (ResponsesAttemptKind::Generation, Some(hedging)) => {
+            (ResponsesAttemptKind::Generation, Some(hedging))
+                if !request.observer.events.gated() =>
+            {
                 self.hedge_websocket(connection, request, hedging, &starts, &progress)
                     .await?
             }
@@ -809,6 +811,9 @@ impl ResponsesService {
                 })?;
             span.record("replay.mode", request.replay_mode());
             span.record("model.input.item_count", request.input_item_count());
+            request.admit_dispatch().await.map_err(|error| {
+                ResponsesServiceError::responses(error, FailurePhase::Send, generation)
+            })?;
             let send_started_at = Instant::now();
             let outcome = socket.send(encoded).await.map_err(|error| {
                 ResponsesServiceError::responses(error, FailurePhase::Send, generation)
@@ -1342,6 +1347,19 @@ fn record_pipeline_stats(
         response.inter_delta_stall_250ms.count = stats.inter_delta_stall_250ms_count,
         "Responses attempt pipeline timing"
     );
+}
+
+impl ResponsesAttempt {
+    async fn admit_dispatch(&self) -> Result<(), ResponsesError> {
+        if self.observer.events.before_attempt().await {
+            Ok(())
+        } else {
+            Err(ResponsesError::Send {
+                detail: "host did not admit the attempt".to_owned(),
+                reconnectable: false,
+            })
+        }
+    }
 }
 
 impl Service<ResponsesAttempt> for ResponsesService {

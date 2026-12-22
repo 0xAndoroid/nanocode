@@ -66,7 +66,7 @@ pub async fn send_http_body(
     request: HostConnectRequest<'_>,
     body: layer::RequestBody,
 ) -> Result<HostHttpResponse, HostError> {
-    let response = sender
+    let response = layer::Next::for_dispatch(sender, request.dispatch)
         .send(layer::Request {
             method: nanocode_http::types::Method::POST,
             url: request.endpoint().to_owned(),
@@ -129,6 +129,7 @@ pub struct HostConnectRequest<'a> {
     headers: &'a [super::GatewayHeader],
     responses_lite: bool,
     plain_headers: bool,
+    dispatch: Option<&'a layer::Dispatch>,
 }
 
 impl<'a> HostConnectRequest<'a> {
@@ -172,12 +173,18 @@ impl<'a> HostConnectRequest<'a> {
             headers: &[],
             responses_lite: true,
             plain_headers: false,
+            dispatch: None,
         }
     }
 
     #[must_use]
     pub const fn without_responses_lite(mut self) -> Self {
         self.responses_lite = false;
+        self
+    }
+
+    pub(crate) const fn with_dispatch(mut self, dispatch: Option<&'a layer::Dispatch>) -> Self {
+        self.dispatch = dispatch;
         self
     }
 

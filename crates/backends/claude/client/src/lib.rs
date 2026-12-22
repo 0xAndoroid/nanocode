@@ -2946,6 +2946,8 @@ impl WireProfile<'_> {
     }
 }
 
+const UNGATED: Option<fn() -> std::future::Ready<bool>> = None;
+
 #[derive(Clone)]
 enum HttpConnection {
     Client(HttpClient),
@@ -3514,16 +3516,17 @@ impl ClaudeClient {
 
     async fn post(&self, wire: &PreparedWire) -> Result<(HttpResponse, Vec<String>), ClaudeError> {
         let permit = self.admission.admit().await;
-        self.post_with_permit(wire, permit, false).await
+        self.post_with_permit(wire, permit, false, UNGATED).await
     }
 
-    async fn post_with_permit(
+    async fn post_with_permit<F: Future<Output = bool>>(
         &self,
         wire: &PreparedWire,
         permit: admission::Permit,
         hedge: bool,
+        admit: Option<impl FnMut() -> F>,
     ) -> Result<(HttpResponse, Vec<String>), ClaudeError> {
-        let posted = self.post_admitted(wire, hedge).await;
+        let posted = self.post_admitted(wire, hedge, admit).await;
         match &posted {
             Ok(_) => permit.accepted(),
             Err(error @ ClaudeError::Http { retry_after, .. }) if error.is_throttled() => {
@@ -3551,7 +3554,9 @@ impl ClaudeClient {
         wire: &PreparedWire,
         permit: AdmissionPermit,
     ) -> Result<ClaudeStream, ClaudeError> {
-        let (response, credentials) = self.post_with_permit(wire, permit.0, false).await?;
+        let (response, credentials) = self
+            .post_with_permit(wire, permit.0, false, UNGATED)
+            .await?;
         self.stream_response_for(wire, response, credentials)
     }
 
@@ -3561,7 +3566,7 @@ impl ClaudeClient {
         wire: &PreparedWire,
         permit: AdmissionPermit,
     ) -> Result<ClaudeStream, ClaudeError> {
-        let (response, credentials) = self.post_with_permit(wire, permit.0, true).await?;
+        let (response, credentials) = self.post_with_permit(wire, permit.0, true, UNGATED).await?;
         self.stream_response_for(wire, response, credentials)
     }
 
@@ -3584,10 +3589,11 @@ impl ClaudeClient {
         )
     }
 
-    async fn post_admitted(
+    async fn post_admitted<F: Future<Output = bool>>(
         &self,
         wire: &PreparedWire,
         hedge: bool,
+        mut admit: Option<impl FnMut() -> F>,
     ) -> Result<(HttpResponse, Vec<String>), ClaudeError> {
         let mut retried = false;
         let mut throttled = Vec::new();
@@ -3622,6 +3628,13 @@ impl ClaudeClient {
         };
         let mut credentials = Vec::<String>::new();
         loop {
+            if let Some(check) = &mut admit
+                && !check().await
+            {
+                return Err(ClaudeError::Protocol(
+                    "host did not admit the attempt".into(),
+                ));
+            }
             let mut provider_headers = None;
             let headers = match &self.auth {
                 ClientAuth::ApiKey(key) => {
@@ -3670,13 +3683,18 @@ impl ClaudeClient {
             } else {
                 wire.request_body()
             };
-            let adopted = if wire.openai || hedge || retried || !wire.streaming {
+            let adopted = if admit.is_some() || wire.openai || hedge || retried || !wire.streaming {
                 None
             } else {
                 self.adopt_root_region(&body).await
             };
             if let Some(root) = self.root.as_ref().filter(|_| {
-                !wire.openai && wire.agent && wire.streaming && !hedge && adopted.is_none()
+                admit.is_none()
+                    && !wire.openai
+                    && wire.agent
+                    && wire.streaming
+                    && !hedge
+                    && adopted.is_none()
             }) && let Some(bytes) = body.as_bytes()
             {
                 let mut kept = headers.clone();
@@ -3702,7 +3720,10 @@ impl ClaudeClient {
                     .as_bytes()
                     .is_some_and(|bytes| self.gzip_request_body(bytes.len()));
             let anthropic_version = !wire.openai;
-            let layer = self.http_layer.as_deref();
+            let layer = transport::Route {
+                layer: self.http_layer.as_deref(),
+                gated: admit.is_some(),
+            };
             let response = match adopted {
                 Some(response) => response?,
                 None => match &self.http {
@@ -3868,6 +3889,18 @@ impl ClaudeClient {
         self.stream_response_for(wire, response, credentials)
     }
 
+    pub async fn stream_prepared_gated<F: Future<Output = bool>>(
+        &self,
+        wire: &PreparedWire,
+        admit: impl FnMut() -> F,
+    ) -> Result<ClaudeStream, ClaudeError> {
+        let permit = self.admission.admit().await;
+        let (response, credentials) = self
+            .post_with_permit(wire, permit, false, Some(admit))
+            .await?;
+        self.stream_response_for(wire, response, credentials)
+    }
+
     fn stream_response_for(
         &self,
         wire: &PreparedWire,
@@ -4000,7 +4033,10 @@ impl ArmedRoot {
         let (sender, response) = nanocode_sync::oneshot::channel();
         let (claim, claimed) = nanocode_sync::oneshot::channel::<()>();
         let (posting, abort) = nanocode_sync::future::abortable(async move {
-            let layer = client.http_layer.as_deref();
+            let layer = transport::Route {
+                layer: client.http_layer.as_deref(),
+                gated: false,
+            };
             let posted = match &client.http {
                 HttpConnection::Client(http) => {
                     transport::post(

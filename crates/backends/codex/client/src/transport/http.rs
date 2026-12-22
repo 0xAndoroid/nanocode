@@ -136,9 +136,19 @@ impl ResponsesHttp {
         request: &OutgoingRequest,
         observer: &crate::client::attempt::ResponsesObserver,
     ) -> Result<(ResponsesHttpStream, HttpMetadata), ResponsesError> {
+        let dispatch = observer
+            .events
+            .gated()
+            .then(nanocode_http::layer::Dispatch::default);
         let session_id = profile.session_id();
         let thread_id = profile.thread_id();
-        if let Some((gateway, client)) = &self.chat_gateway {
+        let client = self
+            .chat_gateway
+            .as_ref()
+            .map_or(&self.client, |(_, client)| client);
+        let once = observer.events.gated().then(|| client.single_use());
+        let client = once.as_ref().unwrap_or(client);
+        if let Some((gateway, _)) = &self.chat_gateway {
             return match self.host.as_deref() {
                 Some(host) => {
                     gateway
@@ -146,8 +156,8 @@ impl ResponsesHttp {
                             host,
                             api_base_url,
                             auth,
-                            session_id,
-                            thread_id,
+                            profile,
+                            dispatch.as_ref(),
                             &request.text()?,
                         )
                         .await
@@ -170,8 +180,8 @@ impl ResponsesHttp {
                         host,
                         api_base_url,
                         auth,
-                        session_id,
-                        thread_id,
+                        profile,
+                        dispatch.as_ref(),
                         request,
                         retention,
                     )
@@ -179,7 +189,7 @@ impl ResponsesHttp {
                 }
                 None => {
                     super::anthropic::send(
-                        &self.client,
+                        client,
                         self.layer.as_deref(),
                         api_base_url,
                         auth,
@@ -196,16 +206,15 @@ impl ResponsesHttp {
                 .send_host(
                     api_base_url,
                     auth,
-                    session_id,
-                    thread_id,
+                    profile,
+                    dispatch.as_ref(),
                     turn_state,
                     request,
                 )
                 .await;
         }
         let endpoint = format!("{}/responses", api_base_url.trim_end_matches('/'));
-        let mut builder = self
-            .client
+        let mut builder = client
             .post(endpoint)
             .header(header::CONTENT_TYPE, "application/json")
             .header(header::ACCEPT, "text/event-stream")
@@ -273,10 +282,9 @@ impl ResponsesHttp {
         }
         let request = builder.build().map_err(map_http_error)?;
         if let Some(layer) = &self.layer {
-            return self.send_layered(layer.as_ref(), request, observer).await;
+            return Self::send_layered(client, layer.as_ref(), request, observer).await;
         }
-        let response = self
-            .client
+        let response = client
             .execute(request)
             .await
             .map(nanocode_http::decode_flate_response)
@@ -321,7 +329,7 @@ impl ResponsesHttp {
     }
 
     async fn send_layered(
-        &self,
+        client: &nanocode_http::Client,
         layer: &dyn layer::Layer,
         request: nanocode_http::Request,
         observer: &crate::client::attempt::ResponsesObserver,
@@ -335,7 +343,7 @@ impl ResponsesHttp {
                 .and_then(nanocode_http::Body::request_body)
                 .unwrap_or_default(),
         };
-        let sender = nanocode_http::ClientSender::new(&self.client);
+        let sender = nanocode_http::ClientSender::new(client);
         let response = layer
             .send(request, layer::Next::new(&sender))
             .await
@@ -693,10 +701,12 @@ impl ResponsesHttp {
         profile: &RequestProfile,
         turn_state: Option<&str>,
         request: &OutgoingRequest,
-        _observer: &crate::client::attempt::ResponsesObserver,
+        observer: &crate::client::attempt::ResponsesObserver,
     ) -> Result<(ResponsesHttpStream, HttpMetadata), ResponsesError> {
-        let session_id = profile.session_id();
-        let thread_id = profile.thread_id();
+        let dispatch = observer
+            .events
+            .gated()
+            .then(nanocode_http::layer::Dispatch::default);
         if let Some(gateway) = &self.chat_gateway {
             let host = self
                 .host
@@ -707,8 +717,8 @@ impl ResponsesHttp {
                     host,
                     api_base_url,
                     auth,
-                    session_id,
-                    thread_id,
+                    profile,
+                    dispatch.as_ref(),
                     &request.text()?,
                 )
                 .await;
@@ -726,8 +736,8 @@ impl ResponsesHttp {
                 host,
                 api_base_url,
                 auth,
-                session_id,
-                thread_id,
+                profile,
+                dispatch.as_ref(),
                 request,
                 retention,
             )
@@ -736,8 +746,8 @@ impl ResponsesHttp {
         self.send_host(
             api_base_url,
             auth,
-            session_id,
-            thread_id,
+            profile,
+            dispatch.as_ref(),
             turn_state,
             request,
         )
@@ -750,11 +760,13 @@ impl ResponsesHttp {
         &self,
         api_base_url: &str,
         auth: &OpenAiAuthSnapshot,
-        session_id: &str,
-        thread_id: &str,
+        profile: &crate::client::responses::RequestProfile,
+        dispatch: Option<&nanocode_http::layer::Dispatch>,
         turn_state: Option<&str>,
         request: &OutgoingRequest,
     ) -> Result<(ResponsesHttpStream, HttpMetadata), ResponsesError> {
+        let session_id = profile.session_id();
+        let thread_id = profile.thread_id();
         let host = self
             .host
             .as_deref()
@@ -779,6 +791,7 @@ impl ResponsesHttp {
             thread_id,
             turn_state,
         )
+        .with_dispatch(dispatch)
         .with_headers(&headers);
         if !request.responses_lite() {
             connect = connect.without_responses_lite();

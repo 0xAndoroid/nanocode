@@ -373,6 +373,11 @@ impl ModelRun {
             let (current, cut, preparation_ns, outcome) = raced?;
             let success = match outcome {
                 Ok(success) => success,
+                Err(_) if self.events.attempt_finished() => {
+                    return self
+                        .model_call_cut(call_index, (&step_id, true), started_at, &span)
+                        .await;
+                }
                 Err(error) => {
                     span.record("status", "failed");
                     span.record("otel.status_code", "ERROR");
@@ -513,6 +518,11 @@ impl ModelRun {
         span: &nanocode_trace::Span,
     ) -> Result<Option<ModelCallOutcome>> {
         let duration_ns = elapsed_ns(started_at);
+        let reason = if self.events.attempt_finished() {
+            "host finished before dispatch"
+        } else {
+            STEER_CUT
+        };
         span.record("status", "preempted");
         span.record("duration_ns", duration_ns);
         self.stats.model_duration_ns += duration_ns;
@@ -521,7 +531,7 @@ impl ModelRun {
             && let Some(steps) = &self.execution_steps
         {
             steps
-                .complete_model(step_id, &serde_json::json!({ "refused": STEER_CUT }))
+                .complete_model(step_id, &serde_json::json!({ "refused": reason }))
                 .await?;
         }
         self.events.emit(
@@ -530,7 +540,7 @@ impl ModelRun {
                 call_index,
                 model: self.model.as_str(),
                 duration_ns,
-                error: STEER_CUT,
+                error: reason,
             },
         )?;
         Ok(None)

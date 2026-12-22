@@ -17,6 +17,7 @@ use control::{
 use telemetry::{ReasoningSettings, agent_compact_span, agent_turn_span, emit_replayed_terminal};
 
 pub(super) struct AgentDriver {
+    pub(super) shutdown: DriverShutdown,
     pub(super) commands: mpsc::Receiver<Command>,
     pub(super) events: EventSink,
     pub(super) client: ResponsesClientBox,
@@ -1466,6 +1467,9 @@ impl AgentDriver {
                 let _ = cancel.send(());
             }
             let mut cancel_result = None;
+            if events.gated() {
+                self.shutdown.bind_gate(Some((key, events.clone())));
+            }
             let input_events = events.clone();
             model.set_events(events);
             model.set_compaction_thinking(self.spawner.config.compaction_thinking);
@@ -1522,7 +1526,7 @@ impl AgentDriver {
                             )));
                         }
                     }
-                    outcome = &mut execution => break outcome,
+                    outcome = &mut execution, if !input_events.gated() || self.commands.is_empty() => break outcome,
                     command = self.commands.recv() => {
                         let mut reopen = false;
                         let command = match command {
@@ -2017,6 +2021,9 @@ impl AgentDriver {
                 }
             };
             drop(execution);
+            if input_events.gated() {
+                self.shutdown.bind_gate(None);
+            }
             let mut terminal_failure_committed = false;
             let mut provider_requires_stop = false;
             let (outcome, was_cancelled, cancellation_persisted): (

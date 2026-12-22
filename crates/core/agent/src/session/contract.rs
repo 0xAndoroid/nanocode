@@ -388,6 +388,7 @@ type Materialize = dyn Fn(&(dyn Any + Send + Sync)) -> Result<SessionCheckpoint>
 #[derive(Clone)]
 #[doc(hidden)]
 pub struct TurnBoundary {
+    pub(crate) finished_before: Option<Arc<crate::events::AttemptBoundary>>,
     live: Arc<dyn Any + Send + Sync>,
     materialize: Arc<Materialize>,
 }
@@ -400,6 +401,7 @@ impl TurnBoundary {
         F: Fn(&T) -> Result<SessionCheckpoint> + Send + Sync + 'static,
     {
         Self {
+            finished_before: None,
             live: state,
             materialize: Arc::new(move |state| {
                 let state = state

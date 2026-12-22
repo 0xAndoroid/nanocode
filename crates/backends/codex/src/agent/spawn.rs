@@ -294,6 +294,7 @@ pub(super) fn spawn_agent_driver(
 
     tools.start_providers();
     let driver = Box::new(AgentDriver {
+        shutdown: shutdown.clone(),
         commands: receiver,
         events,
         client: service,
