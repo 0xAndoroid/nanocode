@@ -4112,6 +4112,7 @@ async fn check_pi_pinned_hand_adapter_and_breaker(
             api_key: Some("test-key".to_owned()),
             subscription: false,
             model_prefix: None,
+            provider_routing: None,
         })
         .sender(sender)
         .tools(tools);
@@ -4188,6 +4189,7 @@ async fn check_pi_pinned_hand_adapter_and_breaker(
             api_key: Some("test-key".to_owned()),
             subscription: false,
             model_prefix: None,
+            provider_routing: None,
         })
         .sender(Arc::clone(&breaker_sender) as Arc<dyn Sender>)
         .tools(empty_tools);

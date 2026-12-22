@@ -694,6 +694,7 @@ fn run_checks_inner(
         api_key: Some("test-key".to_owned()),
         subscription: false,
         model_prefix: None,
+        provider_routing: None,
     };
     let mut openai_body = openai::build_request_body(
         &openai_endpoint,
@@ -2044,6 +2045,7 @@ fn check_pi_terminal_usage(
                     api_key: Some("test-key".to_owned()),
                     subscription: false,
                     model_prefix: None,
+                    provider_routing: None,
                 })
                 .sender(sender.clone())
                 .workspace("/workspace")
@@ -3657,6 +3659,7 @@ fn check_pi_cancel_on_admission(
                 api_key: Some("test-key".to_owned()),
                 subscription: false,
                 model_prefix: None,
+                provider_routing: None,
             };
 
             let gates = Arc::new(MemoryGates::new());

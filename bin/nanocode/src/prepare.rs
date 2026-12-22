@@ -234,6 +234,7 @@ pub(super) fn prepare<'a>(
                 Some(host::PiEndpointConfig {
                     provider: args.pi_provider.clone(),
                     base_url: args.pi_base_url.clone(),
+                    provider_routing: None,
                 })
             } else {
                 None

@@ -21,6 +21,7 @@ pub struct OpenAiEndpoint {
     pub api_key: Option<String>,
     pub subscription: bool,
     pub model_prefix: Option<String>,
+    pub provider_routing: Option<Value>,
 }
 
 impl std::fmt::Debug for OpenAiEndpoint {
@@ -30,6 +31,7 @@ impl std::fmt::Debug for OpenAiEndpoint {
             .field("api_key", &self.api_key.as_ref().map(|_| "[REDACTED]"))
             .field("subscription", &self.subscription)
             .field("model_prefix", &self.model_prefix)
+            .field("provider_routing", &self.provider_routing)
             .finish()
     }
 }
@@ -41,6 +43,7 @@ impl Default for OpenAiEndpoint {
             api_key: None,
             subscription: false,
             model_prefix: None,
+            provider_routing: None,
         }
     }
 }
@@ -514,6 +517,9 @@ pub fn build_request_body_with_retention(
             "max_output_tokens".to_owned(),
             Value::Number(serde_json::Number::from(clamped)),
         );
+    }
+    if let Some(routing) = &endpoint.provider_routing {
+        body.insert("provider".to_owned(), routing.clone());
     }
 
     Value::Object(body)
@@ -1639,5 +1645,49 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn request_body_includes_openrouter_provider_routing_when_configured() {
+        let routing = json!({
+            "order": ["fireworks/ultrafast", "baseten/fast"],
+            "only": ["fireworks/ultrafast", "baseten/fast"],
+            "allow_fallbacks": false,
+            "zdr": true
+        });
+        let endpoint = OpenAiEndpoint {
+            base_url: "https://openrouter.ai/api/v1".to_owned(),
+            api_key: Some("or-key".to_owned()),
+            provider_routing: Some(routing.clone()),
+            ..OpenAiEndpoint::default()
+        };
+        let body = build_request_body(
+            &endpoint,
+            OpenAiRequestOptions {
+                model: "deepseek/deepseek-v4.1-flash-1214",
+                session_id: "sess-1",
+                thinking: Thinking::Low,
+                max_output_tokens: None,
+            },
+            "",
+            &[],
+            &[],
+        );
+        assert_eq!(body.get("provider"), Some(&routing));
+
+        let unpinned = OpenAiEndpoint::default();
+        let plain = build_request_body(
+            &unpinned,
+            OpenAiRequestOptions {
+                model: "deepseek/deepseek-v4.1-flash-1214",
+                session_id: "sess-1",
+                thinking: Thinking::Low,
+                max_output_tokens: None,
+            },
+            "",
+            &[],
+            &[],
+        );
+        assert_eq!(plain.get("provider"), None);
     }
 }

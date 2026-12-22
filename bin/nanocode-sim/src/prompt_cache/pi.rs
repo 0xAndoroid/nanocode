@@ -287,6 +287,7 @@ fn openai_endpoint() -> OpenAiEndpoint {
         api_key: Some("sim-key".to_owned()),
         subscription: false,
         model_prefix: None,
+        provider_routing: None,
     }
 }
 
@@ -1976,6 +1977,7 @@ fn check_upstream_pi_defaults_and_wire(
         api_key: Some("tok".to_owned()),
         subscription: true,
         model_prefix: None,
+        provider_routing: None,
     };
     let tool_msgs = vec![
         PiMessage::user_text("run tool"),

@@ -1990,6 +1990,7 @@ async fn build_pi_agent(
             api_key: Some("sim-oai-key".to_owned()),
             subscription: false,
             model_prefix: None,
+            provider_routing: None,
         })
         .google(GoogleEndpoint {
             base_url: "https://sim.google.local/v1beta".to_owned(),

@@ -208,6 +208,7 @@ fn default_openai_endpoint() -> Option<OpenAiEndpoint> {
         api_key: Some(key),
         subscription: false,
         model_prefix: None,
+        provider_routing: None,
     })
 }
 

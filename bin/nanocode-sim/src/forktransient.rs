@@ -505,6 +505,7 @@ fn runtime(backend: Backend, wire: &Arc<Wire>, medium: &Medium) -> Result<Nanoco
                     api_key: Some("sim-key".to_owned()),
                     subscription: false,
                     model_prefix: None,
+                    provider_routing: None,
                 })
                 .sender(Arc::new(OpenAiWire(Arc::clone(wire))))
                 .workspace(std::env::temp_dir()))

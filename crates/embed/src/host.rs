@@ -337,6 +337,7 @@ pub enum Subagents {
 pub struct PiEndpointConfig {
     pub provider: Option<String>,
     pub base_url: Option<String>,
+    pub provider_routing: Option<serde_json::Value>,
 }
 
 pub fn configure_pi_harness(
@@ -365,6 +366,15 @@ pub fn configure_pi_harness(
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .map(str::to_owned);
+
+    if let Some(routing) = &cfg.provider_routing {
+        if provider.as_deref() != Some("openrouter") {
+            return Err("provider_routing requires the openrouter provider".into());
+        }
+        if !routing.is_object() {
+            return Err("provider_routing must be a JSON object".into());
+        }
+    }
 
     if provider.is_none() && base_url.is_none() {
         return Ok(pi);
@@ -407,6 +417,7 @@ pub fn configure_pi_harness(
                     api_key,
                     subscription: false,
                     model_prefix: None,
+                    provider_routing: cfg.provider_routing.clone(),
                 },
             );
         }
@@ -421,6 +432,7 @@ pub fn configure_pi_harness(
                     api_key,
                     subscription: false,
                     model_prefix: None,
+                    provider_routing: None,
                 },
             );
         }
@@ -452,6 +464,7 @@ pub fn configure_pi_harness(
                     api_key,
                     subscription: false,
                     model_prefix: None,
+                    provider_routing: None,
                 },
             );
         }
@@ -466,6 +479,7 @@ pub fn configure_pi_harness(
                         api_key,
                         subscription: false,
                         model_prefix: None,
+                        provider_routing: None,
                     },
                 );
             }
@@ -1696,4 +1710,63 @@ pub fn runner_configs(args: &RemoteOptions, env_token: Option<&str>) -> Result<R
         servers,
         tab: None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn pi_openrouter_accepts_provider_routing_and_rejects_other_providers() {
+        let routing = json!({
+            "order": ["fireworks/ultrafast", "baseten/fast"],
+            "only": ["fireworks/ultrafast", "baseten/fast"],
+            "allow_fallbacks": false,
+            "zdr": true
+        });
+        let env = vec![("OPENROUTER_API_KEY".to_owned(), "or-test".to_owned())];
+        let ok = configure_pi_harness(
+            nanocode::pi::PiHarness::new(),
+            Some(&PiEndpointConfig {
+                provider: Some("openrouter".to_owned()),
+                base_url: None,
+                provider_routing: Some(routing.clone()),
+            }),
+            &env,
+        );
+        assert!(
+            ok.is_ok(),
+            "openrouter should accept object provider_routing: {:?}",
+            ok.err()
+        );
+
+        let bad_provider = configure_pi_harness(
+            nanocode::pi::PiHarness::new(),
+            Some(&PiEndpointConfig {
+                provider: Some("openai".to_owned()),
+                base_url: None,
+                provider_routing: Some(routing),
+            }),
+            &[("OPENAI_API_KEY".to_owned(), "sk-test".to_owned())],
+        );
+        assert!(
+            bad_provider.is_err(),
+            "non-openrouter must reject provider_routing"
+        );
+
+        let bad_shape = configure_pi_harness(
+            nanocode::pi::PiHarness::new(),
+            Some(&PiEndpointConfig {
+                provider: Some("openrouter".to_owned()),
+                base_url: None,
+                provider_routing: Some(json!(["fireworks/ultrafast"])),
+            }),
+            &env,
+        );
+        assert!(
+            bad_shape.is_err(),
+            "non-object provider_routing must be rejected"
+        );
+    }
 }

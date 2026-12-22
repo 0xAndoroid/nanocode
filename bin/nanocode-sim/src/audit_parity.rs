@@ -1166,6 +1166,7 @@ fn run_checks_inner(
         api_key: Some("k".to_owned()),
         subscription: false,
         model_prefix: None,
+        provider_routing: None,
     };
     let mut oai_a = serde_json::to_string(&openai::build_request_body(
         &ep,
@@ -1294,6 +1295,7 @@ fn run_checks_inner(
         api_key: Some("tok".to_owned()),
         subscription: true,
         model_prefix: None,
+        provider_routing: None,
     };
     let multi_seg_msgs = vec![
         PiMessage::user_text("hi"),

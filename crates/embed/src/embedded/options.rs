@@ -43,6 +43,7 @@ pub struct OpenOptions {
     pub cache_ttl: Option<String>,
     pub provider: Option<String>,
     pub base_url: Option<String>,
+    pub provider_routing: Option<serde_json::Value>,
     pub auth_mode: Option<String>,
     pub account: Option<String>,
     pub resume_session_id: Option<String>,
@@ -368,6 +369,9 @@ impl OpenOptions {
                 "a custom base URL requires the Pi harness and API key authentication".into(),
             );
         }
+        if self.provider_routing.is_some() && !pi {
+            return Err("provider_routing requires the Pi harness".into());
+        }
         let mut env: Vec<_> = self
             .env
             .iter()
@@ -400,6 +404,7 @@ impl OpenOptions {
             let endpoint = PiEndpointConfig {
                 provider,
                 base_url: self.base_url.clone(),
+                provider_routing: self.provider_routing.clone(),
             };
             clients.pi = Some(
                 host::configure_pi_harness(PiHarness::new(), Some(&endpoint), &env)?
