@@ -7,6 +7,7 @@
 | `runtime/` | Backend-generic orchestration: agents, subagents, Code Mode, durable sessions, tool selection |
 | `backends/<provider>/` | One tree per provider: `client` (wire protocol, authentication, transport), Claude's `tools` and `host`, and the driver crate (agent, prompts, tool assembly, durability format) |
 | `integrations/` | Native host adapters: shells and processes, computer use, browsers, sandboxing, MCP, remote hands and runners, stores, telemetry |
+| `embed/`, `hand/` | Host runtimes assembled from backends and integrations: the headless embedded session host and the Hand runtime |
 | `tui/` | Terminal UI components |
 | `../bin/nanocode/` | The `nanocode` / `nc` executable |
 | `../bin/cua-driver/` | The macOS computer-use helper |

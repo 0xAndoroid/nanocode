@@ -2,6 +2,7 @@
 members = [
     "crates/nanocode",
     "crates/embed",
+    "crates/hand",
     "crates/runtime/agent",
     "crates/runtime/agent-config",
     "crates/core/agent",
@@ -97,7 +98,6 @@ members = [
     "crates/core/macro-support",
     "crates/core/serde-derive",
     "crates/core/types",
-    "crates/integrations/hand",
     "crates/integrations/tool-runtime",
     "crates/integrations/process",
     "crates/integrations/psh",
@@ -226,7 +226,7 @@ nanocode-scope = { version = "1.0.0", path = "crates/runtime/scope" }
 nanocode-hands = { version = "1.0.0", path = "crates/runtime/hands" }
 nanocode-code-mode = { version = "1.0.0", path = "crates/runtime/code-mode"  }
 nanocode-workspace = { version = "1.0.0", path = "crates/runtime/workspace" }
-nanocode-hand = { version = "1.0.0", path = "crates/integrations/hand" }
+nanocode-hand = { version = "1.0.0", path = "crates/hand" }
 nanocode-tool-runtime = { version = "1.0.0", path = "crates/integrations/tool-runtime" }
 nanocode-tool-provider = { version = "1.0.0", path = "crates/core/tool-provider" }
 nanocode-process = { version = "1.0.0", path = "crates/integrations/process" }
