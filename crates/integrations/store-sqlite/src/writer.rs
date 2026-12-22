@@ -1,13 +1,16 @@
 use std::{
     collections::VecDeque,
+    future::Future,
     path::{Path, PathBuf},
+    pin::pin,
     sync::{Arc, LazyLock, Weak},
-    thread::{self, ThreadId},
-    time::Duration,
+    task::{Context, Poll, Wake, Waker},
+    thread::{self, Thread, ThreadId},
+    time::{Duration, Instant},
 };
 
 use nanocode_durability_core::{SqlAccess, StoreError};
-use nanocode_sync::{AtomMap, block_on, watch};
+use nanocode_sync::{AtomMap, watch};
 use rusqlite::{Connection, ffi};
 
 use crate::{backend, io};
@@ -30,11 +33,11 @@ struct Waiting {
 struct Line {
     writers: VecDeque<Waiting>,
     charged: Duration,
-    running_since: Option<nanocode_platform::Instant>,
+    running_since: Option<Instant>,
 }
 
 impl Line {
-    fn clock(&self, now: nanocode_platform::Instant) -> Duration {
+    fn clock(&self, now: Instant) -> Duration {
         self.charged
             + self
                 .running_since
@@ -42,7 +45,7 @@ impl Line {
     }
 
     // Watch notifications can coalesce, so only the queue can time each owner.
-    fn change_owner(&mut self, now: nanocode_platform::Instant) {
+    fn change_owner(&mut self, now: Instant) {
         self.charged = self.clock(now);
         self.running_since = self.writers.front().and_then(|front| {
             (front.kind == Kind::Write || crate::sim::mutated(crate::sim::Mutation::VacuumCharged))
@@ -78,6 +81,36 @@ pub async fn writer_depth(path: &Path, depth: usize) -> bool {
     )
 }
 
+struct Unpark(Thread);
+
+impl Wake for Unpark {
+    fn wake(self: Arc<Self>) {
+        self.0.unpark();
+    }
+}
+
+// A worker is a real thread outside any platform host's seed, so the queue waits on the real
+// clock, as SQLite's busy handler does.
+fn parked_until<F: Future>(deadline: Option<Instant>, future: F) -> Option<F::Output> {
+    let waker = Waker::from(Arc::new(Unpark(thread::current())));
+    let mut context = Context::from_waker(&waker);
+    let mut future = pin!(future);
+    loop {
+        if let Poll::Ready(output) = future.as_mut().poll(&mut context) {
+            return Some(output);
+        }
+        let Some(deadline) = deadline else {
+            thread::park();
+            continue;
+        };
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return None;
+        }
+        thread::park_timeout(left);
+    }
+}
+
 struct Turn {
     queue: Arc<Queue>,
     worker: ThreadId,
@@ -92,7 +125,7 @@ impl Turn {
         };
         let mut joined = Duration::ZERO;
         queue.line.send_modify(|line| {
-            let now = nanocode_platform::now();
+            let now = Instant::now();
             joined = line.clock(now);
             line.writers.push_back(Waiting { worker, kind });
             if line.writers.len() == 1 {
@@ -101,7 +134,7 @@ impl Turn {
         });
         let mut receiver = queue.line.subscribe();
         loop {
-            let now = nanocode_platform::now();
+            let now = Instant::now();
             let line = queue.line.borrow();
             let Some(front) = line.writers.front() else {
                 return Err(StoreError::Backend(
@@ -123,11 +156,11 @@ impl Turn {
                     .front()
                     .is_none_or(|owner| owner.worker != front.worker)
             });
-            if line.running_since.is_none() {
-                block_on(changed).map_err(|_| crate::stopped())?;
-            } else if let Ok(result) = block_on(nanocode_platform::timeout(busy - elapsed, changed))
-            {
-                result.map_err(|_| crate::stopped())?;
+            let deadline = line
+                .running_since
+                .and_then(|_| now.checked_add(busy - elapsed));
+            if let Some(turned) = parked_until(deadline, changed) {
+                turned.map_err(|_| crate::stopped())?;
             }
         }
         Ok(turn)
@@ -143,7 +176,7 @@ impl Drop for Turn {
                 .is_some_and(|entry| entry.worker == self.worker);
             line.writers.retain(|entry| entry.worker != self.worker);
             if owner {
-                line.change_owner(nanocode_platform::now());
+                line.change_owner(Instant::now());
             }
         });
     }
