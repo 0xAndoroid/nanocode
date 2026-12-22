@@ -489,12 +489,10 @@ fn checkpoint_passive(connection: &Connection) -> Result<(i64, i64, i64), StoreE
 
 fn run_incremental_vacuum(
     connection: &Connection,
-    path: &Path,
     max_pages: u32,
     synchronous: Synchronous,
     current: &mut Level,
     writer: &Writer,
-    unsynced_header: &mut bool,
 ) -> Result<VacuumOutcome, StoreError> {
     if !connection.is_autocommit() {
         return Err(StoreError::Backend(
@@ -517,10 +515,6 @@ fn run_incremental_vacuum(
             pages_freed: 0,
             remaining_freelist: freelist_before,
         });
-    }
-    if synchronous == Synchronous::Full && *unsynced_header {
-        sync_header(path)?;
-        *unsynced_header = false;
     }
     settled(connection, current, synchronous.committed())?;
     let transaction =
@@ -594,9 +588,8 @@ fn close(
     synchronous: Synchronous,
     mut current: Level,
     wal_unsynced: bool,
-    unsynced_header: bool,
 ) -> Result<(), StoreError> {
-    if synchronous == Synchronous::Full && !wal_unsynced && !unsynced_header {
+    if synchronous == Synchronous::Full && !wal_unsynced {
         settled(&connection, &mut current, Level::Off)?;
         match checkpoint_passive(&connection) {
             Ok((0, log, checkpointed)) if log == checkpointed => {
@@ -637,7 +630,6 @@ fn serve(
     WAL_FRAMES.set(0);
     WAL_COMMITS.set(0);
     let mut wal_unsynced = false;
-    let mut unsynced_header = false;
     while let Some(request) = block_on(requests.next()) {
         match request {
             Request::Run(job) => {
@@ -651,19 +643,11 @@ fn serve(
                 {
                     current
                 } else {
-                    match (synchronous, durable_write, unsynced_header) {
-                        (Synchronous::Full, true, _) => Level::Full,
-                        (Synchronous::Full, false, true) => Level::Off,
-                        (Synchronous::Full, false, false) => Level::Normal,
-                        (Synchronous::Normal, _, _) => Level::Off,
+                    match (synchronous, durable_write) {
+                        (Synchronous::Full, true) => Level::Full,
+                        (Synchronous::Full, false) => Level::Normal,
+                        (Synchronous::Normal, _) => Level::Off,
                     }
-                };
-                let pre = if durable_write && unsynced_header {
-                    sync_header(&path).map(|()| {
-                        unsynced_header = false;
-                    })
-                } else {
-                    Ok(())
                 };
                 if durable_write {
                     sim::record_synced_write();
@@ -683,15 +667,14 @@ fn serve(
                     && !path.as_os_str().is_empty()
                     && !sim::mutated(sim::Mutation::ExclusiveLocking)
                 {
-                    pre.and_then(|()| settled(&connection, &mut current, wanted))
+                    settled(&connection, &mut current, wanted)
                         .and_then(|()| run_parallel_reads(&path, &statements, &reply))
                 } else {
-                    pre.and_then(|()| settled(&connection, &mut current, wanted))
-                        .and_then(|()| {
-                            writer.run(&connection, access, writer::Kind::Write, |_| {
-                                run(&connection, access, &statements, &reply)
-                            })
+                    settled(&connection, &mut current, wanted).and_then(|()| {
+                        writer.run(&connection, access, writer::Kind::Write, |_| {
+                            run(&connection, access, &statements, &reply)
                         })
+                    })
                 };
                 drop(statements);
                 if access != SqlAccess::Read
@@ -747,12 +730,10 @@ fn serve(
                     |writer| {
                         run_incremental_vacuum(
                             &connection,
-                            &path,
                             max_pages,
                             synchronous,
                             &mut current,
                             writer,
-                            &mut unsynced_header,
                         )
                     },
                 );
@@ -774,14 +755,7 @@ fn serve(
                 let _ = reply.send(outcome);
             }
             Request::Close(reply) => {
-                let closed = close(
-                    connection,
-                    &path,
-                    synchronous,
-                    current,
-                    wal_unsynced,
-                    unsynced_header,
-                );
+                let closed = close(connection, &path, synchronous, current, wal_unsynced);
                 drop(writer);
                 let _ = reply.send(closed);
                 return;
