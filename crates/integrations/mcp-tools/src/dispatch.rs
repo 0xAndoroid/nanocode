@@ -728,31 +728,37 @@ impl Dispatch {
             mcp.server = %name,
             status = nanocode_trace::field::Empty,
         );
-        let connected = match reuse {
+        let connect = || {
+            client::connect(
+                name,
+                config,
+                client::ConnectOptions {
+                    session: None,
+                    oauth_store: None,
+                    oauth_metadata: Arc::clone(&self.routes.oauth_metadata),
+                    secrets: self.routes.hooks.secrets.as_ref(),
+                    stderr: self.routes.hooks.stderr.clone(),
+                },
+                &span,
+            )
+        };
+        let (reuse, connected) = match reuse {
             Some(connection) => {
-                client::list_tools(
+                let refreshed = client::list_tools(
                     config,
                     Arc::clone(&connection.client),
                     &span,
                     ToolListing::Refresh(config.tool_timeout),
                 )
-                .await
+                .await;
+                if refreshed.is_err() && connection.client.session().is_retired() {
+                    connection.retired.store(true, Ordering::Release);
+                    (None, connect().await)
+                } else {
+                    (Some(connection), refreshed)
+                }
             }
-            None => {
-                client::connect(
-                    name,
-                    config,
-                    client::ConnectOptions {
-                        session: None,
-                        oauth_store: None,
-                        oauth_metadata: Arc::clone(&self.routes.oauth_metadata),
-                        secrets: self.routes.hooks.secrets.as_ref(),
-                        stderr: self.routes.hooks.stderr.clone(),
-                    },
-                    &span,
-                )
-                .await
-            }
+            None => (None, connect().await),
         };
         span.record(
             "status",
@@ -1190,8 +1196,8 @@ mod tests {
 
     use super::{McpDispatch, ToolListing};
     use crate::{
-        BearerSource, Mcp, McpBuildError, McpControlError, McpSecrets, McpServer, McpStderrSink,
-        McpToolExposure,
+        BearerConnection, BearerError, BearerSource, Mcp, McpBuildError, McpControlError,
+        McpSecrets, McpServer, McpStderrSink, McpToolExposure,
     };
     use nanocode_tool_provider::DynamicToolProvider;
 
@@ -1367,10 +1373,32 @@ server.serve_forever()
         }
     }
 
-    impl BearerSource for Flaky {
+    struct FlakySource(Arc<Flaky>);
+
+    impl BearerSource for FlakySource {
+        fn connect<'life0, 'async_trait>(
+            &'life0 self,
+        ) -> nanocode_sync::future::BoxFuture<'async_trait, Result<Arc<dyn BearerConnection>, String>>
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            let connection: Arc<dyn BearerConnection> = self.0.clone();
+            Box::pin(async move { Ok(connection) })
+        }
+    }
+
+    fn unavailable(message: &str) -> BearerError {
+        BearerError {
+            message: message.to_owned(),
+            retired: false,
+        }
+    }
+
+    impl BearerConnection for Flaky {
         fn token<'life0, 'async_trait>(
             &'life0 self,
-        ) -> nanocode_sync::future::BoxFuture<'async_trait, Result<String, String>>
+        ) -> nanocode_sync::future::BoxFuture<'async_trait, Result<String, BearerError>>
         where
             'life0: 'async_trait,
             Self: 'async_trait,
@@ -1384,7 +1412,7 @@ server.serve_forever()
                     .try_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
                         left.checked_sub(1)
                     }) {
-                    Ok(_) => Err("token store unavailable".to_owned()),
+                    Ok(_) => Err(unavailable("token store unavailable")),
                     Err(_) => Ok(SECRET.to_owned()),
                 }
             })
@@ -1393,7 +1421,7 @@ server.serve_forever()
         fn rejected<'life0, 'life1, 'async_trait>(
             &'life0 self,
             _token: &'life1 str,
-        ) -> nanocode_sync::future::BoxFuture<'async_trait, Result<String, String>>
+        ) -> nanocode_sync::future::BoxFuture<'async_trait, Result<String, BearerError>>
         where
             'life0: 'async_trait,
             'life1: 'async_trait,
@@ -1404,9 +1432,90 @@ server.serve_forever()
                 if self.rotate {
                     Ok("rotated-sentinel".to_owned())
                 } else {
-                    Err("the fixture token never changes".to_owned())
+                    Err(unavailable("the fixture token never changes"))
                 }
             })
+        }
+    }
+
+    #[derive(Default)]
+    struct Logins {
+        current: Arc<AtomicUsize>,
+        connects: AtomicUsize,
+        stale: std::sync::atomic::AtomicBool,
+        relogin_after_listing: std::sync::atomic::AtomicBool,
+    }
+
+    impl super::McpCatalogObserver for Logins {
+        fn observed(&self, _server: &str, _tools: &[Value]) {
+            if self.relogin_after_listing.swap(false, Ordering::SeqCst) {
+                self.current.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+    }
+
+    struct Pinned {
+        current: Arc<AtomicUsize>,
+        login: usize,
+    }
+
+    impl BearerSource for Logins {
+        fn connect<'life0, 'async_trait>(
+            &'life0 self,
+        ) -> nanocode_sync::future::BoxFuture<'async_trait, Result<Arc<dyn BearerConnection>, String>>
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            self.connects.fetch_add(1, Ordering::SeqCst);
+            let current = self.current.load(Ordering::SeqCst);
+            let login = if self.stale.load(Ordering::SeqCst) {
+                current.wrapping_sub(1)
+            } else {
+                current
+            };
+            let connection: Arc<dyn BearerConnection> = Arc::new(Pinned {
+                current: Arc::clone(&self.current),
+                login,
+            });
+            Box::pin(async move { Ok(connection) })
+        }
+    }
+
+    impl Pinned {
+        fn check(&self) -> Result<String, BearerError> {
+            if self.current.load(Ordering::SeqCst) == self.login {
+                Ok(SECRET.to_owned())
+            } else {
+                Err(BearerError {
+                    message: "login retired".to_owned(),
+                    retired: true,
+                })
+            }
+        }
+    }
+
+    impl BearerConnection for Pinned {
+        fn token<'life0, 'async_trait>(
+            &'life0 self,
+        ) -> nanocode_sync::future::BoxFuture<'async_trait, Result<String, BearerError>>
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async move { self.check() })
+        }
+
+        fn rejected<'life0, 'life1, 'async_trait>(
+            &'life0 self,
+            _token: &'life1 str,
+        ) -> nanocode_sync::future::BoxFuture<'async_trait, Result<String, BearerError>>
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async move { self.check() })
         }
     }
 
@@ -2134,7 +2243,7 @@ server.serve_forever()
                 .server(
                     "remote",
                     McpServer::http(format!("http://127.0.0.1:{}/mcp", http.1))
-                        .bearer_source(source.clone()),
+                        .bearer_source(Arc::new(FlakySource(source.clone()))),
                 )
                 .build_dispatch()
                 .expect("dispatcher");
@@ -2188,7 +2297,7 @@ server.serve_forever()
     fn an_unsent_call_is_sent_once_more_and_reported_after_its_second_failure() {
         let http = HttpServer::spawn();
         let source = Arc::new(Flaky::default());
-        let bearer: Arc<dyn BearerSource> = source.clone();
+        let bearer: Arc<dyn BearerSource> = Arc::new(FlakySource(source.clone()));
         let dispatch = Mcp::builder()
             .server(
                 "remote",
@@ -2221,6 +2330,75 @@ server.serve_forever()
             let counted = call(&dispatch, "mcp__remote__calls", json!({})).await;
             assert_eq!(text(&counted), "2");
         });
+    }
+
+    fn logins(http: &HttpServer) -> (Arc<Logins>, McpDispatch) {
+        let source = Arc::new(Logins::default());
+        let bearer: Arc<dyn BearerSource> = source.clone();
+        let dispatch = Mcp::builder()
+            .server(
+                "remote",
+                McpServer::http(format!("http://127.0.0.1:{}/mcp", http.1)).bearer_source(bearer),
+            )
+            .build_dispatch()
+            .expect("dispatcher");
+        (source, dispatch)
+    }
+
+    #[test]
+    fn a_connection_retired_by_its_bearer_is_replaced_within_the_same_call() {
+        let http = HttpServer::spawn();
+        let (source, dispatch) = logins(&http);
+        runtime().block_on(async {
+            let warm = call(&dispatch, "mcp__remote__echo", json!({"text": "warm"})).await;
+            assert_eq!(text(&warm), "http:warm");
+            source.current.fetch_add(1, Ordering::SeqCst);
+            let next = call(&dispatch, "mcp__remote__echo", json!({"text": "next"})).await;
+            assert!(next.success, "{}", text(&next));
+            assert_eq!(text(&next), "http:next");
+            source.current.fetch_add(1, Ordering::SeqCst);
+            let listed = run(&dispatch, json!({"op":"search","query":"echo"})).await;
+            assert!(
+                listed.structured_result()["failed"].get("remote").is_none(),
+                "{:?}",
+                listed.structured_result()
+            );
+        });
+        assert_eq!(source.connects.load(Ordering::SeqCst), 3);
+    }
+
+    #[test]
+    fn a_replacement_retired_again_fails_the_call_without_another_connection() {
+        let http = HttpServer::spawn();
+        let (source, dispatch) = logins(&http);
+        runtime().block_on(async {
+            let warm = call(&dispatch, "mcp__remote__echo", json!({"text": "warm"})).await;
+            assert_eq!(text(&warm), "http:warm");
+            source.stale.store(true, Ordering::SeqCst);
+            source.current.fetch_add(1, Ordering::SeqCst);
+            let failed = call(&dispatch, "mcp__remote__echo", json!({"text": "never"})).await;
+            assert!(!failed.success);
+            assert!(text(&failed).contains("login retired"), "{}", text(&failed));
+        });
+        assert_eq!(source.connects.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn a_call_whose_token_fetch_retires_the_connection_is_sent_once_on_a_replacement() {
+        let http = HttpServer::spawn();
+        let (source, dispatch) = logins(&http);
+        let dispatch = dispatch.with_catalog_observer(source.clone());
+        runtime().block_on(async {
+            for word in ["starting", "refreshed"] {
+                source.relogin_after_listing.store(true, Ordering::SeqCst);
+                let output = call(&dispatch, "mcp__remote__echo", json!({"text": word})).await;
+                assert!(output.success, "{}", text(&output));
+                assert_eq!(text(&output), format!("http:{word}"));
+            }
+            let counted = call(&dispatch, "mcp__remote__calls", json!({})).await;
+            assert_eq!(text(&counted), "2");
+        });
+        assert_eq!(source.connects.load(Ordering::SeqCst), 3);
     }
 
     #[test]

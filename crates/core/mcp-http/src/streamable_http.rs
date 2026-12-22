@@ -40,7 +40,7 @@ pub enum HttpAuth {
     Bearer(String),
     #[cfg(not(target_family = "wasm"))]
     OAuth(Arc<OAuthRuntime>),
-    Source(Arc<dyn BearerSource>),
+    Source(Arc<dyn BearerConnection>),
 }
 
 #[cfg(not(target_family = "wasm"))]
@@ -50,9 +50,23 @@ type BearerFuture<'a, T> = nanocode_sync::future::BoxFuture<'a, T>;
 type BearerFuture<'a, T> = nanocode_sync::future::LocalBoxFuture<'a, T>;
 
 pub trait BearerSource: Send + Sync {
+    fn connect<'life0, 'async_trait>(
+        &'life0 self,
+    ) -> BearerFuture<'async_trait, Result<Arc<dyn BearerConnection>, String>>
+    where
+        'life0: 'async_trait,
+        Self: 'async_trait;
+}
+
+pub struct BearerError {
+    pub message: String,
+    pub retired: bool,
+}
+
+pub trait BearerConnection: Send + Sync {
     fn token<'life0, 'async_trait>(
         &'life0 self,
-    ) -> BearerFuture<'async_trait, Result<String, String>>
+    ) -> BearerFuture<'async_trait, Result<String, BearerError>>
     where
         'life0: 'async_trait,
         Self: 'async_trait;
@@ -60,7 +74,7 @@ pub trait BearerSource: Send + Sync {
     fn rejected<'life0, 'life1, 'async_trait>(
         &'life0 self,
         token: &'life1 str,
-    ) -> BearerFuture<'async_trait, Result<String, String>>
+    ) -> BearerFuture<'async_trait, Result<String, BearerError>>
     where
         'life0: 'async_trait,
         'life1: 'async_trait,
@@ -580,6 +594,13 @@ impl Shared {
         SessionState::clone(&self.session.load())
     }
 
+    fn bearer_failed(&self, error: BearerError, unsent: Option<&RequestId>) -> TransportError {
+        if error.retired {
+            self.inbound.retire(error.message.clone(), unsent);
+        }
+        TransportError::unsent(error.message)
+    }
+
     async fn attempt(
         &self,
         method: &Method,
@@ -601,10 +622,11 @@ impl Shared {
         &self,
         state: Option<&SessionState>,
         body: &[u8],
+        request: Option<&RequestId>,
     ) -> Result<Reply, PostError> {
         let headers = state.map_or_else(HeaderMap::new, session_headers);
         let response = self
-            .send(&Method::POST, post_headers(headers), body)
+            .send(&Method::POST, post_headers(headers), body, request)
             .await
             .map_err(PostError::Failed)?;
         let status = response.status;
@@ -635,6 +657,7 @@ impl Shared {
         method: &Method,
         headers: HeaderMap,
         body: &[u8],
+        request: Option<&RequestId>,
     ) -> Result<Reply, TransportError> {
         let token = match &self.auth {
             HttpAuth::None => None,
@@ -646,7 +669,12 @@ impl Shared {
                     .await
                     .map_err(TransportError::unsent)?,
             ),
-            HttpAuth::Source(source) => Some(source.token().await.map_err(TransportError::unsent)?),
+            HttpAuth::Source(source) => Some(
+                source
+                    .token()
+                    .await
+                    .map_err(|error| self.bearer_failed(error, request))?,
+            ),
         };
         let response = self
             .attempt(method, &headers, body, token.as_deref())
@@ -657,7 +685,10 @@ impl Shared {
         let fresh = match &self.auth {
             #[cfg(not(target_family = "wasm"))]
             HttpAuth::OAuth(runtime) => runtime.refresh_after_rejection(sent).await,
-            HttpAuth::Source(source) => source.rejected(sent).await,
+            HttpAuth::Source(source) => source
+                .rejected(sent)
+                .await
+                .map_err(|error| self.bearer_failed(error, None).to_string()),
             HttpAuth::None | HttpAuth::Bearer(_) => return Ok(response),
         };
         match fresh {
@@ -667,6 +698,7 @@ impl Shared {
                     match &self.auth {
                         HttpAuth::Source(source) => {
                             if let Err(error) = source.rejected(&fresh).await {
+                                let error = self.bearer_failed(error, None);
                                 nanocode_trace::debug!(
                                     "bearer source refused a rejected refreshed token: {error}"
                                 );
@@ -694,7 +726,7 @@ impl Shared {
         let body = initialize
             .to_vec()
             .map_err(|error| TransportError::unsent(format!("Deserialize error: {error}")))?;
-        let mut response = self.send_post(None, &body).await?;
+        let mut response = self.send_post(None, &body, initialize.request_id()).await?;
         let status = response.status;
         if matches!(status, StatusCode::ACCEPTED | StatusCode::NO_CONTENT) {
             return Err("unexpected server response: expect initialized, accepted".into());
@@ -847,7 +879,9 @@ impl Shared {
                 "Deserialize error: {error}"
             )))
         })?;
-        let response = self.send_post(Some(state), &body).await?;
+        let response = self
+            .send_post(Some(state), &body, message.request_id())
+            .await?;
         let status = response.status;
         if matches!(status, StatusCode::ACCEPTED | StatusCode::NO_CONTENT) {
             return Ok(());
@@ -1068,7 +1102,7 @@ impl Shared {
             headers.insert(HEADER_LAST_EVENT_ID, value);
         }
         let response = self
-            .send(&Method::GET, headers, &[])
+            .send(&Method::GET, headers, &[], None)
             .await
             .map_err(|error| error.to_string())?;
         if response.status == StatusCode::METHOD_NOT_ALLOWED {
@@ -1150,7 +1184,7 @@ impl Shared {
         };
         match timeout(
             SESSION_CLEANUP_TIMEOUT,
-            self.send(&Method::DELETE, session_headers(&state), &[]),
+            self.send(&Method::DELETE, session_headers(&state), &[], None),
         )
         .await
         {

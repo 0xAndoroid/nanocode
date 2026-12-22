@@ -64,7 +64,7 @@ pub use dispatch::{CommitDescriptionFn, CompactionDescriptionFn, McpCatalogObser
 pub use embedded::McpEmbeddedTransport;
 #[cfg(not(target_family = "wasm"))]
 pub use nanocode_mcp_http::oauth::{McpOAuthCredentials, McpOAuthRefreshGuard, McpOAuthStore};
-pub use nanocode_mcp_http::streamable_http::BearerSource;
+pub use nanocode_mcp_http::streamable_http::{BearerConnection, BearerError, BearerSource};
 
 #[cfg(not(target_family = "wasm"))]
 pub type McpFuture<'a, T> = nanocode_sync::future::BoxFuture<'a, T>;

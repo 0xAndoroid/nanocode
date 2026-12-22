@@ -212,6 +212,7 @@ struct Shared {
     streams: Swap<Streams>,
     listeners: Swap<Listeners>,
     closed: AtomicBool,
+    retired: AtomicBool,
     cause: OnceLock<String>,
     server: SwapOption<InitializeResult>,
 }
@@ -315,6 +316,7 @@ impl Session {
             streams: Swap::default(),
             listeners: Swap::default(),
             closed: AtomicBool::new(false),
+            retired: AtomicBool::new(false),
             cause: OnceLock::new(),
             server: SwapOption::empty(),
         });
@@ -343,6 +345,11 @@ impl Session {
     #[must_use]
     pub fn close_cause(&self) -> Option<&str> {
         self.shared.cause.get().map(String::as_str)
+    }
+
+    #[must_use]
+    pub fn is_retired(&self) -> bool {
+        self.shared.retired.load(Ordering::Acquire)
     }
 
     #[must_use]
@@ -759,6 +766,27 @@ impl Inbound {
     pub fn close_because(&self, cause: impl Into<String>) {
         if let Some(shared) = self.shared.upgrade() {
             let _ = shared.cause.set(cause.into());
+            shared.close();
+        }
+    }
+
+    /// Closes the session as retired. `unsent` is the request whose send was refused: it
+    /// completes as an unsent transport error, every other pending request as [`Error::Closed`].
+    pub fn retire(&self, cause: impl Into<String>, unsent: Option<&RequestId>) {
+        if let Some(shared) = self.shared.upgrade() {
+            let cause = cause.into();
+            // Flags before any completion: a caller woken by its request reads them to decide
+            // whether to replace the connection.
+            shared.retired.store(true, Ordering::Release);
+            shared.closed.store(true, Ordering::Release);
+            let _ = shared.cause.set(cause.clone());
+            if let Some(id) = unsent {
+                complete(
+                    &shared,
+                    id,
+                    Err(Error::Transport(TransportError::unsent(cause))),
+                );
+            }
             shared.close();
         }
     }

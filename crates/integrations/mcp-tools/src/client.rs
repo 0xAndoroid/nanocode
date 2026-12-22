@@ -212,7 +212,9 @@ impl ClientInner {
                 let page = self.session.list_tools(cursor.clone()).await;
                 let page = match page {
                     Err(SessionError::Transport(error))
-                        if matches!(listing, ToolListing::Refresh(_)) && error.is_unsent() =>
+                        if matches!(listing, ToolListing::Refresh(_))
+                            && error.is_unsent()
+                            && !self.session.is_closed() =>
                     {
                         self.session.list_tools(cursor).await
                     }
@@ -418,7 +420,7 @@ pub(crate) async fn connect(
             }
             HttpAuth::Bearer(token)
         }
-        (None, Some(source)) => HttpAuth::Source(Arc::clone(source)),
+        (None, Some(source)) => HttpAuth::Source(source.connect().await?),
         (None, None) => HttpAuth::None,
     };
     let (session, outgoing, inbound): (Session, Outgoing, Inbound) = Session::new();
@@ -609,9 +611,8 @@ async fn connect_http(input: HttpConnect<'_>) -> Result<ConnectedServer, McpServ
         return finish_startup(server, session, None, parent).await;
     }
     if let Some(source) = source {
-        let session =
-            connect_http_session(server, url, http_client, HttpAuth::Source(source), parent)
-                .await?;
+        let auth = HttpAuth::Source(source.connect().await?);
+        let session = connect_http_session(server, url, http_client, auth, parent).await?;
         return finish_startup(server, session, None, parent).await;
     }
     if let Some(store) = oauth_store {
@@ -777,7 +778,12 @@ async fn connect_session(
         {
             Ok(Ok(_)) => Ok(session),
             Ok(Err(error)) => Err(McpServerError {
-                message: format!("MCP initialize failed: {}", error_chain(&error)),
+                message: format!(
+                    "MCP initialize failed: {}",
+                    session
+                        .close_cause()
+                        .map_or_else(|| error_chain(&error), str::to_owned)
+                ),
                 refused: is_refusal(&error),
             }),
             Err(_) => Err(operation_timeout(server.startup_timeout, "initialize").into()),
@@ -949,7 +955,13 @@ pub(super) async fn list_tools(
             .instrument(span.clone())
             .await
             .map_err(|error| McpServerError {
-                message: format!("MCP tools/list failed: {}", error.message),
+                message: format!(
+                    "MCP tools/list failed: {}",
+                    client
+                        .session
+                        .close_cause()
+                        .map_or(error.message, str::to_owned)
+                ),
                 refused: error.refused,
             })
     };
