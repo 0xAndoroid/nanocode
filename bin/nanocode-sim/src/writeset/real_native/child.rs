@@ -139,7 +139,8 @@ struct Wire {
     checked: AtomicBool,
     script: Atom<VecDeque<bool>>,
     calls: AtomicU64,
-    hold: AtomicBool,
+    hold: Atom<Option<String>>,
+    held: AtomicBool,
     entered: AtomicBool,
     released: AtomicBool,
 }
@@ -147,11 +148,16 @@ struct Wire {
 impl Wire {
     fn reply(&self, body: &[u8]) -> (bool, u64) {
         self.killer.point(Point::Model);
+        let body = String::from_utf8_lossy(body);
         if !self.checked.swap(true, Ordering::AcqRel)
             && let Some(expect) = &self.expect
         {
-            check(self.session, &String::from_utf8_lossy(body), expect);
+            check(self.session, &body, expect);
         }
+        let held = self
+            .hold
+            .read(|hold| hold.as_deref().is_some_and(|prompt| body.contains(prompt)));
+        self.held.store(held, Ordering::Release);
         let number = self.calls.fetch_add(1, Ordering::AcqRel);
         (
             self.script.update(VecDeque::pop_front).unwrap_or(false),
@@ -159,10 +165,11 @@ impl Wire {
         )
     }
 
-    fn plan(&self, rounds: u64, hold: bool) {
+    fn plan(&self, rounds: u64, hold: Option<String>) {
         self.script
             .set((0..rounds).map(|_| true).chain([false]).collect());
-        self.hold.store(hold, Ordering::Release);
+        self.held.store(hold.is_some(), Ordering::Release);
+        self.hold.set(hold);
         self.entered.store(false, Ordering::Release);
         self.released.store(false, Ordering::Release);
     }
@@ -360,9 +367,11 @@ impl nanocode::FunctionHandler for Effect {
             wire.ledger
                 .line(&format!("dispatch {} {call}", wire.session));
             wire.killer.point(Point::Dispatched);
-            wire.entered.store(true, Ordering::Release);
-            while wire.hold.load(Ordering::Acquire) && !wire.released.load(Ordering::Acquire) {
-                nanocode_platform::sleep(POLL).await;
+            if wire.held.load(Ordering::Acquire) {
+                wire.entered.store(true, Ordering::Release);
+                while !wire.released.load(Ordering::Acquire) {
+                    nanocode_platform::sleep(POLL).await;
+                }
             }
             wire.ledger.line(&format!("effect {} {call}", wire.session));
             wire.killer.point(Point::Effected);
@@ -500,7 +509,8 @@ impl Session<'_> {
             checked: AtomicBool::new(false),
             script: Atom::new(VecDeque::new()),
             calls: AtomicU64::new(0),
-            hold: AtomicBool::new(false),
+            hold: Atom::new(None),
+            held: AtomicBool::new(false),
             entered: AtomicBool::new(false),
             released: AtomicBool::new(false),
         });
@@ -586,7 +596,7 @@ impl Session<'_> {
         if acked {
             cover("native_resubmitted");
         }
-        wire.plan(rounds, steer);
+        wire.plan(rounds, steer.then(|| prompt.clone()));
         let started = match agent
             .prompt(PromptRequest::new(prompt).request_id(&request))
             .await
@@ -673,7 +683,7 @@ impl Session<'_> {
     }
 
     async fn probe(&self, agent: &nanocode::Agent, wire: &Arc<Wire>) -> Result<(), String> {
-        wire.plan(0, false);
+        wire.plan(0, None);
         agent
             .prompt(PromptRequest::new(PROBE_TEXT).request_id(PROBE))
             .await
