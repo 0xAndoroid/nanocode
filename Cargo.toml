@@ -333,19 +333,19 @@ strip = "symbols"
 panic = "unwind"
 codegen-units = 16
 
-[profile.release.package.djs-core]
+[profile.release.package.nanocode-djs-core]
 opt-level = 3
 codegen-units = 16
 
-[profile.release.package.djs-embed]
+[profile.release.package.nanocode-djs-embed]
 opt-level = 3
 codegen-units = 16
 
-[profile.release.package.djs-libm]
+[profile.release.package.nanocode-djs-libm]
 opt-level = 3
 codegen-units = 16
 
-[profile.release.package.djs-prelude]
+[profile.release.package.nanocode-djs-prelude]
 opt-level = 3
 codegen-units = 16
 
@@ -456,7 +456,7 @@ opt-level = "s"
 [profile.release.package.nanocode-webp]
 opt-level = "s"
 
-[profile.release.package.psh-utils]
+[profile.release.package.nanocode-psh-utils]
 opt-level = "s"
 
 [profile.release.package.rustpython-codegen]
@@ -636,7 +636,7 @@ opt-level = "z"
 [profile.dist.package.nanocode-webp]
 opt-level = "z"
 
-[profile.dist.package.psh-utils]
+[profile.dist.package.nanocode-psh-utils]
 opt-level = "z"
 
 [profile.dist.package.rustpython-codegen]
@@ -696,37 +696,37 @@ opt-level = "z"
 [profile.dist.package.unicode-normalization]
 opt-level = "z"
 
-[profile.dist.package.djs-core]
+[profile.dist.package.nanocode-djs-core]
 opt-level = 3
 
-[profile.dist.package.djs-embed]
+[profile.dist.package.nanocode-djs-embed]
 opt-level = 3
 
-[profile.dist.package.djs-libm]
+[profile.dist.package.nanocode-djs-libm]
 opt-level = 3
 
-[profile.dist.package.djs-prelude]
+[profile.dist.package.nanocode-djs-prelude]
 opt-level = 3
 
-[profile.dist.package.psh]
+[profile.dist.package.nanocode-psh-shell]
 opt-level = 3
 
-[profile.dist.package.psh-classify]
+[profile.dist.package.nanocode-psh-classify]
 opt-level = 3
 
-[profile.dist.package.psh-engine]
+[profile.dist.package.nanocode-psh-engine]
 opt-level = 3
 
-[profile.dist.package.psh-os]
+[profile.dist.package.nanocode-psh-os]
 opt-level = 3
 
-[profile.dist.package.psh-pattern]
+[profile.dist.package.nanocode-psh-pattern]
 opt-level = 3
 
-[profile.dist.package.psh-regex]
+[profile.dist.package.nanocode-psh-regex]
 opt-level = 3
 
-[profile.dist.package.psh-syntax]
+[profile.dist.package.nanocode-psh-syntax]
 opt-level = 3
 
 [profile.dist.package.graviola]
@@ -810,7 +810,7 @@ codegen-units = 1
 panic = "abort"
 strip = "symbols"
 
-[profile.wasm.package.djs-core]
+[profile.wasm.package.nanocode-djs-core]
 opt-level = 3
 
 [profile.wasm.package.memchr]
