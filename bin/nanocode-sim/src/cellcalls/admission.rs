@@ -12,7 +12,9 @@ use nanocode_code_mode::{
     contract::{CellGate, ToolCallFuture},
     embedded::{CodeModeExecution, HostFuture},
 };
-use nanocode_home::{PythonLease, PythonWorker, SessionContext, SessionSettings, SessionShell};
+use nanocode_home::{
+    Python, PythonLease, PythonWorker, SessionContext, SessionSettings, SessionShell,
+};
 use nanocode_sync::{FutureExt as _, Signal};
 use serde_json::{Value, json};
 
@@ -234,10 +236,13 @@ fn context(
             Err("no commands in the simulator".to_owned())
         })),
     );
-    context.pyrepl = Ok(PythonWorker {
-        executable: std::env::current_exe()
-            .map_err(|error| format!("admission: executable: {error}"))?,
-        lease: PythonLease::Inherited(lease.path().to_owned()),
+    context.pyrepl = Ok(Python {
+        worker: PythonWorker {
+            executable: std::env::current_exe()
+                .map_err(|error| format!("admission: executable: {error}"))?,
+            lease: PythonLease::Inherited(lease.path().to_owned()),
+        },
+        host: Arc::new(nanocode_process::NativePythonHost),
     });
     Ok(Arc::new(context))
 }

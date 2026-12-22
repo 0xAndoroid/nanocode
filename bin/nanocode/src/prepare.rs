@@ -345,9 +345,12 @@ pub(super) fn build_session_context(
         .collect();
     context.pyrepl =
         nanocode::code_mode::pyrepl::discover_pyrepl_bin(&context.environment).map(|executable| {
-            nanocode_home::PythonWorker {
-                executable,
-                lease: nanocode_home::PythonLease::Session,
+            nanocode_home::Python {
+                worker: nanocode_home::PythonWorker {
+                    executable,
+                    lease: nanocode_home::PythonLease::Session,
+                },
+                host: std::sync::Arc::new(nanocode_process::NativePythonHost),
             }
         });
     if let Some(token) = runner_token {

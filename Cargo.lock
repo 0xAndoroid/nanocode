@@ -1065,6 +1065,8 @@ name = "nanocode-home"
 version = "1.0.0"
 dependencies = [
  "nanocode-digest",
+ "nanocode-executor",
+ "nanocode-io",
  "nanocode-platform",
  "nanocode-sync",
  "nanocode-sys",

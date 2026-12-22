@@ -40,7 +40,10 @@ pub use project::{InstructionFile, ProjectHome, ProjectInstructions};
 pub use scoped::{PROJECT_INSTRUCTION_FILES, instruction_candidates, instruction_scopes};
 pub use session_context::SessionContext;
 #[cfg(not(target_family = "wasm"))]
-pub use session_context::{CommandPolicy, PolicyCommand, PythonLease, PythonWorker, SessionShell};
+pub use session_context::{
+    CommandPolicy, PolicyCommand, ProcessGroup, Python, PythonHost, PythonLease, PythonWorker,
+    SessionShell,
+};
 pub use session_environment::SessionEnvironment;
 pub use skills::{SkillEntry, SkillRoot, SkillSet, resolve_skills};
 

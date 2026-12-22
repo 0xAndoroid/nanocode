@@ -35,6 +35,8 @@ mod warm;
 use nanocode_home::shell as selection;
 
 pub use process::{ProcessGroupGuard, WebCommand, run_web_commands};
+mod python_host;
+pub use python_host::NativePythonHost;
 
 pub use process::ambient_sensitive_environment;
 

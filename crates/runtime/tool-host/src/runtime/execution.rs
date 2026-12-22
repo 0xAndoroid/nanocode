@@ -1977,9 +1977,12 @@ mod pyrepl_tests {
         );
         context.pyrepl =
             code_mode::pyrepl::discover_pyrepl_bin(&context.environment).map(|executable| {
-                nanocode_home::PythonWorker {
-                    executable,
-                    lease: nanocode_home::PythonLease::Session,
+                nanocode_home::Python {
+                    worker: nanocode_home::PythonWorker {
+                        executable,
+                        lease: nanocode_home::PythonLease::Session,
+                    },
+                    host: Arc::new(nanocode_process::NativePythonHost),
                 }
             });
         Arc::new(context)
@@ -2019,7 +2022,7 @@ mod pyrepl_tests {
         let lease = home.join("owner.lease");
         let mut context = test_pyrepl_context(&home, allow());
         let config = Arc::get_mut(&mut context).unwrap();
-        config.pyrepl.as_mut().unwrap().lease =
+        config.pyrepl.as_mut().unwrap().worker.lease =
             nanocode_home::PythonLease::Inherited(lease.clone());
 
         run_async(async {

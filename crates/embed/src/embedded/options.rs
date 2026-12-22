@@ -147,8 +147,11 @@ impl OpenOptions {
             self.policy.take(),
         );
         context.pass_env = std::mem::take(&mut self.pass_env);
-        if let Some(pyrepl) = self.pyrepl.take() {
-            context.pyrepl = Ok(pyrepl);
+        if let Some(worker) = self.pyrepl.take() {
+            context.pyrepl = Ok(nanocode_home::Python {
+                worker,
+                host: Arc::new(nanocode_process::NativePythonHost),
+            });
         }
         Ok(Arc::new(context))
     }

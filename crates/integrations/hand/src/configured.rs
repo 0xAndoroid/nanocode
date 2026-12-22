@@ -141,7 +141,10 @@ pub async fn listen_configured(
         Some(config.policy),
     );
     context.pass_env = config.pass_env;
-    context.pyrepl = Ok(config.pyrepl);
+    context.pyrepl = Ok(nanocode_home::Python {
+        worker: config.pyrepl,
+        host: Arc::new(nanocode_process::NativePythonHost),
+    });
     let context = Arc::new(context);
     nanocode_platform::spawn_blocking(move || {
         let cwd = config.directory.canonicalize().map_err(invalid)?;

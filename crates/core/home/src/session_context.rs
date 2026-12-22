@@ -55,6 +55,48 @@ impl PythonWorker {
 }
 
 #[cfg(not(target_family = "wasm"))]
+pub trait ProcessGroup: Send {
+    fn disarm(&mut self);
+}
+
+#[cfg(not(target_family = "wasm"))]
+pub trait PythonHost: Send + Sync {
+    fn environment(&self, context: &SessionContext) -> Vec<(OsString, OsString)>;
+
+    fn process_group(&self, process_id: u32) -> Box<dyn ProcessGroup>;
+
+    fn redact(
+        &self,
+        context: &SessionContext,
+        extra: &[(OsString, OsString)],
+        stdout: &[u8],
+        stderr: &[u8],
+    ) -> (Vec<u8>, Vec<u8>);
+
+    fn capture(
+        &self,
+        context: &SessionContext,
+        extra: &[(OsString, OsString)],
+        limit: usize,
+        stdout: nanocode_io::BufReader<nanocode_executor::process::ChildStdout>,
+        stderr: nanocode_executor::process::ChildStderr,
+    ) -> nanocode_sync::future::BoxFuture<'static, std::io::Result<(String, bool)>>;
+
+    fn check_command<'a>(
+        &'a self,
+        context: &'a SessionContext,
+        command: PolicyCommand,
+        cwd: &'a Path,
+    ) -> nanocode_sync::future::BoxFuture<'a, Result<(), String>>;
+}
+
+#[cfg(not(target_family = "wasm"))]
+pub struct Python {
+    pub worker: PythonWorker,
+    pub host: Arc<dyn PythonHost>,
+}
+
+#[cfg(not(target_family = "wasm"))]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SessionShell {
     Bundled(crate::shell::Shell),
@@ -69,7 +111,7 @@ pub struct SessionContext {
     #[cfg(not(target_family = "wasm"))]
     pub pass_env: Vec<(OsString, OsString)>,
     #[cfg(not(target_family = "wasm"))]
-    pub pyrepl: Result<PythonWorker, String>,
+    pub pyrepl: Result<Python, String>,
     #[cfg(not(target_family = "wasm"))]
     pub shell: SessionShell,
     #[cfg(not(target_family = "wasm"))]

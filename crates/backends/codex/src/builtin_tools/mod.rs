@@ -518,9 +518,12 @@ mod python_tool_tests {
         session_context.pyrepl = nanocode_code_mode::code_mode::pyrepl::discover_pyrepl_bin(
             &session_context.environment,
         )
-        .map(|executable| nanocode_home::PythonWorker {
-            executable,
-            lease: nanocode_home::PythonLease::Session,
+        .map(|executable| nanocode_home::Python {
+            worker: nanocode_home::PythonWorker {
+                executable,
+                lease: nanocode_home::PythonLease::Session,
+            },
+            host: Arc::new(nanocode_process::NativePythonHost),
         });
         let session_context = Arc::new(session_context);
 

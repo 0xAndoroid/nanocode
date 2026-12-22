@@ -722,6 +722,7 @@ pub(super) struct BridgeCallContext<'a> {
     pub(super) tools: &'a Arc<dyn CodeModeToolset>,
     pub(super) context: &'a Arc<OwnedToolContext>,
     pub(super) session_context: &'a nanocode_home::SessionContext,
+    pub(super) host: &'a dyn nanocode_home::PythonHost,
     pub(super) parent_started: nanocode_platform::Instant,
 }
 
@@ -861,21 +862,17 @@ where
         let command = request
             .get_mut("command")
             .map(Value::take)
-            .and_then(|value| {
-                serde_json::from_value::<nanocode_process::PolicyCommand>(value).ok()
-            });
+            .and_then(|value| serde_json::from_value::<nanocode_home::PolicyCommand>(value).ok());
         let cwd = request
             .get("cwd")
             .and_then(Value::as_str)
             .map(std::path::Path::new);
         let result = match (command, cwd) {
             (Some(command), Some(cwd)) if cwd.is_absolute() => {
-                nanocode_process::command_policy::check_command(
-                    call_ctx.session_context,
-                    command,
-                    cwd,
-                )
-                .await
+                call_ctx
+                    .host
+                    .check_command(call_ctx.session_context, command, cwd)
+                    .await
             }
             _ => Err("exec_check requires a command and an absolute cwd".to_owned()),
         };
@@ -1274,6 +1271,7 @@ mod tests {
                     tools: &tools,
                     context: &self.context,
                     session_context: &session_context,
+                    host: &nanocode_process::NativePythonHost,
                     parent_started: nanocode_platform::now(),
                 },
                 &mut Policy::new(None, None),

@@ -507,9 +507,12 @@ mod tests {
             );
             exec_ctx.pyrepl =
                 nanocode_code_mode::code_mode::pyrepl::discover_pyrepl_bin(&exec_ctx.environment)
-                    .map(|executable| nanocode_home::PythonWorker {
-                        executable,
-                        lease: nanocode_home::PythonLease::Session,
+                    .map(|executable| nanocode_home::Python {
+                        worker: nanocode_home::PythonWorker {
+                            executable,
+                            lease: nanocode_home::PythonLease::Session,
+                        },
+                        host: std::sync::Arc::new(nanocode_process::NativePythonHost),
                     });
             let exec_rt = crate::builtin_tools::tool_runtime(
                 &dir,

@@ -31,7 +31,6 @@ mod native {
 
     use nanocode_executor::process::{Child, Command};
     use nanocode_io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
-    use nanocode_process::ProcessGroupGuard;
     use nanocode_sync::{Atom, watch};
 
     use crate::{
@@ -199,8 +198,8 @@ mod native {
             if session_context.commands.is_none() {
                 return failed("command refused: session has no command policy".to_owned());
             }
-            let pyrepl_bin = match resolve_pyrepl_bin(&session_context) {
-                Ok(bin) => bin,
+            let (pyrepl_bin, host) = match resolve_python(&session_context) {
+                Ok(python) => python,
                 Err(error) => return failed(error),
             };
 
@@ -246,6 +245,7 @@ mod native {
 
             let env = build_pyrepl_env(
                 &session_context,
+                host,
                 &lease_path,
                 &extra_env,
                 Some(listener.env_vars()),
@@ -294,7 +294,7 @@ mod native {
                 }
             };
 
-            let mut client = child.id().map(ProcessGroupGuard::new);
+            let mut client = child.id().map(|pid| host.process_group(pid));
 
             let mut stdout = BufReader::new(child.stdout.take().expect("piped pyrepl stdout"));
             let mut header = String::new();
@@ -304,11 +304,12 @@ mod native {
                         Ok(output) => output,
                         Err(error) => return failed(format!("pyrepl startup: {error}")),
                     };
-                    let redactor = nanocode_process::output_redactor(&session_context, &extra_env);
+                    let (stdout, stderr) =
+                        host.redact(&session_context, &extra_env, &[], &output.stderr);
                     if let Some(guard) = &mut client {
                         guard.disarm();
                     }
-                    let error = format_output(&[], &output.stderr, &redactor);
+                    let error = format_output(&stdout, &stderr);
                     return failed(format!("pyrepl did not report its directory: {error}"));
                 }
                 Err(error) => return failed(format!("pyrepl startup: {error}")),
@@ -322,6 +323,7 @@ mod native {
             if needs_bootstrap {
                 let bootstrap = bootstrap_pyrepl(
                     &session_context,
+                    host,
                     &pyrepl_bin,
                     &lease_path,
                     &cwd,
@@ -337,9 +339,13 @@ mod native {
                         }
                     }
                     Ok(output) => {
-                        let redactor =
-                            nanocode_process::output_redactor(&session_context, &extra_env);
-                        let text = format_output(&output.stdout, &output.stderr, &redactor);
+                        let (stdout, stderr) = host.redact(
+                            &session_context,
+                            &extra_env,
+                            &output.stdout,
+                            &output.stderr,
+                        );
+                        let text = format_output(&stdout, &stderr);
                         return CodeModeExecution {
                             cell: None,
                             output: ToolOutputBody::Text(if text.is_empty() {
@@ -413,15 +419,17 @@ mod native {
                     let _ = pipe.shutdown().await;
                 }
             });
-            let capture = nanocode_process::SpillOutput::new(
+            let capture = host.capture(
+                &session_context,
+                &extra_env,
                 session_context
                     .settings
                     .tool_output_max_chars
                     .unwrap_or(16_000),
-                &nanocode_process::output_redactor(&session_context, &extra_env),
+                stdout,
+                stderr,
             );
-            let read_output =
-                nanocode_platform::spawn_task(capture.read_with_truncation(stdout, stderr));
+            let read_output = nanocode_platform::spawn_task(capture);
 
             let started_at = nanocode_platform::now();
             let context = Arc::new(context);
@@ -436,6 +444,7 @@ mod native {
                     tools: &tools,
                     context: &context,
                     session_context: &session_context,
+                    host,
                     parent_started: started_at,
                 },
                 policy,
@@ -704,16 +713,17 @@ mod native {
 
     async fn bootstrap_pyrepl(
         session_context: &nanocode_home::SessionContext,
+        host: &dyn nanocode_home::PythonHost,
         pyrepl_bin: &Path,
         lease_path: &Path,
         cwd: &Path,
         extra_env: &[(OsString, OsString)],
         restart: bool,
     ) -> io::Result<SimpleOutput> {
-        let env = build_pyrepl_env(session_context, lease_path, extra_env, None);
+        let env = build_pyrepl_env(session_context, host, lease_path, extra_env, None);
         let mut cmd = build_pyrepl_command(pyrepl_bin, cwd, &env, restart, Some(30.0)).await?;
         let mut child: Child = cmd.spawn()?;
-        let mut guard = child.id().map(ProcessGroupGuard::new);
+        let mut guard = child.id().map(|pid| host.process_group(pid));
         if let Some(mut stdin) = child.stdin.take() {
             let _ = stdin.write_all(BOOTSTRAP_PY.as_bytes()).await;
             let _ = stdin.shutdown().await;
@@ -731,11 +741,12 @@ mod native {
 
     fn build_pyrepl_env(
         session_context: &nanocode_home::SessionContext,
+        host: &dyn nanocode_home::PythonHost,
         lease_path: &Path,
         extra_env: &[(OsString, OsString)],
         bridge: Option<(OsString, Option<OsString>)>,
     ) -> Vec<(OsString, OsString)> {
-        let mut env_map = nanocode_process::managed_environment(session_context);
+        let mut env_map = host.environment(session_context);
         let set = |env: &mut Vec<(OsString, OsString)>, key: OsString, val: OsString| {
             env.retain(|(existing, _)| !env_key_eq(existing, &key));
             env.push((key, val));
@@ -979,15 +990,9 @@ mod native {
         Ok(cmd)
     }
 
-    fn format_output(
-        stdout: &[u8],
-        stderr: &[u8],
-        redactor: &nanocode_process_contracts::Redactor,
-    ) -> String {
-        let out =
-            String::from_utf8_lossy(&nanocode_process::redact_bytes(stdout, redactor)).into_owned();
-        let err =
-            String::from_utf8_lossy(&nanocode_process::redact_bytes(stderr, redactor)).into_owned();
+    fn format_output(stdout: &[u8], stderr: &[u8]) -> String {
+        let out = String::from_utf8_lossy(stdout).into_owned();
+        let err = String::from_utf8_lossy(stderr).into_owned();
         match (out.is_empty(), err.is_empty()) {
             (true, true) => String::new(),
             (false, true) => out,
@@ -1049,14 +1054,21 @@ mod native {
     pub fn resolve_pyrepl_bin(
         session_context: &nanocode_home::SessionContext,
     ) -> Result<PathBuf, String> {
-        let worker = session_context.pyrepl.as_ref().map_err(Clone::clone)?;
+        resolve_python(session_context).map(|(executable, _)| executable)
+    }
+
+    fn resolve_python(
+        session_context: &nanocode_home::SessionContext,
+    ) -> Result<(PathBuf, &dyn nanocode_home::PythonHost), String> {
+        let python = session_context.pyrepl.as_ref().map_err(Clone::clone)?;
+        let worker = &python.worker;
         (worker.executable.is_absolute() && worker.executable.is_file())
-            .then(|| worker.executable.clone())
+            .then(|| (worker.executable.clone(), python.host.as_ref()))
             .ok_or_else(|| "session requires an absolute pyrepl executable path".to_owned())
     }
 
     fn inherited_lease(session_context: &nanocode_home::SessionContext) -> Option<PathBuf> {
-        match &session_context.pyrepl.as_ref().ok()?.lease {
+        match &session_context.pyrepl.as_ref().ok()?.worker.lease {
             nanocode_home::PythonLease::Session => None,
             nanocode_home::PythonLease::Inherited(path) => Some(path.clone()),
         }

@@ -28,6 +28,7 @@ nanocode-executor.workspace = true
 nanocode-home.workspace = true
 nanocode-http.workspace = true
 nanocode-platform.workspace = true
+nanocode-process.workspace = true
 nanocode-store-sqlite.workspace = true
 nanocode-sync.workspace = true
 nanocode-tool-contracts.workspace = true
@@ -38,7 +39,6 @@ serde_json.workspace = true
 
 [target.'cfg(not(target_family = "wasm"))'.dev-dependencies]
 nanocode-compression.workspace = true
-nanocode-process.workspace = true
 nanocode-websocket.workspace = true
 
 [lints]

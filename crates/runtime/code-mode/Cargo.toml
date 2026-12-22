@@ -35,10 +35,12 @@ nanocode-trace.workspace = true
 nanocode-executor.workspace = true
 nanocode-home.workspace = true
 nanocode-io.workspace = true
-nanocode-process.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 nanocode-sys.workspace = true
+
+[target.'cfg(not(target_family = "wasm"))'.dev-dependencies]
+nanocode-process.workspace = true
 
 [features]
 local-cells = []

@@ -17,6 +17,8 @@ categories = ["development-tools", "filesystem"]
 serde.workspace = true
 
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
+nanocode-executor.workspace = true
+nanocode-io.workspace = true
 nanocode-platform.workspace = true
 nanocode-sync.workspace = true
 
