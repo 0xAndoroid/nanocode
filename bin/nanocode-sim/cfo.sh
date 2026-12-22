@@ -792,6 +792,7 @@ default_table='
 1 canary_write_set_native_exclusive_locking canary:16 --scenario write_set --subject native --mutation native_exclusive_locking
 1 canary_write_set_native_read_switches_sync canary:16 --scenario write_set --subject native --mutation native_read_switches_sync
 1 canary_write_set_native_at_risk_rounds_ignored canary:16 --scenario write_set --subject native --mutation native_at_risk_rounds_ignored
+1 canary_write_set_native_unserialized_bootstrap canary:16 --scenario write_set --subject native --mutation native_unserialized_bootstrap
 1 write_set_sessions pass --scenario write_set --subject sessions
 1 canary_write_set_gates_session_unindexed canary:16 --scenario write_set --subject sessions --mutation gates_session_unindexed
 1 canary_write_set_gates_preview_forgotten canary:16 --scenario write_set --subject sessions --mutation gates_preview_forgotten

@@ -2,7 +2,10 @@ use std::{
     io::{BufRead as _, BufReader},
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
 };
 
 use nanocode_durability_core::{Sql, SqlAccess, SqlStatement};
@@ -12,7 +15,7 @@ use nanocode_gatelog::{
 };
 use nanocode_gates::{GateSession, Policy, Window};
 use nanocode_store_sqlite::{Sqlite, Synchronous, sim as sqlite_sim};
-use nanocode_sync::block_on;
+use nanocode_sync::{Signal, block_on};
 
 use super::{Invariant, Run, workload::Workload};
 use crate::rng::Rng;
@@ -40,9 +43,10 @@ pub enum Mutation {
     AtRiskRoundsIgnored,
     UnboundedPrune,
     VacuumCharged,
+    UnserializedBootstrap,
 }
 
-pub const ALL: [Mutation; 14] = [
+pub const ALL: [Mutation; 15] = [
     Mutation::OrderedAcknowledged,
     Mutation::WalDiscarded,
     Mutation::ReplyBeforeGate,
@@ -57,6 +61,7 @@ pub const ALL: [Mutation; 14] = [
     Mutation::AtRiskRoundsIgnored,
     Mutation::UnboundedPrune,
     Mutation::VacuumCharged,
+    Mutation::UnserializedBootstrap,
 ];
 
 pub const COVERAGE: &[&str] = &[
@@ -82,6 +87,7 @@ pub const COVERAGE: &[&str] = &[
     "native_probed",
     "native_n1_budget",
     "native_concurrent_reader",
+    "native_cold_open",
     "native_at_risk_defaults",
     "native_wal_at_risk_jsonl",
 ];
@@ -103,6 +109,7 @@ impl Mutation {
             Self::AtRiskRoundsIgnored => "native_at_risk_rounds_ignored",
             Self::UnboundedPrune => "native_unbounded_prune",
             Self::VacuumCharged => "native_vacuum_charged",
+            Self::UnserializedBootstrap => "native_unserialized_bootstrap",
         }
     }
 
@@ -125,7 +132,8 @@ impl Mutation {
             | Self::ReadSwitchesSync
             | Self::AtRiskRoundsIgnored
             | Self::UnboundedPrune
-            | Self::VacuumCharged => Invariant::D6,
+            | Self::VacuumCharged
+            | Self::UnserializedBootstrap => Invariant::D6,
         }
     }
 
@@ -376,6 +384,10 @@ const N1_MMAP_SIZE: i64 = 0;
 const N1_DISK_MAX: u64 = 6144;
 const N1_SYNCED_WRITES_MAX: u64 = 1;
 const N1_GATE_ROWS_MAX: i64 = 1;
+const COLD_OPENERS: usize = 4;
+const COLD_ROUNDS: usize = 2;
+const LARGE_PAGE_SIZE: i64 = 4096;
+const AUTO_VACUUM_INCREMENTAL: i64 = 2;
 
 fn pragma_int(sqlite: &Sqlite, sql: &'static str) -> Result<i64, String> {
     let query = [SqlStatement {
@@ -588,6 +600,103 @@ fn check_n1_budget(run: &mut Run, dir: &Path, mutation: Option<Mutation>) {
     let _ = std::fs::remove_dir_all(&n1_dir);
 }
 
+fn check_cold_open(run: &mut Run, dir: &Path, mutation: Option<Mutation>) {
+    let (sim_mutation, page_size) = match mutation {
+        Some(Mutation::LargePages) => (sqlite_sim::Mutation::LargePages, LARGE_PAGE_SIZE),
+        Some(Mutation::UnserializedBootstrap) => {
+            (sqlite_sim::Mutation::UnserializedBootstrap, N1_PAGE_SIZE)
+        }
+        _ => (sqlite_sim::Mutation::None, N1_PAGE_SIZE),
+    };
+    sqlite_sim::mutate(sim_mutation);
+    run.checked(Invariant::D6);
+    for round in 0..COLD_ROUNDS {
+        for zero_byte in [false, true] {
+            let cold = dir.join(format!("cold-open-{round}-{zero_byte}"));
+            if let Err(error) = cold_open(&cold, zero_byte, page_size) {
+                run.fail(Invariant::D6, error);
+            }
+            let _ = std::fs::remove_dir_all(&cold);
+        }
+    }
+    sqlite_sim::mutate(sqlite_sim::Mutation::None);
+    run.cover("native_cold_open");
+}
+
+fn cold_open(dir: &Path, zero_byte: bool, page_size: i64) -> Result<(), String> {
+    let _ = std::fs::remove_dir_all(dir);
+    std::fs::create_dir_all(dir).map_err(|error| format!("create {}: {error}", dir.display()))?;
+    let db = dir.join("cold.sqlite");
+    let state = if zero_byte {
+        std::fs::File::create(&db).map_err(|error| format!("create {}: {error}", db.display()))?;
+        "zero-byte"
+    } else {
+        "absent"
+    };
+    sqlite_sim::reset_bootstraps();
+    let arrived = Arc::new(AtomicUsize::new(0));
+    let go = Arc::new(Signal::new());
+    let openers: Vec<_> = (0..COLD_OPENERS)
+        .map(|_| {
+            let db = db.clone();
+            let arrived = Arc::clone(&arrived);
+            let go = Arc::clone(&go);
+            std::thread::spawn(move || {
+                if arrived.fetch_add(1, Ordering::AcqRel) + 1 == COLD_OPENERS {
+                    go.fire();
+                }
+                block_on(go.wait());
+                let sqlite =
+                    Sqlite::open(&db, Synchronous::Full).map_err(|error| error.to_string())?;
+                block_on(sqlite.close()).map_err(|error| error.to_string())
+            })
+        })
+        .collect();
+    let errors: Vec<String> = openers
+        .into_iter()
+        .filter_map(|opener| match opener.join() {
+            Ok(Ok(())) => None,
+            Ok(Err(error)) => Some(error),
+            Err(_) => Some("the opener panicked".to_owned()),
+        })
+        .collect();
+    if !errors.is_empty() {
+        return Err(format!(
+            "{} of {COLD_OPENERS} concurrent cold opens of a {state} file failed: {}",
+            errors.len(),
+            errors.join("; ")
+        ));
+    }
+    let bootstraps = sqlite_sim::bootstraps();
+    let sqlite =
+        Sqlite::open(&db, Synchronous::Full).map_err(|error| format!("reopen {state}: {error}"))?;
+    let shape = (|| {
+        Ok::<_, String>((
+            pragma_int(&sqlite, "PRAGMA page_size")?,
+            pragma_int(&sqlite, "PRAGMA auto_vacuum")?,
+            pragma_text(&sqlite, "PRAGMA journal_mode")?,
+            pragma_text(&sqlite, "PRAGMA integrity_check")?,
+        ))
+    })();
+    block_on(sqlite.close()).map_err(|error| format!("close {state}: {error}"))?;
+    let (got_page_size, auto_vacuum, journal_mode, integrity) = shape?;
+    if got_page_size != page_size
+        || auto_vacuum != AUTO_VACUUM_INCREMENTAL
+        || journal_mode != "wal"
+        || integrity != "ok"
+    {
+        return Err(format!(
+            "concurrent cold opens of a {state} file left page_size={got_page_size} auto_vacuum={auto_vacuum} journal_mode={journal_mode} integrity={integrity}, expected {page_size}, {AUTO_VACUUM_INCREMENTAL}, wal, ok"
+        ));
+    }
+    if bootstraps != 1 {
+        return Err(format!(
+            "{COLD_OPENERS} concurrent cold opens of a {state} file bootstrapped it {bootstraps} times, expected 1"
+        ));
+    }
+    Ok(())
+}
+
 fn check_at_risk_defaults(run: &mut Run, dir: &Path) {
     let ar_dir = dir.join("at-risk-defaults");
     let _ = std::fs::remove_dir_all(&ar_dir);
@@ -775,11 +884,18 @@ pub fn drive(run: &mut Run, _workload: &Workload) {
     check_n1_budget(run, &dir, mutation);
     if matches!(
         mutation,
+        None | Some(Mutation::LargePages | Mutation::UnserializedBootstrap)
+    ) {
+        check_cold_open(run, &dir, mutation);
+    }
+    if matches!(
+        mutation,
         Some(
             Mutation::LargePages
                 | Mutation::OrderedSynced
                 | Mutation::CacheUnbounded
                 | Mutation::ExclusiveLocking
+                | Mutation::UnserializedBootstrap
         )
     ) {
         let _ = std::fs::remove_dir_all(&dir);

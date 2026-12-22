@@ -63,7 +63,19 @@ const EXCLUSIVE_LOCKING: &str = "PRAGMA locking_mode = EXCLUSIVE";
 
 const MEMORY_JOURNAL: &str = "PRAGMA journal_mode = MEMORY";
 
-const WAL: &str = "PRAGMA journal_mode = WAL";
+const WAL: &str = "PRAGMA main.journal_mode = WAL";
+
+const JOURNAL_MODE: &str = "PRAGMA main.journal_mode";
+
+const PAGE_COUNT: &str = "PRAGMA main.page_count";
+
+const BEGIN_EXCLUSIVE: &str = "BEGIN EXCLUSIVE";
+
+const HOLD_EXCLUSIVE: &str = "PRAGMA main.locking_mode = EXCLUSIVE";
+
+const BOOTSTRAP_SYNC: &str = "PRAGMA main.synchronous = EXTRA";
+
+const VACUUM: &str = "VACUUM";
 
 const WAL_AUTOCHECKPOINT_OFF: &str = "PRAGMA wal_autocheckpoint = 0";
 
@@ -270,13 +282,24 @@ impl Sqlite {
         busy: Duration,
         exclusive: bool,
     ) -> Result<Self, StoreError> {
-        let fresh = !path.try_exists().map_err(io)?;
         let connection = Connection::open(path).map_err(backend)?;
-        let current = configure_connection(&connection, fresh, synchronous, busy, exclusive)?;
-        let path = connection.path().map(Path::new).unwrap_or(path).to_owned();
-        if fresh && synchronous == Synchronous::Full && !path.as_os_str().is_empty() {
-            sync_header(&path)?;
+        connection.busy_timeout(busy).map_err(backend)?;
+        let private = connection.path().is_none_or(str::is_empty);
+        if !private && single::<String>(&connection, JOURNAL_MODE)? != "wal" {
+            if sim::mutated(sim::Mutation::UnserializedBootstrap) {
+                unserialized_bootstrap(&connection)?;
+            } else {
+                bootstrap(path, busy)?;
+            }
+            if !wal_mode(&connection)? {
+                return Err(StoreError::Backend(format!(
+                    "{} is not in WAL mode after its bootstrap",
+                    path.display()
+                )));
+            }
         }
+        let current = configure_connection(&connection, private, synchronous, exclusive)?;
+        let path = connection.path().map(Path::new).unwrap_or(path).to_owned();
         Self::worker(&path, connection, synchronous, current, busy)
     }
 
@@ -387,26 +410,23 @@ impl Sqlite {
 
 fn configure_connection(
     connection: &Connection,
-    fresh: bool,
+    private: bool,
     synchronous: Synchronous,
-    busy: Duration,
     exclusive: bool,
 ) -> Result<Level, StoreError> {
-    connection.busy_timeout(busy).map_err(backend)?;
-    let initial = if fresh || synchronous == Synchronous::Normal {
+    let initial = if private || synchronous == Synchronous::Normal {
         Level::Off
     } else {
         Level::Normal
     };
     let mut current = initial;
-    if !fresh && !exclusive && !sim::mutated(sim::Mutation::CacheUnbounded) {
+    if !private && !exclusive && !sim::mutated(sim::Mutation::CacheUnbounded) {
         let batch = match initial {
             Level::Off => COLD_OPEN_OFF,
             Level::Normal => COLD_OPEN_NORMAL,
             Level::Full => unreachable!("cold open starts at Off or Normal"),
         };
         connection.execute_batch(batch).map_err(backend)?;
-        connection.query_row(WAL, [], |_| Ok(())).map_err(backend)?;
     } else {
         if !sim::mutated(sim::Mutation::CacheUnbounded) {
             connection.execute_batch(CACHE_LIMIT).map_err(backend)?;
@@ -419,26 +439,21 @@ fn configure_connection(
                 .query_row(EXCLUSIVE_LOCKING, [], |_| Ok(()))
                 .map_err(backend)?;
         }
-        if fresh {
+        if private {
             connection
                 .query_row(MEMORY_JOURNAL, [], |_| Ok(()))
                 .map_err(backend)?;
-            let page_size = if sim::mutated(sim::Mutation::LargePages) {
-                LARGE_PAGE_SIZE
-            } else {
-                PAGE_SIZE
-            };
-            connection.execute_batch(page_size).map_err(backend)?;
+            connection.execute_batch(page_size()).map_err(backend)?;
             connection
                 .execute_batch(AUTO_VACUUM_INCREMENTAL)
                 .map_err(backend)?;
         }
-        connection.query_row(WAL, [], |_| Ok(())).map_err(backend)?;
         connection
             .execute_batch(WAL_AUTOCHECKPOINT_OFF)
             .map_err(backend)?;
     }
-    if synchronous == Synchronous::Full && (!fresh || sim::mutated(sim::Mutation::OrderedSynced)) {
+    if synchronous == Synchronous::Full && (!private || sim::mutated(sim::Mutation::OrderedSynced))
+    {
         let steady = if sim::mutated(sim::Mutation::OrderedSynced) {
             Level::Full
         } else {
@@ -448,6 +463,86 @@ fn configure_connection(
     }
     connection.wal_hook(Some(wal_frames));
     Ok(current)
+}
+
+fn page_size() -> &'static str {
+    if sim::mutated(sim::Mutation::LargePages) {
+        LARGE_PAGE_SIZE
+    } else {
+        PAGE_SIZE
+    }
+}
+
+fn single<T: rusqlite::types::FromSql>(
+    connection: &Connection,
+    sql: &str,
+) -> Result<T, StoreError> {
+    let mut statement = connection.prepare(sql).map_err(backend)?;
+    let mut rows = statement.query([]).map_err(backend)?;
+    let value = rows
+        .next()
+        .map_err(backend)?
+        .ok_or_else(|| StoreError::Backend(format!("{sql} returned no row")))?
+        .get(0)
+        .map_err(backend)?;
+    if rows.next().map_err(backend)?.is_some() {
+        return Err(StoreError::Backend(format!(
+            "{sql} returned more than one row"
+        )));
+    }
+    Ok(value)
+}
+
+fn wal_mode(connection: &Connection) -> Result<bool, StoreError> {
+    single::<i64>(connection, PAGE_COUNT)?;
+    Ok(single::<String>(connection, JOURNAL_MODE)? == "wal")
+}
+
+fn require(connection: &Connection, sql: &str, wanted: &str) -> Result<(), StoreError> {
+    let got = single::<String>(connection, sql)?;
+    if got == wanted {
+        Ok(())
+    } else {
+        Err(StoreError::Backend(format!(
+            "{sql} returned {got}, expected {wanted}"
+        )))
+    }
+}
+
+fn bootstrap(path: &Path, busy: Duration) -> Result<(), StoreError> {
+    let connection = Connection::open(path).map_err(backend)?;
+    connection.busy_timeout(busy).map_err(backend)?;
+    connection.execute_batch(BEGIN_EXCLUSIVE).map_err(backend)?;
+    if wal_mode(&connection)? {
+        connection.execute_batch(ROLLBACK).map_err(backend)?;
+    } else {
+        require(&connection, HOLD_EXCLUSIVE, "exclusive")?;
+        connection.execute_batch(ROLLBACK).map_err(backend)?;
+        connection.execute_batch(BOOTSTRAP_SYNC).map_err(backend)?;
+        if single::<i64>(&connection, PAGE_COUNT)? == 0 {
+            connection.execute_batch(page_size()).map_err(backend)?;
+            connection
+                .execute_batch(AUTO_VACUUM_INCREMENTAL)
+                .map_err(backend)?;
+            connection.execute_batch(VACUUM).map_err(backend)?;
+        }
+        require(&connection, WAL, "wal")?;
+        sim::record_bootstrap();
+    }
+    connection.close().map_err(|(_, error)| backend(error))
+}
+
+fn unserialized_bootstrap(connection: &Connection) -> Result<(), StoreError> {
+    connection
+        .query_row(MEMORY_JOURNAL, [], |_| Ok(()))
+        .map_err(backend)?;
+    connection.execute_batch(page_size()).map_err(backend)?;
+    connection
+        .execute_batch(AUTO_VACUUM_INCREMENTAL)
+        .map_err(backend)?;
+    connection.query_row(WAL, [], |_| Ok(())).map_err(backend)?;
+    sim::record_bootstrap();
+    Ok(())
 }
 
 async fn drain(
@@ -571,15 +666,6 @@ fn passive_checkpoint(
         .map_err(backend)?;
     let _ = connection.execute_batch(SHRINK_MEMORY);
     Ok(true)
-}
-
-fn sync_header(path: &Path) -> Result<(), StoreError> {
-    File::options()
-        .read(true)
-        .write(cfg!(windows))
-        .open(path)
-        .and_then(|file| file.sync_all())
-        .map_err(io)
 }
 
 fn close(

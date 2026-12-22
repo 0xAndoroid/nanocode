@@ -12,11 +12,13 @@ pub enum Mutation {
     ExclusiveLocking,
     ReadSwitchesSync,
     VacuumCharged,
+    UnserializedBootstrap,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);
 static SYNCED_WRITES: AtomicU64 = AtomicU64::new(0);
 static SYNC_SWITCHES: AtomicU64 = AtomicU64::new(0);
+static BOOTSTRAPS: AtomicU64 = AtomicU64::new(0);
 
 pub fn mutate(mutation: Mutation) {
     MUTATION.store(mutation as u8, Ordering::SeqCst);
@@ -48,4 +50,16 @@ pub fn sync_switches() -> u64 {
 
 pub(crate) fn record_sync_switch() {
     SYNC_SWITCHES.fetch_add(1, Ordering::AcqRel);
+}
+
+pub fn reset_bootstraps() {
+    BOOTSTRAPS.store(0, Ordering::SeqCst);
+}
+
+pub fn bootstraps() -> u64 {
+    BOOTSTRAPS.load(Ordering::Acquire)
+}
+
+pub(crate) fn record_bootstrap() {
+    BOOTSTRAPS.fetch_add(1, Ordering::AcqRel);
 }
