@@ -24,14 +24,13 @@ speed:
 footprint:
   cli-size:
     "*": { target: 113.6MB }
-    nanocode: { baseline: 88502016B, target: 113.6MB }
-    nanocode-exec: { baseline: 88495488B, target: 113.6MB }
+    nanocode: { baseline: 78495144B }
+    nanocode-exec: { baseline: 78487912B }
   tui-rss: { target: 20360kB }
   resume-rss: { target: 26.7MB }
   exec-peak-rss:
     "*": { target: 20620kB }
     claude: { target: 19970kB }
-    codex: { target: 20620kB }
 
 interaction:
   keypress-latency: { target: 346µs }
