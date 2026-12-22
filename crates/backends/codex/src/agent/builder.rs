@@ -31,7 +31,7 @@ where
         let (config, factory) = into_openai_parts(client);
         let prompt_cache_retention_explicit = config.prompt_cache_retention.is_some();
         let prompt_cache_ttl_explicit = config.prompt_cache_ttl.is_some();
-        CodexBuilder {
+        Self {
             config,
             tools: ToolsConfiguration::Shared(Tools::default()),
             workspace: None,
