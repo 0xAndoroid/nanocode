@@ -13,7 +13,7 @@ use crate::prompts::{
     SUMMARIZATION_SYSTEM_PROMPT, SystemPromptOptions, TURN_PREFIX_SUMMARIZATION_PROMPT,
     UPDATE_SUMMARIZATION_PROMPT, build_system_prompt,
 };
-use crate::retry::Call;
+use crate::retry::{Call, ProviderFailure};
 use crate::tools::tool_output_to_pi_content;
 use crate::types::{
     CacheRetention, PiContent, PiMessage, PiModelResponse, PiToolSpec, PiUsage, ProviderKind,
@@ -61,20 +61,6 @@ const MAX_OVERFLOW_COMPACTION_RECOVERIES: u32 = 2;
 const MAX_COMPACTION_TRANSCRIPT_BYTES: usize = 400_000;
 pub const COMPACTION_TOOL_RESULT_MAX_CHARS: usize = 2_000;
 const MAX_CONSECUTIVE_IDENTICAL_TOOL_ERRORS: usize = 8;
-
-fn is_context_window_exceeded_error(error: &NanocodeError) -> bool {
-    let lower = error.to_string().to_ascii_lowercase();
-    lower.contains("context_length_exceeded")
-        || lower.contains("prompt is too long")
-        || lower.contains("maximum context length")
-        || lower.contains("exceed context limit")
-        || lower.contains("exceeds the context window")
-        || lower.contains("exceeds the maximum number of tokens")
-        || (lower.contains("input token count") && lower.contains("exceed"))
-        || (lower.contains("input length")
-            && lower.contains("max_tokens")
-            && lower.contains("exceed"))
-}
 
 pub fn find_compaction_split_index(
     messages: &[PiMessage],
@@ -1488,19 +1474,25 @@ impl Inner {
         &self,
         request: ModelRequest<'_>,
         call: &mut Call<'_>,
-        mut retry_empty: Option<&mut PiUsage>,
+        usage: &mut PiUsage,
+        retry_empty: bool,
     ) -> Result<PiModelResponse> {
         call.ensure_started();
         let result = loop {
-            let result = self.request_model(request, call).await;
-            let (Ok(response), Some(usage)) = (&result, retry_empty.as_deref_mut()) else {
-                break result;
-            };
-            if !response.is_empty_answer() || self.has_pending_steers() {
+            let result = self
+                .request_model(request, call)
+                .await
+                .and_then(|response| {
+                    usage.accumulate(&response.usage);
+                    call.complete(response)
+                });
+            if !retry_empty
+                || !result.as_ref().is_ok_and(PiModelResponse::is_empty_answer)
+                || self.has_pending_steers()
+            {
                 break result;
             }
-            usage.accumulate(&response.usage);
-            if let Err(error) = call.retry_empty(EMPTY_RESPONSE).await {
+            if let Err(error) = call.retry_empty().await {
                 break Err(error);
             }
         };
@@ -1824,10 +1816,10 @@ impl Inner {
                         cache_retention: CacheRetention::None,
                     },
                     &mut self.model_call(private, Thinking::Low),
-                    None,
+                    usage,
+                    false,
                 )
                 .await?;
-            usage.accumulate(&response.usage);
             validate_compaction_response(&response, label)
         };
         let previous = plan.previous_summary.as_deref();
@@ -2610,7 +2602,8 @@ impl Inner {
                         cache_retention: self.cache_retention,
                     },
                     &mut call,
-                    empty_recovered.then_some(&mut total_usage),
+                    &mut total_usage,
+                    empty_recovered,
                 );
                 let cut = self.cut_by_steer();
                 let result = match select(
@@ -2633,7 +2626,7 @@ impl Inner {
                 Ok(resp) => resp,
                 Err(error) => {
                     if auto_compact
-                        && is_context_window_exceeded_error(&error)
+                        && ProviderFailure::get(&error).is_some_and(ProviderFailure::overflow)
                         && overflow_recoveries < MAX_OVERFLOW_COMPACTION_RECOVERIES
                     {
                         overflow_recoveries += 1;
@@ -2669,20 +2662,10 @@ impl Inner {
                 response.provider = Some(provider);
             }
 
-            total_usage.accumulate(&response.usage);
-
             let stop_lower = response.stop_reason.as_deref().map(str::to_ascii_lowercase);
             let tool_calls = response.tool_calls();
             let mut text = response.text();
             let has_visible_content = !text.trim().is_empty() || !tool_calls.is_empty();
-
-            if matches!(stop_lower.as_deref(), Some("refusal")) {
-                break Err(NanocodeError::InvalidRequest(if text.trim().is_empty() {
-                    "Pi model refused the request".into()
-                } else {
-                    format!("Pi model refused the request: {}", text.trim())
-                }));
-            }
 
             let model_out_seq = match serde_json::value::to_raw_value(&response) {
                 Ok(raw) => {
@@ -3108,21 +3091,21 @@ impl Inner {
                     AgentEventKind::RunError,
                     json!({ "message": error.to_string() }),
                 );
-                emit_event(
-                    &events,
-                    AgentEventKind::RunFailed,
-                    json!({
-                        "reason_code": error.failure_reason(),
-                        "status": match error {
-                            NanocodeError::TurnCancelled | NanocodeError::TurnStopped => "cancelled",
-                            _ => "failed",
-                        },
-                        "model": self.model_name(),
-                        "transport": provider.transport_label(),
-                        "orchestration": FAMILY,
-                        "duration_ns": elapsed_ns,
-                    }),
-                );
+                let mut payload = json!({
+                    "reason_code": error.failure_reason(),
+                    "status": match error {
+                        NanocodeError::TurnCancelled | NanocodeError::TurnStopped => "cancelled",
+                        _ => "failed",
+                    },
+                    "model": self.model_name(),
+                    "transport": provider.transport_label(),
+                    "orchestration": FAMILY,
+                    "duration_ns": elapsed_ns,
+                });
+                if let Some(failure) = ProviderFailure::get(error) {
+                    payload["error"] = Value::String(failure.to_string());
+                }
+                emit_event(&events, AgentEventKind::RunFailed, payload);
             }
         }
 
@@ -3957,16 +3940,14 @@ mod tests {
 
     #[test]
     fn context_window_exceeded_detector_and_reasoning_preservation_work() {
-        assert!(is_context_window_exceeded_error(
-            &NanocodeError::InvalidRequest("OpenAI HTTP 400: context_length_exceeded".to_owned())
+        assert!(crate::retry::failure::context_overflow(
+            "OpenAI HTTP 400: context_length_exceeded"
         ));
-        assert!(is_context_window_exceeded_error(
-            &NanocodeError::InvalidRequest(
-                "Anthropic HTTP 400: prompt is too long: 210000 tokens > 200000 maximum".to_owned()
-            )
+        assert!(crate::retry::failure::context_overflow(
+            "Anthropic HTTP 400: prompt is too long: 210000 tokens > 200000 maximum"
         ));
-        assert!(!is_context_window_exceeded_error(
-            &NanocodeError::InvalidRequest("invalid tool schema".to_owned())
+        assert!(!crate::retry::failure::context_overflow(
+            "invalid tool schema"
         ));
         let openai_reasoning = vec![PiContent::ReasoningItem {
             item: serde_json::json!({ "type": "reasoning", "encrypted_content": "enc_abc" }),

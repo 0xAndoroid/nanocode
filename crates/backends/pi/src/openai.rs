@@ -1,7 +1,7 @@
-use crate::retry::{Call, read_stream};
+use crate::retry::{Call, Cause, Problem};
 use crate::types::{
     CacheRetention, PDF_MIME_TYPE, PiContent, PiMessage, PiModelResponse, PiToolSpec, PiUsage,
-    ProviderKind, file_notice,
+    file_notice,
 };
 use nanocode_agent_core::events::{AgentEventKind, AgentEventPublisher};
 use nanocode_agent_core::{NanocodeError, Result, Thinking};
@@ -145,7 +145,6 @@ fn image_detail_for_model(model: &str) -> &'static str {
 }
 
 const CUT_STREAM: &str = "Pi OpenAI stream ended before response.completed";
-const UNFINISHED_ITEM: &str = "Pi OpenAI returned an unfinished output item";
 const OPENAI_PROMPT_CACHE_KEY_MAX_LENGTH: usize = 64;
 const OPENAI_RESPONSES_MIN_OUTPUT_TOKENS: u32 = 16;
 
@@ -553,56 +552,6 @@ pub fn build_request_body_with_retention(
     Value::Object(body)
 }
 
-#[derive(Default)]
-struct SseDecoder {
-    pending: Vec<u8>,
-    data: String,
-    has_data: bool,
-}
-
-impl SseDecoder {
-    fn push(&mut self, bytes: &[u8]) -> Vec<String> {
-        self.pending.extend_from_slice(bytes);
-        let mut out = Vec::new();
-        while let Some(end) = self.pending.iter().position(|byte| *byte == b'\n') {
-            let mut line: Vec<u8> = self.pending.drain(..=end).collect();
-            line.pop();
-            if line.last() == Some(&b'\r') {
-                line.pop();
-            }
-            self.line(&String::from_utf8_lossy(&line), &mut out);
-        }
-        out
-    }
-
-    fn finish(&mut self) -> Vec<String> {
-        let mut out = Vec::new();
-        if !self.pending.is_empty() {
-            let line = String::from_utf8_lossy(&std::mem::take(&mut self.pending)).into_owned();
-            self.line(line.trim_end_matches(['\r', '\n']), &mut out);
-        }
-        self.line("", &mut out);
-        out
-    }
-
-    fn line(&mut self, line: &str, out: &mut Vec<String>) {
-        if line.is_empty() {
-            if self.has_data {
-                out.push(std::mem::take(&mut self.data));
-                self.has_data = false;
-            }
-            return;
-        }
-        if let Some(rest) = line.strip_prefix("data:") {
-            if self.has_data {
-                self.data.push('\n');
-            }
-            self.data.push_str(rest.strip_prefix(' ').unwrap_or(rest));
-            self.has_data = true;
-        }
-    }
-}
-
 pub async fn run_stream(
     sender: &dyn Sender,
     endpoint: &OpenAiEndpoint,
@@ -629,7 +578,8 @@ pub async fn run_stream_call(
         "standard"
     };
     let mut call = Call::new(model_call_index, events, model, mode, effort);
-    stream(sender, endpoint, session_id, body, &mut call).await
+    let response = stream(sender, endpoint, session_id, body, &mut call).await?;
+    call.complete(response)
 }
 
 pub(crate) async fn stream(
@@ -688,41 +638,33 @@ pub(crate) async fn stream(
             body: RequestBody::from(payload.clone()),
         };
 
-        let Some(body_stream) = call
-            .send(
-                sender,
-                request,
-                ProviderKind::OpenAi,
-                endpoint.api_key.as_deref(),
-            )
-            .await?
-        else {
+        let Some(body_stream) = call.send(sender, request).await? else {
             continue;
         };
-        let mut decoder = SseDecoder::default();
         let mut state = StreamAccumulator {
             model_call_index,
             ..StreamAccumulator::default()
         };
-        let stream_err = read_stream(body_stream, |bytes| {
-            for data in decoder.push(bytes) {
-                call.stream_event();
-                state.handle_sse(&data, call)?;
-            }
-            Ok(())
-        })
-        .await?;
-        for data in decoder.finish() {
-            call.stream_event();
-            state.handle_sse(&data, call)?;
-        }
-        if state.stop_reason.is_none() && !state.saw_refusal {
-            call.retry_cut(CUT_STREAM, stream_err).await?;
+        if !call
+            .read_stream(body_stream, |data, _, call| state.handle_sse(data, call))
+            .await?
+        {
             continue;
         }
-        let result = state.finish()?;
-        call.complete(&result, body.get("model").and_then(Value::as_str));
-        return Ok(result);
+        if state.saw_refusal {
+            return Ok(PiModelResponse {
+                content: Vec::new(),
+                usage: state.usage,
+                stop_reason: Some("refusal".to_owned()),
+                reported_model: None,
+                provider: Some(crate::types::ProviderKind::OpenAi),
+            });
+        }
+        if state.stop_reason.is_none() {
+            call.retry_cut().await?;
+            continue;
+        }
+        return state.finish();
     }
 }
 
@@ -761,7 +703,7 @@ struct StreamAccumulator {
 }
 
 impl StreamAccumulator {
-    fn handle_sse(&mut self, data: &str, call: &mut Call<'_>) -> Result<()> {
+    fn handle_sse(&mut self, data: &str, call: &mut Call<'_>) -> std::result::Result<(), Problem> {
         let events = call.events;
         let trimmed = data.trim();
         if trimmed.is_empty() || trimmed == "[DONE]" {
@@ -778,25 +720,28 @@ impl StreamAccumulator {
             kind,
             "response.completed" | "response.done" | "response.incomplete"
         );
-        if self.stop_reason.is_some() && (terminal || kind == "response.output_item.done") {
-            return Err(NanocodeError::InvalidRequest(
-                "Pi OpenAI returned output after the terminal response".into(),
-            ));
-        }
         let response = &value["response"];
-        if matches!(kind, "response.failed" | "response.cancelled") || !response["error"].is_null()
+        let failed = matches!(kind, "error" | "response.failed")
+            || !value["error"].is_null()
+            || !response["error"].is_null();
+        if self.stop_reason.is_some() && (terminal || failed || kind == "response.output_item.done")
         {
-            let message = response["error"]["message"].as_str().unwrap_or(kind);
-            return Err(NanocodeError::InvalidRequest(format!(
-                "Pi OpenAI response failed: {message}"
-            )));
+            return Err(Problem::new(Cause::Invalid));
         }
-        if matches!(kind, "response.refusal.delta" | "response.refusal.done")
+        if kind == "response.cancelled" || response["status"] == "cancelled" {
+            return Err(Problem::new(Cause::Failed));
+        }
+        self.saw_refusal |= matches!(kind, "response.refusal.delta" | "response.refusal.done")
             || value["part"]["type"] == "refusal"
-        {
-            return Err(NanocodeError::InvalidRequest(
-                "Pi OpenAI refused the request".into(),
-            ));
+            || response["incomplete_details"]["reason"] == "content_filter";
+        if terminal || failed {
+            self.read_usage(response);
+        }
+        if self.saw_refusal {
+            return Ok(());
+        }
+        if failed {
+            return Err(Problem::frame(&value));
         }
         if terminal
             || matches!(
@@ -855,21 +800,6 @@ impl StreamAccumulator {
                 }
             }
             _ if terminal => self.apply_response_summary(kind, response, events)?,
-            "error" => {
-                let message = value
-                    .get("message")
-                    .and_then(Value::as_str)
-                    .or_else(|| {
-                        value
-                            .get("error")
-                            .and_then(|e| e.get("message"))
-                            .and_then(Value::as_str)
-                    })
-                    .unwrap_or("OpenAI stream error");
-                return Err(NanocodeError::InvalidRequest(format!(
-                    "Pi OpenAI error: {message}"
-                )));
-            }
             _ => {}
         }
         Ok(())
@@ -889,13 +819,13 @@ impl StreamAccumulator {
         item: &Value,
         index: Option<u64>,
         events: &AgentEventPublisher,
-    ) -> Result<()> {
+    ) -> std::result::Result<(), Problem> {
         let item_type = item.get("type").and_then(Value::as_str).unwrap_or_default();
         if let Some(status) = item.get("status")
             && status != "completed"
         {
             if status != "incomplete" || item_type == "function_call" {
-                return Err(NanocodeError::InvalidRequest(UNFINISHED_ITEM.into()));
+                return Err(Problem::new(Cause::Invalid));
             }
             self.partial_output = true;
         }
@@ -944,9 +874,7 @@ impl StreamAccumulator {
                     item["name"].as_str().filter(|name| !name.is_empty()),
                     item["arguments"].as_str(),
                 ) else {
-                    return Err(NanocodeError::InvalidRequest(
-                        "Pi OpenAI function call has invalid call_id, name or arguments".into(),
-                    ));
+                    return Err(Problem::new(Cause::Invalid));
                 };
                 let arguments = match serde_json::from_str::<Value>(args_raw) {
                     Ok(Value::Object(map)) => Value::Object(map),
@@ -978,7 +906,7 @@ impl StreamAccumulator {
         index: Option<u64>,
         id: Option<&str>,
         content: OutputContent,
-    ) -> Result<()> {
+    ) -> std::result::Result<(), Problem> {
         let call = match &content {
             OutputContent::Block(PiContent::ToolCall { id, .. }) => {
                 Some(OutputKey::Call(id.clone()))
@@ -1006,18 +934,14 @@ impl StreamAccumulator {
                 .insert(key, position)
                 .is_some_and(|old| old != position)
             {
-                return Err(NanocodeError::InvalidRequest(
-                    "Pi OpenAI returned conflicting output identities".into(),
-                ));
+                return Err(Problem::new(Cause::Invalid));
             }
         }
         if let Some(previous) = self.output.get_mut(position) {
             if previous.content != content
                 || previous.id.as_deref().zip(id).is_some_and(|(a, b)| a != b)
             {
-                return Err(NanocodeError::InvalidRequest(
-                    "Pi OpenAI returned conflicting copies of an output item".into(),
-                ));
+                return Err(Problem::new(Cause::Invalid));
             }
             previous.index = previous.index.or(index);
             if previous.id.is_none() {
@@ -1038,29 +962,22 @@ impl StreamAccumulator {
         kind: &str,
         resp: &Value,
         events: &AgentEventPublisher,
-    ) -> Result<()> {
+    ) -> std::result::Result<(), Problem> {
         if let Some(model) = resp.get("model").and_then(Value::as_str) {
             self.reported_model = Some(model.to_owned());
         }
         let details = &resp["incomplete_details"];
         if !details.is_null() && details["reason"] != "max_output_tokens" {
-            let reason = details["reason"].as_str().unwrap_or("missing reason");
-            return Err(NanocodeError::InvalidRequest(format!(
-                "Pi OpenAI response incomplete: {reason}"
-            )));
+            return Err(Problem::new(Cause::Invalid));
         }
         let incomplete = kind == "response.incomplete" || !details.is_null();
         let status = match resp["status"].as_str() {
             Some("completed") if incomplete => "incomplete",
             Some(status @ ("completed" | "incomplete" | "max_tokens" | "maxtokens")) => status,
-            other => {
-                return Err(NanocodeError::InvalidRequest(format!(
-                    "Pi OpenAI response did not complete (status={other:?})"
-                )));
-            }
+            _ => return Err(Problem::new(Cause::Invalid)),
         };
         if self.unfinished_item {
-            return Err(NanocodeError::InvalidRequest(UNFINISHED_ITEM.into()));
+            return Err(Problem::new(Cause::Invalid));
         }
         if let Some(output) = resp.get("output").and_then(Value::as_array) {
             for (index, item) in output.iter().enumerate() {
@@ -1068,9 +985,7 @@ impl StreamAccumulator {
             }
         }
         if status == "completed" && self.partial_output {
-            return Err(NanocodeError::InvalidRequest(
-                "Pi OpenAI marked a partial output as complete".into(),
-            ));
+            return Err(Problem::new(Cause::Invalid));
         }
         if (status != "completed" || self.saw_refusal)
             && self.output.iter().any(|item| {
@@ -1080,11 +995,13 @@ impl StreamAccumulator {
                 )
             })
         {
-            return Err(NanocodeError::InvalidRequest(
-                "Pi OpenAI returned a function call without a successful response".into(),
-            ));
+            return Err(Problem::new(Cause::Invalid));
         }
         self.stop_reason = Some(status.to_owned());
+        Ok(())
+    }
+
+    fn read_usage(&mut self, resp: &Value) {
         if let Some(u) = resp.get("usage") {
             let total_input = u.get("input_tokens").and_then(Value::as_u64).unwrap_or(0);
             let cached = u
@@ -1103,17 +1020,11 @@ impl StreamAccumulator {
             self.usage.output_tokens = output;
             self.usage.reasoning_output_tokens = reasoning;
         }
-        Ok(())
     }
 
     fn finish(mut self) -> Result<PiModelResponse> {
         if self.stop_reason.is_none() {
-            let reason = if self.saw_refusal {
-                "Pi OpenAI refused the request"
-            } else {
-                CUT_STREAM
-            };
-            return Err(NanocodeError::InvalidRequest(reason.into()));
+            return Err(NanocodeError::MalformedResponse { detail: CUT_STREAM });
         }
         for (position, item) in self.output.iter_mut().enumerate() {
             item.index.get_or_insert(position as u64);
@@ -1139,9 +1050,6 @@ impl StreamAccumulator {
             content.push(PiContent::Text {
                 text: self.streamed_text,
             });
-        }
-        if self.saw_refusal {
-            self.stop_reason = Some("refusal".to_owned());
         }
         Ok(PiModelResponse {
             content,
@@ -1477,7 +1385,7 @@ mod tests {
 
     #[test]
     fn sse_decoder_handles_crlf_frames_and_trailing_cr() {
-        let mut decoder = SseDecoder::default();
+        let mut decoder = crate::retry::SseDecoder::default();
         let first = decoder.push(b"data: {\"a\":1}\r\n\r\ndata: {\"b\":2}\r");
         assert_eq!(first, vec![r#"{"a":1}"#]);
 

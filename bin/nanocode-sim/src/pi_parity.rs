@@ -1706,7 +1706,7 @@ fn recovery_streams(
         1 => (vec![Sse(empty.clone()), Sse(empty), Sse(done)], None),
         2 => (
             vec![Sse(cut); 7],
-            Some("before response.completed after 7 attempts"),
+            Some("The provider stream was interrupted after 7 attempts"),
         ),
         3 | 4 => {
             let mut replies = vec![Sse(empty); 8];
@@ -1715,10 +1715,13 @@ fn recovery_streams(
             }
             (
                 replies,
-                Some("empty response with no tool calls after 7 attempts"),
+                Some("The provider returned an empty response after 7 attempts"),
             )
         }
-        5 => (vec![Sse(unfinished + &filter)], Some("content_filter")),
+        5 => (
+            vec![Sse(unfinished + &filter)],
+            Some("The provider refused the request after 1 attempt"),
+        ),
         6 => (vec![ReadError(done)], None),
         7 => {
             let partial = frame(
@@ -1743,11 +1746,17 @@ fn recovery_streams(
             vec![SendError, Unavailable, ReadError(cut), Sse(done)],
             None,
         ),
-        10 => (vec![Unavailable; 7], Some("503: busy after 7 attempts")),
-        11 => (vec![SendError; 7], Some("send failed after 7 attempts")),
+        10 => (
+            vec![Unavailable; 7],
+            Some("The provider was unavailable (HTTP 503) after 7 attempts"),
+        ),
+        11 => (
+            vec![SendError; 7],
+            Some("The connection to the provider failed after 7 attempts"),
+        ),
         12 => (
             vec![Sse(unfinished + &empty)],
-            Some("unfinished output item"),
+            Some("The provider returned an invalid response after 1 attempt"),
         ),
         14 => {
             let text =
@@ -1791,7 +1800,7 @@ fn recovery_streams(
             vec![Sse(frame(
                 json!({"promptFeedback":{"blockReason":"SAFETY"}}),
             ))],
-            Some("SAFETY"),
+            Some("The provider refused the request after 1 attempt"),
         ),
     }
 }

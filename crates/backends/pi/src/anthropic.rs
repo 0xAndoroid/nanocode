@@ -1,7 +1,7 @@
-use crate::retry::{Call, read_stream};
+use crate::retry::{Call, Cause, Problem};
 use crate::types::{
     CacheRetention, PDF_MIME_TYPE, PiContent, PiMessage, PiModelResponse, PiToolSpec, PiUsage,
-    ProviderKind, file_notice,
+    file_notice,
 };
 use nanocode_agent_core::events::{AgentEventKind, AgentEventPublisher};
 use nanocode_agent_core::{NanocodeError, Result, Thinking};
@@ -636,56 +636,6 @@ fn convert_tool_result_content(content: &[PiContent]) -> Value {
     Value::Array(blocks)
 }
 
-#[derive(Default)]
-struct SseDecoder {
-    pending: Vec<u8>,
-    data: String,
-    has_data: bool,
-}
-
-impl SseDecoder {
-    fn push(&mut self, bytes: &[u8]) -> Vec<String> {
-        self.pending.extend_from_slice(bytes);
-        let mut out = Vec::new();
-        while let Some(end) = self.pending.iter().position(|byte| *byte == b'\n') {
-            let mut line: Vec<u8> = self.pending.drain(..=end).collect();
-            line.pop();
-            if line.last() == Some(&b'\r') {
-                line.pop();
-            }
-            self.line(&String::from_utf8_lossy(&line), &mut out);
-        }
-        out
-    }
-
-    fn finish(&mut self) -> Vec<String> {
-        let mut out = Vec::new();
-        if !self.pending.is_empty() {
-            let line = String::from_utf8_lossy(&std::mem::take(&mut self.pending)).into_owned();
-            self.line(line.trim_end_matches('\r'), &mut out);
-        }
-        self.line("", &mut out);
-        out
-    }
-
-    fn line(&mut self, line: &str, out: &mut Vec<String>) {
-        if line.is_empty() {
-            if self.has_data {
-                out.push(std::mem::take(&mut self.data));
-                self.has_data = false;
-            }
-            return;
-        }
-        if let Some(rest) = line.strip_prefix("data:") {
-            if self.has_data {
-                self.data.push('\n');
-            }
-            self.data.push_str(rest.strip_prefix(' ').unwrap_or(rest));
-            self.has_data = true;
-        }
-    }
-}
-
 enum InFlightBlock {
     Text(String),
     Thinking {
@@ -720,7 +670,7 @@ impl StreamAccumulator {
         tools: &[PiToolSpec],
         is_subscription: bool,
         call: &mut Call<'_>,
-    ) -> Result<()> {
+    ) -> std::result::Result<(), Problem> {
         let model_call_index = call.index;
         let events = call.events;
         let trimmed = data.trim();
@@ -914,17 +864,11 @@ impl StreamAccumulator {
                 }
             }
             "error" => {
-                let err_kind = value
-                    .pointer("/error/type")
-                    .and_then(Value::as_str)
-                    .unwrap_or("error");
-                let err_msg = value
-                    .pointer("/error/message")
-                    .and_then(Value::as_str)
-                    .unwrap_or(trimmed);
-                return Err(NanocodeError::InvalidRequest(format!(
-                    "Pi Anthropic stream error ({err_kind}): {err_msg}"
-                )));
+                return Err(if self.stop_reason.is_some() {
+                    Problem::new(Cause::Invalid)
+                } else {
+                    Problem::frame(&value)
+                });
             }
             _ => {}
         }
@@ -979,7 +923,7 @@ impl StreamAccumulator {
         }
 
         if self.stop_reason.is_none() {
-            return Err(NanocodeError::InvalidRequest(CUT_STREAM.into()));
+            return Err(NanocodeError::MalformedResponse { detail: CUT_STREAM });
         }
 
         Ok(PiModelResponse {
@@ -1035,7 +979,8 @@ pub async fn run_stream_call(
         _ => ("disabled", "none".to_owned()),
     };
     let mut call = Call::new(model_call_index, events, model, mode, &effort);
-    stream(sender, endpoint, body, tools, &mut call).await
+    let response = stream(sender, endpoint, body, tools, &mut call).await?;
+    call.complete(response)
 }
 
 pub(crate) async fn stream(
@@ -1103,38 +1048,23 @@ pub(crate) async fn stream(
             body: RequestBody::from(payload.clone()),
         };
 
-        let Some(body_stream) = call
-            .send(
-                sender,
-                request,
-                ProviderKind::Anthropic,
-                endpoint.api_key.as_deref(),
-            )
-            .await?
-        else {
+        let Some(body_stream) = call.send(sender, request).await? else {
             continue;
         };
-        let mut decoder = SseDecoder::default();
         let mut state = StreamAccumulator::default();
-        let stream_err = read_stream(body_stream, |bytes| {
-            for data in decoder.push(bytes) {
-                call.stream_event();
-                state.handle_sse(&data, tools, endpoint.subscription, call)?;
-            }
-            Ok(())
-        })
-        .await?;
-        for data in decoder.finish() {
-            call.stream_event();
-            state.handle_sse(&data, tools, endpoint.subscription, call)?;
-        }
-        if state.stop_reason.is_none() {
-            call.retry_cut(CUT_STREAM, stream_err).await?;
+        if !call
+            .read_stream(body_stream, |data, _, call| {
+                state.handle_sse(data, tools, endpoint.subscription, call)
+            })
+            .await?
+        {
             continue;
         }
-        let result = state.finish()?;
-        call.complete(&result, body.get("model").and_then(Value::as_str));
-        return Ok(result);
+        if state.stop_reason.is_none() {
+            call.retry_cut().await?;
+            continue;
+        }
+        return state.finish();
     }
 }
 
