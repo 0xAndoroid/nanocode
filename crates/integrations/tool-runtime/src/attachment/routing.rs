@@ -77,6 +77,9 @@ impl WorkspaceRouter for AttachmentRouter {
         store: Option<Arc<dyn ProcessRouteStore>>,
         pool: Option<&RunnerRouting>,
     ) {
+        if let Some(executors) = pool.and_then(RunnerRouting::code_mode_executors) {
+            catalog.add(Arc::new(executors.tool()), ToolExposure::CodeModeOnly);
+        }
         let pool = pool.map(|pool| {
             pool.pool()
                 .downcast_ref::<RunnerPool>()
@@ -97,17 +100,13 @@ impl WorkspaceRouter for AttachmentRouter {
                 mode: route.mode,
             })
             .collect::<Vec<_>>();
-        if let Some(pool) = &pool {
+        if let Some(pool) = &pool
+            && pool.model_management_enabled()
+        {
             catalog.add(
-                Arc::new(pool.code_mode_executors().tool()),
+                Arc::new(RunnerManagement { pool: pool.clone() }),
                 ToolExposure::CodeModeOnly,
             );
-            if pool.model_management_enabled() {
-                catalog.add(
-                    Arc::new(RunnerManagement { pool: pool.clone() }),
-                    ToolExposure::CodeModeOnly,
-                );
-            }
         }
         let local_names = catalog.names();
         let providers = catalog

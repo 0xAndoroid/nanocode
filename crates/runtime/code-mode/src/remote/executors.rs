@@ -511,7 +511,7 @@ fn disconnected(name: &str) -> CodeModeHostError {
 
 pub const PLACEMENT_INSTRUCTIONS: &str = "Code Mode scripts run on one machine: the hand that sent the prompt, the only attached hand, or the session's configured executor. Inside a script any tool call runs on another attached hand when its arguments include hand: \"<name>\", so one script can work on several machines at once, for example with Promise.all; tools.hands() lists them. Use `await copy(\"handA:/src\", \"handB:/dst\")` (or `await copy(\"./local\", \"handB:/dst\")`) to stream files or directories directly between hands at network speed with SHA-256 verification. Relative paths resolve from each hand's working directory; query pwd through the shell when an absolute path is needed.";
 
-const HANDS_DESCRIPTION: &str = "List the hands attached to this session: whole machines, each with its own files, processes and tools. `hands` names them, `here` names the hand this script runs on, or is null on the brain's own machine, and `about` describes each: its platform, shell and OS version, working directory, tools, and capabilities such as a phone's photos or a browser's location, each with a `permission` of granted, prompt or denied. For a hand with reported permissions, `permission_source` is `live` after a successful refresh or `last_advertised` when a failed refresh leaves the catalog permissions in use. Inside exec, any tool call runs on another hand when its arguments include `hand: \"<name>\"`, for example `await Promise.all(names.map(hand => tools.exec_command({ cmd: \"uptime\", hand })))`; a freeform tool takes `{ input, hand }`. Calls without `hand` run where the script runs. Naming a hand that is not attached fails without running anything, and a hand lost mid-call leaves that call's outcome unknown. A capability whose permission is prompt needs the hand's user to allow it: `tools.hands({ request: { hand, capability, reason } })` asks them, with `reason` shown to them, and answers the new permission; a capability's tools may also ask on their first call. A hand whose `about` says `tools_only`, such as a browser tab or a phone, runs no scripts: call its tools with `hand` from a script that runs elsewhere. A machine that only runs scripts and has no tools or capabilities of its own is not a hand to call: it is listed only when it is `here`.";
+const HANDS_DESCRIPTION: &str = "In a cell, call `tools.hands()` to list attached hands. Each hand is a machine with its own files, processes and tools. `hands` names them, `here` names the hand this script runs on, or is null on the brain's own machine, and `about` describes each: its platform, shell and OS version, working directory, tools, and capabilities such as a phone's photos or a browser's location, each with a `permission` of granted, prompt or denied. For a hand with reported permissions, `permission_source` is `live` after a successful refresh or `last_advertised` when a failed refresh leaves the catalog permissions in use. Inside exec, any tool call runs on another hand when its arguments include `hand: \"<name>\"`, for example `await Promise.all(names.map(hand => tools.exec_command({ cmd: \"uptime\", hand })))`; a freeform tool takes `{ input, hand }`. Calls without `hand` run where the script runs. Naming a hand that is not attached fails without running anything, and a hand lost mid-call leaves that call's outcome unknown. A capability whose permission is prompt needs the hand's user to allow it: `tools.hands({ request: { hand, capability, reason } })` asks them, with `reason` shown to them, and answers the new permission; a capability's tools may also ask on their first call. A hand whose `about` says `tools_only`, such as a browser tab or a phone, runs no scripts: call its tools with `hand` from a script that runs elsewhere. A machine that only runs scripts and has no tools or capabilities of its own is not a hand to call: it is listed only when it is `here`.";
 
 struct ExecutorCalls {
     state: Weak<Atom<State>>,
@@ -734,6 +734,10 @@ async fn hand_inventory(
 pub struct HandsTool(CodeModeExecutors);
 
 impl Tool for HandsTool {
+    fn brain_owned(&self) -> bool {
+        true
+    }
+
     fn definition(&self) -> ToolDefinition {
         static DEFINITION: std::sync::LazyLock<ToolDefinition> = std::sync::LazyLock::new(|| {
             ToolDefinition::function(
@@ -775,18 +779,23 @@ impl Tool for HandsTool {
         'life1: 'async_trait,
         Self: 'async_trait,
     {
-        let here = match self.0.selection(context.session_id()) {
-            ExecutorSelection::Executor(name) => Value::String(name.to_string()),
-            ExecutorSelection::Local => Value::Null,
-        };
-        let (executors, authorizer, brain_web) = self.0.state.read(|state| {
+        let session_id = context.session_id().to_owned();
+        let (here, executors, authorizer, brain_web) = self.0.read(&session_id, |state| {
+            let here = match state.resolve(&session_id) {
+                ExecutorSelection::Executor(name) => Value::String(name.to_string()),
+                ExecutorSelection::Local => Value::Null,
+            };
+            let mut executors = state.executors.clone();
+            if let Some(required) = &state.required {
+                executors.retain(|name, _| *name == required.name);
+            }
             (
-                state.executors.clone(),
+                here,
+                executors,
                 state.authorizer.clone(),
-                state.brain_web(context.session_id()),
+                state.brain_web(&session_id),
             )
         });
-        let session_id = context.session_id().to_owned();
         let input = match &input {
             ToolInput::Function(raw) => serde_json::from_str::<Value>(raw.get()).ok(),
             ToolInput::SharedFunction(raw) => serde_json::from_str::<Value>(raw.get()).ok(),

@@ -909,10 +909,26 @@ impl NativeToolRuntime {
                 .map(|tool| (tool, ToolExposure::CodeModeOnly)),
         );
         registry.providers.extend(tools.providers.iter().cloned());
+        self.executors =
+            tools
+                .code_mode_executors
+                .as_ref()
+                .map(|executors| match tools.session() {
+                    Some(session) => executors.for_session(
+                        session.session_id(),
+                        session.root_session_id(),
+                        tools.backend(),
+                    ),
+                    None => executors.clone(),
+                });
+        let pool = tools.runner_pool.clone().map(|pool| match &self.executors {
+            Some(executors) => pool.with_code_mode_executors(executors.clone()),
+            None => pool,
+        });
         registry.route_workspaces(
             &tools.remote_runners,
             tools.process_route_store.clone(),
-            tools.runner_pool.as_ref(),
+            pool.as_ref(),
         );
         if let Some(holds) = tools.holds() {
             registry.hold(&holds);
@@ -932,18 +948,6 @@ impl NativeToolRuntime {
         if let Some(default_shell) = &tools.default_shell {
             self.default_shell_name = Arc::clone(default_shell);
         }
-        self.executors =
-            tools
-                .code_mode_executors
-                .as_ref()
-                .map(|executors| match tools.session() {
-                    Some(session) => executors.for_session(
-                        session.session_id(),
-                        session.root_session_id(),
-                        tools.backend(),
-                    ),
-                    None => executors.clone(),
-                });
         if let Some(code_mode::CellJournalMode::Recovery(journals)) = &tools.cell_journals {
             self.code_mode.set_legacy_cell_recovery(journals.clone());
         }

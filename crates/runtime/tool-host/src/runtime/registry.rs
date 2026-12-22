@@ -564,6 +564,7 @@ impl ToolRegistry {
                     )
                     && !host_owned_name(name)
                     && !remote.contains(name)
+                    && !self.excluded_code_tools.contains(name)
                     && !self.workspace_tool(name)
             })
             .map(|((tool, _), _)| Arc::clone(tool))

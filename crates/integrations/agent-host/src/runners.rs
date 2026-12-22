@@ -191,7 +191,6 @@ impl RunnerAgents {
         if !executors.is_empty() {
             summary.push_str(&format!(
                 " Hands connected: {}. Each Code Mode cell runs on one machine. \
-                 In a cell, call `tools.hands()` to list attached hands. \
                  Pass `hand: \"<name>\"` in a tool call's arguments to run it on that hand.",
                 executors.join("; ")
             ));
