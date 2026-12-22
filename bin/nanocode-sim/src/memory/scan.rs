@@ -314,7 +314,8 @@ impl<'a> Scanner<'a> {
 }
 
 fn matched(item: &mut Item, edits: &[&[u8]], byte: u8) {
-    for (count, edit) in item.matched.iter_mut().zip(edits) {
+    for (at, edit) in edits.iter().enumerate() {
+        let count = &mut item.matched[at];
         if edit.get(*count) == Some(&byte) {
             *count += 1;
             if *count == edit.len() {
