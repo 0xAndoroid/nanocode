@@ -526,6 +526,7 @@ fn rust(cache: &Path, scripts: &Path, mut args: Vec<OsString>, mut environment: 
         Kind::Registry => store(cache, &entry, &unit),
         Kind::Workspace => store_workspace(cache, &entry, &unit),
     };
+    let _ = bound::published(cache, &entry);
     ExitCode::SUCCESS
 }
 
@@ -1045,6 +1046,7 @@ fn restore(
     // outputs would relative to its dependencies, not the time each file finished copying.
     let started = SystemTime::now();
     let entry = &fs::canonicalize(entry)?;
+    let generation = fs::File::open(entry)?;
     if kind == Kind::Workspace
         && (fs::read(entry.join("inputs"))? != inputs || !sources_match(&fs::read(entry.join("sources"))?, roots))
     {
@@ -1076,6 +1078,7 @@ fn restore(
     if !lazy.is_empty() && (source.is_none() || !lazy.iter().all(|name| is_library(name))) {
         return Err(io::Error::other("not fetched"));
     }
+    bound::used(&generation);
     for file in &files {
         let name = file.file_name();
         let destination = out_dir.join(&name);
@@ -1107,6 +1110,7 @@ fn restore(
         }
     }
     let stderr = fs::read(entry.join("stderr"))?;
+    bound::validate(entry, &generation)?;
     let mut output = io::stderr();
     output.write_all(&roots.show(&stderr))?;
     output.flush()
@@ -1515,6 +1519,7 @@ fn fetch(cache: &Path, remote: &OsStr, kind: Kind, key: &str, entry: &Path) -> i
     if staging.exists() {
         let _ = fs::remove_dir_all(&staging);
     }
+    let _ = bound::published(cache, entry);
     placed
 }
 
@@ -2523,5 +2528,241 @@ unsafe fn compress_sha2(state: &mut [u32; 8], data: &[u8]) {
         }
         vst1q_u32(state.as_mut_ptr(), abcd);
         vst1q_u32(state.as_mut_ptr().add(4), efgh);
+    }
+}
+
+mod bound {
+    use super::{
+        BTreeMap, Kind, Path, PathBuf, SystemTime, Write, directory_of, env, fs, io, unique,
+    };
+    use std::os::unix::{ffi::OsStrExt, fs::MetadataExt};
+
+    const SETTING: &str = "NANOCODE_BUILDCACHE_MAX_BYTES";
+    const DEFAULT: u64 = 100 * 1024 * 1024 * 1024;
+
+    pub(super) fn used(dir: &fs::File) {
+        let _ = dir.set_modified(SystemTime::now());
+    }
+
+    pub(super) fn validate(entry: &Path, generation: &fs::File) -> io::Result<()> {
+        let held = generation.metadata()?;
+        let current = fs::metadata(entry)?;
+        if (held.dev(), held.ino()) != (current.dev(), current.ino()) {
+            return Err(io::Error::other("cache entry replaced"));
+        }
+        Ok(())
+    }
+
+    fn decimal(bytes: &[u8]) -> Option<u64> {
+        if !bytes.iter().all(u8::is_ascii_digit) {
+            return None;
+        }
+        std::str::from_utf8(bytes).ok()?.parse().ok()
+    }
+
+    fn recorded(data: &[u8]) -> Option<u64> {
+        let mut base = None;
+        let mut added = 0u64;
+        for line in data.strip_suffix(b"\n")?.split(|byte| *byte == b'\n') {
+            match line {
+                [b'=', amount @ ..] if base.is_none() => base = Some(decimal(amount)?),
+                [b'+', amount @ ..] => added = added.checked_add(decimal(amount)?)?,
+                _ => return None,
+            }
+        }
+        added.checked_add(base?)
+    }
+
+    pub(super) fn published(cache: &Path, entry: &Path) -> io::Result<()> {
+        let root = entry
+            .parent()
+            .ok_or_else(|| io::Error::other("missing cache directory"))?;
+        let dir = root.join(fs::read_link(entry)?);
+        if let Ok(file) = fs::File::open(&dir) {
+            used(&file);
+        }
+        let bytes = size(&dir)?;
+        let setting = env::var_os(SETTING).filter(|value| !value.is_empty());
+        let parsed = setting
+            .as_deref()
+            .map_or(Some(DEFAULT), |s| decimal(s.as_bytes()));
+        let limit = parsed.unwrap_or(DEFAULT);
+        let target = limit - limit / 8;
+        let path = cache.join("size");
+        let mut ledger = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)?;
+        let added = bytes + allocated(entry)? + allocated(root)?;
+        ledger.write_all(format!("+{added}\n").as_bytes())?;
+        let mut force = bytes > target || bytes == 0;
+        while force || recorded(&fs::read(&path)?).is_none_or(|sum| sum > limit) {
+            if ledger.try_lock().is_err() {
+                break;
+            }
+            if parsed.is_none() {
+                static WARN: std::sync::Once = std::sync::Once::new();
+                WARN.call_once(|| {
+                    let _ = writeln!(io::stderr(), "buildcache: invalid {SETTING}");
+                });
+            }
+            ledger.set_len(0)?;
+            let left = prune(cache, &dir, target)?;
+            let base = format!("={left}\n");
+            ledger.write_all(base.as_bytes())?;
+            ledger.unlock()?;
+            if ledger.metadata()?.len() == base.len() as u64 {
+                break;
+            }
+            force = false;
+        }
+        Ok(())
+    }
+
+    fn allocated(path: &Path) -> io::Result<u64> {
+        Ok(fs::symlink_metadata(path)?.blocks() * 512)
+    }
+
+    fn size(dir: &Path) -> io::Result<u64> {
+        let mut pending = vec![dir.to_owned()];
+        let mut bytes = 0;
+        while let Some(path) = pending.pop() {
+            let data = match fs::symlink_metadata(&path) {
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                result => result?,
+            };
+            bytes += data.blocks() * 512;
+            if data.is_dir() {
+                for item in fs::read_dir(path)? {
+                    pending.push(item?.path());
+                }
+            }
+        }
+        Ok(bytes)
+    }
+
+    struct Entry {
+        dir: PathBuf,
+        pointer: PathBuf,
+        kind: Kind,
+        modified: SystemTime,
+        bytes: u64,
+    }
+
+    fn scan(cache: &Path, kind: Kind, entries: &mut Vec<Entry>) -> io::Result<u64> {
+        let root = cache.join(directory_of(kind));
+        let items = match fs::read_dir(&root) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(0),
+            result => result?,
+        };
+        let mut total = allocated(&root)?;
+        let mut units = BTreeMap::new();
+        let mut dirs = Vec::new();
+        for item in items {
+            let item = item?;
+            let path = item.path();
+            let ty = item.file_type()?;
+            if ty.is_dir() {
+                if item.file_name().as_bytes().starts_with(b".evict.") {
+                    fs::remove_dir_all(path)?;
+                } else {
+                    dirs.push(path);
+                }
+            } else if ty.is_symlink() {
+                if kind == Kind::Registry {
+                    let target = fs::read_link(&path)?;
+                    if !root.join(&target).try_exists()? {
+                        fs::remove_file(path)?;
+                        continue;
+                    }
+                    units.insert(target, path.clone());
+                }
+                if let Ok(bytes) = allocated(&path) {
+                    total += bytes;
+                }
+            }
+        }
+        for dir in dirs {
+            let Some(name) = dir.file_name() else {
+                continue;
+            };
+            let pointer = match kind {
+                Kind::Registry => units.remove(Path::new(name)),
+                Kind::Workspace => name
+                    .as_bytes()
+                    .split(|byte| *byte == b'.')
+                    .next()
+                    .filter(|key| !key.is_empty())
+                    .map(|key| root.join(super::OsStr::from_bytes(key))),
+            };
+            let modified = match fs::metadata(&dir) {
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                result => result?.modified()?,
+            };
+            let bytes = match size(&dir) {
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                result => result?,
+            };
+            total += bytes;
+            if let Some(pointer) = pointer {
+                entries.push(Entry {
+                    dir,
+                    pointer,
+                    kind,
+                    modified,
+                    bytes,
+                });
+            }
+        }
+        Ok(total)
+    }
+
+    fn evict(entry: &Entry) -> io::Result<u64> {
+        let dir = &entry.dir;
+        let trash = dir.with_file_name(format!(".evict.{}.{}", std::process::id(), unique()));
+        if fs::metadata(dir)?.modified()? != entry.modified {
+            return Ok(0);
+        }
+        fs::rename(dir, &trash)?;
+        fs::remove_dir_all(trash)?;
+        let pointer = &entry.pointer;
+        let lock;
+        if entry.kind == Kind::Workspace {
+            lock = fs::OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .write(true)
+                .open(dir.with_file_name(".point.lock"))?;
+            lock.lock()?;
+            if !fs::read_link(pointer).is_ok_and(|target| pointer.with_file_name(target) == *dir)
+                || dir.try_exists()?
+            {
+                return Ok(entry.bytes);
+            }
+        }
+        let link = allocated(pointer)?;
+        fs::remove_file(pointer)?;
+        Ok(entry.bytes + link)
+    }
+
+    fn prune(cache: &Path, own: &Path, target: u64) -> io::Result<u64> {
+        let mut entries = Vec::new();
+        let mut total = scan(cache, Kind::Registry, &mut entries)?
+            + scan(cache, Kind::Workspace, &mut entries)?;
+        entries.sort_unstable_by_key(|entry| (entry.bytes <= target, entry.modified));
+        for entry in entries {
+            if total <= target {
+                break;
+            }
+            if entry.dir == own && entry.bytes <= target {
+                continue;
+            }
+            if let Ok(removed) = evict(&entry) {
+                total = total
+                    .checked_sub(removed)
+                    .ok_or_else(|| io::Error::other("cache changed"))?;
+            }
+        }
+        Ok(total)
     }
 }
