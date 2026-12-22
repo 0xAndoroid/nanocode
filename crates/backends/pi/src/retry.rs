@@ -1,4 +1,4 @@
-use crate::types::ProviderKind;
+use crate::types::{PiContent, PiModelResponse, ProviderKind};
 use nanocode_agent_core::events::{
     AgentEventKind, AgentEventPublisher, AssistantTextBlockEnd, StreamStart,
 };
@@ -6,6 +6,7 @@ use nanocode_agent_core::{NanocodeError, Result};
 use nanocode_http::layer::{Body, Error as HttpError, Request, Sender, retry};
 use nanocode_sync::StreamExt;
 use nanocode_types::events::EventPayload;
+use serde_json::{Value, json};
 use std::time::Duration;
 
 const MAX_RETRIES: u32 = 6;
@@ -21,8 +22,12 @@ struct TextBlock {
 pub(crate) struct Call<'a> {
     pub(crate) index: u32,
     pub(crate) events: &'a AgentEventPublisher,
+    model: &'a str,
+    reasoning_mode: &'a str,
+    effort: &'a str,
+    started: Option<nanocode_platform::Instant>,
     retries: u32,
-    pub(crate) first_event: Option<Duration>,
+    first_event: Option<Duration>,
     reasoning_started: bool,
     blocks: Vec<TextBlock>,
     ordinal: usize,
@@ -30,11 +35,27 @@ pub(crate) struct Call<'a> {
     matching: Vec<usize>,
 }
 
+impl Drop for Call<'_> {
+    fn drop(&mut self) {
+        self.fail(false);
+    }
+}
+
 impl<'a> Call<'a> {
-    pub(crate) const fn new(index: u32, events: &'a AgentEventPublisher) -> Self {
+    pub(crate) const fn new(
+        index: u32,
+        events: &'a AgentEventPublisher,
+        model: &'a str,
+        reasoning_mode: &'a str,
+        effort: &'a str,
+    ) -> Self {
         Self {
             index,
             events,
+            model,
+            reasoning_mode,
+            effort,
+            started: None,
             retries: 0,
             first_event: None,
             reasoning_started: false,
@@ -45,6 +66,62 @@ impl<'a> Call<'a> {
         }
     }
 
+    fn publish(&self, kind: AgentEventKind, payload: Value) {
+        if let Ok(payload) = EventPayload::encode(&payload) {
+            let _ = self.events.publish_next(kind, payload);
+        }
+    }
+
+    pub(crate) fn ensure_started(&mut self) {
+        if self.started.is_none() {
+            self.started = Some(nanocode_platform::now());
+            self.publish(
+                AgentEventKind::ModelCallStarted,
+                json!({
+                    "call_index": self.index,
+                    "model": self.model,
+                    "reasoning_mode": self.reasoning_mode,
+                    "effort": self.effort,
+                }),
+            );
+        }
+    }
+
+    pub(crate) fn fail(&mut self, preempted: bool) {
+        let Some(started) = self.started.take() else {
+            return;
+        };
+        let mut payload = json!({
+            "call_index": self.index,
+            "model": self.model,
+            "duration_ns": nanocode_platform::elapsed(started).as_nanos(),
+            "error": "Pi model call failed",
+        });
+        if preempted {
+            payload["preempted"] = Value::Bool(true);
+        }
+        self.publish(AgentEventKind::ModelCallFailed, payload);
+    }
+
+    pub(crate) fn complete(&mut self, response: &PiModelResponse, model: Option<&str>) {
+        let Some(started) = self.started.take() else {
+            return;
+        };
+        let duration = nanocode_platform::elapsed(started);
+        let payload = json!({
+            "call_index": self.index,
+            "model": response.reported_model.as_deref().or(model).unwrap_or(self.model),
+            "attempt": self.attempt(),
+            "connection_generation": 0,
+            "status": response.stop_reason.as_deref().unwrap_or("unknown"),
+            "duration_ns": duration.as_nanos(),
+            "time_to_first_event_ns": self.first_event.unwrap_or(duration).as_nanos(),
+            "tool_calls": response.content.iter().filter(|item| matches!(item, PiContent::ToolCall { .. })).count(),
+            "usage": response.usage.event_usage(),
+        });
+        self.publish(AgentEventKind::ModelCallCompleted, payload);
+    }
+
     fn publish_start(&self, kind: AgentEventKind) {
         if let Ok(payload) = EventPayload::encode(&StreamStart {
             model_call_index: self.index,
@@ -53,9 +130,9 @@ impl<'a> Call<'a> {
         }
     }
 
-    pub(crate) fn stream_event(&mut self, started: nanocode_platform::Instant) {
+    pub(crate) fn stream_event(&mut self) {
         if self.first_event.is_none() {
-            self.first_event = Some(nanocode_platform::elapsed(started));
+            self.first_event = self.started.map(nanocode_platform::elapsed);
             self.publish_start(AgentEventKind::ModelResponseStarted);
         }
     }
@@ -141,7 +218,7 @@ impl<'a> Call<'a> {
         }
     }
 
-    pub(crate) const fn attempt(&self) -> u32 {
+    const fn attempt(&self) -> u32 {
         self.retries + 1
     }
 
@@ -168,6 +245,7 @@ impl<'a> Call<'a> {
             ProviderKind::Anthropic => ("Anthropic", "messages"),
             ProviderKind::Google => ("Google", "generateContent"),
         };
+        self.ensure_started();
         let response = match sender.send(request).await {
             Ok(response) => response,
             Err(error) => {
@@ -244,19 +322,19 @@ impl<'a> Call<'a> {
                 "{summary}{detail} after {attempt} attempts"
             )));
         };
-        if let Ok(payload) = EventPayload::encode(&serde_json::json!({
-            "model_call_index": self.index,
-            "error_class": class,
-            "attempt": attempt,
-            "next_attempt": self.attempt(),
-            "max_attempts": MAX_RETRIES + 1,
-            "delay_ns": delay.as_nanos(),
-            "error": summary,
-        })) {
-            let _ = self
-                .events
-                .publish_next(AgentEventKind::ModelAttemptRetrying, payload);
-        }
+        self.ensure_started();
+        self.publish(
+            AgentEventKind::ModelAttemptRetrying,
+            json!({
+                "model_call_index": self.index,
+                "error_class": class,
+                "attempt": attempt,
+                "next_attempt": self.attempt(),
+                "max_attempts": MAX_RETRIES + 1,
+                "delay_ns": delay.as_nanos(),
+                "error": summary,
+            }),
+        );
         nanocode_platform::sleep(delay).await;
         Ok(())
     }

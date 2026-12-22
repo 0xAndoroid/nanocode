@@ -974,15 +974,16 @@ pub async fn run_stream_round_call(
     model_call_index: u32,
     events: &AgentEventPublisher,
 ) -> Result<PiModelResponse> {
-    stream(
-        sender,
-        endpoint,
-        model,
-        body,
-        round,
-        &mut Call::new(model_call_index, events),
-    )
-    .await
+    let thinking = &body["generationConfig"]["thinkingConfig"];
+    let (mode, effort) = if let Some(level) = thinking["thinkingLevel"].as_str() {
+        ("level", level.to_ascii_lowercase())
+    } else if let Some(budget) = thinking["thinkingBudget"].as_i64().filter(|n| *n != 0) {
+        ("budget", budget.to_string())
+    } else {
+        ("disabled", "none".to_owned())
+    };
+    let mut call = Call::new(model_call_index, events, model, mode, &effort);
+    stream(sender, endpoint, model, body, round, &mut call).await
 }
 
 pub(crate) async fn stream(
@@ -993,14 +994,11 @@ pub(crate) async fn stream(
     round: usize,
     call: &mut Call<'_>,
 ) -> Result<PiModelResponse> {
-    let model_call_index = call.index;
-    let events = call.events;
     let url = endpoint.stream_url(model);
     let payload = serde_json::to_vec(body).map_err(|error| {
         NanocodeError::InvalidRequest(format!("serialize Google body: {error}"))
     })?;
 
-    let started = nanocode_platform::now();
     loop {
         let mut headers = HeaderMap::new();
         headers.insert(
@@ -1042,14 +1040,14 @@ pub(crate) async fn stream(
         };
         let stream_err = read_stream(body_stream, |bytes| {
             for data in decoder.push(bytes) {
-                call.stream_event(started);
+                call.stream_event();
                 state.handle_chunk(&data, Some(call), false)?;
             }
             Ok(())
         })
         .await?;
         for data in decoder.finish() {
-            call.stream_event(started);
+            call.stream_event();
             state.handle_chunk(&data, Some(call), true)?;
         }
         if state.stop_reason.is_none() {
@@ -1057,14 +1055,7 @@ pub(crate) async fn stream(
             continue;
         }
         let result = state.finish()?;
-        result.emit_completed(
-            events,
-            model_call_index,
-            Some(model),
-            call.attempt(),
-            started,
-            call.first_event,
-        );
+        call.complete(&result, Some(model));
         return Ok(result);
     }
 }

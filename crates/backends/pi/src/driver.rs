@@ -464,8 +464,8 @@ fn turn_recovery_prompt(
     None
 }
 
-fn run_started_payload(model: &str, provider: ProviderKind, thinking: Thinking) -> Value {
-    let reasoning_mode = if thinking == Thinking::None {
+fn reasoning_mode(model: &str, provider: ProviderKind, thinking: Thinking) -> &'static str {
+    if thinking == Thinking::None {
         "disabled"
     } else {
         match provider {
@@ -485,10 +485,13 @@ fn run_started_payload(model: &str, provider: ProviderKind, thinking: Thinking) 
                 }
             }
         }
-    };
+    }
+}
+
+fn run_started_payload(model: &str, provider: ProviderKind, thinking: Thinking) -> Value {
     json!({
         "model": model,
-        "reasoning_mode": reasoning_mode,
+        "reasoning_mode": reasoning_mode(model, provider, thinking),
         "effort": thinking.as_str(),
         "transport": provider.transport_label(),
         "orchestration": FAMILY,
@@ -1466,19 +1469,30 @@ impl Inner {
         })
     }
 
-    async fn call_model(
-        &self,
-        request: ModelRequest<'_>,
-        events: &AgentEventPublisher,
-        mut retry_empty: Option<&mut PiUsage>,
-    ) -> Result<PiModelResponse> {
-        let model_call_index = self
+    fn model_call<'a>(&'a self, events: &'a AgentEventPublisher, thinking: Thinking) -> Call<'a> {
+        let index = self
             .model_calls
             .fetch_add(1, Ordering::AcqRel)
             .saturating_add(1);
-        let mut call = Call::new(model_call_index, events);
+        let model = self.model_name();
+        Call::new(
+            index,
+            events,
+            model,
+            reasoning_mode(model, self.provider_kind(), thinking),
+            thinking.as_str(),
+        )
+    }
+
+    async fn call_model(
+        &self,
+        request: ModelRequest<'_>,
+        call: &mut Call<'_>,
+        mut retry_empty: Option<&mut PiUsage>,
+    ) -> Result<PiModelResponse> {
+        call.ensure_started();
         let result = loop {
-            let result = self.request_model(request, &mut call).await;
+            let result = self.request_model(request, call).await;
             let (Ok(response), Some(usage)) = (&result, retry_empty.as_deref_mut()) else {
                 break result;
             };
@@ -1490,6 +1504,9 @@ impl Inner {
                 break Err(error);
             }
         };
+        if result.is_err() {
+            call.fail(false);
+        }
         let cache_retention = request.cache_retention;
         if cache_retention != CacheRetention::None && self.provider_kind() != ProviderKind::Google {
             let now_ms = nanocode_platform::unix_millis();
@@ -1806,7 +1823,7 @@ impl Inner {
                         session_id_override: None,
                         cache_retention: CacheRetention::None,
                     },
-                    private,
+                    &mut self.model_call(private, Thinking::Low),
                     None,
                 )
                 .await?;
@@ -2582,6 +2599,7 @@ impl Inner {
             let thinking = self.thinking();
             let model_started = nanocode_platform::now();
             let model_result = {
+                let mut call = self.model_call(&events, thinking);
                 let model_fut = self.call_model(
                     ModelRequest {
                         system_prompt: &system_prompt,
@@ -2591,20 +2609,25 @@ impl Inner {
                         session_id_override: pinned_cache_key.as_deref(),
                         cache_retention: self.cache_retention,
                     },
-                    &events,
+                    &mut call,
                     empty_recovered.then_some(&mut total_usage),
                 );
                 let cut = self.cut_by_steer();
-                match select(
+                let result = match select(
                     pin!(cancel.wait()),
                     select(Box::pin(model_fut), Box::pin(cut)),
                 )
                 .await
                 {
-                    Either::Left(_) => Err(NanocodeError::TurnCancelled),
-                    Either::Right((Either::Left((res, _)), _)) => res,
-                    Either::Right((Either::Right(((), _)), _)) => continue,
-                }
+                    Either::Left(_) => Some(Err(NanocodeError::TurnCancelled)),
+                    Either::Right((Either::Left((res, _)), _)) => Some(res),
+                    Either::Right((Either::Right(((), _)), _)) => None,
+                };
+                let Some(result) = result else {
+                    call.fail(true);
+                    continue;
+                };
+                result
             };
             let mut response = match model_result {
                 Ok(resp) => resp,

@@ -1,6 +1,4 @@
-use nanocode_agent_core::events::{AgentEventKind, AgentEventPublisher};
 use nanocode_agent_core::{CostStatus, EstimatedUsdCost, ReportedTurnUsage, Thinking, TurnUsage};
-use nanocode_types::events::EventPayload;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -334,32 +332,6 @@ impl PiModelResponse {
             PiContent::ToolCall { .. } => true,
             _ => false,
         })
-    }
-
-    pub(crate) fn emit_completed(
-        &self,
-        events: &AgentEventPublisher,
-        call_index: u32,
-        model: Option<&str>,
-        attempt: u32,
-        started: nanocode_platform::Instant,
-        first_event: Option<std::time::Duration>,
-    ) {
-        let duration = nanocode_platform::elapsed(started);
-        let payload = serde_json::json!({
-            "call_index": call_index,
-            "model": self.reported_model.as_deref().or(model),
-            "attempt": attempt,
-            "connection_generation": 0,
-            "status": self.stop_reason.as_deref().unwrap_or("unknown"),
-            "duration_ns": duration.as_nanos(),
-            "time_to_first_event_ns": first_event.unwrap_or(duration).as_nanos(),
-            "tool_calls": self.content.iter().filter(|item| matches!(item, PiContent::ToolCall { .. })).count(),
-            "usage": self.usage.event_usage(),
-        });
-        if let Ok(encoded) = EventPayload::encode(&payload) {
-            let _ = events.publish_next(AgentEventKind::ModelCallCompleted, encoded);
-        }
     }
 
     #[must_use]

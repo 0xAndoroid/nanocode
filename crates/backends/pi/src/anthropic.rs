@@ -1016,14 +1016,26 @@ pub async fn run_stream_call(
     model_call_index: u32,
     events: &AgentEventPublisher,
 ) -> Result<PiModelResponse> {
-    stream(
-        sender,
-        endpoint,
-        body,
-        tools,
-        &mut Call::new(model_call_index, events),
-    )
-    .await
+    let model = body["model"].as_str().unwrap_or("unknown");
+    let thinking = &body["thinking"];
+    let (mode, effort) = match thinking["type"].as_str() {
+        Some("adaptive") => (
+            "adaptive",
+            body["output_config"]["effort"]
+                .as_str()
+                .unwrap_or("unknown")
+                .to_owned(),
+        ),
+        Some("enabled") => (
+            "budget",
+            thinking["budget_tokens"]
+                .as_u64()
+                .map_or_else(|| "unknown".to_owned(), |tokens| tokens.to_string()),
+        ),
+        _ => ("disabled", "none".to_owned()),
+    };
+    let mut call = Call::new(model_call_index, events, model, mode, &effort);
+    stream(sender, endpoint, body, tools, &mut call).await
 }
 
 pub(crate) async fn stream(
@@ -1033,14 +1045,11 @@ pub(crate) async fn stream(
     tools: &[PiToolSpec],
     call: &mut Call<'_>,
 ) -> Result<PiModelResponse> {
-    let model_call_index = call.index;
-    let events = call.events;
     let url = endpoint.messages_url();
     let payload = serde_json::to_vec(body).map_err(|error| {
         NanocodeError::InvalidRequest(format!("serialize Anthropic body: {error}"))
     })?;
 
-    let started = nanocode_platform::now();
     loop {
         let mut headers = HeaderMap::new();
         headers.insert(
@@ -1109,14 +1118,14 @@ pub(crate) async fn stream(
         let mut state = StreamAccumulator::default();
         let stream_err = read_stream(body_stream, |bytes| {
             for data in decoder.push(bytes) {
-                call.stream_event(started);
+                call.stream_event();
                 state.handle_sse(&data, tools, endpoint.subscription, call)?;
             }
             Ok(())
         })
         .await?;
         for data in decoder.finish() {
-            call.stream_event(started);
+            call.stream_event();
             state.handle_sse(&data, tools, endpoint.subscription, call)?;
         }
         if state.stop_reason.is_none() {
@@ -1124,14 +1133,7 @@ pub(crate) async fn stream(
             continue;
         }
         let result = state.finish()?;
-        result.emit_completed(
-            events,
-            model_call_index,
-            body.get("model").and_then(Value::as_str),
-            call.attempt(),
-            started,
-            call.first_event,
-        );
+        call.complete(&result, body.get("model").and_then(Value::as_str));
         return Ok(result);
     }
 }

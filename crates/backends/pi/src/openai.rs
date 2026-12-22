@@ -621,14 +621,15 @@ pub async fn run_stream_call(
     model_call_index: u32,
     events: &AgentEventPublisher,
 ) -> Result<PiModelResponse> {
-    stream(
-        sender,
-        endpoint,
-        session_id,
-        body,
-        &mut Call::new(model_call_index, events),
-    )
-    .await
+    let model = body["model"].as_str().unwrap_or("unknown");
+    let effort = body["reasoning"]["effort"].as_str().unwrap_or("none");
+    let mode = if effort == "none" {
+        "disabled"
+    } else {
+        "standard"
+    };
+    let mut call = Call::new(model_call_index, events, model, mode, effort);
+    stream(sender, endpoint, session_id, body, &mut call).await
 }
 
 pub(crate) async fn stream(
@@ -639,13 +640,11 @@ pub(crate) async fn stream(
     call: &mut Call<'_>,
 ) -> Result<PiModelResponse> {
     let model_call_index = call.index;
-    let events = call.events;
     let url = endpoint.responses_url();
     let payload = serde_json::to_vec(body).map_err(|error| {
         NanocodeError::InvalidRequest(format!("serialize OpenAI body: {error}"))
     })?;
 
-    let started = nanocode_platform::now();
     loop {
         let mut headers = HeaderMap::new();
         headers.insert(
@@ -707,14 +706,14 @@ pub(crate) async fn stream(
         };
         let stream_err = read_stream(body_stream, |bytes| {
             for data in decoder.push(bytes) {
-                call.stream_event(started);
+                call.stream_event();
                 state.handle_sse(&data, call)?;
             }
             Ok(())
         })
         .await?;
         for data in decoder.finish() {
-            call.stream_event(started);
+            call.stream_event();
             state.handle_sse(&data, call)?;
         }
         if state.stop_reason.is_none() && !state.saw_refusal {
@@ -722,14 +721,7 @@ pub(crate) async fn stream(
             continue;
         }
         let result = state.finish()?;
-        result.emit_completed(
-            events,
-            model_call_index,
-            body.get("model").and_then(Value::as_str),
-            call.attempt(),
-            started,
-            call.first_event,
-        );
+        call.complete(&result, body.get("model").and_then(Value::as_str));
         return Ok(result);
     }
 }
@@ -1168,7 +1160,7 @@ mod tests {
     fn parse(events: &[&Value]) -> Result<PiModelResponse> {
         let (publisher, _receiver) = AgentEventPublisher::channel("test");
         let mut state = StreamAccumulator::default();
-        let mut call = Call::new(0, &publisher);
+        let mut call = Call::new(0, &publisher, "test", "disabled", "none");
         for event in events {
             state.handle_sse(&event.to_string(), &mut call)?;
         }
