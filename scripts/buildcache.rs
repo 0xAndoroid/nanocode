@@ -1516,7 +1516,7 @@ fn fetch(cache: &Path, remote: &OsStr, kind: Kind, key: &str, entry: &Path) -> i
             point(parent, entry, &version, &prefix)
         }
     });
-    if staging.exists() {
+    if (placed.is_err() || kind == Kind::Workspace) && staging.exists() {
         let _ = fs::remove_dir_all(&staging);
     }
     let _ = bound::published(cache, entry);
