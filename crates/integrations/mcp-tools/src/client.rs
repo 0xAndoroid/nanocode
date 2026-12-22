@@ -7,7 +7,7 @@ use nanocode_http::types::{HeaderMap, HeaderName, HeaderValue, header::USER_AGEN
 use nanocode_io::AsyncReadExt;
 use nanocode_mcp::{
     CallToolOutcome, CallToolParams, CallToolResult, Error as SessionError, Implementation,
-    Inbound, Outgoing, Session, Tool,
+    Session, Tool,
 };
 use nanocode_mcp_events::{McpEventSink, McpStateStore};
 use nanocode_trace::{Instrument, Span, info_span};
