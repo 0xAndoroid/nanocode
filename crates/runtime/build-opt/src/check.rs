@@ -354,18 +354,28 @@ pub fn sim_jobs(
     Ok(jobs)
 }
 
-pub fn units(jobs: &[SimJob], times: &str) -> Vec<Unit> {
-    let known: BTreeMap<(&str, u64, u64), i64> = times
+/// A line of the times file: the unit it measured, and its time in milliseconds.
+fn timed(line: &str) -> Option<((&str, u64, u64), i64)> {
+    let mut fields = line.split_whitespace();
+    let name = fields.next()?;
+    let from = fields.next()?.parse().ok()?;
+    let upto = fields.next()?.parse().ok()?;
+    Some(((name, from, upto), fields.next()?.parse().ok()?))
+}
+
+/// The times file after a run: the latest line of every unit, those of the units this run did
+/// not finish kept from `old`.
+pub fn merged_times(old: &str, finished: &[String]) -> Vec<String> {
+    let latest: BTreeMap<(&str, u64, u64), &str> = old
         .lines()
-        .filter_map(|line| {
-            let mut fields = line.split_whitespace();
-            let name = fields.next()?;
-            let from = fields.next()?.parse().ok()?;
-            let upto = fields.next()?.parse().ok()?;
-            let ms = fields.next()?.parse().ok()?;
-            Some(((name, from, upto), ms))
-        })
+        .chain(finished.iter().map(String::as_str))
+        .filter_map(|line| Some((timed(line)?.0, line)))
         .collect();
+    latest.into_values().map(str::to_owned).collect()
+}
+
+pub fn units(jobs: &[SimJob], times: &str) -> Vec<Unit> {
+    let known: BTreeMap<(&str, u64, u64), i64> = times.lines().filter_map(timed).collect();
     let late = FIRST_CANARY_UNITS[FIRST_CANARY_UNITS.len() - 1];
     let mut keyed = Vec::new();
     for (at, job) in jobs.iter().enumerate() {

@@ -759,7 +759,8 @@ fn simulate(target: &Path, logs: &Path, options: &Options, jobs: &[SimJob]) -> S
         let started = Instant::now();
         let finished = run_units(&bin, jobs, &units, options.jobs, (timeout, &times));
         let report = gate::report(&SIM, jobs, &finished, units.len());
-        let _ = fs::write(&times_path, report.times.join("\n") + "\n");
+        let merged = gate::merged_times(&times, &report.times);
+        let _ = fs::write(&times_path, merged.join("\n") + "\n");
         let _ = fs::write(logs.join("sim.log"), report.log.join("\n") + "\n");
         let sim = Step {
             name: "sim".to_owned(),
@@ -1227,7 +1228,7 @@ mod tests {
 
     use nanocode_build_opt::starved::{Reading, Starved, Task};
 
-    use super::{HUNG_EXIT, Processes, Ran, run};
+    use super::{HUNG_EXIT, Processes, Ran, gate, run};
 
     const BUDGET: Duration = Duration::from_secs(1);
     /// Uses a CPU until the process that started it is gone, so that none outlives its test.
@@ -1329,6 +1330,16 @@ mod tests {
         }
         while !processes.reading().tasks.is_empty() {}
         assert!(processes.reading().cpu_before_ns >= seen.cpu_before_ns);
+    }
+
+    #[test]
+    fn a_run_keeps_the_times_of_the_units_it_did_not_finish_and_replaces_the_rest() {
+        let old = "a 0 8 100 150\nb 0 1 200 250\nb 1 8 300 350\n";
+        let finished = ["b 0 1 20 25".to_owned(), "c 0 8 5 5".to_owned()];
+        assert_eq!(
+            gate::merged_times(old, &finished),
+            ["a 0 8 100 150", "b 0 1 20 25", "b 1 8 300 350", "c 0 8 5 5"]
+        );
     }
 
     #[test]
