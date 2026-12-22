@@ -1,3 +1,7 @@
+mod callbacks;
+
+use self::callbacks::{Callbacks, Epoch, Invocation};
+use super::callbacks::{Limits, RETIRED, SOCKET_MESSAGE_BYTES, origin};
 use std::{
     borrow::Cow,
     collections::{HashMap, HashSet},
@@ -11,12 +15,12 @@ use std::{
     time::Duration,
 };
 
-use nanocode_sync::{Atom, Signal, Slot};
+use nanocode_sync::{Atom, Budget, Signal, Slot};
 use nanocode_tool_contracts::{ToolOutput, ToolReceipt};
 
 use nanocode_sync::{
     FutureExt, StreamExt,
-    future::{AbortHandle, Abortable, Either, select},
+    future::{Either, select},
     stream::FuturesUnordered,
 };
 use nanocode_sync::{mpsc, oneshot};
@@ -24,10 +28,10 @@ use serde::Deserialize;
 use serde_json::{Value, value::RawValue};
 
 use super::{
-    Answers, HAND_RESTARTED, LOCAL_TOOLS_UNKNOWN, NOT_RECEIVED, REQUEST_IN_USE, ReceivedCalls,
+    HAND_RESTARTED, LOCAL_TOOLS_UNKNOWN, NOT_RECEIVED, REQUEST_IN_USE, ReceivedCalls,
     RemoteCodeModeHost, RemoteContext, RemoteFrame as Frame, RemoteOperation, RemoteTransport,
-    Uptime, answer_key, asked_key, compact::output_from_raw, encode_output, hand::fit_images,
-    local_tools_key, output_from_wire, oversized,
+    Uptime, compact::output_from_raw, encode_output, hand::fit_images, local_tools_key,
+    output_from_wire, oversized,
 };
 use crate::{
     Tool, ToolDefinition, ToolInput,
@@ -51,6 +55,26 @@ pub type ResumedReply = HostFuture<'static, Result<Option<Value>, CodeModeHostEr
 pub type CallReply = HostFuture<'static, Result<Value, CodeModeHostError>>;
 
 pub type RemoteReply = Result<Option<Value>, String>;
+
+#[derive(Clone)]
+pub enum ResumingRequest {
+    Id(u64),
+    Origin {
+        id: u64,
+        session_id: String,
+        call_id: String,
+        turn_id: Option<String>,
+    },
+}
+
+impl ResumingRequest {
+    #[must_use]
+    pub const fn id(&self) -> u64 {
+        match self {
+            Self::Id(id) | Self::Origin { id, .. } => *id,
+        }
+    }
+}
 
 pub struct RemoteRequest {
     pub id: u64,
@@ -151,18 +175,11 @@ impl Observer {
         self.attached.store(true, Ordering::SeqCst);
     }
 
-    fn deliver(
-        &self,
-        update: Value,
-        answers: &Arc<Answers>,
-        session_id: &str,
-    ) -> Result<(), CodeModeHostError> {
+    fn deliver(&self, update: Value) -> Result<(), CodeModeHostError> {
         let Some(mut observer) = self.current.take() else {
             return Ok(());
         };
-        let delivered = ReceivedCalls::default()
-            .answered(Arc::clone(answers), session_id)
-            .deliver(Some(observer.as_mut()), update);
+        let delivered = ReceivedCalls::default().deliver(Some(observer.as_mut()), update);
         if let Some(newer) = self.current.put(observer) {
             self.current.put(newer);
         }
@@ -172,13 +189,12 @@ impl Observer {
 
 #[derive(Clone)]
 struct CallbackState {
-    tools: Vec<Arc<dyn Tool>>,
+    tools: Option<Vec<Arc<dyn Tool>>>,
     context: RemoteContext,
     generation: u64,
     observer: Arc<Observer>,
+    admitted: bool,
 }
-
-type Callbacks = nanocode_sync::Map<(String, String), CallbackState>;
 
 #[derive(Clone)]
 enum Adoption {
@@ -207,14 +223,6 @@ type Sending<'a> = (
 );
 
 type Encoded = (Frame, Option<String>);
-
-#[derive(Clone)]
-struct Answered {
-    session_id: String,
-    result: Result<Value, String>,
-    text: Option<String>,
-    delivery: RemoteDelivery,
-}
 
 enum Inbound {
     Frame(Frame),
@@ -271,6 +279,7 @@ enum Outgoing {
         delivery: RemoteDelivery,
         waiters: Vec<(u64, Waiter)>,
         idle: bool,
+        epoch: Option<Arc<Epoch>>,
     },
     Forget(u64),
     Probe(u64),
@@ -284,6 +293,7 @@ impl Outgoing {
             delivery,
             idle: false,
             waiters: Vec::new(),
+            epoch: None,
         }
     }
 }
@@ -299,12 +309,57 @@ fn waiter() -> (Waiter, mpsc::UnboundedReceiver<(Inbound, bool)>) {
     )
 }
 
-fn works(operation: &RemoteOperation) -> Option<&str> {
+enum Work {
+    Execute(String),
+    Resumed(String),
+    Wait,
+    Call,
+}
+
+fn works(operation: &RemoteOperation) -> Option<(&str, Work)> {
     match operation {
-        RemoteOperation::Execute { context, .. }
-        | RemoteOperation::Wait { context, .. }
-        | RemoteOperation::Call { context, .. } => Some(&context.session_id),
+        RemoteOperation::Execute { context, .. } => {
+            Some((&context.session_id, Work::Execute(context.call_id.clone())))
+        }
+        RemoteOperation::Wait { context, .. } => Some((&context.session_id, Work::Wait)),
+        RemoteOperation::Call { context, .. } => Some((&context.session_id, Work::Call)),
         _ => None,
+    }
+}
+
+impl Work {
+    fn completed(self, reply: &Inbound) -> Option<String> {
+        #[derive(Deserialize)]
+        struct Yielded {
+            cell: Option<crate::embedded::CodeModeCell>,
+        }
+        if matches!(self, Self::Call) {
+            return None;
+        }
+        let yielded = match reply {
+            Inbound::Frame(Frame::Reply {
+                result: Err(issue), ..
+            })
+            | Inbound::RawReply {
+                result: Err(issue), ..
+            } if issue == LOCAL_TOOLS_UNKNOWN && !matches!(self, Self::Resumed(_)) => return None,
+            Inbound::Frame(Frame::Reply {
+                result: Ok(Some(value)),
+                ..
+            }) => Yielded::deserialize(value).ok(),
+            Inbound::RawReply {
+                result: Ok(Some(raw)),
+                ..
+            } => serde_json::from_str::<Yielded>(raw.get()).ok(),
+            _ => None,
+        };
+        match yielded.and_then(|value| value.cell) {
+            Some(cell) => (!cell.running).then_some(cell.origin_call_id),
+            None => match self {
+                Self::Execute(origin) | Self::Resumed(origin) => Some(origin),
+                _ => None,
+            },
+        }
     }
 }
 
@@ -440,10 +495,9 @@ fn mark_written(pending: &Waiters, ids: &[u64]) {
 struct Client {
     outgoing: mpsc::UnboundedSender<Outgoing>,
     callbacks: Atom<Callbacks>,
-    adoptions: Atom<Adoptions>,
-    receipts: Atom<Receipts>,
-    answers: Arc<Answers>,
-    running: Atom<nanocode_sync::Map<u64, (String, AbortHandle)>>,
+    limits: Limits,
+    delivery: Budget,
+    reply_limit: usize,
     next: AtomicU64,
     turns: Atom<nanocode_sync::Map<String, u64>>,
     operation_timeout: Option<Duration>,
@@ -458,7 +512,6 @@ struct Client {
     local_tools_keyed: Atom<Option<(Vec<ToolDefinition>, String)>>,
     ledger: Option<Arc<dyn RemoteLedger>>,
     unacked: Atom<nanocode_sync::Map<u64, ()>>,
-    served: Atom<nanocode_sync::Map<u64, Arc<Answered>>>,
     _stop: oneshot::Sender<()>,
 }
 
@@ -487,12 +540,20 @@ fn replied(message: String) -> CodeModeHostError {
 
 struct Resumed {
     client: Weak<Client>,
+    epoch: Arc<Epoch>,
     id: u64,
 }
 
 impl Drop for Resumed {
     fn drop(&mut self) {
-        if let Some(client) = self.client.upgrade() {
+        if let Some(client) = self.client.upgrade()
+            && Arc::ptr_eq(&self.epoch, &client.epoch())
+        {
+            if let Some((session, origin, admitted)) = client.retire_recovery(self.id, &self.epoch)
+                && admitted
+            {
+                client.cancel_call(session, origin, Arc::clone(&self.epoch));
+            }
             let _ = client.outgoing.send(Outgoing::Forget(self.id));
         }
     }
@@ -511,87 +572,57 @@ fn executed(result: RemoteReply) -> Result<RemoteReply, CodeModeHostError> {
 fn orphaned(
     client: Weak<Client>,
     id: u64,
-    mut replies: mpsc::UnboundedReceiver<(Inbound, bool)>,
+    replies: mpsc::UnboundedReceiver<(Inbound, bool)>,
 ) -> HostFuture<'static, ()> {
-    Box::pin(async move {
-        while let Some((inbound, from_hand)) = replies.recv().await {
-            let result = match inbound {
-                Inbound::Frame(Frame::Reply { result, .. }) => result,
-                Inbound::RawReply { result, .. } => match raw_to_remote_reply(result) {
-                    Ok(reply) => reply,
-                    Err(_) => return,
-                },
-                _ => continue,
-            };
-            if from_hand
-                && let Ok(result) = executed(result)
-                && let Some(client) = client.upgrade()
-            {
-                client.settle_reply_behind(id, &result, None);
-            }
-            return;
-        }
-    })
+    Box::pin(recovered(client, id, replies).map(drop))
 }
 
 fn resumed(
+    client: &Arc<Client>,
+    id: u64,
+    replies: mpsc::UnboundedReceiver<(Inbound, bool)>,
+) -> ResumedReply {
+    let guard = Resumed {
+        client: Arc::downgrade(client),
+        epoch: client.epoch(),
+        id,
+    };
+    Box::pin(async move { recovered(guard.client.clone(), id, replies).await })
+}
+
+async fn recovered(
     client: Weak<Client>,
     id: u64,
     mut replies: mpsc::UnboundedReceiver<(Inbound, bool)>,
-) -> ResumedReply {
-    Box::pin(async move {
-        let _resumed = Resumed {
-            client: Weak::clone(&client),
-            id,
+) -> Result<Option<Value>, CodeModeHostError> {
+    while let Some((inbound, from_hand)) = replies.recv().await {
+        let result = match inbound {
+            Inbound::Frame(Frame::Reply { result, .. }) => result,
+            Inbound::RawReply { result, .. } => raw_to_remote_reply(result)?,
+            Inbound::Frame(Frame::Update { .. }) => continue,
+            _ => return Err(error("unexpected operation reply")),
         };
-        while let Some((inbound, from_hand)) = replies.recv().await {
-            match inbound {
-                Inbound::Frame(Frame::Reply { result, .. }) => {
-                    let result = match result {
-                        Ok(Some(mut value)) => {
-                            ReceivedCalls::default().execution(&mut value)?;
-                            Ok(Some(value))
-                        }
-                        other => other,
-                    };
-                    if from_hand && let Some(client) = client.upgrade() {
-                        client.settle_reply_behind(id, &result, None);
-                    }
-                    return result.map_err(replied);
-                }
-                Inbound::RawReply { result, .. } => {
-                    let result = raw_to_remote_reply(result)?;
-                    let result = match result {
-                        Ok(Some(mut value)) => {
-                            ReceivedCalls::default().execution(&mut value)?;
-                            Ok(Some(value))
-                        }
-                        other => other,
-                    };
-                    if from_hand && let Some(client) = client.upgrade() {
-                        client.settle_reply_behind(id, &result, None);
-                    }
-                    return result.map_err(replied);
-                }
-                Inbound::Frame(Frame::Update { .. }) => {}
-                _ => return Err(error("unexpected operation reply")),
-            }
+        let result = executed(result)?;
+        if from_hand && let Some(client) = client.upgrade() {
+            client.settle_reply_behind(id, &result, None);
         }
-        Err(error(
-            "remote reply channel closed; operation outcome unknown",
-        ))
-    })
+        return result.map_err(replied);
+    }
+    Err(error(
+        "remote reply channel closed; operation outcome unknown",
+    ))
 }
 
 async fn adopted(
     client: &Weak<Client>,
+    id: u64,
     session_id: &str,
     name: &str,
 ) -> Option<(Option<Arc<dyn Tool>>, RemoteContext)> {
     let timeout = client.upgrade()?.operation_timeout;
     let held = async {
         loop {
-            let signal = match client.upgrade()?.adoption(session_id) {
+            let signal = match client.upgrade()?.adoption(session_id, id)? {
                 Adoption::Held { tools, context } => {
                     let tool = tools
                         .into_iter()
@@ -610,12 +641,6 @@ async fn adopted(
         Either::Left((held, _)) => held,
         Either::Right(_) => None,
     }
-}
-
-fn origin(call_id: &str) -> &str {
-    call_id
-        .rsplit_once("/code-")
-        .map_or(call_id, |(origin, _)| origin)
 }
 
 fn fits(
@@ -807,12 +832,13 @@ impl RemoteActivity {
     #[must_use]
     pub fn busy(&self) -> bool {
         self.0.upgrade().is_some_and(|client| {
-            !client.running.read(nanocode_sync::Map::is_empty)
-                || client.callbacks.read(|callbacks| {
-                    callbacks
+            client.callbacks.read(|callbacks| {
+                callbacks.busy(None)
+                    || callbacks
+                        .origins
                         .values()
                         .any(|state| state.observer.attached.load(Ordering::SeqCst))
-                })
+            })
         })
     }
 }
@@ -831,7 +857,12 @@ impl RemoteClient {
         operation_timeout: Option<Duration>,
         pending: Vec<u64>,
     ) -> (Self, HostFuture<'static, String>, Vec<(u64, ResumedReply)>) {
-        Self::open(link, operation_timeout, pending, true, None)
+        Self::resume_requests(
+            link,
+            operation_timeout,
+            pending.into_iter().map(ResumingRequest::Id).collect(),
+            None,
+        )
     }
 
     pub fn durable(
@@ -840,13 +871,27 @@ impl RemoteClient {
         pending: Vec<u64>,
         ledger: Arc<dyn RemoteLedger>,
     ) -> (Self, HostFuture<'static, String>, Vec<(u64, ResumedReply)>) {
-        Self::open(link, operation_timeout, pending, true, Some(ledger))
+        Self::resume_requests(
+            link,
+            operation_timeout,
+            pending.into_iter().map(ResumingRequest::Id).collect(),
+            Some(ledger),
+        )
+    }
+
+    pub fn resume_requests(
+        link: impl RemoteLink,
+        operation_timeout: Option<Duration>,
+        pending: Vec<ResumingRequest>,
+        ledger: Option<Arc<dyn RemoteLedger>>,
+    ) -> (Self, HostFuture<'static, String>, Vec<(u64, ResumedReply)>) {
+        Self::open(link, operation_timeout, pending, true, ledger)
     }
 
     fn open(
         link: impl RemoteLink,
         operation_timeout: Option<Duration>,
-        pending: Vec<u64>,
+        pending: Vec<ResumingRequest>,
         settles: bool,
         ledger: Option<Arc<dyn RemoteLedger>>,
     ) -> (Self, HostFuture<'static, String>, Vec<(u64, ResumedReply)>) {
@@ -857,48 +902,18 @@ impl RemoteClient {
         let uptime = link.uptime();
         let tool_selection = link.supports_tool_selection();
         let caches_local_tools = link.caches_local_tools();
-        let mut waiters = HashMap::new();
-        let mut receivers = Vec::new();
-        if resumes.is_some() {
-            for id in &pending {
-                let (replies, receiver) = mpsc::unbounded_channel();
-                waiters.insert(
-                    *id,
-                    Waiter {
-                        replies,
-                        written: Arc::new(AtomicBool::new(true)),
-                    },
-                );
-                receivers.push((*id, receiver));
-            }
-            let _ = outgoing.send(Outgoing::frames(
-                vec![Frame::Resume { pending }],
-                RemoteDelivery::Immediate,
-            ));
-        } else {
-            for id in pending {
-                let (replies, receiver) = mpsc::unbounded_channel();
-                let _ = replies.send((
-                    Inbound::RawReply {
-                        id,
-                        result: Err(HAND_RESTARTED.to_owned()),
-                    },
-                    false,
-                ));
-                receivers.push((id, receiver));
-            }
-            let _ = outgoing.send(Outgoing::frames(
-                vec![Frame::Ack { ids: Vec::new() }],
-                RemoteDelivery::Immediate,
-            ));
-        }
+        let reply_limit = max_frame_bytes
+            .map_or(2 * SOCKET_MESSAGE_BYTES, |limit| limit as u64)
+            .min(2 * SOCKET_MESSAGE_BYTES);
         let client = Arc::new(Client {
             outgoing,
             callbacks: Atom::default(),
-            adoptions: Atom::default(),
-            receipts: Atom::default(),
-            answers: Arc::default(),
-            running: Atom::default(),
+            limits: Limits {
+                bytes: Budget::bounded(4 * SOCKET_MESSAGE_BYTES - reply_limit),
+                ..Limits::default()
+            },
+            delivery: Budget::bounded(2 * reply_limit),
+            reply_limit: reply_limit as usize,
             next: AtomicU64::new(nanocode_platform::uuid_v4().as_u64_pair().0 >> 12),
             turns: Atom::default(),
             operation_timeout,
@@ -913,25 +928,58 @@ impl RemoteClient {
             local_tools_keyed: Atom::default(),
             ledger,
             unacked: Atom::default(),
-            served: Atom::default(),
             _stop: stop,
         });
-        let resumed = receivers
-            .into_iter()
-            .map(|(id, receiver)| (id, resumed(Arc::downgrade(&client), id, receiver)))
-            .collect();
+        let mut waiters = HashMap::new();
+        let mut replies = Vec::with_capacity(pending.len());
+        let mut ids = Vec::with_capacity(pending.len());
+        for request in pending {
+            let id = request.id();
+            let (waiter, receiver) = waiter();
+            if client.resumable {
+                client.register_recovery(request);
+                ids.push(id);
+                waiter.written.store(true, Ordering::SeqCst);
+                waiters.insert(id, waiter);
+            } else {
+                let _ = waiter.replies.send((
+                    Inbound::RawReply {
+                        id,
+                        result: Err(HAND_RESTARTED.into()),
+                    },
+                    false,
+                ));
+            }
+            replies.push((id, resumed(&client, id, receiver)));
+        }
+        let first = if client.resumable {
+            Frame::Resume { pending: ids }
+        } else {
+            Frame::Ack { ids }
+        };
+        let _ = client
+            .outgoing
+            .send(Outgoing::frames(vec![first], RemoteDelivery::Immediate));
         let driver = Box::pin(drive(
-            Arc::downgrade(&client),
+            Driver(Arc::downgrade(&client)),
             link,
             resumes,
             frames,
             stopped,
             waiters,
         ));
-        (Self { client }, driver, resumed)
+        (Self { client }, driver, replies)
     }
 
     pub fn probe(&self, id: u64) -> Result<(), CodeModeHostError> {
+        self.probe_request(ResumingRequest::Id(id))
+    }
+
+    pub fn probe_request(&self, request: ResumingRequest) -> Result<(), CodeModeHostError> {
+        let id = request.id();
+        if self.client.ledger.is_some() && self.client.resumable {
+            self.client.register_recovery(request);
+        }
         self.client
             .outgoing
             .send(Outgoing::Probe(id))
@@ -946,6 +994,14 @@ impl RemoteClient {
                 RemoteDelivery::Immediate,
             ))
             .map_err(error)
+    }
+
+    #[must_use]
+    pub fn callback_usage_for_sim(&self) -> (u64, u64) {
+        (
+            self.client.limits.bytes.used_bytes(),
+            self.client.delivery.used_bytes(),
+        )
     }
 
     #[must_use]
@@ -998,6 +1054,7 @@ impl RemoteClient {
                     delivery: RemoteDelivery::Immediate,
                     waiters,
                     idle: false,
+                    epoch: None,
                 })
                 .is_err()
         {
@@ -1036,6 +1093,7 @@ fn prepare_call(
         id,
         session_id: None,
         origin: None,
+        epoch: client.epoch(),
         complete: false,
     };
     let reply = Box::pin(async move {
@@ -1252,12 +1310,14 @@ impl Client {
         Some(Frame::Resume { pending: ids })
     }
 
-    fn adoption(&self, session_id: &str) -> Adoption {
-        self.adoptions.update(|adoptions| {
-            adoptions
-                .entry(session_id.to_owned())
-                .or_insert_with(|| Adoption::Awaited(Arc::default()))
-                .clone()
+    fn adoption(&self, session_id: &str, id: u64) -> Option<Adoption> {
+        self.callbacks.try_update(|book| {
+            book.active(id).then(|| {
+                book.adoptions
+                    .entry(session_id.to_owned())
+                    .or_insert_with(|| Adoption::Awaited(Arc::default()))
+                    .clone()
+            })
         })
     }
 
@@ -1269,58 +1329,74 @@ impl Client {
     ) -> Result<(), CodeModeHostError> {
         let idle = match &frame.0 {
             Frame::Request { operation, .. } => stops(operation).is_some_and(|session_id| {
-                self.callbacks
-                    .read(|callbacks| !callbacks.keys().any(|(session, _)| session == session_id))
-                    && self
-                        .running
-                        .read(|running| !running.values().any(|(session, _)| session == session_id))
+                self.callbacks.read(|book| {
+                    !book
+                        .origins
+                        .keys()
+                        .any(|(session, _)| session == session_id)
+                        && !book.busy(Some(session_id))
+                })
             }),
             _ => false,
         };
-        if let (
-            Frame::Request {
-                operation: RemoteOperation::Cancel { session_id },
-                ..
-            },
-            _,
-        ) = &frame
-        {
-            self.callbacks
-                .update(|callbacks| callbacks.retain(|(session, _), _| session != session_id));
-            self.adoptions.update(|adoptions| {
-                adoptions.remove(session_id);
-            });
-            self.receipts
-                .update(|receipts| receipts.retain(|(session, _), _| session != session_id));
-            self.served
-                .update(|served| served.retain(|_, answered| answered.session_id != *session_id));
-            self.answers.forget(&answer_key(session_id, ""));
-            self.turns.update(|turns| {
-                turns.remove(session_id);
-            });
-            let cancelled = self.running.update(|running| {
-                let cancelled = running
-                    .iter()
-                    .filter(|(_, (session, _))| session == session_id)
-                    .map(|(id, (_, abort))| (*id, abort.clone()))
-                    .collect::<Vec<_>>();
-                for (id, _) in &cancelled {
-                    running.remove(id);
+        let epoch = match &frame.0 {
+            Frame::Request { operation, .. } => match operation {
+                RemoteOperation::Cancel { session_id } => {
+                    let epoch = self.epoch();
+                    self.close_origins(session_id, None, &epoch);
+                    self.turns.update(|turns| turns.remove(session_id));
+                    Some(epoch)
                 }
-                cancelled
-            });
-            for (_, abort) in cancelled {
-                abort.abort();
-            }
-        }
+                RemoteOperation::CancelTurn {
+                    session_id,
+                    turn_id,
+                } => {
+                    let epoch = self.epoch();
+                    self.cancel_turn(session_id, turn_id.as_deref(), &epoch);
+                    Some(epoch)
+                }
+                RemoteOperation::CancelCall {
+                    session_id,
+                    call_id,
+                } => {
+                    let epoch = self.epoch();
+                    self.close_origins(session_id, Some(call_id), &epoch);
+                    Some(epoch)
+                }
+                _ => None,
+            },
+            _ => None,
+        };
         self.outgoing
             .send(Outgoing::Send {
                 frames: vec![frame],
                 delivery,
                 waiters: waiter.into_iter().collect(),
                 idle,
+                epoch,
             })
             .map_err(error)
+    }
+
+    fn cancel_call(&self, session_id: String, call_id: String, epoch: Arc<Epoch>) {
+        if !Arc::ptr_eq(&epoch, &self.epoch()) {
+            return;
+        }
+        let id = self.next.fetch_add(1, Ordering::Relaxed);
+        let frame = self.request_frame(
+            id,
+            RemoteOperation::CancelCall {
+                session_id,
+                call_id,
+            },
+        );
+        let _ = self.outgoing.send(Outgoing::Send {
+            frames: vec![(frame, None)],
+            delivery: RemoteDelivery::Immediate,
+            waiters: Vec::new(),
+            idle: false,
+            epoch: Some(epoch),
+        });
     }
 
     fn receive_inbound(
@@ -1337,7 +1413,29 @@ impl Client {
         }
     }
 
+    fn finish_resumed(&self, id: u64, reply: &Inbound) {
+        let epoch = self.epoch();
+        let Some((session_id, call_id)) = self.take_recovery(id, &epoch) else {
+            return;
+        };
+        let Some(origin) = Work::Resumed(call_id).completed(reply) else {
+            return;
+        };
+        let carrying = matches!(
+            reply,
+            Inbound::Frame(Frame::Reply {
+                result: Ok(Some(_)),
+                ..
+            }) | Inbound::RawReply {
+                result: Ok(Some(_)),
+                ..
+            }
+        );
+        self.retire_origins(&session_id, Some(&origin), &epoch, carrying);
+    }
+
     fn receive_reply(self: &Arc<Self>, id: u64, reply: Inbound, pending: &mut Waiters) {
+        self.finish_resumed(id, &reply);
         let reply = if let Some(waiter) = pending.remove(&id) {
             if self.ledger.is_some() && self.resumable {
                 self.unacked.update(|unacked| unacked.insert(id, ()));
@@ -1376,9 +1474,7 @@ impl Client {
                 }
             }
             Frame::CallbackCancel { id } => {
-                if let Some((_, abort)) = self.running.update(|running| running.remove(&id)) {
-                    abort.abort();
-                }
+                self.cancel_callback(id, None);
             }
             Frame::DetachedUpdate {
                 session_id,
@@ -1386,11 +1482,12 @@ impl Client {
                 update,
             } => {
                 let key = (session_id, origin_call_id);
-                if let Some(observer) = self
-                    .callbacks
-                    .read(|callbacks| callbacks.get(&key).map(|state| Arc::clone(&state.observer)))
-                {
-                    observer.deliver(update, &self.answers, &key.0)?;
+                if let Some(observer) = self.callbacks.read(|book| {
+                    book.origins
+                        .get(&key)
+                        .map(|state| Arc::clone(&state.observer))
+                }) {
+                    observer.deliver(update)?;
                 }
             }
             Frame::DetachedComplete {
@@ -1398,30 +1495,25 @@ impl Client {
                 origin_call_id,
             } => {
                 let key = (session_id, origin_call_id);
-                self.settle(key.0, key.1, None, None);
+                self.settle(key.0, key.1, None, None, &self.epoch());
             }
-            Frame::Callback {
-                id,
-                name,
-                input,
-                freeform,
-                context,
-                hand,
-            } => {
-                if self.served_again(id) {
+            Frame::Callback { .. } => {
+                let Some(invocation) = self.admit(&frame)? else {
                     return Ok(None);
+                };
+                if let Frame::Callback {
+                    id,
+                    name,
+                    input,
+                    freeform,
+                    context,
+                    hand,
+                } = frame
+                {
+                    return Ok(Some(
+                        self.callback(id, name, input, freeform, context, hand, invocation),
+                    ));
                 }
-                let mut kept = input.clone();
-                if let (Some(hand), Value::Object(fields)) = (&hand, &mut kept) {
-                    fields.insert("hand".into(), Value::String(hand.clone()));
-                }
-                self.answers.keep(
-                    answer_key(&context.session_id, &asked_key(&context.call_id)),
-                    kept,
-                );
-                return Ok(Some(
-                    self.callback(id, name, input, freeform, context, hand),
-                ));
             }
             _ => return Err(error("unexpected runner frame")),
         }
@@ -1437,47 +1529,139 @@ impl Client {
         freeform: bool,
         context: RemoteContext,
         hand: Option<String>,
+        invocation: Invocation,
     ) -> HostFuture<'static, ()> {
-        let recorded = answer_key(&context.session_id, &context.call_id);
-        let answers = Arc::clone(&self.answers);
-        let key = (
-            context.session_id.clone(),
-            origin(&context.call_id).to_owned(),
-        );
-        let local = self.callbacks.read(|callbacks| {
-            callbacks.get(&key).map(|state| {
-                (
-                    state
-                        .tools
-                        .iter()
-                        .find(|tool| tool.definition().name() == name)
-                        .cloned(),
-                    state.context.clone(),
-                )
-            })
+        let Invocation {
+            state,
+            held,
+            stop,
+            input: charge,
+            slot,
+        } = invocation;
+        let local = state.tools.map(|tools| {
+            (
+                tools
+                    .into_iter()
+                    .find(|tool| tool.definition().name() == name),
+                state.context,
+            )
         });
         let adopter = Arc::downgrade(self);
         let hands = Option::clone(&self.hands.get());
         let durable = self.ledger.is_some();
-        let session_id = context.session_id.clone();
         let delivery = if hand.is_some() {
             RemoteDelivery::Immediate
         } else {
             RemoteDelivery::Durable
         };
-        let (abort, registration) = AbortHandle::new_pair();
-        self.running.update(|running| {
-            running.insert(id, (context.session_id.clone(), abort.clone()));
-        });
-        let outgoing = self.outgoing.clone();
         let client = Arc::downgrade(self);
-        let held = self
-            .receipts
-            .update(|receipts| Arc::downgrade(receipts.entry(key.clone()).or_default()));
-        let max_frame_bytes = self.max_frame_bytes;
         let nested_call_id = context.call_id.clone();
         Box::pin(async move {
-            let hold = |output: &mut ToolOutput| {
+            let local = if let Some(local) = local {
+                Some(local)
+            } else {
+                let waiting = adopted(&adopter, id, &context.session_id, &name);
+                let Either::Right((local, _)) = select(pin!(stop.wait()), pin!(waiting)).await
+                else {
+                    return;
+                };
+                local
+            };
+            if stop.is_fired() || !client.upgrade().is_some_and(|client| client.active(id)) {
+                return;
+            }
+            let execution = async move {
+                if hand.is_none() && name == crate::embedded::COPY_HOST_TOOL {
+                    let (_, mut authoritative) = local.ok_or_else(|| {
+                        error("brain callback origin for cross-hand copy unavailable")
+                    })?;
+                    let hands = hands
+                        .or_else(|| {
+                            adopter
+                                .upgrade()
+                                .and_then(|client| Option::clone(&client.hands.get()))
+                        })
+                        .ok_or_else(|| error("this brain does not route cross-hand copy"))?;
+                    let req = super::parse_copy_request(input)?;
+                    authoritative.call_id = context.call_id;
+                    let owned = authoritative.owned();
+                    let output = hands
+                        .copy(
+                            req.from_hand.as_deref(),
+                            &req.from_path,
+                            req.to_hand.as_deref(),
+                            &req.to_path,
+                            owned.as_context().with_deferred_output(),
+                        )
+                        .await;
+                    return Ok(output);
+                }
+                if let Some(hand) = hand {
+                    let (_, mut authoritative) = local.ok_or_else(|| {
+                        error(format!(
+                            "brain callback origin for `{name}` on hand `{hand}` unavailable"
+                        ))
+                    })?;
+                    let hands = hands
+                        .or_else(|| {
+                            adopter
+                                .upgrade()
+                                .and_then(|client| Option::clone(&client.hands.get()))
+                        })
+                        .ok_or_else(|| error("this brain does not route calls between hands"))?;
+                    authoritative.call_id = context.call_id;
+                    let owned = authoritative.owned();
+                    let output = if durable {
+                        hands
+                            .call_once(
+                                &hand,
+                                &name,
+                                input,
+                                owned.as_context().with_deferred_output(),
+                            )
+                            .await
+                    } else {
+                        hands
+                            .call(
+                                &hand,
+                                &name,
+                                input,
+                                owned.as_context().with_deferred_output(),
+                            )
+                            .await
+                    };
+                    return Ok(output);
+                }
+                let Some((Some(tool), mut authoritative)) = local else {
+                    return Err(error(format!("brain callback tool `{name}` unavailable")));
+                };
+                authoritative.call_id = context.call_id;
+                let owned = authoritative.owned();
+                let input = if freeform {
+                    Ok(ToolInput::Freeform(
+                        input
+                            .as_str()
+                            .ok_or_else(|| error("freeform callback must be a string"))?
+                            .into(),
+                    ))
+                } else {
+                    nested_tool_input(&tool.definition(), &name, input)
+                };
+                let output = match input {
+                    Ok(input) => tool
+                        .execute(input, owned.as_context().with_deferred_output())
+                        .await
+                        .map_err(error)?,
+                    Err(refused) => refused,
+                };
+                Ok(output)
+            };
+            let mut result = execution.await;
+            drop((slot, charge));
+            let Some(client) = client.upgrade().filter(|client| client.active(id)) else {
+                return;
+            };
+            if let Ok(output) = &mut result {
                 let receipts = output.take_receipts();
                 if !receipts.is_empty()
                     && let Some(held) = held.upgrade()
@@ -1491,182 +1675,37 @@ impl Client {
                                 .iter()
                                 .cloned()
                                 .map(|r| (nested_call_id.clone(), r)),
-                        );
+                        )
                     });
                 }
-                answers.record(recorded.clone(), output);
-            };
-            let execution = Abortable::new(
-                async move {
-                    let local = match local {
-                        Some(local) => Some(local),
-                        None => adopted(&adopter, &context.session_id, &name).await,
-                    };
-                    if hand.is_none() && name == crate::embedded::COPY_HOST_TOOL {
-                        let (_, mut authoritative) = local.ok_or_else(|| {
-                            error("brain callback origin for cross-hand copy unavailable")
-                        })?;
-                        let hands = hands
-                            .or_else(|| {
-                                adopter
-                                    .upgrade()
-                                    .and_then(|client| Option::clone(&client.hands.get()))
-                            })
-                            .ok_or_else(|| error("this brain does not route cross-hand copy"))?;
-                        let req = super::parse_copy_request(input)?;
-                        authoritative.call_id = context.call_id;
-                        let owned = authoritative.owned();
-                        let mut output = hands
-                            .copy(
-                                req.from_hand.as_deref(),
-                                &req.from_path,
-                                req.to_hand.as_deref(),
-                                &req.to_path,
-                                owned.as_context().with_deferred_output(),
-                            )
-                            .await;
-                        hold(&mut output);
-                        return encode_output(output);
-                    }
-                    if let Some(hand) = hand {
-                        let (_, mut authoritative) = local.ok_or_else(|| {
-                            error(format!(
-                                "brain callback origin for `{name}` on hand `{hand}` unavailable"
-                            ))
-                        })?;
-                        let hands = hands
-                            .or_else(|| {
-                                adopter
-                                    .upgrade()
-                                    .and_then(|client| Option::clone(&client.hands.get()))
-                            })
-                            .ok_or_else(|| {
-                                error("this brain does not route calls between hands")
-                            })?;
-                        authoritative.call_id = context.call_id;
-                        let owned = authoritative.owned();
-                        let mut output = if durable {
-                            hands
-                                .call_once(
-                                    &hand,
-                                    &name,
-                                    input,
-                                    owned.as_context().with_deferred_output(),
-                                )
-                                .await
-                        } else {
-                            hands
-                                .call(
-                                    &hand,
-                                    &name,
-                                    input,
-                                    owned.as_context().with_deferred_output(),
-                                )
-                                .await
-                        };
-                        hold(&mut output);
-                        return encode_output(output);
-                    }
-                    let Some((Some(tool), mut authoritative)) = local else {
-                        return Err(error(format!("brain callback tool `{name}` unavailable")));
-                    };
-                    authoritative.call_id = context.call_id;
-                    let owned = authoritative.owned();
-                    let input = if freeform {
-                        Ok(ToolInput::Freeform(
-                            input
-                                .as_str()
-                                .ok_or_else(|| error("freeform callback must be a string"))?
-                                .into(),
-                        ))
-                    } else {
-                        nested_tool_input(&tool.definition(), &name, input)
-                    };
-                    let mut output = match input {
-                        Ok(input) => tool
-                            .execute(input, owned.as_context().with_deferred_output())
-                            .await
-                            .map_err(error)?,
-                        Err(refused) => refused,
-                    };
-                    hold(&mut output);
-                    encode_output(output)
-                },
-                registration,
-            );
-            if let Ok(result) = execution.await {
-                let mut frame = Frame::CallbackResult {
-                    id,
-                    result: result.map_err(|issue: CodeModeHostError| issue.to_string()),
-                };
-                let text = match fits(&frame, max_frame_bytes) {
-                    Ok(text) => text,
-                    Err(issue) => match max_frame_bytes.and_then(|limit| fit_images(&frame, limit))
-                    {
-                        Some((fitted, text)) => {
-                            frame = fitted;
-                            Some(text)
-                        }
-                        None => {
-                            frame = Frame::CallbackResult {
-                                id,
-                                result: Err(format!(
-                                    "{issue}; the brain callback's result was not sent"
-                                )),
-                            };
-                            None
-                        }
-                    },
-                };
-                if let (Some(client), Frame::CallbackResult { result, .. }) =
-                    (client.upgrade(), &frame)
-                {
-                    let answered = Arc::new(Answered {
-                        session_id: session_id.clone(),
-                        result: result.clone(),
-                        text: text.clone(),
-                        delivery,
-                    });
-                    client
-                        .served
-                        .update(|served| served.insert(id, Arc::clone(&answered)));
-                }
-                let _ = outgoing.send(Outgoing::Send {
-                    frames: vec![(frame, text)],
-                    delivery,
-                    waiters: Vec::new(),
-                    idle: false,
-                });
             }
-            if let Some(client) = client.upgrade() {
-                client.running.update(|running| {
-                    running.remove(&id);
-                });
+            let frame = Frame::CallbackResult {
+                id,
+                result: result
+                    .and_then(encode_output)
+                    .map_err(|issue: CodeModeHostError| issue.to_string()),
+            };
+            let limit = client.reply_limit;
+            match frame.encode(limit) {
+                Ok(text) => client.complete(id, frame, text.len(), delivery),
+                Err(issue) => {
+                    if let Some((fitted, text)) = fit_images(&frame, limit) {
+                        client.complete(id, fitted, text.len(), delivery);
+                    } else {
+                        let failure = Frame::CallbackResult {
+                            id,
+                            result: Err(format!(
+                                "{issue}; the brain callback's result was not sent"
+                            )),
+                        };
+                        match failure.encode(limit) {
+                            Ok(text) => client.complete(id, failure, text.len(), delivery),
+                            Err(_) => client.cancel_callback(id, Some(RETIRED)),
+                        }
+                    }
+                }
             }
         })
-    }
-
-    fn served_again(&self, id: u64) -> bool {
-        if self.running.read(|running| running.contains_key(&id)) {
-            return true;
-        }
-        let again = self.served.read(|served| served.get(&id).cloned());
-        let Some(answered) = again else {
-            return false;
-        };
-        let _ = self.outgoing.send(Outgoing::Send {
-            frames: vec![(
-                Frame::CallbackResult {
-                    id,
-                    result: answered.result.clone(),
-                },
-                answered.text.clone(),
-            )],
-            delivery: answered.delivery,
-            waiters: Vec::new(),
-            idle: false,
-        });
-        true
     }
 
     fn resume_pending(&self, pending: &Waiters) -> Result<(), CodeModeHostError> {
@@ -1689,19 +1728,12 @@ impl Client {
     }
 
     fn clear_callbacks(&self) {
-        for (_, (_, abort)) in self.running.update(std::mem::take) {
-            abort.abort();
-        }
-        self.callbacks.set(nanocode_sync::Map::new());
-        self.receipts.set(nanocode_sync::Map::new());
-        self.served.set(nanocode_sync::Map::new());
-        self.answers.forget("");
+        self.callbacks.set(Callbacks::default());
     }
 
     fn terminate(&self, message: &str, pending: &mut Waiters) {
         self.failure.set(Some(message.to_owned()));
         self.clear_callbacks();
-        self.adoptions.set(nanocode_sync::Map::new());
         fail_pending(
             pending,
             &format!(
@@ -1729,10 +1761,9 @@ impl Client {
 
     fn mark_truncated(&self, session_id: &str, origin: &str) {
         let key = (session_id.to_owned(), origin.to_owned());
-        let held = self
-            .receipts
-            .update(|receipts| Arc::clone(receipts.entry(key.clone()).or_default()));
-        held.update(|held| held.truncated = true);
+        if let Some(held) = self.callbacks.read(|book| book.receipts.get(&key).cloned()) {
+            held.update(|held| held.truncated = true);
+        }
     }
 
     fn settle(
@@ -1741,14 +1772,9 @@ impl Client {
         origin: String,
         carrier: Option<(&str, Option<&str>)>,
         execution: Option<&CodeModeExecution>,
+        epoch: &Arc<Epoch>,
     ) {
-        self.answers
-            .forget(&answer_key(&session_id, &format!("{origin}/")));
-        let key = (session_id, origin);
-        self.callbacks.update(|callbacks| {
-            callbacks.remove(&key);
-        });
-        let held = self.receipts.update(|receipts| receipts.remove(&key));
+        let held = self.close_origins(&session_id, Some(&origin), epoch);
         if let (Some(held), Some((call_id, turn_id)), Some(execution)) = (held, carrier, execution)
         {
             let state = held.update(std::mem::take);
@@ -1887,18 +1913,33 @@ fn drain_outgoing(frames: &mut mpsc::UnboundedReceiver<Outgoing>, pending: &mut 
     }
 }
 
+struct Driver(Weak<Client>);
+
+impl Drop for Driver {
+    fn drop(&mut self) {
+        if let Some(client) = self.0.upgrade()
+            && client.failure.read(Option::is_none)
+        {
+            client.failure.set(Some(LOCAL_CLOSED.into()));
+            client.clear_callbacks();
+        }
+    }
+}
+
 async fn drive(
-    client: Weak<Client>,
+    driver: Driver,
     link: impl RemoteLink,
     mut runtime: Option<String>,
     mut frames: mpsc::UnboundedReceiver<Outgoing>,
     mut stopped: oneshot::Receiver<()>,
     mut pending: Waiters,
 ) -> String {
+    let client = &driver.0;
     let mut callbacks = FuturesUnordered::new();
+    let mut recorders = FuturesUnordered::new();
     let mut acks = Vec::new();
     let mut ack_due = None;
-    let mut dispatched: HashMap<u64, String> = HashMap::new();
+    let mut dispatched: HashMap<u64, (String, Work)> = HashMap::new();
     let mut controls: HashSet<u64> = HashSet::new();
     let mut boundaries: HashMap<String, Vec<Frame>> = HashMap::new();
     let mut quieted: HashSet<String> = HashSet::new();
@@ -2003,6 +2044,7 @@ async fn drive(
                                         mark_written(&pending, &ids);
                                     }
                                     callbacks = FuturesUnordered::new();
+                                    recorders = FuturesUnordered::new();
                                     acks.clear();
                                     ack_due = None;
                                     dispatched.clear();
@@ -2034,7 +2076,16 @@ async fn drive(
                                 {
                                     quieted.insert(session);
                                 }
-                                dispatched.remove(&id);
+                                if let Some((session, work)) = dispatched.remove(&id)
+                                    && let Some(origin) = work.completed(&inbound)
+                                {
+                                    client.retire_origins(
+                                        &session,
+                                        Some(&origin),
+                                        &client.epoch(),
+                                        true,
+                                    );
+                                }
                                 let control = controls.remove(&id);
                                 let unawaited = control || !pending.contains_key(&id);
                                 let recorded = client.ledger.is_some() && !control;
@@ -2070,7 +2121,18 @@ async fn drive(
                                 delivery: mut needs,
                                 waiters,
                                 idle,
+                                epoch,
                             }) => {
+                                if let Some(epoch) = epoch
+                                    && client
+                                        .upgrade()
+                                        .is_none_or(|client| !Arc::ptr_eq(&epoch, &client.epoch()))
+                                {
+                                    let ids: Vec<u64> = waiters.iter().map(|(id, _)| *id).collect();
+                                    pending.extend(waiters);
+                                    Client::refuse(&ids, HAND_RESTARTED, &mut pending);
+                                    continue;
+                                }
                                 let mut skipped = Vec::new();
                                 let frames =
                                     quiet(&mut quieted, &mut cancelling, frames, &mut skipped);
@@ -2079,15 +2141,18 @@ async fn drive(
                                     let Frame::Request { id, operation, .. } = frame else {
                                         continue;
                                     };
-                                    if works(operation).is_none() {
+                                    let work = works(operation);
+                                    if work.is_none() {
                                         controls.insert(*id);
                                     }
-                                    if let Some(session) = works(operation) {
-                                        dispatched.insert(*id, session.to_owned());
+                                    if let Some((session, work)) = work {
+                                        dispatched.insert(*id, (session.to_owned(), work));
                                     } else if let Some(session) = stops(operation)
                                         && idle
                                         && waiters.iter().any(|(waiting, _)| waiting == id)
-                                        && !dispatched.values().any(|working| working == session)
+                                        && !dispatched
+                                            .values()
+                                            .any(|(working, _)| working == session)
                                     {
                                         needs = RemoteDelivery::Immediate;
                                         settled.push(*id);
@@ -2106,13 +2171,13 @@ async fn drive(
                                     && let Some((kept, recorder)) = client.orphan(id, &waiter)
                                 {
                                     pending.insert(id, kept);
-                                    callbacks.push(recorder);
+                                    recorders.push(recorder);
                                 }
                             }
-                            Some(Outgoing::Probe(id)) => {
+                            Some(Outgoing::Probe(request)) => {
                                 if let Some(client) = client.upgrade()
                                     && let Some(resume) =
-                                        client.probe(id, &mut pending, &mut callbacks)
+                                        client.probe(request, &mut pending, &mut recorders)
                                 {
                                     batch.push((resume, None));
                                 }
@@ -2147,8 +2212,22 @@ async fn drive(
                         sending = Some((link.send_encoded(batch, delivery), ids, settled));
                         continue;
                     }
+                    if let Some(send) = client
+                        .upgrade()
+                        .and_then(|client| client.next_callback(&link))
+                    {
+                        sending = Some((send, Vec::new(), Vec::new()));
+                        continue;
+                    }
                 }
-                while let Poll::Ready(Some(())) = callbacks.poll_next_unpin(cx) {
+                while let Poll::Ready(Some(())) = recorders.poll_next_unpin(cx) {
+                    progressed = true;
+                }
+                while client
+                    .upgrade()
+                    .is_some_and(|client| client.delivery_available())
+                    && let Poll::Ready(Some(())) = callbacks.poll_next_unpin(cx)
+                {
                     link.changed();
                     progressed = true;
                 }
@@ -2164,6 +2243,7 @@ async fn drive(
         result
     };
     drop(callbacks);
+    drop(recorders);
     frames.close();
     drain_outgoing(&mut frames, &mut pending);
     let message = result.map_or_else(|issue| issue.to_string(), |()| LOCAL_CLOSED.to_owned());
@@ -2178,30 +2258,40 @@ struct Pending {
     client: Arc<Client>,
     id: u64,
     session_id: Option<String>,
-    origin: Option<(String, String)>,
+    origin: Option<String>,
+    epoch: Arc<Epoch>,
     complete: bool,
 }
 
 impl Drop for Pending {
     fn drop(&mut self) {
         let _ = self.client.outgoing.send(Outgoing::Forget(self.id));
-        if !self.complete {
+        if !self.complete
+            && Arc::ptr_eq(&self.epoch, &self.client.epoch())
+            && let Some(session_id) = self.session_id.take()
+        {
             if let Some(origin) = self.origin.take() {
-                self.client.settle(origin.0, origin.1, None, None);
+                self.client
+                    .close_origins(&session_id, Some(&origin), &self.epoch);
             }
-            if let Some(session_id) = self.session_id.take() {
-                let id = self.client.next.fetch_add(1, Ordering::Relaxed);
-                let _ = self.client.outgoing.send(Outgoing::frames(
-                    vec![self.client.request_frame(
+            self.client.cancel_turn(&session_id, None, &self.epoch);
+            let id = self.client.next.fetch_add(1, Ordering::Relaxed);
+            let _ = self.client.outgoing.send(Outgoing::Send {
+                frames: vec![(
+                    self.client.request_frame(
                         id,
                         RemoteOperation::CancelTurn {
                             session_id,
                             turn_id: None,
                         },
-                    )],
-                    RemoteDelivery::Immediate,
-                ));
-            }
+                    ),
+                    None,
+                )],
+                delivery: RemoteDelivery::Immediate,
+                idle: false,
+                waiters: Vec::new(),
+                epoch: Some(Arc::clone(&self.epoch)),
+            });
         }
     }
 }
@@ -2259,6 +2349,7 @@ impl RemoteClient {
         let text = fits(&frame, client.max_frame_bytes)
             .map_err(|issue| error(format!("{issue}; the operation was not dispatched")))?;
         client.record(id, recorded.as_ref(), barrier).await?;
+        let epoch = client.epoch();
         if let Some(context) = executed {
             let generation = client
                 .turns
@@ -2266,16 +2357,21 @@ impl RemoteClient {
                 .unwrap_or(0);
             let key = (context.session_id.clone(), context.call_id.clone());
             let state = CallbackState {
-                tools,
+                tools: Some(tools),
                 context,
                 generation,
                 observer: Arc::default(),
+                admitted: false,
             };
-            client.callbacks.modify(|callbacks| {
-                if callbacks.contains_key(&key) {
+            client.callbacks.modify(|book| {
+                if !Arc::ptr_eq(&book.epoch, &epoch) {
+                    return Err(error(RESTART_UNSENT));
+                }
+                if book.receipts.contains_key(&key) {
                     return Err(error("callback origin is already active"));
                 }
-                callbacks.insert(key.clone(), state.clone());
+                book.origins.insert(key.clone(), state.clone());
+                book.receipts.entry(key.clone()).or_default();
                 Ok(())
             })?;
         }
@@ -2284,7 +2380,8 @@ impl RemoteClient {
             client: Arc::clone(client),
             id,
             session_id: session_id.clone(),
-            origin: session_id.clone().zip(origin_call_id.clone()),
+            origin: origin_call_id.clone(),
+            epoch: epoch.clone(),
             complete: false,
         };
         client
@@ -2293,17 +2390,21 @@ impl RemoteClient {
         let elapsed =
             "remote operation deadline elapsed; outcome unknown; cancellation requested; no retry";
         let mut deadline_at = client.deadline(requested);
+        let mut timed_out = false;
         let result: Result<Option<CodeModeExecution>, CodeModeHostError> = async {
-            let mut received = match &session_id {
-                Some(session_id) => {
-                    ReceivedCalls::default().answered(Arc::clone(&client.answers), session_id)
-                }
-                None => ReceivedCalls::default(),
-            };
+            let mut received = ReceivedCalls::default();
             let mut undelivered = None;
-            while let Some((inbound, from_hand)) =
-                recv_within(&mut replies, deadline_at, client, elapsed).await?
-            {
+            loop {
+                let next = match recv_within(&mut replies, deadline_at, client, elapsed).await {
+                    Ok(next) => next,
+                    Err(issue) => {
+                        timed_out = true;
+                        return Err(issue);
+                    }
+                };
+                let Some((inbound, from_hand)) = next else {
+                    break;
+                };
                 let frame = match inbound {
                     Inbound::Frame(frame) => frame,
                     Inbound::RawReply { id, result } => Frame::Reply {
@@ -2389,6 +2490,10 @@ impl RemoteClient {
             ))
         }
         .await;
+        guard.complete = true;
+        if !Arc::ptr_eq(&epoch, &client.epoch()) {
+            return result;
+        }
         if let (Some(session), Ok(Some(execution))) = (&session_id, &result)
             && let Some(cell) = execution.cell.as_ref().filter(|cell| cell.running)
         {
@@ -2398,7 +2503,7 @@ impl RemoteClient {
                 .unwrap_or(0);
             let key = (session.clone(), cell.origin_call_id.clone());
             client.callbacks.update(|callbacks| {
-                if let Some(state) = callbacks.get_mut(&key) {
+                if let Some(state) = callbacks.origins.get_mut(&key) {
                     state.generation = generation;
                 }
             });
@@ -2418,7 +2523,7 @@ impl RemoteClient {
                     None => origin_call_id,
                 },
                 Err(_) => origin_call_id,
-                Ok(None) => None,
+                Ok(None) => origin_call_id,
             };
             if let Some(origin) = completed {
                 let (carrier, execution) = match (&result, &carrier) {
@@ -2427,10 +2532,18 @@ impl RemoteClient {
                     }
                     _ => (None, None),
                 };
-                client.settle(session_id, origin, carrier, execution);
+                client.settle(
+                    session_id.clone(),
+                    origin.clone(),
+                    carrier,
+                    execution,
+                    &epoch,
+                );
+                if timed_out {
+                    client.cancel_call(session_id, origin, epoch);
+                }
             }
         }
-        guard.complete = true;
         result
     }
 
@@ -2465,10 +2578,10 @@ impl RemoteTransport for RemoteClient {
                 ..context.clone()
             },
         };
-        let previous = self
-            .client
-            .adoptions
-            .update(|adoptions| adoptions.insert(context.session_id.clone(), held.clone()));
+        let previous = self.client.callbacks.update(|book| {
+            book.adoptions
+                .insert(context.session_id.clone(), held.clone())
+        });
         if let Some(Adoption::Awaited(signal)) = previous {
             signal.fire();
         }
@@ -2484,6 +2597,7 @@ impl RemoteTransport for RemoteClient {
             origin,
             Some((&context.call_id, context.turn_id.as_deref())),
             Some(execution),
+            &self.client.epoch(),
         );
     }
     fn request<'a>(
@@ -2541,6 +2655,7 @@ impl RemoteTransport for RemoteClient {
                 id,
                 session_id: None,
                 origin: None,
+                epoch: client.epoch(),
                 complete: false,
             };
             client
@@ -2654,7 +2769,7 @@ impl RemoteTransport for RemoteClient {
             .read(|turns| turns.get(session_id).copied())
             .unwrap_or(0);
         let callbacks = self.client.callbacks.get();
-        for ((session, origin), state) in callbacks.iter() {
+        for ((session, origin), state) in callbacks.origins.iter() {
             if session == session_id && state.generation == generation {
                 state.observer.attach(factory(origin));
             }

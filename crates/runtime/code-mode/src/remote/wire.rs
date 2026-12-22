@@ -11,7 +11,7 @@ pub const WIRE_CHUNK_BYTES_MAX: usize = 512 * 1024;
 const WIRE_WINDOW_BYTES_MAX: u64 = 1_u64 << WIRE_WINDOW_LOG;
 const LENGTH_PREFIX_BYTES: usize = 4;
 const PENDING_SHRINK_THRESHOLD: usize = 256 * 1024;
-const BATCH_OUTPUT_FLOOR: usize = 4 * 1024 * 1024;
+pub(super) const BATCH_OUTPUT_FLOOR: usize = 4 * 1024 * 1024;
 
 #[must_use]
 pub fn negotiate_wire(header: Option<&str>) -> Option<&'static str> {
@@ -54,6 +54,56 @@ impl WireText for std::sync::Arc<String> {
 impl WireText for std::sync::Arc<str> {
     fn as_wire_str(&self) -> &str {
         self
+    }
+}
+
+#[derive(Clone, Default)]
+pub struct CallbackWindow(super::callbacks::Limits);
+
+pub struct QueuedCallback {
+    _frames: nanocode_sync::Reservation,
+    _bytes: nanocode_sync::Reservation,
+}
+
+impl CallbackWindow {
+    pub(super) fn used_bytes(&self) -> u64 {
+        self.0.bytes.used_bytes()
+    }
+
+    pub fn receive(
+        &self,
+        text: String,
+    ) -> Result<(String, Option<QueuedCallback>), CodeModeHostError> {
+        let charge = self
+            .charge(std::slice::from_ref(&text))
+            .map_err(|issue| CodeModeHostError::new(issue.to_string()))?;
+        Ok((text, charge))
+    }
+
+    pub fn charge(
+        &self,
+        frames: &[impl WireText],
+    ) -> Result<Option<QueuedCallback>, CodeModeHostError> {
+        let mut bytes = 0_u64;
+        let mut count = 0;
+        for frame in frames {
+            let text = frame.as_wire_str();
+            let tag = text
+                .strip_prefix(r#"{"type":""#)
+                .and_then(|tail| tail.split_once('"'));
+            if tag.is_none_or(|(tag, _)| tag.starts_with("callback") || tag.contains('\\')) {
+                count += 1;
+                bytes += text.len() as u64;
+            }
+        }
+        if count == 0 {
+            return Ok(None);
+        }
+        let full = || CodeModeHostError::unsent("callback transport queue exhausted");
+        Ok(Some(QueuedCallback {
+            _frames: self.0.calls.try_reserve(count).ok_or_else(full)?,
+            _bytes: self.0.bytes.try_reserve(bytes).ok_or_else(full)?,
+        }))
     }
 }
 

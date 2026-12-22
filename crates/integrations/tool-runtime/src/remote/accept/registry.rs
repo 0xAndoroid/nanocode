@@ -17,6 +17,7 @@ use crate::remote::{
     Carried, HAND_RESTARTED, NOT_RECEIVED, PEER_CLOSED, REQUEST_IN_USE, RemoteBarrier,
     RemoteCatalog, RemoteCatalogs, RemoteClient, RemoteContext, RemoteDelivery, RemoteFrame,
     RemoteLedger, RemoteLink, RemoteOperation, RemoteReply, RemoteRequest, RemoteTransport,
+    ResumingRequest,
 };
 
 #[derive(Clone, Debug)]
@@ -678,7 +679,7 @@ impl Acceptor {
         let recorded = resumes
             .clone()
             .unwrap_or_else(|| nanocode_platform::uuid_v4().to_string());
-        let pending = self.requests.pending(&key, &recorded).await?;
+        let pending = self.requests.pending_requests(&key, &recorded).await?;
         if self.resume(&key, &wire, &catalog, socket_id) {
             return Ok(attached(self, wire, key));
         }
@@ -693,7 +694,7 @@ impl Acceptor {
             runtime: recorded.clone(),
             changes: Arc::clone(&self.changes),
         };
-        let (client, driver, resumed) = RemoteClient::durable(
+        let (client, driver, resumed) = RemoteClient::resume_requests(
             Shared {
                 redial: Arc::clone(&redial),
                 caches_local_tools: catalog.caches_local_tools,
@@ -701,7 +702,7 @@ impl Acceptor {
             },
             self.options.operation_timeout,
             pending,
-            Arc::new(ledger),
+            Some(Arc::new(ledger)),
         );
         let entry = Runtime {
             generation: socket_id,
@@ -801,7 +802,14 @@ impl Acceptor {
                 .filter(|runtime| runtime.recorded.as_ref() == record.runtime)?;
             Some((runtime.client.clone(), runtime.socket?))
         })?;
-        client.probe(record.id).ok()?;
+        client
+            .probe_request(ResumingRequest::Origin {
+                id: record.id,
+                session_id: record.session_id.clone(),
+                call_id: record.call_id.clone(),
+                turn_id: record.turn_id.clone(),
+            })
+            .ok()?;
         Some(socket)
     }
 

@@ -3,7 +3,7 @@ use std::sync::Arc;
 use nanocode_durability_core::{Migrated, Migration, Sql, SqlRow, SqlStatement, StoreError};
 
 use crate::embedded::HostFuture;
-use crate::remote::{Carried, RemoteBarrier, RemoteReply};
+use crate::remote::{Carried, RemoteBarrier, RemoteReply, ResumingRequest};
 
 pub struct PendingRequest {
     pub id: u64,
@@ -42,6 +42,20 @@ pub trait HandRequests: Send + Sync + 'static {
         key: &'a str,
         runtime: &'a str,
     ) -> HostFuture<'a, Result<Vec<u64>, String>>;
+    fn pending_requests<'a>(
+        &'a self,
+        key: &'a str,
+        runtime: &'a str,
+    ) -> HostFuture<'a, Result<Vec<ResumingRequest>, String>> {
+        Box::pin(async move {
+            Ok(self
+                .pending(key, runtime)
+                .await?
+                .into_iter()
+                .map(ResumingRequest::Id)
+                .collect())
+        })
+    }
     fn find<'a>(
         &'a self,
         session_id: &'a str,
@@ -70,8 +84,8 @@ const REPLIED: Dialects = [
     "UPDATE nanocode_hand_requests SET reply = $4::text WHERE key = $1::text AND runtime = $2::text AND id = $3::text AND reply IS NULL",
 ];
 const PENDING: Dialects = [
-    "SELECT id FROM nanocode_hand_requests WHERE key = ?1 AND runtime = ?2 AND reply IS NULL",
-    "SELECT id FROM nanocode_hand_requests WHERE key = $1::text AND runtime = $2::text AND reply IS NULL",
+    "SELECT id, session_id, call_id, turn_id FROM nanocode_hand_requests WHERE key = ?1 AND runtime = ?2 AND reply IS NULL",
+    "SELECT id, session_id, call_id, turn_id FROM nanocode_hand_requests WHERE key = $1::text AND runtime = $2::text AND reply IS NULL",
 ];
 const FIND: Dialects = [
     "SELECT id, key, runtime, turn_id, reply FROM nanocode_hand_requests WHERE session_id = ?1 AND call_id = ?2",
@@ -221,10 +235,32 @@ impl HandRequests for SqlRequests {
         runtime: &'a str,
     ) -> HostFuture<'a, Result<Vec<u64>, String>> {
         Box::pin(async move {
+            Ok(self
+                .pending_requests(key, runtime)
+                .await?
+                .iter()
+                .map(ResumingRequest::id)
+                .collect())
+        })
+    }
+
+    fn pending_requests<'a>(
+        &'a self,
+        key: &'a str,
+        runtime: &'a str,
+    ) -> HostFuture<'a, Result<Vec<ResumingRequest>, String>> {
+        Box::pin(async move {
             self.run("hand_requests_pending", &PENDING, vec![key, runtime])
                 .await?
                 .iter()
-                .map(|row| id(column(row, 0)?))
+                .map(|row| {
+                    Ok(ResumingRequest::Origin {
+                        id: id(column(row, 0)?)?,
+                        session_id: column(row, 1)?.to_owned(),
+                        call_id: column(row, 2)?.to_owned(),
+                        turn_id: serde_json::from_str(column(row, 3)?).map_err(encoded)?,
+                    })
+                })
                 .collect()
         })
     }

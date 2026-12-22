@@ -71,6 +71,8 @@ pub enum CellCallsMutation {
     ClippedDispatchWarning,
     CellDropsReceipts,
     ExposeDispatch,
+    LoseCallbackAnswer,
+    SkipCallbackRetire,
     ForceRemote10sYield,
     RestartClosesLink,
     CellsUngated,
@@ -83,7 +85,7 @@ pub enum CellCallsMutation {
 }
 
 impl CellCallsMutation {
-    const ALL: [Self; 22] = [
+    const ALL: [Self; 24] = [
         Self::None,
         Self::CrossResults,
         Self::NestedEndsFirst,
@@ -97,6 +99,8 @@ impl CellCallsMutation {
         Self::ClippedDispatchWarning,
         Self::CellDropsReceipts,
         Self::ExposeDispatch,
+        Self::LoseCallbackAnswer,
+        Self::SkipCallbackRetire,
         Self::ForceRemote10sYield,
         Self::RestartClosesLink,
         Self::CellsUngated,
@@ -129,6 +133,8 @@ impl CellCallsMutation {
             Self::ClippedDispatchWarning => "clipped_dispatch_warning",
             Self::CellDropsReceipts => "cell_drops_receipts",
             Self::ExposeDispatch => "expose_dispatch",
+            Self::LoseCallbackAnswer => "lose_callback_answer",
+            Self::SkipCallbackRetire => "skip_callback_retire",
             Self::ForceRemote10sYield => "force_remote_10s_yield",
             Self::RestartClosesLink => "restart_closes_link",
             Self::CellsUngated => "cells_ungated",
@@ -260,6 +266,8 @@ const fn code_mode_mutation(mutation: CellCallsMutation) -> CodeModeMutation {
         CellCallsMutation::FailureDropsDelivered => CodeModeMutation::FailureDropsDelivered,
         CellCallsMutation::LostDispatchWarning => CodeModeMutation::LostDispatchWarning,
         CellCallsMutation::ClippedDispatchWarning => CodeModeMutation::ClippedDispatchWarning,
+        CellCallsMutation::LoseCallbackAnswer => CodeModeMutation::LoseCallbackAnswer,
+        CellCallsMutation::SkipCallbackRetire => CodeModeMutation::SkipCallbackRetire,
         CellCallsMutation::ForceRemote10sYield => CodeModeMutation::ForceRemote10sYield,
         CellCallsMutation::PythonTimeoutNoAdvice => CodeModeMutation::PythonTimeoutNoAdvice,
         _ => CodeModeMutation::None,
@@ -518,6 +526,7 @@ impl CodeModeToolset for TimedBashToolset {
 }
 
 struct RemoteYieldSession {
+    brain: HandBrain,
     tools: Arc<TimedBashToolset>,
 }
 
@@ -529,6 +538,12 @@ impl HandSession for RemoteYieldSession {
         observer: &'a mut dyn CodeModeObserver,
     ) -> HostFuture<'a, Result<CodeModeExecution, CodeModeHostError>> {
         Box::pin(async move {
+            if source == "callback-pressure" {
+                return restart::callbacks::pressure::cell(&self.brain, context, observer).await;
+            }
+            if source == "callback-probe" {
+                return restart::callbacks::cell(&self.brain, context).await;
+            }
             let body = source
                 .strip_prefix("// @exec:")
                 .and_then(|rest| rest.split_once('\n').map(|(_, tail)| tail))
@@ -600,6 +615,7 @@ impl HandSession for RemoteYieldSession {
 }
 
 struct RemoteYieldHandHost {
+    brain: Arc<nanocode_sync::Slot<HandBrain>>,
     tools: Arc<TimedBashToolset>,
 }
 
@@ -633,9 +649,11 @@ impl HandHost for RemoteYieldHandHost {
         &self,
         _session_id: &str,
         _excluded: Vec<String>,
-        _brain: HandBrain,
+        brain: HandBrain,
     ) -> Result<Arc<dyn HandSession>, CodeModeHostError> {
+        self.brain.put(brain.clone());
         Ok(Arc::new(RemoteYieldSession {
+            brain,
             tools: Arc::clone(&self.tools),
         }))
     }
@@ -655,6 +673,7 @@ impl HandHost for RemoteYieldHandHost {
 }
 
 struct InMemoryRemoteLink {
+    limit: Option<usize>,
     executor: HandCore,
     connection: u64,
     from_hand: nanocode_sync::Slot<mpsc::UnboundedReceiver<String>>,
@@ -665,12 +684,21 @@ struct InMemoryRemoteLink {
 }
 
 impl RemoteLink for InMemoryRemoteLink {
+    fn max_frame_bytes(&self) -> Option<usize> {
+        self.limit
+    }
+
     fn send(
         &self,
         frames: Vec<RemoteFrame>,
         _delivery: RemoteDelivery,
     ) -> HostFuture<'_, Result<(), CodeModeHostError>> {
         for frame in frames {
+            if self.limit.is_some()
+                && let Err(issue) = restart::callbacks::pressure::wire(&frame)
+            {
+                return Box::pin(async move { Err(issue) });
+            }
             if let RemoteFrame::Request {
                 ref operation,
                 extend_yield,
@@ -714,6 +742,9 @@ impl RemoteLink for InMemoryRemoteLink {
             };
             let frame: RemoteFrame = serde_json::from_str(&text)
                 .map_err(|error| CodeModeHostError::new(error.to_string()))?;
+            if self.limit.is_some() {
+                restart::callbacks::pressure::wire(&frame)?;
+            }
             if let RemoteFrame::Update { ref update, .. } = frame
                 && let Some(ms) = update.get("await_ms").and_then(Value::as_u64)
             {
@@ -763,6 +794,7 @@ fn spin_remote<T>(
 
 fn remote_default_yield(
     seed: u64,
+    verbose: bool,
     mutation: CellCallsMutation,
     clock: &Clock,
 ) -> Result<(), String> {
@@ -776,7 +808,9 @@ fn remote_default_yield(
         started: Arc::clone(&started),
         finished: Arc::clone(&finished),
     });
+    let brain = Arc::default();
     let host = Arc::new(RemoteYieldHandHost {
+        brain: Arc::clone(&brain),
         tools: Arc::clone(&tools),
     });
     let (executor, hand_driver) = HandCore::new(
@@ -792,7 +826,8 @@ fn remote_default_yield(
     let await_ms_seen = Arc::new(AtomicU64::new(0));
     let extend_yield_seen = Arc::new(AtomicBool::new(false));
     let link = InMemoryRemoteLink {
-        executor: executor.clone(),
+        limit: None,
+        executor,
         connection: connection_id,
         from_hand: nanocode_sync::Slot::new(Some(from_hand)),
         blackhole: Arc::clone(&blackhole),
@@ -807,6 +842,17 @@ fn remote_default_yield(
             let _ = client_driver.await;
         }),
     ];
+    if matches!(
+        mutation,
+        CellCallsMutation::None
+            | CellCallsMutation::LoseCallbackAnswer
+            | CellCallsMutation::SkipCallbackRetire
+    ) {
+        restart::callbacks::pressure::run(&tools, clock, verbose)?;
+        restart::callbacks::round_trip(&client, &brain, &mut spawned, clock)?;
+        restart::callbacks::retire::run(clock, verbose)?;
+        restart::callbacks::check()?;
+    }
     let remote_host = client.into_host(Vec::new());
     let session = format!("remote-yield-{seed}");
     let _keep_connection = connection;
@@ -1141,7 +1187,7 @@ fn severed_cell(seed: u64, mutation: CellCallsMutation) -> Result<(), String> {
     Ok(())
 }
 
-fn simulate(seed: u64, mutation: CellCallsMutation) -> CellCallsOutcome {
+fn simulate(seed: u64, mutation: CellCallsMutation, verbose: bool) -> CellCallsOutcome {
     let mut rng = Rng::derive(seed, "cell_calls");
     let calls = rng.range(CALLS_MIN, CALLS_MAX);
     let batch = rng.range(1, BATCH_MAX);
@@ -1175,7 +1221,7 @@ fn simulate(seed: u64, mutation: CellCallsMutation) -> CellCallsOutcome {
     let remote_yield = {
         let clock = Clock::new();
         crate::host::entered(seed, &clock, || {
-            remote_default_yield(seed, mutation, &clock)
+            remote_default_yield(seed, verbose, mutation, &clock)
         })
     };
     crate::host::enter(seed, &Clock::new());
@@ -1266,7 +1312,7 @@ pub fn judge(
         }
         return None;
     }
-    let first = simulate(seed, mutation);
+    let first = simulate(seed, mutation, verbose);
     totals.add(&first.stats);
     if verbose {
         println!("seed {seed} digest {:016x} {}", first.digest, first.shape);
@@ -1276,7 +1322,7 @@ pub fn judge(
             .wrong
             .map(|message| format!("{} :: {message}", first.shape));
     }
-    let second = simulate(seed, mutation);
+    let second = simulate(seed, mutation, false);
     (second.digest != first.digest || second.wrong.is_some()).then(|| {
         format!(
             "{} :: nondeterminism: trace digest {:016x} then {:016x}",

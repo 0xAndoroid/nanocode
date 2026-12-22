@@ -12,17 +12,17 @@ use nanocode_sync::{mpsc, oneshot};
 
 #[cfg(not(target_family = "wasm"))]
 use super::wire::WireDecoder;
-use super::wire::{WIRE_CHUNK_BYTES_MAX, WireEncoder};
+use super::wire::{CallbackWindow, QueuedCallback, WIRE_CHUNK_BYTES_MAX, WireEncoder};
 use super::{PEER_CLOSED, RemoteDelivery, RemoteFrame, RemoteLink};
 use crate::embedded::{CodeModeHostError, HostFuture};
 
 const STREAM_LOST: &str = "the message stream was lost when its reader could not start";
 const READER_STOPPED: &str = "the message stream's reader stopped";
 
-type Received = Result<String, String>;
+type Received = Result<(String, Option<QueuedCallback>), String>;
 
 enum Queued<M> {
-    Frames(Vec<String>),
+    Frames(Vec<String>, Option<QueuedCallback>),
     Raw(Vec<M>),
 }
 
@@ -30,6 +30,7 @@ type Writes<M> = mpsc::UnboundedSender<(Queued<M>, Option<oneshot::Sender<bool>>
 
 pub struct MessageWriter<M> {
     writes: Writes<M>,
+    window: CallbackWindow,
     failed: Arc<AtomicBool>,
 }
 
@@ -37,6 +38,7 @@ impl<M> Clone for MessageWriter<M> {
     fn clone(&self) -> Self {
         Self {
             writes: self.writes.clone(),
+            window: self.window.clone(),
             failed: Arc::clone(&self.failed),
         }
     }
@@ -140,13 +142,17 @@ impl<M: Send + 'static> MessageWriter<M> {
         let failed_writer = Arc::clone(&failed);
         let writer = async move {
             let mut waiting = Vec::new();
+            let mut charges = Vec::new();
             let mut batch = Vec::new();
             while let Some(write) = written.recv().await {
                 let mut wrote = true;
                 let mut next = Some(write);
                 while let Some((queued, done)) = next.take() {
                     match queued {
-                        Queued::Frames(frames) => batch.extend(frames),
+                        Queued::Frames(frames, charge) => {
+                            batch.extend(frames);
+                            charges.extend(charge);
+                        }
                         Queued::Raw(messages) => {
                             if !batch.is_empty() {
                                 if wrote {
@@ -173,6 +179,7 @@ impl<M: Send + 'static> MessageWriter<M> {
                     }
                 }
                 wrote = wrote && sink.flush().await.is_ok();
+                charges.clear();
                 for done in waiting.drain(..) {
                     let _ = done.send(wrote);
                 }
@@ -183,7 +190,14 @@ impl<M: Send + 'static> MessageWriter<M> {
             }
             let _ = sink.close().await;
         };
-        (Self { writes, failed }, writer)
+        (
+            Self {
+                writes,
+                failed,
+                window: CallbackWindow::default(),
+            },
+            writer,
+        )
     }
 
     #[cfg(not(target_family = "wasm"))]
@@ -221,8 +235,9 @@ impl<M: Send + 'static> MessageWriter<M> {
 
     pub async fn write_frames(&self, frames: Vec<String>) -> Result<(), CodeModeHostError> {
         let (done, written) = oneshot::channel();
+        let charge = self.window.charge(&frames)?;
         self.writes
-            .send((Queued::Frames(frames), Some(done)))
+            .send((Queued::Frames(frames, charge), Some(done)))
             .map_err(|_| write_failed())?;
         match written.await {
             Ok(true) => Ok(()),
@@ -234,8 +249,9 @@ impl<M: Send + 'static> MessageWriter<M> {
         if self.failed.load(Ordering::Acquire) {
             return Err(write_failed());
         }
+        let charge = self.window.charge(&frames)?;
         self.writes
-            .send((Queued::Frames(frames), None))
+            .send((Queued::Frames(frames, charge), None))
             .map_err(|_| write_failed())
     }
 
@@ -356,7 +372,7 @@ impl<St, M> MessageLink<St, M> {
                 }
             }
         }
-        Ok(frames)
+        Ok(frames.into_iter().map(|(text, _)| text).collect())
     }
 }
 
@@ -463,9 +479,13 @@ where
     St: Stream<Item = Result<String, E>> + Unpin,
     E: Display,
 {
+    let window = CallbackWindow::default();
     while let Some(item) = stream.next().await {
-        let mapped = item.map_err(|error| error.to_string());
-        if tx.send(mapped).is_err() {
+        let mapped = item
+            .map_err(|error| error.to_string())
+            .and_then(|text| window.receive(text).map_err(|issue| issue.to_string()));
+        let failed = mapped.is_err();
+        if tx.send(mapped).is_err() || failed {
             return;
         }
     }
@@ -510,9 +530,19 @@ where
     let answered = Arc::new(AtomicU64::new(0));
     let (replies, pong) = (writer.clone(), Arc::clone(&answered));
     let (tx, rx) = mpsc::unbounded_channel::<Received>();
+    let (stop, mut stopped) = oneshot::channel::<()>();
     nanocode_platform::spawn_task(async move {
+        let window = CallbackWindow::default();
+        let enqueue = |text| {
+            let incoming = window.receive(text).map_err(|issue| issue.to_string());
+            let failed = incoming.is_err();
+            tx.send(incoming).is_ok() && !failed
+        };
         let mut stream = std::pin::pin!(stream);
-        while let Some(item) = stream.next().await {
+        while let Some(item) = nanocode_sync::select! {
+            item = stream.next() => item,
+            _ = &mut stopped => None,
+        } {
             let message = item.map(classify).map_err(drop);
             match message {
                 Ok(SocketMessage::Text(text)) => match decoder.as_ref() {
@@ -521,7 +551,7 @@ where
                         return;
                     }
                     None => {
-                        if tx.send(Ok(text)).is_err() {
+                        if !enqueue(text) {
                             return;
                         }
                     }
@@ -530,7 +560,7 @@ where
                     Some(decoder) => match decoder.decode(&bytes) {
                         Ok(frames) => {
                             for frame in frames {
-                                if tx.send(Ok(frame)).is_err() {
+                                if !enqueue(frame) {
                                     return;
                                 }
                             }
@@ -567,15 +597,18 @@ where
     });
     let link = MessageLink::from_channel(rx, writer.clone(), max_frame_bytes, resumes);
     let heartbeat = async move {
+        let _stop = stop;
         let mut heartbeat = nanocode_platform::interval(interval);
         loop {
             heartbeat.tick().await;
             let last = start + std::time::Duration::from_millis(answered.load(Ordering::Relaxed));
-            if last.elapsed() >= timeout {
+            let Some(remaining) = timeout.checked_sub(last.elapsed()) else {
                 return "heartbeat lost";
-            }
-            if writer.send(ping()).await.is_err() {
-                return "socket write failed";
+            };
+            match nanocode_platform::timeout(remaining, writer.send(ping())).await {
+                Ok(Ok(())) => {}
+                Ok(Err(_)) => return "socket write failed",
+                Err(_) => return "socket write deadline elapsed",
             }
         }
     };

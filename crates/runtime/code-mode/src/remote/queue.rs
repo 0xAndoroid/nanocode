@@ -17,7 +17,7 @@ use serde_json::Value;
 
 use super::{
     NOT_RECEIVED, RemoteClient, RemoteContext, RemoteLink, RemoteOperation, RemoteTransport,
-    output_from_wire,
+    ResumingRequest, output_from_wire,
 };
 use crate::embedded::CodeModeHostError;
 
@@ -161,9 +161,18 @@ pub async fn serve_queue<Q: CommandQueue>(
     let first = queue.poll().await?;
     let mut flights: HashMap<String, String> = HashMap::new();
     let mut stopped: HashMap<String, String> = HashMap::new();
-    let pending = first.calls.iter().map(QueuedCall::request_id).collect();
+    let pending = first
+        .calls
+        .iter()
+        .map(|call| ResumingRequest::Origin {
+            id: call.request_id(),
+            session_id: call.context.session_id.clone(),
+            call_id: call.context.call_id.clone(),
+            turn_id: call.context.turn_id.clone(),
+        })
+        .collect();
     let (client, driver, resumed) =
-        RemoteClient::resuming(link, options.operation_timeout, pending);
+        RemoteClient::resume_requests(link, options.operation_timeout, pending, None);
     let mut driver = nanocode_platform::spawn_task(driver);
     let mut replies: FuturesUnordered<Replied> = FuturesUnordered::new();
     for (call, (request, reply)) in first.calls.iter().zip(resumed) {

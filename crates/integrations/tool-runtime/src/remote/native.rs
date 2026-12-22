@@ -6,6 +6,7 @@ use crate::{
     embedded::{HandCalls, OwnedToolContext},
     runtime::ToolRuntime,
 };
+use nanocode_code_mode::remote::wire::{CallbackWindow, QueuedCallback, WireText};
 use nanocode_sync::{Sink, SinkExt, Stream, StreamExt};
 use serde_json::Value;
 use std::{
@@ -656,6 +657,38 @@ async fn write_all<
     result
 }
 
+struct QueuedText<T> {
+    text: T,
+    _charge: Option<QueuedCallback>,
+}
+
+impl<T: WireText> WireText for QueuedText<T> {
+    fn as_wire_str(&self) -> &str {
+        self.text.as_wire_str()
+    }
+}
+
+#[derive(Clone)]
+struct SocketWriter<T> {
+    tx: mpsc::UnboundedSender<QueuedText<T>>,
+    window: CallbackWindow,
+}
+
+impl<T: WireText> SocketWriter<T> {
+    fn send(&self, text: T) -> Result<(), (T, CodeModeHostError)> {
+        let charge = match self.window.charge(std::slice::from_ref(&text)) {
+            Ok(charge) => charge,
+            Err(issue) => return Err((text, issue)),
+        };
+        self.tx
+            .send(QueuedText {
+                text,
+                _charge: charge,
+            })
+            .map_err(|issue| (issue.0.text, CodeModeHostError::unsent(LOCAL_CLOSED)))
+    }
+}
+
 struct Writer(nanocode_executor::JoinHandle<Result<(), CodeModeHostError>>);
 impl Drop for Writer {
     fn drop(&mut self) {
@@ -671,7 +704,7 @@ fn writer<
     liveness: Arc<Liveness>,
     reason: Arc<Atom<Option<&'static str>>>,
     mut encoder: Option<WireEncoder>,
-) -> (mpsc::UnboundedSender<T>, Writer) {
+) -> (SocketWriter<T>, Writer) {
     let (tx, mut rx) = mpsc::unbounded_channel();
     let task = nanocode_platform::spawn_task(async move {
         let period = policy.request_timeout / 2;
@@ -713,7 +746,13 @@ fn writer<
             }
         }
     });
-    (tx, Writer(task))
+    (
+        SocketWriter {
+            tx,
+            window: CallbackWindow::default(),
+        },
+        Writer(task),
+    )
 }
 
 impl SocketTransport {
@@ -976,9 +1015,10 @@ async fn open_leg<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
         Arc::clone(&shutdown.reason),
         encoder,
     );
-    let (rx_tx, rx_rx) = mpsc::unbounded_channel::<Result<String, CodeModeHostError>>();
+    let incoming = CallbackWindow::default();
+    let (rx_tx, rx_rx) = mpsc::unbounded_channel::<Incoming>();
     for text in buffered {
-        let _ = rx_tx.send(Ok(text));
+        let _ = rx_tx.send(Ok(incoming.receive(text)?));
     }
     let stopped_reader = Arc::clone(&shutdown.token);
     let liveness_reader = Arc::clone(&liveness);
@@ -1015,7 +1055,9 @@ async fn open_leg<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
                 }
                 Received::Frames(Ok(Some(frames))) => {
                     for frame in frames {
-                        if rx_tx.send(Ok(frame)).is_err() {
+                        let received = incoming.receive(frame);
+                        let failed = received.is_err();
+                        if rx_tx.send(received).is_err() || failed {
                             return;
                         }
                     }
@@ -1054,9 +1096,11 @@ async fn open_leg<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     Ok((link, catalog))
 }
 
+type Incoming = Result<(String, Option<QueuedCallback>), CodeModeHostError>;
+
 struct SocketRxGuard<'a> {
-    slot: &'a Slot<mpsc::UnboundedReceiver<Result<String, CodeModeHostError>>>,
-    rx: Option<mpsc::UnboundedReceiver<Result<String, CodeModeHostError>>>,
+    slot: &'a Slot<mpsc::UnboundedReceiver<Incoming>>,
+    rx: Option<mpsc::UnboundedReceiver<Incoming>>,
 }
 
 impl Drop for SocketRxGuard<'_> {
@@ -1068,11 +1112,11 @@ impl Drop for SocketRxGuard<'_> {
 }
 
 struct SocketLink {
-    rx: Slot<mpsc::UnboundedReceiver<Result<String, CodeModeHostError>>>,
+    rx: Slot<mpsc::UnboundedReceiver<Incoming>>,
     pending_error: Slot<CodeModeHostError>,
     close_tx: Slot<nanocode_sync::oneshot::Sender<()>>,
     reader_task: Slot<nanocode_executor::JoinHandle<()>>,
-    wire: Atom<Option<mpsc::UnboundedSender<String>>>,
+    wire: Atom<Option<SocketWriter<String>>>,
     max_frame_bytes: usize,
     tool_selection: bool,
     caches_local_tools: bool,
@@ -1119,7 +1163,7 @@ impl SocketLink {
                 }
             }
         }
-        Ok(frames)
+        Ok(frames.into_iter().map(|(text, _)| text).collect())
     }
 }
 
@@ -1153,13 +1197,11 @@ impl RemoteLink for SocketLink {
             .map_err(|issue| CodeModeHostError::unsent(issue.message()))
             .and_then(|texts| match &*self.wire.get() {
                 Some(wire) => texts.into_iter().enumerate().try_for_each(|(index, text)| {
-                    wire.send(text).map_err(|issue| {
-                        if index == 0 {
-                            CodeModeHostError::unsent(issue.to_string())
-                        } else {
-                            error(issue)
-                        }
-                    })
+                    wire.send(text).map_err(
+                        |(_, issue)| {
+                            if index == 0 { issue } else { error(issue) }
+                        },
+                    )
                 }),
                 None => Err(CodeModeHostError::unsent(LOCAL_CLOSED)),
             });
@@ -1207,10 +1249,10 @@ impl RedialLeg for SocketLink {
         let mut texts = texts.into_iter();
         let mut first = true;
         while let Some(text) = texts.next() {
-            if let Err(issue) = wire.send(text) {
+            if let Err((text, issue)) = wire.send(text) {
                 let failure = error(&issue);
                 if first {
-                    return Sent::Unsent(std::iter::once(issue.0).chain(texts).collect(), failure);
+                    return Sent::Unsent(std::iter::once(text).chain(texts).collect(), failure);
                 }
                 return Sent::Partly(failure);
             }
@@ -1805,27 +1847,18 @@ async fn serve_link<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     let (wire, mut writer) =
         writer::<_, Arc<String>>(sink, policy, Arc::clone(liveness), Arc::default(), encoder);
     let answers = wire.clone();
-    let mut connection = match &meter {
-        Some(meter) => {
-            let (metered, mut frames) = mpsc::unbounded_channel::<String>();
-            let meter = Arc::clone(meter);
-            nanocode_platform::spawn_task(async move {
-                while let Some(frame) = frames.recv().await {
-                    if wire.send(Arc::new(meter.stamp(frame))).is_err() {
-                        return;
-                    }
-                }
-            });
-            match role {
-                Role::Current => core.connect(metered, policy.max_frame_bytes),
-                Role::Standby => core.standby(metered, policy.max_frame_bytes),
-            }
-        }
-        None => match role {
-            Role::Current => core.connect_shared(wire, policy.max_frame_bytes),
-            Role::Standby => core.standby_shared(wire, policy.max_frame_bytes),
+    let pricing = meter.clone();
+    let mut connection = core.connect_writer(
+        move |text| {
+            let text = match &pricing {
+                Some(meter) => Arc::new(meter.stamp(Arc::unwrap_or_clone(text))),
+                None => text,
+            };
+            wire.send(text).map_err(|(_, issue)| issue)
         },
-    };
+        policy.max_frame_bytes,
+        role == Role::Standby,
+    );
     let mut open = true;
     let result = async {
         loop {

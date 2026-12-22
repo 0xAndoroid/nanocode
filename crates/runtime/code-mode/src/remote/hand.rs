@@ -15,9 +15,10 @@ use nanocode_tool_contracts::RunningTask;
 use serde_json::{Map, Value, json};
 
 use super::{
-    Answers, HandCapability, HandEnvironment, HandHostInfo, HandPermission, LOCAL_TOOLS_UNKNOWN,
+    HandCapability, HandEnvironment, HandHostInfo, HandPermission, LOCAL_TOOLS_UNKNOWN,
     NOT_RECEIVED, PeerOperation, REQUEST_IN_USE, RemoteContext, RemoteFrame as Frame,
-    RemoteOperation, SentCalls, asked_key,
+    RemoteOperation, SentCalls,
+    callbacks::{Limits, MAX_BUFFERED_FRAMES, REFUSED, RETIRED, origin},
     compact::{FastCallEncode, encode_call_reply_fast},
     encode_output, output_from_wire,
 };
@@ -38,8 +39,6 @@ const CALLBACK_DROPPED: &str = "the hand's connection to its brain dropped while
 const NO_CELLS: &str = "this hand has no cells for the session: it restarted or reconnected since the cell started, so the cell's outcome is unknown";
 
 const DEFAULT_CALLBACK_HOLD: Duration = Duration::from_secs(60);
-
-const MAX_BUFFERED_FRAMES: usize = 1024;
 
 const BACKLOG_OVERFLOWED: &str = "the hand held more frames for its brain than it can buffer while the link was down; it starts a new runtime, so the brain reports the old one's outcomes as unknown";
 
@@ -388,6 +387,7 @@ impl Cancel {
 enum OutboundWire {
     Owned(mpsc::UnboundedSender<String>),
     Shared(mpsc::UnboundedSender<Arc<String>>),
+    Writer(Arc<dyn Fn(Arc<String>) -> Result<(), CodeModeHostError> + Send + Sync>),
 }
 
 impl OutboundWire {
@@ -397,6 +397,10 @@ impl OutboundWire {
                 let reason = error(&issue);
                 (issue.0, reason)
             }),
+            Self::Writer(write) => {
+                let text = Arc::new(text);
+                write(text.clone()).map_err(|issue| (Arc::unwrap_or_clone(text), issue))
+            }
             Self::Shared(wire) => wire.send(Arc::new(text)).map_err(|issue| {
                 let reason = error(&issue);
                 let text = Arc::try_unwrap(issue.0).unwrap_or_else(|shared| String::clone(&shared));
@@ -409,6 +413,7 @@ impl OutboundWire {
         match self {
             Self::Owned(wire) => wire.send(String::clone(&text)).map_err(error),
             Self::Shared(wire) => wire.send(text).map_err(error),
+            Self::Writer(write) => write(text),
         }
     }
 }
@@ -532,9 +537,6 @@ impl Outgoing {
     }
     fn epoch(&self) -> u64 {
         self.epoch.load(Ordering::SeqCst)
-    }
-    fn connected(&self) -> bool {
-        self.wire.get().is_some()
     }
     fn push(&self, text: String) -> Result<(), CodeModeHostError> {
         self.offer(text).map_err(|(_, issue)| issue)
@@ -943,12 +945,6 @@ fn cut_output(outgoing: &Outgoing, frame: &mut Frame) -> Option<String> {
     }
 }
 
-fn origin(call_id: &str) -> &str {
-    call_id
-        .rsplit_once("/code-")
-        .map_or(call_id, |(origin, _)| origin)
-}
-
 fn update_call_id<'a>(update: &CodeModeUpdate<'a>) -> &'a str {
     match update {
         CodeModeUpdate::NestedCallStarted { call_id, .. } => call_id,
@@ -1035,162 +1031,247 @@ impl CodeModeObserver for DetachedObserver {
     }
 }
 
-type CallbackReply = Arc<Slot<oneshot::Sender<Result<Value, String>>>>;
+#[derive(Clone)]
+enum PendingPhase {
+    Waiting {
+        frame: Arc<String>,
+        held: bool,
+        _bytes: Arc<nanocode_sync::Reservation>,
+    },
+    Answered(Arc<Slot<CallbackAnswer>>),
+}
+
+struct CallbackAnswer {
+    result: Result<Value, String>,
+    _charge: super::wire::QueuedCallback,
+}
 
 #[derive(Clone)]
 struct PendingCallback {
-    reply: CallbackReply,
-    frame: Arc<str>,
-    held: Arc<AtomicBool>,
+    wake: Arc<Signal>,
+    phase: PendingPhase,
+    origin: Arc<LastActivity>,
+    _slot: Arc<nanocode_sync::Reservation>,
+}
+
+#[derive(Clone, Default)]
+struct PendingCallbacks {
+    requests: nanocode_sync::Map<u64, PendingCallback>,
+    holding: Option<u64>,
 }
 
 struct CallbackBus {
     outgoing: Outgoing,
-    pending: Atom<nanocode_sync::Map<u64, PendingCallback>>,
+    pending: Atom<PendingCallbacks>,
     next: AtomicU64,
     timeout: Option<Duration>,
-    holding: AtomicBool,
-    answers: Arc<Answers>,
+    limits: Limits,
+    incoming: super::wire::CallbackWindow,
 }
 
 impl CallbackBus {
-    fn hold(&self) {
-        self.pending.read(|pending| {
-            for entry in pending.values() {
-                entry.held.store(true, Ordering::SeqCst);
+    fn hold(&self, connection: u64) {
+        self.pending.update(|pending| {
+            pending.holding = Some(connection);
+            for (_, entry) in pending.requests.iter_mut() {
+                if let PendingPhase::Waiting { held, .. } = &mut entry.phase {
+                    *held = true;
+                }
             }
         });
-        self.holding.store(true, Ordering::SeqCst);
     }
 
-    fn take_held(&self) -> Vec<String> {
-        self.holding.store(false, Ordering::SeqCst);
-        self.pending.read(|pending| {
-            let mut held = pending
-                .iter()
-                .filter(|(_, entry)| entry.held.swap(false, Ordering::SeqCst))
-                .map(|(id, entry)| (*id, entry.frame.to_string()))
-                .collect::<Vec<_>>();
-            held.sort_unstable_by_key(|(id, _)| *id);
-            held.into_iter().map(|(_, frame)| frame).collect()
-        })
+    fn take_held(&self) -> Vec<(u64, PendingCallback)> {
+        let mut frames = self.pending.update(|pending| {
+            pending.holding = None;
+            let mut frames = Vec::new();
+            for (id, entry) in pending.requests.iter_mut() {
+                if let PendingPhase::Waiting { held, .. } = &mut entry.phase
+                    && std::mem::take(held)
+                {
+                    frames.push((*id, entry.clone()));
+                }
+            }
+            frames
+        });
+        frames.sort_unstable_by_key(|(id, _)| *id);
+        frames
     }
 
-    fn fail_pending(&self) {
-        self.holding.store(false, Ordering::SeqCst);
-        for (_, entry) in self.pending.update(std::mem::take) {
-            if let Some(reply) = entry.reply.take() {
-                let _ = reply.send(Err(CALLBACK_DROPPED.into()));
+    fn fail_pending(&self, connection: Option<u64>) {
+        if let Some(pending) = self.pending.try_update(|state| {
+            (connection.is_none() || state.holding == connection).then(|| std::mem::take(state))
+        }) {
+            for (_, entry) in pending.requests {
+                entry.wake.fire();
             }
         }
     }
 
-    fn answer(&self, id: u64, result: Result<Value, String>) {
-        if let Some(reply) = self
-            .pending
-            .update(|pending| pending.remove(&id))
-            .and_then(|entry| entry.reply.take())
-        {
-            let _ = reply.send(result);
+    fn retire(&self, origin: &Arc<LastActivity>, echo: bool) {
+        let cancelled = self.pending.update(|pending| {
+            let mut cancelled = Vec::new();
+            pending.requests.retain(|id, entry| {
+                if !Arc::ptr_eq(&entry.origin, origin) {
+                    return true;
+                }
+                cancelled.push((*id, entry.wake.clone()));
+                false
+            });
+            cancelled
+        });
+        for (id, wake) in cancelled {
+            wake.fire();
+            if echo {
+                let _ = self.outgoing.send(&Frame::CallbackCancel { id });
+            }
+        }
+    }
+
+    fn answer(&self, id: u64, result: Result<Value, String>, charge: super::wire::QueuedCallback) {
+        let answer = (!crate::sim::mutated(crate::sim::Mutation::LoseCallbackAnswer)).then_some(
+            CallbackAnswer {
+                result,
+                _charge: charge,
+            },
+        );
+        let phase = PendingPhase::Answered(Arc::new(Slot::new(answer)));
+        if let Some(wake) = self.pending.try_update(|pending| {
+            let entry = pending.requests.get_mut(&id)?;
+            if !matches!(entry.phase, PendingPhase::Waiting { .. }) {
+                return None;
+            }
+            entry.phase = phase.clone();
+            Some(entry.wake.clone())
+        }) {
+            wake.fire();
         }
     }
 
     fn idle(&self) -> bool {
-        self.pending.read(nanocode_sync::Map::is_empty)
+        self.pending.read(|pending| pending.requests.is_empty())
     }
 }
 
-struct CallbackPending {
-    bus: Arc<CallbackBus>,
+struct CallbackPending<'a> {
+    catalog: &'a CallbackCatalog,
     id: u64,
 }
 
-impl Drop for CallbackPending {
+impl Drop for CallbackPending<'_> {
     fn drop(&mut self) {
-        if self
-            .bus
+        let bus = &self.catalog.bus;
+        if bus
             .pending
-            .update(|pending| pending.remove(&self.id))
+            .update(|pending| pending.requests.remove(&self.id))
             .is_some()
         {
-            let _ = self
-                .bus
-                .outgoing
-                .send(&Frame::CallbackCancel { id: self.id });
+            let _ = bus.outgoing.send(&Frame::CallbackCancel { id: self.id });
         }
     }
 }
 
 async fn callback(
-    bus: &Arc<CallbackBus>,
-    recorded: Option<String>,
-    asked: Option<(String, Value)>,
+    catalog: &CallbackCatalog,
     frame: impl FnOnce(u64) -> Frame,
 ) -> Result<ToolOutput, CodeModeHostError> {
+    let bus = &catalog.bus;
     let id = bus.next.fetch_add(1, Ordering::Relaxed);
-    let text = bus
-        .outgoing
-        .encode(&frame(id))
-        .map_err(|issue| error(format!("{issue}; the call was not dispatched")))?;
-    let (tx, rx) = oneshot::channel();
-    let tx = Arc::new(Slot::new(Some(tx)));
-    let held = !bus.outgoing.connected();
-    let shared: Arc<str> = Arc::from(text.as_str());
-    let held_flag = Arc::new(AtomicBool::new(held));
-    bus.pending.update(|pending| {
-        pending.insert(
-            id,
-            PendingCallback {
-                reply: Arc::clone(&tx),
-                frame: Arc::clone(&shared),
-                held: Arc::clone(&held_flag),
-            },
-        );
-    });
-    let _pending = CallbackPending {
-        bus: Arc::clone(bus),
-        id,
+    let frame = frame(id);
+    let Frame::Callback { context, .. } = &frame else {
+        return Err(error("expected callback"));
     };
-    if held {
-        if !bus.holding.load(Ordering::SeqCst) {
+    let key = origin(&context.call_id).to_owned();
+    let activity = catalog.activity(&key).ok_or_else(|| error(RETIRED))?;
+    let live = || {
+        catalog
+            .activity(&key)
+            .is_some_and(|active| Arc::ptr_eq(&active, &activity))
+    };
+    let text = Arc::new(
+        bus.outgoing
+            .encode(&frame)
+            .map_err(|issue| error(format!("{issue}; the call was not dispatched")))?,
+    );
+    let wake = Arc::new(Signal::new());
+    let wire = bus.outgoing.wire.get();
+    let pending = PendingCallback {
+        wake: wake.clone(),
+        phase: PendingPhase::Waiting {
+            frame: text.clone(),
+            held: wire.is_none(),
+            _bytes: text
+                .len()
+                .checked_mul(2)
+                .and_then(|len| bus.limits.reserve(len))
+                .ok_or_else(|| error(REFUSED))?,
+        },
+        origin: activity.clone(),
+        _slot: Arc::new(
+            bus.limits
+                .calls
+                .try_reserve(1)
+                .ok_or_else(|| error(REFUSED))?,
+        ),
+    };
+    let _guard = CallbackPending { catalog, id };
+    bus.pending.modify(|state| {
+        if !live() {
+            return Err(error(RETIRED));
+        }
+        if (wire.is_none() && state.holding.is_none())
+            || !Arc::ptr_eq(&wire, &bus.outgoing.wire.get())
+        {
             return Err(error(BRAIN_DISCONNECTED));
         }
-    } else {
-        bus.outgoing.push(text)?;
-        if let Some((key, input)) = asked {
-            bus.answers.keep(key, input);
+        state.requests.insert(id, pending.clone());
+        Ok(())
+    })?;
+    if let Some(wire) = &*wire {
+        if !bus.pending.read(|state| state.requests.contains_key(&id)) {
+            return Err(error(RETIRED));
         }
+        wire.send_shared(text.clone())?;
     }
-    let result = match bus.timeout {
-        Some(deadline) => nanocode_platform::timeout(deadline, rx)
+    drop(frame);
+    drop(pending);
+    drop(wire);
+    drop(text);
+    match bus.timeout {
+        Some(deadline) => nanocode_platform::timeout(deadline, wake.wait())
             .await
             .map_err(|_| error("brain callback deadline elapsed; outcome unknown"))?,
-        None => rx.await,
+        None => wake.wait().await,
     };
-    let value = result.map_err(error)?.map_err(error)?;
-    let output = output_from_wire(value)
-        .map_err(|_| error("brain callback reply could not be decoded; outcome unknown"))?;
-    if let Some(recorded) = recorded {
-        bus.answers.record(recorded, &output);
-    }
-    Ok(output)
+    let entry = bus
+        .pending
+        .update(|pending| pending.requests.remove(&id))
+        .ok_or_else(|| error(CALLBACK_DROPPED))?;
+    let PendingPhase::Answered(answer) = entry.phase else {
+        return Err(error(RETIRED));
+    };
+    let value = answer
+        .take()
+        .ok_or_else(|| error(RETIRED))?
+        .result
+        .map_err(error)?;
+    output_from_wire(value)
+        .map_err(|_| error("brain callback reply could not be decoded; outcome unknown"))
 }
 
 struct CallbackTool {
     definition: ToolDefinition,
-    bus: Arc<CallbackBus>,
+    catalog: CallbackCatalog,
 }
 
 async fn execute_callback(
-    bus: &Arc<CallbackBus>,
+    catalog: &CallbackCatalog,
     name: String,
     input: Value,
     freeform: bool,
     context: RemoteContext,
 ) -> Result<ToolOutput, CodeModeHostError> {
-    let recorded = Some(context.call_id.clone());
-    let asked = Some((asked_key(&context.call_id), input.clone()));
-    callback(bus, recorded, asked, |id| Frame::Callback {
+    callback(catalog, |id| Frame::Callback {
         id,
         name,
         input,
@@ -1224,7 +1305,7 @@ impl Tool for CallbackTool {
                 ToolInput::Freeform(input) => (Value::String(input), true),
             };
             execute_callback(
-                &self.bus,
+                &self.catalog,
                 self.definition.name().into(),
                 input,
                 freeform,
@@ -1237,8 +1318,8 @@ impl Tool for CallbackTool {
 }
 
 struct HandCallbacks {
-    bus: Arc<CallbackBus>,
-    name: Atom<Option<String>>,
+    catalog: CallbackCatalog,
+    name: Arc<Atom<Option<String>>>,
 }
 
 impl HandCalls for HandCallbacks {
@@ -1255,13 +1336,7 @@ impl HandCalls for HandCallbacks {
     ) -> HostFuture<'a, ToolOutput> {
         let context = RemoteContext::from_context(context);
         Box::pin(async move {
-            let recorded = Some(context.call_id.clone());
-            let mut kept = input.clone();
-            if let Value::Object(fields) = &mut kept {
-                fields.insert("hand".into(), Value::String(hand.into()));
-            }
-            let asked = Some((asked_key(&context.call_id), kept));
-            callback(&self.bus, recorded, asked, |id| Frame::Callback {
+            callback(&self.catalog, |id| Frame::Callback {
                 id,
                 name: name.into(),
                 input,
@@ -1293,9 +1368,7 @@ impl HandCalls for HandCallbacks {
             "to_path": to_path,
         });
         Box::pin(async move {
-            let recorded = Some(context.call_id.clone());
-            let asked = Some((asked_key(&context.call_id), input.clone()));
-            callback(&self.bus, recorded, asked, |id| Frame::Callback {
+            callback(&self.catalog, |id| Frame::Callback {
                 id,
                 name: crate::embedded::COPY_HOST_TOOL.into(),
                 input,
@@ -1315,6 +1388,7 @@ struct CallbackOrigin {
     label: String,
     activity: Arc<LastActivity>,
     turn: u64,
+    turn_id: Option<String>,
     definitions: Arc<[ToolDefinition]>,
 }
 
@@ -1337,6 +1411,7 @@ impl CallbackCatalog {
         &self,
         origin: &str,
         label: &str,
+        turn_id: Option<String>,
         definitions: Vec<ToolDefinition>,
     ) -> Result<(), CodeModeHostError> {
         let activity = Arc::new(LastActivity::new());
@@ -1351,19 +1426,27 @@ impl CallbackCatalog {
                 label: label.into(),
                 activity: Arc::clone(&activity),
                 turn,
+                turn_id: turn_id.clone(),
                 definitions: Arc::clone(&definitions),
             });
             Ok(())
         })
     }
 
-    fn touch(&self, call_id: &str) {
-        let origin = origin(call_id);
+    fn activity(&self, origin: &str) -> Option<Arc<LastActivity>> {
         self.state.read(|state| {
-            if let Some(entry) = state.origins.iter().find(|entry| entry.id == origin) {
-                entry.activity.touch();
-            }
-        });
+            state
+                .origins
+                .iter()
+                .find(|entry| entry.id == origin)
+                .map(|entry| entry.activity.clone())
+        })
+    }
+
+    fn touch(&self, call_id: &str) {
+        if let Some(activity) = self.activity(origin(call_id)) {
+            activity.touch();
+        }
     }
 
     fn turn(&self) -> u64 {
@@ -1383,14 +1466,41 @@ impl CallbackCatalog {
     }
 
     fn forget(&self, origin: &str) -> bool {
-        self.bus.answers.forget(&format!("{origin}/"));
-        self.state
-            .try_update(|state| {
-                let index = state.origins.iter().position(|entry| entry.id == origin)?;
-                state.origins.remove(index);
-                Some(())
-            })
-            .is_some()
+        let Some(activity) = self.state.try_update(|state| {
+            let index = state.origins.iter().position(|entry| entry.id == origin)?;
+            Some(state.origins.remove(index).activity)
+        }) else {
+            return false;
+        };
+        self.bus.retire(&activity, true);
+        true
+    }
+
+    fn retire_origin(&self, origin: &str) {
+        if let Some(activity) = self.state.try_update(|state| {
+            let index = state.origins.iter().position(|entry| entry.id == origin)?;
+            Some(state.origins.remove(index).activity)
+        }) {
+            self.bus.retire(&activity, false);
+        }
+    }
+
+    fn retire_named_turn(&self, turn_id: &str) {
+        let activities = self.state.update(|state| {
+            let mut retired = Vec::new();
+            state.origins.retain(|entry| {
+                if entry.turn_id.as_deref() == Some(turn_id) {
+                    retired.push(entry.activity.clone());
+                    false
+                } else {
+                    true
+                }
+            });
+            retired
+        });
+        for activity in activities {
+            self.bus.retire(&activity, false);
+        }
     }
 
     fn finish(&self, origin: &str) {
@@ -1440,6 +1550,14 @@ pub struct HandBrain {
 
 impl HandBrain {
     #[must_use]
+    pub fn callback_usage_for_sim(&self) -> (u64, u64) {
+        (
+            self.catalog.bus.limits.bytes.used_bytes(),
+            self.catalog.bus.incoming.used_bytes(),
+        )
+    }
+
+    #[must_use]
     pub fn definitions(&self) -> Vec<ToolDefinition> {
         let state = self.catalog.state.get();
         let mut names = HashSet::new();
@@ -1468,7 +1586,7 @@ impl HandBrain {
                         .map(|definition| {
                             Arc::new(CallbackTool {
                                 definition: definition.clone(),
-                                bus: Arc::clone(&self.catalog.bus),
+                                catalog: self.catalog.clone(),
                             }) as Arc<dyn Tool>
                         })
                         .collect()
@@ -1491,7 +1609,7 @@ impl HandBrain {
         let context = RemoteContext::from_context(context);
         Some(
             match execute_callback(
-                &self.catalog.bus,
+                &self.catalog,
                 definition.name().into(),
                 input,
                 freeform,
@@ -1748,7 +1866,8 @@ enum Event {
     },
     Frame {
         connection: u64,
-        frame: Frame,
+        frame: Result<Frame, CodeModeHostError>,
+        charge: Option<super::wire::QueuedCallback>,
     },
     Closed {
         connection: u64,
@@ -1777,6 +1896,7 @@ pub struct HandConnection {
 pub struct HandCore {
     events: mpsc::UnboundedSender<Event>,
     connections: Arc<AtomicU64>,
+    incoming: super::wire::CallbackWindow,
 }
 
 impl HandCore {
@@ -1791,6 +1911,7 @@ impl HandCore {
             Self {
                 events,
                 connections: Arc::default(),
+                incoming: state.bus.incoming.clone(),
             },
             Box::pin(drive(state, inbox)),
         )
@@ -1860,6 +1981,20 @@ impl HandCore {
         self.link(OutboundWire::Shared(wire), max_frame_bytes, true)
     }
 
+    #[must_use]
+    pub fn connect_writer(
+        &self,
+        write: impl Fn(Arc<String>) -> Result<(), CodeModeHostError> + Send + Sync + 'static,
+        max_frame_bytes: usize,
+        standby: bool,
+    ) -> HandConnection {
+        self.link(
+            OutboundWire::Writer(Arc::new(write)),
+            max_frame_bytes,
+            standby,
+        )
+    }
+
     fn link(&self, wire: OutboundWire, max_frame_bytes: usize, standby: bool) -> HandConnection {
         let connection = self.connections.fetch_add(1, Ordering::Relaxed) + 1;
         let (ended, failed) = oneshot::channel();
@@ -1886,7 +2021,22 @@ impl HandCore {
     }
 
     pub fn receive(&self, connection: u64, frame: Frame) {
-        let _ = self.events.send(Event::Frame { connection, frame });
+        let charged = if matches!(frame, Frame::CallbackResult { .. }) {
+            frame
+                .encode(usize::MAX)
+                .and_then(|text| self.incoming.charge(&[text]))
+        } else {
+            Ok(None)
+        };
+        let (frame, charge) = match charged {
+            Ok(charge) => (Ok(frame), charge),
+            Err(issue) => (Err(issue), None),
+        };
+        let _ = self.events.send(Event::Frame {
+            connection,
+            frame,
+            charge,
+        });
     }
 
     pub async fn closed(&self, connection: u64) {
@@ -1940,7 +2090,7 @@ struct State {
     definitions: Option<Vec<ToolDefinition>>,
     outgoing: Outgoing,
     bus: Arc<CallbackBus>,
-    callbacks: Arc<HandCallbacks>,
+    hand_name: Arc<Atom<Option<String>>>,
     sessions: HashMap<String, Session>,
     tasks: HashMap<u64, AbortHandle>,
     finished: mpsc::UnboundedSender<Done>,
@@ -1974,13 +2124,10 @@ impl State {
             pending: Atom::default(),
             next: AtomicU64::new(0),
             timeout: options.callback_timeout,
-            holding: AtomicBool::new(false),
-            answers: Arc::default(),
+            limits: Limits::default(),
+            incoming: super::wire::CallbackWindow::default(),
         });
-        let callbacks = Arc::new(HandCallbacks {
-            bus: Arc::clone(&bus),
-            name: Atom::new(options.name.clone()),
-        });
+        let hand_name = Arc::new(Atom::new(options.name.clone()));
         let (finished, results) = mpsc::unbounded_channel();
         let board = activity.attach();
         Self {
@@ -1989,7 +2136,7 @@ impl State {
             definitions: None,
             outgoing,
             bus,
-            callbacks,
+            hand_name,
             sessions: HashMap::new(),
             tasks: HashMap::new(),
             finished,
@@ -2052,14 +2199,27 @@ impl State {
             Event::Promote { connection } => {
                 self.promote(connection);
             }
-            Event::Frame { connection, frame } => {
-                if connection != self.connection && !self.promote(connection) {
+            Event::Frame {
+                connection,
+                frame,
+                charge,
+            } => {
+                if (connection != self.connection && !self.promote(connection))
+                    || self.ended.is_none()
+                {
                     return;
                 }
-                if let Err(issue) = self.frame(frame).await
+                let result = match frame {
+                    Ok(frame) => self.frame(frame, charge).await,
+                    Err(issue) => Err(issue),
+                };
+                if let Err(issue) = result
                     && let Some(ended) = self.ended.take()
                 {
-                    self.outgoing.wire.set(None);
+                    self.disconnected();
+                    if !self.resumable {
+                        self.reset().await;
+                    }
                     let _ = ended.send(issue);
                 }
             }
@@ -2262,7 +2422,8 @@ impl State {
 
     fn disconnected(&mut self) {
         self.outgoing.wire.set(None);
-        self.bus.hold();
+        let connection = self.connection;
+        self.bus.hold(connection);
         let bus = Arc::clone(&self.bus);
         let hold = self.options.callback_hold.unwrap_or(DEFAULT_CALLBACK_HOLD);
         let (handle, registration) = AbortHandle::new_pair();
@@ -2271,7 +2432,7 @@ impl State {
                 .await
                 .is_ok()
             {
-                bus.fail_pending();
+                bus.fail_pending(Some(connection));
             }
         }));
         if let Some(previous) = self.hold.replace(handle) {
@@ -2280,12 +2441,19 @@ impl State {
         self.publish_work();
     }
 
+    fn retire_callbacks(&self) {
+        for (_, catalog) in self.sessions.values() {
+            catalog.state.update(|state| state.origins.clear());
+        }
+        self.bus.fail_pending(None);
+    }
+
     async fn reset(&mut self) {
         self.outgoing.wire.set(None);
         if let Some(timer) = self.hold.take() {
             timer.abort();
         }
-        self.bus.fail_pending();
+        self.retire_callbacks();
         self.outgoing.clear_backlog();
         for (_, task) in self.tasks.drain() {
             task.abort();
@@ -2384,8 +2552,15 @@ impl State {
         if let Some(timer) = self.hold.take() {
             timer.abort();
         }
-        for text in self.bus.take_held() {
-            self.outgoing.push(text)?;
+        for (id, entry) in self.bus.take_held() {
+            if self
+                .bus
+                .pending
+                .read(|pending| pending.requests.contains_key(&id))
+                && let PendingPhase::Waiting { frame, .. } = entry.phase
+            {
+                self.outgoing.push_shared(frame)?;
+            }
         }
         self.outgoing.flush()?;
         let wanted = pending.iter().copied().collect::<HashSet<_>>();
@@ -2490,9 +2665,17 @@ impl State {
         );
     }
 
-    async fn frame(&mut self, frame: Frame) -> Result<(), CodeModeHostError> {
+    async fn frame(
+        &mut self,
+        frame: Frame,
+        charge: Option<super::wire::QueuedCallback>,
+    ) -> Result<(), CodeModeHostError> {
         match frame {
-            Frame::CallbackResult { id, result } => self.bus.answer(id, result),
+            Frame::CallbackResult { id, result } => self.bus.answer(
+                id,
+                result,
+                charge.ok_or_else(|| error("callback result missing ingress charge"))?,
+            ),
             Frame::Ack { ids } => {
                 for id in ids {
                     if let Some(retained) = self.retained.remove(&id) {
@@ -2676,7 +2859,10 @@ impl State {
             };
             let brain = HandBrain {
                 catalog: catalog.clone(),
-                hands: Arc::clone(&self.callbacks),
+                hands: Arc::new(HandCallbacks {
+                    catalog: catalog.clone(),
+                    name: self.hand_name.clone(),
+                }),
             };
             let excluded = self
                 .definitions()
@@ -2721,6 +2907,11 @@ impl State {
             {
                 calls.cancel();
             }
+            if !crate::sim::mutated(crate::sim::Mutation::SkipCallbackRetire)
+                && let Some((_, catalog)) = self.sessions.get(&session_id)
+            {
+                catalog.retire_named_turn(turn_id);
+            }
             self.finish(id, Ok(None));
             return Ok(());
         }
@@ -2731,6 +2922,11 @@ impl State {
                 if let Some(cancel) = &running.cancel {
                     cancel.cancel();
                 }
+            }
+            if !crate::sim::mutated(crate::sim::Mutation::SkipCallbackRetire)
+                && let Some((_, catalog)) = self.sessions.get(&session_id)
+            {
+                catalog.retire_origin(call_id);
             }
             self.finish(id, Ok(None));
             return Ok(());
@@ -2765,7 +2961,7 @@ impl State {
             hand: Some(hand), ..
         } = &operation
         {
-            self.callbacks.name.set(Some(hand.clone()));
+            self.hand_name.set(Some(hand.clone()));
         }
         if let RemoteOperation::Execute {
             local_tools,
@@ -2773,13 +2969,21 @@ impl State {
             ..
         } = &operation
             && let Some((_, catalog)) = self.sessions.get(&session_id)
-            && let Err(issue) = catalog.register(&context.call_id, &work.label, local_tools.clone())
+            && let Err(issue) = catalog.register(
+                &context.call_id,
+                &work.label,
+                context.turn_id.clone(),
+                local_tools.clone(),
+            )
         {
             self.finish(id, Err(issue.to_string()));
             return Ok(());
         }
         let session = if matches!(&operation, RemoteOperation::Cancel { .. }) {
             let removed = self.sessions.remove(&session_id);
+            if let Some((_, catalog)) = &removed {
+                catalog.finish_turn(None);
+            }
             self.publish_sessions();
             removed
         } else {
@@ -2794,6 +2998,7 @@ impl State {
         if let Some((session, catalog, turn)) = &session {
             match &operation {
                 RemoteOperation::CancelTurn { .. } => {
+                    catalog.finish_turn(Some(*turn));
                     session
                         .cancel_turn(&mut Observer {
                             id,
@@ -2803,7 +3008,6 @@ impl State {
                             extend_yield: false,
                         })
                         .await;
-                    catalog.finish_turn(Some(*turn));
                     self.finish(id, Ok(None));
                     return Ok(());
                 }
@@ -2908,12 +3112,11 @@ async fn run(
             _ => Ok(LiveReply::Result(Ok(None))),
         };
     };
-    let answered = Some(Arc::clone(&catalog.bus.answers));
     let mut observer = Observer {
         id,
         outgoing: outgoing.clone(),
         catalog: catalog.clone(),
-        calls: SentCalls::new().answers(answered.clone()).asks(answered),
+        calls: SentCalls::new(),
         extend_yield,
     };
     match operation {
@@ -3002,7 +3205,6 @@ async fn run(
         ))))),
         RemoteOperation::Cancel { .. } => {
             session.cancel(&mut observer).await;
-            catalog.finish_turn(None);
             session.close().await;
             Ok(LiveReply::Result(Ok(None)))
         }
@@ -3049,6 +3251,7 @@ async fn run(
 
 impl Drop for State {
     fn drop(&mut self) {
+        self.retire_callbacks();
         self.activity.report(self.busy, false);
         self.activity.detach(&self.board);
     }

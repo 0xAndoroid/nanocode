@@ -1,4 +1,5 @@
 mod admission;
+mod callbacks;
 mod catalogs;
 mod client;
 mod compact;
@@ -24,6 +25,7 @@ pub use catalogs::{
 pub use client::{
     CallReply, Carried, LOCAL_CLOSED, PEER_CLOSED, RemoteActivity, RemoteBarrier, RemoteClient,
     RemoteDelivery, RemoteLedger, RemoteLink, RemoteReply, RemoteRequest, ResumedReply,
+    ResumingRequest,
 };
 pub use compact::{
     Answers, ReceivedCalls, SentCalls, answer_key, asked_key, encode_output, output_from_wire,

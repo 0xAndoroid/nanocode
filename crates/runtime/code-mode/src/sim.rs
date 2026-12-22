@@ -18,6 +18,8 @@ pub enum Mutation {
     SupersedeSkipsHold,
     SupersedeSkipsReset,
     CompactDropsFlags,
+    LoseCallbackAnswer,
+    SkipCallbackRetire,
     PythonTimeoutNoAdvice,
     PreemptSkipsFirstHand,
     PreemptForgetsHand,

@@ -1,3 +1,5 @@
+pub(super) mod callbacks;
+
 use std::{
     pin::{Pin, pin},
     task::{Context, Poll, Waker},
@@ -20,6 +22,7 @@ struct Link {
     requests: mpsc::UnboundedSender<RemoteFrame>,
     replies: Slot<mpsc::UnboundedReceiver<RemoteFrame>>,
     closes_on_restart: bool,
+    gate: Option<std::sync::Arc<nanocode_sync::Signal>>,
 }
 
 impl RemoteLink for Link {
@@ -34,6 +37,11 @@ impl RemoteLink for Link {
     ) -> HostFuture<'_, Result<(), CodeModeHostError>> {
         Box::pin(async move {
             for frame in frames {
+                if let Some(gate) = &self.gate
+                    && matches!(frame, RemoteFrame::CallbackResult { .. })
+                {
+                    gate.wait().await;
+                }
                 self.requests
                     .send(frame)
                     .map_err(|_| CodeModeHostError::new("request receiver closed"))?;
@@ -49,6 +57,10 @@ impl RemoteLink for Link {
                 .take()
                 .ok_or_else(|| CodeModeHostError::new("reply receiver already taken"))?;
             let frame = replies.recv().await;
+            let mut batch = Vec::new();
+            while let Ok(next) = replies.try_recv() {
+                batch.push(next);
+            }
             self.replies.put(replies);
             match frame {
                 Some(RemoteFrame::Catalog { ref runtime_id, .. })
@@ -56,7 +68,10 @@ impl RemoteLink for Link {
                 {
                     Err(CodeModeHostError::new(HAND_RESTARTED))
                 }
-                Some(frame) => Ok(vec![frame]),
+                Some(frame) => {
+                    batch.insert(0, frame);
+                    Ok(batch)
+                }
                 None => Err(CodeModeHostError::new("reply sender closed")),
             }
         })
@@ -122,6 +137,7 @@ pub(super) fn run(closes_on_restart: bool) -> Result<(), String> {
             requests: requests_tx,
             replies: Slot::new(Some(replies_rx)),
             closes_on_restart,
+            gate: None,
         },
         None,
     );
